@@ -1441,7 +1441,7 @@ void MainWindow::showAboutDialog() {
     l->addWidget(title);
 
     // Subtitle
-    auto* sub = new QLabel("Digital voice, down to earth\nOpen OFDM digital radio modem");
+    auto* sub = new QLabel("Digital voice, down to earth\nDigital audio over FM SCA — open OFDM, open codecs");
     sub->setStyleSheet("color: #AEAEB2; font-size: 13px; line-height: 1.4;");
     l->addWidget(sub);
 

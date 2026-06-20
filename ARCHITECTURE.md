@@ -1,5 +1,12 @@
 # Groundwave v2 — Ground-Up Rebuild
 
+> **Context.** Groundwave is a software-defined modem for carrying digital
+> audio on an FM station's SCA subcarrier (and, since the waveform is
+> band-agnostic, on any audio-bandwidth channel). For what that means and how
+> to deploy it, see [`README.md`](README.md) and [`docs/FM_SCA.md`](docs/FM_SCA.md).
+> This document is the engineering record of the **v2 rewrite** — the v1 bugs
+> that forced it and the principles that replaced them.
+
 ## Critical Bugs Found in v1
 
 ### 1. Preamble / Channel Estimation Fundamentally Broken

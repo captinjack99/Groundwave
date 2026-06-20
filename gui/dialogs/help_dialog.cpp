@@ -74,6 +74,14 @@ QString HelpDialog::guideHtml() const {
 <h2 style="color:#F2F2F7; font-weight:300; margin-bottom:0;">User Guide</h2>
 <p style="color:#8E8E93;">A 5-minute orientation. Skim the headings; read what you need.</p>
 
+<p>Groundwave carries digital audio — several Opus-coded stereo programs
+at once — in the <b>SCA subcarrier</b> space of an FM broadcast signal,
+the spare room above the stereo and RDS subcarriers (classically 67 and
+92 kHz). You configure the waveform here and watch it decode in loopback
+before feeding it to a transmitter. The waveform is band-agnostic, so it
+also drives a soundcard or any audio-bandwidth link. See the
+<b>RF / DSP Concepts</b> tab for what SCA is.</p>
+
 <h3 style="color:#0099FF;">1. The first time you run Groundwave</h3>
 <p>The application opens in <b>software loopback</b> mode by default. The
 transmitter encodes audio into an OFDM signal; the receiver decodes the
@@ -147,6 +155,20 @@ QString HelpDialog::conceptsHtml() const {
 <h2 style="color:#F2F2F7; font-weight:300; margin-bottom:0;">RF / DSP Concepts</h2>
 <p style="color:#8E8E93;">What every term in the GUI means, in plain
 language.</p>
+
+<h3 style="color:#0099FF;">FM SCA (Subsidiary Carrier)</h3>
+<p>An FM broadcast signal has spare room above its stereo (38 kHz) and
+RDS (57 kHz) subcarriers — the <b>SCA</b> region, classically at
+<b>67 kHz</b> and <b>92 kHz</b>. Analog SCA puts one narrowband mono
+channel there (reading services, background music, ethnic programming);
+Groundwave puts a coded OFDM waveform there instead, carrying several
+Opus stereo programs with error correction. <i>Center Frequency</i>
+places the signal on the subcarrier — reaching 67 kHz needs the
+192 kHz-sample-rate preset, since Nyquist must clear the subcarrier.
+<i>Signal Bandwidth</i> sets how wide it sits (~25–36 kHz is realistic),
+and the <b>FCC §73.319 mask</b> overlay (View menu) shows the emission
+limit it has to live within. This is the use case Groundwave was built
+for; the waveform is otherwise band-agnostic.</p>
 
 <h3 style="color:#0099FF;">OFDM</h3>
 <p><b>Orthogonal Frequency-Division Multiplexing.</b> Splits the
@@ -387,9 +409,11 @@ QString HelpDialog::aboutHtml() const {
 
 <p style="color:#C7C7CC; font-size:13px;">
 <b>Groundwave — digital voice, down to earth</b><br/>
-A software-defined OFDM digital radio modem for FM SCA / soundcard-
-audio digital broadcasting. Built end-to-end in C++17 with Qt 6 for
-the GUI and miniaudio + Opus for I/O.</p>
+A software-defined modem for carrying digital audio on an FM station's
+<b>SCA subcarrier</b> — several Opus-coded stereo programs in the spare
+subsidiary-carrier space above stereo and RDS — with the same waveform
+driving a soundcard or any audio-bandwidth link. Built end-to-end in
+C++17 with Qt 6 for the GUI and miniaudio + Opus for I/O.</p>
 
 <h3 style="color:#0099FF;">Features</h3>
 <ul>

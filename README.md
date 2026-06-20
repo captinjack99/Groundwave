@@ -4,13 +4,30 @@
 
 *Digital voice, down to earth.*
 
-A software-defined **OFDM digital radio modem** that puts broadcast-quality
-voice on any radio — open codecs, no vocoder chips, and every dB of the
-link visible on screen. It carries multi-stream Opus audio over a
-complex-baseband OFDM waveform with QC-LDPC forward error correction, and
-ships with a Qt6 desktop application for live operation and diagnostics
-plus a set of command-line tools. It runs entirely in software loopback
-(no hardware required) and can also drive a real soundcard.
+**Put digital audio on an FM station's SCA subcarrier — in software.**
+
+Groundwave is a software-defined modem that carries broadcast-quality
+digital audio in the **subsidiary-carrier (SCA)** space of an FM
+broadcast signal: the spare room above the stereo and RDS subcarriers,
+the classic 67 / 92 kHz real estate that analog SCA and HD2/HD3 already
+use. Where a traditional SCA puts a single noisy ~5 kHz mono channel on
+the subcarrier, Groundwave puts a coded **OFDM** waveform there carrying
+**several Opus-coded stereo programs at once**, with forward error
+correction and graceful degradation — open codecs, no vocoder chips, and
+every dB of the link visible on screen.
+
+The waveform is **band-agnostic**, so the same modem drives any
+audio-bandwidth channel — a soundcard, a virtual cable, a VHF/UHF link —
+but FM SCA is the use case it was built for and named after. A Qt6
+desktop app handles live operation and diagnostics, command-line tools
+cover scripted use, and the whole chain runs in **software loopback** so
+you can watch it decode end-to-end before it ever touches a transmitter.
+
+> New to SCA, or want to deploy on a real station? See
+> [**`docs/FM_SCA.md`**](docs/FM_SCA.md) — what the subsidiary carrier is and
+> how to put Groundwave on it — and
+> [`docs/HD_RADIO_COMPARISON.md`](docs/HD_RADIO_COMPARISON.md) for an honest,
+> numbers-backed comparison against HD Radio.
 
 > **⚠️ Beta — v0.1.** The DSP core is well tested (the full TX→RX chain
 > decodes bit-exact in software loopback and over AWGN, with a 25-suite
@@ -48,6 +65,35 @@ plus a set of command-line tools. It runs entirely in software loopback
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) and
 [`docs/ARCHITECTURE_MS_HIER.md`](docs/ARCHITECTURE_MS_HIER.md) for the design.
 
+## What it's for
+
+The driving idea: an FM station already has spare subcarrier capacity it
+mostly isn't using. Analog SCA has filled that space for decades with
+low-fidelity mono services — reading services for the visually impaired,
+second-language and ethnic programming, niche music, background-music
+feeds, simple data. Groundwave brings that space up to date:
+
+- **More programs in the same slot.** Several Opus stereo (or mono)
+  streams where analog SCA carried one mono channel.
+- **Far better audio.** Full-band Opus instead of a band-limited analog
+  subcarrier, and it stays clean down to low bitrates where HD2/HD3's
+  codec turns swishy.
+- **It degrades instead of dropping.** FEC plus Opus inband-FEC/DRED ride
+  through fades rather than muting; adaptive modcod trades rate for reach
+  as the channel changes.
+- **Royalty-free, top to bottom.** Open OFDM, open Opus, no per-receiver
+  or per-broadcaster license.
+
+Because the waveform is band-agnostic, the same software is also a
+general OFDM audio modem — useful for VHF/UHF amateur digital voice,
+point-to-point audio over a virtual cable, or just learning how a modern
+coded-OFDM link works, since every stage is on screen.
+
+> **Status:** validated in software loopback and Monte-Carlo simulation,
+> not yet proven off-air on a real exciter and receiver. See the honest
+> caveats in [`docs/FM_SCA.md`](docs/FM_SCA.md) and
+> [`docs/HD_RADIO_COMPARISON.md`](docs/HD_RADIO_COMPARISON.md).
+
 ## Repository layout
 
 | Path | Contents |
@@ -55,6 +101,7 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) and
 | `include/`, `src/` | Core DSP library (`gw_core`): OFDM, LDPC, framing, codecs, modem |
 | `gui/`, `main.cpp` | Qt6 application (`groundwave`) |
 | `cli/` | Command-line tools |
+| `docs/` | The [FM SCA guide](docs/FM_SCA.md), [HD Radio comparison](docs/HD_RADIO_COMPARISON.md), and Mid/Side design notes |
 | `tests/` | Unit + integration tests (run via `ctest`) and the GUI walker |
 | `vcpkg-overlay/` | Overlay port to build libopus with DRED enabled |
 | `external/` | Vendored single-header dependencies (miniaudio) |
