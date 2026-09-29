@@ -10,9 +10,18 @@ project(Groundwave
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTOUIC ON)
-set(CMAKE_AUTORCC ON)
+
+# --- Build options -------------------------------------------------------
+# Declared here, BEFORE any find_package(), so that switching a component
+# off actually removes the dependency it pulls in. BUILD_GUI=OFF used to
+# still require Qt6 at configure time because find_package(Qt6) sat above
+# the option; a CLI-only or container build now needs no Qt at all.
+option(BUILD_GUI   "Build the Qt6 GUI application"        ON)
+option(BUILD_CLI   "Build the command-line tools"         ON)
+option(BUILD_TESTS "Build the test executables"           ON)
+option(USE_FFTW3   "Use FFTW3 single-precision instead of the built-in FFT" OFF)
+option(ENABLE_SIMD "Build the runtime-dispatched AVX2/FMA kernels on x86-64" ON)
+option(GW_ENABLE_AUDIO "Enable hardware audio via miniaudio" ON)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra -Wpedantic -Werror)
@@ -45,20 +54,22 @@ elseif(MSVC)
     add_definitions(-D_CRT_SECURE_NO_WARNINGS -DNOMINMAX -D_USE_MATH_DEFINES)
 endif()
 
-# Version info for about dialog
+# Version info for the about dialog. GW_VERSION_* is stable across
+# reconfigures, so it stays a directory-wide definition. GW_BUILD_DATE is
+# NOT: it changes every minute, and as a global definition it perturbed the
+# compile command line of every target on every reconfigure, forcing needless
+# rebuilds and defeating compiler caches. It is applied with
+# target_compile_definitions to the only two targets that read it (gw_gui,
+# via help_dialog.cpp and main_window.cpp, and gui_test).
 string(TIMESTAMP BUILD_TIMESTAMP "%Y-%m-%d %H:%M" UTC)
 add_compile_definitions(
     GW_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
     GW_VERSION_MINOR=${PROJECT_VERSION_MINOR}
     GW_VERSION_PATCH=${PROJECT_VERSION_PATCH}
-    GW_BUILD_DATE="${BUILD_TIMESTAMP}"
 )
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGLWidgets)
-
-# Optional FFTW3 backend — falls back to built-in radix-2 if not enabled.
+# Optional FFTW3 backend — falls back to the built-in radix-2 engine.
 # To enable: -DUSE_FFTW3=ON  (requires FFTW3F installed via vcpkg or system)
-option(USE_FFTW3 "Use FFTW3 single-precision instead of built-in FFT" OFF)
 if(USE_FFTW3)
     find_package(FFTW3f CONFIG QUIET)
     if(NOT FFTW3f_FOUND)
@@ -79,18 +90,21 @@ else()
     message(STATUS "FFT backend: built-in radix-2")
 endif()
 
-# SIMD switch — enables AVX2 / NEON in hot loops (currently informational;
-# implementations live in dsp/* internals once added).
-option(ENABLE_SIMD "Enable AVX2 / NEON intrinsics in DSP hot loops" ON)
-if(ENABLE_SIMD)
-    add_compile_definitions(GW_ENABLE_SIMD)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-            add_compile_options(-mavx2 -mfma)
-        endif()
-    elseif(MSVC)
-        add_compile_options(/arch:AVX2)
-    endif()
+# SIMD switch. The tree is compiled for the compiler's baseline instruction
+# set everywhere. With ENABLE_SIMD on an x86-64 target the AVX2/FMA kernels
+# are added in ONE translation unit of their own (src/simd_avx2.cpp, the only
+# file given AVX2 code generation) and called only after a runtime CPU check
+# (src/simd_helpers.cpp, include/cpu_features.hpp), so the same binary
+# runs on any x86-64 CPU and uses AVX2 where the CPU and OS have it. The
+# tree used to be compiled with /arch:AVX2 (-mavx2 -mfma) throughout, which
+# let the compiler put AVX instructions anywhere — static initialisers and
+# the prologue of main() included — ahead of any check; measured in MSVC
+# Release it bought nothing (the AWGN waterfall gate ran 17.8 s against
+# 18.0 s with no SIMD at all). ARM builds get the scalar code (no NEON
+# kernels exist).
+set(GW_SIMD_KERNELS OFF)
+if(ENABLE_SIMD AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|x64")
+    set(GW_SIMD_KERNELS ON)
 endif()
 
 # Find Opus: try CMake config first (vcpkg/Windows), fall back to pkg-config (Linux)
@@ -126,7 +140,22 @@ add_library(gw_core STATIC
     src/pls.cpp
     src/reed_solomon.cpp
     src/side_reconstructor.cpp
+    src/simd_helpers.cpp
 )
+if(GW_SIMD_KERNELS)
+    target_sources(gw_core PRIVATE src/simd_avx2.cpp)
+    target_compile_definitions(gw_core PRIVATE GW_ENABLE_SIMD)
+    if(MSVC)
+        set_source_files_properties(src/simd_avx2.cpp PROPERTIES
+                                    COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(src/simd_avx2.cpp PROPERTIES
+                                    COMPILE_OPTIONS "-mavx2;-mfma")
+    endif()
+    message(STATUS "SIMD: AVX2/FMA kernels, dispatched at run time")
+else()
+    message(STATUS "SIMD: scalar only")
+endif()
 target_include_directories(gw_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${OPUS_INCLUDE_DIRS}
@@ -144,7 +173,6 @@ endif()
 # Hardware audio support (miniaudio: WASAPI on Windows, ALSA/PulseAudio on Linux,
 # CoreAudio on macOS). Default ON now that virtual-cable loopback testing is the
 # primary integration scenario.
-option(GW_ENABLE_AUDIO "Enable hardware audio via miniaudio" ON)
 if(GW_ENABLE_AUDIO)
     target_compile_definitions(gw_core PUBLIC GW_ENABLE_AUDIO)
     if(UNIX AND NOT APPLE)
@@ -156,61 +184,100 @@ if(GW_ENABLE_AUDIO)
         target_link_libraries(gw_core PUBLIC
             ${COREAUDIO_LIB} ${AUDIOUNIT_LIB} ${COREFOUNDATION_LIB})
     elseif(WIN32)
-        # WASAPI requires ole32, mmdevapi, avrt (for AvSetMmThreadCharacteristics).
+        # ole32 (COM) and winmm are the only import libraries WASAPI needs
+        # from us. miniaudio resolves mmdevapi.dll and avrt.dll itself at
+        # runtime through LoadLibrary/GetProcAddress (MA_NO_RUNTIME_LINKING
+        # is deliberately not defined), so adding mmdevapi.lib/avrt.lib here
+        # would be a no-op. If AvSetMmThreadCharacteristics is not resolving,
+        # look at miniaudio's dlopen path, not at this line.
         target_link_libraries(gw_core PUBLIC ole32 winmm)
     endif()
 endif()
 
-# --- GUI library ---
-add_library(gw_gui STATIC
-    gui/data_bridge.cpp
-    gui/audio_engine.cpp
-    gui/widgets/spectrum_widget.cpp
-    gui/widgets/constellation_widget.cpp
-    gui/widgets/meter_widget.cpp
-    gui/widgets/scope_widget.cpp
-    gui/panels/tx_panel.cpp
-    gui/panels/rx_panel.cpp
-    gui/panels/alarm_panel.cpp
-    gui/panels/info_panel.cpp
-    gui/panels/stream_panel.cpp
-    gui/panels/link_budget_panel.cpp
-    gui/panels/tuning_panel.cpp
-    gui/widgets/channel_response_widget.cpp
-    gui/widgets/eye_diagram_widget.cpp
-    gui/widgets/pls_status_widget.cpp
-    gui/widgets/hier_flow_widget.cpp
-    gui/dialogs/preset_dialog.cpp
-    gui/dialogs/alarm_config_dialog.cpp
-    gui/dialogs/device_dialog.cpp
-    gui/dialogs/hierarchical_dialog.cpp
-    gui/dialogs/help_dialog.cpp
-    gui/main_window.cpp
-)
-target_include_directories(gw_gui PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/gui
-)
-target_link_libraries(gw_gui PUBLIC
-    gw_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::OpenGLWidgets
-)
-# Qt's APIs take int sizes, so size_t→int (C4267) and int→smaller (C4244)
-# narrowings are unavoidable noise in GUI/MOC code. Scope those two
-# suppressions to the GUI target only — the DSP core (gw_core) and CLI
-# now compile WITHOUT them so genuine narrowing bugs there are caught
-# by /WX. (#25)
-if(MSVC)
-    target_compile_options(gw_gui PRIVATE /wd4244 /wd4267)
-endif()
-
-# --- Main executable ---
-option(BUILD_GUI "Build Qt6 GUI" ON)
+# --- GUI library and application (Qt6) ---
+# Everything Qt lives inside this block: with -DBUILD_GUI=OFF the build
+# never looks for Qt6 and never compiles a GUI translation unit.
 if(BUILD_GUI)
+    # In vcpkg manifest mode the toolchain puts only THIS build's
+    # vcpkg_installed tree on CMAKE_PREFIX_PATH. Qt6 is deliberately not in
+    # vcpkg.json (CI installs it separately; building it from source under
+    # vcpkg takes the better part of an hour), so a developer whose Qt6 came
+    # from a classic-mode `vcpkg install qt6:x64-windows` would otherwise
+    # stop finding it. Fall back to the classic tree — appended, so an
+    # explicitly supplied Qt always wins.
+    find_package(Qt6 QUIET COMPONENTS Core Gui Widgets OpenGLWidgets)
+    if(NOT Qt6_FOUND AND DEFINED VCPKG_TARGET_TRIPLET)
+        set(_gw_vcpkg_root "$ENV{VCPKG_ROOT}")
+        if(DEFINED CMAKE_TOOLCHAIN_FILE)
+            get_filename_component(_gw_tc "${CMAKE_TOOLCHAIN_FILE}" ABSOLUTE)
+            get_filename_component(_gw_tc "${_gw_tc}" DIRECTORY)   # scripts/buildsystems
+            get_filename_component(_gw_tc "${_gw_tc}" DIRECTORY)   # scripts
+            get_filename_component(_gw_vcpkg_root "${_gw_tc}" DIRECTORY)
+            unset(_gw_tc)
+        endif()
+        set(_gw_classic "${_gw_vcpkg_root}/installed/${VCPKG_TARGET_TRIPLET}")
+        if(EXISTS "${_gw_classic}/share/Qt6/Qt6Config.cmake")
+            message(STATUS "Qt6 not on the prefix path; falling back to the "
+                           "classic-mode vcpkg tree at ${_gw_classic}")
+            list(APPEND CMAKE_PREFIX_PATH "${_gw_classic}")
+        endif()
+        unset(_gw_classic)
+        unset(_gw_vcpkg_root)
+    endif()
+    find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGLWidgets)
+
+    add_library(gw_gui STATIC
+        gui/data_bridge.cpp
+        gui/audio_engine.cpp
+        gui/widgets/spectrum_widget.cpp
+        gui/widgets/constellation_widget.cpp
+        gui/widgets/meter_widget.cpp
+        gui/widgets/scope_widget.cpp
+        gui/panels/tx_panel.cpp
+        gui/panels/rx_panel.cpp
+        gui/panels/alarm_panel.cpp
+        gui/panels/info_panel.cpp
+        gui/panels/stream_panel.cpp
+        gui/panels/link_budget_panel.cpp
+        gui/panels/tuning_panel.cpp
+        gui/widgets/channel_response_widget.cpp
+        gui/widgets/eye_diagram_widget.cpp
+        gui/widgets/pls_status_widget.cpp
+        gui/widgets/hier_flow_widget.cpp
+        gui/dialogs/preset_dialog.cpp
+        gui/dialogs/alarm_config_dialog.cpp
+        gui/dialogs/device_dialog.cpp
+        gui/dialogs/hierarchical_dialog.cpp
+        gui/dialogs/help_dialog.cpp
+        gui/main_window.cpp
+    )
+    # AUTOMOC is a target property, not a global one: only the Qt targets
+    # pay for the moc scan. There are no .ui files, so AUTOUIC is not needed;
+    # AUTORCC is needed only by the executable that embeds icon.qrc.
+    set_target_properties(gw_gui PROPERTIES AUTOMOC ON)
+    target_include_directories(gw_gui PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/gui
+    )
+    target_link_libraries(gw_gui PUBLIC
+        gw_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::OpenGLWidgets
+    )
+    target_compile_definitions(gw_gui PRIVATE GW_BUILD_DATE="${BUILD_TIMESTAMP}")
+    # Qt's APIs take int sizes, so size_t→int (C4267) and int→smaller (C4244)
+    # narrowings are unavoidable noise in GUI/MOC code. Scope those two
+    # suppressions to the GUI target only — the DSP core (gw_core) and CLI
+    # now compile WITHOUT them so genuine narrowing bugs there are caught
+    # by /WX. (#25)
+    if(MSVC)
+        target_compile_options(gw_gui PRIVATE /wd4244 /wd4267)
+    endif()
+
     # icon.qrc embeds the window/about icon PNGs (AUTORCC); the Windows
     # .rc gives the EXE its Explorer/taskbar icon. Regenerate the rasters
     # with assets/icon/make_icon.py after editing the SVG masters.
     add_executable(groundwave main.cpp assets/icon/icon.qrc)
+    set_target_properties(groundwave PROPERTIES AUTORCC ON)
     if(WIN32)
         target_sources(groundwave PRIVATE assets/icon/groundwave.rc)
     endif()
@@ -221,14 +288,14 @@ if(BUILD_GUI)
 
     # gui_walker: automated GUI fuzzer that drives every control of the live
     # MainWindow and detects crashes/hangs/Qt-warnings. Console subsystem so
-    # its diagnostics are visible. Dev/QA tool — not shipped.
+    # its diagnostics are visible. Dev/QA tool — not shipped, and not a ctest
+    # suite, so it is built with the GUI rather than with BUILD_TESTS.
     add_executable(gui_walker tests/gui_walker.cpp)
     target_link_libraries(gui_walker PRIVATE gw_gui)
     target_include_directories(gui_walker PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
 # --- CLI tools (gw_encode, gw_decode, gw_modem) ---
-option(BUILD_CLI "Build command-line tools" ON)
 if(BUILD_CLI)
     add_executable(gw_encode cli/gw_encode.cpp)
     target_link_libraries(gw_encode PRIVATE gw_core)
@@ -270,141 +337,38 @@ if(BUILD_CLI)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
 endif()
 
+# --- Installation ---
+# `cmake --install <builddir>` lays out the runnable tools plus the licence
+# and README. The Qt runtime is NOT installed here: Qt's deployment tooling
+# (windeployqt / macdeployqt) has to inspect the built binary to decide which
+# plugins and DLLs to copy, and CMake has no portable equivalent. After
+# installing a GUI build on Windows, run
+#     windeployqt --release --no-translations --compiler-runtime <bindir>/groundwave.exe
+# (the same command release.yml uses when it packages the release zip), or
+# make sure the Qt bin directory is on PATH. On Linux the distribution's Qt6
+# packages already provide the runtime; on macOS use macdeployqt on the bundle.
+include(GNUInstallDirs)
+set(GW_INSTALL_TARGETS "")
+if(BUILD_GUI)
+    list(APPEND GW_INSTALL_TARGETS groundwave)
+endif()
+if(BUILD_CLI)
+    list(APPEND GW_INSTALL_TARGETS gw_encode gw_decode gw_modem)
+endif()
+if(GW_INSTALL_TARGETS)
+    install(TARGETS ${GW_INSTALL_TARGETS}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        BUNDLE  DESTINATION .)
+endif()
+install(FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE
+    ${CMAKE_CURRENT_SOURCE_DIR}/README.md
+    DESTINATION ${CMAKE_INSTALL_DOCDIR})
+
 # --- Tests ---
-option(BUILD_TESTS "Build tests" ON)
+# Registration lives in tests/CMakeLists.txt. enable_testing() must be called
+# from the top-level list file for `ctest` to see the suites.
 if(BUILD_TESTS)
-    foreach(T loopback_test frame_test fec_test codec_test modem_test)
-        add_executable(${T} tests/${T}.cpp)
-        target_link_libraries(${T} gw_core)
-    endforeach()
-
-    add_executable(gui_test tests/gui_test.cpp)
-    target_compile_definitions(gui_test PRIVATE GW_HEADLESS)
-    target_include_directories(gui_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(gui_test gw_core)
-
-    # New-module unit tests (Phase 1-5 additions)
-    add_executable(dsp_primitives_test tests/dsp_primitives_test.cpp)
-    target_link_libraries(dsp_primitives_test gw_core)
-
-    # End-to-end integration test that drives the full TX→RX engine pipeline
-    # in headless mode. This is the test that catches integration bugs the
-    # isolated unit tests miss: FEC-change crashes, modcod-rebuild races,
-    # tick-latency regressions, threshold-monotonicity bugs.
-    add_executable(integration_test tests/integration_test.cpp)
-    target_link_libraries(integration_test gw_core)
-
-    # Direct encoder-validity test: encode random info, verify Hc^T = 0.
-    # Catches encoder bugs faster than full TX→RX cycles.
-    add_executable(ldpc_encoder_test tests/ldpc_encoder_test.cpp)
-    target_link_libraries(ldpc_encoder_test gw_core)
-
-    # Bisects the OFDM chain stage-by-stage to localize bit-loss bugs.
-    add_executable(ofdm_chain_test tests/ofdm_chain_test.cpp)
-    target_link_libraries(ofdm_chain_test gw_core)
-
-    # Reed-Solomon outer-code integrity over the FULL chain (info -> RS ->
-    # LDPC -> OFDM -> demod -> LDPC -> RS) + RS capacity (<=8 byte errors
-    # corrected, 9+ flagged uncorrectable) + VCM per-slot FEC coverage. Guards
-    # the RS-capacity / per-slot-rebuild logic audio_engine.cpp mirrors. (#24)
-    add_executable(rs_chain_test tests/rs_chain_test.cpp)
-    target_link_libraries(rs_chain_test gw_core)
-
-    # Malformed-input fuzz suite: deserializeConfig, FrameParser::parse,
-    # RingBuffer, and the WAV loader — "no crash, no UB, error/empty, never
-    # NaN/garbage". Needs cli/ on the include path for wav_io.hpp. (#25)
-    add_executable(fuzz_test tests/fuzz_test.cpp)
-    target_link_libraries(fuzz_test gw_core)
-    target_include_directories(fuzz_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cli)
-
-    # Real-passband (IF) loopback: allocation band contract (DC-centered,
-    # guards at the physical band edges, target_bw honored) + full
-    # upconvert->AGC->downconvert round-trip with wide-scan acquisition,
-    # clean and at 20 dB AWGN. The one path complex_loopback can't see.
-    add_executable(passband_loopback_test tests/passband_loopback_test.cpp)
-    target_link_libraries(passband_loopback_test gw_core)
-
-    # BER/FER vs Es/N0 waterfall benchmark over AWGN + a Watterson HF channel
-    # (2-tap independent Rayleigh fading, configurable Doppler). Full mode
-    # prints tables; --smoke runs a fast finite+monotonic gate for ctest. (#27)
-    add_executable(benchmark_waterfall tests/benchmark_waterfall.cpp)
-    target_link_libraries(benchmark_waterfall gw_core)
-
-    # Reed-Solomon outer-code round-trip + error-correction validation.
-    add_executable(reed_solomon_test tests/reed_solomon_test.cpp)
-    target_link_libraries(reed_solomon_test gw_core)
-
-    # Side-channel reconstructor (predictive graceful-degradation).
-    add_executable(side_reconstructor_test tests/side_reconstructor_test.cpp)
-    target_link_libraries(side_reconstructor_test gw_core)
-
-    # OFDM CP windowing (Tukey taper) — OOB suppression + clean-channel
-    # BER preservation + legacy-path equivalence when disabled.
-    add_executable(cp_window_test tests/cp_window_test.cpp)
-    target_link_libraries(cp_window_test gw_core)
-
-    # Asymmetric hierarchical modulation round-trip — bit alignment +
-    # wide-layer (>8 bit) index handling.
-    add_executable(hierarchical_test tests/hierarchical_test.cpp)
-    target_link_libraries(hierarchical_test gw_core)
-
-    # QC-LDPC protograph (girth-conditioned) vs legacy base matrices:
-    # encoder validity, 4-cycle (girth) count, and marginal-SNR AWGN BER
-    # A/B at the high rates (#11 / SOTA-1).
-    add_executable(ldpc_protograph_test tests/ldpc_protograph_test.cpp)
-    target_link_libraries(ldpc_protograph_test gw_core)
-
-    # Sample-rate-offset (SFO) loop: arbitrary-ratio resampler + the SRO
-    # control loop holding lock under an injected clock offset (SOTA-2).
-    add_executable(sfo_test tests/sfo_test.cpp)
-    target_link_libraries(sfo_test gw_core)
-
-    # PLS bootstrap robustness: Reed-Muller FEC + soft-combine vs the legacy
-    # CRC + repetition, over an AWGN BPSK channel (#26).
-    add_executable(pls_test tests/pls_test.cpp)
-    target_link_libraries(pls_test gw_core)
-
-    # DRED decoder-side burst recovery vs PLC (SOTA-5). Skips cleanly if the
-    # linked libopus lacks DRED.
-    add_executable(dred_test tests/dred_test.cpp)
-    target_link_libraries(dred_test gw_core)
-
-    # Value-sanity sweep of the GUI bitrate/subcarrier readouts: asserts the
-    # displayed ComputedParams match the modem's real allocation and stay
-    # physically sane across every modcod / FFT / sample-rate / signal-BW combo
-    # (guards the size_t-underflow "bitrate through the roof" class of bug).
-    add_executable(computed_params_test tests/computed_params_test.cpp)
-    target_link_libraries(computed_params_test gw_core)
-
-    # Anti-Gray (BICM-ID-friendly) constellation labeling: Gray byte-stability,
-    # raised nearest-neighbor Hamming distance, bit-exact anti-Gray round-trip,
-    # PWL==exact LLR under anti-Gray, a POSITIVE demapper-EXIT slope (vs Gray's
-    # flat curve), and a converging BICM-ID loop with the textbook iter-1
-    # penalty / converged-gain signature.
-    add_executable(labeling_test tests/labeling_test.cpp)
-    target_link_libraries(labeling_test gw_core)
-
     enable_testing()
-    foreach(T loopback_test frame_test fec_test codec_test modem_test
-              gui_test dsp_primitives_test integration_test ldpc_encoder_test
-              ofdm_chain_test reed_solomon_test side_reconstructor_test
-              cp_window_test hierarchical_test ldpc_protograph_test sfo_test
-              pls_test dred_test computed_params_test rs_chain_test fuzz_test
-              labeling_test passband_loopback_test)
-        add_test(NAME ${T} COMMAND ${T})
-    endforeach()
-
-    # The waterfall benchmark's default mode is a long sweep; register only its
-    # FAST --smoke variant (a few SNR points) as the ctest gate, asserting the
-    # BER/FER waterfall is finite and monotone-non-increasing. (#27)
-    add_test(NAME benchmark_waterfall_smoke
-             COMMAND benchmark_waterfall --smoke)
-
-    # exit_chart's full run sweeps two EXIT curves; register only its FAST
-    # --selftest variant as the ctest gate: J/Jinv round-trip, MI estimator in
-    # [0,1] tracking I_A, and a monotone demapper EXIT curve. The exit_chart
-    # tool target is built under BUILD_CLI, so only wire the test when it exists.
-    if(TARGET exit_chart)
-        add_test(NAME exit_chart_selftest COMMAND exit_chart --selftest)
-    endif()
+    add_subdirectory(tests)
 endif()

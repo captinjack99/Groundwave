@@ -29,7 +29,7 @@ void HierFlowWidget::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing);
 
     // Background
-    p.fillRect(rect(), QColor(14, 14, 20));
+    p.fillRect(rect(), style::plotBg());
 
     int w = width();
     int h = height();
@@ -48,8 +48,8 @@ void HierFlowWidget::drawSignalFlow(QPainter& p, int x, int y,
     const bool enabled = cfg_.enabled &&
                          cfg_.effectiveHP() > 0 &&
                          cfg_.effectiveLP() > 0;
-    const QColor dim   (72, 72, 80);
-    const QColor norm  (200, 200, 210);
+    const QColor dim   = style::plotTextFaint();
+    const QColor norm  = style::plotText();
     const QColor accent(0, 153, 255);
     const QColor mid_c (48, 209, 88);   // green for HP/Mid
     const QColor side_c(255, 159, 10);  // amber for LP/Side
@@ -63,7 +63,7 @@ void HierFlowWidget::drawSignalFlow(QPainter& p, int x, int y,
     auto box = [&](int bx, int by, int bw, int bh,
                     const QString& text, const QColor& color, bool active) {
         QColor fill = active ? QColor(color.red(), color.green(), color.blue(), 30)
-                              : QColor(28, 28, 36);
+                              : style::plotRaised();
         QColor edge = active ? color : dim;
         p.setPen(QPen(edge, 1));
         p.setBrush(fill);
@@ -106,7 +106,7 @@ void HierFlowWidget::drawSignalFlow(QPainter& p, int x, int y,
     tfont.setPixelSize(11);
     tfont.setWeight(QFont::DemiBold);
     p.setFont(tfont);
-    p.setPen(QColor(142, 142, 147));
+    p.setPen(style::plotTextDim());
     p.drawText(QRect(x, y + 4, w, 18), Qt::AlignLeft,
                enabled ? "M/S OVER HIERARCHICAL MODULATION"
                        : "M/S OVER HIERARCHICAL MODULATION  ·  (disabled)");
@@ -132,7 +132,7 @@ void HierFlowWidget::drawSignalFlow(QPainter& p, int x, int y,
     p.drawText(QRect(matrix_x, matrix_y + row_h + gap_y, col_w, row_h),
                Qt::AlignCenter, "S = (L-R)/2");
     p.setFont(label_font);
-    p.setPen(QColor(110, 110, 120));
+    p.setPen(style::plotTextDim());
     p.drawText(QRect(matrix_x, matrix_y - 22, col_w, 16),
                Qt::AlignCenter, "M/S MATRIX");
 
@@ -196,19 +196,19 @@ void HierFlowWidget::drawConstellationInset(QPainter& p, int x, int y,
                          cfg_.effectiveLP() > 0;
 
     // Container
-    p.setPen(QPen(QColor(40, 40, 52), 1));
-    p.setBrush(QColor(10, 10, 14));
+    p.setPen(QPen(style::plotBorder(), 1));
+    p.setBrush(style::plotWell());
     p.drawRoundedRect(x, y, w, h, 6, 6);
 
     QFont lbl(p.font());
     lbl.setPixelSize(9);
     lbl.setLetterSpacing(QFont::PercentageSpacing, 105);
     p.setFont(lbl);
-    p.setPen(QColor(110, 110, 120));
+    p.setPen(style::plotTextDim());
     p.drawText(QRect(x, y + 4, w, 14), Qt::AlignCenter, "CONSTELLATION");
 
     if (!enabled) {
-        p.setPen(QColor(72, 72, 80));
+        p.setPen(style::plotTextFaint());
         p.drawText(QRect(x, y, w, h), Qt::AlignCenter, "uniform");
         return;
     }
@@ -257,7 +257,7 @@ void HierFlowWidget::drawConstellationInset(QPainter& p, int x, int y,
                                   * (lp_step * 2);
                     float px = cx + hp_x + lp_x;
                     float py = cy - (hp_y + lp_y);
-                    p.setPen(QColor(0, 153, 255));
+                    p.setPen(style::C_SIGNAL);
                     p.setBrush(QColor(0, 153, 255, 200));
                     p.drawEllipse(QPointF(px, py), 1.8, 1.8);
                 }
@@ -267,10 +267,10 @@ void HierFlowWidget::drawConstellationInset(QPainter& p, int x, int y,
 
     // Legend
     p.setFont(lbl);
-    p.setPen(QColor(48, 209, 88));
+    p.setPen(style::textOk());
     p.drawText(QRect(x + 6, y + h - 28, w - 12, 12),
                Qt::AlignLeft, "── HP boundary (Mid)");
-    p.setPen(QColor(0, 153, 255));
+    p.setPen(style::C_SIGNAL);
     p.drawText(QRect(x + 6, y + h - 16, w - 12, 12),
                Qt::AlignLeft, "● LP point (Side)");
 }

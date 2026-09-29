@@ -45,6 +45,12 @@ private slots:
 private:
     void buildUi();
     void refreshLabels();
+    /** Derive cfg_.hier.hp_bits / lp_bits from the Custom base modulation
+     *  and HP-bits controls, clamping HP into [1, base_bps - 1]. Custom
+     *  mode carries its split ONLY in those two fields, so anything that
+     *  can leave them stale (selecting Custom, changing the base) must call
+     *  this. */
+    void syncCustomSplit();
 
     AudioEngineConfig cfg_;
 
@@ -54,6 +60,7 @@ private:
     QComboBox*      custom_base_combo_;   // Custom: base modulation
     QSpinBox*       custom_hp_spin_;      // Custom: HP bits
     QLabel*         info_label_;          // shows resolved HP/LP/total
+    QLabel*         alpha_realized_ = nullptr;  // realised HP/LP ratio
     HierFlowWidget* flow_widget_;         // visual signal-flow diagram
 };
 

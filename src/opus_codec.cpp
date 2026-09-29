@@ -23,13 +23,13 @@ namespace gw {
 
 namespace {
 
-int toOpusApplication(OpusApplication app) {
-    switch (app) {
-        case OpusApplication::Audio:    return OPUS_APPLICATION_AUDIO;
-        case OpusApplication::VoIP:     return OPUS_APPLICATION_VOIP;
-        case OpusApplication::LowDelay: return OPUS_APPLICATION_RESTRICTED_LOWDELAY;
-        default: return OPUS_APPLICATION_AUDIO;
-    }
+/** The application libopus is opened with. Latency wins if the caller asked
+ *  for RESTRICTED_LOWDELAY; otherwise the content type decides. */
+int toOpusApplication(const OpusConfig& cfg) {
+    if (cfg.application == OpusApplication::LowDelay)
+        return OPUS_APPLICATION_RESTRICTED_LOWDELAY;
+    return (cfg.content == OpusContentType::Voice) ? OPUS_APPLICATION_VOIP
+                                                   : OPUS_APPLICATION_AUDIO;
 }
 
 void validateConfig(const OpusConfig& cfg) {
@@ -70,7 +70,7 @@ OpusAudioEncoder::OpusAudioEncoder(const OpusConfig& cfg) : cfg_(cfg) {
     enc_ = opus_encoder_create(
         static_cast<opus_int32>(cfg_.sample_rate),
         cfg_.channels,
-        toOpusApplication(cfg_.application),
+        toOpusApplication(cfg_),
         &error);
 
     if (error != OPUS_OK || !enc_) {
@@ -87,28 +87,52 @@ OpusAudioEncoder::OpusAudioEncoder(const OpusConfig& cfg) : cfg_(cfg) {
     opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(cfg_.complexity));
     opus_encoder_ctl(enc_, OPUS_SET_DTX(cfg_.dtx ? 1 : 0));
     opus_encoder_ctl(enc_, OPUS_SET_VBR(cfg_.vbr ? 1 : 0));
-    // Inband FEC: each packet carries a degraded copy of the previous
-    // frame so the decoder can recover a lost packet from the next one.
-    // OPUS_SET_PACKET_LOSS_PERC tunes how much of that frame's bitrate
-    // budget is spent on the FEC copy (Opus reduces normal-coding quality
-    // proportionally). 5% is a reasonable default for a channel where
-    // occasional CRC failures are expected.
-    e = opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(cfg_.inband_fec ? 1 : 0)); if (e != OPUS_OK) cerr = e;
-    int loss_perc = cfg_.expected_loss_perc;
-    if (loss_perc < 0)   loss_perc = 0;
-    if (loss_perc > 100) loss_perc = 100;
-    e = opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(loss_perc)); if (e != OPUS_OK) cerr = e;
-    // Signal type drives SILK (speech) vs CELT (music) mode. CELT/MUSIC
-    // handles tones, music, and mixed content cleanly — the broadcast-audio
-    // default. BUT DRED rides the SILK/speech path, so a DRED-enabled stream
-    // MUST use the voice signal: with OPUS_SIGNAL_MUSIC the encoder embeds no
-    // DRED at all (this previously made the DRED plumbing inert). (SOTA-5)
+
+    // The signal hint decides which internal codec runs, and that in turn
+    // decides which loss protection can exist at all: LBRR (inband FEC) and
+    // DRED both live on the SILK path, so neither is available to a
+    // CELT/music stream. Set the hint and the FEC controls together so the
+    // two can never disagree.
+    //
+    // One exception to "music means the music hint": DRED does not exist
+    // outside SILK either, so a stream that asks for DRED gets the voice
+    // hint whatever it carries. Without it the DRED plumbing is inert.
+    const bool voice = (cfg_.content == OpusContentType::Voice);
     bool want_dred = false;
 #ifdef OPUS_SET_DRED_DURATION_REQUEST
     want_dred = (cfg_.dred_frames > 0);
 #endif
-    opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(
-        want_dred ? OPUS_SIGNAL_VOICE : OPUS_SIGNAL_MUSIC));
+    const bool voice_hint = voice || want_dred;
+    if (want_dred && !voice) {
+        std::fprintf(stderr,
+            "[opus] DRED requested on a music stream; using the voice signal "
+            "hint because DRED is only produced on the SILK path\n");
+    }
+    silk_capable_ = voice &&
+                    (cfg_.application != OpusApplication::LowDelay);
+    e = opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(
+            voice_hint ? OPUS_SIGNAL_VOICE : OPUS_SIGNAL_MUSIC));
+    if (e != OPUS_OK) cerr = e;
+
+    // Inband FEC: each packet carries a degraded copy of the previous
+    // frame so the decoder can recover a lost packet from the next one.
+    // OPUS_SET_PACKET_LOSS_PERC tunes how much of that frame's bitrate
+    // budget is spent on the FEC copy. libopus only leaves CELT for FEC
+    // when the estimate exceeds 8 %, so a voice stream that asks for FEC
+    // gets its estimate raised to kMinFecLossPerc; a music stream gets no
+    // FEC at all rather than a flag that produces nothing.
+    // inband_fec is on by default, so on a music stream it is not a request
+    // to report but "use it where it exists"; what each encoder really
+    // embeds is available from fecActive() / protectionName(), which the
+    // engine shows per stream.
+    const bool use_fec = cfg_.inband_fec && silk_capable_;
+    e = opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(use_fec ? 1 : 0)); if (e != OPUS_OK) cerr = e;
+    int loss_perc = cfg_.expected_loss_perc;
+    if (loss_perc < 0)   loss_perc = 0;
+    if (loss_perc > 100) loss_perc = 100;
+    if (use_fec && loss_perc < OpusConfig::kMinFecLossPerc)
+        loss_perc = OpusConfig::kMinFecLossPerc;
+    e = opus_encoder_ctl(enc_, OPUS_SET_PACKET_LOSS_PERC(loss_perc)); if (e != OPUS_OK) cerr = e;
     if (cerr != OPUS_OK) {
         std::fprintf(stderr,
             "[opus] warning: encoder ctl failed (%s) — bitrate/FEC settings "
@@ -116,16 +140,45 @@ OpusAudioEncoder::OpusAudioEncoder(const OpusConfig& cfg) : cfg_(cfg) {
     }
 
     // Opus 1.5+ Deep REDundancy: neural-FEC reconstruction data for
-    // multi-frame recovery (vs INBAND_FEC's single previous frame). Requires
-    // SILK mode (voice signal, set above) + a non-zero PACKET_LOSS_PERC (set
-    // above) to actually embed. The ctl is absent on pre-1.5 Opus → guarded.
+    // multi-frame recovery (vs INBAND_FEC's single previous frame). The ctl
+    // is absent on pre-1.5 Opus → guarded.
 #ifdef OPUS_SET_DRED_DURATION_REQUEST
     if (cfg_.dred_frames > 0) {
         int dred = cfg_.dred_frames;
         if (dred > 104) dred = 104;  // ~1 s upper bound per Opus docs
-        opus_encoder_ctl(enc_, OPUS_SET_DRED_DURATION(dred));
+        if (opus_encoder_ctl(enc_, OPUS_SET_DRED_DURATION(dred)) == OPUS_OK) {
+            opus_int32 got = 0;
+            if (opus_encoder_ctl(enc_, OPUS_GET_DRED_DURATION(&got)) == OPUS_OK)
+                dred_active_ = (got > 0);
+            else
+                dred_active_ = true;
+        }
+        if (!dred_active_) {
+            std::fprintf(stderr,
+                "[opus] DRED requested but the linked libopus did not accept "
+                "it; losses are concealed by PLC\n");
+        }
     }
 #endif
+}
+
+bool OpusAudioEncoder::fecActive() const {
+    if (!enc_ || !silk_capable_) return false;
+    opus_int32 fec = 0, loss = 0;
+    if (opus_encoder_ctl(enc_, OPUS_GET_INBAND_FEC(&fec)) != OPUS_OK) return false;
+    if (opus_encoder_ctl(enc_, OPUS_GET_PACKET_LOSS_PERC(&loss)) != OPUS_OK) return false;
+    // libopus only forces the SILK/hybrid path (and therefore LBRR) once
+    // the loss estimate is above 8 %.
+    return fec != 0 && loss > 8;
+}
+
+const char* OpusAudioEncoder::protectionName() const {
+    const bool f = fecActive();
+    const bool d = dred_active_;
+    if (f && d) return "Inband FEC + DRED";
+    if (f)      return "Inband FEC";
+    if (d)      return "DRED";
+    return "PLC only";
 }
 
 OpusAudioEncoder::~OpusAudioEncoder() {
@@ -133,8 +186,11 @@ OpusAudioEncoder::~OpusAudioEncoder() {
 }
 
 OpusAudioEncoder::OpusAudioEncoder(OpusAudioEncoder&& other) noexcept
-    : cfg_(other.cfg_), enc_(other.enc_) {
+    : cfg_(other.cfg_), enc_(other.enc_),
+      silk_capable_(other.silk_capable_), dred_active_(other.dred_active_) {
     other.enc_ = nullptr;
+    other.silk_capable_ = false;
+    other.dred_active_  = false;
 }
 
 OpusAudioEncoder& OpusAudioEncoder::operator=(OpusAudioEncoder&& other) noexcept {
@@ -142,7 +198,11 @@ OpusAudioEncoder& OpusAudioEncoder::operator=(OpusAudioEncoder&& other) noexcept
         if (enc_) opus_encoder_destroy(enc_);
         cfg_ = other.cfg_;
         enc_ = other.enc_;
+        silk_capable_ = other.silk_capable_;
+        dred_active_  = other.dred_active_;
         other.enc_ = nullptr;
+        other.silk_capable_ = false;
+        other.dred_active_  = false;
     }
     return *this;
 }
@@ -239,6 +299,7 @@ OpusAudioDecoder& OpusAudioDecoder::operator=(OpusAudioDecoder&& other) noexcept
         dec_ = other.dec_;
         dred_dec_ = other.dred_dec_;
         dred_ = other.dred_;
+        last_dred_frames_ = other.last_dred_frames_;
         other.dec_ = nullptr;
         other.dred_dec_ = nullptr;
         other.dred_ = nullptr;
@@ -324,6 +385,7 @@ size_t OpusAudioDecoder::decodePLC(std::vector<float>& pcm) {
 size_t OpusAudioDecoder::decodeFromDRED(const uint8_t* recv_packet, size_t recv_len,
                                         int frames_lost, std::vector<float>& pcm) {
     pcm.clear();
+    last_dred_frames_ = 0;
 #ifdef OPUS_SET_DRED_DURATION_REQUEST
     if (!dec_ || !dred_dec_ || !dred_ || !recv_packet || recv_len == 0 ||
         frames_lost <= 0) {
@@ -341,7 +403,11 @@ size_t OpusAudioDecoder::decodeFromDRED(const uint8_t* recv_packet, size_t recv_
         dred_dec_, dred_, recv_packet, static_cast<opus_int32>(recv_len),
         static_cast<opus_int32>(frames_lost * frame),
         static_cast<opus_int32>(cfg_.sample_rate), &dred_end, 0);
-    if (first_off <= 0) return 0;
+    // Bail out BEFORE touching the decoder when the DRED cannot even reach
+    // the newest lost frame: leaving the whole burst to the caller's own
+    // concealment is exactly right, whereas PLC-ing it here and reporting
+    // nothing made the caller conceal the same gap a second time.
+    if (first_off < frame) return 0;
 
     pcm.assign(static_cast<size_t>(frames_lost) * frame * chans, 0.f);
     size_t dred_recovered = 0;
@@ -367,7 +433,10 @@ size_t OpusAudioDecoder::decodeFromDRED(const uint8_t* recv_packet, size_t recv_
             }
         }
     }
-    return dred_recovered;
+    last_dred_frames_ = dred_recovered;
+    // Frames FILLED, i.e. frames the decoder was advanced through. The
+    // caller conceals only what this did not cover.
+    return static_cast<size_t>(frames_lost);
 #else
     (void)recv_packet; (void)recv_len; (void)frames_lost;
     return 0;
@@ -386,6 +455,7 @@ void OpusAudioDecoder::reset() {
     if (dec_) {
         opus_decoder_ctl(dec_, OPUS_RESET_STATE);
     }
+    last_dred_frames_ = 0;
 }
 
 } // namespace gw

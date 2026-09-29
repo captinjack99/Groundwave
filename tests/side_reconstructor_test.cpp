@@ -10,8 +10,11 @@
  *   4. confidenceFromLLR maps correctly across the [LLR_LOW, LLR_HIGH] window.
  *   5. Reset clears state — repeated runs on the same input produce identical
  *      output after reset (filter state doesn't leak between sessions).
+ *   6. Stable at every rate from 8 kHz to 96 kHz: bounded on noise, decays
+ *      to silence (the fixed-frequency biquads used to diverge below 16 kHz).
  */
 #include "side_reconstructor.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -124,6 +127,42 @@ void test_reset_clears_state() {
     CHECK(match, "two runs from reset produce identical output");
 }
 
+// The biquad designs are RBJ cookbook forms at fixed corner frequencies; past
+// w0 = pi (a corner at or above fs/2) they flip the sign of sin(w0) and put
+// their poles outside the unit circle — the 6 kHz all-pass stage at 8 kHz
+// and the 12 kHz low-pass at 16 kHz had |pole| of about 2.4 and diverged.
+// Every supported rate must stay bounded on noise and decay to silence.
+void test_low_rate_stability() {
+    std::printf("\n=== Stability at every sample rate (8 kHz .. 96 kHz) ===\n");
+    for (uint32_t fs : {8000u, 12000u, 16000u, 22050u, 24000u, 32000u,
+                        44100u, 48000u, 96000u}) {
+        SideReconstructor r(fs);
+        std::mt19937 rng(0x5AFE0000u + fs);
+        std::vector<float> in(fs), out;          // 1 s of noise in [-0.5, 0.5]
+        for (auto& s : in) s = static_cast<float>(rng() & 0xFFFF) / 65535.f - 0.5f;
+        r.process(in.data(), in.size(), out);
+        bool finite = out.size() == in.size();
+        float peak = 0.f;
+        for (float v : out) {
+            if (!std::isfinite(v)) finite = false;
+            peak = std::max(peak, std::fabs(v));
+        }
+        std::vector<float> quiet(2 * static_cast<size_t>(fs), 0.f), tail;
+        r.process(quiet.data(), quiet.size(), tail);   // then 2 s of silence
+        float tail_peak = 0.f;
+        for (size_t i = tail.size() - fs / 10; i < tail.size(); ++i) {
+            if (!std::isfinite(tail[i])) finite = false;
+            tail_peak = std::max(tail_peak, std::fabs(tail[i]));
+        }
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "%6u Hz: finite, peak %.2f (< 1.5), last 100 ms of "
+                      "silence %.1e (< 1e-6)", fs, static_cast<double>(peak),
+                      static_cast<double>(tail_peak));
+        CHECK(finite && peak < 1.5f && tail_peak < 1e-6f, msg);
+    }
+}
+
 } // anonymous
 
 int main() {
@@ -133,6 +172,7 @@ int main() {
     test_magnitude_preserved();
     test_confidence_mapping();
     test_reset_clears_state();
+    test_low_rate_stability();
     std::printf("\n=== Result: %d passed, %d failed ===\n",
                  g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

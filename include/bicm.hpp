@@ -205,7 +205,24 @@ private:
                     if (bk) { if (m > max1) max1 = m; }
                     else    { if (m > max0) max0 = m; }
                 }
-                out[s * bps + k] = max0 - max1;   // positive ⇒ bit 0
+                // Saturate to the same ±20 as every other demapper
+                // (SymbolMapper::demapSoft/demapSoftPWL). Iteration 1 of
+                // this very loop is fed by demapSoftPWL, so without the
+                // clamp iterations >= 2 run on a different LLR scale —
+                // measured up to ±2000 on ZF-equalized symbols carrying a
+                // single scalar noise variance, where deeply faded bins
+                // look far more reliable than they are. The decoder's
+                // per-edge c2v messages are clamped at ±50 and the H
+                // matrices have max variable-node degree 4, so a channel
+                // LLR beyond 4×50 = 200 can never be overturned by the
+                // check messages, and a wrongly signed one sticks for the
+                // rest of the decode. Clamping costs nothing when the
+                // noise model is exact (the values are far below 20 in
+                // that regime) and bounds the damage when it is not.
+                // The real cure for the mismatch is a per-carrier noise
+                // variance for this path, which is a separate change.
+                float l = max0 - max1;             // positive ⇒ bit 0
+                out[s * bps + k] = std::clamp(l, -20.0f, 20.0f);
             }
         }
     }

@@ -51,11 +51,18 @@ public:
      *
      *  Decoder is in-place: input bytes are overwritten with corrected
      *  values. The parity bytes are also corrected (they're part of the
-     *  codeword) but typically the caller discards them. */
+     *  codeword) but typically the caller discards them. When it returns
+     *  -1 the block is left exactly as received, never half-corrected, so
+     *  a caller that still hands the bytes to a CRC check sees the channel
+     *  output rather than the decoder's spurious guesses. */
     int decode(uint8_t* block, size_t data_len) const;
 
     /** Convenience wrapper: copy data to a temporary buffer, encode,
-     *  and return the {data | parity} block. */
+     *  and return the {data | parity} block.
+     *  Returns an EMPTY vector when encode() would reject the length
+     *  (data_len < 1, or data_len + 16 > 255) — callers must check,
+     *  because a same-length block with zero parity is indistinguishable
+     *  from a valid one until the receiver fails to decode it. */
     std::vector<uint8_t> encodeCopy(const uint8_t* data, size_t data_len) const;
 
 private:
@@ -78,5 +85,51 @@ private:
     // (pow_field removed — it had no callers. mul/div already guard the
     // log_[0]=0 aliasing via their explicit zero checks above.)
 };
+
+// =========================================================================
+// Outer code over an LDPC payload of any size
+// =========================================================================
+
+/**
+ * How the Reed-Solomon outer code covers one LDPC payload.
+ *
+ * A single RS codeword spans at most MAX_BLOCK = 255 bytes, but two of the
+ * shipped Short-block rates carry more than that (8/9: 270 bytes, 9/10:
+ * 303), and those were silently sent with no outer code at all. The payload
+ * is now split into ceil(payload / 255) shortened RS codewords that are
+ * BYTE-INTERLEAVED over it (byte i of the block belongs to codeword i mod m),
+ * so a burst of residual LDPC byte errors is shared between the codewords
+ * instead of exhausting one of them. Codeword lengths differ by at most one
+ * byte; each carries 16 parity bytes. With one codeword the layout is the
+ * original [data | parity].
+ */
+struct RSOuterPlan {
+    size_t block_bytes = 0;  ///< Payload bytes the outer code spans
+    size_t codewords   = 0;  ///< RS codewords over the block; 0 = outer code off
+    size_t data_bytes  = 0;  ///< Frame bytes carried: block - 16 x codewords
+                             ///< (the whole block when the code is off)
+    bool   active() const { return codewords > 0; }
+    size_t parityBytes() const { return codewords * ReedSolomon::PARITY_BYTES; }
+};
+
+/** Plan the outer code for an LDPC payload of `payload_bytes` (the
+ *  LDPCEncoder::payloadBytes() capacity, never infoBytes()). Returns an
+ *  inactive plan when `enabled` is false or the payload is too small to
+ *  leave any message byte in every codeword. */
+RSOuterPlan planRSOuter(size_t payload_bytes, bool enabled);
+
+/** Encode in place: `block` holds plan.data_bytes frame bytes on input and
+ *  plan.block_bytes interleaved RS bytes on output. Buffer must hold
+ *  plan.block_bytes. No-op returning true for an inactive plan. */
+bool rsOuterEncode(const ReedSolomon& rs, const RSOuterPlan& plan,
+                   uint8_t* block);
+
+/** Decode in place: `block` holds plan.block_bytes received bytes on input
+ *  and the plan.data_bytes frame bytes on output — corrected where every
+ *  codeword decoded, as received where one did not (the frame CRC then
+ *  decides). Returns the byte errors corrected, or -1 when any codeword was
+ *  uncorrectable. Returns 0 for an inactive plan. */
+int rsOuterDecode(const ReedSolomon& rs, const RSOuterPlan& plan,
+                  uint8_t* block);
 
 } // namespace gw

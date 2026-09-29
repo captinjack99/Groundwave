@@ -10,6 +10,8 @@
 #include <QDialog>
 #include <QPushButton>
 #include <cstdio>
+#include <cstring>
+#include <string>
 
 namespace gw {
 
@@ -27,11 +29,11 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
     title->setObjectName("sectionTitle");
     root->addWidget(title);
 
-    // Minimum content width sized for the 10-column grid. The dock's
+    // Minimum content width sized for the 11-column grid. The dock's
     // scroll area handles overflow on narrow windows; we don't try to
     // compress columns below their natural width because that produces
     // overlapping labels and unreadable spinboxes.
-    setMinimumWidth(840);
+    setMinimumWidth(960);
 
     auto* grid = new QGridLayout();
     // Column stretch + minimum widths. Stretch governs how extra space
@@ -47,6 +49,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
     grid->setColumnStretch(7, 1);  // tone Hz / file button / mic device
     grid->setColumnStretch(8, 0);  // record button
     grid->setColumnStretch(9, 2);  // level
+    grid->setColumnStretch(10, 1); // protection (engine report)
     grid->setColumnMinimumWidth(0, 24);   // enable checkbox
     grid->setColumnMinimumWidth(1, 80);   // stream name
     grid->setColumnMinimumWidth(2, 80);   // kbps spinbox
@@ -57,6 +60,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
     grid->setColumnMinimumWidth(7, 96);   // tone Hz / file / mic
     grid->setColumnMinimumWidth(8, 28);   // rec button
     grid->setColumnMinimumWidth(9, 100);  // level meter
+    grid->setColumnMinimumWidth(10, 110); // protection
     grid->setHorizontalSpacing(style::dim::ITEM_SPACING);
     grid->setVerticalSpacing(4);
 
@@ -70,6 +74,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
     grid->addWidget(new QLabel("Tone / File"),0, 7);
     grid->addWidget(new QLabel("Rec"),        0, 8);
     grid->addWidget(new QLabel("Level"),      0, 9);
+    grid->addWidget(new QLabel("Protection"), 0, 10);
 
     for (int i = 0; i < static_cast<int>(MAX_STREAMS); ++i) {
         Row& r = rows_[static_cast<size_t>(i)];
@@ -109,12 +114,14 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
         r.mode->addItem("VoIP",     static_cast<int>(OpusApplication::VoIP));
         r.mode->addItem("LowDelay", static_cast<int>(OpusApplication::LowDelay));
         r.mode->setToolTip(
-            "Opus application mode. 'Audio' (default) is best for music "
-            "and mixed content. 'VoIP' tunes SILK aggressively for "
-            "speech-only streams at sub-32 kbps — choose for talk-radio "
-            "feeds. 'LowDelay' disables SILK (CELT-only) cutting ~5 ms "
-            "of algorithmic delay; worse for low-bitrate speech, useful "
-            "for live broadcast monitoring.");
+            "Content type of the stream. 'Audio' (default) = music: the "
+            "encoder runs the audio application with inband FEC off. "
+            "'VoIP' = voice: the VoIP application with inband FEC on "
+            "(SILK LBRR) and a loss estimate high enough for it to be "
+            "emitted — choose it for talk-radio feeds. 'LowDelay' disables "
+            "SILK (CELT only), cutting ~5 ms of algorithmic delay; no "
+            "inband FEC. The Protection column shows what the encoder "
+            "actually embeds.");
         r.source = new QComboBox();
         r.source->addItem("Test Tone", static_cast<int>(StreamAudioSource::TestTone));
         r.source->addItem("Silence",   static_cast<int>(StreamAudioSource::Silence));
@@ -164,6 +171,12 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
         r.level->setRange(-60, 0);
         r.level->setFormat("%v dBFS");
         r.level->setValue(-60);
+        r.protection = new QLabel(QStringLiteral("—"));
+        r.protection->setToolTip(
+            "Opus loss protection this stream's encoder is embedding, as "
+            "reported by the engine: Inband FEC, DRED, both, or PLC only "
+            "(concealment, nothing redundant sent). Blank while the stream "
+            "is off.");
 
         const int row = i + 1;
         grid->addWidget(r.enable,   row, 0);
@@ -188,6 +201,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
         }
         grid->addWidget(r.record_btn, row, 8);
         grid->addWidget(r.level,      row, 9);
+        grid->addWidget(r.protection, row, 10);
 
         const int id = i;
         connect(r.enable, &QCheckBox::toggled, this,
@@ -260,6 +274,18 @@ void StreamPanel::onStreamLevels(const std::array<float, MAX_STREAMS>& rms_db) {
         if (v < -60) v = -60;
         if (v > 0)   v = 0;
         rows_[i].level->setValue(v);
+    }
+}
+
+void StreamPanel::refreshProtection() {
+    std::array<std::string, MAX_STREAMS> prot;
+    {
+        std::lock_guard<std::mutex> lk(state_.mtx);
+        prot = state_.engine_status.stream_protection;
+    }
+    for (size_t i = 0; i < MAX_STREAMS; ++i) {
+        rows_[i].protection->setText(prot[i].empty()
+            ? QStringLiteral("—") : QString::fromStdString(prot[i]));
     }
 }
 
@@ -343,7 +369,8 @@ void StreamPanel::onPickInputDevice(int id) {
     if (!engine_) return;
 
     // Build a small picker dialog: list of capture devices + a default
-    // entry. Selection writes back to state_.stream_configs[id].input_device.
+    // entry. Selection writes back to state_.stream_configs[id].input_device
+    // and input_device_name.
     auto devices = engine_->enumerateCaptureDevices();
 
     QDialog dlg(this);
@@ -363,19 +390,36 @@ void StreamPanel::onPickInputDevice(int id) {
     combo->addItem("System Default", -1);
     int current_idx = 0;
     int target_dev = -1;
+    std::string target_name;
     {
         std::lock_guard<std::mutex> lk(state_.mtx);
-        target_dev = state_.stream_configs[static_cast<size_t>(id)].input_device;
+        const auto& sc = state_.stream_configs[static_cast<size_t>(id)];
+        target_dev  = sc.input_device;
+        target_name = sc.input_device_name;
     }
+    // The stored index is a position in an earlier enumeration; this list is
+    // a new one. Select the stream's device by name (the index settling a
+    // name several devices share), and by index only when it has no name.
+    size_t name_matches = 0;
+    for (const auto& d : devices) name_matches += (d.name == target_name) ? 1u : 0u;
     for (size_t i = 0; i < devices.size(); ++i) {
         QString label = QString::fromUtf8(devices[i].name.c_str());
         if (devices[i].is_default) label += "  (default)";
         combo->addItem(label, static_cast<int>(i));
-        if (static_cast<int>(i) == target_dev) {
-            current_idx = combo->count() - 1;
-        }
+        const bool is_target = target_name.empty()
+            ? static_cast<int>(i) == target_dev
+            : (devices[i].name == target_name &&
+               (name_matches == 1 || static_cast<int>(i) == target_dev));
+        if (is_target) current_idx = combo->count() - 1;
     }
-    if (target_dev == -1) current_idx = 0;
+    if (!target_name.empty() && current_idx == 0) {
+        // The chosen device is not in the list: say so instead of showing it
+        // as the default (which is not what the engine opens).
+        combo->addItem(QString("%1  (not present)")
+                           .arg(QString::fromStdString(target_name)), -2);
+        current_idx = combo->count() - 1;
+    }
+    if (target_dev == -1 && target_name.empty()) current_idx = 0;
     combo->setCurrentIndex(current_idx);
     lay->addWidget(combo);
 
@@ -392,10 +436,21 @@ void StreamPanel::onPickInputDevice(int id) {
 
     if (dlg.exec() != QDialog::Accepted) return;
 
-    int chosen = combo->currentData().toInt();
+    const int chosen = combo->currentData().toInt();
+    if (chosen == -2) return;   // left on the missing device: nothing changed
     {
+        // The name travels with the index: the engine opens the capture
+        // device from its own enumeration, where the index may belong to
+        // another input by then.
         std::lock_guard<std::mutex> lk(state_.mtx);
-        state_.stream_configs[static_cast<size_t>(id)].input_device = chosen;
+        auto& sc = state_.stream_configs[static_cast<size_t>(id)];
+        sc.input_device = chosen;
+        const std::string name = (chosen >= 0 &&
+                                  static_cast<size_t>(chosen) < devices.size())
+            ? devices[static_cast<size_t>(chosen)].name : std::string();
+        std::strncpy(sc.input_device_name, name.c_str(),
+                     sizeof(sc.input_device_name) - 1);
+        sc.input_device_name[sizeof(sc.input_device_name) - 1] = '\0';
     }
     QString tip = (chosen == -1) ? QString("System default")
                                  : combo->currentText();

@@ -49,6 +49,11 @@ namespace {
 // Single source of truth shared by the legacy and coded encoders.
 void packRaw(const PLSBlock& pls, uint8_t raw[4]) {
     uint8_t mod_val = static_cast<uint8_t>(pls.modulation) & 0x07;
+    // The FEC field is 4 bits: it carries the 11 coded rates (0..10) and
+    // nothing else. FECRate::None (255) would be masked to 15 here and
+    // rejected by unpackRaw at the far end, so it is refused up front in
+    // the config validator (validateParams) rather than being transmitted
+    // as an unsignalled rate.
     uint8_t fec_val = static_cast<uint8_t>(pls.fec_rate) & 0x0F;
     uint8_t vcm_act = pls.vcm_active ? 1 : 0;
     uint8_t slot    = pls.vcm_slot & 0x1F;
@@ -75,7 +80,10 @@ bool unpackRaw(const uint8_t raw[4], PLSBlock& pls) {
     uint8_t total    = static_cast<uint8_t>(((total_hi << 2) | total_lo) + 1);
 
     if (mod_val > static_cast<uint8_t>(Modulation::QAM4096)) return false;
-    if (fec_val > 10 && fec_val != 255) return false;
+    // Only the 11 coded rates exist on the wire. The old `&& fec_val != 255`
+    // escape for FECRate::None was unreachable — the field is 4 bits, so it
+    // can never read 255.
+    if (fec_val > 10) return false;
 
     pls.modulation = static_cast<Modulation>(mod_val);
     pls.fec_rate   = static_cast<FECRate>(fec_val);

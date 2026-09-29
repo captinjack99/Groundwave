@@ -10,6 +10,7 @@
 #include <QGroupBox>
 #include <QSignalBlocker>
 #include <QScrollArea>
+#include <QMessageBox>
 #include <algorithm>
 
 namespace gw {
@@ -64,6 +65,11 @@ HierarchicalDialog::HierarchicalDialog(const AudioEngineConfig& cfg,
     bool custom = (cfg_.hier.mode == HierarchicalMode::Custom);
     custom_base_combo_->setEnabled(custom);
     custom_hp_spin_->setEnabled(custom);
+    // A Custom config that arrives with no split (hp = lp = 0) would show
+    // the controls' defaults while holding zeros; take the split the
+    // controls display, as selecting Custom does.
+    if (custom && cfg_.hier.hp_bits == 0 && cfg_.hier.lp_bits == 0)
+        syncCustomSplit();
     refreshLabels();
 }
 
@@ -152,8 +158,9 @@ void HierarchicalDialog::buildUi() {
 
     root->addWidget(mode_group);
 
-    // ---- Alpha (constellation HP/LP energy ratio) ----
-    auto* alpha_group = new QGroupBox("Alpha (HP / LP distance ratio)");
+    // ---- Alpha: the HP cluster spacing factor (NOT the realised
+    //      HP/LP distance ratio — hierRealizedAlpha() computes that) ----
+    auto* alpha_group = new QGroupBox("Alpha (HP cluster spacing)");
     auto* alpha_layout = new QHBoxLayout(alpha_group);
     alpha_spin_ = new QDoubleSpinBox;
     alpha_spin_->setRange(1.0, 4.0);
@@ -161,12 +168,20 @@ void HierarchicalDialog::buildUi() {
     alpha_spin_->setDecimals(2);
     alpha_spin_->setValue(cfg_.hier.alpha);
     alpha_spin_->setToolTip(
-        "Ratio of inter-quadrant distance to intra-quadrant distance.\n"
-        "α=1.0: uniform QAM (no hierarchy benefit).\n"
-        "α=2.0: DVB-T default; ~6 dB HP/LP threshold gap.\n"
-        "α=4.0: maximum HP protection; ~12 dB gap but LP needs much "
-        "higher SNR to decode.");
+        "α scales the spacing between HP clusters; it is NOT the "
+        "HP/LP distance ratio itself. On an axis carrying M_lp LP levels "
+        "the realised ratio is (α−1)·M_lp + 1, shown "
+        "live next to the spinbox.\n"
+        "α=1.0: uniform QAM, no hierarchy benefit.\n"
+        "Larger α pushes the HP clusters apart: the HP layer "
+        "decodes at a lower SNR, the LP layer needs a higher one.");
     alpha_layout->addWidget(alpha_spin_);
+    // The number the DVB-T literature calls alpha is the realised distance
+    // ratio, which the configured alpha equals only for one particular LP
+    // split. Show both so they cannot be confused.
+    alpha_realized_ = new QLabel;
+    alpha_realized_->setObjectName("valueLabel");
+    alpha_layout->addWidget(alpha_realized_);
     alpha_layout->addStretch();
     connect(alpha_spin_,
             static_cast<void(QDoubleSpinBox::*)(double)>(&QDoubleSpinBox::valueChanged),
@@ -218,7 +233,28 @@ void HierarchicalDialog::onModeChanged(int idx) {
     bool custom = (mode == HierarchicalMode::Custom);
     custom_base_combo_->setEnabled(custom);
     custom_hp_spin_->setEnabled(custom);
+    if (custom) {
+        // In Custom mode hp_bits/lp_bits ARE the configuration - the mode
+        // enum carries nothing. Only the two change handlers used to write
+        // them, so a user who selected Custom, accepted the pre-filled base
+        // and HP, and pressed Apply stored hp = lp = 0: the mapper reports
+        // isEnabled() == false and the TX quietly sends uniform modulation
+        // while the button says otherwise. Derive them from the values the
+        // controls are showing.
+        syncCustomSplit();
+    }
     refreshLabels();
+}
+
+void HierarchicalDialog::syncCustomSplit() {
+    const auto mod =
+        static_cast<Modulation>(custom_base_combo_->currentData().toInt());
+    const int total = static_cast<int>(bitsPerSymbol(mod));
+    custom_hp_spin_->setRange(1, std::max(1, total - 1));
+    const int hp =
+        std::clamp(custom_hp_spin_->value(), 1, std::max(1, total - 1));
+    cfg_.hier.hp_bits = static_cast<uint8_t>(hp);
+    cfg_.hier.lp_bits = static_cast<uint8_t>(std::max(0, total - hp));
 }
 
 void HierarchicalDialog::onAlphaChanged(double v) {
@@ -227,31 +263,43 @@ void HierarchicalDialog::onAlphaChanged(double v) {
 }
 
 void HierarchicalDialog::onCustomBaseChanged(int /*idx*/) {
-    auto mod = static_cast<Modulation>(custom_base_combo_->currentData().toInt());
-    uint8_t total = bitsPerSymbol(mod);
-    // Clamp HP spinner range and current value to [1, total-1]
-    custom_hp_spin_->setRange(1, std::max<int>(1, total - 1));
-    if (custom_hp_spin_->value() >= total) {
-        custom_hp_spin_->setValue(std::max<int>(1, total - 1));
+    const auto mod =
+        static_cast<Modulation>(custom_base_combo_->currentData().toInt());
+    const int total = static_cast<int>(bitsPerSymbol(mod));
+    // Clamp the HP spinner's value into the new base's range before deriving
+    // the split, so the mapper never sees hp + lp != base bps.
+    if (custom_hp_spin_->value() > total - 1) {
+        const QSignalBlocker b(custom_hp_spin_);
+        custom_hp_spin_->setValue(std::max(1, total - 1));
     }
-    cfg_.hier.hp_bits = static_cast<uint8_t>(custom_hp_spin_->value());
-    cfg_.hier.lp_bits = static_cast<uint8_t>(total - cfg_.hier.hp_bits);
+    syncCustomSplit();
     refreshLabels();
 }
 
-void HierarchicalDialog::onCustomHpChanged(int v) {
-    auto mod = static_cast<Modulation>(custom_base_combo_->currentData().toInt());
-    int total = static_cast<int>(bitsPerSymbol(mod));
-    // Keep the invariant hp_bits + lp_bits == total. Clamping hp (rather than
-    // forcing lp to 1 while hp keeps an out-of-range value) means the mapper
-    // never sees hp+lp != base bps.
-    int hp = std::clamp(v, 1, std::max(1, total - 1));
-    cfg_.hier.hp_bits = static_cast<uint8_t>(hp);
-    cfg_.hier.lp_bits = static_cast<uint8_t>(total - hp);
+void HierarchicalDialog::onCustomHpChanged(int /*v*/) {
+    // syncCustomSplit() clamps to [1, total-1] and keeps the invariant
+    // hp_bits + lp_bits == base bps.
+    syncCustomSplit();
     refreshLabels();
 }
 
 void HierarchicalDialog::onApply() {
+    // An enabled configuration that resolves to a zero-bit layer is not
+    // hierarchical: HierarchicalMapper::isEnabled() would be false and the
+    // TX would send uniform modulation while the TX button, the status bar
+    // and the Link Budget reported hierarchy active. Refuse it here instead
+    // of storing it.
+    if (const char* why = hierConfigError(cfg_.hier)) {
+        QMessageBox::warning(
+            this, "Hierarchical configuration rejected",
+            QString("This configuration cannot be transmitted: %1.\n\n"
+                    "HP = %2 bps, LP = %3 bps, alpha = %4.")
+                .arg(QString::fromLatin1(why))
+                .arg(cfg_.hier.effectiveHP())
+                .arg(cfg_.hier.effectiveLP())
+                .arg(cfg_.hier.alpha, 0, 'f', 2));
+        return;
+    }
     accept();
 }
 
@@ -281,6 +329,14 @@ void HierarchicalDialog::refreshLabels() {
         }
     }
     info_label_->setText(info);
+    if (alpha_realized_) {
+        const bool split_ok = (hp > 0 && lp > 0);
+        alpha_realized_->setText(
+            split_ok
+                ? QString("realised HP/LP distance ratio: %1")
+                      .arg(hierRealizedAlpha(cfg_.hier), 0, 'f', 2)
+                : QStringLiteral("realised HP/LP distance ratio: —"));
+    }
     if (flow_widget_) flow_widget_->setConfig(cfg_.hier);
 }
 

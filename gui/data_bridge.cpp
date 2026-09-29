@@ -6,16 +6,26 @@
 
 namespace gw {
 
+namespace {
+/// The analyzer sees the real passband the transmitter produces, so it runs
+/// one-sided at the modem's sample rate with a light exponential average.
+SpectrumConfig makeSpectrumConfig(float sample_rate) {
+    SpectrumConfig cfg;
+    cfg.fft_size      = SPECTRUM_BINS * 2;
+    cfg.sample_rate   = sample_rate;
+    cfg.avg_leak      = 0.80f;
+    cfg.ref_db        = 0.f;
+    cfg.complex_input = false;
+    return cfg;
+}
+} // namespace
+
 DataBridge::DataBridge(AppState& state, QObject* parent)
     : QObject(parent)
     , state_(state)
-    , analyzer_(SpectrumConfig{
-          SPECTRUM_BINS * 2,
-          static_cast<float>(state.ofdm.sample_rate),
-          0.80f,
-          0.f,
-          false
-      })
+    , analyzer_(std::make_unique<SpectrumAnalyzer>(
+          makeSpectrumConfig(static_cast<float>(state.ofdm.sample_rate))))
+    , analyzer_rate_(static_cast<float>(state.ofdm.sample_rate))
     , timer_(new QTimer(this))
 {
     connect(timer_, &QTimer::timeout, this, &DataBridge::onTimer);
@@ -30,11 +40,20 @@ void DataBridge::stop() {
 }
 
 void DataBridge::pushSpectrumSamples(const float* samples, size_t count) {
-    analyzer_.pushSamples(samples, count);
+    std::lock_guard<std::mutex> lk(analyzer_mtx_);
+    if (analyzer_) analyzer_->pushSamples(samples, count);
 }
 
-void DataBridge::pushSpectrumComplex(const ComplexSample* samples, size_t count) {
-    analyzer_.pushComplex(samples, count);
+void DataBridge::syncAnalyzerRate() {
+    float sr;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        sr = static_cast<float>(state_.ofdm.sample_rate);
+    }
+    if (sr <= 0.f || sr == analyzer_rate_) return;
+    std::lock_guard<std::mutex> lk(analyzer_mtx_);
+    analyzer_ = std::make_unique<SpectrumAnalyzer>(makeSpectrumConfig(sr));
+    analyzer_rate_ = sr;
 }
 
 void DataBridge::pushScopeSamples(const float* samples, size_t count) {
@@ -78,7 +97,12 @@ void DataBridge::onTimer() {
     // emits below stay at the full 30 Hz so text readouts remain snappy. This
     // (with the eye/channel coalescing) keeps the cumulative real-window paint
     // load under budget so a TX-active engine doesn't starve the event loop.
-    const bool spec_ready = analyzer_.update(state_.spectrum);
+    syncAnalyzerRate();
+    bool spec_ready = false;
+    {
+        std::lock_guard<std::mutex> lk(analyzer_mtx_);
+        if (analyzer_) spec_ready = analyzer_->update(state_.spectrum);
+    }
     if (spec_ready && (tick_ % 2 == 0)) {
         emit spectrumReady();
     }
@@ -93,6 +117,8 @@ void DataBridge::onTimer() {
     float        tx_rms{}, rx_rms{}, tx_peak{}, rx_peak{};
     bool         tx_clip{}, rx_clip{};
     float        agc_snap{};
+    int          preset_slot = -1;
+    std::string  preset_name;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         // NOTE: do NOT write tx_meter/rx_meter here. The engine populates
@@ -113,6 +139,22 @@ void DataBridge::onTimer() {
         tx_clip = state_.tx_meter.clipping;
         rx_clip = state_.rx_meter.clipping;
         agc_snap = state_.agc_gain_db;
+
+        preset_slot = state_.active_preset_slot;
+        if (preset_slot >= 0 &&
+            static_cast<size_t>(preset_slot) < NUM_PRESETS) {
+            preset_name = state_.presets[preset_slot].getName();
+        }
+    }
+
+    // Preset identity changed (a slot applied, renamed, or re-saved)? The
+    // status bar's name label is only refreshed from this signal on those
+    // paths, so detect it here rather than relying on every mutation site.
+    if (preset_slot != last_preset_slot_ || preset_name != last_preset_name_) {
+        const bool first_sample = (last_preset_slot_ == -2);
+        last_preset_slot_ = preset_slot;
+        last_preset_name_ = preset_name;
+        if (!first_sample) emit presetsChanged();
     }
 
     emit statsUpdated(stats_snap);

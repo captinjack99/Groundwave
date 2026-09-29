@@ -24,9 +24,9 @@ bool FrameBuilder::addPacket(uint8_t stream_id, const uint8_t* data, size_t len)
     // up to 15 packets. Reject the 16th rather than serializing a packet
     // build() emits but FrameParser silently drops. (Production caps at 8
     // streams, so this is a latent guard for direct API callers.) (#30)
-    if (packets_.size() >= 15) return false;
+    if (packets_.size() >= MAX_PACKETS_PER_FRAME) return false;
     // Each packet: 1 (stream_id) + 2 (length) + len (data)
-    size_t needed = 3 + len;
+    size_t needed = PACKET_HEADER_BYTES + len;
     if (payload_used_ + needed > capacity_) return false;
     if (len > 65535) return false; // 2-byte length limit
 
@@ -52,8 +52,10 @@ ByteVec FrameBuilder::build(uint32_t frame_number, FECRate fec_rate,
 
     // --- Header (12 bytes) ---
     // [0] version(4b) | num_packets(4b)
-    uint8_t npkt = static_cast<uint8_t>(std::min(packets_.size(), size_t(15)));
-    frame.push_back(static_cast<uint8_t>(0x20 | (npkt & 0x0F)));
+    uint8_t npkt = static_cast<uint8_t>(std::min(packets_.size(),
+                                                  MAX_PACKETS_PER_FRAME));
+    frame.push_back(static_cast<uint8_t>(
+        ((FRAME_HEADER_VERSION & 0x0F) << 4) | (npkt & 0x0F)));
 
     // [1-4] frame_number big-endian
     frame.push_back(static_cast<uint8_t>((frame_number >> 24) & 0xFF));
@@ -133,6 +135,19 @@ bool FrameParser::parse(const uint8_t* data, size_t len, ParsedFrame& out) {
     out.num_packets = data[off] & 0x0F;
     off++;
 
+    // Every field below is read at fixed v2 offsets, so a frame stamped with
+    // a different version must be rejected BEFORE those offsets are trusted
+    // — otherwise a peer running another header layout gets its bytes
+    // reinterpreted as frame_number / fec_rate / modulation / stream_bitmap
+    // with only the CRC standing in the way.
+    if (out.version != FRAME_HEADER_VERSION) {
+        const uint8_t seen = out.version;
+        out = ParsedFrame{};
+        out.version = seen;          // report what was on the wire
+        return false;
+    }
+    out.version_ok = true;
+
     out.frame_number = (static_cast<uint32_t>(data[off])   << 24) |
                        (static_cast<uint32_t>(data[off+1]) << 16) |
                        (static_cast<uint32_t>(data[off+2]) << 8)  |
@@ -165,7 +180,9 @@ bool FrameParser::parse(const uint8_t* data, size_t len, ParsedFrame& out) {
 
     // --- Parse packets (only if CRC ok) ---
     if (out.crc_ok) {
-        for (uint8_t p = 0; p < out.num_packets && off + 3 <= len - constants::CRC_BYTES; ++p) {
+        for (uint8_t p = 0;
+             p < out.num_packets &&
+             off + PACKET_HEADER_BYTES <= len - constants::CRC_BYTES; ++p) {
             uint8_t sid = data[off++];
             uint16_t plen = (static_cast<uint16_t>(data[off]) << 8) |
                              static_cast<uint16_t>(data[off+1]);

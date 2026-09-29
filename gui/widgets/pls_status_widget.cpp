@@ -30,7 +30,7 @@ void PLSStatusWidget::update(Modulation mod, FECRate fec,
 void PLSStatusWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    p.fillRect(rect(), style::BG_BASE);
+    p.fillRect(rect(), style::plotBg());
 
     Modulation mod;
     FECRate    fec;
@@ -53,14 +53,14 @@ void PLSStatusWidget::paintEvent(QPaintEvent*) {
     value.setBold(true);
 
     p.setFont(label);
-    p.setPen(QColor(142, 142, 147));
+    p.setPen(style::plotTextDim());
     p.drawText(rect().adjusted(8, 6, -8, -6),
                Qt::AlignLeft | Qt::AlignTop, "PLS / MODCOD DETECT");
 
     int y = 26;
     auto row = [&](const QString& k, const QString& v, QColor vcol) {
         p.setFont(label);
-        p.setPen(QColor(142, 142, 147));
+        p.setPen(style::plotTextDim());
         p.drawText(QRectF(8, y, 60, 14),
                    Qt::AlignLeft | Qt::AlignVCenter, k);
         p.setFont(value);
@@ -72,13 +72,13 @@ void PLSStatusWidget::paintEvent(QPaintEvent*) {
 
     row("ModCod", QString("%1 / %2")
             .arg(modulationName(mod)).arg(fecRateName(fec)),
-        style::TEXT_PRIMARY);
+        style::plotText());
     row("VCM",    QString("slot %1 / %2").arg(slot).arg(total),
-        style::TEXT_PRIMARY);
+        style::plotText());
     row("CRC",    ok ? "OK" : "FAIL",
-        ok ? style::C_OK : style::C_ERROR);
+        ok ? style::textOk() : style::textError());
     row("Conf.",  QString::number(conf),
-        conf >= 2 ? style::C_OK : style::C_WARNING);
+        conf >= 2 ? style::textOk() : style::textWarn());
 }
 
 } // namespace gw

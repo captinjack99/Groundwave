@@ -95,7 +95,7 @@ void ConstellationWidget::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing);
 
     const QRectF full = QRectF(rect());
-    p.fillRect(rect(), style::BG_BASE);
+    p.fillRect(rect(), style::plotBg());
 
     // When the widget is wider than tall (the typical layout case), put
     // the constellation as a square on the left and use the right side
@@ -120,7 +120,7 @@ void ConstellationWidget::paintEvent(QPaintEvent*) {
                       side, side);
     }
 
-    p.fillRect(plot, QColor(10, 10, 14));
+    p.fillRect(plot, style::plotWell());
 
     // Extent from symbol mapper normalization (single cached mapper).
     const SymbolMapper& m = mapper();
@@ -131,10 +131,14 @@ void ConstellationWidget::paintEvent(QPaintEvent*) {
     drawReferencePoints(p, plot, extent, m);
     drawReceivedPoints(p, plot, extent, m);
 
-    p.setPen(QPen(style::BORDER_DIM, 0.5));
+    // drawReceivedPoints leaves the last point's brush set; without
+    // clearing it the border rectangle filled the whole plot with a
+    // translucent wash of the EVM colour (solid-looking red on a bad EVM).
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(style::plotBorder(), 0.5));
     p.drawRect(plot);
 
-    p.setPen(QPen(QColor(50, 50, 65, 180), 0.5));
+    p.setPen(QPen(style::plotGrid(), 0.5));
     float cx = plot.left() + plot.width()  * 0.5f;
     float cy = plot.top()  + plot.height() * 0.5f;
     p.drawLine(QPointF(plot.left(), cy), QPointF(plot.right(), cy));
@@ -160,7 +164,7 @@ void ConstellationWidget::paintEvent(QPaintEvent*) {
         f.setPixelSize(10);
         f.setBold(true);
         p.setFont(f);
-        p.setPen(QColor(48, 209, 88));
+        p.setPen(style::textOk());
         QString label = QString("HIER  HP=%1 / LP=%2  α=%3")
                             .arg(QString::fromUtf8(hierLayerName(h.effectiveHP())))
                             .arg(QString::fromUtf8(hierLayerName(h.effectiveLP())))
@@ -197,7 +201,7 @@ void ConstellationWidget::drawSidePanel(QPainter& p, const QRectF& plot) {
     float y = info.top() + 4.f;
     auto drawRow = [&](const QString& label, const QString& value, QColor vcol) {
         p.setFont(label_font);
-        p.setPen(QColor(142, 142, 147));
+        p.setPen(style::plotTextDim());
         p.drawText(QRectF(info.left(), y, info.width(), 14),
                    Qt::AlignLeft | Qt::AlignVCenter, label);
         y += 14.f;
@@ -238,11 +242,11 @@ void ConstellationWidget::drawSidePanel(QPainter& p, const QRectF& plot) {
     // ModCod
     QString modcod = QString("%1 / %2")
         .arg(modulationName(mod)).arg(fecRateName(fec));
-    drawRow("MODCOD", modcod, style::TEXT_PRIMARY);
+    drawRow("MODCOD", modcod, style::plotText());
 
     // Frame counters
     p.setFont(small_font);
-    p.setPen(QColor(142, 142, 147));
+    p.setPen(style::plotTextDim());
     QString counts = QString("RX %1   OK %2   BAD %3")
         .arg(stats.frames_rx).arg(stats.frames_ok).arg(stats.frames_bad);
     p.drawText(QRectF(info.left(), y, info.width(), 14),
@@ -260,7 +264,7 @@ void ConstellationWidget::drawDecisionGrid(QPainter& p,
     int half     = static_cast<int>(grid) / 2;
     float step   = 2.f * mapper.normalization();
 
-    p.setPen(QPen(QColor(38, 38, 52, 160), 0.5));
+    p.setPen(QPen(style::plotGrid(), 0.5));
     for (int k = -(half - 1); k <= (half - 1); ++k) {
         float pos = static_cast<float>(k) * step;
         QPointF v0 = toPlot(pos, -extent, plot, extent);
@@ -277,7 +281,7 @@ void ConstellationWidget::drawReferencePoints(QPainter& p,
                                                const SymbolMapper& mapper) {
     const auto& ref = mapper.constellation();
 
-    p.setPen(QPen(QColor(80, 80, 100, 160), 0.5));
+    p.setPen(QPen(style::plotTextFaint(), 0.5));
     p.setBrush(Qt::NoBrush);
     for (const auto& s : ref) {
         QPointF pt = toPlot(s.real(), s.imag(), plot, extent);
@@ -321,9 +325,22 @@ void ConstellationWidget::drawReceivedPoints(QPainter& p,
     // For high-order constellations (|ref| = 256/1024/4096) that is up to ~2M
     // float-distance ops PER paint at 10 Hz, which makes the GUI sluggish.
     // Gate the per-point classification to <=QAM64 (|ref|<=64); larger orders
-    // fall through to the plain (cheap) scatter draw.
+    // fall through to the plain (cheap) scatter draw — and say so on the
+    // plot rather than silently drawing the ordinary scatter.
     const bool evm_detail_active =
-        evm_detail_ && !ref_pts.empty() && ref_pts.size() <= 64;
+        evm_detail_ && !ref_pts.empty() &&
+        ref_pts.size() <= kEvmDetailMaxPoints;
+    if (evm_detail_ && !evm_detail_active && !ref_pts.empty()) {
+        QFont f = p.font();
+        f.setPixelSize(10);
+        p.setFont(f);
+        p.setPen(style::textWarn());
+        p.drawText(QRectF(plot.left() + 6.f, plot.bottom() - 16.f,
+                          plot.width() - 12.f, 14.f),
+                   Qt::AlignLeft | Qt::AlignVCenter,
+                   QString("EVM detail unavailable above 64-QAM (%1 points)")
+                       .arg(ref_pts.size()));
+    }
 
     for (size_t i = 0; i < n; ++i) {
         float ix = cd.i_vals[i];

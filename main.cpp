@@ -11,6 +11,7 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QString>
 
 int main(int argc, char* argv[]) {
     // HiDPI is always enabled in Qt 6 — no setAttribute needed
@@ -20,6 +21,7 @@ int main(int argc, char* argv[]) {
 #endif
 
     QApplication app(argc, argv);
+
     app.setApplicationName("Groundwave");
     app.setOrganizationName("Groundwave");
     // Derived from the CMake project version (GW_VERSION_* compile defs) so

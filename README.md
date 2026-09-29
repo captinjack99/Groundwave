@@ -29,12 +29,13 @@ you can watch it decode end-to-end before it ever touches a transmitter.
 > [`docs/HD_RADIO_COMPARISON.md`](docs/HD_RADIO_COMPARISON.md) for an honest,
 > numbers-backed comparison against HD Radio.
 
-> **⚠️ Beta — v0.1.** The DSP core is well tested (the full TX→RX chain
-> decodes bit-exact in software loopback and over AWGN, with a 25-suite
-> test gate) but the application is young. Expect rough edges in the UI
-> and workflow, config formats and CLI flags that may still change, and
-> hardware-radio paths that are still being shaken out on real soundcards.
-> Issue reports and feedback are very welcome.
+> **⚠️ Beta — v0.1.** The DSP core is well tested — the full TX→RX chain
+> decodes bit-exact in complex-baseband software loopback and over AWGN,
+> and every push runs the whole `ctest` suite on Linux and Windows — but
+> the application is young. Expect rough edges in the UI and workflow,
+> config formats and CLI flags that may still change, and hardware-radio
+> paths that are still being shaken out on real soundcards. Issue reports
+> and feedback are very welcome.
 
 > Formerly published as DSCA-NG.
 
@@ -49,11 +50,24 @@ you can watch it decode end-to-end before it ever touches a transmitter.
   modulation** (HP/LP layers) for graceful-degradation stereo via a
   Mid/Side split.
 - **FEC**: girth-conditioned **QC-LDPC** (protograph construction, 4-cycle
-  free) over 11 code rates, decoded by **ORBGRAND**, layered min-sum BP, or
-  iterative **BICM-ID**, with an optional **Reed-Solomon** outer code.
-- **Audio**: per-stream **Opus** encode/decode (up to 8 streams), with
-  optional **DRED** (Opus 1.5 Deep REDundancy) neural packet-loss recovery
-  and inband-FEC fallback.
+  free) over 11 code rates, decoded by **layered min-sum BP** (the default),
+  with **ORBGRAND** and iterative **BICM-ID** as opt-in alternatives, and an
+  optional **Reed-Solomon** outer code over the whole LDPC payload at every
+  rate (split into byte-interleaved RS codewords, 16 parity bytes each, when
+  the payload is longer than one 255-byte codeword). ORBGRAND is only used
+  where its query budget can cover the codeword's redundancy — at the highest
+  rates — and the engine says so rather than silently degrading elsewhere. A
+  frame is accepted on Reed-Solomon plus CRC, never on a decoder's own
+  "converged" flag.
+- **Audio**: per-stream **Opus** encode/decode (up to 8 streams). Each stream
+  is tagged voice or music: voice streams run the VOIP application with Opus
+  **inband FEC** (SILK/hybrid mode, the only mode where it exists); music
+  streams run the audio application with inband FEC off and rely on packet
+  loss concealment. A stream can also carry **DRED** (Opus 1.5 Deep
+  REDundancy) where the linked libopus provides it; because libopus produces
+  DRED only on its SILK path, enabling it sets the voice signal hint on that
+  stream. The UI reports which protection is actually active for each
+  stream.
 - **Adaptive link**: VCM/AMC ModCod scheduling, in-band PLS signalling,
   AFC/AGC, and sample-rate-offset (SFO) correction for clock drift.
 - **Qt6 GUI**: live spectrum + waterfall, constellation, eye diagram,
@@ -78,9 +92,10 @@ feeds, simple data. Groundwave brings that space up to date:
 - **Far better audio.** Full-band Opus instead of a band-limited analog
   subcarrier, and it stays clean down to low bitrates where HD2/HD3's
   codec turns swishy.
-- **It degrades instead of dropping.** FEC plus Opus inband-FEC/DRED ride
-  through fades rather than muting; adaptive modcod trades rate for reach
-  as the channel changes.
+- **It degrades instead of dropping.** LDPC + Reed-Solomon, plus Opus's own
+  loss protection (inband FEC on voice streams, DRED where enabled, packet
+  loss concealment everywhere), ride through fades rather than muting;
+  adaptive modcod trades rate for reach as the channel changes.
 - **Royalty-free, top to bottom.** Open OFDM, open Opus, no per-receiver
   or per-broadcaster license.
 
@@ -108,18 +123,38 @@ coded-OFDM link works, since every stage is on screen.
 
 ## Building
 
-Requires **CMake ≥ 3.16**, a **C++17** compiler, **Qt 6**, and **libopus**.
+Requires **CMake ≥ 3.16**, a **C++17** compiler and **libopus**. **Qt 6** is
+needed only for the GUI: `-DBUILD_GUI=OFF` builds the core library, the CLI
+tools and the test suite with no Qt on the machine at all (only `engine_test`,
+which runs the Qt-based engine, needs the GUI build).
+
+> **CPU requirements.** The binaries — the published release included — run
+> on any x86-64 CPU. `ENABLE_SIMD` (default `ON`) adds AVX2/FMA kernels in one
+> translation unit of their own, and they are used only when the CPU and the
+> operating system report AVX2 and FMA at run time; everything else is
+> compiled for the baseline instruction set. `-DENABLE_SIMD=OFF` leaves the
+> kernels out.
 
 ### Windows (MSVC + vcpkg)
 
+`vcpkg.json` is a manifest: the toolchain file installs the pinned libopus
+into the build tree at configure time, so there is no separate
+`vcpkg install` step. `builtin-baseline` fixes the ports catalog, so the same
+tag builds against the same Opus version months apart.
+
 ```powershell
-vcpkg install opus:x64-windows
-cmake -B build -G "Visual Studio 17 2022" -A x64 ^
-  -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake ^
+cmake -B build -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake `
   -DBUILD_GUI=ON -DBUILD_TESTS=ON -DBUILD_CLI=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+Qt 6 is **not** in the manifest (building it from source under vcpkg takes the
+better part of an hour). Install it separately — the Qt online installer, or a
+classic-mode `vcpkg install qt6:x64-windows` — and point the build at it with
+`-DCMAKE_PREFIX_PATH=<your Qt6 prefix>`. A classic-mode vcpkg Qt6 next to the
+toolchain file is picked up automatically.
 
 See [`BUILD_WINDOWS.md`](BUILD_WINDOWS.md) for the detailed Windows setup
 (Qt install, deployment, troubleshooting).
@@ -148,19 +183,22 @@ ctest --test-dir build --output-on-failure
 
 ### Optional: DRED-enabled libopus
 
-DRED neural packet-loss recovery requires a libopus built with deep-PLC.
-The stock libopus builds fine — DRED is simply inert and the modem falls
-back to inband FEC. To enable it, build opus from the overlay port:
+DRED neural packet-loss recovery requires a libopus built with deep-PLC. The
+stock libopus builds fine — DRED is simply inert, and streams fall back to the
+concealment Opus offers without it. To enable it, select the manifest's `dred`
+feature and point vcpkg at the overlay port:
 
-```
-vcpkg install "opus[core,dred]:x64-windows" --overlay-ports=vcpkg-overlay
+```powershell
+cmake -B build -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake `
+  -DVCPKG_OVERLAY_PORTS=vcpkg-overlay -DVCPKG_MANIFEST_FEATURES=dred
 ```
 
 See [`vcpkg-overlay/README.md`](vcpkg-overlay/README.md).
 
 ## Running
 
-- **GUI**: launch `groundwave`. Pick a preset (F2–F8), press **TX**, and the
+- **GUI**: launch `groundwave`. Pick a preset (Ctrl+1–Ctrl+8), press **TX** (F5), and the
   built-in software loopback runs the full TX→RX chain; the diagnostics
   panels show the live constellation, spectrum, eye, and sync state.
 - **CLI**: `gw_encode` / `gw_decode` move audio ↔ modem frames as
@@ -170,12 +208,19 @@ See [`vcpkg-overlay/README.md`](vcpkg-overlay/README.md).
 
 ## Tests
 
-`ctest` runs the full suite (DSP primitives, OFDM chain, LDPC, Reed-Solomon,
-PLS, SFO, DRED, hierarchical mod, and an end-to-end integration test that
-drives the complete TX→RX engine). The GUI walker
-([`tests/gui_walker.cpp`](tests/gui_walker.cpp)) is a separate manual QA
-harness that exercises every GUI control with the engine running.
+`ctest` runs the full suite: DSP primitives, the OFDM chain and FFT-window
+tolerance, LDPC, Reed-Solomon, PLS, SFO, DRED, hierarchical modulation, the
+real-IF passband link (clean-channel EVM floor, narrow bands, Es/N0-calibrated
+decoding gates), an AWGN waterfall gate against the threshold model, and a
+`gw_encode` → `gw_decode` round trip at every code rate. `ctest -N` lists
+the current set. The integration tests drive the complete TX→RX DSP chain;
+the Qt engine itself is exercised by the GUI walker
+([`tests/gui_walker.cpp`](tests/gui_walker.cpp)), a separate manual QA
+harness that operates every GUI control with the engine running (it keeps
+its settings in a scratch INI store, so it never touches your own
+preferences).
 
 ## License
 
-See [`LICENSE`](LICENSE).
+SPDX-License-Identifier: MIT — see [`LICENSE`](LICENSE), which also lists the
+third-party components (Qt 6, libopus, miniaudio) that keep their own terms.

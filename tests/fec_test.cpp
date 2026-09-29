@@ -315,7 +315,6 @@ int main() {
 
         // RX: OFDM demodulate → soft demap → deinterleave → LDPC decode
         SymbolMapper mapper(ofdm_p.modulation);
-        [[maybe_unused]] size_t bps = bitsPerSymbol(ofdm_p.modulation);
         size_t sym_len = ofdm_p.symbolLength();
 
         // Collect all LLRs
@@ -377,7 +376,6 @@ int main() {
         size_t n = enc.codewordBits();
         size_t k_bytes = (k + 7) / 8;
         size_t n_bytes = (n + 7) / 8;
-        [[maybe_unused]] size_t bps = bitsPerSymbol(ofdm_p.modulation);
         size_t sym_len = ofdm_p.symbolLength();
 
         float snrs[] = {2.f, 4.f, 6.f, 8.f, 10.f};

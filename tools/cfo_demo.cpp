@@ -72,13 +72,17 @@ int runCFO(Modulation mod, FECRate fec, float cfo_hz, bool preamble_offset,
     const size_t n_bytes = ldpc_enc.codewordBytes();
 
     std::mt19937 rng(seed);
-    const size_t cap = (k_bytes > constants::FRAME_OVERHEAD)
-                       ? k_bytes - constants::FRAME_OVERHEAD : 0;
+    // Capacity comes from payloadBytes() = floor(k/8): infoBytes() rounds up,
+    // and at the rates whose k is not a multiple of 8 that last byte is only
+    // partly systematic, so a frame sized from it fails its own CRC.
+    const size_t payload_bytes = ldpc_enc.payloadBytes();
+    const size_t cap = (payload_bytes > constants::FRAME_OVERHEAD)
+                       ? payload_bytes - constants::FRAME_OVERHEAD : 0;
     if (cap < 8) return -1;
     FrameBuilder fb(cap);
-    std::vector<uint8_t> packet_data(cap - 4, 0);
+    std::vector<uint8_t> packet_data(cap - PACKET_HEADER_BYTES, 0);
     for (auto& b : packet_data) b = static_cast<uint8_t>(rng() & 0xFF);
-    fb.addPacket(0, packet_data.data(), packet_data.size());
+    if (!fb.addPacket(0, packet_data.data(), packet_data.size())) return -1;
     auto frame_bytes = fb.build(/*frame_no*/ 1, fec, mod);
     frame_bytes.resize(k_bytes, 0);
 
@@ -154,15 +158,39 @@ int runCFO(Modulation mod, FECRate fec, float cfo_hz, bool preamble_offset,
 
 } // namespace
 
+void usage() {
+    std::fprintf(stderr,
+        "cfo_demo [--mod qpsk|16qam|64qam]\n"
+        "  qpsk  -> QPSK 1/2   16qam -> 16-QAM 1/2   64qam -> 64-QAM 2/3 "
+        "(default)\n");
+}
+
 int main(int argc, char** argv) {
     Modulation mod = Modulation::QAM64;
     FECRate fec = FECRate::Rate_2_3;
+    // An unrecognised --mod value used to fall through to the 64-QAM default
+    // and print a table for a modcod nobody asked for.
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--mod") == 0 && i + 1 < argc) {
-            std::string m = argv[++i];
-            if (m == "qpsk") { mod = Modulation::QPSK; fec = FECRate::Rate_1_2; }
-            else if (m == "16qam") { mod = Modulation::QAM16; fec = FECRate::Rate_1_2; }
-            else if (m == "64qam") { mod = Modulation::QAM64; fec = FECRate::Rate_2_3; }
+        const std::string a = argv[i];
+        if (a == "-h" || a == "--help") { usage(); return 0; }
+        if (a != "--mod") {
+            std::fprintf(stderr, "Error: unknown option '%s'.\n", a.c_str());
+            usage();
+            return 2;
+        }
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "Error: option '--mod' requires a value.\n");
+            usage();
+            return 2;
+        }
+        const std::string m = argv[++i];
+        if (m == "qpsk") { mod = Modulation::QPSK; fec = FECRate::Rate_1_2; }
+        else if (m == "16qam") { mod = Modulation::QAM16; fec = FECRate::Rate_1_2; }
+        else if (m == "64qam") { mod = Modulation::QAM64; fec = FECRate::Rate_2_3; }
+        else {
+            std::fprintf(stderr, "Error: unknown --mod '%s' "
+                         "(expected qpsk|16qam|64qam).\n", m.c_str());
+            return 2;
         }
     }
 

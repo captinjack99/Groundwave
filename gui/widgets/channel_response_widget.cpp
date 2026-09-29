@@ -26,10 +26,10 @@ void ChannelResponseWidget::pushEstimate(const std::vector<float>& mag_db) {
 void ChannelResponseWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    p.fillRect(rect(), style::BG_BASE);
+    p.fillRect(rect(), style::plotBg());
 
     const QRectF r = rect().adjusted(36, 6, -6, -16);
-    p.fillRect(r, QColor(10, 10, 14));
+    p.fillRect(r, style::plotWell());
 
     // Vertical scale: ±20 dB around 0
     constexpr float DB_TOP =  20.f;
@@ -41,18 +41,18 @@ void ChannelResponseWidget::paintEvent(QPaintEvent*) {
     };
 
     // Grid: dB lines every 10 dB
-    p.setPen(QPen(style::SPEC_GRID, 0.5));
+    p.setPen(QPen(style::plotGrid(), 0.5));
     QFont small;
     small.setPixelSize(9);
     p.setFont(small);
     for (int db = -40; db <= 20; db += 10) {
         float y = dbToY(static_cast<float>(db));
         p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y));
-        p.setPen(QColor(120, 120, 130));
+        p.setPen(style::plotTextDim());
         p.drawText(QRectF(0, y - 7, 32, 14),
                    Qt::AlignRight | Qt::AlignVCenter,
                    QString::number(db));
-        p.setPen(QPen(style::SPEC_GRID, 0.5));
+        p.setPen(QPen(style::plotGrid(), 0.5));
     }
 
     // Trace
@@ -85,7 +85,7 @@ void ChannelResponseWidget::paintEvent(QPaintEvent*) {
             p.drawPolyline(pts.data(), static_cast<int>(pts.size()));
     } else {
         // Empty state: no estimate until the receiver acquires a preamble.
-        p.setPen(QColor(142, 142, 147));
+        p.setPen(style::plotTextDim());
         QFont f;
         f.setPixelSize(11);
         p.setFont(f);
@@ -94,7 +94,7 @@ void ChannelResponseWidget::paintEvent(QPaintEvent*) {
     }
 
     // Title
-    p.setPen(QColor(142, 142, 147));
+    p.setPen(style::plotTextDim());
     QFont title;
     title.setPixelSize(10);
     p.setFont(title);

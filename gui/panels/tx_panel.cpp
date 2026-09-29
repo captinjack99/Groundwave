@@ -3,7 +3,8 @@
  */
 #include "tx_panel.hpp"
 
-#include <cmath>      // std::ceil (not transitive under libc++)
+#include <algorithm>  // std::min
+#include <cmath>      // std::ceil / std::lround (not transitive under libc++)
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -22,6 +23,27 @@ QString srLabel(uint32_t r) {
     if (r % 1000u == 0u) return QString("%1 kHz").arg(r / 1000u);
     return QString("%1 kHz").arg(r / 1000.0, 0, 'f', 1);
 }
+
+// The bandwidth "auto" stands for: the allocation's own occupied bandwidth
+// with no target constraint (the 5 %-of-SR-per-side default guards), cut to
+// what fits around the centre frequency with the same 2 % margin from DC
+// and Nyquist the config validator applies. Returns 0 when nothing fits.
+int autoBandwidthHz(OFDMParams o, float fc) {
+    o.target_bw_hz = 0.f;
+    const double occ = o.occupiedBandwidthHz();
+    const float nyq = static_cast<float>(o.sample_rate ? o.sample_rate : 48000u) * 0.5f;
+    const float max_bw = 2.f * std::min(fc, nyq - fc) * 0.98f;
+    double bw = occ;
+    if (max_bw > 0.f && bw > static_cast<double>(max_bw)) bw = max_bw;
+    return (max_bw > 0.f) ? static_cast<int>(std::floor(bw)) : 0;
+}
+
+constexpr const char* kSampleRateTip =
+    "Audio sample rate (Hz). Sets the available passband: Fc + BW/2 "
+    "must fit under SR/2 (Nyquist). 48 kHz is standard; 96/192 kHz "
+    "give wider passband for super-wide SCA channels. The list is "
+    "populated from the selected HW device's reported native rates "
+    "when available.";
 } // anonymous
 
 // =========================================================================
@@ -119,23 +141,24 @@ void TxPanel::buildUi() {
         row->addWidget(lbl);
         row->addWidget(mod_combo_, 1);
         hier_btn_ = new QPushButton("Hier…");
-        hier_btn_->setCheckable(true);
+        // Deliberately NOT checkable: every click opens the configuration
+        // dialog, so a checkable button would flip its own appearance on
+        // click while hier.enabled stayed put — showing the opposite of the
+        // real state until the dialog was accepted or rejected. The lit
+        // state is carried by the "active" property instead, which only
+        // refreshFromState() sets, from AppState.
+        hier_btn_->setCheckable(false);
         hier_btn_->setFixedWidth(60);
         hier_btn_->setToolTip(
-            "Toggle hierarchical modulation. Opens the configuration dialog "
-            "on first click; subsequent clicks turn it on/off without "
-            "reopening the dialog. When ON, the Modulation combo above is "
-            "disabled and the constellation is determined by the "
-            "hierarchical configuration (HP/LP layer split + α).");
+            "Open the hierarchical-modulation dialog. It is the only place "
+            "hierarchy is switched on or off — this button reports the "
+            "state, it does not toggle it. While hierarchy is ON the "
+            "button is lit, the Modulation combo above is disabled, and "
+            "the constellation comes from the HP/LP split and α set in the "
+            "dialog.");
         row->addWidget(hier_btn_);
         root->addLayout(row);
-        connect(hier_btn_, &QPushButton::clicked, this, [this](bool checked) {
-            // First click (was OFF, going ON): open the config dialog so
-            // the user picks a mode. The dialog applies; we re-read state
-            // and reflect it. Subsequent clicks (was ON, going OFF):
-            // just disable in place by re-emitting the request — caller
-            // disables hier.enabled.
-            (void)checked;
+        connect(hier_btn_, &QPushButton::clicked, this, [this]() {
             emit hierarchicalRequested();
         });
     }
@@ -203,12 +226,7 @@ void TxPanel::buildUi() {
         sr_combo_->addItem(srLabel(r),
                             QVariant::fromValue(r));
     }
-    sr_combo_->setToolTip(
-        "Audio sample rate (Hz). Sets the available passband: Fc + BW/2 "
-        "must fit under SR/2 (Nyquist). 48 kHz is standard; 96/192 kHz "
-        "give wider passband for super-wide SCA channels. The list is "
-        "populated from the selected HW device's reported native rates "
-        "when available.");
+    sr_combo_->setToolTip(QString::fromLatin1(kSampleRateTip));
     addRow("Rate", sr_combo_);
     connect(sr_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &TxPanel::onSampleRateChanged);
@@ -338,11 +356,13 @@ void TxPanel::buildUi() {
         bw_slider_->setPageStep(1000);
         bw_slider_->setValue(20000);
         const QString bw_tip =
-            "Signal bandwidth (Hz). Sets the LPF cutoff that brick-walls "
-            "the RX baseband and shapes the TX upconvert. Smaller BW gives "
-            "better adjacent-channel rejection but cuts off OFDM "
-            "subcarriers beyond ±BW/2. Click 'Auto' to match the OFDM "
-            "occupied bandwidth exactly.";
+            "Signal bandwidth (Hz). The subcarrier allocation widens its "
+            "guard bands so the active carriers occupy no more than this "
+            "(the allocation keeps a minimum carrier count, so a very "
+            "narrow setting on a small FFT can still occupy more). The "
+            "converter filters are designed from the occupied carriers, "
+            "not from this number. Click 'Auto' for the widest allocation "
+            "that fits around the centre frequency.";
         bw_slider_->setToolTip(bw_tip);
         bw_spin_ = new QSpinBox;
         bw_spin_->setRange(500, 24000);
@@ -464,6 +484,7 @@ void TxPanel::refreshFromState() {
     // fields the body needs, then drive the widgets from locals.
     // refreshRanges()/refreshBandLabel() lock state_.mtx internally, so we
     // must release the lock before calling them (non-recursive mutex).
+    OFDMParams         s_ofdm;
     Modulation         s_mod;
     FECRate            s_fec;
     CyclicPrefix       s_cp;
@@ -477,6 +498,7 @@ void TxPanel::refreshFromState() {
     std::string        s_preset_name;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
+        s_ofdm        = state_.ofdm;
         s_mod         = state_.ofdm.modulation;
         s_fec         = state_.frame.fec_rate;
         s_cp          = state_.ofdm.cyclic_prefix;
@@ -540,10 +562,21 @@ void TxPanel::refreshFromState() {
     int fc = static_cast<int>(s_fc);
     int bw = static_cast<int>(s_bw);
     if (bw <= 0) {
-        // signal_bw == 0 means "auto" — pick a sensible default that
-        // sits within Nyquist (40% of sample rate, capped).
-        uint32_t sr = s_sr ? s_sr : 48000u;
-        bw = static_cast<int>(sr) * 4 / 10;
+        // signal_bw == 0 is the config's "auto", and auto means exactly one
+        // thing to the modem: the allocation's own occupied bandwidth. The
+        // panel used to display sample_rate x 0.4 instead — a number that
+        // existed in no state field and matched neither the engine's LPF
+        // cutoffs nor the band overlay, while SpectrumWidget disabled
+        // drag-to-tune and the FCC mask on the still-zero value. Resolve it
+        // the way the engine does, clamp it into the passband around Fc the
+        // way the config validator does, and write it back so display,
+        // state and engine agree.
+        bw = autoBandwidthHz(s_ofdm, s_fc);
+        if (bw > 0) {
+            std::lock_guard<std::mutex> lock(state_.mtx);
+            state_.modem.signal_bw   = static_cast<float>(bw);
+            state_.ofdm.target_bw_hz = static_cast<float>(bw);
+        }
     }
     freq_slider_->setValue(fc);
     freq_spin_->setValue(fc);
@@ -573,12 +606,9 @@ void TxPanel::refreshFromState() {
     // resolved HP/LP layer summary below the combo.
     const auto& h = s_hier;
     if (hier_btn_) {
-        hier_btn_->blockSignals(true);
-        hier_btn_->setChecked(h.enabled);
         hier_btn_->setProperty("active", h.enabled);
         hier_btn_->style()->unpolish(hier_btn_);
         hier_btn_->style()->polish(hier_btn_);
-        hier_btn_->blockSignals(false);
     }
     if (hier_status_) {
         if (h.enabled) {
@@ -725,6 +755,13 @@ void TxPanel::onSampleRateChanged(int idx) {
         if (state_.modem.center_freq + half_bw > nyq) {
             state_.modem.center_freq = nyq - half_bw;
         }
+        // The spectrum display derives its whole frequency mapping (axis,
+        // band overlay, hover readout, FCC mask, drag-to-tune clamps) from
+        // SpectrumData::sample_rate, and initFreqs is its only writer. Left
+        // stale, selecting 192 kHz kept a 24 kHz Nyquist axis: the band
+        // lines clamped off-plot and became ungrabbable, and a band drag
+        // retuned a 67 kHz carrier to ~20 kHz.
+        state_.spectrum.initFreqs(static_cast<float>(new_sr));
         state_.preset_modified = true;
     }
     refreshFromState();        // re-bound the sliders/spinboxes
@@ -843,34 +880,34 @@ void TxPanel::onCenterInBandToggled(bool /*on*/) {
 }
 
 void TxPanel::onAutoBandwidth() {
-    // Snap BW to the OFDM occupied bandwidth:
-    //   occupied_bw = subcarrier_spacing × active_subcarriers
-    //   subcarrier_spacing = sample_rate / fft_size
-    //   active_subcarriers = fft_size − guards (typically 80% of FFT)
-    uint32_t sr;
-    uint16_t fft;
+    // Snap BW to the allocation's occupied bandwidth at the default guards,
+    // cut to what fits around the current Fc — the same resolution
+    // refreshFromState() applies to a stored "auto". This used to assume
+    // 10 % guards per side; OFDMParams' default is 5 % of the sample rate
+    // per side, so the button chose a band the allocation never produced.
+    OFDMParams o;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        sr  = state_.ofdm.sample_rate ? state_.ofdm.sample_rate : 48000u;
-        fft = state_.ofdm.fft_size    ? state_.ofdm.fft_size    : uint16_t(256);
+        o = state_.ofdm;
     }
-    if (fft == 0) return;
-    // Guard 10% on each side (matches OFDMParams::guardLeft/guardRight defaults).
-    double sc_spacing = static_cast<double>(sr) / fft;
-    int active        = static_cast<int>(fft) - 2 * (fft / 10);
-    int occupied_hz   = static_cast<int>(std::ceil(sc_spacing * active));
-    // Round up to nearest 100 Hz to match spinbox step
-    occupied_hz = ((occupied_hz + 99) / 100) * 100;
-    // Apply via the normal change path (handles Nyquist clamping)
-    bw_spin_->setValue(occupied_hz);
+    const int hz = autoBandwidthHz(o, static_cast<float>(freq_spin_->value()));
+    if (hz <= 0) return;
+    // Apply via the normal change path (spinbox range, auto-clamp, engine).
+    bw_spin_->setValue(hz);
 }
 
 void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& rates) {
     // Rebuild the SR combo with the supplied rates, preserving the currently
     // selected rate if it's in the new list. Fall back to defaults when the
     // input is empty (e.g., no HW audio context).
+    // The rate to preserve is the one AppState (and so the engine) runs at,
+    // not whatever the combo happens to show.
+    uint32_t prev;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        prev = state_.ofdm.sample_rate;
+    }
     sr_combo_->blockSignals(true);
-    uint32_t prev = sr_combo_->itemData(sr_combo_->currentIndex()).toUInt();
     sr_combo_->clear();
     if (rates.empty()) {
         for (uint32_t r : {48000u, 96000u, 192000u, 384000u, 768000u}) {
@@ -883,13 +920,31 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& rates) {
                                 QVariant::fromValue(r));
         }
     }
-    // Try to restore the previous selection
-    int restore = 0;
+    // Try to restore the previous selection. If the new device cannot do
+    // the rate the engine is actually running at, do NOT quietly fall to
+    // index 0: that leaves the combo showing one rate while AppState and
+    // the engine run another, with no warning. Append the running rate,
+    // flagged, and select it — the same escape hatch refreshFromState()
+    // uses — so the mismatch is visible and the user chooses.
+    int restore = -1;
     for (int i = 0; i < sr_combo_->count(); ++i) {
         if (sr_combo_->itemData(i).toUInt() == prev) { restore = i; break; }
     }
-    sr_combo_->setCurrentIndex(restore);
+    bool unsupported = false;
+    if (restore < 0 && prev > 0) {
+        sr_combo_->addItem(QString("%1  (device does not report support)")
+                               .arg(srLabel(prev)),
+                           QVariant::fromValue(prev));
+        restore = sr_combo_->count() - 1;
+        unsupported = true;
+    }
+    sr_combo_->setCurrentIndex(restore < 0 ? 0 : restore);
     sr_combo_->blockSignals(false);
+    sr_combo_->setToolTip(unsupported
+        ? QString("The selected device does not report %1 among its "
+                  "native rates. The engine is still configured for it — "
+                  "pick a listed rate to switch.").arg(srLabel(prev))
+        : QString::fromLatin1(kSampleRateTip));
 }
 
 void TxPanel::onChannelPresetSelected(int idx) {
@@ -929,6 +984,10 @@ void TxPanel::onChannelPresetSelected(int idx) {
         state_.modem.sample_rate = p.sample_rate;
         state_.modem.center_freq = static_cast<float>(p.fc_hz);
         state_.modem.signal_bw   = static_cast<float>(p.bw_hz);
+        state_.ofdm.target_bw_hz = static_cast<float>(p.bw_hz);
+        // Same reason as onSampleRateChanged: every channel preset here
+        // also changes the sample rate.
+        state_.spectrum.initFreqs(static_cast<float>(p.sample_rate));
         state_.preset_modified   = true;
     }
     refreshFromState();

@@ -9,8 +9,15 @@
  *   B. Symbol mapper hard-demap round-trip (bits → symbols → hard bits)
  *   C. Symbol mapper soft-demap → hard threshold round-trip
  *   D. OFDM modulator → demodulator round-trip on clean channel
+ *   E. Full chain (LDPC + interleave + OFDM) over 5 modulations x 6 rates
+ *      (every Short codeword length), gated on ZERO hard-decision errors
+ *      before the decoder as well as after it — the channel is noiseless
  *
- * Once we know which stage drops bits, the fix is targeted.
+ * Every stage is a GATE, not a printout: each failure (including the setup
+ * sentinels, which used to be swallowed into the same OK/FAIL text) is
+ * counted and main() returns non-zero. The per-stage layout is what makes
+ * this suite useful as a bisection tool — the exit code is what makes it
+ * useful as a regression net.
  */
 #include "interleaver.hpp"
 #include "symbol_mapper.hpp"
@@ -252,10 +259,16 @@ StageEResult testFullChain(Modulation mod, FECRate fec, uint16_t fft, uint32_t s
 }
 
 int main() {
+    int failures = 0;
+    auto gate = [&failures](bool ok) -> const char* {
+        if (!ok) ++failures;
+        return ok ? "OK" : "FAIL";
+    };
+
     std::printf("=== A: interleaver round-trip ===\n");
     for (size_t b : {64u, 270u, 540u, 1080u, 2160u, 2700u}) {
         int e = testInterleaver(b);
-        std::printf("  %5zu bits: %d errors  %s\n", b, e, e == 0 ? "OK" : "FAIL");
+        std::printf("  %5zu bits: %d errors  %s\n", b, e, gate(e == 0));
     }
 
     std::printf("\n=== B: symbol mapper hard round-trip ===\n");
@@ -263,7 +276,7 @@ int main() {
                     Modulation::QAM64, Modulation::QAM256}) {
         int e = testHardMapper(m, 2160);
         std::printf("  %-7s: %d errors  %s\n", modulationName(m), e,
-                    e == 0 ? "OK" : "FAIL");
+                    gate(e == 0));
     }
 
     std::printf("\n=== C: symbol mapper soft → hard round-trip ===\n");
@@ -271,38 +284,57 @@ int main() {
                     Modulation::QAM64, Modulation::QAM256}) {
         int e = testSoftMapper(m, 2160);
         std::printf("  %-7s: %d errors  %s\n", modulationName(m), e,
-                    e == 0 ? "OK" : "FAIL");
+                    gate(e == 0));
     }
 
     std::printf("\n=== D: OFDM mod → demod round-trip ===\n");
     for (auto m : {Modulation::BPSK, Modulation::QPSK, Modulation::QAM16,
                     Modulation::QAM64, Modulation::QAM256}) {
         int e = testOFDM(m, 256, 48000, 64);
+        // e < 0 is a setup sentinel (allocation empty, preamble too short,
+        // processPreamble refused). Those used to print "FAIL" and exit 0.
         std::printf("  %-7s FFT=256: %d errors  %s\n", modulationName(m), e,
-                    e == 0 ? "OK" : "FAIL");
+                    gate(e == 0));
     }
 
     std::printf("\n=== E: full chain (FEC + interleave + OFDM) ===\n");
+    // Rates chosen to cover every Short codeword length — 2160 (1/4, 1/2,
+    // 3/4), 2250 (2/5), 2430 (8/9), 2700 (9/10) — because a codeword whose
+    // length is not a multiple of the constellation's bits per symbol ends
+    // in a PARTIAL symbol, and that is a path of its own.
     Modulation mods[] = { Modulation::BPSK, Modulation::QPSK, Modulation::QAM16,
                            Modulation::QAM64, Modulation::QAM256 };
-    FECRate fecs[] = { FECRate::Rate_1_4, FECRate::Rate_1_2,
-                        FECRate::Rate_3_4, FECRate::Rate_9_10 };
+    FECRate fecs[] = { FECRate::Rate_1_4, FECRate::Rate_2_5, FECRate::Rate_1_2,
+                        FECRate::Rate_3_4, FECRate::Rate_8_9, FECRate::Rate_9_10 };
+    long pre_decode_total = 0;
+    long codeword_bits_total = 0;
     for (auto m : mods) {
         for (auto f : fecs) {
             auto rs = testFullChain(m, f, 256, 48000);
-            std::printf("  %-7s / %-5s : pre-decode err=%d  post-decode err=%d  "
-                        "noise_var=%.2e  conv=%d  %s\n",
-                        modulationName(m),
-                        [&]{ switch(f) {
-                            case FECRate::Rate_1_4: return "1/4";
-                            case FECRate::Rate_1_2: return "1/2";
-                            case FECRate::Rate_3_4: return "3/4";
-                            case FECRate::Rate_9_10: return "9/10";
-                            default: return "??"; } }(),
-                        rs.unsat_pre_decode, rs.bit_errors,
-                        rs.noise_var_estimate, rs.decoder_converged ? 1 : 0,
-                        rs.bit_errors == 0 ? "OK" : "FAIL");
+            pre_decode_total    += rs.unsat_pre_decode;
+            const size_t n = LDPCEncoder(f, LDPCBlockSize::Short).codewordBits();
+            codeword_bits_total += static_cast<long>(n);
+            // The channel is noiseless, so the hard decisions BEFORE the
+            // decoder must already equal the transmitted codeword, bit for
+            // bit. A per-cell count of zero is the only defensible gate: a
+            // decoder that repairs a few wrong bits on a perfect channel is
+            // spending margin the channel never took, and the cells where
+            // that happens are exactly where something in the chain is
+            // mishandling bits (this gate used to tolerate 8 such errors
+            // over the matrix and so missed that the mapper dropped the
+            // last n mod bps bits of every such codeword).
+            std::printf("  %-7s / %-5s (n=%zu, n %% bps=%zu): pre-decode err=%d  "
+                        "post-decode err=%d  noise_var=%.2e  conv=%d  %s\n",
+                        modulationName(m), fecRateName(f), n,
+                        n % bitsPerSymbol(m), rs.unsat_pre_decode, rs.bit_errors,
+                        static_cast<double>(rs.noise_var_estimate),
+                        rs.decoder_converged ? 1 : 0,
+                        gate(rs.bit_errors == 0 && rs.unsat_pre_decode == 0));
         }
     }
-    return 0;
+    std::printf("\n  pre-decode hard errors over the whole matrix: %ld in %ld "
+                "codeword bits\n", pre_decode_total, codeword_bits_total);
+
+    std::printf("\n=== ofdm_chain_test: %d failing checks ===\n", failures);
+    return failures == 0 ? 0 : 1;
 }

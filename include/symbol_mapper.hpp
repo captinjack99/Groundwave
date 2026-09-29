@@ -25,6 +25,11 @@ namespace gw {
  *    EXIT curve — the textbook BICM-ID-friendly labeling. Geometry, energy
  *    normalization and all LLR machinery are unchanged; only the level<->label
  *    permutation differs. BPSK/QPSK (1-2 bits) are identical to Gray.
+ *
+ *    The per-dimension permutation is built in closed form (O(2^bits_dim)),
+ *    so every square QAM up to 4096 is constructed in microseconds; see
+ *    antiGrayLevels() in symbol_mapper.cpp for the construction and the
+ *    optimality argument.
  */
 enum class Labeling : uint8_t { Gray = 0, AntiGray = 1 };
 
@@ -32,7 +37,9 @@ class SymbolMapper {
 public:
     explicit SymbolMapper(Modulation mod, Labeling labeling = Labeling::Gray);
 
-    /** Map packed bytes → complex symbols (MSB first) */
+    /** Map packed bytes → complex symbols (MSB first). Emits
+     *  ceil(num_bits / bitsPerSymbol()) symbols: a trailing partial symbol
+     *  carries the remaining bits in its high positions, zero-padded below. */
     void mapBytes(const uint8_t* bytes, size_t num_bits, ComplexBuf& symbols) const;
 
     /** Hard-demap a single symbol → bit index */
@@ -50,7 +57,13 @@ public:
      *  equalization each bin's effective noise is sigma^2/|H(k)|^2, so faded
      *  subcarriers must get a larger noise (smaller-magnitude LLRs). Pass one
      *  noise value per symbol; the LLR clamp is then applied at the correct
-     *  per-bin scale. noise_var.size() must equal symbols.size(). */
+     *  per-bin scale.
+     *
+     *  Contract (enforced): noise_var.size() == symbols.size(), or exactly 1
+     *  entry which is broadcast to every symbol. Any other size throws
+     *  std::invalid_argument - a short vector used to be padded with a
+     *  fabricated variance, which demapped the trailing symbols as maximally
+     *  confident and steered the decoder to a wrong codeword in silence. */
     void demapSoft(const ComplexBuf& symbols,
                    const std::vector<float>& noise_var,
                    std::vector<float>& llrs) const;
@@ -66,8 +79,10 @@ public:
     void demapSoftPWL(const ComplexBuf& symbols, float noise_var,
                       std::vector<float>& llrs) const;
 
-    /** Batch PWL soft-demap with PER-SUBCARRIER noise variance (see the
-     *  demapSoft per-bin overload). noise_var.size() must equal symbols.size(). */
+    /** Batch PWL soft-demap with PER-SUBCARRIER noise variance. Same
+     *  enforced contract as the demapSoft per-bin overload:
+     *  noise_var.size() == symbols.size() or exactly 1 (broadcast);
+     *  anything else throws std::invalid_argument. */
     void demapSoftPWL(const ComplexBuf& symbols,
                       const std::vector<float>& noise_var,
                       std::vector<float>& llrs) const;
@@ -83,6 +98,9 @@ private:
     void initQPSK();
     void initSquareQAM(size_t order);
     void initPWLTables();
+
+    /** Fill pack_i_ / pack_q_ from const_ (called once, from the ctor). */
+    void packConstellation();
 
     // Per-dimension labeling permutation for square QAM. label2level_[g] gives
     // the I/Q LEVEL index (0 = most positive coordinate) carried by the
@@ -116,6 +134,14 @@ private:
     // dim 0 = I (real), dim 1 = Q (imag)
     std::vector<std::vector<std::vector<PWLSegment>>> pwl_tables_;
     size_t grid_size_ = 0; // sqrt(M) for square QAM, 0 for BPSK/QPSK
+
+    // Constellation packed as separate I/Q arrays for the SIMD exact
+    // demapper, padded by one 8-wide lane so the tail load stays in bounds.
+    // These are per-instance on purpose: the previous thread_local cache was
+    // validated against the `this` pointer, and a mapper constructed at a
+    // recycled address was handed the previous mapper's constellation.
+    std::vector<float> pack_i_;
+    std::vector<float> pack_q_;
 };
 
 } // namespace gw

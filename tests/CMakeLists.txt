@@ -1,0 +1,300 @@
+# Test executables and ctest registration.
+#
+# Included from the top-level CMakeLists.txt via add_subdirectory(tests)
+# under BUILD_TESTS, after enable_testing(). Every suite is a standalone
+# console executable that links gw_core only — no Qt — so the whole test
+# tree builds and runs in a -DBUILD_GUI=OFF container. The one exception,
+# engine_test, runs the Qt-based AudioEngine and is registered only when the
+# GUI library is built.
+#
+# tests/gui_walker.cpp is NOT built here: it drives a live MainWindow, needs
+# Qt, and registers no ctest suite, so it is built with the GUI instead.
+
+# Keep the suites next to the other executables (<build>/Release on a
+# multi-config generator, <build> on a single-config one) rather than under
+# <build>/tests, which is where a subdirectory would otherwise put them.
+# Documentation, scripts and habit all point at the flat layout.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR})
+
+foreach(T loopback_test frame_test fec_test codec_test modem_test)
+    add_executable(${T} ${T}.cpp)
+    target_link_libraries(${T} gw_core)
+endforeach()
+
+# Headless value-sanity walk of the GUI readouts. Compiled with GW_HEADLESS
+# so it pulls in no Qt; GW_BUILD_DATE is the only build-stamp consumer
+# outside gw_gui.
+add_executable(gui_test gui_test.cpp)
+target_compile_definitions(gui_test PRIVATE
+    GW_HEADLESS
+    GW_BUILD_DATE="${BUILD_TIMESTAMP}")
+target_include_directories(gui_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(gui_test gw_core)
+
+# New-module unit tests (Phase 1-5 additions)
+add_executable(dsp_primitives_test dsp_primitives_test.cpp)
+target_link_libraries(dsp_primitives_test gw_core)
+
+# End-to-end integration test that drives the full TX→RX engine pipeline
+# in headless mode. This is the test that catches integration bugs the
+# isolated unit tests miss: FEC-change crashes, modcod-rebuild races,
+# tick-latency regressions, threshold-monotonicity bugs.
+add_executable(integration_test integration_test.cpp)
+target_link_libraries(integration_test gw_core)
+
+# Direct encoder-validity test: encode random info, verify Hc^T = 0.
+# Catches encoder bugs faster than full TX→RX cycles.
+add_executable(ldpc_encoder_test ldpc_encoder_test.cpp)
+target_link_libraries(ldpc_encoder_test gw_core)
+
+# Bisects the OFDM chain stage-by-stage to localize bit-loss bugs.
+add_executable(ofdm_chain_test ofdm_chain_test.cpp)
+target_link_libraries(ofdm_chain_test gw_core)
+
+# Reed-Solomon outer-code integrity over the FULL chain (info -> RS ->
+# LDPC -> OFDM -> demod -> LDPC -> RS) + RS capacity (<=8 byte errors
+# corrected, 9+ flagged uncorrectable) + VCM per-slot FEC coverage. Guards
+# the RS-capacity / per-slot-rebuild logic audio_engine.cpp mirrors. (#24)
+add_executable(rs_chain_test rs_chain_test.cpp)
+target_link_libraries(rs_chain_test gw_core)
+
+# Malformed-input fuzz suite: deserializeConfig, FrameParser::parse,
+# RingBuffer, and the WAV loader — "no crash, no UB, error/empty, never
+# NaN/garbage". Needs cli/ on the include path for wav_io.hpp. (#25)
+add_executable(fuzz_test fuzz_test.cpp)
+target_link_libraries(fuzz_test gw_core)
+target_include_directories(fuzz_test PRIVATE ${PROJECT_SOURCE_DIR}/cli)
+
+# Real-passband (IF) loopback: allocation band contract (DC-centered,
+# guards at the physical band edges, target_bw honored) + full
+# upconvert->AGC->downconvert round-trip with wide-scan acquisition,
+# clean and at 20 dB AWGN. The one path complex_loopback can't see.
+add_executable(passband_loopback_test passband_loopback_test.cpp)
+target_link_libraries(passband_loopback_test gw_core)
+
+# BER/FER vs Es/N0 waterfall benchmark over AWGN + a Watterson HF channel
+# (2-tap independent Rayleigh fading, configurable Doppler). Full mode
+# prints tables; --smoke runs a fast finite+monotonic gate for ctest. (#27)
+add_executable(benchmark_waterfall benchmark_waterfall.cpp)
+target_link_libraries(benchmark_waterfall gw_core)
+
+# Reed-Solomon outer-code round-trip + error-correction validation.
+add_executable(reed_solomon_test reed_solomon_test.cpp)
+target_link_libraries(reed_solomon_test gw_core)
+
+# Side-channel reconstructor (predictive graceful-degradation).
+add_executable(side_reconstructor_test side_reconstructor_test.cpp)
+target_link_libraries(side_reconstructor_test gw_core)
+
+# OFDM CP windowing (Tukey taper) — OOB suppression + clean-channel
+# BER preservation + legacy-path equivalence when disabled.
+add_executable(cp_window_test cp_window_test.cpp)
+target_link_libraries(cp_window_test gw_core)
+
+# Asymmetric hierarchical modulation round-trip — bit alignment +
+# wide-layer (>8 bit) index handling.
+add_executable(hierarchical_test hierarchical_test.cpp)
+target_link_libraries(hierarchical_test gw_core)
+
+# QC-LDPC protograph (girth-conditioned) vs legacy base matrices:
+# encoder validity, 4-cycle (girth) count, and marginal-SNR AWGN BER
+# A/B at the high rates (#11 / SOTA-1).
+add_executable(ldpc_protograph_test ldpc_protograph_test.cpp)
+target_link_libraries(ldpc_protograph_test gw_core)
+
+# Sample-rate-offset (SFO) loop: arbitrary-ratio resampler + the SRO
+# control loop holding lock under an injected clock offset (SOTA-2).
+add_executable(sfo_test sfo_test.cpp)
+target_link_libraries(sfo_test gw_core)
+
+# PLS bootstrap robustness: Reed-Muller FEC + soft-combine vs the legacy
+# CRC + repetition, over an AWGN BPSK channel (#26).
+add_executable(pls_test pls_test.cpp)
+target_link_libraries(pls_test gw_core)
+
+# DRED decoder-side burst recovery vs PLC (SOTA-5). Skips cleanly if the
+# linked libopus lacks DRED.
+add_executable(dred_test dred_test.cpp)
+target_link_libraries(dred_test gw_core)
+
+# Value-sanity sweep of the GUI bitrate/subcarrier readouts: asserts the
+# displayed ComputedParams match the modem's real allocation and stay
+# physically sane across every modcod / FFT / sample-rate / signal-BW combo
+# (guards the size_t-underflow "bitrate through the roof" class of bug).
+add_executable(computed_params_test computed_params_test.cpp)
+target_link_libraries(computed_params_test gw_core)
+
+# Anti-Gray (BICM-ID-friendly) constellation labeling: Gray byte-stability,
+# raised nearest-neighbor Hamming distance, bit-exact anti-Gray round-trip,
+# PWL==exact LLR under anti-Gray, a POSITIVE demapper-EXIT slope (vs Gray's
+# flat curve), and a converging BICM-ID loop with the textbook iter-1
+# penalty / converged-gain signature.
+add_executable(labeling_test labeling_test.cpp)
+target_link_libraries(labeling_test gw_core)
+
+# FFT-window position tolerance: complex loopback with the window swept
+# across every position in the cyclic prefix, FFT 64/256/1024 at 19.2 and
+# 9.6 kHz target bands; EVM below -60 dB and within 3 dB of zero offset.
+add_executable(window_offset_test window_offset_test.cpp)
+target_link_libraries(window_offset_test gw_core)
+
+# Real-IF clean-channel floor with the AGC locked after acquisition:
+# FFT 256 / 19.2 kHz EVM <= -30 dB, FFT 1024 256-QAM 5/6 delivers every
+# codeword. rf_harness.hpp is the shared TX-modem -> RX-modem link model.
+add_executable(passband_floor_test passband_floor_test.cpp)
+target_link_libraries(passband_floor_test gw_core)
+
+# Real-IF coded performance at defined Es/N0 (data-carrier definition, with
+# the per-sample conversion computed and cross-checked at the FFT output):
+# QPSK 1/2 >= 98 % of 200 codewords at 4.5 dB, 64-QAM 2/3 at 16 dB.
+add_executable(passband_snr_test passband_snr_test.cpp)
+target_link_libraries(passband_snr_test gw_core)
+
+# Narrow-band real-IF decode: FFT 256 / 4.8 kHz, FFT 64 / 9.6 kHz,
+# FFT 256 / 2.4 kHz, every codeword on a clean channel.
+add_executable(narrowband_test narrowband_test.cpp)
+target_link_libraries(narrowband_test gw_core)
+
+# Hierarchical modulation TX/RX contract: symbol counts and HP/LP LLR
+# offsets agree for every preset and every Short codeword length, in
+# bit-split and parallel M/S mode; unbuildable splits are refused.
+add_executable(hier_contract_test hier_contract_test.cpp)
+target_link_libraries(hier_contract_test gw_core)
+
+# Front-end regressions: IQPlayer against hostile / non-canonical headers,
+# carrier placement with the resampler on, AGC per-block gain and step limit.
+add_executable(frontend_test frontend_test.cpp)
+target_link_libraries(frontend_test gw_core)
+
+# Channel estimation on multipath, linear (non-Wiener) path: echoes the
+# pilot chord could not follow, and the per-preamble choice between the
+# chord and cubic interpolation against both forced.
+add_executable(multipath_estimate_test multipath_estimate_test.cpp)
+target_link_libraries(multipath_estimate_test gw_core)
+
+# --- ctest registration ---
+foreach(T loopback_test frame_test fec_test codec_test modem_test
+          gui_test dsp_primitives_test integration_test ldpc_encoder_test
+          ofdm_chain_test reed_solomon_test side_reconstructor_test
+          cp_window_test hierarchical_test ldpc_protograph_test sfo_test
+          pls_test dred_test computed_params_test rs_chain_test fuzz_test
+          labeling_test passband_loopback_test window_offset_test
+          passband_floor_test passband_snr_test narrowband_test
+          hier_contract_test frontend_test multipath_estimate_test)
+    add_test(NAME ${T} COMMAND ${T})
+endforeach()
+
+# The command-line tools, end to end: gw_encode then gw_decode on a generated
+# WAV at every FEC rate, every frame through CRC. Only when the tools exist
+# (BUILD_CLI); the test drives the real executables by path.
+if(TARGET gw_encode AND TARGET gw_decode)
+    add_executable(cli_roundtrip_test cli_roundtrip_test.cpp)
+    target_link_libraries(cli_roundtrip_test gw_core)
+    add_dependencies(cli_roundtrip_test gw_encode gw_decode)
+    add_test(NAME cli_roundtrip_test
+             COMMAND cli_roundtrip_test $<TARGET_FILE:gw_encode>
+                     $<TARGET_FILE:gw_decode> ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
+# gw_modem across a clock slip, end to end through the real executable.
+#  - 3 samples dropped (inside the cyclic prefix): the fine-timing loop absorbs
+#    it; no lock loss and every frame delivered.
+#  - 37 samples dropped (past the CP): the lock is lost, and the receiver must
+#    find the stream again at the next preamble (one every 50 frames) and keep
+#    delivering: at least one lock loss, at least 90 % of frames through CRC.
+#    Measured: 1 loss, 97.9 %.
+if(TARGET gw_modem)
+    add_test(NAME gw_modem_slip_tracked_test
+             COMMAND gw_modem --mode internal -d 8 --slip 3)
+    set_tests_properties(gw_modem_slip_tracked_test PROPERTIES
+        PASS_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\(100\\.0%\\)"
+        FAIL_REGULAR_EXPRESSION "Lock losses  : [1-9]")
+    add_test(NAME gw_modem_reacquire_test
+             COMMAND gw_modem --mode internal -d 12 --slip 37)
+    set_tests_properties(gw_modem_reacquire_test PROPERTIES
+        PASS_REGULAR_EXPRESSION "Lock losses  : [1-9]"
+        FAIL_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\(([0-9]|[1-8][0-9])\\.[0-9]%\\);Lock losses  : 0 ")
+endif()
+
+# The real AudioEngine, headless, across mid-flight modcod changes (VCM on the
+# fly, GUI-style rebuilds). It needs Qt Core, so it exists only in GUI builds.
+# Qt's DLLs are not deployed next to the test executables (BUILD_WINDOWS.md,
+# "Run the GUI"), so on Windows the test runs with Qt's bin directory — which
+# in a vcpkg tree also holds Qt's own dependencies — at the front of PATH.
+if(TARGET gw_gui)
+    add_executable(engine_test engine_test.cpp)
+    target_link_libraries(engine_test gw_gui)
+    add_test(NAME engine_test COMMAND engine_test)
+    if(WIN32)
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+            set_tests_properties(engine_test PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+        else()
+            # ENVIRONMENT_MODIFICATION needs CMake 3.22 and is ignored before
+            # it. ENVIRONMENT replaces the variable, so the PATH seen at
+            # configure time follows Qt's directory; its separators are
+            # escaped so the property keeps it as one entry.
+            string(REPLACE ";" "\\;" GW_CONFIGURE_PATH "$ENV{PATH}")
+            set_tests_properties(engine_test PROPERTIES ENVIRONMENT
+                "PATH=$<TARGET_FILE_DIR:Qt6::Core>\\;${GW_CONFIGURE_PATH}")
+        endif()
+    endif()
+endif()
+
+# The waterfall benchmark's default mode is a long sweep; register only its
+# FAST --smoke variant (a few SNR points) as the ctest gate, asserting the
+# BER/FER waterfall is finite and monotone-non-increasing. (#27)
+add_test(NAME benchmark_waterfall_smoke
+         COMMAND benchmark_waterfall --smoke)
+
+# The measured-vs-modeled comparison, asserted: every AWGN row of the ladder
+# must close within 1 dB of its measured Es/N0 and within [-1.0, +2.0] dB of
+# computeThreshold. A bounded run
+# (0.5 dB steps, 100 frames per point, AWGN only).
+add_test(NAME benchmark_waterfall_awgn_gate
+         COMMAND benchmark_waterfall --awgn-gate)
+
+# exit_chart's full run sweeps two EXIT curves; register only its FAST
+# --selftest variant as the ctest gate: J/Jinv round-trip, MI estimator in
+# [0,1] tracking I_A, and a monotone demapper EXIT curve. The exit_chart
+# tool target is built under BUILD_CLI, so only wire the test when it exists.
+if(TARGET exit_chart)
+    add_test(NAME exit_chart_selftest COMMAND exit_chart --selftest)
+endif()
+
+# --- Per-test timeouts ---
+# Without these, a deadlock in any suite hangs until the job-level CI timeout
+# (45 minutes on the Linux and macOS jobs, 75 on the Windows legs) kills the
+# whole run, with no indication of which suite hung or whether the rest
+# passed. For scale, measured on one Windows machine whose load varied:
+#   - MSVC Release, serial: most suites under a second; cli_roundtrip_test
+#     1.1-1.6 s; engine_test about 20 s (it runs the engine in real time);
+#     computed_params_test 14-33 s; benchmark_waterfall_awgn_gate 18-57 s.
+#   - MSVC Debug, --parallel 4 (the Windows Debug leg): computed_params_test
+#     344 s and benchmark_waterfall_awgn_gate 483 s, 2.5x to 3.5x inside the
+#     long budget below; engine_test 19 s against the default one.
+# The long budget cannot grow much without outliving the 45-minute jobs,
+# where a hang would again end as a job kill instead of a named failure.
+set(GW_TEST_TIMEOUT_DEFAULT 300)   # seconds
+set(GW_TEST_TIMEOUT_LONG    1200)  # Monte-Carlo / sweep suites
+
+get_property(GW_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)
+set_tests_properties(${GW_REGISTERED_TESTS} PROPERTIES
+                     TIMEOUT ${GW_TEST_TIMEOUT_DEFAULT})
+
+# Suites that run Monte-Carlo sweeps or exhaustive parameter walks rather
+# than fixed-size round trips. computed_params_test is the slowest of the
+# set (a few hundred thousand configurations).
+foreach(T benchmark_waterfall_smoke benchmark_waterfall_awgn_gate
+          ldpc_protograph_test labeling_test
+          passband_loopback_test integration_test rs_chain_test
+          dsp_primitives_test computed_params_test passband_snr_test
+          window_offset_test)
+    if(TEST ${T})
+        set_tests_properties(${T} PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})
+    endif()
+endforeach()
+if(TEST exit_chart_selftest)
+    set_tests_properties(exit_chart_selftest PROPERTIES
+                         TIMEOUT ${GW_TEST_TIMEOUT_LONG})
+endif()

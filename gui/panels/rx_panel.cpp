@@ -113,8 +113,9 @@ void RxPanel::buildUi() {
     // magnitude.
     addMetric("FER",  &ber_value_);
     ber_value_->setToolTip(
-        "Post-FEC frame error rate: bad frames / received frames, "
-        "cumulative since start. Not a bit error rate.");
+        "Post-FEC frame error rate over the last 128 frames since the "
+        "receiver last acquired (the window restarts at every acquisition). "
+        "The cumulative counts are OK / ERR above. Not a bit error rate.");
 
     // ---- AGC ----
     addSep();
@@ -124,12 +125,26 @@ void RxPanel::buildUi() {
     root->addStretch();
 }
 
-void RxPanel::applyStatusColor(QLabel* lbl, float value, float good, float warn_thresh) {
-    if (value >= good)       lbl->setObjectName("statusGood");
-    else if (value >= warn_thresh) lbl->setObjectName("statusWarn");
-    else                     lbl->setObjectName("statusError");
+void RxPanel::setStatus(QLabel* lbl, const char* status) {
+    // The status travels in the dynamic property "status", NOT in the
+    // objectName. The size and font of these readouts live on their ids
+    // (#bigValue 22 px mono, #valueLabel 13 px mono); renaming the label to
+    // statusGood/Warn/Error used to drop those rules on the first stats
+    // tick, collapsing the SNR hero readout to the 11 px proportional base
+    // font for the rest of the session.
+    if (lbl->property("status").toString() == QLatin1String(status)) return;
+    lbl->setProperty("status", QString::fromLatin1(status));
+    // Re-resolve the stylesheet only when the state actually changed: an
+    // unpolish/polish per label per 30 Hz tick is measurable work for
+    // nothing.
     lbl->style()->unpolish(lbl);
     lbl->style()->polish(lbl);
+}
+
+void RxPanel::applyStatusColor(QLabel* lbl, float value, float good, float warn_thresh) {
+    if (value >= good)             setStatus(lbl, "good");
+    else if (value >= warn_thresh) setStatus(lbl, "warn");
+    else                           setStatus(lbl, "error");
 }
 
 void RxPanel::onStatsUpdated(gw::ModemStats stats) {
@@ -140,9 +155,10 @@ void RxPanel::onStatsUpdated(gw::ModemStats stats) {
 
     sync_label_->setText(syncStateName(stats.sync_state));
     sync_indicator_->setText("●");
-    if (locked)      sync_indicator_->setStyleSheet("color: #30D158;");
-    else if (acquiring) sync_indicator_->setStyleSheet("color: #FF9F0A;");
-    else             sync_indicator_->setStyleSheet("color: #FF453A;");
+    const QColor sync_c = locked    ? style::textOk()
+                        : acquiring ? style::textWarn()
+                                    : style::textError();
+    sync_indicator_->setStyleSheet(QString("color: %1;").arg(sync_c.name()));
 
     // SNR (big readout)
     snr_value_->setText(QString("%1 dB").arg(stats.snr_db, 0, 'f', 1));
@@ -161,13 +177,10 @@ void RxPanel::onStatsUpdated(gw::ModemStats stats) {
         ? -20.f * std::log10(stats.evm_percent / 100.f)
         : 60.f;
     mer_value_->setText(QString("%1 dB").arg(mer, 0, 'f', 2));
-    mer_value_->setObjectName(mer > 25.f ? "statusGood"
-                             : mer > 12.f ? "statusWarn" : "statusError");
-    mer_value_->style()->unpolish(mer_value_);
-    mer_value_->style()->polish(mer_value_);
+    setStatus(mer_value_, mer > 25.f ? "good" : mer > 12.f ? "warn" : "error");
 
-    // Carrier frequency offset — total (integer + fractional), matching
-    // the Tuning panel's CFO readout.
+    // Carrier frequency offset being corrected (preamble derotation plus
+    // the PLL residual), matching the Tuning panel's CFO readout.
     freq_offset_value_->setText(
         QString("%1 Hz").arg(stats.cfo_total_hz, 0, 'f', 1));
 
@@ -177,9 +190,7 @@ void RxPanel::onStatsUpdated(gw::ModemStats stats) {
     frames_ok_->setText(QString::number(static_cast<long long>(stats.frames_ok)));
 
     frames_err_->setText(QString::number(static_cast<long long>(stats.frames_bad)));
-    frames_err_->setObjectName(stats.frames_bad == 0 ? "statusGood" : "statusError");
-    frames_err_->style()->unpolish(frames_err_);
-    frames_err_->style()->polish(frames_err_);
+    setStatus(frames_err_, stats.frames_bad == 0 ? "good" : "error");
 
     // FER (post-FEC frame error rate)
     if (stats.ber_estimate < 1e-9f)
@@ -189,7 +200,10 @@ void RxPanel::onStatsUpdated(gw::ModemStats stats) {
 }
 
 void RxPanel::onAgcUpdated(float gain_db) {
-    agc_value_->setText(QString("%1 dB").arg(gain_db, 0, 'f', 1));
+    // NaN: the input is an IQ recording, which bypasses the receiver's AGC.
+    agc_value_->setText(std::isfinite(gain_db)
+        ? QString("%1 dB").arg(gain_db, 0, 'f', 1)
+        : QString("bypassed (IQ file)"));
 }
 
 } // namespace gw

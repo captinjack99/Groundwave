@@ -15,6 +15,9 @@
  *
  * Tests:
  *   (1) Gray geometry byte-stable (anti-Gray must not perturb the default).
+ *   (1b) Anti-Gray 1024- and 4096-QAM construct in milliseconds (the old
+ *       exhaustive label search never terminated there) and round-trip.
+ *   (1c) The per-symbol noise-variance demappers enforce their size contract.
  *   (2) Anti-Gray increases the average Euclidean-nearest-neighbor Hamming
  *       distance (the defining property of an anti-Gray labeling).
  *   (3) Anti-Gray round-trips bit-exact at high SNR (hard demap; map is a valid
@@ -33,9 +36,11 @@
 #include "bicm.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 using namespace gw;
@@ -115,12 +120,17 @@ void demapWithPriors(const SymbolMapper& mapper, const ComplexBuf& syms,
     const size_t bps = mapper.bitsPerSymbol();
     const size_t M = C.size();
     out.assign(syms.size() * bps, 0.f);
-    const float inv2s2 = 1.0f / (2.0f * std::max(noise_var, 1e-6f));
+    // noise_var is the TOTAL complex noise power sigma^2, so the metric is
+    // |y - x|^2 / sigma^2 — the scale include/bicm.hpp and tools/exit_chart
+    // use. (This mirror used 1/(2 sigma^2), which halved every channel LLR:
+    // the slope assertions passed either way, the printed slopes did not
+    // describe the production demapper.)
+    const float inv_s2 = 1.0f / std::max(noise_var, 1e-6f);
     std::vector<float> base(M);
     for (size_t s = 0; s < syms.size(); ++s) {
         const ComplexSample y = syms[s];
         for (size_t idx = 0; idx < M; ++idx) {
-            float m = -std::norm(y - C[idx]) * inv2s2;
+            float m = -std::norm(y - C[idx]) * inv_s2;
             for (size_t j = 0; j < bps; ++j) {
                 float Lj = prior[s * bps + j];
                 bool bj = (idx >> (bps - 1 - j)) & 1u;
@@ -278,6 +288,75 @@ int main() {
                 if (A[i] != B[i]) { ok = false; break; }
         }
         check(ok, "default labeling == explicit Gray, geometry unchanged");
+    }
+
+    // (1b) Anti-Gray at the two largest orders. The labels used to come from
+    // an exhaustive permutation search that never pruned: 0.22 s at 256-QAM
+    // and no termination at all at 1024/4096-QAM, so constructing the mapper
+    // hung. The closed-form construction must build them in milliseconds
+    // (1 s is the bound here, far above any plausible machine), with an
+    // anti-Gray neighbourhood and a bit-exact noiseless round trip.
+    for (Modulation mod : {Modulation::QAM1024, Modulation::QAM4096}) {
+        const auto t0 = std::chrono::steady_clock::now();
+        SymbolMapper a(mod, Labeling::AntiGray);
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        SymbolMapper g(mod, Labeling::Gray);
+        const size_t bps = a.bitsPerSymbol();
+        const size_t M   = a.constellation().size();
+        std::vector<uint8_t> bits(M * bps, 0), bytes((M * bps + 7) / 8, 0);
+        for (size_t s = 0; s < M; ++s)              // every label once
+            for (size_t b = 0; b < bps; ++b) {
+                const uint8_t v = uint8_t((s >> (bps - 1 - b)) & 1u);
+                bits[s * bps + b] = v;
+                if (v) bytes[(s * bps + b) >> 3] |=
+                           uint8_t(1u << (7 - ((s * bps + b) & 7)));
+            }
+        ComplexBuf syms;
+        a.mapBytes(bytes.data(), M * bps, syms);
+        size_t errs = 0;
+        for (size_t s = 0; s < M && s < syms.size(); ++s) {
+            const uint16_t idx = a.demapHard(syms[s]);
+            for (size_t b = 0; b < bps; ++b)
+                if (((idx >> (bps - 1 - b)) & 1u) != bits[s * bps + b]) ++errs;
+        }
+        const double hg = avgNNHamming(g), ha = avgNNHamming(a);
+        char msg[192];
+        std::snprintf(msg, sizeof(msg),
+            "M=%zu anti-Gray builds in %.3f ms (< 1000), NN-Hamming %.3f > "
+            "Gray %.3f, round trip errs=%zu", M, ms, ha, hg, errs);
+        check(ms < 1000.0 && ha > hg + 0.5 && syms.size() == M && errs == 0, msg);
+    }
+
+    // (1c) Per-symbol noise-variance contract of the vector demappers: one
+    // entry per symbol, or exactly one entry broadcast to all; anything else
+    // is refused. (The size mismatch used to be padded with a fabricated
+    // 1e-3 variance, i.e. wildly over-confident LLRs on the padded symbols.)
+    {
+        SymbolMapper m(Modulation::QAM16);
+        ComplexBuf syms = { m.constellation()[3], m.constellation()[9],
+                            m.constellation()[14] };
+        std::vector<float> scalar, bcast, wrong;
+        m.demapSoft(syms, 0.05f, scalar);
+        m.demapSoft(syms, std::vector<float>{0.05f}, bcast);
+        bool threw = false;
+        try {
+            m.demapSoft(syms, std::vector<float>{0.05f, 0.05f}, wrong);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        bool threw_pwl = false;
+        try {
+            m.demapSoftPWL(syms, std::vector<float>(4, 0.05f), wrong);
+        } catch (const std::invalid_argument&) {
+            threw_pwl = true;
+        }
+        bool same = scalar.size() == bcast.size() && !scalar.empty();
+        for (size_t i = 0; same && i < scalar.size(); ++i)
+            same = std::fabs(scalar[i] - bcast[i]) <= 1e-6f;
+        check(same && threw && threw_pwl,
+              "noise_var vector: size 1 broadcasts == scalar; size 2 and 4 "
+              "for 3 symbols throw std::invalid_argument (exact and PWL)");
     }
 
     // (2) Anti-Gray raises average nearest-neighbor Hamming distance.

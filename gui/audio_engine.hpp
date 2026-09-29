@@ -5,16 +5,20 @@
  * Runs in a dedicated QThread, processing OFDM frames through the
  * complete signal chain:
  *
- *   TX: test tone/PCM → Opus encode → Frame build → LDPC encode
- *       → interleave → OFDM modulate → SoundcardModem::transmit()
+ *   TX: test tone/PCM → Opus encode → Frame build → RS outer code
+ *       → LDPC encode → interleave → map → OFDM modulate
+ *       → SoundcardModem::transmit()
  *
- *   RX: SoundcardModem::receive() → sync → OFDM demodulate
- *       → deinterleave → LDPC decode → Frame parse → Opus decode → PCM
+ *   RX: SoundcardModem::receive() → preamble detect → OFDM demodulate
+ *       → soft demap → deinterleave → LDPC decode → RS + CRC acceptance
+ *       → Frame parse → Opus decode → PCM
  *
  * The engine feeds live measurement data back to AppState for GUI display:
- *   - Spectrum samples (passband or baseband)
+ *   - Spectrum samples (the real transmitted passband)
  *   - Constellation points (equalized data symbols)
- *   - ModemStats (SNR, EVM, BER, frame counters, sync state)
+ *   - ModemStats (SNR, EVM, FER, frame counters, sync state)
+ *   - EngineStatus (what the chain is actually doing: outer code, decoder,
+ *     hierarchy, Opus protection, TX queue and device health)
  *   - Level meter data (TX/RX RMS, peak, clip)
  *   - AGC gain
  *
@@ -36,6 +40,7 @@
 #include "../include/frame.hpp"
 #include "../include/opus_codec.hpp"
 #include "../include/soundcard_modem.hpp"
+#include "../include/iq_converter.hpp"
 #include "../include/hw_audio.hpp"
 #include "../include/papr_reducer.hpp"
 #include "../include/hierarchical_mod.hpp"
@@ -47,17 +52,24 @@
 #include "../include/side_reconstructor.hpp"
 #include "../include/bicm.hpp"
 #include "../include/sfo_resampler.hpp"
+#include "../include/symbol_mapper.hpp"
 #include "../include/iq_io.hpp"
 #include "data_bridge.hpp"
 
 #include <QObject>
+#include <QString>
 #include <QThread>
 #include <QTimer>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <limits>
 #include <memory>
+#include <random>
+#include <string>
+#include <vector>
 
 namespace gw {
 
@@ -66,10 +78,24 @@ namespace gw {
 // =========================================================================
 
 struct AudioEngineConfig {
-    bool   use_orbgrand   = true;    ///< Use ORBGRAND instead of BP decoder
-                                     ///< (near-ML for short high-rate codes,
-                                     ///<  Duffy/Médard 2022-2024 SOTA)
-    bool   use_mmse       = false;   ///< Use MMSE channel estimation
+    bool   use_orbgrand   = false;   ///< Opt-in ORBGRAND inner decoder. Layered
+                                     ///< min-sum BP (LDPCDecoder) is the default
+                                     ///< at every rate; ORBGRAND only helps where
+                                     ///< its query budget covers the code's
+                                     ///< redundancy, so the engine asks
+                                     ///< ORBGRANDDecoder::budgetSufficient() and
+                                     ///< refuses the selection otherwise (with a
+                                     ///< message, and EngineStatus::decoder_note).
+    bool   use_mmse       = true;    ///< Enables the Wiener (MMSE) estimator;
+                                     ///< each preamble then picks it or the
+                                     ///< local pilot interpolator for that
+                                     ///< burst (OFDMDemodulator::
+                                     ///< setWienerAutoSelect). Wiener wins on
+                                     ///< long echoes (FFT 256, -6 dB echo at
+                                     ///< 16 samples, noiseless: -31.7 dB EVM
+                                     ///< vs -8.2 dB); local wins on short
+                                     ///< echoes at high SNR (4 samples,
+                                     ///< 35 dB: -34.6 vs -29.2 dB).
     bool   use_pwl_llr    = true;    ///< Use piecewise-linear LLR (faster soft demap)
     bool   use_dd_chest   = false;   ///< Decision-directed channel-estimate refinement
                                      ///< (per-symbol DD refine + re-equalize → ~0.3 dB)
@@ -80,19 +106,44 @@ struct AudioEngineConfig {
                                      ///< false = BP (LDPCDecoder), true = SOGRAND
                                      ///< (ORBGRANDDecoder). Default OFF (BP): measured
                                      ///< BP-inner strictly beats SOGRAND-inner at every
-                                     ///< tested modcod/SNR — List-GRAND's posterior is
-                                     ///< over only L=8 candidates, so at these short
-                                     ///< low/medium-rate blocks the true codeword is
-                                     ///< usually outside the list near the cliff, whereas
-                                     ///< BP carries full-graph marginals. Opt-in only.
+                                     ///< tested modcod/SNR. When the GRAND search
+                                     ///< exhausts its budget its candidate list is
+                                     ///< EMPTY, and decodePosterior() then returns the
+                                     ///< clamped channel LLR unchanged with
+                                     ///< converged=false — no correction at all — so
+                                     ///< the engine refuses SOGRAND where the query
+                                     ///< budget cannot cover the code, and retries a
+                                     ///< frame the BICM-ID pass could not deliver
+                                     ///< with plain BP. Opt-in only.
     bool   use_hw_audio   = false;   ///< Use hardware audio (vs loopback)
-    float  loopback_snr   = -1.f;    ///< <0 = perfect loopback, >=0 = add AWGN
+    /// Loopback channel noise as Es/N0 in dB, < 0 = noiseless. Es is the
+    /// average energy of one data-subcarrier constellation symbol at the
+    /// demodulator input excluding the cyclic prefix, N0 the noise density
+    /// per subcarrier (the definition the test gates use). Complex white noise
+    /// of variance Es / (fft_size · Es/N0) per sample is added to every
+    /// transmitted sample exactly once.
+    float  loopback_snr   = -1.f;
     bool   generate_tone  = true;    ///< Generate test tone for TX (vs silence)
     float  tone_freq_hz   = 1000.f;  ///< Test tone frequency
     float  tone_amplitude = 0.5f;    ///< Test tone amplitude
+    /// Content type for the engine's own Opus codec (the path used when no
+    /// stream is enabled). Voice selects the VOIP application, the voice
+    /// signal hint and inband FEC; Music selects the audio application with
+    /// FEC off. Streams take theirs from StreamConfig::app.
+    OpusContentType opus_content = OpusContentType::Music;
     size_t process_interval_ms = 10; ///< Processing loop interval
     int    playback_device = -1;     ///< HW playback device (-1 = default)
     int    capture_device  = -1;     ///< HW capture device (-1 = default)
+    /// Identity of the chosen radio devices (AudioDeviceInfo::raw_id and
+    /// name from the enumeration they were chosen in). The engine opens the
+    /// devices from its own, fresh enumeration, where the index may belong
+    /// to another card by then; with these set the device is found by
+    /// identity, and a device that is gone is reported instead of replaced
+    /// (see HWAudioConfig). Empty = the index alone.
+    std::vector<uint8_t> playback_device_id;
+    std::string          playback_device_name;
+    std::vector<uint8_t> capture_device_id;
+    std::string          capture_device_name;
 
     // Phase 5 advanced features
     PAPRConfig          papr;        ///< PAPR reduction config
@@ -102,6 +153,36 @@ struct AudioEngineConfig {
     // Adaptive Modulation & Coding
     bool                use_amc      = false; ///< Enable AMC live loop
     AMCConfig           amc;
+};
+
+// =========================================================================
+// Frame-error window
+// =========================================================================
+
+/** Frame-error rate over the most recent `window` frames. */
+struct FrameErrorWindow {
+    explicit FrameErrorWindow(size_t window) : hist(window, 0) {}
+    void push(bool ok) {
+        if (hist.empty()) return;
+        const uint8_t bad_now = ok ? 0 : 1;
+        if (filled == hist.size()) bad -= hist[pos];
+        else                       ++filled;
+        hist[pos] = bad_now;
+        bad += bad_now;
+        pos = (pos + 1) % hist.size();
+    }
+    /** 1.0 while no frame has been seen. */
+    float fer() const {
+        return (filled > 0) ? static_cast<float>(bad) / static_cast<float>(filled)
+                            : 1.f;
+    }
+    bool empty() const { return filled == 0; }
+    void reset() { std::fill(hist.begin(), hist.end(), uint8_t(0)); pos = filled = bad = 0; }
+
+    std::vector<uint8_t> hist;
+    size_t pos    = 0;
+    size_t filled = 0;
+    size_t bad    = 0;
 };
 
 // =========================================================================
@@ -131,27 +212,28 @@ public:
     /// Check if currently running
     bool isRunning() const { return running_.load(); }
 
-    /// Access config (apply changes via setEngineConfig). Returns a COPY under
-    /// ecfg_mtx_ — the previous `const&` let the GUI thread read ecfg_ (which
-    /// embeds std::vectors in vcm/papr/amc) while the engine thread wrote it in
-    /// setEngineConfig's queued lambda, a data race that could read a vector
-    /// mid-reallocation. The copy is cheap relative to its (infrequent,
-    /// GUI-thread, display/dialog) call sites.
+    /// The engine configuration most recently handed to setEngineConfig()
+    /// (or the default), as a COPY under ecfg_mtx_. While the engine runs,
+    /// setEngineConfig() applies the change on the engine thread a moment
+    /// later; returning the requested configuration rather than the applied
+    /// one means a GUI read-modify-write right after another one cannot
+    /// resurrect the value the first one just replaced.
     AudioEngineConfig engineConfig() const {
         std::lock_guard<std::mutex> lk(ecfg_mtx_);
-        return ecfg_;
+        return ecfg_req_;
     }
 
-    /// Access stream-0 playback ring buffer (legacy entry point; the
-    /// per-stream rings are routed internally to audio_monitor_).
+    /// Left-channel playback ring of the decoded-audio monitor (legacy entry
+    /// point; the engine mixes every stream into the left/right rings).
     RingBuffer* playbackRing() {
         return playback_rings_[0] ? playback_rings_[0].get() : nullptr;
     }
 
     /// Query the supported sample rates for the currently selected HW
-    /// audio devices. Returns empty if HW audio isn't available or the
-    /// engine isn't running. Used by the TX panel to populate its SR combo
-    /// with rates the device actually supports (vs. the hardcoded list).
+    /// audio devices (the selection most recently requested through
+    /// setEngineConfig(), read under ecfg_mtx_). Returns empty if HW audio
+    /// isn't available. Used by the TX panel to populate its SR combo with
+    /// rates the device actually supports (vs. the hardcoded list).
     std::vector<uint32_t> supportedSampleRates() const;
 
     /// Enumerate available capture (microphone / line-in) devices.
@@ -183,7 +265,9 @@ signals:
     void engineStarted();
     void engineStopped();
 
-    /// Emitted on fatal error (e.g., codec init failure)
+    /// Emitted on an error or a user-visible notice (device fallback, a
+    /// refused decoder or hierarchical configuration, IQ playback end).
+    /// The latest one is also kept in EngineStatus::last_notice.
     void engineError(const QString& message);
 
 private slots:
@@ -194,23 +278,125 @@ private:
     // ---- Initialization (called in engine thread) ----
     void initDSP();
     void teardownDSP();
+    /** Reconcile the hierarchical split with the base modulation and build
+     *  the hierarchical mapper. Runs before the OFDM objects exist. */
+    void setupHierarchy();
+    /** Open the hardware duplex device, falling back to the default devices
+     *  and then to loopback, each step reported to the user. */
+    void startHardwareAudio();
+    /** Size the Opus encoders to the frame capacity and duration of every
+     *  modcod the transmitter will use (the VCM slots, or the one modcod). */
+    void allocateAudio();
 
     // ---- TX path ----
+    /** Pacing driver. Emits frames while the transmit path has room for
+     *  them: ring space against a bounded lead in hardware mode (the device
+     *  clock), a virtual clock at the configured rate in loopback. Never
+     *  produces audio on a free-running schedule. */
     void processTX();
-    void generateTestAudio(float* pcm, size_t samples);
+    /** Build and queue exactly one frame (preamble when due, PLS, codeword).
+     *  The whole frame is built before anything is queued, so a frame is
+     *  either on the air complete or not at all.
+     *  @return samples queued, at the OFDM rate; 0 when nothing was. */
+    size_t emitFrame();
+    /** Feed every enabled audio source `seconds` of audio: the duration of
+     *  the frame about to be emitted, so sources run at exactly 1x the
+     *  transmit clock whatever the modcod's frame period is. */
+    void pumpAudioSources(double seconds);
+    /** Encode every complete Opus frame of the no-stream path into `fb`. */
+    void encodeLegacyPackets(FrameBuilder& fb);
+    /** On-air length of the next frame, OFDM-rate samples. */
+    size_t txFrameSamples(bool with_preamble);
+    /** Modcod of the next frame: the VCM slot's, or the configured one. */
+    void   nextTxModcod(FECRate& fec, Modulation& mod) const;
+    /** Samples of the preamble (short block + two long symbols). */
+    size_t preambleSamples() const;
+    /** OFDM symbols one PLS block occupies. */
+    size_t plsOfdmSymbols() const;
+    /** Whether the next frame carries a preamble. */
+    bool   nextFrameHasPreamble() const {
+        return !preamble_sent_ ||
+               (preamble_interval_ > 0 && frame_number_ % preamble_interval_ == 0);
+    }
+    /** Channel model for loopback: add AWGN to a burst once, on the way out,
+     *  so no sample is ever noised twice. */
+    void   applyLoopbackAWGN(ComplexBuf& burst);
+    void   generateTestAudio(float* pcm, size_t samples);
 
     // ---- RX path ----
     void processRX();
-    /** Refresh BER/SNR/EVM/CFO/PPM from the demodulator. Called at the end
-     *  of every RX decode branch (single-codeword, M/S, asymmetric) so the
-     *  telemetry doesn't freeze in hierarchical modes. */
-    void updateRxMeasurements();
+    /** Find the next preamble in rx_accum_ and latch onto it. */
+    void acquire();
+    /** Decode one frame's codeword samples; returns frame acceptance. */
+    bool decodeUniform(const ComplexBuf& cw_samples, double frame_s);
+    bool decodeHierMS(const ComplexBuf& cw_samples, double frame_s);
+    bool decodeHierAsym(const ComplexBuf& cw_samples, double frame_s);
+    /** Hand an accepted frame to the audio decoders. */
+    void deliverFrame(const ParsedFrame& parsed);
+    /** Account for a frame that failed acceptance. */
+    void frameLost(double frame_s);
+    /** Refresh SNR/EVM/CFO/PPM/FER from the demodulator and, with AFC,
+     *  update the SFO loop. `frame_samples` is the length of the frame just
+     *  decoded (preamble, PLS and codeword) at the OFDM rate: the time the
+     *  window position drifted over since the previous update. */
+    void updateRxMeasurements(double frame_samples);
+    /** Drop the preamble latch and every sample buffered against it. */
+    void forceResync(const char* why);
+    /** Remove `n` samples from the front of rx_accum_, remembering the tail
+     *  so a later negative timing correction can put samples back. */
+    void consumeRx(size_t n);
+    /** Apply the demodulator's queued integer window correction. */
+    void applyTimingCorrection();
+    /** Mix every stream's decoded audio into the two playback rings. */
+    void drainPlayback();
+    /** Queue mono decoded audio on both monitor channels. */
+    void playMono(const float* pcm, size_t n);
 
     // ---- RX PLS detection ----
     void processRXPLS();
 
-    // ---- VCM per-slot FEC rebuild ----
-    void rebuildFEC(FECRate rate, Modulation mod);
+    // ---- Coding chains, split by side ----
+    /** Switch the TRANSMIT chain (encoder, interleaver, capacities, outer
+     *  code, the M/S Side chain, the constellation mapper) to a modcod.
+     *  Never touches a receive object or the sync latches. */
+    void rebuildTxFEC(FECRate rate, Modulation mod);
+    /** Switch the RECEIVE chain to a modcod the PLS confirmed: decoders,
+     *  de-interleaver, outer code, demapper. The OFDM demodulator is not
+     *  rebuilt (the soft demap no longer depends on it), so its channel
+     *  estimate and timing survive a VCM slot change. */
+    void rebuildRxFEC(FECRate rate, Modulation mod);
+
+    // ---- Frame geometry (shared by TX and RX) ----
+    /** Constellation symbols one codeword occupies for the current mapping:
+     *  M/S hierarchical (Mid on HP and Side on LP of the same symbols),
+     *  single-codeword hierarchical bit split, or uniform. */
+    size_t codewordSymbols(size_t n_cw, size_t side_n_cw, Modulation mod) const;
+    size_t codewordOfdmSymbols(size_t n_cw, size_t side_n_cw, Modulation mod) const;
+
+    // ---- Shared decode helpers ----
+    /** Frame acceptance: Reed-Solomon outer decode, then the frame CRC32.
+     *  Never the LDPC "converged" flag — a codeword can carry bit-exact info
+     *  bits with unsatisfied parity checks. */
+    bool acceptFrame(const uint8_t* payload, const RSOuterPlan& plan,
+                     ParsedFrame& out) const;
+    /** Per-data-subcarrier noise variance for the equalized symbols of the
+     *  OFDM symbol the demodulator processed last: the preamble-measured
+     *  noise shape and the 1/|H|² zero-forcing enhancement, exactly what
+     *  OFDMDemodulator applies inside demodulateSoft(). */
+    void buildBinNoise(float noise_var, size_t n, std::vector<float>& nv) const;
+    /** Soft-demap `count` equalized data carriers through the hierarchical
+     *  mapper, each with its own noise variance. */
+    void demapHierSymbols(const ComplexBuf& data_syms, size_t count,
+                          float noise_var, std::vector<float>* hp_out,
+                          std::vector<float>* lp_out);
+    /** Record a frame outcome in the sliding window the sync FSM and the
+     *  alarms are driven from. */
+    void  recordFrameOutcome(bool ok);
+    /** Freeze or release the AGC (the loop locks once a frame is acquired
+     *  and unlocks on loss). */
+    void  setAgcLock(bool on);
+    /** Show a message to the user (engineError) and keep it in the status. */
+    void  notify(const QString& msg);
 
     // ---- Config sync ----
     void syncConfig();
@@ -234,11 +420,12 @@ private:
     std::atomic<uint64_t> config_gen_{0};
 
     // ---- Engine config ----
-    AudioEngineConfig ecfg_;
-    // Guards ecfg_ against the GUI thread's engineConfig() copy racing the
-    // engine thread's setEngineConfig write. The engine thread's own reads in
-    // processTick are serialized with that write (same thread), so they need
-    // no lock. Never held across state_.mtx.
+    AudioEngineConfig ecfg_;       ///< applied copy, engine thread only
+    AudioEngineConfig ecfg_req_;   ///< last requested copy, under ecfg_mtx_
+    // Guards ecfg_req_ (read by the GUI thread) and the engine thread's
+    // writes of ecfg_. The engine thread's own reads of ecfg_ in processTick
+    // are serialized with those writes (same thread), so they need no lock.
+    // Never held across state_.mtx.
     mutable std::mutex ecfg_mtx_;
 
     // ---- Cached copies of AppState config (read under lock) ----
@@ -248,49 +435,118 @@ private:
     bool        tx_enabled_ = false;
     bool        prev_tx_enabled_ = false;  ///< prior-tick TX state (ramp-down edge detect)
     float       tx_gain_db_ = 0.f;
+    std::array<StreamConfig, MAX_STREAMS> tx_streams_{}; ///< per-tick snapshot
 
     // ---- DSP components (owned, created in engine thread) ----
     std::unique_ptr<SoundcardModem>   modem_;
     std::unique_ptr<HWAudioDevice>    hw_audio_;       ///< modulated TX/RX duplex
     std::unique_ptr<HWAudioDevice>    audio_monitor_;  ///< plays decoded RX audio
+    uint32_t                          monitor_channels_ = 0;
     // ---- Mic capture (per-device) ----
-    // Each unique `input_device` value among enabled Microphone-source
-    // streams gets its own HWAudioDevice and ring buffer. Streams with
-    // the same input_device share the ring. Key -1 means system default.
+    // Each distinct input device among enabled Microphone-source streams
+    // gets its own HWAudioDevice and ring buffer, keyed by micKey() (the
+    // chosen index plus the device name the stream carries,
+    // StreamConfig::input_device_name). The device is opened BY NAME in the
+    // capture object's own enumeration, so it follows the device rather
+    // than a position in the stream panel's list. Streams on the same device
+    // share it: the engine reads it ONCE per frame and gives every stream on
+    // it the same samples.
     struct MicCapture {
         std::unique_ptr<HWAudioDevice> dev;
         std::unique_ptr<RingBuffer>    ring;
-        std::string                    last_pcm_label;  // for stderr logs
+        HWAudioConfig                  cfg;     ///< how it was opened (recovery)
+        double                         pump_frac = 0.0;
+        std::vector<float>             frame;   ///< this frame's samples
     };
-    std::map<int, MicCapture>          mic_captures_;
+    std::map<std::string, MicCapture>  mic_captures_;
+    /** Capture-device key of a stream: the chosen index and device name. */
+    static std::string micKey(const StreamConfig& sc);
+    /** Human-readable name of a stream's capture device, for notices. */
+    static QString micLabel(const StreamConfig& sc);
     std::unique_ptr<OFDMModulator>    ofdm_mod_;
     std::unique_ptr<OFDMDemodulator>  ofdm_demod_;
     std::unique_ptr<OFDMSynchronizer> sync_;
-    std::unique_ptr<LDPCEncoder>      ldpc_enc_;
-    std::unique_ptr<LDPCDecoder>      ldpc_dec_bp_;
-    std::unique_ptr<ORBGRANDDecoder>  ldpc_dec_orb_;
-    std::unique_ptr<BitInterleaver>   interleaver_;
-    // BICM iterative-demap orchestrator. Borrows mapper / interleaver
-    // / decoder pointers from the modcod-specific objects above. Rebuilt
-    // in initDSP whenever the modcod changes, since the symbol mapper
-    // and interleaver geometry depend on modulation + FEC rate.
-    std::unique_ptr<SymbolMapper>     bicm_mapper_;
+
+    // ---- Coding chains ----
+    // One encoder, interleaver and decoder set per FEC rate, built the first
+    // time a rate is used and kept: a VCM schedule switches rate every slot,
+    // and rebuilding a girth-conditioned LDPC matrix per frame is wasted
+    // work. The TX and RX sides point into these independently — a VCM slot
+    // change is a TRANSMIT event and a PLS decode is a RECEIVE event, and
+    // with one shared chain a two-frame VCM schedule re-created the
+    // demodulator and dropped the sync latch every second frame. The
+    // M/S Side layer shares the TX encoder and interleaver (both stateless)
+    // and has its own decoder, so it always runs at the Mid rate.
+    static constexpr size_t NUM_FEC_RATES = 11;
+    struct TxCode {
+        std::unique_ptr<LDPCEncoder>    enc;
+        std::unique_ptr<BitInterleaver> il;
+    };
+    struct RxCode {
+        std::unique_ptr<LDPCDecoder>     bp;
+        std::unique_ptr<LDPCDecoder>     side_bp;
+        std::unique_ptr<ORBGRANDDecoder> orb;
+        std::unique_ptr<BitInterleaver>  il;
+    };
+    std::array<TxCode, NUM_FEC_RATES> tx_code_;
+    std::array<RxCode, NUM_FEC_RATES> rx_code_;
+    TxCode& ensureTxCode(FECRate rate);
+    RxCode& ensureRxCode(FECRate rate);
+
+    // TX side (non-owning, into tx_code_)
+    LDPCEncoder*    ldpc_enc_    = nullptr;
+    BitInterleaver* interleaver_ = nullptr;
+    std::unique_ptr<SymbolMapper> tx_mapper_;
+    Modulation tx_mod_ = Modulation::QPSK;  ///< constellation the TX is emitting
+    FECRate    tx_fec_ = FECRate::Rate_1_2;
+    // RX side (non-owning, into rx_code_)
+    LDPCDecoder*     ldpc_dec_bp_    = nullptr;
+    ORBGRANDDecoder* ldpc_dec_orb_   = nullptr;  ///< null unless its budget suffices
+    LDPCDecoder*     side_ldpc_dec_  = nullptr;
+    BitInterleaver*  rx_interleaver_ = nullptr;
+    std::unique_ptr<SymbolMapper> rx_mapper_;
+    Modulation rx_mod_    = Modulation::QPSK;  ///< constellation the RX is demapping
+    FECRate    rx_fec_    = FECRate::Rate_1_2;
+    Modulation demod_mod_ = Modulation::QPSK;  ///< constellation ofdm_demod_ was built with
+    bool orbgrand_active_ = false;             ///< ORBGRAND requested AND budget sufficient
+    uint32_t orbgrand_refusal_reported_ = 0;   ///< bit per rate already reported
+    // Report-once guards, cleared by initDSP() (and the TX ones when a frame
+    // goes out again), so each condition is reported once per episode.
+    int  tx_skip_reports_            = 0;      ///< "processTX skipped" lines logged
+    bool tx_no_payload_reported_     = false;  ///< "Nothing can be transmitted"
+    bool tx_encode_fail_reported_    = false;  ///< encoder refused a frame
+    bool tx_geometry_reported_       = false;  ///< built burst != receiver geometry
+    bool pls_hier_mismatch_reported_ = false;  ///< PLS modulation != hierarchy's
+    // BICM iterative-demap orchestrator. Borrows rx_mapper_, rx_interleaver_
+    // and the inner decoder; rebuilt with the receive chain.
     std::unique_ptr<BICMDecoder>      bicm_decoder_;
+    bool bicm_inner_is_orb_ = false;
     bool bicm_orbgrand_note_shown_ = false;  ///< one-shot #53 note guard
+    // The engine's own Opus codec for the no-stream path.
     std::unique_ptr<OpusAudioEncoder> opus_enc_;
     std::unique_ptr<OpusAudioDecoder> opus_dec_;
 
-    // ---- M/S hierarchical mode: parallel "Side" codec + LDPC chain ----
-    // Used when hier_mapper_ is enabled AND the constellation has a symmetric
-    // HP/LP bit split (hp_bps == lp_bps). The Side stream rides the LP layer
-    // of the constellation while Mid rides HP, giving stereo over hierarchical
-    // modulation with proper unequal error protection.
-    std::unique_ptr<OpusAudioEncoder> side_enc_;
-    std::unique_ptr<OpusAudioDecoder> side_dec_;
-    std::unique_ptr<LDPCEncoder>      side_ldpc_enc_;
-    std::unique_ptr<LDPCDecoder>      side_ldpc_dec_;
-    std::unique_ptr<BitInterleaver>   side_interleaver_;
+    // ---- M/S hierarchical mode ----
+    // Active when the hierarchical mapper is enabled with a symmetric HP/LP
+    // bit split (hp_bps == lp_bps): Mid rides the HP layer and Side the LP
+    // layer of the same constellation symbols, each its own codeword at the
+    // same rate (so both codewords have the same length).
     bool                              ms_mode_active_ = false;
+
+    // ---- Transmit spectrum tap ----
+    // The analyzer, its frequency axis, the centre-frequency markers and the
+    // FCC mask overlay all describe a REAL PASSBAND. The engine only has the
+    // DC-centred complex baseband, and Re{} of that is Hermitian, so every
+    // negative-frequency subcarrier folded onto its positive twin and a
+    // ±BW/2 signal was drawn as a single hump from DC to BW/2 — band-edge
+    // asymmetry and absolute placement both invisible. This upconverter is a
+    // display twin of the one inside SoundcardModem (same centre frequency,
+    // the TX converter filter the real-IF modem uses), run at the OFDM rate
+    // the analyzer runs at, so the trace is the spectrum that goes on air.
+    // The same passband drives the TX level meter, which therefore reads
+    // true dBFS at the soundcard.
+    std::unique_ptr<IQUpconverter>      spectrum_upconv_;
+    std::vector<float>                  spectrum_scratch_;
 
     // ---- Phase 5 DSP components ----
     std::unique_ptr<PAPRReducer>        papr_;
@@ -303,66 +559,173 @@ private:
     bool     preamble_received_ = false;
     uint32_t preamble_interval_ = 50;  ///< Frames between preambles
     // Re-acquisition state. had_sync_ latches once we've ever decoded a good
-    // frame; consec_bad_ticks_ counts consecutive ticks where codewords were
-    // processed but none CRC-passed. After RESYNC_FAIL_TICKS of sustained
-    // failure we drop the preamble latch and re-acquire — realigning to the
-    // next retransmitted preamble via the synchronizer's correlation, so a
-    // gross sample slip (HW-audio dropout) no longer offsets the FFT window
-    // permanently. (The initial-acquisition path is unaffected: re-correlation
-    // is gated on had_sync_.)
+    // frame (diagnostic); consec_bad_ticks_ counts consecutive ticks where
+    // codewords were processed but none was accepted. After
+    // RESYNC_FAIL_TICKS of sustained failure — including right after an
+    // acquisition that never produced a good frame — the preamble latch is
+    // dropped and the receiver re-acquires on the next preamble.
     bool     had_sync_         = false;
     int      consec_bad_ticks_ = 0;
     static constexpr int RESYNC_FAIL_TICKS = 40;  ///< ~0.4 s before re-acquire
 
     // ---- RX accumulation ----
     ComplexBuf rx_accum_;              ///< Accumulated RX baseband samples
-    size_t     rx_sym_len_ = 0;       ///< OFDM symbol length (FFT + CP)
-    size_t     rx_codeword_bits_ = 0; ///< Bits per LDPC codeword
+    ComplexBuf rx_hist_;               ///< Last consumed samples (timing retard)
+    size_t     rx_pending_advance_ = 0;///< Samples still to drop for a timing advance
+    size_t     acq_scan_from_ = 0;     ///< First lag the acquisition matched filter
+                                       ///< has not scanned yet (index into rx_accum_)
+    size_t     rx_sym_len_ = 0;        ///< OFDM symbol length (FFT + CP)
+    size_t     rx_n_cw_ = 0;           ///< RX LDPC codeword bits
+    size_t     rx_k_bytes_ = 0;        ///< RX LDPC info buffer size, ceil(k/8)
+    size_t     rx_payload_bytes_ = 0;  ///< RX LDPC payload capacity, floor(k/8)
+    RSOuterPlan rx_rs_;                ///< RX outer code (Mid / single codeword)
+    bool       rx_frame_had_preamble_ = false; ///< the frame being decoded had one
 
     // ---- Sample-rate-offset (SFO) correction ----
-    // Closes the SRO loop: the OFDM demod's pilot-slope estimate
-    // (clockPpm()) drives this arbitrary-ratio resampler so two drifting
-    // soundcard clocks stay symbol-aligned over long transmissions. Active
-    // only when AFC is on (same gate as the SRO estimator). PI loop gains
-    // validated in sfo_test.cpp.
+    // Closes the SRO loop: the OFDM demod's pilot-slope window POSITION error
+    // (windowOffsetSamples()) drives this arbitrary-ratio resampler through
+    // SFOResampler::trackWindow(), so two drifting soundcard clocks stay
+    // symbol-aligned over long transmissions. Active only when AFC is on;
+    // the fine-timing slips then only act beyond a deadband.
     SFOResampler sfo_resampler_;
     bool         sfo_active_ = false;
-    static constexpr float SFO_KP = -6.0f;
-    static constexpr float SFO_KI = -0.5f;
+
+    // ---- Radio duplex device health ----
+    HWAudioConfig hw_cfg_;             ///< how hw_audio_ was opened (reopen)
+    bool     radio_lost_reported_ = false;  ///< "device stopped" said this episode
+    /// Drain watchdog: the playback device is the only thing that empties
+    /// the TX ring, so a device that stops consuming (a USB interface
+    /// unplugged without a stop notification, a wedged driver) leaves the
+    /// queue at its lead and the pacing emits nothing — no short write, no
+    /// error. The ring level at the end of each tick is compared with the
+    /// next tick's; no consumption for TX_STALL_SECONDS while a frame is
+    /// queued is reported (EngineStatus::radio_audio_state = 3).
+    bool     tx_drain_seen_     = false;
+    bool     tx_stall_reported_ = false;
+    size_t   tx_ring_level_     = 0;
+    std::chrono::steady_clock::time_point tx_last_drain_{};
+    static constexpr double TX_STALL_SECONDS = 1.0;
+
+    // ---- Transmit pacing (device-clocked) ----
+    std::chrono::steady_clock::time_point pace_last_{};
+    bool     pace_started_      = false;
+    double   tx_credit_samples_ = 0.0;  ///< loopback virtual-clock credit (OFDM rate)
+    size_t   tx_lead_samples_   = 0;    ///< bounded device-queue lead (TX rate)
+    uint64_t tx_short_writes_   = 0;    ///< transmit() calls that could not take a burst
+    /// Frames one tick may emit. A tick that has fallen behind catches up over
+    /// several ticks instead of dumping an unbounded burst into the ring.
+    static constexpr size_t MAX_FRAMES_PER_TICK = 4;
+    /// Longest lead the device queue is allowed to build before the next
+    /// frame waits, in seconds. Deep enough to ride out a late tick, shallow
+    /// enough that key-up latency and a modcod change are not stuck behind
+    /// seconds of queued audio. The queue can exceed it by at most one frame.
+    static constexpr double TX_LEAD_SECONDS = 0.10;
+    /// Audio clock of each synthetic source: fraction of a sample carried
+    /// from one frame to the next, so the source runs at exactly its rate.
+    std::array<double, MAX_STREAMS> pump_frac_{};
+    /// Audio FIFO for the no-stream tone path.
+    std::vector<float> legacy_pcm_;
+    double   legacy_pump_frac_ = 0.0;
+    double   legacy_lost_frac_ = 0.0;  ///< RX: lost audio not yet concealed (Opus frames)
+    uint64_t legacy_dropped_packets_ = 0;
+    /// (fec, mod) pairs the current Opus allocation was sized for.
+    std::vector<std::pair<FECRate, Modulation>> alloc_modcods_;
+
+    // ---- Windowed frame-error rates ----
+    // The sync FSM's Locked/Tracking gate and the FER alarm both want a
+    // RECENT quality measure. Fed the session-lifetime ratio they latched:
+    // after an outage a perfectly restored link could not clear the FSM's
+    // 0.1 gate until roughly nine times as many good frames accumulated, so
+    // the FSM oscillated Locked<->Lost and the alarm stayed lit for hours.
+    // Two windows, both restarted at every acquisition:
+    //   - FER_DISPLAY_WINDOW frames for the displayed FER and the alarm, long
+    //     enough to resolve a few per cent;
+    //   - FER_SYNC_WINDOW frames for the FSM gate, short so a link that
+    //     recovers WITHOUT re-acquiring (a fade the lock rode through) clears
+    //     the gate in that many good frames instead of a hundred: measured in
+    //     loopback, the 128-frame window alone left the FSM flapping
+    //     Locked<->Lost for the whole restored stretch.
+    // The cumulative counters remain in frames_ok / frames_bad.
+    static constexpr size_t FER_DISPLAY_WINDOW = 128;
+    static constexpr size_t FER_SYNC_WINDOW    = 16;
+    FrameErrorWindow fer_display_{FER_DISPLAY_WINDOW};
+    FrameErrorWindow fer_sync_{FER_SYNC_WINDOW};
+    /// Longest the decoded-audio monitor may run behind, in samples: two
+    /// frame periods plus 150 ms (see drainPlayback). Updated per frame.
+    size_t monitor_backlog_limit_ = 12000;
+
+    // ---- AGC lock ----
+    bool agc_lock_state_ = false;
+
+    // ---- Loopback channel model ----
+    std::mt19937 awgn_rng_{0x9E3779B9u};
+
+    // ---- Demap scratch (engine thread only) ----
+    ComplexBuf         hier_one_sym_;
+    std::vector<float> bin_nv_;
+    std::vector<float> hier_llr_scratch_;
 
     // ---- Measurement ----
-    ModemStats live_stats_;
-    float      tone_phase_ = 0.f;     ///< Test tone oscillator state
+    ModemStats   live_stats_;
+    EngineStatus status_;               ///< published to AppState every tick
+    float        tone_phase_ = 0.f;     ///< Test tone oscillator state
+    uint64_t     last_capture_overruns_  = 0;
+    uint64_t     last_capture_overrun_events_ = 0;
+    uint64_t     last_playback_underruns_ = 0;
+    /// Capture overruns not yet reported to the user: the notice is
+    /// throttled to one per OVERRUN_NOTICE_INTERVAL_S and carries the totals
+    /// since the previous one.
+    uint64_t     overrun_unreported_samples_ = 0;
+    uint64_t     overrun_unreported_events_  = 0;
+    uint64_t     overrun_unreported_resyncs_ = 0;
+    bool         overrun_noticed_ = false;
+    std::chrono::steady_clock::time_point last_overrun_notice_{};
+    static constexpr double OVERRUN_NOTICE_INTERVAL_S = 5.0;
 
-    // ---- Derived sizes ----
-    size_t k_bytes_ = 0;  ///< LDPC info bytes
+    // ---- Derived sizes (TX) ----
+    /// LDPC info BUFFER size, ceil(k/8). This is how many bytes the encoder
+    /// reads and the decoder writes — never a capacity: when k is not a
+    /// multiple of 8 the last byte is only partly systematic, so its top bits
+    /// are not carried by the code.
+    size_t k_bytes_ = 0;
+    /// LDPC payload CAPACITY, floor(k/8) — the only byte count a frame may be
+    /// built from. Five of the shipped Short rates (1/4, 2/5, 3/5, 3/4, 9/10)
+    /// have k % 8 != 0, where this is one byte less than k_bytes_.
+    size_t payload_bytes_ = 0;
     size_t n_bytes_ = 0;  ///< LDPC codeword bytes
     size_t n_cw_    = 0;  ///< LDPC codeword bits
-    size_t frame_capacity_ = 0; ///< Frame payload capacity (after RS overhead)
+    RSOuterPlan tx_rs_;   ///< TX outer code over payload_bytes_
+    size_t frame_capacity_ = 0; ///< Frame payload capacity (after RS and header)
 
-    // Reed-Solomon outer code. When `modem_p_.enable_rs_outer` is set,
-    // the engine wraps the LDPC info block: payload occupies
-    // (k_bytes - 16) bytes, the last 16 bytes are RS parity. On RX, the
-    // LDPC-decoded info bytes go through `rs_.decode()` before being
-    // handed to the FrameParser. RS corrects up to 8 byte errors per
-    // block — useful for the residual-error region of the LDPC waterfall.
+    // Reed-Solomon outer code. When `modem_p_.enable_rs_outer` is set, the
+    // engine wraps the LDPC payload in planRSOuter()'s layout: one RS
+    // codeword up to 255 payload bytes, two interleaved ones at 8/9 and
+    // 9/10. On RX the payload goes through rsOuterDecode() before the
+    // FrameParser.
     ReedSolomon rs_;
 
     // ---- Audio playback ----
-    // Per-stream playback rings, indexed by output channel:
-    //   ring i              = stream i's LEFT channel (mono streams use
-    //                          this as their only channel)
-    //   ring i + MAX_STREAMS = stream i's RIGHT channel (stereo streams
-    //                          only; idle for mono)
-    // The audio_monitor_ device's multi-channel callback reads ring k
-    // for output channel k. When the OS device has fewer channels than
-    // PLAYBACK_RING_COUNT, the callback wraps via modulo (so a stereo
-    // physical device gets L↔R alternation across the streams). When no
-    // streams are enabled, ring 0 carries the legacy single-stream
-    // fallback path.
-    static constexpr size_t PLAYBACK_RING_COUNT = 2 * MAX_STREAMS;  // 16
+    // Two rings, one per physical output channel: ring 0 = LEFT, ring 1 =
+    // RIGHT. Every enabled stream is mixed into them by the engine's drain
+    // stage — mono streams centred (equal in both), M/S stereo streams as
+    // L = Mid + Side and R = Mid − Side. On a one-channel device the mix is
+    // folded to (L + R) / 2 on ring 0.
+    //
+    // The previous layout gave each stream its own output channel (ring i =
+    // stream i left, ring i+8 = stream i right) and opened the monitor with
+    // 16 channels. That only routes correctly on a device that really has 16
+    // channels: on an ordinary stereo device miniaudio accepts the 16-channel
+    // client format, converts internally, and the surplus channels land on
+    // non-spatial AUX positions whose downmix weight is zero — so every
+    // stream's RIGHT channel (and every mono stream above index 1) was
+    // silently discarded, taking the whole M/S stereo image with it.
+    static constexpr size_t PLAYBACK_CH_LEFT  = 0;
+    static constexpr size_t PLAYBACK_CH_RIGHT = 1;
+    static constexpr size_t PLAYBACK_RING_COUNT = 2;
     std::array<std::unique_ptr<RingBuffer>, PLAYBACK_RING_COUNT> playback_rings_;
     static constexpr size_t PLAYBACK_RING_SIZE = 48000; ///< ~1s at 48kHz
+    // Per-channel mix scratch for the drain stage (engine thread only).
+    std::vector<float> mix_left_, mix_right_;
 
     // Per-stream Side reconstructors. Used in the drain stage to
     // synthesize Side from Mid when LP decode fails (graceful
@@ -370,8 +733,6 @@ private:
     // LP confidence. One per stream so each stereo stream maintains
     // independent all-pass-cascade state.
     std::array<std::unique_ptr<SideReconstructor>, MAX_STREAMS> side_recons_;
-
-    // mic_captures_ replaces the old single mic_capture_ring_ — see above.
 
     // Per-stream file playback state (one looping WAV reader per stream
     // whose source is set to File). Loaded lazily in syncConfig and torn
@@ -394,17 +755,13 @@ private:
     };
     std::array<std::unique_ptr<WavRecorder>, MAX_STREAMS> stream_recorders_{};
 
-    // ---- VCM per-slot FEC tracking ----
-    Modulation tx_vcm_last_mod_ = Modulation::QPSK;  ///< Last slot modulation
-    FECRate    tx_vcm_last_fec_ = FECRate::Rate_1_2;  ///< Last slot FEC rate
-
     // ---- RX PLS auto-detect state ----
     bool       pls_received_ = false;   ///< PLS decoded at least once (acquired)
-    // RX consumes one PLS OFDM symbol per data codeword (TX transmits a PLS
-    // symbol every frame) and one preamble every preamble_interval-th frame —
-    // this counter tracks which frame we're on since (re)acquisition so the
-    // periodic preamble is skipped at the right cadence. Reset to 0 whenever a
-    // preamble is (re)acquired.
+    // RX consumes one PLS block per data codeword (TX transmits one every
+    // frame) and one preamble every preamble_interval-th frame — this
+    // counter tracks which frame we're on since (re)acquisition so the
+    // periodic preamble is skipped at the right cadence. Reset to 0 whenever
+    // a preamble is (re)acquired.
     size_t     rx_frame_count_ = 0;
     size_t     pls_samples_needed_ = 0; ///< Samples for the PLS block (>=1 OFDM symbol)
     /// This frame's preamble+PLS were consumed but its codeword (possibly
@@ -412,13 +769,18 @@ private:
     /// the codeword slice next tick instead of re-stripping preamble/PLS.
     bool       rx_pls_pending_ = false;
 
-    // ---- Symbol-timing tracking (CP early/late gate, OFDMSynchronizer) ----
-    // Once per codeword the demod runs trackTiming() on the next symbol and
-    // applies its -1/0/+1 nudge to the FFT-window position, holding alignment
-    // against soundcard sample-clock drift over a long burst. DEFAULT ON: the
-    // loop is a ±1-sample, slow-accumulator gate (gain 0.05) so on a drift-free
-    // stream it returns 0 and is a no-op; the integration suite confirms no
-    // regression. Disable-able for diagnostics / A-B.
+    // ---- Symbol-timing tracking (pilot-slope fine-timing loop) ----
+    // Once per codeword the engine takes the demodulator's queued integer
+    // window correction and moves its read pointer by it, holding the FFT
+    // window at the middle of the cyclic prefix against soundcard sample-clock
+    // drift. This replaces the CP early/late gate the engine used to run:
+    // measured side by side over 200 codewords at FFT 256 / CP 1/8, the CP
+    // gate parks the window at ~0 samples of margin (EVM -13 to -16 dB at
+    // ±150 ppm) while the pilot-slope loop holds 16.0 ± 0.25 samples and gives
+    // -24.3 dB at ±150 ppm and -133 dB at 0 ppm. On a drift-free stream the
+    // correction settles to 0. With AFC the SFO resampler's loop holds the
+    // window instead and the slips act only beyond a deadband of a quarter
+    // CP (see initDSP). Disable-able for diagnostics / A-B.
     bool       timing_track_enabled_ = true;
 
     // ---- Sync FSM (Searching → Acquiring → Locked → Tracking → Lost) ----
@@ -426,6 +788,7 @@ private:
 
     // ---- AMC selector (drives ModCod adaptation from measured SNR) ----
     AMCSelector amc_;
+    bool        amc_hier_note_shown_ = false;
 
     // ---- Multi-stream coordinator (per-stream Opus enc/dec + ring buffers) ----
     MultiStreamCoordinator streams_;
@@ -440,6 +803,15 @@ private:
     std::array<float, AGC_WINDOW> agc_history_{};
     size_t                        agc_history_pos_ = 0;
     size_t                        agc_history_filled_ = 0;  ///< valid entries so far
+    /// The last RX tick's input came from an IQ file, not the modem: the
+    /// modem's AGC is not in that path, so its readouts are withheld.
+    bool                          rx_from_file_ = false;
+    /// AGC gain for AppState::agc_gain_db: the modem's, or NaN while an IQ
+    /// file replaces the input.
+    float agcDisplayDb() const {
+        if (rx_from_file_) return std::numeric_limits<float>::quiet_NaN();
+        return modem_ ? modem_->agcGainDB() : 0.f;
+    }
 
     // ---- IQ record / playback ----
     IQRecorder         iq_recorder_;
@@ -471,6 +843,7 @@ private:
     // pattern). Throttling these to ~20 Hz keeps the visualization useful
     // while the GUI thread stays responsive.
     int diag_tick_counter_ = 0;
+    int spectrum_pushed_tick_ = -1;   ///< tick the last spectrum push happened in
 
     // ---- HW-audio auto-recovery ----
     // Periodically re-init the always-on monitor / mic-capture devices if

@@ -24,10 +24,14 @@ ahead of HD Radio is a modern stack, and by how much?*
 
 ## Method (what's measured vs. cited)
 
-- **Required Es/N0 per modcod** — the modem's `computeThreshold`, now **measurement-validated**:
-  `benchmark_waterfall` sweeps the full ladder over AWGN, and every rung agrees with the model
-  to ~1 dB (modeled / measured closing SNR: QPSK½ 2.2/2.2, QPSK¾ 5.2/5.2, 16-QAM½ 7.0/8.0,
-  16-QAM¾ 11.0/11.0, 64-QAM⅔ 14.4/14.4, 64-QAM⅚ 17.8/17.8, 256-QAM¾ 21.0/21.0). On the
+- **Required Es/N0 per modcod** — the modem's `computeThreshold`: the Es/N0 at which a
+  Short-block codeword decodes at frame error rate 1e-2 on AWGN, modelled as the
+  constellation's BICM capacity limit plus a finite-length decoder loss fitted to the measured
+  waterfall. `benchmark_waterfall --awgn-gate` (a ctest suite) re-measures the ladder on every
+  build and holds each rung within [-1, +2] dB of the model; current modeled / measured closing
+  Es/N0 (0.5 dB grid): BPSK½ 0.3/0.8, QPSK½ 3.3/3.3, QPSK¾ 5.6/5.6, 16-QAM½ 8.4/8.9,
+  16-QAM¾ 11.6/11.6, 64-QAM⅔ 15.9/15.9, 64-QAM⅚ 18.7/18.7, 256-QAM¾ 22.7/22.2 dB. Es/N0 is the
+  data-carrier symbol energy over the in-band noise density at the demodulator input. On the
   Watterson-HF fading channel the high-order modcods are deep-fade-limited and close much later
   (or not within +8 dB) — physically expected, and a reminder that the SNR column is the AWGN
   best case.
@@ -42,16 +46,16 @@ ahead of HD Radio is a modern stack, and by how much?*
 
 | modcod      | required Es/N0 | net bits/Hz | **SCA, 36 kHz** | **IBOC-footprint, 140 kHz** |
 |-------------|---------------:|------------:|----------------:|----------------------------:|
-| BPSK   1/2  |   −1.6 dB |  0.31 |   11.1 kbps |    43.1 kbps |
-| QPSK   1/2  |    2.2 dB |  0.62 |   22.2 kbps |    86.2 kbps |
-| QPSK   3/4  |    5.2 dB |  0.97 |   34.8 kbps |   135.2 kbps |
-| 16-QAM 1/2  |    7.0 dB |  1.23 |   44.3 kbps |   172.5 kbps |
-| 16-QAM 3/4  |   11.0 dB |  1.93 |   69.5 kbps |   270.3 kbps |
-| 64-QAM 2/3  |   14.4 dB |  2.55 |   91.7 kbps |   356.5 kbps |
-| 64-QAM 5/6  |   17.8 dB |  3.25 |  116.8 kbps |   454.4 kbps |
-| 256QAM 3/4  |   21.0 dB |  3.86 |  139.0 kbps |   540.6 kbps |
+| BPSK   1/2  |    0.3 dB |  0.31 |   11.0 kbps |    42.9 kbps |
+| QPSK   1/2  |    3.3 dB |  0.61 |   22.1 kbps |    85.8 kbps |
+| QPSK   3/4  |    5.6 dB |  0.96 |   34.6 kbps |   134.5 kbps |
+| 16-QAM 1/2  |    8.4 dB |  1.23 |   44.1 kbps |   171.6 kbps |
+| 16-QAM 3/4  |   11.6 dB |  1.92 |   69.1 kbps |   268.9 kbps |
+| 64-QAM 2/3  |   15.9 dB |  2.53 |   91.2 kbps |   354.8 kbps |
+| 64-QAM 5/6  |   18.7 dB |  3.23 |  116.3 kbps |   452.1 kbps |
+| 256QAM 3/4  |   22.7 dB |  3.84 |  138.3 kbps |   537.8 kbps |
 
-The adaptivity is the whole point: one waveform spans **0.31 → 3.86 bits/Hz**, picking the
+The adaptivity is the whole point: one waveform spans **0.31 → 3.84 bits/Hz**, picking the
 densest modcod the channel will carry and degrading gracefully — never a cliff.
 
 ## Scenario B — alongside analog FM, in 36 kHz of SCA
@@ -67,7 +71,7 @@ Even that floor is a decisive win over what shares this space today:
   with FEC and graceful loss recovery in the same slot.
 - **HD2/HD3 multicast**: HDC at ~24–48 kbps — exactly where it turns swishy and underwater.
   Groundwave runs **Opus stereo at 44–92 kbps**, which is cleanly better at equal-or-lower rate,
-  **and DRED rides through dropouts instead of muting**.
+  **and, with a DRED-enabled libopus, rides through dropouts instead of muting**.
 
 …all of it riding alongside the analog signal, costing only a sliver of modulation budget,
 and **royalty-free**.
@@ -93,7 +97,7 @@ the bitrate** — your choice, per-second, automatically.
 | Codec | HDC (proprietary, HE-AAC-derived) | **Opus 1.5** (open, royalty-free) |
 | HD1 / primary | ~96 kbps | transparent-class at 96–128 kbps using only QPSK/16-QAM |
 | Multicast / low rate | ~24–48 kbps, audible SBR artifacts | Opus at 32–64 kbps, markedly cleaner |
-| Loss behaviour | blend-to-analog (hybrid) / dropout | **DRED** neural recovery (~up to 1 s) |
+| Loss behaviour | blend-to-analog (hybrid) / dropout | Opus concealment; **DRED** neural recovery (up to ~1 s) with a DRED-enabled libopus |
 
 At every bitrate that matters, Opus meets or beats HDC — and pays no license.
 
@@ -101,8 +105,8 @@ At every bitrate that matters, Opus meets or beats HDC — and pays no license.
 
 | Axis | HD Radio (hybrid IBOC) | Groundwave | Verdict |
 |---|---|---|---|
-| **Spectral use** | fixed ~0.7–1.1 net bits/Hz | adaptive 0.31–3.86 bits/Hz | Groundwave: more reach at iso-rate, 2–5× rate when SNR allows |
-| **FEC / coding** | convolutional (2002-era) | QC-LDPC + RS + ORBGRAND/BICM-ID | Groundwave: ~2 dB+ coding gain |
+| **Spectral use** | fixed ~0.7–1.1 net bits/Hz | adaptive 0.31–3.84 bits/Hz | Groundwave: more reach at iso-rate, 2–5× rate when SNR allows |
+| **FEC / coding** | convolutional (2002-era) | QC-LDPC + RS, layered min-sum BP by default (ORBGRAND / BICM-ID opt-in) | Groundwave: ~2 dB+ coding gain |
 | **Audio** | HDC, licensed | Opus 1.5 + DRED, open | Groundwave, clearly |
 | **Adaptation** | fixed service modes | AMC / VCM / hierarchical UEP | Groundwave: graceful, no cliff |
 | **Licensing** | Xperi royalties (broadcaster + receiver) | royalty-free top to bottom | Groundwave — the whole reason it exists |

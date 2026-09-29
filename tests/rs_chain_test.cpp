@@ -3,25 +3,36 @@
  * @brief Reed-Solomon outer-code integrity over the full chain + VCM per-slot
  *        FEC coverage. (#24 / #25 part — the RS-capacity + VCM-rebuild guard.)
  *
- * The live engine (gui/audio_engine.cpp) wraps the LDPC info block in a
- * Reed-Solomon(+16 parity) outer code so the rare residual byte errors that
- * survive the LDPC waterfall are mopped up before the frame is handed to the
- * CRC. The capacity arithmetic that decides whether RS is active
- *   (k_bytes <= 255 && k_bytes > PARITY_BYTES + 1, data = k_bytes - 16)
- * is mirrored in three places in audio_engine.cpp (TX wrap, RX unwrap, and
- * rebuildFEC capacity math). This test exercises that exact arithmetic at the
- * DSP level so a future regression there is caught without driving the Qt
- * AudioEngine.
+ * The live engine (gui/audio_engine.cpp) wraps the LDPC payload in a
+ * Reed-Solomon(+16 parity per codeword) outer code so the rare residual byte
+ * errors that survive the LDPC waterfall are mopped up before the frame is
+ * handed to the CRC. The layout — ceil(payload / 255) byte-interleaved
+ * codewords over the LDPC payload, data = payload - 16 x codewords — lives in
+ * one place, planRSOuter / rsOuterEncode / rsOuterDecode (reed_solomon.hpp),
+ * which the engine's TX wrap, RX unwrap and capacity math all call. This test
+ * drives those same helpers at the DSP level, so it no longer mirrors the
+ * engine's arithmetic by hand and a regression there is caught without
+ * driving the Qt AudioEngine.
+ *
+ * The capacity is LDPCEncoder::payloadBytes() = floor(k/8), NOT infoBytes()
+ * = ceil(k/8). On the Short rates whose k is not a multiple of 8 the last
+ * info byte is only partly systematic, so an RS block sized from infoBytes()
+ * ends with a parity byte the inner code cannot carry — a permanent extra
+ * byte error that spends one of RS's eight correction symbols before the
+ * channel does anything. Test 4 sweeps every rate and both block sizes to
+ * hold that line.
  *
  * Tests:
  *   1. Full chain WITH RS:  info -> RS encode -> LDPC encode -> OFDM mod ->
  *      demod -> LDPC decode -> RS decode -> bit-exact on a clean channel.
  *   2. RS capacity:  injecting up to 8 byte-errors POST-LDPC is corrected by
  *      RS; 9+ errors are flagged uncorrectable (return -1), never silently
- *      "corrected" into garbage.
+ *      "corrected" into garbage. The errors are injected into the buffer the
+ *      channel produced, with no clean-block substitution.
  *   3. VCM per-slot:  a small superframe (QPSK 1/2 x2 + QAM64 3/4 x2). Each
  *      slot's codeword, built with THAT slot's modcod, decodes with zero bit
  *      errors — catches per-slot FEC rebuild / capacity mismatches.
+ *   4. Payload-capacity contract over every FECRate x both block sizes.
  *
  * Run with:  ./rs_chain_test
  * Exits non-zero if any assertion fails.
@@ -59,11 +70,6 @@ inline bool getBit(const uint8_t* d, size_t i) {
     return (d[i >> 3] >> (7 - (i & 7))) & 1;
 }
 
-// Mirror of audio_engine.cpp's RS-active predicate.
-bool rsActive(size_t k_bytes) {
-    return k_bytes <= ReedSolomon::MAX_BLOCK &&
-           k_bytes > ReedSolomon::PARITY_BYTES + 1;
-}
 
 // =========================================================================
 // Full TX->RX cycle WITH the Reed-Solomon outer code wrapped around the LDPC
@@ -95,13 +101,21 @@ RSCycleResult runRSCycle(Modulation mod, FECRate fec, uint16_t fft,
     OFDMDemodulator rx_demod(ofdm);
     ReedSolomon rs;
 
-    const size_t k_bytes = ldpc_enc.infoBytes();
+    // The RS block must live entirely inside the bits LDPC actually carries.
+    // payloadBytes() = floor(k/8) is that capacity; infoBytes() = ceil(k/8)
+    // is only the buffer size. On the five Short rates where k is not a
+    // multiple of 8 (1/4, 2/5, 3/5, 3/4, 9/10) the two differ by one byte,
+    // and putting the last RS parity byte in that byte permanently spends
+    // one of RS's eight correction symbols on a tail the inner code cannot
+    // deliver. Sizing the RS block from payloadBytes() is the fix.
+    const size_t payload_bytes = ldpc_enc.payloadBytes();
+    const size_t k_bytes = ldpc_enc.infoBytes();   // LDPC buffer size only
     const size_t n_bytes = ldpc_enc.codewordBytes();
 
-    // ---- RS capacity arithmetic (mirrors audio_engine.cpp) ----
-    const bool rs_on = rsActive(k_bytes);
-    const size_t rs_data_len = rs_on ? (k_bytes - ReedSolomon::PARITY_BYTES)
-                                     : k_bytes;
+    // ---- Outer-code plan: the same helper the engine calls ----
+    const RSOuterPlan plan = planRSOuter(payload_bytes, /*enabled=*/true);
+    const bool rs_on = plan.active();
+    const size_t rs_data_len = plan.data_bytes;
     r.rs_was_used = rs_on;
 
     // ---- Build a frame that fits inside the RS data region ----
@@ -121,16 +135,12 @@ RSCycleResult runRSCycle(Modulation mod, FECRate fec, uint16_t fft,
     // Keep the clean reference of the RS data region for the final compare.
     std::vector<uint8_t> ref_data(frame_bytes.begin(), frame_bytes.end());
     if (rs_on) {
-        frame_bytes.resize(k_bytes, 0);
-        rs.encode(frame_bytes.data(), rs_data_len);
+        frame_bytes.resize(payload_bytes, 0);
+        if (!rsOuterEncode(rs, plan, frame_bytes.data())) return r;
     }
+    // Pad the RS codeword out to the LDPC info BUFFER. Bytes beyond
+    // payload_bytes are not carried by the code and are never read back.
     frame_bytes.resize(k_bytes, 0);
-    // The clean transmitted RS codeword (data | parity) — the byte-exact block
-    // a perfect LDPC decode recovers. Used as the injection base so the RS
-    // capacity test isn't perturbed by LDPC partial-final-byte overspill (when
-    // k is not a multiple of 8, the decoder's last info byte carries undefined
-    // low bits that the channel-recovered `decoded` buffer can't match).
-    std::vector<uint8_t> tx_rs_block(frame_bytes.begin(), frame_bytes.end());
 
     // ---- LDPC encode + interleave + OFDM modulate ----
     std::vector<uint8_t> codeword(n_bytes, 0);
@@ -175,20 +185,18 @@ RSCycleResult runRSCycle(Modulation mod, FECRate fec, uint16_t fft,
     inter.deinterleave(all_llrs.data(), deint.data());
 
     std::vector<uint8_t> decoded(k_bytes, 0);
-    ldpc_dec.decode(deint.data(), decoded.data());
+    // Frame acceptance is RS + CRC, never the decoder's own `converged` flag,
+    // so take the payload bytes unconditionally and let RS judge them.
+    ldpc_dec.decodePayload(deint.data(), decoded.data());
 
     // ---- Inject post-LDPC byte errors (simulating residual byte errors that
     //      survive the LDPC waterfall) into the RS codeword region ----
-    // When injecting, start from the clean transmitted RS block (a perfect
-    // LDPC recovery) so EXACTLY `inject_byte_errors` byte errors are present —
-    // this is the residual-byte-error regime RS exists to mop up, and it
-    // isolates the RS-capacity property from LDPC last-byte overspill. When
-    // NOT injecting (inject_byte_errors == 0) we use the genuine
-    // channel-recovered `decoded` buffer, so Test 1 still validates the real
-    // end-to-end LDPC -> RS round-trip.
+    // The errors go into the buffer the CHANNEL produced — no clean-block
+    // substitution. Because the RS codeword now sits inside payloadBytes(),
+    // a perfect LDPC decode already reproduces it exactly, so injecting n
+    // errors here really does leave exactly n byte errors for RS to correct.
     if (inject_byte_errors > 0 && rs_on) {
-        std::memcpy(decoded.data(), tx_rs_block.data(), k_bytes);
-        size_t total = k_bytes;  // data + parity
+        size_t total = payload_bytes;  // data + parity
         std::vector<size_t> positions;
         std::uniform_int_distribution<size_t> pd(0, total - 1);
         while (static_cast<int>(positions.size()) < inject_byte_errors) {
@@ -203,22 +211,17 @@ RSCycleResult runRSCycle(Modulation mod, FECRate fec, uint16_t fft,
         }
     }
 
-    // ---- RX RS unwrap (mirrors audio_engine.cpp) ----
+    // ---- RX outer-code unwrap (the engine's helper) ----
     std::vector<uint8_t> data_out;
     if (rs_on) {
-        std::vector<uint8_t> rs_block(k_bytes, 0);
+        std::vector<uint8_t> rs_block(payload_bytes, 0);
         std::memcpy(rs_block.data(), decoded.data(),
-                    std::min(decoded.size(), k_bytes));
-        int n_corrected = rs.decode(rs_block.data(), rs_data_len);
-        r.rs_corrected = n_corrected;
-        if (n_corrected >= 0) {
-            data_out.assign(rs_block.begin(),
-                            rs_block.begin() + static_cast<ptrdiff_t>(rs_data_len));
-        } else {
-            // Uncorrectable — pass raw LDPC output through (as the engine does).
-            data_out.assign(decoded.begin(),
-                            decoded.begin() + static_cast<ptrdiff_t>(rs_data_len));
-        }
+                    std::min(decoded.size(), payload_bytes));
+        // Corrected where every codeword decoded; as received where one did
+        // not (the frame CRC then rejects it), exactly what the engine does.
+        r.rs_corrected = rsOuterDecode(rs, plan, rs_block.data());
+        data_out.assign(rs_block.begin(),
+                        rs_block.begin() + static_cast<ptrdiff_t>(rs_data_len));
     } else {
         data_out.assign(decoded.begin(),
                         decoded.begin() + static_cast<ptrdiff_t>(rs_data_len));
@@ -457,6 +460,146 @@ void test_vcm_per_slot() {
     (void)all_ok;
 }
 
+// =========================================================================
+// Test 4: payload-capacity contract over EVERY FECRate x both block sizes.
+//
+// Drives the byte-granular contract directly, with no OFDM in the way, and
+// through the same outer-code helpers the engine calls (planRSOuter,
+// rsOuterEncode, rsOuterDecode in reed_solomon.hpp):
+//   - the outer code spans payloadBytes() = floor(k/8), never infoBytes();
+//   - it is ACTIVE at every rate of both block sizes: a payload longer than
+//     one RS codeword (255 bytes) is split into ceil(payload / 255)
+//     byte-interleaved codewords — 2 at Short 8/9 (270 B) and 9/10 (303 B),
+//     and 2..5 at the Normal block. (It used to switch itself off there
+//     silently; this test printed those rates instead of
+//     failing on them.)
+//   - a clean LDPC decode reproduces the block exactly;
+//   - every codeword keeps its full 8-symbol correction budget: a burst of
+//     8 x codewords consecutive bytes (8 per codeword, by the interleave) is
+//     corrected, and 9 errors inside one codeword are reported (-1), never
+//     silently "corrected".
+// The "channel" is the transmitted codeword mapped to +/-8 LLRs, i.e. a
+// noiseless link — every residual error here is an arithmetic defect.
+// =========================================================================
+void test_payload_capacity_contract() {
+    std::printf("\n=== Test 4: payload capacity contract (all rates, "
+                "both block sizes) ===\n");
+    const FECRate rates[] = {
+        FECRate::Rate_1_4, FECRate::Rate_1_3, FECRate::Rate_2_5,
+        FECRate::Rate_1_2, FECRate::Rate_3_5, FECRate::Rate_2_3,
+        FECRate::Rate_3_4, FECRate::Rate_4_5, FECRate::Rate_5_6,
+        FECRate::Rate_8_9, FECRate::Rate_9_10,
+    };
+    const LDPCBlockSize blocks[] = { LDPCBlockSize::Short, LDPCBlockSize::Normal };
+
+    for (auto blk : blocks) {
+        const char* bname = (blk == LDPCBlockSize::Short) ? "Short " : "Normal";
+        int clean_ok = 0, cases = 0, plan_ok = 0, burst_ok = 0, over_ok = 0;
+        char detail[256] = {0};
+        auto note = [&](const char* what, FECRate rate, size_t payload,
+                        size_t cws, int v) {
+            if (detail[0] != '\0') return;
+            std::snprintf(detail, sizeof(detail),
+                          " first failure: %s at %s (payload %zu B, %zu "
+                          "codewords, value %d)", what, fecRateName(rate),
+                          payload, cws, v);
+        };
+        for (auto rate : rates) {
+            LDPCEncoder enc(rate, blk);
+            LDPCDecoder dec(rate, blk, 50);
+            ReedSolomon rs;
+            ++cases;
+
+            const size_t payload_bytes = enc.payloadBytes();
+            const size_t buf_bytes     = enc.infoBytes();
+            const RSOuterPlan plan     = planRSOuter(payload_bytes, true);
+            const size_t want_cw = (payload_bytes + ReedSolomon::MAX_BLOCK - 1) /
+                                   ReedSolomon::MAX_BLOCK;
+            const bool plan_good = plan.active() && plan.codewords == want_cw &&
+                                   plan.block_bytes == payload_bytes &&
+                                   plan.data_bytes == payload_bytes -
+                                       want_cw * ReedSolomon::PARITY_BYTES;
+            std::printf("      %-5s %s: payload %3zu B -> %zu RS codeword%s, "
+                        "%zu data B\n", fecRateName(rate), bname,
+                        payload_bytes, plan.codewords,
+                        plan.codewords == 1 ? " " : "s", plan.data_bytes);
+            if (plan_good) ++plan_ok;
+            else { note("plan", rate, payload_bytes, plan.codewords, 0); continue; }
+
+            std::mt19937 rng(0x125C0DEu ^ static_cast<uint32_t>(rate) ^
+                             (static_cast<uint32_t>(blk) << 16));
+            std::vector<uint8_t> block(buf_bytes, 0);
+            for (size_t i = 0; i < plan.data_bytes; ++i)
+                block[i] = static_cast<uint8_t>(rng() & 0xFF);
+            const std::vector<uint8_t> ref(block.begin(),
+                                           block.begin() +
+                                           static_cast<ptrdiff_t>(plan.data_bytes));
+            if (!rsOuterEncode(rs, plan, block.data())) {
+                note("encode", rate, payload_bytes, plan.codewords, 0);
+                continue;
+            }
+
+            std::vector<uint8_t> cw(enc.codewordBytes(), 0);
+            if (!enc.encode(block.data(), cw.data())) continue;
+
+            // Noiseless soft channel: bit 0 -> +8, bit 1 -> -8.
+            std::vector<float> llr(enc.codewordBits());
+            for (size_t i = 0; i < llr.size(); ++i)
+                llr[i] = getBit(cw.data(), i) ? -8.f : 8.f;
+            std::vector<uint8_t> got(buf_bytes, 0);
+            dec.decodePayload(llr.data(), got.data());
+
+            if (std::memcmp(got.data(), block.data(), payload_bytes) == 0) ++clean_ok;
+            else note("clean decode", rate, payload_bytes, plan.codewords, 0);
+
+            // Full budget: 8 errors in EVERY codeword. Consecutive bytes
+            // belong to consecutive codewords (byte p*m + j is byte p of
+            // codeword j), so a burst of 8*m bytes lands exactly 8 per word.
+            {
+                std::vector<uint8_t> hit(block.begin(),
+                                         block.begin() +
+                                         static_cast<ptrdiff_t>(payload_bytes));
+                const size_t burst = 8 * plan.codewords;
+                const size_t start = (payload_bytes > burst + 5) ? 5 : 0;
+                for (size_t e = 0; e < burst; ++e) hit[start + e] ^= 0xA5;
+                const int c = rsOuterDecode(rs, plan, hit.data());
+                const bool ok = c == static_cast<int>(burst) &&
+                                std::memcmp(hit.data(), ref.data(), plan.data_bytes) == 0;
+                if (ok) ++burst_ok;
+                else note("8-per-codeword burst", rate, payload_bytes, plan.codewords, c);
+            }
+            // Over budget in one codeword: 9 errors in codeword 0 only.
+            {
+                std::vector<uint8_t> hit(block.begin(),
+                                         block.begin() +
+                                         static_cast<ptrdiff_t>(payload_bytes));
+                for (size_t p = 0; p < 9; ++p) hit[p * plan.codewords] ^= 0x3C;
+                const int c = rsOuterDecode(rs, plan, hit.data());
+                if (c == -1) ++over_ok;
+                else note("9 errors in one codeword", rate, payload_bytes, plan.codewords, c);
+            }
+        }
+        char label[400];
+        std::snprintf(label, sizeof(label),
+                      "%s block: outer code active at %d/%d rates with "
+                      "ceil(payload/255) codewords%s", bname, plan_ok, cases,
+                      detail);
+        CHECK(cases > 0 && plan_ok == cases, label);
+        std::snprintf(label, sizeof(label),
+                      "%s block: %d/%d rates decode payloadBytes() exactly",
+                      bname, clean_ok, cases);
+        CHECK(clean_ok == cases, label);
+        std::snprintf(label, sizeof(label),
+                      "%s block: %d/%d rates correct 8 byte errors in every "
+                      "codeword", bname, burst_ok, cases);
+        CHECK(burst_ok == cases, label);
+        std::snprintf(label, sizeof(label),
+                      "%s block: %d/%d rates report 9 errors in one codeword "
+                      "as uncorrectable", bname, over_ok, cases);
+        CHECK(over_ok == cases, label);
+    }
+}
+
 } // anonymous
 
 int main() {
@@ -464,6 +607,7 @@ int main() {
     test_rs_chain_clean();
     test_rs_capacity();
     test_vcm_per_slot();
+    test_payload_capacity_contract();
     std::printf("\n=== Result: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

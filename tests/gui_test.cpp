@@ -31,6 +31,8 @@
 #include <vector>
 #include <string>
 #include <stdexcept>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <numeric>
@@ -408,44 +410,109 @@ static void test_alarm_thresholds() {
 // Test 10: AppState thread safety (mutex)
 // =========================================================================
 static void test_thread_safety() {
+    // T10a. The property to test is that a reader never observes a TORN
+    // ModemStats — half of one write and half of another. Checking that
+    // snr_db lands in a plausible range cannot see that: the writer only
+    // ever stores values inside the range, so the predicate holds for every
+    // torn copy, for a stale copy, and for a setStats() that does nothing.
+    //
+    // Instead the writer stores a SELF-CONSISTENT payload — three fields
+    // that are fixed functions of one counter — and the reader checks the
+    // relation. Any snapshot assembled from two different writes breaks it.
     gw::AppState st;
-    constexpr int N = 500;
-    bool error = false;
+    constexpr int N = 200000;
+    auto snrFor = [](uint64_t i) { return static_cast<float>(i % 40u); };
+    auto evmFor = [](uint64_t i) { return static_cast<float>((i * 7u) % 100u); };
+
+    std::atomic<bool> torn{false};
+    std::atomic<uint64_t> reads{0};
+    std::atomic<bool> writer_done{false};
+
+    // Seed the store with the i = 0 payload BEFORE the threads start. A
+    // default ModemStats is deliberately "no signal" (evm_percent 100), which
+    // is not a member of the payload family, so a reader that happened to
+    // run before the writer's first setStats() read it and flagged a torn
+    // snapshot that never existed (intermittent: 2 of 3 runs on one tree).
+    {
+        gw::ModemStats seed;
+        seed.frames_rx   = 0;
+        seed.snr_db      = snrFor(0);
+        seed.evm_percent = evmFor(0);
+        st.setStats(seed);
+    }
 
     std::thread writer([&]() {
         gw::ModemStats ms;
         for (int i = 0; i < N; ++i) {
-            ms.snr_db      = static_cast<float>(i % 40);
-            ms.frames_rx   = static_cast<uint64_t>(i);
-            ms.evm_percent = static_cast<float>(i % 100);
+            const uint64_t v = static_cast<uint64_t>(i);
+            ms.frames_rx   = v;
+            ms.snr_db      = snrFor(v);
+            ms.evm_percent = evmFor(v);
             st.setStats(ms);
         }
+        writer_done.store(true, std::memory_order_release);
     });
 
     std::thread reader([&]() {
-        for (int i = 0; i < N; ++i) {
-            gw::ModemStats ms = st.getStats();
-            // snr should always be in valid range
-            if (ms.snr_db < 0.f || ms.snr_db > 40.f) { error = true; break; }
+        while (!writer_done.load(std::memory_order_acquire)) {
+            const gw::ModemStats ms = st.getStats();
+            reads.fetch_add(1, std::memory_order_relaxed);
+            if (ms.snr_db != snrFor(ms.frames_rx) ||
+                ms.evm_percent != evmFor(ms.frames_rx)) {
+                torn.store(true, std::memory_order_relaxed);
+                return;
+            }
         }
     });
 
     writer.join();
     reader.join();
-    REQUIRE("T10a: no data race / stats always valid range", !error);
+    {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg),
+                      "T10a: %llu concurrent reads, none torn",
+                      static_cast<unsigned long long>(
+                          reads.load(std::memory_order_relaxed)));
+        REQUIRE(msg, !torn.load(std::memory_order_relaxed));
+    }
 
-    // Constellation push from simulated DSP thread
-    std::thread dsp([&]() {
-        gw::ComplexBuf buf(32);
-        for (int i = 0; i < 100; ++i) {
-            for (auto& s : buf)
-                s = gw::ComplexSample(0.5f, 0.5f);
-            st.pushConstellationSamples(buf);
-        }
-    });
-    dsp.join();
-    REQUIRE("T10b: constellation push thread-safe",
-            st.constellation.count() > 0);
+    // T10b. The old version joined its single producer before looking at
+    // the ring, so it exercised no concurrency at all and its predicate
+    // (count() > 0 after 3200 pushes into a 2048-entry ring) was
+    // unconditionally true. Run TWO producers, each pushing a distinct
+    // constant sample, and require every stored sample to be one of the two
+    // — an unsynchronised push can leave i from one producer next to q from
+    // the other, which is a value this test can see.
+    gw::AppState st2;
+    constexpr int PUSHES = 400;
+    constexpr size_t BUFLEN = 16;
+    auto pusher = [&](float v) {
+        gw::ComplexBuf buf(BUFLEN, gw::ComplexSample(v, v));
+        for (int i = 0; i < PUSHES; ++i) st2.pushConstellationSamples(buf);
+    };
+    std::thread dsp_a(pusher, 0.25f);
+    std::thread dsp_b(pusher, 0.75f);
+    dsp_a.join();
+    dsp_b.join();
+
+    const size_t total = 2 * PUSHES * BUFLEN;
+    const size_t expect = std::min(total, gw::CONSTELLATION_MAX);
+    bool mixed = false;
+    for (size_t i = 0; i < st2.constellation.count(); ++i) {
+        const float iv = st2.constellation.i_vals[i];
+        const float qv = st2.constellation.q_vals[i];
+        const bool a_ok = (iv == 0.25f && qv == 0.25f);
+        const bool b_ok = (iv == 0.75f && qv == 0.75f);
+        if (!a_ok && !b_ok) { mixed = true; break; }
+    }
+    {
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "T10b: two concurrent producers, %zu of %zu samples "
+                      "stored, none mixed",
+                      st2.constellation.count(), expect);
+        REQUIRE(msg, !mixed && st2.constellation.count() == expect);
+    }
 }
 
 // =========================================================================
@@ -823,15 +890,64 @@ static void test_papr_reduction() {
         freq[alloc.pilot_indices[i]] = alloc.pilot_values[i];
     }
 
+    // Keep a copy so the untouched-bin check below has a reference.
+    const gw::ComplexBuf before = freq;
+
     gw::FFTEngine fft(p.fft_size);
     auto stats = reducer.reduce(freq, fft);
 
-    // PAPR should be reduced (or at least not increased by more than 1 dB)
-    REQUIRE("papr_reduced", stats.papr_after_db <= stats.papr_before_db + 1.0f);
-    // Should have done some iterations
-    REQUIRE("papr_iterated", stats.iterations_used >= 0);
-    // Power increase should be modest
-    REQUIRE("papr_power_modest", stats.power_increase_db < 3.0f);
+    // A reducer that returns immediately satisfies every one of the three
+    // assertions this replaces: papr_after == papr_before passes
+    // "<= before + 1 dB", power_increase 0 passes "< 3 dB", and
+    // iterations_used >= 0 is a tautology on a counter that starts at 0 and
+    // only increments. The four below cannot be satisfied by a no-op.
+    char msg[192];
+
+    // 1. This symbol starts above the configured target, so the algorithm
+    //    has work to do and must actually reduce the peak. Measured on this
+    //    seed and allocation the tone-reservation loop takes 8.13 dB to
+    //    7.63 dB — 0.51 dB, spending all 10 iterations without reaching its
+    //    7 dB target. The gate is therefore 0.3 dB: small, but far outside
+    //    the 0.00 dB a disabled or no-op reducer produces.
+    std::snprintf(msg, sizeof(msg),
+                  "papr_actually_reduced (%.3f -> %.3f dB, target %.1f dB, "
+                  "%d iters, power +%.3f dB)",
+                  static_cast<double>(stats.papr_before_db),
+                  static_cast<double>(stats.papr_after_db),
+                  static_cast<double>(cfg.target_papr_db),
+                  stats.iterations_used,
+                  static_cast<double>(stats.power_increase_db));
+    REQUIRE(msg, stats.papr_before_db > cfg.target_papr_db &&
+                 stats.papr_after_db <= stats.papr_before_db - 0.3f);
+
+    // 2. The target was not met, so the loop must have spent iterations
+    //    trying rather than returning on the first check.
+    REQUIRE("papr_iterated (target unmet => iterations_used > 0)",
+            stats.iterations_used > 0);
+
+    // 3. Power increase stays modest — the correction is carried by the
+    //    reserved tones, not by inflating the whole symbol.
+    REQUIRE("papr_power_modest", stats.power_increase_db < 3.0f &&
+                                 stats.power_increase_db >= 0.f);
+
+    // 4. The correction lands ONLY on the reserved tones. Every data and
+    //    pilot bin must come back bit-identical: a reducer that leaked into
+    //    them would move the constellation the receiver decodes, which is
+    //    the failure mode reserved-tone PAPR reduction exists to avoid.
+    std::vector<bool> is_reserved(p.fft_size, false);
+    for (size_t idx : reducer.reservedIndices())
+        if (idx < is_reserved.size()) is_reserved[idx] = true;
+    size_t changed_payload = 0, changed_reserved = 0;
+    for (size_t k = 0; k < p.fft_size; ++k) {
+        if (freq[k] == before[k]) continue;
+        if (is_reserved[k]) ++changed_reserved;
+        else                ++changed_payload;
+    }
+    std::snprintf(msg, sizeof(msg),
+                  "papr_only_reserved_tones_change (%zu reserved bins moved, "
+                  "%zu data/pilot bins moved, %zu reserved)",
+                  changed_reserved, changed_payload, reducer.reservedCount());
+    REQUIRE(msg, changed_payload == 0 && changed_reserved > 0);
 }
 
 static void test_papr_disabled() {

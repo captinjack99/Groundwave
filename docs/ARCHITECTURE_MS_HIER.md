@@ -19,8 +19,9 @@ not affected by LP failures at all.
 This matches the canonical layered audio + UEP pattern from DVB-T2 /
 broadcast literature (Hong & Vetterli 2020+, on rotated-constellation
 UEP) and is the design that makes the "predictive Side reconstruction"
-feature (Item 1 in `INVENTION_DISCLOSURE.md`) operate on real per-stream
-audio rather than synthesized test tones.
+feature (`SideReconstructor`, `include/side_reconstructor.hpp`, covered by
+`tests/side_reconstructor_test.cpp`) operate on real per-stream audio rather
+than synthesized test tones.
 
 ## Signal flow (TX)
 
@@ -99,10 +100,11 @@ information density). Configurable per-stream via a new
 
 For mono streams: `B_mid_i = T_i`, no Side.
 
-The coordinator's existing `allocateBudget(total_bps)` proportionally
-splits the total channel bandwidth among enabled streams by `weight`.
-After that, each stream further splits its allocation into Mid and Side
-encoders by `β`.
+The coordinator's `allocateForFrame(frame_payload_bytes, frame_seconds)`
+turns the frame's payload capacity into per-stream bitrates: it takes off
+the per-packet headers of every packet a frame must carry, then splits the
+rest among enabled streams by `weight`. After that, each stream further
+splits its allocation into Mid and Side encoders by `β`.
 
 ## Frame format
 
@@ -131,9 +133,9 @@ The system has four discrete states:
 
 The "synthesized stereo" mode uses the cascaded-all-pass decorrelator in
 `SideReconstructor` to produce a plausible Side from the decoded Mid.
-This is the key invention claim (see `INVENTION_DISCLOSURE.md` §5.A) —
-its value is unlocked by the per-stream M/S architecture because every
-stereo stream gets predictive recovery, not just stream 1.
+This is the distinctive part of the design — its value is unlocked by
+the per-stream M/S architecture because every stereo stream gets predictive
+recovery, not just stream 1.
 
 ## Implementation phases
 
@@ -187,18 +189,24 @@ Synthesis from the 2020+ literature audit:
   (Lyra v2, EnCodec) win only at sub-12 kbps where we're not
   operating. xHE-AAC is patent-encumbered.
 
-- **FEC**: Layered min-sum LDPC (current) is near-optimal for n=2160
-  short blocks. The biggest remaining win is **BICM-ID** (iterative
-  demap↔decode) — 1–2 dB at marginal SNR. Documented as future
-  work; weeks of integration effort.
+- **FEC**: Layered min-sum LDPC is the default decoder; on the n = 2160
+  Short block its measured AWGN closing (FER 1e-2) sits 2.2-3.6 dB above
+  the BICM capacity limit across BPSK 1/2 .. 256-QAM 3/4. **BICM-ID** (iterative
+  demap↔decode) is implemented and wired into the receive path
+  (`include/bicm.hpp`, driven from the engine, covered by `labeling_test`
+  and `exit_chart --selftest`); it buys 1–2 dB at marginal SNR over a
+  BICM-ID-friendly anti-Gray labeling, at the cost of the extra outer
+  iterations. ORBGRAND is available as an opt-in inner decoder where its
+  query budget can cover the codeword's redundancy.
 
 - **OFDM waveform**: Plain CP-OFDM with **windowed CP** is sufficient
   for soundcard passband. f-OFDM/UFMC/GFDM were proposed for 5G and
   largely abandoned. OTFS only matters if we ever go mobile/Doppler.
 
-- **Channel estimation**: DFT-denoised MMSE + Wiener (current) is at
+- **Channel estimation**: delay-compensated, per-run MMSE/Wiener
+  interpolation (current; the earlier DFT denoiser was removed) is at
   the floor for AWGN+slow-phase channels. **Decision-directed
-  refinement** would add ~0.3 dB — easy future addition.
+  refinement** is implemented as an opt-in (Engine menu, off by default).
 
 - **Synchronization**: Zadoff-Chu (current) is still SOTA. Sub-0-dB
   acquisition is hard regardless of preamble design.

@@ -19,10 +19,17 @@ public:
 public slots:
     void onAlarmsUpdated(gw::AlarmStatus status);
 
+    /** Empty the alarm history in AppState AND the list widget that
+     *  displays it. Public because the Alarms menu clears the log too, and
+     *  a menu handler that only calls AppState::clearAlarmLog() looks like
+     *  a no-op: that function does not bump alarm_log_revision, and
+     *  refreshLog() short-circuits on that counter, so the stale rows stay
+     *  on screen until the next genuine alarm edge. */
+    void clearLog();
+
 private slots:
     void onBlink();
     void onAcknowledge();
-    void onClearLog();
 
 private:
     void buildUi();

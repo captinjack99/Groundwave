@@ -27,8 +27,13 @@ namespace gw {
 
 struct AudioDeviceInfo {
     std::string name;
-    uint32_t    id;        ///< opaque device index
+    uint32_t    id;        ///< position in the enumeration at init() time
     bool        is_default;
+    /// The backend's own stable device id, kept as opaque bytes so the
+    /// header stays free of miniaudio types. Enumeration order changes
+    /// whenever a device is added or removed, so the index alone cannot
+    /// identify a device later; this is what a selection is matched on.
+    std::vector<uint8_t> raw_id;
 };
 
 struct HWAudioConfig {
@@ -36,6 +41,24 @@ struct HWAudioConfig {
     uint32_t buffer_frames   = 512;   ///< Per-callback buffer size
     int      playback_device = -1;    ///< -1 = system default
     int      capture_device  = -1;    ///< -1 = system default
+
+    /// Identity of the chosen device per direction: AudioDeviceInfo::raw_id
+    /// and name as enumerated when the user chose it. An index is only a
+    /// position in ONE enumeration; the next one — every HWAudioDevice
+    /// enumerates afresh in init(), and a hot-plug reorders the list — can
+    /// hold another card at that position. So when either field is set the
+    /// device is looked up by it in a fresh enumeration: the id first, then
+    /// the name (the id of a USB device can change when it is plugged into
+    /// another port). A name shared by several devices is settled by the
+    /// index if the device there has that name, and is otherwise refused as
+    /// ambiguous. A selection that matches nothing makes start*() fail
+    /// rather than open another device. With both fields empty the index is
+    /// used, against this object's own init() enumeration (-1 = the system
+    /// default).
+    std::vector<uint8_t> playback_raw_id;
+    std::string          playback_name;
+    std::vector<uint8_t> capture_raw_id;
+    std::string          capture_name;
 };
 
 #ifdef GW_ENABLE_AUDIO
@@ -113,6 +136,28 @@ public:
      *  the device's native data formats can serve. Empty on error. */
     std::vector<uint32_t> supportedSampleRates(int playback_device,
                                                 int capture_device) const;
+    /** The same for a selection carrying device identities (see
+     *  HWAudioConfig), resolved against a fresh enumeration. */
+    std::vector<uint32_t> supportedSampleRates(const HWAudioConfig& sel) const;
+
+    /** Capture frames dropped because the RX ring was full, since the last
+     *  resetIoCounters(). A non-zero value means the engine stalled long
+     *  enough to lose samples: the hole shifts OFDM symbol timing, so the
+     *  synchroniser should be reset deliberately rather than left to drift. */
+    uint64_t captureOverrunFrames() const;
+
+    /** Capture callbacks that lost samples to a full RX ring (each one a
+     *  separate hole in the stream), since the last resetIoCounters(). */
+    uint64_t captureOverrunEvents() const;
+
+    /** Playback frames the callback had to zero-fill because the TX ring
+     *  was empty, since the last resetIoCounters(). */
+    uint64_t playbackUnderrunFrames() const;
+
+    /** Zero the I/O counters. Every start*() call does this itself before
+     *  the device runs, so callers need not (calling it while the device
+     *  runs can split an event from its lost samples for one read). */
+    void resetIoCounters();
 
     // Pimpl is public so the file-scope miniaudio data callback (which must
     // sit outside `namespace gw` to match ma_device_data_proc's signature)
@@ -155,6 +200,13 @@ public:
     std::vector<uint32_t> supportedSampleRates(int, int) const {
         return {};
     }
+    std::vector<uint32_t> supportedSampleRates(const HWAudioConfig&) const {
+        return {};
+    }
+    uint64_t captureOverrunFrames() const { return 0; }
+    uint64_t captureOverrunEvents() const { return 0; }
+    uint64_t playbackUnderrunFrames() const { return 0; }
+    void resetIoCounters() {}
 };
 
 #endif // GW_ENABLE_AUDIO

@@ -82,7 +82,13 @@ int main() {
     cfg.channels    = 1;
     cfg.bitrate     = 48000;
     cfg.frame_ms    = 10.0f;       // 10 ms → more DRED frame coverage
-    cfg.application = OpusApplication::VoIP;
+    // Speech: the content type is what selects the VOIP application, the
+    // SILK path and inband FEC (OpusConfig::application is only a latency
+    // override now). With the default Music content this test encoded a
+    // music-application stream — DRED still embedded through the forced
+    // voice hint, but reconstructed worse than PLC (content xcorr 0.28
+    // against 0.32 with a DRED-enabled libopus).
+    cfg.content     = OpusContentType::Voice;
     cfg.inband_fec  = true;
     cfg.expected_loss_perc = 20;
     cfg.dred_frames = 50;          // request DRED (forces voice signal)
@@ -128,10 +134,15 @@ int main() {
         dred_dec.decode(packets[i].data(), packets[i].size(), sink);
     // Lose frames PRIME..PRIME+BURST-1; receive packet PRIME+BURST.
     std::vector<float> dred_pcm;
-    size_t dred_n = dred_dec.decodeFromDRED(
+    // decodeFromDRED() returns the frames it FILLED (so a caller conceals
+    // only the rest); lastDredFrames() says how many of those were real DRED
+    // reconstructions rather than PLC fills.
+    const size_t filled = dred_dec.decodeFromDRED(
         packets[PRIME + BURST].data(), packets[PRIME + BURST].size(),
         BURST, dred_pcm);
-    std::printf("  DRED reconstructed %zu/%d burst frames\n", dred_n, BURST);
+    const size_t dred_n = dred_dec.lastDredFrames();
+    std::printf("  DRED reconstructed %zu of the %zu frames filled (burst %d)\n",
+                dred_n, filled, BURST);
 
     // --- Path B: PLC baseline ---
     OpusAudioDecoder plc_dec(cfg);
@@ -158,9 +169,9 @@ int main() {
 
     char m1[140];
     std::snprintf(m1, sizeof(m1),
-                  "DRED embedded + reconstructed the burst (%zu/%d frames)",
-                  dred_n, BURST);
-    check(dred_n >= 1, m1);
+                  "DRED filled the whole burst (%zu/%d frames) and reconstructed "
+                  "%zu of them", filled, BURST, dred_n);
+    check(filled == static_cast<size_t>(BURST) && dred_n >= 1, m1);
 
     char m2[176];
     std::snprintf(m2, sizeof(m2),

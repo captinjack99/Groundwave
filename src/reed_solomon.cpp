@@ -16,17 +16,16 @@
  */
 #include "reed_solomon.hpp"
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <vector>
 
 namespace gw {
 
 namespace {
 constexpr uint16_t PRIM_POLY = 0x11D;   // standard GF(256) primitive
-// The generator element α = 2: multiplication by α is the `x <<= 1` (with
-// PRIM_POLY reduction) in the table builder, so this named constant is
-// documentation only. [[maybe_unused]] because Clang's
-// -Wunused-const-variable flags it (GCC and MSVC don't).
-[[maybe_unused]] constexpr uint8_t ALPHA = 0x02;
+// The generator element is α = 2: multiplication by α is the `x <<= 1`
+// (with PRIM_POLY reduction) in the table builder.
 } // anonymous
 
 ReedSolomon::ReedSolomon() {
@@ -183,6 +182,18 @@ int ReedSolomon::decode(uint8_t* block, size_t data_len) const {
         return -1;
     }
 
+    // Steps 4-5 modify the block in place and can still discover that it
+    // was beyond the correction radius (a zero Λ'(x) or a nonzero syndrome
+    // after correction). Keep the received bytes so that outcome restores
+    // them: a failed decode must hand back the channel output, not a block
+    // carrying up to eight spurious "corrections" on top of it.
+    std::array<uint8_t, MAX_BLOCK> received{};
+    std::memcpy(received.data(), block, total);
+    auto fail = [&]() {
+        std::memcpy(block, received.data(), total);
+        return -1;
+    };
+
     // 4. Forney: error magnitudes via Ω(x) = (S(x) · Λ(x)) mod x^16
     // and the formal derivative Λ'(x). e_j = -Ω(x_j^-1) / Λ'(x_j^-1).
     // We compute Ω first, then evaluate at each error position.
@@ -219,7 +230,7 @@ int ReedSolomon::decode(uint8_t* block, size_t data_len) const {
             prime_v ^= mul(Lambda_prime[k], pw);
             pw = mul(pw, x_inv);
         }
-        if (prime_v == 0) return -1;
+        if (prime_v == 0) return fail();
         // Forney for generator g(x) = ∏(x − α^i), i=1..16 (b=1):
         //   e_j = Ω(X_j^{-1}) / Λ'(X_j^{-1})
         // No extra multiplier needed in GF(256) since X_j^(1-b) = 1.
@@ -238,7 +249,7 @@ int ReedSolomon::decode(uint8_t* block, size_t data_len) const {
         for (size_t i = 0; i < total; ++i) {
             acc = static_cast<uint8_t>(mul(acc, a_k) ^ block[i]);
         }
-        if (acc != 0) return -1;
+        if (acc != 0) return fail();
     }
 
     return L;
@@ -251,10 +262,84 @@ std::vector<uint8_t> ReedSolomon::encodeCopy(const uint8_t* data,
     // mis-bounds (it derives data_len could be up to SIZE_MAX-16 from the
     // vector-sizing no-overflow constraint and flags it against
     // PTRDIFF_MAX, a known false positive; the copy is always in-bounds).
+    if (data_len < 1 || data_len + PARITY_BYTES > MAX_BLOCK) {
+        return {};   // same rejection encode() applies, reported to the caller
+    }
     std::vector<uint8_t> block(data, data + data_len);
     block.resize(data_len + PARITY_BYTES, 0);
-    encode(block.data(), data_len);
+    if (!encode(block.data(), data_len)) {
+        // Unreachable given the guard above, but never hand back a block
+        // whose parity is the zero fill left by resize(): the receiver
+        // would see 16 nonzero syndromes on an undamaged block.
+        return {};
+    }
     return block;
+}
+
+// =========================================================================
+// Outer code over an LDPC payload of any size
+// =========================================================================
+
+RSOuterPlan planRSOuter(size_t payload_bytes, bool enabled) {
+    RSOuterPlan plan;
+    plan.block_bytes = payload_bytes;
+    plan.data_bytes  = payload_bytes;
+    if (!enabled || payload_bytes == 0) return plan;
+    const size_t m = (payload_bytes + ReedSolomon::MAX_BLOCK - 1) /
+                     ReedSolomon::MAX_BLOCK;
+    // The shortest codeword is floor(payload / m) bytes and must keep at
+    // least one message byte after its parity.
+    if (payload_bytes / m < ReedSolomon::PARITY_BYTES + 1) return plan;
+    plan.codewords  = m;
+    plan.data_bytes = payload_bytes - m * ReedSolomon::PARITY_BYTES;
+    return plan;
+}
+
+bool rsOuterEncode(const ReedSolomon& rs, const RSOuterPlan& plan,
+                   uint8_t* block) {
+    if (!plan.active()) return true;
+    const size_t m = plan.codewords;
+    const size_t q = plan.block_bytes / m;
+    const size_t r = plan.block_bytes % m;
+    // The frame bytes are read from a copy: the interleaved codewords are
+    // written over the same buffer.
+    std::vector<uint8_t> data(block, block + plan.data_bytes);
+    std::array<uint8_t, ReedSolomon::MAX_BLOCK> cw{};
+    size_t src = 0;
+    for (size_t j = 0; j < m; ++j) {
+        const size_t len = q + (j < r ? 1 : 0);
+        const size_t d   = len - ReedSolomon::PARITY_BYTES;
+        std::memcpy(cw.data(), data.data() + src, d);
+        src += d;
+        if (!rs.encode(cw.data(), d)) return false;
+        for (size_t p = 0; p < len; ++p) block[p * m + j] = cw[p];
+    }
+    return true;
+}
+
+int rsOuterDecode(const ReedSolomon& rs, const RSOuterPlan& plan,
+                  uint8_t* block) {
+    if (!plan.active()) return 0;
+    const size_t m = plan.codewords;
+    const size_t q = plan.block_bytes / m;
+    const size_t r = plan.block_bytes % m;
+    std::vector<uint8_t> out(plan.data_bytes);
+    std::array<uint8_t, ReedSolomon::MAX_BLOCK> cw{};
+    size_t dst = 0;
+    int corrected = 0;
+    bool ok = true;
+    for (size_t j = 0; j < m; ++j) {
+        const size_t len = q + (j < r ? 1 : 0);
+        const size_t d   = len - ReedSolomon::PARITY_BYTES;
+        for (size_t p = 0; p < len; ++p) cw[p] = block[p * m + j];
+        const int c = rs.decode(cw.data(), d);
+        if (c < 0) ok = false;
+        else       corrected += c;
+        std::memcpy(out.data() + dst, cw.data(), d);
+        dst += d;
+    }
+    std::memcpy(block, out.data(), plan.data_bytes);
+    return ok ? corrected : -1;
 }
 
 } // namespace gw

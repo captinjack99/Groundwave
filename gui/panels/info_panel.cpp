@@ -5,6 +5,7 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFrame>
+#include <QStringList>
 #include <cmath>
 
 namespace gw {
@@ -70,7 +71,10 @@ void InfoPanel::buildUi() {
     net_br_        = addRow(root, "Net  (after RS)");
     spec_eff_      = addRow(root, "Spectral eff.");
     sig_bw_        = addRow(root, "OFDM-occupied BW");
-    configured_bw_ = addRow(root, "Configured BW (LPF)");
+    // signal_bw is the allocation's bandwidth TARGET (the guards widen so
+    // the active carriers fit inside it); it no longer sets any filter —
+    // the converter filters are planned from the occupied carriers.
+    configured_bw_ = addRow(root, "Configured BW (target)");
     overheads_     = addRow(root, "Overheads");
     overheads_->setStyleSheet("color:#8E8E93; font-size:10px;");
 
@@ -100,19 +104,41 @@ void InfoPanel::buildUi() {
     hp_frames_   = addRow(root, "HP frames OK/bad");
     lp_frames_   = addRow(root, "LP frames OK/bad");
 
+    // ---- What the running engine actually does ----
+    // Configuration says what was asked for; these rows say what the engine
+    // built from it (EngineStatus), because the two can differ: ORBGRAND is
+    // refused where its query budget cannot cover the code, a hierarchical
+    // split can be reconciled or refused, Opus protection depends on the
+    // stream's content type, and a missing device leaves the engine in
+    // loopback.
+    sep();
+    sec("Engine");
+    eng_outer_    = addRow(root, "Outer code");
+    eng_payload_  = addRow(root, "Frame payload");
+    eng_decoder_  = addRow(root, "Inner decoder");
+    eng_hier_     = addRow(root, "Hierarchy");
+    eng_filters_  = addRow(root, "Converter filters");
+    eng_queue_    = addRow(root, "TX queue");
+    eng_xruns_    = addRow(root, "Device xruns");
+    eng_protect_  = addRow(root, "Audio protection");
+    eng_protect_->setWordWrap(true);
+    eng_notice_title_ = new QLabel("Last engine notice");
+    root->addWidget(eng_notice_title_);
+    eng_notice_ = new QLabel("—");
+    eng_notice_->setObjectName("valueLabel");
+    eng_notice_->setWordWrap(true);
+    eng_notice_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    root->addWidget(eng_notice_);
+
     root->addStretch();
 }
 
 void InfoPanel::refresh() {
     ComputedParams cp;
-    float current_snr;
-    ModemStats st;
     float configured_bw_hz = 0.f;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         cp          = state_.computedParams();
-        current_snr = state_.stats.snr_db;
-        st          = state_.stats;
         configured_bw_hz = state_.modem.signal_bw;
     }
 
@@ -142,37 +168,55 @@ void InfoPanel::refresh() {
         .arg(cp.pilot_overhead_pct, 0, 'f', 1)
         .arg(cp.fec_overhead_pct,   0, 'f', 1)
         .arg(cp.rs_overhead_pct,    0, 'f', 1));
-    (void)current_snr;
+
+    refreshLive();
+}
+
+void InfoPanel::refreshLive() {
+    // Runs on every stats tick (30 Hz) as well as after a config change:
+    // the hierarchical-layer block and the engine block describe the
+    // running receiver, and they used to be refreshed only when the
+    // configuration changed, so the layer badge never followed the signal.
+    ModemStats   st;
+    EngineStatus es;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        st = state_.stats;
+        es = state_.engine_status;
+    }
+    refreshEngine(es);
 
     // ---- Hierarchical-layer status ----
-    if (!st.hier_active) {
-        // Hide / dim the whole block when not running hierarchical mode.
-        hier_badge_->setText("disabled");
-        hier_badge_->setStyleSheet(
+    // Badge: 0 = disabled, 1 = stereo, 2 = mono fallback, 3 = loss. Its
+    // stylesheet is only rewritten when the state changes — setStyleSheet
+    // re-resolves the style every call, which is wasted work at 30 Hz.
+    const int badge = !st.hier_active                 ? 0
+                    : (st.hp_locked && st.lp_locked)  ? 1
+                    : st.hp_locked                    ? 2
+                                                      : 3;
+    if (badge != hier_badge_state_) {
+        hier_badge_state_ = badge;
+        static const char* const kText[] = {
+            "disabled", "STEREO  (HP + LP)", "MONO FALLBACK  (HP only)",
+            "LOSS  (HP failed)" };
+        static const char* const kStyle[] = {
             "QLabel { padding:6px; border-radius:4px; background:#2C2C36; "
-            "color:#8E8E93; font-weight:bold; }");
+            "color:#8E8E93; font-weight:bold; }",
+            "QLabel { padding:6px; border-radius:4px; "
+            "background:#0A4F1E; color:#30D158; font-weight:bold; }",
+            "QLabel { padding:6px; border-radius:4px; "
+            "background:#4F3D0A; color:#FF9F0A; font-weight:bold; }",
+            "QLabel { padding:6px; border-radius:4px; "
+            "background:#4F0A0A; color:#FF453A; font-weight:bold; }" };
+        hier_badge_->setText(QString::fromLatin1(kText[badge]));
+        hier_badge_->setStyleSheet(QString::fromLatin1(kStyle[badge]));
+    }
+    if (!st.hier_active) {
         hp_status_->setText("—");
         lp_status_->setText("—");
         hp_frames_->setText("—");
         lp_frames_->setText("—");
     } else {
-        // Graceful-degradation badge: stereo / mono / loss.
-        if (st.hp_locked && st.lp_locked) {
-            hier_badge_->setText("STEREO  (HP + LP)");
-            hier_badge_->setStyleSheet(
-                "QLabel { padding:6px; border-radius:4px; "
-                "background:#0A4F1E; color:#30D158; font-weight:bold; }");
-        } else if (st.hp_locked) {
-            hier_badge_->setText("MONO FALLBACK  (HP only)");
-            hier_badge_->setStyleSheet(
-                "QLabel { padding:6px; border-radius:4px; "
-                "background:#4F3D0A; color:#FF9F0A; font-weight:bold; }");
-        } else {
-            hier_badge_->setText("LOSS  (HP failed)");
-            hier_badge_->setStyleSheet(
-                "QLabel { padding:6px; border-radius:4px; "
-                "background:#4F0A0A; color:#FF453A; font-weight:bold; }");
-        }
         hp_status_->setText(QString("%1   ·   |LLR| = %2")
             .arg(st.hp_locked ? "LOCKED" : "FAIL")
             .arg(st.hp_avg_llr_mag, 0, 'f', 2));
@@ -184,6 +228,107 @@ void InfoPanel::refresh() {
         lp_frames_->setText(QString("%1 / %2")
             .arg(st.lp_frames_ok).arg(st.lp_frames_bad));
     }
+}
+
+void InfoPanel::refreshEngine(const EngineStatus& es) {
+    // Outer code: what the transmit chain really wraps each LDPC payload
+    // in. The payload is covered by ceil(payload / 255) byte-interleaved
+    // RS codewords, so the high rates carry two, not zero.
+    if (es.rs_codewords > 0) {
+        eng_outer_->setText(QString("RS on  ·  %1 codeword%2, %3 B parity")
+            .arg(es.rs_codewords)
+            .arg(es.rs_codewords == 1 ? "" : "s")
+            .arg(es.rs_parity_bytes));
+    } else if (es.rs_requested && es.ldpc_payload_bytes > 0) {
+        eng_outer_->setText("RS requested, NOT applied");
+    } else {
+        eng_outer_->setText(es.rs_requested ? QString("—") : QString("RS off"));
+    }
+    eng_outer_->setToolTip(
+        "Reed-Solomon outer code on the transmit chain as the engine built "
+        "it (not as configured). Frames are accepted on RS plus CRC.");
+
+    eng_payload_->setText(es.ldpc_payload_bytes > 0
+        ? QString("%1 B audio  ·  %2 B LDPC payload")
+              .arg(es.frame_payload_bytes).arg(es.ldpc_payload_bytes)
+        : QString("—"));
+
+    // Inner decoder: ORBGRAND is refused wherever its query budget cannot
+    // cover the code, and the engine says why.
+    QString dec;
+    if (es.orbgrand_active)          dec = "ORBGRAND (BP fallback)";
+    else if (es.orbgrand_requested)  dec = "Layered min-sum BP  (ORBGRAND refused)";
+    else                             dec = "Layered min-sum BP";
+    eng_decoder_->setText(dec);
+    eng_decoder_->setToolTip(es.decoder_note.empty()
+        ? QString("The decoder the receive chain is running.")
+        : QString::fromStdString(es.decoder_note));
+
+    QString hier = !es.hier_active ? QString("off")
+                 : es.hier_ms      ? QString("on  ·  Mid/Side, two codewords")
+                                   : QString("on  ·  HP/LP bit split");
+    eng_hier_->setText(hier);
+    eng_hier_->setToolTip(es.hier_note.empty()
+        ? QString("Hierarchical modulation as the engine built it.")
+        : QString::fromStdString(es.hier_note));
+
+    if (es.tx_lpf_taps == 0 && es.rx_lpf_taps == 0) {
+        eng_filters_->setText("none  (complex baseband)");
+    } else {
+        eng_filters_->setText(QString("TX %1 / RX %2 taps%3")
+            .arg(es.tx_lpf_taps).arg(es.rx_lpf_taps)
+            .arg(es.lpf_over_budget ? "  ·  over CP budget" : ""));
+    }
+    eng_filters_->setToolTip(
+        "Real-IF converter lowpass lengths chosen for the occupied carriers. "
+        "\"Over CP budget\" means the image rejection needed a filter pair "
+        "whose combined span exceeds half the cyclic prefix; the receiver "
+        "tolerates it, at some EVM cost at small FFT sizes.");
+
+    // The queue figure only means something while the device drains it: a
+    // stopped or stalled device leaves it at its last value.
+    static const char* const kRadio[] = {
+        "", "", "  ·  DEVICE STOPPED (retrying)", "  ·  OUTPUT NOT DRAINING" };
+    const int radio = (es.radio_audio_state >= 0 && es.radio_audio_state <= 3)
+                    ? es.radio_audio_state : 0;
+    eng_queue_->setText(QString("%1 ms  ·  short writes %2%3")
+        .arg(es.tx_queue_ms, 0, 'f', 0).arg(es.tx_short_writes)
+        .arg(QString::fromUtf8(kRadio[radio])));
+    eng_queue_->setToolTip(
+        "Transmit audio queued ahead of the radio's output device. \"Device "
+        "stopped\": the system stopped the device (unplugged, audio service "
+        "restart) and the engine is reopening it. \"Output not draining\": "
+        "the device is open but has not consumed a sample for a second, so "
+        "nothing is going on the air.");
+    eng_xruns_->setText(QString("capture %1  ·  playback %2  ·  resyncs %3")
+        .arg(es.capture_overruns).arg(es.playback_underruns)
+        .arg(es.resyncs_forced));
+
+    QStringList prot;
+    for (size_t i = 0; i < es.stream_protection.size(); ++i) {
+        if (es.stream_protection[i].empty()) continue;
+        QString line = QString("S%1: %2").arg(i)
+                           .arg(QString::fromStdString(es.stream_protection[i]));
+        if (es.stream_dropped_packets[i] > 0) {
+            line += QString("  ·  %1 Opus frames dropped")
+                        .arg(es.stream_dropped_packets[i]);
+        }
+        prot << line;
+    }
+    if (prot.isEmpty() && es.audio_dropped_packets > 0) {
+        prot << QString("%1 Opus frames dropped").arg(es.audio_dropped_packets);
+    }
+    eng_protect_->setText(prot.isEmpty() ? QString("—") : prot.join("\n"));
+    eng_protect_->setToolTip(
+        "Opus loss protection each enabled stream's encoder is really "
+        "embedding: \"Inband FEC\" (voice streams, SILK path), \"DRED\", "
+        "both, or \"PLC only\" (concealment, nothing redundant sent). "
+        "\"Opus frames dropped\" counts transmit audio the frames had no "
+        "room for since the last rebuild: the streams ask for more than the "
+        "transport carries.");
+
+    eng_notice_->setText(es.last_notice.empty()
+        ? QString("—") : QString::fromStdString(es.last_notice));
 }
 
 } // namespace gw

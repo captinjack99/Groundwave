@@ -30,6 +30,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace gw {
@@ -74,6 +76,13 @@ struct HWAudioDevice::Impl {
     // previous `running_` flag only tracked "ever started" and never went
     // false on device loss, so recovery was dead code.
     std::atomic<bool> device_lost{false};
+
+    // I/O loss counters. RingBuffer::write clamps to the space available
+    // and returns how much it took, so a full RX ring silently discards the
+    // newest samples; without a counter that failure is undiagnosable.
+    std::atomic<uint64_t> capture_overrun_frames{0};
+    std::atomic<uint64_t> capture_overrun_events{0};   ///< callbacks that lost any
+    std::atomic<uint64_t> playback_underrun_frames{0};
 };
 
 // =========================================================================
@@ -124,6 +133,9 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
                     if (got < take) {
                         std::memset(ch_scratch[c].data() + got, 0,
                                     (take - got) * sizeof(float));
+                        impl->playback_underrun_frames.fetch_add(
+                            static_cast<uint64_t>(take - got),
+                            std::memory_order_relaxed);
                     }
                 } else {
                     std::memset(ch_scratch[c].data(), 0,
@@ -162,6 +174,9 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
             size_t got = impl->tx_ring->read(out, frames);
             if (got < frames) {
                 std::memset(out + got, 0, (frames - got) * sizeof(float));
+                impl->playback_underrun_frames.fetch_add(
+                    static_cast<uint64_t>(frames - got),
+                    std::memory_order_relaxed);
             }
         } else {
             // Read mono into a stack scratch (pull frames worth)
@@ -176,6 +191,9 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
                     // Underrun — zero the rest of this output block
                     std::memset(out + out_off * pb_ch, 0,
                                 pending * pb_ch * sizeof(float));
+                    impl->playback_underrun_frames.fetch_add(
+                        static_cast<uint64_t>(pending),
+                        std::memory_order_relaxed);
                     break;
                 }
                 for (size_t f = 0; f < got; ++f) {
@@ -189,6 +207,9 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
                 if (got < want) {
                     std::memset(out + out_off * pb_ch, 0,
                                 pending * pb_ch * sizeof(float));
+                    impl->playback_underrun_frames.fetch_add(
+                        static_cast<uint64_t>(pending),
+                        std::memory_order_relaxed);
                     break;
                 }
             }
@@ -198,7 +219,14 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
     // Capture: collapse cap_ch channels into mono, write to RX ring.
     if (impl->rx_ring && in && cap_ch > 0) {
         if (cap_ch == 1) {
-            impl->rx_ring->write(in, frames);
+            size_t wrote = impl->rx_ring->write(in, frames);
+            if (wrote < frames) {
+                impl->capture_overrun_frames.fetch_add(
+                    static_cast<uint64_t>(frames - wrote),
+                    std::memory_order_relaxed);
+                impl->capture_overrun_events.fetch_add(
+                    1, std::memory_order_release);
+            }
         } else {
             // Heap allocation here is rare (only when cap_ch > 1 AND
             // frames > 4096); typical case stays on stack.
@@ -207,6 +235,7 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
             size_t in_off = 0;
             size_t pending = frames;
             float inv_ch = 1.f / static_cast<float>(cap_ch);
+            bool lost = false;
             while (pending > 0) {
                 size_t take = std::min(pending, SCRATCH);
                 for (size_t f = 0; f < take; ++f) {
@@ -216,9 +245,19 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
                     }
                     mono[f] = sum * inv_ch;
                 }
-                impl->rx_ring->write(mono, take);
+                size_t wrote = impl->rx_ring->write(mono, take);
+                if (wrote < take) {
+                    impl->capture_overrun_frames.fetch_add(
+                        static_cast<uint64_t>(take - wrote),
+                        std::memory_order_relaxed);
+                    lost = true;
+                }
                 in_off  += take;
                 pending -= take;
+            }
+            if (lost) {
+                impl->capture_overrun_events.fetch_add(
+                    1, std::memory_order_release);
             }
         }
     }
@@ -244,6 +283,127 @@ static void device_notification_callback(
 }
 
 namespace gw {
+
+// =========================================================================
+// Device resolution
+// =========================================================================
+//
+// Enumeration order is not stable: unplugging a device, or the audio
+// service reordering endpoints, shifts every index after it, and every
+// HWAudioDevice enumerates afresh in init(). A selection therefore has to
+// be resolved against the enumeration the device is opened from, by
+// something that does identify the device — the backend's own device id,
+// then the name. Indexing a list with an ordinal taken from another list
+// opens whichever soundcard holds that slot now, with ma_device_init
+// reporting success.
+
+namespace {
+
+enum class DevLookup { UseDefault, Found, Missing };
+
+/** One direction of a selection: the index and the identity the caller
+ *  chose it by (see HWAudioConfig). */
+struct DevSelection {
+    int                         index;
+    const std::vector<uint8_t>* raw_id;
+    const std::string*          name;
+};
+
+DevSelection playbackSelection(const HWAudioConfig& c) {
+    return {c.playback_device, &c.playback_raw_id, &c.playback_name};
+}
+DevSelection captureSelection(const HWAudioConfig& c) {
+    return {c.capture_device, &c.capture_raw_id, &c.capture_name};
+}
+
+DevLookup resolveDevice(const std::vector<AudioDeviceInfo>& cached,
+                        const DevSelection& sel,
+                        ::ma_device_info* infos, ::ma_uint32 count,
+                        const char* kind, ::ma_device_id** out_id) {
+    *out_id = nullptr;
+    const std::vector<uint8_t>* want_id   = sel.raw_id;
+    const std::string*          want_name = sel.name;
+    if (want_id->empty() && want_name->empty()) {
+        // No identity given: the index, in this object's own enumeration.
+        if (sel.index < 0) return DevLookup::UseDefault;
+        if (static_cast<size_t>(sel.index) >= cached.size()) {
+            std::fprintf(stderr,
+                "[audio] %s device index %d is outside the %zu device(s) "
+                "enumerated at init()\n",
+                kind, sel.index, cached.size());
+            return DevLookup::Missing;
+        }
+        const AudioDeviceInfo& at = cached[static_cast<size_t>(sel.index)];
+        want_id   = &at.raw_id;
+        want_name = &at.name;
+    }
+
+    if (want_id->size() == sizeof(::ma_device_id)) {
+        for (::ma_uint32 i = 0; i < count; ++i) {
+            if (std::memcmp(&infos[i].id, want_id->data(),
+                            sizeof(::ma_device_id)) == 0) {
+                *out_id = &infos[i].id;
+                return DevLookup::Found;
+            }
+        }
+    }
+    if (!want_name->empty()) {
+        ::ma_uint32 matches = 0, first = 0;
+        for (::ma_uint32 i = 0; i < count; ++i) {
+            if (*want_name == infos[i].name) {
+                if (matches++ == 0) first = i;
+            }
+        }
+        if (matches == 1) {
+            *out_id = &infos[first].id;
+            return DevLookup::Found;
+        }
+        if (matches > 1) {
+            // Several devices share the name (two identical USB interfaces):
+            // the one at the chosen position if it is one of them, and
+            // otherwise none — a transmit path must not guess.
+            if (sel.index >= 0 && static_cast<::ma_uint32>(sel.index) < count &&
+                *want_name == infos[sel.index].name) {
+                *out_id = &infos[sel.index].id;
+                return DevLookup::Found;
+            }
+            std::fprintf(stderr,
+                "[audio] %s device '%s' is ambiguous: %u devices have that "
+                "name\n", kind, want_name->c_str(),
+                static_cast<unsigned>(matches));
+            return DevLookup::Missing;
+        }
+    }
+    std::fprintf(stderr,
+        "[audio] %s device '%s' is not present\n",
+        kind, want_name->c_str());
+    return DevLookup::Missing;
+}
+
+/** Re-enumerate and resolve one selection to a live device id. Returns
+ *  false only when the selection names a device that is not there (or
+ *  cannot be told apart from another); the system default yields a null
+ *  id. */
+bool resolveIdFromContext(::ma_context& ctx,
+                          const std::vector<AudioDeviceInfo>& cached,
+                          bool capture, const DevSelection& sel,
+                          ::ma_device_id** out_id) {
+    *out_id = nullptr;
+    if (sel.index < 0 && sel.raw_id->empty() && sel.name->empty()) return true;
+    ::ma_device_info* pb_infos = nullptr;  ::ma_uint32 pb_count = 0;
+    ::ma_device_info* cap_infos = nullptr; ::ma_uint32 cap_count = 0;
+    if (::ma_context_get_devices(&ctx, &pb_infos, &pb_count,
+                                  &cap_infos, &cap_count) != MA_SUCCESS) {
+        return false;
+    }
+    return resolveDevice(cached, sel,
+                         capture ? cap_infos : pb_infos,
+                         capture ? cap_count : pb_count,
+                         capture ? "capture" : "playback",
+                         out_id) != DevLookup::Missing;
+}
+
+} // anonymous
 
 // =========================================================================
 // HWAudioDevice Implementation
@@ -280,23 +440,22 @@ bool HWAudioDevice::init() {
                                      &pb_infos, &pb_count,
                                      &cap_infos, &cap_count);
     if (result == MA_SUCCESS) {
-        pb_devices_.clear();
-        for (::ma_uint32 i = 0; i < pb_count; ++i) {
-            AudioDeviceInfo info;
-            info.name = pb_infos[i].name;
-            info.id = i;
-            info.is_default = pb_infos[i].isDefault != 0;
-            pb_devices_.push_back(std::move(info));
-        }
-
-        cap_devices_.clear();
-        for (::ma_uint32 i = 0; i < cap_count; ++i) {
-            AudioDeviceInfo info;
-            info.name = cap_infos[i].name;
-            info.id = i;
-            info.is_default = cap_infos[i].isDefault != 0;
-            cap_devices_.push_back(std::move(info));
-        }
+        auto snapshot = [](::ma_device_info* infos, ::ma_uint32 count,
+                           std::vector<AudioDeviceInfo>& sink) {
+            sink.clear();
+            for (::ma_uint32 i = 0; i < count; ++i) {
+                AudioDeviceInfo info;
+                info.name = infos[i].name;
+                info.id = i;
+                info.is_default = infos[i].isDefault != 0;
+                info.raw_id.resize(sizeof(::ma_device_id));
+                std::memcpy(info.raw_id.data(), &infos[i].id,
+                            sizeof(::ma_device_id));
+                sink.push_back(std::move(info));
+            }
+        };
+        snapshot(pb_infos,  pb_count,  pb_devices_);
+        snapshot(cap_infos, cap_count, cap_devices_);
     }
 
     return true;
@@ -306,6 +465,10 @@ bool HWAudioDevice::start(RingBuffer& tx_ring, RingBuffer& rx_ring,
                            const HWAudioConfig& cfg) {
     if (running_) stop();
     if (!impl_->context_inited && !init()) return false;
+    // Zero the I/O counters while no callback can run: done after the
+    // device starts, the two stores could straddle a callback and break the
+    // events-after-frames ordering captureOverrunEvents() relies on.
+    resetIoCounters();
 
     impl_->tx_ring = &tx_ring;
     impl_->rx_ring = &rx_ring;
@@ -323,13 +486,13 @@ bool HWAudioDevice::start(RingBuffer& tx_ring, RingBuffer& rx_ring,
 
     ::ma_device_id* pb_id = nullptr;
     ::ma_device_id* cap_id = nullptr;
-    if (cfg.playback_device >= 0 &&
-        static_cast<::ma_uint32>(cfg.playback_device) < pb_count) {
-        pb_id = &pb_infos[cfg.playback_device].id;
+    if (resolveDevice(pb_devices_, playbackSelection(cfg), pb_infos, pb_count,
+                      "playback", &pb_id) == DevLookup::Missing) {
+        return false;
     }
-    if (cfg.capture_device >= 0 &&
-        static_cast<::ma_uint32>(cfg.capture_device) < cap_count) {
-        cap_id = &cap_infos[cfg.capture_device].id;
+    if (resolveDevice(cap_devices_, captureSelection(cfg), cap_infos, cap_count,
+                      "capture", &cap_id) == DevLookup::Missing) {
+        return false;
     }
 
     // Try a sequence of channel-count combinations. Some virtual-cable
@@ -397,11 +560,19 @@ bool HWAudioDevice::startPlaybackOnly(RingBuffer& playback_ring,
                                        const HWAudioConfig& cfg) {
     if (running_) stop();
     if (!impl_->context_inited && !init()) return false;
+    // Zero the I/O counters while no callback can run: done after the
+    // device starts, the two stores could straddle a callback and break the
+    // events-after-frames ordering captureOverrunEvents() relies on.
+    resetIoCounters();
 
     // tx_ring drives the audio_callback's playback path; we leave rx_ring
     // null so the capture branch is skipped naturally.
     impl_->tx_ring = &playback_ring;
     impl_->rx_ring = nullptr;
+
+    ::ma_device_id* pb_id = nullptr;
+    if (!resolveIdFromContext(impl_->context, pb_devices_, false,
+                              playbackSelection(cfg), &pb_id)) return false;
 
     // Negotiate channels: try mono, fall back to stereo (mono → stereo
     // dup happens in audio_callback).
@@ -416,6 +587,7 @@ bool HWAudioDevice::startPlaybackOnly(RingBuffer& playback_ring,
         config.dataCallback         = audio_callback;
         config.notificationCallback = device_notification_callback;
         config.pUserData          = impl_;
+        if (pb_id) config.playback.pDeviceID = pb_id;
 
         if (::ma_device_init(&impl_->context, &config, &impl_->device) == MA_SUCCESS) {
             impl_->device_inited = true;
@@ -449,18 +621,11 @@ bool HWAudioDevice::startMultiChannelPlayback(
     impl_->rx_ring = nullptr;
 
     ::ma_device_id* pb_id = nullptr;
-    if (cfg.playback_device >= 0) {
-        ::ma_device_info* pb_infos = nullptr;
-        ::ma_uint32 pb_count = 0;
-        ::ma_device_info* cap_infos = nullptr;
-        ::ma_uint32 cap_count = 0;
-        if (::ma_context_get_devices(&impl_->context,
-                                      &pb_infos, &pb_count,
-                                      &cap_infos, &cap_count) == MA_SUCCESS) {
-            if (static_cast<::ma_uint32>(cfg.playback_device) < pb_count) {
-                pb_id = &pb_infos[cfg.playback_device].id;
-            }
-        }
+    if (!resolveIdFromContext(impl_->context, pb_devices_, false,
+                              playbackSelection(cfg), &pb_id)) {
+        impl_->ch_rings.fill(nullptr);
+        impl_->ch_count = 0;
+        return false;
     }
 
     // Channel-count negotiation: try the full set first, then progressively
@@ -513,6 +678,31 @@ bool HWAudioDevice::startMultiChannelPlayback(
     return false;
 }
 
+uint64_t HWAudioDevice::captureOverrunFrames() const {
+    if (!impl_) return 0;
+    return impl_->capture_overrun_frames.load(std::memory_order_relaxed);
+}
+
+uint64_t HWAudioDevice::captureOverrunEvents() const {
+    if (!impl_) return 0;
+    // Acquire pairs with the release increment in the capture callback:
+    // an event observed here has its lost samples already visible in
+    // captureOverrunFrames(), which is added (relaxed) before the event.
+    return impl_->capture_overrun_events.load(std::memory_order_acquire);
+}
+
+uint64_t HWAudioDevice::playbackUnderrunFrames() const {
+    if (!impl_) return 0;
+    return impl_->playback_underrun_frames.load(std::memory_order_relaxed);
+}
+
+void HWAudioDevice::resetIoCounters() {
+    if (!impl_) return;
+    impl_->capture_overrun_frames.store(0, std::memory_order_relaxed);
+    impl_->capture_overrun_events.store(0, std::memory_order_relaxed);
+    impl_->playback_underrun_frames.store(0, std::memory_order_relaxed);
+}
+
 uint32_t HWAudioDevice::actualPlaybackChannels() const {
     if (!impl_ || !impl_->device_inited) return 0;
     return static_cast<uint32_t>(impl_->device.playback.channels);
@@ -529,9 +719,20 @@ bool HWAudioDevice::startCaptureOnly(RingBuffer& capture_ring,
                                       const HWAudioConfig& cfg) {
     if (running_) stop();
     if (!impl_->context_inited && !init()) return false;
+    // Zero the I/O counters while no callback can run: done after the
+    // device starts, the two stores could straddle a callback and break the
+    // events-after-frames ordering captureOverrunEvents() relies on.
+    resetIoCounters();
 
     impl_->tx_ring = nullptr;
     impl_->rx_ring = &capture_ring;
+
+    // Without this the capture-only path opened the system default mic for
+    // every stream, so two streams pointed at two different physical inputs
+    // silently carried the same audio.
+    ::ma_device_id* cap_id = nullptr;
+    if (!resolveIdFromContext(impl_->context, cap_devices_, true,
+                              captureSelection(cfg), &cap_id)) return false;
 
     ::ma_uint32 ch_attempts[] = {1, 2, 0};
     for (::ma_uint32 ch : ch_attempts) {
@@ -544,6 +745,7 @@ bool HWAudioDevice::startCaptureOnly(RingBuffer& capture_ring,
         config.dataCallback         = audio_callback;
         config.notificationCallback = device_notification_callback;
         config.pUserData          = impl_;
+        if (cap_id) config.capture.pDeviceID = cap_id;
 
         if (::ma_device_init(&impl_->context, &config, &impl_->device) == MA_SUCCESS) {
             impl_->device_inited = true;
@@ -561,6 +763,15 @@ bool HWAudioDevice::startCaptureOnly(RingBuffer& capture_ring,
 
 std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
         int playback_device, int capture_device) const
+{
+    HWAudioConfig sel;
+    sel.playback_device = playback_device;
+    sel.capture_device  = capture_device;
+    return supportedSampleRates(sel);
+}
+
+std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
+        const HWAudioConfig& sel) const
 {
     std::vector<uint32_t> result;
     if (!impl_ || !impl_->context_inited) return result;
@@ -580,13 +791,19 @@ std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
     }
 
     auto collectFromInfo = [&](::ma_device_info* infos, ::ma_uint32 count,
-                                int idx, ::ma_device_type kind,
+                                const std::vector<AudioDeviceInfo>& cached,
+                                const DevSelection& which, ::ma_device_type kind,
+                                const char* label,
                                 std::vector<uint32_t>& sink) {
-        if (idx < 0 || static_cast<::ma_uint32>(idx) >= count) return;
+        ::ma_device_id* id = nullptr;
+        if (resolveDevice(cached, which, infos, count, label, &id) !=
+            DevLookup::Found) {
+            return;
+        }
         // Copy the id (only the id field is reliably stable across the
         // returned pointer's lifetime), then query into a LOCAL info struct.
         ::ma_device_info detailed{};
-        detailed.id = infos[idx].id;
+        detailed.id = *id;
         if (::ma_context_get_device_info(
                 const_cast<::ma_context*>(&impl_->context),
                 kind, &detailed.id, &detailed) != MA_SUCCESS) {
@@ -600,10 +817,10 @@ std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
 
     std::vector<uint32_t> pb_rates;
     std::vector<uint32_t> cap_rates;
-    collectFromInfo(pb_infos,  pb_count,  playback_device,
-                    ::ma_device_type_playback, pb_rates);
-    collectFromInfo(cap_infos, cap_count, capture_device,
-                    ::ma_device_type_capture,  cap_rates);
+    collectFromInfo(pb_infos,  pb_count,  pb_devices_,  playbackSelection(sel),
+                    ::ma_device_type_playback, "playback", pb_rates);
+    collectFromInfo(cap_infos, cap_count, cap_devices_, captureSelection(sel),
+                    ::ma_device_type_capture,  "capture",  cap_rates);
 
     // Intersection: rates supported by BOTH devices (so duplex works).
     if (pb_rates.empty() && cap_rates.empty()) {

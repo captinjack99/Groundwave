@@ -14,11 +14,92 @@
 
 #ifdef GW_USE_FFTW3
 #include <fftw3.h>
+#include <map>
+#include <mutex>
 #endif
 
 namespace gw {
 
 #ifdef GW_USE_FFTW3
+
+namespace {
+
+// -------------------------------------------------------------------------
+// Process-wide FFTW plan cache.
+//
+// FFTW_MEASURE benchmarks several algorithms before it returns, which costs
+// tens to hundreds of milliseconds at the larger transform sizes. Engines are
+// constructed not only at start-up but also wherever a helper needs a
+// transform (preamble generation used to build two fresh engines per call,
+// on the real-time TX tick), so planning per construction turned every
+// periodic preamble into an audible stall. FFTW's planner is additionally not
+// thread-safe.
+//
+// One pair of plans per transform size is therefore built once, under a
+// mutex, and shared by every engine of that size. Plans are executed with
+// fftwf_execute_dft(plan, in, out) on each engine's OWN buffers, which is the
+// thread-safe, new-array execution path; all buffers come from
+// fftwf_alloc_complex() so they carry the same SIMD alignment the plan was
+// created with.
+// -------------------------------------------------------------------------
+struct FFTWPlanPair {
+    fftwf_plan fwd = nullptr;
+    fftwf_plan inv = nullptr;
+};
+
+class FFTWPlanCache {
+public:
+    static FFTWPlanCache& instance() {
+        static FFTWPlanCache c;
+        return c;
+    }
+
+    FFTWPlanPair get(size_t n) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        auto it = plans_.find(n);
+        if (it != plans_.end()) return it->second;
+
+        // Plan against scratch buffers with the same alignment the engines
+        // use; the plans are then executed on the engines' own arrays.
+        fftwf_complex* a = fftwf_alloc_complex(n);
+        fftwf_complex* b = fftwf_alloc_complex(n);
+        if (!a || !b) {
+            if (a) fftwf_free(a);
+            if (b) fftwf_free(b);
+            throw std::runtime_error("FFTW buffer allocation failed");
+        }
+        FFTWPlanPair p;
+        p.fwd = fftwf_plan_dft_1d(static_cast<int>(n), a, b,
+                                  FFTW_FORWARD, FFTW_MEASURE);
+        p.inv = fftwf_plan_dft_1d(static_cast<int>(n), a, b,
+                                  FFTW_BACKWARD, FFTW_MEASURE);
+        fftwf_free(a);
+        fftwf_free(b);
+        if (!p.fwd || !p.inv) {
+            if (p.fwd) fftwf_destroy_plan(p.fwd);
+            if (p.inv) fftwf_destroy_plan(p.inv);
+            throw std::runtime_error("FFTW plan creation failed");
+        }
+        plans_.emplace(n, p);
+        return p;
+    }
+
+private:
+    FFTWPlanCache() = default;
+    ~FFTWPlanCache() {
+        for (auto& kv : plans_) {
+            fftwf_destroy_plan(kv.second.fwd);
+            fftwf_destroy_plan(kv.second.inv);
+        }
+    }
+    FFTWPlanCache(const FFTWPlanCache&) = delete;
+    FFTWPlanCache& operator=(const FFTWPlanCache&) = delete;
+
+    std::mutex mtx_;
+    std::map<size_t, FFTWPlanPair> plans_;
+};
+
+} // anonymous
 
 // =========================================================================
 // Impl — FFTW3 single-precision backend
@@ -34,14 +115,18 @@ struct FFTEngine::Impl {
     explicit Impl(size_t n) : N(n) {
         in  = fftwf_alloc_complex(N);
         out = fftwf_alloc_complex(N);
-        plan_fwd = fftwf_plan_dft_1d(static_cast<int>(N), in, out,
-                                     FFTW_FORWARD, FFTW_MEASURE);
-        plan_inv = fftwf_plan_dft_1d(static_cast<int>(N), in, out,
-                                     FFTW_BACKWARD, FFTW_MEASURE);
+        if (!in || !out) {
+            if (in)  fftwf_free(in);
+            if (out) fftwf_free(out);
+            throw std::runtime_error("FFTW buffer allocation failed");
+        }
+        // Cached — no planning happens after the first engine of this size.
+        const FFTWPlanPair p = FFTWPlanCache::instance().get(N);
+        plan_fwd = p.fwd;
+        plan_inv = p.inv;
     }
     ~Impl() {
-        fftwf_destroy_plan(plan_fwd);
-        fftwf_destroy_plan(plan_inv);
+        // Plans belong to the cache and outlive every engine.
         fftwf_free(in);
         fftwf_free(out);
     }

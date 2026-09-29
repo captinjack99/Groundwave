@@ -10,15 +10,19 @@
  *
  * Surfaces covered:
  *   1. deserializeConfig (config_json.hpp): degenerate fft_size, modulation,
- *      sample_rate, fec_rate; empty / truncated / extra-key JSON. Asserts the
- *      validation block clamps to a sane AppState and ComputedParams stays
- *      finite.
- *   2. FrameParser::parse (frame.hpp): 0-byte, 1-byte, and a header that
- *      claims a huge packet count / lies about lengths — must not read past
- *      the end.
+ *      sample_rate, fec_rate; empty / truncated / extra-key JSON; 100 000
+ *      levels of nesting; degenerate PRESET slots. Asserts the validation
+ *      block clamps the live params AND every valid preset slot to a
+ *      buildable state, and that ComputedParams stays finite.
+ *   2. FrameParser::parse (frame.hpp): a header that claims a huge packet
+ *      count, packet sub-headers that overrun, and random bodies — each
+ *      sealed with a CORRECT CRC, because the packet walk only runs when the
+ *      CRC checks out. Asserts the parser's own bookkeeping: the packets it
+ *      reports fit inside the payload region between header and CRC.
  *   3. RingBuffer (soundcard_modem.hpp): write capacity+1, read from empty.
- *   4. WAV loader (cli/wav_io.hpp): bytes_per_sample=0 (bits=0) and channels=0
- *      division guards.
+ *   4. WAV loader (cli/wav_io.hpp): each hostile header is asserted against
+ *      an exact expected outcome (rejected / accepted-clean /
+ *      accepted-with-NaN) and, where accepted, an exact sample count.
  *
  * Run with:  ./fuzz_test
  * Exits non-zero if any assertion fails.
@@ -65,18 +69,35 @@ bool computedParamsFinite(const ComputedParams& c) {
     return true;
 }
 
-// A loaded config must be self-consistent and physically buildable: power-of-two
-// FFT in range, nonzero sample rate, etc.
+// One (OFDMParams, FrameParams, ModemConfig) triple must be physically
+// buildable: power-of-two FFT in range, nonzero sample rates, a pilot
+// spacing the allocation can actually use.
+bool paramsSane(const OFDMParams& o, const FrameParams& f, const ModemConfig& m) {
+    if (o.fft_size < constants::MIN_FFT_SIZE ||
+        o.fft_size > constants::MAX_FFT_SIZE) return false;
+    if (popcount32(o.fft_size) != 1) return false;
+    if (o.sample_rate == 0) return false;
+    if (m.sample_rate == 0) return false;
+    // computeAllocation() throws below 2 (spacing 1 leaves zero data
+    // carriers, spacing 0 divides by zero), and that exception escapes the
+    // TX path, so the validator has to clamp it.
+    if (o.pilot_spacing < 2) return false;
+    if (f.preamble_interval == 0) return false;
+    return true;
+}
+
+// A loaded config must be self-consistent and physically buildable — the
+// live params AND every preset slot marked valid, since a preset is applied
+// wholesale to the engine the moment the user selects it.
 bool appStateSane(const AppState& s) {
-    if (s.ofdm.fft_size < constants::MIN_FFT_SIZE ||
-        s.ofdm.fft_size > constants::MAX_FFT_SIZE) return false;
-    if (popcount32(s.ofdm.fft_size) != 1) return false;
-    if (s.ofdm.sample_rate == 0)  return false;
-    if (s.modem.sample_rate == 0) return false;
-    if (s.ofdm.pilot_spacing < 1) return false;
-    if (s.frame.preamble_interval == 0) return false;
+    if (!paramsSane(s.ofdm, s.frame, s.modem)) return false;
     if (s.active_preset_slot < -1 ||
         s.active_preset_slot >= static_cast<int>(NUM_PRESETS)) return false;
+    for (size_t i = 0; i < NUM_PRESETS; ++i) {
+        if (!s.presets[i].valid) continue;
+        if (!paramsSane(s.presets[i].ofdm, s.presets[i].frame,
+                        s.presets[i].modem)) return false;
+    }
     return true;
 }
 
@@ -109,6 +130,27 @@ void test_config_fuzz() {
         { "deeply nested junk",  R"({"version":2,"ofdm":{"fft_size":256},"extra":{"a":{"b":{"c":[1,2,3,{"d":true}]}}}})" },
         { "wrong version",       R"({"version":7})" },
         { "garbage non-json",    std::string("not json at all !!! {{{") },
+        // A recursive-descent parser without a depth cap blows the stack
+        // here (it faulted at ~4000 levels on a 1 MiB stack). 100 000 levels
+        // is far past any legitimate config and past the parser's own
+        // json_limits::MAX_DEPTH.
+        { "deep nesting (1e5 [)",
+          std::string(R"({"version":2,"a":)") + std::string(100000, '[') },
+        { "deep nesting balanced",
+          std::string(R"({"version":2,"a":)") + std::string(5000, '[') +
+          std::string(5000, ']') + std::string("}") },
+        // A preset slot is applied to the engine wholesale when the user
+        // selects it, so a degenerate slot is as dangerous as degenerate
+        // live params — and it used to reach the engine unvalidated.
+        { "preset slot fft=0",
+          R"({"version":2,"presets":[{"name":"bad","valid":true,)"
+          R"("fft_size":0,"sample_rate":0,"pilot_spacing":0}]})" },
+        { "preset slot fft=300",
+          R"({"version":2,"presets":[{"name":"bad","valid":true,)"
+          R"("fft_size":300,"pilot_spacing":1,"preamble_interval":0}]})" },
+        { "preset slot fec=none",
+          R"({"version":2,"presets":[{"name":"bad","valid":true,)"
+          R"("fec_rate":"none","modulation":"ZZTOP"}]})" },
     };
 
     for (auto& c : cases) {
@@ -152,7 +194,65 @@ void test_config_fuzz() {
 
 // =========================================================================
 // 2. FrameParser::parse fuzz
+//
+// The packet walk in FrameParser::parse runs ONLY when the CRC checks out
+// (src/frame.cpp), so a hostile frame with a zero or random CRC exercises
+// none of it — which is what made the old "bounded" checks here vacuous.
+// Every hostile frame below therefore carries a CORRECT CRC over its own
+// (lying) body, so the walk really runs, and the assertion is the parser's
+// own bookkeeping rather than a bound that cannot be violated.
 // =========================================================================
+
+// Append the sync word.
+void putSync(ByteVec& b) {
+    const uint64_t sync = constants::SYNC_PATTERN;
+    for (size_t i = 0; i < constants::SYNC_BYTES; ++i)
+        b.push_back(static_cast<uint8_t>(
+            (sync >> (8 * (constants::SYNC_BYTES - 1 - i))) & 0xFF));
+}
+
+// Append a v2 header claiming `num_packets` packets.
+void putHeader(ByteVec& b, uint8_t num_packets) {
+    b.push_back(static_cast<uint8_t>((FRAME_HEADER_VERSION << 4) |
+                                     (num_packets & 0x0F)));
+    b.push_back(0); b.push_back(0); b.push_back(0); b.push_back(1); // frame no
+    b.push_back(0x00);   // fec | mod
+    b.push_back(0xFF);   // stream bitmap
+    for (int i = 0; i < 5; ++i) b.push_back(0);  // reserved
+}
+
+// Seal a frame: CRC32 over everything after the sync word, appended big-endian.
+// This is what turns a hostile buffer into one the packet walk will actually
+// process.
+void sealCrc(ByteVec& b) {
+    const uint32_t crc = gw::crc32(b.data() + constants::SYNC_BYTES,
+                                   b.size() - constants::SYNC_BYTES);
+    b.push_back(static_cast<uint8_t>((crc >> 24) & 0xFF));
+    b.push_back(static_cast<uint8_t>((crc >> 16) & 0xFF));
+    b.push_back(static_cast<uint8_t>((crc >> 8)  & 0xFF));
+    b.push_back(static_cast<uint8_t>( crc        & 0xFF));
+}
+
+/** The invariant every accepted parse must satisfy: the packets the parser
+ *  reports are exactly a partition of the payload region it was given.
+ *  Each packet consumed PACKET_HEADER_BYTES of sub-header plus its own
+ *  payload, and the total cannot exceed the bytes between the frame header
+ *  and the CRC. A parser that walks off the end of the buffer breaks this
+ *  by construction — the vacuous `packets.size() <= buffer.size()` check
+ *  this replaces could not. */
+bool packetsWithinPayload(const ParsedFrame& pf, size_t frame_len) {
+    const size_t fixed = constants::SYNC_BYTES + constants::HEADER_BYTES +
+                         constants::CRC_BYTES;
+    if (frame_len < fixed) return pf.packets.empty();
+    const size_t payload_room = frame_len - fixed;
+    size_t used = 0;
+    for (const auto& p : pf.packets) {
+        used += PACKET_HEADER_BYTES + p.data.size();
+        if (used > payload_room) return false;
+    }
+    return pf.packets.size() <= pf.num_packets;
+}
+
 void test_frame_parser_fuzz() {
     std::printf("\n=== 2: FrameParser::parse malformed-input fuzz ===\n");
 
@@ -183,93 +283,153 @@ void test_frame_parser_fuzz() {
         CHECK(!ok || !pf.valid, "sync-only buffer (no header) → no over-read");
     }
 
-    // Valid-looking header that LIES: num_packets huge, total length too short
-    // to hold them. The packet walk must clamp to the buffer and not read past
-    // the end. We build sync + a header with num_packets=15 (max nibble) but
-    // only a few bytes of payload, no real packets.
+    // Control: a WELL-FORMED frame must parse, pass CRC, and expose its one
+    // packet. Without this, every assertion below is satisfied by a parser
+    // that rejects everything.
+    {
+        FrameBuilder fb(64);
+        const uint8_t payload[10] = {1,2,3,4,5,6,7,8,9,10};
+        fb.addPacket(3, payload, sizeof(payload));
+        ByteVec good = fb.build(42, FECRate::Rate_1_2, Modulation::QPSK);
+        ParsedFrame pf;
+        bool ok = FrameParser::parse(good, pf);
+        bool right = ok && pf.valid && pf.crc_ok && pf.version_ok &&
+                     pf.packets.size() == 1 &&
+                     pf.packets[0].stream_id == 3 &&
+                     pf.packets[0].data.size() == sizeof(payload) &&
+                     std::memcmp(pf.packets[0].data.data(), payload,
+                                 sizeof(payload)) == 0 &&
+                     packetsWithinPayload(pf, good.size());
+        CHECK(right, "control: a well-formed frame parses and yields its packet");
+    }
+
+    // Valid-looking header that LIES: num_packets = 15 (the max the nibble
+    // can hold) but only a few bytes of payload, and no packet sub-headers
+    // that could account for them. Sealed with a correct CRC so the packet
+    // walk really runs.
     {
         ByteVec b;
-        uint64_t sync = constants::SYNC_PATTERN;
-        for (size_t i = 0; i < constants::SYNC_BYTES; ++i)
-            b.push_back(static_cast<uint8_t>((sync >> (8 * (constants::SYNC_BYTES - 1 - i))) & 0xFF));
-        // Header[0]: version(4b)=2 | num_packets(4b)=15
-        b.push_back(static_cast<uint8_t>((2 << 4) | 0x0F));
-        // Header[1-4]: frame number
-        b.push_back(0); b.push_back(0); b.push_back(0); b.push_back(1);
-        // Header[5]: fec(4b) | mod(4b)
-        b.push_back(0x00);
-        // Header[6]: stream bitmap
-        b.push_back(0xFF);
-        // Header[7-11]: reserved
-        for (int i = 0; i < 5; ++i) b.push_back(0);
-        // A tiny scrap of "payload" — far too little for 15 packets each with a
-        // 3-byte sub-header. A non-clamping parser would read way past here.
+        putSync(b);
+        putHeader(b, 15);
+        // A tiny scrap of "payload" — far too little for 15 packets each with
+        // a 3-byte sub-header. A non-clamping parser reads way past here.
         for (int i = 0; i < 4; ++i) b.push_back(0xAA);
-        // 4 bytes of CRC space
-        for (int i = 0; i < 4; ++i) b.push_back(0);
+        sealCrc(b);
 
         ParsedFrame pf;
         bool ok = false;
         try { ok = FrameParser::parse(b, pf); } catch (...) { ok = false; }
-        // The parser may return true (sync+header parseable) but the packet
-        // vector must be bounded by what the buffer can actually hold — it must
-        // NEVER claim to have decoded 15 full packets out of 8 bytes.
-        bool bounded = pf.packets.size() <= b.size();
-        char label[128];
+        bool bounded = packetsWithinPayload(pf, b.size());
+        char label[176];
         std::snprintf(label, sizeof(label),
-                      "lying header (num_packets=15, short buf): ok=%d packets=%zu bounded=%d",
-                      ok ? 1 : 0, pf.packets.size(), bounded ? 1 : 0);
-        CHECK(bounded, label);
+                      "lying header (num_packets=15, 4 payload bytes): ok=%d "
+                      "crc_ok=%d packets=%zu within_payload=%d",
+                      ok ? 1 : 0, pf.crc_ok ? 1 : 0, pf.packets.size(),
+                      bounded ? 1 : 0);
+        CHECK(ok && pf.crc_ok && bounded, label);
     }
 
-    // A packet whose declared length overruns the buffer: parser must clamp.
+    // A packet whose declared length overruns the buffer: the parser must
+    // drop it, not assign 65 535 bytes out of a 25-byte frame.
     {
         ByteVec b;
-        uint64_t sync = constants::SYNC_PATTERN;
-        for (size_t i = 0; i < constants::SYNC_BYTES; ++i)
-            b.push_back(static_cast<uint8_t>((sync >> (8 * (constants::SYNC_BYTES - 1 - i))) & 0xFF));
-        b.push_back(static_cast<uint8_t>((2 << 4) | 0x01)); // version 2, 1 packet
-        b.push_back(0); b.push_back(0); b.push_back(0); b.push_back(1);
-        b.push_back(0x00);
-        b.push_back(0x01);
-        for (int i = 0; i < 5; ++i) b.push_back(0);
-        // Packet sub-header: stream_id=0, length=0xFFFF (way past buffer)
-        b.push_back(0x00);
-        b.push_back(0xFF); b.push_back(0xFF);
-        // Only a couple of real payload bytes follow.
-        b.push_back(0x11); b.push_back(0x22);
-        for (int i = 0; i < 4; ++i) b.push_back(0);
+        putSync(b);
+        putHeader(b, 1);
+        b.push_back(0x00);                    // stream_id
+        b.push_back(0xFF); b.push_back(0xFF); // declared length 0xFFFF
+        b.push_back(0x11); b.push_back(0x22); // two real payload bytes
+        sealCrc(b);
 
         ParsedFrame pf;
         bool ok = false;
         try { ok = FrameParser::parse(b, pf); } catch (...) { ok = false; }
-        bool bounded = true;
-        for (auto& p : pf.packets) if (p.data.size() > b.size()) bounded = false;
-        char label[128];
+        bool bounded = packetsWithinPayload(pf, b.size());
+        char label[176];
         std::snprintf(label, sizeof(label),
-                      "packet length=0xFFFF in short buf: ok=%d bounded=%d",
-                      ok ? 1 : 0, bounded ? 1 : 0);
-        CHECK(bounded, label);
+                      "packet length=0xFFFF, 2 real bytes: ok=%d crc_ok=%d "
+                      "packets=%zu within_payload=%d",
+                      ok ? 1 : 0, pf.crc_ok ? 1 : 0, pf.packets.size(),
+                      bounded ? 1 : 0);
+        // The over-long packet cannot be represented, so it must be dropped
+        // outright — this is the assertion that fails the moment the
+        // `off + plen > len - CRC_BYTES` guard in src/frame.cpp goes away.
+        CHECK(ok && pf.crc_ok && pf.packets.empty() && bounded, label);
     }
 
-    // A large random buffer that happens to start with sync — fuzz the walk.
+    // Sub-header lengths that sum past the payload region: the first packet
+    // fits, the second declares more than what is left. The parser must
+    // deliver the first and drop the second.
     {
         ByteVec b;
-        uint64_t sync = constants::SYNC_PATTERN;
-        for (size_t i = 0; i < constants::SYNC_BYTES; ++i)
-            b.push_back(static_cast<uint8_t>((sync >> (8 * (constants::SYNC_BYTES - 1 - i))) & 0xFF));
+        putSync(b);
+        putHeader(b, 2);
+        b.push_back(0x07);                    // packet 0: stream 7
+        b.push_back(0x00); b.push_back(0x04); // length 4
+        for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(0xC0 + i));
+        b.push_back(0x08);                    // packet 1: stream 8
+        b.push_back(0x10); b.push_back(0x00); // length 4096 — nothing like it left
+        b.push_back(0x99);
+        sealCrc(b);
+
+        ParsedFrame pf;
+        bool ok = false;
+        try { ok = FrameParser::parse(b, pf); } catch (...) { ok = false; }
+        bool first_right = pf.packets.size() == 1 &&
+                           pf.packets[0].stream_id == 7 &&
+                           pf.packets[0].data.size() == 4;
+        char label[176];
+        std::snprintf(label, sizeof(label),
+                      "two packets, second overruns: ok=%d packets=%zu "
+                      "first_ok=%d within_payload=%d",
+                      ok ? 1 : 0, pf.packets.size(), first_right ? 1 : 0,
+                      packetsWithinPayload(pf, b.size()) ? 1 : 0);
+        CHECK(ok && pf.crc_ok && first_right &&
+              packetsWithinPayload(pf, b.size()), label);
+    }
+
+    // A large random body after the sync word, resealed with a correct CRC on
+    // every iteration so the walk runs against genuinely arbitrary lengths.
+    {
         uint32_t lcg = 0xDEADBEEFu;
-        for (int i = 0; i < 200; ++i) {
+        bool all_bounded = true, crashed = false;
+        for (int trial = 0; trial < 256; ++trial) {
+            ByteVec b;
+            putSync(b);
+            // Random header, but keep the version nibble at v2 so the parser
+            // does not reject the frame before the walk.
             lcg = lcg * 1664525u + 1013904223u;
-            b.push_back(static_cast<uint8_t>(lcg >> 24));
+            putHeader(b, static_cast<uint8_t>((lcg >> 24) & 0x0F));
+            for (int i = 0; i < 200; ++i) {
+                lcg = lcg * 1664525u + 1013904223u;
+                b.push_back(static_cast<uint8_t>(lcg >> 24));
+            }
+            sealCrc(b);
+            ParsedFrame pf;
+            try { FrameParser::parse(b, pf); } catch (...) { crashed = true; }
+            if (!packetsWithinPayload(pf, b.size())) all_bounded = false;
         }
+        CHECK(!crashed && all_bounded,
+              "256 CRC-valid random 200-byte bodies → packets stay inside the "
+              "payload region");
+    }
+
+    // A frame stamped with a version this build does not decode must be
+    // rejected before any v2-offset field is trusted, even with a good CRC.
+    {
+        ByteVec b;
+        putSync(b);
+        b.push_back(static_cast<uint8_t>((3 << 4) | 0x02));  // version 3
+        b.push_back(0); b.push_back(0); b.push_back(0); b.push_back(1);
+        b.push_back(0x00); b.push_back(0xFF);
+        for (int i = 0; i < 5; ++i) b.push_back(0);
+        for (int i = 0; i < 8; ++i) b.push_back(0x5A);
+        sealCrc(b);
+
         ParsedFrame pf;
-        bool crashed = false;
-        try { FrameParser::parse(b, pf); } catch (...) { crashed = true; }
-        bool bounded = pf.packets.size() <= b.size();
-        for (auto& p : pf.packets) if (p.data.size() > b.size()) bounded = false;
-        CHECK(!crashed && bounded,
-              "random 200-byte body after sync → no crash, bounded packets");
+        bool ok = FrameParser::parse(b, pf);
+        CHECK(!ok && !pf.valid && !pf.version_ok && pf.packets.empty() &&
+              pf.version == 3,
+              "CRC-valid frame with header version 3 → rejected, no packets");
     }
 }
 
@@ -351,11 +511,44 @@ void test_ringbuffer_fuzz() {
 // 4. WAV loader fuzz (cli/wav_io.hpp division guards)
 // =========================================================================
 
+/** What the loader did with a hostile WAV. Collapsing "correctly rejected"
+ *  and "accepted but produced NaN" into one bool — which is what this
+ *  helper used to do — makes the difference between a working guard and a
+ *  broken one invisible. */
+enum class WavOutcome {
+    SetupFailed,        ///< could not even write the scratch file
+    Rejected,           ///< readFloat() returned false
+    AcceptedClean,      ///< returned true, every sample finite
+    AcceptedNonFinite,  ///< returned true with a NaN/inf sample — a defect
+};
+
+const char* wavOutcomeName(WavOutcome o) {
+    switch (o) {
+        case WavOutcome::SetupFailed:       return "setup-failed";
+        case WavOutcome::Rejected:          return "rejected";
+        case WavOutcome::AcceptedClean:     return "accepted-clean";
+        case WavOutcome::AcceptedNonFinite: return "accepted-with-NaN";
+    }
+    return "?";
+}
+
+/** Deletes the scratch WAV however the caller leaves the function. The old
+ *  code returned early on the non-finite path and leaked the file. */
+struct ScratchFile {
+    const char* path;
+    explicit ScratchFile(const char* p) : path(p) {}
+    ~ScratchFile() { std::remove(path); }
+    ScratchFile(const ScratchFile&) = delete;
+    ScratchFile& operator=(const ScratchFile&) = delete;
+};
+
 // Build an in-memory WAV with caller-chosen fmt fields, write to a temp file,
-// and try to read it back. Returns the readFloat() result.
-bool fuzzWav(uint16_t fmt_code, uint16_t channels, uint32_t sample_rate,
-             uint16_t bits, uint32_t declared_data_len, size_t real_data_bytes,
-             const char* path) {
+// and try to read it back. Reports the outcome and, on success, the sample
+// count the loader produced.
+WavOutcome fuzzWav(uint16_t fmt_code, uint16_t channels, uint32_t sample_rate,
+                   uint16_t bits, uint32_t declared_data_len,
+                   size_t real_data_bytes, const char* path,
+                   size_t* out_samples = nullptr) {
     std::vector<uint8_t> v;
     auto put32 = [&](uint32_t x){ v.push_back(uint8_t(x)); v.push_back(uint8_t(x>>8));
                                   v.push_back(uint8_t(x>>16)); v.push_back(uint8_t(x>>24)); };
@@ -375,19 +568,22 @@ bool fuzzWav(uint16_t fmt_code, uint16_t channels, uint32_t sample_rate,
     put32(declared_data_len);                  // possibly a lie
     for (size_t i = 0; i < real_data_bytes; ++i) v.push_back(static_cast<uint8_t>(i & 0xFF));
 
+    if (out_samples) *out_samples = 0;
     FILE* f = std::fopen(path, "wb");
-    if (!f) return false;
-    std::fwrite(v.data(), 1, v.size(), f);
-    std::fclose(f);
+    if (!f) return WavOutcome::SetupFailed;
+    const size_t wrote = std::fwrite(v.data(), 1, v.size(), f);
+    const bool closed_ok = (std::fclose(f) == 0);
+    ScratchFile guard(path);
+    if (wrote != v.size() || !closed_ok) return WavOutcome::SetupFailed;
 
     std::vector<float> out;
     wav::WavInfo info;
     bool ret = false;
     try { ret = wav::readFloat(path, out, info); } catch (...) { ret = false; }
-    // If it claims success, the samples must be finite.
-    if (ret) for (float s : out) if (!std::isfinite(s)) return false;
-    std::remove(path);
-    return ret;
+    if (!ret) return WavOutcome::Rejected;
+    if (out_samples) *out_samples = out.size();
+    for (float s : out) if (!std::isfinite(s)) return WavOutcome::AcceptedNonFinite;
+    return WavOutcome::AcceptedClean;
 }
 
 void test_wav_fuzz() {
@@ -404,51 +600,118 @@ void test_wav_fuzz() {
     tmp_path = (tdir ? std::string(tdir) : std::string(".")) + "/gw_fuzz_tmp.wav";
     const char* tmp = tmp_path.c_str();
 
-    // bits=0 → bytes_per_sample=0 → must hit the guard (return false), not divide.
-    {
-        bool ret = fuzzWav(/*fmt*/1, /*ch*/1, /*sr*/48000, /*bits*/0,
-                           /*declared*/64, /*real*/64, tmp);
-        CHECK(!ret, "bits=0 (bytes_per_sample=0) → readFloat returns false, no div-by-zero");
-    }
-    // channels=0 → must hit the std::max(1, channels) guard, not divide-by-zero.
-    {
-        bool ret = fuzzWav(/*fmt*/1, /*ch*/0, /*sr*/48000, /*bits*/16,
-                           /*declared*/64, /*real*/64, tmp);
-        // It may return true or false depending on data, but it must NOT crash;
-        // reaching here at all means the guard held. We assert no NaN was
-        // produced (fuzzWav already verifies finiteness on success).
-        CHECK(true, "channels=0 → no div-by-zero (guard held, samples finite)");
-        (void)ret;
-    }
-    // Declared data length lies (huge) vs tiny real payload → must clamp to the
-    // file, not read past the heap buffer.
-    {
-        bool ret = fuzzWav(/*fmt*/1, /*ch*/2, /*sr*/48000, /*bits*/16,
-                           /*declared*/0xFFFFFFFFu, /*real*/8, tmp);
-        CHECK(true, "data length=0xFFFFFFFF, 8 real bytes → clamped, no over-read");
-        (void)ret;
-    }
-    // float32 with a lying length.
-    {
-        bool ret = fuzzWav(/*fmt*/3, /*ch*/1, /*sr*/48000, /*bits*/32,
-                           /*declared*/0xFFFFFF00u, /*real*/16, tmp);
-        CHECK(true, "float32 data length lie → clamped, samples finite");
-        (void)ret;
-    }
-    // sample_rate=0 — degenerate but must not crash the reader.
-    {
-        bool ret = fuzzWav(/*fmt*/1, /*ch*/1, /*sr*/0, /*bits*/16,
-                           /*declared*/32, /*real*/32, tmp);
-        CHECK(true, "sample_rate=0 → no crash");
-        (void)ret;
+    // Every case below has a deterministic right answer: an outcome AND, when
+    // the loader accepts the file, the exact number of samples the real
+    // payload can hold (data_len is clamped to the bytes on disk, then
+    // divided by bytes-per-sample). Asserting both is what makes this a
+    // regression detector — asserting neither, which is what these checks
+    // used to do, leaves a clamp regression or a NaN-producing conversion
+    // reporting 5/5 PASS.
+    struct WavCase {
+        const char* tag;
+        uint16_t fmt, channels; uint32_t sample_rate; uint16_t bits;
+        uint32_t declared; size_t real;
+        WavOutcome expect;
+        size_t expect_samples;   // only meaningful when accepted
+        // Malformed METADATA (not payload) may be refused outright instead;
+        // what is never acceptable is a crash, a NaN or a wrong count.
+        bool reject_ok;
+    };
+    const WavCase cases[] = {
+        // bits=0 → bytes_per_sample=0 → the guard must reject, not divide.
+        { "bits=0 (bytes_per_sample=0) → rejected",
+          1, 1, 48000, 0, 64, 64, WavOutcome::Rejected, 0, false },
+        // channels=0 → either refused, or num_frames uses max(1, channels)
+        // and the buffer is 64 bytes / 2 = 32 finite samples. Never a
+        // division by zero.
+        { "channels=0 → rejected, or exactly 32 finite samples",
+          1, 0, 48000, 16, 64, 64, WavOutcome::AcceptedClean, 32, true },
+        // The declared length is a lie: 4 GiB claimed, 8 bytes present. It
+        // must clamp to the file, giving 8/2 = 4 samples.
+        { "data length=0xFFFFFFFF, 8 real bytes → clamped to 4 samples",
+          1, 2, 48000, 16, 0xFFFFFFFFu, 8, WavOutcome::AcceptedClean, 4, false },
+        // Same lie on the float32 path: 16 bytes / 4 = 4 samples.
+        { "float32 length lie → clamped to 4 finite samples",
+          3, 1, 48000, 32, 0xFFFFFF00u, 16, WavOutcome::AcceptedClean, 4, false },
+        // 24-bit PCM: 33 bytes present, 3 bytes per sample → 11 samples, and
+        // the last one must not read the partial 34th byte.
+        { "24-bit PCM, 33 bytes → 11 samples, no partial-sample over-read",
+          1, 1, 48000, 24, 0xFFFF0000u, 33, WavOutcome::AcceptedClean, 11, false },
+        // A degenerate sample rate is a metadata value, not a decode input:
+        // the payload converts to 16 samples, or the file is refused.
+        { "sample_rate=0 → rejected, or exactly 16 finite samples",
+          1, 1, 0, 16, 32, 32, WavOutcome::AcceptedClean, 16, true },
+        // An encoding the loader does not implement must be refused outright
+        // rather than silently reinterpreted as one it does.
+        { "8-bit PCM (unsupported) → rejected",
+          1, 1, 48000, 8, 64, 64, WavOutcome::Rejected, 0, false },
+    };
+
+    for (const auto& c : cases) {
+        size_t n = 0;
+        WavOutcome got = fuzzWav(c.fmt, c.channels, c.sample_rate, c.bits,
+                                 c.declared, c.real, tmp, &n);
+        bool ok = ((got == c.expect) &&
+                   (c.expect != WavOutcome::AcceptedClean || n == c.expect_samples)) ||
+                  (c.reject_ok && got == WavOutcome::Rejected);
+        char label[224];
+        std::snprintf(label, sizeof(label), "%s [got %s, %zu samples]",
+                      c.tag, wavOutcomeName(got), n);
+        CHECK(ok, label);
     }
 }
 
 } // anonymous
 
+// Version-2 files predate the automatic converter filters: they stored the
+// old 129-tap default for both directions (which in version 3 FORCES a 129-
+// tap filter) and a TX value of 0 that meant "no TX filter" (1 in version 3).
+// The loader translates both; a version-3 file is taken as written, and what
+// the writer emits (version 3) must read back unchanged.
+void test_config_version_migration() {
+    std::printf("\n=== Config version 2 -> 3 converter-filter migration ===\n");
+    struct Case { const char* tag; const char* json; size_t rx, tx; };
+    const Case cases[] = {
+        { "v2 129/129 (old defaults) -> auto/auto",
+          R"({"version":2,"modem":{"lpf_taps":129,"tx_lpf_taps":129}})", 0, 0 },
+        { "v2 65/0 (TX off) -> 65/1",
+          R"({"version":2,"modem":{"lpf_taps":65,"tx_lpf_taps":0}})", 65, 1 },
+        { "no version key = v2: 129/129 -> auto/auto",
+          R"({"modem":{"lpf_taps":129,"tx_lpf_taps":129}})", 0, 0 },
+        { "v3 129/129 stays forced",
+          R"({"version":3,"modem":{"lpf_taps":129,"tx_lpf_taps":129}})", 129, 129 },
+        { "v3 0/1 stays auto/off",
+          R"({"version":3,"modem":{"lpf_taps":0,"tx_lpf_taps":1}})", 0, 1 },
+    };
+    for (const auto& c : cases) {
+        AppState st;
+        std::vector<std::string> errs;
+        const bool ok = deserializeConfig(c.json, st, errs);
+        char label[200];
+        std::snprintf(label, sizeof(label), "%-42s ok=%d rx=%zu tx=%zu",
+                      c.tag, ok ? 1 : 0, st.modem.lpf_taps, st.modem.tx_lpf_taps);
+        CHECK(ok && st.modem.lpf_taps == c.rx && st.modem.tx_lpf_taps == c.tx, label);
+    }
+    {
+        AppState a;
+        a.modem.lpf_taps    = 129;
+        a.modem.tx_lpf_taps = 1;
+        const std::string js = serializeConfig(a);
+        AppState b;
+        std::vector<std::string> errs;
+        const bool ok = deserializeConfig(js, b, errs);
+        const JsonValue root = JsonReader::parse(js);
+        const bool v3 = root.type == JsonValue::Object && root.has("version") &&
+                        root.at("version").asInt() == 3;
+        CHECK(ok && v3 && b.modem.lpf_taps == 129 && b.modem.tx_lpf_taps == 1,
+              "writer emits version 3 and a forced 129 / TX-off reads back unchanged");
+    }
+}
+
 int main() {
     std::printf("=== Groundwave Malformed-Input Fuzz Suite ===\n");
     test_config_fuzz();
+    test_config_version_migration();
     test_frame_parser_fuzz();
     test_ringbuffer_fuzz();
     test_wav_fuzz();

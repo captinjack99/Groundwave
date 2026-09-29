@@ -50,6 +50,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <random>
 #include <string>
 #include <vector>
@@ -142,12 +143,20 @@ void demapWithPriors(const SymbolMapper& mapper, const ComplexBuf& syms,
         mapper.demapSoftPWL(syms, noise_var, out);
         return;
     }
-    const float inv2s2 = 1.0f / (2.0f * std::max(noise_var, 1e-6f));
+    // 1/sigma^2, NOT 1/(2 sigma^2): noise_var is the TOTAL complex noise
+    // power E|n|^2 (sigma^2/2 per component), which is what the AWGN in this
+    // tool is drawn against and what BICMDecoder::demapWithPriors
+    // (include/bicm.hpp) and SymbolMapper::demapSoft use. Halving the channel
+    // metric here while leaving the a-priori term unscaled inflated the
+    // priors by 2x relative to the shipped loop, moving the predicted
+    // BICM-ID convergence threshold about 0.7 dB pessimistic and flipping
+    // the OPEN/PINCHES verdict near it.
+    const float inv_sigma2 = 1.0f / std::max(noise_var, 1e-6f);
     std::vector<float> base(M);
     for (size_t s = 0; s < syms.size(); ++s) {
         const ComplexSample y = syms[s];
         for (size_t idx = 0; idx < M; ++idx) {
-            float m = -std::norm(y - C[idx]) * inv2s2;
+            float m = -std::norm(y - C[idx]) * inv_sigma2;
             for (size_t j = 0; j < bps; ++j) {
                 float Lj = prior[s * bps + j];
                 bool  bj = (idx >> (bps - 1 - j)) & 1u;
@@ -451,6 +460,14 @@ int runChart(Modulation mod, FECRate fec, float esno_db, Labeling lab) {
 
 } // namespace
 
+void toolUsage() {
+    std::fprintf(stderr,
+        "exit_chart [--selftest] [--mod bpsk|qpsk|16|64|256] "
+        "[--fec 1_2|2_3|3_4|5_6]\n"
+        "           [--labeling gray|antigray] [--esno dB]\n"
+        "  no --esno: the modcod's computeThreshold + 1 dB\n");
+}
+
 int main(int argc, char** argv) {
     bool selftest = false;
     Modulation mod = Modulation::QAM64;
@@ -459,25 +476,51 @@ int main(int argc, char** argv) {
     bool have_esno = false;
     float esno_db = 0.f;
 
+    // Unknown flags, and value-taking flags without their value, are errors:
+    // silently ignoring them ran a different operating point than the one
+    // asked for and the printed verdict then described the wrong link.
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--selftest")) selftest = true;
-        else if (!std::strcmp(argv[i], "--labeling") && i + 1 < argc) {
-            const char* s = argv[++i];
-            if (!std::strcmp(s, "gray"))            lab = Labeling::Gray;
-            else if (!std::strcmp(s, "antigray") ||
-                     !std::strcmp(s, "anti-gray"))  lab = Labeling::AntiGray;
-            else { std::fprintf(stderr, "bad --labeling (gray|antigray)\n"); return 2; }
+        const char* a = argv[i];
+        if (!std::strcmp(a, "-h") || !std::strcmp(a, "--help")) {
+            toolUsage(); return 0;
         }
-        else if (!std::strcmp(argv[i], "--mod") && i + 1 < argc) {
-            if (!parseMod(argv[++i], mod)) {
+        if (!std::strcmp(a, "--selftest")) { selftest = true; continue; }
+
+        const bool takes_value =
+            !std::strcmp(a, "--labeling") || !std::strcmp(a, "--mod") ||
+            !std::strcmp(a, "--fec")      || !std::strcmp(a, "--esno");
+        if (!takes_value) {
+            std::fprintf(stderr, "Error: unknown option '%s'.\n", a);
+            toolUsage();
+            return 2;
+        }
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "Error: option '%s' requires a value.\n", a);
+            toolUsage();
+            return 2;
+        }
+        const char* v = argv[++i];
+        if (!std::strcmp(a, "--labeling")) {
+            if (!std::strcmp(v, "gray"))            lab = Labeling::Gray;
+            else if (!std::strcmp(v, "antigray") ||
+                     !std::strcmp(v, "anti-gray"))  lab = Labeling::AntiGray;
+            else { std::fprintf(stderr, "bad --labeling (gray|antigray)\n"); return 2; }
+        } else if (!std::strcmp(a, "--mod")) {
+            if (!parseMod(v, mod)) {
                 std::fprintf(stderr, "bad --mod (bpsk|qpsk|16|64|256)\n"); return 2;
             }
-        } else if (!std::strcmp(argv[i], "--fec") && i + 1 < argc) {
-            if (!parseFec(argv[++i], fec)) {
+        } else if (!std::strcmp(a, "--fec")) {
+            if (!parseFec(v, fec)) {
                 std::fprintf(stderr, "bad --fec (1_2|2_3|3_4|5_6)\n"); return 2;
             }
-        } else if (!std::strcmp(argv[i], "--esno") && i + 1 < argc) {
-            esno_db = static_cast<float>(std::atof(argv[++i]));
+        } else {   // --esno
+            char* end = nullptr;
+            const double d = std::strtod(v, &end);
+            if (end == v || *end != '\0') {
+                std::fprintf(stderr, "bad --esno '%s' (expected a number in dB)\n", v);
+                return 2;
+            }
+            esno_db = static_cast<float>(d);
             have_esno = true;
         }
     }

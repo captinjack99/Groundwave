@@ -27,8 +27,16 @@ public:
     /** Seed the dialog from the engine's current audio config so it opens
      *  reflecting the real state (instead of always "disabled / System
      *  Default", which made Apply silently turn HW audio OFF). Call after
-     *  construction (the device combos are already populated). */
-    void setCurrentConfig(int playback_device, int capture_device, bool hw_enabled);
+     *  construction (the device combos are already populated). The devices
+     *  are selected by the identity in `sel` (HWAudioConfig's raw ids and
+     *  names), since the engine's indices come from another enumeration;
+     *  the index is used only when no identity is given. */
+    void setCurrentConfig(const HWAudioConfig& sel, bool hw_enabled);
+
+    /** Combo value of a chosen device that is not in this dialog's list
+     *  (unplugged). deviceConfigChanged() passes it through for a direction
+     *  the user left on it: keep that direction's selection as it was. */
+    static constexpr int kMissingDevice = -2;
 
     int  selectedPlaybackDevice() const { return pb_device_; }
     int  selectedCaptureDevice()  const { return cap_device_; }
@@ -47,6 +55,19 @@ public:
         return (idx >= 0 && idx < static_cast<int>(cap_devices_.size()))
             ? QString::fromStdString(cap_devices_[static_cast<size_t>(idx)].name)
             : QString();
+    }
+    /** Backend device ids (AudioDeviceInfo::raw_id) of the dialog's own
+     *  enumeration, for the engine to find the same device in its own.
+     *  Empty for default/-1 or out-of-range indices. */
+    std::vector<uint8_t> playbackDeviceId(int idx) const {
+        return (idx >= 0 && idx < static_cast<int>(pb_devices_.size()))
+            ? pb_devices_[static_cast<size_t>(idx)].raw_id
+            : std::vector<uint8_t>();
+    }
+    std::vector<uint8_t> captureDeviceId(int idx) const {
+        return (idx >= 0 && idx < static_cast<int>(cap_devices_.size()))
+            ? cap_devices_[static_cast<size_t>(idx)].raw_id
+            : std::vector<uint8_t>();
     }
 
 signals:

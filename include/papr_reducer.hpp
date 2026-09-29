@@ -118,10 +118,13 @@ private:
     // Lookup: is bin k a reserved tone?
     std::vector<bool>     is_reserved_;
 
-    // Work buffers (avoid allocation per call)
+    // Work buffers (avoid allocation per call). reduce() runs once per OFDM
+    // symbol on the transmit thread, so every buffer it touches - including
+    // the final forward-FFT output - is a member sized in the constructor.
     ComplexBuf            time_buf_;
     ComplexBuf            clip_freq_;
     ComplexBuf            clip_time_;
+    ComplexBuf            final_freq_;
 };
 
 } // namespace gw

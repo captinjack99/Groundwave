@@ -19,10 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Opus (vcpkg)
-        run: vcpkg install opus:x64-windows
-        shell: pwsh
-
+      # libopus comes from the vcpkg manifest at configure time, pinned by
+      # vcpkg.json's builtin-baseline — rebuilding a tag months from now
+      # links the same Opus that shipped with it.
       - name: Setup Qt6
         uses: jurplel/install-qt-action@v4
         with:
@@ -55,6 +54,9 @@ jobs:
           windeployqt --release --no-translations --compiler-runtime dist/groundwave.exe
           # Bundle the non-Qt runtime DLLs vcpkg placed next to the build output (opus, etc.).
           Copy-Item build/Release/*.dll dist/ -Force -ErrorAction SilentlyContinue
+          # The MIT licence travels with the binaries, along with the
+          # third-party notices it carries for Qt, libopus and miniaudio.
+          Copy-Item LICENSE,README.md dist/
           Compress-Archive -Path dist/* -DestinationPath "groundwave-${{ github.ref_name }}-windows-x64.zip" -Force
 
       - name: Upload artifact
@@ -76,6 +78,14 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          # Prepended to the auto-generated notes, where someone downloading
+          # the zip will see the CPU requirement.
+          body: |
+            **Windows x64 build.** Runs on any x86-64 CPU; the AVX2/FMA
+            kernels are used when the CPU has them and skipped otherwise.
+
+            Licensed under the MIT licence; `LICENSE` in the zip also lists
+            the third-party terms for Qt 6, libopus and miniaudio.
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: artifacts/**/*.zip

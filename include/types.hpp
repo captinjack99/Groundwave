@@ -187,25 +187,27 @@ struct OFDMParams {
     // 5%-per-side default).
     float    target_bw_hz   = 0.f;
 
-    // CP windowing taper width as percent of CP length. When > 0, the
-    // TX modulator applies a raised-cosine (Hann-shaped) rise window
-    // over the FIRST W samples of each symbol's CP and a complementary
-    // fall window over the LAST W samples of the symbol body, where
-    // W = round(cp * pct / 100). Smooths the time-domain transitions
-    // at symbol boundaries, knocking ~2.5–5 dB off the OFDM band-edge
-    // side-lobes at modest tapers (12 %) and more at higher tapers —
-    // helpful for FCC §73.319 spectral-mask compliance.
+    // CP windowing (weighted overlap-add) overlap length as percent of the
+    // CP: W = round(cp * pct / 100). When W >= 3 the TX modulator raises
+    // each symbol's first W CP samples with a raised cosine while the
+    // previous symbol's cyclic postfix fades out on top of them
+    // (OFDMModulator::modulateSymbols). Nothing else is touched, so a
+    // receiver window opening anywhere in CP[W, cp] sees an exactly cyclic
+    // symbol: no inter-carrier interference, and the receiver needs no
+    // knowledge of the windowing. The cost is W samples of the CP's
+    // delay-spread tolerance.
     //
-    // The receiver does not need to know about the windowing (FFT
-    // window stays unchanged). HOWEVER the last W samples of body are
-    // attenuated by the fall window, which introduces a small amount
-    // of inter-carrier leakage. For high-density modcods (QAM256 at
-    // FEC 9/10) operating at the SNR cliff, even this tiny leakage
-    // can push the post-FEC BER above zero on otherwise-clean channels.
-    // Therefore the default is 0 (disabled, legacy rectangular CP)
-    // and the user opts in (e.g., 8–15 %) when spectral-mask
-    // compliance matters more than the marginal SNR on the highest
-    // modcods. Range: 0 to 25.
+    // What it buys depends on how far from the band edge you look: a
+    // W-sample transition shapes the spectrum from about fs/W outward.
+    // Measured, 16-QAM, 48 kHz: FFT 1024 / 9.6 kHz (CP 128), 3-6 kHz beyond
+    // the occupied edge: rectangular -34.8 dB, 12 % -56.5 dB, 25 % -71.8 dB
+    // relative to in-band; FFT 256 / 9.6 kHz (CP 32): -29.0, -32.0, -36.8
+    // dB. Within the first few subcarrier spacings of the edge it does
+    // little (FFT 256 default guards: 0 / 12 / 25 % = -20.0 / -20.3 / -22.7
+    // dB), and W <= 2 is treated as off: a 2-sample transition shapes nothing
+    // below Nyquist and only cross-fades the pilot tones. Useful for
+    // spectral-mask compliance (MPX next to RDS, SCA) together with the
+    // guard carriers. Default 0 (rectangular CP). Range: 0 to 25.
     float    cp_window_taper_pct = 0.f;
 
     // PAPR tone-reservation: fraction of active subcarriers carved OUT of the
@@ -295,6 +297,123 @@ struct OFDMParams {
     }
 };
 
+// =========================================================================
+// Active-carrier run table
+//
+// The allocation is DC-centred, so the active carriers are NOT one contiguous
+// block of FFT bins: they form two contiguous RUNS separated by the DC null
+// (and bounded by the guards at the physical band edges). Every stage that
+// treats "adjacent in the pilot array" as "adjacent in frequency" — pilot
+// interpolation, phase unwrapping, correlation distances, smoothing — has to
+// walk these runs instead, in ascending-frequency (logical) order.
+//
+// The primitives below are the single definition of that layout. They live in
+// types.hpp rather than ofdm.hpp so the display-side carrier arithmetic in
+// app_state can use exactly the same rule as computeAllocation().
+// =========================================================================
+
+/** One maximal run of contiguous ACTIVE subcarriers, in ascending-frequency
+ *  order. The run's carriers are the physical FFT bins
+ *  first_bin .. first_bin + count - 1 (a run never wraps: the FFT wrap point
+ *  and the DC null both terminate one), and the carrier at offset j has
+ *  signed subcarrier index first_freq + j. */
+struct CarrierRun {
+    size_t first_bin   = 0;
+    size_t count       = 0;
+    int    first_freq  = 0;
+    // Range of this run's pilots inside SubcarrierAllocation::pilot_order
+    // (filled by computeAllocation; left zero elsewhere).
+    size_t pilot_begin = 0;
+    size_t pilot_count = 0;
+};
+
+/** Signed subcarrier index of a physical FFT bin: bins in [0, N/2) are
+ *  positive frequencies, bins in [N/2, N) are negative. Frequency distance
+ *  between two carriers is the difference of their signed indices — using
+ *  raw bin numbers instead makes the two band edges look adjacent. */
+inline int signedSubcarrier(size_t bin, size_t fft_size) {
+    return (bin < fft_size / 2)
+         ? static_cast<int>(bin)
+         : static_cast<int>(bin) - static_cast<int>(fft_size);
+}
+
+/** Contiguous runs of active carriers for these parameters, in ascending
+ *  frequency. Guards, the DC null and the FFT wrap point are the gaps. */
+inline std::vector<CarrierRun> activeCarrierRuns(const OFDMParams& p) {
+    std::vector<CarrierRun> runs;
+    const size_t N = p.fft_size;
+    if (N == 0) return runs;
+
+    const size_t gl    = p.guardLeft();
+    const size_t gr    = p.guardRight();
+    const size_t end   = (N > gr) ? (N - gr) : 0;
+    const size_t start = (gl < end) ? gl : end;
+
+    // Logical index l walks the occupied band edge-to-edge in ascending
+    // frequency with DC at l = N/2; its physical bin is (l + N/2) mod N.
+    CarrierRun cur;
+    bool   open       = false;
+    size_t expect_bin = 0;
+    for (size_t l = start; l < end; ++l) {
+        const size_t bin = (l + N / 2) % N;
+        if (p.dc_null && bin == 0) {          // DC null splits the band
+            if (open) { runs.push_back(cur); open = false; }
+            continue;
+        }
+        if (open && bin == expect_bin) {
+            ++cur.count;
+        } else {
+            if (open) runs.push_back(cur);
+            cur = CarrierRun{};
+            cur.first_bin  = bin;
+            cur.count      = 1;
+            cur.first_freq = signedSubcarrier(bin, N);
+            open = true;
+        }
+        expect_bin = bin + 1;
+    }
+    if (open) runs.push_back(cur);
+    return runs;
+}
+
+/** Offsets inside a run of `count` carriers that carry pilots: every
+ *  `spacing`-th carrier from the run's first, plus ALWAYS the run's last.
+ *  Anchoring both ends means every data carrier is bracketed by two pilots of
+ *  its own run, so the channel estimator never has to extrapolate past a band
+ *  edge (extrapolation was the dominant error on the outermost carriers).
+ *  Output is strictly ascending. */
+inline void runPilotOffsets(size_t count, size_t spacing,
+                            std::vector<size_t>& out) {
+    out.clear();
+    if (count == 0) return;
+    if (spacing < 2) spacing = 2;      // computeAllocation rejects < 2 outright
+    for (size_t j = 0; j < count; j += spacing) out.push_back(j);
+    if (out.back() != count - 1) out.push_back(count - 1);
+}
+
+/** Active / pilot / data carrier counts, laid out exactly as
+ *  computeAllocation() does (both go through activeCarrierRuns() and
+ *  runPilotOffsets()). Ignores PAPR tone reservation, which carves reserved
+ *  tones out of `data` afterwards. */
+struct CarrierCounts {
+    size_t active = 0;
+    size_t pilots = 0;
+    size_t data   = 0;
+};
+
+inline CarrierCounts carrierCounts(const OFDMParams& p) {
+    CarrierCounts c;
+    const std::vector<CarrierRun> runs = activeCarrierRuns(p);
+    std::vector<size_t> off;
+    for (const CarrierRun& r : runs) {
+        runPilotOffsets(r.count, p.pilot_spacing, off);
+        c.active += r.count;
+        c.pilots += off.size();
+    }
+    c.data = c.active - c.pilots;      // runPilotOffsets never exceeds count
+    return c;
+}
+
 /** Frame-level parameters */
 struct FrameParams {
     FECRate  fec_rate = FECRate::Rate_1_2;
@@ -342,12 +461,19 @@ struct ModemStats {
     uint64_t   bit_errors    = 0;
 
     // Extended diagnostics (RF/DSP engineer view)
-    float      cfo_total_hz    = 0.f;     ///< Fractional + integer CFO combined
-    int        integer_cfo_bins = 0;      ///< Last detected integer bin shift
-    float      clock_ppm       = 0.f;     ///< Estimated SR offset (parts per million)
+    float      cfo_total_hz    = 0.f;     ///< Carrier offset being corrected: preamble derotation + PLL residual (Hz)
+    int        integer_cfo_bins = 0;      ///< Integer-CFO diagnostic (0 unless enabled; never applied)
+    /// Sample-rate offset between the two clocks, in true parts per million.
+    /// Populate from the SFO control loop's running rate estimate
+    /// (SFOResampler::correctionPpm(), or OFDMDemodulator::clockRatePpm()
+    /// when the resampler is not running) — NOT from the pilot-slope
+    /// position error OFDMDemodulator::timingSlopeNorm()/clockPpm(), which is
+    /// a normalised FFT-window POSITION and reads ~0 once the loop is locked
+    /// no matter how large the real clock offset is.
+    float      clock_ppm       = 0.f;
     float      pre_fec_ber     = 1.f;     ///< Uncoded BER from LDPC syndrome
     float      papr_tx_db      = 0.f;     ///< Last computed TX PAPR
-    float      agc_ripple_db   = 0.f;     ///< AGC pumping detector (peak-to-peak)
+    float      agc_ripple_db   = 0.f;     ///< AGC pumping detector (peak-to-peak); NaN during IQ file playback
     float      rt_latency_ms   = 0.f;     ///< TX→RX round-trip in ms (loopback)
     float      tx_peak_dbfs    = -60.f;   ///< TX peak amplitude (dBFS, peak-held)
     bool       tx_clipping     = false;   ///< TX clipped this frame

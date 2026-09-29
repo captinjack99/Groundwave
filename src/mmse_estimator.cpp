@@ -1,28 +1,40 @@
 /**
  * @file mmse_estimator.cpp
- * @brief MMSE Channel Estimator with Wiener Interpolation
+ * @brief MMSE channel estimator with complex Wiener interpolation.
  *
  * Implementation details:
  *
- * 1. Frequency-domain channel autocorrelation for exponential PDP:
- *      R_HH(Δf) = 1 / (1 + j·2π·τ_rms·Δf)
- *    where Δf = (k₁ - k₂) · Δf_sub is the frequency separation.
+ * 1. Frequency-domain channel autocorrelation for an exponential PDP:
+ *      R_HH(df) = 1 / (1 + j 2 pi tau_rms df)
+ *    with df = (f1 - f2) * subcarrier_spacing and f the SIGNED subcarrier
+ *    index. The value is complex — its phase is what lets the filter follow a
+ *    rotation between pilots rather than only average them.
  *
- * 2. MMSE pilot gain:
- *      w_k = R_HH(0) / (R_HH(0) + 1/SNR_pilot)
- *          = SNR / (SNR + 1)
- *    This is a scalar MMSE denoising of each LS pilot estimate.
+ * 2. Wiener interpolation from pilots to every active carrier. For target
+ *    carrier d and its neighbouring pilots p_k (same run only), solve
+ *      A a = b,  A[i][j] = R_HH(f_pj - f_pi) + delta_ij / SNR
+ *                b[i]    = R_HH(f_d  - f_pi)
+ *    and take H[d] = sum_k a_k H_LS[p_k]. A is Hermitian positive definite,
+ *    so a complex Cholesky (A = L L^H) solves it in O(n^3) on a window of
+ *    2*interp_order+1.
  *
- * 3. Wiener interpolation from pilots to data:
- *    For each data subcarrier d, find N_interp nearest pilots and compute:
- *      H_est[d] = Σ_k w_dk · H_LS[p_k]
- *    where w_dk = r_d^H · R_pp^{-1} with:
- *      r_d[k]    = R_HH(f_d - f_{p_k})   (cross-correlation)
- *      R_pp[j,k] = R_HH(f_{p_j} - f_{p_k}) + δ_{jk}/SNR  (auto + noise)
+ *    The pilots are included as targets, so a pilot's own value comes out of
+ *    the same solve. There is deliberately NO separate scalar shrinkage on
+ *    the pilot LS: the 1/SNR diagonal above already carries the noise, and
+ *    applying both shrank the estimate twice — a 1 % magnitude bias and a
+ *    -40 dB error floor on a perfectly flat noiseless channel.
  *
- *    We solve via Cholesky on the small NxN system (N = 2·interp_order+1).
+ * 3. Common delay. The FFT window sitting anywhere inside the CP shows up as
+ *    a phase ramp e^{-j 2 pi f delta / N} that no exponential-PDP model
+ *    anchored at zero delay can represent (at delta = 24 samples on a
+ *    256-point FFT the phase turns 4.7 rad per 8-bin pilot gap). It is
+ *    divided out before interpolation and put back after, leaving the filter
+ *    to model only the residual frequency selectivity — which is what its
+ *    correlation model is for.
  *
- * 4. Temporal smoothing: exponential IIR on the full estimate.
+ * 4. Temporal smoothing: exponential IIR on the delay-removed pilot residual,
+ *    not on the absolute estimate, so a moving window position does not smear
+ *    across symbols.
  */
 
 #include "mmse_estimator.hpp"
@@ -34,73 +46,67 @@
 
 namespace gw {
 
+namespace {
+// The SNR range the Wiener weights are built for. Outside it a spike or a
+// crash in the estimate would give degenerate weights; inside it the prior
+// tracks the measured channel.
+float clampWienerSnrDb(float snr_db) { return std::clamp(snr_db, 3.f, 35.f); }
+} // namespace
+
+
 // =========================================================================
 // Helpers
 // =========================================================================
 
 namespace {
 
-// Frequency-domain autocorrelation for exponential PDP
-// R_HH(Δf) = 1 / (1 + j·2π·τ_rms·Δf)
-// Returns |R_HH(Δf)| for real-valued Wiener weights (common simplification)
-inline float r_hh_mag(float delta_f_hz, float tau_rms_sec) {
-    float x = 2.0f * static_cast<float>(M_PI) * tau_rms_sec * delta_f_hz;
-    return 1.0f / std::sqrt(1.0f + x * x);
-}
-
-// Complex R_HH. Kept as the reference form alongside the magnitude
-// helper actually used by the real-valued Wiener weights; [[maybe_unused]]
-// because Clang's -Wunused-function flags an uncalled anonymous-namespace
-// inline (GCC and MSVC don't), and this is documentation worth keeping.
-[[maybe_unused]] inline ComplexSample r_hh_complex(float delta_f_hz,
-                                                   float tau_rms_sec) {
-    float x = 2.0f * static_cast<float>(M_PI) * tau_rms_sec * delta_f_hz;
-    // 1/(1+jx) = (1-jx)/(1+x²)
-    float denom = 1.0f + x * x;
+// Frequency-domain autocorrelation for an exponential PDP:
+//   R_HH(df) = 1 / (1 + j 2 pi tau_rms df) = (1 - jx) / (1 + x^2)
+inline ComplexSample r_hh(float delta_f_hz, float tau_rms_sec) {
+    const float x = 2.0f * static_cast<float>(M_PI) * tau_rms_sec * delta_f_hz;
+    const float denom = 1.0f + x * x;
     return ComplexSample(1.0f / denom, -x / denom);
 }
 
-// Solve small positive-definite system Ax = b via Cholesky
-// A is n×n stored row-major, b and x are length n
-// Returns false if not positive definite
-bool choleskySolve(const std::vector<float>& A, const std::vector<float>& b,
-                   std::vector<float>& x, size_t n) {
-    // Cholesky: A = L·L^T
-    std::vector<float> L(n * n, 0.f);
+// Solve a Hermitian positive-definite system A x = b by complex Cholesky
+// (A = L L^H). A is n x n row-major. Returns false if not positive definite.
+bool choleskySolveC(const std::vector<ComplexSample>& A,
+                    const std::vector<ComplexSample>& b,
+                    std::vector<ComplexSample>& x, size_t n) {
+    std::vector<ComplexSample> L(n * n, ComplexSample(0.f, 0.f));
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = 0; j <= i; ++j) {
-            float sum = 0.f;
+            ComplexSample sum(0.f, 0.f);
             for (size_t k = 0; k < j; ++k)
-                sum += L[i * n + k] * L[j * n + k];
+                sum += L[i * n + k] * std::conj(L[j * n + k]);
             if (i == j) {
-                float val = A[i * n + i] - sum;
+                const float val = A[i * n + i].real() - sum.real();
                 if (val <= 0.f) return false;
-                L[i * n + j] = std::sqrt(val);
+                L[i * n + j] = ComplexSample(std::sqrt(val), 0.f);
             } else {
-                L[i * n + j] = (A[i * n + j] - sum) / L[j * n + j];
+                // L[j][j] is real by construction.
+                L[i * n + j] = (A[i * n + j] - sum) / L[j * n + j].real();
             }
         }
     }
 
-    // Forward substitution: L·y = b
-    std::vector<float> y(n, 0.f);
+    // Forward substitution: L y = b
+    std::vector<ComplexSample> y(n, ComplexSample(0.f, 0.f));
     for (size_t i = 0; i < n; ++i) {
-        float sum = 0.f;
-        for (size_t k = 0; k < i; ++k)
-            sum += L[i * n + k] * y[k];
-        y[i] = (b[i] - sum) / L[i * n + i];
+        ComplexSample sum(0.f, 0.f);
+        for (size_t k = 0; k < i; ++k) sum += L[i * n + k] * y[k];
+        y[i] = (b[i] - sum) / L[i * n + i].real();
     }
 
-    // Back substitution: L^T·x = y
-    x.resize(n, 0.f);
+    // Back substitution: L^H x = y
+    x.assign(n, ComplexSample(0.f, 0.f));
     for (size_t i = n; i > 0; --i) {
-        size_t ii = i - 1;
-        float sum = 0.f;
+        const size_t ii = i - 1;
+        ComplexSample sum(0.f, 0.f);
         for (size_t k = ii + 1; k < n; ++k)
-            sum += L[k * n + ii] * x[k];
-        x[ii] = (y[ii] - sum) / L[ii * n + ii];
+            sum += std::conj(L[k * n + ii]) * x[k];
+        x[ii] = (y[ii] - sum) / L[ii * n + ii].real();
     }
-
     return true;
 }
 
@@ -116,189 +122,371 @@ MMSEChannelEstimator::MMSEChannelEstimator(
     const std::vector<size_t>& data_indices,
     const ComplexBuf& pilot_values,
     uint32_t sample_rate,
-    const MMSEConfig& cfg)
+    const MMSEConfig& cfg,
+    const std::vector<CarrierRun>& runs,
+    size_t cp_len)
     : fft_size_(fft_size)
     , cfg_(cfg)
     , sample_rate_(sample_rate)
+    , cp_len_(cp_len ? cp_len : (fft_size / 8))
     , pilot_idx_(pilot_indices)
     , data_idx_(data_indices)
     , pilot_ref_(pilot_values)
+    , runs_(runs)
 {
     h_est_.resize(fft_size, ComplexSample(1.f, 0.f));
     h_mag_.resize(fft_size, 1.f);
     h_ls_pilot_raw_.resize(pilot_idx_.size(), ComplexSample(1.f, 0.f));
-    h_ls_pilot_.resize(pilot_idx_.size(), ComplexSample(1.f, 0.f));
+    h_res_pilot_.resize(pilot_idx_.size(), ComplexSample(1.f, 0.f));
 
-    active_snr_db_ = cfg_.pilot_snr_db;   // weights initially assume the config SNR
+    if (runs_.empty()) {
+        // Derive the runs from the carriers we were handed: sort every active
+        // bin by SIGNED frequency and split wherever the frequency step is
+        // more than one carrier (a guard, the DC null, or the FFT wrap).
+        std::vector<std::pair<int, size_t>> act;
+        act.reserve(pilot_idx_.size() + data_idx_.size());
+        for (size_t b : pilot_idx_)
+            act.emplace_back(signedSubcarrier(b, fft_size_), b);
+        for (size_t b : data_idx_)
+            act.emplace_back(signedSubcarrier(b, fft_size_), b);
+        std::sort(act.begin(), act.end());
+        for (size_t i = 0; i < act.size(); ++i) {
+            if (i == 0 || act[i].first != act[i - 1].first + 1) {
+                CarrierRun r;
+                r.first_bin  = act[i].second;
+                r.first_freq = act[i].first;
+                r.count      = 1;
+                runs_.push_back(r);
+            } else {
+                ++runs_.back().count;
+            }
+        }
+    }
+
+    // Pilots in ascending-frequency order, grouped by run.
+    std::vector<std::pair<int, size_t>> pf;   // (signed freq, index into pilot_idx_)
+    pf.reserve(pilot_idx_.size());
+    for (size_t i = 0; i < pilot_idx_.size(); ++i)
+        pf.emplace_back(signedSubcarrier(pilot_idx_[i], fft_size_), i);
+    std::sort(pf.begin(), pf.end());
+    pf_pos_.resize(pf.size());
+    pf_freq_.resize(pf.size());
+    for (size_t i = 0; i < pf.size(); ++i) {
+        pf_freq_[i] = pf[i].first;
+        pf_pos_[i]  = pf[i].second;
+    }
+    pf_run_begin_.assign(runs_.size(), 0);
+    pf_run_end_.assign(runs_.size(), 0);
+    {
+        size_t k = 0;
+        for (size_t r = 0; r < runs_.size(); ++r) {
+            const int lo = runs_[r].first_freq;
+            const int hi = lo + static_cast<int>(runs_[r].count) - 1;
+            pf_run_begin_[r] = k;
+            while (k < pf_freq_.size() && pf_freq_[k] >= lo && pf_freq_[k] <= hi)
+                ++k;
+            pf_run_end_[r] = k;
+        }
+    }
+
+    // Targets: every active carrier, in ascending frequency, tagged with the
+    // run it belongs to via the pilot ranges above.
+    target_bins_.clear();
+    target_freq_.clear();
+    for (const CarrierRun& r : runs_) {
+        for (size_t j = 0; j < r.count; ++j) {
+            target_bins_.push_back(r.first_bin + j);
+            target_freq_.push_back(r.first_freq + static_cast<int>(j));
+        }
+    }
+
+    active_snr_db_ = clampWienerSnrDb(cfg_.pilot_snr_db);   // weights initially assume the config SNR
     computeWienerWeights();
 }
 
 // =========================================================================
-// Wiener Weight Computation (done once at construction)
+// Wiener weight computation (rebuilt only when the assumed SNR moves)
 // =========================================================================
 
 void MMSEChannelEstimator::computeWienerWeights() {
+    // tau_rms: explicit, or an eighth of the cyclic prefix. It has to scale
+    // with the system — a fixed few microseconds makes every correlation
+    // entry ~1.0 at any sane subcarrier spacing and the solve degenerates
+    // into a boxcar average that no phase structure survives. CP/8 measured
+    // best across a two-ray delay sweep (see MMSEConfig::tau_rms_us).
     float tau_sec = cfg_.tau_rms_us * 1e-6f;
+    if (tau_sec <= 0.f) {
+        tau_sec = (sample_rate_ > 0)
+                ? (0.125f * static_cast<float>(cp_len_) /
+                   static_cast<float>(sample_rate_))
+                : 0.f;
+    }
+    if (tau_sec <= 0.f) tau_sec = 1e-6f;
+
     // Regularize with the SNR the weights currently assume (active_snr_db_),
     // which tracks the live estimate on a slow cadence (#46). Clamp to a sane
     // band so a transient SNR spike/crash can't produce degenerate weights.
-    float snr_clamped = std::clamp(active_snr_db_, 3.f, 35.f);
-    float snr_lin = std::pow(10.f, snr_clamped / 10.f);
-    float subcarrier_spacing = static_cast<float>(sample_rate_) /
-                               static_cast<float>(fft_size_);
+    const float snr_clamped = clampWienerSnrDb(active_snr_db_);
+    const float snr_lin = std::pow(10.f, snr_clamped / 10.f);
+    const float spacing = (fft_size_ > 0)
+        ? static_cast<float>(sample_rate_) / static_cast<float>(fft_size_)
+        : 1.f;
 
-    // MMSE gain at pilot positions: w = SNR/(SNR+1)
-    float pilot_gain = snr_lin / (snr_lin + 1.0f);
-    pilot_wiener_gain_.resize(pilot_idx_.size(), pilot_gain);
+    const size_t half_win = cfg_.interp_order;
+    interp_weights_.assign(target_bins_.size(), InterpWeights{});
 
-    // Wiener interpolation weights for each data subcarrier
-    interp_weights_.resize(data_idx_.size());
-    size_t np = pilot_idx_.size();
-    size_t half_win = cfg_.interp_order;
+    size_t t = 0;
+    for (size_t r = 0; r < runs_.size(); ++r) {
+        const size_t p_lo = pf_run_begin_[r];
+        const size_t p_hi = pf_run_end_[r];
+        const size_t np_r = (p_hi > p_lo) ? (p_hi - p_lo) : 0;
 
-    for (size_t di = 0; di < data_idx_.size(); ++di) {
-        size_t d_bin = data_idx_[di];
-        float f_d = static_cast<float>(d_bin) * subcarrier_spacing;
+        for (size_t j = 0; j < runs_[r].count; ++j, ++t) {
+            InterpWeights& iw = interp_weights_[t];
+            if (np_r == 0) continue;             // no pilots in this run
+            const int f_d = target_freq_[t];
 
-        // Find nearest pilot
-        size_t nearest = 0;
-        float min_dist = std::numeric_limits<float>::max();
-        for (size_t pi = 0; pi < np; ++pi) {
-            float dist = std::abs(static_cast<float>(d_bin) -
-                                  static_cast<float>(pilot_idx_[pi]));
-            if (dist < min_dist) { min_dist = dist; nearest = pi; }
-        }
-
-        // Select pilot window centered on nearest
-        size_t win_lo = (nearest >= half_win) ? nearest - half_win : 0;
-        size_t win_hi = std::min(nearest + half_win + 1, np);
-        size_t win_n  = win_hi - win_lo;
-
-        auto& iw = interp_weights_[di];
-        iw.pilot_neighbors.resize(win_n);
-        for (size_t i = 0; i < win_n; ++i)
-            iw.pilot_neighbors[i] = win_lo + i;
-
-        // Build R_pp (pilot autocorrelation + noise diagonal)
-        std::vector<float> R_pp(win_n * win_n, 0.f);
-        for (size_t i = 0; i < win_n; ++i) {
-            float f_pi = static_cast<float>(pilot_idx_[win_lo + i]) * subcarrier_spacing;
-            for (size_t j = 0; j < win_n; ++j) {
-                float f_pj = static_cast<float>(pilot_idx_[win_lo + j]) * subcarrier_spacing;
-                float df = f_pi - f_pj;
-                R_pp[i * win_n + j] = r_hh_mag(df, tau_sec);
-                if (i == j) {
-                    R_pp[i * win_n + j] += 1.0f / snr_lin;
-                }
+            // Nearest pilot IN THIS RUN, then a symmetric window around it.
+            // Never reaching into the other run is the point: its carriers
+            // are a whole bandwidth away in frequency, and picking them up
+            // through a raw-bin distance fabricated short separations between
+            // opposite band edges.
+            size_t nearest = p_lo;
+            int    best_d  = std::abs(f_d - pf_freq_[p_lo]);
+            for (size_t k = p_lo + 1; k < p_hi; ++k) {
+                const int d = std::abs(f_d - pf_freq_[k]);
+                if (d < best_d) { best_d = d; nearest = k; }
             }
-        }
+            const size_t rel = nearest - p_lo;
+            const size_t w_lo = p_lo + ((rel >= half_win) ? rel - half_win : 0);
+            const size_t w_hi = std::min(nearest + half_win + 1, p_hi);
+            const size_t n = w_hi - w_lo;
 
-        // Build r_dp (cross-correlation between data and pilots)
-        std::vector<float> r_dp(win_n, 0.f);
-        for (size_t i = 0; i < win_n; ++i) {
-            float f_pi = static_cast<float>(pilot_idx_[win_lo + i]) * subcarrier_spacing;
-            float df = f_d - f_pi;
-            r_dp[i] = r_hh_mag(df, tau_sec);
-        }
+            iw.pilot_neighbors.resize(n);
+            for (size_t i = 0; i < n; ++i)
+                iw.pilot_neighbors[i] = pf_pos_[w_lo + i];
 
-        // Solve R_pp · w = r_dp
-        if (!choleskySolve(R_pp, r_dp, iw.weights, win_n)) {
-            // Fallback: equal weights
-            iw.weights.assign(win_n, 1.0f / static_cast<float>(win_n));
+            // A[i][j] = R(f_pj - f_pi) + delta_ij/SNR ; b[i] = R(f_d - f_pi)
+            std::vector<ComplexSample> A(n * n), b(n), one(n, ComplexSample(1.f, 0.f));
+            for (size_t i = 0; i < n; ++i) {
+                const float f_pi = static_cast<float>(pf_freq_[w_lo + i]) * spacing;
+                for (size_t jj = 0; jj < n; ++jj) {
+                    const float f_pj = static_cast<float>(pf_freq_[w_lo + jj]) * spacing;
+                    A[i * n + jj] = r_hh(f_pj - f_pi, tau_sec);
+                    if (i == jj)
+                        A[i * n + jj] += ComplexSample(1.0f / snr_lin, 0.f);
+                }
+                b[i] = r_hh(static_cast<float>(f_d) * spacing - f_pi, tau_sec);
+            }
+
+            // DISTORTIONLESS constraint: sum(weights) == 1.
+            //
+            // The unconstrained Wiener solution is optimal only if the
+            // assumed power delay profile is the true one. It is not: the
+            // prior has to be pessimistic enough to cover a multipath
+            // channel, and on a channel FLATTER than the prior an
+            // unconstrained solve shrinks the estimate toward the prior mean
+            // of zero — measured as a -11 dB EVM floor on a perfectly flat
+            // noiseless channel with tau_rms = CP/4. Constraining the weights
+            // to sum to one makes the filter reproduce any constant residual
+            // exactly, so a mismatched prior costs variance, never bias.
+            //
+            // With a Lagrange multiplier: a = A^-1 (b + lambda 1), where
+            // lambda = (1 - sum(A^-1 b)) / sum(A^-1 1). Two solves share the
+            // one Cholesky factorisation.
+            std::vector<ComplexSample> a0, a1;
+            if (choleskySolveC(A, b, a0, n) && choleskySolveC(A, one, a1, n)) {
+                ComplexSample s0(0.f, 0.f), s1(0.f, 0.f);
+                for (size_t i = 0; i < n; ++i) { s0 += a0[i]; s1 += a1[i]; }
+                iw.weights.resize(n);
+                if (std::abs(s1) > 1e-12f) {
+                    const ComplexSample lam = (ComplexSample(1.f, 0.f) - s0) / s1;
+                    for (size_t i = 0; i < n; ++i)
+                        iw.weights[i] = a0[i] + lam * a1[i];
+                } else {
+                    iw.weights = a0;
+                }
+            } else {
+                iw.weights.assign(n, ComplexSample(1.0f / static_cast<float>(n), 0.f));
+            }
         }
     }
 }
 
 // =========================================================================
-// LS Estimation at Pilots
+// LS estimation at pilots (raw + delay-removed, temporally smoothed)
 // =========================================================================
 
 void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
-    for (size_t i = 0; i < pilot_idx_.size(); ++i) {
-        size_t idx = pilot_idx_[i];
-        ComplexSample ref = pilot_ref_[i];
-        if (std::abs(ref) > 1e-6f) {
-            ComplexSample h_ls = freq_data[idx] / ref;
-            // Keep the raw LS estimate (used for unbiased noise estimation)
-            // and a separately denoised version for Wiener interpolation.
-            h_ls_pilot_raw_[i] = h_ls;
-            h_ls_pilot_[i]     = h_ls * pilot_wiener_gain_[i];
+    const double two_pi = 2.0 * M_PI;
+    const double a1 = (fft_size_ > 0)
+        ? two_pi * static_cast<double>(common_delay_) / static_cast<double>(fft_size_)
+        : 0.0;
+
+    for (size_t k = 0; k < pf_pos_.size(); ++k) {
+        const size_t i   = pf_pos_[k];
+        const size_t bin = pilot_idx_[i];
+        const ComplexSample ref = pilot_ref_[i];
+        if (std::abs(ref) <= 1e-6f) continue;
+
+        const ComplexSample h_ls = freq_data[bin] / ref;
+        h_ls_pilot_raw_[i] = h_ls;
+
+        // Residual: the delay ramp divided out.
+        const double a = a1 * static_cast<double>(pf_freq_[k]);
+        const ComplexSample res = h_ls * ComplexSample(
+            static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
+        if (res_raw_.size() != pilot_idx_.size())
+            res_raw_.assign(pilot_idx_.size(), ComplexSample(0.f, 0.f));
+        res_raw_[i] = res;
+
+        if (!res_seeded_ || cfg_.smoothing <= 0.f || cfg_.smoothing >= 1.f) {
+            h_res_pilot_[i] = res;
+        } else {
+            h_res_pilot_[i] = cfg_.smoothing * h_res_pilot_[i] +
+                              (1.0f - cfg_.smoothing) * res;
         }
     }
+    res_seeded_ = true;
 }
 
 // =========================================================================
-// Wiener Interpolation
+// Wiener interpolation
 // =========================================================================
 
 void MMSEChannelEstimator::wienerInterpolate() {
-    // Set pilot positions directly
-    for (size_t i = 0; i < pilot_idx_.size(); ++i) {
-        size_t idx = pilot_idx_[i];
-        ComplexSample new_est = h_ls_pilot_[i];
+    wienerInterpolateInto(h_est_, &h_mag_);
+}
 
-        // Temporal smoothing
-        if (cfg_.smoothing > 0.f && cfg_.smoothing < 1.f) {
-            new_est = cfg_.smoothing * h_est_[idx] +
-                      (1.0f - cfg_.smoothing) * new_est;
-        }
+void MMSEChannelEstimator::interpolatePilots(ComplexBuf& out) const {
+    out.assign(fft_size_, ComplexSample(0.f, 0.f));
+    wienerInterpolateInto(out, nullptr);
+}
 
-        h_est_[idx] = new_est;
-        h_mag_[idx] = std::abs(new_est);
-    }
+void MMSEChannelEstimator::wienerInterpolateInto(ComplexBuf& out,
+                                                 SampleBuf* mag) const {
+    const double two_pi = 2.0 * M_PI;
+    const double a1 = (fft_size_ > 0)
+        ? two_pi * static_cast<double>(common_delay_) / static_cast<double>(fft_size_)
+        : 0.0;
 
-    // Interpolate to data positions
-    for (size_t di = 0; di < data_idx_.size(); ++di) {
-        size_t d_bin = data_idx_[di];
-        auto& iw = interp_weights_[di];
+    for (size_t t = 0; t < target_bins_.size(); ++t) {
+        const InterpWeights& iw = interp_weights_[t];
+        const size_t bin = target_bins_[t];
+        ComplexSample h(0.f, 0.f);
+        for (size_t k = 0; k < iw.pilot_neighbors.size(); ++k)
+            h += h_res_pilot_[iw.pilot_neighbors[k]] * iw.weights[k];
 
-        ComplexSample h_interp(0.f, 0.f);
-        for (size_t k = 0; k < iw.pilot_neighbors.size(); ++k) {
-            h_interp += h_ls_pilot_[iw.pilot_neighbors[k]] * iw.weights[k];
-        }
-
-        // Temporal smoothing
-        if (cfg_.smoothing > 0.f && cfg_.smoothing < 1.f) {
-            h_interp = cfg_.smoothing * h_est_[d_bin] +
-                       (1.0f - cfg_.smoothing) * h_interp;
-        }
-
-        h_est_[d_bin] = h_interp;
-        h_mag_[d_bin] = std::abs(h_interp);
+        // Put the common delay ramp back.
+        const double a = -a1 * static_cast<double>(target_freq_[t]);
+        h *= ComplexSample(static_cast<float>(std::cos(a)),
+                           static_cast<float>(std::sin(a)));
+        out[bin] = h;
+        if (mag) (*mag)[bin] = std::abs(h);
     }
 }
 
 // =========================================================================
-// Noise Estimation
+// Noise estimation
 // =========================================================================
 
 void MMSEChannelEstimator::updateNoiseEstimate() {
-    // Noise estimate comes from the residual between RAW LS pilot estimates
-    // and the smoothed/interpolated channel estimate. Using h_ls_pilot_raw_
-    // (un-Wiener'd) here keeps the residual unbiased; using the gain-applied
-    // version would shrink the residual proportional to pilot_wiener_gain
-    // and underestimate noise (especially at low SNR).
-    float residual = 0.f;
-    float sig = 0.f;
-    for (size_t i = 0; i < pilot_idx_.size(); ++i) {
-        size_t idx = pilot_idx_[i];
-        ComplexSample diff = h_ls_pilot_raw_[i] - h_est_[idx];
-        residual += std::norm(diff);
-        sig += std::norm(h_est_[idx]);
-    }
+    // In-burst noise from the symbol-to-symbol difference of the RAW,
+    // delay-removed pilot estimates. For a channel that moves slowly against
+    // the symbol rate, res_t - res_{t-1} is two independent noise samples once
+    // the part the two symbols legitimately differ by is removed: a common
+    // phase (residual CFO) and a linear phase ramp across frequency (the
+    // window-delay estimate jitters from symbol to symbol, and the window can
+    // really move). Both are fitted in the complex domain, which stays robust
+    // at low SNR where per-pilot angles wrap, and the two fitted real
+    // parameters are charged to the degrees of freedom. A faster channel only
+    // makes the estimate larger, which is the safe direction for LLRs.
+    //
+    // Each pilot's term is scaled by its reference power: pilots are boosted
+    // (pilot_boost_db, 3 dB by default), so their LS estimates carry that much
+    // less noise than a data carrier sees, and the variance must come out in
+    // the same per-carrier units as the preamble's estimate.
+    //
+    // The previous estimator took the residual between the raw pilot and the
+    // Wiener estimate AT THAT PILOT, which is built partly from the pilot
+    // itself: the residual lost that share of the noise and the reported SNR
+    // read 4-4.5 dB high (per-sample SNR 12 dB, FFT 256: 16.4 dB against a
+    // measured 12.2 dB), making every LLR that used it over-confident.
+    const size_t np = pilot_idx_.size();
+    const size_t nk = pf_pos_.size();
+    if (np == 0 || res_raw_.size() != np) return;
 
-    float np = static_cast<float>(pilot_idx_.size());
-    if (np > 0.f) {
-        // Running average
-        float new_noise = residual / np;
+    double sig = 0.0;
+    for (size_t i = 0; i < np; ++i)
+        sig += static_cast<double>(std::norm(h_est_[pilot_idx_[i]]));
+
+    // Two parameters are fitted per symbol pair, so a handful of pilots
+    // (FFT 64 has four) cannot give a usable estimate: measured 11 dB low at
+    // 20 dB SNR with four. Below eight the preamble's value stands.
+    if (res_prev_valid_ && res_prev_.size() == np && nk >= 8) {
+        auto z = [&](size_t k) {
+            const size_t i = pf_pos_[k];
+            return std::complex<double>(res_raw_[i]) *
+                   std::conj(std::complex<double>(res_prev_[i]));
+        };
+        // Slope: lag-1 correlation between neighbouring pilots at the
+        // REGULAR spacing, i.e. the most common gap. Not the smallest gap: a
+        // run's end pilot can sit one bin from a grid pilot, and a slope taken
+        // from that single one-bin pair, scaled up to the band edge, turned
+        // the fit into noise. Pairs straddling the gap between runs, or next
+        // to a run-end pilot, are skipped.
+        long step = 0;
+        {
+            std::vector<long> gaps;
+            gaps.reserve(nk);
+            for (size_t k = 0; k + 1 < nk; ++k) {
+                const long df = static_cast<long>(pf_freq_[k + 1]) - static_cast<long>(pf_freq_[k]);
+                if (df > 0) gaps.push_back(df);
+            }
+            std::sort(gaps.begin(), gaps.end());
+            size_t best = 0;
+            for (size_t i = 0; i < gaps.size();) {
+                size_t j = i;
+                while (j < gaps.size() && gaps[j] == gaps[i]) ++j;
+                if (j - i > best) { best = j - i; step = gaps[i]; }
+                i = j;
+            }
+        }
+        std::complex<double> c1(0.0, 0.0);
+        if (step > 0) {
+            for (size_t k = 0; k + 1 < nk; ++k) {
+                const long df = static_cast<long>(pf_freq_[k + 1]) - static_cast<long>(pf_freq_[k]);
+                if (df == step) c1 += z(k + 1) * std::conj(z(k));
+            }
+        }
+        const double beta = (step > 0 && std::abs(c1) > 0.0)
+                          ? std::arg(c1) / static_cast<double>(step) : 0.0;
+        std::complex<double> c0(0.0, 0.0);
+        for (size_t k = 0; k < nk; ++k)
+            c0 += z(k) * std::polar(1.0, -beta * static_cast<double>(pf_freq_[k]));
+        const double alpha = (std::abs(c0) > 0.0) ? std::arg(c0) : 0.0;
+
+        double diff = 0.0;
+        for (size_t k = 0; k < nk; ++k) {
+            const size_t i = pf_pos_[k];
+            const std::complex<double> rot =
+                std::polar(1.0, alpha + beta * static_cast<double>(pf_freq_[k]));
+            const std::complex<double> d = std::complex<double>(res_raw_[i]) -
+                                           rot * std::complex<double>(res_prev_[i]);
+            diff += std::norm(d) * static_cast<double>(std::norm(pilot_ref_[i]));
+        }
+        // E|d|^2 = 2 sigma^2 per pilot; the fit absorbed 2 of the 2*nk real
+        // dimensions.
+        const double dof = 2.0 * static_cast<double>(nk) - 2.0;
+        const float new_noise = static_cast<float>(diff / dof);
         noise_accum_ = 0.9f * noise_accum_ + 0.1f * new_noise;
         noise_var_ = std::max(noise_accum_, 1e-10f);
-
-        float sig_avg = sig / np;
-        if (noise_var_ > 0.f) {
-            snr_db_ = 10.f * std::log10(sig_avg / noise_var_);
-        }
+        const double sig_avg = sig / static_cast<double>(np);
+        if (noise_var_ > 0.f && sig_avg > 0.0)
+            snr_db_ = static_cast<float>(10.0 * std::log10(sig_avg / noise_var_));
     }
+    res_prev_ = res_raw_;
+    res_prev_valid_ = true;
 }
 
 // =========================================================================
@@ -313,64 +501,183 @@ void MMSEChannelEstimator::update(const ComplexBuf& freq_data) {
     updateNoiseEstimate();
 
     // Adapt the Wiener regularization to the live SNR on a slow cadence (#46).
-    // Rebuilding the weights costs a Cholesky per data subcarrier, so only
+    // Rebuilding the weights costs a Cholesky per target subcarrier, so only
     // every ~64 symbols, and only when the tracked SNR has drifted ≥ 3 dB from
     // what the current weights assume (otherwise the filter stays tuned to a
     // fixed 20 dB regardless of the real channel).
     if (++weight_adapt_ctr_ >= 64) {
         weight_adapt_ctr_ = 0;
-        if (std::abs(snr_db_ - active_snr_db_) >= 3.f) {
-            active_snr_db_ = snr_db_;
+        // Compare the SNRs the weights would actually be built with: above
+        // the clamp every value gives identical weights, and rebuilding them
+        // costs a Cholesky per target carrier (about 9 ms at FFT 16384).
+        const float want = clampWienerSnrDb(snr_db_);
+        if (std::abs(want - active_snr_db_) >= 3.f) {
+            active_snr_db_ = want;
             computeWienerWeights();
         }
     }
+}
+
+LongPreambleStats combineLongPreamble(const ComplexBuf& h1,
+                                      const ComplexBuf& h2,
+                                      const std::vector<size_t>& bins,
+                                      ComplexBuf& avg,
+                                      std::vector<float>* noise_bin) {
+    LongPreambleStats st;
+    st.n_bins = bins.size();
+    if (bins.empty()) return st;
+
+    // Symmetric least-squares common real gain (see the header): minimising
+    // sum |h1/sqrt(r) - sqrt(r)*h2|^2 = E1/r + r*E2 - 2*Re<h1,h2> gives
+    // r = sqrt(E1/E2), independent of the cross term.
+    double e1 = 0.0, e2 = 0.0;
+    for (size_t i : bins) {
+        e1 += static_cast<double>(std::norm(h1[i]));
+        e2 += static_cast<double>(std::norm(h2[i]));
+    }
+    double r = 1.0;
+    if (e1 > 0.0 && e2 > 0.0) {
+        r = std::sqrt(e1 / e2);
+        if (!std::isfinite(r) || r <= 0.0) r = 1.0;
+    }
+    st.gain_ratio = static_cast<float>(r);
+    const float inv_r = static_cast<float>(1.0 / r);
+
+    double sig = 0.0, noise = 0.0;
+    for (size_t i : bins) {
+        const ComplexSample a = h1[i] * inv_r;
+        avg[i] = (a + h2[i]) * 0.5f;
+        const float nv = std::norm(a - h2[i]) * 0.5f;
+        if (noise_bin) (*noise_bin)[i] = nv;
+        sig   += static_cast<double>(std::norm(avg[i]));
+        noise += static_cast<double>(nv);
+    }
+
+    // The fitted gain absorbed one real degree of freedom of the 2*n in the
+    // difference (the noise component along the common-gain direction).
+    const double n2 = 2.0 * static_cast<double>(bins.size());
+    const double dof = (n2 > 1.0) ? n2 / (n2 - 1.0) : 1.0;
+    if (noise_bin && dof != 1.0) {
+        for (size_t i : bins)
+            (*noise_bin)[i] = static_cast<float>((*noise_bin)[i] * dof);
+    }
+    noise *= dof;
+
+    // Resolution floor (kPreambleSnrCeilingDb below the signal): a noise
+    // measurement below it is float32 arithmetic, and an exactly zero one —
+    // h1/r and h2 identical to the last bit, as in a noiseless complex
+    // loopback — used to leave the caller's previous values in place (0 dB
+    // and noise 0.1 from the constructor), which the RX panel then showed as
+    // SNR 0 dB / EVM 31.6 % in red while every frame decoded.
+    const double floor_ratio = std::pow(10.0,
+        -static_cast<double>(kPreambleSnrCeilingDb) / 10.0);
+    const double noise_floor = sig * floor_ratio;
+    if (sig > 0.0 && noise < noise_floor) {
+        noise = noise_floor;
+        if (noise_bin) {
+            const float per_bin = static_cast<float>(
+                noise_floor / static_cast<double>(bins.size()));
+            for (size_t i : bins)
+                (*noise_bin)[i] = std::max((*noise_bin)[i], per_bin);
+        }
+    }
+
+    if (noise > 0.0) {
+        st.has_noise = true;
+        st.noise_var = static_cast<float>(noise / static_cast<double>(bins.size()));
+        // E|avg|^2 = |H|^2 + noise_var/2 (two independent measurements
+        // averaged), so the raw power reads the SNR 1.8 dB high at 0 dB.
+        // Remove that bias; floor at -20 dB where the difference of two
+        // noisy sums stops meaning anything.
+        const double sig_c = std::max(sig - 0.5 * noise, 0.01 * noise);
+        st.snr_db = std::min(static_cast<float>(10.0 * std::log10(sig_c / noise)),
+                             kPreambleSnrCeilingDb);
+    }
+    return st;
 }
 
 void MMSEChannelEstimator::initFromPreamble(const ComplexBuf& h1,
                                              const ComplexBuf& h2) {
     if (h1.size() < fft_size_ || h2.size() < fft_size_) return;
 
-    // Average two preamble estimates
-    float sig_power = 0.f, noise_power = 0.f;
-    for (size_t i = 0; i < fft_size_; ++i) {
-        h_est_[i] = (h1[i] + h2[i]) * 0.5f;
-        h_mag_[i] = std::abs(h_est_[i]);
-        sig_power += std::norm(h_est_[i]);
-        noise_power += std::norm(h1[i] - h2[i]) * 0.5f;
+    // Combine the two preamble estimates over the ACTIVE carriers, with the
+    // AGC's gain step between them removed first. Guard and DC bins carry no
+    // preamble reference (both estimates are exactly zero there), so they
+    // must not be counted when the sums are normalised.
+    std::fill(h_est_.begin(), h_est_.end(), ComplexSample(0.f, 0.f));
+    std::fill(h_mag_.begin(), h_mag_.end(), 0.f);
+    std::vector<size_t> all_bins;
+    const std::vector<size_t>* bins = &target_bins_;
+    if (target_bins_.empty()) {
+        // No run table to work from (an estimator built from empty index
+        // arrays): fall back to the whole FFT so the call still does
+        // something sane rather than silently leaving a zero channel.
+        all_bins.resize(fft_size_);
+        std::iota(all_bins.begin(), all_bins.end(), size_t(0));
+        bins = &all_bins;
     }
+    const LongPreambleStats st =
+        combineLongPreamble(h1, h2, *bins, h_est_, nullptr);
+    for (size_t i : *bins) h_mag_[i] = std::abs(h_est_[i]);
 
-    // Initialize LS pilot estimates from preamble (both raw and denoised
-    // start from the averaged preamble estimate, which has noise variance σ²/2
-    // already — we still seed the raw buffer so the first noise-update has a
-    // sane baseline).
-    for (size_t i = 0; i < pilot_idx_.size(); ++i) {
+    // Seed the pilot state from the preamble: the raw absolute estimate and
+    // the delay-removed residual the Wiener filter interpolates.
+    const double two_pi = 2.0 * M_PI;
+    const double a1 = (fft_size_ > 0)
+        ? two_pi * static_cast<double>(common_delay_) / static_cast<double>(fft_size_)
+        : 0.0;
+    for (size_t k = 0; k < pf_pos_.size(); ++k) {
+        const size_t i = pf_pos_[k];
         h_ls_pilot_raw_[i] = h_est_[pilot_idx_[i]];
-        h_ls_pilot_[i]     = h_est_[pilot_idx_[i]];
+        const double a = a1 * static_cast<double>(pf_freq_[k]);
+        h_res_pilot_[i] = h_est_[pilot_idx_[i]] *
+            ComplexSample(static_cast<float>(std::cos(a)),
+                          static_cast<float>(std::sin(a)));
     }
+    res_seeded_ = true;
+    res_prev_valid_ = false;   // the next data symbol starts a new difference chain
 
-    // Initial SNR and noise
-    if (noise_power > 0.f) {
-        snr_db_ = 10.f * std::log10(sig_power / noise_power);
-        noise_var_ = noise_power / static_cast<float>(fft_size_);
+    // Initial SNR and noise. The variance is normalised by the bins that
+    // CONTRIBUTED, not by the FFT size — dividing by N under-estimated the
+    // noise by N/n_active (10x at a 4.8 kHz bandwidth on a 256-point FFT).
+    if (st.has_noise) {
+        snr_db_ = st.snr_db;
+        noise_var_ = st.noise_var;
         noise_accum_ = noise_var_;
+        // Tune the Wiener weights to the SNR this preamble measured instead
+        // of waiting for the slow in-burst adaptation in update() (64
+        // symbols): a burst shorter than that, or the first 64 symbols of any
+        // burst, would otherwise be interpolated with the configured prior
+        // (20 dB), which over-smooths a high-SNR link (measured: a -6 dB echo
+        // at 4 samples, FFT 256, noiseless, capped at -28.8 dB EVM).
+        const float want = clampWienerSnrDb(snr_db_);
+        if (std::abs(want - active_snr_db_) >= 1.f) {
+            active_snr_db_ = want;
+            computeWienerWeights();
+        }
     }
 }
 
 void MMSEChannelEstimator::reset() {
     std::fill(h_est_.begin(), h_est_.end(), ComplexSample(1.f, 0.f));
     std::fill(h_mag_.begin(), h_mag_.end(), 1.f);
-    std::fill(h_ls_pilot_.begin(), h_ls_pilot_.end(), ComplexSample(1.f, 0.f));
+    std::fill(h_res_pilot_.begin(), h_res_pilot_.end(), ComplexSample(1.f, 0.f));
     std::fill(h_ls_pilot_raw_.begin(), h_ls_pilot_raw_.end(),
               ComplexSample(1.f, 0.f));
+    res_seeded_ = false;
+    res_prev_valid_ = false;
+    common_delay_ = 0.f;
     noise_var_ = 0.1f;
     snr_db_ = 0.f;
     noise_accum_ = 0.f;
 
     // Return the Wiener regularization to the configured baseline on a fresh
-    // acquisition; it will re-adapt to the live SNR within ~64 symbols. (#46)
+    // acquisition; the next preamble retunes it to the measured SNR
+    // (initFromPreamble), and update() keeps tracking it in the burst. (#46)
     weight_adapt_ctr_ = 0;
-    if (active_snr_db_ != cfg_.pilot_snr_db) {
-        active_snr_db_ = cfg_.pilot_snr_db;
+    const float base = clampWienerSnrDb(cfg_.pilot_snr_db);
+    if (active_snr_db_ != base) {
+        active_snr_db_ = base;
         computeWienerWeights();
     }
 }

@@ -159,7 +159,6 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     // Divider
     auto* div = new QFrame();
     div->setFrameShape(QFrame::HLine);
-    div->setStyleSheet("color:#2C2C38;");
     root->addWidget(div);
 
     // Outputs
@@ -168,11 +167,12 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     out_grid->setVerticalSpacing(2);
     int orow = 0;
     auto addOut = [&](const QString& label, QLabel*& target) {
+        // Row caption: the plain QLabel rule (secondary grey, 11 px) is
+        // exactly the old inline caption style, and unlike an inline colour
+        // it follows the theme. (#sectionLabel is a section HEADING style.)
         auto* l = new QLabel(label);
-        l->setStyleSheet("color:#8E8E93; font-size:11px;");
         target = new QLabel("—");
         target->setObjectName("valueLabel");
-        target->setStyleSheet("color:#F2F2F7; font-size:12px;");
         out_grid->addWidget(l,      orow, 0);
         out_grid->addWidget(target, orow, 1);
         ++orow;
@@ -190,23 +190,31 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     root->addLayout(out_grid);
 
     // ---- Hierarchical-mode section (visible only when hier is on) ----
+    // Everything lives inside one container widget and the visibility
+    // toggle hides THAT. Hiding only the value labels left the three
+    // captions ("HP threshold", "LP threshold", "HP/LP gap") stranded with
+    // no values and no heading above them, which reads as three broken
+    // readouts on the default (non-hierarchical) configuration.
+    hier_section_ = new QWidget;
+    auto* hier_box = new QVBoxLayout(hier_section_);
+    hier_box->setContentsMargins(0, 0, 0, 0);
+    hier_box->setSpacing(2);
+
     hier_section_title_ = new QLabel("HIERARCHICAL LAYERS");
     hier_section_title_->setObjectName("sectionTitle");
-    hier_section_title_->setStyleSheet(
-        "QLabel { color:#48484E; font-size:10px; font-weight:600; "
-        "letter-spacing:0.08em; padding-top:8px; }");
-    root->addWidget(hier_section_title_);
+    hier_box->addWidget(hier_section_title_);
 
     auto* hier_grid = new QGridLayout();
     hier_grid->setHorizontalSpacing(6);
     hier_grid->setVerticalSpacing(2);
     int hrow = 0;
     auto addHier = [&](const QString& label, QLabel*& target) {
+        // Row caption: the plain QLabel rule (secondary grey, 11 px) is
+        // exactly the old inline caption style, and unlike an inline colour
+        // it follows the theme. (#sectionLabel is a section HEADING style.)
         auto* l = new QLabel(label);
-        l->setStyleSheet("color:#8E8E93; font-size:11px;");
         target = new QLabel("—");
         target->setObjectName("valueLabel");
-        target->setStyleSheet("color:#F2F2F7; font-size:12px;");
         hier_grid->addWidget(l,      hrow, 0);
         hier_grid->addWidget(target, hrow, 1);
         ++hrow;
@@ -214,7 +222,9 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     addHier("HP threshold", out_hp_threshold_);
     addHier("LP threshold", out_lp_threshold_);
     addHier("HP/LP gap",    out_hp_lp_gap_);
-    root->addLayout(hier_grid);
+    hier_box->addLayout(hier_grid);
+    root->addWidget(hier_section_);
+    hier_section_->setVisible(false);
 
     root->addStretch();
 
@@ -480,10 +490,7 @@ void LinkBudgetPanel::recompute() {
 
     // ---- Hierarchical-layer thresholds ----
     if (hier_on) {
-        hier_section_title_->setVisible(true);
-        out_hp_threshold_->setVisible(true);
-        out_lp_threshold_->setVisible(true);
-        out_hp_lp_gap_->setVisible(true);
+        hier_section_->setVisible(true);
 
         // HP layer threshold: equivalent uniform modulation at the same
         // FEC rate, plus the same OFDM overhead penalties. The HP layer
@@ -493,24 +500,28 @@ void LinkBudgetPanel::recompute() {
         auto lp_t = computeThreshold(lp_mod, fec);
         float hp_thr = hp_t.threshold_db + pilot_loss + sync_loss + cp_loss + fft_loss;
         float lp_thr = lp_t.threshold_db + pilot_loss + sync_loss + cp_loss + fft_loss;
-        // Alpha shifts the gap: gap ≈ 20·log10(α + 1) − 6 (empirical
-        // approximation around α=2). Apply as additional LP penalty
-        // referenced to α=2 → 0 dB.
-        float alpha_gap_db = 20.f * std::log10(hier.alpha + 1.f)
-                           - 20.f * std::log10(3.f);   // baseline at α=2
-        lp_thr += std::max(0.f, alpha_gap_db);
-        hp_thr -= std::max(0.f, alpha_gap_db) * 0.25f;  // small HP benefit
+        // The configured alpha is a cluster-spacing factor, not the HP/LP
+        // minimum-distance ratio: on an axis carrying M_lp LP levels the
+        // realised ratio is (alpha-1)*M_lp + 1, which hierRealizedAlpha()
+        // computes. Feeding the configured value into a distance formula
+        // was right only for a 2-bit-per-axis LP split, which is why the
+        // old expression needed a -20*log10(3) fudge to make alpha=2 land
+        // at 0 dB. Use the realised ratio and drop the fudge: the gap is
+        // then referenced to ratio 1, i.e. uniform QAM, which is the
+        // physically correct zero.
+        const float ratio = std::max(hierRealizedAlpha(hier), 1.f);
+        const float alpha_gap_db = 20.f * std::log10(ratio);
+        lp_thr += alpha_gap_db;
+        hp_thr -= alpha_gap_db * 0.25f;  // small HP benefit
 
         out_hp_threshold_->setText(QString("%1 dB Es/N0").arg(hp_thr, 0, 'f', 1));
         out_lp_threshold_->setText(QString("%1 dB Es/N0").arg(lp_thr, 0, 'f', 1));
-        out_hp_lp_gap_->setText(QString("%1 dB (α=%2)")
+        out_hp_lp_gap_->setText(QString("%1 dB (ratio %2, α=%3)")
                                     .arg(lp_thr - hp_thr, 0, 'f', 1)
+                                    .arg(ratio, 0, 'f', 2)
                                     .arg(hier.alpha, 0, 'f', 2));
     } else {
-        hier_section_title_->setVisible(false);
-        out_hp_threshold_->setVisible(false);
-        out_lp_threshold_->setVisible(false);
-        out_hp_lp_gap_->setVisible(false);
+        hier_section_->setVisible(false);
     }
 }
 

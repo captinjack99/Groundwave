@@ -120,7 +120,7 @@ void AlarmPanel::buildUi() {
         row->addWidget(clear_btn);
         root->addLayout(row);
         connect(mute_btn,  &QPushButton::clicked, this, &AlarmPanel::onAcknowledge);
-        connect(clear_btn, &QPushButton::clicked, this, &AlarmPanel::onClearLog);
+        connect(clear_btn, &QPushButton::clicked, this, &AlarmPanel::clearLog);
     }
 
     // Event log
@@ -235,10 +235,14 @@ void AlarmPanel::onAcknowledge() {
     blink_timer_->stop();
 }
 
-void AlarmPanel::onClearLog() {
+void AlarmPanel::clearLog() {
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         state_.clearAlarmLog();       // does not lock internally
+        // Stay in step with the (unchanged) revision counter so the next
+        // refreshLog() does not rebuild the list from an empty log for
+        // nothing, and still rebuilds on the next real alarm edge.
+        last_log_revision_ = state_.alarm_log_revision;
     }
     log_list_->clear();
 }

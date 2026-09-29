@@ -30,12 +30,16 @@
 #include "soft_decoder.hpp"
 #include "papr_reducer.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace gw;
@@ -129,9 +133,14 @@ CycleResult runCycle(Modulation mod, FECRate fec, uint16_t fft_size,
     std::vector<uint8_t> info(k_bytes);
     for (auto& b : info) b = static_cast<uint8_t>(rng() & 0xFF);
 
-    // Build a frame with a single packet on stream 0
-    size_t cap = (k_bytes > constants::FRAME_OVERHEAD)
-                 ? k_bytes - constants::FRAME_OVERHEAD : 0;
+    // Build a frame with a single packet on stream 0. The frame capacity is
+    // payloadBytes() = floor(k/8); infoBytes() = ceil(k/8) is only the
+    // encoder's buffer size, and at the rates whose k is not a multiple of 8
+    // a frame sized from it would put its last CRC byte in a byte the code
+    // carries only partly.
+    const size_t pay_bytes = ldpc_enc.payloadBytes();
+    size_t cap = (pay_bytes > constants::FRAME_OVERHEAD)
+                 ? pay_bytes - constants::FRAME_OVERHEAD : 0;
     if (cap < 8) return r;
     FrameBuilder fb(cap);
     std::vector<uint8_t> packet_data(cap - 4, 0);
@@ -258,7 +267,7 @@ CycleResult runCycle(Modulation mod, FECRate fec, uint16_t fft_size,
 
     // CRC check via FrameParser
     ParsedFrame pf;
-    if (FrameParser::parse(decoded, pf)) r.crc_ok = pf.crc_ok;
+    if (FrameParser::parse(decoded.data(), pay_bytes, pf)) r.crc_ok = pf.crc_ok;
     return r;
 }
 
@@ -284,32 +293,161 @@ void test_all_modcods() {
                           "%-7s / %-5s round-trip (TX=%.1fms RX=%.1fms err=%d)",
                           modulationName(m), fecRateName(f),
                           r.tx_ms, r.rx_ms, r.bit_errors);
-            CHECK(r.tx_built && r.rx_decoded && r.bit_errors == 0, label);
+            // Acceptance is what the receiver delivers — every info bit and
+            // the frame CRC — never the decoder's own `converged` flag, which
+            // is a diagnostic. The noiseless-channel
+            // requirement that the decoder should not have needed to correct
+            // anything is ofdm_chain_test's stage E.
+            CHECK(r.tx_built && r.crc_ok && r.bit_errors == 0, label);
         }
     }
 }
 
 // =========================================================================
-// Test 2: rapid config changes — the FEC-rate-change crash scenario
+// Test 2: mid-flight modcod changes on ONE long-lived link
+//
+// What the engine does when a PLS/VCM/AMC change arrives between codewords:
+// an FEC-rate change swaps the LDPC encoder/decoder and interleaver while the
+// OFDM modulator and demodulator (with the channel estimate and pilot
+// tracking state they have built up) carry on; a modulation change rebuilds
+// the OFDM pair too and waits for the next preamble. The crash this used to
+// guard against came from exactly that swap — an LLR buffer sized for the
+// old codeword still in flight when the decoder changed.
+//
+// So this test runs ONE continuous sample stream through ONE receiver: a
+// schedule of 14 codewords whose rate changes on almost every codeword and
+// whose codeword length changes with it (2160 / 2250 / 2430 / 2700 bits),
+// with two modulation changes (each followed, as on air, by a fresh
+// preamble). The receiver slices the stream using only its own objects —
+// the current decoder's codeword length and the current demodulator's
+// carriers — accumulates into ONE reused LLR buffer, and must deliver every
+// codeword's payload bytes exact and consume the stream to the last sample.
+// (The earlier version ran twelve independent runCycle() calls, each with
+// fresh objects on both ends: nothing survived a change, so nothing about a
+// change was tested.)
 // =========================================================================
 void test_rapid_modcod_changes() {
-    std::printf("\n=== Test 2: rapid mid-flight modcod changes ===\n");
-    Modulation mods[] = { Modulation::QPSK, Modulation::QAM16, Modulation::QAM64 };
-    FECRate fecs[] = {
-        FECRate::Rate_1_4, FECRate::Rate_1_2, FECRate::Rate_3_4, FECRate::Rate_9_10
+    std::printf("\n=== Test 2: mid-flight modcod changes on one link ===\n");
+    struct Step { Modulation m; FECRate f; };
+    const Step schedule[] = {
+        { Modulation::QPSK,  FECRate::Rate_1_2  },
+        { Modulation::QPSK,  FECRate::Rate_3_4  },
+        { Modulation::QPSK,  FECRate::Rate_2_5  },   // n = 2250
+        { Modulation::QPSK,  FECRate::Rate_9_10 },   // n = 2700
+        { Modulation::QPSK,  FECRate::Rate_1_4  },
+        { Modulation::QAM16, FECRate::Rate_8_9  },   // modulation change, n = 2430
+        { Modulation::QAM16, FECRate::Rate_1_3  },
+        { Modulation::QAM16, FECRate::Rate_4_5  },   // n = 2250
+        { Modulation::QAM16, FECRate::Rate_2_3  },
+        { Modulation::QAM64, FECRate::Rate_3_5  },   // modulation change, n = 2250
+        { Modulation::QAM64, FECRate::Rate_5_6  },
+        { Modulation::QAM64, FECRate::Rate_9_10 },   // n = 2700
+        { Modulation::QAM64, FECRate::Rate_1_2  },
+        { Modulation::QAM64, FECRate::Rate_8_9  },   // n = 2430
     };
-    int ok = 0, total = 0;
-    for (auto m : mods) {
-        for (auto f : fecs) {
-            ++total;
-            auto r = runCycle(m, f, 128, 48000, -1.f);
-            if (r.tx_built && r.rx_decoded && r.bit_errors == 0) ++ok;
+    const size_t n_steps = sizeof(schedule) / sizeof(schedule[0]);
+
+    OFDMParams ofdm;
+    ofdm.fft_size = 256; ofdm.sample_rate = 48000;
+    ofdm.cyclic_prefix = CyclicPrefix::CP_1_8;
+    const size_t sym_len = ofdm.symbolLength();
+    const size_t short_total = 10 * (ofdm.fft_size / 4);
+
+    // ---- TX: one stream, encoder objects swapped exactly when the rate or
+    //      modulation changes ----
+    ComplexBuf stream;
+    std::vector<std::vector<uint8_t>> sent(n_steps);
+    {
+        std::unique_ptr<OFDMModulator> mod;
+        std::unique_ptr<LDPCEncoder> enc;
+        std::unique_ptr<BitInterleaver> inter;
+        std::mt19937 rng(0x3D1FF00u);
+        for (size_t i = 0; i < n_steps; ++i) {
+            const Step& s = schedule[i];
+            if (!mod || mod->params().modulation != s.m) {
+                ofdm.modulation = s.m;
+                mod = std::make_unique<OFDMModulator>(ofdm);
+                const ComplexBuf pre = mod->generatePreamble();
+                stream.insert(stream.end(), pre.begin(), pre.end());
+            }
+            if (!enc || i == 0 || schedule[i - 1].f != s.f) {
+                enc   = std::make_unique<LDPCEncoder>(s.f, LDPCBlockSize::Short);
+                inter = std::make_unique<BitInterleaver>(enc->codewordBits());
+            }
+            sent[i].assign(enc->infoBytes(), 0);
+            for (size_t b = 0; b < enc->payloadBytes(); ++b)
+                sent[i][b] = static_cast<uint8_t>(rng() & 0xFF);
+            std::vector<uint8_t> cw(enc->codewordBytes(), 0), il(cw.size(), 0);
+            enc->encode(sent[i].data(), cw.data());
+            inter->interleave(cw.data(), il.data());
+            ComplexBuf bb;
+            mod->modulateBits(il.data(), enc->codewordBits(), bb);
+            stream.insert(stream.end(), bb.begin(), bb.end());
         }
     }
-    char label[64];
+
+    // ---- RX: one pointer, one demodulator per modulation epoch, decoder
+    //      objects swapped between codewords, ONE reused LLR buffer ----
+    std::unique_ptr<OFDMDemodulator> demod;
+    std::unique_ptr<LDPCDecoder> dec;
+    std::unique_ptr<BitInterleaver> deint;
+    std::vector<float> llr_acc;      // reused across every change
+    std::vector<float> llr_deint;
+    size_t pos = 0, delivered = 0;
+    bool slipped = false;
+    char first_bad[160] = {0};
+    for (size_t i = 0; i < n_steps && !slipped; ++i) {
+        const Step& s = schedule[i];
+        if (!demod || i == 0 || schedule[i - 1].m != s.m) {
+            ofdm.modulation = s.m;
+            demod = std::make_unique<OFDMDemodulator>(ofdm);
+            const size_t pre_len = short_total + 2 * sym_len;
+            if (pos + pre_len > stream.size()) { slipped = true; break; }
+            ComplexBuf longp(stream.begin() + static_cast<ptrdiff_t>(pos + short_total),
+                             stream.begin() + static_cast<ptrdiff_t>(pos + pre_len));
+            if (!demod->processPreamble(longp)) { slipped = true; break; }
+            pos += pre_len;
+        }
+        if (!dec || i == 0 || schedule[i - 1].f != s.f) {
+            dec   = std::make_unique<LDPCDecoder>(s.f, LDPCBlockSize::Short, 50);
+            deint = std::make_unique<BitInterleaver>(dec->codewordBits());
+        }
+        const size_t n_cw = dec->codewordBits();
+        const size_t bpo  = demod->allocation().dataCount() * bitsPerSymbol(s.m);
+        const size_t spc  = (n_cw + bpo - 1) / bpo;
+        llr_acc.clear();
+        for (size_t k = 0; k < spc; ++k) {
+            if (pos + sym_len > stream.size()) { slipped = true; break; }
+            ComplexBuf one(stream.begin() + static_cast<ptrdiff_t>(pos),
+                           stream.begin() + static_cast<ptrdiff_t>(pos + sym_len));
+            pos += sym_len;
+            std::vector<float> llrs;
+            demod->demodulateSoft(one, llrs, demod->noiseVariance());
+            llr_acc.insert(llr_acc.end(), llrs.begin(), llrs.end());
+        }
+        if (slipped) break;
+        llr_acc.resize(n_cw, 0.f);
+        llr_deint.resize(n_cw);
+        deint->deinterleave(llr_acc.data(), llr_deint.data());
+        std::vector<uint8_t> got(dec->infoBytes(), 0);
+        dec->decodePayload(llr_deint.data(), got.data());
+        if (std::memcmp(got.data(), sent[i].data(), dec->payloadBytes()) == 0) {
+            ++delivered;
+        } else if (!first_bad[0]) {
+            std::snprintf(first_bad, sizeof(first_bad), " (first bad: #%zu %s %s)",
+                          i, modulationName(s.m), fecRateName(s.f));
+        }
+    }
+
+    char label[200];
     std::snprintf(label, sizeof(label),
-                  "rapid modcod sweep: %d/%d clean", ok, total);
-    CHECK(ok == total, label);
+                  "one link, %zu codewords, rate/length/modulation changing "
+                  "mid-stream: %zu delivered exact%s", n_steps, delivered, first_bad);
+    CHECK(!slipped && delivered == n_steps, label);
+    std::snprintf(label, sizeof(label),
+                  "receiver consumed the stream exactly (%zu of %zu samples)",
+                  pos, stream.size());
+    CHECK(!slipped && pos == stream.size(), label);
 }
 
 // =========================================================================
@@ -553,6 +691,74 @@ void test_decision_directed_chest() {
 // =========================================================================
 // Test 9: BICM-ID iterative decoder round-trips and converges
 // =========================================================================
+// One 64-QAM 3/4 codeword over AWGN at `snr_db` (per-sample, the runCycle
+// convention), decoded by BICM-ID with 1 and with 3 outer iterations from the
+// SAME received symbols. Returns {1-iteration, 3-iteration} info-bit errors.
+std::pair<int, int> bicmNoisyPair(float snr_db, uint32_t seed) {
+    const Modulation m = Modulation::QAM64;
+    const FECRate    f = FECRate::Rate_3_4;
+    OFDMParams ofdm; ofdm.fft_size = 256; ofdm.modulation = m;
+    ofdm.sample_rate = 48000; ofdm.cyclic_prefix = CyclicPrefix::CP_1_8;
+    LDPCEncoder enc(f, LDPCBlockSize::Short);
+    LDPCDecoder dec(f, LDPCBlockSize::Short, 25);
+    BitInterleaver inter(enc.codewordBits());
+    SymbolMapper mapper(m);
+    OFDMModulator tx_mod(ofdm);
+    OFDMDemodulator rx_demod(ofdm);
+
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> info((enc.infoBits() + 7) / 8, 0);
+    for (auto& b : info) b = static_cast<uint8_t>(rng() & 0xFF);
+    std::vector<uint8_t> cw((enc.codewordBits() + 7) / 8, 0);
+    enc.encode(info.data(), cw.data());
+    std::vector<uint8_t> ileaved(cw.size(), 0);
+    inter.interleave(cw.data(), ileaved.data());
+    ComplexBuf preamble = tx_mod.generatePreamble();
+    ComplexBuf payload;
+    tx_mod.modulateBits(ileaved.data(), enc.codewordBits(), payload);
+    ComplexBuf channel = preamble;
+    channel.insert(channel.end(), payload.begin(), payload.end());
+
+    float sig = 0.f; for (auto& s : channel) sig += std::norm(s);
+    sig /= static_cast<float>(channel.size());
+    const float nvar = sig / std::pow(10.f, snr_db / 10.f);
+    std::normal_distribution<float> nd(0.f, std::sqrt(nvar * 0.5f));
+    for (auto& s : channel) s += ComplexSample(nd(rng), nd(rng));
+
+    const size_t short_total = 10 * (ofdm.fft_size / 4);
+    const size_t sym_len = ofdm.symbolLength();
+    ComplexBuf long_syms(channel.begin() + static_cast<ptrdiff_t>(short_total),
+                         channel.begin() + static_cast<ptrdiff_t>(short_total + 2 * sym_len));
+    rx_demod.processPreamble(long_syms);
+    const float nv = rx_demod.noiseVariance();
+
+    ComplexBuf agg;
+    for (size_t off = preamble.size(); off + sym_len <= channel.size(); off += sym_len) {
+        ComplexBuf one(channel.begin() + static_cast<ptrdiff_t>(off),
+                       channel.begin() + static_cast<ptrdiff_t>(off + sym_len));
+        ComplexBuf eq;
+        if (!rx_demod.demodulate(one, eq)) break;
+        agg.insert(agg.end(), eq.begin(), eq.end());
+    }
+    auto runIters = [&](size_t iters) {
+        BICMConfig bc; bc.outer_iterations = iters; bc.ldpc_inner_iter = 25;
+        bc.use_extrinsic = true;
+        BICMDecoder bicm(&mapper, &inter, &dec, bc);
+        std::vector<uint8_t> dout((enc.infoBits() + 7) / 8, 0);
+        bicm.decodeIterative(agg, nv, dout.data());
+        int e = 0;
+        for (size_t i = 0; i < enc.infoBits(); ++i) {
+            const bool a = (dout[i >> 3] >> (7 - (i & 7))) & 1;
+            const bool b = (info[i >> 3] >> (7 - (i & 7))) & 1;
+            if (a != b) ++e;
+        }
+        return e;
+    };
+    const int e1 = runIters(1);
+    const int e3 = runIters(3);
+    return { e1, e3 };
+}
+
 void test_bicm_id() {
     std::printf("\n=== Test 9: BICM-ID iterative decoder ===\n");
     struct Cfg { Modulation m; FECRate f; size_t iters; };
@@ -631,89 +837,37 @@ void test_bicm_id() {
     // must not do WORSE than a single non-iterative pass (the iterative
     // demap is the point of #10; we assert non-regression, which also
     // exercises the new code path end-to-end).
+    //
+    // Recalibrated. OLD: one codeword (seed 0xB1C0FFEE) at 14 dB,
+    // gate e3 <= e1 + e1/10 + 5. The single-codeword result at the cliff is
+    // chaotic: it measured 3-iter 96 vs 1-iter 79 (FAIL) after the channel
+    // estimator changed, then 94 vs 99 (PASS) after a 0.5 % LLR-scale change
+    // in the preamble noise estimate — neither says anything about BICM-ID.
+    // NEW: the same comparison summed over 16 codewords with independent
+    // seeds (each pair decoded from the SAME received symbols), and a TIGHTER
+    // band: sum(3-iter) <= 1.05 x sum(1-iter), no additive allowance.
+    // MEASURED on this tree: 1-iter 1520, 3-iter 1485 info-bit errors (the
+    // band allows 1596); at 13.5 / 14.5 dB the sums are 1942/1893 and
+    // 931/912, i.e. 3-iter never worse.
     {
-        Modulation m = Modulation::QAM64;
-        FECRate    f = FECRate::Rate_3_4;
-        uint16_t fft = 256; uint32_t sr = 48000;
-        OFDMParams ofdm; ofdm.fft_size = fft; ofdm.modulation = m;
-        ofdm.sample_rate = sr; ofdm.cyclic_prefix = CyclicPrefix::CP_1_8;
-        LDPCEncoder enc(f, LDPCBlockSize::Short);
-        LDPCDecoder dec(f, LDPCBlockSize::Short, 25);
-        BitInterleaver inter(enc.codewordBits());
-        SymbolMapper mapper(m);
-        OFDMModulator tx_mod(ofdm);
-        OFDMDemodulator rx_demod(ofdm);
-
-        std::mt19937 rng(0xB1C0FFEE);
-        std::vector<uint8_t> info((enc.infoBits() + 7) / 8, 0);
-        for (auto& b : info) b = static_cast<uint8_t>(rng() & 0xFF);
-        std::vector<uint8_t> cw((enc.codewordBits() + 7) / 8, 0);
-        enc.encode(info.data(), cw.data());
-        std::vector<uint8_t> ileaved(cw.size(), 0);
-        inter.interleave(cw.data(), ileaved.data());
-        ComplexBuf preamble = tx_mod.generatePreamble();
-        ComplexBuf payload;
-        tx_mod.modulateBits(ileaved.data(), enc.codewordBits(), payload);
-        ComplexBuf channel = preamble;
-        channel.insert(channel.end(), payload.begin(), payload.end());
-
-        // Add AWGN near the 64-QAM/3/4 cliff (~15 dB), where the codeword
-        // partially decodes and the LDPC-posterior priors feeding the
-        // iterative re-demap carry real information. (The old 8 dB anchor
-        // was deep in the failure region — ~14% BER both ways — where the
-        // iter-1 vs iter-3 comparison is a coin flip on the noise seed.)
-        float sig = 0.f; for (auto& s : channel) sig += std::norm(s);
-        sig /= static_cast<float>(channel.size());
-        float nvar = sig / std::pow(10.f, 14.0f / 10.f);
-        float sigma = std::sqrt(nvar * 0.5f);
-        std::normal_distribution<float> nd(0.f, sigma);
-        for (auto& s : channel) s += ComplexSample(nd(rng), nd(rng));
-
-        size_t short_total = 10 * (fft / 4);
-        size_t sym_len = ofdm.symbolLength();
-        ComplexBuf long_syms(channel.begin() + static_cast<ptrdiff_t>(short_total),
-                              channel.begin() + static_cast<ptrdiff_t>(short_total) + 2 * sym_len);
-        rx_demod.processPreamble(long_syms);
-        float nv = rx_demod.noiseVariance();
-
-        ComplexBuf agg;
-        for (size_t off = preamble.size(); off + sym_len <= channel.size(); off += sym_len) {
-            ComplexBuf one(channel.begin() + static_cast<ptrdiff_t>(off),
-                            channel.begin() + static_cast<ptrdiff_t>(off + sym_len));
-            ComplexBuf eq;
-            if (!rx_demod.demodulate(one, eq)) break;
-            agg.insert(agg.end(), eq.begin(), eq.end());
+        constexpr uint32_t kSeeds = 16;
+        long s1 = 0, s3 = 0;
+        for (uint32_t k = 0; k < kSeeds; ++k) {
+            const auto pr = bicmNoisyPair(14.0f, 0xB1C0FFEEu + k * 0x9E3779B9u);
+            s1 += pr.first;
+            s3 += pr.second;
         }
-
-        auto runIters = [&](size_t iters) {
-            BICMConfig bc; bc.outer_iterations = iters; bc.ldpc_inner_iter = 25;
-            bc.use_extrinsic = true;
-            BICMDecoder bicm(&mapper, &inter, &dec, bc);
-            std::vector<uint8_t> dout((enc.infoBits() + 7) / 8, 0);
-            bicm.decodeIterative(agg, nv, dout.data());
-            int e = 0;
-            for (size_t i = 0; i < enc.infoBits(); ++i) {
-                bool a = (dout[i >> 3] >> (7 - (i & 7))) & 1;
-                bool b = (info[i >> 3] >> (7 - (i & 7))) & 1;
-                if (a != b) ++e;
-            }
-            return e;
-        };
-        int e1 = runIters(1);
-        int e3 = runIters(3);
-        char label[176];
+        char label[200];
         // With GRAY labeling the demapper EXIT transfer is nearly flat, so
         // BICM-ID iteration is documented as ~zero-gain here (anti-Gray is
         // the labeling that iterates productively — labeling_test asserts
         // strict convergence gains there, with the same 1/sigma^2 metric).
-        // This gate therefore asserts BOUNDED behavior, not improvement:
-        // the iterative path must run end-to-end without blowing up
-        // (allow ~10% + 5 bits of cliff-noise wobble around iter-1).
+        // This gate therefore asserts non-regression, not improvement.
         std::snprintf(label, sizeof(label),
-                      "64-QAM / 3/4 @ 14 dB: BICM-ID 3-iter err=%d "
-                      "within wobble of 1-iter err=%d (Gray: ~no-gain regime)",
-                      e3, e1);
-        CHECK(e3 <= e1 + e1 / 10 + 5, label);
+                      "64-QAM / 3/4 @ 14 dB over %u codewords: BICM-ID 3-iter "
+                      "%ld errs <= 1.05 x 1-iter %ld errs (Gray: ~no-gain regime)",
+                      kSeeds, s3, s1);
+        CHECK(s1 > 0 && s3 * 100 <= s1 * 105, label);
     }
 
     // ---------------------------------------------------------------------
@@ -997,10 +1151,27 @@ void test_cfo_robustness() {
 // =========================================================================
 void test_selective_channel_llr() {
     std::printf("\n=== Test 12: selective-channel LLR weighting (A/B) ===\n");
-    // 2-ray channel, echo at delay 3 (< CP=32), amplitude 0.7 → |H|^2 spans
-    // ~[0.09, 2.89]: strong frequency selectivity with ~-10 dB fades.
-    ComplexBuf taps = { ComplexSample(1.f, 0.f), ComplexSample(0.f, 0.f),
-                        ComplexSample(0.f, 0.f), ComplexSample(0.7f, 0.f) };
+    // Recalibrated by making the CHANNEL harder, not the bar lower.
+    // OLD channel: echo at delay 3, amplitude 0.7, |H|^2 in ~[0.09, 2.89]
+    // (-10.5 dB fades). The run-based channel estimator now equalises that
+    // channel so well that the SCALAR arm decodes it with zero errors at the
+    // 64-QAM 2/3 @ 20 dB and 256-QAM 1/2 @ 22 dB points (it measured 668 and
+    // 1088 errors before), so "per-bin beats scalar" had nothing left to
+    // compare: 0 -> 0.
+    // NEW channel: echo at delay 5, amplitude 0.9, |H|^2 in ~[0.01, 3.61]
+    // (-20 dB fades, and more of them across the band) at the SAME SNRs.
+    // The gate is also stricter than before: per-bin must win on info-bit
+    // errors AND on the number of failed codewords, and every one of the
+    // 2 x 8 cycles per row must run to completion.
+    // MEASURED on this tree (8 seeds): 16-QAM 1/2 @ 10 dB scalar 897 errors
+    // (8 codewords) vs per-bin 0; 64-QAM 2/3 @ 20 dB 517 (7) vs 0; 256-QAM
+    // 1/2 @ 22 dB 120 (7) vs 0. The echo stays inside the CP (5 < 32) and
+    // inside what pilot interpolation can follow on the default path: at
+    // delay 9 the 64/256-QAM rows fail in BOTH arms (an estimator limit,
+    // not a weighting one), which is why the delay was not pushed further.
+    ComplexBuf taps(6, ComplexSample(0.f, 0.f));
+    taps[0] = ComplexSample(1.f, 0.f);
+    taps[5] = ComplexSample(0.9f, 0.f);
     struct Cfg { Modulation m; FECRate f; float snr; };
     Cfg cfgs[] = {
         { Modulation::QAM16,  FECRate::Rate_1_2, 10.f },
@@ -1008,32 +1179,37 @@ void test_selective_channel_llr() {
         { Modulation::QAM256, FECRate::Rate_1_2, 22.f },
     };
     constexpr int N_SEEDS = 8;
-    std::printf("    2-ray channel (echo@delay3 amp 0.7); info-bit errors over %d seeds\n",
-                N_SEEDS);
+    std::printf("    2-ray channel (echo@delay5 amp 0.9); info-bit errors "
+                "(failed codewords) over %d seeds\n", N_SEEDS);
     std::printf("    %-7s | %-5s | %-5s | scalar-noise | per-bin |H|^2\n",
                 "mod", "fec", "SNR");
     for (auto& c : cfgs) {
         long off = 0, on = 0;
+        int frm_off = 0, frm_on = 0, broken = 0;
         for (int s = 0; s < N_SEEDS; ++s) {
             uint32_t sd = 0x51A1u + static_cast<uint32_t>(s) * 0x9E37u;
             // Same seed → SAME channel + noise realization for both arms; only
             // the LLR weighting differs.
-            off += runCycle(c.m, c.f, 256, 48000, c.snr, 25, false, sd,
-                            false, false, 0.f, &taps, /*per_bin_llr*/ false).bit_errors;
-            on  += runCycle(c.m, c.f, 256, 48000, c.snr, 25, false, sd,
-                            false, false, 0.f, &taps, /*per_bin_llr*/ true ).bit_errors;
+            const int a = runCycle(c.m, c.f, 256, 48000, c.snr, 25, false, sd,
+                                   false, false, 0.f, &taps,
+                                   /*per_bin_llr*/ false).bit_errors;
+            const int b = runCycle(c.m, c.f, 256, 48000, c.snr, 25, false, sd,
+                                   false, false, 0.f, &taps,
+                                   /*per_bin_llr*/ true).bit_errors;
+            if (a < 0 || b < 0) { ++broken; continue; }
+            off += a; on += b;
+            frm_off += (a > 0); frm_on += (b > 0);
         }
-        if (off < 0) off = 0;
-        if (on < 0) on = 0;
-        std::printf("    %-7s | %-5s | %4.0fdB |   %8ld   |   %8ld\n",
-                    modulationName(c.m), fecRateName(c.f), c.snr, off, on);
-        char label[160];
+        std::printf("    %-7s | %-5s | %4.0fdB | %6ld (%d) | %6ld (%d)\n",
+                    modulationName(c.m), fecRateName(c.f),
+                    static_cast<double>(c.snr), off, frm_off, on, frm_on);
+        char label[200];
         std::snprintf(label, sizeof(label),
                       "%-7s/%-5s selective: per-bin |H|^2 weighting beats scalar "
-                      "(%ld -> %ld errs)",
-                      modulationName(c.m), fecRateName(c.f), off, on);
-        // Per-bin weighting must strictly help on a frequency-selective channel.
-        CHECK(on < off, label);
+                      "(%ld -> %ld errs, %d -> %d failed codewords)",
+                      modulationName(c.m), fecRateName(c.f), off, on,
+                      frm_off, frm_on);
+        CHECK(broken == 0 && on < off && frm_on < frm_off, label);
     }
 }
 

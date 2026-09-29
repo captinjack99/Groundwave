@@ -4,16 +4,19 @@
  *
  * Provides three tiers of analysis for broadcast engineers:
  *
- * 1. **ModCod SNR Thresholds**: minimum Es/N0 (dB) required for quasi-error-free
- *    (QEF, BER < 1e-7) operation at each modulation+FEC combination.
- *    Based on Shannon limit + measured LDPC implementation loss.
+ * 1. **ModCod SNR Thresholds**: the Es/N0 (dB) at which each modulation+FEC
+ *    combination decodes a Short-block codeword at frame error rate 1e-2 on
+ *    AWGN: the constellation's BICM capacity limit plus a finite-length
+ *    decoder loss fitted to the measured waterfall (see computeThreshold).
  *
  * 2. **FM SCA Channel Model**: translates RF-level SNR at the receiver
  *    into SCA baseband SNR, accounting for:
- *      - FM demodulation gain (Carson's rule bandwidth × deviation ratio)
- *      - SCA injection level relative to main carrier
- *      - SCA subcarrier demodulation loss
+ *      - the triangular (f^2) noise spectrum after the main discriminator,
+ *        which is what makes the 92 kHz slot noisier than the 67 kHz one
+ *      - SCA injection level relative to main carrier deviation
+ *      - the SCA subcarrier's own FM improvement, 3*D^2*(B_sca/W)
  *      - De-emphasis and filtering losses
+ *    See the block comment above rfToScaSNR() for the full derivation.
  *
  * 3. **Link Budget / Range Calculator**: given transmitter ERP, antenna
  *    heights, frequency, and terrain type, computes:
@@ -78,32 +81,97 @@ inline const char* fecRateName(FECRate r) {
 // =========================================================================
 
 /**
- * SNR threshold for quasi-error-free operation at a given ModCod.
+ * Es/N0 threshold for a ModCod: the Es/N0 at the OFDM demodulator input
+ * (Es = mean energy of one data-carrier constellation symbol, CP excluded;
+ * N0 = noise density in the occupied band — the definition the test gates use)
+ * at which a Short-block codeword decodes with frame error rate 1e-2 under
+ * the default decoder (layered min-sum BP) on AWGN.
  *
- * The threshold is Es/N0 in dB — energy per symbol to noise spectral
- * density ratio. This is the minimum SNR at the OFDM demodulator input
- * for BER < 1e-7 after LDPC decoding.
+ * threshold = BICM limit + finite-length decoder loss, where
+ *   - the BICM limit is the Es/N0 at which the bit-interleaved capacity of
+ *     this Gray-labelled constellation equals R x log2(M) (bicmLimitDb(),
+ *     a table computed offline by Gauss-Hermite integration; square QAM as
+ *     two independent Gray PAM dimensions, BPSK as one real dimension);
+ *   - the decoder loss is 1.4 + 3.4 x (1 - R) + 0.3 x max(0, log2 M - 4) dB,
+ *     fitted to the closing Es/N0 the AWGN gate (tests/benchmark_waterfall
+ *     --awgn-gate: FER <= 1e-2 at two consecutive 0.5 dB points, 100 frames)
+ *     measures on the ladder BPSK 1/2 .. 256-QAM 3/4. Measured closing
+ *     minus this model on the gate's 0.5 dB grid: BPSK 1/2 +0.5, QPSK 1/2
+ *     0.0, QPSK 3/4 0.0, 16-QAM 1/2 +0.5, 16-QAM 3/4 0.0, 64-QAM 2/3 0.0,
+ *     64-QAM 5/6 0.0, 256-QAM 3/4 -0.5 dB. Outside that ladder (rates
+ *     below 1/2 or above 5/6, 1024/4096-QAM) the loss is extrapolated.
  *
- * Computed as: Shannon_limit(spectral_eff) + implementation_loss
+ * The previous model (Gaussian-input Shannon + a loss growing with the code
+ * rate) had the rate trend backwards and read 1-2.5 dB optimistic at low
+ * rates on dense constellations (16-QAM 1/2 by 2.5 dB).
  *
- * Shannon limit for coded modulation:
- *   C = R × log2(M)  bits/sym  (spectral efficiency)
- *   Es/N0_min = 2^C - 1  (linear)
- *   Es/N0_min_dB = 10 × log10(2^C - 1)
- *
- * Implementation loss depends on code rate and decoder:
- *   - Short LDPC block: +1.5 to +3.0 dB above Shannon
- *   - ORBGRAND: ~0.3 dB less than BP at short blocks
- *   - Lower code rates have less implementation loss
+ * shannon_limit_db keeps the Gaussian-input Shannon limit 10·log10(2^C - 1)
+ * for reference; impl_loss_db is everything above it (constellation/BICM
+ * loss plus decoder loss), so threshold = shannon + impl_loss still holds.
+ * ORBGRAND is not modelled: it is opt-in and refused wherever its query
+ * budget cannot cover the redundancy (see orbgrand.hpp).
  */
 struct ModCodThreshold {
     Modulation modulation;
     FECRate    fec_rate;
-    float      shannon_limit_db;    ///< Theoretical minimum Es/N0 (dB)
-    float      impl_loss_db;        ///< LDPC implementation loss (dB)
-    float      threshold_db;        ///< Required Es/N0 = shannon + impl_loss
+    float      shannon_limit_db;    ///< Gaussian-input Shannon limit (dB)
+    float      bicm_limit_db;       ///< BICM capacity limit of this constellation (dB)
+    float      impl_loss_db;        ///< threshold - shannon_limit (dB)
+    float      threshold_db;        ///< Required Es/N0 (FER 1e-2, Short block)
     float      spectral_eff;        ///< Coded spectral efficiency (bits/sym)
 };
+
+/**
+ * Es/N0 (dB) at which the BICM capacity of the Gray-labelled constellation
+ * reaches R x log2(M) bits per symbol. Rows BPSK, QPSK, 16/64/256/1024/4096-
+ * QAM; columns the eleven code rates 1/4 .. 9/10 in FECRate order. Computed
+ * offline (80-point Gauss-Hermite quadrature per PAM level, bisection to
+ * 0.01 dB); cross-checked against a 200 000-sample Monte-Carlo estimate to
+ * within 0.03 dB.
+ */
+inline float bicmLimitDb(Modulation mod, FECRate fec) {
+    static constexpr float kTable[7][11] = {
+        { -6.81f, -5.27f, -4.22f, -2.82f, -1.54f, -0.70f,  0.38f,  1.07f,  1.57f,  2.52f,  2.74f },
+        { -3.80f, -2.26f, -1.21f,  0.19f,  1.47f,  2.31f,  3.39f,  4.08f,  4.58f,  5.53f,  5.75f },
+        {  0.61f,  2.36f,  3.59f,  5.28f,  6.89f,  7.95f,  9.31f, 10.16f, 10.76f, 11.87f, 12.12f },
+        {  3.65f,  5.82f,  7.35f,  9.44f, 11.41f, 12.72f, 14.39f, 15.43f, 16.14f, 17.44f, 17.73f },
+        {  6.05f,  8.67f, 10.59f, 13.25f, 15.68f, 17.25f, 19.25f, 20.49f, 21.34f, 22.86f, 23.19f },
+        {  8.14f, 11.23f, 13.53f, 16.77f, 19.80f, 21.69f, 24.03f, 25.48f, 26.48f, 28.24f, 28.61f },
+        { 10.06f, 13.60f, 16.27f, 20.11f, 23.75f, 26.05f, 28.80f, 30.46f, 31.60f, 33.61f, 34.03f },
+    };
+    int row = -1;
+    switch (mod) {
+        case Modulation::BPSK:    row = 0; break;
+        case Modulation::QPSK:    row = 1; break;
+        case Modulation::QAM16:   row = 2; break;
+        case Modulation::QAM64:   row = 3; break;
+        case Modulation::QAM256:  row = 4; break;
+        case Modulation::QAM1024: row = 5; break;
+        case Modulation::QAM4096: row = 6; break;
+        default: break;
+    }
+    int col = -1;
+    switch (fec) {
+        case FECRate::Rate_1_4:  col = 0;  break;
+        case FECRate::Rate_1_3:  col = 1;  break;
+        case FECRate::Rate_2_5:  col = 2;  break;
+        case FECRate::Rate_1_2:  col = 3;  break;
+        case FECRate::Rate_3_5:  col = 4;  break;
+        case FECRate::Rate_2_3:  col = 5;  break;
+        case FECRate::Rate_3_4:  col = 6;  break;
+        case FECRate::Rate_4_5:  col = 7;  break;
+        case FECRate::Rate_5_6:  col = 8;  break;
+        case FECRate::Rate_8_9:  col = 9;  break;
+        case FECRate::Rate_9_10: col = 10; break;
+        default: break;
+    }
+    if (row >= 0 && col >= 0) return kTable[row][col];
+    // Not a coded ModCod (FECRate::None or an unknown value): fall back to
+    // the Gaussian-input Shannon limit of the nominal spectral efficiency.
+    const float se  = static_cast<float>(bitsPerSymbol(mod)) * codeRateValue(fec);
+    const float lin = std::pow(2.0f, se) - 1.0f;
+    return (lin > 1e-10f) ? 10.0f * std::log10(lin) : -10.0f;
+}
 
 /**
  * Compute the SNR threshold for any ModCod combination.
@@ -113,29 +181,24 @@ inline ModCodThreshold computeThreshold(Modulation mod, FECRate fec) {
     t.modulation = mod;
     t.fec_rate   = fec;
 
-    float bps = static_cast<float>(bitsPerSymbol(mod));
-    float R   = codeRateValue(fec);
+    const float bps = static_cast<float>(bitsPerSymbol(mod));
+    const float R   = codeRateValue(fec);
     t.spectral_eff = bps * R;
 
-    // Shannon limit: Es/N0_min = 2^C - 1 (linear)
-    float shannon_lin = std::pow(2.0f, t.spectral_eff) - 1.0f;
+    // Gaussian-input Shannon limit: Es/N0_min = 2^C - 1 (linear)
+    const float shannon_lin = std::pow(2.0f, t.spectral_eff) - 1.0f;
     t.shannon_limit_db = (shannon_lin > 1e-10f)
         ? 10.0f * std::log10(shannon_lin) : -10.0f;
 
-    // Implementation loss model (empirical, based on DVB-S2 short FECFRAME):
-    //   - Base loss: 1.8 dB for rate 1/2
-    //   - Lower rates: less loss (better threshold convergence)
-    //   - Higher rates: more loss (less redundancy, harder to decode)
-    //   - Higher QAM: slight additional loss from demapper approximation
-    float rate_factor = 1.0f + 1.5f * (R - 0.5f); // 0.625 at R=1/4, 1.75 at R=9/10
-    if (rate_factor < 0.5f) rate_factor = 0.5f;
+    t.bicm_limit_db = bicmLimitDb(mod, fec);
 
-    float qam_factor = 0.0f;
-    if (bps > 4) qam_factor = 0.1f * (bps - 4.0f); // +0.2 for QAM64, +0.8 for QAM4096
+    // Finite-length decoder loss above the BICM limit (see the struct doc
+    // for the fit and the measurements behind it).
+    const float decoder_loss = 1.4f + 3.4f * (1.0f - R) +
+                               0.3f * std::max(0.0f, bps - 4.0f);
 
-    t.impl_loss_db = 1.2f + rate_factor + qam_factor;
-    t.threshold_db = t.shannon_limit_db + t.impl_loss_db;
-
+    t.threshold_db = t.bicm_limit_db + decoder_loss;
+    t.impl_loss_db = t.threshold_db - t.shannon_limit_db;
     return t;
 }
 
@@ -200,15 +263,16 @@ inline HierThreshold computeHierThreshold(
     uint8_t total  = hp_bps + lp_bps;
     if (hp_bps == 0 || lp_bps == 0) return h;
 
-    // Guard against a non-physical alpha (<= 0, or NaN) from a hand-edited or
-    // loaded config: 20*log10(alpha) and the LP-penalty log10 would otherwise
-    // be -inf / NaN and poison the displayed HP/LP thresholds. alpha is the
-    // HP/LP distance ratio (>= 1 physically; 1 = uniform). The dialog clamps to
-    // [1,4], but config load does not, so be self-defending here.
-    float alpha = (hier.alpha > 1e-2f) ? hier.alpha : 1e-2f;
+    // The distance ratio that matters is the one the constellation REALISES,
+    // hierRealizedAlpha() = min over axes carrying HP bits of
+    // (alpha - 1)·M_lp + 1 — not the configured alpha, which is only the
+    // cluster-offset scale (QPSK/16-QAM at alpha 2 realises 3.0). Floored so
+    // the log10 terms below stay finite for any config (hierRealizedAlpha
+    // already returns 1 for a non-physical alpha or an invalid split).
+    const float alpha = std::max(hierRealizedAlpha(hier), 1e-2f);
 
-    // HP layer: effectively decoding a reduced-order constellation
-    // The HP quadrant spacing is α times larger than LP spacing
+    // HP layer: effectively decoding a reduced-order constellation whose
+    // points are `alpha` times further apart than the LP spacing.
     // HP threshold ≈ threshold for (2^hp_bps)-QAM at the HP FEC rate
     //                minus the α gain: 20·log10(α) dB
     float hp_R = codeRateValue(hp_fec);
@@ -227,7 +291,10 @@ inline HierThreshold computeHierThreshold(
     float full_eff = static_cast<float>(total) * lp_R;
     float full_shan = std::pow(2.0f, full_eff) - 1.0f;
     float full_shan_db = (full_shan > 1e-10f) ? 10.0f * std::log10(full_shan) : -10.0f;
-    float M_lp = static_cast<float>(1u << (lp_bps / 2));
+    // LP levels per axis: the LP bits need not split evenly across I and Q
+    // (hierAxisSplit is the same arithmetic the mapper builds with), so use
+    // the I-axis count rather than 2^(lp_bps/2).
+    const float M_lp = static_cast<float>(1u << hierAxisSplit(hp_bps, lp_bps).lp_i);
     float lp_penalty = 20.0f * std::log10((alpha * M_lp + 1.0f) / (M_lp + 1.0f));
     h.lp_threshold_db = full_shan_db + 2.5f + lp_penalty;
 
@@ -248,7 +315,8 @@ inline HierThreshold computeHierThreshold(
 struct SCAChannelParams {
     float carrier_freq_mhz  = 98.0f;   ///< FM carrier frequency (MHz)
     float sca_freq_khz      = 67.0f;   ///< SCA subcarrier frequency (kHz): 67 or 92
-    float sca_deviation_khz = 7.5f;    ///< SCA frequency deviation (kHz)
+    float sca_deviation_khz = 7.5f;    ///< SCA subcarrier peak deviation (kHz)
+    float sca_audio_bw_khz  = 5.0f;    ///< SCA baseband (audio) bandwidth W (kHz)
     float sca_injection_pct = 10.0f;   ///< SCA injection as % of total deviation
     float main_deviation_khz = 75.0f;  ///< Main channel peak deviation (kHz)
     float if_bandwidth_khz  = 200.0f;  ///< FM receiver IF bandwidth (kHz)
@@ -259,60 +327,104 @@ struct SCAChannelParams {
 };
 
 /**
+ * FM SCA channel model.
+ *
+ * An SCA service is FM-on-FM: an audio program frequency-modulates a
+ * subcarrier at `sca_freq_khz`, and that subcarrier is one component of the
+ * composite baseband that frequency-modulates the main carrier. Two
+ * separate mechanisms therefore set the SCA baseband SNR.
+ *
+ * 1. Triangular noise after the MAIN discriminator. Above threshold an FM
+ *    demodulator's output noise power spectral density rises as f^2, so a
+ *    subcarrier sitting at f_sca in a slot of width B_sca sees
+ *
+ *      C/N_sca = (dF_inj^2 / 2) * CNR_rf * B_if / (f_sca^2 * B_sca)
+ *
+ *    where dF_inj = injection% x main_deviation is the peak deviation the
+ *    SCA subcarrier itself imposes on the main carrier, and CNR_rf is the
+ *    carrier-to-noise ratio measured in the receiver IF bandwidth B_if.
+ *    This is why the 92 kHz slot is worse than the 67 kHz one and why
+ *    injection enters as 20*log10(injection%).
+ *
+ * 2. The SCA subcarrier's OWN discriminator gain. For deviation ratio
+ *    D = dF_sca / W and subcarrier transmission bandwidth
+ *    B_sca = 2*(dF_sca + W) (Carson), the standard above-threshold result is
+ *
+ *      SNR_out = 3 * D^2 * (B_sca / W) * (C/N_sca)
+ *
+ *    which is the usual 3*D^2*(D+1) improvement re-expressed against a
+ *    carrier-to-noise ratio measured in B_sca rather than in W.
+ *
+ * The previous model defined the "audio bandwidth" as 2*dF_sca, which made
+ * D identically 0.5 and cancelled the deviation out of the model entirely
+ * -- lower deviation then predicted MORE FM gain. W is now a real
+ * parameter (`sca_audio_bw_khz`), so D is a genuine modulation index.
+ *
+ * Reference: the triangular-noise and 3*D^2*(D+1) FM-improvement results as
+ * given in the standard communication-systems treatments (Carlson; Taub &
+ * Schilling), plus Carson's rule for B_sca.
+ */
+
+/** SCA subcarrier transmission bandwidth (kHz), Carson's rule. */
+inline float scaCarsonBwKhz(const SCAChannelParams& sca) {
+    const float w = std::max(sca.sca_audio_bw_khz, 0.1f);
+    return 2.0f * (std::max(sca.sca_deviation_khz, 0.0f) + w);
+}
+
+/** Gain of the SCA subcarrier's own FM demodulator, in dB:
+ *  3 * D^2 * (B_sca / W) with D = dF_sca / W. */
+inline float scaFmGainDb(const SCAChannelParams& sca) {
+    const float w = std::max(sca.sca_audio_bw_khz, 0.1f);
+    const float d = std::max(sca.sca_deviation_khz, 0.0f) / w;
+    const float bw_ratio = scaCarsonBwKhz(sca) / w;
+    const float lin = std::max(3.0f * d * d * bw_ratio, 1e-12f);
+    return 10.0f * std::log10(lin);
+}
+
+/** dB the SCA subcarrier's carrier-to-noise ratio sits BELOW the RF CNR,
+ *  from the triangular noise spectrum after the main discriminator.
+ *  Returns a value to ADD to the RF CNR (normally negative). */
+inline float scaTriangularNoiseDb(const SCAChannelParams& sca) {
+    const float f_sca = std::max(sca.sca_freq_khz, 0.1f);
+    const float b_sca = std::max(scaCarsonBwKhz(sca), 0.1f);
+    const float dev_inj = std::max(sca.main_deviation_khz, 0.0f) *
+                          std::max(sca.sca_injection_pct, 1e-3f) / 100.0f;
+    const float ratio = (dev_inj * dev_inj * 0.5f) *
+                        std::max(sca.if_bandwidth_khz, 0.1f) /
+                        (f_sca * f_sca * b_sca);
+    return 10.0f * std::log10(std::max(ratio, 1e-12f));
+}
+
+/** Total dB between the RF CNR and the SCA baseband SNR (excluding the
+ *  below-threshold collapse). */
+inline float scaTotalGainDb(const SCAChannelParams& sca) {
+    return scaTriangularNoiseDb(sca) + scaFmGainDb(sca) - sca.deemph_loss_db;
+}
+
+/** FM threshold: below this RF CNR the capture effect collapses. */
+inline constexpr float scaFmThresholdDb() { return 10.0f; }
+
+/**
  * Compute the SCA baseband SNR from the RF signal-to-noise ratio.
- *
- * FM demodulation provides SNR improvement (FM gain) above threshold:
- *   SNR_fm = 3 × (BW_IF / BW_audio)² × (Δf / BW_audio)²
- *
- * The SCA subcarrier gets a fraction of the total deviation, so:
- *   SNR_sca = SNR_fm × (sca_injection / 100)² × (BW_audio / BW_sca)
- *             - deemphasis_loss
- *
- * @param rf_snr_db    RF SNR at the receiver input (dB)
+ * @param rf_snr_db    RF SNR at the receiver input, in `if_bandwidth_khz` (dB)
  * @param sca          SCA channel parameters
  * @return SCA baseband SNR in dB
  */
 inline float rfToScaSNR(float rf_snr_db, const SCAChannelParams& sca) {
-    // FM demodulation gain (above FM threshold)
-    // FM threshold is approximately 10-12 dB RF SNR
-    float fm_threshold_db = 10.0f;
-
-    if (rf_snr_db < fm_threshold_db) {
-        // Below FM threshold — FM capture effect collapses
-        // SCA SNR degrades rapidly (roughly 3:1 in dB)
+    if (rf_snr_db < scaFmThresholdDb()) {
+        // Below FM threshold — FM capture effect collapses and the SCA
+        // service degrades far faster than the linear model predicts.
         return rf_snr_db - 30.0f; // Essentially unusable
     }
-
-    // FM demod gain: 3 × (BW_IF/BW_sca) × (Δf_sca/BW_sca)²
-    float bw_sca = 2.0f * sca.sca_deviation_khz; // Carson's rule for SCA
-    float dev_ratio = sca.sca_deviation_khz / bw_sca;
-    float bw_ratio = sca.if_bandwidth_khz / bw_sca;
-    float fm_gain_lin = 3.0f * bw_ratio * dev_ratio * dev_ratio;
-    float fm_gain_db = 10.0f * std::log10(fm_gain_lin);
-
-    // SCA injection loss: 20·log10(injection_pct/100)
-    float injection_loss_db = 20.0f * std::log10(sca.sca_injection_pct / 100.0f);
-
-    // SCA baseband SNR
-    float sca_snr_db = rf_snr_db + fm_gain_db + injection_loss_db
-                       - sca.deemph_loss_db;
-
-    return sca_snr_db;
+    return rf_snr_db + scaTotalGainDb(sca);
 }
 
 /**
  * Compute RF SNR required to achieve a target SCA baseband SNR.
- * Inverse of rfToScaSNR().
+ * Inverse of rfToScaSNR() above the FM threshold.
  */
 inline float scaToRfSNR(float sca_snr_db, const SCAChannelParams& sca) {
-    float bw_sca = 2.0f * sca.sca_deviation_khz;
-    float dev_ratio = sca.sca_deviation_khz / bw_sca;
-    float bw_ratio = sca.if_bandwidth_khz / bw_sca;
-    float fm_gain_lin = 3.0f * bw_ratio * dev_ratio * dev_ratio;
-    float fm_gain_db = 10.0f * std::log10(fm_gain_lin);
-    float injection_loss_db = 20.0f * std::log10(sca.sca_injection_pct / 100.0f);
-
-    return sca_snr_db - fm_gain_db - injection_loss_db + sca.deemph_loss_db;
+    return sca_snr_db - scaTotalGainDb(sca);
 }
 
 // =========================================================================
@@ -521,11 +633,9 @@ inline LinkBudget computeLinkBudget(
     // SCA baseband SNR
     lb.sca_snr_db = rfToScaSNR(lb.rf_snr_db, sca);
 
-    // FM gain for display
-    float bw_sca = 2.0f * sca.sca_deviation_khz;
-    float dev_ratio = sca.sca_deviation_khz / bw_sca;
-    float bw_ratio = sca.if_bandwidth_khz / bw_sca;
-    lb.fm_gain_db = 10.0f * std::log10(3.0f * bw_ratio * dev_ratio * dev_ratio);
+    // FM gain for display: the SCA subcarrier's own discriminator gain.
+    // (The triangular-noise term is already inside lb.sca_snr_db.)
+    lb.fm_gain_db = scaFmGainDb(sca);
 
     // Compute OFDM-derived net bitrate parameters
     auto cp = ComputedParams::compute(ofdm, FrameParams{});

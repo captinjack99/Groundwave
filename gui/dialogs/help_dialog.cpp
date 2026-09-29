@@ -31,9 +31,12 @@ void HelpDialog::buildUi() {
     root->setSpacing(14);
 
     auto* title = new QLabel("Groundwave Help");
+    // The title sits on the dialog ground, so it takes the theme's text
+    // colour; the document panes below are a deliberately dark reading
+    // surface in both themes and carry their own colours.
     title->setStyleSheet(
-        "font-size: 22px; font-weight: 300; color: #F2F2F7; "
-        "letter-spacing: 0.5px;");
+        QString("font-size: 22px; font-weight: 300; color: %1; "
+                "letter-spacing: 0.5px;").arg(style::textMain().name()));
     root->addWidget(title);
 
     tabs_ = new QTabWidget(this);
@@ -187,15 +190,17 @@ interference. CP fractions in this app: 1/4 (heavy multipath), 1/8
 
 <h3 style="color:#0099FF;">Modulation (Constellation)</h3>
 <p>How many bits each subcarrier carries per symbol period. Higher
-order = more bits but needs higher SNR:</p>
+order = more bits but needs higher SNR. Required Es/N0 at FEC rate 1/2
+(the modem's threshold model, frame error rate 1e-2 on AWGN; the Link
+Budget panel shows it for every rate):</p>
 <table style="margin-left:18px; color:#C7C7CC;">
-<tr><td><b>BPSK</b></td><td>1 bit/sym</td><td>~3 dB SNR</td></tr>
-<tr><td><b>QPSK</b></td><td>2 bits/sym</td><td>~6 dB SNR</td></tr>
-<tr><td><b>16-QAM</b></td><td>4 bits/sym</td><td>~12 dB SNR</td></tr>
-<tr><td><b>64-QAM</b></td><td>6 bits/sym</td><td>~18 dB SNR</td></tr>
-<tr><td><b>256-QAM</b></td><td>8 bits/sym</td><td>~24 dB SNR</td></tr>
-<tr><td><b>1024-QAM</b></td><td>10 bits/sym</td><td>~30 dB SNR</td></tr>
-<tr><td><b>4096-QAM</b></td><td>12 bits/sym</td><td>~36 dB SNR</td></tr>
+<tr><td><b>BPSK</b></td><td>1 bit/sym</td><td>~0.3 dB</td></tr>
+<tr><td><b>QPSK</b></td><td>2 bits/sym</td><td>~3.3 dB</td></tr>
+<tr><td><b>16-QAM</b></td><td>4 bits/sym</td><td>~8.4 dB</td></tr>
+<tr><td><b>64-QAM</b></td><td>6 bits/sym</td><td>~13.1 dB</td></tr>
+<tr><td><b>256-QAM</b></td><td>8 bits/sym</td><td>~17.6 dB</td></tr>
+<tr><td><b>1024-QAM</b></td><td>10 bits/sym</td><td>~21.7 dB</td></tr>
+<tr><td><b>4096-QAM</b></td><td>12 bits/sym</td><td>~25.6 dB</td></tr>
 </table>
 
 <h3 style="color:#0099FF;">FEC (Forward Error Correction)</h3>
@@ -205,11 +210,17 @@ rate = stronger protection at the cost of throughput:</p>
 <ul>
   <li><b>Rate 1/4</b> — strongest, suitable for very weak channels</li>
   <li><b>Rate 1/2</b> — balanced default</li>
-  <li><b>Rate 9/10</b> — near-Shannon-limit, needs clean channel</li>
+  <li><b>Rate 9/10</b> — least redundancy, needs a clean channel</li>
 </ul>
-<p>An <b>outer Reed-Solomon</b> code (16 parity bytes per block) wraps
-the LDPC info field to mop up residual byte errors in the LDPC
-waterfall region. Default on.</p>
+<p>An <b>outer Reed-Solomon</b> code wraps the LDPC payload to mop up
+residual byte errors in the LDPC waterfall region: 16 parity bytes per
+RS codeword, with the payload split into as many byte-interleaved
+codewords as it needs (two at the Short 8/9 and 9/10 rates). Default on.
+A frame is accepted only when RS and the frame CRC both pass. The Info
+panel's <b>Engine</b> section shows what the running engine applied.</p>
+<p>The receive decoder is <b>layered min-sum belief propagation</b>.
+ORBGRAND is opt-in (Engine menu) and only used where its query budget
+covers the code; elsewhere the engine refuses it and says why.</p>
 
 <h3 style="color:#0099FF;">Hierarchical Modulation</h3>
 <p>A single QAM constellation that encodes <b>two</b> bit streams with
@@ -220,9 +231,12 @@ different protection:</p>
   <li>The <b>LP (Low Priority)</b> layer carries enhancement bits,
       requires higher SNR.</li>
 </ul>
-<p>The constellation parameter <b>α</b> controls the HP/LP energy split.
-α = 1 means uniform (no hierarchy); α = 2 is DVB-T's default with
-roughly 6 dB HP/LP threshold gap; α = 4 gives maximum HP protection.</p>
+<p>The parameter <b>α</b> spaces the HP clusters apart: α = 1 is
+uniform QAM (no hierarchy), and larger α makes the HP layer decode at a
+lower SNR while the LP layer needs a higher one. α is not itself the
+HP/LP distance ratio the DVB-T literature quotes: on an axis carrying
+M<sub>LP</sub> LP levels the realised ratio is (α − 1)·M<sub>LP</sub> + 1.
+The Hierarchical dialog shows the realised ratio next to α.</p>
 <p>This app pairs HP/LP with <b>Mid/Side</b> stereo:</p>
 <ul>
   <li><b>Mid</b> (stream 0) rides HP — survives even at marginal SNR.</li>
@@ -253,11 +267,17 @@ them with kernel-shifted tones that null large time-domain peaks.</p>
   <li><b>AFC</b> (Automatic Frequency Correction): a 2nd-order PLL
       tracks small residual carrier offset; an SRO estimator tracks
       sample-clock drift in PPM.</li>
-  <li><b>AGC</b> (Automatic Gain Control): scales RX input so its RMS
-      sits at a target level. <i>Attack</i> = how fast the gain
-      responds to peaks; <i>Release</i> = how fast it recovers.</li>
-  <li><b>Squelch</b>: energy-detector that mutes RX during silence,
-      with hysteresis so it doesn't chatter on marginal signals.</li>
+  <li><b>AGC</b> (Automatic Gain Control): level control only. It
+      scales the RX input toward a target RMS, changing gain once per
+      OFDM-symbol-sized block by at most 0.5 dB per step (default), and it is
+      locked once a frame is acquired (unlocked again on loss of lock),
+      so it never modulates the gain inside a frame. <i>Attack</i> /
+      <i>Release</i> set how fast it follows while unlocked.</li>
+  <li><b>Squelch</b>: watches the raw input level ahead of the AGC and
+      mutes RX while it is quiet, with separate open and close
+      thresholds (hysteresis) so it does not chatter on marginal
+      signals. While the gate is shut the AGC holds its gain, so it
+      cannot wind up on the idle noise floor.</li>
 </ul>
 
 <h3 style="color:#0099FF;">Sync FSM</h3>
@@ -344,6 +364,10 @@ milliseconds.</p>
 <p>If it persists: open Tuning panel and check <b>AFC enabled</b>. If
 you're in HW audio mode, verify the playback and capture devices
 actually carry signal — try setting both to the same loopback device.</p>
+<p>If a selected device is missing when the engine starts, it does
+<b>not</b> fall back to another device (the default output is usually
+the speakers); it stays in software loopback and says so in the status
+bar and in the Info panel's last engine notice.</p>
 
 <h3 style="color:#0099FF;">"Hardware audio failed to start"</h3>
 <p>Two common causes:</p>
@@ -357,15 +381,16 @@ actually carry signal — try setting both to the same loopback device.</p>
 </ul>
 
 <h3 style="color:#0099FF;">"Slow tick" messages in the log</h3>
-<p>The engine logs <code>[engine] slow tick: TX=X LB=Y RX=Z total=N ms</code>
-whenever a tick exceeds 25 ms. If you're seeing this constantly with
+<p>The engine logs <code>[engine] slow tick: TX=X RX=Y total=N ms</code>
+whenever a tick's TX and RX work together exceed 25 ms. If you're seeing this constantly with
 QAM-256 or higher at FFT ≥ 1024:</p>
 <ul>
   <li>Verify the <b>PWL LLR Demapper</b> is enabled (Engine menu).
       Default is on.</li>
   <li>Drop FFT size to 512 if you don't need the spectral efficiency.</li>
-  <li>Lower the maximum LDPC iterations (currently 25 with the
-      layered schedule).</li>
+  <li>Leave ORBGRAND and BICM-ID off (Engine menu): both add decoding
+      work on top of the layered min-sum decoder, which already stops at
+      25 iterations per codeword.</li>
 </ul>
 
 <h3 style="color:#0099FF;">Audio sounds distorted / glitchy</h3>
@@ -397,9 +422,11 @@ Qt6 DLLs (run <code>windeployqt</code>), or Opus library mismatch
 (reinstall the matching version from vcpkg).</p>
 
 <h3 style="color:#0099FF;">"Preset file won't load" / Config file silently ignored</h3>
-<p>The config-file <code>version</code> field must match the current app
-version (2). Older configs need manual conversion. Use the JSON editor
-to bump the version field if the schema is compatible.</p>
+<p>The loader reads config files of version 2 and 3 and saves version 3
+(version-2 files are migrated: their old fixed 129-tap filter lengths
+become automatic). Out-of-range fields are corrected rather than
+rejected, and every correction is listed in a message after loading. A
+file that cannot be parsed is reported with the reason.</p>
 )HTML";
 }
 
@@ -420,26 +447,31 @@ C++17 with Qt 6 for the GUI and miniaudio + Opus for I/O.</p>
   <li>OFDM with FFT 64 – 16384, CP 1/4 – 1/32</li>
   <li>Modulations BPSK through QAM-4096 (uniform and hierarchical)</li>
   <li>LDPC FEC at 11 rates from 1/4 to 9/10 with layered min-sum decoding</li>
-  <li>Reed-Solomon outer code (16-byte parity) for waterfall-region cleanup</li>
-  <li>Up to 8 simultaneous Opus-coded audio streams with inband FEC and DTX</li>
+  <li>Reed-Solomon outer code (16 parity bytes per codeword, interleaved codewords) for waterfall-region cleanup</li>
+  <li>Up to 8 simultaneous Opus-coded audio streams; voice streams carry inband FEC, and the UI shows the protection each stream actually embeds</li>
   <li>Mid/Side stereo over hierarchical modulation with predictive Side reconstruction</li>
   <li>Adaptive Modulation &amp; Coding driven by measured SNR</li>
-  <li>MMSE + Wiener channel estimation with DFT-based denoising</li>
+  <li>Channel estimation per carrier run, delay-compensated: Wiener (MMSE) or local pilot interpolation, chosen at every preamble</li>
   <li>PAPR reduction via tone reservation</li>
-  <li>FCC §73.319 spectral-mask compliance via 129-tap windowed-sinc TX LPF</li>
-  <li>Multi-channel audio routing (stream i → output channel i)</li>
-  <li>Multi-stream + multi-channel virtual-audio-cable compatible</li>
+  <li>Spectral mask from guard carriers and optional CP windowing, with real-IF converter filters sized per allocation (image rejection, bounded delay spread)</li>
+  <li>Decoded audio mixed to a stereo monitor (mono streams centred, Mid/Side streams to left/right)</li>
+  <li>Multi-stream, virtual-audio-cable compatible</li>
 </ul>
 
 <h3 style="color:#0099FF;">Test infrastructure</h3>
-<p>The ctest suite covers FEC, OFDM chain, DSP primitives, end-to-end
-integration, LDPC matrix correctness, Reed-Solomon error correction,
-Side reconstructor, configuration persistence, and GUI smoke tests.
-All build at <code>/W4 /WX /permissive-</code>.</p>
+<p>The ctest suite covers FEC, the OFDM chain and FFT-window tolerance,
+DSP primitives, end-to-end DSP integration, LDPC matrix correctness,
+Reed-Solomon error correction, the real-IF passband link (EVM floor,
+narrow bands, Es/N0-calibrated decoding gates), an AWGN waterfall gate
+against the threshold model, a command-line round trip at every code
+rate, configuration persistence and the GUI's state logic. A separate
+walker drives every GUI control with the engine running. Everything
+builds warning-free at <code>/W4 /WX /permissive-</code> (MSVC) and
+<code>-Wall -Wextra -Wpedantic -Werror</code> (GCC/Clang).</p>
 
 <h3 style="color:#0099FF;">License &amp; Dependencies</h3>
 <p>Qt 6 (LGPL), miniaudio (public domain), libopus (BSD), FFTW 3
-(optional, GPL). Codebase under the project's own license.</p>
+(optional, GPL). Groundwave itself is MIT licensed (see LICENSE).</p>
 
 <p style="color:#48484E; font-size:10px; margin-top:24px;">
 Built )HTML" GW_BUILD_DATE R"HTML( UTC · Qt )HTML" QT_VERSION_STR R"HTML(

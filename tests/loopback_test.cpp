@@ -52,9 +52,15 @@ int main() {
     printf("=== Groundwave v2 Loopback Test ===\n\n");
 
     // =====================================================================
-    // Test 1: Subcarrier allocation consistency
+    // Test 1: computeAllocation() is deterministic
+    //
+    // This is ONLY the determinism property of a pure function. It used to
+    // be labelled "Allocation consistency (TX == RX)", which it never
+    // checked — it called computeAllocation() twice with the same params and
+    // never touched a modulator or a demodulator. The real TX/RX agreement
+    // is Test 2 below.
     // =====================================================================
-    TEST("Allocation consistency (TX == RX)");
+    TEST("computeAllocation() is deterministic");
     {
         OFDMParams p;
         p.fft_size = 256;
@@ -76,26 +82,76 @@ int main() {
     }
 
     // =====================================================================
-    // Test 2: Modulator/Demodulator dimensions
+    // Test 2: TX and RX derive the SAME allocation, field by field
+    //
+    // The modulator and demodulator each build their own SubcarrierAllocation
+    // from the same OFDMParams. Comparing only dataCount() and pilot_indices
+    // (what this test used to do) leaves data_indices content, pilot_values
+    // and the PAPR reserved tones free to diverge — which is exactly the
+    // reserved/data carving mismatch this project has hit before. Compare
+    // every field, over several geometries so the comparison is not tied to
+    // one FFT size or one pilot spacing.
     // =====================================================================
-    TEST("Mod/demod dimensions match");
+    TEST("Mod/demod allocations agree field-by-field");
     {
-        OFDMParams p;
-        p.fft_size = 256;
-        p.modulation = Modulation::QAM16;
+        struct Geom { uint16_t fft; uint8_t spacing; float bw; float papr; };
+        const Geom geoms[] = {
+            { 256, 8,      0.f, 0.f  },   // default DC-centred allocation
+            { 256, 8,  19200.f, 0.f  },   // narrowed target band
+            {  64, 4,      0.f, 0.f  },   // small FFT
+            {1024, 16, 19200.f, 0.f  },   // large FFT, narrow band
+            { 256, 8,      0.f, 0.05f},   // with PAPR reserved tones carved out
+        };
+        bool ok = true;
+        char msg[192] = {0};
+        for (const auto& g : geoms) {
+            OFDMParams p;
+            p.fft_size      = g.fft;
+            p.pilot_spacing = g.spacing;
+            p.target_bw_hz  = g.bw;
+            p.modulation    = Modulation::QAM16;
+            p.sample_rate   = 48000;
+            p.papr_reserve_fraction = g.papr;
 
-        OFDMModulator  mod(p);
-        OFDMDemodulator demod(p);
+            OFDMModulator   mod(p);
+            OFDMDemodulator demod(p);
+            const auto& ta = mod.allocation();
+            const auto& ra = demod.allocation();
 
-        if (mod.dataSubcarriers() == demod.allocation().dataCount() &&
-            mod.allocation().pilot_indices == demod.allocation().pilot_indices) {
-            PASS();
-        } else {
-            char msg[128];
-            snprintf(msg, sizeof(msg), "TX data=%zu, RX data=%zu",
-                     mod.dataSubcarriers(), demod.allocation().dataCount());
-            FAIL(msg);
+            bool same = ta.data_indices     == ra.data_indices &&
+                        ta.pilot_indices    == ra.pilot_indices &&
+                        ta.reserved_indices == ra.reserved_indices &&
+                        ta.pilot_values     == ra.pilot_values &&
+                        ta.guard_left       == ra.guard_left &&
+                        ta.guard_right      == ra.guard_right &&
+                        ta.runs.size()      == ra.runs.size() &&
+                        ta.pilot_order      == ra.pilot_order &&
+                        ta.run_of_bin       == ra.run_of_bin &&
+                        mod.dataSubcarriers() == ra.dataCount() &&
+                        ta.dataCount() > 0 && ta.pilotCount() > 0;
+            for (size_t r = 0; same && r < ta.runs.size(); ++r) {
+                same = ta.runs[r].first_bin   == ra.runs[r].first_bin &&
+                       ta.runs[r].count       == ra.runs[r].count &&
+                       ta.runs[r].first_freq  == ra.runs[r].first_freq &&
+                       ta.runs[r].pilot_begin == ra.runs[r].pilot_begin &&
+                       ta.runs[r].pilot_count == ra.runs[r].pilot_count;
+            }
+            if (!same) {
+                ok = false;
+                snprintf(msg, sizeof(msg),
+                         "FFT=%u spacing=%u bw=%.0f papr=%.2f: TX data=%zu "
+                         "pilots=%zu reserved=%zu runs=%zu | RX data=%zu "
+                         "pilots=%zu reserved=%zu runs=%zu",
+                         g.fft, g.spacing, static_cast<double>(g.bw),
+                         static_cast<double>(g.papr),
+                         ta.dataCount(), ta.pilotCount(), ta.reservedCount(),
+                         ta.runCount(), ra.dataCount(), ra.pilotCount(),
+                         ra.reservedCount(), ra.runCount());
+                break;
+            }
         }
+        if (ok) PASS();
+        else    FAIL(msg);
     }
 
     // =====================================================================

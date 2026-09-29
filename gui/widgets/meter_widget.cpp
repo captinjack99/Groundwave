@@ -26,7 +26,7 @@ void MeterWidget::onMetersUpdated(float tx_rms_db, float rx_rms_db,
 void MeterWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    p.fillRect(rect(), style::BG_BASE);
+    p.fillRect(rect(), style::plotBg());
 
     const float W = rect().width();
     const float H = rect().height();
@@ -55,7 +55,7 @@ void MeterWidget::paintEvent(QPaintEvent*) {
         QFont sf;
         sf.setPixelSize(8);
         p.setFont(sf);
-        p.setPen(style::C_WARNING);
+        p.setPen(style::textWarn());
         p.drawText(QRectF(rx_r.right() + 2, sy - 6, 18, 12),
                    Qt::AlignLeft | Qt::AlignVCenter, "SQ");
     }
@@ -64,7 +64,7 @@ void MeterWidget::paintEvent(QPaintEvent*) {
         QFont sf;
         sf.setPixelSize(9);
         p.setFont(sf);
-        p.setPen(style::TEXT_TERTIARY);
+        p.setPen(style::plotTextFaint());
         p.drawText(QRectF(tx_r.left(), tx_r.bottom() + 14,
                           tx_r.width(), 12),
                    Qt::AlignCenter,
@@ -76,7 +76,7 @@ void MeterWidget::paintEvent(QPaintEvent*) {
     f.setFamily("SF Mono, Menlo, DejaVu Sans Mono, monospace");
     f.setPixelSize(9);
     p.setFont(f);
-    p.setPen(style::TEXT_TERTIARY);
+    p.setPen(style::plotTextFaint());
     for (int db : {0, -6, -12, -20, -40, -60}) {
         float yn = norm(static_cast<float>(db));
         float y  = tx_r.bottom() - yn * bar_h;
@@ -93,8 +93,8 @@ void MeterWidget::paintBar(QPainter& p, const QRectF& r,
     const float H = r.height();
 
     // Background track
-    p.fillRect(r, style::METER_BG);
-    p.setPen(QPen(style::BORDER_DIM, 0.5));
+    p.fillRect(r, style::plotWell());
+    p.setPen(QPen(style::plotBorder(), 0.5));
     p.drawRect(r);
 
     if (rms_norm <= 0.f) return;
@@ -145,7 +145,7 @@ void MeterWidget::paintBar(QPainter& p, const QRectF& r,
     f.setPixelSize(9);
     f.setLetterSpacing(QFont::AbsoluteSpacing, 0.5);
     p.setFont(f);
-    p.setPen(style::TEXT_TERTIARY);
+    p.setPen(style::plotTextFaint());
     p.drawText(QRectF(r.left(), r.bottom() + 4, W, 14),
                Qt::AlignHCenter | Qt::AlignTop, label);
 }

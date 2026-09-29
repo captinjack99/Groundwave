@@ -16,11 +16,16 @@ public:
     explicit InfoPanel(AppState& state, QWidget* parent = nullptr);
 
 public slots:
-    void refresh();   // call after config changes or stats update
+    /** Full refresh: computed parameters (after a config change), then
+     *  refreshLive(). */
+    void refresh();
+    /** Live part only — hierarchical-layer status and the engine's own
+     *  report (EngineStatus). Cheap; connected to every stats tick. */
+    void refreshLive();
 
 private:
     void buildUi();
-    void setRow(QLabel* lbl, const QString& val);
+    void refreshEngine(const EngineStatus& es);
     QLabel* addRow(QLayout* layout, const QString& field);
 
     AppState& state_;
@@ -35,7 +40,7 @@ private:
     QLabel* net_br_;     ///< after FEC + RS overhead
     QLabel* spec_eff_;
     QLabel* sig_bw_;
-    QLabel* configured_bw_;   ///< modem.signal_bw (LPF cutoff)
+    QLabel* configured_bw_;   ///< modem.signal_bw (allocation bandwidth target)
     QLabel* overheads_;       ///< CP / pilot / FEC / RS breakdown
 
     // Hierarchical-modulation layer status. The whole block is hidden when
@@ -48,6 +53,20 @@ private:
     QLabel* lp_status_;
     QLabel* hp_frames_;
     QLabel* lp_frames_;
+    int     hier_badge_state_ = -1;   ///< last badge drawn, -1 = none yet
+
+    // Engine report (EngineStatus): what the running engine built, which
+    // can differ from what was configured.
+    QLabel* eng_outer_        = nullptr;  ///< RS codewords / parity, or off
+    QLabel* eng_payload_      = nullptr;  ///< audio bytes / LDPC payload bytes
+    QLabel* eng_decoder_      = nullptr;  ///< BP / ORBGRAND (+ refusal note)
+    QLabel* eng_hier_         = nullptr;  ///< hierarchy as built (+ note)
+    QLabel* eng_filters_      = nullptr;  ///< converter taps, over-budget flag
+    QLabel* eng_queue_        = nullptr;  ///< TX lead, short writes
+    QLabel* eng_xruns_        = nullptr;  ///< capture / playback xruns, resyncs
+    QLabel* eng_protect_      = nullptr;  ///< per-stream Opus protection
+    QLabel* eng_notice_title_ = nullptr;
+    QLabel* eng_notice_       = nullptr;  ///< last engine notice (persistent)
 };
 
 } // namespace gw

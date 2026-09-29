@@ -2,31 +2,50 @@
  * @file polyphase.hpp
  * @brief Polyphase decimator, interpolator, and rational-rate resampler.
  *
- * A length-N FIR prototype lowpass is split into M phases of length N/M.
- * Decimation-by-M and interpolation-by-L become single phase-bank lookups.
- * Rational L/M resampling combines them with a common phase index.
+ * All three share one prototype design rule. The prototype always runs at
+ * the HIGH rate of the conversion (input rate for a decimator, L-upsampled
+ * rate for an interpolator or a rational resampler) and must suppress
+ * everything above the LOW rate's Nyquist:
  *
- * Filter design: Kaiser-windowed sinc with a configurable transition band
- * (`transition_bw` in fractional sample rate, default 0.05) and stopband
- * attenuation (`stopband_db`, default 80 dB). Length is computed from
- * Kaiser's formula and rounded up to a multiple of M·L.
+ *   ratio r        = M (decimator), L (interpolator), max(L,M) (rational)
+ *   stopband edge  = 0.5 / r        (cycles/sample of the high rate)
+ *   transition     = `transition_bw` / r
+ *   -6 dB cutoff   = stopband edge - transition/2
+ *
+ * `transition_bw` is a fraction of the LOW rate, so the realised transition
+ * band is the same fraction of the usable output bandwidth at every ratio.
+ * The Kaiser length therefore scales with r: at the defaults (0.05, 80 dB)
+ * the prototype is ~102 taps per polyphase branch whatever L and M are.
+ * Fixing the length instead (the old behaviour) made the design spec
+ * infeasible as the ratio grew — at r >= 102 a branch held a single tap and
+ * an "interpolator" degenerated into a zero-order hold.
+ *
+ * Each object measures the stopband attenuation its own taps actually
+ * achieve (`measuredStopbandDb()`) and complains on stderr if the design
+ * fell short of the requested `stopband_db`, so an infeasible spec fails
+ * loudly instead of silently aliasing.
  */
 #pragma once
 
 #include "types.hpp"
 #include <vector>
 #include <cmath>
+#include <cstdio>
 #include <algorithm>
 
 namespace gw {
 
 struct PolyphaseConfig {
-    float transition_bw = 0.05f;  ///< Transition band as fraction of fs (output)
+    float transition_bw = 0.05f;  ///< Transition band as a fraction of the LOW rate
     float stopband_db   = 80.0f;  ///< Stopband attenuation
     float gain          = 1.0f;   ///< DC gain of prototype
 };
 
 namespace polyphase_detail {
+
+/// Upper bound on prototype length. 2^19 taps is 2 MiB of float; beyond
+/// that the design is widened (with a warning) rather than allocated.
+constexpr size_t MAX_PROTO_TAPS = 1u << 19;
 
 // Modified Bessel I0 series — accurate enough for window design
 inline double besselI0(double x) {
@@ -40,35 +59,143 @@ inline double besselI0(double x) {
     return sum;
 }
 
-inline std::vector<float> kaiserSinc(size_t length, float cutoff_norm,
-                                      float beta, float gain) {
+inline std::vector<float> kaiserSinc(size_t length, double cutoff_norm,
+                                      double beta, double gain) {
     std::vector<float> taps(length);
     double i0_beta = besselI0(beta);
     double mid = (length - 1) * 0.5;
+    double sum = 0.0;
+    std::vector<double> tmp(length);
     for (size_t i = 0; i < length; ++i) {
         double x = static_cast<double>(i) - mid;
-        double sinc = (std::abs(x) < 1e-12)
-                      ? 1.0
-                      : std::sin(M_PI * 2.0 * cutoff_norm * x) /
-                        (M_PI * 2.0 * cutoff_norm * x);
+        double arg = M_PI * 2.0 * cutoff_norm * x;
+        double sinc = (std::abs(arg) < 1e-12) ? 1.0 : std::sin(arg) / arg;
         double r = (length > 1) ? (2.0 * x / static_cast<double>(length - 1)) : 0.0;
         double w = besselI0(beta * std::sqrt(std::max(0.0, 1.0 - r * r))) / i0_beta;
-        taps[i] = static_cast<float>(gain * 2.0 * cutoff_norm * sinc * w);
+        tmp[i] = 2.0 * cutoff_norm * sinc * w;
+        sum += tmp[i];
     }
+    // Normalise to an exact DC gain. Truncation and windowing otherwise
+    // leave a ratio-dependent DC error (it reached 0.42 at M=147 before).
+    double norm = (std::abs(sum) > 1e-12) ? gain / sum : gain;
+    for (size_t i = 0; i < length; ++i)
+        taps[i] = static_cast<float>(tmp[i] * norm);
     return taps;
 }
 
-inline float kaiserBeta(float stopband_db) {
-    float A = stopband_db;
-    if (A > 50.f) return 0.1102f * (A - 8.7f);
-    if (A >= 21.f) return 0.5842f * std::pow(A - 21.f, 0.4f) + 0.07886f * (A - 21.f);
-    return 0.f;
+inline double kaiserBeta(double stopband_db) {
+    double A = stopband_db;
+    if (A > 50.0) return 0.1102 * (A - 8.7);
+    if (A >= 21.0) return 0.5842 * std::pow(A - 21.0, 0.4) + 0.07886 * (A - 21.0);
+    return 0.0;
 }
 
-inline size_t kaiserLength(float transition_bw, float stopband_db) {
-    float A = stopband_db;
-    float df = std::max(transition_bw, 1e-3f);
-    return static_cast<size_t>(std::ceil((A - 8.f) / (14.36f * df))) + 1;
+/** Kaiser length for a transition width expressed in cycles/sample of the
+ *  rate the filter actually runs at. */
+inline size_t kaiserLength(double transition_norm, double stopband_db) {
+    double df = std::max(transition_norm, 1e-9);
+    double n = std::ceil((stopband_db - 8.0) / (14.36 * df)) + 1.0;
+    if (n < 3.0) n = 3.0;
+    return static_cast<size_t>(n);
+}
+
+/** Magnitude response in dB, relative to `dc_gain`, at normalised
+ *  frequency `f` (cycles/sample of the rate the taps run at). */
+inline double responseDb(const std::vector<float>& taps, double f,
+                         double dc_gain) {
+    double re = 0.0, im = 0.0;
+    const double w = 2.0 * M_PI * f;
+    for (size_t n = 0; n < taps.size(); ++n) {
+        double ph = w * static_cast<double>(n);
+        re += taps[n] * std::cos(ph);
+        im -= taps[n] * std::sin(ph);
+    }
+    double mag = std::sqrt(re * re + im * im) / std::max(1e-30, std::abs(dc_gain));
+    return 20.0 * std::log10(std::max(mag, 1e-30));
+}
+
+/** Worst (least negative) response anywhere in [stop_start, 0.5]. */
+inline float measureStopbandDb(const std::vector<float>& taps,
+                               double stop_start, double dc_gain) {
+    constexpr int NPTS = 33;
+    double worst = -1e30;
+    for (int i = 0; i < NPTS; ++i) {
+        double f = stop_start + (0.5 - stop_start) *
+                   (static_cast<double>(i) / static_cast<double>(NPTS - 1));
+        worst = std::max(worst, responseDb(taps, f, dc_gain));
+    }
+    return static_cast<float>(worst);
+}
+
+/** Designed prototype plus the numbers needed to check it. */
+struct Prototype {
+    std::vector<float> taps;
+    double cutoff_norm   = 0.0;   ///< -6 dB point (cycles/sample, high rate)
+    double stop_start    = 0.5;   ///< First stopband frequency
+    float  measured_db   = 0.f;   ///< Realised worst-case stopband (dB, negative)
+};
+
+/**
+ * Design the anti-alias / anti-image prototype for a rate change of `ratio`.
+ * @param ratio  M, L, or max(L,M) — the factor whose Nyquist must survive.
+ * @param align  Round the length up to a multiple of this (the polyphase
+ *               branch count).
+ * @param gain   Required DC gain of the whole prototype.
+ * @param who    Label used in the warning if the spec cannot be met.
+ */
+inline Prototype designPrototype(size_t ratio, size_t align,
+                                 const PolyphaseConfig& cfg,
+                                 double gain, const char* who) {
+    Prototype p;
+    if (ratio == 0) ratio = 1;
+    if (align == 0) align = 1;
+
+    const double r = static_cast<double>(ratio);
+    // transition_bw is a fraction of the LOW rate; convert to the high rate.
+    double tb = static_cast<double>(cfg.transition_bw);
+    if (!(tb > 0.0)) tb = 0.05;
+    if (tb > 0.5) tb = 0.5;          // keep a real passband at every ratio
+    double trans = tb / r;
+
+    p.stop_start  = 0.5 / r;
+    p.cutoff_norm = p.stop_start - 0.5 * trans;
+
+    size_t len = kaiserLength(trans, cfg.stopband_db);
+    if (len > MAX_PROTO_TAPS) {
+        // Widen the transition band rather than allocate unboundedly, and
+        // say so — the caller's stopband spec is still met, over a wider
+        // transition than requested.
+        double widened = (cfg.stopband_db - 8.0) /
+                         (14.36 * static_cast<double>(MAX_PROTO_TAPS - 1));
+        std::fprintf(stderr,
+            "[polyphase] %s: ratio %zu needs %zu taps for a %.3f%% transition; "
+            "capping at %zu and widening the transition to %.3f%% of the low rate\n",
+            who, ratio, len, 100.0 * tb, MAX_PROTO_TAPS, 100.0 * widened * r);
+        trans = widened;
+        p.cutoff_norm = p.stop_start - 0.5 * trans;
+        len = MAX_PROTO_TAPS;
+    }
+    if (p.cutoff_norm <= 0.0) {
+        // Only reachable for an absurd transition_bw; fall back to a
+        // half-band-ish design instead of an empty passband.
+        p.cutoff_norm = 0.5 * p.stop_start;
+    }
+    len = ((len + align - 1) / align) * align;
+    if (len == 0) len = align;
+
+    p.taps = kaiserSinc(len, p.cutoff_norm, kaiserBeta(cfg.stopband_db), gain);
+
+    // Numeric self-check: measure what the taps actually do in the
+    // stopband instead of trusting the design formula.
+    p.measured_db = measureStopbandDb(p.taps, p.stop_start, gain);
+    if (p.measured_db > -cfg.stopband_db + 3.f) {
+        std::fprintf(stderr,
+            "[polyphase] %s: ratio %zu prototype reaches only %.1f dB of "
+            "stopband attenuation (requested %.1f dB, %zu taps)\n",
+            who, ratio, static_cast<double>(-p.measured_db),
+            static_cast<double>(cfg.stopband_db), p.taps.size());
+    }
+    return p;
 }
 
 } // namespace polyphase_detail
@@ -79,37 +206,31 @@ inline size_t kaiserLength(float transition_bw, float stopband_db) {
 class PolyphaseDecimator {
 public:
     PolyphaseDecimator(size_t M, const PolyphaseConfig& cfg = PolyphaseConfig())
-        : M_(M)
+        : M_(M ? M : 1)
     {
-        if (M == 0) M_ = 1;
-        // Cutoff at 1/(2M) (the new Nyquist, as fraction of input fs)
-        float cutoff = 0.5f / static_cast<float>(M_);
-        float beta = polyphase_detail::kaiserBeta(cfg.stopband_db);
-        size_t L = polyphase_detail::kaiserLength(cfg.transition_bw, cfg.stopband_db);
-        // Round up to multiple of M for clean polyphase split
-        L = ((L + M_ - 1) / M_) * M_;
-        if (L == 0) L = M_;
-        taps_ = polyphase_detail::kaiserSinc(L, cutoff, beta, cfg.gain);
-        phase_taps_.assign(M_, std::vector<float>(L / M_));
-        for (size_t i = 0; i < L; ++i) {
-            phase_taps_[i % M_][i / M_] = taps_[i];
-        }
-        delay_.assign(L, 0.f);
-        delay_c_.assign(L, ComplexSample(0.f, 0.f));
+        auto p = polyphase_detail::designPrototype(M_, M_, cfg, cfg.gain,
+                                                   "decimator");
+        taps_          = std::move(p.taps);
+        stopband_db_   = p.measured_db;
+        delay_.assign(taps_.size(), 0.f);
+        delay_c_.assign(taps_.size(), ComplexSample(0.f, 0.f));
     }
 
     /** Process input samples; output count is input/M (truncated). */
     size_t process(const float* in, size_t n_in, float* out) {
+        const size_t N = taps_.size();
         size_t n_out = 0;
         for (size_t i = 0; i < n_in; ++i) {
-            // Shift in
-            std::move_backward(delay_.begin(), delay_.end() - 1, delay_.end());
-            delay_[0] = in[i];
-            ++count_;
-            if (count_ == M_) {
+            pos_ = (pos_ + 1) % N;
+            delay_[pos_] = in[i];
+            if (++count_ == M_) {
                 count_ = 0;
                 float acc = 0.f;
-                for (size_t j = 0; j < taps_.size(); ++j) acc += taps_[j] * delay_[j];
+                size_t idx = pos_;
+                for (size_t j = 0; j < N; ++j) {
+                    acc += taps_[j] * delay_[idx];
+                    idx = (idx == 0) ? (N - 1) : (idx - 1);
+                }
                 out[n_out++] = acc;
             }
         }
@@ -117,15 +238,19 @@ public:
     }
 
     size_t process(const ComplexSample* in, size_t n_in, ComplexSample* out) {
+        const size_t N = taps_.size();
         size_t n_out = 0;
         for (size_t i = 0; i < n_in; ++i) {
-            std::move_backward(delay_c_.begin(), delay_c_.end() - 1, delay_c_.end());
-            delay_c_[0] = in[i];
-            ++count_;
-            if (count_ == M_) {
-                count_ = 0;
+            pos_c_ = (pos_c_ + 1) % N;
+            delay_c_[pos_c_] = in[i];
+            if (++count_c_ == M_) {
+                count_c_ = 0;
                 ComplexSample acc(0.f, 0.f);
-                for (size_t j = 0; j < taps_.size(); ++j) acc += taps_[j] * delay_c_[j];
+                size_t idx = pos_c_;
+                for (size_t j = 0; j < N; ++j) {
+                    acc += taps_[j] * delay_c_[idx];
+                    idx = (idx == 0) ? (N - 1) : (idx - 1);
+                }
                 out[n_out++] = acc;
             }
         }
@@ -135,18 +260,25 @@ public:
     void reset() {
         std::fill(delay_.begin(), delay_.end(), 0.f);
         std::fill(delay_c_.begin(), delay_c_.end(), ComplexSample(0.f, 0.f));
-        count_ = 0;
+        pos_ = pos_c_ = 0;
+        count_ = count_c_ = 0;
     }
 
     size_t M() const { return M_; }
+    size_t protoLength() const { return taps_.size(); }
+    /** Measured worst-case stopband response in dB (negative). */
+    float  measuredStopbandDb() const { return stopband_db_; }
 
 private:
     size_t M_;
     std::vector<float> taps_;
-    std::vector<std::vector<float>> phase_taps_;
     std::vector<float> delay_;
     std::vector<ComplexSample> delay_c_;
-    size_t count_ = 0;
+    size_t pos_     = 0;
+    size_t pos_c_   = 0;
+    size_t count_   = 0;
+    size_t count_c_ = 0;
+    float  stopband_db_ = 0.f;
 };
 
 // =========================================================================
@@ -155,35 +287,39 @@ private:
 class PolyphaseInterpolator {
 public:
     PolyphaseInterpolator(size_t L, const PolyphaseConfig& cfg = PolyphaseConfig())
-        : L_(L)
+        : L_(L ? L : 1)
     {
-        if (L == 0) L_ = 1;
-        float cutoff = 0.5f / static_cast<float>(L_);
-        float beta = polyphase_detail::kaiserBeta(cfg.stopband_db);
-        size_t flen = polyphase_detail::kaiserLength(cfg.transition_bw, cfg.stopband_db);
-        flen = ((flen + L_ - 1) / L_) * L_;
-        if (flen == 0) flen = L_;
-        // Compensate for L-times zero-stuffing energy loss
-        taps_ = polyphase_detail::kaiserSinc(flen, cutoff, beta, cfg.gain * static_cast<float>(L_));
-        phase_taps_.assign(L_, std::vector<float>(flen / L_));
+        // Zero-stuffing by L divides the average power by L; the prototype
+        // carries the compensating gain so each phase has unity DC gain.
+        auto p = polyphase_detail::designPrototype(
+            L_, L_, cfg, static_cast<double>(cfg.gain) * static_cast<double>(L_),
+            "interpolator");
+        stopband_db_ = p.measured_db;
+        const size_t flen = p.taps.size();
+        taps_per_phase_ = flen / L_;
+        phase_taps_.assign(L_, std::vector<float>(taps_per_phase_, 0.f));
         for (size_t i = 0; i < flen; ++i) {
-            phase_taps_[i % L_][i / L_] = taps_[i];
+            phase_taps_[i % L_][i / L_] = p.taps[i];
         }
-        delay_.assign(flen / L_, 0.f);
-        delay_c_.assign(flen / L_, ComplexSample(0.f, 0.f));
+        delay_.assign(taps_per_phase_, 0.f);
+        delay_c_.assign(taps_per_phase_, ComplexSample(0.f, 0.f));
     }
 
     /** Produce L output samples per input sample. */
     size_t process(const float* in, size_t n_in, float* out) {
-        size_t taps_per_phase = phase_taps_[0].size();
+        const size_t P = taps_per_phase_;
         size_t n_out = 0;
         for (size_t i = 0; i < n_in; ++i) {
-            std::move_backward(delay_.begin(), delay_.end() - 1, delay_.end());
-            delay_[0] = in[i];
+            pos_ = (pos_ + 1) % P;
+            delay_[pos_] = in[i];
             for (size_t p = 0; p < L_; ++p) {
+                const std::vector<float>& h = phase_taps_[p];
                 float acc = 0.f;
-                for (size_t k = 0; k < taps_per_phase; ++k)
-                    acc += phase_taps_[p][k] * delay_[k];
+                size_t idx = pos_;
+                for (size_t k = 0; k < P; ++k) {
+                    acc += h[k] * delay_[idx];
+                    idx = (idx == 0) ? (P - 1) : (idx - 1);
+                }
                 out[n_out++] = acc;
             }
         }
@@ -191,15 +327,19 @@ public:
     }
 
     size_t process(const ComplexSample* in, size_t n_in, ComplexSample* out) {
-        size_t taps_per_phase = phase_taps_[0].size();
+        const size_t P = taps_per_phase_;
         size_t n_out = 0;
         for (size_t i = 0; i < n_in; ++i) {
-            std::move_backward(delay_c_.begin(), delay_c_.end() - 1, delay_c_.end());
-            delay_c_[0] = in[i];
+            pos_c_ = (pos_c_ + 1) % P;
+            delay_c_[pos_c_] = in[i];
             for (size_t p = 0; p < L_; ++p) {
+                const std::vector<float>& h = phase_taps_[p];
                 ComplexSample acc(0.f, 0.f);
-                for (size_t k = 0; k < taps_per_phase; ++k)
-                    acc += phase_taps_[p][k] * delay_c_[k];
+                size_t idx = pos_c_;
+                for (size_t k = 0; k < P; ++k) {
+                    acc += h[k] * delay_c_[idx];
+                    idx = (idx == 0) ? (P - 1) : (idx - 1);
+                }
                 out[n_out++] = acc;
             }
         }
@@ -209,55 +349,128 @@ public:
     void reset() {
         std::fill(delay_.begin(), delay_.end(), 0.f);
         std::fill(delay_c_.begin(), delay_c_.end(), ComplexSample(0.f, 0.f));
+        pos_ = pos_c_ = 0;
     }
 
     size_t L() const { return L_; }
+    size_t tapsPerPhase() const { return taps_per_phase_; }
+    float  measuredStopbandDb() const { return stopband_db_; }
 
 private:
     size_t L_;
-    std::vector<float> taps_;
+    size_t taps_per_phase_ = 0;
     std::vector<std::vector<float>> phase_taps_;
     std::vector<float> delay_;
     std::vector<ComplexSample> delay_c_;
+    size_t pos_   = 0;
+    size_t pos_c_ = 0;
+    float  stopband_db_ = 0.f;
 };
 
 // =========================================================================
 // Rational L/M resampler
 // =========================================================================
+/**
+ * Single-prototype polyphase rational resampler. One filter, designed at
+ * cutoff 0.5/max(L,M) of the L-upsampled rate, evaluated only at the phases
+ * an output actually needs — so the cost is taps-per-phase multiplies per
+ * OUTPUT sample and no n_in·L intermediate buffer is ever materialised.
+ */
 class RationalResampler {
 public:
-    RationalResampler(size_t L, size_t M, const PolyphaseConfig& cfg = PolyphaseConfig())
-        : interp_(L, cfg), decim_(M, cfg), L_(L), M_(M) {}
+    RationalResampler(size_t L, size_t M,
+                      const PolyphaseConfig& cfg = PolyphaseConfig())
+        : L_(L ? L : 1), M_(M ? M : 1)
+    {
+        auto p = polyphase_detail::designPrototype(
+            std::max(L_, M_), L_,
+            cfg, static_cast<double>(cfg.gain) * static_cast<double>(L_),
+            "resampler");
+        taps_        = std::move(p.taps);
+        stopband_db_ = p.measured_db;
+        taps_per_phase_ = taps_.size() / L_;
+        hist_.assign(taps_per_phase_, 0.f);
+        hist_c_.assign(taps_per_phase_, ComplexSample(0.f, 0.f));
+    }
 
     size_t outputCount(size_t n_in) const {
-        // Approx: n_in * L / M (exact would track phase across calls)
+        // Floor of the exact rate; process() may emit one more, which is
+        // why callers are asked for outputCount(n) + L slack.
         return (n_in * L_) / M_;
     }
 
-    /** Process input through L↑ then M↓.
+    /** Process input through the L/M rational rate change.
      *  Returns the number of output samples written. Caller must allocate
      *  out with at least outputCount(n_in) + L slack. */
     size_t process(const float* in, size_t n_in, float* out) {
-        std::vector<float> mid(n_in * L_);
-        size_t n_mid = interp_.process(in, n_in, mid.data());
-        return decim_.process(mid.data(), n_mid, out);
+        const size_t P = taps_per_phase_;
+        size_t n_out = 0;
+        for (size_t i = 0; i < n_in; ++i) {
+            pos_ = (pos_ + 1) % P;
+            hist_[pos_] = in[i];
+            while (phase_ < L_) {
+                float acc = 0.f;
+                size_t idx = pos_;
+                for (size_t k = 0; k < P; ++k) {
+                    acc += taps_[phase_ + k * L_] * hist_[idx];
+                    idx = (idx == 0) ? (P - 1) : (idx - 1);
+                }
+                out[n_out++] = acc;
+                phase_ += M_;
+            }
+            phase_ -= L_;
+        }
+        return n_out;
     }
 
     size_t process(const ComplexSample* in, size_t n_in, ComplexSample* out) {
-        std::vector<ComplexSample> mid(n_in * L_);
-        size_t n_mid = interp_.process(in, n_in, mid.data());
-        return decim_.process(mid.data(), n_mid, out);
+        const size_t P = taps_per_phase_;
+        size_t n_out = 0;
+        for (size_t i = 0; i < n_in; ++i) {
+            pos_c_ = (pos_c_ + 1) % P;
+            hist_c_[pos_c_] = in[i];
+            while (phase_c_ < L_) {
+                ComplexSample acc(0.f, 0.f);
+                size_t idx = pos_c_;
+                for (size_t k = 0; k < P; ++k) {
+                    acc += taps_[phase_c_ + k * L_] * hist_c_[idx];
+                    idx = (idx == 0) ? (P - 1) : (idx - 1);
+                }
+                out[n_out++] = acc;
+                phase_c_ += M_;
+            }
+            phase_c_ -= L_;
+        }
+        return n_out;
     }
 
-    void reset() { interp_.reset(); decim_.reset(); }
+    void reset() {
+        std::fill(hist_.begin(), hist_.end(), 0.f);
+        std::fill(hist_c_.begin(), hist_c_.end(), ComplexSample(0.f, 0.f));
+        pos_ = pos_c_ = 0;
+        phase_ = phase_c_ = 0;
+    }
 
     size_t L() const { return L_; }
     size_t M() const { return M_; }
+    size_t tapsPerPhase() const { return taps_per_phase_; }
+    /** Group delay in HIGH-rate (L-upsampled) samples. */
+    double groupDelayHighRate() const {
+        return 0.5 * static_cast<double>(taps_.size() - 1);
+    }
+    float  measuredStopbandDb() const { return stopband_db_; }
 
 private:
-    PolyphaseInterpolator interp_;
-    PolyphaseDecimator    decim_;
     size_t L_, M_;
+    size_t taps_per_phase_ = 0;
+    std::vector<float> taps_;          ///< phase p, branch k at [p + k*L]
+    std::vector<float> hist_;
+    std::vector<ComplexSample> hist_c_;
+    size_t pos_     = 0;
+    size_t pos_c_   = 0;
+    size_t phase_   = 0;
+    size_t phase_c_ = 0;
+    float  stopband_db_ = 0.f;
 };
 
 } // namespace gw

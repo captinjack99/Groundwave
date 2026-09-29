@@ -24,13 +24,20 @@
  *   --smoke           run a few SNR points with a handful of frames and ASSERT
  *                     the waterfall is finite and monotonic (BER does not
  *                     increase as SNR increases). Fast green ctest gate.
+ *   --awgn-gate       ASSERT, for every AWGN row of the ladder, that the
+ *                     closing Es/N0 stays within 1 dB of its measured value
+ *                     and within [-1.0, +2.0] dB of computeThreshold (0.5 dB
+ *                     steps, 100 frames per point). The comparison the full
+ *                     run only prints; registered as a bounded ctest.
  *
  * Usage:
- *   ./benchmark_waterfall            full waterfall tables
- *   ./benchmark_waterfall --smoke    fast monotonicity + finiteness assertions
- *   ./benchmark_waterfall --frames N override frames-per-point in full mode
+ *   ./benchmark_waterfall              full waterfall tables
+ *   ./benchmark_waterfall --smoke      fast monotonicity + finiteness assertions
+ *   ./benchmark_waterfall --awgn-gate  measured-vs-modeled threshold assertions
+ *   ./benchmark_waterfall --frames N   override frames-per-point in full mode
  *
- * Exit code: 0 on success; nonzero if a --smoke assertion fails.
+ * Exit code: 0 on success; nonzero if a --smoke or --awgn-gate assertion
+ * fails.
  */
 
 #include "types.hpp"
@@ -38,7 +45,9 @@
 #include "ldpc.hpp"
 #include "interleaver.hpp"
 #include "snr_calculator.hpp"   // modulationName / fecRateName
+#include "symbol_mapper.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -165,12 +174,41 @@ FrameOutcome runFrame(Modulation mod, FECRate fec, uint16_t fft,
     }
 
     // ---- AWGN at the requested Es/N0 ----
+    // Es/N0 as the test gates define it: Es is the mean energy of one
+    // DATA-carrier constellation symbol at the demodulator input (cyclic
+    // prefix excluded), N0 the noise density in the band. With complex white
+    // noise of variance sigma^2 per sample and an N-point FFT, a data
+    // carrier's SNR after the FFT is  P * N / ((Nd + g*Np) * sigma^2)  where
+    // P is the per-sample power of a FULLY loaded payload symbol, Nd/Np the
+    // data/pilot carrier counts and g the pilot power boost; so
+    //   sigma^2 = P * N / ((Nd + g*Np) * Es/N0).
+    // P is measured on the payload's full symbols only: the preamble has its
+    // own power, and a codeword's last symbol is partly zero-filled, so the
+    // mean over the whole burst (what this used to use) is not Es.
     {
-        float sig = 0.f;
-        for (auto& s : channel) sig += std::norm(s);
-        sig /= static_cast<float>(channel.size());
-        float noise_var = sig / std::pow(10.f, esno_db / 10.f);
-        float sigma = std::sqrt(noise_var * 0.5f);
+        const size_t sym_len_n = ofdm.symbolLength();
+        const size_t n_syms    = tx_bb.size() / sym_len_n;
+        const size_t full      = (n_syms > 1) ? n_syms - 1 : n_syms;
+        double p_full = 0.0;
+        for (size_t i = 0; i < full * sym_len_n; ++i)
+            p_full += static_cast<double>(std::norm(tx_bb[i]));
+        p_full /= static_cast<double>(std::max<size_t>(1, full * sym_len_n));
+
+        const auto& alloc = tx_mod.allocation();
+        SymbolMapper mapper(mod);
+        double e_data = 0.0;
+        for (const auto& c : mapper.constellation()) e_data += static_cast<double>(std::norm(c));
+        e_data /= static_cast<double>(std::max<size_t>(1, mapper.constellation().size()));
+        double g = 0.0;
+        for (const auto& pv : alloc.pilot_values) g += static_cast<double>(std::norm(pv));
+        g = (alloc.pilot_values.empty() || e_data <= 0.0) ? 1.0
+          : g / static_cast<double>(alloc.pilot_values.size()) / e_data;
+        const double loaded = static_cast<double>(alloc.dataCount()) +
+                              g * static_cast<double>(alloc.pilotCount());
+        const double esno   = std::pow(10.0, static_cast<double>(esno_db) / 10.0);
+        const double noise_var = p_full * static_cast<double>(ofdm.fft_size) /
+                                 (loaded * esno);
+        const float sigma = static_cast<float>(std::sqrt(noise_var * 0.5));
         std::normal_distribution<float> nd(0.f, sigma);
         for (auto& s : channel) s += ComplexSample(nd(rng), nd(rng));
     }
@@ -468,16 +506,124 @@ int runSmoke() {
     return g_failed == 0 ? 0 : 1;
 }
 
+// =========================================================================
+// AWGN threshold gate (--awgn-gate): the measured-vs-modeled comparison the
+// full run prints, turned into assertions over a bounded run.
+//
+// For every modcod of the full ladder, sweep AWGN Es/N0 from threshold-2 dB
+// to threshold+4 dB in 0.5 dB steps with kGateFrames = 100 frames per point
+// and find the closing point: the lowest SNR at which at most one frame of
+// the point fails (FER <= 1e-2, the full run's closing target) AND the next
+// point does too, so one lucky draw at the knee cannot close the curve
+// early. Every point uses its own seed (independent realizations, not a
+// paired sweep).
+//
+// Two gates per row:
+//   R1 receiver regression: the closing Es/N0 is within 1.0 dB of the value
+//      measured on this tree (kRef below). This is what catches the failure
+//      the review described — a few dB of implementation loss anywhere in
+//      the demapper, LLR scaling or LDPC — independently of the model.
+//   R2 model agreement: closing - computeThreshold() within [-1.0, +2.0] dB.
+//      The model is what AMC and the link-budget panel act on.
+//
+// Es/N0 is the data-carrier definition (see runFrame), the
+// quantity computeThreshold models. The sweep grid is anchored on the
+// model's threshold, so a model change moves the grid and the closing can
+// move by up to one 0.5 dB step with no receiver change; the kRef values
+// are the closings measured when the gate was introduced.
+// History of R2: against the old Gaussian-Shannon model the closings /
+// model were BPSK 1/2 0.4 / -1.6, QPSK 1/2 3.2 / 2.2, QPSK 3/4 5.7 / 5.2,
+// 16-QAM 1/2 9.5 / 7.0, 16-QAM 3/4 11.5 / 11.0, 64-QAM 2/3 15.9 / 14.4,
+// 64-QAM 5/6 18.8 / 17.8, 256-QAM 3/4 22.5 / 21.0 dB — R2 failed for 16-QAM
+// 1/2 (+2.5 dB) and sat at its limit for BPSK 1/2 (+2.0 dB). The model is
+// now the constellation's BICM limit plus a decoder loss fitted to these
+// rows (snr_calculator.hpp). Measured with it (MSVC Release), closing /
+// model: BPSK 1/2 0.8 / 0.3, QPSK 1/2 3.3 / 3.3, QPSK 3/4 5.6 / 5.6,
+// 16-QAM 1/2 8.9 / 8.4, 16-QAM 3/4 11.6 / 11.6, 64-QAM 2/3 15.9 / 15.9,
+// 64-QAM 5/6 18.7 / 18.7, 256-QAM 3/4 22.2 / 22.7 dB (deltas -0.5..+0.5).
+// (Before runFrame used the brief's Es/N0, the noise was set from the mean
+// power of the whole burst, preamble and partly-filled last symbol
+// included, which read about 0.5-1.5 dB optimistic and made most rows
+// appear to close exactly on the model.)
+// =========================================================================
+int runAwgnGate() {
+    std::printf("=== Waterfall AWGN gate: measured closing vs computeThreshold ===\n");
+    constexpr size_t kGateFrames = 100;
+    struct GateRow { Modulation m; FECRate f; float ref_closing_db; };
+    const GateRow rows[] = {
+        { Modulation::BPSK,   FECRate::Rate_1_2,  0.4f },
+        { Modulation::QPSK,   FECRate::Rate_1_2,  3.2f },
+        { Modulation::QPSK,   FECRate::Rate_3_4,  5.7f },
+        { Modulation::QAM16,  FECRate::Rate_1_2,  9.5f },
+        { Modulation::QAM16,  FECRate::Rate_3_4, 11.5f },
+        { Modulation::QAM64,  FECRate::Rate_2_3, 15.9f },
+        { Modulation::QAM64,  FECRate::Rate_5_6, 18.8f },
+        { Modulation::QAM256, FECRate::Rate_3_4, 22.5f },
+    };
+    const float lo_rel = -2.0f, hi_rel = 4.0f, step = 0.5f;
+    const float tol_lo = -1.0f, tol_hi = 2.0f;   // R2
+    const float reg_tol = 1.0f;                  // R1
+    // At most one failed frame in kGateFrames: FER <= 1e-2, the full run's
+    // closing target.
+    const double kFerTarget = 1.0 / static_cast<double>(kGateFrames);
+    for (const auto& c : rows) {
+        const float thr = computeThreshold(c.m, c.f).threshold_db;
+        std::vector<float> snrs;
+        std::vector<double> fers;
+        for (float rel = lo_rel; rel <= hi_rel + 1e-3f; rel += step) {
+            const float snr = thr + rel;
+            const uint32_t seed = 0x6A7E0000u ^ (static_cast<uint32_t>(c.m) << 12) ^
+                                  (static_cast<uint32_t>(c.f) << 4) ^
+                                  static_cast<uint32_t>(std::lround((rel + 10.f) * 16.f));
+            auto wp = sweepPoint(c.m, c.f, 256, 48000, snr, Channel::AWGN, 0.f,
+                                 kGateFrames, seed, 25);
+            snrs.push_back(snr);
+            fers.push_back(wp.finite ? wp.fer : 1.0);
+        }
+        bool closed = false;
+        float closing = 0.f;
+        for (size_t i = 0; i + 1 < snrs.size(); ++i) {
+            if (fers[i] <= kFerTarget && fers[i + 1] <= kFerTarget) {
+                closing = snrs[i];
+                closed = true;
+                break;
+            }
+        }
+        char label[220];
+        std::snprintf(label, sizeof(label),
+                      "R1 %-7s %-5s AWGN: closes at %s%.1f dB, within %.1f dB "
+                      "of the %.1f dB measured reference",
+                      modulationName(c.m), fecRateName(c.f),
+                      closed ? "" : "(never) ", static_cast<double>(closing),
+                      static_cast<double>(reg_tol),
+                      static_cast<double>(c.ref_closing_db));
+        CHECK(closed && std::fabs(closing - c.ref_closing_db) <= reg_tol + 1e-3f,
+              label);
+        const float d = closing - thr;
+        std::snprintf(label, sizeof(label),
+                      "R2 %-7s %-5s AWGN: model %.1f dB, delta %+.1f dB "
+                      "(allowed %+.1f..%+.1f)",
+                      modulationName(c.m), fecRateName(c.f),
+                      static_cast<double>(thr), static_cast<double>(d),
+                      static_cast<double>(tol_lo), static_cast<double>(tol_hi));
+        CHECK(closed && d >= tol_lo - 1e-3f && d <= tol_hi + 1e-3f, label);
+    }
+    std::printf("\n=== AWGN gate result: %d passed, %d failed ===\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}
+
 } // anonymous
 
 int main(int argc, char** argv) {
-    bool smoke = false;
+    bool smoke = false, gate = false;
     size_t frames = 0;   // 0 = use per-modcod default frames (see runFull)
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke") == 0) smoke = true;
+        else if (std::strcmp(argv[i], "--awgn-gate") == 0) gate = true;
         else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
             frames = static_cast<size_t>(std::atoi(argv[++i]));
     }
     if (smoke) return runSmoke();
+    if (gate) return runAwgnGate();
     return runFull(frames);
 }

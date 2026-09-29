@@ -17,6 +17,8 @@
 #include "soundcard_modem.hpp"
 #include "multi_stream.hpp"
 #include "hierarchical_mod.hpp"
+#include "ldpc.hpp"
+#include "reed_solomon.hpp"
 #include <array>
 #include <string>
 #include <vector>
@@ -48,6 +50,28 @@ struct PresetConfig {
     std::string getName() const { return std::string(name); }
 };
 
+/** Set a preset's occupied bandwidth.
+ *
+ *  Both fields must move together: ModemConfig::signal_bw sizes the TX/RX
+ *  LPFs and is what the passband validity check uses, while
+ *  OFDMParams::target_bw_hz is what the guard-band calculation reads to keep
+ *  the active subcarriers inside that window (AudioEngine::syncConfig
+ *  mirrors one into the other on every sync).
+ *
+ *  Leaving signal_bw at its 0 ("auto") default was not a neutral choice: auto
+ *  means the allocation's own occupied bandwidth, which at the default
+ *  5%-per-side guard is ~90% of the sample rate — 42.9 kHz for FFT 256 at
+ *  48 kHz. That does not fit around a 12 kHz centre frequency, so the
+ *  SoundcardModem constructor threw "Signal bandwidth exceeds available
+ *  passband" and the engine was left dead on a factory preset. Every slot
+ *  now carries a real bandwidth that fits inside (0, Nyquist) around its
+ *  centre frequency.
+ */
+inline void setPresetBandwidth(PresetConfig& p, float bw_hz) {
+    p.modem.signal_bw   = bw_hz;
+    p.ofdm.target_bw_hz = bw_hz;
+}
+
 /** Built-in factory presets */
 inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
     // 0 — Robust (narrowband, BPSK, strong FEC)
@@ -61,6 +85,7 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         p.frame.fec_rate      = FECRate::Rate_1_4;
         p.modem.center_freq   = 12000.f;
         p.modem.sample_rate   = 48000;
+        setPresetBandwidth(p, 8000.f);    // 41 carriers, 8.0-16.0 kHz
     }
     // 1 — Standard (QPSK 1/2, default params)
     {
@@ -73,6 +98,7 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         p.frame.fec_rate      = FECRate::Rate_1_2;
         p.modem.center_freq   = 12000.f;
         p.modem.sample_rate   = 48000;
+        setPresetBandwidth(p, 16000.f);   // 85 carriers, 4.0-20.0 kHz
     }
     // 2 — HD Audio (QAM16 3/4)
     {
@@ -85,6 +111,7 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         p.frame.fec_rate      = FECRate::Rate_3_4;
         p.modem.center_freq   = 12000.f;
         p.modem.sample_rate   = 48000;
+        setPresetBandwidth(p, 16000.f);   // 169 carriers, 4.0-20.0 kHz
     }
     // 3 — High Capacity (QAM64 4/5)
     {
@@ -97,6 +124,7 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         p.frame.fec_rate      = FECRate::Rate_4_5;
         p.modem.center_freq   = 12000.f;
         p.modem.sample_rate   = 48000;
+        setPresetBandwidth(p, 20000.f);   // 425 carriers, 2.0-22.0 kHz
     }
     // 4 — Ultra HD (QAM256 8/9, 96kHz)
     {
@@ -110,6 +138,7 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         p.frame.fec_rate      = FECRate::Rate_8_9;
         p.modem.sample_rate   = 96000;
         p.modem.center_freq   = 24000.f;
+        setPresetBandwidth(p, 40000.f);   // 853 carriers, 4.0-44.0 kHz
     }
     // 5 — Broadcast Studio (QAM1024, 192kHz, 9/10 FEC)
     {
@@ -123,6 +152,7 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         p.frame.fec_rate      = FECRate::Rate_9_10;
         p.modem.sample_rate   = 192000;
         p.modem.center_freq   = 48000.f;
+        setPresetBandwidth(p, 80000.f);   // 1705 carriers, 8.0-88.0 kHz
     }
     // 6 — Emergency (BPSK 1/4, max robustness)
     {
@@ -135,12 +165,16 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         p.frame.fec_rate      = FECRate::Rate_1_4;
         p.modem.center_freq   = 12000.f;
         p.modem.sample_rate   = 48000;
+        setPresetBandwidth(p, 6000.f);    // 15 carriers, 9.0-15.0 kHz
     }
     // 7 — Custom (empty, user-editable)
     {
         auto& p = presets[7];
         p.setName("Custom");
         p.valid = false;
+        // Not applied while invalid, but keep the geometry coherent for the
+        // moment the user saves over this slot.
+        setPresetBandwidth(p, 16000.f);
     }
 }
 
@@ -335,6 +369,23 @@ struct LevelMeter {
 // Computed Modem Parameters (derived, not stored)
 // =========================================================================
 
+/** LDPC payload capacity, floor(k/8) bytes, of a Short-block rate — read
+ *  from LDPCEncoder::payloadBytes() itself, so a display can never disagree
+ *  with what the encoder carries. Each rate's encoder is built once (the
+ *  first call builds all eleven) and the answers cached. 0 for FECRate::None. */
+inline size_t ldpcShortPayloadBytes(FECRate rate) {
+    static const std::array<size_t, 11> table = [] {
+        std::array<size_t, 11> t{};
+        for (size_t i = 0; i < t.size(); ++i) {
+            t[i] = LDPCEncoder(static_cast<FECRate>(i),
+                               LDPCBlockSize::Short).payloadBytes();
+        }
+        return t;
+    }();
+    const size_t i = static_cast<size_t>(rate);
+    return (i < table.size()) ? table[i] : 0;
+}
+
 struct ComputedParams {
     size_t active_subcarriers   = 0;
     size_t data_subcarriers     = 0;
@@ -364,7 +415,8 @@ struct ComputedParams {
     float  cp_overhead_pct      = 0.f;     ///< CP airtime cost (1/4..1/32)
     float  pilot_overhead_pct   = 0.f;     ///< Pilot subcarrier fraction
     float  fec_overhead_pct     = 0.f;     ///< 1 − code_rate
-    float  rs_overhead_pct      = 0.f;     ///< 16 / k_bytes (0 if RS off)
+    float  rs_overhead_pct      = 0.f;     ///< RS parity / LDPC payload (0 if RS off)
+    size_t rs_codewords         = 0;       ///< RS codewords per LDPC payload (0 = off)
 
     /** @param rs_enabled  Whether the Reed-Solomon outer code is active.
      *                     When true, net bitrate accounts for the 16-byte
@@ -377,40 +429,20 @@ struct ComputedParams {
             static_cast<double>(o.sample_rate) / o.fft_size);
         c.symbol_duration_ms = 1000.f * static_cast<float>(o.symbolDuration());
 
-        // Count data / pilot subcarriers EXACTLY as the modem does
-        // (computeAllocation() in ofdm.cpp is the single source of truth): the
-        // active region is the FULL FFT span [guardLeft, fft_size - guardRight);
-        // DC (bin 0) is skipped when nulled; every pilot_spacing-th active
-        // carrier is a pilot, the rest data.
-        //
-        // This replaces a divergent hand-rolled formula that (a) used
-        // fft_size/2 (half the real count) and (b) UNDERFLOWED — `usable` is a
-        // size_t, and when the auto-guard maxed out at fft_size/4 per side,
-        // fft_size/2 - guardLeft - guardRight - dc went negative and wrapped to
-        // ~1.8e19, sending the displayed bitrate to absurd values. Because the
-        // guard size depends on the subcarrier spacing (= sample_rate/fft_size),
-        // changing the sample rate is exactly what tripped it.
-        size_t gl  = o.guardLeft();
-        size_t gr  = o.guardRight();
-        size_t end   = (o.fft_size > gr) ? (o.fft_size - gr) : 0;
-        size_t start = (gl < end) ? gl : end;
-        size_t psp   = (o.pilot_spacing > 0) ? o.pilot_spacing : 1;
-        size_t pilots = 0, data = 0, carrier_count = 0;
-        for (size_t i = start; i < end; ++i) {
-            // Mirror computeAllocation's logical→physical mapping: logical
-            // index i = fft_size/2 lands on physical bin 0 (DC), which the
-            // dc_null option keeps empty. (The old `i == 0` check could
-            // never fire — start >= 1 — and over-counted by one carrier.)
-            if (o.dc_null && i == o.fft_size / 2) continue; // DC bin
-            if (carrier_count % psp == 0) ++pilots; else ++data;
-            ++carrier_count;
-        }
-        size_t active = data + pilots;
-        c.pilot_subcarriers  = pilots;
-        c.data_subcarriers   = data;
-        c.active_subcarriers = active;
-        c.pilot_overhead_pct = active > 0
-            ? 100.f * static_cast<float>(pilots) / static_cast<float>(active)
+        // Count data / pilot subcarriers EXACTLY as the modem does.
+        // carrierCounts() (types.hpp) walks the same activeCarrierRuns() /
+        // runPilotOffsets() pair that computeAllocation() uses, so the
+        // readout cannot drift from the allocation: the active region is two
+        // contiguous runs either side of the DC null, and each run carries a
+        // pilot every pilot_spacing carriers PLUS one on its last carrier.
+        // A hand-rolled mirror of that rule is what this used to be, and it
+        // went stale the moment the allocation changed.
+        const CarrierCounts cc = carrierCounts(o);
+        c.pilot_subcarriers  = cc.pilots;
+        c.data_subcarriers   = cc.data;
+        c.active_subcarriers = cc.active;
+        c.pilot_overhead_pct = cc.active > 0
+            ? 100.f * static_cast<float>(cc.pilots) / static_cast<float>(cc.active)
             : 0.f;
 
         uint8_t bps = bitsPerSymbol(o.modulation);
@@ -428,16 +460,23 @@ struct ComputedParams {
         c.fec_coded_bitrate_bps = c.gross_bitrate_bps * cr;
         c.fec_overhead_pct      = 100.f * (1.f - cr);
 
-        // RS overhead: 16 parity bytes per LDPC info block. The fraction
-        // depends on the block size. Approximate using the rate to map
-        // codeword bytes back to info bytes: for short LDPC (n=2160 bits =
-        // 270 bytes), k = 270 × code_rate. RS overhead = 16 / k.
+        // RS overhead: the parity the outer code really adds to one LDPC
+        // payload, from the same two sources the engine uses — the encoder's
+        // own payloadBytes() (floor(k/8)) and planRSOuter(). The codeword
+        // length is NOT 2160 bits at every Short rate (2/5, 3/5 and 4/5 are
+        // 2250, 8/9 is 2430, 9/10 is 2700), and at 8/9 (270 B) and 9/10
+        // (303 B) the payload exceeds one RS codeword, where the outer code
+        // is two interleaved codewords (32 parity bytes) — the old readout
+        // assumed n = 2160 and one codeword everywhere.
         c.rs_overhead_pct = 0.f;
+        c.rs_codewords    = 0;
         if (rs_enabled) {
-            constexpr int N_BYTES_SHORT = 270;
-            float k_bytes = static_cast<float>(N_BYTES_SHORT) * cr;
-            if (k_bytes > 16.f) {
-                c.rs_overhead_pct = 100.f * (16.f / k_bytes);
+            const RSOuterPlan plan =
+                planRSOuter(ldpcShortPayloadBytes(f.fec_rate), true);
+            if (plan.active() && plan.block_bytes > 0) {
+                c.rs_codewords = plan.codewords;
+                c.rs_overhead_pct = 100.f * static_cast<float>(plan.parityBytes()) /
+                                    static_cast<float>(plan.block_bytes);
             }
         }
         c.net_bitrate_bps = c.fec_coded_bitrate_bps *
@@ -472,6 +511,66 @@ struct LinkBudgetInputs {
 };
 
 // =========================================================================
+// Engine status (what the running DSP chain is ACTUALLY doing)
+// =========================================================================
+
+/** State the engine reports alongside ModemStats: the choices it made or
+ *  refused, so the UI can show what is on the air rather than what was
+ *  requested. Written by the engine thread under AppState::mtx. */
+struct EngineStatus {
+    // ---- Outer code on the transmit chain ----
+    bool   rs_requested        = true;  ///< ModemConfig::enable_rs_outer
+    size_t rs_codewords        = 0;     ///< RS codewords per LDPC payload, 0 = off
+    size_t rs_parity_bytes     = 0;     ///< Parity bytes per LDPC payload
+    size_t ldpc_payload_bytes  = 0;     ///< LDPC payload capacity, floor(k/8)
+    size_t frame_payload_bytes = 0;     ///< Audio bytes one frame can carry
+
+    // ---- Inner decoder on the receive chain ----
+    bool        orbgrand_requested = false;
+    bool        orbgrand_active    = false;  ///< false when refused for this code
+    std::string decoder_note;               ///< why a request was refused ("" = none)
+
+    // ---- Hierarchical modulation ----
+    bool        hier_active = false;
+    bool        hier_ms     = false;        ///< two-codeword Mid/Side mode
+    std::string hier_note;                  ///< reconciliation / refusal message
+
+    // ---- Audio loss protection actually embedded, per stream ----
+    std::array<std::string, MAX_STREAMS> stream_protection{};
+    /// Opus frames of transmit audio discarded per stream since the last
+    /// rebuild: packets the frames had no room for, in bytes or in packet
+    /// count (MultiStreamCoordinator::droppedPackets()). Nonzero means the
+    /// streams oversubscribe the transport.
+    std::array<uint64_t, MAX_STREAMS> stream_dropped_packets{};
+    /// The same for the engine's own codec (no stream enabled).
+    uint64_t audio_dropped_packets = 0;
+
+    // ---- Transmit pacing and device health ----
+    float    tx_queue_ms        = 0.f;  ///< Audio queued ahead of the output device
+    uint64_t tx_short_writes    = 0;    ///< Bursts the transmit path could not take whole
+    uint64_t capture_overruns   = 0;    ///< Capture frames lost to a full RX ring
+    uint64_t playback_underruns = 0;    ///< Output frames zero-filled for want of TX
+    uint64_t resyncs_forced     = 0;    ///< Re-acquisitions forced by capture overruns
+    /// Radio audio device (the modem's duplex device): 0 = not in use
+    /// (loopback), 1 = running, 2 = stopped by the system (unplugged, audio
+    /// service restart; the engine retries), 3 = running but the output is
+    /// not consuming samples.
+    int      radio_audio_state  = 0;
+    /// Audio monitor output: 0 = not started (no device requested or engine
+    /// stopped), 1 = running, 2 = failed to open or lost.
+    int      monitor_state      = 0;
+
+    // ---- Converter filters (real-IF modes; 0 taps in complex loopback) ----
+    size_t tx_lpf_taps     = 0;
+    size_t rx_lpf_taps     = 0;
+    bool   lpf_over_budget = false;
+
+    // ---- Last user-visible engine message ----
+    std::string last_notice;
+    uint64_t    notice_seq = 0;             ///< Bumped on every new notice
+};
+
+// =========================================================================
 // AppState — master application state
 // =========================================================================
 
@@ -498,9 +597,10 @@ struct AppState {
 
     // ---- Live measurements ----
     ModemStats      stats;
+    EngineStatus    engine_status;
     LevelMeter      tx_meter;
     LevelMeter      rx_meter;
-    float           agc_gain_db  = 0.f;
+    float           agc_gain_db  = 0.f;  ///< RX AGC gain; NaN while an IQ file replaces the input (no AGC in that path)
 
     // ---- Visualization ----
     SpectrumData    spectrum;
@@ -646,6 +746,9 @@ struct AppState {
     }
     void clearAlarmLog() {
         alarm_log.clear();
+        // The alarm panel redraws when the revision moves; without the bump
+        // a cleared log stayed on screen until the next alarm arrived.
+        ++alarm_log_revision;
     }
 
     // ---- Derived parameters ----

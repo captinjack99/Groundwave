@@ -23,6 +23,7 @@
 #include <QComboBox>
 #include <QLabel>
 #include <QGridLayout>
+#include <QVBoxLayout>
 
 namespace gw {
 
@@ -74,6 +75,7 @@ private:
     // Hierarchical-mode readouts. Visible only when hier is on. The HP
     // layer is decodable at lower SNR than LP; the threshold gap is
     // ~6 dB at α=2, scaling linearly with α.
+    QWidget* hier_section_       = nullptr;  ///< container: title + the 3 rows
     QLabel* hier_section_title_  = nullptr;
     QLabel* out_hp_threshold_    = nullptr;
     QLabel* out_lp_threshold_    = nullptr;

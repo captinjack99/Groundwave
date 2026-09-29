@@ -38,6 +38,7 @@ PAPRReducer::PAPRReducer(size_t fft_size,
     time_buf_.resize(fft_size);
     clip_freq_.resize(fft_size);
     clip_time_.resize(fft_size);
+    final_freq_.resize(fft_size);
 }
 
 PAPRReducer::~PAPRReducer() = default;
@@ -234,14 +235,17 @@ PAPRStats PAPRReducer::reduce(ComplexBuf& freq_symbol, FFTEngine& fft) {
     stats.papr_after_db = computePAPR(time_buf_);
 
     // Now extract what went onto the reserved tones:
-    // FFT the final time-domain signal to get the modified frequency domain
-    ComplexBuf final_freq;
-    fft.forward(time_buf_, final_freq);
+    // FFT the final time-domain signal to get the modified frequency domain.
+    // final_freq_ is a member: a local vector here would be grown from empty
+    // to fft_size on every OFDM symbol (8 kB at fft_size 1024, ~500 times a
+    // second), which is exactly the per-call allocation the other three work
+    // buffers exist to avoid.
+    fft.forward(time_buf_, final_freq_);
 
     // Copy ONLY the reserved tones back to the frequency symbol
     // (data and pilot tones are preserved exactly as they were)
     for (auto idx : reserved_indices_) {
-        freq_symbol[idx] = final_freq[idx];
+        freq_symbol[idx] = final_freq_[idx];
     }
 
     // Compute power increase

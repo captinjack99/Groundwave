@@ -36,10 +36,17 @@ public:
         recomputeGains();
     }
 
-    /** Compute residual phase from one OFDM symbol's equalized pilots.
+    /** ABSOLUTE pilot phase for one OFDM symbol — the phase of the coherent
+     *  sum of eq·conj(ref), with no reference to the loop's own state.
      *  @param eq_pilots   Equalized pilot symbols (already divided by H_est).
      *  @param ref_pilots  Known reference pilot symbols.
-     *  @return  Detected phase error (radians) before PLL filtering. */
+     *
+     *  This is a MEASUREMENT, not a loop error. Feeding it straight into
+     *  update() leaves the loop open (the detector never sees the correction
+     *  apply() makes), and a 2nd-order loop driven by an input independent of
+     *  its own output integrates estimator noise into an unbounded random
+     *  walk. Use detectResidual() to close the loop; this entry point remains
+     *  for diagnostics and for callers that derotate the pilots themselves. */
     float detectPhase(const ComplexBuf& eq_pilots, const ComplexBuf& ref_pilots) {
         size_t n = std::min(eq_pilots.size(), ref_pilots.size());
         if (n == 0) { last_valid_ = false; return 0.f; }
@@ -51,6 +58,21 @@ public:
         // it so update() coasts instead. (#45)
         last_valid_ = (std::abs(acc) >= cfg_.min_pilot_mag * static_cast<float>(n));
         return std::arg(acc);
+    }
+
+    /** RESIDUAL pilot phase: what is left after the correction apply() is
+     *  currently making. This is the closed-loop error signal — the pilots
+     *  are derotated by the loop's own estimate before the angle is taken, so
+     *  update() drives the residual to zero instead of double-integrating an
+     *  independent measurement. Result is wrapped into [-π, π]. */
+    float detectResidual(const ComplexBuf& eq_pilots, const ComplexBuf& ref_pilots) {
+        const float abs_phase = detectPhase(eq_pilots, ref_pilots);
+        if (!last_valid_) return 0.f;
+        float err = abs_phase - phase_;
+        const float TWO_PI = 2.f * static_cast<float>(M_PI);
+        while (err >  static_cast<float>(M_PI)) err -= TWO_PI;
+        while (err < -static_cast<float>(M_PI)) err += TWO_PI;
+        return err;
     }
 
     /** Run one PLL update with the latest detected phase error and return
@@ -91,6 +113,11 @@ public:
         phase_ = 0.f;
         freq_  = 0.f;
     }
+
+    /** Zero the phase but keep the frequency integrator: for a new channel
+     *  estimate that already carries the carrier phase (a periodic preamble)
+     *  while the offset the loop has learned is still valid. */
+    void resetPhase() { phase_ = 0.f; }
 
     float phaseRad() const { return phase_; }
     float freqRadPerSym() const { return freq_; }

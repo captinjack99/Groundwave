@@ -40,22 +40,120 @@ jobs:
         working-directory: build
         run: ctest --output-on-failure
 
+  # AddressSanitizer + UndefinedBehaviorSanitizer over the whole ctest suite.
+  # The DSP core has no assert()s and does ~1200 raw operator[] index
+  # accesses, so a Release-only pipeline can only see an out-of-bounds read
+  # as a wrong decode much later. This job is the one that catches it at the
+  # access, and it is what makes the malformed-input fuzz_test suite mean
+  # something. BUILD_GUI=OFF keeps Qt (and Qt's allocation patterns) out of
+  # the picture entirely — every ctest suite in that configuration links
+  # gw_core only (engine_test, the one Qt suite, exists only in GUI builds).
+  sanitize-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build \
+            libopus-dev pkg-config
+
+      - name: Configure
+        run: cmake -B build-asan -G Ninja
+                   -DCMAKE_BUILD_TYPE=Debug
+                   -DBUILD_GUI=OFF -DBUILD_TESTS=ON -DBUILD_CLI=ON
+                   -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g"
+                   -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build-asan --parallel
+
+      - name: Test
+        working-directory: build-asan
+        env:
+          # -fno-sanitize-recover makes any UB abort, so a UBSan hit is a
+          # hard failure with a stack trace rather than a log line.
+          UBSAN_OPTIONS: print_stacktrace=1
+          # Leak detection is off for now: the suites exit without tearing
+          # down their engines, so LeakSanitizer would report shutdown-time
+          # allocations rather than defects. Memory errors — the class this
+          # job exists for — are unaffected. Turning it on is a separate
+          # clean-up pass.
+          ASAN_OPTIONS: detect_leaks=0
+        run: ctest --output-on-failure
+
+  # ThreadSanitizer over the suites that exercise real concurrency: the
+  # lock-free RingBuffer producer/consumer test (modem_test 5b) and the
+  # AppState snapshot tests (gui_test T10a/T10b). Those tests check values,
+  # which a data race can pass by luck; TSan reports the race itself, and a
+  # compiler is free to hoist an unsynchronised read out of any C++-level
+  # detector. Limited to those suites because TSan slows the Monte-Carlo
+  # suites by an order of magnitude and they are single-threaded.
+  tsan-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build \
+            libopus-dev pkg-config
+
+      # Ubuntu 24.04 kernels randomise mmap with 32 bits of entropy, which
+      # TSan's shadow-memory layout cannot accommodate ("unexpected memory
+      # mapping"); 28 bits is the value it supports.
+      - name: Reduce mmap randomisation for TSan
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Configure
+        run: cmake -B build-tsan -G Ninja
+                   -DCMAKE_BUILD_TYPE=Debug
+                   -DBUILD_GUI=OFF -DBUILD_TESTS=ON -DBUILD_CLI=OFF
+                   -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g"
+                   -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+
+      - name: Build
+        run: cmake --build build-tsan --parallel --target modem_test gui_test
+
+      - name: Test
+        working-directory: build-tsan
+        env:
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+        run: ctest --output-on-failure -R "^(modem_test|gui_test)$"
+
   build-windows:
     # Pin to windows-2022, NOT windows-latest: -latest moved to
     # windows-2025, where CMake's "Visual Studio 17 2022" generator finds
     # no VS instance. windows-2022 is the image that builds green.
     runs-on: windows-2022
-    timeout-minutes: 45
+    # The Debug leg builds the GUI with iterator debugging and runs the
+    # Monte-Carlo suites unoptimised (measured on the development machine,
+    # run 4-wide: computed_params_test 344 s, benchmark_waterfall_awgn_gate
+    # 483 s, the whole suite 8 minutes), so it gets more room than Release.
+    timeout-minutes: 75
     strategy:
+      # Release and Debug are independent signals, as on Linux.
+      fail-fast: false
       matrix:
-        build_type: [Release]
+        # Debug is the MSVC leg that runs with the runtime checks Release
+        # compiles out: /RTC1 (uninitialised locals, stack frame corruption)
+        # and _ITERATOR_DEBUG_LEVEL=2 (every STL container access and
+        # iterator is bounds- and validity-checked). ASan/UBSan cover gw_core
+        # on Linux; this covers the MSVC STL, the Windows-only code paths and
+        # the GUI library.
+        build_type: [Release, Debug]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install vcpkg deps
-        run: vcpkg install opus:x64-windows
-        shell: pwsh
-
+      # No `vcpkg install` step: vcpkg.json is a manifest, so the toolchain
+      # file installs libopus at configure time at the version fixed by the
+      # manifest's builtin-baseline. Classic mode used whatever ports catalog
+      # the runner image happened to carry, so the same tag could link a
+      # different Opus months apart.
       - name: Setup Qt6
         uses: jurplel/install-qt-action@v4
         with:
@@ -75,7 +173,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest -C ${{ matrix.build_type }} --output-on-failure
+        run: ctest -C ${{ matrix.build_type }} --output-on-failure --parallel 4
 
   build-macos:
     # macos-13 was retired by GitHub: jobs requesting it were never

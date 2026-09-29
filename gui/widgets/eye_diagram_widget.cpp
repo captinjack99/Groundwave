@@ -43,13 +43,13 @@ void EyeDiagramWidget::paintEvent(QPaintEvent*) {
     // which backed up the GUI event queue and froze the UI whenever TX was on.
     // Aliased strokes are visually fine for an overlaid eye and keep the paint
     // bounded at a few ms. (Crosshair/labels below don't need AA either.)
-    p.fillRect(rect(), style::BG_BASE);
+    p.fillRect(rect(), style::plotBg());
 
     const QRectF r = rect().adjusted(8, 8, -8, -16);
-    p.fillRect(r, QColor(10, 10, 14));
+    p.fillRect(r, style::plotWell());
 
     // Center crosshair (decision instant + decision threshold)
-    p.setPen(QPen(QColor(60, 60, 75), 0.5, Qt::DashLine));
+    p.setPen(QPen(style::plotGrid(), 0.5, Qt::DashLine));
     float cy = r.top() + r.height() * 0.5f;
     float cx = r.left() + r.width() * 0.5f;
     p.drawLine(QPointF(r.left(), cy), QPointF(r.right(), cy));
@@ -63,7 +63,7 @@ void EyeDiagramWidget::paintEvent(QPaintEvent*) {
         sps = samples_per_symbol_;
     }
     if (snap.empty() || sps < 2) {
-        p.setPen(QColor(142, 142, 147));
+        p.setPen(style::plotTextDim());
         QFont f;
         f.setPixelSize(11);
         p.setFont(f);
@@ -114,7 +114,7 @@ void EyeDiagramWidget::paintEvent(QPaintEvent*) {
             p.drawPolyline(pts.data(), static_cast<int>(pts.size()));
     }
 
-    p.setPen(QColor(142, 142, 147));
+    p.setPen(style::plotTextDim());
     QFont small;
     small.setPixelSize(10);
     p.setFont(small);

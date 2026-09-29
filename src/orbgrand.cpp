@@ -42,6 +42,76 @@ inline void toggleBit(uint8_t* d, size_t i) {
     d[i >> 3] ^= (uint8_t(1) << (7 - (i & 7)));
 }
 
+// Inverse binary entropy: the p in [0, 0.5] with H2(p) == y, y in [0, 1].
+// Monotone on that interval, so a fixed-count bisection is exact enough.
+double invBinaryEntropy(double y) {
+    if (y <= 0.0) return 0.0;
+    if (y >= 1.0) return 0.5;
+    auto H2 = [](double p) {
+        if (p <= 0.0 || p >= 1.0) return 0.0;
+        return -p * std::log2(p) - (1.0 - p) * std::log2(1.0 - p);
+    };
+    double lo = 0.0, hi = 0.5;
+    for (int i = 0; i < 60; ++i) {
+        double mid = 0.5 * (lo + hi);
+        if (H2(mid) < y) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+// Replay the pattern enumeration WITHOUT touching any data, counting
+// queries and tracking the deepest reliability rank a query ever reaches.
+// Index ranges and query order mirror tryWeight1..tryWeight4 exactly.
+size_t reachableRank(size_t n, size_t max_lw, size_t max_weight,
+                     size_t max_queries) {
+    size_t queries = 0;
+    size_t deepest = 0;
+    auto use = [&deepest](size_t idx) { if (idx > deepest) deepest = idx; };
+
+    for (size_t lw = 0; lw <= max_lw && queries < max_queries; ++lw) {
+        if (max_weight >= 1 && lw < n) { ++queries; use(lw); }
+
+        if (max_weight >= 2 && lw >= 1) {
+            size_t a_max = (lw - 1) / 2;
+            for (size_t a = 0; a <= a_max && queries < max_queries; ++a) {
+                size_t b = lw - a;
+                if (b >= n) continue;
+                ++queries; use(b);
+            }
+        }
+        if (max_weight >= 3 && lw >= 3) {
+            for (size_t a = 0; a * 3 + 3 <= lw && queries < max_queries; ++a) {
+                size_t rem = lw - a;
+                if (a + 1 > rem / 2) break;
+                for (size_t b = a + 1; b * 2 < rem && queries < max_queries; ++b) {
+                    size_t c = rem - b;
+                    if (c <= b) break;
+                    if (c >= n) continue;
+                    ++queries; use(c);
+                }
+            }
+        }
+        if (max_weight >= 4 && lw >= 6) {
+            for (size_t a = 0; a * 4 + 6 <= lw && queries < max_queries; ++a) {
+                size_t rem3 = lw - a;
+                for (size_t b = a + 1;
+                     b * 3 + 3 <= rem3 && queries < max_queries; ++b) {
+                    size_t rem2 = rem3 - b;
+                    if (b + 1 > rem2 / 2) break;
+                    for (size_t c = b + 1;
+                         c * 2 < rem2 && queries < max_queries; ++c) {
+                        size_t d = rem2 - c;
+                        if (d <= c) break;
+                        if (d >= n) continue;
+                        ++queries; use(d);
+                    }
+                }
+            }
+        }
+    }
+    return deepest;
+}
+
 } // anonymous
 
 // =========================================================================
@@ -62,6 +132,16 @@ ORBGRANDDecoder::ORBGRANDDecoder(FECRate rate, LDPCBlockSize blk,
     hard_bits_.resize((n + 7) / 8);
     syndrome_.resize(m);
 
+    // Largest variable-node degree of H. Flipping e bits toggles at most
+    // Σ deg(v) checks, so a hard decision whose syndrome weight exceeds
+    // max_weight × this bound is provably further than max_weight bits
+    // from every codeword — the search cannot succeed and is skipped.
+    size_t max_col_deg = 0;
+    for (size_t v = 0; v < n; ++v) {
+        max_col_deg = std::max(max_col_deg, H_->cols[v].size());
+    }
+    max_reachable_unsat_ = std::min(m, cfg_.max_weight * max_col_deg);
+
     // Auto-compute max logistic weight if not set
     if (cfg_.max_lw == 0) {
         // Heuristic: for max_queries Q and max_weight W,
@@ -71,6 +151,50 @@ ORBGRANDDecoder::ORBGRANDDecoder(FECRate rate, LDPCBlockSize blk,
         // For W=3, Q=5000: L ≈ (5000 * 6)^(1/3)  ≈ 31
         // Conservative: set to n/4 (capped by query budget anyway)
         cfg_.max_lw = n / 4;
+    }
+
+    // -----------------------------------------------------------------
+    // Budget report: can this search cover this code at its own
+    // operating point?
+    //
+    // What the search can repair: at most cfg_.max_weight bit errors, and
+    // only among the least-reliable positions the query budget reaches
+    // (reachableRank replays the enumeration to get that depth exactly).
+    //
+    // What the code must absorb: a rate-r code cannot work above the
+    // hard-decision (BSC) capacity limit p_max = H2^-1(1-r), so at its
+    // threshold a block carries n·p_max errors. Real operating points sit
+    // above threshold: at Rate_1_2 Short (n=2160, p_max=0.110 → 238
+    // errors at threshold) the measured hard-error count at the top of the
+    // usable window — 4.0 dB Es/N0, where BP is already error-free — is 27
+    // errors per block, i.e. 11 % of the threshold count. We take 10 % as
+    // the operating-point estimate. With the shipped budget (5000 queries,
+    // weight 4) this admits only the two highest rates at the Short block
+    // and refuses every rate below 8/9.
+    // -----------------------------------------------------------------
+    const double r = static_cast<double>(H_->k) / static_cast<double>(n);
+    const double p_threshold = invBinaryEntropy(1.0 - r);
+    const double kOperatingFraction = 0.10;
+    budget_.expected_errors = static_cast<size_t>(
+        std::ceil(static_cast<double>(n) * p_threshold * kOperatingFraction));
+    budget_.correctable_weight = cfg_.max_weight;
+    budget_.reachable_rank = reachableRank(n, cfg_.max_lw, cfg_.max_weight,
+                                           cfg_.max_queries);
+    budget_.sufficient =
+        cfg_.max_weight >= budget_.expected_errors &&
+        budget_.reachable_rank >= budget_.expected_errors;
+
+    if (!budget_.sufficient) {
+        budget_.reason =
+            "ORBGRAND cannot decode this code with the configured budget: "
+            "k=" + std::to_string(H_->k) + " n=" + std::to_string(n) +
+            " needs about " + std::to_string(budget_.expected_errors) +
+            " bit errors corrected per block at its operating point, but " +
+            std::to_string(cfg_.max_queries) + " queries reach only weight " +
+            std::to_string(cfg_.max_weight) + " within the " +
+            std::to_string(budget_.reachable_rank + 1) +
+            " least-reliable bits. Use the min-sum BP decoder; ORBGRAND is "
+            "only usable at the two highest code rates (8/9, 9/10).";
     }
 }
 
@@ -325,14 +449,49 @@ LDPCDecodeResult ORBGRANDDecoder::decodeFull(const float* llr_in,
 
     // 1. Hard decision from channel LLRs
     size_t n_bytes = (n + 7) / 8;
-    std::fill(hard_bits_.begin(), hard_bits_.end(), 0);
+    std::fill(hard_bits_.begin(), hard_bits_.end(), uint8_t(0));
     for (size_t i = 0; i < n; ++i) {
         if (llr_in[i] < 0.f) {
             setBit(hard_bits_.data(), i, true);
         }
     }
 
-    // 2. Sort bit positions by |LLR| ascending (least reliable first)
+    // 2. Syndrome of the hard decision — computed BEFORE the reliability
+    //    sort so the two cheap exits below cost O(m·deg) instead of
+    //    O(n log n) + a full doomed search.
+    size_t unsatisfied = 0;
+    computeSyndrome(hard_bits_, syndrome_, unsatisfied);
+
+    // 3. Hard decision already a codeword (common at high SNR).
+    if (unsatisfied == 0) {
+        result.converged = true;
+        result.iterations = 0;
+        result.unsatisfied_checks = 0;
+        std::memcpy(hard_out, hard_bits_.data(), n_bytes);
+
+        // Average confidence
+        float sum_mag = 0.f;
+        for (size_t i = 0; i < n; ++i) sum_mag += std::abs(llr_in[i]);
+        result.avg_magnitude = sum_mag / static_cast<float>(n);
+        return result;
+    }
+
+    // 4. Provably out of reach: no pattern of weight <= max_weight can
+    //    toggle this many checks (see maxReachableSyndromeWeight()), so
+    //    the search would burn its whole budget and fail. Bail out with
+    //    the same result it would have produced.
+    if (unsatisfied > max_reachable_unsat_) {
+        result.converged = false;
+        result.iterations = 0;
+        result.unsatisfied_checks = unsatisfied;
+        std::memcpy(hard_out, hard_bits_.data(), n_bytes);
+        float sum_mag = 0.f;
+        for (size_t i = 0; i < n; ++i) sum_mag += std::abs(llr_in[i]);
+        result.avg_magnitude = sum_mag / static_cast<float>(n);
+        return result;
+    }
+
+    // 5. Sort bit positions by |LLR| ascending (least reliable first)
     std::iota(sorted_indices_.begin(), sorted_indices_.end(), 0);
     for (size_t i = 0; i < n; ++i) {
         sorted_absllr_[i] = std::abs(llr_in[i]);
@@ -343,24 +502,7 @@ LDPCDecodeResult ORBGRANDDecoder::decodeFull(const float* llr_in,
                   return sorted_absllr_[a] < sorted_absllr_[b];
               });
 
-    // 3. Compute syndrome of hard decision
-    size_t unsatisfied = 0;
-    computeSyndrome(hard_bits_, syndrome_, unsatisfied);
-
-    // 4. Check if hard decision already valid (common at high SNR)
-    if (unsatisfied == 0) {
-        result.converged = true;
-        result.iterations = 0;
-        std::memcpy(hard_out, hard_bits_.data(), n_bytes);
-
-        // Average confidence
-        float sum_mag = 0.f;
-        for (size_t i = 0; i < n; ++i) sum_mag += std::abs(llr_in[i]);
-        result.avg_magnitude = sum_mag / static_cast<float>(n);
-        return result;
-    }
-
-    // 5. Enumerate candidate error patterns (ORBGRAND ordering)
+    // 6. Enumerate candidate error patterns (ORBGRAND ordering)
     bool found = enumeratePatterns(hard_bits_, syndrome_, unsatisfied, result);
 
     if (!found) {
@@ -368,6 +510,7 @@ LDPCDecodeResult ORBGRANDDecoder::decodeFull(const float* llr_in,
         // (best effort, but not a valid codeword)
         result.converged = false;
     }
+    result.unsatisfied_checks = unsatisfied;
 
     // Copy result
     std::memcpy(hard_out, hard_bits_.data(), n_bytes);
@@ -592,20 +735,13 @@ GRANDListResult ORBGRANDDecoder::decodeList(const float* llr_in, size_t L) {
     }
 
     // 1. Hard decision from channel LLRs
-    std::fill(hard_bits_.begin(), hard_bits_.end(), 0);
+    std::fill(hard_bits_.begin(), hard_bits_.end(), uint8_t(0));
     for (size_t i = 0; i < n; ++i) {
         if (llr_in[i] < 0.f) setBit(hard_bits_.data(), i, true);
     }
 
-    // 2. Reliability sort (least reliable first)
-    std::iota(sorted_indices_.begin(), sorted_indices_.end(), 0);
-    for (size_t i = 0; i < n; ++i) sorted_absllr_[i] = std::abs(llr_in[i]);
-    std::sort(sorted_indices_.begin(), sorted_indices_.end(),
-              [this](size_t a, size_t b) {
-                  return sorted_absllr_[a] < sorted_absllr_[b];
-              });
-
-    // 3. Syndrome of the hard decision
+    // 2. Syndrome of the hard decision, before the reliability sort so a
+    //    provably hopeless search costs O(m·deg) and no sort at all.
     size_t unsatisfied = 0;
     computeSyndrome(hard_bits_, syndrome_, unsatisfied);
 
@@ -613,15 +749,31 @@ GRANDListResult ORBGRANDDecoder::decodeList(const float* llr_in, size_t L) {
     col.cap     = L;
     col.n_bytes = n_bytes;
 
-    // 4. Zero-error candidate (hard decision already a codeword): cost 0.
+    // 3. Zero-error candidate (hard decision already a codeword): cost 0.
     if (unsatisfied == 0) {
         col.offer(hard_bits_, 0.f);
     }
 
-    // 5. Enumerate error patterns in logistic-weight order, collecting up
+    // 4. Every candidate this search can record differs from the hard
+    //    decision in at most max_weight positions, so it cannot toggle
+    //    more than maxReachableSyndromeWeight() checks. Above that bound
+    //    the enumeration is guaranteed to come back empty; skip it.
+    const bool searchable = (unsatisfied <= max_reachable_unsat_);
+
+    // 5. Reliability sort (least reliable first)
+    if (searchable && !col.full()) {
+        std::iota(sorted_indices_.begin(), sorted_indices_.end(), 0);
+        for (size_t i = 0; i < n; ++i) sorted_absllr_[i] = std::abs(llr_in[i]);
+        std::sort(sorted_indices_.begin(), sorted_indices_.end(),
+                  [this](size_t a, size_t b) {
+                      return sorted_absllr_[a] < sorted_absllr_[b];
+                  });
+    }
+
+    // 6. Enumerate error patterns in logistic-weight order, collecting up
     //    to L valid codewords ranked by ascending cost.
     size_t queries = 0;
-    bool stop = col.full();
+    bool stop = col.full() || !searchable;
     for (size_t lw = 0; !stop && lw <= cfg_.max_lw; ++lw) {
         if (queries >= cfg_.max_queries) break;
 
@@ -644,6 +796,7 @@ GRANDListResult ORBGRANDDecoder::decodeList(const float* llr_in, size_t L) {
     out.list = std::move(col.items);
     out.base.converged   = !out.list.empty();
     out.base.iterations  = queries;
+    out.base.unsatisfied_checks = unsatisfied;
 
     float sum_mag = 0.f;
     for (size_t i = 0; i < n; ++i) sum_mag += std::abs(llr_in[i]);
@@ -667,7 +820,12 @@ LDPCDecodeResult ORBGRANDDecoder::decodePosterior(const float* llr_in,
     post_out.assign(n, 0.f);
 
     if (lr.list.empty()) {
-        // No codeword found — fall back to the (clamped) channel LLR.
+        // No codeword found: the search either exhausted its budget or was
+        // provably out of reach (see decodeList step 4). NOTHING has been
+        // corrected — the output below is the channel LLR, clamped, and
+        // converged=false says so. The caller must fall back to the BP
+        // decoder; using this posterior as a decode result delivers
+        // uncorrected hard decisions.
         for (size_t i = 0; i < n; ++i) {
             post_out[i] = std::max(-kClamp, std::min(kClamp, llr_in[i]));
         }

@@ -7,17 +7,19 @@
  * f_rx = (1 + ε)·f_tx for some small ε (tens of ppm). Left uncorrected the
  * fixed-length OFDM symbol extraction slides off the true symbol grid, the
  * FFT window misaligns, ICI grows, and a long transmission periodically
- * loses lock. The `SROEstimator` already measures the residual ε from the
- * pilot phase slope (`OFDMDemodulator::clockPpm()`); this class is the
- * actuator that closes the loop.
+ * loses lock. The demodulator measures where its FFT window sits against
+ * the set point in the cyclic prefix (OFDMDemodulator::
+ * smoothedWindowOffsetSamples(), from the pilot phase slope); under a clock
+ * offset that position ramps. This class is the actuator that closes the
+ * loop.
  *
  * Mechanism: a streaming cubic (Catmull-Rom) interpolator resamples the
  * incoming baseband by a ratio of `step_` input samples per output sample.
- * `step_ = 1` is pass-through (a fixed group delay). `nudge()` integrates the
- * measured residual ppm into `step_`, so once the residual is driven to zero
- * the corrector holds the exact clock ratio. Because ε is essentially
- * constant over a transmission this is a slow first-order loop: the SRO EMA
- * provides the error, this integrator provides the memory.
+ * `step_ = 1` is pass-through (a fixed group delay). A second-order PI loop
+ * (trackWindow(), or the older nudge()) sets `step_` from the position
+ * error: the integral term converges to ε and stops the ramp, the
+ * proportional term damps the loop, so once the error is driven to zero the
+ * corrector holds the exact clock ratio.
  *
  * The interpolation kernel is cubic Catmull-Rom (4-tap). The correction is a
  * tiny, slowly-varying fractional delay, so the interpolation error is
@@ -27,6 +29,8 @@
 #pragma once
 
 #include "types.hpp"
+#include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace gw {
@@ -87,12 +91,77 @@ public:
         step_ = 1.0 + correction_ppm_ * 1e-6;
     }
 
+    /** The same PI loop with its gains expressed per OFDM symbol, so that it
+     *  behaves the same at every FFT size and however many symbols pass
+     *  between updates. nudge() takes the pilot-slope position scaled by
+     *  1/N² and fixed per-call gains, so its gain grows with the update
+     *  interval and falls with the square of the FFT size (measured at
+     *  ±150 ppm, updated once per codeword: 109–439 symbols to settle within
+     *  10 % at FFT 64 and 256, 731 symbols with a 9.6-sample window
+     *  excursion at FFT 1024).
+     *
+     *  @param err_samples     FFT-window position minus its set point, in
+     *                         samples, positive = the window opens early
+     *                         (OFDMDemodulator::smoothedWindowOffsetSamples():
+     *                         measured at 5 dB per-sample SNR, QPSK, FFT 256,
+     *                         the rate estimate jitters 30-45 % less than with
+     *                         the per-symbol windowOffsetSamples(), at the
+     *                         same settling time).
+     *  @param interval_samples samples (at this resampler's output) since the
+     *                         previous update: the frame just decoded,
+     *                         preamble and PLS included.
+     *  @param symbol_samples  samples per OFDM symbol (FFT + CP).
+     *
+     *  Per update of S = interval/symbol symbols the proportional gain is
+     *  a = min(kTrackGainPerSymbol · S, 1) and the integral gain b = a²/4,
+     *  the critically damped choice for this loop (double pole at 1 − a/2),
+     *  so the window error decays with a time constant of about
+     *  2 / kTrackGainPerSymbol symbols whatever the cadence, and never
+     *  oscillates. a is capped at 1 (the whole error corrected in one update)
+     *  for very long frames. */
+    void trackWindow(float err_samples, double interval_samples,
+                     double symbol_samples) {
+        if (!(interval_samples > 0.0) || !(symbol_samples > 0.0) ||
+            !std::isfinite(err_samples)) {
+            return;
+        }
+        const double S = interval_samples / symbol_samples;
+        const double a = std::min(kTrackGainPerSymbol * S, 1.0);
+        const double b = 0.25 * a * a;
+        // Error in samples over the interval, as a rate in ppm.
+        const double e_ppm = static_cast<double>(err_samples) * 1e6 /
+                             interval_samples;
+        integ_ += b * e_ppm;
+        if (integ_ >  kMaxCorrectionPpm) integ_ =  kMaxCorrectionPpm;
+        if (integ_ < -kMaxCorrectionPpm) integ_ = -kMaxCorrectionPpm;
+        double r = a * e_ppm + integ_;
+        if (r >  kMaxCorrectionPpm) r =  kMaxCorrectionPpm;
+        if (r < -kMaxCorrectionPpm) r = -kMaxCorrectionPpm;
+        correction_ppm_ = r;
+        step_ = 1.0 + correction_ppm_ * 1e-6;
+    }
+
+    /** Per-symbol proportional gain of trackWindow(): the error time
+     *  constant is about 2 / kTrackGainPerSymbol = 80 symbols. At FFT 256
+     *  with an update every 12 symbols (the cadence sfo_test validates
+     *  nudge() at) it gives a = 0.30, b = 0.0225, against nudge()'s
+     *  a = 0.316, b = 0.026 there. */
+    static constexpr double kTrackGainPerSymbol = 0.025;
+    /** Largest correction either loop applies, in ppm. */
+    static constexpr double kMaxCorrectionPpm = 600.0;
+
+    /** The loop's estimate of the clock offset: the integral term alone, in
+     *  ppm. The applied correction (correctionPpm()) adds the proportional
+     *  term, which follows every wobble of the position measurement. */
+    double rateEstimatePpm() const { return integ_; }
+
     /** Directly set the resampling ratio (input samples per output). Used by
      *  test harnesses to inject a known offset. */
     void setStep(double step) { step_ = step; }
 
     double step() const { return step_; }
-    /** The integrated correction in ppm (the loop's running estimate of ε). */
+    /** The correction being applied, in ppm: the loop's proportional term
+     *  plus its integral (rateEstimatePpm(), the running estimate of ε). */
     double correctionPpm() const { return correction_ppm_; }
 
 private:

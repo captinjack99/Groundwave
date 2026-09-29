@@ -19,6 +19,8 @@
 #include "include/app_state.hpp"
 
 #include <QApplication>
+#include <QDir>
+#include <QSettings>
 #include <QAbstractButton>
 #include <QPushButton>
 #include <QToolButton>
@@ -386,6 +388,22 @@ int main(int argc, char* argv[]) {
     WalkerApp app(argc, argv);
     app.setApplicationName("Groundwave");
     app.setOrganizationName("Groundwave");
+
+    // Keep the walk out of the operator's real preferences. The walker
+    // toggles every checkable action and MainWindow::closeEvent persists
+    // them, which used to leave the installed app with ORBGRAND, AWGN, the
+    // light theme and so on flipped in HKCU\Software\Groundwave. MainWindow
+    // reads the default settings format, so an INI store in a scratch
+    // directory (emptied first, so every walk starts from the defaults)
+    // takes all of it.
+    {
+        const QString dir = QDir::tempPath() + QStringLiteral("/gw_gui_walker_settings");
+        QDir(dir).removeRecursively();
+        QDir().mkpath(dir);
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir);
+        logLine("INFO", "settings store: " + dir.toStdString());
+    }
 
     gw::AppState state;
     gw::MainWindow window(state);

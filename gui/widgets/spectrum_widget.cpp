@@ -4,6 +4,7 @@
 #include "spectrum_widget.hpp"
 
 #include <QOpenGLShaderProgram>
+#include <QOpenGLContext>
 #include <QPainter>
 #include <QPainterPath>
 #include <QLinearGradient>
@@ -90,16 +91,46 @@ SpectrumWidget::~SpectrumWidget() {
     // The widget may be destroyed without ever having been shown (no GL
     // context yet) — only touch GL with a live context.
     if (context()) {
+        // ~QOpenGLWidget destroys the context after this body has run and
+        // the context then emits aboutToBeDestroyed; cleanupGL must not be
+        // called on a half-destroyed object, so drop that connection first.
+        disconnect(context(), &QOpenGLContext::aboutToBeDestroyed,
+                   this, &SpectrumWidget::cleanupGL);
         makeCurrent();
-        if (db_tex_)  glDeleteTextures(1, &db_tex_);
-        if (lut_tex_) glDeleteTextures(1, &lut_tex_);
-        delete wf_prog_;
-        wf_prog_ = nullptr;
+        releaseGL(true);
         doneCurrent();
     } else {
-        delete wf_prog_;
-        wf_prog_ = nullptr;
+        releaseGL(false);
     }
+}
+
+void SpectrumWidget::releaseGL(bool context_alive) {
+    if (context_alive) {
+        if (db_tex_)  glDeleteTextures(1, &db_tex_);
+        if (lut_tex_) glDeleteTextures(1, &lut_tex_);
+    }
+    db_tex_  = 0;
+    lut_tex_ = 0;
+    delete wf_prog_;
+    wf_prog_ = nullptr;
+    gl_ok_     = false;
+    lut_dirty_ = true;
+    // The ring lived in the texture that just went away; keeping the head
+    // and the staged rows would splice new rows into history offsets that
+    // no longer exist.
+    wf_head_ = 0;
+    pending_rows_.clear();
+    scroll_frac_ = 0.f;
+}
+
+void SpectrumWidget::cleanupGL() {
+    // Qt's documented teardown order for QOpenGLWidget: make the context
+    // current in the aboutToBeDestroyed handler and free the objects there,
+    // because by the time the destructor runs the context may already be
+    // gone.
+    makeCurrent();
+    releaseGL(true);
+    doneCurrent();
 }
 
 // =========================================================================
@@ -108,6 +139,18 @@ SpectrumWidget::~SpectrumWidget() {
 
 void SpectrumWidget::initializeGL() {
     initializeOpenGLFunctions();
+
+    // Qt calls initializeGL() again every time the widget's GL context is
+    // recreated (dragging the window onto a screen driven by another GPU, a
+    // driver reset). The old context took its texture names with it, so the
+    // handles are only forgotten here — never glDelete'd against the new
+    // context — while the shader program, an ordinary heap object, is
+    // deleted so it does not leak once per recreation.
+    releaseGL(false);
+    if (auto* ctx = context()) {
+        connect(ctx, &QOpenGLContext::aboutToBeDestroyed,
+                this, &SpectrumWidget::cleanupGL, Qt::UniqueConnection);
+    }
 
     wf_prog_ = new QOpenGLShaderProgram;
     bool ok = wf_prog_->addShaderFromSourceCode(QOpenGLShader::Vertex,
@@ -145,9 +188,7 @@ void SpectrumWidget::initializeGL() {
     if (!ok || !gl_ok_) {
         // Fall back to the CPU QImage waterfall; everything else is
         // QPainter anyway. (Broken GL drivers, remote desktops.)
-        gl_ok_ = false;
-        delete wf_prog_;
-        wf_prog_ = nullptr;
+        releaseGL(true);
     }
 }
 
@@ -401,8 +442,10 @@ void SpectrumWidget::paintGL() {
 
     // Clear the whole FBO to the instrument base color, then draw the
     // waterfall quad with raw GL; everything else is QPainter on top.
-    glClearColor(style::BG_BASE.redF(), style::BG_BASE.greenF(),
-                 style::BG_BASE.blueF(), 1.f);
+    const QColor clear_c = style::plotBg();
+    glClearColor(static_cast<GLfloat>(clear_c.redF()),
+                 static_cast<GLfloat>(clear_c.greenF()),
+                 static_cast<GLfloat>(clear_c.blueF()), 1.f);
     glClear(GL_COLOR_BUFFER_BIT);
 
     const QRect wfall_r = waterfallRect();
@@ -425,7 +468,7 @@ void SpectrumWidget::paintGL() {
         paintWaterfallCPU(p, wfall_r);
     } else {
         // Subtle top separator over the GL quad.
-        p.setPen(QPen(style::BORDER_DIM, 0.5));
+        p.setPen(QPen(style::plotBorder(), 0.5));
         p.drawLine(wfall_r.topLeft(), wfall_r.topRight());
     }
 }
@@ -496,7 +539,7 @@ void SpectrumWidget::paintSpectrum(QPainter& p, const QRect& r) {
     if (W < 2 || N < 2) return;
 
     // --- Grid lines ---
-    p.setPen(QPen(style::SPEC_GRID, 0.5));
+    p.setPen(QPen(style::plotGrid(), 0.5));
     float db_step = 10.f;
     float grid_start = std::ceil(min_db_ / db_step) * db_step;
     QFont label_font;
@@ -507,12 +550,12 @@ void SpectrumWidget::paintSpectrum(QPainter& p, const QRect& r) {
     for (float db = grid_start; db <= max_db_ + 0.1f; db += db_step) {
         float y = dbToY(db, r);
         if (y < r.top() || y > r.bottom()) continue;
-        p.setPen(QPen(style::SPEC_GRID, 0.5));
+        p.setPen(QPen(style::plotGrid(), 0.5));
         p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y));
     }
 
     // Vertical: every ~10% of the visible span
-    p.setPen(QPen(style::SPEC_GRID, 0.5));
+    p.setPen(QPen(style::plotGrid(), 0.5));
     for (int tick = 1; tick < 10; ++tick) {
         float x = r.left() + tick * 0.1f * r.width();
         p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()));
@@ -560,7 +603,8 @@ void SpectrumWidget::paintSpectrum(QPainter& p, const QRect& r) {
                        QPointF(x_ctr, r.bottom()));
 
             // Band-edge labels
-            p.setPen(QColor(120, 200, 255, 200));
+            p.setPen(style::themed(QColor(120, 200, 255, 200),
+                                   QColor(0, 90, 160, 220)));
             QFont small = p.font();
             small.setPixelSize(9);
             p.setFont(small);
@@ -576,7 +620,12 @@ void SpectrumWidget::paintSpectrum(QPainter& p, const QRect& r) {
 
     // Visible bin range under the current freq window (with one bin of
     // overhang so the trace runs off-plot instead of stopping short).
-    const float fN = static_cast<float>(N - 1);
+    // Bin i carries the content at i/N of Nyquist — the convention
+    // SpectrumData::initFreqs and SpectrumAnalyzer both use. Dividing by
+    // N-1 instead stretched the trace by N/(N-1) against this widget's own
+    // (Hz-based) axis ticks and band markers: 0 at DC, half a bin at
+    // mid-span, a full bin at the top.
+    const float fN = static_cast<float>(N);
     int i0 = static_cast<int>(std::floor(win_lo_ * fN)) - 1;
     int i1 = static_cast<int>(std::ceil(win_hi_ * fN)) + 1;
     i0 = std::clamp(i0, 0, N - 1);
@@ -633,7 +682,7 @@ void SpectrumWidget::paintSpectrum(QPainter& p, const QRect& r) {
     p.setClipping(false);
 
     // --- Border ---
-    p.setPen(QPen(style::BORDER_DIM, 0.5));
+    p.setPen(QPen(style::plotBorder(), 0.5));
     p.drawRect(r);
 }
 
@@ -644,7 +693,7 @@ void SpectrumWidget::paintAxes(QPainter& p, const QRect& r) {
     font.setFamily("SF Mono, Menlo, DejaVu Sans Mono, monospace");
     font.setPixelSize(10);
     p.setFont(font);
-    p.setPen(style::TEXT_TERTIARY);
+    p.setPen(style::plotTextFaint());
 
     // dB axis (left)
     float db_step = 10.f;
@@ -688,7 +737,7 @@ void SpectrumWidget::paintAxes(QPainter& p, const QRect& r) {
 
     // Zoom hint when windowed in.
     if (win_lo_ > 0.f || win_hi_ < 1.f) {
-        p.setPen(style::TEXT_SECONDARY);
+        p.setPen(style::plotTextDim());
         p.drawText(QRectF(r.left(), r.top() - 1, r.width() - 4, 12),
                    Qt::AlignRight | Qt::AlignTop,
                    QString("zoom %1–%2 kHz (double-click: full span)")
@@ -792,7 +841,7 @@ void SpectrumWidget::updateWaterfallCPU() {
 }
 
 void SpectrumWidget::paintWaterfallCPU(QPainter& p, const QRect& r) {
-    p.fillRect(r, style::BG_BASE);
+    p.fillRect(r, style::plotBg());
     // Honor the frequency zoom window by drawing the matching sub-rect.
     const float img_w = static_cast<float>(waterfall_img_.width());
     QRectF src(win_lo_ * img_w, 0.f,
@@ -800,7 +849,7 @@ void SpectrumWidget::paintWaterfallCPU(QPainter& p, const QRect& r) {
                static_cast<float>(waterfall_img_.height()));
     p.drawImage(QRectF(r), waterfall_img_, src);
 
-    p.setPen(QPen(style::BORDER_DIM, 0.5));
+    p.setPen(QPen(style::plotBorder(), 0.5));
     p.drawLine(r.topLeft(), r.topRight());
 }
 
@@ -906,16 +955,26 @@ void SpectrumWidget::mouseMoveEvent(QMouseEvent* e) {
             float bw = state_.modem.signal_bw;
             constexpr float MARGIN = 200.f;   // keep edges off DC/Nyquist
             constexpr float MIN_BW = 1000.f;
+            // Both branches used to clamp with bounds the user can invert
+            // (Fc near DC/Nyquist, or BW close to the whole passband), which
+            // violates std::clamp's lo <= hi precondition and in practice
+            // returned the hi bound — a negative signal_bw, or an Fc whose
+            // band edge falls outside (0, Nyquist) and makes the
+            // SoundcardModem constructor throw. Compute the bound first and
+            // leave the value untouched when there is no room.
             if (drag_ == DragTarget::Fc) {
-                float half = bw * 0.5f;
-                state_.modem.center_freq =
-                    std::clamp(f, half + MARGIN, nyq - half - MARGIN);
+                const float half = bw * 0.5f;
+                const float lo = half + MARGIN;
+                const float hi = nyq - half - MARGIN;
+                if (lo <= hi) state_.modem.center_freq = std::clamp(f, lo, hi);
             } else {
                 // Either edge resizes symmetrically around the fixed Fc.
-                float half = std::abs(f - fc);
-                half = std::clamp(half, MIN_BW * 0.5f,
-                                  std::min(fc, nyq - fc) - MARGIN);
-                state_.modem.signal_bw = half * 2.f;
+                const float lo = MIN_BW * 0.5f;
+                const float hi = std::min(fc, nyq - fc) - MARGIN;
+                if (lo <= hi) {
+                    const float half = std::clamp(std::abs(f - fc), lo, hi);
+                    state_.modem.signal_bw = half * 2.f;
+                }
             }
         }
         update();
@@ -1047,7 +1106,7 @@ void SpectrumWidget::paintCursors(QPainter& p, const QRect& spec_r) {
         int th = fm.height() + 4;
         QRectF box(x + 4, spec_r.top() + 4, tw, th);
         if (box.right() > spec_r.right()) box.moveLeft(x - tw - 4);
-        p.fillRect(box, QColor(20, 22, 28, 200));
+        p.fillRect(box, style::plotTipBg(200));
         p.setPen(c);
         p.drawRect(box);
         p.drawText(box, Qt::AlignCenter, text);
@@ -1066,10 +1125,10 @@ void SpectrumWidget::paintCursors(QPainter& p, const QRect& spec_r) {
         int tw = fm.horizontalAdvance(d) + 12;
         QRectF box((spec_r.width() - tw) * 0.5, spec_r.top() + 4, tw,
                     fm.height() + 6);
-        p.fillRect(box, QColor(20, 22, 28, 220));
+        p.fillRect(box, style::plotTipBg(220));
         p.setPen(style::C_SIGNAL);
         p.drawRect(box);
-        p.setPen(style::TEXT_PRIMARY);
+        p.setPen(style::plotText());
         p.drawText(box, Qt::AlignCenter, d);
     }
 }
@@ -1086,13 +1145,14 @@ void SpectrumWidget::paintHover(QPainter& p, const QRect& spec_r) {
     const int N = static_cast<int>(SPECTRUM_BINS);
     int bin = 0;
     if (nyq > 0.f) {
+        // Same i/N convention as binX() and SpectrumData::initFreqs.
         bin = std::clamp(
-            static_cast<int>(hz / nyq * static_cast<float>(N - 1) + 0.5f),
+            static_cast<int>(hz / nyq * static_cast<float>(N) + 0.5f),
             0, N - 1);
     }
     const float db = state_.spectrum.power_db[static_cast<size_t>(bin)];
 
-    QPen pen(style::TEXT_SECONDARY, 0.6, Qt::DotLine);
+    QPen pen(style::plotTextDim(), 0.6, Qt::DotLine);
     p.setPen(pen);
     p.drawLine(QPointF(hover_x_, spec_r.top()),
                QPointF(hover_x_, spec_r.bottom()));
@@ -1108,10 +1168,10 @@ void SpectrumWidget::paintHover(QPainter& p, const QRect& spec_r) {
     int th = fm.height() + 4;
     QRectF box(hover_x_ + 6, spec_r.bottom() - th - 4, tw, th);
     if (box.right() > spec_r.right()) box.moveLeft(hover_x_ - tw - 6);
-    p.fillRect(box, QColor(20, 22, 28, 215));
-    p.setPen(style::BORDER_NORM);
+    p.fillRect(box, style::plotTipBg(215));
+    p.setPen(style::plotBorder());
     p.drawRect(box);
-    p.setPen(style::TEXT_PRIMARY);
+    p.setPen(style::plotText());
     p.drawText(box, Qt::AlignCenter, text);
 }
 

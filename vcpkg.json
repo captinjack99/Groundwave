@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "groundwave",
+  "version": "0.1.0",
+  "description": "Open OFDM digital voice modem (beta)",
+  "homepage": "https://github.com/captinjack99/Groundwave",
+  "builtin-baseline": "7a6bb52bfd8eba088f8bf5cae70ca8d81503e42e",
+  "dependencies": [
+    "opus"
+  ],
+  "features": {
+    "dred": {
+      "description": "Build libopus with Deep REDundancy (DRED) neural FEC and deep PLC. Needs the overlay port: configure with -DVCPKG_OVERLAY_PORTS=vcpkg-overlay -DVCPKG_MANIFEST_FEATURES=dred. See vcpkg-overlay/README.md.",
+      "dependencies": [
+        {
+          "name": "opus",
+          "features": [
+            "dred"
+          ]
+        }
+      ]
+    }
+  }
+}

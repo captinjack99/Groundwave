@@ -27,7 +27,9 @@
 #include <random>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 #include <numeric>
+#include <thread>
 
 using namespace gw;
 
@@ -328,12 +330,78 @@ int main() {
     test6:
 
     // =====================================================================
+    // Test 5b: Ring buffer across two threads
+    //
+    // RingBuffer is the lock-free SPSC hand-off between the audio callback
+    // and the engine thread, and every other test drives it from one thread
+    // — which cannot see a memory-ordering mistake (a write position
+    // published before the samples it covers) or a wrap bug that only
+    // shows under concurrent progress. A producer thread writes the ramp
+    // 0, 1, 2, ... in chunks of random size; the consumer reads in chunks of
+    // a different random size and requires every value to be exactly the
+    // next integer (no skip, no repeat, no stale slot) and the fill it sees
+    // never to exceed the requested capacity. 4 Mi samples through a
+    // 1024-sample ring wraps it about 4000 times; float holds these
+    // integers exactly (they are below 2^24).
+    // =====================================================================
+    TEST("Ring buffer: two-thread SPSC ramp, in order, bounded fill");
+    {
+        constexpr size_t   CAP   = 1024;
+        constexpr uint32_t TOTAL = 4u << 20;
+        RingBuffer rb(CAP);
+        std::atomic<bool> stop{false};
+
+        std::thread producer([&]() {
+            std::vector<float> chunk(700);
+            uint32_t next = 0, lcg = 12345u;
+            while (next < TOTAL && !stop.load(std::memory_order_relaxed)) {
+                lcg = lcg * 1664525u + 1013904223u;
+                size_t want = 1 + (lcg >> 16) % chunk.size();
+                want = std::min<size_t>(want, TOTAL - next);
+                for (size_t i = 0; i < want; ++i)
+                    chunk[i] = static_cast<float>(next + static_cast<uint32_t>(i));
+                const size_t w = rb.write(chunk.data(), want);
+                next += static_cast<uint32_t>(w);
+                if (w == 0) std::this_thread::yield();
+            }
+        });
+
+        uint32_t expect = 0, lcg = 777u;
+        size_t max_avail = 0;
+        bool in_order = true;
+        std::vector<float> buf(513);
+        while (expect < TOTAL && in_order) {
+            max_avail = std::max(max_avail, rb.available());
+            lcg = lcg * 1664525u + 1013904223u;
+            const size_t want = 1 + (lcg >> 16) % buf.size();
+            const size_t got = rb.read(buf.data(), want);
+            for (size_t i = 0; i < got; ++i, ++expect) {
+                if (buf[i] != static_cast<float>(expect)) { in_order = false; break; }
+            }
+            if (got == 0) std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_relaxed);
+        producer.join();
+
+        if (in_order && expect == TOTAL && max_avail <= CAP && rb.available() == 0) {
+            PASS();
+        } else {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "in_order=%d consumed=%u/%u max_available=%zu (cap %zu) left=%zu",
+                     in_order ? 1 : 0, expect, TOTAL, max_avail, CAP,
+                     rb.available());
+            FAIL(msg);
+        }
+    }
+
+    // =====================================================================
     // Test 6: Modem loopback — OFDM through modem and back
     //   Uses complex baseband loopback (bypasses IQ up/downconversion).
     //   IQ path is validated separately by tests 1-2; this test validates
     //   the modem framework: ring buffers, framing, OFDM integration.
-    //   Full passband IQ loopback requires bandwidth-matched OFDM allocation
-    //   (Phase 4/5 work — see HANDOFF.md).
+    //   The real-IF passband loop is covered by passband_loopback_test,
+    //   passband_floor_test and passband_snr_test.
     // =====================================================================
     TEST("Modem loopback: OFDM → modem → demod (complex bb)");
     {
@@ -613,13 +681,33 @@ int main() {
     }
 
     // =====================================================================
-    // Test 8: Full chain quality vs channel SNR (info only, not scored)
+    // Test 8: Opus/frame layer over a noisy channel, scored
+    //
+    // PCM -> Opus -> frame -> LDPC 1/2 -> QPSK OFDM -> baseband AWGN at a
+    // per-sample SNR ladder -> soft demap -> LDPC -> frame CRC -> Opus. This
+    // used to print its table and score nothing ("info only"), so a frame
+    // or codec layer that failed only under noise — a CRC that let corrupted
+    // frames through to Opus, a PLC path that dropped samples — could not
+    // fail the suite. (It has never touched the modem's IQ path; the real-IF
+    // chain under noise is passband_loopback_test and passband_snr_test.)
+    //
+    // Gates: every frame through CRC at every point from 10 dB up (the
+    // bottom row, 6 dB, is printed only — it sits close enough to the
+    // QPSK 1/2 knee that a 10-frame sample would make a strict count a coin
+    // flip), and at 30 dB the decoded audio is within the codec's own
+    // clean-channel quality (Test 7 gates that path at > 15 dB; measured
+    // here: every row 10/10, audio SNR 34.2 dB).
     // =====================================================================
-    printf("\n  --- Full E2E Audio Quality vs Channel SNR (modem loopback) ---\n");
+    printf("\n  --- Opus/frame layer vs channel SNR (baseband AWGN) ---\n");
     {
-        float snrs[] = {6.f, 10.f, 15.f, 20.f, 30.f};
+        const float snrs[] = {6.f, 10.f, 15.f, 20.f, 30.f};
+        constexpr size_t kPoints = sizeof(snrs) / sizeof(snrs[0]);
+        size_t ok_at[kPoints] = {0};
+        float  audio_at[kPoints] = {0.f};
+        size_t n_frames_total = 0;
 
-        for (float ch_snr : snrs) {
+        for (size_t pi = 0; pi < kPoints; ++pi) {
+            const float ch_snr = snrs[pi];
             OpusConfig ocfg;
             ocfg.sample_rate = 48000;
             ocfg.channels = 1;
@@ -633,10 +721,11 @@ int main() {
             LDPCDecoder ldpc_dec(fec_rate, blk, 50);
             BitInterleaver intlv(ldpc_enc.codewordBits());
 
-            size_t k_bytes = ldpc_enc.infoBytes();
+            size_t k_bytes = ldpc_enc.infoBytes();       // buffer size
+            size_t pay_bytes = ldpc_enc.payloadBytes();  // frame capacity
             size_t n_cw = ldpc_enc.codewordBits();
             size_t n_bytes = ldpc_enc.codewordBytes();
-            size_t frame_capacity = k_bytes - constants::FRAME_OVERHEAD;
+            size_t frame_capacity = pay_bytes - constants::FRAME_OVERHEAD;
 
             OFDMParams ofdm_p;
             ofdm_p.fft_size = 256;
@@ -646,8 +735,6 @@ int main() {
             OFDMModulator   omod(ofdm_p);
             OFDMDemodulator odemod(ofdm_p);
 
-            // Use direct baseband AWGN (not modem IQ) for clean SNR measurement
-            // This measures the digital chain's FEC performance, not the IQ path
             std::mt19937 rng(static_cast<unsigned>(ch_snr * 100));
 
             ComplexBuf preamble = omod.generatePreamble();
@@ -668,6 +755,7 @@ int main() {
             size_t sym_len = ofdm_p.symbolLength();
 
             size_t num_frames = 10;
+            n_frames_total = num_frames;
             std::vector<float> pcm_orig(audio_samples * num_frames);
             for (size_t i = 0; i < pcm_orig.size(); ++i) {
                 pcm_orig[i] = 0.8f * std::sin(2.f * 3.14159265f * 1000.f *
@@ -715,15 +803,11 @@ int main() {
                 std::vector<float> deintlv(n_cw);
                 intlv.deinterleave(all_llrs.data(), deintlv.data());
 
+                // Acceptance is the frame CRC, not the
+                // decoder's `converged` flag.
                 std::vector<uint8_t> decoded_frame(k_bytes, 0);
-                auto res = ldpc_dec.decode(deintlv.data(), decoded_frame.data());
-
-                if (!res.converged) {
-                    std::vector<float> plc;
-                    odec.decodePLC(plc);
-                    all_decoded.insert(all_decoded.end(), plc.begin(), plc.end());
-                    continue;
-                }
+                ldpc_dec.decodePayload(deintlv.data(), decoded_frame.data());
+                decoded_frame.resize(pay_bytes);
 
                 ParsedFrame parsed;
                 FrameParser::parse(decoded_frame, parsed);
@@ -747,10 +831,37 @@ int main() {
                 audio_snr = computeAlignedSNR(pcm_orig.data(), pcm_orig.size(),
                                                all_decoded.data(), all_decoded.size());
             }
+            ok_at[pi] = frames_ok;
+            audio_at[pi] = audio_snr;
 
             printf("  Ch SNR=%4.1f dB: %zu/%zu frames, audio SNR=%.1f dB %s\n",
                    ch_snr, frames_ok, num_frames, audio_snr,
                    frames_ok == num_frames ? "(all clean)" : "");
+        }
+
+        size_t worst = n_frames_total, worst_i = 1;
+        for (size_t pi = 1; pi < kPoints; ++pi)
+            if (ok_at[pi] < worst) { worst = ok_at[pi]; worst_i = pi; }
+        {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "T8a: every frame through CRC from %.0f dB up (worst "
+                     "%zu/%zu at %.0f dB)",
+                     static_cast<double>(snrs[1]), worst, n_frames_total,
+                     static_cast<double>(snrs[worst_i]));
+            TEST(msg);
+            if (n_frames_total > 0 && worst == n_frames_total) PASS();
+            else FAIL("frames lost well above the QPSK 1/2 knee");
+        }
+        {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "T8b: audio SNR at %.0f dB channel >= 25 dB (%.1f dB)",
+                     static_cast<double>(snrs[kPoints - 1]),
+                     static_cast<double>(audio_at[kPoints - 1]));
+            TEST(msg);
+            if (audio_at[kPoints - 1] >= 25.f) PASS();
+            else FAIL("decoded audio below the codec's clean-channel quality");
         }
     }
 

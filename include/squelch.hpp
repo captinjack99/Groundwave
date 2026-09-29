@@ -8,6 +8,13 @@
  *
  * `open_threshold_db > close_threshold_db` provides Schmitt-trigger style
  * hysteresis to prevent chattering near the threshold.
+ *
+ * The thresholds are INPUT dBFS: the detector must be fed the raw captured
+ * signal, ahead of any AGC. Measuring an AGC's output instead makes the
+ * level read the AGC's target for every input from digital silence to full
+ * scale, so the gate has no setting that behaves like a squelch. Use
+ * applyFrom() when the samples being gated are not the samples being
+ * measured.
  */
 #pragma once
 
@@ -62,6 +69,19 @@ public:
         for (size_t i = 0; i < n; ++i) {
             if (processSample(buf[i])) ++pass;
             else buf[i] = ComplexSample(0.f, 0.f);
+        }
+        return pass;
+    }
+
+    /** Gate `buf` using a detector driven by a DIFFERENT buffer, sample for
+     *  sample. `detect` is the pre-AGC (true input dBFS) signal; `buf` is
+     *  whatever the chain has since done to it. Both must hold n samples. */
+    size_t applyFrom(const float* detect, float* buf, size_t n) {
+        if (!cfg_.enabled) return n;
+        size_t pass = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (updateState(detect[i] * detect[i])) ++pass;
+            else buf[i] = 0.f;
         }
         return pass;
     }

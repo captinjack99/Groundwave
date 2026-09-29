@@ -8,6 +8,7 @@
  *   - weight spinner (relative bandwidth share)
  *   - channels (mono/stereo)
  *   - level meter
+ *   - the loss protection the engine reports for the stream
  *
  * Edits are pushed into AppState::stream_configs[] under lock; the
  * AudioEngine reads them on its next config sync.
@@ -41,6 +42,12 @@ public slots:
 
     /** Update RX level meters per stream (called by DataBridge). */
     void onStreamLevels(const std::array<float, MAX_STREAMS>& rms_db);
+
+    /** Refresh the Protection column from EngineStatus: the Opus loss
+     *  protection each stream's encoder is really embedding, which depends
+     *  on the stream's content type and the codec build, not only on the
+     *  Mode combo. Called on every stats tick. */
+    void refreshProtection();
 
 signals:
     /** Emitted when any stream config changes. AudioEngine consumes this
@@ -77,6 +84,7 @@ private:
         QToolButton*    record_btn;  // toggle WAV record of decoded RX audio
         QLabel*         name;
         QProgressBar*   level;       // -60..0 dBFS
+        QLabel*         protection;  // engine-reported Opus protection
     };
     std::array<Row, MAX_STREAMS> rows_;
 

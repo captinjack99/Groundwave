@@ -226,8 +226,6 @@ std::vector<std::vector<bool>> buildInfoConnectivity(
 std::vector<std::vector<int>> assignGirthShifts(
         const std::vector<std::vector<bool>>& present,
         size_t m_base, size_t k_base, size_t q, uint32_t seed) {
-    const size_t n_base = k_base + m_base;
-
     // pair_diffs[(a,b)] (a<b, full-base column indices) = list of per-shared-
     // row shift differences (shift(r,a)-shift(r,b)) mod q seen so far.
     std::map<std::pair<uint32_t, uint32_t>, std::vector<int>> pair_diffs;
@@ -269,7 +267,6 @@ std::vector<std::vector<int>> assignGirthShifts(
             place(static_cast<uint32_t>(p),
                   static_cast<uint32_t>(k_base + (p - 1)), 1);
     }
-    (void)n_base;
 
     // 2. Greedily assign info shifts.
     std::vector<std::vector<int>> info_shifts(
@@ -334,6 +331,21 @@ std::shared_ptr<LDPCMatrix> expandBase(
     }
 
     // Parity columns: staircase (IRA) — diagonal identity + shift-1 sub-diagonal.
+    //
+    // Parity column block j is referenced by check block j (diagonal) and
+    // by check block j+1 (sub-diagonal). The sub-diagonal is emitted only
+    // for br > 0, so the accumulator is never closed and the LAST parity
+    // circulant — the final q codeword positions — has no j+1 row: its q
+    // columns have variable-node degree 1
+    // (a bit-level DVB-S2 staircase leaves exactly one such column, not q).
+    // Those q bits are the weakest in the codeword and carry most of the
+    // residual errors after min-sum BP, which is why a block can fail its
+    // syndrome check while its information bits are bit-exact. Closing the
+    // accumulator would change H for every rate and block size and break
+    // interoperability with already-encoded material, so H is left alone
+    // for now; the delivery side is handled instead — acceptance is
+    // decided by Reed-Solomon plus the frame CRC32, never by
+    // LDPCDecodeResult::converged (see ldpc.hpp).
     size_t parity_col_start = k_base * q;
     for (size_t br = 0; br < m_base; ++br) {
         for (size_t i = 0; i < q; ++i) {
@@ -470,46 +482,34 @@ bool LDPCEncoder::encode(const uint8_t* info, uint8_t* cw) const {
     const size_t n = H_->n;
     const size_t m = H_->m;
 
-    // Copy info bits to codeword (systematic)
-    size_t k_bytes = (k + 7) / 8;
-    std::memcpy(cw, info, k_bytes);
+    // Copy the systematic bits into the codeword.
+    //
+    // Only the first k bits are systematic. When k is not a multiple of 8
+    // (Short rates 1/4, 2/5, 3/5, 3/4 and 9/10) the last info byte holds
+    // k%8 systematic bits followed by codeword positions k.. , which are
+    // PARITY. Copy the whole bytes verbatim and mask the partial byte down
+    // to its systematic bits, so whatever the caller left above bit k is
+    // neither read into the codeword nor transmitted as parity, and the
+    // codeword depends only on the k real bits.
+    const size_t k_full_bytes = k / 8;          // = payloadBytes()
+    const size_t k_rem_bits   = k % 8;          // systematic bits in the tail
+    const size_t k_bytes      = (k + 7) / 8;
+    std::memcpy(cw, info, k_full_bytes);
+    if (k_rem_bits != 0) {
+        const uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - k_rem_bits));
+        cw[k_full_bytes] = static_cast<uint8_t>(info[k_full_bytes] & mask);
+    }
 
     // Clear parity portion
     size_t n_bytes = (n + 7) / 8;
     std::memset(cw + k_bytes, 0, n_bytes - k_bytes);
 
-    // Compute parity bits using IRA accumulate structure
-    // For each check equation i: p[i] = p[i-1] XOR (sum of info bits in check i)
-    // Since H_parity is staircase, this is a simple accumulator.
-
-    // First: compute syndrome of info bits for each check
-    std::vector<uint8_t> syndrome(m, 0);
-    for (size_t check = 0; check < m; ++check) {
-        uint8_t s = 0;
-        for (uint32_t col : H_->rows[check]) {
-            if (col < static_cast<uint32_t>(k)) {
-                // Info bit
-                s ^= getBit(info, col) ? 1 : 0;
-            }
-        }
-        syndrome[check] = s;
-    }
-
-    // Now solve for parity bits using staircase:
-    // Row 0: p[0] = syndrome[0]
-    // Row i: p[i] = syndrome[i] XOR p[i-1] (due to sub-diagonal)
-    //
-    // But the actual staircase is in circulant blocks, so we process
-    // block by block within the q-expanded structure.
-    //
-    // Simpler approach: direct back-substitution on the staircase.
-    // Since H_parity is lower bidiagonal, we can solve row by row.
-
-    // For the expanded IRA structure, iterate checks in order.
-    // Each check connects to parity bits. The staircase means each check
-    // has its own parity bit + the previous block's parity bit.
-    // We solve for parity[i] given that all earlier parity bits are known.
-
+    // Compute parity bits using the IRA staircase: each check row owns
+    // exactly one parity column (the block diagonal) and, from the second
+    // block row on, also carries the previous block's parity column, so
+    // the parity bits fall out by forward substitution in check order.
+    // The partial syndrome is accumulated straight from `cw`, which
+    // already holds the systematic bits and every earlier parity bit.
     for (size_t check = 0; check < m; ++check) {
         // Compute partial syndrome from all KNOWN bits (info + earlier parity)
         uint8_t s = 0;
@@ -596,6 +596,18 @@ bool LDPCDecoder::checkParity(const std::vector<uint8_t>& hard) const {
     return true;
 }
 
+size_t LDPCDecoder::countUnsatisfied(const std::vector<uint8_t>& hard) const {
+    size_t unsat = 0;
+    for (size_t c = 0; c < H_->m; ++c) {
+        uint8_t parity = 0;
+        for (uint32_t v : H_->rows[c]) {
+            parity ^= getBit(hard.data(), v) ? 1 : 0;
+        }
+        if (parity) ++unsat;
+    }
+    return unsat;
+}
+
 LDPCDecodeResult LDPCDecoder::decodeFull(const float* llr_in, uint8_t* hard_out) {
     LDPCDecodeResult result;
     const size_t n = H_->n;
@@ -610,9 +622,8 @@ LDPCDecodeResult LDPCDecoder::decodeFull(const float* llr_in, uint8_t* hard_out)
     // schedule, with identical fixed-point output.
     //
     // Storage: msg_c2v_[c][i] stores the LAST c2v sent from check c on
-    // edge i. v2c is derived implicitly as (posterior[v] - last_c2v).
-    // msg_v2c_ is unused in this schedule but kept allocated for ABI
-    // stability (decodePosterior etc. don't touch it).
+    // edge i. v2c is derived implicitly as (posterior[v] - last_c2v), so
+    // no separate v2c store is needed.
     for (size_t v = 0; v < n; ++v) posterior_[v] = llr_in[v];
     for (size_t c = 0; c < m; ++c) {
         std::fill(msg_c2v_[c].begin(), msg_c2v_[c].end(), 0.f);
@@ -692,6 +703,13 @@ LDPCDecodeResult LDPCDecoder::decodeFull(const float* llr_in, uint8_t* hard_out)
     size_t n_bytes = (n + 7) / 8;
     std::memcpy(hard_out, hard_bits_.data(), n_bytes);
 
+    // Residual syndrome weight. Zero on the converged path (no extra work
+    // there); on the non-converged path one O(m·deg) pass gives callers a
+    // "how close was it" figure for displays and retry decisions. It is
+    // NOT an acceptance test — see LDPCDecodeResult.
+    result.unsatisfied_checks = result.converged ? 0
+                                                 : countUnsatisfied(hard_bits_);
+
     // Average confidence
     float sum_mag = 0.f;
     for (size_t i = 0; i < n; ++i) sum_mag += std::abs(posterior_[i]);
@@ -709,6 +727,22 @@ LDPCDecodeResult LDPCDecoder::decode(const float* llr_in, uint8_t* info_out) {
     // Extract systematic info bits (first k bits)
     size_t k_bytes = (H_->k + 7) / 8;
     std::memcpy(info_out, full_cw.data(), k_bytes);
+
+    return result;
+}
+
+LDPCDecodeResult LDPCDecoder::decodePayload(const float* llr_in,
+                                            uint8_t* payload_out) {
+    size_t n_bytes = (H_->n + 7) / 8;
+    std::vector<uint8_t> full_cw(n_bytes, 0);
+
+    auto result = decodeFull(llr_in, full_cw.data());
+
+    // Hand back the payload whether or not the syndrome came out clean:
+    // the residual errors of a non-converged block sit overwhelmingly in
+    // the degree-1 parity tail, outside these bytes, and only the outer
+    // Reed-Solomon code and the frame CRC32 can judge them.
+    std::memcpy(payload_out, full_cw.data(), H_->k / 8);
 
     return result;
 }

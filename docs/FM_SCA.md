@@ -50,7 +50,7 @@ Putting a **coded OFDM** waveform on the same subcarrier changes what fits:
 |---|---|---|
 | Channels | one mono | **several** Opus stereo (or mono) streams |
 | Audio | band-limited (~5 kHz) | full-band Opus |
-| Errors | none — noise is audible | **LDPC + Reed-Solomon FEC**, Opus inband-FEC / DRED |
+| Errors | none — noise is audible | **LDPC + Reed-Solomon FEC**, plus Opus loss protection (inband FEC on voice streams, DRED where enabled, concealment everywhere) |
 | Behavior in fades | hiss, then unusable | graceful — adaptive modcod, concealment |
 | Licensing | (codec-dependent) | royalty-free: open OFDM + open Opus |
 
@@ -72,10 +72,16 @@ controls *are* the SCA placement:
   the built-in **"SCA 67 kHz" channel preset runs at 192 kHz**. (At the
   default 48 kHz sample rate, Nyquist is only 24 kHz — fine for soundcard
   loopback, not for a real 67 kHz subcarrier.)
-- **The emission mask.** The TX path runs a 129-tap windowed-sinc low-pass so
-  the occupied band meets the §73.319 shoulders, and the spectrum widget's
-  **View → FCC §73.319 mask** overlay shows the limit against your live
-  signal.
+- **The emission mask.** The mask comes mainly from the guard carriers and
+  the optional CP windowing (overlap-add; `cp_window_pct`, 0-25 % of the
+  cyclic prefix, in the `ofdm` block of a saved configuration): the TX
+  converter low-pass is sized automatically for image rejection with its
+  passband flat to the outermost carrier, and short enough to stay within the
+  cyclic prefix. A mask-critical deployment can raise `cp_window_pct` and, if
+  it needs more, force a longer TX filter (`tx_lpf_taps` in the `modem`
+  block) at a stated EVM cost.
+  The spectrum widget's **View → FCC §73.319 mask** overlay shows the limit
+  against your live signal.
 
 The subcarrier allocation is DC-centered with guard bands at the physical band
 edges, so the occupied bandwidth you set is the bandwidth the carriers
@@ -147,7 +153,8 @@ cmake --build build --config Release --target scorecard benchmark_waterfall
 
 Everything here is validated in **software loopback and Monte-Carlo
 simulation** — the waveform decodes bit-exact in loopback and over AWGN, and
-the link-budget model agrees with the BER sims to ~1 dB. What is **not** yet
+the threshold model the link budget uses agrees with the measured AWGN
+waterfall to within 0.5 dB from BPSK 1/2 to 256-QAM 3/4. What is **not** yet
 tested: a real exciter's SCA injection and mask behavior, FM multipath, the
 high-baseband noise penalty on an actual demodulator, and a real receiver.
 Those are exactly the unknowns that decide whether a bench result becomes an

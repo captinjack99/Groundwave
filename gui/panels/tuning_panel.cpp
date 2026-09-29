@@ -3,10 +3,12 @@
  */
 #include "tuning_panel.hpp"
 #include "../style.hpp"
+#include <cmath>
 #include <QVBoxLayout>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QFrame>
+#include <QStyle>
 
 namespace gw {
 
@@ -48,8 +50,10 @@ TuningPanel::TuningPanel(AppState& state, QWidget* parent)
         root->addLayout(row);
         afc_offset_label_ = new QLabel("CFO: — Hz");
         ppm_label_        = new QLabel("Clock: — ppm");
-        afc_offset_label_->setStyleSheet("color:#C7C7CC;");
-        ppm_label_->setStyleSheet("color:#C7C7CC;");
+        // Colour comes from the application sheet (#readoutLabel) so the
+        // light theme reaches it; an inline colour outranks every sheet.
+        afc_offset_label_->setObjectName("readoutLabel");
+        ppm_label_->setObjectName("readoutLabel");
         root->addWidget(afc_offset_label_);
         root->addWidget(ppm_label_);
     }
@@ -107,7 +111,7 @@ TuningPanel::TuningPanel(AppState& state, QWidget* parent)
         root->addLayout(g);
 
         agc_ripple_label_ = new QLabel("Ripple: — dB");
-        agc_ripple_label_->setStyleSheet("color:#C7C7CC;");
+        agc_ripple_label_->setObjectName("readoutLabel");
         root->addWidget(agc_ripple_label_);
     }
     root->addWidget(sep());
@@ -222,12 +226,22 @@ void TuningPanel::onStatsUpdated(gw::ModemStats stats) {
             .arg(stats.integer_cfo_bins));
     ppm_label_->setText(
         QString("Clock: %1 ppm").arg(stats.clock_ppm, 0, 'f', 2));
-    QColor rcol = (stats.agc_ripple_db <= 2.f)  ? QColor("#30D158")
-                : (stats.agc_ripple_db <= 6.f) ? QColor("#FF9F0A")
-                                                : QColor("#FF453A");
-    agc_ripple_label_->setText(
-        QString("Ripple: %1 dB").arg(stats.agc_ripple_db, 0, 'f', 1));
-    agc_ripple_label_->setStyleSheet(QString("color:%1;").arg(rcol.name()));
+    // NaN while an IQ recording replaces the input: no AGC in that path.
+    const bool ripple_known = std::isfinite(stats.agc_ripple_db);
+    const char* rstat = !ripple_known                  ? "good"
+                      : (stats.agc_ripple_db <= 2.f) ? "good"
+                      : (stats.agc_ripple_db <= 6.f) ? "warn"
+                                                     : "error";
+    agc_ripple_label_->setText(ripple_known
+        ? QString("Ripple: %1 dB").arg(stats.agc_ripple_db, 0, 'f', 1)
+        : QString("Ripple: — (IQ file)"));
+    // Status colour through the "status" property (themed by the sheet);
+    // repolish only when the band changes, not on every 30 Hz tick.
+    if (agc_ripple_label_->property("status").toString() != QLatin1String(rstat)) {
+        agc_ripple_label_->setProperty("status", QString::fromLatin1(rstat));
+        agc_ripple_label_->style()->unpolish(agc_ripple_label_);
+        agc_ripple_label_->style()->polish(agc_ripple_label_);
+    }
 }
 
 void TuningPanel::refreshFromState() {

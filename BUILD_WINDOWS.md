@@ -1,4 +1,4 @@
-# Groundwave v2 — Windows Build Guide
+# Groundwave — Windows Build Guide
 ## Visual Studio 2022 + vcpkg + Qt6
 
 ---
@@ -38,21 +38,32 @@ cd vcpkg
 
 ### 3. Install Dependencies via vcpkg
 
+**Opus needs no manual step.** `vcpkg.json` in the repository root is a vcpkg
+*manifest*: when you configure with the vcpkg toolchain file, vcpkg installs
+libopus into `build/vcpkg_installed/` automatically, at the version fixed by
+the manifest's `builtin-baseline`. That pin is what makes two builds of the
+same tag, months apart, link the same Opus.
+
+**Qt 6 is separate.** It is deliberately not in the manifest — building Qt
+from source under vcpkg takes the better part of an hour — so install it once,
+either through vcpkg or with the Qt online installer described just below:
+
 ```powershell
 cd C:\vcpkg
 
-# Install Opus (fast, ~30 seconds)
-.\vcpkg install opus:x64-windows
-
-# Install Qt6 (this takes 20-40 minutes on first build — go get coffee)
+# 20-40 minutes on first build — go get coffee
 .\vcpkg install qt6:x64-windows
-
-# Verify both installed
-.\vcpkg list | Select-String "opus|qt6-base"
+.\vcpkg list | Select-String "qt6-base"
 # Should show:
-#   opus:x64-windows       1.4+      ...
 #   qt6-base:x64-windows   6.x.x     ...
 ```
+
+A Qt 6 installed this way sits next to the toolchain file and the build finds
+it without further flags. For any other Qt, pass
+`-DCMAKE_PREFIX_PATH=<your Qt6 prefix>`.
+
+Skip Qt entirely if you only want the core library, the CLI tools and the
+tests: configure with `-DBUILD_GUI=OFF` (see *Tests-only build* below).
 
 **Alternative: Qt Online Installer** — If you already have Qt6 installed via
 the Qt online installer (https://www.qt.io/download-qt-installer-oss), you
@@ -77,16 +88,18 @@ cd C:\Users\YourName\Projects\groundwave
 ### Configure
 
 ```powershell
-# With vcpkg (recommended — finds both Qt6 and Opus automatically)
+# With vcpkg (recommended — installs Opus from the manifest and picks up a
+# classic-mode vcpkg Qt6 automatically)
 cmake -B build -G "Visual Studio 17 2022" -A x64 `
     -DCMAKE_TOOLCHAIN_FILE="C:\vcpkg\scripts\buildsystems\vcpkg.cmake" `
     -DCMAKE_BUILD_TYPE=Release
 ```
 
-You should see:
+You should see vcpkg install libopus from the manifest, then:
 ```
+-- Running vcpkg install - done
+-- FFT backend: built-in radix-2
 -- Found Opus via CMake config
--- Found Qt6 ...
 -- Configuring done
 -- Generating done
 ```
@@ -112,12 +125,13 @@ cd build
 ctest -C Release --output-on-failure
 ```
 
-Expected output ends with (25 suites as of this writing):
+Expected output ends with every registered suite passing:
 ```
-25/25 Test #25: exit_chart_selftest ..............   Passed
-
-100% tests passed, 0 tests failed out of 25
+100% tests passed, 0 tests failed out of <N>
 ```
+`<N>` grows as suites are added — `ctest -N` lists the current set. Each suite
+carries its own `TIMEOUT`, so a hung suite is reported by name instead of
+stalling the run.
 
 Each suite is a standalone executable that prints per-assertion detail
 when run directly, e.g.:
@@ -131,13 +145,32 @@ when run directly, e.g.:
 .\Release\groundwave.exe
 ```
 
-If Qt DLLs aren't found, run `windeployqt`:
+In manifest mode vcpkg copies only the manifest's own DLLs (libopus) next to
+the executables. A Qt 6 installed separately — classic-mode vcpkg or the Qt
+installer — is not copied, so a freshly built `groundwave.exe` (and
+`gui_walker.exe`) stops at start-up with 0xC0000135 until Qt's DLLs and the
+`platforms\qwindows.dll` plugin can be found. Either run `windeployqt` once
+per build directory:
 ```powershell
 # Find windeployqt (vcpkg or Qt installer)
 C:\vcpkg\installed\x64-windows\tools\Qt6\bin\windeployqt.exe .\Release\groundwave.exe
 # OR from Qt installer:
 C:\Qt\6.7.0\msvc2022_64\bin\windeployqt.exe .\Release\groundwave.exe
 ```
+or, for a vcpkg Qt, put its `bin` directory on `PATH` and copy the platform
+plugin beside the executable:
+```powershell
+$env:Path = "C:\vcpkg\installed\x64-windows\bin;" + $env:Path
+New-Item -ItemType Directory -Force .\Release\platforms | Out-Null
+Copy-Item C:\vcpkg\installed\x64-windows\Qt6\plugins\platforms\qwindows.dll .\Release\platforms\
+.\Release\groundwave.exe
+```
+
+The GUI keeps its preferences in the registry under
+`HKCU\Software\Groundwave\MainWindow`. The GUI walker
+(`.\Release\gui_walker.exe <log> all <seed>`) operates every control, so it
+redirects its settings to a scratch INI store under `%TEMP%` and leaves those
+preferences alone.
 
 ---
 
@@ -145,12 +178,20 @@ C:\Qt\6.7.0\msvc2022_64\bin\windeployqt.exe .\Release\groundwave.exe
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `BUILD_GUI` | `ON` | Build the Qt6 GUI executable |
+| `BUILD_GUI` | `ON` | Build the Qt6 GUI. `OFF` removes the Qt6 dependency entirely — no `find_package(Qt6)`, no GUI translation units |
 | `BUILD_CLI` | `ON` | Build the command-line tools |
-| `BUILD_TESTS` | `ON` | Build test executables |
+| `BUILD_TESTS` | `ON` | Build test executables (registration lives in `tests/CMakeLists.txt`) |
 | `GW_ENABLE_AUDIO` | `ON` | Enable real soundcard I/O via miniaudio |
-| `ENABLE_SIMD` | `ON` | Compile with AVX2 (binaries require an AVX2-capable CPU, ~2013+) |
+| `ENABLE_SIMD` | `ON` | Build the AVX2/FMA kernels, used only on CPUs that have them (see below) |
 | `USE_FFTW3` | `OFF` | Use FFTW3 single-precision instead of the built-in FFT |
+
+**About `ENABLE_SIMD`.** `ON` compiles `src/simd_avx2.cpp` — and only that
+file — with `/arch:AVX2`; the rest of the tree is compiled for the baseline
+x86-64 instruction set. The kernels in it are called only after a run-time
+check that the CPU and the operating system support AVX2 and FMA
+(`gw::cpuHasAvx2Fma()`, `include/cpu_features.hpp`), so the same binary runs
+on any x86-64 CPU, including a VM that masks AVX2 out of CPUID, and takes the
+scalar path there. `OFF` leaves the kernels out altogether.
 
 Example with hardware audio enabled:
 ```powershell
@@ -168,7 +209,11 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 `
 - Or set `-DCMAKE_PREFIX_PATH=<your Qt6 path>`
 
 ### "Could not find Opus"
-- Verify: `C:\vcpkg\installed\x64-windows\share\Opus\OpusConfig.cmake` exists
+- The manifest install must have run: the configure log should contain
+  `Running vcpkg install - done`, and
+  `build\vcpkg_installed\x64-windows\share\Opus\OpusConfig.cmake` should exist
+- Manifest mode only engages when `-DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake`
+  is passed; without it, nothing installs Opus
 - The CMake output should say "Found Opus via CMake config"
 
 ### LNK2019 unresolved externals for Opus
@@ -179,41 +224,43 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 `
 - Ensure `qt6-base` and `qt6-tools` are installed via vcpkg
 - `.\vcpkg install qt6[tools]:x64-windows`
 
-### Missing DLLs at runtime
+### Missing DLLs at runtime (0xC0000135, or "no Qt platform plugin")
 - Copy DLLs: `windeployqt .\Release\groundwave.exe`
 - Or add vcpkg bin to PATH: `$env:Path += ";C:\vcpkg\installed\x64-windows\bin"`
+  and copy `platforms\qwindows.dll` beside the executable (see *Run the GUI*)
 
 ### Tests-only build (no GUI, no Qt needed)
+
+`-DBUILD_GUI=OFF` needs no Qt at all: the Qt lookup and the `gw_gui` library
+both live inside the `if(BUILD_GUI)` block, and every ctest suite — `gui_test`
+included, which is compiled with `GW_HEADLESS` — links `gw_core` only. The
+exception is `engine_test`, which runs the Qt-based `AudioEngine` headless and
+is therefore registered only in a GUI build.
+
 ```powershell
 cmake -B build -G "Visual Studio 17 2022" -A x64 `
     -DCMAKE_TOOLCHAIN_FILE="C:\vcpkg\scripts\buildsystems\vcpkg.cmake" `
-    -DBUILD_GUI=OFF
+    -DBUILD_GUI=OFF -DBUILD_TESTS=ON -DBUILD_CLI=ON
 cmake --build build --config Release --parallel
 cd build
-.\Release\gui_test.exe
+ctest -C Release --output-on-failure
 ```
-Note: This still needs Qt6 for the `gw_gui` library. For a pure
-headless/test build without Qt, run only the core test executables:
-```powershell
-.\Release\loopback_test.exe
-.\Release\frame_test.exe
-.\Release\fec_test.exe
-.\Release\codec_test.exe
-.\Release\modem_test.exe
-.\Release\gui_test.exe
-```
+
+Each suite is also runnable on its own for per-assertion detail, e.g.
+`.\Release\gui_test.exe`.
 
 ---
 
 ## Quick Copy-Paste (full sequence)
 
 ```powershell
-# One-time setup (skip if already done)
+# One-time setup (skip if already done). Opus comes from the manifest at
+# configure time; only Qt6 is installed by hand.
 cd C:\
 git clone https://github.com/microsoft/vcpkg.git
 cd vcpkg
 .\bootstrap-vcpkg.bat
-.\vcpkg install opus:x64-windows qt6:x64-windows
+.\vcpkg install qt6:x64-windows
 
 # Build Groundwave
 cd C:\Users\YourName\Projects\groundwave

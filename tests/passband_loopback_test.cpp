@@ -18,7 +18,8 @@
  *   2. PASSBAND ROUND-TRIP — preamble + LDPC codewords pushed through the
  *      full real-IF chain (upconvert + TX LPF -> ring -> AGC -> LPF
  *      downconvert), acquired with the synchronizer's wide fineSync scan
- *      (the stream is NOT front-aligned: two 129-tap FIRs of group delay),
+ *      (the stream is NOT front-aligned: the TX and RX converter filters'
+ *      group delay, see planConverterFilters),
  *      must decode bit-exact on a clean channel and at 20 dB AWGN — and the
  *      demodulator's SNR estimate must be sane, not the ~0 dB a corrupted
  *      channel estimate produces.
@@ -182,9 +183,9 @@ PassbandResult runPassband(float awgn_snr_db, uint32_t seed) {
     }
     r.codewords_sent = K;
 
-    // Flush: the TX+RX FIR group delay (~2x64 samples at 129 taps) leaves
-    // the tail of the final symbol inside the filter delay lines; push it
-    // through with one symbol of silence, as a real key-off ramp would.
+    // Flush: the TX+RX converter filters' group delay leaves the tail of the
+    // final symbol inside the filter delay lines; push it through with one
+    // symbol of silence, as a real key-off ramp would.
     ComplexBuf flush(ofdm.symbolLength(), ComplexSample(0.f, 0.f));
     modem.transmit(flush);
 

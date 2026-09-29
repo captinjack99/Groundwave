@@ -20,9 +20,26 @@ public:
     QSize minimumSizeHint() const override { return {140, 140}; }
 
     /** Toggle EVM-detail mode: highlights points whose error vector exceeds
-     *  the configured threshold (default 15 % of the symbol distance). */
-    void setEvmDetailMode(bool on) { evm_detail_ = on; update(); }
+     *  the configured threshold (15 % of the symbol distance). Emits
+     *  evmDetailModeChanged so the shared View-menu QAction follows a
+     *  left-click on the widget. */
+    void setEvmDetailMode(bool on) {
+        if (on == evm_detail_) return;
+        evm_detail_ = on;
+        emit evmDetailModeChanged(on);
+        update();
+    }
     bool evmDetailMode() const { return evm_detail_; }
+
+    /** Largest constellation the per-point nearest-reference search runs
+     *  on. Above this the mode would cost points x order distance
+     *  evaluations per paint (~2M at 4096-QAM), so it stays off and the
+     *  widget says so. */
+    static constexpr size_t kEvmDetailMaxPoints = 64;
+
+signals:
+    /** The mode was toggled (menu or left-click). */
+    void evmDetailModeChanged(bool on);
 
 protected:
     void paintEvent(QPaintEvent*) override;

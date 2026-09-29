@@ -18,6 +18,7 @@
 #include <QDockWidget>
 #include <QLabel>
 #include <QPointer>
+#include <QByteArray>
 
 namespace gw {
 
@@ -71,6 +72,31 @@ private:
      *  save runs from closeEvent. */
     void restoreUiPrefs();
     void saveUiPrefs();
+    /** Apply the dark or light palette: swap the application stylesheet and
+     *  move the runtime theme token the custom-painted instruments read,
+     *  then repaint everything (a stylesheet change alone never reaches a
+     *  widget that draws its own face). */
+    void applyTheme(bool light);
+    /** Re-read active_preset_slot / presets[] under the state lock and
+     *  update the status-bar preset label. The single sink for every path
+     *  that applies, saves or renames a preset. */
+    void refreshPresetLabel();
+    /** Apply the theme to the status-bar labels, whose colours are set with
+     *  per-widget stylesheets and so are out of the application sheet's
+     *  reach. The dynamic ones (sync / tick / engine) re-colour themselves
+     *  on the next stats tick. */
+    void restyleStatusBar();
+    /** Enable/annotate the "Constellation EVM-detail mode" action for the
+     *  current modulation: the per-point nearest-reference classification
+     *  is only affordable up to 64 constellation points. */
+    void refreshEvmDetailAction();
+    /** Audio-monitor health LED: 0 = not reported by the engine (grey),
+     *  1 = running (green), 2 = failed to start (red). It starts at 0 and
+     *  stays there until the engine reports — a green dot the GUI has not
+     *  observed would be a lie exactly where the user goes to diagnose
+     *  silence. */
+    void setAudioMonitorIndicator(int state);
+    int  audio_monitor_state_ = 0;
 
 public:
     /** Open the hierarchical-modulation configuration dialog. Public
@@ -110,7 +136,7 @@ private:
     QLabel* status_preset_ = nullptr;
     QLabel* status_tick_   = nullptr;   // engine tick latency max/avg
     QLabel* status_engine_ = nullptr;   // engine running/stopped + frame counter
-    QLabel* status_audio_  = nullptr;   // audio_monitor health
+    QLabel* status_audio_  = nullptr;   // audio_monitor health (tri-state)
     QLabel* status_modcod_ = nullptr;   // live PLS-signaled modcod (post-AMC/VCM)
 
     // Non-modal configuration palettes. Single instance while open
@@ -120,16 +146,29 @@ private:
     QPointer<DeviceDialog>       device_dlg_;
     QPointer<HierarchicalDialog> hier_dlg_;
 
-    /** Operate mode: progressive disclosure. ON hides the engineering
-     *  docks (Tuning, Link Budget, Streams, Info, Alarms, diagnostics)
-     *  and leaves the operating surface: spectrum, constellation, TX,
-     *  RX, meters. Dock layout is saved on entry and restored on exit;
-     *  the mode itself persists across sessions. */
+    /** Operate mode: progressive disclosure. ON hides the three
+     *  engineering docks — "Tuning", "Streams + Scope" and
+     *  "Diagnostics" — and leaves the operating surface: the central
+     *  spectrum and constellation, the "Controls" dock (TX + alarms) and
+     *  the "Status" dock (RX, info, link budget). Link Budget, Info and
+     *  Alarms live inside those two docks and deliberately stay visible.
+     *  The dock arrangement is saved on entry and restored on exit; the
+     *  mode itself persists across sessions. */
     void setOperateMode(bool on);
     bool operate_mode_ = false;
 
     /** First-run welcome card (also Help → Welcome). */
     void showWelcomeTour();
+
+    /** Dock/toolbar arrangement as buildLayout() left it, captured at the
+     *  end of the constructor before any saved state is restored. View →
+     *  Reset Layout restores this. */
+    QByteArray default_dock_state_;
+    /** Dock arrangement as it was when Operate mode was entered, so leaving
+     *  the mode puts the engineering docks back where the user had them
+     *  rather than where they happened to default. Empty while Operate mode
+     *  is off. */
+    QByteArray pre_operate_state_;
 };
 
 } // namespace gw

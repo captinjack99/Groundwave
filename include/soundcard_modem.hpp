@@ -13,9 +13,16 @@
  *
  * RX path:
  *   Real passband audio in (soundcard or loopback buffer)
+ *   → squelch detector tap (raw, pre-AGC, true input dBFS)
  *   → AGC
- *   → I/Q downconvert to complex baseband
+ *   → I/Q downconvert to complex baseband at the CAPTURE rate
+ *   → optional rational resample of the complex baseband to the OFDM rate
  *   → feed to OFDM demodulator
+ *
+ * Rate adaptation always happens on the COMPLEX BASEBAND, never on the real
+ * passband: the mixers then run at the rate their NCO and LPF were designed
+ * for, so the emitted carrier really is at `center_freq` and a receiver that
+ * is not this same object can find it.
  *
  * Thread safety: the miniaudio callbacks run on audio threads. We use
  * lock-free ring buffers for TX/RX data exchange with the main thread.
@@ -74,9 +81,19 @@ private:
 struct ModemConfig {
     uint32_t sample_rate   = 48000;   // Audio sample rate (Hz)
     float    center_freq   = 12000.f; // RF center frequency (Hz)
-    float    signal_bw     = 0.f;     // Signal bandwidth (Hz), 0 = auto from OFDM params
-    size_t   lpf_taps      = 129;     // Downconverter LPF FIR taps (was 65; 129 gives ~30 dB tighter mask)
-    size_t   tx_lpf_taps   = 129;     // TX upconverter LPF taps for spectral-mask compliance; 0 = disable
+    /// Declared signal bandwidth (Hz), 0 = the allocation's occupied
+    /// bandwidth. Used to validate the band against DC and Nyquist; the
+    /// converter filters follow the carriers the allocation really uses.
+    float    signal_bw     = 0.f;
+    /// Converter lowpass lengths. 0 = automatic (planConverterFilters:
+    /// passband just outside the occupied band, length from the cyclic
+    /// prefix budget and the mixing image). Any other value
+    /// forces that length (made odd) with the same passband edge and the
+    /// narrowest transition that length allows; 1 = no filter; lengths
+    /// above converter_filter::kMaxForcedTaps are cut to it. A forced
+    /// length is not bounded against the cyclic prefix.
+    size_t   lpf_taps      = 0;       ///< RX (downconverter) lowpass
+    size_t   tx_lpf_taps   = 0;       ///< TX (upconverter) lowpass
     bool     enable_rs_outer = true;  // Reed-Solomon (16-byte parity) outer code wrapping LDPC info bytes
     bool     loopback      = true;    // Loopback mode (no hardware)
     bool     complex_loopback = false; // Complex baseband loopback (bypass IQ)
@@ -118,6 +135,96 @@ struct ModemConfig {
 };
 
 // =========================================================================
+// Converter filter plan
+// =========================================================================
+
+/// Rules the automatic converter filters are chosen by.
+namespace converter_filter {
+/// Design attenuation, which for a Kaiser design is also the passband
+/// flatness (50 dB = 0.03 dB ripple).
+constexpr float kAttenDb = 50.f;
+/// Combined TX + RX impulse-response span allowed, as a fraction of the
+/// cyclic prefix; the rest of the CP is left for the channel's own delay
+/// spread and for timing wobble.
+constexpr float kCpFraction = 0.5f;
+/// The RX filter is never shortened below the length that removes this much
+/// of the mixing image (power average over the image band), even when that
+/// exceeds the budget above: an image that passes biases the time-domain
+/// timing and CFO estimators and can ruin every carrier (measured -6.5 dB
+/// EVM at FFT 64 with fc 93.75 Hz off the fs/4 point and no filter), while
+/// a flat-passband filter longer than the budget degrades gracefully (worst
+/// case -30.1 dB EVM over FFT 64..1024 x 2.4..19.2 kHz: FFT 64 / 19.2 kHz,
+/// 35 taps each way against an 8-sample CP, FFT window at the sync peak,
+/// AGC locked).
+constexpr float kMinImageRejectionDb = 30.f;
+/// Longest filter the automatic plan will build (CPU bound: at 192 kHz this
+/// is ~98 M multiply-adds per second per direction for I and Q together).
+constexpr size_t kMaxAutoTaps = 255;
+/// Longest length a forced lpf_taps / tx_lpf_taps is honoured up to (the
+/// same bound the config loader applies).
+constexpr size_t kMaxForcedTaps = 1023;
+} // namespace converter_filter
+
+/**
+ * The converter lowpass filters a modem configuration gets, with the numbers
+ * they were derived from — for the engine and the UI to display, and for a
+ * receiver that wants to know the delay the converters add. Frequencies are
+ * one-sided baseband Hz; spans and delays are OFDM-rate samples.
+ */
+struct ConverterFilterPlan {
+    bool  active = false;             ///< false in complex loopback (no mixers)
+    IQFilterDesign tx;                ///< Before the upconverter, at txRate()
+    IQFilterDesign rx;                ///< After the downconverter mixer, at rxRate()
+    float occupied_edge_hz   = 0.f;   ///< Outermost active carrier + one spacing
+    float occupied_bw_hz     = 0.f;   ///< Allocation's occupied bandwidth
+    float declared_bw_hz     = 0.f;   ///< ModemConfig::signal_bw (0 = auto)
+    float tx_image_edge_hz   = 0.f;   ///< Where TX content folds back onto the band
+    float rx_image_edge_hz   = 0.f;   ///< Inner edge of the RX mixing image
+    float rx_image_rejection_db = 0.f;///< RX gain averaged over the image band (<= 0)
+    float cp_samples         = 0.f;   ///< Cyclic prefix length
+    float spread_budget      = 0.f;   ///< Combined span allowed (kCpFraction x CP)
+    float combined_spread    = 0.f;   ///< Actual combined TX + RX span
+    bool  over_budget        = false; ///< combined_spread > spread_budget
+    bool  image_overlaps_band = false;///< Band too close to DC or Nyquist to
+                                      ///< separate the image by filtering
+
+    /// Delay the two linear-phase filters add together (OFDM-rate samples).
+    float groupDelay() const { return 0.5f * combined_spread; }
+    size_t txTaps() const { return tx.length(); }
+    size_t rxTaps() const { return rx.length(); }
+};
+
+/**
+ * Choose the converter filters for a configuration (what SoundcardModem's
+ * constructor installs). Never throws; an invalid centre frequency or
+ * bandwidth yields a plan the constructor then rejects.
+ *
+ * Automatic design, per direction, at the rate that direction's mixer runs:
+ *   - passband edge = outermost active carrier + one subcarrier spacing,
+ *     flat to kAttenDb (Kaiser window);
+ *   - the edge the filter must clear is where the mixing image begins,
+ *     D - passband edge with D = min(2 fc, fs - 2 fc) (the same point is
+ *     where TX content would fold back onto the band after a receiver's
+ *     mixer); Kaiser's length for that transition is `required_taps`;
+ *   - each direction gets half of the kCpFraction x CP span budget and
+ *     spends it on the narrowest transition that length gives at kAttenDb,
+ *     i.e. on rejecting the neighbouring spectrum as close to the band as
+ *     the budget allows. When the budget is shorter than `required_taps`
+ *     the passband stays flat and the transition widens past the image
+ *     edge (a drooping passband measured worse than either);
+ *   - the RX filter is not shortened below kMinImageRejectionDb of image
+ *     rejection, even past the budget, and the TX filter then gets the same
+ *     span as the RX filter rather than less (with the FFT window at the
+ *     sync peak, a matched TX/RX pair measured up to 6 dB better than the
+ *     RX filter alone: FFT 64 / 19.2 kHz, -30.1 vs -23.9 dB EVM).
+ * `over_budget` reports when the image forced the span past the budget.
+ * The spectral mask is otherwise the job of the guard carriers and CP
+ * windowing; a forced lpf_taps / tx_lpf_taps sets the length per direction.
+ */
+ConverterFilterPlan planConverterFilters(const ModemConfig& cfg,
+                                         const OFDMParams& ofdm);
+
+// =========================================================================
 // Soundcard Modem
 // =========================================================================
 
@@ -138,6 +245,19 @@ public:
 
     /** Queue raw real passband samples (already upconverted). */
     size_t transmitRaw(const float* samples, size_t count);
+
+    /** Freeze the AGC gain (call on frame acquisition) or let it track
+     *  again (call on loss of lock). While the gate is closed the squelch
+     *  holds the gain too, so the AGC cannot ride the idle noise floor up. */
+    void agcLock(bool on) { agc_locked_ = on; }
+    bool agcLocked() const { return agc_locked_; }
+
+    /** Set the AGC gain-update granularity, in samples at the CAPTURE rate.
+     *  The constructor already sets this to one OFDM symbol; use this hook
+     *  when the engine wants a different alignment (e.g. after an OFDM
+     *  parameter change). 0 restores the OFDM symbol length. */
+    void setAgcBlockSize(size_t samples);
+    size_t agcBlockSize() const;
 
     /** Signal end-of-transmission (key-off). When the TX power ramp is
      *  enabled, this emits the held trailing samples with a raised-cosine
@@ -164,8 +284,12 @@ public:
      *  In hardware mode this is a no-op. */
     void processLoopback();
 
-    /** In loopback mode: feed TX output to RX with added AWGN.
-     *  @param snr_db  Channel SNR in dB */
+    /** In loopback mode: feed TX output to RX with added AWGN. Each sample
+     *  is noised exactly once: the samples queued since the previous call.
+     *  @param snr_db  Per-sample SNR in dB (mean signal power of those
+     *                 samples over the noise power) — NOT the data-carrier
+     *                 Es/N0, which differs by the occupied-band, pilot and
+     *                 preamble terms. */
     void processLoopbackAWGN(float snr_db, uint32_t seed = 42);
 
     // ----- Status -----
@@ -183,6 +307,16 @@ public:
 
     const ModemConfig& config() const { return cfg_; }
 
+    /** Rates the three stages actually run at (Hz). Equal unless
+     *  `enable_resampler` is on. */
+    uint32_t txRate()   const { return tx_rate_; }
+    uint32_t rxRate()   const { return rx_rate_; }
+    uint32_t ofdmRate() const { return ofdm_rate_; }
+
+    /** The converter filters in use and how they were chosen (lengths,
+     *  edges, image rejection, share of the cyclic prefix). */
+    const ConverterFilterPlan& filterPlan() const { return filter_plan_; }
+
     /** Access TX ring buffer (for hardware audio device to read from) */
     RingBuffer& txRing() { return tx_ring_; }
 
@@ -195,6 +329,16 @@ public:
 private:
     ModemConfig cfg_;
     OFDMParams  ofdm_p_;
+
+    // Rates each stage runs at. Without a resampler all three are
+    // cfg_.sample_rate; with one, the mixers run at the audio rates and the
+    // OFDM modem at ofdm_rate_.
+    uint32_t tx_rate_;
+    uint32_t rx_rate_;
+    uint32_t ofdm_rate_;
+
+    // Declared before the converters: downconv_ is built from it.
+    ConverterFilterPlan filter_plan_;
 
     IQUpconverter   upconv_;
     IQDownconverter downconv_;
@@ -226,6 +370,20 @@ private:
 
     // Complex baseband loopback buffer (bypasses IQ conversion)
     ComplexBuf complex_loopback_buf_;
+    // Samples at the END of complex_loopback_buf_ / loopback_ring_ that
+    // processLoopbackAWGN has not noised yet (so a later call never
+    // re-noises a sample still waiting for receive()).
+    size_t     complex_unnoised_  = 0;
+    size_t     passband_unnoised_ = 0;
+
+    // Scratch buffers reused across calls so the RX/TX paths do not
+    // allocate per buffer.
+    std::vector<float> squelch_detect_;
+    ComplexBuf         resample_scratch_;
+
+    // Engine-requested AGC freeze (acquisition lock). Independent of the
+    // squelch hold, which is derived per buffer.
+    bool agc_locked_ = false;
 };
 
 } // namespace gw

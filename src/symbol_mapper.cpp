@@ -11,9 +11,9 @@
 #include "simd_helpers.hpp"
 #include <cmath>
 #include <algorithm>
-#include <functional>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace gw {
@@ -24,70 +24,83 @@ namespace gw {
 
 namespace {
 
-// Population count (Hamming weight) of a small integer.
-inline int popcount_u(size_t v) {
-    int c = 0;
-    while (v) { c += static_cast<int>(v & 1u); v >>= 1; }
-    return c;
+// Build a per-dimension ANTI-GRAY label permutation: level k carries the
+// bits_dim-bit label returned at index k.
+//
+// Goal: assign one label to each of the G = 2^bits_dim equispaced levels so
+// that Euclidean-adjacent levels (k, k+1) carry labels of LARGE Hamming
+// distance. This is the per-dimension half of an anti-Gray square-QAM
+// labeling; because square QAM is separable, doing it independently on I and
+// Q yields a 2D map whose nearest neighbours differ in many bits.
+//
+// Construction (closed form, O(G)). Take the (bits_dim-1)-bit binary
+// reflected Gray sequence g_0 .. g_{G/2-1} and emit, for each i:
+//
+//     level 2i      ->  0 || g_i
+//     level 2i + 1  ->  1 || ~g_i          (complement over bits_dim-1 bits)
+//
+// Successive levels then always flip the MSB plus either every low bit
+// (2i -> 2i+1: distance bits_dim) or every low bit except the single one the
+// Gray step changed (2i+1 -> 2i+2: distance bits_dim-1). The map is a
+// bijection and its total adjacent Hamming distance
+//   sum_k popcount(label[k] ^ label[k+1])
+// is 1, 5, 18, 53 for bits_dim = 1, 2, 3, 4 - the exact optimum of that
+// objective, verified against an exhaustive permutation search. For
+// bits_dim = 1..3 it reproduces the optimal sequence itself; at bits_dim = 4
+// it is a different sequence of the same optimal cost.
+//
+// This replaces an exhaustive branch-and-bound over all (G-1)! orderings
+// whose only bound assumed every remaining adjacency scored the maximum
+// bits_dim and therefore almost never pruned: bits_dim = 4 took 0.2 s and
+// 17.3M nodes, bits_dim = 5 (QAM-1024) was still far from optimal after
+// 2e10 nodes, and bits_dim = 6 (QAM-4096) never terminated at all, so the
+// constructor hung indefinitely on those two modulations.
+std::vector<size_t> antiGrayLevels(size_t bits_dim) {
+    const size_t G = static_cast<size_t>(1) << bits_dim;
+    std::vector<size_t> label(G, 0);
+    if (bits_dim == 0) return label;
+
+    const size_t half = G >> 1;      // 2^(bits_dim-1)
+    const size_t mask = half - 1;    // the low bits_dim-1 bits
+    for (size_t i = 0; i < half; ++i) {
+        const size_t g = i ^ (i >> 1);              // Gray code of i
+        label[2 * i]     = g;                       // MSB 0, Gray low bits
+        label[2 * i + 1] = half | ((~g) & mask);    // MSB 1, low bits inverted
+    }
+    return label;
 }
 
-// Build a per-dimension ANTI-GRAY label permutation: label2level[g] = level.
-//
-// Goal: assign one bits_dim-bit label to each of the G = 2^bits_dim equispaced
-// levels so that Euclidean-adjacent levels (k, k+1) carry labels of LARGE
-// Hamming distance. This is the per-dimension half of an anti-Gray square-QAM
-// labeling; because square QAM is separable, doing it independently on I and Q
-// yields a 2D map whose nearest neighbors differ in many bits.
-//
-// Construction (deterministic, optimal for the small G used here): exact
-// branch-and-bound that maximizes the total adjacent Hamming distance
-// Sum_{k} popcount(label[k] XOR label[k+1]). For G <= 16 (square QAM up to
-// 256) this is tiny. label[0] is pinned to 0 to break the global-symmetry
-// degeneracy and keep the result reproducible. The optimum places nearest
-// neighbors at Hamming distance ~bits_dim, the hallmark of anti-Gray.
-std::vector<size_t> buildAntiGrayLevels(size_t bits_dim) {
-    const size_t G = static_cast<size_t>(1) << bits_dim;
+// Resolve the per-symbol noise variance for symbol s under the vector
+// overloads' contract: exactly one entry per symbol, or a single entry
+// broadcast to every symbol.
+inline float noiseVarAt(const std::vector<float>& noise_var, size_t s) {
+    return (noise_var.size() == 1) ? noise_var[0] : noise_var[s];
+}
 
-    // Precompute pairwise Hamming distances between candidate labels.
-    std::vector<std::vector<int>> hd(G, std::vector<int>(G, 0));
-    for (size_t a = 0; a < G; ++a)
-        for (size_t b = 0; b < G; ++b)
-            hd[a][b] = popcount_u(a ^ b);
-
-    std::vector<size_t> label(G);        // label[level]
-    std::vector<char>   used(G, 0);
-    std::vector<size_t> best(G);
-    int best_cost = -1;
-
-    // Upper bound on the extra cost achievable from the remaining levels: each
-    // future adjacency contributes at most bits_dim. Used to prune.
-    std::function<void(size_t, int)> dfs = [&](size_t pos, int cost) {
-        if (pos == G) {
-            if (cost > best_cost) { best_cost = cost; best = label; }
-            return;
-        }
-        int remaining_edges = static_cast<int>(G - pos);   // edges still to add
-        if (cost + remaining_edges * static_cast<int>(bits_dim) <= best_cost)
-            return;                                          // cannot beat best
-        for (size_t g = 0; g < G; ++g) {
-            if (used[g]) continue;
-            int add = (pos == 0) ? 0 : hd[label[pos - 1]][g];
-            used[g] = 1;
-            label[pos] = g;
-            dfs(pos + 1, cost + add);
-            used[g] = 0;
-        }
-    };
-    // Pin label[0] = 0 to remove the trivial relabeling symmetry.
-    used[0] = 1; label[0] = 0;
-    dfs(1, 0);
-
-    return best;   // best[level] = label
+// Enforce that contract. A short vector used to be padded with a fabricated
+// 1e-3 (about 30 dB SNR for a unit-power constellation), which silently
+// demapped every trailing symbol as maximally confident - worse than an
+// erasure, because it pulls the decoder towards a wrong codeword with no
+// exception, log or statistic. Fail loud instead.
+void requireNoiseVarSize(const std::vector<float>& noise_var, size_t n_sym,
+                         const char* fn) {
+    if (noise_var.size() == n_sym || noise_var.size() == 1) return;
+    throw std::invalid_argument(
+        std::string("SymbolMapper::") + fn + ": noise_var.size()=" +
+        std::to_string(noise_var.size()) + " must equal symbols.size()=" +
+        std::to_string(n_sym) + " or 1 (broadcast)");
 }
 
 } // anonymous namespace
 
 void SymbolMapper::buildDimLabeling(size_t bits_dim) {
+    // The per-dimension grid is 2^bits_dim; the widest square QAM this mapper
+    // supports (4096) needs bits_dim = 6. Bound the shift explicitly so a
+    // future caller cannot reach undefined behaviour through it.
+    if (bits_dim == 0 || bits_dim > 8) {
+        throw std::invalid_argument(
+            "SymbolMapper: per-dimension bit count out of range (1..8)");
+    }
     const size_t G = static_cast<size_t>(1) << bits_dim;
     label2level_.assign(G, 0);
     level2label_.assign(G, 0);
@@ -101,8 +114,9 @@ void SymbolMapper::buildDimLabeling(size_t bits_dim) {
             label2level_[g] = k;
         }
     } else {
-        // AntiGray: level k carries label best[k] from the optimizer above.
-        std::vector<size_t> lvl2lab = buildAntiGrayLevels(bits_dim);
+        // AntiGray: level k carries the label from the closed-form
+        // construction above.
+        std::vector<size_t> lvl2lab = antiGrayLevels(bits_dim);
         for (size_t k = 0; k < G; ++k) {
             size_t g = lvl2lab[k];
             level2label_[k] = g;
@@ -138,6 +152,9 @@ SymbolMapper::SymbolMapper(Modulation mod, Labeling labeling)
 
     // Build piecewise-linear LLR tables for square QAM
     initPWLTables();
+
+    // Pack the constellation for the SIMD exact demapper (per instance).
+    packConstellation();
 }
 
 // =========================================================================
@@ -207,22 +224,49 @@ void SymbolMapper::initSquareQAM(size_t order) {
     }
 }
 
+void SymbolMapper::packConstellation() {
+    const size_t M = const_.size();
+    // Separate real and imaginary arrays for simd::distSquared, which handles
+    // any length (whole 8-wide lanes, then a scalar tail).
+    pack_i_.assign(M, 0.f);
+    pack_q_.assign(M, 0.f);
+    for (size_t i = 0; i < M; ++i) {
+        pack_i_[i] = const_[i].real();
+        pack_q_[i] = const_[i].imag();
+    }
+}
+
 // =========================================================================
 // Mapping
 // =========================================================================
 
 void SymbolMapper::mapBytes(const uint8_t* bytes, size_t num_bits,
                             ComplexBuf& symbols) const {
-    size_t num_sym = num_bits / bps_;
+    // ceil, not floor: every one of the num_bits bits is transmitted. When
+    // num_bits is not a multiple of bits-per-symbol the last symbol carries
+    // the remaining bits in its most significant positions and zeros below
+    // them. Mapping floor(num_bits / bps) symbols silently dropped the last
+    // 1..bps-1 bits of every codeword whose length is not a multiple of the
+    // constellation order (16-QAM at n = 2250 and 2430, 256-QAM at 2250, 2430
+    // and 2700, ...): the receiver then demapped an empty carrier for them,
+    // and at 256-QAM 8/9 and 9/10 the decoder never converged even on a
+    // noiseless channel because the lost bits were parity. It also made the
+    // transmitted symbol count disagree with the ceil(n / bits-per-OFDM-symbol)
+    // every receiver slices. Receivers need no change: they keep the first n
+    // LLRs and ignore the pad.
+    const size_t num_sym = (num_bits + bps_ - 1) / bps_;
     symbols.resize(num_sym);
 
     size_t bit_idx = 0;
     for (size_t s = 0; s < num_sym; ++s) {
         uint16_t val = 0;
         for (size_t b = 0; b < bps_; ++b) {
-            size_t byte_i = bit_idx / 8;
-            size_t bit_pos = 7 - (bit_idx % 8); // MSB first
-            uint8_t bit = (bytes[byte_i] >> bit_pos) & 1;
+            uint8_t bit = 0;
+            if (bit_idx < num_bits) {                // pad bits are zero and
+                const size_t byte_i  = bit_idx / 8;  // never read past the input
+                const size_t bit_pos = 7 - (bit_idx % 8); // MSB first
+                bit = static_cast<uint8_t>((bytes[byte_i] >> bit_pos) & 1);
+            }
             val = static_cast<uint16_t>((val << 1) | bit);
             ++bit_idx;
         }
@@ -308,37 +352,19 @@ void SymbolMapper::demapSoft(ComplexSample sym, float noise_var,
     // divided by σ². Positive LLR → bit=0 more likely (LDPC convention).
     const size_t M = const_.size();
 
-    // Pack constellation into separate I/Q arrays for SIMD-friendly access.
-    static thread_local std::vector<float> s_i_cache;
-    static thread_local std::vector<float> s_q_cache;
-    static thread_local size_t cached_M = 0;
-    static thread_local const SymbolMapper* cache_owner = nullptr;
-    if (cache_owner != this || cached_M != M) {
-        s_i_cache.resize(M + 8);
-        s_q_cache.resize(M + 8);
-        for (size_t i = 0; i < M; ++i) {
-            s_i_cache[i] = const_[i].real();
-            s_q_cache[i] = const_[i].imag();
-        }
-        // Pad with safe values so the SIMD load past M is harmless
-        for (size_t i = M; i < M + 8; ++i) {
-            s_i_cache[i] = 1e9f;
-            s_q_cache[i] = 1e9f;
-        }
-        cached_M = M;
-        cache_owner = this;
-    }
+    // The packed I/Q arrays are per-instance members built in the
+    // constructor. They used to be a thread_local cache validated against the
+    // `this` pointer, which is recyclable: a mapper allocated at a freed
+    // mapper's address (the make_unique-on-reconfigure pattern the OFDM and
+    // engine paths use) was served the previous mapper's constellation, so a
+    // labeling change at the same order returned the wrong LLRs.
 
-    // First pass: compute all M squared distances using SIMD chunks of 8.
+    // First pass: all M squared distances (AVX2 when the CPU has it, chosen
+    // at run time; see simd_helpers.hpp).
     static thread_local std::vector<float> d_buf;
     d_buf.resize(M);
-    float dout[8];
-    for (size_t i = 0; i < M; i += 8) {
-        simd::distSquared8(sym.real(), sym.imag(),
-                            &s_i_cache[i], &s_q_cache[i], dout);
-        size_t lim = std::min<size_t>(8, M - i);
-        for (size_t k = 0; k < lim; ++k) d_buf[i + k] = dout[k];
-    }
+    simd::distSquared(sym.real(), sym.imag(), pack_i_.data(), pack_q_.data(),
+                      d_buf.data(), M);
 
     // Second pass: per-bit min over indices that have that bit value.
     for (size_t b = 0; b < bps_; ++b) {
@@ -368,11 +394,11 @@ void SymbolMapper::demapSoft(const ComplexBuf& symbols, float noise_var,
 void SymbolMapper::demapSoft(const ComplexBuf& symbols,
                              const std::vector<float>& noise_var,
                              std::vector<float>& llrs) const {
+    requireNoiseVarSize(noise_var, symbols.size(), "demapSoft");
     llrs.resize(symbols.size() * bps_);
     std::vector<float> tmp;
     for (size_t s = 0; s < symbols.size(); ++s) {
-        float nv = (s < noise_var.size()) ? noise_var[s] : 1e-3f;
-        demapSoft(symbols[s], nv, tmp);
+        demapSoft(symbols[s], noiseVarAt(noise_var, s), tmp);
         for (size_t b = 0; b < bps_; ++b) {
             llrs[s * bps_ + b] = tmp[b];
         }
@@ -595,11 +621,11 @@ void SymbolMapper::demapSoftPWL(const ComplexBuf& symbols, float noise_var,
 void SymbolMapper::demapSoftPWL(const ComplexBuf& symbols,
                                 const std::vector<float>& noise_var,
                                 std::vector<float>& llrs) const {
+    requireNoiseVarSize(noise_var, symbols.size(), "demapSoftPWL");
     llrs.resize(symbols.size() * bps_);
     std::vector<float> tmp;
     for (size_t s = 0; s < symbols.size(); ++s) {
-        float nv = (s < noise_var.size()) ? noise_var[s] : 1e-3f;
-        demapSoftPWL(symbols[s], nv, tmp);
+        demapSoftPWL(symbols[s], noiseVarAt(noise_var, s), tmp);
         for (size_t b = 0; b < bps_; ++b) {
             llrs[s * bps_ + b] = tmp[b];
         }

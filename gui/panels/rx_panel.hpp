@@ -21,6 +21,10 @@ public slots:
 private:
     void buildUi();
     void applyStatusColor(QLabel* lbl, float value, float good, float warn);
+    /** Set the "status" dynamic property (good / warn / error) that the
+     *  stylesheet colours by, keeping the label's own id and so its size
+     *  and font. Repolishes only when the state changes. */
+    void setStatus(QLabel* lbl, const char* status);
     QLabel* makeBigValue(const QString& text);
     QLabel* makeFieldRow(QWidget* parent, QLayout* layout,
                          const QString& label, QLabel** value_out);

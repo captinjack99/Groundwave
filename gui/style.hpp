@@ -68,9 +68,72 @@ inline QColor statusColor(float snr_db, float threshold) {
     return C_ERROR;
 }
 
+// =========================================================================
+// Runtime theme
+//
+// The Qt stylesheet covers every widget Qt paints for us, but nine widgets
+// draw their own instrument faces with QPainter/GL and cannot see a
+// stylesheet. They ask these accessors for their surface, grid and neutral
+// text colours instead of using the dark constants directly, so the light
+// theme reaches them too. Signal colours (C_SIGNAL / C_OK / C_WARNING /
+// C_ERROR / C_PILOT) are deliberately theme-independent: they carry meaning
+// and read correctly on both grounds.
+//
+// GUI thread only. MainWindow's View -> Light Theme handler calls
+// setTheme() and then repaints every widget.
+// =========================================================================
+
 enum class Theme { Dark, Light };
 
-/** Light-theme stylesheet (overrides on top of the dark base). */
+inline Theme& themeRef() {
+    static Theme t = Theme::Dark;
+    return t;
+}
+inline Theme theme()          { return themeRef(); }
+inline void  setTheme(Theme t) { themeRef() = t; }
+inline bool  isLight()        { return themeRef() == Theme::Light; }
+
+/** Pick between a dark-theme and a light-theme colour. */
+inline QColor themed(const QColor& dark, const QColor& light) {
+    return isLight() ? light : dark;
+}
+
+// --- Painted-instrument tokens (use these inside paintEvent) ---
+/// Widget ground behind an instrument face.
+inline QColor plotBg()      { return themed(BG_BASE,   QColor(0xF5, 0xF5, 0xF7)); }
+/// The plot well itself — one step darker (light: one step lighter) than the ground.
+inline QColor plotWell()    { return themed(QColor(10, 10, 14), QColor(0xFF, 0xFF, 0xFF)); }
+/// Raised chrome (readout boxes, insets).
+inline QColor plotRaised()  { return themed(BG_RAISED, QColor(0xEC, 0xEC, 0xEE)); }
+inline QColor plotGrid()    { return themed(SPEC_GRID, QColor(0, 0, 0, 40)); }
+inline QColor plotBorder()  { return themed(BORDER_DIM, QColor(0xD8, 0xD8, 0xDC)); }
+inline QColor plotText()    { return themed(TEXT_PRIMARY,   QColor(0x1C, 0x1C, 0x1E)); }
+inline QColor plotTextDim() { return themed(TEXT_SECONDARY, QColor(0x6E, 0x6E, 0x73)); }
+inline QColor plotTextFaint(){return themed(TEXT_TERTIARY,  QColor(0x9A, 0x9A, 0xA0)); }
+// --- Semantic text colours for inline (per-widget) stylesheets ---
+// A widget's own stylesheet outranks the application sheet, so labels that
+// set their colour with setStyleSheet() cannot be reached by the light
+// override block and must ask for the colour instead.
+inline QColor textOk()    { return themed(C_OK,          QColor(0x1B, 0x7F, 0x35)); }
+inline QColor textWarn()  { return themed(C_WARNING,     QColor(0x9A, 0x61, 0x00)); }
+inline QColor textError() { return themed(C_ERROR,       QColor(0xC4, 0x1E, 0x12)); }
+inline QColor textMain()  { return themed(TEXT_PRIMARY,  QColor(0x1C, 0x1C, 0x1E)); }
+inline QColor textDim()   { return themed(TEXT_SECONDARY, QColor(0x6E, 0x6E, 0x73)); }
+inline QColor textFaint() { return themed(TEXT_TERTIARY,  QColor(0x8E, 0x8E, 0x93)); }
+
+/// Background for a floating readout box drawn over the plot.
+inline QColor plotTipBg(int alpha) {
+    QColor c = themed(QColor(20, 22, 28), QColor(0xFF, 0xFF, 0xFF));
+    c.setAlpha(alpha);
+    return c;
+}
+
+/** Light-theme stylesheet (overrides on top of the dark base).
+ *
+ *  Appended to buildStyleSheet(), so it must override every DARK rule that
+ *  would otherwise survive by specificity — in particular the id selectors
+ *  (#bigValue, #sectionTitle, #status*), which outrank the plain QLabel
+ *  rule no matter which sheet they came from. */
 inline QString buildLightStyleSheet() {
     return R"(
 /* ===== Light theme overrides ===== */
@@ -97,8 +160,38 @@ QPushButton:hover       { background: #ECECEE; }
 QPushButton:pressed     { background: #D8D8DC; }
 QPushButton[active="true"] { background: #007AFF; color: #FFFFFF; }
 QLabel                  { background: transparent; color: #1C1C1E; }
-QLabel#sectionLabel     { color: #6E6E73; font-size: 11px; padding: 4px 0; }
+QLabel#sectionLabel     { color: #6E6E73; font-size: 10px; font-weight: 600; letter-spacing: 0.10em; padding: 6px 0 3px 0; }
+QLabel#sectionTitle     { color: #6E6E73; font-size: 10px; font-weight: 600; letter-spacing: 0.10em; padding: 6px 0 3px 0; }
 QLabel#valueLabel       { color: #1C1C1E; }
+/* The dark sheet gives #bigValue an explicit near-white; without this it
+   would render #F2F2F7 on #FFFFFF. Size/family are repeated because an id
+   rule replaces, not merges with, the one it overrides. */
+QLabel#bigValue {
+    color: #1C1C1E;
+    font-size: 22px;
+    font-family: "SF Mono", "Menlo", "DejaVu Sans Mono", monospace;
+    font-weight: 300;
+}
+/* Status colours darkened for contrast against a white ground — the dark
+   sheet's #30D158 / #FF9F0A sit at ~1.8:1 on #F5F5F7. */
+QLabel#statusGood  { color: #1B7F35; }
+QLabel#statusWarn  { color: #9A6100; }
+QLabel#statusError { color: #C41E12; }
+QLabel#statusMuted { color: #6E6E73; }
+QLabel#readoutLabel { color: #3A3A3C; }
+QLabel#bigValue[status="good"],  QLabel#valueLabel[status="good"],  QLabel#readoutLabel[status="good"]  { color: #1B7F35; }
+QLabel#bigValue[status="warn"],  QLabel#valueLabel[status="warn"],  QLabel#readoutLabel[status="warn"]  { color: #9A6100; }
+QLabel#bigValue[status="error"], QLabel#valueLabel[status="error"], QLabel#readoutLabel[status="error"] { color: #C41E12; }
+/* Spin buttons: the dark sheet paints them #22222C with light arrows,
+   which read as black blocks on a white field. */
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { background: #ECECEE; }
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover { background: #D8D8DC; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { border-bottom: 5px solid #3A3A3C; }
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { border-top: 5px solid #3A3A3C; }
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled { border-bottom: 5px solid #C7C7CC; }
+QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled { border-top: 5px solid #C7C7CC; }
 QComboBox, QSpinBox, QDoubleSpinBox {
     background: #FFFFFF; color: #1C1C1E;
     border: 1px solid #D8D8DC; border-radius: 4px; padding: 2px 6px;
@@ -111,9 +204,32 @@ QCheckBox::indicator { background: #FFFFFF; border: 1px solid #D8D8DC; }
 QCheckBox::indicator:checked { background: #007AFF; }
 QProgressBar { background: #ECECEE; color: #1C1C1E; border: 1px solid #D8D8DC; border-radius: 3px; text-align: center; }
 QProgressBar::chunk { background: #007AFF; }
-QTableWidget { background: #FFFFFF; alternate-background-color: #F5F5F7; gridline-color: #D8D8DC; }
+QTableWidget, QListWidget, QTreeWidget {
+    background: #FFFFFF; color: #1C1C1E;
+    alternate-background-color: #F5F5F7;
+    border: 1px solid #D8D8DC; border-radius: 8px;
+    gridline-color: #D8D8DC;
+}
+QTableWidget::item:selected, QListWidget::item:selected, QTreeWidget::item:selected {
+    background: #007AFF22; color: #1C1C1E;
+}
+QTableWidget::item:hover, QListWidget::item:hover, QTreeWidget::item:hover {
+    background: #ECECEE;
+}
 QHeaderView::section { background: #ECECEE; color: #1C1C1E; padding: 4px; border: none; border-right: 1px solid #D8D8DC; }
 QToolTip { background: #FFFFFF; color: #1C1C1E; border: 1px solid #D8D8DC; }
+QDialog { background: #F5F5F7; border: 1px solid #D8D8DC; }
+QTabWidget::pane { background: #FFFFFF; border: 1px solid #D8D8DC; }
+QTabBar::tab { background: transparent; color: #6E6E73; border-bottom: 2px solid transparent; }
+QTabBar::tab:selected { color: #1C1C1E; border-bottom: 2px solid #007AFF; }
+QTabBar::tab:hover:!selected { color: #1C1C1E; border-bottom: 2px solid #C7C7CC; }
+QTabBar::tab[role="dock"] { background: #ECECEE; }
+QSplitter::handle { background: #D8D8DC; }
+QSplitter::handle:hover { background: #007AFF60; }
+QStatusBar QLabel { color: #1C1C1E; }
+QScrollBar:vertical, QScrollBar:horizontal { background: #ECECEE; }
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background: #C7C7CC; border-radius: 4px; }
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover { background: #AEAEB2; }
 )";
 }
 
@@ -498,6 +614,14 @@ QLabel#statusGood  { color: #30D158; }
 QLabel#statusWarn  { color: #FF9F0A; }
 QLabel#statusError { color: #FF453A; }
 QLabel#statusMuted { color: #8E8E93; }
+/* Status colour on a readout that keeps its own id (and with it its size
+   and font): set the dynamic property "status" to good / warn / error.
+   The id must appear in the selector or #bigValue / #valueLabel would
+   outrank it. */
+QLabel#readoutLabel { color: #C7C7CC; }
+QLabel#bigValue[status="good"],  QLabel#valueLabel[status="good"],  QLabel#readoutLabel[status="good"]  { color: #30D158; }
+QLabel#bigValue[status="warn"],  QLabel#valueLabel[status="warn"],  QLabel#readoutLabel[status="warn"]  { color: #FF9F0A; }
+QLabel#bigValue[status="error"], QLabel#valueLabel[status="error"], QLabel#readoutLabel[status="error"] { color: #FF453A; }
 
 /* ===== Group Box ===== */
 QGroupBox {

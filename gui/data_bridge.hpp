@@ -16,6 +16,7 @@
 #include <array>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace gw {
@@ -33,9 +34,14 @@ public:
     AppState& state() { return state_; }
     const AppState& state() const { return state_; }
 
-    // Feed audio samples into the spectrum analyzer (call from audio thread)
+    /** Feed REAL PASSBAND samples into the spectrum analyzer (audio thread).
+     *  The analyzer is configured for real input and renders a one-sided
+     *  0..fs/2 spectrum, which is the convention SpectrumWidget's frequency
+     *  axis, centre-frequency markers and mask overlay are all drawn on, so
+     *  the engine must upconvert its complex baseband before pushing it here.
+     *  Pushing Re{baseband} instead folds every negative-frequency subcarrier
+     *  onto its positive twin and halves the apparent occupied bandwidth. */
     void pushSpectrumSamples(const float* samples, size_t count);
-    void pushSpectrumComplex(const ComplexSample* samples, size_t count);
 
     // Feed raw audio for the time-domain scope (audio thread → GUI)
     void pushScopeSamples(const float* samples, size_t count);
@@ -68,10 +74,29 @@ private slots:
     void onTimer();
 
 private:
+    /// Rebuild the analyzer when the configured sample rate has moved. The
+    /// frequency axis it writes into SpectrumData comes from the rate it was
+    /// constructed with, so a rate change (preset, TX panel) otherwise left
+    /// every trace labelled with the previous rate's frequencies. GUI thread.
+    void syncAnalyzerRate();
+
     AppState&        state_;
-    SpectrumAnalyzer analyzer_;
+    /// Held by pointer so syncAnalyzerRate() can replace it; analyzer_mtx_
+    /// serialises that replacement against the engine thread's pushes.
+    std::unique_ptr<SpectrumAnalyzer> analyzer_;
+    float            analyzer_rate_ = 0.f;
+    mutable std::mutex analyzer_mtx_;
     QTimer*          timer_;
     int              tick_ = 0;
+
+    // Preset-identity watch. `presetsChanged` had one subscriber and no
+    // emitter, so File -> New Config (which applies slot 1 without touching
+    // the status bar) and a rename or re-save of the active slot left the
+    // status bar showing the previous preset name indefinitely. The bridge
+    // already polls AppState at 30 Hz, so it detects the change itself
+    // rather than depending on every mutation site remembering to signal.
+    int              last_preset_slot_ = -2;   ///< -2 = nothing sampled yet
+    std::string      last_preset_name_;
 
     // Scope sample staging (audio thread fills, GUI tick drains)
     std::vector<float> scope_pending_;

@@ -9,7 +9,9 @@
  *  - Configurable FFT size (independent of OFDM FFT)
  *  - Hann window function (sidelobe suppression)
  *  - Exponential averaging for smooth display (leak coefficient)
- *  - Peak hold with configurable decay
+ *  - True dBFS scaling (window coherent gain plus the one-sided factor for
+ *    real input), so a full-scale sine reads 0 dBFS
+ *  - fftshift and a centred -fs/2..+fs/2 axis for complex input
  *  - Waterfall ring buffer management
  *  - Thread-safe: DSP thread pushes, GUI thread pulls
  */
@@ -83,8 +85,9 @@ private:
     std::vector<float>  window_;       ///< Hann window coefficients
     ComplexBuf          fft_in_;
     ComplexBuf          fft_out_;
-    std::vector<float>  power_avg_;    ///< Averaged power spectrum (linear)
-    std::vector<float>  peak_hold_;    ///< Peak hold (dB)
+    std::vector<float>  power_avg_;     ///< Averaged power spectrum (linear)
+    std::vector<float>  noise_scratch_; ///< Scratch for the noise percentile
+    double              window_sum_ = 1.0; ///< Sum of window coefficients
 
     mutable std::mutex  mtx_;
     bool                has_new_data_ = false;

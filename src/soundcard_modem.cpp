@@ -13,6 +13,8 @@
 #include <stdexcept>
 #include <cstdio>
 #include <utility>
+#include <cstdint>
+#include <cstdlib>
 
 namespace gw {
 
@@ -92,57 +94,218 @@ void RingBuffer::clear() {
 // SoundcardModem
 // =========================================================================
 
+namespace {
+
+// The three rates the modem juggles. Without `enable_resampler` they are
+// all cfg.sample_rate, which is why every existing caller is unaffected.
+uint32_t txRateOf(const ModemConfig& c) {
+    if (!c.enable_resampler) return c.sample_rate;
+    return c.tx_sample_rate ? c.tx_sample_rate : c.sample_rate;
+}
+uint32_t rxRateOf(const ModemConfig& c) {
+    if (!c.enable_resampler) return c.sample_rate;
+    return c.rx_sample_rate ? c.rx_sample_rate : c.sample_rate;
+}
+uint32_t ofdmRateOf(const ModemConfig& c, const OFDMParams& p) {
+    if (!c.enable_resampler) return c.sample_rate;
+    uint32_t r = c.ofdm_sample_rate ? c.ofdm_sample_rate : p.sample_rate;
+    return r ? r : c.sample_rate;
+}
+
+// Largest odd tap count whose span (taps - 1) fits in `span` samples.
+size_t oddTapsForSpan(double span) {
+    if (!(span >= 2.0)) return 1;
+    size_t n = static_cast<size_t>(std::floor(span)) + 1;
+    if (n % 2 == 0) --n;
+    return n;
+}
+
+// Inner edge of the mixing image for a mixer at `fc` running at `fs`: the
+// image of the band sits at D = min(2 fc, fs - 2 fc) from DC and reaches
+// down to D - edge.
+float imageEdge(double fs, double fc, double edge) {
+    const double D = std::min(2.0 * fc, fs - 2.0 * fc);
+    return static_cast<float>(D - edge);
+}
+
+} // anonymous
+
+ConverterFilterPlan planConverterFilters(const ModemConfig& cfg,
+                                         const OFDMParams& ofdm) {
+    using namespace converter_filter;
+    ConverterFilterPlan plan;
+    plan.declared_bw_hz = cfg.signal_bw;
+    plan.occupied_bw_hz = static_cast<float>(ofdm.occupiedBandwidthHz());
+    plan.active = !cfg.complex_loopback;
+
+    const double tx_rate   = static_cast<double>(txRateOf(cfg));
+    const double rx_rate   = static_cast<double>(rxRateOf(cfg));
+    const double ofdm_rate = static_cast<double>(ofdmRateOf(cfg, ofdm));
+    if (!plan.active || ofdm.fft_size == 0 || !(ofdm_rate > 0.0) ||
+        !(tx_rate > 0.0) || !(rx_rate > 0.0))
+        return plan;
+
+    // Passband edge: the outermost active carrier's main lobe. Carrier
+    // spacing follows the rate the OFDM modem really runs at.
+    const double spacing = ofdm_rate / static_cast<double>(ofdm.fft_size);
+    int k_max = 0;
+    for (const CarrierRun& r : activeCarrierRuns(ofdm)) {
+        if (r.count == 0) continue;
+        const int lo = r.first_freq;
+        const int hi = r.first_freq + static_cast<int>(r.count) - 1;
+        k_max = std::max({k_max, std::abs(lo), std::abs(hi)});
+    }
+    const double edge = static_cast<double>(k_max + 1) * spacing;
+    plan.occupied_edge_hz = static_cast<float>(edge);
+
+    const double fc = static_cast<double>(cfg.center_freq);
+    plan.tx_image_edge_hz = imageEdge(tx_rate, fc, edge);
+    plan.rx_image_edge_hz = imageEdge(rx_rate, fc, edge);
+    const bool rx_overlap = static_cast<double>(plan.rx_image_edge_hz) <= edge;
+    plan.image_overlaps_band =
+        rx_overlap || static_cast<double>(plan.tx_image_edge_hz) <= edge;
+
+    plan.cp_samples    = static_cast<float>(ofdm.cpLength());
+    plan.spread_budget = kCpFraction * plan.cp_samples;
+    const double budget = static_cast<double>(plan.spread_budget);
+    const float  pass   = static_cast<float>(edge);
+
+    // ---- RX: rejects the image, so it is sized first -------------------
+    // Half the budget, but never less than the image floor.
+    const double rx_per_ofdm = rx_rate / ofdm_rate;   // rx samples per OFDM sample
+    const double D_rx = std::min(2.0 * fc, rx_rate - 2.0 * fc);
+    auto imageRejection = [&](const IQFilterDesign& d) {
+        return iqFilterMeanGainDb(d, static_cast<float>(D_rx - edge),
+                                  static_cast<float>(D_rx + edge));
+    };
+    // An automatic filter of length n: passband flat to the edge, the
+    // narrowest transition n taps give at kAttenDb (so the length a
+    // direction is allowed buys rejection of the neighbouring spectrum),
+    // reported against the image edge it has to clear.
+    auto autoDesign = [&](double rate, float image_edge, size_t n) {
+        IQFilterDesign d = designIQLowpass(rate, pass, image_edge, kAttenDb,
+                                           0, n);
+        const size_t need = iqLowpassLength(
+            rate, static_cast<double>(image_edge) - edge, kAttenDb);
+        d.forced_length  = false;
+        d.required_taps  = need;
+        d.length_limited = (need == 0 || n < need);
+        return d;
+    };
+
+    if (cfg.lpf_taps > 0) {
+        plan.rx = designIQLowpass(rx_rate, pass, plan.rx_image_edge_hz,
+                                  kAttenDb, 0,
+                                  std::min(cfg.lpf_taps, kMaxForcedTaps));
+    } else {
+        const size_t cap = std::min(oddTapsForSpan(0.5 * budget * rx_per_ofdm),
+                                    kMaxAutoTaps);
+        auto rxDesign = [&](size_t n) {
+            return autoDesign(rx_rate, plan.rx_image_edge_hz, n);
+        };
+        auto rejects = [&](const IQFilterDesign& d) {
+            return imageRejection(d) <= -kMinImageRejectionDb;
+        };
+        plan.rx = rxDesign(cap);
+        if (!rx_overlap && !rejects(plan.rx) && cap < kMaxAutoTaps) {
+            // Lengthen past the budget only as far as the image demands:
+            // the shortest odd length in (cap, hi] that meets the floor
+            // (rejection grows with length, so bisect). A length that
+            // reaches kAttenDb at the image edge always meets it.
+            size_t lo = cap;
+            size_t hi = plan.rx.required_taps;
+            if (hi == 0 || hi > kMaxAutoTaps) hi = kMaxAutoTaps;
+            hi = std::max(hi, cap + 2) | 1u;
+            IQFilterDesign best = rxDesign(hi);
+            if (rejects(best)) {
+                while (hi - lo > 2) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (mid % 2 == 0) ++mid;
+                    if (mid >= hi) break;
+                    IQFilterDesign d = rxDesign(mid);
+                    if (rejects(d)) { hi = mid; best = std::move(d); }
+                    else            { lo = mid; }
+                }
+            }
+            plan.rx = std::move(best);
+        }
+    }
+    plan.rx_image_rejection_db = imageRejection(plan.rx);
+    const double rx_span = static_cast<double>(plan.rx.spread()) / rx_per_ofdm;
+
+    // ---- TX: its half of the budget, or the RX filter's span if longer --
+    const double tx_per_ofdm = tx_rate / ofdm_rate;
+    if (cfg.tx_lpf_taps > 0) {
+        plan.tx = designIQLowpass(tx_rate, pass, plan.tx_image_edge_hz,
+                                  kAttenDb, 0,
+                                  std::min(cfg.tx_lpf_taps, kMaxForcedTaps));
+    } else {
+        const double share = std::max(0.5 * budget, rx_span);
+        plan.tx = autoDesign(tx_rate, plan.tx_image_edge_hz,
+                             std::min(oddTapsForSpan(share * tx_per_ofdm),
+                                      kMaxAutoTaps));
+    }
+    const double tx_span = static_cast<double>(plan.tx.spread()) / tx_per_ofdm;
+
+    plan.combined_spread = static_cast<float>(rx_span + tx_span);
+    plan.over_budget = plan.combined_spread > plan.spread_budget + 1e-3f;
+    return plan;
+}
+
 SoundcardModem::SoundcardModem(const ModemConfig& cfg,
                                 const OFDMParams& ofdm_params)
     : cfg_(cfg), ofdm_p_(ofdm_params),
-      upconv_(cfg.sample_rate,
+      tx_rate_(txRateOf(cfg)),
+      rx_rate_(rxRateOf(cfg)),
+      ofdm_rate_(ofdmRateOf(cfg, ofdm_params)),
+      // Filter lengths and edges follow from where the carriers really are
+      // and where the mixing image starts, not from signal_bw: a cutoff at
+      // 1.1 x signal_bw / 2 put the transition band on the edge carriers,
+      // and making that transition sharp took a filter far longer than the
+      // cyclic prefix of the small FFT sizes (see planConverterFilters).
+      filter_plan_(planConverterFilters(cfg, ofdm_params)),
+      // The mixers are constructed at the rate they actually run at — the
+      // playback rate on TX, the capture rate on RX — because both the NCO
+      // step and the FIR cutoff are normalised to that rate. Resampling
+      // happens on the complex baseband on the other side of each mixer.
+      upconv_(txRateOf(cfg),
               std::min(cfg.center_freq,
-                       static_cast<float>(cfg.sample_rate) / 2.f - 1.f)),
-      // ModemConfig.signal_bw represents the FULL signal bandwidth in Hz
-      // (e.g. user enters 27 kHz to span 69-96 kHz at Fc=82.5 kHz).
-      // IQDownconverter expects the ONE-SIDED LPF cutoff, so divide by 2.
-      // 0 = "auto" → the OFDM allocation's actual occupied bandwidth, so
-      // the LPF passes exactly the band the carriers live in. (The old
-      // "80% of Nyquist" auto could disagree with the allocation in both
-      // directions and clip edge carriers.)
-      downconv_(cfg.sample_rate,
+                       static_cast<float>(txRateOf(cfg)) / 2.f - 1.f)),
+      // Complex loopback never runs the mixers; the plan is then inactive
+      // and its empty RX design makes this a pass-through.
+      downconv_(rxRateOf(cfg),
                 std::min(cfg.center_freq,
-                         static_cast<float>(cfg.sample_rate) / 2.f - 1.f),
-                cfg.complex_loopback
-                    ? cfg.center_freq * 0.5f  // safe dummy BW for complex loopback
-                    : (cfg.signal_bw > 0.f
-                        ? cfg.signal_bw
-                        : static_cast<float>(
-                              ofdm_params.occupiedBandwidthHz())) * 0.5f,
-                cfg.lpf_taps),
-      agc_(cfg.sample_rate, cfg.agc),
+                         static_cast<float>(rxRateOf(cfg)) / 2.f - 1.f),
+                filter_plan_.rx),
+      agc_(rxRateOf(cfg), cfg.agc),
       dc_blocker_(),
       iq_balance_(cfg.enable_iq_balance ? IQBalanceConfig{}
                                          : IQBalanceConfig{0.f, 1e-6f, false}),
       squelch_(cfg.squelch),
       tx_ramp_(cfg.tx_ramp_samples),
-      tx_ring_(cfg.sample_rate * 2),     // 2 seconds buffer
-      rx_ring_(cfg.sample_rate * 2),
-      loopback_ring_(cfg.sample_rate * 2)
+      tx_ring_(txRateOf(cfg) * 2),       // 2 seconds buffer
+      rx_ring_(rxRateOf(cfg) * 2),
+      loopback_ring_(std::max(txRateOf(cfg), rxRateOf(cfg)) * 2)
 {
-    // Configure DC blocker pole based on requested cutoff
+    // Configure DC blocker pole based on requested cutoff. It sits on the
+    // captured passband, so the cutoff is normalised to the CAPTURE rate.
     if (cfg.enable_dc_blocker) {
         dc_blocker_.setCutoff(cfg.dc_blocker_cutoff_hz,
-                              static_cast<float>(cfg.sample_rate));
+                              static_cast<float>(rx_rate_));
     }
+
+    // Gain updates land on OFDM symbol boundaries: the AGC block is one
+    // symbol long, expressed in capture-rate samples.
+    setAgcBlockSize(0);
 
     // Build polyphase resamplers if the OFDM rate differs from the audio rate.
     // Per-direction sample rates are honored: tx_sample_rate / rx_sample_rate
     // override the unified `sample_rate` for the corresponding direction so a
     // playback device at 192 kHz and a capture device at 96 kHz can coexist.
     if (cfg.enable_resampler) {
-        uint32_t ofdm_rate = cfg.ofdm_sample_rate
-                             ? cfg.ofdm_sample_rate
-                             : ofdm_params.sample_rate;
-        uint32_t tx_rate   = cfg.tx_sample_rate
-                             ? cfg.tx_sample_rate : cfg.sample_rate;
-        uint32_t rx_rate   = cfg.rx_sample_rate
-                             ? cfg.rx_sample_rate : cfg.sample_rate;
+        const uint32_t ofdm_rate = ofdm_rate_;
+        const uint32_t tx_rate   = tx_rate_;
+        const uint32_t rx_rate   = rx_rate_;
         auto gcd = [](uint32_t a, uint32_t b) {
             while (b) { uint32_t t = b; b = a % b; a = t; }
             return a;
@@ -198,31 +361,45 @@ SoundcardModem::SoundcardModem(const ModemConfig& cfg,
     }
     // Skip IQ path validation in complex baseband loopback mode
     if (!cfg.complex_loopback) {
-        // Validate center frequency
-        float nyquist = static_cast<float>(cfg.sample_rate) / 2.0f;
+        // Validate against the mixing rates, not against cfg.sample_rate:
+        // the carrier lives in the playback stream on TX and in the capture
+        // stream on RX, so it has to fit under BOTH Nyquists.
+        float nyquist = std::min(static_cast<float>(tx_rate_),
+                                 static_cast<float>(rx_rate_)) / 2.0f;
         if (cfg.center_freq >= nyquist) {
             throw std::invalid_argument("Center freq must be < Nyquist");
         }
 
         // Signal occupies [fc - bw/2, fc + bw/2] — both edges must be inside
-        // (0, Nyquist). 0-default for signal_bw means "use the OFDM
-        // allocation's actual occupied bandwidth" so validation and the
-        // LPFs agree with where the carriers really are.
-        float sig_bw = cfg.signal_bw > 0.f ? cfg.signal_bw :
-                       static_cast<float>(ofdm_params.occupiedBandwidthHz());
-        float half_bw = sig_bw * 0.5f;
+        // (0, Nyquist). The band checked is the wider of the declared
+        // signal_bw (0 = auto) and what the allocation really occupies: the
+        // allocation keeps a minimum carrier count, so at small FFT sizes
+        // the carriers can span more than signal_bw asks for, and it is the
+        // carriers that must not fold through DC or Nyquist.
+        const float occupied =
+            static_cast<float>(ofdm_params.occupiedBandwidthHz());
+        const float sig_bw = std::max(cfg.signal_bw, occupied);
+        const float half_bw = sig_bw * 0.5f;
         if (cfg.center_freq - half_bw < 0.f ||
             cfg.center_freq + half_bw > nyquist) {
             throw std::invalid_argument(
                 "Signal bandwidth exceeds available passband around center freq");
         }
-
-        // Configure the TX-side LPF for spectral-mask compliance. Skipped
-        // for complex loopback paths because no real passband is generated
-        // there (no spectrum to shape). 0 taps = disabled.
-        if (cfg.tx_lpf_taps > 0) {
-            upconv_.setLPF(half_bw, cfg.tx_lpf_taps);
+        if (cfg.signal_bw > 0.f &&
+            occupied > cfg.signal_bw + static_cast<float>(
+                           ofdm_rate_ / std::max<uint32_t>(ofdm_params.fft_size, 1))) {
+            std::fprintf(stderr,
+                "[modem] the OFDM allocation occupies %.0f Hz, more than the "
+                "configured signal bandwidth of %.0f Hz (minimum carrier "
+                "count at FFT %u); the transmitted band is the wider one\n",
+                static_cast<double>(occupied),
+                static_cast<double>(cfg.signal_bw),
+                static_cast<unsigned>(ofdm_params.fft_size));
         }
+
+        // Baseband lowpass ahead of the upconverter (empty = none). Not
+        // installed in complex loopback: no real passband exists there.
+        upconv_.setLPF(filter_plan_.tx);
     }
 }
 
@@ -233,6 +410,7 @@ size_t SoundcardModem::transmit(const ComplexBuf& baseband) {
     if (cfg_.complex_loopback) {
         complex_loopback_buf_.insert(complex_loopback_buf_.end(),
                                       baseband.begin(), baseband.end());
+        complex_unnoised_ += baseband.size();
         // Cap growth: if RX under-drains (TX outpaces receive()), drop the
         // oldest so this can't grow without bound (the passband loopback uses
         // a fixed RingBuffer; the complex path had no equivalent guard).
@@ -243,23 +421,30 @@ size_t SoundcardModem::transmit(const ComplexBuf& baseband) {
                 complex_loopback_buf_.begin() +
                 static_cast<ptrdiff_t>(complex_loopback_buf_.size() - CPLX_LOOPBACK_CAP));
         }
+        complex_unnoised_ = std::min(complex_unnoised_, complex_loopback_buf_.size());
         return baseband.size();
     }
 
-    // Upconvert to real passband
-    std::vector<float> passband;
-    upconv_.upconvert(baseband, passband);
-
-    // Resample OFDM rate → audio rate if needed.
+    // Resample the COMPLEX BASEBAND from the OFDM rate to the playback
+    // rate, then upconvert at the playback rate. Doing it the other way
+    // round (upconvert, then resample the real passband) leaves the NCO
+    // stepping at cfg.sample_rate while running on an OFDM-rate stream, so
+    // the emitted carrier lands at center_freq * ofdm_rate / audio_rate and
+    // the anti-alias filter is applied against the wrong Nyquist.
+    const ComplexBuf* src = &baseband;
     if (tx_resampler_) {
-        size_t L = tx_resampler_->L();
-        size_t M = tx_resampler_->M();
-        std::vector<float> resampled(passband.size() * L / M + L + 16);
-        size_t n = tx_resampler_->process(passband.data(), passband.size(),
-                                          resampled.data());
-        resampled.resize(n);
-        passband.swap(resampled);
+        const size_t L = tx_resampler_->L();
+        resample_scratch_.assign(tx_resampler_->outputCount(baseband.size())
+                                     + L + 16, ComplexSample(0.f, 0.f));
+        size_t n = tx_resampler_->process(baseband.data(), baseband.size(),
+                                          resample_scratch_.data());
+        resample_scratch_.resize(n);
+        src = &resample_scratch_;
     }
+
+    // Upconvert to real passband at the playback rate
+    std::vector<float> passband;
+    upconv_.upconvert(*src, passband);
 
     // TX power ramp: shapes the on/off transitions to reduce splatter.
     // Keyed on while transmit() is being called; the leading edge ramps
@@ -283,7 +468,9 @@ size_t SoundcardModem::transmit(const ComplexBuf& baseband) {
     }
 
     if (cfg_.loopback) {
-        return loopback_ring_.write(passband.data(), passband.size());
+        const size_t w = loopback_ring_.write(passband.data(), passband.size());
+        passband_unnoised_ += w;
+        return w;
     } else {
         return tx_ring_.write(passband.data(), passband.size());
     }
@@ -296,8 +483,10 @@ void SoundcardModem::endTransmission() {
         // Fade the held tail from the current envelope (≈1) down to 0.
         std::vector<float> fade = tx_hold_;
         tx_ramp_.apply(fade.data(), fade.size());
-        if (cfg_.loopback) loopback_ring_.write(fade.data(), fade.size());
-        else               tx_ring_.write(fade.data(), fade.size());
+        if (cfg_.loopback)
+            passband_unnoised_ += loopback_ring_.write(fade.data(), fade.size());
+        else
+            tx_ring_.write(fade.data(), fade.size());
         tx_hold_.clear();
     }
     tx_ramp_.reset(false);   // ready for the next key-up (ramps from 0)
@@ -305,7 +494,9 @@ void SoundcardModem::endTransmission() {
 
 size_t SoundcardModem::transmitRaw(const float* samples, size_t count) {
     if (cfg_.loopback) {
-        return loopback_ring_.write(samples, count);
+        const size_t w = loopback_ring_.write(samples, count);
+        passband_unnoised_ += w;
+        return w;
     } else {
         return tx_ring_.write(samples, count);
     }
@@ -319,6 +510,7 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
                           complex_loopback_buf_.begin() + static_cast<ptrdiff_t>(n));
         complex_loopback_buf_.erase(complex_loopback_buf_.begin(),
                                      complex_loopback_buf_.begin() + static_cast<ptrdiff_t>(n));
+        complex_unnoised_ = std::min(complex_unnoised_, complex_loopback_buf_.size());
         return result;
     }
 
@@ -328,6 +520,7 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
 
     if (cfg_.loopback) {
         got = loopback_ring_.read(passband.data(), max_samples);
+        passband_unnoised_ = std::min(passband_unnoised_, loopback_ring_.available());
     } else {
         got = rx_ring_.read(passband.data(), max_samples);
     }
@@ -335,7 +528,8 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
     if (got == 0) return {};
     passband.resize(got);
 
-    // RX chain: rx_gain → DC block → AGC → squelch → resample → downconvert.
+    // RX chain: rx_gain → DC block → [squelch detector tap] → AGC → gate
+    //           → downconvert → resample.
     // rx_gain is applied first so the AGC sees a properly-leveled input
     // and adapts; useful when the OS-level mic boost is too low.
     if (cfg_.rx_gain_db != 0.f) {
@@ -346,26 +540,43 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
         dc_blocker_.process(passband.data(), passband.size());
     }
 
+    // The squelch measures the signal BEFORE the AGC, so its thresholds are
+    // true input dBFS. Measured after the AGC they would read the AGC's
+    // target for any input between roughly -72 and +8 dBFS, which is why
+    // the gate could open on idle noise and never close again.
+    if (cfg_.enable_rx_squelch) {
+        squelch_detect_.assign(passband.begin(), passband.end());
+    }
+
+    // Hold the gain while the gate is shut so the AGC cannot climb its
+    // 60 dB of headroom on the idle noise floor, and while the engine has
+    // locked it after acquiring a frame.
+    const bool squelch_hold = cfg_.enable_rx_squelch && !squelch_.isOpen();
+    agc_.lock(agc_locked_ || squelch_hold);
     agc_.process(passband.data(), passband.size());
 
     if (cfg_.enable_rx_squelch) {
-        squelch_.apply(passband.data(), passband.size());
+        squelch_.applyFrom(squelch_detect_.data(), passband.data(),
+                           passband.size());
     }
 
-    // Resample audio rate → OFDM rate if needed (RX downsample direction).
-    if (rx_resampler_) {
-        size_t L = rx_resampler_->L();
-        size_t M = rx_resampler_->M();
-        std::vector<float> resampled(passband.size() * L / M + L + 16);
-        size_t n = rx_resampler_->process(passband.data(), passband.size(),
-                                          resampled.data());
-        resampled.resize(n);
-        passband.swap(resampled);
-    }
-
-    // Downconvert to complex baseband
+    // Downconvert to complex baseband at the CAPTURE rate
     ComplexBuf baseband;
     downconv_.downconvert(passband.data(), passband.size(), baseband);
+
+    // Resample the complex baseband from the capture rate to the OFDM rate.
+    // Occupied bandwidth in Hz is unchanged by the rate change, so the
+    // resampler's own anti-alias filter (cutoff at the lower of the two
+    // Nyquists) never touches the signal.
+    if (rx_resampler_) {
+        const size_t L = rx_resampler_->L();
+        resample_scratch_.assign(rx_resampler_->outputCount(baseband.size())
+                                     + L + 16, ComplexSample(0.f, 0.f));
+        size_t n = rx_resampler_->process(baseband.data(), baseband.size(),
+                                          resample_scratch_.data());
+        resample_scratch_.resize(n);
+        baseband.swap(resample_scratch_);
+    }
 
     // I/Q imbalance correction (post-downconvert, pre-FFT)
     if (cfg_.enable_iq_balance) {
@@ -377,7 +588,9 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
 
 size_t SoundcardModem::receiveRaw(float* samples, size_t max_samples) {
     if (cfg_.loopback) {
-        return loopback_ring_.read(samples, max_samples);
+        const size_t got = loopback_ring_.read(samples, max_samples);
+        passband_unnoised_ = std::min(passband_unnoised_, loopback_ring_.available());
+        return got;
     } else {
         return rx_ring_.read(samples, max_samples);
     }
@@ -391,48 +604,62 @@ void SoundcardModem::processLoopback() {
 
 void SoundcardModem::processLoopbackAWGN(float snr_db, uint32_t seed) {
     if (cfg_.complex_loopback) {
-        // Add AWGN directly to complex baseband buffer
-        if (complex_loopback_buf_.empty()) return;
+        // Add AWGN to the complex baseband samples queued since the last
+        // call, and ONLY to those: the buffer keeps whatever receive() has
+        // not drained yet, and noising all of it on every call re-noised the
+        // retained samples (their SNR fell with every call) and measured the
+        // signal power over samples that already carried noise.
+        const size_t n_new = std::min(complex_unnoised_, complex_loopback_buf_.size());
+        complex_unnoised_ = 0;
+        if (n_new == 0) return;
+        const size_t first = complex_loopback_buf_.size() - n_new;
 
-        float sig_power = 0.f;
-        for (auto& s : complex_loopback_buf_) sig_power += std::norm(s);
-        sig_power /= static_cast<float>(complex_loopback_buf_.size());
+        double sig_power = 0.0;
+        for (size_t i = first; i < complex_loopback_buf_.size(); ++i)
+            sig_power += static_cast<double>(std::norm(complex_loopback_buf_[i]));
+        sig_power /= static_cast<double>(n_new);
 
-        float snr_lin = std::pow(10.f, snr_db / 10.f);
-        float sigma = std::sqrt(sig_power / (2.f * snr_lin));
+        // snr_db is a per-sample SNR over the new samples (mean signal power
+        // over complex noise power), not the brief's data-carrier Es/N0.
+        const double snr_lin = std::pow(10.0, static_cast<double>(snr_db) / 10.0);
+        const float sigma = static_cast<float>(std::sqrt(sig_power / (2.0 * snr_lin)));
 
         std::mt19937 rng(seed);
         std::normal_distribution<float> dist(0.f, sigma);
-        for (auto& s : complex_loopback_buf_) {
-            s += ComplexSample(dist(rng), dist(rng));
-        }
+        for (size_t i = first; i < complex_loopback_buf_.size(); ++i)
+            complex_loopback_buf_[i] += ComplexSample(dist(rng), dist(rng));
         return;
     }
 
     if (!cfg_.loopback) return;
 
-    // Read all available TX data from loopback ring
+    // Read everything queued (FIFO order is kept by writing it all back),
+    // but noise only the samples transmitted since the previous call: the
+    // older ones were noised then and are merely waiting for receive().
     size_t avail = loopback_ring_.available();
-    if (avail == 0) return;
+    const size_t n_new_req = std::min(passband_unnoised_, avail);
+    passband_unnoised_ = 0;
+    if (avail == 0 || n_new_req == 0) return;
 
     std::vector<float> samples(avail);
     size_t got = loopback_ring_.read(samples.data(), avail);
     samples.resize(got);
+    const size_t n_new = std::min(n_new_req, got);
+    const size_t first = got - n_new;
 
-    // Measure signal power
-    float sig_power = 0.f;
-    for (auto s : samples) sig_power += s * s;
-    sig_power /= static_cast<float>(samples.size());
+    // Signal power of the new (still clean) samples only
+    double sig_power = 0.0;
+    for (size_t i = first; i < got; ++i)
+        sig_power += static_cast<double>(samples[i]) * static_cast<double>(samples[i]);
+    sig_power /= static_cast<double>(std::max<size_t>(n_new, 1));
 
-    // Add AWGN
-    float snr_lin = std::pow(10.f, snr_db / 10.f);
-    float noise_sigma = std::sqrt(sig_power / snr_lin);
+    // Add AWGN (per-sample SNR over the real passband)
+    const double snr_lin = std::pow(10.0, static_cast<double>(snr_db) / 10.0);
+    const float noise_sigma = static_cast<float>(std::sqrt(sig_power / snr_lin));
 
     std::mt19937 rng(seed);
     std::normal_distribution<float> dist(0.f, noise_sigma);
-    for (auto& s : samples) {
-        s += dist(rng);
-    }
+    for (size_t i = first; i < got; ++i) samples[i] += dist(rng);
 
     // Write back to loopback ring for RX to pick up
     loopback_ring_.write(samples.data(), samples.size());
@@ -446,10 +673,29 @@ float SoundcardModem::agcSignalLevel() const {
     return agc_.signalLevel();
 }
 
+void SoundcardModem::setAgcBlockSize(size_t samples) {
+    if (samples == 0) {
+        // One OFDM symbol, converted from the OFDM rate to the capture rate.
+        const size_t sym = ofdm_p_.symbolLength();
+        if (sym > 0 && ofdm_rate_ > 0) {
+            samples = static_cast<size_t>(
+                (static_cast<uint64_t>(sym) * rx_rate_ + ofdm_rate_ / 2) /
+                ofdm_rate_);
+        }
+        if (samples == 0) samples = AGC::kDefaultBlock;
+    }
+    agc_.setBlockSize(samples);
+}
+
+size_t SoundcardModem::agcBlockSize() const {
+    return agc_.blockSize();
+}
+
 void SoundcardModem::reset() {
     upconv_.reset();
     downconv_.reset();
     agc_.reset();
+    agc_locked_ = false;
     dc_blocker_.reset();
     iq_balance_.reset();
     squelch_.reset();
@@ -461,6 +707,8 @@ void SoundcardModem::reset() {
     rx_ring_.clear();
     loopback_ring_.clear();
     complex_loopback_buf_.clear();
+    complex_unnoised_ = 0;
+    passband_unnoised_ = 0;
 }
 
 } // namespace gw

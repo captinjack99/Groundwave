@@ -2,7 +2,8 @@
  * @file scorecard.cpp
  * @brief Throughput + link-budget table generator for the Groundwave vs HD Radio
  *        comparison. For each modcod it prints the modem's OWN required Es/N0
- *        (computeThreshold, validated to ~1 dB by benchmark_waterfall) and the
+ *        (computeThreshold, held within [-1, +2] dB of the measured AWGN closing by
+ *        benchmark_waterfall --awgn-gate; currently within 0.5 dB) and the
  *        net info bitrate delivered when the OFDM signal occupies each scenario
  *        bandwidth (net_bitrate from ComputedParams = the real allocation math,
  *        RS outer code on, auto guard bands, default pilots/CP).
@@ -18,6 +19,7 @@
 #include "types.hpp"
 
 #include <cstdio>
+#include <cstring>
 
 using namespace gw;
 
@@ -39,7 +41,16 @@ float netKbps(Modulation m, FECRate fec, uint32_t occupied_bw_hz) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // The table has no options; say so rather than ignoring what was typed.
+    if (argc > 1) {
+        const bool help = !std::strcmp(argv[1], "-h") || !std::strcmp(argv[1], "--help");
+        if (!help) std::fprintf(stderr, "Error: unknown option '%s'.\n", argv[1]);
+        std::fprintf(stderr, "scorecard (no options): prints the modcod "
+                             "throughput and link-budget table.\n");
+        return help ? 0 : 2;
+    }
+
     const MC ladder[] = {
         {Modulation::BPSK,   FECRate::Rate_1_2, "BPSK   1/2"},
         {Modulation::QPSK,   FECRate::Rate_1_2, "QPSK   1/2"},

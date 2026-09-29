@@ -10,8 +10,11 @@
  * is corrected to remove ε (amplitude imbalance) and φ (phase skew). We
  * estimate the second-order statistics:
  *
- *   E[I·Q]   → phase skew
- *   E[I²-Q²] → amplitude skew
+ *   E[I·Q] / sqrt(E[I²]·E[Q²])   → phase skew
+ *   (E[I²]-E[Q²]) / (E[I²]+E[Q²]) → amplitude skew
+ *
+ * Both are normalised by signal power, so the estimates and the corrector's
+ * adaptation rate are level-independent.
  *
  * and apply a 2×2 corrector matrix:
  *
@@ -56,10 +59,10 @@ public:
             float power = i_out * i_out + q_out * q_out;
             if (power > cfg_.min_power) {
                 // Update second-order statistics with EMA
-                eiq_  = (1.f - cfg_.ema_alpha) * eiq_ +
-                        cfg_.ema_alpha * (i_out * q_out);
-                ei2q2_ = (1.f - cfg_.ema_alpha) * ei2q2_ +
-                         cfg_.ema_alpha * (i_out * i_out - q_out * q_out);
+                const float a = cfg_.ema_alpha;
+                eiq_ = (1.f - a) * eiq_ + a * (i_out * q_out);
+                ei2_ = (1.f - a) * ei2_ + a * (i_out * i_out);
+                eq2_ = (1.f - a) * eq2_ + a * (q_out * q_out);
                 // Re-derive corrector after enough samples have accumulated
                 if (++sample_count_ >= update_interval_) {
                     sample_count_ = 0;
@@ -77,8 +80,10 @@ public:
 
     void reset() {
         alpha_ = 1.f; beta_ = 0.f; gamma_ = 1.f;
-        eiq_ = 0.f; ei2q2_ = 0.f;
+        eiq_ = 0.f; ei2_ = 0.f; eq2_ = 0.f;
         sample_count_ = 0;
+        phase_skew_rad_ = 0.f;
+        amp_skew_db_ = 0.f;
     }
 
     void freezeAdaptation(bool freeze) { cfg_.adaptation_on = !freeze; }
@@ -89,13 +94,18 @@ public:
 
 private:
     void recompute() {
-        // Phase skew (radians): φ ≈ E[IQ] / sqrt(E[I²]·E[Q²])
-        // For small skew this approximates sin(φ).
-        // Amplitude skew: ε ≈ (E[I²] - E[Q²]) / (E[I²] + E[Q²])
-        // We use a rough decoupled update: a small fraction toward zero per call.
-        float sin_phi = eiq_ * 2.f;     // 2·E[IQ]
+        // Both statistics are NORMALISED by signal power, so they measure
+        // the skew itself rather than the skew times the current level:
+        //   sin(φ) ≈ E[IQ] / sqrt(E[I²]·E[Q²])
+        //   ε      ≈ (E[I²] - E[Q²]) / (E[I²] + E[Q²])
+        // Without the denominators a fixed 10° skew reported four times
+        // larger on a strong signal than on a weak one, and the corrector's
+        // step size tracked the AGC instead of the error.
+        const float denom_g = std::sqrt(std::max(ei2_ * eq2_, 1e-20f));
+        const float denom_s = std::max(ei2_ + eq2_, 1e-20f);
+        float sin_phi = eiq_ / denom_g;
         sin_phi = std::max(-0.5f, std::min(0.5f, sin_phi));
-        float epsilon = ei2q2_ * 0.5f;
+        float epsilon = (ei2_ - eq2_) / denom_s;
         epsilon = std::max(-0.5f, std::min(0.5f, epsilon));
 
         phase_skew_rad_ = std::asin(sin_phi);
@@ -126,9 +136,10 @@ private:
     float alpha_ = 1.f;
     float beta_  = 0.f;
     float gamma_ = 1.f;
-    // Statistics
-    float eiq_   = 0.f;
-    float ei2q2_ = 0.f;
+    // Statistics (all EMAs at cfg_.ema_alpha, on the CORRECTED output)
+    float eiq_ = 0.f;
+    float ei2_ = 0.f;
+    float eq2_ = 0.f;
     // Recompute pacing
     uint32_t sample_count_   = 0;
     uint32_t update_interval_ = 4096;

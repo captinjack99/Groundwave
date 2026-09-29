@@ -16,6 +16,14 @@
  * At α=1 this reduces to standard uniform QAM. At α>1, HP bits have
  * increased minimum distance (robust layer) at the cost of LP bits.
  *
+ * Note that α is a spacing SCALE, not the resulting distance ratio: PAM
+ * levels are spaced by 2, so the LP spacing on an axis is 2 while the gap
+ * between adjacent HP clusters is 2×(α×M_lp − (M_lp − 1)). The realised
+ * ratio on that axis is therefore (α−1)×M_lp + 1 — e.g. 3.0, not 2.0,
+ * for HP=QPSK/LP=QPSK at α=2. hierRealizedAlpha() in the header returns the
+ * constellation-wide figure; anything quoting a true HP/LP distance ratio
+ * (link budget, GUI tooltip) must use it rather than α itself.
+ *
  * Gray coding is maintained per-axis per-layer for optimal soft demapping.
  */
 
@@ -86,7 +94,9 @@ float HierarchicalMapper::pamLevel(uint8_t index, uint8_t num_bits) {
 HierarchicalMapper::HierarchicalMapper(const HierarchicalConfig& cfg)
     : cfg_(cfg)
 {
-    if (cfg_.alpha < 1.0f) cfg_.alpha = 1.0f;
+    // Written as a negated comparison so a NaN alpha is caught too.
+    if (!(cfg_.alpha >= 1.0f))       cfg_.alpha = 1.0f;
+    if (cfg_.alpha > kMaxHierAlpha)  cfg_.alpha = kMaxHierAlpha;
 
     // Resolve legacy presets to explicit hp/lp
     if (cfg_.mode != HierarchicalMode::None &&
@@ -95,8 +105,23 @@ HierarchicalMapper::HierarchicalMapper(const HierarchicalConfig& cfg)
         cfg_.lp_bits = cfg_.effectiveLP();
     }
 
-    if (isEnabled()) {
+    // A Custom split reaches us straight from the config file with no bound
+    // of its own, so validate before anything shifts by it or sizes a table
+    // from it. hp=40/lp=8 would ask for a ~26 TB table; hp=lp=12 would build
+    // 134 MB and then run 2e8 distance evaluations per received symbol on the
+    // audio thread; hp=lp=128 used to wrap the 8-bit total to 0, leaving an
+    // EMPTY table that isEnabled() still reported as usable. Refusing here
+    // leaves the mapper inert and the caller falls back to uniform modulation.
+    if (cfg_.enabled &&
+        !isValidHierSplit(cfg_.effectiveHP(), cfg_.effectiveLP())) {
+        cfg_.enabled = false;      // hp_bits/lp_bits kept for diagnostics
+        return;
+    }
+
+    if (cfg_.enabled) {
         buildConstellation();
+        // Never advertise a table that failed to build.
+        if (constellation_.empty()) cfg_.enabled = false;
     }
 }
 
@@ -107,39 +132,39 @@ HierarchicalMapper::~HierarchicalMapper() = default;
 // =========================================================================
 
 void HierarchicalMapper::buildConstellation() {
-    uint8_t hp_bps = hpBPS();
-    uint8_t lp_bps = lpBPS();
-    uint8_t total  = hp_bps + lp_bps;
-    if (hp_bps == 0 || lp_bps == 0 || total < 2) return;
-
-    // Split bits across I and Q axes
-    uint8_t i_bits = static_cast<uint8_t>((total + 1) / 2); // ceil
-    uint8_t q_bits = static_cast<uint8_t>(total / 2);        // floor
-
-    // Distribute HP bits as evenly as possible between I and Q
-    hp_i_ = static_cast<uint8_t>(std::min<uint8_t>((hp_bps + 1) / 2, i_bits));
-    hp_q_ = static_cast<uint8_t>(hp_bps - hp_i_);
-
-    // Ensure hp_q doesn't exceed q_bits; shift excess back to I
-    if (hp_q_ > q_bits) {
-        hp_i_ = static_cast<uint8_t>(hp_i_ + (hp_q_ - q_bits));
-        hp_q_ = q_bits;
+    // All arithmetic here is int, and the split has already been validated by
+    // the constructor. Re-check anyway so the table build is self-contained:
+    // no shift below may ever be taken by an unbounded value.
+    const int hp_bps = static_cast<int>(hpBPS());
+    const int lp_bps = static_cast<int>(lpBPS());
+    const int total  = hp_bps + lp_bps;
+    if (hp_bps < 1 || lp_bps < 1 || total < 2 ||
+        total > static_cast<int>(kMaxHierTotalBits)) {
+        constellation_.clear();
+        return;
     }
 
-    // LP bits fill the remainder
-    lp_i_ = static_cast<uint8_t>(i_bits - hp_i_);
-    lp_q_ = static_cast<uint8_t>(q_bits - hp_q_);
+    // Split bits across I and Q axes (shared with hierAxisSplit() in the
+    // header, which the GUI and link budget use to predict the geometry).
+    const HierAxisSplit axes = hierAxisSplit(static_cast<uint8_t>(hp_bps),
+                                             static_cast<uint8_t>(lp_bps));
+    hp_i_ = axes.hp_i;
+    hp_q_ = axes.hp_q;
+    lp_i_ = axes.lp_i;
+    lp_q_ = axes.lp_q;
 
     // Constellation table: constellation_[hp_val][lp_val]
-    size_t hp_count = size_t(1) << hp_bps;
-    size_t lp_count = size_t(1) << lp_bps;
+    const size_t hp_count = size_t(1) << hp_bps;
+    const size_t lp_count = size_t(1) << lp_bps;
 
     constellation_.resize(hp_count);
     for (auto& v : constellation_) v.resize(lp_count);
 
-    float alpha = cfg_.alpha;
-    float M_lp_i = static_cast<float>(1u << lp_i_);  // LP PAM order on I
-    float M_lp_q = static_cast<float>(1u << lp_q_);  // LP PAM order on Q
+    const float alpha  = cfg_.alpha;
+    // lp_i_ / lp_q_ are each at most kMaxHierTotalBits, so these shifts are
+    // bounded well inside 32 bits.
+    const float M_lp_i = static_cast<float>(1u << lp_i_);  // LP PAM order on I
+    const float M_lp_q = static_cast<float>(1u << lp_q_);  // LP PAM order on Q
 
     // Generate all constellation points
     float total_power = 0.f;
@@ -148,21 +173,21 @@ void HierarchicalMapper::buildConstellation() {
     for (size_t hp = 0; hp < hp_count; ++hp) {
         // Decompose HP value into I-axis and Q-axis HP components
         // HP bits layout: [hp_i_ MSBs][hp_q_ LSBs]
-        uint8_t hp_i_val = (hp_i_ > 0)
-            ? static_cast<uint8_t>((hp >> hp_q_) & ((1u << hp_i_) - 1))
+        const uint8_t hp_i_val = (hp_i_ > 0)
+            ? static_cast<uint8_t>((hp >> hp_q_) & ((1u << hp_i_) - 1u))
             : 0;
-        uint8_t hp_q_val = (hp_q_ > 0)
-            ? static_cast<uint8_t>(hp & ((1u << hp_q_) - 1))
+        const uint8_t hp_q_val = (hp_q_ > 0)
+            ? static_cast<uint8_t>(hp & ((1u << hp_q_) - 1u))
             : 0;
 
         for (size_t lp = 0; lp < lp_count; ++lp) {
             // Decompose LP value into I-axis and Q-axis LP components
             // LP bits layout: [lp_i_ MSBs][lp_q_ LSBs]
-            uint8_t lp_i_val = (lp_i_ > 0)
-                ? static_cast<uint8_t>((lp >> lp_q_) & ((1u << lp_i_) - 1))
+            const uint8_t lp_i_val = (lp_i_ > 0)
+                ? static_cast<uint8_t>((lp >> lp_q_) & ((1u << lp_i_) - 1u))
                 : 0;
-            uint8_t lp_q_val = (lp_q_ > 0)
-                ? static_cast<uint8_t>(lp & ((1u << lp_q_) - 1))
+            const uint8_t lp_q_val = (lp_q_ > 0)
+                ? static_cast<uint8_t>(lp & ((1u << lp_q_) - 1u))
                 : 0;
 
             // I-axis: α × PAM(hp_i_val, M_hp_i) × M_lp_i + PAM(lp_i_val, M_lp_i)

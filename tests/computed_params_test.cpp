@@ -20,6 +20,7 @@
 #include "types.hpp"
 #include "snr_calculator.hpp"
 #include "hierarchical_mod.hpp"
+#include "ldpc.hpp"
 
 #include <cstdio>
 #include <cmath>
@@ -186,6 +187,34 @@ int main() {
         chk(std::isfinite(h.coverage_gain_db), "hier.coverage_gain_db", h.coverage_gain_db);
     }
     std::printf("Swept %ld computeHierThreshold configurations.\n", hier_cases);
+
+    // ---- Outer-code readout: codewords and overhead, independently ----
+    // The readout must report the outer code the engine really builds:
+    // ceil(payload / 255) RS codewords of 16 parity bytes each over the Short
+    // block's floor(k/8)-byte payload (2 at 8/9 and 9/10, 1 elsewhere), and
+    // nothing with the outer code disabled. Computed here from the encoder,
+    // not from planRSOuter, so a wrong plan cannot confirm itself.
+    for (FECRate fec : all_fecs) {
+        OFDMParams o;
+        FrameParams f;
+        f.fec_rate = fec;
+        const size_t payload = LDPCEncoder(fec, LDPCBlockSize::Short).payloadBytes();
+        const size_t want_cw = (payload + 254) / 255;
+        const float want_pct = 100.f * static_cast<float>(16 * want_cw) /
+                               static_cast<float>(payload);
+        const ComputedParams on  = ComputedParams::compute(o, f, true);
+        const ComputedParams off = ComputedParams::compute(o, f, false);
+        chk(on.rs_codewords == want_cw, "rs_codewords (outer code on)",
+            static_cast<double>(on.rs_codewords));
+        chk(std::fabs(on.rs_overhead_pct - want_pct) < 1e-3f,
+            "rs_overhead_pct (outer code on)", on.rs_overhead_pct);
+        chk(off.rs_codewords == 0 && off.rs_overhead_pct == 0.f,
+            "rs readout with the outer code off", off.rs_overhead_pct);
+        std::printf("  RS readout %-5s: payload %3zu B, %zu codeword%s, "
+                    "%.2f %% overhead\n", fecRateName(fec), payload,
+                    on.rs_codewords, on.rs_codewords == 1 ? " " : "s",
+                    static_cast<double>(on.rs_overhead_pct));
+    }
 
     std::printf("\n%s (%d failure%s)\n",
                 g_fail == 0 ? "ALL PASS" : "FAILURES",

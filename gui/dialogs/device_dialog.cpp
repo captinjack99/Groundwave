@@ -3,6 +3,7 @@
  * @brief Hardware audio device selection dialog implementation
  */
 #include "device_dialog.hpp"
+#include "../style.hpp"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -28,7 +29,7 @@ void DeviceDialog::buildUi() {
     // Enable checkbox
     hw_enable_check_ = new QCheckBox("Enable hardware audio I/O");
     hw_enable_check_->setStyleSheet(
-        "QCheckBox { color: #F2F2F7; font-size: 13px; }"
+        "QCheckBox { color: " + style::textMain().name() + "; font-size: 13px; }"
         "QCheckBox::indicator { width: 16px; height: 16px; }");
     main_layout->addWidget(hw_enable_check_);
 
@@ -51,7 +52,10 @@ void DeviceDialog::buildUi() {
         "QComboBox QAbstractItemView { background: #1C1C24; color: #F2F2F7; "
         "selection-background-color: #0A84FF; }");
 
-    auto label_style = QString("color: #AEAEB2; font-size: 12px;");
+    // Labels sit on the dialog ground: themed. The combos and buttons are
+    // self-contained dark controls and read the same on either ground.
+    auto label_style = QString("color: %1; font-size: 12px;")
+                           .arg(style::textDim().name());
 
     pb_combo_ = new QComboBox;
     pb_combo_->setStyleSheet(combo_style);
@@ -71,7 +75,8 @@ void DeviceDialog::buildUi() {
 
     // Status
     status_label_ = new QLabel;
-    status_label_->setStyleSheet("color: #8E8E93; font-size: 11px;");
+    status_label_->setStyleSheet(QString("color: %1; font-size: 11px;")
+                                     .arg(style::textDim().name()));
     status_label_->setWordWrap(true);
     main_layout->addWidget(status_label_);
 
@@ -145,25 +150,57 @@ void DeviceDialog::enumerateDevices() {
     }
 }
 
-void DeviceDialog::setCurrentConfig(int playback_device, int capture_device,
-                                    bool hw_enabled) {
-    init_pb_      = playback_device;
-    init_cap_     = capture_device;
+void DeviceDialog::setCurrentConfig(const HWAudioConfig& sel, bool hw_enabled) {
+    // The engine's selection names its devices by identity; this dialog's
+    // list is a separate enumeration, so the position is looked up here: by
+    // id, then by name (the index settling a name several devices share).
+    // A chosen device that is not in the list gets an entry of its own
+    // rather than silently becoming another device or the default.
+    auto find = [](const std::vector<AudioDeviceInfo>& devs, int index,
+                   const std::vector<uint8_t>& id, const std::string& name) {
+        if (id.empty() && name.empty()) return index;       // -1 = default
+        if (!id.empty()) {
+            for (size_t i = 0; i < devs.size(); ++i)
+                if (devs[i].raw_id == id) return static_cast<int>(i);
+        }
+        int match = -1, count = 0;
+        for (size_t i = 0; i < devs.size(); ++i) {
+            if (!name.empty() && devs[i].name == name) {
+                if (count++ == 0) match = static_cast<int>(i);
+            }
+        }
+        if (count == 1) return match;
+        if (count > 1 && index >= 0 && index < static_cast<int>(devs.size()) &&
+            devs[static_cast<size_t>(index)].name == name) {
+            return index;
+        }
+        return kMissingDevice;
+    };
+    init_pb_  = find(pb_devices_,  sel.playback_device, sel.playback_raw_id,
+                     sel.playback_name);
+    init_cap_ = find(cap_devices_, sel.capture_device,  sel.capture_raw_id,
+                     sel.capture_name);
     init_enabled_ = hw_enabled;
 
     hw_enable_check_->setChecked(hw_enabled);
     pb_combo_->setEnabled(hw_enabled);
     cap_combo_->setEnabled(hw_enabled);
 
-    // Select the combo entries whose item-data matches the current device
-    // ids (combos are keyed by device id, -1 = System Default).
-    auto selectByData = [](QComboBox* c, int id) {
+    // Select the combo entries whose item-data matches (combos are keyed by
+    // position in this dialog's list, -1 = System Default).
+    auto selectByData = [](QComboBox* c, int id, const std::string& name) {
+        if (id == kMissingDevice) {
+            c->addItem(QString("%1  (not present)")
+                           .arg(QString::fromStdString(name)), kMissingDevice);
+            c->setCurrentIndex(c->count() - 1);
+            return;
+        }
         for (int i = 0; i < c->count(); ++i)
             if (c->itemData(i).toInt() == id) { c->setCurrentIndex(i); return; }
         c->setCurrentIndex(0);  // fall back to System Default
     };
-    selectByData(pb_combo_, playback_device);
-    selectByData(cap_combo_, capture_device);
+    selectByData(pb_combo_,  init_pb_,  sel.playback_name);
+    selectByData(cap_combo_, init_cap_, sel.capture_name);
 }
 
 void DeviceDialog::onAccept() {

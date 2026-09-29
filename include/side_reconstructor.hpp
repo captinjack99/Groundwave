@@ -26,6 +26,15 @@
  *      carries meaningful content. Both edges keep the synthesized Side
  *      from sounding artificial.
  *
+ *      Every design frequency is clamped to 45 % of the sample rate, and
+ *      all-pass stages whose nominal centre lies above that are bypassed.
+ *      The RBJ biquad forms put their poles outside the unit circle once
+ *      w0 passes pi, so an unclamped 12 kHz low-pass at a 16 kHz rate (or
+ *      the 6 kHz all-pass stage at 8 kHz) makes the cascade diverge. At
+ *      8 kHz the cascade therefore runs five all-pass stages and a 3.6 kHz
+ *      low-pass; at 32 kHz and above it runs all six at their nominal
+ *      frequencies with the 12 kHz low-pass.
+ *
  *   3. LP-LLR-confidence-driven crossfade is applied by the caller, not
  *      by this class. This class only produces the synthesized Side; the
  *      AudioEngine mixes it with the transmitted Side using the LDPC
@@ -97,13 +106,14 @@ private:
     };
 
     /** Design a 2nd-order all-pass biquad at the given center frequency
-     *  and Q. Writes coefficients into `bq`. */
+     *  and Q. Writes coefficients into `bq`. f0_hz is clamped to 45 % of
+     *  the sample rate so the poles stay inside the unit circle. */
     void designAllPass(Biquad& bq, float f0_hz, float q) const;
 
-    /** Design a Butterworth 2nd-order high-pass at f0_hz. */
+    /** Design a Butterworth 2nd-order high-pass at f0_hz (clamped as above). */
     void designHighpass(Biquad& bq, float f0_hz) const;
 
-    /** Design a Butterworth 2nd-order low-pass at f0_hz. */
+    /** Design a Butterworth 2nd-order low-pass at f0_hz (clamped as above). */
     void designLowpass(Biquad& bq, float f0_hz) const;
 
     uint32_t sample_rate_;

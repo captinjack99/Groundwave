@@ -487,6 +487,11 @@ int main() {
         ofdm_p.sample_rate = 48000;
 
         float snrs[] = {4.f, 6.f, 8.f, 10.f, 15.f};
+        constexpr size_t kSnrPoints = sizeof(snrs) / sizeof(snrs[0]);
+        size_t ok_at[kSnrPoints]   = {0};
+        float  snr_at[kSnrPoints]  = {0.f};
+        size_t total_frames = 0;
+        size_t point = 0;
 
         for (float snr_db : snrs) {
             OpusAudioEncoder oenc(ocfg);
@@ -499,9 +504,13 @@ int main() {
 
             size_t audio_frame_samples = ocfg.frameSamples();
             size_t n = ldpc_enc.codewordBits();
-            size_t k_bytes = ldpc_enc.infoBytes();
+            size_t k_bytes = ldpc_enc.infoBytes();       // LDPC buffer size
             size_t n_bytes = ldpc_enc.codewordBytes();
-            size_t frame_capacity = k_bytes - constants::FRAME_OVERHEAD;
+            // Frame capacity is payloadBytes() = floor(k/8), never
+            // infoBytes() = ceil(k/8): the last info byte is only partly
+            // systematic when k is not a multiple of 8.
+            size_t frame_capacity = ldpc_enc.payloadBytes() -
+                                    constants::FRAME_OVERHEAD;
             size_t sym_len = ofdm_p.symbolLength();
 
             std::mt19937 rng(static_cast<unsigned>(snr_db * 100));
@@ -567,18 +576,16 @@ int main() {
                 std::vector<float> deintlv(n);
                 intlv.deinterleave(all_llrs.data(), deintlv.data());
 
+                // Frame acceptance is the CRC, never the decoder's own
+                // `converged` flag: a codeword whose info bits are already
+                // right is routinely reported unconverged because a parity
+                // bit is still unsatisfied, and dropping it there throws
+                // away a good frame.
                 std::vector<uint8_t> decoded_frame(k_bytes, 0);
-                auto ldpc_res = ldpc_dec.decode(deintlv.data(),
-                                                 decoded_frame.data());
-
-                if (!ldpc_res.converged) {
-                    frames_failed++;
-                    std::vector<float> plc;
-                    odec.decodePLC(plc);
-                    all_decoded_audio.insert(all_decoded_audio.end(),
-                                              plc.begin(), plc.end());
-                    continue;
-                }
+                ldpc_dec.decodePayload(deintlv.data(), decoded_frame.data());
+                // The frame occupies exactly payloadBytes(); FrameParser reads
+                // the CRC from the end of what it is handed.
+                decoded_frame.resize(ldpc_dec.payloadBytes());
 
                 ParsedFrame parsed;
                 FrameParser::parse(decoded_frame, parsed);
@@ -621,6 +628,71 @@ int main() {
                      snr_db, frames_ok, num_frames, audio_snr,
                      (frames_ok == num_frames) ? "(all clean)" : "");
             printf("%s\n", line);
+
+            ok_at[point]  = frames_ok;
+            snr_at[point] = audio_snr;
+            total_frames  = num_frames;
+            ++point;
+        }
+
+        // --- Gates on the table above. It used to print and score nothing,
+        // so a chain that delivered 0/12 frames at every SNR and filled the
+        // output with PLC still exited 0 — and this is the only end-to-end
+        // audio measurement in the suite that runs over a noisy channel.
+        //
+        // NOT gated: monotonicity of frames_ok across the ladder. Each SNR
+        // point reseeds its own std::mt19937 from snr_db*100, so the five
+        // rows are independent 12-frame realisations rather than a paired
+        // sweep, and a strict ordering between neighbouring rows would be
+        // Monte-Carlo noise. (benchmark_waterfall gates the ordered version
+        // of that property on a properly paired sweep.)
+        const size_t top = kSnrPoints - 1;   // 15 dB
+        {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "T6a: every frame survives at %.0f dB (%zu/%zu)",
+                     static_cast<double>(snrs[top]), ok_at[top], total_frames);
+            TEST(msg);
+            if (total_frames > 0 && ok_at[top] == total_frames) PASS();
+            else FAIL("frames lost on a channel well above the QPSK 1/2 threshold");
+        }
+        {
+            // At 15 dB the link contributes nothing and the residual is
+            // Opus at 32 kbps on a 1 kHz sine; measured 34.4 dB. Test 5
+            // gates the same coder on a clean channel at > 20 dB. The floor
+            // here is 25 dB — nearly 10 dB of margin against the measured
+            // value, and far above the ~0 dB that PLC filler produces.
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "T6b: audio SNR at %.0f dB channel is >= 25 dB (%.1f dB)",
+                     static_cast<double>(snrs[top]),
+                     static_cast<double>(snr_at[top]));
+            TEST(msg);
+            if (snr_at[top] >= 25.f) PASS();
+            else FAIL("audio quality floor not met at the top of the ladder");
+        }
+        {
+            // The ladder starts at 4 dB per-sample SNR on the complex-
+            // baseband channel. With this allocation (197 data carriers and
+            // 32 pilots boosted 3 dB, of 256 bins) and the codeword's partly
+            // filled last symbol, that is an Es/N0 of roughly 4 dB — a
+            // little below the 4.5 dB reference point passband_snr_test
+            // gates QPSK 1/2 on over the real-IF path. Every row therefore
+            // has to deliver every frame; measured, all five do. A
+            // regression that costs the receiver a decibel or two shows up
+            // here as the bottom row breaking first.
+            size_t worst = total_frames, worst_i = 0;
+            for (size_t i = 0; i < kSnrPoints; ++i)
+                if (ok_at[i] < worst) { worst = ok_at[i]; worst_i = i; }
+            char msg[176];
+            snprintf(msg, sizeof(msg),
+                     "T6c: every SNR from %.0f dB up delivers all frames "
+                     "(worst %zu/%zu at %.0f dB)",
+                     static_cast<double>(snrs[0]), worst, total_frames,
+                     static_cast<double>(snrs[worst_i]));
+            TEST(msg);
+            if (total_frames > 0 && worst == total_frames) PASS();
+            else FAIL("frames lost at or above the QPSK 1/2 operating point");
         }
     }
 

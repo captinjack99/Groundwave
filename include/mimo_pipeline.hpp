@@ -3,9 +3,10 @@
  * @brief 2×N MIMO OFDM modulator and demodulator using Alamouti STBC.
  *
  * Provides a thin wrapper around the existing OFDMModulator / OFDMDemodulator
- * that turns each pair of consecutive OFDM-mapped data symbols into an
- * Alamouti pair across two virtual TX antennas. Two independent OFDM
- * symbol streams are generated (one per antenna).
+ * that turns each pair of consecutive data symbols into an Alamouti pair
+ * across two virtual TX antennas, sent on the same data carrier in two
+ * consecutive OFDM symbols (space-time coding). Two independent OFDM symbol
+ * streams are generated (one per antenna).
  *
  * Receive side: given two received OFDM symbols on each RX antenna and a
  * 2×nR channel estimate per subcarrier, recovers the original symbol pair
@@ -43,22 +44,35 @@ public:
         // 1. Map bits to symbols
         ComplexBuf syms;
         mapper_.mapBytes(bits, num_bits, syms);
-        if (syms.size() % 2 != 0) syms.push_back(ComplexSample(0.f, 0.f));
 
-        // 2. Build two Alamouti streams: stream A gets s0/-conj(s1), stream B
-        //    gets s1/conj(s0) at consecutive symbol slots.
-        ComplexBuf stream_a, stream_b;
-        stream_a.reserve(syms.size());
-        stream_b.reserve(syms.size());
-        for (size_t i = 0; i + 1 < syms.size(); i += 2) {
-            ComplexSample s0 = syms[i];
-            ComplexSample s1 = syms[i + 1];
-            // Slot t:    A=s0,        B=s1
-            // Slot t+1:  A=-conj(s1), B=conj(s0)
-            stream_a.push_back(s0);
-            stream_b.push_back(s1);
-            stream_a.push_back(-std::conj(s1));
-            stream_b.push_back(std::conj(s0));
+        // 2. Space-TIME Alamouti, the layout MIMODemod::demodulatePair
+        //    decodes: the pair (s0, s1) for data carrier i of an OFDM-symbol
+        //    pair is syms[2i], syms[2i+1] of that pair's block of 2*Nd, and
+        //    it is sent on the SAME carrier in two consecutive OFDM symbols:
+        //      symbol t:    A = s0,         B = s1
+        //      symbol t+1:  A = -conj(s1),  B = conj(s0)
+        //    (Placing the pair on two adjacent carriers of one symbol, as this
+        //    did before, is space-frequency coding — a different code the
+        //    receiver does not implement; every symbol came out wrong.)
+        const size_t nd = ofdm_a_->dataSubcarriers();
+        out[0].clear();
+        out[1].clear();
+        if (nd == 0 || syms.empty()) return;
+        const size_t block = 2 * nd;                    // symbols per OFDM pair
+        const size_t n_blocks = (syms.size() + block - 1) / block;
+        syms.resize(n_blocks * block, ComplexSample(0.f, 0.f));
+
+        ComplexBuf stream_a(syms.size()), stream_b(syms.size());
+        for (size_t b = 0; b < n_blocks; ++b) {
+            const size_t base = b * block;
+            for (size_t i = 0; i < nd; ++i) {
+                const ComplexSample s0 = syms[base + 2 * i];
+                const ComplexSample s1 = syms[base + 2 * i + 1];
+                stream_a[base + i]      = s0;               // symbol t
+                stream_b[base + i]      = s1;
+                stream_a[base + nd + i] = -std::conj(s1);   // symbol t+1
+                stream_b[base + nd + i] = std::conj(s0);
+            }
         }
 
         // 3. Run each stream through its own OFDMModulator

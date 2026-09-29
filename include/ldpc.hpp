@@ -12,6 +12,18 @@
  *   Normal: n=8640 bits (1080 bytes) — ~11 OFDM symbols
  *
  * Decoder: Normalized min-sum belief propagation.
+ *
+ * LDPCDecoder (layered normalized min-sum BP) is the DEFAULT receive
+ * decoder for every rate and block size. ORBGRANDDecoder (orbgrand.hpp) is
+ * opt-in and is only usable where its query budget covers the code — ask
+ * ORBGRANDDecoder::budgetSufficient() before selecting it.
+ *
+ * Payload capacity is payloadBytes() = floor(k/8) bytes on both ends.
+ * infoBytes() = ceil(k/8) is a BUFFER size and must never be used as a
+ * capacity.
+ *
+ * Frame acceptance is decided by the Reed-Solomon outer code plus the
+ * frame CRC32, never by LDPCDecodeResult::converged.
  */
 #pragma once
 
@@ -95,7 +107,16 @@ public:
                 LDPCConstruction construction = LDPCConstruction::Protograph);
 
     /** Systematic encode: first k bits = info, remaining m bits = parity.
-     *  @param info  Packed bytes, at least ceil(k/8) bytes
+     *
+     *  Only the first k bits of `info` are systematic. When k is not a
+     *  multiple of 8 the bits above k in the final info byte are codeword
+     *  PARITY positions, so the encoder masks them off before the
+     *  systematic copy and derives the parity from the k real bits — the
+     *  caller's bits above k are never read and never transmitted.
+     *
+     *  @param info  Packed bytes, at least infoBytes() = ceil(k/8) bytes.
+     *               Only the first payloadBytes() bytes are usable payload
+     *               (see payloadBytes()).
      *  @param cw    Output packed bytes, at least ceil(n/8) bytes
      *  @return true on success */
     bool encode(const uint8_t* info, uint8_t* cw) const;
@@ -103,7 +124,22 @@ public:
     size_t infoBits()      const { return H_->k; }
     size_t codewordBits()  const { return H_->n; }
     size_t parityBits()    const { return H_->m; }
+
+    /** Size of the info BUFFER in bytes, ceil(k/8).
+     *  This is a buffer size, never a capacity: when k is not a multiple
+     *  of 8 the last byte is only partly systematic. Use payloadBytes()
+     *  for capacity. */
     size_t infoBytes()     const { return (H_->k + 7) / 8; }
+
+    /** Usable payload capacity in whole bytes, floor(k/8).
+     *  This is the ONLY capacity a frame layer may use. Five of the eleven
+     *  Short-block rates have k not a multiple of 8 (1/4 k=540, 2/5 k=900,
+     *  3/5 k=1350, 3/4 k=1620, 9/10 k=2430); sizing a frame from
+     *  infoBytes() there puts the last payload byte — in practice the low
+     *  byte of the frame CRC32 — partly into parity positions and the
+     *  frame cannot round-trip. */
+    size_t payloadBytes()  const { return H_->k / 8; }
+
     size_t codewordBytes() const { return (H_->n + 7) / 8; }
     float  codeRate()      const { return float(H_->k) / float(H_->n); }
 
@@ -118,9 +154,31 @@ private:
 // =========================================================================
 
 struct LDPCDecodeResult {
-    bool   converged  = false;  // all parity checks satisfied
+    /** Syndrome-clean: the decoder's hard decision satisfies every parity
+     *  check. This is a DECODER DIAGNOSTIC, not frame acceptance.
+     *  A codeword can be syndrome-clean and still be the wrong codeword,
+     *  and — far more often — a non-converged block can carry bit-exact
+     *  information bits, because the IRA parity staircase leaves the last
+     *  circulant block of parity columns at variable-node degree 1 and the
+     *  residual errors concentrate there, outside the payload. Gating
+     *  delivery on this flag throws away good frames. */
+    bool   converged  = false;
+
+    /** Parity checks still unsatisfied when the decoder stopped; 0 exactly
+     *  when converged. A small count means "nearly decoded" — useful for
+     *  quality displays and for deciding whether a retry is worthwhile,
+     *  never for accepting or rejecting a frame. */
+    size_t unsatisfied_checks = 0;
+
     size_t iterations = 0;
     float  avg_magnitude = 0.f; // average |LLR| after decoding (confidence)
+
+    /** Frame acceptance. No decoder in this file ever sets this: an inner
+     *  code cannot know whether a payload is acceptable. The frame layer
+     *  sets it after the Reed-Solomon outer decode and the frame CRC32
+     *  have both passed, and callers gate delivery, counters and status on
+     *  THIS field — not on `converged`. */
+    bool   accepted = false;
 };
 
 class LDPCDecoder : public ISoftDecoder {
@@ -133,6 +191,16 @@ public:
      *  @param info_out Decoded info bits as packed bytes, ceil(k/8) bytes
      *  @return Decode result (converged, iterations) */
     LDPCDecodeResult decode(const float* llr_in, uint8_t* info_out);
+
+    /** Decode and hand back the payload REGARDLESS of convergence.
+     *  Identical to decode() except that it writes exactly payloadBytes()
+     *  bytes and its contract is explicit: the bytes are always written,
+     *  including when result.converged is false, so the caller can run the
+     *  Reed-Solomon outer decode and the frame CRC32 over them and let
+     *  those decide acceptance (see LDPCDecodeResult::accepted).
+     *  @param llr_in      Input LLRs (n values)
+     *  @param payload_out At least payloadBytes() bytes. */
+    LDPCDecodeResult decodePayload(const float* llr_in, uint8_t* payload_out);
 
     /** Decode from channel LLRs, returning hard bits for full codeword.
      *  @param llr_in    Input LLRs (n values)
@@ -152,10 +220,18 @@ public:
     size_t infoBits()     const override { return H_->k; }
     size_t codewordBits() const override { return H_->n; }
 
+    /** Info BUFFER size, ceil(k/8) — never a capacity (see payloadBytes). */
+    size_t infoBytes()    const { return (H_->k + 7) / 8; }
+
+    /** Usable payload capacity in whole bytes, floor(k/8) — the only
+     *  capacity a frame layer may use, matching LDPCEncoder::payloadBytes(). */
+    size_t payloadBytes() const { return H_->k / 8; }
+
     const LDPCMatrix& matrix() const { return *H_; }
 
 private:
     bool checkParity(const std::vector<uint8_t>& hard) const;
+    size_t countUnsatisfied(const std::vector<uint8_t>& hard) const;
     void hardDecision(const std::vector<float>& llr,
                       std::vector<uint8_t>& hard) const;
 

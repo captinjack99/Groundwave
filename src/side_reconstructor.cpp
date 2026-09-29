@@ -13,6 +13,34 @@
 
 namespace gw {
 
+namespace {
+
+// Highest centre frequency any biquad here may be designed at, as a fraction
+// of the sample rate. The RBJ cookbook forms degenerate as w0 approaches pi
+// (alpha -> 0, numerator and denominator collapse) and go outside the unit
+// circle beyond it: sin(w0) turns negative, alpha turns negative, and the
+// pole radius sqrt(a2) exceeds 1. Concretely, the 12 kHz low-pass at a
+// 16 kHz sample rate produces poles at radius 2.4 and the cascade diverges
+// within a few hundred samples; the 6 kHz all-pass stage does the same at
+// 8 kHz. 0.45 keeps every stage comfortably inside the stable region at all
+// supported rates (8, 12, 16, 24, 32, 44.1, 48, 96 kHz).
+constexpr float kMaxDesignFraction = 0.45f;
+
+// Sample rate to design against, with a fallback for a nonsense rate.
+inline float designRate(uint32_t sample_rate) {
+    const float fs = static_cast<float>(sample_rate);
+    return (fs > 0.f) ? fs : 48000.f;
+}
+
+// Clamp a requested centre/corner frequency into the representable band.
+inline float clampDesignFreq(float f0_hz, float fs) {
+    const float hi = kMaxDesignFraction * fs;
+    if (!(f0_hz > 0.f)) return hi;      // also catches NaN
+    return (f0_hz > hi) ? hi : f0_hz;
+}
+
+} // anonymous namespace
+
 SideReconstructor::SideReconstructor(uint32_t sample_rate)
     : sample_rate_(sample_rate)
 {
@@ -20,13 +48,26 @@ SideReconstructor::SideReconstructor(uint32_t sample_rate)
     // 6 kHz. The choice covers the perceptually-critical stereo-image
     // band (300 Hz — 4 kHz) plus a low-end stage to handle voice and a
     // high-end stage to dress up the upper formants.
+    //
+    // At low sample rates the upper stages fall outside the representable
+    // band (6 kHz needs fs > 13.3 kHz at the 0.45 limit). Such a stage is
+    // set to a pass-through instead of being crowded onto the limit
+    // frequency: a decorrelator with five usable stages is fine, whereas two
+    // stages piled at the same corner just concentrate the phase response.
     static constexpr float kFreqs[NUM_AP_STAGES] = {
         250.0f, 500.0f, 1000.0f, 2000.0f, 3500.0f, 6000.0f
     };
     static constexpr float kQ = 0.7f;
+    const float fs  = designRate(sample_rate_);
+    const float top = kMaxDesignFraction * fs;
     for (size_t i = 0; i < NUM_AP_STAGES; ++i) {
-        designAllPass(ap_stages_[i], kFreqs[i], kQ);
+        if (kFreqs[i] <= top) designAllPass(ap_stages_[i], kFreqs[i], kQ);
+        else                  ap_stages_[i] = Biquad{};   // identity
     }
+    // The band-limit filters are clamped rather than bypassed: pulling the
+    // 12 kHz low-pass down to 0.45*fs is the correct behaviour at a rate that
+    // cannot carry 12 kHz, and the 80 Hz high-pass is representable at every
+    // supported rate.
     designHighpass(hp_, 80.0f);
     designLowpass(lp_,  12000.0f);
 }
@@ -70,9 +111,9 @@ float SideReconstructor::confidenceFromLLR(float avg_llr_mag) {
 // =========================================================================
 
 void SideReconstructor::designAllPass(Biquad& bq, float f0_hz, float q) const {
-    float fs = static_cast<float>(sample_rate_);
-    if (fs <= 0.f) fs = 48000.f;
-    float w0 = 2.0f * static_cast<float>(M_PI) * f0_hz / fs;
+    const float fs = designRate(sample_rate_);
+    const float f0 = clampDesignFreq(f0_hz, fs);
+    float w0 = 2.0f * static_cast<float>(M_PI) * f0 / fs;
     float cw = std::cos(w0);
     float sw = std::sin(w0);
     float alpha = sw / (2.0f * q);
@@ -86,9 +127,9 @@ void SideReconstructor::designAllPass(Biquad& bq, float f0_hz, float q) const {
 }
 
 void SideReconstructor::designHighpass(Biquad& bq, float f0_hz) const {
-    float fs = static_cast<float>(sample_rate_);
-    if (fs <= 0.f) fs = 48000.f;
-    float w0 = 2.0f * static_cast<float>(M_PI) * f0_hz / fs;
+    const float fs = designRate(sample_rate_);
+    const float f0 = clampDesignFreq(f0_hz, fs);
+    float w0 = 2.0f * static_cast<float>(M_PI) * f0 / fs;
     float cw = std::cos(w0);
     float sw = std::sin(w0);
     float q = 0.707f;          // Butterworth = sqrt(2)/2
@@ -103,9 +144,9 @@ void SideReconstructor::designHighpass(Biquad& bq, float f0_hz) const {
 }
 
 void SideReconstructor::designLowpass(Biquad& bq, float f0_hz) const {
-    float fs = static_cast<float>(sample_rate_);
-    if (fs <= 0.f) fs = 48000.f;
-    float w0 = 2.0f * static_cast<float>(M_PI) * f0_hz / fs;
+    const float fs = designRate(sample_rate_);
+    const float f0 = clampDesignFreq(f0_hz, fs);
+    float w0 = 2.0f * static_cast<float>(M_PI) * f0 / fs;
     float cw = std::cos(w0);
     float sw = std::sin(w0);
     float q = 0.707f;

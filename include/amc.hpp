@@ -19,6 +19,7 @@
 #include "snr_calculator.hpp"
 #include <vector>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace gw {
@@ -26,7 +27,7 @@ namespace gw {
 struct AMCEntry {
     Modulation mod;
     FECRate    fec;
-    float      threshold_db;       ///< SNR needed for ~quasi-error-free
+    float      threshold_db;       ///< Es/N0 for FER 1e-2 (computeThreshold)
     float      spectral_eff_bps_hz;///< Net coded bits per Hz
 };
 
@@ -82,9 +83,21 @@ public:
         if (!cfg_.enabled) {
             return findEntry(cur_mod, cur_fec);
         }
-        // EMA-smoothed SNR
-        snr_ema_ = (1.f - cfg_.ema_alpha_snr) * snr_ema_ +
-                   cfg_.ema_alpha_snr * measured_snr_db;
+        // EMA-smoothed SNR. The first sample SEEDS the filter instead of
+        // being blended against 0 dB: starting from zero, a 25 dB link needs
+        // ~30 frames to climb past the QAM16 3/4 threshold, and in the
+        // meantime the selector reads an SNR the link never had. On a clean
+        // start that produced a spurious downgrade on the 4th frame and six
+        // more re-selections as the average caught up — each one a full DSP
+        // re-init.
+        if (!std::isfinite(measured_snr_db)) return findEntry(cur_mod, cur_fec);
+        if (!ema_seeded_) {
+            snr_ema_     = measured_snr_db;
+            ema_seeded_  = true;
+        } else {
+            snr_ema_ = (1.f - cfg_.ema_alpha_snr) * snr_ema_ +
+                       cfg_.ema_alpha_snr * measured_snr_db;
+        }
         ++frames_since_change_;
 
         AMCEntry current = findEntry(cur_mod, cur_fec);
@@ -95,7 +108,6 @@ public:
         // OLLA: operate on the bias-corrected SNR so persistent off-table
         // behavior is absorbed (see reportFrameResult). (SOTA #4)
         const float snr_eff = snr_ema_ - (cfg_.olla_enabled ? olla_bias_db_ : 0.f);
-        (void)snr_eff;  // used below in place of snr_ema_
 
         // Pick the highest-THROUGHPUT (spectral-efficiency) mode whose
         // threshold (+ up_margin) the smoothed SNR clears. Threshold and
@@ -113,7 +125,13 @@ public:
                 }
             }
         }
-        if (!found) best = current;  // SNR below every threshold — hold
+        // SNR below every threshold (+ up_margin): fall back to the most
+        // robust entry (the table is sorted by threshold, so the front).
+        // Holding the current mode here — what this used to do — left a
+        // link that faded out at 64-QAM 3/4 on 64-QAM 3/4 for as long as the
+        // channel stayed below the table, i.e. exactly when it most needed
+        // to drop. The down_margin hysteresis below still applies.
+        if (!found && !table_.empty()) best = table_.front();
 
         // If we're considering a downgrade, require down_margin hysteresis
         if (best.spectral_eff_bps_hz < current.spectral_eff_bps_hz) {
@@ -152,7 +170,10 @@ public:
     float smoothedSnr() const { return snr_ema_; }
     void  setConfig(const AMCConfig& cfg) { cfg_ = cfg; }
     const AMCConfig& config() const { return cfg_; }
-    void  reset() { snr_ema_ = 0.f; frames_since_change_ = cfg_.min_dwell_frames;
+    /** Forget the link history: the next recommend() re-seeds the SNR
+     *  average from its own measurement rather than ramping up from 0 dB. */
+    void  reset() { snr_ema_ = 0.f; ema_seeded_ = false;
+                    frames_since_change_ = cfg_.min_dwell_frames;
                     olla_bias_db_ = 0.f; }
 
 private:
@@ -164,6 +185,7 @@ private:
     AMCConfig cfg_;
     std::vector<AMCEntry> table_;
     float snr_ema_ = 0.f;
+    bool  ema_seeded_ = false;   ///< False until the first measured SNR arrives
     int   frames_since_change_ = 0;
     float olla_bias_db_ = 0.f;   ///< OLLA accumulated SNR bias (SOTA #4)
 };

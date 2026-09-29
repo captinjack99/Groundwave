@@ -113,6 +113,15 @@ private:
     void ensureAnimRunning();
     void uploadPendingRows();
     void rebuildLut();
+    /** Drop every GL object this widget owns and reset the waterfall ring
+     *  to an empty state. `context_alive` says whether a current context
+     *  still owns the texture names: true from the destructor and from the
+     *  context's aboutToBeDestroyed handler (so glDelete* actually frees
+     *  them), false from initializeGL after a context was recreated behind
+     *  our back (the names died with it and must only be forgotten). */
+    void releaseGL(bool context_alive);
+    /** aboutToBeDestroyed handler for the widget's GL context. */
+    void cleanupGL();
     /** Colormap color for normalized t in [0,1] under the SELECTED map —
      *  single source of truth for the GL LUT and the CPU fallback. */
     QColor colormapColor(float t) const;

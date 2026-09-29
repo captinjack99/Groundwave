@@ -76,38 +76,53 @@ confuse the architecture.
 
 ---
 
-## Signal Chain
+## Signal Chain (as built today)
 
 ```
-TX: Audio → Opus → FrameBuilder → LDPC Encode → QAM Map
-    → OFDM Mod (IFFT+CP) → I/Q Upconvert → Soundcard
+TX: Audio → Opus (per stream) → FrameBuilder → Reed-Solomon outer code
+    (optional; ceil(payload/255) byte-interleaved codewords)
+    → QC-LDPC encode → bit interleave → QAM map
+    → OFDM mod (IFFT + CP, optional overlap-add CP windowing)
+    → [preamble + PLS + codeword per frame]
+    → I/Q upconvert (automatic converter lowpass) → Soundcard
 
-RX: Soundcard → I/Q Downconvert → Preamble Detect → CP Remove → FFT
-    → Channel Estimate (pilots) → Equalize → QAM Soft Demap
-    → LDPC Decode → FrameParser → Opus → Audio
+RX: Soundcard → squelch (on the pre-AGC input) → AGC (symbol-sized
+    blocks, locked on acquisition) → I/Q downconvert → preamble detect
+    (short-preamble trigger, matched filter, fineSync) → CP remove → FFT
+    → channel estimate (per-run pilots, delay-compensated; Wiener or local
+    interpolation, chosen per preamble) → equalize → soft demap (per-carrier noise variance)
+    → deinterleave → layered min-sum BP (ORBGRAND / BICM-ID opt-in)
+    → Reed-Solomon → FrameParser (CRC32 decides acceptance) → Opus → Audio
 ```
 
 ## Frame Structure (bytes)
 
 ```
-[Sync Word: 8B] [Header: 12B] [Payload: variable] [CRC32: 4B]
+[Sync Word: 8B] [Header: 12B] [Payload: variable] [Padding] [CRC32: 4B]
 
 Header (12 bytes):
-  [0]    version(4b) | num_packets(4b)
+  [0]    version(4b, FRAME_HEADER_VERSION = 2) | num_packets(4b, max 15)
   [1-4]  frame_number (uint32 big-endian)
   [5]    fec_rate(4b) | modulation(4b)
-  [6]    flags (reserved)
-  [7-11] reserved
+  [6]    stream_bitmap (bit per stream)
+  [7-11] reserved (zero)
 
 Payload packets:
   [stream_id: 1B] [length: 2B big-endian] [data: length bytes]
 ```
 
+The frame fills the LDPC payload, `payloadBytes()` = floor(k/8) bytes (less
+16 bytes per RS codeword when the outer code is on); `infoBytes()` =
+ceil(k/8) is only the encoder's buffer size. `include/frame.hpp` is the
+authoritative definition.
+
 ## Build Phases
 
 ### Phase 1: Core DSP Chain (this session)
 - types.hpp — Core types, enums, constants
-- fft_engine.hpp/cpp — Kiss FFT wrapper
+- fft_engine.hpp/cpp — built-in radix-2 DIT Cooley-Tukey engine with
+  precomputed twiddles (no external FFT library); an optional FFTW3
+  single-precision backend sits behind `-DUSE_FFTW3=ON`
 - symbol_mapper.hpp/cpp — QAM map/demap with soft output
 - ofdm.hpp/cpp — Modulator + Demodulator + Synchronizer
 - frame.hpp/cpp — Frame builder + parser
@@ -116,7 +131,9 @@ Payload packets:
 - CMakeLists.txt
 
 ### Phase 2: FEC + Audio
-- LDPC encoder/decoder (DVB-S2 matrices)
+- LDPC encoder/decoder (planned as DVB-S2 matrices; built as the project's
+  own girth-conditioned QC-LDPC protograph codes, 11 rates, Short and
+  Normal blocks)
 - Opus codec integration
 - Bit interleaver
 

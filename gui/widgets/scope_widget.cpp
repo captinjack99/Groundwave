@@ -2,6 +2,7 @@
  * @file scope_widget.cpp
  */
 #include "scope_widget.hpp"
+#include "../style.hpp"
 #include <QPainter>
 #include <QPaintEvent>
 #include <QContextMenuEvent>
@@ -35,10 +36,10 @@ void ScopeWidget::paintEvent(QPaintEvent*) {
     p.setRenderHint(QPainter::Antialiasing);
 
     // Background
-    p.fillRect(rect(), QColor(20, 22, 28));
+    p.fillRect(rect(), style::plotBg());
 
     // Grid
-    p.setPen(QPen(QColor(40, 44, 52), 1, Qt::DotLine));
+    p.setPen(QPen(style::plotGrid(), 1, Qt::DotLine));
     for (int gx = 0; gx <= 8; ++gx) {
         int x = rect().left() + (rect().width() * gx) / 8;
         p.drawLine(x, rect().top(), x, rect().bottom());
@@ -62,7 +63,7 @@ void ScopeWidget::paintEvent(QPaintEvent*) {
     // Empty state: nothing has ever been pushed — say so instead of
     // painting a flatline that reads as "signal present, just silent".
     if (!has_data) {
-        p.setPen(QColor(142, 142, 147));
+        p.setPen(style::plotTextDim());
         QFont f;
         f.setPixelSize(11);
         p.setFont(f);
@@ -94,7 +95,7 @@ void ScopeWidget::paintEvent(QPaintEvent*) {
     }
 
     // Plot
-    p.setPen(QPen(QColor(64, 209, 88), 1.2));
+    p.setPen(QPen(style::C_OK, 1.2));
     int W = rect().width();
     int H = rect().height();
     int H2 = H / 2;
@@ -114,7 +115,7 @@ void ScopeWidget::paintEvent(QPaintEvent*) {
     }
 
     // Center line label
-    p.setPen(QColor(120, 130, 140));
+    p.setPen(style::plotTextDim());
     p.drawText(rect().adjusted(4, 4, -4, -4), Qt::AlignTop | Qt::AlignLeft,
                QString("Scope %1× %2").arg(time_base_)
                    .arg(triggered_ ? "TRIG" : "FREE"));

@@ -1,25 +1,41 @@
 /**
  * @file mmse_estimator.hpp
- * @brief MMSE Channel Estimator with Wiener Interpolation
+ * @brief MMSE channel estimator with complex Wiener interpolation.
  *
- * Replaces the simple LS + linear interpolation in OFDMDemodulator
- * with a proper MMSE (Minimum Mean Square Error) approach:
+ * Replaces LS + pilot interpolation in OFDMDemodulator with a proper MMSE
+ * (minimum mean square error) reconstruction:
  *
  *   1. LS estimates at pilot positions: H_LS[k] = Y[k] / X[k]
- *   2. Wiener filtering: smooth LS estimates using frequency-domain
- *      correlation (exploits channel delay spread structure)
- *   3. MMSE interpolation to data subcarriers using Wiener coefficients
+ *   2. The common group delay (the FFT window's position inside the CP) is
+ *      divided out, so what the Wiener filter has to represent is the
+ *      channel's frequency SELECTIVITY, not a steep phase ramp the sparse
+ *      pilot grid cannot carry.
+ *   3. Wiener interpolation of that residual onto every active carrier, using
+ *      neighbouring pilots FROM THE SAME CARRIER RUN.
+ *   4. The delay ramp is put back.
  *
- * The Wiener filter minimizes E[|H - H_est|²] given the channel's
- * power delay profile (PDP). For unknown PDP, we assume exponential
- * with configurable RMS delay spread τ_rms.
+ * Theory (Edfors, Sandell, van de Beek, 1998):
+ *   H_MMSE = R_HH (R_HH + sigma^2/sigma_x^2 I)^-1 H_LS
  *
- * Theory (Edfors, Sandell, van de Beek — 1998):
- *   H_MMSE = R_HH · (R_HH + σ²/σ²_x · I)^{-1} · H_LS
+ * with R_HH the channel autocorrelation in frequency. Three properties of
+ * R_HH have to be respected and were previously not:
  *
- * where R_HH is the channel autocorrelation matrix in frequency domain.
- * For computational efficiency we use a per-subcarrier scalar MMSE filter
- * (DFT-based approach) rather than full matrix inversion.
+ *   - It is COMPLEX. For an exponential power delay profile
+ *     R_HH(df) = 1 / (1 + j 2 pi tau_rms df); its phase is what lets the
+ *     filter follow a rotation between pilots. Using |R_HH| instead makes
+ *     every weight real and non-negative, so the filter can only average
+ *     pilots together — with a near-flat correlation that is a boxcar over
+ *     the whole window, which destroys any phase structure across it.
+ *   - Its argument is a SIGNED frequency difference. The allocation is
+ *     DC-centred, so raw FFT bin numbers put the two band edges next to each
+ *     other and fabricate short distances between carriers that are in fact
+ *     the whole bandwidth apart.
+ *   - tau_rms has to be scaled to the system, not fixed at a few microseconds.
+ *     At 5 us and 187.5 Hz spacing every correlation entry inside a window is
+ *     0.98..1.0, i.e. the model says "perfectly correlated" and the solve
+ *     returns near-uniform weights. tau_rms_us = 0 selects CP/8 — measured as
+ *     the best all-round prior on a two-ray sweep (see the note on the
+ *     default below).
  */
 #pragma once
 
@@ -30,34 +46,120 @@
 namespace gw {
 
 struct MMSEConfig {
-    float tau_rms_us    = 5.0f;   ///< RMS delay spread (microseconds)
+    /// RMS delay spread (microseconds). 0 = auto: an eighth of the cyclic
+    /// prefix. Measured on a noiseless two-ray channel (FFT 256, CP 32,
+    /// -6 dB echo, QAM16 EVM in dB, echo delay in samples):
+    ///     prior     d2     d4     d8    d16    d24
+    ///     CP/32  -40.9  -39.6  -10.3   -8.5   -8.3
+    ///     CP/8   -36.2  -36.9  -40.7  -30.2  -11.1
+    ///     CP/4   -27.9  -26.0  -31.8  -29.2  -22.5
+    /// CP/32 collapses once the echo passes its assumed spread, CP/4 pays
+    /// several dB everywhere for coverage of a delay spread three quarters of
+    /// the way across the CP that the link budget never actually offers.
+    float tau_rms_us    = 0.0f;
     float pilot_snr_db  = 20.0f;  ///< Assumed pilot SNR for Wiener weights
     size_t interp_order = 4;      ///< Wiener interpolation taps (each side)
     float  smoothing    = 0.8f;   ///< Temporal smoothing (0=no smooth, 1=no update)
 };
 
+/// Highest preamble SNR combineLongPreamble() reports (dB). Two float32
+/// channel estimates of order 1 cannot resolve a difference much below
+/// about 1e-14 in power, so readings above this are arithmetic, not
+/// channel; when the two long symbols agree to the last bit (a noiseless
+/// complex loopback) the estimate is this ceiling rather than "no reading".
+constexpr float kPreambleSnrCeilingDb = 140.f;
+
+/// What combineLongPreamble() measured.
+struct LongPreambleStats {
+    float  gain_ratio = 1.f;   ///< fitted g1/g2: h1 was divided by this
+    float  noise_var  = 0.f;   ///< mean per-bin noise variance (h2's scale)
+    float  snr_db     = 0.f;   ///< |H|^2 / noise_var, noise bias removed
+    size_t n_bins     = 0;     ///< bins that contributed
+    bool   has_noise  = false; ///< a noise/SNR reading was produced (false
+                               ///< only with no bins or no signal power)
+};
+
+/**
+ * Combine the per-bin channel measurements of the two identical long
+ * preamble symbols into one channel estimate and a noise measurement.
+ *
+ * The receive AGC may change its gain between the two symbols (its level
+ * steps are 0.5 dB, applied between symbol-sized blocks). Treating
+ * h1 - h2 as noise then counts that step as noise: 0.5 dB alone caps the
+ * estimate near 28 dB however clean the channel is. So a common REAL gain is
+ * fitted first — the symmetric least-squares fit, minimising
+ * sum |h1/sqrt(r) - sqrt(r)*h2|^2 over r > 0 across the listed bins, whose
+ * solution is r = sqrt(sum|h1|^2 / sum|h2|^2) — and h1 is brought to h2's
+ * gain before anything is formed from the pair. h2 is the reference because
+ * the payload follows it directly. One gain covers every run: an AGC is a
+ * scalar on the whole received signal, and a per-run fit would only spend
+ * degrees of freedom the noise measurement needs.
+ *
+ * Unlike the one-sided fit (regress h1 on h2), this one does not shrink
+ * toward zero as the SNR falls — with noise before the AGC, E|h1|^2 is
+ * exactly r^2 E|h2|^2 at any SNR — so the noise measurement stays unbiased
+ * down to 0 dB. The fit removes one real degree of freedom of the 2*n_bins
+ * in the difference, which is corrected for.
+ *
+ * Only a step BETWEEN the two FFT windows (anywhere from the end of the
+ * first body to the end of the second CP) is a pure common gain. A step
+ * inside a body also leaks energy across carriers, which no scalar removes:
+ * a 0.5 dB step at mid-body still caps the estimate at about 34 dB
+ * (measured 33.8 dB; the leakage power is step^2 * p * (1-p) for a step at
+ * fraction p of the window).
+ *
+ * On return, for each listed bin i:
+ *   avg[i]           = (h1[i]/r + h2[i]) / 2
+ *   (*noise_bin)[i]  = |h1[i]/r - h2[i]|^2 / 2, degree-of-freedom corrected
+ * Unlisted entries are left untouched. `avg` and `noise_bin` (when non-null)
+ * must be at least as long as the largest listed index + 1.
+ */
+LongPreambleStats combineLongPreamble(const ComplexBuf& h1,
+                                      const ComplexBuf& h2,
+                                      const std::vector<size_t>& bins,
+                                      ComplexBuf& avg,
+                                      std::vector<float>* noise_bin);
+
 class MMSEChannelEstimator {
 public:
     /**
      * @param fft_size       FFT size (N)
-     * @param pilot_indices  Indices of pilot subcarriers in FFT
-     * @param data_indices   Indices of data subcarriers in FFT
-     * @param pilot_values   Known pilot symbols (for LS estimation)
-     * @param sample_rate    Sample rate in Hz (for delay spread → freq correlation)
+     * @param pilot_indices  Physical FFT bins of the pilots (ascending bin)
+     * @param data_indices   Physical FFT bins of the data carriers
+     * @param pilot_values   Known pilot symbols, paired with pilot_indices
+     * @param sample_rate    Sample rate in Hz (delay spread -> correlation)
      * @param cfg            MMSE configuration
+     * @param runs           Contiguous active-carrier runs, ascending
+     *                       frequency. Neighbour selection never crosses a run
+     *                       boundary. When empty they are derived from the
+     *                       index arrays, which is exact unless PAPR tone
+     *                       reservation has carved bins out of `data_indices`
+     *                       (those would then read as run splits) — the
+     *                       demodulator always passes the real table.
+     * @param cp_len         Cyclic prefix length in samples, for the automatic
+     *                       tau_rms. 0 = fall back to fft_size/8.
      */
     MMSEChannelEstimator(size_t fft_size,
                          const std::vector<size_t>& pilot_indices,
                          const std::vector<size_t>& data_indices,
                          const ComplexBuf& pilot_values,
                          uint32_t sample_rate,
-                         const MMSEConfig& cfg = MMSEConfig());
+                         const MMSEConfig& cfg = MMSEConfig(),
+                         const std::vector<CarrierRun>& runs = std::vector<CarrierRun>(),
+                         size_t cp_len = 0);
 
     /**
      * Update channel estimate from one OFDM symbol's frequency-domain data.
      * @param freq_data  FFT output of received OFDM symbol (size = fft_size)
      */
     void update(const ComplexBuf& freq_data);
+
+    /** Common group delay, in samples, to divide out before interpolating and
+     *  put back afterwards. Set from OFDMDemodulator's window-position
+     *  measurement each symbol; 0 leaves the estimator working on the raw
+     *  channel, which is only correct when the FFT window is sample-exact. */
+    void setCommonDelay(float samples) { common_delay_ = samples; }
+    float commonDelay() const { return common_delay_; }
 
     /**
      * Process preamble for initial high-quality estimate.
@@ -69,6 +171,15 @@ public:
 
     /** Get the full channel estimate (fft_size entries) */
     const ComplexBuf& estimate() const { return h_est_; }
+
+    /** Wiener-interpolate the current pilot state into `out` (resized to
+     *  fft_size; only target bins are written) without touching the
+     *  estimator's own estimate. After initFromPreamble() this is the
+     *  channel the filter would reconstruct from the preamble's PILOT bins
+     *  alone, which OFDMDemodulator scores against the preamble's full-band
+     *  estimate to decide whether the Wiener path or the local interpolator
+     *  suits this channel better. */
+    void interpolatePilots(ComplexBuf& out) const;
 
     /** Get channel magnitude at each subcarrier */
     const SampleBuf& magnitude() const { return h_mag_; }
@@ -86,34 +197,51 @@ private:
     void computeWienerWeights();
     void lsEstimateAtPilots(const ComplexBuf& freq_data);
     void wienerInterpolate();
+    void wienerInterpolateInto(ComplexBuf& out, SampleBuf* mag) const;
     void updateNoiseEstimate();
 
     // Configuration
     size_t fft_size_;
     MMSEConfig cfg_;
     uint32_t sample_rate_;
+    size_t   cp_len_;
 
     // Subcarrier maps
-    std::vector<size_t> pilot_idx_;
-    std::vector<size_t> data_idx_;
-    ComplexBuf pilot_ref_;
+    std::vector<size_t>     pilot_idx_;
+    std::vector<size_t>     data_idx_;
+    ComplexBuf              pilot_ref_;
+    std::vector<CarrierRun> runs_;
+    // Pilots in ascending-frequency order: pf_pos_ indexes pilot_idx_,
+    // pf_freq_ is the signed subcarrier index. Run r owns
+    // [pf_run_begin_[r], pf_run_end_[r]).
+    std::vector<size_t> pf_pos_;
+    std::vector<int>    pf_freq_;
+    std::vector<size_t> pf_run_begin_;
+    std::vector<size_t> pf_run_end_;
 
-    // Wiener interpolation weights
-    // For each data subcarrier: weights to apply to neighboring pilot LS estimates
+    // Wiener weights, one entry per TARGET bin (every active carrier — pilots
+    // included, so a pilot's own estimate is Wiener-denoised by its
+    // neighbourhood instead of by a separate scalar gain).
     struct InterpWeights {
-        std::vector<size_t> pilot_neighbors; // indices into pilot_idx_ array
-        std::vector<float>  weights;         // corresponding weights
+        std::vector<size_t>        pilot_neighbors; // indices into pilot_idx_
+        std::vector<ComplexSample> weights;
     };
-    std::vector<InterpWeights> interp_weights_; // one per data subcarrier
-
-    // Wiener smoothing weights for pilot positions
-    std::vector<float> pilot_wiener_gain_; // MMSE gain at each pilot
+    std::vector<size_t>        target_bins_;
+    std::vector<int>           target_freq_;
+    std::vector<InterpWeights> interp_weights_;
 
     // Channel state
     ComplexBuf h_est_;          // Full channel estimate (fft_size)
     SampleBuf  h_mag_;          // |H| at each subcarrier
-    ComplexBuf h_ls_pilot_raw_; // RAW LS estimates at pilot positions (no MMSE gain)
-    ComplexBuf h_ls_pilot_;     // MMSE-denoised LS estimates (for interpolation)
+    ComplexBuf h_ls_pilot_raw_; // RAW LS estimates at pilots (absolute)
+    // Delay-removed RAW pilot estimates of this and the previous symbol, for
+    // the in-burst noise estimate (updateNoiseEstimate).
+    ComplexBuf res_raw_;
+    ComplexBuf res_prev_;
+    bool       res_prev_valid_ = false;
+    ComplexBuf h_res_pilot_;    // delay-removed, temporally smoothed residual
+    bool       res_seeded_ = false;
+    float      common_delay_ = 0.f;
     float      noise_var_ = 0.1f;
     float      snr_db_    = 0.f;
 
@@ -121,7 +249,7 @@ private:
     float noise_accum_   = 0.f;
 
     // Live-SNR adaptation of the Wiener regularization (#46). The weights are
-    // expensive to rebuild (a Cholesky per data subcarrier), so they are
+    // expensive to rebuild (a Cholesky per target subcarrier), so they are
     // recomputed only on a slow cadence and only when the tracked SNR has
     // drifted materially from the SNR the current weights assume. Seeded from
     // cfg_.pilot_snr_db; thereafter follows the live estimate.
