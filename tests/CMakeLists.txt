@@ -138,6 +138,27 @@ target_link_libraries(labeling_test gw_core)
 add_executable(window_offset_test window_offset_test.cpp)
 target_link_libraries(window_offset_test gw_core)
 
+# Receiver under a fractional-sample delay, a drifting sample clock and a
+# small carrier offset, driven the way the engine drives it (window half a CP
+# early, Wiener on and off, fine timing, PLL on and off): EVM gates per
+# numerology. Catches pilot-grid aliasing in the window search and carrier
+# offsets the receiver measured but did not correct.
+add_executable(link_impairment_test link_impairment_test.cpp)
+target_link_libraries(link_impairment_test gw_core)
+
+# Explicit run lists as an allocation (validation, preamble from the run
+# table, short-block comb spectrum, level normalization, one-sided and
+# index-0 plans) and acquisition on a notched plan under fractional delay.
+add_executable(run_alloc_test run_alloc_test.cpp)
+target_link_libraries(run_alloc_test gw_core)
+add_test(NAME run_alloc_test COMMAND run_alloc_test)
+
+# estimateWideCFO on the short block: +/-24 subcarrier offsets, random
+# position, AWGN, three plans (SSB passband, notched, default guards).
+add_executable(wide_cfo_test wide_cfo_test.cpp)
+target_link_libraries(wide_cfo_test gw_core)
+add_test(NAME wide_cfo_test COMMAND wide_cfo_test)
+
 # Real-IF clean-channel floor with the AGC locked after acquisition:
 # FFT 256 / 19.2 kHz EVM <= -30 dB, FFT 1024 256-QAM 5/6 delivers every
 # codeword. rf_harness.hpp is the shared TX-modem -> RX-modem link model.
@@ -172,6 +193,30 @@ target_link_libraries(frontend_test gw_core)
 add_executable(multipath_estimate_test multipath_estimate_test.cpp)
 target_link_libraries(multipath_estimate_test gw_core)
 
+# Band plan: Hz-described carriers to FFT size, CP samples, run list and
+# decimation, the refusals, and that every accepted plan builds a modulator,
+# demodulator and allocation that match it.
+add_executable(band_plan_test band_plan_test.cpp)
+target_link_libraries(band_plan_test gw_core)
+add_test(NAME band_plan_test COMMAND band_plan_test)
+
+# Air interface v2 frame codec: geometry, PLS v2, containers and packets,
+# loss handling, AWGN gates, repetition gain, OFDM end to end. link_pls_test
+# prints the PLS word-error table (reduced sweep by default, --full for the
+# whole one) and writes it to the file named by --out.
+add_executable(link_frame_test link_frame_test.cpp)
+target_link_libraries(link_frame_test gw_core)
+add_test(NAME link_frame_test COMMAND link_frame_test)
+add_executable(link_pls_test link_pls_test.cpp)
+target_link_libraries(link_pls_test gw_core)
+add_test(NAME link_pls_test COMMAND link_pls_test)
+
+# LowRate LDPC codes (1/4, 1/3, 2/5 Short): structure, round trip, a
+# fixed-seed FER gate, recommended normalization, existing matrices unchanged.
+add_executable(ldpc_lowrate_test ldpc_lowrate_test.cpp)
+target_link_libraries(ldpc_lowrate_test gw_core)
+add_test(NAME ldpc_lowrate_test COMMAND ldpc_lowrate_test)
+
 # --- ctest registration ---
 foreach(T loopback_test frame_test fec_test codec_test modem_test
           gui_test dsp_primitives_test integration_test ldpc_encoder_test
@@ -180,7 +225,8 @@ foreach(T loopback_test frame_test fec_test codec_test modem_test
           pls_test dred_test computed_params_test rs_chain_test fuzz_test
           labeling_test passband_loopback_test window_offset_test
           passband_floor_test passband_snr_test narrowband_test
-          hier_contract_test frontend_test multipath_estimate_test)
+          hier_contract_test frontend_test multipath_estimate_test
+          link_impairment_test)
     add_test(NAME ${T} COMMAND ${T})
 endforeach()
 
@@ -202,7 +248,12 @@ endif()
 #  - 37 samples dropped (past the CP): the lock is lost, and the receiver must
 #    find the stream again at the next preamble (one every 50 frames) and keep
 #    delivering: at least one lock loss, at least 90 % of frames through CRC.
-#    Measured: 1 loss, 97.9 %.
+#    Measured: 1 loss, 97.7 to 98.3 % (nine runs).
+#    The slip is placed a third of the way through the run by wall clock. The
+#    run is 13 s so that it falls well between two preambles: at 12 s it fell
+#    on the preamble of frame 150, and a slip just ahead of a preamble is
+#    repaired by that preamble with no lock loss (measured at 12 s: no loss
+#    in 5 runs of 7, one loss in the other 2).
 if(TARGET gw_modem)
     add_test(NAME gw_modem_slip_tracked_test
              COMMAND gw_modem --mode internal -d 8 --slip 3)
@@ -210,7 +261,7 @@ if(TARGET gw_modem)
         PASS_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\(100\\.0%\\)"
         FAIL_REGULAR_EXPRESSION "Lock losses  : [1-9]")
     add_test(NAME gw_modem_reacquire_test
-             COMMAND gw_modem --mode internal -d 12 --slip 37)
+             COMMAND gw_modem --mode internal -d 13 --slip 37)
     set_tests_properties(gw_modem_reacquire_test PROPERTIES
         PASS_REGULAR_EXPRESSION "Lock losses  : [1-9]"
         FAIL_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\(([0-9]|[1-8][0-9])\\.[0-9]%\\);Lock losses  : 0 ")
@@ -268,7 +319,7 @@ endif()
 # whole run, with no indication of which suite hung or whether the rest
 # passed. For scale, measured on one Windows machine whose load varied:
 #   - MSVC Release, serial: most suites under a second; cli_roundtrip_test
-#     1.1-1.6 s; engine_test about 20 s (it runs the engine in real time);
+#     1.1-1.6 s; engine_test about 20 s before its real-IF section, 161 s with it (it runs the engine in real time);
 #     computed_params_test 14-33 s; benchmark_waterfall_awgn_gate 18-57 s.
 #   - MSVC Debug, --parallel 4 (the Windows Debug leg): computed_params_test
 #     344 s and benchmark_waterfall_awgn_gate 483 s, 2.5x to 3.5x inside the
@@ -289,7 +340,7 @@ foreach(T benchmark_waterfall_smoke benchmark_waterfall_awgn_gate
           ldpc_protograph_test labeling_test
           passband_loopback_test integration_test rs_chain_test
           dsp_primitives_test computed_params_test passband_snr_test
-          window_offset_test)
+          window_offset_test link_impairment_test engine_test)
     if(TEST ${T})
         set_tests_properties(${T} PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})
     endif()

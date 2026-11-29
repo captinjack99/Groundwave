@@ -45,6 +45,7 @@ struct HWAudioDevice::Impl {
     ::ma_device  device;
     bool         context_inited = false;
     bool         device_inited  = false;
+    uint32_t     requested_rate = 0;   ///< HWAudioConfig::sample_rate of the open device
 
     // Ring buffer references (set during start())
     RingBuffer* tx_ring = nullptr;
@@ -472,6 +473,7 @@ bool HWAudioDevice::start(RingBuffer& tx_ring, RingBuffer& rx_ring,
 
     impl_->tx_ring = &tx_ring;
     impl_->rx_ring = &rx_ring;
+    impl_->requested_rate = cfg.sample_rate;
 
     // Resolve device IDs
     ::ma_device_info* pb_infos = nullptr;
@@ -521,6 +523,18 @@ bool HWAudioDevice::start(RingBuffer& tx_ring, RingBuffer& rx_ring,
         config.capture.format     = ::ma_format_f32;
         config.capture.channels   = a.cap_ch;
         config.periodSizeInFrames = cfg.buffer_frames;
+        // Shared-mode WASAPI otherwise converts to the requested rate inside
+        // the OS (AUTOCONVERTPCM) and reports that rate as the device's own,
+        // which hides a device that does not run at it. With this set the
+        // device is opened at its native rate and miniaudio converts, so
+        // internalSampleRate is the truth (see actualRates()).
+        config.wasapi.noAutoConvertSRC = MA_TRUE;
+        // (Only this duplex path carries the modem signal. The playback-only,
+        // multichannel-playback and capture-only paths are the decoded-audio
+        // monitor and microphone inputs, which keep the OS conversion.)
+        // Whatever resampling that leaves to miniaudio gets its steepest
+        // anti-alias filter (the default order is lower).
+        config.resampling.linear.lpfOrder = MA_MAX_FILTER_ORDER;
         config.dataCallback         = audio_callback;
         config.notificationCallback = device_notification_callback;
         config.pUserData          = impl_;
@@ -569,6 +583,7 @@ bool HWAudioDevice::startPlaybackOnly(RingBuffer& playback_ring,
     // null so the capture branch is skipped naturally.
     impl_->tx_ring = &playback_ring;
     impl_->rx_ring = nullptr;
+    impl_->requested_rate = cfg.sample_rate;
 
     ::ma_device_id* pb_id = nullptr;
     if (!resolveIdFromContext(impl_->context, pb_devices_, false,
@@ -617,6 +632,7 @@ bool HWAudioDevice::startMultiChannelPlayback(
     impl_->ch_rings.fill(nullptr);
     for (size_t i = 0; i < n; ++i) impl_->ch_rings[i] = channel_rings[i];
     impl_->ch_count = n;
+    impl_->requested_rate = cfg.sample_rate;
     impl_->tx_ring = nullptr;
     impl_->rx_ring = nullptr;
 
@@ -708,6 +724,19 @@ uint32_t HWAudioDevice::actualPlaybackChannels() const {
     return static_cast<uint32_t>(impl_->device.playback.channels);
 }
 
+HWAudioRates HWAudioDevice::actualRates() const {
+    HWAudioRates r;
+    if (!impl_ || !impl_->device_inited) return r;
+    r.requested = impl_->requested_rate;
+    const ::ma_device_type t = impl_->device.type;
+    if (t == ::ma_device_type_playback || t == ::ma_device_type_duplex)
+        r.playback = static_cast<uint32_t>(impl_->device.playback.internalSampleRate);
+    if (t == ::ma_device_type_capture || t == ::ma_device_type_duplex ||
+        t == ::ma_device_type_loopback)
+        r.capture = static_cast<uint32_t>(impl_->device.capture.internalSampleRate);
+    return r;
+}
+
 bool HWAudioDevice::isRunning() const {
     // running_ tracks whether we started; device_lost is set by the
     // miniaudio notification callback on an unexpected stop. Both must hold
@@ -726,6 +755,7 @@ bool HWAudioDevice::startCaptureOnly(RingBuffer& capture_ring,
 
     impl_->tx_ring = nullptr;
     impl_->rx_ring = &capture_ring;
+    impl_->requested_rate = cfg.sample_rate;
 
     // Without this the capture-only path opened the system default mic for
     // every stream, so two streams pointed at two different physical inputs

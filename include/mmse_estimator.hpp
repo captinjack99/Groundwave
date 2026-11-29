@@ -166,8 +166,14 @@ public:
      * Uses two long training symbols averaged (same as OFDMDemodulator).
      * @param h1  Channel estimate from first long symbol (size = fft_size)
      * @param h2  Channel estimate from second long symbol (size = fft_size)
+     * @param noise_scale  Factor from the preamble carriers' noise variance to
+     *        the data carriers' (the squared level ratio when the preamble is
+     *        sent at a different level from the data; 1 otherwise). The noise
+     *        variance is multiplied by it and the SNR lowered by
+     *        10 log10(noise_scale) before the Wiener weights are seeded.
      */
-    void initFromPreamble(const ComplexBuf& h1, const ComplexBuf& h2);
+    void initFromPreamble(const ComplexBuf& h1, const ComplexBuf& h2,
+                          float noise_scale = 1.f);
 
     /** Get the full channel estimate (fft_size entries) */
     const ComplexBuf& estimate() const { return h_est_; }
@@ -237,6 +243,8 @@ private:
     // Delay-removed RAW pilot estimates of this and the previous symbol, for
     // the in-burst noise estimate (updateNoiseEstimate).
     ComplexBuf res_raw_;
+    bool       res_raw_valid_ = false;   // res_raw_ holds the previous symbol's
+                                         // (or the preamble's) residual
     ComplexBuf res_prev_;
     bool       res_prev_valid_ = false;
     ComplexBuf h_res_pilot_;    // delay-removed, temporally smoothed residual

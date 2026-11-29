@@ -29,6 +29,10 @@
 #include <unordered_map>
 #include <utility>
 #include <climits>
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace gw {
 
@@ -415,6 +419,14 @@ std::shared_ptr<LDPCMatrix> buildLDPCMatrix(FECRate rate, LDPCBlockSize blk,
         default: q_full = 90;
     }
 
+    if (construction == LDPCConstruction::LowRate) {
+        if (!hasLowRateLDPC(rate, blk))
+            throw std::invalid_argument(
+                "LDPCConstruction::LowRate is defined only for rates 1/4, 1/3 "
+                "and 2/5 at the Short block");
+        return liftLDPCProtograph(lowRateLDPCProtograph(rate));
+    }
+
     LegacyParams lp = legacyParams(rate);
 
     if (construction == LDPCConstruction::Legacy) {
@@ -439,6 +451,378 @@ std::shared_ptr<LDPCMatrix> buildLDPCMatrix(FECRate rate, LDPCBlockSize blk,
     auto info_shifts = assignGirthShifts(present, m_base, k_base, q,
                                          lp.seed ^ 0x9E3779B9u);
     return expandBase(m_base, k_base, q, info_shifts);
+}
+
+// =========================================================================
+// Protograph lifting (LowRate and any explicit base matrix)
+//
+// Lifting convention, as in expandBase(): a '1' cell (br, bc) with shift s
+// connects check br*q + i to variable bc*q + ((i + s) mod q). The parity
+// diagonal is the identity (s = 0); the bottom-right '2' cell is the
+// identity plus the bit-level accumulator (check t also holds variable t-1
+// of the same block, t >= 1), which gives every bit of the last parity
+// block degree 2 except its bit q-1.
+//
+// Shift search. Cells are placed one at a time into the lifted graph built
+// so far, columns in order of increasing base degree (as PEG places its
+// lowest-degree variables first). For a cell (br, bc) and a candidate s the
+// new circulant closes a cycle of length d+1 through check br*q+i for every
+// variable at graph distance d from it, so:
+//   - a 4-cycle exists iff some variable bc*q + ((i+s) mod q) is at distance
+//     3 from check br*q+i; this is checked for every i, so the result has no
+//     4-cycles by construction (verified again after the lift);
+//   - the number of 6-cycles it creates is the number of shortest paths of
+//     length 5, counted from a sample of rows i (all rows are equivalent
+//     except near the accumulator, so a sample is representative).
+// The shift with no 4-cycle and the fewest 6-cycles wins; ties go to the
+// first in a Fisher-Yates order drawn from the seeded PRNG.
+// =========================================================================
+
+namespace {
+
+struct LiftGraph {
+    size_t n = 0, m = 0;
+    std::vector<std::vector<uint32_t>> vadj, cadj;
+    void add(uint32_t c, uint32_t v) { cadj[c].push_back(v); vadj[v].push_back(c); }
+};
+
+// Breadth-first search from check `c0` to `max_depth` edges. Variables sit
+// at odd distances. dist/paths are indexed by variable; touched lists the
+// variables reached so they can be reset cheaply.
+struct LiftBFS {
+    std::vector<int> vdist, cdist;
+    std::vector<uint64_t> vpaths, cpaths;
+    std::vector<uint32_t> vtouched, ctouched;
+    void resize(size_t n, size_t m) {
+        vdist.assign(n, -1); cdist.assign(m, -1);
+        vpaths.assign(n, 0); cpaths.assign(m, 0);
+    }
+    void reset() {
+        for (uint32_t v : vtouched) { vdist[v] = -1; vpaths[v] = 0; }
+        for (uint32_t c : ctouched) { cdist[c] = -1; cpaths[c] = 0; }
+        vtouched.clear(); ctouched.clear();
+    }
+    void run(const LiftGraph& g, uint32_t c0, int max_depth) {
+        reset();
+        std::vector<uint32_t> frontier{c0}, next;
+        cdist[c0] = 0; cpaths[c0] = 1; ctouched.push_back(c0);
+        bool at_checks = true;
+        for (int d = 1; d <= max_depth && !frontier.empty(); ++d) {
+            next.clear();
+            for (uint32_t x : frontier) {
+                if (at_checks) {
+                    for (uint32_t v : g.cadj[x]) {
+                        if (vdist[v] < 0) { vdist[v] = d; vtouched.push_back(v); next.push_back(v); }
+                        if (vdist[v] == d) vpaths[v] += cpaths[x];
+                    }
+                } else {
+                    for (uint32_t c : g.vadj[x]) {
+                        if (cdist[c] < 0) { cdist[c] = d; ctouched.push_back(c); next.push_back(c); }
+                        if (cdist[c] == d) cpaths[c] += vpaths[x];
+                    }
+                }
+            }
+            frontier.swap(next);
+            at_checks = !at_checks;
+        }
+    }
+};
+
+} // anonymous
+
+std::shared_ptr<LDPCMatrix> liftLDPCProtograph(const LDPCProtograph& P) {
+    const size_t mb = P.rows.size();
+    if (mb == 0 || P.q < 2)
+        throw std::invalid_argument("liftLDPCProtograph: empty base or q < 2");
+    const size_t nb = P.rows[0].size();
+    if (nb <= mb)
+        throw std::invalid_argument("liftLDPCProtograph: base has no information columns");
+    const size_t kb = nb - mb;
+    if (P.punctured > kb)
+        throw std::invalid_argument("liftLDPCProtograph: punctured columns must be information columns");
+    for (size_t r = 0; r < mb; ++r) {
+        if (P.rows[r].size() != nb)
+            throw std::invalid_argument("liftLDPCProtograph: ragged base rows");
+        for (size_t c = 0; c < nb; ++c) {
+            const char ch = P.rows[r][c];
+            const bool last = (r == mb - 1 && c == nb - 1);
+            if (ch != '.' && ch != '1' && !(ch == '2' && last))
+                throw std::invalid_argument("liftLDPCProtograph: cell must be '.', '1', "
+                                            "or '2' at the bottom-right");
+            if (c >= kb) {
+                const size_t p = c - kb;
+                if (r < p && ch != '.')
+                    throw std::invalid_argument("liftLDPCProtograph: parity part is not "
+                                                "lower triangular");
+                if (r == p && ch == '.')
+                    throw std::invalid_argument("liftLDPCProtograph: parity diagonal missing");
+            }
+        }
+    }
+
+    const size_t q = P.q;
+    LiftGraph g;
+    g.n = nb * q; g.m = mb * q;
+    g.vadj.resize(g.n); g.cadj.resize(g.m);
+
+    // shift[r][c]: -1 empty, -2 accumulator cell, >= 0 circulant shift
+    std::vector<std::vector<int>> shift(mb, std::vector<int>(nb, -1));
+    auto addCirculant = [&](size_t br, size_t bc, int s) {
+        for (size_t i = 0; i < q; ++i)
+            g.add(static_cast<uint32_t>(br * q + i),
+                  static_cast<uint32_t>(bc * q + (i + static_cast<size_t>(s)) % q));
+    };
+
+    // 1. Fixed cells: the parity diagonal.
+    for (size_t p = 0; p < mb; ++p) {
+        const size_t c = kb + p;
+        if (P.rows[p][c] == '2') {
+            shift[p][c] = -2;
+            for (size_t t = 0; t < q; ++t) {
+                g.add(static_cast<uint32_t>(p * q + t), static_cast<uint32_t>(c * q + t));
+                if (t >= 1)
+                    g.add(static_cast<uint32_t>(p * q + t), static_cast<uint32_t>(c * q + t - 1));
+            }
+        } else {
+            shift[p][c] = 0;
+            addCirculant(p, c, 0);
+        }
+    }
+
+    // 2. Free cells, columns by increasing base degree.
+    std::vector<size_t> col_deg(nb, 0);
+    for (size_t r = 0; r < mb; ++r)
+        for (size_t c = 0; c < nb; ++c)
+            col_deg[c] += (P.rows[r][c] == '2') ? 2 : (P.rows[r][c] == '1' ? 1 : 0);
+    std::vector<size_t> order(nb);
+    std::iota(order.begin(), order.end(), size_t(0));
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t b) { return col_deg[a] < col_deg[b]; });
+
+    PRNG rng(P.seed);
+    std::vector<int> cand(q);
+    std::iota(cand.begin(), cand.end(), 0);
+    LiftBFS bfs;
+    bfs.resize(g.n, g.m);
+    std::vector<uint64_t> c4(q), c6(q);
+    const size_t samples[4] = {0, q / 3, (2 * q) / 3, q - 1};
+
+    for (size_t bc : order) {
+        for (size_t br = 0; br < mb; ++br) {
+            if (P.rows[br][bc] != '1' || shift[br][bc] != -1) continue;
+            std::fill(c4.begin(), c4.end(), 0);
+            std::fill(c6.begin(), c6.end(), 0);
+            // 4-cycles: every row of the block.
+            for (size_t i = 0; i < q; ++i) {
+                bfs.run(g, static_cast<uint32_t>(br * q + i), 3);
+                for (uint32_t v : bfs.vtouched) {
+                    if (v / q != bc || bfs.vdist[v] != 3) continue;
+                    const size_t x = v % q;
+                    c4[(x + q - i) % q] += bfs.vpaths[v];
+                }
+            }
+            // 6-cycles: sampled rows.
+            for (size_t i : samples) {
+                bfs.run(g, static_cast<uint32_t>(br * q + i), 5);
+                for (uint32_t v : bfs.vtouched) {
+                    if (v / q != bc || bfs.vdist[v] != 5) continue;
+                    const size_t x = v % q;
+                    c6[(x + q - i) % q] += bfs.vpaths[v];
+                }
+            }
+            for (size_t i = q; i > 1; --i) {
+                const size_t j = rng.nextRange(static_cast<uint32_t>(i));
+                std::swap(cand[i - 1], cand[j]);
+            }
+            int best = -1;
+            for (int s : cand) {
+                const size_t u = static_cast<size_t>(s);
+                if (best < 0 || c4[u] < c4[static_cast<size_t>(best)] ||
+                    (c4[u] == c4[static_cast<size_t>(best)] &&
+                     c6[u] < c6[static_cast<size_t>(best)]))
+                    best = s;
+            }
+            if (c4[static_cast<size_t>(best)] != 0)
+                throw std::invalid_argument("liftLDPCProtograph: no shift avoids a 4-cycle");
+            shift[br][bc] = best;
+            addCirculant(br, bc, best);
+        }
+    }
+
+    // 3. Emit H in row order, cells left to right (the order the layered
+    //    decoder visits a row's variables).
+    auto H = std::make_shared<LDPCMatrix>();
+    H->q = q;
+    H->n = nb * q;
+    H->k = kb * q;
+    H->m = mb * q;
+    H->punctured = P.punctured * q;
+    H->rows.resize(H->m);
+    H->cols.resize(H->n);
+    for (size_t br = 0; br < mb; ++br) {
+        for (size_t i = 0; i < q; ++i) {
+            const uint32_t row = static_cast<uint32_t>(br * q + i);
+            for (size_t bc = 0; bc < nb; ++bc) {
+                const int s = shift[br][bc];
+                if (s == -1) continue;
+                if (s == -2) {
+                    if (i >= 1) {
+                        const uint32_t prev = static_cast<uint32_t>(bc * q + i - 1);
+                        H->rows[row].push_back(prev);
+                        H->cols[prev].push_back(row);
+                    }
+                    const uint32_t col = static_cast<uint32_t>(bc * q + i);
+                    H->rows[row].push_back(col);
+                    H->cols[col].push_back(row);
+                } else {
+                    const uint32_t col = static_cast<uint32_t>(
+                        bc * q + (i + static_cast<size_t>(s)) % q);
+                    H->rows[row].push_back(col);
+                    H->cols[col].push_back(row);
+                }
+            }
+        }
+    }
+    if (countLDPCShortCycles(*H) != 0)
+        throw std::invalid_argument("liftLDPCProtograph: lifted graph has 4-cycles");
+    return H;
+}
+
+// =========================================================================
+// LowRate base matrices
+// =========================================================================
+
+bool hasLowRateLDPC(FECRate rate, LDPCBlockSize blk) {
+    return blk == LDPCBlockSize::Short &&
+           (rate == FECRate::Rate_1_4 || rate == FECRate::Rate_1_3 ||
+            rate == FECRate::Rate_2_5);
+}
+
+LDPCProtograph lowRateLDPCProtograph(FECRate rate) {
+    LDPCProtograph P;
+    switch (rate) {
+    // Base matrices found by a simulation-driven local search (single-cell
+    // moves kept when they lower the frame errors of this decoder at 25
+    // iterations on BPSK/AWGN), starting from hand-built bases with every
+    // information column of degree 4 to 6 (1/4) or one high-degree
+    // punctured column (1/3, 2/5). Measurements are in the decoder's
+    // ldpcRecommendedNormalization() comment and the lowrate test.
+    case FECRate::Rate_1_4:   // n 2112, k 528, nothing punctured
+        P.q = 88; P.seed = 20u; P.punctured = 0;
+        P.rows = {
+            "..11..1.................",
+            "..1..111................",
+            "..11...11...............",
+            "..1.1...11..............",
+            "1...1....11.............",
+            ".1...1....11............",
+            ".1...1.....11...........",
+            ".1..1.......11..........",
+            ".1.1.........11.........",
+            ".1.1..........11........",
+            "..11...........11.......",
+            "1...1...........11......",
+            "1....1...........11.....",
+            "1....1............11....",
+            "1...1..............11...",
+            "..1..1..............11..",
+            "..11.................11.",
+            ".1..1.................12",
+        };
+        break;
+    case FECRate::Rate_1_3:   // n 2240, k 720, 80 punctured, 2160 sent
+        P.q = 80; P.seed = 20u; P.punctured = 1;
+        P.rows = {
+            "1.1.....11..................",
+            "1...1...111.................",
+            "1.......1.11................",
+            "1....1.11..11...............",
+            "1......11...11..............",
+            "1....11......11.............",
+            "1.1...........11............",
+            "1......11......11...........",
+            ".1....1.1.......11..........",
+            "1.....11.........11.........",
+            "1..1............1.11........",
+            "1...1..............11.......",
+            "1..1....1...........11......",
+            ".1...1...............11.....",
+            ".1.....1..............11....",
+            "1..1...................11...",
+            "1...1...................11..",
+            "1.1......................11.",
+            "1......1..................12",
+        };
+        break;
+    case FECRate::Rate_2_5:   // n 2288, k 880, 88 punctured, 2200 sent
+        P.q = 88; P.seed = 20u; P.punctured = 1;
+        P.rows = {
+            "1........11...............",
+            "1.....1.1111..............",
+            "1.1....1...11.............",
+            "1..11...1...11............",
+            "1.1......1...11...........",
+            "1...1...1.....11..........",
+            "1..1..1........11.........",
+            "11.....1........11........",
+            "11.....1.........11.......",
+            "11......1.........11......",
+            "1..11....1.........11.....",
+            "1...11...1..........11....",
+            "1.1.1....1...........11...",
+            "1....11..1............11..",
+            "1.......11.............11.",
+            "1....1..1........1......12",
+        };
+        break;
+    default:
+        throw std::invalid_argument(
+            "lowRateLDPCProtograph: LowRate defines rates 1/4, 1/3 and 2/5 only");
+    }
+    return P;
+}
+
+// =========================================================================
+// Recommended min-sum normalization
+// =========================================================================
+//
+// Measured with the layered min-sum decoder of this file at 25 iterations,
+// BPSK/AWGN, Eb/N0 = Es/N0 - 10 log10(k / transmitted bits): the Eb/N0 at
+// frame error rate 1e-2 (log-linear interpolation, 0.25 dB grid) for each
+// factor in 0.70..0.95 step 0.05. Every rate was screened with 1,000 frames
+// a point; rates 1/4, 1/3, 2/5, 1/2 and 2/3 (and the LowRate codes) were
+// re-measured with at least 100 frame errors or 20,000 frames a point for
+// the best factors. A factor other than 0.75 is returned only where it
+// measured more than 0.03 dB better than 0.75.
+//   Protograph Short (Eb/N0 at FER 1e-2, 0.75 -> best):
+//     1/4  2.94 -> 1.50 at 0.95   1/3  2.57 -> 1.44 at 0.90
+//     2/5  1.87 -> 1.45 at 0.90   1/2  1.91 -> 1.71 at 0.85
+//     3/5  1.92 -> 1.91 at 0.80   2/3  2.27, 0.80 equal (full)
+//     3/4  2.74, 0.75 best        4/5  3.13 -> 3.12 at 0.80
+//     5/6  3.41, 0.75 best        8/9  4.05, 0.75 best
+//     9/10 4.17, 0.70 equal
+//   LowRate (seed-20 liftings): 1/4 1.21 at 0.85, 1/3 1.13 at 0.90,
+//     2/5 1.21 at 0.85.
+
+float ldpcRecommendedNormalization(FECRate rate, LDPCBlockSize blk,
+                                   LDPCConstruction construction) {
+    if (blk != LDPCBlockSize::Short) return 0.75f;
+    if (construction == LDPCConstruction::LowRate) {
+        switch (rate) {
+        case FECRate::Rate_1_4: return 0.85f;
+        case FECRate::Rate_1_3: return 0.90f;
+        case FECRate::Rate_2_5: return 0.85f;
+        default: return 0.75f;
+        }
+    }
+    if (construction != LDPCConstruction::Protograph) return 0.75f;
+    switch (rate) {
+    case FECRate::Rate_1_4: return 0.95f;
+    case FECRate::Rate_1_3: return 0.90f;
+    case FECRate::Rate_2_5: return 0.90f;
+    case FECRate::Rate_1_2: return 0.85f;
+    default: return 0.75f;
+    }
 }
 
 // =========================================================================
@@ -477,10 +861,40 @@ LDPCEncoder::LDPCEncoder(FECRate rate, LDPCBlockSize blk,
     H_ = buildLDPCMatrix(rate, blk, construction);
 }
 
-bool LDPCEncoder::encode(const uint8_t* info, uint8_t* cw) const {
+LDPCEncoder::LDPCEncoder(std::shared_ptr<LDPCMatrix> H) : H_(std::move(H)) {
+    if (!H_ || H_->n != H_->k + H_->m || H_->rows.size() != H_->m ||
+        H_->cols.size() != H_->n || H_->punctured > H_->k)
+        throw std::invalid_argument("LDPCEncoder: inconsistent matrix");
+    // Forward substitution needs check c to hold parity position k + c and
+    // no later parity position.
+    for (size_t c = 0; c < H_->m; ++c) {
+        bool diag = false;
+        for (uint32_t v : H_->rows[c]) {
+            if (v < H_->k) continue;
+            const size_t p = v - H_->k;
+            if (p > c)
+                throw std::invalid_argument("LDPCEncoder: parity part is not lower triangular");
+            if (p == c) diag = true;
+        }
+        if (!diag)
+            throw std::invalid_argument("LDPCEncoder: a check row lacks its parity bit");
+    }
+}
+
+bool LDPCEncoder::encode(const uint8_t* info, uint8_t* cw_out) const {
     const size_t k = H_->k;
     const size_t n = H_->n;
     const size_t m = H_->m;
+    const size_t p = H_->punctured;
+
+    // With punctured positions the full codeword is built in a scratch
+    // buffer and its transmitted part [p, n) is copied out below.
+    std::vector<uint8_t> full;
+    uint8_t* cw = cw_out;
+    if (p != 0) {
+        full.assign((n + 7) / 8, 0);
+        cw = full.data();
+    }
 
     // Copy the systematic bits into the codeword.
     //
@@ -497,7 +911,10 @@ bool LDPCEncoder::encode(const uint8_t* info, uint8_t* cw) const {
     std::memcpy(cw, info, k_full_bytes);
     if (k_rem_bits != 0) {
         const uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - k_rem_bits));
-        cw[k_full_bytes] = static_cast<uint8_t>(info[k_full_bytes] & mask);
+        // setZeroTail(true): the tail bits are encoded as zero whatever the
+        // caller left there, so a decoder may treat them as known.
+        cw[k_full_bytes] = zero_tail_ ? uint8_t(0)
+                                      : static_cast<uint8_t>(info[k_full_bytes] & mask);
     }
 
     // Clear parity portion
@@ -539,6 +956,12 @@ bool LDPCEncoder::encode(const uint8_t* info, uint8_t* cw) const {
         }
     }
 
+    if (p != 0) {
+        const size_t nt = n - p;
+        std::memset(cw_out, 0, (nt + 7) / 8);
+        for (size_t i = 0; i < nt; ++i)
+            if (getBit(cw, p + i)) setBit(cw_out, i, true);
+    }
     return true;
 }
 
@@ -551,7 +974,45 @@ LDPCDecoder::LDPCDecoder(FECRate rate, LDPCBlockSize blk, size_t max_iter,
     : max_iter_(max_iter), norm_factor_(0.75f)
 {
     H_ = buildLDPCMatrix(rate, blk, construction);
+    // Each code starts with the factor measured best for it
+    // (ldpcRecommendedNormalization(): 0.75 except the Short Protograph
+    // rates 1/4, 1/3, 2/5, 1/2 and the LowRate codes). setNormalization()
+    // overrides it.
+    norm_factor_ = ldpcRecommendedNormalization(rate, blk, construction);
+    init();
+}
 
+LDPCDecoder::LDPCDecoder(std::shared_ptr<LDPCMatrix> H, size_t max_iter)
+    : H_(std::move(H)), max_iter_(max_iter), norm_factor_(0.75f)
+{
+    if (!H_ || H_->n != H_->k + H_->m || H_->rows.size() != H_->m ||
+        H_->cols.size() != H_->n || H_->punctured > H_->k)
+        throw std::invalid_argument("LDPCDecoder: inconsistent matrix");
+    // Index ranges and rows/cols agreement: a malformed H would otherwise
+    // read and write out of bounds in the decoder loops.
+    size_t row_edges = 0, col_edges = 0;
+    for (size_t c = 0; c < H_->m; ++c) {
+        for (uint32_t v : H_->rows[c]) {
+            if (v >= H_->n)
+                throw std::invalid_argument("LDPCDecoder: variable index out of range");
+            const auto& cc = H_->cols[v];
+            if (std::find(cc.begin(), cc.end(), static_cast<uint32_t>(c)) == cc.end())
+                throw std::invalid_argument("LDPCDecoder: rows and cols disagree");
+        }
+        row_edges += H_->rows[c].size();
+    }
+    for (size_t v = 0; v < H_->n; ++v) {
+        for (uint32_t c : H_->cols[v])
+            if (c >= H_->m)
+                throw std::invalid_argument("LDPCDecoder: check index out of range");
+        col_edges += H_->cols[v].size();
+    }
+    if (row_edges != col_edges)
+        throw std::invalid_argument("LDPCDecoder: rows and cols disagree");
+    init();
+}
+
+void LDPCDecoder::init() {
     const size_t n = H_->n;
     const size_t m = H_->m;
 
@@ -608,10 +1069,11 @@ size_t LDPCDecoder::countUnsatisfied(const std::vector<uint8_t>& hard) const {
     return unsat;
 }
 
-LDPCDecodeResult LDPCDecoder::decodeFull(const float* llr_in, uint8_t* hard_out) {
+LDPCDecodeResult LDPCDecoder::decodeCore(const float* llr_in) {
     LDPCDecodeResult result;
     const size_t n = H_->n;
     const size_t m = H_->m;
+    const size_t p = H_->punctured;
 
     // Layered (row-by-row) min-sum belief propagation. Each iteration
     // visits each check once; within a check, c2v messages are computed
@@ -624,7 +1086,14 @@ LDPCDecodeResult LDPCDecoder::decodeFull(const float* llr_in, uint8_t* hard_out)
     // Storage: msg_c2v_[c][i] stores the LAST c2v sent from check c on
     // edge i. v2c is derived implicitly as (posterior[v] - last_c2v), so
     // no separate v2c store is needed.
-    for (size_t v = 0; v < n; ++v) posterior_[v] = llr_in[v];
+    // Punctured positions [0, p) carry no channel observation.
+    for (size_t v = 0; v < p; ++v) posterior_[v] = 0.f;
+    for (size_t v = p; v < n; ++v) posterior_[v] = llr_in[v - p];
+    // Known-zero tail: the k % 8 information bits past payloadBytes().
+    if (known_zero_tail_) {
+        const size_t k = H_->k;
+        for (size_t v = k - (k % 8); v < k; ++v) posterior_[v] = kKnownBitLLR;
+    }
     for (size_t c = 0; c < m; ++c) {
         std::fill(msg_c2v_[c].begin(), msg_c2v_[c].end(), 0.f);
     }
@@ -698,10 +1167,8 @@ LDPCDecodeResult LDPCDecoder::decodeFull(const float* llr_in, uint8_t* hard_out)
         result.iterations = iter + 1;
     }
 
-    // Copy hard decision to output
+    // Final hard decision (full length, punctured positions included)
     hardDecision(posterior_, hard_bits_);
-    size_t n_bytes = (n + 7) / 8;
-    std::memcpy(hard_out, hard_bits_.data(), n_bytes);
 
     // Residual syndrome weight. Zero on the converged path (no extra work
     // there); on the non-converged path one O(m·deg) pass gives callers a
@@ -718,31 +1185,41 @@ LDPCDecodeResult LDPCDecoder::decodeFull(const float* llr_in, uint8_t* hard_out)
     return result;
 }
 
+LDPCDecodeResult LDPCDecoder::decodeFull(const float* llr_in, uint8_t* hard_out) {
+    auto result = decodeCore(llr_in);
+    const size_t n = H_->n;
+    const size_t p = H_->punctured;
+    if (p == 0) {
+        std::memcpy(hard_out, hard_bits_.data(), (n + 7) / 8);
+    } else {
+        // Transmitted positions only, from bit 0 (the encode() layout).
+        const size_t nt = n - p;
+        std::memset(hard_out, 0, (nt + 7) / 8);
+        for (size_t i = 0; i < nt; ++i)
+            if (getBit(hard_bits_.data(), p + i)) setBit(hard_out, i, true);
+    }
+    return result;
+}
+
 LDPCDecodeResult LDPCDecoder::decode(const float* llr_in, uint8_t* info_out) {
-    size_t n_bytes = (H_->n + 7) / 8;
-    std::vector<uint8_t> full_cw(n_bytes, 0);
+    auto result = decodeCore(llr_in);
 
-    auto result = decodeFull(llr_in, full_cw.data());
-
-    // Extract systematic info bits (first k bits)
+    // Extract systematic info bits (first k bits of the full codeword)
     size_t k_bytes = (H_->k + 7) / 8;
-    std::memcpy(info_out, full_cw.data(), k_bytes);
+    std::memcpy(info_out, hard_bits_.data(), k_bytes);
 
     return result;
 }
 
 LDPCDecodeResult LDPCDecoder::decodePayload(const float* llr_in,
                                             uint8_t* payload_out) {
-    size_t n_bytes = (H_->n + 7) / 8;
-    std::vector<uint8_t> full_cw(n_bytes, 0);
-
-    auto result = decodeFull(llr_in, full_cw.data());
+    auto result = decodeCore(llr_in);
 
     // Hand back the payload whether or not the syndrome came out clean:
     // the residual errors of a non-converged block sit overwhelmingly in
     // the degree-1 parity tail, outside these bytes, and only the outer
     // Reed-Solomon code and the frame CRC32 can judge them.
-    std::memcpy(payload_out, full_cw.data(), H_->k / 8);
+    std::memcpy(payload_out, hard_bits_.data(), H_->k / 8);
 
     return result;
 }
@@ -751,13 +1228,11 @@ LDPCDecodeResult LDPCDecoder::decodePosterior(const float* llr_in,
                                                 std::vector<float>& post_out) {
     // Run the standard decode loop, then snapshot the per-bit posterior LLRs.
     // The decoder already maintains `posterior_` as the running sum
-    // channel_llr + sum(c2v). Calling decodeFull() leaves it populated with
-    // the final-iteration values, which is exactly what we want for BICM-ID.
-    size_t n = H_->n;
-    size_t n_bytes = (n + 7) / 8;
-    std::vector<uint8_t> hard(n_bytes, 0);
-    auto result = decodeFull(llr_in, hard.data());
-    post_out.assign(posterior_.begin(), posterior_.end());
+    // channel_llr + sum(c2v), which is exactly what BICM-ID needs. Only
+    // the transmitted positions are returned.
+    auto result = decodeCore(llr_in);
+    post_out.assign(posterior_.begin() + static_cast<std::ptrdiff_t>(H_->punctured),
+                    posterior_.end());
     return result;
 }
 

@@ -6,8 +6,15 @@ A correctness pass over the whole modem. Most of it is invisible when the link
 is clean and decisive when it is not: timing, channel estimation, the real-IF
 front end, the transmit clock, the outer code and the configuration loader all
 changed. **Both ends of a link must run the same build** — the pilot pattern,
-the converter filters, the preamble handling and the `.raw` file format of the
-command-line tools differ from 0.1.0.
+the converter filters, the short training block, the preamble handling, and
+the `.raw` file format of the command-line tools differ from 0.1.0.
+
+The first part of the placement layer is in the library as well: a band plan
+stated in Hz, carrier allocations given as explicit run lists, a carrier-offset
+estimate wide enough for SSB tuning errors, and the frame codec of the next air
+interface (`link_frame`). The engine and the command-line tools still send the
+frames described under "Engine and application" and move to the new codec in
+the next round.
 
 ### OFDM physical layer
 
@@ -88,6 +95,21 @@ command-line tools differ from 0.1.0.
   it took a CFO-free link to +11 dB EVM.
 - The CFO readout shows the offset actually being corrected (the preamble
   derotation plus the PLL residual); it read 0 Hz unless AFC was on.
+- **Timing tracking cannot lock onto a pilot-grid alias.** The window-delay
+  search used while tracking stays inside one alias period of the pilot grid
+  and no longer thins the pilot set on wide allocations. A delay with a
+  fractional part, which any two sound cards produce and a clock offset
+  sweeps through continuously, used to send the estimate a whole grid period
+  off (FFT 512 / 48 kHz with default guards, half a sample: +8.4 dB EVM on
+  a noiseless channel; FFT 1024 / 40 kHz: +20.1 dB). The same cases now
+  measure −65 dB and −95 dB.
+- **Small carrier offsets are corrected.** An offset under 0.8 % of the
+  subcarrier spacing used to be dropped, and with the Wiener estimator on
+  and AFC off it became a fixed rotation of every carrier (1.0 Hz at FFT 256:
+  8.5° and −17.0 dB EVM while the SNR read 31.5 dB). Whether a measured
+  offset is real is now judged against the noise of the preamble measurement
+  itself, and the Wiener estimator's smoothing follows a common phase step.
+  The same case measures −132 dB.
 - **Every codeword bit is transmitted.** A codeword whose length is not a
   multiple of the bits per constellation symbol lost its last bits (16-QAM at
   n = 2250/2430, 256-QAM at n = 2250/2430/2700); the last symbol is now
@@ -100,6 +122,48 @@ command-line tools differ from 0.1.0.
   window should (FFT 1024 / 9.6 kHz, 3–6 kHz beyond the edge: −34 dB
   rectangular, −72 dB at a 25 % taper). Tapers of two samples or less are
   treated as off.
+- **A band plan in Hz** (`band_plan.hpp`). A carrier is described by its
+  frequency segments, subcarrier spacing, and cyclic-prefix duration, and
+  `derivePlan` works out the OFDM rate, FFT size, cyclic-prefix samples, and
+  run list for a given device rate. A 7.5 kHz slot centered on 67 kHz at a
+  192 kHz device comes out as a 12 kHz OFDM rate, FFT 128, and 79 carriers at
+  93.75 Hz (67 data, 12 pilots). A plan that cannot work is refused with a
+  sentence saying what to change, and nothing is widened to make it fit: a
+  run under 3 carriers, fewer than 24 data carriers, a segment or acquisition
+  range that folds below 0 Hz or above half the device rate, a mixing image
+  closer than 2 subcarrier spacings, a realized spacing more than a factor of
+  2 from the request, a pilot boost outside 0 to 12 dB, and a layout of many
+  short runs whose predicted timing jitter passes 1.0 sample at 10 dB.
+  `validateCarriers` refuses carriers that overlap or that mix device rates
+  or routes.
+- **Allocations can be explicit run lists.** `OFDMParams::explicit_runs` and
+  `cp_samples` take a plan's runs and prefix directly; a malformed list
+  (empty, out of range, out of order, overlapping, or touching runs) throws.
+  With the list empty the guard arithmetic fills it as before and the long
+  preamble is bit-identical to the previous one. The allocation and both
+  preamble sections read the same run list.
+- **New short training block.** Its comb sits on the active carriers whose
+  index is a multiple of 4, so the block is exactly periodic in a quarter of
+  the FFT and puts nothing into notches or guards. The signs along the comb
+  form a known sequence. The detector's metric is within 0.01 of the old
+  block's from 100 dB down to 0 dB and its threshold is unchanged. The block
+  differs on air from the previous one for every configuration.
+- **Wide carrier-offset estimate** (`OFDMSynchronizer::estimateWideCFO`). The
+  short block now gives the carrier offset over ±24 subcarriers, the range an
+  SSB tuning error needs. Across that range at 20, 10, and 5 dB on three
+  plans, with DC up to the block's own level and echoes out to the cyclic
+  prefix, no wrong offset was accepted. Acquisition does not call it yet.
+- **Optional fixed transmit level.** With `OFDMParams::normalize_level` the
+  short block, the long preamble, and the data symbols all leave the
+  modulator at −20 dBFS RMS for any allocation (within 0.01 dB on four
+  allocations). It is off by default, so existing levels are unchanged.
+- **Timing on notched allocations.** The window-delay search matches adjacent
+  runs coherently and combines widely separated groups of runs by power. Two
+  runs 288 bins apart at FFT 512 used to put the window one or two samples
+  off at a fractional delay (−4.7 dB EVM at half a sample, noiseless, with
+  the Wiener estimator); the same case now stays below −70 dB. On the
+  default allocation the window jitter at 10 dB fell from 0.038 to 0.017
+  sample rms.
 - FFTW plans are built once per size and shared; the modulator's preamble
   reuses its own FFT engine.
 
@@ -169,6 +233,59 @@ command-line tools differ from 0.1.0.
   abandoned after one syndrome check. BICM-ID's inner soft-output decoder
   falls back to BP when a frame fails.
 - BICM-ID prior-aware demapping clamps its LLRs like the first pass.
+- **Min-sum normalization is set per code rate.** A decoder built from a
+  rate and block size starts at the factor measured for that code: 0.95 at
+  rate 1/4, 0.90 at 1/3 and 2/5, 0.85 at 1/2 (Short block), and 0.75
+  everywhere else as before. Eb/N0 at a frame error rate of 1e-2 improves by
+  1.44 dB at rate 1/4, 1.13 dB at 1/3, 0.42 dB at 2/5, and 0.20 dB at 1/2,
+  with nothing changed on the air. Decoder output at those rates changes for
+  every caller. `setNormalization` refuses a factor that is not finite and
+  positive.
+- **New low-rate codes** (`LDPCConstruction::LowRate`, Short block): rate 1/4
+  (n 2112, k 528), rate 1/3 (k 720, 2160 bits sent, 80 punctured), and rate
+  2/5 (k 880, 2200 bits sent, 88 punctured), with k a whole number of bytes
+  and no 4-cycles. At a frame error rate of 1e-2 they are 0.24 to 0.31 dB
+  better than the existing codes at their tuned factors; the larger
+  difference is lower down, where the existing 1/4 and 1/3 codes flatten
+  near 3e-3 and the new ones do not. The existing matrices are unchanged.
+- `LDPCDecoder` can be built from an explicit matrix and refuses a malformed
+  one.
+
+### Link layer (new, not yet used by the engine)
+
+`link_frame.hpp` holds the frame codec that the engine and the command-line
+tools will share. Nothing transmits it yet.
+
+- **Fixed-length frames.** A frame is a set number of OFDM symbols holding
+  the PLS, as many whole codewords as fit, and filler. The receiver cuts
+  frames by counting symbols, so a lost or false PLS costs that frame's
+  payload and nothing after it.
+- **PLS of 24 bits**: mode, frame counter, a 4-bit check of the plan, and a
+  CRC-8, coded as four Reed-Muller (32,6) blocks and sent in one or more
+  copies that are combined as LLRs with per-cell channel weighting. Word
+  error reaches 1e-3 at about −2, −5.2, and −8 dB Es/N0 with 1, 2, and 4
+  copies. A locked receiver accepts only the frame counter it expects, which
+  takes the rate at which pure noise passes as a PLS from 1.9e-4 to 3.4e-6;
+  a transmitter restart costs one frame.
+- **Mode table.** A 6-bit index selects modulation, code, block size, outer
+  code, repetition, and hierarchy. The table (id 2) defines 48 modes: BPSK
+  and QPSK 1/2 sent four times and twice, BPSK through 4096-QAM on the
+  existing Short codes with Reed-Solomon, and BPSK and QPSK on the new rate
+  1/4 and 1/3 codes without it. BPSK 1/4 loses 1 % of its codewords at
+  −4.86 dB Es/N0 and BPSK 1/3 at −3.59 dB.
+- **Containers and packets.** Each codeword carries a 6-byte container (an
+  11-bit pointer to the first packet that starts in it, a 5-bit sequence
+  number, and a CRC-32) in place of the 24 bytes of the current frame.
+  Packets have a 2-byte header (stream, length) and may continue into the
+  next codeword, so a packet no longer has to fit one codeword. A lost
+  codeword loses the packets that touch it and the pointer picks up at the
+  next one.
+- **Scrambler.** Container bytes and filler cells are scrambled with a PRBS
+  seeded from the frame counter and the codeword index, so a mostly padded
+  frame no longer piles its energy at the start of the symbol.
+- **Interleaving.** A seeded permutation spreads each codeword's bits over
+  every label position, and one permutation over the frame's cells spreads a
+  one-symbol hit across all its codewords.
 
 ### Modulation and mapping
 
@@ -249,6 +366,27 @@ command-line tools differ from 0.1.0.
   open but stops consuming samples for a second is reported too (with a
   device-clocked transmitter it used to just stop sending, silently). The
   Info panel shows either state next to the TX queue.
+- **A frame is decoded with the modcod its own PLS announces.** A
+  transmitter that changed modulation or code rate used to cost the receiver
+  its framing, because the receiver waited for two matching PLS blocks while
+  the first new frame was already a different length (QPSK 1/2 to 16-QAM
+  1/2: 18 frames lost before it recovered; now none). A change the next PLS
+  does not confirm falls back to the last modcod that decoded. A PLS with
+  nonzero reserved bits or an impossible VCM slot is rejected, which takes
+  the rate at which pure noise passes as a PLS from 1 in 420 to 1 in 77,000.
+- **Every transmit discontinuity starts with a preamble.** The first frame
+  after key-on, after a playback underrun, and after the audio device is
+  reopened carries a preamble, and the 50-frame cadence restarts from it. A
+  receiver whose signal has gone drops its lock after three failed frames
+  at least 20 dB below the level it was decoding at. Recovery after a
+  one-second key-off went from 3.6 s to 0.2 s in loopback.
+- **The audio device's real sample rate is checked.** The rate the device
+  runs at is read back after it opens. If it differs from the requested
+  rate the engine says so, and if the signal band does not fit below half
+  the real rate it refuses to start the radio audio. On Windows the modem
+  device is opened without the system's automatic rate conversion.
+- In complex loopback the receiver now sees an idle channel while the
+  transmitter is keyed off, so key-off and key-on behave as they do on air.
 - Error notices ("Nothing can be transmitted", encoder failures, a PLS that
   disagrees with the hierarchical setting) are reported once per occurrence,
   again after a Stop/Start or a reconfiguration, instead of once per process.
@@ -304,6 +442,10 @@ command-line tools differ from 0.1.0.
   iterator debugging) next to the Release one on Windows.
 - Warning-free under MSVC `/W4 /WX /permissive-` and GCC
   `-Wall -Wextra -Wpedantic -Werror`.
+- The configure step refuses a build directory inside a cloud-synced folder
+  (Google Drive, OneDrive, Dropbox, iCloud), where the sync client locks
+  object files mid-build; `-DGW_ALLOW_SYNCED_BUILD_DIR=ON` overrides.
+  `CMakeUserPresets.json` is git-ignored for per-machine build locations.
 
 ### Tests
 
@@ -320,14 +462,56 @@ multi-codeword RS at every rate, config migration, and harder channels where
 the improved receiver had outgrown the old ones. The GUI walker keeps its
 settings in a scratch INI store instead of the user's registry.
 
+A link-impairment suite covers what a link between two sound cards adds and
+the loopback tests never had: a fractional-sample delay at every tenth of a
+sample across eighteen FFT, guard, and cyclic-prefix geometries, a ±100 ppm
+clock offset, and carrier offsets from 0.05 Hz to 20 Hz, with the Wiener
+estimator and the phase PLL each on and off. The engine suite adds a
+modcod change that the receiver learns only from the PLS, a key-off and
+key-on, and the device-rate decision.
+
+The engine itself now runs through its real-IF front end in test. A loopback
+channel on the real passband samples applies a clock offset, a fractional
+delay, and noise, which is what a second sound card does to the signal
+(the clock offset is a sample-rate offset and a carrier offset at once).
+Seven engine cases run on it: clean, +30 and −60 ppm with half a sample of
+delay at 30 dB, AFC on, FFT 512, 64-QAM 2/3, and a transmitter-side modcod
+change. Each locks once and stays locked with no failed frame, and the
+clock readout lands within 3 ppm of the injected offset.
+
+Six suites cover the placement-layer work: `band_plan_test` (accepted plans
+built and checked carrier by carrier, and every refusal checked for its
+reason), `run_alloc_test` (explicit run lists, the short block, transmit
+level, and timing on notched allocations at every tenth of a sample),
+`wide_cfo_test`, `link_frame_test` (frame geometry against a brute-force
+count, every mode end to end, lost codewords, lost frames, and a transmitter
+restart), `link_pls_test` (word error by copy count and false accepts on
+2,000,000 noise vectors), and `ldpc_lowrate_test`. The AWGN waterfall gate's
+rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
+2.8 dB, and 16-QAM 9.5 to 8.4 dB.
+
 ### Known limitations
 
 - Not yet proven off-air on a real exciter and receiver.
+- The engine and the command-line tools do not use the band plan or the new
+  link codec yet. They still send one codeword per frame, and `gw_modem` and
+  the GUI still cannot decode each other.
 - A frame that is mostly zero padding concentrates symbol energy at the symbol
-  start; there is no energy-dispersal scrambler yet (a wire-format change).
+  start. The scrambler that fixes this is in the new link codec, which the
+  engine does not send yet.
 - Carrier offsets beyond ±N/(2·symbol length) subcarriers (±83 Hz at FFT 256
-  / 48 kHz) are not acquired. SSB tuning errors of hundreds of Hz will need a
-  coarse estimate from the short training block before acquisition.
+  / 48 kHz) are not acquired. The wide estimate from the short training
+  block exists but acquisition does not apply it yet.
+- Packets in the new link codec carry no CRC of their own. A silent loss of
+  exactly 32 containers could splice two packets; a 2-byte packet CRC is
+  planned before the codec goes on air.
+- The new bit permutation is not better on every mode: at 256-QAM it measured
+  0.70 dB better at rate 1/2 and 0.16 dB worse at rate 2/3. It is to be
+  measured on every mode of 256-QAM and above and the better permutation kept
+  for each.
+- With AFC off, a sample-clock offset leaves an EVM floor set by the pilot
+  smoothing lag: at ±100 ppm the worst symbol measures −26.8 dB at FFT 512
+  and −21.6 dB at FFT 1024 / 40 kHz.
 - The factory presets carry little audio at their most robust settings
   (Emergency and Robust cannot sustain 6 kb/s Opus in real time); the
   use-case preset set comes next.

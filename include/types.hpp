@@ -23,6 +23,7 @@
 #include <vector>
 #include <array>
 #include <string>
+#include <stdexcept>
 #include <functional>
 
 #ifndef M_PI
@@ -163,6 +164,22 @@ enum class SyncState : uint8_t {
 // Configuration Structures
 // =========================================================================
 
+/** One maximal run of contiguous ACTIVE subcarriers, in ascending-frequency
+ *  order. The run's carriers are the physical FFT bins
+ *  first_bin .. first_bin + count - 1 (a run never wraps: the FFT wrap point
+ *  and the DC null both terminate one), and the carrier at offset j has
+ *  signed subcarrier index first_freq + j. See "Active-carrier run table"
+ *  below. */
+struct CarrierRun {
+    size_t first_bin   = 0;
+    size_t count       = 0;
+    int    first_freq  = 0;
+    // Range of this run's pilots inside SubcarrierAllocation::pilot_order
+    // (filled by computeAllocation; left zero elsewhere).
+    size_t pilot_begin = 0;
+    size_t pilot_count = 0;
+};
+
 /** OFDM parameters — shared identically by TX and RX */
 struct OFDMParams {
     uint16_t     fft_size       = 256;
@@ -218,8 +235,34 @@ struct OFDMParams {
     // overwrites live data carriers and the RX demaps garbage there.
     float    papr_reserve_fraction = 0.f;
 
+    // Cyclic prefix length in samples. 0 = fft_size x cpRatio(cyclic_prefix);
+    // any other value is used as given (a band plan derives it from a
+    // duration, which is rarely one of the four ratios).
+    uint32_t cp_samples = 0;
+
+    // Explicit allocation: contiguous runs of active carriers by signed
+    // subcarrier index (first_freq, count), ascending in frequency and not
+    // touching. Empty = the allocation is derived from the guards, target
+    // bandwidth and dc_null above. When set, it is the whole allocation:
+    // the guards, target_bw_hz and dc_null are not consulted (a run list
+    // that should leave DC empty simply has no run covering index 0).
+    // first_bin, pilot_begin and pilot_count of the entries are ignored on
+    // input and filled by activeCarrierRuns() / computeAllocation().
+    std::vector<CarrierRun> explicit_runs;
+
+    // Transmit level normalization. false (default) = the modulator output
+    // is whatever the allocation makes of it: RMS = sqrt(sum |X_k|^2) / N, so
+    // it depends on the FFT size and the number of active carriers. true =
+    // the data symbols, the long preamble symbols and the short training
+    // block are each scaled so that their expected time-domain RMS over the
+    // FFT body is OFDM_REFERENCE_RMS (ofdm.hpp) for any FFT size and
+    // allocation. TX and RX must agree on it: the receiver folds the ratio
+    // between the section scales into its channel and noise estimates.
+    bool normalize_level = false;
+
     // Derived helpers
     size_t cpLength() const {
+        if (cp_samples > 0) return cp_samples;
         return static_cast<size_t>(fft_size * cpRatio(cyclic_prefix));
     }
     size_t symbolLength() const { return fft_size + cpLength(); }
@@ -312,21 +355,6 @@ struct OFDMParams {
 // app_state can use exactly the same rule as computeAllocation().
 // =========================================================================
 
-/** One maximal run of contiguous ACTIVE subcarriers, in ascending-frequency
- *  order. The run's carriers are the physical FFT bins
- *  first_bin .. first_bin + count - 1 (a run never wraps: the FFT wrap point
- *  and the DC null both terminate one), and the carrier at offset j has
- *  signed subcarrier index first_freq + j. */
-struct CarrierRun {
-    size_t first_bin   = 0;
-    size_t count       = 0;
-    int    first_freq  = 0;
-    // Range of this run's pilots inside SubcarrierAllocation::pilot_order
-    // (filled by computeAllocation; left zero elsewhere).
-    size_t pilot_begin = 0;
-    size_t pilot_count = 0;
-};
-
 /** Signed subcarrier index of a physical FFT bin: bins in [0, N/2) are
  *  positive frequencies, bins in [N/2, N) are negative. Frequency distance
  *  between two carriers is the difference of their signed indices — using
@@ -343,6 +371,33 @@ inline std::vector<CarrierRun> activeCarrierRuns(const OFDMParams& p) {
     std::vector<CarrierRun> runs;
     const size_t N = p.fft_size;
     if (N == 0) return runs;
+
+    // An explicit run list is the allocation. A run that crosses from
+    // negative to non-negative frequency is contiguous in frequency but not
+    // in FFT bins (the wrap point is between index -1 and index 0), so it is
+    // split there: every returned run is one block of bins, as the rest of
+    // the receiver assumes. Range and ordering are checked by
+    // computeAllocation(), which throws on a list it cannot use.
+    if (!p.explicit_runs.empty()) {
+        const int half = static_cast<int>(N / 2);
+        for (const CarrierRun& in : p.explicit_runs) {
+            if (in.count == 0 || in.count > N) continue;
+            int f   = in.first_freq;
+            int end = in.first_freq + static_cast<int>(in.count);
+            if (f < -half || end > half) continue;
+            while (f < end) {
+                const int stop = (f < 0 && end > 0) ? 0 : end;
+                CarrierRun r;
+                r.first_freq = f;
+                r.count      = static_cast<size_t>(stop - f);
+                r.first_bin  = (f >= 0) ? static_cast<size_t>(f)
+                                        : static_cast<size_t>(f + static_cast<int>(N));
+                runs.push_back(r);
+                f = stop;
+            }
+        }
+        return runs;
+    }
 
     const size_t gl    = p.guardLeft();
     const size_t gr    = p.guardRight();
@@ -374,6 +429,53 @@ inline std::vector<CarrierRun> activeCarrierRuns(const OFDMParams& p) {
     }
     if (open) runs.push_back(cur);
     return runs;
+}
+
+/** Checks OFDMParams::explicit_runs (a no-op when it is empty) and throws
+ *  std::invalid_argument with the reason when the list cannot be an
+ *  allocation: a run of zero carriers, a carrier index outside
+ *  [-N/2, N/2 - 1], runs not in ascending order, or runs that overlap or
+ *  touch (adjacent runs must be merged by the caller: two runs with no
+ *  carrier between them are one run, and the pilot layout depends on that).
+ *  computeAllocation(), generatePreambleFreqDomain() and the short training
+ *  block all call it, so a bad list is refused the same way everywhere
+ *  instead of being half-honored by whichever stage skips the bad entry. */
+inline void validateExplicitRuns(const OFDMParams& p) {
+    if (p.explicit_runs.empty()) return;
+    const long long half = static_cast<long long>(p.fft_size / 2);
+    long long prev_end = 0;          // one past the previous run's last index
+    bool have_prev = false;
+    for (size_t i = 0; i < p.explicit_runs.size(); ++i) {
+        const CarrierRun& r = p.explicit_runs[i];
+        const std::string who = "explicit_runs[" + std::to_string(i) + "]";
+        if (r.count == 0)
+            throw std::invalid_argument(who + " has no carriers (count 0)");
+        // Checked before any arithmetic on the count: a count near SIZE_MAX
+        // would wrap the signed sum below and pass.
+        if (r.count > p.fft_size)
+            throw std::invalid_argument(
+                who + " has " + std::to_string(r.count) +
+                " carriers, more than the FFT size " + std::to_string(p.fft_size));
+        const long long first = r.first_freq;
+        const long long last  = first + static_cast<long long>(r.count) - 1;
+        if (first < -half || last > half - 1)
+            throw std::invalid_argument(
+                who + " covers indices " + std::to_string(first) + ".." +
+                std::to_string(last) + ", outside [" + std::to_string(-half) +
+                ", " + std::to_string(half - 1) + "] for FFT size " +
+                std::to_string(p.fft_size));
+        if (have_prev && first < prev_end)
+            throw std::invalid_argument(
+                who + " starts at index " + std::to_string(first) +
+                ", inside or below the previous run (runs must ascend and "
+                "not overlap)");
+        if (have_prev && first == prev_end)
+            throw std::invalid_argument(
+                who + " touches the previous run at index " +
+                std::to_string(first) + " (merge touching runs into one)");
+        prev_end  = last + 1;
+        have_prev = true;
+    }
 }
 
 /** Offsets inside a run of `count` carriers that carry pilots: every

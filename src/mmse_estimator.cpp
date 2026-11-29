@@ -39,6 +39,7 @@
 
 #include "mmse_estimator.hpp"
 #include <cmath>
+#include <stdexcept>
 #include <algorithm>
 #include <numeric>
 #include <complex>
@@ -322,7 +323,14 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
     const double a1 = (fft_size_ > 0)
         ? two_pi * static_cast<double>(common_delay_) / static_cast<double>(fft_size_)
         : 0.0;
+    const size_t np = pilot_idx_.size();
+    if (res_raw_.size() != np) {
+        res_raw_.assign(np, ComplexSample(0.f, 0.f));
+        res_raw_valid_ = false;
+    }
 
+    // Pass 1: this symbol's raw LS estimates, with the delay ramp divided out.
+    ComplexBuf cur(np, ComplexSample(0.f, 0.f));
     for (size_t k = 0; k < pf_pos_.size(); ++k) {
         const size_t i   = pf_pos_[k];
         const size_t bin = pilot_idx_[i];
@@ -332,21 +340,65 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
         const ComplexSample h_ls = freq_data[bin] / ref;
         h_ls_pilot_raw_[i] = h_ls;
 
-        // Residual: the delay ramp divided out.
         const double a = a1 * static_cast<double>(pf_freq_[k]);
-        const ComplexSample res = h_ls * ComplexSample(
+        cur[i] = h_ls * ComplexSample(
             static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
-        if (res_raw_.size() != pilot_idx_.size())
-            res_raw_.assign(pilot_idx_.size(), ComplexSample(0.f, 0.f));
-        res_raw_[i] = res;
+    }
 
-        if (!res_seeded_ || cfg_.smoothing <= 0.f || cfg_.smoothing >= 1.f) {
-            h_res_pilot_[i] = res;
-        } else {
-            h_res_pilot_[i] = cfg_.smoothing * h_res_pilot_[i] +
-                              (1.0f - cfg_.smoothing) * res;
+    // Common phase step since the previous symbol. A residual carrier offset
+    // (one the receiver did not measure, one inside the measurement's own
+    // noise, or one that drifted after acquisition) turns every pilot by the
+    // same angle per symbol. A first-order smoother with memory `smoothing`
+    // then lags a rotating phasor by atan(s sin w / (1 - s cos w)) (about 4 w
+    // at s = 0.8) and shrinks it by 0.2 / |1 - s e^{-jw}|: a fixed rotation
+    // and an amplitude error on every data carrier (measured at FFT 256,
+    // 48 kHz: 1 Hz of carrier offset = 8.5 degrees and -17 dB EVM, 3 Hz of
+    // drift = -0.9 dB). So the old state is rotated into this symbol's frame
+    // before the blend. The step is the phase of the coherent sum over the
+    // pilots of cur * conj(prev), and it is used only when it exceeds three
+    // standard deviations of its own noise (from the coherence of the two
+    // symbols, the same expression the CFO estimate uses), so a static
+    // channel in noise is smoothed exactly as before.
+    ComplexSample rot(1.f, 0.f);
+    const bool smooth = res_seeded_ && cfg_.smoothing > 0.f && cfg_.smoothing < 1.f;
+    if (smooth && res_raw_valid_) {
+        std::complex<double> c(0.0, 0.0);
+        double e_cur = 0.0, e_prev = 0.0;
+        size_t used = 0;
+        for (size_t k = 0; k < pf_pos_.size(); ++k) {
+            const size_t i = pf_pos_[k];
+            if (std::abs(pilot_ref_[i]) <= 1e-6f) continue;
+            c += std::complex<double>(cur[i]) *
+                 std::conj(std::complex<double>(res_raw_[i]));
+            e_cur  += static_cast<double>(std::norm(cur[i]));
+            e_prev += static_cast<double>(std::norm(res_raw_[i]));
+            ++used;
+        }
+        if (used >= 2 && e_cur > 0.0 && e_prev > 0.0 && std::norm(c) > 0.0) {
+            const double coh = std::min(1.0, std::abs(c) / std::sqrt(e_cur * e_prev));
+            const double inv_snr = std::max(1.0 / coh - 1.0, 1e-9);
+            const double sigma = std::sqrt((inv_snr + 0.5 * inv_snr * inv_snr) /
+                                           static_cast<double>(used));
+            const double phi = std::arg(c);
+            if (std::fabs(phi) > 3.0 * sigma)
+                rot = ComplexSample(static_cast<float>(std::cos(phi)),
+                                    static_cast<float>(std::sin(phi)));
         }
     }
+
+    // Pass 2: store the raw residual and blend into the smoothed state.
+    for (size_t k = 0; k < pf_pos_.size(); ++k) {
+        const size_t i = pf_pos_[k];
+        if (std::abs(pilot_ref_[i]) <= 1e-6f) continue;
+        res_raw_[i] = cur[i];
+        if (!smooth) {
+            h_res_pilot_[i] = cur[i];
+        } else {
+            h_res_pilot_[i] = cfg_.smoothing * (h_res_pilot_[i] * rot) +
+                              (1.0f - cfg_.smoothing) * cur[i];
+        }
+    }
+    res_raw_valid_ = true;
     res_seeded_ = true;
 }
 
@@ -597,7 +649,10 @@ LongPreambleStats combineLongPreamble(const ComplexBuf& h1,
 }
 
 void MMSEChannelEstimator::initFromPreamble(const ComplexBuf& h1,
-                                             const ComplexBuf& h2) {
+                                             const ComplexBuf& h2,
+                                             float noise_scale) {
+    if (!(noise_scale > 0.f) || !std::isfinite(noise_scale))
+        throw std::invalid_argument("initFromPreamble: noise_scale must be positive and finite");
     if (h1.size() < fft_size_ || h2.size() < fft_size_) return;
 
     // Combine the two preamble estimates over the ACTIVE carriers, with the
@@ -636,13 +691,21 @@ void MMSEChannelEstimator::initFromPreamble(const ComplexBuf& h1,
     }
     res_seeded_ = true;
     res_prev_valid_ = false;   // the next data symbol starts a new difference chain
+    // The preamble's delay-removed estimate is also the reference the first
+    // data symbol's common-phase step is measured against.
+    if (res_raw_.size() != pilot_idx_.size())
+        res_raw_.assign(pilot_idx_.size(), ComplexSample(0.f, 0.f));
+    for (size_t k = 0; k < pf_pos_.size(); ++k)
+        res_raw_[pf_pos_[k]] = h_res_pilot_[pf_pos_[k]];
+    res_raw_valid_ = true;
 
     // Initial SNR and noise. The variance is normalised by the bins that
     // CONTRIBUTED, not by the FFT size — dividing by N under-estimated the
     // noise by N/n_active (10x at a 4.8 kHz bandwidth on a 256-point FFT).
     if (st.has_noise) {
-        snr_db_ = st.snr_db;
-        noise_var_ = st.noise_var;
+        // The preamble carriers' noise and SNR, in the data carriers' units.
+        snr_db_ = st.snr_db - 10.f * std::log10(noise_scale);
+        noise_var_ = st.noise_var * noise_scale;
         noise_accum_ = noise_var_;
         // Tune the Wiener weights to the SNR this preamble measured instead
         // of waiting for the slow in-burst adaptation in update() (64
@@ -666,6 +729,7 @@ void MMSEChannelEstimator::reset() {
               ComplexSample(1.f, 0.f));
     res_seeded_ = false;
     res_prev_valid_ = false;
+    res_raw_valid_ = false;
     common_delay_ = 0.f;
     noise_var_ = 0.1f;
     snr_db_ = 0.f;

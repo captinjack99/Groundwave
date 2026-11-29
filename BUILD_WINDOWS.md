@@ -184,6 +184,7 @@ preferences alone.
 | `GW_ENABLE_AUDIO` | `ON` | Enable real soundcard I/O via miniaudio |
 | `ENABLE_SIMD` | `ON` | Build the AVX2/FMA kernels, used only on CPUs that have them (see below) |
 | `USE_FFTW3` | `OFF` | Use FFTW3 single-precision instead of the built-in FFT |
+| `GW_ALLOW_SYNCED_BUILD_DIR` | `OFF` | Allow a build directory inside a cloud-synced folder (see *Troubleshooting*) |
 
 **About `ENABLE_SIMD`.** `ON` compiles `src/simd_avx2.cpp` — and only that
 file — with `/arch:AVX2`; the rest of the tree is compiled for the baseline
@@ -203,6 +204,19 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 `
 ---
 
 ## Troubleshooting
+
+### "The build directory is inside a cloud-synced folder"
+- The configure step refuses a build directory under Google Drive, OneDrive,
+  Dropbox or iCloud: the sync client uploads every object file and locks it
+  while the compiler and the linker are still writing it. A Windows
+  `Documents` folder is often inside OneDrive
+- The source can stay where it is. Put only the build tree elsewhere:
+  `cmake -S . -B C:\build\groundwave ...`, then use that path wherever this
+  guide says `build`
+- To do that once for every build, add a `CMakeUserPresets.json` (git-ignored)
+  whose `binaryDir` points outside the synced folder and configure with
+  `cmake --preset <name>`
+- `-DGW_ALLOW_SYNCED_BUILD_DIR=ON` builds there anyway
 
 ### "Could not find Qt6"
 - Verify: `C:\vcpkg\installed\x64-windows\share\Qt6\Qt6Config.cmake` exists

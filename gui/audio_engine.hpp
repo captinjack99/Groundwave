@@ -123,7 +123,27 @@ struct AudioEngineConfig {
     /// of variance Es / (fft_size · Es/N0) per sample is added to every
     /// transmitted sample exactly once.
     float  loopback_snr   = -1.f;
-    bool   generate_tone  = true;    ///< Generate test tone for TX (vs silence)
+    /// Complex loopback while the transmitter is keyed off: feed the receiver
+    /// the idle channel (noise at the loopback level, silence when it is
+    /// noiseless) in real time, as a real receiver hears while nobody
+    /// transmits. Off, the receiver sees no samples at all while keyed off,
+    /// so a key-off never moves a frame boundary the way it does on air.
+    bool   loopback_idle_channel = true;
+    /// Software loopback through the real passband instead of the complex
+    /// baseband: transmit baseband -> the modem's up-converter -> real samples
+    /// -> (loopback_channel) -> the modem's receive chain (rx gain, DC
+    /// blocker, squelch, AGC, down-converter, resampler) -> the engine's RX.
+    /// This is the path a pair of sound cards takes, so the engine's own
+    /// front end is exercised; the default (complex loopback) is an identity
+    /// channel with no front end at all. loopback_snr (a complex-baseband
+    /// noise) and loopback_idle_channel do not apply to it: use
+    /// loopback_channel.snr_db. Read when the DSP is built. Tests only: there
+    /// is no GUI control for it.
+    bool   loopback_real_if = false;
+    /// Channel model on the real passband stream (clock offset in ppm, fixed
+    /// delay, noise); used only with loopback_real_if. See LoopbackChannel.
+    LoopbackChannelConfig loopback_channel;
+    bool   generate_tone  = true;   ///< Generate test tone for TX (vs silence)
     float  tone_freq_hz   = 1000.f;  ///< Test tone frequency
     float  tone_amplitude = 0.5f;    ///< Test tone amplitude
     /// Content type for the engine's own Opus codec (the path used when no
@@ -242,6 +262,44 @@ public:
     /// populate per-stream input-device pickers.
     std::vector<AudioDeviceInfo> enumerateCaptureDevices() const;
 
+    // ---- Observation (diagnostics and tests; safe from any thread) ----
+
+    /// One transmitted frame, as the transmitter built it.
+    struct TxFrameRecord {
+        uint32_t   frame_number = 0;
+        bool       preamble     = false;   ///< a preamble precedes this frame
+        Modulation modulation   = Modulation::QPSK;
+        FECRate    fec          = FECRate::Rate_1_2;
+    };
+    /// The last TX_LOG_SIZE transmitted frames, oldest first. Cleared by
+    /// every rebuild (frame numbers restart then).
+    std::vector<TxFrameRecord> txFrameLog() const;
+    /// Times the receiver has latched onto a preamble since startup (not
+    /// reset by a rebuild).
+    uint64_t acquisitionCount() const {
+        return acquisitions_.load(std::memory_order_relaxed);
+    }
+    /// Times the receiver dropped its lock because the signal was gone (see
+    /// SIGNAL_GONE_FRAMES), since startup.
+    uint64_t signalLostCount() const {
+        return signal_lost_.load(std::memory_order_relaxed);
+    }
+    /// Frames whose PLS failed its CRC (or carried fields no transmitter
+    /// sends), since startup.
+    uint64_t plsFailureCount() const {
+        return pls_failures_.load(std::memory_order_relaxed);
+    }
+
+    /// TEST SEAM. Changes the modcod of the TRANSMITTER only, from the next
+    /// frame on, without a rebuild: the receiver is not told and learns the
+    /// change from the PLS alone, as a receiver at the far end of a real link
+    /// does. (A configuration change through AppState rebuilds transmitter and
+    /// receiver together, so the PLS path is never exercised by it.) Ignored
+    /// while a VCM schedule is active. clearTxModcodOverride() returns to the
+    /// configured modcod.
+    void setTxModcodOverride(Modulation mod, FECRate fec);
+    void clearTxModcodOverride();
+
 public slots:
     /// Called when the user changes configuration in the GUI
     void onConfigChanged();
@@ -313,11 +371,24 @@ private:
     size_t preambleSamples() const;
     /** OFDM symbols one PLS block occupies. */
     size_t plsOfdmSymbols() const;
-    /** Whether the next frame carries a preamble. */
+    /** Whether the next frame carries a preamble: the first frame after a
+     *  discontinuity in the transmitted stream (preamble_sent_ cleared, see
+     *  requestTxPreamble), then one every preamble_interval_ frames counted
+     *  from the last preamble sent. The receiver counts the same way from the
+     *  preamble it latched onto. */
     bool   nextFrameHasPreamble() const {
         return !preamble_sent_ ||
-               (preamble_interval_ > 0 && frame_number_ % preamble_interval_ == 0);
+               (preamble_interval_ > 0 &&
+                tx_frames_since_preamble_ + 1 >= preamble_interval_);
     }
+    /** The transmitted sample stream is about to have (or has had) a gap or a
+     *  restart: key-on, a playback underrun, a device reopen, a recovered
+     *  stall. The next frame carries a preamble, and the periodic cadence
+     *  restarts from it. */
+    void   requestTxPreamble() { preamble_sent_ = false; }
+    /** Complex loopback with the transmitter keyed off: feed the receiver the
+     *  idle channel in real time (AudioEngineConfig::loopback_idle_channel). */
+    void   feedIdleChannel();
     /** Channel model for loopback: add AWGN to a burst once, on the way out,
      *  so no sample is ever noised twice. */
     void   applyLoopbackAWGN(ComplexBuf& burst);
@@ -342,6 +413,17 @@ private:
     void updateRxMeasurements(double frame_samples);
     /** Drop the preamble latch and every sample buffered against it. */
     void forceResync(const char* why);
+    /** Drop the preamble latch but KEEP the buffered samples, so a preamble
+     *  that is already in them is found by the next acquire(). */
+    void dropLock(const char* why);
+    /** The detector, the per-frame modcod tracker and the signal-level
+     *  reference start from the current receive modcod (acquisition,
+     *  rebuild, lock loss). */
+    void resetRxModcodState();
+    /** Open-time check of the device's real sample rates against the band
+     *  (see checkDeviceRates in hw_audio.hpp). False = refused: the device
+     *  has been closed and the user told. */
+    bool verifyDeviceRates();
     /** Remove `n` samples from the front of rx_accum_, remembering the tail
      *  so a later negative timing correction can put samples back. */
     void consumeRx(size_t n);
@@ -353,7 +435,13 @@ private:
     void playMono(const float* pcm, size_t n);
 
     // ---- RX PLS detection ----
-    void processRXPLS();
+    /** Read the PLS of the frame at the front of rx_accum_, choose the modcod
+     *  that frame is cut with (FrameModcodTracker), and consume the PLS
+     *  samples. Returns false when the previous frame turned out to have been
+     *  cut under an announcement that was not real: the stream has been
+     *  re-aligned and the PLS is read again by the caller's next pass (nothing
+     *  was consumed for this frame). */
+    bool processRXPLS(bool frame_had_preamble);
 
     // ---- Coding chains, split by side ----
     /** Switch the TRANSMIT chain (encoder, interleaver, capacities, outer
@@ -551,22 +639,67 @@ private:
     // ---- Phase 5 DSP components ----
     std::unique_ptr<PAPRReducer>        papr_;
     std::unique_ptr<HierarchicalMapper> hier_mapper_;
+    /// Slow RX state from the PLS (the modcod shown to the user, the VCM slot
+    /// counters). It does not cut frames: rx_modcod_ does.
     ModCodDetector                      modcod_det_{2};
+    /// Which modcod cuts and decodes each received frame: the one its own PLS
+    /// announces, with a fall-back to the last modcod that delivered a frame.
+    FrameModcodTracker                  rx_modcod_;
+    /// The codeword samples of the last frame cut under a modcod only one PLS
+    /// announced (a trial), kept until the next PLS has confirmed it or
+    /// disowned it: a disowned announcement is undone by putting these back
+    /// and cutting them again with the modcod that was in use.
+    ComplexBuf                          rx_trial_cw_;
 
     // ---- Frame processing state ----
     uint32_t frame_number_ = 0;
     bool     preamble_sent_ = false;
+    /// Frames sent since the last preamble frame (the preamble frame itself
+    /// is not counted). Drives the periodic preamble; frame_number_ keeps
+    /// counting through discontinuities and drives VCM slots.
+    uint32_t tx_frames_since_preamble_ = 0;
     bool     preamble_received_ = false;
     uint32_t preamble_interval_ = 50;  ///< Frames between preambles
     // Re-acquisition state. had_sync_ latches once we've ever decoded a good
-    // frame (diagnostic); consec_bad_ticks_ counts consecutive ticks where
-    // codewords were processed but none was accepted. After
-    // RESYNC_FAIL_TICKS of sustained failure — including right after an
-    // acquisition that never produced a good frame — the preamble latch is
-    // dropped and the receiver re-acquires on the next preamble.
+    // frame (diagnostic); consec_bad_ticks_ counts consecutive ticks in which
+    // at least one frame was decoded and none was accepted. After
+    // RESYNC_FAIL_TICKS of those — including right after an acquisition that
+    // never produced a good frame — the preamble latch is dropped and the
+    // receiver re-acquires on the next preamble. A tick that works off a
+    // backlog counts once however many frames it held, and ticks that decode
+    // nothing do not count, so this is 40 failed frames when one frame is
+    // decoded per tick (about 4.3 s at the Standard preset, whose frame is
+    // 108 ms), not a time.
     bool     had_sync_         = false;
     int      consec_bad_ticks_ = 0;
-    static constexpr int RESYNC_FAIL_TICKS = 40;  ///< ~0.4 s before re-acquire
+    static constexpr int RESYNC_FAIL_TICKS = 40;
+
+    // Signal gone: SIGNAL_GONE_FRAMES consecutive frames that failed AND whose
+    // codeword samples carry less than SIGNAL_GONE_DB of the power the last
+    // accepted frames had (rx_ref_power_, a running mean over accepted frames)
+    // drop the lock at once, which is a key-off, a squelch that closed, or a
+    // cable pulled, not a weak signal (a signal 20 dB down is not one the
+    // receiver was decoding). The buffered samples are kept, so a preamble
+    // that has already arrived is found by the next acquisition.
+    static constexpr int   SIGNAL_GONE_FRAMES = 3;
+    static constexpr float SIGNAL_GONE_DB     = -20.f;
+    float    rx_ref_power_    = 0.f;   ///< 0 = no accepted frame since acquisition
+    int      rx_silent_fails_ = 0;
+
+    // Observation (see txFrameLog(), acquisitionCount(), signalLostCount()).
+    static constexpr size_t TX_LOG_SIZE = 512;
+    mutable std::mutex           tx_log_mtx_;
+    std::vector<TxFrameRecord>   tx_log_;
+    std::atomic<uint64_t>        acquisitions_{0};
+    std::atomic<uint64_t>        signal_lost_{0};
+    std::atomic<uint64_t>        pls_failures_{0};
+    /// Test seam (setTxModcodOverride): -1 = none, else (modulation << 8 | rate).
+    std::atomic<int>             tx_modcod_override_{-1};
+
+    // Idle channel while keyed off (feedIdleChannel).
+    bool   rx_idle_started_ = false;
+    double rx_idle_credit_  = 0.0;
+    std::chrono::steady_clock::time_point rx_idle_last_{};
 
     // ---- RX accumulation ----
     ComplexBuf rx_accum_;              ///< Accumulated RX baseband samples
@@ -609,6 +742,13 @@ private:
     // ---- Transmit pacing (device-clocked) ----
     std::chrono::steady_clock::time_point pace_last_{};
     bool     pace_started_      = false;
+    /// Hardware: frames have been queued since key-on and the device has not
+    /// yet run dry. A playback underrun counted while this holds is a gap in
+    /// the transmitted stream; one counted before the first frame of a key-up
+    /// (the device zero-filling an empty ring) is not.
+    bool     rate_refusal_reported_ = false;  ///< the rate message goes out once per open
+    bool     tx_streaming_      = false;
+    uint64_t tx_seen_underruns_ = 0;   ///< device underrun count at the last TX tick
     double   tx_credit_samples_ = 0.0;  ///< loopback virtual-clock credit (OFDM rate)
     size_t   tx_lead_samples_   = 0;    ///< bounded device-queue lead (TX rate)
     uint64_t tx_short_writes_   = 0;    ///< transmit() calls that could not take a burst

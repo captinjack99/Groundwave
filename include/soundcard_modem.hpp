@@ -37,7 +37,9 @@
 #include "power_ramp.hpp"
 #include "polyphase.hpp"
 #include <vector>
+#include <cstddef>
 #include <cstdint>
+#include <random>
 #include <functional>
 #include <atomic>
 #include <memory>
@@ -225,6 +227,89 @@ ConverterFilterPlan planConverterFilters(const ModemConfig& cfg,
                                          const OFDMParams& ofdm);
 
 // =========================================================================
+// Loopback channel model on the real passband stream
+// =========================================================================
+
+/**
+ * What a link between two sound cards does to the real passband samples, for
+ * the passband loopback (ModemConfig::loopback with complex_loopback off).
+ * All three impairments are off at their defaults.
+ */
+struct LoopbackChannelConfig {
+    /// Receiver clock error in parts per million of the transmitter's. The
+    /// receiver samples the waveform at 1 / (1 + ppm * 1e-6) of the
+    /// transmitter's sample interval: positive = the receiver's clock runs
+    /// fast, it takes more samples per second of air time, and a carrier at
+    /// fc appears at fc * (1 - ppm * 1e-6). On a real passband stream that is
+    /// both a sample-rate offset and a carrier offset of -fc * ppm * 1e-6 Hz.
+    double clock_ppm = 0.0;
+    /// Fixed delay in samples at the passband rate, 0 or more (fractions
+    /// allowed): out(t) = in(t - delay).
+    double delay_samples = 0.0;
+    /// Noise as a per-sample SNR in dB of the real passband stream: mean power
+    /// of the transmitted samples over the variance of white Gaussian noise
+    /// added to every received sample. Less than or equal to -100 disables
+    /// the noise. The signal power is the mean over all samples that are not
+    /// exactly zero, so idle time between frames carries the same noise as
+    /// the frames do. This is a wideband figure: the noise fills 0 to fs/2
+    /// and the receiver keeps only the occupied band, so the SNR inside the
+    /// band is higher by about 10 log10((fs / 2) / occupied bandwidth).
+    double snr_db = -200.0;
+    /// Seed of the noise generator.
+    uint32_t seed = 12345;
+
+    bool active() const {
+        return clock_ppm != 0.0 || delay_samples != 0.0 || snr_db > -100.0;
+    }
+};
+
+/**
+ * Channel model for loopback: clock offset, fixed fractional delay and AWGN on
+ * a real sample stream, block by block. The clock offset and the delay are
+ * done by one windowed-sinc interpolator (Kaiser window, 32 taps each side of
+ * the output instant, 4096 fractional phases, cutoff 0.46 of the sample
+ * rate: measured on tones, the gain is 1.0000 up to 0.396 fs with an error
+ * against the ideal delayed tone below 2e-5 of the amplitude, and 0.54 at
+ * 0.458 fs, so keep the band below about 0.4 fs; the phase table limits the
+ * error at 12 kHz / 48 kHz to 1e-4 of the amplitude). The read position is carried across calls as a double
+ * that never leaves [0, 1) plus an integer, so a stream of any length runs
+ * without a seam, and the history kept is a fixed 64 samples plus the block
+ * being processed, so memory is bounded. Output length per call is the input
+ * length divided by the step, rounded by the running position: over many
+ * calls the output count tracks input * (1 + ppm * 1e-6).
+ */
+class LoopbackChannel {
+public:
+    explicit LoopbackChannel(const LoopbackChannelConfig& cfg);
+
+    /** Process `count` input samples and append the output samples that are
+     *  now computable to `out` (cleared first). */
+    void process(const float* in, size_t count, std::vector<float>& out);
+
+    const LoopbackChannelConfig& config() const { return cfg_; }
+    /** Samples read and written so far. */
+    uint64_t samplesIn()  const { return n_in_; }
+    uint64_t samplesOut() const { return n_out_; }
+
+    static constexpr size_t kHalfTaps = 32;
+    static constexpr size_t kPhases   = 4096;
+
+private:
+    LoopbackChannelConfig cfg_;
+    std::vector<float>    table_;      ///< kPhases + 1 rows of 2 * kHalfTaps
+    std::vector<float>    hist_;       ///< input not yet fully consumed
+    int64_t               hist_base_ = 0;  ///< absolute index of hist_[0]
+    int64_t               pos_int_   = 0;  ///< next output instant, integer part
+    double                pos_frac_  = 0.0;
+    double                step_      = 1.0;
+    uint64_t              n_in_      = 0;
+    uint64_t              n_out_     = 0;
+    double                sig_energy_ = 0.0;   ///< sum of squares, nonzero samples
+    uint64_t              sig_count_  = 0;
+    std::mt19937          rng_;
+};
+
+// =========================================================================
 // Soundcard Modem
 // =========================================================================
 
@@ -291,6 +376,15 @@ public:
      *                 Es/N0, which differs by the occupied-band, pilot and
      *                 preamble terms. */
     void processLoopbackAWGN(float snr_db, uint32_t seed = 42);
+
+    /** Passband loopback only: put a channel model (LoopbackChannel) between
+     *  the transmit side and receive(). It acts on the real samples read from
+     *  the loopback ring, ahead of the receive chain (gain, DC blocker,
+     *  squelch, AGC, down-converter), so the receiver sees what a second
+     *  sound card would deliver. Samples already read keep the old model; an
+     *  inactive configuration removes it. Not for complex loopback (there is
+     *  no real stream), where it is ignored. Engine-thread only. */
+    void setLoopbackChannel(const LoopbackChannelConfig& cfg);
 
     // ----- Status -----
 
@@ -375,6 +469,10 @@ private:
     // re-noises a sample still waiting for receive()).
     size_t     complex_unnoised_  = 0;
     size_t     passband_unnoised_ = 0;
+
+    // Channel model on the real loopback stream (null = none).
+    std::unique_ptr<LoopbackChannel> loopback_channel_;
+    std::vector<float>               channel_scratch_;
 
     // Scratch buffers reused across calls so the RX/TX paths do not
     // allocate per buffer.

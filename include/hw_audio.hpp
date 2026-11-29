@@ -19,9 +19,11 @@
 
 #include "types.hpp"
 #include "soundcard_modem.hpp"
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
-#include <cstdint>
 
 namespace gw {
 
@@ -60,6 +62,81 @@ struct HWAudioConfig {
     std::vector<uint8_t> capture_raw_id;
     std::string          capture_name;
 };
+
+/** The sample rates of an open audio device. `requested` is what the device
+ *  was asked for (HWAudioConfig::sample_rate); `playback` and `capture` are
+ *  the rates the device itself runs at (miniaudio's internalSampleRate), 0
+ *  for a direction that is not open. When they differ from `requested` the
+ *  system (the OS mixer, or miniaudio's resampler) converts the modem signal
+ *  on its way to or from the converter. */
+struct HWAudioRates {
+    uint32_t requested = 0;
+    uint32_t playback  = 0;
+    uint32_t capture   = 0;
+};
+
+enum class RateVerdict {
+    Ok,         ///< every open direction runs at the requested rate
+    Resampled,  ///< a direction runs at another rate, but the band fits it
+    Refuse,     ///< the band does not fit a direction's actual rate
+};
+
+struct RateCheck {
+    RateVerdict verdict = RateVerdict::Ok;
+    std::string message;   ///< empty for Ok
+};
+
+/** Decide whether a device that runs at `rates` can carry a band centred on
+ *  `center_hz` and `occupied_bw_hz` wide. The upper band edge, centre plus
+ *  half the occupied bandwidth, has to lie below half the rate the device
+ *  actually runs at, in each direction that is open; at or above that the
+ *  band is lost (or folded back) and the result is Refuse. A pure function:
+ *  the read-back of the rates from the device is HWAudioDevice::actualRates(),
+ *  and cannot be exercised without hardware. */
+inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
+                                  double occupied_bw_hz) {
+    RateCheck out;
+    const double upper = center_hz + 0.5 * occupied_bw_hz;
+    char buf[640];
+    struct Dir { const char* name; uint32_t actual; };
+    const Dir dirs[] = { {"playback", rates.playback}, {"capture", rates.capture} };
+
+    for (const Dir& d : dirs) {
+        if (d.actual == 0) continue;
+        if (upper >= 0.5 * static_cast<double>(d.actual)) {
+            std::snprintf(buf, sizeof(buf),
+                "The %s device runs at %u Hz, not the %u Hz requested, and "
+                "cannot carry the signal band: it reaches %.0f Hz (carrier "
+                "%.0f Hz plus half of %.0f Hz) and a device at %u Hz carries "
+                "only below %.0f Hz. The radio audio is not started. Choose a "
+                "device that runs at %u Hz, or lower the carrier frequency or "
+                "the bandwidth.",
+                d.name, static_cast<unsigned>(d.actual),
+                static_cast<unsigned>(rates.requested), upper, center_hz,
+                occupied_bw_hz, static_cast<unsigned>(d.actual),
+                0.5 * static_cast<double>(d.actual),
+                static_cast<unsigned>(rates.requested));
+            out.verdict = RateVerdict::Refuse;
+            out.message = buf;
+            return out;
+        }
+    }
+    for (const Dir& d : dirs) {
+        if (d.actual == 0 || d.actual == rates.requested) continue;
+        std::snprintf(buf, sizeof(buf),
+            "The %s device runs at %u Hz, not the %u Hz requested: the system "
+            "is resampling the modem signal. The band (up to %.0f Hz) fits "
+            "below %.0f Hz, but the converter adds its own filter and delay, "
+            "and its quality is not under the modem's control.",
+            d.name, static_cast<unsigned>(d.actual),
+            static_cast<unsigned>(rates.requested), upper,
+            0.5 * static_cast<double>(d.actual));
+        out.verdict = RateVerdict::Resampled;
+        if (!out.message.empty()) out.message += ' ';
+        out.message += buf;
+    }
+    return out;
+}
 
 #ifdef GW_ENABLE_AUDIO
 
@@ -110,6 +187,14 @@ public:
     /** Number of playback channels actually negotiated with the device.
      *  Valid only while running; 0 otherwise. */
     uint32_t actualPlaybackChannels() const;
+
+    /** The rate that was asked for and the rates the open device actually
+     *  runs at (see HWAudioRates). Read back from miniaudio after the device
+     *  opened; all zero when no device is open. start() asks WASAPI not to
+     *  convert the rate itself (wasapi.noAutoConvertSRC), so that a device
+     *  whose native rate differs shows that rate here instead of the
+     *  requested one; miniaudio then resamples between the two. */
+    HWAudioRates actualRates() const;
 
     /** Start a CAPTURE-ONLY device that writes mic samples into `capture_ring`.
      *  Used when a stream's audio source is set to Microphone — the mic
@@ -185,6 +270,7 @@ public:
     bool startMultiChannelPlayback(const std::vector<RingBuffer*>& /*rings*/,
                const HWAudioConfig& /*cfg*/ = HWAudioConfig()) { return false; }
     uint32_t actualPlaybackChannels() const { return 0; }
+    HWAudioRates actualRates() const { return HWAudioRates{}; }
     bool startCaptureOnly(RingBuffer& /*cap*/,
                const HWAudioConfig& /*cfg*/ = HWAudioConfig()) { return false; }
     void stop() {}

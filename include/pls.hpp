@@ -74,6 +74,17 @@ struct PLSBlock {
     bool       valid        = false; ///< Set by decoder on successful parse
 };
 
+/** Are the fields of `pls` ones a transmitter can send? Modulation and rate
+ *  inside their enums, 1 <= vcm_total <= 32, vcm_slot < vcm_total, and the
+ *  VCM flag consistent with the slot fields: a uniform link sends slot 0 of 1,
+ *  a VCM superframe has at least two slots. Every decoder in this file applies
+ *  it (together with the check that the six reserved bits are zero), so a
+ *  corrupted block that passes the CRC-8 is rejected unless it also looks
+ *  like something a transmitter sends. On pure noise that cuts the accepted
+ *  fraction from about 1 in 400 to about 1 in 77,000 (26 of 2,000,000 random
+ *  soft vectors, measured in pls_test). */
+bool plsFieldsValid(const PLSBlock& pls);
+
 /** Encode a PLS block to raw bits (64 bits = 8 bytes, with redundancy).
  *  Legacy byte/repetition codec — superseded in the engine by the
  *  Reed-Muller coded path (encodePLSCoded/decodePLSSoft); retained for the
@@ -84,7 +95,8 @@ void encodePLS(const PLSBlock& pls, std::vector<uint8_t>& bits_out);
  *  @return true if CRC valid (dual-copy agreement checked) */
 bool decodePLS(const std::vector<uint8_t>& bits_in, PLSBlock& pls);
 
-/** CRC-8 for PLS (polynomial 0x07, init 0xFF) */
+/** CRC-8 for PLS (polynomial 0x07, init 0xFF). The second argument is a
+ *  count of whole BYTES of `data`, whatever its name says. */
 uint8_t plsCRC8(const uint8_t* data, size_t bits);
 
 // =========================================================================
@@ -212,12 +224,16 @@ inline VCMSchedule createStereoVCM(
 // =========================================================================
 
 /**
- * RX-side auto-configuration from PLS.
+ * RX-side SLOW state from PLS: the modcod shown to the user and the VCM slot
+ * counters. It is NOT what cuts frames: a frame's length depends on its
+ * modcod, so a frame has to be cut with the modcod its own PLS announces
+ * (see FrameModcodTracker below); waiting for confirmation before using a
+ * new modcod mis-cuts the first frame of every genuine change.
  *
- * The detector maintains the last-known ModCod and signals when a
- * reconfiguration is needed. It validates PLS CRC before applying
- * changes and requires N consecutive matching PLS blocks before
- * triggering a change (to avoid glitches from corrupted PLS).
+ * The detector maintains the last-known ModCod and signals when it changed.
+ * It ignores a block whose fields the transmitter cannot send
+ * (plsFieldsValid), requires N consecutive matching PLS blocks outside VCM
+ * before reporting a change, and follows a VCM slot change at once.
  */
 class ModCodDetector {
 public:
@@ -268,6 +284,68 @@ private:
     FECRate    pending_fec_  = FECRate::Rate_1_2;
     uint8_t    match_count_  = 0;
     bool       initialized_  = false;
+};
+
+// =========================================================================
+// Per-frame modcod (RX side): which modcod cuts and decodes the next frame
+// =========================================================================
+
+/**
+ * A frame is cut and decoded with the modcod ITS OWN PLS announces, in VCM
+ * and uniform links alike. A frame whose PLS failed (or carried fields no
+ * transmitter sends) keeps the modcod of the previous frame.
+ *
+ * A modcod that differs from the last one that delivered a frame is a trial.
+ * If the frame cut under it then fails, the next PLS decides: when it agrees
+ * (the same modcod, or the next slot of the same VCM superframe) the
+ * announcement was real and is confirmed; when it does not, the announcement
+ * was a corrupted block, and beginFrame() reports `revert` with the last
+ * modcod that delivered a frame, so that the caller re-cuts the stream with
+ * it. A next PLS that did not decode decides nothing: the modcod stays.
+ *
+ * Usage per frame: beginFrame(PLS or nullptr) -> cut and decode with the
+ * returned modcod -> endFrame(accepted). On `revert` the PLS passed in is
+ * void: the caller re-aligns, reads the PLS again and calls beginFrame() again.
+ */
+class FrameModcodTracker {
+public:
+    struct Decision {
+        Modulation mod;
+        FECRate    fec;
+        bool       revert;   ///< the previous trial frame was false; re-cut
+    };
+
+    FrameModcodTracker() = default;
+
+    /** Start from a known modcod (acquisition, rebuild): it counts as the
+     *  last one that delivered a frame, and there is no trial. */
+    void reset(Modulation mod, FECRate fec);
+
+    /** `pls` is the decoded PLS of the frame about to be cut, or nullptr when
+     *  it failed. */
+    Decision beginFrame(const PLSBlock* pls);
+
+    /** The frame cut under the last beginFrame() decision was accepted or not. */
+    void endFrame(bool frame_ok);
+
+    Modulation modulation()   const { return cur_mod_; }
+    FECRate    fecRate()      const { return cur_fec_; }
+    Modulation goodModulation() const { return good_mod_; }
+    FECRate    goodFecRate()    const { return good_fec_; }
+    /** The modcod in use was announced by one PLS and no frame has been
+     *  accepted under it yet. */
+    bool       onTrial()      const { return trial_; }
+    /** A trial frame was lost and the next PLS has not decided yet. */
+    bool       trialFailed()  const { return trial_failed_; }
+
+private:
+    Modulation cur_mod_  = Modulation::QPSK;
+    FECRate    cur_fec_  = FECRate::Rate_1_2;
+    Modulation good_mod_ = Modulation::QPSK;
+    FECRate    good_fec_ = FECRate::Rate_1_2;
+    bool       trial_        = false;
+    bool       trial_failed_ = false;
+    PLSBlock   trial_pls_{};
 };
 
 } // namespace gw

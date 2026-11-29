@@ -15,6 +15,7 @@
 #include <utility>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 
 namespace gw {
 
@@ -405,6 +406,142 @@ SoundcardModem::SoundcardModem(const ModemConfig& cfg,
 
 SoundcardModem::~SoundcardModem() = default;
 
+// =========================================================================
+// Loopback channel model
+// =========================================================================
+
+namespace {
+
+// Zeroth-order modified Bessel function (power series; converges for the
+// arguments a Kaiser window of beta <= 14 uses).
+double besselI0(double x) {
+    double sum = 1.0, term = 1.0;
+    const double q = 0.25 * x * x;
+    for (int k = 1; k < 60; ++k) {
+        term *= q / (static_cast<double>(k) * static_cast<double>(k));
+        sum += term;
+        if (term < 1e-18 * sum) break;
+    }
+    return sum;
+}
+
+constexpr double kChannelKaiserBeta = 9.0;
+constexpr double kChannelCutoff     = 0.46;   // cycles per sample
+
+} // namespace
+
+LoopbackChannel::LoopbackChannel(const LoopbackChannelConfig& cfg)
+    : cfg_(cfg), rng_(cfg.seed) {
+    if (!(cfg_.delay_samples >= 0.0) || cfg_.delay_samples > 1.0e6)
+        throw std::invalid_argument("LoopbackChannel: delay_samples out of range");
+    if (!(std::fabs(cfg_.clock_ppm) < 1.0e5))
+        throw std::invalid_argument("LoopbackChannel: clock_ppm out of range");
+
+    step_ = 1.0 / (1.0 + cfg_.clock_ppm * 1e-6);
+
+    // Polyphase kernel: row p holds h(x) for x = (t - HALF + 1) - p / kPhases,
+    // t = 0 .. 2 * HALF - 1, h(x) = 2 fc sinc(2 fc x) kaiser(x / HALF).
+    const size_t taps = 2 * kHalfTaps;
+    table_.assign(kPhases * taps, 0.f);
+    const double pi = 3.14159265358979323846;
+    const double i0b = besselI0(kChannelKaiserBeta);
+    for (size_t p = 0; p < kPhases; ++p) {
+        const double frac = static_cast<double>(p) / static_cast<double>(kPhases);
+        for (size_t t = 0; t < taps; ++t) {
+            const double x = static_cast<double>(t) -
+                             static_cast<double>(kHalfTaps) + 1.0 - frac;
+            const double u = x / static_cast<double>(kHalfTaps);
+            double h = 0.0;
+            if (std::fabs(u) < 1.0) {
+                const double a = 2.0 * kChannelCutoff * x;
+                const double sinc = (std::fabs(a) < 1e-12)
+                    ? 1.0 : std::sin(pi * a) / (pi * a);
+                const double w = besselI0(kChannelKaiserBeta *
+                                          std::sqrt(1.0 - u * u)) / i0b;
+                h = 2.0 * kChannelCutoff * sinc * w;
+            }
+            table_[p * taps + t] = static_cast<float>(h);
+        }
+    }
+
+    // Start with zeros ahead of the stream so the first outputs, which read
+    // before the first input sample (the delay, the window's left half), see
+    // silence. out(m) = in(m * step - delay).
+    const int64_t zeros = static_cast<int64_t>(kHalfTaps) +
+                          static_cast<int64_t>(std::ceil(cfg_.delay_samples)) + 2;
+    hist_.assign(static_cast<size_t>(zeros), 0.f);
+    hist_base_ = -zeros;
+    const double start = -cfg_.delay_samples;
+    pos_int_  = static_cast<int64_t>(std::floor(start));
+    pos_frac_ = start - static_cast<double>(pos_int_);
+}
+
+void LoopbackChannel::process(const float* in, size_t count,
+                              std::vector<float>& out) {
+    out.clear();
+    n_in_ += count;
+
+    for (size_t i = 0; i < count; ++i) {
+        if (in[i] != 0.f) {
+            sig_energy_ += static_cast<double>(in[i]) * static_cast<double>(in[i]);
+            ++sig_count_;
+        }
+    }
+    hist_.insert(hist_.end(), in, in + count);
+
+    const size_t taps = 2 * kHalfTaps;
+    const int64_t end_idx = hist_base_ + static_cast<int64_t>(hist_.size());
+    out.reserve(count + 4);
+    while (pos_int_ + static_cast<int64_t>(kHalfTaps) < end_idx) {
+        size_t phase = static_cast<size_t>(pos_frac_ * static_cast<double>(kPhases) + 0.5);
+        int64_t i0 = pos_int_;
+        if (phase >= kPhases) { phase = 0; ++i0; }
+        const int64_t first = i0 - static_cast<int64_t>(kHalfTaps) + 1 - hist_base_;
+        if (first < 0 || first + static_cast<int64_t>(taps) >
+                         static_cast<int64_t>(hist_.size()))
+            break;   // the next instant needs the next block
+        const float* h = &table_[phase * taps];
+        const float* x = &hist_[static_cast<size_t>(first)];
+        float acc = 0.f;
+        for (size_t t = 0; t < taps; ++t) acc += h[t] * x[t];
+        out.push_back(acc);
+
+        // Advance by one output interval: whole sample first, then the
+        // difference of the step from one, so no precision is lost on the
+        // large integer part.
+        ++pos_int_;
+        pos_frac_ += step_ - 1.0;
+        const double k = std::floor(pos_frac_);
+        pos_int_  += static_cast<int64_t>(k);
+        pos_frac_ -= k;
+    }
+    n_out_ += out.size();
+
+    // Drop what no later output can read.
+    const int64_t keep_from = pos_int_ - static_cast<int64_t>(kHalfTaps) + 1;
+    if (keep_from > hist_base_) {
+        const size_t drop = std::min(static_cast<size_t>(keep_from - hist_base_),
+                                     hist_.size());
+        hist_.erase(hist_.begin(), hist_.begin() + static_cast<ptrdiff_t>(drop));
+        hist_base_ += static_cast<int64_t>(drop);
+    }
+
+    if (cfg_.snr_db > -100.0 && sig_energy_ > 0.0 && !out.empty()) {
+        const double p_sig = sig_energy_ / static_cast<double>(sig_count_);
+        const double snr_lin = std::pow(10.0, cfg_.snr_db / 10.0);
+        const float sigma = static_cast<float>(std::sqrt(p_sig / snr_lin));
+        std::normal_distribution<float> dist(0.f, sigma);
+        for (float& s : out) s += dist(rng_);
+    }
+}
+
+void SoundcardModem::setLoopbackChannel(const LoopbackChannelConfig& cfg) {
+    if (cfg.active())
+        loopback_channel_ = std::make_unique<LoopbackChannel>(cfg);
+    else
+        loopback_channel_.reset();
+}
+
 size_t SoundcardModem::transmit(const ComplexBuf& baseband) {
     // Complex baseband loopback: store complex samples directly
     if (cfg_.complex_loopback) {
@@ -527,6 +664,14 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
 
     if (got == 0) return {};
     passband.resize(got);
+
+    // The channel model sits between the ring and the receive chain, on the
+    // real samples, as the second sound card's capture would deliver them.
+    if (cfg_.loopback && loopback_channel_) {
+        loopback_channel_->process(passband.data(), passband.size(), channel_scratch_);
+        passband.swap(channel_scratch_);
+        if (passband.empty()) return {};
+    }
 
     // RX chain: rx_gain → DC block → [squelch detector tap] → AGC → gate
     //           → downconvert → resample.
@@ -709,6 +854,8 @@ void SoundcardModem::reset() {
     complex_loopback_buf_.clear();
     complex_unnoised_ = 0;
     passband_unnoised_ = 0;
+    if (loopback_channel_)   // a fresh stream: no history, delay starts over
+        loopback_channel_ = std::make_unique<LoopbackChannel>(loopback_channel_->config());
 }
 
 } // namespace gw

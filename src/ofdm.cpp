@@ -28,8 +28,10 @@
 #include "papr_reducer.hpp"
 #include "zadoff_chu.hpp"
 #include <cmath>
+#include <cstdio>
 #include <algorithm>
 #include <complex>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -75,6 +77,10 @@ SubcarrierAllocation computeAllocation(const OFDMParams& p) {
             "(1 makes every active carrier a pilot and leaves no data)");
     }
 
+    // An explicit run list is refused with the reason when it cannot be an
+    // allocation (bad count, index out of range, order, overlap, touching).
+    validateExplicitRuns(p);
+
     SubcarrierAllocation a;
     const size_t N = p.fft_size;
 
@@ -106,6 +112,20 @@ SubcarrierAllocation computeAllocation(const OFDMParams& p) {
     // activeCarrierRuns() (types.hpp) is the single definition of that split.
     a.runs = activeCarrierRuns(p);
     a.run_of_bin.assign(N, -1);
+
+    // With an explicit run list the guards of OFDMParams say nothing about
+    // the band. guard_left / guard_right then report what they mean for the
+    // allocation: the unused logical bins below the first and above the last
+    // active carrier (logical index = signed index + N/2), the same quantity
+    // the guard arithmetic produces for a guard-derived allocation.
+    if (!p.explicit_runs.empty()) {
+        const CarrierRun& lo = a.runs.front();
+        const CarrierRun& hi = a.runs.back();
+        a.guard_left  = static_cast<size_t>(lo.first_freq +
+                                            static_cast<int>(N / 2));
+        a.guard_right = static_cast<size_t>(static_cast<int>(N / 2) - 1 -
+                        (hi.first_freq + static_cast<int>(hi.count) - 1));
+    }
 
     const float pilot_amp = std::pow(10.0f, p.pilot_boost_db / 20.0f);
     uint32_t seed = PILOT_SEED;
@@ -188,6 +208,17 @@ SubcarrierAllocation computeAllocation(const OFDMParams& p) {
         a.data_indices.swap(keep);   // reserved/data both remain sorted ascending
     }
 
+    // A run list is the caller's own construction, so a list that leaves no
+    // data carrier (every carrier a pilot, or all of them PAPR tones) is an
+    // error to report. Guard-derived allocations are not checked here:
+    // modulateSymbols() already treats "no data carrier" as "no output", and
+    // callers that build them from a configuration file rely on that.
+    if (!p.explicit_runs.empty() && a.data_indices.empty())
+        throw std::invalid_argument(
+            "explicit_runs leave no data carrier (" +
+            std::to_string(a.pilot_indices.size()) +
+            " pilots, pilot_spacing " + std::to_string(p.pilot_spacing) + ")");
+
     return a;
 }
 
@@ -204,38 +235,157 @@ ComplexBuf generatePreambleFreqDomain(const OFDMParams& p) {
     // RX reference both come from THIS function, so they stay bit-identical.
     ComplexBuf freq(p.fft_size, ComplexSample(0.f, 0.f));
 
-    const size_t N     = p.fft_size;
-    const size_t start = p.guardLeft();
-    const size_t end   = N - p.guardRight();
+    // The active bins come from activeCarrierRuns() and from nowhere else:
+    // the same run table computeAllocation() builds the data and pilot layout
+    // from, so the preamble occupies exactly the band the data does, with
+    // the same gaps, for guard-derived and explicit allocations alike.
+    validateExplicitRuns(p);
+    const std::vector<CarrierRun> runs = activeCarrierRuns(p);
 
-    // Same logical→physical bin mapping as computeAllocation (band centered
-    // on DC, guards at the physical band edges) so the preamble occupies
-    // EXACTLY the band the data does and survives the same LPFs.
-    auto physBin = [N](size_t logical) { return (logical + N / 2) % N; };
-
-    // Count active bins (DC nulled when requested) so the ZC length matches
-    // the number of bins we actually populate.
+    // Count active bins so the ZC length matches the number of bins we
+    // actually populate.
     size_t n_active = 0;
-    for (size_t i = start; i < end; ++i) {
-        if (p.dc_null && physBin(i) == 0) continue;
-        ++n_active;
-    }
+    for (const CarrierRun& r : runs) n_active += r.count;
     if (n_active == 0) return freq;
 
     // One length-n_active ZC sequence, optimal root (coprime to length, near
-    // n_active/2 → best off-peak autocorrelation suppression). Mapped in
-    // ascending-frequency (logical) order onto the active bins, so the ZC
-    // phase ramp stays contiguous along the occupied band.
+    // n_active/2 -> best off-peak autocorrelation suppression). Mapped in
+    // ascending frequency onto the active bins, run after run, so the ZC
+    // phase ramp stays contiguous along the occupied band and simply
+    // continues across a gap (the DC null, or a notch).
     const ComplexBuf zc = zadoffChu(n_active, zadoffChuOptimalRoot(n_active));
 
     size_t k = 0;
-    for (size_t i = start; i < end; ++i) {
-        const size_t phys = physBin(i);
-        if (p.dc_null && phys == 0) continue;
-        freq[phys] = zc[k++];
-    }
+    for (const CarrierRun& r : runs)
+        for (size_t j = 0; j < r.count; ++j)
+            freq[r.first_bin + j] = zc[k++];
 
     return freq;
+}
+
+// =========================================================================
+// Short training block comb
+// =========================================================================
+
+int shortCombProduct(int m) {
+    // lowbias32 integer hash of the comb position, offset so that m = 0 does
+    // not hash to 0. Bit 0 of the mixed word is the sign.
+    uint32_t x = static_cast<uint32_t>(m) + 0x9E3779B9u;
+    x ^= SHORT_SEED;
+    x ^= x >> 16;  x *= 0x7FEB352Du;
+    x ^= x >> 15;  x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return (x & 1u) ? 1 : -1;
+}
+
+int shortCombSign(int m) {
+    int s = 1;
+    if (m > 0)      for (int k = 0; k < m; ++k)  s *= shortCombProduct(k);
+    else if (m < 0) for (int k = m; k < 0; ++k)  s *= shortCombProduct(k);
+    return s;
+}
+
+std::vector<ShortCombTone> shortCombTones(const OFDMParams& p) {
+    validateExplicitRuns(p);
+    std::vector<ShortCombTone> tones;
+    for (const CarrierRun& r : activeCarrierRuns(p)) {
+        for (size_t j = 0; j < r.count; ++j) {
+            const int f = r.first_freq + static_cast<int>(j);
+            if (f % 4 != 0) continue;
+            ShortCombTone t;
+            t.index = f;
+            t.bin   = r.first_bin + j;
+            t.pos   = f / 4;
+            t.sign  = 1.f;
+            tones.push_back(t);
+        }
+    }
+    // Signs: running product of e(m) outward from m = 0, evaluated at the
+    // tones' positions (ascending), so the cost is linear in the span.
+    if (!tones.empty()) {
+        const int lo = std::min(0, tones.front().pos);
+        const int hi = std::max(0, tones.back().pos);
+        std::vector<int> sg(static_cast<size_t>(hi - lo + 1), 1);
+        for (int m = 1; m <= hi; ++m)
+            sg[static_cast<size_t>(m - lo)] =
+                sg[static_cast<size_t>(m - 1 - lo)] * shortCombProduct(m - 1);
+        for (int m = -1; m >= lo; --m)
+            sg[static_cast<size_t>(m - lo)] =
+                sg[static_cast<size_t>(m + 1 - lo)] * shortCombProduct(m);
+        for (ShortCombTone& t : tones)
+            t.sign = static_cast<float>(sg[static_cast<size_t>(t.pos - lo)]);
+    }
+    return tones;
+}
+
+LevelScales levelScales(const OFDMParams& p, const SubcarrierAllocation& a) {
+    LevelScales ls;
+    if (!p.normalize_level || p.fft_size == 0) return ls;
+    const double N = static_cast<double>(p.fft_size);
+    const double ref = static_cast<double>(OFDM_REFERENCE_RMS);
+
+    size_t n_active = 0;
+    for (const CarrierRun& r : a.runs) n_active += r.count;
+    const double pa = std::pow(10.0, static_cast<double>(p.pilot_boost_db) / 20.0);
+    // The reserved (peak-reduction) tones are left out of the sum: they carry
+    // whatever the reducer puts there. Measured (tests/run_alloc_test.cpp, FFT
+    // 256, 10 % reserved, reducer at a 5 dB target): the data level is
+    // +0.05 dB above the target, inside the 0.2 dB gate.
+    const double data_sum = static_cast<double>(a.dataCount()) +
+                            static_cast<double>(a.pilotCount()) * pa * pa;
+    if (data_sum > 0.0)
+        ls.data = static_cast<float>(ref * N / std::sqrt(data_sum));
+    if (n_active > 0)
+        ls.long_preamble = static_cast<float>(ref * N /
+                           std::sqrt(static_cast<double>(n_active)));
+    const size_t n_comb = shortCombTones(p).size();
+    if (n_comb > 0) {
+        const double amp = static_cast<double>(SHORT_COMB_AMPLITUDE);
+        ls.short_preamble = static_cast<float>(ref * N /
+            (amp * std::sqrt(static_cast<double>(n_comb))));
+    }
+    return ls;
+}
+
+std::vector<size_t> windowSearchGroups(const std::vector<CarrierRun>& runs) {
+    std::vector<size_t> group(runs.size(), 0);
+    for (size_t r = 1; r < runs.size(); ++r) {
+        const long long gap = static_cast<long long>(runs[r].first_freq) -
+            (static_cast<long long>(runs[r - 1].first_freq) +
+             static_cast<long long>(runs[r - 1].count));
+        const long long shorter = static_cast<long long>(
+            std::min(runs[r - 1].count, runs[r].count));
+        const long long limit = std::max<long long>(2, shorter / 8);
+        group[r] = (gap <= limit) ? group[r - 1] : group[r - 1] + 1;
+    }
+    return group;
+}
+
+double windowSearchJitterSamples(const OFDMParams& p, double pilot_snr_db) {
+    const SubcarrierAllocation a = computeAllocation(p);
+    const std::vector<size_t> group = windowSearchGroups(a.runs);
+    const size_t ng = group.empty() ? 0 : group.back() + 1;
+    std::vector<double> sum(ng, 0.0), sum2(ng, 0.0);
+    std::vector<size_t> cnt(ng, 0);
+    size_t np = 0;
+    for (size_t r = 0; r < a.runs.size(); ++r) {
+        const CarrierRun& run = a.runs[r];
+        for (size_t j = 0; j < run.pilot_count; ++j) {
+            const size_t pos = a.pilot_order[run.pilot_begin + j];
+            const double f = static_cast<double>(
+                signedSubcarrier(a.pilot_indices[pos], p.fft_size));
+            sum[group[r]] += f; sum2[group[r]] += f * f; ++cnt[group[r]];
+            ++np;
+        }
+    }
+    double b2 = 0.0;
+    for (size_t g = 0; g < ng; ++g)
+        if (cnt[g] > 0)
+            b2 += sum2[g] - sum[g] * sum[g] / static_cast<double>(cnt[g]);
+    if (np < 2 || !(b2 > 0.0)) return std::numeric_limits<double>::infinity();
+    // The search averages the two long symbols, which doubles the SNR.
+    const double snr = 2.0 * std::pow(10.0, pilot_snr_db / 10.0);
+    return static_cast<double>(p.fft_size) / (2.0 * M_PI * std::sqrt(snr * b2));
 }
 
 ComplexBuf generatePreambleTimeDomain(const OFDMParams& p,
@@ -247,30 +397,33 @@ ComplexBuf generatePreambleTimeDomain(const OFDMParams& p,
     const size_t N  = p.fft_size;
     const size_t cp = p.cpLength();
 
+    // Level normalization (opt-in): scales for the sections below.
+    LevelScales lev;
+    if (p.normalize_level) lev = levelScales(p, computeAllocation(p));
+
     // --- Short preamble: repeated short sequence for AGC/detection ---
-    // Use every 4th subcarrier → time domain repeats with period N/4.
+    // A comb on the active carriers whose signed index is a multiple of 4
+    // (shortCombTones), so the time-domain block is exactly periodic in N/4
+    // and its spectrum holds nothing on guard, notch, or inactive-DC bins.
     // OFDMSynchronizer::detectShortPreamble() delay-and-correlates at that
-    // period to acquire the burst.
-    {
+    // period to acquire the burst; the tone signs (shortCombSign) are what
+    // estimateWideCFO() correlates against.
+    if (short_reps > 0) {
+        const std::vector<ShortCombTone> comb = shortCombTones(p);
+        if (comb.empty())
+            throw std::invalid_argument(
+                "short training block: no active carrier has a signed index "
+                "that is a multiple of 4 (allocation too sparse)");
         ComplexBuf short_freq(N, ComplexSample(0.f, 0.f));
-        const size_t start = p.guardLeft();
-        const size_t end   = N - p.guardRight();
-        uint32_t seed = SHORT_SEED;
-        // Same logical→physical mapping as computeAllocation: the comb
-        // lives inside the occupied band (centered on DC), not out to
-        // ±Nyquist, so AGC/detection sees the band the data will use.
-        for (size_t i = start; i < end; i += 4) {
-            const size_t phys = (i + N / 2) % N;
-            if (p.dc_null && phys == 0) continue;
-            seed = lcg(seed);
-            float sign = (seed & 0x80000000u) ? 1.0f : -1.0f;
-            short_freq[phys] = ComplexSample(sign * 1.5f, 0.0f);
-        }
+        for (const ShortCombTone& t : comb)
+            short_freq[t.bin] = ComplexSample(
+                t.sign * SHORT_COMB_AMPLITUDE * lev.short_preamble, 0.0f);
 
         ComplexBuf short_td;
         fft.inverse(short_freq, short_td);
 
-        // Extract one period (N/4 samples) and repeat
+        // One period (N/4 samples), repeated. The block is exactly periodic,
+        // so the first period is every period.
         size_t period = N / 4;
         for (size_t rep = 0; rep < short_reps; ++rep) {
             for (size_t i = 0; i < period; ++i) {
@@ -282,6 +435,8 @@ ComplexBuf generatePreambleTimeDomain(const OFDMParams& p,
     // --- Long preamble: full OFDM symbols for channel estimation ---
     {
         ComplexBuf long_freq = generatePreambleFreqDomain(p);
+        if (lev.long_preamble != 1.f)
+            for (ComplexSample& v : long_freq) v *= lev.long_preamble;
 
         ComplexBuf long_td;
         fft.inverse(long_freq, long_td);
@@ -319,6 +474,7 @@ OFDMModulator::OFDMModulator(const OFDMParams& params)
     alloc_  = computeAllocation(p_);
     fft_    = std::make_unique<FFTEngine>(p_.fft_size);
     mapper_ = std::make_unique<SymbolMapper>(p_.modulation);
+    data_scale_ = levelScales(p_, alloc_).data;
 
     freq_buf_.resize(p_.fft_size);
     time_buf_.resize(p_.fft_size);
@@ -418,6 +574,8 @@ size_t OFDMModulator::modulateSymbols(const ComplexSample* syms, size_t n,
 
         // IFFT → time domain
         fft_->inverse(freq_buf_, time_buf_);
+        if (data_scale_ != 1.f)                 // normalize_level
+            for (ComplexSample& v : time_buf_) v *= data_scale_;
 
         // Add cyclic prefix + symbol
         size_t base = out.size();
@@ -482,8 +640,18 @@ OFDMDemodulator::OFDMDemodulator(const OFDMParams& params)
     fft_   = std::make_unique<FFTEngine>(p_.fft_size);
     mapper_ = std::make_unique<SymbolMapper>(p_.modulation);
 
-    // Frequency-domain preamble reference (for channel estimation)
+    // Frequency-domain preamble reference (for channel estimation). With
+    // level normalization the transmitted long preamble is scaled by
+    // long_preamble and the data by data, so the reference is scaled by their
+    // ratio: the channel estimate Y / ref then comes out as H * data scale,
+    // which is what the data carriers need to be equalized against.
     preamble_freq_ref_ = generatePreambleFreqDomain(p_);
+    {
+        const LevelScales ls = levelScales(p_, alloc_);
+        level_ratio_ = ls.long_preamble / ls.data;
+        if (level_ratio_ != 1.f)
+            for (ComplexSample& v : preamble_freq_ref_) v *= level_ratio_;
+    }
 
     fft_in_.resize(p_.fft_size);
     fft_out_.resize(p_.fft_size);
@@ -512,6 +680,11 @@ OFDMDemodulator::OFDMDemodulator(const OFDMParams& params)
         }
         pf_run_end_.push_back(k);
     }
+    run_group_ = windowSearchGroups(alloc_.runs);
+    pf_group_end_.clear();
+    for (size_t r = 0; r < alloc_.runs.size(); ++r)
+        if (r + 1 == alloc_.runs.size() || run_group_[r + 1] != run_group_[r])
+            pf_group_end_.push_back(pf_run_end_[r]);
 }
 
 OFDMDemodulator::~OFDMDemodulator() = default;
@@ -532,45 +705,76 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     // IS the offset. Unambiguous over |f| < fs/(2·sym_len) (~83 Hz at
     // 48 kHz / N=256). This is the offset the engine previously discarded.
     {
-        ComplexSample corr(0.f, 0.f);
+        std::complex<double> corr(0.0, 0.0);
+        double ea = 0.0, eb = 0.0;
         for (size_t i = 0; i < N; ++i) {
-            corr += std::conj(long_sym_samples[cp + i]) *
-                    long_sym_samples[sym_len + cp + i];
+            const std::complex<double> x(long_sym_samples[cp + i]);
+            const std::complex<double> y(long_sym_samples[sym_len + cp + i]);
+            corr += std::conj(x) * y;
+            ea   += std::norm(x);
+            eb   += std::norm(y);
         }
         // arg(corr) = f·sym_len (rad) → per-sample offset = arg / sym_len.
         // The measurement is modulo 2π/sym_len rad/sample (N/sym_len
         // subcarriers).
-        float cfo = (std::norm(corr) > 0.f)
-            ? std::arg(corr) / static_cast<float>(sym_len) : 0.f;
+        const double period = 6.283185307179586 / static_cast<double>(sym_len);
+        const bool have_meas = std::norm(corr) > 0.0 && ea > 0.0 && eb > 0.0;
+        // A periodic preamble inside a lock, with the phase PLL running, keeps
+        // the derotation. The PLL's frequency integrator holds the residual it
+        // has learned RELATIVE to it, and sfo_test pins that it survives a
+        // refresh; swapping in a fresh two-symbol measurement would leave the
+        // integrator wrong by the difference. An offset that drifts after
+        // acquisition therefore lives in the PLL, and the Wiener estimator's
+        // temporal smoothing follows the per-symbol rotation it causes (see
+        // MMSEChannelEstimator::lsEstimateAtPilots) instead of turning it
+        // into a rotation and an amplitude error.
+        const bool keep_derotation = refresh && phase_tracker_;
+        if (!keep_derotation && have_meas) {
+            double cfo = std::arg(corr) / static_cast<double>(sym_len);
 
-        if (refresh && phase_tracker_) {
-            // A periodic preamble inside a lock, with the phase PLL running:
-            // keep the derotation. The PLL's frequency integrator holds the
-            // residual it has learned RELATIVE to it; swapping in a fresh
-            // two-symbol measurement would leave that integrator wrong by the
-            // difference, and restarting it on every refresh (as this path
-            // used to) threw the learned offset away every preamble interval.
-            cfo = cfo_rad_per_sample_;
-        } else {
-            if (refresh) {
-                // Refresh without a PLL: the measurement is the only frequency
-                // tracking there is, so take it — as the alias nearest the
-                // running estimate, so an offset drifting across the edge of
-                // the unambiguous range is followed instead of wrapped.
-                const float period = 6.283185307179586f / static_cast<float>(sym_len);
-                cfo += period * std::round((cfo_rad_per_sample_ - cfo) / period);
-            }
-            // Dead-zone: below ~1% of the subcarrier spacing the estimate is
-            // dominated by noise (a few tenths of a Hz at typical SNR), and
-            // the per-symbol pilot tracker already absorbs that much.
-            // "Correcting" it would only inject jitter, so snap it to zero —
-            // which also keeps a genuinely CFO-free stream byte-for-byte
-            // unchanged.
-            const float eps_norm = std::fabs(cfo) * static_cast<float>(N) /
-                                   6.283185307179586f;
-            if (eps_norm < 0.008f) cfo = 0.f;
+            // What the offset already is, before this measurement: zero on a
+            // new acquisition, the derotation in force on a refresh.
+            const double ref = refresh ? static_cast<double>(cfo_rad_per_sample_)
+                                       : 0.0;
+            // The alias of the measurement nearest the reference, so an
+            // offset drifting across the edge of the unambiguous range is
+            // followed instead of wrapped.
+            cfo += period * std::round((ref - cfo) / period);
+
+            // Standard deviation of this measurement. Two copies of one
+            // signal in independent noise have coherence
+            // |corr| / sqrt(ea·eb) = 1 / (1 + 1/snr) (insensitive to an AGC
+            // step between the symbols), and the phase of corr then has
+            // variance (1/snr + 1/(2·snr²)) / N. Streams with no noise at
+            // all (a loopback) get a floor at float rounding.
+            const double coh = std::min(1.0, std::abs(corr) / std::sqrt(ea * eb));
+            const double inv_snr = std::max(1.0 / coh - 1.0, 1e-9);
+            const double sigma = std::sqrt((inv_snr + 0.5 * inv_snr * inv_snr) /
+                                           static_cast<double>(N)) /
+                                 static_cast<double>(sym_len);
+
+            // A change smaller than three standard deviations of the
+            // measurement is not distinguishable from noise: keep the
+            // reference (zero on an acquisition) so a clean or noisy
+            // stream is not given a jitter it did not have. This replaces
+            // a fixed dead zone of 0.8 % of the carrier spacing, which left
+            // every offset below it (1.5 Hz at FFT 256 and 48 kHz) in the
+            // data for good, where the Wiener estimator's temporal smoothing
+            // turned it into a constant rotation and amplitude error. Here
+            // the zone scales with the measurement's own uncertainty, so it
+            // closes as the SNR rises (about 0.05 Hz at 25 dB at FFT 256).
+            if (std::fabs(cfo - ref) < 3.0 * sigma) cfo = ref;
+
+            // Below 2e-5 of a carrier spacing (0.004 Hz at FFT 256 and
+            // 48 kHz) the offset is numerical dust: a clean stream stays
+            // byte-for-byte what it was.
+            const double eps_norm = std::fabs(cfo) * static_cast<double>(N) /
+                                    6.283185307179586;
+            if (eps_norm < 2e-5) cfo = 0.0;
+            cfo_rad_per_sample_ = static_cast<float>(cfo);
+        } else if (!refresh) {
+            cfo_rad_per_sample_ = 0.f;
         }
-        cfo_rad_per_sample_ = cfo;
     }
 
     // Derotation referenced to long_sym_samples[0]. The payload stream
@@ -636,8 +840,19 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
         if (std::abs(preamble_freq_ref_[i]) > 1e-6f) active_bins.push_back(i);
     std::vector<float> nraw(N, 0.f);
     std::fill(ch_est_.begin(), ch_est_.end(), ComplexSample(0.f, 0.f));
-    const LongPreambleStats pst =
+    LongPreambleStats pst =
         combineLongPreamble(h1, h2, active_bins, ch_est_, &nraw);
+    if (level_ratio_ != 1.f) {
+        // h = Y / (ref * ratio) carries the noise at 1/ratio^2 of its raw
+        // power, while the channel estimate is H times the data scale. The
+        // noise the equalized data sees is raw / (|H|^2 * data^2), so the
+        // noise measured here is multiplied by ratio^2 (the same factor
+        // brings the SNR from the preamble carriers' to the data carriers').
+        const float r2 = level_ratio_ * level_ratio_;
+        for (float& v : nraw) v *= r2;
+        pst.noise_var *= r2;
+        pst.snr_db    -= 10.f * std::log10(r2);
+    }
     for (size_t i = 0; i < N; ++i) ch_mag_[i] = std::abs(ch_est_[i]);
     const size_t n_active = pst.n_bins;
 
@@ -754,7 +969,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     // starts in the same frame the payload symbols will be measured in.
     if (mmse_) {
         mmse_->setCommonDelay(window_delay_);
-        mmse_->initFromPreamble(h1, h2);
+        mmse_->initFromPreamble(h1, h2, level_ratio_ * level_ratio_);
         wiener_active_ = true;
         if (wiener_auto_ && alloc_.pilotCount() > 0) {
             // Score both estimators on this preamble: reconstruct the
@@ -1307,20 +1522,19 @@ void OFDMDemodulator::windowSearchRange(bool acquire, int& lo, int& hi) const {
     const int N  = static_cast<int>(p_.fft_size);
     const int cp = static_cast<int>(p_.cpLength());
     // A uniform pilot grid of spacing S samples the channel every S bins, so
-    // its impulse response aliases with period N/S. The search span must stay
-    // inside that. (The run-end pilots break strict uniformity and push the
-    // true ambiguity further out, but the safe bound is what the loop is
-    // dimensioned to.)
+    // the matched-filter metric the tracking search evaluates repeats every
+    // N/S samples: tau and tau + N/S are indistinguishable to a grid, apart
+    // from what the run-end pilots and the phase between the runs add, and
+    // those depend on the guard geometry and on the FRACTIONAL part of the
+    // true delay. At some fractions the alias wins outright (measured at FFT
+    // 512 and 1024: every data carrier rotated by 2*pi*j/S, +8 to +20 dB EVM).
+    // So the tracking span is kept strictly inside one alias period and the
+    // search cannot select an alias of the grid it searches, whatever the
+    // geometry. The period is the plain grid spacing S, with no decimation
+    // of the pilot set in estimateWindowOffset(), which would shorten it.
     const int spacing = static_cast<int>(std::max<size_t>(2, p_.pilot_spacing));
-    int W = N / spacing;
-    if (W < 2) W = 2;
+    const int W = std::max(2, N / spacing);       // alias period in samples
 
-    // The span may exceed W: the pilot grid is deliberately NOT uniform (each
-    // run carries a pilot on its last carrier as well as every S-th from its
-    // first, and the two runs start at different offsets mod S), which very
-    // nearly cancels the alias a uniform grid would have at N/S. On the
-    // shipped 256-point allocation the tau = delta ± 32 alias measures 32 dB
-    // below the true peak. W is still the scale the span is set from.
     if (acquire) {
         // Fresh acquisition (searched on the full-band preamble estimate by
         // acquireWindowOffset, which is unambiguous over N, so the span is not
@@ -1340,11 +1554,15 @@ void OFDMDemodulator::windowSearchRange(bool acquire, int& lo, int& hi) const {
         if (hi <= lo) hi = lo + 1;
         return;
     }
-    // Tracking: centre on the previous measurement. Following the window this
-    // way is what lets a clock offset carry it negative or past the CP without
-    // the estimate ever folding onto an alias.
-    int half = std::max(W / 2, cp);
-    if (half > 96) half = 96;            // bound the per-symbol search cost
+    // Tracking: centre on the previous measurement, so a clock offset that
+    // carries the window negative or past the CP is followed one symbol at a
+    // time. The window moves a small fraction of a sample per symbol (and a
+    // slip the caller makes arrives through notifyWindowShift(), which moves
+    // the centre with it), so a span a little under one alias period covers
+    // every legitimate step. 2*half integer positions c-half .. c+half-1 are
+    // at most 2*half - 1 < W apart. The cap only bounds the per-symbol cost.
+    int half = W / 2;
+    if (half > 96) half = 96;
     if (half < 1)  half = 1;
     const int c = static_cast<int>(std::lround(window_delay_));
     lo = c - half;
@@ -1367,17 +1585,35 @@ float OFDMDemodulator::estimateWindowOffset(int lo, int hi) const {
     // the shipped 256-point/8-bin grid, half the cyclic prefix. A search has
     // no such limit inside the range it covers.
     //
-    // Cost is (pilots x span) complex multiplies; the pilot set is decimated
-    // to at most COARSE_MAX so the largest FFT sizes stay cheap. The coarse
-    // stage only has to land within a sample — the refinement does the rest.
-    constexpr size_t COARSE_MAX = 96;
-    const size_t stride = (np + COARSE_MAX - 1) / COARSE_MAX;
-
+    // Cost is (pilots x span) complex multiplies; the tracking span is at most
+    // 192 positions, so even a 4096-point allocation stays cheap. The pilot
+    // set is NOT decimated: taking every k-th pilot turns a grid of spacing S
+    // into one of spacing k*S and shrinks the alias period to N/(k*S), which
+    // is exactly what lets an alias into the span. The coarse stage only has
+    // to land within a sample; the refinement does the rest.
+    //
+    // Run groups (windowSearchGroups) are combined NON-coherently: each
+    // group's matched-filter sum is squared and the squares are added. A
+    // coherent sum over two bands whose centers are D bins apart has grating
+    // lobes every N / D samples (about 1.8 samples for centers 288 bins apart
+    // at FFT 512), and at a fractional delay a neighboring lobe can out-score
+    // the true one, so the integer peak lands a sample or more off. Runs that
+    // are adjacent in frequency (the split at index 0, a gap of a few bins)
+    // are one group and are summed coherently: they are one wide band, and
+    // splitting it would double the timing jitter (measured, default FFT 256
+    // allocation, 10 dB: 0.038 samples rms with the split, see
+    // windowSearchJitterSamples()). With a single group the metric is the
+    // coherent sum.
     std::vector<ComplexSample> h, rot, step;
-    h.reserve(np); rot.reserve(np); step.reserve(np);
-    for (size_t k = 0; k < np; k += stride) {
+    std::vector<size_t> rid;
+    h.reserve(np); rot.reserve(np); step.reserve(np); rid.reserve(np);
+    size_t run_of = 0;
+    for (size_t k = 0; k < np; ++k) {
+        while (run_of + 1 < pf_group_end_.size() && k >= pf_group_end_[run_of])
+            ++run_of;
         const ComplexSample hp = pilot_ls_prev_[pf_pos_[k]];
         if (std::abs(hp) < 1e-12f) continue;
+        rid.push_back(run_of);
         h.push_back(hp / std::abs(hp));      // phase only: amplitude taper on a
                                              // faded band must not tilt the peak
         const double f = static_cast<double>(pf_freq_[k]);
@@ -1394,10 +1630,13 @@ float OFDMDemodulator::estimateWindowOffset(int lo, int hi) const {
 
     float best = -1.f;
     int best_tau = lo;
+    const size_t nr = std::max<size_t>(1, pf_group_end_.size());
+    std::vector<ComplexSample> acc(nr);
     for (int tau = lo; tau < hi; ++tau) {
-        ComplexSample acc(0.f, 0.f);
-        for (size_t i = 0; i < nc; ++i) acc += h[i] * rot[i];
-        const float m = std::norm(acc);
+        std::fill(acc.begin(), acc.end(), ComplexSample(0.f, 0.f));
+        for (size_t i = 0; i < nc; ++i) acc[rid[i]] += h[i] * rot[i];
+        float m = 0.f;
+        for (size_t r = 0; r < nr; ++r) m += std::norm(acc[r]);
         if (m > best) { best = m; best_tau = tau; }
         for (size_t i = 0; i < nc; ++i) rot[i] *= step[i];
     }
@@ -1414,27 +1653,47 @@ float OFDMDemodulator::acquireWindowOffset(int lo, int hi) {
     // faded band must not tilt the peak). Its IFFT is the matched-filter
     // output |Σ_k H_k·e^{+j2πkτ/N}| at every integer τ modulo N at once, so
     // the whole-band search costs one FFT instead of (carriers × span).
-    ComplexBuf comb(N, ComplexSample(0.f, 0.f));
+    //
+    // One inverse FFT per run group (windowSearchGroups), the squared outputs
+    // added (non-coherent across groups): a coherent sum over bands separated
+    // by a notch has grating lobes every N / (center spacing) samples that a
+    // fractional delay can tip toward the wrong integer (see
+    // estimateWindowOffset). Runs next to each other in frequency are one
+    // group and are summed coherently; a single group is the coherent search.
+    const int Ni = static_cast<int>(N);
+    std::vector<float> metric(N, 0.f);
     size_t n_used = 0;
-    for (size_t i = 0; i < N; ++i) {
-        if (std::abs(preamble_freq_ref_[i]) <= 1e-6f) continue;
-        const float a = std::abs(ch_est_[i]);
-        if (a < 1e-12f) continue;
-        comb[i] = ch_est_[i] / a;
-        ++n_used;
+    const size_t ngroups = run_group_.empty() ? 0 : run_group_.back() + 1;
+    for (size_t gr = 0; gr < ngroups; ++gr) {
+        ComplexBuf comb(N, ComplexSample(0.f, 0.f));
+        size_t n_run = 0;
+        for (size_t r = 0; r < alloc_.runs.size(); ++r) {
+            if (run_group_[r] != gr) continue;
+            const CarrierRun& run = alloc_.runs[r];
+            for (size_t j = 0; j < run.count; ++j) {
+                const size_t i = run.first_bin + j;
+                if (i >= N) break;
+                if (std::abs(preamble_freq_ref_[i]) <= 1e-6f) continue;
+                const float a = std::abs(ch_est_[i]);
+                if (a < 1e-12f) continue;
+                comb[i] = ch_est_[i] / a;
+                ++n_run;
+            }
+        }
+        if (n_run == 0) continue;
+        ComplexBuf cir;
+        fft_->inverse(comb, cir);
+        if (cir.size() != N) return estimateWindowOffset(lo, hi);
+        for (size_t t = 0; t < N; ++t) metric[t] += std::norm(cir[t]);
+        n_used += n_run;
     }
     if (n_used < 2) return estimateWindowOffset(lo, hi);
 
-    ComplexBuf cir;
-    fft_->inverse(comb, cir);
-    if (cir.size() != N) return estimateWindowOffset(lo, hi);
-
-    const int Ni = static_cast<int>(N);
     float best = -1.f;
     int best_tau = lo;
     for (int tau = lo; tau < hi; ++tau) {
         const int idx = ((tau % Ni) + Ni) % Ni;
-        const float m = std::norm(cir[static_cast<size_t>(idx)]);
+        const float m = metric[static_cast<size_t>(idx)];
         if (m > best) { best = m; best_tau = tau; }
     }
     return refineWindowOffset(best_tau);
@@ -1447,12 +1706,16 @@ float OFDMDemodulator::refineWindowOffset(int best_tau) const {
         return static_cast<float>(best_tau);
     const double TWO_PI = 2.0 * M_PI;
 
-    // ---- Fine: per-run phase regression on the derotated pilots --------
+    // ---- Fine: per-group phase regression on the derotated pilots ------
     // After removing the coarse delay the residual ramp is under half a
     // sample, so unwrapping is unambiguous and a least-squares slope gives the
-    // fraction exactly. Runs are regressed with per-run centring, so the
-    // constant 2*pi*tau phase step between the negative- and positive-frequency
-    // clusters of a DC-centred allocation cancels instead of biasing the slope.
+    // fraction exactly. Run groups (windowSearchGroups) are regressed with
+    // per-group centring, so a phase step between bands that are far apart
+    // cancels instead of biasing the slope. Runs that are adjacent in
+    // frequency share one regression: centring them separately left only the
+    // spread inside each half and doubled the jitter (default FFT 256
+    // allocation, flat channel, 10 dB per carrier: 0.038 samples rms with a
+    // regression per run, 0.017 with one per group; 20 dB: 0.012 and 0.005).
     std::vector<float> phi(np);
     const double c0 = TWO_PI * static_cast<double>(best_tau) /
                       static_cast<double>(N);
@@ -1463,7 +1726,7 @@ float OFDMDemodulator::refineWindowOffset(int best_tau) const {
                                                    static_cast<float>(std::sin(a)));
         phi[k] = std::arg(r);
     }
-    const float slope = pilotPhaseSlope(pf_freq_, phi, pf_run_end_);
+    const float slope = pilotPhaseSlope(pf_freq_, phi, pf_group_end_);
     float dtau = -slope * static_cast<float>(N) / static_cast<float>(TWO_PI);
     if (dtau >  1.f) dtau =  1.f;
     if (dtau < -1.f) dtau = -1.f;
@@ -1648,16 +1911,17 @@ OFDMSynchronizer::OFDMSynchronizer(const OFDMParams& params)
 {
     // Generate time-domain preambles for correlation. One shared engine, so
     // the FFTW backend plans at most once here.
-    FFTEngine fft(p_.fft_size);
-    auto preamble = generatePreambleTimeDomain(p_, 1, 1, fft);
+    fft_  = std::make_unique<FFTEngine>(p_.fft_size);
+    comb_ = shortCombTones(p_);
+    // Only the long symbol is needed, so no short block is built: an
+    // allocation with no carrier at a multiple of 4 (no comb) still works.
+    auto preamble = generatePreambleTimeDomain(p_, 0, 1, *fft_);
 
-    // Long preamble: after the one short-preamble period, skip CP, take N
-    // samples. (No copy of the short preamble is kept: detectShortPreamble()
-    // acquires on its N/4 PERIODICITY — a delay-and-correlate needs no
-    // reference sequence — and fineSync() then localises against the long
-    // symbol's Zadoff-Chu body.)
-    size_t short_len  = p_.fft_size / 4;
-    size_t long_start = short_len + p_.cpLength();
+    // Long preamble: skip the CP, take N samples. (No copy of the short
+    // preamble is kept: detectShortPreamble() acquires on its N/4
+    // PERIODICITY, a delay-and-correlate needs no reference sequence, and
+    // fineSync() then localises against the long symbol's Zadoff-Chu body.)
+    size_t long_start = p_.cpLength();
     if (preamble.size() >= long_start + p_.fft_size) {
         long_preamble_td_.assign(
             preamble.begin() + static_cast<ptrdiff_t>(long_start),
@@ -1803,6 +2067,158 @@ bool OFDMSynchronizer::detectShortPreamble(const ComplexBuf& samples,
     // range the CP correlation gives.
     result.freq_offset_hz = std::arg(best_corr) * static_cast<float>(p_.sample_rate)
                             / (2.0f * static_cast<float>(M_PI) * static_cast<float>(L));
+    return true;
+}
+
+bool OFDMSynchronizer::estimateWideCFO(const ComplexBuf& samples, size_t offset,
+                                       int max_subcarriers,
+                                       float& cfo_subcarriers,
+                                       float* confidence) const {
+    const size_t N = p_.fft_size;
+    const size_t L = N / 4;
+    if (L == 0 || offset > samples.size() || samples.size() - offset < N + L)
+        return false;
+    // The mean of the window is removed first. A DC component (a front end's
+    // LO leak) is periodic at every lag, so left in it adds a phase-0 term to
+    // the lag-N/4 correlation (pulling the fraction toward 0) and, after the
+    // derotation of step 2, leaks onto every comb bin. The window holds
+    // exactly five periods of the block (N + N/4 samples), so the block's own
+    // mean is zero apart from tones the offset has moved next to DC.
+    const size_t nw = N + L;
+    std::complex<double> mean(0.0, 0.0);
+    for (size_t n = 0; n < nw; ++n) mean += std::complex<double>(samples[offset + n]);
+    mean /= static_cast<double>(nw);
+    ComplexBuf xs(nw);
+    for (size_t n = 0; n < nw; ++n)
+        xs[n] = ComplexSample(
+            static_cast<float>(static_cast<double>(samples[offset + n].real()) - mean.real()),
+            static_cast<float>(static_cast<double>(samples[offset + n].imag()) - mean.imag()));
+    const ComplexSample* x = xs.data();
+
+    // Step 1: delay-and-correlate at the comb's period. A tone shifted by f
+    // subcarriers turns by 2 pi f / N per sample, so over L = N/4 samples the
+    // correlation phase is pi f / 2: f modulo 4, in (-2, 2].
+    std::complex<double> P(0.0, 0.0);
+    for (size_t n = 0; n < N; ++n)
+        P += std::conj(std::complex<double>(x[n])) *
+             std::complex<double>(x[n + L]);
+    if (!(std::norm(P) > 0.0)) return false;
+    const double frac = std::arg(P) * 2.0 / M_PI;
+
+    const int gmax = (max_subcarriers > 0) ? max_subcarriers / 4 : 0;
+    if (gmax == 0) {
+        cfo_subcarriers = static_cast<float>(frac);
+        if (confidence) *confidence = std::numeric_limits<float>::infinity();
+        return true;
+    }
+    if (comb_.size() < 8) return false;
+
+    // Step 2: remove the fraction, transform N samples (any N-sample window
+    // inside the periodic block holds the comb exactly: tones on every fourth
+    // bin, a phase ramp from the unknown position, nothing between).
+    ComplexBuf y(N), Y;
+    for (size_t n = 0; n < N; ++n) {
+        const double a = -2.0 * M_PI * frac * static_cast<double>(n) /
+                         static_cast<double>(N);
+        y[n] = x[n] * ComplexSample(static_cast<float>(std::cos(a)),
+                                    static_cast<float>(std::sin(a)));
+    }
+    fft_->forward(y, Y);
+
+    // The comb as received sits 4 g bins above where it was sent. For each
+    // candidate g, correlate the products of adjacent present tones with the
+    // transmitted products (sign_i * sign_{i+1}): the unknown timing is a
+    // common phase on every product, so the magnitude of the sum is the
+    // metric and a wrong shift sums to a random-sign walk.
+    const long Nl = static_cast<long>(N);
+    const size_t nt = comb_.size();
+    const size_t ng = static_cast<size_t>(2 * gmax + 1);
+    const size_t nlag = std::min<size_t>(WIDE_CFO_MAX_LAGS, nt - 1);
+
+    // Product of received comb tones i and i + l for candidate shift index gi.
+    // Bin 0 is where a DC leak sits; the mean removal above leaves it
+    // unreliable, so no product uses it (ok = false).
+    auto product = [&](size_t gi, size_t i, size_t l, bool& ok) {
+        const long g = static_cast<long>(gi) - gmax;
+        const long b0 = (((static_cast<long>(comb_[i].index) + 4L * g) % Nl) + Nl) % Nl;
+        const long b1 = (((static_cast<long>(comb_[i + l].index) + 4L * g) % Nl) + Nl) % Nl;
+        ok = (b0 != 0 && b1 != 0);
+        if (!ok) return std::complex<double>(0.0, 0.0);
+        return std::complex<double>(Y[static_cast<size_t>(b1)]) *
+               std::conj(std::complex<double>(Y[static_cast<size_t>(b0)]));
+    };
+
+    // The candidate holding the most comb energy (sum of product magnitudes at
+    // lag 1): the shift that puts the tones on the received tones. It does not
+    // depend on the phases, so it survives a multipath channel.
+    size_t ge = 0;
+    double ge_energy = -1.0;
+    for (size_t gi = 0; gi < ng; ++gi) {
+        double e = 0.0;
+        for (size_t i = 0; i + 1 < nt; ++i) { bool ok; e += std::abs(product(gi, i, 1, ok)); }
+        if (e > ge_energy) { ge_energy = e; ge = gi; }
+    }
+    // Magnitude cap per lag: the weight of a product is its magnitude, capped
+    // at the mean magnitude of that lag's products at the best-energy
+    // candidate. On a frequency-selective channel the products of faded tones
+    // are small and the sum would be carried by a few strong ones, which
+    // lowers the peak and raises the correlation sidelobes of the wrong
+    // shifts; the cap stops that. Products at empty bins are noise-sized and
+    // stay small, which a full per-product normalization would not keep (it
+    // turns the noise-only products of a wrong shift into unit phasors).
+    //
+    // Lags 1 .. WIDE_CFO_MAX_LAGS: with the lag-1 products alone a two-path
+    // channel rotates the product phases (an echo of delay d turns them by
+    // 2 pi 4 d / N per comb step), which shrinks the true shift's sum while
+    // the sidelobes of the sign sequence stay, so the best / second ratio
+    // fell below 2 for short combs. Each lag is summed coherently on its own
+    // and the magnitudes are added across lags, so a phase pattern that
+    // cancels one lag does not cancel the others.
+    std::vector<double> cap(nlag, 0.0);
+    for (size_t l = 1; l <= nlag; ++l) {
+        double e = 0.0; size_t n = 0;
+        for (size_t i = 0; i + l < nt; ++i) {
+            bool ok; const double m = std::abs(product(ge, i, l, ok));
+            if (ok) { e += m; ++n; }
+        }
+        if (n == 0) return false;
+        cap[l - 1] = e / static_cast<double>(n);
+    }
+
+    double best = -1.0, second = -1.0;
+    int best_g = 0;
+    for (size_t gi = 0; gi < ng; ++gi) {
+        double m = 0.0;
+        bool any = false;
+        for (size_t l = 1; l <= nlag; ++l) {
+            std::complex<double> acc(0.0, 0.0);
+            size_t used = 0;
+            for (size_t i = 0; i + l < nt; ++i) {
+                bool ok;
+                const std::complex<double> prod = product(gi, i, l, ok);
+                const double mag = std::abs(prod);
+                if (!ok || !(mag > 0.0)) continue;
+                acc += prod * (std::min(mag, cap[l - 1]) / mag) *
+                       static_cast<double>(comb_[i].sign * comb_[i + l].sign);
+                ++used;
+            }
+            if (used == 0) continue;
+            any = true;
+            // A shift that drops products at DC is scaled up to the full
+            // count so that it is not out-scored for having fewer terms.
+            m += std::abs(acc) * static_cast<double>(nt - l) /
+                 static_cast<double>(used);
+        }
+        if (!any) continue;
+        if (m > best) { second = best; best = m; best_g = static_cast<int>(gi) - gmax; }
+        else if (m > second) second = m;
+    }
+    if (!(best > 0.0)) return false;
+    const double conf = (second > 0.0) ? best / second
+                                       : std::numeric_limits<double>::infinity();
+    if (confidence) *confidence = static_cast<float>(conf);
+    if (!(conf >= static_cast<double>(WIDE_CFO_MIN_CONFIDENCE))) return false;
+    cfo_subcarriers = static_cast<float>(frac + 4.0 * best_g);
     return true;
 }
 

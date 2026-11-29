@@ -74,6 +74,100 @@ struct SubcarrierAllocation {
 SubcarrierAllocation computeAllocation(const OFDMParams& p);
 
 // =========================================================================
+// Transmit level (OFDMParams::normalize_level)
+// =========================================================================
+
+/** Reference time-domain RMS of every transmitted section when
+ *  OFDMParams::normalize_level is set: 0.1 of full scale, -20 dBFS. */
+constexpr float OFDM_REFERENCE_RMS = 0.1f;
+
+/** Scale factors that bring each transmitted section to OFDM_REFERENCE_RMS.
+ *  All 1.0 when p.normalize_level is false.
+ *
+ *  Time-domain RMS over one FFT body is sqrt(sum |X_k|^2) / N (the inverse
+ *  FFT is scaled 1/N), so with unit-average-power constellations:
+ *    data          sum = n_data + n_pilot * pilot_amp^2  (the pilot boost is
+ *                  counted; PAPR reserved tones carry no data and are not)
+ *    long preamble sum = n_active  (Zadoff-Chu, |X| = 1 on every active bin)
+ *    short block   sum = n_comb * SHORT_COMB_AMPLITUDE^2
+ *  and each scale is OFDM_REFERENCE_RMS * N / sqrt(sum). The receiver divides
+ *  its preamble reference by long_preamble / data, so its channel estimate is
+ *  in the units of the data section (see OFDMDemodulator::processPreamble). */
+struct LevelScales {
+    float data           = 1.f;
+    float long_preamble  = 1.f;
+    float short_preamble = 1.f;
+};
+LevelScales levelScales(const OFDMParams& p, const SubcarrierAllocation& a);
+
+// =========================================================================
+// Window-offset search: which runs are combined coherently
+// =========================================================================
+
+/** Group index of each run for the receiver's window-offset search. Runs
+ *  that sit next to each other in frequency (the split at index 0 and a gap
+ *  of a few bins: at most max(2, min(length of the two) / 8) missing carriers
+ *  between them) form one group and are matched coherently, so the search
+ *  sees them as the single wide band they are. Groups separated by a wider
+ *  gap are combined non-coherently: a coherent sum over two bands whose
+ *  centers are D bins apart has grating lobes every N / D samples, and at a
+ *  fractional delay a neighboring lobe can out-score the true one. Groups are
+ *  numbered from 0 in ascending frequency; `runs` must be ascending. */
+std::vector<size_t> windowSearchGroups(const std::vector<CarrierRun>& runs);
+
+/** Predicted rms error, in samples, of the window-offset search for these
+ *  parameters when the per-pilot SNR is `pilot_snr_db`: N / (2 pi sqrt(snr B2)),
+ *  with snr = 2 * 10^(pilot_snr_db / 10) (the two long symbols are averaged),
+ *  where B2 is the sum over pilots of the squared distance (in subcarriers) to
+ *  the mean pilot frequency of the pilot's own group. The refinement stage
+ *  regresses phase against frequency inside each group, so only the within-
+ *  group spread counts. Measured against the receiver (tests/run_alloc_test.cpp
+ *  window-search section): within a factor of 1.5 for contiguous allocations,
+ *  and an upper bound (the search saturates near a sample) for many short
+ *  runs. Returns infinity when fewer than 2 pilots or no spread. Throws what
+ *  computeAllocation() throws. */
+double windowSearchJitterSamples(const OFDMParams& p, double pilot_snr_db);
+
+// =========================================================================
+// Short training block: comb tones and their sign rule
+// =========================================================================
+
+/** Amplitude of every comb tone (before level normalization). */
+constexpr float SHORT_COMB_AMPLITUDE = 1.5f;
+
+/** One tone of the short training block's comb. */
+struct ShortCombTone {
+    int    index;   ///< signed subcarrier index, a multiple of 4
+    size_t bin;     ///< physical FFT bin
+    int    pos;     ///< comb position m = index / 4
+    float  sign;    ///< +1 or -1 (the tone is sign * SHORT_COMB_AMPLITUDE)
+};
+
+/** Sign rule of the short block, defined on the comb position m = index / 4
+ *  alone, so a tone's sign does not depend on which other tones exist.
+ *    e(m) = shortCombProduct(m) in {+1, -1}: a fixed pseudo-random sequence
+ *           (an integer hash of m) that is the product of the signs of comb
+ *           positions m and m + 1;
+ *    s(0) = +1,  s(m + 1) = s(m) e(m)  for m >= 0,
+ *                s(m - 1) = s(m) e(m - 1)  for m <= 0,
+ *    so s(m) s(m + 1) = e(m) for every m. A tone's sign is s(m) whether or
+ *    not the tone at m = 0 (or any other) is present.
+ *  The product of the signs of two present tones at positions a < b is
+ *  e(a) e(a + 1) ... e(b - 1): across a notch it is the product of the e()
+ *  values across the gap. Products are what a receiver correlates, because
+ *  they do not depend on the unknown timing (a common phase ramp). */
+int shortCombProduct(int m);
+int shortCombSign(int m);
+
+/** The comb of the short training block for these parameters, in ascending
+ *  frequency: every ACTIVE carrier (inside a run of activeCarrierRuns(p))
+ *  whose signed index is a multiple of 4. Index 0 is a tone only when it is
+ *  active. Inactive bins (guards, notches, an inactive DC) carry nothing, so
+ *  the block is exactly N/4-periodic and its N-point spectrum is exactly
+ *  these tones. Throws std::invalid_argument for a bad explicit_runs. */
+std::vector<ShortCombTone> shortCombTones(const OFDMParams& p);
+
+// =========================================================================
 // Preamble — frequency-domain BPSK known symbols
 // =========================================================================
 
@@ -159,6 +253,7 @@ private:
     ComplexBuf freq_buf_;
     ComplexBuf time_buf_;
     uint32_t   sym_counter_;
+    float      data_scale_ = 1.f;   // levelScales().data; 1 unless normalize_level
     PAPRReducer* papr_ = nullptr;  ///< Optional, not owned
 
     // WOLA CP windowing (empty when the taper is off).
@@ -458,8 +553,9 @@ public:
     float trackedFreqHz() const;
     /** Carrier-frequency offset estimated from the long preamble (Moose,
      *  unambiguous over ±N/(2·symbol_length) subcarriers) and applied as a
-     *  baseband derotation, in Hz (0 until processPreamble runs, and inside
-     *  the dead zone of 0.8 % of the subcarrier spacing). */
+     *  baseband derotation, in Hz (0 until processPreamble runs, and while the
+     *  measurement is within three standard deviations of its own noise of
+     *  zero, or of the derotation already in force on a Refresh). */
     float fractionalCFOHz() const {
         return cfo_rad_per_sample_ * static_cast<float>(p_.sample_rate)
                / 6.283185307179586f;
@@ -565,6 +661,13 @@ private:
     OFDMParams           p_;
     SubcarrierAllocation alloc_;
     ComplexBuf           preamble_freq_ref_; // known frequency-domain preamble
+                                             // (times level_ratio_ when normalizing)
+    // Long-preamble scale / data scale (levelScales); 1 unless
+    // p_.normalize_level. The preamble reference is multiplied by it so the
+    // channel estimate comes out in the data section's units, and the noise
+    // measured against that reference is brought back to the data section's
+    // units by its square.
+    float                level_ratio_ = 1.f;
     std::unique_ptr<FFTEngine>    fft_;
     std::unique_ptr<SymbolMapper> mapper_;
 
@@ -597,6 +700,11 @@ private:
     std::vector<size_t> pf_bin_;
     std::vector<int>    pf_freq_;
     std::vector<size_t> pf_run_end_;
+    // Window-search groups: run_group_[r] is the group of alloc_.runs[r];
+    // pf_group_end_ holds the exclusive end, in the ascending-frequency pilot
+    // order above, of each group. See windowSearchGroups().
+    std::vector<size_t> run_group_;
+    std::vector<size_t> pf_group_end_;
 
     // PERSISTENT (cross-symbol) decision-directed channel accumulator.
     // dd_persist_[bin] holds the IIR-smoothed decision-directed channel
@@ -669,6 +777,30 @@ private:
 // OFDMSynchronizer
 // =========================================================================
 
+/** Lowest best / second-best ratio estimateWideCFO() accepts. Measured with
+ *  tests/wide_cfo_test.cpp (modes "noise", "lowsnr", "impair", "echosweep";
+ *  logs in the placement design working folder, logs_fixa):
+ *   - correct results at 5 dB per-sample SNR: lowest ratio 3.06 to 3.76 over
+ *     the three test plans (7350 trials each);
+ *   - with a DC offset of up to 0 dB relative to the block: 3.44 and up;
+ *   - on a two-path channel (echo 0.3 and 0.7 at a quarter and half of the CP,
+ *     and at 32 delays up to the CP): lowest ratio 2.00, with 5 of 1470
+ *     trials of the worst cell (FFT 256 default, echo 0.7 at +8 samples,
+ *     10 dB) under 2.0 and no accepted wrong integer anywhere;
+ *   - white noise alone (20000 draws a plan): median 1.06 to 1.08, 99th
+ *     percentile 1.37 to 1.53, largest 1.75 to 2.01 (2 of 20000 accepted, plan
+ *     (a) only);
+ *   - data symbols with no short block: none accepted, largest ratio 1.86.
+ *  2.0 therefore loses nothing at 5 dB and above, loses at most 0.4 % on the
+ *  harshest two-path cell measured, and rejects 99.99 % of pure noise. It
+ *  cannot reject all of it: call this after detectShortPreamble() has found
+ *  the block, not instead of it. */
+constexpr float WIDE_CFO_MIN_CONFIDENCE = 2.0f;
+
+/** Longest tone separation (in comb positions) whose products
+ *  estimateWideCFO() correlates. */
+constexpr size_t WIDE_CFO_MAX_LAGS = 24;
+
 struct SyncResult {
     bool  valid          = false;
     int   timing_offset  = 0;
@@ -715,6 +847,45 @@ public:
      *                 value OFDMModulator::generatePreamble() uses). */
     bool detectShortPreamble(const ComplexBuf& samples, SyncResult& result,
                              size_t short_reps = 10);
+
+    /** Carrier offset of a received short training block, wider than the
+     *  +/-2 subcarriers detectShortPreamble() reports. For a signal that has
+     *  been shifted by an unknown frequency (an SSB radio's oscillator, a
+     *  down-converter retuned by hand), before the long preamble is touched.
+     *
+     *  @param samples     received samples; samples[offset ..] must hold at
+     *                     least 1.25 * fft_size samples that lie inside the
+     *                     short block (anywhere inside it: the position is
+     *                     not needed). The block repeats 10 times, 2.5 N
+     *                     samples, so any offset in the first 1.25 N of the
+     *                     block qualifies.
+     *  @param max_subcarriers  search range: shifts of g x 4 subcarriers with
+     *                     |g x 4| <= max_subcarriers are tried.
+     *  @param cfo_subcarriers  result, positive = the received signal is
+     *                     HIGHER in frequency than transmitted, in
+     *                     subcarrier spacings (sample_rate / fft_size).
+     *  @param confidence  optional: best / second-best correlation over the
+     *                     candidate shifts (infinity when only one shift is
+     *                     in range).
+     *  @return false when the block has fewer than 8 comb tones, when the
+     *          buffer is too short, or when confidence is below
+     *          WIDE_CFO_MIN_CONFIDENCE; the result is then not written.
+     *
+     *  The mean of the window is removed first (a DC offset would pull the
+     *  fraction toward 0 and leak onto every comb bin); bin 0 is not used.
+     *  Step 1: delay-and-correlate at lag N/4 over N samples gives the
+     *  offset modulo 4 subcarriers, in (-2, 2]. Step 2: that fraction is
+     *  removed, N samples are transformed, and the comb (tones on every
+     *  fourth bin, signs from shortCombSign) appears shifted by the
+     *  remaining multiple of 4 bins. For each candidate shift the products of
+     *  received comb tones i and i + l, l = 1 .. WIDE_CFO_MAX_LAGS, are
+     *  correlated against the known sign products; the product of two tones
+     *  removes the unknown timing and the common channel phase, and the
+     *  several lags keep the decision usable when a two-path channel rotates
+     *  the products. Result = fraction + 4 g. */
+    bool estimateWideCFO(const ComplexBuf& samples, size_t offset,
+                         int max_subcarriers, float& cfo_subcarriers,
+                         float* confidence = nullptr) const;
 
     /** Fine sync via long preamble cross-correlation.
      *  Searches d in [coarse_offset - search_range, coarse_offset + search_range]
@@ -763,6 +934,8 @@ public:
 private:
     OFDMParams p_;
     ComplexBuf long_preamble_td_;  // time-domain long preamble for fine sync
+    std::vector<ShortCombTone> comb_;       // short block comb (estimateWideCFO)
+    mutable std::unique_ptr<FFTEngine> fft_; // estimateWideCFO's transform
     float      threshold_;
     float      accum_timing_;
 };

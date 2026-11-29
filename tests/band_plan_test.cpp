@@ -1,0 +1,455 @@
+/**
+ * @file band_plan_test.cpp
+ * @brief derivePlan() / validateCarriers(): Hz-described carriers to OFDM
+ *        numerology, the refusals, and that every accepted plan builds a
+ *        modulator, a demodulator and an allocation that agree with it.
+ */
+#include "band_plan.hpp"
+#include "ofdm.hpp"
+#include "types.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <exception>
+#include <limits>
+#include <string>
+#include <vector>
+
+using namespace gw;
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool ok, const char* what, double v = 0.0) {
+    if (!ok) {
+        std::printf("  [FAIL] %s  (value=%.6g)\n", what, v);
+        ++g_fail;
+    }
+}
+
+CarrierSpec makeSpec(double lo, double hi, double spacing, double cp,
+                     CarrierRoute route = CarrierRoute::RealIF) {
+    CarrierSpec s;
+    s.segments.push_back({lo, hi});
+    s.subcarrier_spacing_hz = spacing;
+    s.cp_duration_s = cp;
+    s.route = route;
+    return s;
+}
+
+// Checks every accepted plan has to pass: constructible modem parts, an
+// allocation that matches the plan's counts, and every active carrier inside
+// a segment.
+void checkAccepted(const char* name, const CarrierPlan& p, const CarrierSpec& spec) {
+    std::printf("  %s: M=%u rate=%.6g fft=%u cp=%u spacing=%.6g active=%zu data=%zu "
+                "pilots=%zu comb=%zu\n",
+                name, p.decimation, p.ofdm_rate_hz, p.ofdm.fft_size, p.ofdm.cp_samples,
+                p.spacing_hz, p.active_carriers, p.data_carriers, p.pilot_carriers,
+                p.comb_tones);
+    check(p.ok, "plan ok");
+    if (!p.ok) {
+        std::printf("    refusal: %s\n", p.refusal.c_str());
+        return;
+    }
+    check(p.refusal.empty(), "no refusal text on an accepted plan");
+    check(p.active_carriers == p.data_carriers + p.pilot_carriers, "active = data + pilots");
+    try {
+        OFDMModulator mod(p.ofdm);
+        OFDMDemodulator demod(p.ofdm);
+        const SubcarrierAllocation a = computeAllocation(p.ofdm);
+        check(a.dataCount() == p.data_carriers, "allocation data count", double(a.dataCount()));
+        check(a.pilotCount() == p.pilot_carriers, "allocation pilot count",
+              double(a.pilotCount()));
+    } catch (const std::exception& e) {
+        std::printf("    exception: %s\n", e.what());
+        check(false, "modulator, demodulator and allocation construct");
+    }
+    size_t seen = 0;
+    for (const CarrierRun& r : activeCarrierRuns(p.ofdm)) {
+        for (size_t j = 0; j < r.count; ++j) {
+            const int k = r.first_freq + static_cast<int>(j);
+            const double f = p.center_hz + k * p.spacing_hz;
+            bool inside = false;
+            for (const BandSegment& s : spec.segments)
+                if (f - 0.5 * p.spacing_hz >= s.f_low_hz - 1e-6 &&
+                    f + 0.5 * p.spacing_hz <= s.f_high_hz + 1e-6) inside = true;
+            check(inside, "active carrier lies inside a segment", f);
+            ++seen;
+        }
+    }
+    check(seen == p.active_carriers, "run walk covers every active carrier", double(seen));
+}
+
+// The refusal must be the expected one: a case that starts being refused by
+// an earlier rule fails here instead of passing for the wrong reason.
+void checkRefused(const char* name, uint32_t dev, const CarrierSpec& spec,
+                  const char* keyword) {
+    const CarrierPlan p = derivePlan(dev, spec);
+    std::printf("  refusal %s: %s\n", name, p.refusal.c_str());
+    check(!p.ok, name);
+    check(!p.refusal.empty(), "refusal has a reason");
+    if (p.refusal.find(keyword) == std::string::npos) {
+        std::printf("  [FAIL] %s: refusal does not contain \"%s\"\n", name, keyword);
+        ++g_fail;
+    }
+}
+
+bool hasNote(const CarrierPlan& p, const char* keyword) {
+    for (const std::string& n : p.notes)
+        if (n.find(keyword) != std::string::npos) return true;
+    return false;
+}
+
+// Ten runs of 6 carriers every 24 bins at 93.75 Hz (I/Q, 48 kHz, FFT 512),
+// none at index 0.
+CarrierSpec tenNarrowSegments() {
+    CarrierSpec s;
+    s.subcarrier_spacing_hz = 93.75;
+    s.cp_duration_s = 0.001;
+    s.route = CarrierRoute::IQPair;
+    for (int i = 0; i < 10; ++i) {
+        const int k = -118 + 24 * i;
+        s.segments.push_back({(k - 0.5) * 93.75, (k + 5.5) * 93.75});
+    }
+    return s;
+}
+
+} // namespace
+
+int main() {
+    // ---- 1. SCA slot, 192 kHz device ------------------------------------
+    // Segment 63250..70750 Hz, spacing 93.75, CP 2.5 ms.
+    // Center = 67000. Edge = 3750 Hz, so the OFDM rate must be >= 9375 Hz.
+    // M=20 (9.6 kHz) is admissible but gives FFT 128 at 75 Hz, a 20 % spacing
+    // error; M=16 gives 12000 / 128 = 93.75 exactly, the largest M that does,
+    // so M=16. cp = round(0.0025 * 12000) = 30.
+    // Carrier k sits at 67000 + 93.75 k and is active when k*93.75 +- 46.875
+    // is inside +-3750: |k| <= 39 (k=39: 3656.25 + 46.875 = 3703.125 <= 3750;
+    // k=40 would reach 3796.875). That is 79 carriers, -39..39, one run; the
+    // design text says 80, which is the span 7500 / 93.75 and ignores that a
+    // carrier must sit on index 0. The split at 0 gives -39..-1 (39) and
+    // 0..39 (40). Pilots: run of 39 at offsets 0,8,16,24,32 and 38 = 6; run
+    // of 40 at 0,8,16,24,32 and 39 = 6; 12 in all, data 67.
+    {
+        CarrierSpec s = makeSpec(63250, 70750, 93.75, 0.0025);
+        const CarrierPlan p = derivePlan(192000, s);
+        checkAccepted("sca", p, s);
+        check(p.decimation == 16, "sca M", p.decimation);
+        check(p.ofdm_rate_hz == 12000.0, "sca ofdm rate", p.ofdm_rate_hz);
+        check(p.ofdm.fft_size == 128, "sca fft", p.ofdm.fft_size);
+        check(p.ofdm.cp_samples == 30, "sca cp", p.ofdm.cp_samples);
+        check(p.ofdm.sample_rate == 12000, "sca params sample rate", p.ofdm.sample_rate);
+        check(p.center_hz == 67000.0, "sca center", p.center_hz);
+        check(p.spacing_hz == 93.75, "sca spacing", p.spacing_hz);
+        check(p.active_carriers == 79, "sca active", double(p.active_carriers));
+        check(p.pilot_carriers == 12, "sca pilots", double(p.pilot_carriers));
+        check(p.data_carriers == 67, "sca data", double(p.data_carriers));
+        check(p.ofdm.explicit_runs.size() == 1 &&
+              p.ofdm.explicit_runs[0].first_freq == -39 &&
+              p.ofdm.explicit_runs[0].count == 79, "sca run list (one run, -39, 79)");
+        const std::vector<CarrierRun> split = activeCarrierRuns(p.ofdm);
+        check(split.size() == 2 && split[0].first_freq == -39 && split[0].count == 39 &&
+              split[1].first_freq == 0 && split[1].count == 40, "sca split runs");
+        check(std::fabs(p.occupied_low_hz - 63296.875) < 1e-6, "sca occupied low",
+              p.occupied_low_hz);
+        check(std::fabs(p.occupied_high_hz - 70703.125) < 1e-6, "sca occupied high",
+              p.occupied_high_hz);
+        // Comb: multiples of 4 in -39..39 are -36..36, 19 of them.
+        check(p.comb_tones == 19, "sca comb tones", double(p.comb_tones));
+        check(p.notes.empty(), "sca has no notes");
+    }
+
+    // ---- 2. Notched: two segments, one frame stream ---------------------
+    // Test values only (61.5 to 72.5 and 84.5 to 95.5 kHz; 97.5 kHz as first
+    // proposed is above the 96 kHz Nyquist limit of a 192 kHz device).
+    // Center = 78500, edge 17000 Hz so rate >= 42.5 kHz: M=4 (48 kHz) gives
+    // FFT 512 at exactly 93.75; M=2 does too but M=4 is larger. Segment 1
+    // holds k = -180..-65 (116: k=-181 would start at 61484 Hz, k=-64 would
+    // end at 72547 Hz), segment 2 k = 65..180 (116); index 0 sits in the gap.
+    // Pilots per run: offsets 0,8,..,112 (15) plus 115 = 16, so 32 pilots,
+    // 200 data.
+    {
+        CarrierSpec s = makeSpec(61500, 72500, 93.75, 0.0025);
+        s.segments.push_back({84500, 95500});
+        const CarrierPlan p = derivePlan(192000, s);
+        checkAccepted("notched", p, s);
+        check(p.decimation == 4, "notched M", p.decimation);
+        check(p.ofdm.fft_size == 512, "notched fft", p.ofdm.fft_size);
+        check(p.ofdm.explicit_runs.size() == 2, "notched two runs",
+              double(p.ofdm.explicit_runs.size()));
+        if (p.ofdm.explicit_runs.size() == 2) {
+            const CarrierRun& a = p.ofdm.explicit_runs[0];
+            const CarrierRun& b = p.ofdm.explicit_runs[1];
+            check(a.first_freq == -180 && a.count == 116, "notched run 1");
+            check(b.first_freq == 65 && b.count == 116, "notched run 2");
+            check(a.first_freq + int(a.count) < b.first_freq, "notched gap between runs");
+        }
+        check(activeCarrierRuns(p.ofdm).size() == 2, "notched still two runs after split");
+        check(p.active_carriers == 232, "notched active", double(p.active_carriers));
+        check(p.pilot_carriers == 32, "notched pilots", double(p.pilot_carriers));
+        check(p.data_carriers == 200, "notched data", double(p.data_carriers));
+        try {
+            const SubcarrierAllocation a = computeAllocation(p.ofdm);
+            check(a.dataCount() == 200 && a.pilotCount() == 32, "notched allocation counts");
+        } catch (const std::exception& e) {
+            std::printf("    exception: %s\n", e.what());
+            check(false, "notched computeAllocation");
+        }
+    }
+
+    // ---- 3. I/Q pair, 48 kHz, -9..+9 kHz ---------------------------------
+    // M=1, FFT 512 at 93.75 Hz. Carriers |k| <= 95 (95*93.75 + 46.875 = 8953.1
+    // <= 9000), index 0 inactive: runs -95..-1 and 1..95, 190 active.
+    // Pilots 13 per run (0,8,..,88 and 94), 26; data 164.
+    {
+        CarrierSpec s = makeSpec(-9000, 9000, 93.75, 0.001, CarrierRoute::IQPair);
+        const CarrierPlan p = derivePlan(48000, s);
+        checkAccepted("iq", p, s);
+        check(p.decimation == 1, "iq M", p.decimation);
+        check(p.center_hz == 0.0, "iq center");
+        check(p.ofdm.fft_size == 512, "iq fft", p.ofdm.fft_size);
+        check(p.ofdm.explicit_runs.size() == 2, "iq two runs",
+              double(p.ofdm.explicit_runs.size()));
+        if (p.ofdm.explicit_runs.size() == 2) {
+            check(p.ofdm.explicit_runs[0].first_freq == -95 &&
+                  p.ofdm.explicit_runs[0].count == 95, "iq run 1");
+            check(p.ofdm.explicit_runs[1].first_freq == 1 &&
+                  p.ofdm.explicit_runs[1].count == 95, "iq run 2");
+        }
+        check(p.active_carriers == 190, "iq active", double(p.active_carriers));
+        check(p.data_carriers == 164, "iq data", double(p.data_carriers));
+    }
+
+    // ---- 4. Low IF, 48 kHz, 500..6500 Hz, 46.875 Hz ----------------------
+    // Center 3500, edge 3000 so rate >= 7500. M=6 and 5 are admissible but
+    // give 33 % and 20 % spacing error; M=4 gives 12000 / 256 = 46.875. k
+    // with |k|*46.875 + 23.4375 <= 3000: |k| <= 63, 127 active (63 + 64
+    // after the split at 0).
+    {
+        CarrierSpec s = makeSpec(500, 6500, 46.875, 0.0025);
+        const CarrierPlan p = derivePlan(48000, s);
+        checkAccepted("lowif", p, s);
+        check(p.decimation == 4, "lowif M", p.decimation);
+        check(p.ofdm.fft_size == 256, "lowif fft", p.ofdm.fft_size);
+        check(p.ofdm.cp_samples == 30, "lowif cp", p.ofdm.cp_samples);
+        check(p.active_carriers == 127, "lowif active", double(p.active_carriers));
+    }
+
+    // ---- 5. SSB-like with acquisition range ------------------------------
+    // 400..2700 Hz, center 1550, edge 1150. With +-300 Hz the edge is 1450
+    // so rate >= 3625; M=12 (4000) gives FFT 128 at exactly 31.25. Without the
+    // range the same plan also lands on M=12 (rate >= 2875 admits M=16, but
+    // 3000 / 31.25 is not a power of two), so a +-1000 Hz range is used to
+    // show the widening: edge 2150, rate >= 5375, M=6 (8000, FFT 256, 31.25).
+    // Carriers |k| <= 36 (36*31.25 + 15.625 = 1140.6 <= 1150): 73 active;
+    // multiples of 4 in -36..36 are 19 comb tones.
+    {
+        CarrierSpec s = makeSpec(400, 2700, 31.25, 0.005);
+        s.cfo_acquisition_range_hz = 300;
+        const CarrierPlan p = derivePlan(48000, s);
+        checkAccepted("ssb", p, s);
+        check(p.decimation == 12, "ssb M", p.decimation);
+        check(p.ofdm.fft_size == 128, "ssb fft", p.ofdm.fft_size);
+        check(p.active_carriers == 73, "ssb active", double(p.active_carriers));
+        check(p.comb_tones == 19, "ssb comb tones", double(p.comb_tones));
+        check(0.4 * p.ofdm_rate_hz >= 1150.0 + 300.0, "ssb rate covers edge + range");
+
+        CarrierSpec s0 = s;
+        s0.cfo_acquisition_range_hz = 0;
+        const CarrierPlan p0 = derivePlan(48000, s0);
+        checkAccepted("ssb no range", p0, s0);
+        // Image gap 2 * (400 - 300) Hz = 6.4 spacings: noted.
+        check(hasNote(p, "mirror image"), "ssb near 0 Hz carries an image note");
+
+        // A segment with room below it (the range cannot fold the band at 0
+        // Hz): 1500..3800 Hz, center 2650, edge 1150. Range 0 gives M=12
+        // (4000 / 128 = 31.25); range 1000 gives edge 2150, rate >= 5375,
+        // M=6 (8000 / 256 = 31.25).
+        CarrierSpec b0 = makeSpec(1500, 3800, 31.25, 0.005);
+        const CarrierPlan q0 = derivePlan(48000, b0);
+        checkAccepted("ssb room, no range", q0, b0);
+        check(q0.decimation == 12, "room, no range M", q0.decimation);
+        CarrierSpec sw = b0;
+        sw.cfo_acquisition_range_hz = 1000;
+        const CarrierPlan pw = derivePlan(48000, sw);
+        checkAccepted("ssb wide range", pw, sw);
+        check(pw.decimation == 6, "ssb wide range M", pw.decimation);
+        check(pw.decimation < q0.decimation, "a wider range lowers M");
+        check(0.4 * pw.ofdm_rate_hz >= 1150.0 + 1000.0, "wide rate covers edge + range");
+        check(!hasNote(pw, "mirror image"), "wide range plan: image 32 spacings away, no note");
+    }
+
+    // ---- 6. Refusals -----------------------------------------------------
+    {
+        CarrierSpec s = makeSpec(1000, 1000, 46.875, 0.0025);
+        checkRefused("empty segment", 48000, s, "empty or inverted");
+        s = makeSpec(2000, 1000, 46.875, 0.0025);
+        checkRefused("inverted segment", 48000, s, "empty or inverted");
+        s = CarrierSpec();
+        s.subcarrier_spacing_hz = 46.875;
+        s.cp_duration_s = 0.0025;
+        checkRefused("no segment", 48000, s, "no frequency segment");
+        s = makeSpec(500, 3000, 46.875, 0.0025);
+        s.segments.push_back({2500, 6500});
+        checkRefused("segments overlap", 48000, s, "overlap");
+        s = makeSpec(500, 6500, 46.875, 0.0025);
+        s.keep_out.push_back({3000, 3500});
+        checkRefused("segment overlaps keep-out", 48000, s, "keep-out");
+        s = makeSpec(-100, 3000, 46.875, 0.0025);
+        checkRefused("real-IF edge below 0", 48000, s, "below 0");
+        s = makeSpec(20000, 25000, 46.875, 0.0025);
+        checkRefused("real-IF edge above half the device rate", 48000, s, "above half");
+        s = makeSpec(-30000, 0, 46.875, 0.0025, CarrierRoute::IQPair);
+        checkRefused("I/Q edge outside half the device rate", 48000, s, "outside +/- half");
+        s = makeSpec(500, 6500, 0.0, 0.0025);
+        checkRefused("spacing not positive", 48000, s, "spacing");
+        s = makeSpec(500, 6500, 46.875, 0.0);
+        checkRefused("cyclic prefix not positive", 48000, s, "cyclic prefix");
+        s = makeSpec(500, 6500, 46.875, 0.00001);
+        checkRefused("cyclic prefix under 4 samples", 48000, s, "at least 4");
+        s = makeSpec(500, 6500, 46.875, 1.0);
+        checkRefused("cyclic prefix over half the FFT", 48000, s, "more than half");
+        // 500..6500 plus a sliver at 7000..7100 that holds one carrier.
+        s = makeSpec(500, 6500, 46.875, 0.0025);
+        s.segments.push_back({7000, 7100});
+        checkRefused("run under 3 carriers", 48000, s, "run has only");
+        s = makeSpec(1000, 1500, 46.875, 0.0025);
+        checkRefused("under 24 data carriers", 48000, s, "data carriers");
+        s = makeSpec(400, 2700, 62.5, 0.004);
+        s.cfo_acquisition_range_hz = 100;
+        checkRefused("range with under 16 comb tones", 48000, s, "comb tones");
+        // The range can no longer be used to force this (a real-IF range that
+        // would fold the band is refused first); a center far from the segment
+        // pushes the edge past 0.4 of every admissible rate instead.
+        s = makeSpec(400, 2700, 31.25, 0.005);
+        s.center_hz = 20000.0;
+        checkRefused("no admissible decimation", 48000, s, "No whole-number decimation");
+        s = makeSpec(-22000, 22000, 93.75, 0.001, CarrierRoute::IQPair);
+        checkRefused("I/Q edge beyond 0.4 of the rate", 48000, s, "beyond");
+        s = makeSpec(500, 6500, 46.875, 0.0025);
+        checkRefused("device rate 0", 0, s, "device sample rate");
+        check(derivePlan(48000, makeSpec(500, 6500, 46.875, 0.0025)).refusal.empty(),
+              "accepted plan has an empty refusal");
+
+        // RA-04: the acquisition range must not fold the band.
+        s = makeSpec(300, 2700, 46.875, 0.0025);
+        s.cfo_acquisition_range_hz = 500;
+        checkRefused("range folds the band below 0 Hz", 48000, s, "fold it below");
+        s = makeSpec(20000, 23000, 46.875, 0.0025);
+        s.cfo_acquisition_range_hz = 2000;
+        checkRefused("range folds the band above half the rate", 48000, s, "fold it above");
+
+        // RA-05: the mirror image next to the band.
+        s = makeSpec(0, 3000, 46.875, 0.0025);
+        checkRefused("band from 0 Hz, image on the edge", 48000, s, "mirror image");
+        s = makeSpec(40, 3000, 46.875, 0.0025);
+        checkRefused("band at 40 Hz, image under 2 spacings", 48000, s, "mirror image");
+        s = makeSpec(21000, 23980, 46.875, 0.0025);
+        checkRefused("band near half the rate, image under 2 spacings", 48000, s,
+                     "mirror image");
+        {
+            const CarrierSpec n = makeSpec(100, 3100, 46.875, 0.0025);
+            const CarrierPlan pn = derivePlan(48000, n);
+            checkAccepted("band at 100 Hz (image 4.3 spacings)", pn, n);
+            check(hasNote(pn, "mirror image"), "image under 16 spacings carries a note");
+        }
+
+        // RA-07: pilot boost and spacing.
+        s = makeSpec(500, 6500, 46.875, 0.0025);
+        s.pilot_boost_db = std::numeric_limits<float>::quiet_NaN();
+        checkRefused("pilot boost NaN", 48000, s, "pilot boost");
+        s.pilot_boost_db = 200.f;
+        checkRefused("pilot boost 200 dB", 48000, s, "pilot boost");
+        s.pilot_boost_db = -1.f;
+        checkRefused("pilot boost negative", 48000, s, "pilot boost");
+        s.pilot_boost_db = 3.f;
+        s.pilot_spacing = 64;
+        checkRefused("pilot spacing 64", 48000, s, "pilot spacing");
+
+        // RA-08: window-offset search accuracy.
+        {
+            const CarrierSpec t = tenNarrowSegments();
+            checkRefused("ten narrow segments, window search jitter", 48000, t,
+                         "timing search");
+            // Same layout as one wide segment: fine.
+            const CarrierSpec w = makeSpec(-9000, 9000, 93.75, 0.001, CarrierRoute::IQPair);
+            check(derivePlan(48000, w).ok, "the wide segment is accepted");
+            // Runs of 6 + 61 + 6 carriers, a long gap between them: noted.
+            CarrierSpec u;
+            u.subcarrier_spacing_hz = 93.75;
+            u.cp_duration_s = 0.001;
+            u.route = CarrierRoute::IQPair;
+            u.segments.push_back({(-100 - 0.5) * 93.75, (-94 + 0.5) * 93.75});
+            u.segments.push_back({(-70 - 0.5) * 93.75, (-9 + 0.5) * 93.75});
+            u.segments.push_back({(20 - 0.5) * 93.75, (26 + 0.5) * 93.75});
+            const CarrierPlan pu = derivePlan(48000, u);
+            checkAccepted("6 + 61 + 6 carriers", pu, u);
+            check(hasNote(pu, "timing search"), "uneven runs carry a timing-search note");
+        }
+
+        // RA-14: a stub beside the unused index 0 of an I/Q carrier.
+        s = makeSpec(-80, 3000, 46.875, 0.001, CarrierRoute::IQPair);
+        checkRefused("I/Q segment ending 1 carrier below 0", 48000, s, "at 0 Hz offset");
+
+        // RA-15: extreme spacing.
+        s = makeSpec(500, 6500, 0.01, 0.0025);
+        checkRefused("spacing 0.01 Hz", 48000, s, "can only be realized");
+        {
+            const CarrierSpec f = makeSpec(500, 6500, 50.0, 0.002);
+            const CarrierPlan pf = derivePlan(44100, f);
+            checkAccepted("50 Hz at 44.1 kHz", pf, f);
+            check(hasNote(pf, "snapped"), "a 14 % snap is noted, not refused");
+            std::printf("    realized spacing %.4f Hz\n", pf.spacing_hz);
+        }
+    }
+
+    // ---- 7. validateCarriers --------------------------------------------
+    {
+        const CarrierSpec a = makeSpec(63250, 70750, 93.75, 0.0025);
+        const CarrierSpec b = makeSpec(76000, 83000, 93.75, 0.0025);
+        const CarrierSpec c = makeSpec(70000, 78000, 93.75, 0.0025);
+        const CarrierPlan pa = derivePlan(192000, a);
+        const CarrierPlan pb = derivePlan(192000, b);
+        const CarrierPlan pc = derivePlan(192000, c);
+        check(pa.ok && pb.ok && pc.ok, "validate: plans ok");
+        check(validateCarriers({pa, pb}).empty(), "disjoint real-IF carriers pass");
+        const std::string ov = validateCarriers({pa, pc});
+        std::printf("  validate overlap: %s\n", ov.c_str());
+        check(!ov.empty(), "overlapping real-IF carriers refused");
+        CarrierPlan bad = derivePlan(192000, makeSpec(500, 500, 93.75, 0.0025));
+        check(!validateCarriers({pa, bad}).empty(), "a plan that is not ok is refused");
+
+        // RA-06: I/Q carriers, device rates, routes.
+        const CarrierSpec i1 = makeSpec(-9000, -3000, 93.75, 0.001, CarrierRoute::IQPair);
+        const CarrierSpec i2 = makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair);
+        const CarrierSpec i3 = makeSpec(-9000, 3000, 93.75, 0.001, CarrierRoute::IQPair);
+        const CarrierPlan p1 = derivePlan(48000, i1), p2 = derivePlan(48000, i2),
+                          p3 = derivePlan(48000, i3);
+        check(p1.ok && p2.ok && p3.ok, "validate: I/Q plans ok");
+        check(validateCarriers({p1, p2}).empty(), "disjoint I/Q carriers pass");
+        const std::string iov = validateCarriers({p1, p3});
+        std::printf("  validate I/Q overlap: %s\n", iov.c_str());
+        check(iov.find("overlap") != std::string::npos, "overlapping I/Q carriers refused");
+        const CarrierSpec r1 = makeSpec(3000, 9000, 46.875, 0.0025);
+        const CarrierPlan pr48 = derivePlan(48000, r1), pr96 = derivePlan(96000, r1);
+        check(pr48.ok && pr96.ok, "validate: plans at two device rates ok");
+        const std::string rate = validateCarriers({pr48, pr96});
+        std::printf("  validate device rates: %s\n", rate.c_str());
+        check(rate.find("device sample rates") != std::string::npos,
+              "mixed device rates refused");
+        const CarrierSpec r2 = makeSpec(12000, 18000, 46.875, 0.0025);
+        const CarrierPlan pr2 = derivePlan(48000, r2);
+        check(pr2.ok, "validate: real-IF plan ok");
+        const std::string route = validateCarriers({p1, pr2});
+        std::printf("  validate routes: %s\n", route.c_str());
+        check(route.find("different routes") != std::string::npos, "mixed routes refused");
+    }
+
+    if (g_fail) {
+        std::printf("band_plan_test: %d check(s) FAILED\n", g_fail);
+        return 1;
+    }
+    std::printf("band_plan_test: all checks passed\n");
+    return 0;
+}

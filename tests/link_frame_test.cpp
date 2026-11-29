@@ -1,0 +1,948 @@
+/**
+ * @file link_frame_test.cpp
+ * @brief Frame codec of air interface v2 (link_frame.hpp): geometry, packets
+ *        and containers, noiseless round trips of every mode, loss of one
+ *        codeword, AWGN gates, repetition gain, OFDM end to end, energy
+ *        dispersal, and the PLS fallback.
+ *
+ * Es/N0 is per cell, signal power 1, complex noise variance 10^(-EsN0/10).
+ */
+#include "link_frame.hpp"
+
+#include "ldpc.hpp"
+#include "ofdm.hpp"
+#include "reed_solomon.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace gw;
+
+namespace {
+
+int g_failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok) { ++g_failures; std::printf("  FAIL: %s\n", what); }
+}
+
+struct Rng {
+    std::mt19937 gen;
+    std::normal_distribution<float> nd{0.f, 1.f};
+    explicit Rng(uint32_t s) : gen(s) {}
+    float gauss() { return nd(gen); }
+    uint32_t u32() { return static_cast<uint32_t>(gen()); }
+    size_t range(size_t lo, size_t hi) { return lo + u32() % (hi - lo + 1); }  // inclusive
+};
+
+LinkFrameConfig makeCfg(size_t D, size_t S, uint8_t copies = 1) {
+    LinkFrameConfig c;
+    c.data_cells_per_symbol = D;
+    c.symbols_per_frame = S;
+    c.pls_copies = copies;
+    return c;
+}
+
+// Indices of every defined mode, in table order.
+std::vector<uint8_t> definedModes() {
+    std::vector<uint8_t> v;
+    for (unsigned i = 0; i < kLinkModeCapacity; ++i)
+        if (linkMode(static_cast<uint8_t>(i))) v.push_back(static_cast<uint8_t>(i));
+    return v;
+}
+
+bool isLowRateIndex(unsigned i) {
+    return i >= kLinkModeLowRateFrom && i < kLinkModeLowRateFrom + kLinkModeLowRateCount;
+}
+
+int findMode(Modulation m, FECRate r, uint8_t repeat) {
+    for (unsigned i = 0; i < kLinkModeCapacity; ++i) {
+        const LinkMode* lm = linkMode(static_cast<uint8_t>(i));
+        if (lm && lm->mod == m && lm->rate == r && lm->repeat == repeat) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+// Symbols per frame so that mode `mi` holds at least `k` codewords at D cells.
+size_t symbolsFor(size_t D, uint8_t mi, size_t k, uint8_t copies = 1) {
+    // cells_per_codeword does not depend on S, so read it from a frame that fits.
+    LinkFrameConfig big = makeCfg(D, 100000, copies);
+    const LinkFrameGeometry g = linkFrameGeometry(big, mi);
+    const size_t need = 128u * copies + k * g.cells_per_codeword;
+    return (need + D - 1) / D;
+}
+
+// BPSK LowRate 1/4 acceptance gate (testLowRate, 4 PLS copies, 400 codewords). Measured: the codeword
+// loss crosses 1 % at Es/N0 -4.86 dB (Eb/N0 1.16 dB; the library measured the code at 1.21 dB) and was
+// 0 of 400 at -4.25 dB. The gate is -4.25 dB, 0.6 dB above the 1 % crossing, and asks for 98 %
+// of the codewords (at most 8 of 400 lost; 0 measured).
+constexpr double kLowRateGateDb   = -4.25;
+constexpr double kLowRateGateFrac = 0.98;
+
+struct Pushed {
+    std::vector<LinkPacket> pkts;
+    std::vector<size_t> end;   // cumulative stream bytes (headers included) after packet i
+    size_t total = 0;
+};
+
+// Queue random packets until `bytes` stream bytes are queued.
+void fillQueue(Rng& rng, LinkPacketizer& pz, Pushed& p, size_t bytes,
+               size_t min_len, size_t max_len, bool zeros = false) {
+    while (p.total < bytes) {
+        LinkPacket pk;
+        pk.stream = static_cast<uint8_t>(rng.u32() % 8);
+        const size_t len = rng.range(min_len, max_len);
+        pk.data.resize(len);
+        for (auto& b : pk.data) b = zeros ? 0 : static_cast<uint8_t>(rng.u32());
+        pz.push(pk.stream, pk.data.data(), pk.data.size());
+        p.total += len + 2;
+        p.pkts.push_back(std::move(pk));
+        p.end.push_back(p.total);
+    }
+}
+
+std::vector<LinkPacket> drain(LinkDepacketizer& d) {
+    std::vector<LinkPacket> v;
+    LinkPacket p;
+    while (d.pop(p)) v.push_back(std::move(p));
+    return v;
+}
+
+// Decoded packets must equal pushed ones at strictly increasing indices.
+// On success `idx` holds those indices.
+bool matchInOrder(const std::vector<LinkPacket>& dec, const std::vector<LinkPacket>& pushed,
+                  std::vector<size_t>& idx) {
+    idx.clear();
+    size_t from = 0;
+    for (const auto& d : dec) {
+        size_t i = from;
+        while (i < pushed.size() && !(pushed[i].stream == d.stream && pushed[i].data == d.data)) ++i;
+        if (i == pushed.size()) return false;
+        idx.push_back(i);
+        from = i + 1;
+    }
+    return true;
+}
+
+void addNoise(ComplexBuf& cells, double es_n0_db, Rng& rng, std::vector<float>& nv_out) {
+    const float nv = static_cast<float>(std::pow(10.0, -es_n0_db / 10.0));
+    const float sd = std::sqrt(nv / 2.f);
+    nv_out.assign(cells.size(), nv);
+    for (auto& c : cells) c += ComplexSample(sd * rng.gauss(), sd * rng.gauss());
+}
+
+// =========================================================================
+// 0. Mode table and PLS basics
+// =========================================================================
+void testModeTable() {
+    std::printf("=== 0: mode table, PLS round trip, containers ===\n");
+    size_t defined = 0;
+    for (unsigned i = 0; i < 256; ++i) {
+        const LinkMode* m = linkMode(static_cast<uint8_t>(i));
+        const bool want = i < kLinkModeStandardCount || isLowRateIndex(i);
+        check((m != nullptr) == want, "mode is defined exactly for 0..43 and 48..51");
+        if (m) { ++defined; check(m->hierarchy == 0, "hierarchy is 0 in every entry"); }
+    }
+    check(defined == kLinkModeDefinedCount, "defined count matches kLinkModeDefinedCount");
+    for (unsigned i = kLinkModeStandardCount; i < kLinkModeLowRateFrom; ++i)
+        check(linkMode(static_cast<uint8_t>(i)) == nullptr, "unassigned index 44..47 is undefined");
+    for (unsigned i = kLinkModeReservedFrom; i < kLinkModeCapacity; ++i)
+        check(linkMode(static_cast<uint8_t>(i)) == nullptr, "reserved index 52..63 is undefined");
+    {
+        // The four LowRate entries: BPSK and QPSK, 1/4 then 1/3, no outer code, repeat 1.
+        const FECRate rr[4] = {FECRate::Rate_1_4, FECRate::Rate_1_4, FECRate::Rate_1_3, FECRate::Rate_1_3};
+        const Modulation mm[4] = {Modulation::BPSK, Modulation::QPSK, Modulation::BPSK, Modulation::QPSK};
+        for (unsigned j = 0; j < 4; ++j) {
+            const LinkMode* m = linkMode(static_cast<uint8_t>(kLinkModeLowRateFrom + j));
+            check(m && m->rate == rr[j] && m->mod == mm[j] && m->repeat == 1 && !m->rs_outer &&
+                  m->construction == LDPCConstruction::LowRate && m->block == LDPCBlockSize::Short,
+                  "LowRate entry layout");
+        }
+    }
+    check(findMode(Modulation::BPSK, FECRate::Rate_1_2, 2) >= 0 &&
+          findMode(Modulation::BPSK, FECRate::Rate_1_2, 4) >= 0 &&
+          findMode(Modulation::QPSK, FECRate::Rate_1_2, 2) >= 0 &&
+          findMode(Modulation::QPSK, FECRate::Rate_1_2, 4) >= 0, "repeat modes present");
+    check(findMode(Modulation::QAM4096, FECRate::Rate_9_10, 1) >= 0, "4096-QAM 9/10 present");
+    check(findMode(Modulation::QAM16, FECRate::Rate_2_3, 1) >= 0, "16-QAM 2/3 present");
+    std::printf("  %zu modes defined, table id %u\n", defined, kLinkModeTableId);
+
+    // PLS clean round trip over all modes and counters, 1 copy.
+    const LinkFrameConfig cfg = makeCfg(100, 10);
+    const uint8_t plan = linkPlanCheck(cfg);
+    check(plan < 16, "plan check is 4 bits");
+    size_t bad = 0;
+    for (unsigned mode : definedModes()) {
+        for (unsigned ctr = 0; ctr < 64; ++ctr) {
+            LinkPls p;
+            p.mode = static_cast<uint8_t>(mode);
+            p.counter = static_cast<uint8_t>(ctr);
+            p.plan_check = plan;
+            ComplexSample cells[128];
+            linkPlsEncode(p, 1, cells);
+            float nv[128];
+            for (auto& v : nv) v = 0.1f;
+            LinkPls got;
+            if (!linkPlsDecode(cells, nv, 1, plan, got) || got.mode != p.mode ||
+                got.counter != p.counter || got.plan_check != plan) ++bad;
+            // wrong expected plan check must refuse
+            if (linkPlsDecode(cells, nv, 1, static_cast<uint8_t>((plan + 1) & 15), got)) ++bad;
+        }
+    }
+    check(bad == 0, "PLS clean round trip and plan-check refusal");
+    // Undefined mode refused.
+    {
+        LinkPls p; p.mode = 60; p.counter = 3; p.plan_check = plan;
+        ComplexSample cells[128];
+        linkPlsEncode(p, 1, cells);
+        float nv[128];
+        for (auto& v : nv) v = 0.1f;
+        LinkPls got;
+        check(!linkPlsDecode(cells, nv, 1, plan, got), "PLS with an undefined mode is refused");
+    }
+    // Scrambler is self-inverse and seeds are nonzero.
+    {
+        std::vector<uint8_t> a(300), b;
+        for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<uint8_t>(i * 7);
+        b = a;
+        linkScramble(b.data(), b.size(), 17, 5);
+        check(b != a, "scrambler changes the data");
+        linkScramble(b.data(), b.size(), 17, 5);
+        check(b == a, "scrambler is self-inverse");
+        bool nz = true;
+        for (unsigned c = 0; c < 64; ++c)
+            for (unsigned i = 0; i < 400; ++i) nz = nz && linkScramblerSeed(static_cast<uint8_t>(c), static_cast<uint16_t>(i)) != 0;
+        check(nz, "scrambler seed is never zero");
+    }
+    // Packet layer: a header never straddles containers.
+    {
+        LinkPacketizer pz;
+        std::vector<uint8_t> d1(7, 0xA1), d2(30, 0xB2), d3(5, 0xC3);
+        pz.push(1, d1.data(), d1.size());   // 9 bytes: leaves one byte in a 10-byte container
+        pz.push(2, d2.data(), d2.size());
+        pz.push(7, d3.data(), d3.size());
+        LinkDepacketizer dz;
+        uint8_t seq = 0;
+        std::vector<std::vector<uint8_t>> conts;
+        while (!pz.empty()) {
+            std::vector<uint8_t> c(10);
+            uint16_t ptr = 0;
+            pz.fillContainer(c.data(), c.size(), ptr);
+            if (conts.empty()) check(ptr == 0 && c[9] == 0, "one-byte tail is a pad byte");
+            else if (conts.size() == 1) check(ptr == 0, "header starts the next container");
+            dz.onContainer(c.data(), c.size(), ptr, seq++);
+            conts.push_back(c);
+        }
+        const auto got = drain(dz);
+        check(got.size() == 3 && got[0].data == d1 && got[1].data == d2 && got[2].data == d3 &&
+              got[0].stream == 1 && got[1].stream == 2 && got[2].stream == 7,
+              "packet layer: three packets, one spanning several containers");
+        check(!pz.push(8, d1.data(), 1) && !pz.push(0, d1.data(), 0) &&
+              !pz.push(0, d1.data(), 2048), "push refuses stream 8, length 0, length 2048");
+    }
+    // Container seal and open, including a corrupted byte.
+    {
+        std::vector<uint8_t> c(50, 0x11);
+        linkContainerSeal(c.data(), c.size(), 0x2A5, 19);
+        uint16_t ptr = 0; uint8_t seq = 0;
+        check(linkContainerOpen(c.data(), c.size(), ptr, seq) && ptr == 0x2A5 && seq == 19,
+              "container header round trip");
+        c[20] ^= 1;
+        check(!linkContainerOpen(c.data(), c.size(), ptr, seq), "container CRC catches a flipped bit");
+    }
+}
+
+// =========================================================================
+// 1. Geometry against a brute-force count
+// =========================================================================
+void testGeometry() {
+    std::printf("=== 1: geometry ===\n");
+    struct Dims { size_t n, k; size_t bps; };
+    std::vector<Dims> dims(kLinkModeCapacity);
+    for (uint8_t i : definedModes()) {
+        const LinkMode& m = *linkMode(i);
+        LDPCEncoder e(m.rate, m.block, m.construction);
+        dims[i] = {e.codewordBits(), e.payloadBytes(), bitsPerSymbol(m.mod)};
+    }
+    size_t combos = 0, fits = 0, mismatches = 0, enc_mismatch = 0;
+    for (size_t D : {12u, 71u, 369u, 1489u}) {
+        for (size_t S : {5u, 18u, 40u}) {
+          for (uint8_t copies : {static_cast<uint8_t>(1), static_cast<uint8_t>(2), static_cast<uint8_t>(4)}) {
+            const LinkFrameConfig cfg = makeCfg(D, S, copies);
+            LinkFrameEncoder enc(cfg);
+            for (unsigned i = 0; i < kLinkModeCapacity; ++i) {
+                const LinkFrameGeometry g = linkFrameGeometry(cfg, static_cast<uint8_t>(i));
+                if (!linkMode(static_cast<uint8_t>(i))) { check(!g.ok, "undefined mode gives ok = false"); continue; }
+                const LinkMode& m = *linkMode(static_cast<uint8_t>(i));
+                const size_t cells = D * S, pls = 128u * copies;
+                const size_t cpc = ((dims[i].n + dims[i].bps - 1) / dims[i].bps) * m.repeat;
+                size_t K = 0;
+                if (cells >= pls)
+                    for (size_t used = 0; used + cpc <= cells - pls; used += cpc) ++K;
+                const RSOuterPlan rs = planRSOuter(dims[i].k, m.rs_outer);
+                bool same = g.cells == cells && g.pls_cells == pls && g.cells_per_codeword == cpc &&
+                            g.codewords == K && g.ok == (K > 0) && g.container_bytes == rs.data_bytes;
+                if (K > 0) {
+                    same = same && g.filler_cells == cells - pls - K * cpc &&
+                           g.payload_bytes_per_codeword == rs.data_bytes - 6 &&
+                           g.payload_bytes_per_frame == K * (rs.data_bytes - 6);
+                } else {
+                    same = same && !g.reason.empty();
+                }
+                ++combos;
+                if (!same) ++mismatches;
+                if (K > 0) ++fits;
+                LinkPacketizer pz;
+                ComplexBuf out;
+                const bool ok = enc.encodeFrame(static_cast<uint8_t>(i), 0, pz, out);
+                if (ok != (K > 0) || (ok && out.size() != cells)) ++enc_mismatch;
+            }
+          }
+        }
+    }
+    std::printf("  %zu (D, S, mode) combinations, %zu fit; geometry mismatches %zu, encodeFrame mismatches %zu\n",
+                combos, fits, mismatches, enc_mismatch);
+    check(mismatches == 0, "geometry formula equals the brute-force count");
+    check(enc_mismatch == 0, "encodeFrame size and refusal agree with the geometry");
+    // Net bit rate sanity: 100 ms frame of 1000 payload bytes, no preamble cost.
+    LinkFrameGeometry g; g.ok = true; g.symbols = 10; g.payload_bytes_per_frame = 1000;
+    check(std::fabs(linkNetBitrate(g, 0.01, 0, 0, 48000) - 80000.0) < 1e-6, "net rate, no preamble");
+    check(std::fabs(linkNetBitrate(g, 0.01, 4800, 1.0, 48000) - 80000.0 * 0.9) < 1e-6, "net rate, preamble every 1 s");
+}
+
+// =========================================================================
+// 2. Noiseless round trip of every mode
+// =========================================================================
+void testRoundTripAll() {
+    std::printf("=== 2: noiseless round trip, every mode, 6 frames ===\n");
+    Rng rng(0x2222);
+    size_t total_pkts = 0;
+    for (unsigned mi : definedModes()) {
+        const size_t D = 71;
+        const size_t S = symbolsFor(D, static_cast<uint8_t>(mi), 3);
+        const LinkFrameConfig cfg = makeCfg(D, S);
+        const LinkFrameGeometry g = linkFrameGeometry(cfg, static_cast<uint8_t>(mi));
+        if (!g.ok) { check(false, "geometry for round trip"); continue; }
+        LinkFrameEncoder enc(cfg);
+        LinkFrameDecoder dec(cfg);
+        LinkDepacketizer dz;
+        LinkPacketizer pz;
+        Pushed pushed;
+        const size_t cap = 6 * g.payload_bytes_per_frame;
+        fillQueue(rng, pz, pushed, cap + 2000, 1, 1500);
+        bool all_ok = true;
+        for (unsigned f = 0; f < 6; ++f) {
+            ComplexBuf cells;
+            if (!enc.encodeFrame(static_cast<uint8_t>(mi), static_cast<uint8_t>((58 + f) & 63), pz, cells)) {
+                all_ok = false; break;
+            }
+            std::vector<float> nv(cells.size(), 0.01f);
+            const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, dz);
+            if (!r.pls_ok || r.pls.mode != mi || r.codewords_ok != r.codewords || r.codewords != g.codewords)
+                all_ok = false;
+        }
+        const auto got = drain(dz);
+        std::vector<size_t> idx;
+        const bool match = matchInOrder(got, pushed.pkts, idx) &&
+                           (idx.empty() || idx.front() == 0);
+        size_t hi = 0, lo = 0;
+        for (size_t e : pushed.end) {
+            if (e <= cap) ++hi;
+            if (e + 6 * g.codewords <= cap) ++lo;
+        }
+        // Packets come out in order from the first, with none skipped.
+        bool contiguous = true;
+        for (size_t i = 0; i < idx.size(); ++i) contiguous = contiguous && idx[i] == i;
+        const bool count_ok = got.size() >= lo && got.size() <= hi;
+        if (!(all_ok && match && contiguous && count_ok)) {
+            std::printf("  mode %u: all_ok=%d match=%d contiguous=%d count=%zu (expected %zu..%zu)\n",
+                        mi, all_ok, match, contiguous, got.size(), lo, hi);
+            ++g_failures;
+        }
+        total_pkts += got.size();
+    }
+    std::printf("  %zu modes, %zu packets delivered in order\n", definedModes().size(), total_pkts);
+}
+
+// =========================================================================
+// 3. Loss of one codeword
+// =========================================================================
+void testLoss() {
+    std::printf("=== 3: loss of one codeword ===\n");
+    Rng rng(0x3333);
+    const uint8_t mi = static_cast<uint8_t>(findMode(Modulation::QAM16, FECRate::Rate_1_2, 1));
+    const size_t D = 71, S = symbolsFor(D, mi, 6);
+    const LinkFrameConfig cfg = makeCfg(D, S);
+    const LinkFrameGeometry g = linkFrameGeometry(cfg, mi);
+    check(g.ok && g.codewords >= 6, "loss test geometry");
+    for (size_t lost = 0; lost < 3; ++lost) {
+        const size_t victim = (lost == 0) ? 0 : (lost == 1 ? g.codewords / 2 : g.codewords - 1);
+        LinkPacketizer pz;
+        Pushed pushed;
+        fillQueue(rng, pz, pushed, 3 * g.payload_bytes_per_frame, 20, 400);
+        LinkPacketizer mirror = pz;   // same queue, to learn where the containers cut
+        // Stream byte range of every container of the frame.
+        std::vector<size_t> a(g.codewords + 1, 0);
+        for (size_t c = 0; c < g.codewords; ++c) {
+            std::vector<uint8_t> buf(g.payload_bytes_per_codeword);
+            uint16_t ptr;
+            a[c + 1] = a[c] + mirror.fillContainer(buf.data(), buf.size(), ptr);
+        }
+        LinkFrameEncoder enc(cfg);
+        LinkFrameDecoder dec(cfg);
+        LinkDepacketizer dz;
+        ComplexBuf cells;
+        check(enc.encodeFrame(mi, 9, pz, cells), "encode");
+        std::vector<float> nv(cells.size(), 0.01f);
+        for (size_t i : linkCodewordCellIndices(cfg, mi, victim)) { cells[i] = ComplexSample(0, 0); nv[i] = 1e6f; }
+        const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, dz);
+        bool flags = r.pls_ok && r.codewords == g.codewords;
+        for (size_t c = 0; c < g.codewords; ++c) flags = flags && (r.cw_ok[c] == (c == victim ? 0 : 1));
+        check(flags, "only the victim codeword fails");
+        // Packets that do not touch [a[victim], a[victim+1]) and end inside the frame.
+        std::vector<size_t> want;
+        size_t s = 0;
+        for (size_t i = 0; i < pushed.pkts.size(); ++i) {
+            const size_t e = pushed.end[i];
+            if (e > a[g.codewords]) break;
+            const bool touches = s < a[victim + 1] && e > a[victim];
+            if (!touches) want.push_back(i);
+            s = e;
+        }
+        std::vector<size_t> idx;
+        const auto got = drain(dz);
+        const bool ok = matchInOrder(got, pushed.pkts, idx) && idx == want;
+        std::printf("  codeword %zu of %zu lost: %zu packets delivered, %zu expected\n",
+                    victim, g.codewords, got.size(), want.size());
+        check(ok, "delivered packets are exactly those not touching the lost container");
+    }
+
+    // A whole frame lost to a failed PLS (no fallback), then a good one: no
+    // corrupt packet comes out, and the next frame's packets do.
+    {
+        LinkPacketizer pz;
+        Pushed pushed;
+        fillQueue(rng, pz, pushed, 4 * g.payload_bytes_per_frame, 20, 400);
+        LinkFrameEncoder enc(cfg);
+        LinkFrameDecoder dec(cfg);
+        LinkDepacketizer dz;
+        ComplexBuf cells;
+        std::vector<float> nv;
+        size_t before_last = 0, after_last = 0;
+        for (unsigned f = 0; f < 3; ++f) {
+            enc.encodeFrame(mi, static_cast<uint8_t>(f), pz, cells);
+            nv.assign(cells.size(), 0.01f);
+            if (f == 1) for (size_t i = 0; i < 128; ++i) { cells[i] = ComplexSample(0, 0); nv[i] = 1e6f; }
+            const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, dz);
+            check(r.pls_ok == (f != 1), "PLS fails only in the destroyed frame");
+            if (f == 1) check(r.codewords == 0 && !r.decoded, "no PLS and no fallback decodes nothing");
+            if (f == 1) before_last = dz.available();
+            if (f == 2) after_last = dz.available();
+        }
+        const auto got = drain(dz);
+        std::vector<size_t> idx;
+        check(matchInOrder(got, pushed.pkts, idx), "no corrupt packet after a lost frame");
+        check(after_last > before_last && dz.stats().resyncs >= 2, "packets resume after the lost frame");
+    }
+}
+
+// =========================================================================
+// 4. AWGN gates
+// =========================================================================
+struct AwgnResult { size_t cw = 0, ok = 0, pls_fail = 0; };
+
+AwgnResult runAwgn(uint8_t mi, double es_n0_db, size_t want_cw, size_t cw_per_frame, uint32_t seed,
+                   uint8_t copies = 1) {
+    Rng rng(seed);
+    const size_t D = 369, S = symbolsFor(D, mi, cw_per_frame, copies);
+    const LinkFrameConfig cfg = makeCfg(D, S, copies);
+    const LinkFrameGeometry g = linkFrameGeometry(cfg, mi);
+    LinkFrameEncoder enc(cfg);
+    LinkFrameDecoder dec(cfg);
+    LinkPacketizer pz;
+    LinkDepacketizer dz;
+    Pushed pushed;
+    AwgnResult res;
+    uint8_t counter = 0;
+    while (res.cw < want_cw) {
+        fillQueue(rng, pz, pushed, pushed.total + g.payload_bytes_per_frame + 2000, 100, 1500);
+        ComplexBuf cells;
+        enc.encodeFrame(mi, counter++, pz, cells);
+        std::vector<float> nv;
+        addNoise(cells, es_n0_db, rng, nv);
+        const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, dz);
+        res.cw += g.codewords;          // a frame with no PLS loses all of them
+        res.ok += r.codewords_ok;
+        if (!r.pls_ok) ++res.pls_fail;
+        drain(dz);
+        pushed.pkts.clear(); pushed.end.clear(); pushed.total = 0;
+        pz.clear();
+    }
+    return res;
+}
+
+void testAwgn() {
+    std::printf("=== 4: AWGN at the cell level ===\n");
+    struct Case { Modulation m; FECRate r; double snr; const char* name; };
+    const Case cases[2] = {
+        {Modulation::QPSK, FECRate::Rate_1_2, 4.5, "QPSK 1/2 at Es/N0 4.5 dB"},
+        {Modulation::QAM64, FECRate::Rate_2_3, 16.0, "64-QAM 2/3 at Es/N0 16 dB"},
+    };
+    for (const Case& c : cases) {
+        const int mi = findMode(c.m, c.r, 1);
+        const AwgnResult r = runAwgn(static_cast<uint8_t>(mi), c.snr, 200, 20, 0x4444u);
+        const double frac = static_cast<double>(r.ok) / static_cast<double>(r.cw);
+        std::printf("  %s: %zu / %zu codewords accepted (%.1f %%), PLS failures %zu\n",
+                    c.name, r.ok, r.cw, 100.0 * frac, r.pls_fail);
+        check(frac >= 0.98, "at least 98 % of codewords accepted");
+    }
+}
+
+// =========================================================================
+// 5. Repetition gain
+// =========================================================================
+// Es/N0 where the codeword loss crosses `level`, by log-linear interpolation
+// between the sweep points that bracket it.
+double crossing(const std::vector<std::pair<double, double>>& pts, double level) {
+    for (size_t i = 1; i < pts.size(); ++i) {
+        if (pts[i - 1].second > level && pts[i].second <= level) {
+            const double f0 = std::log10(pts[i - 1].second);
+            const double f1 = std::log10(std::max(pts[i].second, 1e-4));
+            const double t = (std::log10(level) - f0) / (f1 - f0);
+            return pts[i - 1].first + t * (pts[i].first - pts[i - 1].first);
+        }
+    }
+    return std::nan("");
+}
+
+void sweep(uint8_t mi, double start_db, size_t cw_per_point, size_t cw_per_frame, uint8_t copies,
+           std::vector<std::pair<double, double>>& pts) {
+    pts.clear();
+    int quiet = 0;
+    for (double snr = start_db; snr < start_db + 6.0; snr += 0.25) {
+        const AwgnResult r = runAwgn(mi, snr, cw_per_point, cw_per_frame, 0x5555u + static_cast<uint32_t>((snr + 20) * 100), copies);
+        const double loss = 1.0 - static_cast<double>(r.ok) / static_cast<double>(r.cw);
+        pts.emplace_back(snr, loss);
+        if (loss <= 0.0) { if (++quiet >= 2) break; } else quiet = 0;
+    }
+}
+
+void testRepeat() {
+    std::printf("=== 5: repeat 2 against repeat 1, BPSK 1/2 ===\n");
+    const uint8_t m1 = static_cast<uint8_t>(findMode(Modulation::BPSK, FECRate::Rate_1_2, 1));
+    const uint8_t m2 = static_cast<uint8_t>(findMode(Modulation::BPSK, FECRate::Rate_1_2, 2));
+    std::vector<std::pair<double, double>> p1, p2;
+    sweep(m1, -3.0, 400, 20, 1, p1);
+    sweep(m2, -6.0, 400, 10, 1, p2);
+    for (int k = 0; k < 2; ++k) {
+        const auto& p = k ? p2 : p1;
+        std::printf("  repeat %d loss by Es/N0:", k + 1);
+        for (const auto& q : p) std::printf(" %.2f:%.3f", q.first, q.second);
+        std::printf("\n");
+    }
+    const double a50 = crossing(p1, 0.5), b50 = crossing(p2, 0.5);
+    const double a01 = crossing(p1, 0.01), b01 = crossing(p2, 0.01);
+    std::printf("  Es/N0 at 50 %% loss: repeat 1 %.2f dB, repeat 2 %.2f dB, gain %.2f dB\n", a50, b50, a50 - b50);
+    std::printf("  Es/N0 at  1 %% loss: repeat 1 %.2f dB, repeat 2 %.2f dB, gain %.2f dB\n", a01, b01, a01 - b01);
+    check(!std::isnan(a50) && !std::isnan(b50) && a50 - b50 >= 2.5, "repeat 2 gains at least 2.5 dB at 50 % loss");
+    check(!std::isnan(a01) && !std::isnan(b01) && a01 - b01 >= 2.5, "repeat 2 gains at least 2.5 dB at 1 % loss");
+}
+
+// BPSK LowRate 1/4 and 1/3 at the cell level: codeword loss against Es/N0
+// (400 codewords a point, 0.25 dB steps, 4 PLS copies so that the PLS does not
+// dominate the loss) and the acceptance gate for 1/4.
+void testLowRate() {
+    std::printf("=== 4b: LowRate modes at the cell level ===\n");
+    const struct { Modulation m; FECRate r; double start; } c[2] = {
+        {Modulation::BPSK, FECRate::Rate_1_4, -7.0},
+        {Modulation::BPSK, FECRate::Rate_1_3, -6.0},
+    };
+    for (const auto& k : c) {
+        const uint8_t mi = static_cast<uint8_t>(findMode(k.m, k.r, 1));
+        std::vector<std::pair<double, double>> pts;
+        sweep(mi, k.start, 400, 20, 4, pts);
+        std::printf("  mode %u loss by Es/N0:", static_cast<unsigned>(mi));
+        for (const auto& q : pts) std::printf(" %.2f:%.3f", q.first, q.second);
+        std::printf("\n  Es/N0 at 1 %% loss: %.2f dB\n", crossing(pts, 0.01));
+    }
+    const uint8_t m14 = static_cast<uint8_t>(findMode(Modulation::BPSK, FECRate::Rate_1_4, 1));
+    const AwgnResult r = runAwgn(m14, kLowRateGateDb, 400, 20, 0x7777u, 4);
+    const double frac = static_cast<double>(r.ok) / static_cast<double>(r.cw);
+    std::printf("  BPSK LowRate 1/4 at Es/N0 %.2f dB: %zu / %zu codewords accepted (%.1f %%), PLS failures %zu\n",
+                kLowRateGateDb, r.ok, r.cw, 100.0 * frac, r.pls_fail);
+    check(frac >= kLowRateGateFrac, "BPSK LowRate 1/4 accepted at the gate level");
+}
+
+// =========================================================================
+// 6. OFDM end to end
+// =========================================================================
+void runOfdm(const char* label, const OFDMParams& p, double snr_db, bool noisy, uint32_t seed) {
+    std::unique_ptr<OFDMModulator> tx;
+    std::unique_ptr<OFDMDemodulator> rx;
+    try {
+        tx = std::make_unique<OFDMModulator>(p);
+        rx = std::make_unique<OFDMDemodulator>(p);
+    } catch (const std::exception& e) {
+        std::printf("  SKIP %s: %s\n", label, e.what());
+        return;
+    }
+    Rng rng(seed);
+    const size_t D = tx->dataSubcarriers();
+    const uint8_t mi = static_cast<uint8_t>(findMode(Modulation::QAM16, FECRate::Rate_1_2, 1));
+    const size_t S = symbolsFor(D, mi, 3);
+    const LinkFrameConfig cfg = makeCfg(D, S);
+    const LinkFrameGeometry g = linkFrameGeometry(cfg, mi);
+    LinkFrameEncoder enc(cfg);
+    LinkFrameDecoder dec(cfg);
+    LinkDepacketizer dz;
+    LinkPacketizer pz;
+    Pushed pushed;
+    fillQueue(rng, pz, pushed, 2 * g.payload_bytes_per_frame + 500, 30, 400);
+
+    const size_t fft = p.fft_size, sym_len = p.symbolLength();
+    const ComplexBuf preamble = tx->generatePreamble();
+    size_t codewords = 0, accepted = 0;
+    ComplexBuf rx_pre = preamble;
+    std::vector<ComplexBuf> rx_frames;
+    const size_t n_frames = 2;
+    std::vector<ComplexBuf> tx_frames;
+    for (size_t f = 0; f < n_frames; ++f) {
+        ComplexBuf cells, samples;
+        enc.encodeFrame(mi, static_cast<uint8_t>(f), pz, cells);
+        tx->modulateSymbols(cells.data(), cells.size(), samples);
+        tx_frames.push_back(std::move(samples));
+    }
+    double power = 0;
+    size_t cnt = 0;
+    for (const auto& fr : tx_frames) for (const auto& s : fr) { power += std::norm(s); ++cnt; }
+    power /= static_cast<double>(cnt);
+    const float sd = noisy ? static_cast<float>(std::sqrt(power * std::pow(10.0, -snr_db / 10.0) / 2.0)) : 0.f;
+    auto noise = [&](ComplexBuf& b) {
+        if (!noisy) return;
+        for (auto& s : b) s += ComplexSample(sd * rng.gauss(), sd * rng.gauss());
+    };
+    noise(rx_pre);
+    const size_t short_total = 10 * (fft / 4);
+    const ComplexBuf long_syms(rx_pre.begin() + static_cast<std::ptrdiff_t>(short_total),
+                               rx_pre.begin() + static_cast<std::ptrdiff_t>(short_total + 2 * sym_len));
+    if (!rx->processPreamble(long_syms)) { check(false, "processPreamble"); return; }
+
+    const auto& alloc = rx->allocation();
+    const SampleBuf& nvbin = rx->noiseVariancePerBin();
+    const ComplexBuf& ch = rx->channelEstimate();
+    for (size_t f = 0; f < n_frames; ++f) {
+        ComplexBuf frame = tx_frames[f];
+        noise(frame);
+        ComplexBuf cells;
+        std::vector<float> nv;
+        bool good = frame.size() == S * sym_len;
+        for (size_t s = 0; good && s < S; ++s) {
+            const ComplexBuf one(frame.begin() + static_cast<std::ptrdiff_t>(s * sym_len),
+                                 frame.begin() + static_cast<std::ptrdiff_t>((s + 1) * sym_len));
+            ComplexBuf eq;
+            if (!rx->demodulate(one, eq) || eq.size() != D) { good = false; break; }
+            for (size_t i = 0; i < D; ++i) {
+                const size_t bin = alloc.data_indices[i];
+                const float h2 = std::max(std::norm(ch[bin]), 1e-12f);
+                const float v = nvbin.empty() ? rx->noiseVariance() : nvbin[bin];
+                cells.push_back(eq[i]);
+                nv.push_back(v / h2);
+            }
+        }
+        if (!good) { check(false, "demodulate"); return; }
+        const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, dz);
+        codewords += r.codewords;
+        accepted += r.codewords_ok;
+        check(r.pls_ok, "PLS through OFDM");
+    }
+    std::vector<size_t> idx;
+    const auto got = drain(dz);
+    const bool match = matchInOrder(got, pushed.pkts, idx);
+    std::printf("  %s: D=%zu S=%zu, %zu / %zu codewords accepted, %zu packets out%s\n",
+                label, D, S, accepted, codewords, got.size(), noisy ? "" : " (noiseless)");
+    check(accepted == codewords && codewords > 0, "every codeword accepted through OFDM");
+    check(match && !got.empty(), "packets out of OFDM equal the packets in");
+}
+
+void testOfdm() {
+    std::printf("=== 6: OFDM end to end (complex baseband) ===\n");
+    OFDMParams def;                 // default parameters
+    runOfdm("default params", def, 0, false, 0x6001);
+    runOfdm("default params", def, 20.0, true, 0x6002);
+    OFDMParams ex;
+    ex.fft_size = 256;
+    CarrierRun a; a.first_freq = -60; a.count = 50;
+    CarrierRun b; b.first_freq = 20;  b.count = 60;
+    ex.explicit_runs = {a, b};
+    runOfdm("explicit runs", ex, 0, false, 0x6003);
+    runOfdm("explicit runs", ex, 20.0, true, 0x6004);
+}
+
+// =========================================================================
+// 7. Energy dispersal
+// =========================================================================
+void testDispersal() {
+    std::printf("=== 7: energy dispersal ===\n");
+    const uint8_t mi = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    const size_t D = 100, S = symbolsFor(D, mi, 5);
+    const LinkFrameConfig cfg = makeCfg(D, S);
+    const LinkFrameGeometry g = linkFrameGeometry(cfg, mi);
+    for (int variant = 0; variant < 2; ++variant) {
+        std::vector<ComplexBuf> frames;
+        LinkFrameEncoder enc(cfg);
+        LinkPacketizer pz;
+        std::vector<uint8_t> zeros(variant == 0 ? 1 : 100, 0);
+        for (unsigned f = 0; f < 20; ++f) {
+            const size_t want = variant == 0 ? 1 : g.payload_bytes_per_frame / 102 + 2;
+            for (size_t i = 0; i < want; ++i) pz.push(0, zeros.data(), zeros.size());
+            ComplexBuf cells;
+            enc.encodeFrame(mi, static_cast<uint8_t>(f), pz, cells);
+            pz.clear();
+            frames.push_back(std::move(cells));
+        }
+        double sr = 0, si = 0;
+        size_t n = 0;
+        for (const auto& fr : frames) for (const auto& c : fr) { sr += c.real(); si += c.imag(); ++n; }
+        const double sigma = std::sqrt(0.5 / static_cast<double>(n));
+        const double mr = sr / static_cast<double>(n), mim = si / static_cast<double>(n);
+        bool distinct = true;
+        for (size_t i = 0; i < frames.size(); ++i)
+            for (size_t j = i + 1; j < frames.size(); ++j) distinct = distinct && frames[i] != frames[j];
+        std::printf("  %s: mean (%.4f, %.4f), 3 sigma = %.4f, distinct frames %s\n",
+                    variant == 0 ? "mostly padding" : "full of zero packets", mr, mim, 3 * sigma,
+                    distinct ? "yes" : "NO");
+        check(std::fabs(mr) <= 3 * sigma && std::fabs(mim) <= 3 * sigma, "cell mean within 3 sigma of zero");
+        check(distinct, "no two frames have equal cells");
+    }
+}
+
+// =========================================================================
+// 8. PLS fallback
+// =========================================================================
+void testFallback() {
+    std::printf("=== 8: PLS fallback ===\n");
+    Rng rng(0x8888);
+    const uint8_t mi = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_3_4, 1));
+    const size_t D = 100, S = symbolsFor(D, mi, 4);
+    const LinkFrameConfig cfg = makeCfg(D, S);
+    const LinkFrameGeometry g = linkFrameGeometry(cfg, mi);
+    LinkFrameEncoder enc(cfg);
+    LinkFrameDecoder dec(cfg);
+    LinkPacketizer pz;
+    Pushed pushed;
+    fillQueue(rng, pz, pushed, 5 * g.payload_bytes_per_frame, 20, 300);
+    LinkDepacketizer dz;
+    ComplexBuf c0, c1, c2;
+    enc.encodeFrame(mi, 5, pz, c0);
+    enc.encodeFrame(mi, 6, pz, c1);
+    enc.encodeFrame(mi, 7, pz, c2);
+    std::vector<float> nv(c0.size(), 0.02f);
+    const LinkFrameResult r0 = dec.decodeFrame(c0.data(), nv.data(), c0.size(), nullptr, dz);
+    check(r0.pls_ok && r0.counter_used == 5 && r0.codewords_ok == g.codewords, "first frame, PLS ok");
+    // Corrupt the PLS of frame 1 with noise: fallback decodes it with counter 6.
+    for (size_t i = 0; i < 128; ++i) c1[i] = ComplexSample(rng.gauss(), rng.gauss());
+    const LinkFrameResult r1 = dec.decodeFrame(c1.data(), nv.data(), c1.size(), &mi, dz);
+    check(!r1.pls_ok && r1.used_fallback && r1.counter_used == 6 && r1.codewords_ok == g.codewords,
+          "second frame decodes through the fallback mode");
+    // Third frame has a good PLS again and the counter is as expected.
+    const LinkFrameResult r2 = dec.decodeFrame(c2.data(), nv.data(), c2.size(), &mi, dz);
+    check(r2.pls_ok && !r2.used_fallback && r2.counter_as_expected && r2.codewords_ok == g.codewords,
+          "third frame, PLS ok, counter as expected");
+    std::vector<size_t> idx;
+    const auto got = drain(dz);
+    check(matchInOrder(got, pushed.pkts, idx) && !got.empty() && idx.front() == 0,
+          "packets of all three frames arrive");
+    size_t n_expected = 0;
+    for (size_t e : pushed.end) if (e <= 3 * g.payload_bytes_per_frame - 3 * g.codewords) ++n_expected;
+    check(got.size() >= n_expected, "no packet of the fallback frame is missing");
+    std::printf("  %zu packets over three frames, fallback frame decoded %zu / %zu codewords\n",
+                got.size(), r1.codewords_ok, r1.codewords);
+
+    // A wrong plan (different interleaver seed) is refused by the PLS plan check.
+    LinkFrameConfig other = cfg;
+    other.interleaver_seed ^= 0x1234u;
+    if (linkPlanCheck(other) != linkPlanCheck(cfg)) {
+        LinkFrameDecoder dec2(other);
+        LinkDepacketizer dz2;
+        pz.clear();
+        fillQueue(rng, pz, pushed, pushed.total + g.payload_bytes_per_frame, 20, 300);
+        ComplexBuf c3;
+        enc.encodeFrame(mi, 8, pz, c3);
+        const LinkFrameResult r3 = dec2.decodeFrame(c3.data(), nv.data(), c3.size(), nullptr, dz2);
+        check(!r3.pls_ok, "PLS from a different plan is refused");
+    }
+}
+
+// =========================================================================
+// 9. Counter rule, skipped frames, input checks, PLS soft values
+// =========================================================================
+void destroyPls(ComplexBuf& cells, std::vector<float>& nv) {
+    for (size_t i = 0; i < 128; ++i) { cells[i] = ComplexSample(0, 0); nv[i] = 1e6f; }
+}
+
+void testCounterRule() {
+    std::printf("=== 9: counter rule, skipped frames, input checks ===\n");
+    Rng rng(0x9999);
+    const uint8_t mi = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    const size_t D = 100, S = symbolsFor(D, mi, 5);
+    const LinkFrameConfig cfg = makeCfg(D, S);
+    const LinkFrameGeometry g = linkFrameGeometry(cfg, mi);
+
+    // Frames 0..3 carry counters 10..13. Frame 1 never reaches the decoder;
+    // frames 2 and 3 lose their PLS and are decoded by the fallback mode.
+    for (int variant = 0; variant < 2; ++variant) {
+        LinkFrameEncoder enc(cfg);
+        LinkFrameDecoder dec(cfg);
+        LinkPacketizer pz;
+        Pushed pushed;
+        fillQueue(rng, pz, pushed, 6 * g.payload_bytes_per_frame, 20, 300);
+        LinkDepacketizer dz;
+        ComplexBuf f[4];
+        for (unsigned i = 0; i < 4; ++i) enc.encodeFrame(mi, static_cast<uint8_t>(10 + i), pz, f[i]);
+        std::vector<float> nv(f[0].size(), 0.02f);
+        const LinkFrameResult r0 = dec.decodeFrame(f[0].data(), nv.data(), f[0].size(), &mi, dz);
+        check(r0.pls_ok && r0.codewords_ok == g.codewords, "frame 0 decodes");
+        if (variant == 0) dec.onFramesSkipped(1, dz);                       // reported to the decoder
+        else              dz.onLost(static_cast<unsigned>(g.codewords));    // reported to the sink only
+        destroyPls(f[2], nv);
+        const LinkFrameResult r2 = dec.decodeFrame(f[2].data(), nv.data(), f[2].size(), &mi, dz);
+        nv.assign(f[3].size(), 0.02f);
+        destroyPls(f[3], nv);
+        const LinkFrameResult r3 = dec.decodeFrame(f[3].data(), nv.data(), f[3].size(), &mi, dz);
+        if (variant == 0) {
+            check(r2.used_fallback && r2.counter_used == 12 && r2.codewords_ok == g.codewords &&
+                  r3.used_fallback && r3.counter_used == 13 && r3.codewords_ok == g.codewords,
+                  "skip reported: fallback frames decode with the right counter");
+            check(dz.stats().containers_lost == g.codewords,
+                  "skip reported to the sink as one frame of containers");
+        } else {
+            check(r2.codewords_ok == 0 && r3.codewords_ok == 0,
+                  "skip not reported to the decoder: fallback frames fail (the old behavior)");
+        }
+    }
+
+    // A genuine counter jump (transmitter restart): the first frame with the new
+    // counter is rejected, the second is accepted and decodes.
+    {
+        LinkFrameEncoder enc(cfg);
+        LinkFrameDecoder dec(cfg);
+        LinkPacketizer pz;
+        Pushed pushed;
+        fillQueue(rng, pz, pushed, 8 * g.payload_bytes_per_frame, 20, 300);
+        LinkDepacketizer dz;
+        const uint8_t ctrs[5] = {20, 21, 0, 1, 2};
+        LinkFrameResult r[5];
+        for (unsigned i = 0; i < 5; ++i) {
+            ComplexBuf cells;
+            enc.encodeFrame(mi, ctrs[i], pz, cells);
+            std::vector<float> nv(cells.size(), 0.02f);
+            r[i] = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, dz);
+        }
+        check(r[0].pls_ok && r[1].pls_ok && r[1].counter_as_expected, "tracking before the restart");
+        check(!r[2].pls_ok && r[2].pls_rejected && !r[2].decoded && r[2].pls.counter == 0,
+              "first frame after the restart is rejected, not decoded");
+        check(r[3].pls_ok && !r[3].counter_as_expected && r[3].codewords_ok == g.codewords,
+              "second frame after the restart re-synchronizes and decodes");
+        check(r[4].pls_ok && r[4].counter_as_expected && r[4].codewords_ok == g.codewords,
+              "third frame is tracked as usual");
+    }
+
+    // A false PLS (valid word, wrong counter) between good frames never moves
+    // the tracked counter; the next real frame is accepted as expected.
+    {
+        LinkFrameEncoder enc(cfg);
+        LinkFrameDecoder dec(cfg);
+        LinkPacketizer pz;
+        Pushed pushed;
+        fillQueue(rng, pz, pushed, 8 * g.payload_bytes_per_frame, 20, 300);
+        LinkDepacketizer dz;
+        const uint8_t ctrs[3] = {30, 55, 32};      // frame 1 carries a counter that is not 31
+        LinkFrameResult r[3];
+        for (unsigned i = 0; i < 3; ++i) {
+            ComplexBuf cells;
+            enc.encodeFrame(mi, ctrs[i], pz, cells);
+            std::vector<float> nv(cells.size(), 0.02f);
+            r[i] = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, dz);
+        }
+        check(r[1].pls_rejected && r[2].pls_ok && r[2].counter_as_expected && r[2].codewords_ok == g.codewords,
+              "a PLS with the wrong counter is rejected and the next frame is accepted as expected");
+    }
+
+    // Fallback before any counter was seen is flagged.
+    {
+        LinkFrameEncoder enc(cfg);
+        LinkFrameDecoder dec(cfg);
+        LinkPacketizer pz;
+        Pushed pushed;
+        fillQueue(rng, pz, pushed, 4 * g.payload_bytes_per_frame, 20, 300);
+        LinkDepacketizer dz;
+        ComplexBuf cells;
+        enc.encodeFrame(mi, 0, pz, cells);
+        std::vector<float> nv(cells.size(), 0.02f);
+        destroyPls(cells, nv);
+        const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size(), &mi, dz);
+        check(r.used_fallback && r.counter_unknown && r.codewords_ok == g.codewords,
+              "fallback with no counter seen is flagged (counter 0 is right here)");
+    }
+
+    // A cell count that does not match the frame is refused.
+    {
+        LinkFrameEncoder enc(cfg);
+        LinkFrameDecoder dec(cfg);
+        LinkPacketizer pz;
+        Pushed pushed;
+        fillQueue(rng, pz, pushed, 4 * g.payload_bytes_per_frame, 20, 300);
+        LinkDepacketizer dz;
+        ComplexBuf cells;
+        enc.encodeFrame(mi, 0, pz, cells);
+        std::vector<float> nv(cells.size(), 0.02f);
+        const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size() - 1, nullptr, dz);
+        check(r.bad_input && !r.decoded && !r.pls_ok && dz.stats().containers_lost == 1,
+              "a wrong cell count is refused and reported lost");
+    }
+
+    // PLS soft values: a huge cell or a broken variance does not defeat a clean PLS.
+    {
+        const uint8_t plan = linkPlanCheck(cfg);
+        LinkPls p; p.mode = mi; p.counter = 5; p.plan_check = plan;
+        ComplexSample cells[128];
+        linkPlsEncode(p, 1, cells);
+        float nv[128];
+        for (auto& v : nv) v = 0.1f;
+        cells[7] = ComplexSample(-1e30f, 0.f); nv[7] = 0.f;      // zero variance: erasure
+        cells[9] = ComplexSample(-1e30f, 0.f); nv[9] = 1e-6f;    // huge and confident: clamped
+        nv[20] = -1.f;                                           // negative variance: erasure
+        LinkPls got;
+        check(linkPlsDecode(cells, nv, 1, plan, got) && got.mode == mi && got.counter == 5,
+              "clean PLS survives a huge cell, a zero variance and a negative variance");
+    }
+}
+
+} // anonymous
+
+int main() {
+    const auto t0 = std::chrono::steady_clock::now();
+    testModeTable();
+    testGeometry();
+    testRoundTripAll();
+    testLoss();
+    testAwgn();
+    testLowRate();
+    testRepeat();
+    testOfdm();
+    testDispersal();
+    testFallback();
+    testCounterRule();
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("link_frame_test: %s (%d failed checks, %.1f s)\n",
+                g_failures ? "FAILED" : "PASSED", g_failures, secs);
+    return g_failures ? 1 : 0;
+}

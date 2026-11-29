@@ -251,7 +251,7 @@ void AudioEngine::initDSP() {
             // and the CLI's internal mode exercise; it adds AGC settling and
             // converter-filter delay that belong in passband testing, not in
             // the GUI's reference loopback.
-            modem_p_.complex_loopback = true;
+            modem_p_.complex_loopback = !ecfg_.loopback_real_if;
         }
         // Enable the raised-cosine TX power ramp so the carrier ramps up at
         // key-on and (via endTransmission()) down at key-off, instead of
@@ -261,6 +261,8 @@ void AudioEngine::initDSP() {
         modem_p_.tx_ramp_samples = std::max<uint32_t>(
             64, ofdm_p_.sample_rate / 200);   // ~5 ms
         modem_ = std::make_unique<SoundcardModem>(modem_p_, ofdm_p_);
+        if (modem_p_.loopback && !modem_p_.complex_loopback)
+            modem_->setLoopbackChannel(ecfg_.loopback_channel);
         prev_tx_enabled_ = false;
 
         startHardwareAudio();
@@ -408,8 +410,10 @@ void AudioEngine::initDSP() {
                      : nullptr;
         }
 
-        // ModCod detector (RX auto-configuration from PLS)
-        modcod_det_.reset();
+        // ModCod detector (slow RX state from PLS), the per-frame modcod
+        // tracker and the signal-level reference: all start over from the
+        // receive chain just built.
+        resetRxModcodState();
 
         // Playback rings: ring 0 = left output channel, ring 1 = right. The
         // engine mixes every enabled stream into them (drainPlayback).
@@ -460,7 +464,20 @@ void AudioEngine::initDSP() {
         // Reset state
         frame_number_      = 0;
         preamble_sent_     = false;
+        tx_frames_since_preamble_ = 0;
         preamble_received_ = false;
+        // Frame numbers restart at 0: a timestamp stored under the old
+        // numbering would be paired with a new frame, and the AGC history
+        // belongs to the modem that was just destroyed.
+        pending_tx_times_.fill(std::chrono::steady_clock::time_point{});
+        agc_history_.fill(0.f);
+        agc_history_pos_    = 0;
+        agc_history_filled_ = 0;
+        rx_idle_started_    = false;
+        {
+            std::lock_guard<std::mutex> lk(tx_log_mtx_);
+            tx_log_.clear();
+        }
         had_sync_          = false;
         consec_bad_ticks_  = 0;
         preamble_interval_ = frame_p_.preamble_interval;
@@ -526,6 +543,9 @@ void AudioEngine::startHardwareAudio() {
     radio_lost_reported_ = false;
     tx_stall_reported_   = false;
     tx_drain_seen_       = false;
+    rate_refusal_reported_ = false;
+    tx_streaming_        = false;
+    tx_seen_underruns_   = 0;
     status_.radio_audio_state = 0;
     if (!ecfg_.use_hw_audio) return;
 
@@ -546,7 +566,11 @@ void AudioEngine::startHardwareAudio() {
         hacfg.capture_name    = ecfg_.capture_device_name;
         hw_cfg_ = hacfg;
         if (hw_audio_->start(modem_->txRing(), modem_->rxRing(), hacfg)) {
-            hw_ok = true;
+            // A device that opened but runs at another rate, or cannot carry
+            // the band at the rate it runs at, is refused here and falls into
+            // the same fallback as a device that would not open (the refusal
+            // has already been reported).
+            hw_ok = verifyDeviceRates();
         } else if (ecfg_.playback_device >= 0 || ecfg_.capture_device >= 0 ||
                    !ecfg_.playback_device_name.empty() ||
                    !ecfg_.capture_device_name.empty()) {
@@ -586,6 +610,29 @@ void AudioEngine::startHardwareAudio() {
         // start() zeroed the device's I/O counters before it ran.
         status_.radio_audio_state = 1;
     }
+}
+
+// Read the rates the open radio device really runs at and decide whether the
+// configured band fits. Refuse stops the device (the caller falls back to
+// loopback, as for a device that would not open); Resampled is reported and
+// the engine keeps running.
+bool AudioEngine::verifyDeviceRates() {
+    if (!hw_audio_) return false;
+    const HWAudioRates r = hw_audio_->actualRates();
+    const double bw = std::max(static_cast<double>(modem_p_.signal_bw),
+                               static_cast<double>(ofdm_p_.occupiedBandwidthHz()));
+    const RateCheck chk = checkDeviceRates(
+        r, static_cast<double>(modem_p_.center_freq), bw);
+    if (chk.verdict == RateVerdict::Ok) return true;
+    if (!rate_refusal_reported_) {
+        rate_refusal_reported_ = true;
+        notify(QString::fromStdString(chk.message));
+    }
+    if (chk.verdict == RateVerdict::Refuse) {
+        hw_audio_->stop();
+        return false;
+    }
+    return true;
 }
 
 void AudioEngine::setupHierarchy() {
@@ -1380,7 +1427,28 @@ void AudioEngine::nextTxModcod(FECRate& fec, Modulation& mod) const {
         // Hierarchy fixes the constellation; a VCM slot can only change the
         // code rate then.
         if (!hier_mapper_) mod = slot.modulation;
+    } else {
+        // Test seam (setTxModcodOverride): the transmitter alone.
+        const int ov = tx_modcod_override_.load(std::memory_order_relaxed);
+        if (ov >= 0) {
+            fec = static_cast<FECRate>(ov & 0xFF);
+            if (!hier_mapper_) mod = static_cast<Modulation>((ov >> 8) & 0xFF);
+        }
     }
+}
+
+void AudioEngine::setTxModcodOverride(Modulation mod, FECRate fec) {
+    tx_modcod_override_.store((static_cast<int>(mod) << 8) | static_cast<int>(fec),
+                              std::memory_order_relaxed);
+}
+
+void AudioEngine::clearTxModcodOverride() {
+    tx_modcod_override_.store(-1, std::memory_order_relaxed);
+}
+
+std::vector<AudioEngine::TxFrameRecord> AudioEngine::txFrameLog() const {
+    std::lock_guard<std::mutex> lk(tx_log_mtx_);
+    return tx_log_;
 }
 
 size_t AudioEngine::txFrameSamples(bool with_preamble) {
@@ -1403,10 +1471,21 @@ size_t AudioEngine::txFrameSamples(bool with_preamble) {
 // it to EVERY data codeword (per-frame ModCod signaling); it spans
 // plsOfdmSymbols() OFDM symbols (one at FFT >= 256 with typical allocations,
 // 2-3 at FFT 64/128). The caller guarantees the samples are present.
-void AudioEngine::processRXPLS() {
-    if (!ofdm_demod_ || rx_accum_.size() < pls_samples_needed_) return;
+//
+// The PLS is per frame and authoritative for ITS frame: the codeword that
+// follows is cut and decoded with the modcod this PLS announces, in VCM and
+// uniform links alike (a frame's length depends on its modcod, so waiting for
+// a second confirming block would mis-cut the first frame of every change).
+// A PLS that fails keeps the previous frame's modcod. The two-block
+// confirmation of ModCodDetector stays for the slow state shown to the user.
+// FrameModcodTracker holds the rule for a modcod announced once and not (yet)
+// proved by a frame: see its header.
+bool AudioEngine::processRXPLS(bool frame_had_preamble) {
+    if (!ofdm_demod_ || rx_accum_.size() < pls_samples_needed_) return true;
 
     // Demodulate each PLS OFDM symbol → concatenated equalized subcarriers.
+    // The samples stay in rx_accum_ until the modcod decision is made: a
+    // disowned announcement re-cuts the stream and reads this PLS again.
     const size_t sym_len = ofdm_p_.symbolLength();
     ComplexBuf pls_data_syms;
     for (size_t off = 0; off + sym_len <= pls_samples_needed_; off += sym_len) {
@@ -1417,7 +1496,6 @@ void AudioEngine::processRXPLS() {
         ofdm_demod_->demodulate(pls_sym, eq);
         pls_data_syms.insert(pls_data_syms.end(), eq.begin(), eq.end());
     }
-    consumeRx(pls_samples_needed_);
 
     // BPSK soft values (real part; > 0 ⇒ bit 0). decodePLSSoft soft-combines
     // the repeated Reed-Muller copies that fit in the data subcarriers and
@@ -1427,43 +1505,97 @@ void AudioEngine::processRXPLS() {
     for (const auto& s : pls_data_syms) pls_soft.push_back(s.real());
 
     PLSBlock pls;
-    bool decoded = (pls_soft.size() >= PLS_CODED_BITS &&
-                    decodePLSSoft(pls_soft, pls));
+    const bool decoded = (pls_soft.size() >= PLS_CODED_BITS &&
+                          decodePLSSoft(pls_soft, pls));
+    if (decoded && hier_mapper_ && pls.modulation != ofdm_p_.modulation) {
+        // The PLS has no hierarchical field; a constellation other than the
+        // hierarchy's is not this configuration's signal. Reported once per
+        // configuration (initDSP clears the flag).
+        if (!pls_hier_mismatch_reported_) {
+            pls_hier_mismatch_reported_ = true;
+            notify(QString("The received signal announces %1, which is not "
+                           "the hierarchical constellation %2 this receiver "
+                           "is configured for; keeping %2. Check that both "
+                           "ends use the same hierarchical setting.")
+                       .arg(QString::fromUtf8(modulationName(pls.modulation)))
+                       .arg(QString::fromUtf8(modulationName(ofdm_p_.modulation))));
+        }
+        pls.modulation = ofdm_p_.modulation;
+    }
+
+    const FrameModcodTracker::Decision dec =
+        rx_modcod_.beginFrame(decoded ? &pls : nullptr);
+
+    if (dec.revert) {
+        // The previous frame was cut under a modcod that one PLS announced,
+        // it did not decode, and this PLS does not follow that announcement:
+        // the announcement was a corrupted block, so the stream was cut at
+        // the wrong place. Put the samples of that frame back, cut them again
+        // with the modcod that was in use, and read the PLS after them.
+        if (frame_had_preamble || rx_trial_cw_.empty()) {
+            // A preamble sits between that frame and this PLS (or there is
+            // nothing to put back): the stream cannot be re-cut. Re-acquire.
+            forceResync("a modcod announcement was not confirmed");
+            return false;
+        }
+        std::fprintf(stderr, "[engine] the modcod announced by the last PLS "
+                     "(%s, FEC %s) was not confirmed by the next one; back to "
+                     "%s, FEC %s and re-cutting the stream\n",
+                     modulationName(rx_mod_), fecRateName(rx_fec_),
+                     modulationName(dec.mod), fecRateName(dec.fec));
+        std::fflush(stderr);
+        if (dec.fec != rx_fec_ || dec.mod != rx_mod_) rebuildRxFEC(dec.fec, dec.mod);
+        rx_accum_.insert(rx_accum_.begin(), rx_trial_cw_.begin(), rx_trial_cw_.end());
+        rx_trial_cw_.clear();
+        const size_t len =
+            codewordOfdmSymbols(rx_n_cw_, rx_n_cw_, rx_mod_) * rx_sym_len_;
+        const size_t now = std::min(len, rx_accum_.size());
+        consumeRx(now);
+        rx_pending_advance_ += len - now;
+        return false;
+    }
+
+    consumeRx(pls_samples_needed_);
+
     if (decoded) {
         pls_received_ = true;
-        // Feed the ModCod detector; a confirmed change switches the RECEIVE
-        // chain only. The demodulator (channel estimate, timing) and the
-        // sync latch are untouched: a VCM slot change is a normal event of
-        // a locked link, not a reason to re-acquire.
-        if (modcod_det_.feed(pls)) {
-            Modulation m = modcod_det_.currentModulation();
-            const FECRate f = modcod_det_.currentFECRate();
-            if (hier_mapper_ && m != ofdm_p_.modulation) {
-                // The PLS has no hierarchical field; a constellation other
-                // than the hierarchy's is not this configuration's signal.
-                // Reported once per configuration (initDSP clears the flag).
-                if (!pls_hier_mismatch_reported_) {
-                    pls_hier_mismatch_reported_ = true;
-                    notify(QString("The received signal announces %1, which is not "
-                                   "the hierarchical constellation %2 this receiver "
-                                   "is configured for; keeping %2. Check that both "
-                                   "ends use the same hierarchical setting.")
-                               .arg(QString::fromUtf8(modulationName(m)))
-                               .arg(QString::fromUtf8(modulationName(ofdm_p_.modulation))));
-                }
-                m = rx_mod_;
-            }
-            if (f != rx_fec_ || m != rx_mod_) rebuildRxFEC(f, m);
-            modcod_det_.acknowledge();
-        }
-        // Push PLS state to GUI diagnostic widget with the real running
-        // confirmation count from the detector.
+        // The slow state: the modcod the user is shown, the VCM slot. The
+        // receive chain is not driven by it.
+        if (modcod_det_.feed(pls)) modcod_det_.acknowledge();
+    }
+
+    // The frame that follows is cut and decoded with the tracker's modcod.
+    // The demodulator (channel estimate, timing) and the sync latch are
+    // untouched: a modcod or VCM slot change is a normal event of a locked
+    // link, not a reason to re-acquire.
+    if (dec.fec != rx_fec_ || dec.mod != rx_mod_) rebuildRxFEC(dec.fec, dec.mod);
+
+    // Push the PLS state to the GUI widget: what was decoded with the running
+    // confirmation count, or, when the PLS failed its CRC, the last known
+    // state flagged as bad.
+    if (decoded) {
         bridge_.pushPLS(static_cast<int>(pls.modulation),
                         static_cast<int>(pls.fec_rate),
                         pls.vcm_slot, pls.vcm_total,
                         /*crc_ok=*/true,
                         modcod_det_.confirmationCount());
+    } else {
+        pls_failures_.fetch_add(1, std::memory_order_relaxed);
+        bridge_.pushPLS(static_cast<int>(modcod_det_.currentModulation()),
+                        static_cast<int>(modcod_det_.currentFECRate()),
+                        modcod_det_.vcmSlot(), modcod_det_.vcmTotal(),
+                        /*crc_ok=*/false,
+                        modcod_det_.confirmationCount());
     }
+    return true;
+}
+
+void AudioEngine::resetRxModcodState() {
+    modcod_det_.reset();
+    rx_modcod_.reset(rx_mod_, rx_fec_);
+    rx_trial_cw_.clear();
+    rx_ref_power_    = 0.f;
+    rx_silent_fails_ = 0;
 }
 
 // =========================================================================
@@ -1538,6 +1670,19 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
             tx_stall_reported_   = false;
             tx_drain_seen_       = false;
             status_.radio_audio_state = 1;
+            // The reopened device may run at another rate than before.
+            if (!verifyDeviceRates()) {
+                status_.radio_audio_state = 2;
+                radio_lost_reported_ = true;   // the refusal was the report
+                return;
+            }
+            // The transmit stream restarts: the receiver of the first frame
+            // after the outage needs a preamble, and the underrun count of
+            // the old device is not this one's.
+            requestTxPreamble();
+            tx_streaming_      = false;
+            tx_seen_underruns_ = 0;
+            rx_trial_cw_.clear();
             // Samples were lost across the outage: the frame alignment is
             // gone, so re-acquire deliberately.
             if (preamble_received_) forceResync("radio audio device reopened");
@@ -1589,14 +1734,23 @@ void AudioEngine::processTick() {
 
     // 2. TX path
     if (tx_enabled_) {
+        // Key-on: the carrier was absent for an arbitrary time, so no
+        // receiver can still be aligned to the frame grid. The first frame
+        // carries a preamble and the periodic cadence restarts from it.
+        if (!prev_tx_enabled_) requestTxPreamble();
+        rx_idle_started_ = false;
         processTX();
-    } else if (prev_tx_enabled_) {
-        // TX just transitioned on→off: ramp the carrier down smoothly so
-        // the un-key doesn't radiate broadband splatter (issue #5), and stop
-        // the transmit clock so no credit accumulates while keyed off.
-        modem_->endTransmission();
-        pace_started_ = false;
-        tx_credit_samples_ = 0.0;
+    } else {
+        if (prev_tx_enabled_) {
+            // TX just transitioned on→off: ramp the carrier down smoothly so
+            // the un-key doesn't radiate broadband splatter (issue #5), and
+            // stop the transmit clock so no credit accumulates while keyed off.
+            modem_->endTransmission();
+            pace_started_ = false;
+            tx_credit_samples_ = 0.0;
+        }
+        tx_streaming_ = false;
+        feedIdleChannel();
     }
     prev_tx_enabled_ = tx_enabled_;
     auto t_tx = now();
@@ -1744,6 +1898,20 @@ void AudioEngine::processTX() {
     } else {
         RingBuffer& ring = modem_->txRing();
         const double ratio = static_cast<double>(modem_->txRate()) / ofdm_rate;
+        // A playback underrun while streaming is a hole in the transmitted
+        // samples: every frame boundary after it is shifted for a receiver
+        // that was locked, so the next frame carries a preamble. Read before
+        // this tick's frames are queued, so the zero-filling a device does
+        // while the ring is still empty at key-up is not mistaken for one.
+        if (hw_audio_) {
+            const uint64_t ur = hw_audio_->playbackUnderrunFrames();
+            if (ur < tx_seen_underruns_) tx_seen_underruns_ = 0;   // counters were reset
+            if (tx_streaming_ && ur > tx_seen_underruns_) {
+                requestTxPreamble();
+                tx_streaming_ = false;
+            }
+            tx_seen_underruns_ = ur;
+        }
         // Drain watchdog (see tx_drain_seen_): the only way the level can be
         // below the end of the previous tick is the device consuming.
         {
@@ -1759,6 +1927,9 @@ void AudioEngine::processTX() {
                 if (status_.radio_audio_state == 3 && level < tx_ring_level_) {
                     status_.radio_audio_state = 1;
                     tx_stall_reported_ = false;
+                    // The device stood still for TX_STALL_SECONDS: the
+                    // stream the receiver heard has a hole of that size.
+                    requestTxPreamble();
                     notify("The radio output device is consuming samples again.");
                 }
             } else if (hw_audio_ && hw_audio_->isRunning() &&
@@ -1782,6 +1953,7 @@ void AudioEngine::processTX() {
             if (ring.space() < need) break;
             if (emitFrame() == 0) break;
             ++frames;
+            tx_streaming_ = true;
         }
         tx_ring_level_ = ring.available();
         status_.tx_queue_ms = 1000.f * static_cast<float>(tx_ring_level_) /
@@ -2157,7 +2329,22 @@ size_t AudioEngine::emitFrame() {
     }
 
     // ---- 9. Bookkeeping ----
-    if (with_preamble) preamble_sent_ = true;
+    if (with_preamble) {
+        preamble_sent_ = true;
+        tx_frames_since_preamble_ = 0;      // the cadence restarts here
+    } else {
+        ++tx_frames_since_preamble_;
+    }
+    {
+        std::lock_guard<std::mutex> lk(tx_log_mtx_);
+        if (tx_log_.size() >= TX_LOG_SIZE) tx_log_.erase(tx_log_.begin());
+        TxFrameRecord rec;
+        rec.frame_number = frame_number_;
+        rec.preamble     = with_preamble;
+        rec.modulation   = mod;
+        rec.fec          = fec;
+        tx_log_.push_back(rec);
+    }
     pending_tx_times_[frame_number_ % PENDING_RING] = std::chrono::steady_clock::now();
     live_stats_.frames_tx++;
     frame_number_++;
@@ -2303,6 +2490,56 @@ void AudioEngine::forceResync(const char* why) {
     rx_pending_advance_ = 0;
     acq_scan_from_ = 0;
     setAgcLock(false);
+    resetRxModcodState();
+}
+
+void AudioEngine::dropLock(const char* why) {
+    std::fprintf(stderr, "[engine] lock dropped: %s — re-acquiring\n", why);
+    std::fflush(stderr);
+    preamble_received_ = false;
+    rx_pls_pending_    = false;
+    consec_bad_ticks_  = 0;
+    // The buffered samples stay: a preamble that arrived while the frames
+    // were failing is in them, and acquire() scans them from the start.
+    acq_scan_from_     = 0;
+    setAgcLock(false);
+    resetRxModcodState();
+}
+
+void AudioEngine::feedIdleChannel() {
+    if (!ecfg_.loopback_idle_channel || !modem_ || !modem_->isLoopback() ||
+        !modem_p_.complex_loopback) {
+        rx_idle_started_ = false;
+        return;
+    }
+    const auto t = std::chrono::steady_clock::now();
+    if (!rx_idle_started_) {
+        rx_idle_started_ = true;
+        rx_idle_last_    = t;
+        rx_idle_credit_  = 0.0;
+        return;
+    }
+    double dt = std::chrono::duration<double>(t - rx_idle_last_).count();
+    rx_idle_last_ = t;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.25) dt = 0.25;   // a stall must not bank a burst
+    rx_idle_credit_ += dt * static_cast<double>(modem_->ofdmRate());
+    const size_t n = static_cast<size_t>(rx_idle_credit_);
+    if (n == 0) return;
+    rx_idle_credit_ -= static_cast<double>(n);
+
+    // The channel while nobody transmits: the loopback noise (as in
+    // applyLoopbackAWGN) or silence when the loopback is noiseless.
+    ComplexBuf idle(n, ComplexSample(0.f, 0.f));
+    if (ecfg_.loopback_snr >= 0.f) {
+        const float esn0 = std::pow(10.f, ecfg_.loopback_snr / 10.f);
+        const float g    = std::pow(10.f, tx_gain_db_ / 20.f);
+        const float N    = static_cast<float>(std::max<size_t>(1, ofdm_p_.fft_size));
+        const float var  = g * g / (N * esn0);
+        std::normal_distribution<float> dist(0.f, std::sqrt(0.5f * var));
+        for (auto& s : idle) s = ComplexSample(dist(awgn_rng_), dist(awgn_rng_));
+    }
+    modem_->transmit(idle);
 }
 
 void AudioEngine::buildBinNoise(float noise_var, size_t n,
@@ -2846,11 +3083,15 @@ void AudioEngine::acquire() {
         rx_accum_.begin() + long_start + static_cast<ptrdiff_t>(2 * sym));
     if (ofdm_demod_->processPreamble(long_syms)) {
         preamble_received_ = true;
+        acquisitions_.fetch_add(1, std::memory_order_relaxed);
         // This preamble marks frame 0 of the (re)acquired stream; the
         // per-frame loop counts from here to skip the next periodic
         // preamble at the right cadence.
         rx_frame_count_ = 0;
         rx_pls_pending_ = false;
+        // A new lock episode: the PLS state of the previous one says nothing
+        // about this signal.
+        resetRxModcodState();
         live_stats_.snr_db = ofdm_demod_->snrEstimate();
         live_stats_.sync_state = sync_fsm_.feed(true, 1.0f, 0.0f);
         std::fprintf(stderr,
@@ -3124,7 +3365,13 @@ void AudioEngine::processRX() {
             // Strip + decode this frame's PLS (per-frame ModCod signalling).
             // It may switch the receive chain's modcod, so the geometry is
             // recomputed at the top of the loop before the codeword is cut.
-            processRXPLS();
+            if (!processRXPLS(rx_frame_had_preamble_)) {
+                // A disowned modcod announcement: the stream was re-cut (or
+                // the lock dropped) and this PLS is read again from the
+                // corrected position, so the frame is not counted here.
+                if (!preamble_received_) break;
+                continue;
+            }
             ++rx_frame_count_;
             rx_pls_pending_ = true;
             continue;
@@ -3138,6 +3385,13 @@ void AudioEngine::processRX() {
             rx_accum_.begin(),
             rx_accum_.begin() + static_cast<ptrdiff_t>(samples_per_cw));
         consumeRx(samples_per_cw);
+        // A frame cut under a modcod announced once and not yet proved is
+        // kept until it decodes, so a disowned announcement can be re-cut.
+        if (rx_modcod_.onTrial()) rx_trial_cw_ = cw_samples;
+        else                      rx_trial_cw_.clear();
+        double cw_power = 0.0;
+        for (const auto& v : cw_samples) cw_power += std::norm(v);
+        if (!cw_samples.empty()) cw_power /= static_cast<double>(cw_samples.size());
         const double frame_s = static_cast<double>(
             (rx_frame_had_preamble_ ? preamble_len : 0) +
             pls_samples_needed_ + samples_per_cw) / ofdm_rate;
@@ -3155,6 +3409,30 @@ void AudioEngine::processRX() {
         applyTimingCorrection();
 
         recordFrameOutcome(ok);
+        rx_modcod_.endFrame(ok);
+        if (ok) rx_trial_cw_.clear();
+
+        // Signal gone: failed frames far below the power of the accepted
+        // ones are not a decoding problem, the transmitter has stopped.
+        // Drop the lock now so the next preamble is found at once, not
+        // after RESYNC_FAIL_TICKS ticks of noise.
+        if (ok) {
+            rx_ref_power_ = (rx_ref_power_ <= 0.f)
+                ? static_cast<float>(cw_power)
+                : 0.9f * rx_ref_power_ + 0.1f * static_cast<float>(cw_power);
+            rx_silent_fails_ = 0;
+        } else if (rx_ref_power_ > 0.f &&
+                   cw_power < static_cast<double>(rx_ref_power_) *
+                              std::pow(10.0, SIGNAL_GONE_DB / 10.0)) {
+            if (++rx_silent_fails_ >= SIGNAL_GONE_FRAMES) {
+                signal_lost_.fetch_add(1, std::memory_order_relaxed);
+                dropLock("the signal is gone (3 failed frames far below the "
+                         "accepted-frame power)");
+                break;
+            }
+        } else {
+            rx_silent_fails_ = 0;
+        }
         live_stats_.sync_state = sync_fsm_.feed(ok, 1.0f, fer_sync_.fer());
         monitor_backlog_limit_ = std::min<size_t>(
             PLAYBACK_RING_SIZE,
@@ -3204,14 +3482,11 @@ void AudioEngine::processRX() {
             // Not gated on ever having decoded a frame: a FALSE first lock
             // (noise or a numerically bad trigger that still cleared the
             // correlation threshold) otherwise could never be escaped.
-            std::fprintf(stderr, "[engine] lock lost: no frame accepted for %d "
-                         "ticks — re-acquiring\n", RESYNC_FAIL_TICKS);
-            preamble_received_ = false;
-            rx_pls_pending_    = false;
-            consec_bad_ticks_  = 0;
-            acq_scan_from_     = 0;
-            // Lock lost: the AGC tracks again until the next acquisition.
-            setAgcLock(false);
+            if (preamble_received_) {
+                const std::string why = "no frame accepted for " +
+                    std::to_string(RESYNC_FAIL_TICKS) + " ticks";
+                dropLock(why.c_str());
+            }
         }
     }
 }

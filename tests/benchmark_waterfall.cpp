@@ -545,16 +545,22 @@ int runSmoke() {
 // power of the whole burst, preamble and partly-filled last symbol
 // included, which read about 0.5-1.5 dB optimistic and made most rows
 // appear to close exactly on the model.)
+// Rate-1/2 references moved when the decoder's min-sum normalization became
+// per rate (0.85 at rate 1/2, was 0.75 everywhere): BPSK 1/2 0.4 -> -0.2,
+// QPSK 1/2 3.2 -> 2.8, 16-QAM 1/2 9.5 -> 8.4 dB, the closings measured in the
+// first full run with that decoder (MSVC Release). The rows at other rates,
+// whose normalization did not change, closed where they did before (5.6,
+// 11.6, 15.9, 18.7, 22.2 dB) and keep their references.
 // =========================================================================
 int runAwgnGate() {
     std::printf("=== Waterfall AWGN gate: measured closing vs computeThreshold ===\n");
     constexpr size_t kGateFrames = 100;
     struct GateRow { Modulation m; FECRate f; float ref_closing_db; };
     const GateRow rows[] = {
-        { Modulation::BPSK,   FECRate::Rate_1_2,  0.4f },
-        { Modulation::QPSK,   FECRate::Rate_1_2,  3.2f },
+        { Modulation::BPSK,   FECRate::Rate_1_2, -0.2f },
+        { Modulation::QPSK,   FECRate::Rate_1_2,  2.8f },
         { Modulation::QPSK,   FECRate::Rate_3_4,  5.7f },
-        { Modulation::QAM16,  FECRate::Rate_1_2,  9.5f },
+        { Modulation::QAM16,  FECRate::Rate_1_2,  8.4f },
         { Modulation::QAM16,  FECRate::Rate_3_4, 11.5f },
         { Modulation::QAM64,  FECRate::Rate_2_3, 15.9f },
         { Modulation::QAM64,  FECRate::Rate_5_6, 18.8f },

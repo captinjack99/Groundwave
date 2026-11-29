@@ -1,4 +1,34 @@
 cmake_minimum_required(VERSION 3.16)
+
+# --- Build-directory guard ------------------------------------------------
+# A build tree inside a cloud-synced folder (Google Drive, OneDrive, Dropbox,
+# iCloud) is a slow and unreliable build: the sync client uploads every
+# object file and holds it open while the compiler and the linker are still
+# writing it. Refuse that here, before project(), so the refusal comes before
+# the compiler checks and the vcpkg manifest install write anything large.
+# Only the build tree is checked; the source tree may live anywhere.
+#   cmake -S . -B <a directory outside the synced folder> ...
+# -DGW_ALLOW_SYNCED_BUILD_DIR=ON builds there anyway.
+option(GW_ALLOW_SYNCED_BUILD_DIR
+       "Allow a build directory inside a cloud-synced folder" OFF)
+if(NOT GW_ALLOW_SYNCED_BUILD_DIR)
+    get_filename_component(_gw_binary_dir "${CMAKE_BINARY_DIR}" REALPATH)
+    if(_gw_binary_dir MATCHES
+       "/(My Drive|Google Drive|GoogleDrive[^/]*|OneDrive[^/]*|Dropbox[^/]*|iCloudDrive|iCloud Drive|Mobile Documents)(/|$)")
+        message(FATAL_ERROR
+            "The build directory is inside a cloud-synced folder:\n"
+            "  ${_gw_binary_dir}\n"
+            "The sync client uploads the object files and locks them while "
+            "the compiler is writing them. Use a build directory outside the "
+            "synced folder:\n"
+            "  cmake -S \"${CMAKE_SOURCE_DIR}\" -B <directory outside it> ...\n"
+            "(a CMakeUserPresets.json whose binaryDir points outside it does "
+            "the same for every preset), or pass "
+            "-DGW_ALLOW_SYNCED_BUILD_DIR=ON to build here anyway.")
+    endif()
+    unset(_gw_binary_dir)
+endif()
+
 project(Groundwave
     # 0.x = beta: the waveform and DSP are solid and tested, but the app
     # is young and the API/UX will still shift. Signal that openly.
@@ -125,6 +155,7 @@ add_library(gw_core STATIC
     src/fft_engine.cpp
     src/symbol_mapper.cpp
     src/ofdm.cpp
+    src/band_plan.cpp
     src/frame.cpp
     src/ldpc.cpp
     src/interleaver.cpp
@@ -138,6 +169,7 @@ add_library(gw_core STATIC
     src/papr_reducer.cpp
     src/hierarchical_mod.cpp
     src/pls.cpp
+    src/link_frame.cpp
     src/reed_solomon.cpp
     src/side_reconstructor.cpp
     src/simd_helpers.cpp
