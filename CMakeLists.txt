@@ -170,6 +170,9 @@ add_library(gw_core STATIC
     src/hierarchical_mod.cpp
     src/pls.cpp
     src/link_frame.cpp
+    src/carrier_tx.cpp
+    src/carrier_link.cpp
+    src/carrier_rx.cpp
     src/reed_solomon.cpp
     src/side_reconstructor.cpp
     src/simd_helpers.cpp

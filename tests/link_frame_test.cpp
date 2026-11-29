@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -89,7 +90,7 @@ constexpr double kLowRateGateFrac = 0.98;
 
 struct Pushed {
     std::vector<LinkPacket> pkts;
-    std::vector<size_t> end;   // cumulative stream bytes (headers included) after packet i
+    std::vector<size_t> end;   // cumulative stream bytes (headers and CRCs included) after packet i
     size_t total = 0;
 };
 
@@ -103,7 +104,7 @@ void fillQueue(Rng& rng, LinkPacketizer& pz, Pushed& p, size_t bytes,
         pk.data.resize(len);
         for (auto& b : pk.data) b = zeros ? 0 : static_cast<uint8_t>(rng.u32());
         pz.push(pk.stream, pk.data.data(), pk.data.size());
-        p.total += len + 2;
+        p.total += len + 2 + kLinkPacketCrcBytes;   // header, data, CRC-16
         p.pkts.push_back(std::move(pk));
         p.end.push_back(p.total);
     }
@@ -225,8 +226,8 @@ void testModeTable() {
     // Packet layer: a header never straddles containers.
     {
         LinkPacketizer pz;
-        std::vector<uint8_t> d1(7, 0xA1), d2(30, 0xB2), d3(5, 0xC3);
-        pz.push(1, d1.data(), d1.size());   // 9 bytes: leaves one byte in a 10-byte container
+        std::vector<uint8_t> d1(5, 0xA1), d2(30, 0xB2), d3(5, 0xC3);
+        pz.push(1, d1.data(), d1.size());   // 9 bytes on air (header, data, CRC-16): leaves one byte in a 10-byte container
         pz.push(2, d2.data(), d2.size());
         pz.push(7, d3.data(), d3.size());
         LinkDepacketizer dz;
@@ -524,10 +525,10 @@ double crossing(const std::vector<std::pair<double, double>>& pts, double level)
 }
 
 void sweep(uint8_t mi, double start_db, size_t cw_per_point, size_t cw_per_frame, uint8_t copies,
-           std::vector<std::pair<double, double>>& pts) {
+           std::vector<std::pair<double, double>>& pts, double span_db = 6.0) {
     pts.clear();
     int quiet = 0;
-    for (double snr = start_db; snr < start_db + 6.0; snr += 0.25) {
+    for (double snr = start_db; snr < start_db + span_db; snr += 0.25) {
         const AwgnResult r = runAwgn(mi, snr, cw_per_point, cw_per_frame, 0x5555u + static_cast<uint32_t>((snr + 20) * 100), copies);
         const double loss = 1.0 - static_cast<double>(r.ok) / static_cast<double>(r.cw);
         pts.emplace_back(snr, loss);
@@ -701,7 +702,7 @@ void testDispersal() {
         LinkPacketizer pz;
         std::vector<uint8_t> zeros(variant == 0 ? 1 : 100, 0);
         for (unsigned f = 0; f < 20; ++f) {
-            const size_t want = variant == 0 ? 1 : g.payload_bytes_per_frame / 102 + 2;
+            const size_t want = variant == 0 ? 1 : g.payload_bytes_per_frame / 104 + 2   /* 104 = on-air size of a 100-byte packet */;
             for (size_t i = 0; i < want; ++i) pz.push(0, zeros.data(), zeros.size());
             ComplexBuf cells;
             enc.encodeFrame(mi, static_cast<uint8_t>(f), pz, cells);
@@ -928,7 +929,186 @@ void testCounterRule() {
 
 } // anonymous
 
-int main() {
+// =========================================================================
+// 10. Packet CRC-16 and the 32-container splice (RB-07)
+// =========================================================================
+uint16_t refCrc16(const uint8_t* d, size_t len) {   // independent CRC-16/CCITT-FALSE
+    uint16_t c = 0xFFFF;
+    for (size_t i = 0; i < len; ++i) {
+        c = static_cast<uint16_t>(c ^ (d[i] << 8));
+        for (int b = 0; b < 8; ++b) c = static_cast<uint16_t>((c & 0x8000) ? (c << 1) ^ 0x1021 : (c << 1));
+    }
+    return c;
+}
+
+void testPacketCrc() {
+    std::printf("=== 10: packet CRC-16 and the 32-container splice ===\n");
+    {
+        const char* kat = "123456789";
+        check(refCrc16(reinterpret_cast<const uint8_t*>(kat), 9) == 0x29B1,
+              "reference CRC-16/CCITT-FALSE known answer 0x29B1");
+    }
+    // Wire format: header, data, CRC-16 big-endian over header and data.
+    {
+        LinkPacketizer pz;
+        const uint8_t d[9] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+        pz.push(5, d, 9);
+        check(pz.queuedBytes() == 9 + 2 + kLinkPacketCrcBytes, "queuedBytes counts header, data and CRC");
+        std::vector<uint8_t> c(20);
+        uint16_t ptr = 0;
+        const size_t taken = pz.fillContainer(c.data(), c.size(), ptr);
+        const uint16_t crc = refCrc16(c.data(), 2 + 9);
+        check(taken == 13 && ptr == 0 && c[0] == (5 << 5) && c[1] == (9 << 2) &&
+              c[11] == (crc >> 8) && c[12] == (crc & 0xFF) && c[13] == 0,
+              "packet on the wire: header, 9 data bytes, CRC-16, then padding");
+        LinkDepacketizer dz;
+        dz.onContainer(c.data(), c.size(), ptr, 0);
+        const auto got = drain(dz);
+        check(got.size() == 1 && got[0].stream == 5 && got[0].data.size() == 9 &&
+              dz.stats().packet_crc_failures == 0, "packet with a good CRC is delivered");
+        // The same container with a flipped data byte (container CRC not involved here).
+        std::vector<uint8_t> bad = c;
+        bad[6] ^= 0x10;
+        LinkDepacketizer dz2;
+        dz2.onContainer(bad.data(), bad.size(), ptr, 0);
+        check(drain(dz2).empty() && dz2.stats().packet_crc_failures == 1,
+              "a corrupted packet is dropped and counted");
+    }
+    // The splice. 20-byte containers, packets of 4 data bytes (8 on air): the
+    // layout repeats every two containers, so after an unreported loss of
+    // exactly 32 containers the sequence number matches and the tail of an old
+    // packet is completed with the wrong bytes.
+    {
+        const size_t D = 20, N = 40;
+        LinkPacketizer pz;
+        std::vector<LinkPacket> pushed;
+        for (unsigned i = 0; i < 4 * N; ++i) {
+            LinkPacket pk;
+            pk.stream = static_cast<uint8_t>(i % 8);
+            pk.data = {static_cast<uint8_t>(i), static_cast<uint8_t>(i * 7 + 1),
+                       static_cast<uint8_t>(i * 13 + 5), static_cast<uint8_t>(0xA0 ^ i)};
+            pz.push(pk.stream, pk.data.data(), pk.data.size());
+            pushed.push_back(pk);
+        }
+        LinkDepacketizer dz;
+        for (size_t c = 0; c < N; ++c) {
+            std::vector<uint8_t> buf(D);
+            uint16_t ptr = 0;
+            pz.fillContainer(buf.data(), buf.size(), ptr);
+            const bool gone = (c >= 1 && c <= 32);   // exactly 32 containers, not reported
+            if (!gone) dz.onContainer(buf.data(), buf.size(), ptr, static_cast<uint8_t>(c & 31));
+        }
+        const auto got = drain(dz);
+        std::vector<size_t> idx;
+        check(!got.empty() && matchInOrder(got, pushed, idx),
+              "after an unreported loss of 32 containers every delivered packet is an original");
+        check(dz.stats().packet_crc_failures >= 1,
+              "the spliced packet reached the CRC and was rejected");
+        check(dz.stats().seq_gaps == 0, "the sequence number did not see the loss (32 = 0 mod 32)");
+        std::printf("  %zu packets delivered, %llu CRC failures, %llu bad containers\n", got.size(),
+                    static_cast<unsigned long long>(dz.stats().packet_crc_failures),
+                    static_cast<unsigned long long>(dz.stats().bad_containers));
+    }
+}
+
+// =========================================================================
+// 11. Bit-permutation selector (LinkMode::bit_perm)
+// =========================================================================
+void testBitPerm() {
+    std::printf("=== 11: bit-permutation selector ===\n");
+    // The seven modes on which the BitInterleaver order measured better.
+    bool table_as_measured = true;
+    for (unsigned i = 0; i < kLinkModeCapacity; ++i) {
+        const bool old_order = (i == 26 || i == 29 || i == 38 || i == 39 ||
+                                i == 41 || i == 42 || i == 43);
+        if (const LinkMode* m = linkMode(static_cast<uint8_t>(i)))
+            table_as_measured = table_as_measured && m->bit_perm == (old_order ? 1 : 0);
+    }
+    check(table_as_measured,
+          "bit_perm is 1 on modes 26, 29, 38, 39, 41, 42, 43 and 0 on every other mode");
+    const uint8_t modes[2] = {static_cast<uint8_t>(findMode(Modulation::QAM16, FECRate::Rate_1_2, 1)),
+                              kLinkModeLowRateFrom};
+    for (uint8_t mi : modes) {
+        Rng rng(0x7001u + mi);
+        const size_t D = 71, S = symbolsFor(D, mi, 3);
+        const LinkFrameConfig cfg = makeCfg(D, S);
+        const LinkFrameGeometry g = linkFrameGeometry(cfg, mi);
+        std::vector<ComplexBuf> tx(2);
+        Pushed pushed;
+        LinkPacketizer base;
+        fillQueue(rng, base, pushed, 2 * g.payload_bytes_per_frame, 20, 200);
+        for (int sel = 0; sel < 2; ++sel) {
+            linkTestOverrideBitPerm(mi, sel);
+            LinkPacketizer pz = base;
+            LinkFrameEncoder enc(cfg);
+            check(enc.encodeFrame(mi, 4, pz, tx[static_cast<size_t>(sel)]), "encode");
+        }
+        check(tx[0] != tx[1], "selector 1 sends a different bit order than selector 0");
+        // arms: TX selector / RX selector = 0/0, 1/1, 1/0
+        const int txs[3] = {0, 1, 1}, rxs[3] = {0, 1, 0};
+        for (int arm = 0; arm < 3; ++arm) {
+            linkTestOverrideBitPerm(mi, rxs[arm]);
+            LinkFrameDecoder dec(cfg);
+            LinkDepacketizer dz;
+            const ComplexBuf& cells = tx[static_cast<size_t>(txs[arm])];
+            std::vector<float> nv(cells.size(), 0.01f);
+            const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, dz);
+            std::printf("  mode %u: tx selector %d, rx selector %d: %zu / %zu codewords\n", mi,
+                        txs[arm], rxs[arm], r.codewords_ok, r.codewords);
+            if (arm < 2) check(r.pls_ok && r.codewords_ok == r.codewords && r.codewords > 0,
+                               "round trip with matching selectors");
+            else         check(r.codewords_ok == 0, "mismatched selectors do not decode");
+        }
+        linkTestOverrideBitPerm(mi, -1);
+    }
+}
+
+// =========================================================================
+// Loss points of the modes that decide the PLS copy count
+//   link_frame_test --losspoints <file>
+// For each listed mode: Es/N0 at 1 % and 50 % codeword loss (RS and CRC
+// acceptance, 400 codewords a point, 0.25 dB steps, log-linear interpolation,
+// 8 PLS copies so that the PLS does not add to the loss). Written to <file>.
+// Mode numbers after the file name restrict the run to those modes.
+// =========================================================================
+int measureLossPoints(const char* out_path, const std::vector<unsigned>& only) {
+    struct Item { uint8_t mode; double start; };
+    const Item items[] = {
+        {0, -11.0}, {1, -8.0}, {2, -9.0}, {3, -6.0}, {4, -4.0}, {5, -3.0}, {6, -2.0}, {7, -1.0},
+        {8, -2.0}, {9, -1.0}, {10, 0.0}, {11, 1.0}, {12, 2.0},
+        {48, -8.0}, {49, -5.0}, {50, -7.0}, {51, -4.0},
+    };
+    FILE* f = std::fopen(out_path, "w");
+    if (!f) { std::fprintf(stderr, "cannot write %s\n", out_path); return 2; }
+    std::fprintf(f, "Es/N0 (dB) at 1 %% and 50 %% codeword loss, 400 codewords a point, 0.25 dB steps, 8 PLS copies\n"
+                    "mode  modulation rate repeat | 1 %% loss | 50 %% loss\n");
+    int bad = 0;
+    for (const Item& it : items) {
+        if (!only.empty() && std::find(only.begin(), only.end(), static_cast<unsigned>(it.mode)) == only.end()) continue;
+        const LinkMode* m = linkMode(it.mode);
+        if (!m) { ++bad; continue; }
+        std::vector<std::pair<double, double>> pts;
+        sweep(it.mode, it.start, 400, 10, 8, pts, 9.0);
+        const double l1 = crossing(pts, 0.01), l50 = crossing(pts, 0.5);
+        std::printf("  mode %u: 1 %% at %.2f dB, 50 %% at %.2f dB\n", static_cast<unsigned>(it.mode), l1, l50);
+        std::fflush(stdout);
+        std::fprintf(f, "%4u  mod %u rate %u repeat %u | %8.2f | %8.2f\n", static_cast<unsigned>(it.mode),
+                     static_cast<unsigned>(m->mod), static_cast<unsigned>(m->rate),
+                     static_cast<unsigned>(m->repeat), l1, l50);
+        if (std::isnan(l1) || std::isnan(l50)) ++bad;
+    }
+    std::fclose(f);
+    std::printf("loss points written to %s (%d not found)\n", out_path, bad);
+    return bad ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 3 && std::string(argv[1]) == "--losspoints") {
+        std::vector<unsigned> only;
+        for (int i = 3; i < argc; ++i) only.push_back(static_cast<unsigned>(std::atoi(argv[i])));
+        return measureLossPoints(argv[2], only);
+    }
+    if (argc != 1) { std::fprintf(stderr, "usage: link_frame_test [--losspoints <file> [mode ...]]\n"); return 2; }
     const auto t0 = std::chrono::steady_clock::now();
     testModeTable();
     testGeometry();
@@ -941,6 +1121,8 @@ int main() {
     testDispersal();
     testFallback();
     testCounterRule();
+    testPacketCrc();
+    testBitPerm();
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("link_frame_test: %s (%d failed checks, %.1f s)\n",
                 g_failures ? "FAILED" : "PASSED", g_failures, secs);

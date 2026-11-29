@@ -300,6 +300,20 @@ public:
     void setTxModcodOverride(Modulation mod, FECRate fec);
     void clearTxModcodOverride();
 
+    /// TEST SEAM. enableSimulatedTicks(), called before startup(), makes the
+    /// engine start without its tick timer and with a simulated pacing clock
+    /// (engineNow()). runSimulatedTicks(n) then runs `n` processing ticks
+    /// synchronously on the engine thread and returns when they are done;
+    /// each tick is a call of processTick(), the function the timer runs, and
+    /// advances the simulated clock by AudioEngineConfig::process_interval_ms,
+    /// so n ticks are n * process_interval_ms of simulated time whatever the
+    /// machine load. Returns false (and runs nothing) if the engine is not
+    /// running or enableSimulatedTicks() was not called. A rebuild
+    /// (onConfigChanged) does not restart the timer in this mode. Never
+    /// called outside tests; normal operation is unchanged.
+    void enableSimulatedTicks();
+    bool runSimulatedTicks(int n);
+
 public slots:
     /// Called when the user changes configuration in the GUI
     void onConfigChanged();
@@ -738,6 +752,16 @@ private:
     size_t   tx_ring_level_     = 0;
     std::chrono::steady_clock::time_point tx_last_drain_{};
     static constexpr double TX_STALL_SECONDS = 1.0;
+
+    // ---- Simulated clock (test seam runSimulatedTicks) ----
+    /// The loopback pacing clock: steady_clock::now(), or the simulated time
+    /// once runSimulatedTicks() has been called. Engine thread only.
+    std::chrono::steady_clock::time_point engineNow() const {
+        return sim_ticks_ ? sim_now_ : std::chrono::steady_clock::now();
+    }
+    std::atomic<bool> sim_requested_{false};   ///< enableSimulatedTicks() called
+    bool sim_ticks_ = false;                   ///< engine thread's copy, set at startup
+    std::chrono::steady_clock::time_point sim_now_{};
 
     // ---- Transmit pacing (device-clocked) ----
     std::chrono::steady_clock::time_point pace_last_{};

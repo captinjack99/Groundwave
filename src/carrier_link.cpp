@@ -1,0 +1,145 @@
+/**
+ * @file carrier_link.cpp
+ * @brief Configuration helpers and CarrierLink of carrier_link.hpp.
+ *        CarrierTx is in carrier_tx.cpp, CarrierRx in carrier_rx.cpp.
+ */
+#include "carrier_link.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace gw {
+
+namespace {
+
+// Longest frame makeCarrierLinkConfig will search for, in OFDM symbols.
+constexpr size_t kMaxSearchSymbols = 4096;
+
+}  // namespace
+
+size_t carrierPreambleSamples(const CarrierLinkConfig& cfg) {
+    return kCarrierShortReps * (static_cast<size_t>(cfg.ofdm.fft_size) / 4) +
+           2 * cfg.ofdm.symbolLength();
+}
+
+size_t carrierFrameSamples(const CarrierLinkConfig& cfg) {
+    return cfg.frame.symbols_per_frame * cfg.ofdm.symbolLength();
+}
+
+CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
+                                        uint8_t most_robust_mode,
+                                        double frame_target_s,
+                                        double preamble_interval_s) {
+    if (!linkMode(most_robust_mode))
+        throw std::invalid_argument("makeCarrierLinkConfig: mode " +
+                                    std::to_string(most_robust_mode) +
+                                    " is not defined in the link mode table.");
+    const SubcarrierAllocation alloc = computeAllocation(ofdm);  // throws on an invalid plan
+    if (alloc.dataCount() == 0)
+        throw std::invalid_argument("makeCarrierLinkConfig: the allocation has no data carriers.");
+
+    CarrierLinkConfig cfg;
+    cfg.ofdm = ofdm;
+    cfg.frame.data_cells_per_symbol = alloc.dataCount();
+    cfg.frame.pls_copies = linkPlsCopiesFor(most_robust_mode);
+
+    const double sym_s = ofdm.symbolDuration();
+    size_t s0 = 1;
+    if (frame_target_s > 0.0)
+        s0 = std::max<size_t>(1, static_cast<size_t>(std::ceil(frame_target_s / sym_s - 1e-9)));
+
+    std::string last_reason;
+    bool found = false;
+    for (size_t s = s0; s <= kMaxSearchSymbols; ++s) {
+        cfg.frame.symbols_per_frame = s;
+        const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, most_robust_mode);
+        if (g.ok && g.codewords >= 1) { found = true; break; }
+        last_reason = g.reason;
+    }
+    if (!found)
+        throw std::invalid_argument("makeCarrierLinkConfig: no frame of up to " +
+                                    std::to_string(kMaxSearchSymbols) +
+                                    " OFDM symbols holds a codeword of mode " +
+                                    std::to_string(most_robust_mode) + " (" + last_reason + ").");
+
+    cfg.preamble_every_frames = 0;
+    if (preamble_interval_s > 0.0) {
+        const double frame_s = static_cast<double>(cfg.frame.symbols_per_frame) * sym_s;
+        const double n = std::round(preamble_interval_s / frame_s);
+        cfg.preamble_every_frames = static_cast<uint32_t>(std::max(1.0, n));
+    }
+    // Start in the most robust mode when it is the plan's floor and the default
+    // start mode does not fit this frame.
+    if (!linkFrameGeometry(cfg.frame, cfg.tx_mode).ok) cfg.tx_mode = most_robust_mode;
+    return cfg;
+}
+
+std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
+    SubcarrierAllocation alloc;
+    try {
+        alloc = computeAllocation(cfg.ofdm);
+    } catch (const std::exception& e) {
+        return std::string("The subcarrier allocation is not valid (") + e.what() +
+               "): change the FFT size, the guard carriers, or the carrier runs.";
+    }
+    if (alloc.dataCount() == 0)
+        return "The allocation has no data carriers: widen the occupied band or reduce the pilot count.";
+    if (cfg.ofdm.fft_size < 8 || (cfg.ofdm.fft_size % 4) != 0)
+        return "The FFT size must be a multiple of 4 and at least 8 for the short training block.";
+    if (cfg.frame.data_cells_per_symbol != alloc.dataCount())
+        return "The frame is set up for " + std::to_string(cfg.frame.data_cells_per_symbol) +
+               " data cells per symbol but the allocation has " +
+               std::to_string(alloc.dataCount()) +
+               " data carriers: rebuild the frame configuration from the allocation.";
+    if (cfg.frame.symbols_per_frame == 0)
+        return "The frame has no OFDM symbols: set at least one symbol per frame.";
+    if (cfg.frame.pls_copies == 0)
+        return "The frame has no PLS copies: at least one is needed.";
+    if (!linkMode(cfg.tx_mode))
+        return "The transmit mode " + std::to_string(cfg.tx_mode) +
+               " is not defined in the link mode table: choose a mode from the table.";
+    const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, cfg.tx_mode);
+    if (!g.ok)
+        return "The frame is too short or too long for transmit mode " +
+               std::to_string(cfg.tx_mode) + " (" + g.reason +
+               "): lengthen the frame, use fewer PLS copies, or choose a more compact mode.";
+    return {};
+}
+
+double carrierNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode) {
+    const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, mode);
+    if (!g.ok) return 0.0;
+    const double sym_s   = cfg.ofdm.symbolDuration();
+    const double frame_s = static_cast<double>(cfg.frame.symbols_per_frame) * sym_s;
+    const double pre_s   = static_cast<double>(carrierPreambleSamples(cfg)) /
+                           static_cast<double>(cfg.ofdm.sample_rate);
+    // Air time between two preambles: the frames in between plus the preamble.
+    const double interval = cfg.preamble_every_frames > 0
+        ? static_cast<double>(cfg.preamble_every_frames) * frame_s + pre_s
+        : 0.0;
+    return linkNetBitrate(g, sym_s, carrierPreambleSamples(cfg), interval,
+                          static_cast<double>(cfg.ofdm.sample_rate));
+}
+
+// =========================================================================
+// CarrierLink
+// =========================================================================
+
+struct CarrierLink::Impl {
+    CarrierLinkConfig cfg;
+    CarrierTx         tx;
+    CarrierRx         rx;
+    explicit Impl(const CarrierLinkConfig& c) : cfg(c), tx(c), rx(c) {}
+};
+
+CarrierLink::CarrierLink(const CarrierLinkConfig& cfg) : impl_(std::make_unique<Impl>(cfg)) {}
+CarrierLink::~CarrierLink() = default;
+
+CarrierTx& CarrierLink::tx() { return impl_->tx; }
+CarrierRx& CarrierLink::rx() { return impl_->rx; }
+const CarrierTx& CarrierLink::tx() const { return impl_->tx; }
+const CarrierRx& CarrierLink::rx() const { return impl_->rx; }
+const CarrierLinkConfig& CarrierLink::config() const { return impl_->cfg; }
+
+} // namespace gw

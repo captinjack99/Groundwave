@@ -141,7 +141,10 @@ void AudioEngine::startup() {
         timer_ = new QTimer(this);
         timer_->setTimerType(Qt::PreciseTimer);
         connect(timer_, &QTimer::timeout, this, &AudioEngine::processTick);
-        timer_->start(static_cast<int>(ecfg_.process_interval_ms));
+        // Test seam (enableSimulatedTicks): no timer, the test drives the ticks.
+        sim_ticks_ = sim_requested_.load();
+        if (sim_ticks_) sim_now_ = std::chrono::steady_clock::now();
+        else timer_->start(static_cast<int>(ecfg_.process_interval_ms));
         running_.store(true);
         emit engineStarted();
     });
@@ -1209,7 +1212,8 @@ void AudioEngine::onConfigChanged() {
         if (timer_) timer_->stop();
         teardownDSP();
         initDSP();
-        if (timer_) timer_->start(static_cast<int>(ecfg_.process_interval_ms));
+        if (timer_ && !sim_ticks_)
+            timer_->start(static_cast<int>(ecfg_.process_interval_ms));
     }, Qt::QueuedConnection);
 }
 
@@ -1444,6 +1448,29 @@ void AudioEngine::setTxModcodOverride(Modulation mod, FECRate fec) {
 
 void AudioEngine::clearTxModcodOverride() {
     tx_modcod_override_.store(-1, std::memory_order_relaxed);
+}
+
+void AudioEngine::enableSimulatedTicks() {
+    sim_requested_.store(true);
+}
+
+bool AudioEngine::runSimulatedTicks(int n) {
+    // Test seam: see the header. Runs on the engine thread, in order with
+    // every queued setEngineConfig / onConfigChanged lambda.
+    if (!running_.load() || !sim_requested_.load()) return false;
+    bool ran = false;
+    QMetaObject::invokeMethod(this, [this, n, &ran]() {
+        if (!running_.load() || shutdown_requested_.load() || !sim_ticks_) return;
+        ran = true;
+        const auto step = std::chrono::duration_cast<
+            std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(
+                static_cast<double>(ecfg_.process_interval_ms)));
+        for (int i = 0; i < n; ++i) {
+            sim_now_ += step;
+            processTick();
+        }
+    }, Qt::BlockingQueuedConnection);
+    return ran;
 }
 
 std::vector<AudioEngine::TxFrameRecord> AudioEngine::txFrameLog() const {
@@ -1866,7 +1893,7 @@ void AudioEngine::processTX() {
     //     frame spends its length.
     // Audio sources are fed per EMITTED frame (pumpAudioSources), so they
     // run at exactly real time on that clock whatever the modcod is.
-    const auto t = std::chrono::steady_clock::now();
+    const auto t = engineNow();
     if (!pace_started_) {
         pace_started_ = true;
         pace_last_ = t;
@@ -2512,7 +2539,7 @@ void AudioEngine::feedIdleChannel() {
         rx_idle_started_ = false;
         return;
     }
-    const auto t = std::chrono::steady_clock::now();
+    const auto t = engineNow();
     if (!rx_idle_started_) {
         rx_idle_started_ = true;
         rx_idle_last_    = t;

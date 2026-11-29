@@ -1,0 +1,304 @@
+/**
+ * @file carrier_link.hpp
+ * @brief One carrier of air interface v2: packets to complex baseband and back.
+ *
+ * A carrier is one independent modem: its own OFDM numerology and run list,
+ * its own frames and its own packet streams. CarrierTx turns queued packets
+ * into complex-baseband samples at the carrier's OFDM rate; CarrierRx takes
+ * such samples, finds the preamble, cuts frames by counting symbols and
+ * returns packets. Neither knows about audio devices, mixers, resampling to a
+ * device rate, Opus or Qt: the engine and the command-line tools put those
+ * around it, and so send and receive exactly the same thing.
+ *
+ * On-air layout of one carrier:
+ *
+ *   [preamble] frame frame ... frame [preamble] frame ...
+ *
+ *   preamble  short_reps x N/4 samples of the short training block, then two
+ *             long Zadoff-Chu symbols (OFDMModulator::generatePreamble()).
+ *   frame     symbols_per_frame OFDM symbols whose data cells are one
+ *             link_frame.hpp frame (PLS, K codewords, filler).
+ *
+ * A preamble precedes the first frame, every frame that follows a transmit
+ * discontinuity, and every preamble_every_frames-th frame counted from the
+ * last preamble. Both ends derive preamble_every_frames from the same
+ * configuration, so the receiver knows where every preamble is by counting.
+ *
+ * Threading: none inside. Each object is used from one thread at a time.
+ */
+#pragma once
+
+#include "types.hpp"
+#include "ofdm.hpp"
+#include "link_frame.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace gw {
+
+// =========================================================================
+// Configuration
+// =========================================================================
+
+/** Repetitions of the N/4 short training period in every preamble. */
+inline constexpr size_t kCarrierShortReps = 10;
+
+struct CarrierLinkConfig {
+    /** Numerology and allocation. sample_rate is the carrier's OFDM rate.
+     *  `modulation` is not used: the frame's mode sets the constellation. */
+    OFDMParams ofdm;
+
+    /** Frame shape. data_cells_per_symbol must equal the data-carrier count
+     *  of `ofdm`'s allocation (validateCarrierLinkConfig checks it). */
+    LinkFrameConfig frame;
+
+    /** A preamble is sent before every this-many-th frame, counted from the
+     *  last preamble. 0 = only at the start and after a discontinuity. */
+    uint32_t preamble_every_frames = 0;
+
+    /** Mode the transmitter starts in (index into the link mode table). */
+    uint8_t tx_mode = 8;   // QPSK 1/2
+
+    // ---- receiver options (the engine's current defaults) ----
+    bool  use_mmse      = true;   ///< Wiener estimator with per-burst auto-select
+    bool  phase_tracker = true;
+    bool  fine_timing   = true;
+    bool  afc           = false;  ///< sample-rate tracking through the SFO resampler
+    bool  use_pwl_demap = true;
+};
+
+/** Fill `frame` and `preamble_every_frames` for a plan.
+ *
+ *  symbols_per_frame is the smallest count whose duration reaches
+ *  frame_target_s and that holds at least one codeword of `most_robust_mode`
+ *  with the PLS copies that mode needs (linkPlsCopiesFor). The preamble
+ *  cadence is preamble_interval_s over the frame duration, rounded to the
+ *  nearest whole frame and at least 1; an interval of 0 or less gives 0.
+ *  `ofdm` is copied into the result unchanged. tx_mode keeps its default
+ *  unless that mode does not fit the frame, in which case it is set to
+ *  `most_robust_mode`. */
+CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
+                                        uint8_t most_robust_mode,
+                                        double frame_target_s = 0.100,
+                                        double preamble_interval_s = 1.0);
+
+/** Empty when the configuration can run; otherwise one sentence a user can
+ *  act on (allocation invalid, data-cell count mismatch, a frame too short
+ *  for its PLS or for one codeword of tx_mode, an undefined mode). */
+std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg);
+
+/** Samples of one preamble for this configuration. */
+size_t carrierPreambleSamples(const CarrierLinkConfig& cfg);
+
+/** Samples of one frame without a preamble. */
+size_t carrierFrameSamples(const CarrierLinkConfig& cfg);
+
+/** Net payload rate in bit/s of `mode` on this configuration, preamble cost
+ *  included (linkNetBitrate with this configuration's numbers). The one
+ *  figure every readout shows. 0 when the mode does not fit. */
+double carrierNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode);
+
+// =========================================================================
+// Transmit
+// =========================================================================
+
+struct CarrierTxStats {
+    uint64_t frames         = 0;
+    uint64_t preambles      = 0;
+    uint64_t codewords      = 0;
+    uint64_t payload_bytes  = 0;  ///< bytes taken from the packet queue (headers included)
+    uint64_t padding_bytes  = 0;  ///< container bytes sent as padding
+};
+
+class CarrierTx {
+public:
+    /** Throws std::invalid_argument with validateCarrierLinkConfig()'s
+     *  sentence when the configuration cannot run. */
+    explicit CarrierTx(const CarrierLinkConfig& cfg);
+    ~CarrierTx();
+    CarrierTx(const CarrierTx&) = delete;
+    CarrierTx& operator=(const CarrierTx&) = delete;
+
+    /** Queue one packet for transmission. False (nothing queued) for a
+     *  stream above 6 (stream 7 is reserved for the service descriptor), an
+     *  empty packet, or one longer than kLinkMaxPacketBytes. */
+    bool push(uint8_t stream, const uint8_t* data, size_t len);
+
+    /** Bytes (with packet headers) waiting to be sent. */
+    size_t queuedBytes() const;
+
+    /** Payload bytes the next frame can carry in the current mode. */
+    size_t framePayloadBytes() const;
+
+    /** Mode for the frames that follow. False (mode unchanged) when the mode
+     *  is undefined or its geometry does not fit this frame. */
+    bool    setMode(uint8_t mode);
+    uint8_t mode() const;
+
+    /** The sample stream was interrupted (key-on, playback underrun, device
+     *  reopened): the next frame starts with a preamble and the preamble
+     *  cadence restarts from it. The frame counter and the container
+     *  sequence keep running. */
+    void markDiscontinuity();
+
+    /** Whether the next emitFrame() will carry a preamble, and how many
+     *  samples it will append. */
+    bool   nextFrameHasPreamble() const;
+    size_t nextFrameSamples() const;
+
+    /** Append one frame (with its preamble when due) to `out`. Packets come
+     *  from the queue; a queue that runs dry is padded. Returns the samples
+     *  appended. */
+    size_t emitFrame(ComplexBuf& out);
+
+    /** Forget queued packets and start over as after construction. */
+    void reset();
+
+    const CarrierLinkConfig&    config() const;
+    const SubcarrierAllocation& allocation() const;
+    const CarrierTxStats&       stats() const;
+    uint8_t                     frameCounter() const;  ///< counter of the next frame
+
+    /** Optional peak reduction, as OFDMModulator::setPAPRReducer. */
+    void setPAPRReducer(PAPRReducer* reducer);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// =========================================================================
+// Receive
+// =========================================================================
+
+enum class CarrierRxState : uint8_t {
+    Searching,   ///< no preamble found yet
+    Locked       ///< counting frames from a preamble
+};
+
+/** Why a lock ended. */
+enum class CarrierLockLoss : uint8_t {
+    None,
+    SignalGone,      ///< failed frames far below the power of accepted ones
+    NoFrames,        ///< no codeword accepted for the configured number of frames
+    SamplesLost,     ///< the caller reported a hole in the stream
+    Requested        ///< dropLock() or reset()
+};
+
+/** One received frame, in order. */
+struct CarrierRxFrame {
+    LinkFrameResult link;           ///< what the frame decoder made of it
+    bool     had_preamble = false;  ///< a preamble preceded this frame
+    float    power        = 0.f;    ///< mean |sample|^2 over the frame
+    float    snr_db       = 0.f;    ///< demodulator's estimate at this frame
+    float    evm_db       = 0.f;    ///< data cells against their decisions; NaN when not decoded
+    size_t   samples      = 0;      ///< samples consumed, preamble included
+};
+
+struct CarrierRxStats {
+    uint64_t acquisitions   = 0;
+    uint64_t locks_lost     = 0;
+    uint64_t signal_gone    = 0;   ///< locks lost as SignalGone
+    uint64_t frames         = 0;   ///< frames cut while locked
+    uint64_t frames_skipped = 0;   ///< frames reported to the decoder as skipped
+    uint64_t pls_failed     = 0;   ///< frames with no accepted PLS
+    uint64_t codewords      = 0;
+    uint64_t codewords_ok   = 0;
+    uint64_t samples_in     = 0;
+};
+
+class CarrierRx {
+public:
+    /** Throws std::invalid_argument as CarrierTx does. */
+    explicit CarrierRx(const CarrierLinkConfig& cfg);
+    ~CarrierRx();
+    CarrierRx(const CarrierRx&) = delete;
+    CarrierRx& operator=(const CarrierRx&) = delete;
+
+    /** Feed complex-baseband samples at the carrier's OFDM rate and process
+     *  everything that is complete: acquisition while searching, then whole
+     *  frames. At most `max_frames` frames are decoded per call (0 = no
+     *  limit); the rest stay buffered. Returns the frames decoded. */
+    size_t process(const ComplexSample* samples, size_t n, size_t max_frames = 0);
+
+    /** Next complete packet, oldest first. False when none is waiting. */
+    bool pop(LinkPacket& out);
+
+    /** Per-frame reports since the last call, oldest first. */
+    std::vector<CarrierRxFrame> takeFrames();
+
+    /** Samples were lost from the stream (capture overrun, a seek): every
+     *  symbol boundary after the hole is shifted. Drops the lock and searches
+     *  for the next preamble. The frames that pass until then are reported to
+     *  the frame decoder as skipped when lock returns. */
+    void notifySamplesLost();
+
+    /** Drop the lock and search again. */
+    void dropLock();
+
+    /** Back to the state after construction (buffers, counters, packets). */
+    void reset();
+
+    CarrierRxState  state() const;
+    CarrierLockLoss lastLockLoss() const;
+
+    /** Mode of the last frame that decoded at least one codeword; the mode a
+     *  frame with no PLS is decoded with. `valid` is false until a frame has
+     *  decoded. */
+    struct LastMode { bool valid = false; uint8_t mode = 0; };
+    LastMode lastMode() const;
+
+    /** Samples buffered and not yet consumed. */
+    size_t buffered() const;
+
+    // ---- readouts ----
+    const CarrierLinkConfig&    config() const;
+    const SubcarrierAllocation& allocation() const;
+    const CarrierRxStats&       stats() const;
+    const LinkDepacketizerStats& packetStats() const;
+    float snrDb() const;              ///< preamble estimate, as OFDMDemodulator::snrEstimate
+    float cfoHz() const;              ///< offset being corrected
+    float clockPpm() const;           ///< sample-rate offset estimate
+    float windowDelaySamples() const;
+    /** Channel estimate per FFT bin at the last preamble. */
+    const ComplexBuf& channelEstimate() const;
+    /** Equalized data cells of the last decoded frame's codewords (for a
+     *  constellation display); filler and PLS cells are left out. */
+    const ComplexBuf& lastCells() const;
+
+    /** Access for diagnostics and tests. Do not drive the demodulator
+     *  through it while process() is in use. */
+    const OFDMDemodulator& demodulator() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// =========================================================================
+// Both directions of one carrier
+// =========================================================================
+
+class CarrierLink {
+public:
+    explicit CarrierLink(const CarrierLinkConfig& cfg);
+    ~CarrierLink();
+    CarrierLink(const CarrierLink&) = delete;
+    CarrierLink& operator=(const CarrierLink&) = delete;
+
+    CarrierTx& tx();
+    CarrierRx& rx();
+    const CarrierTx& tx() const;
+    const CarrierRx& rx() const;
+    const CarrierLinkConfig& config() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace gw

@@ -86,6 +86,7 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
     if (!(spec.cfo_acquisition_range_hz >= 0.0) ||
         !std::isfinite(spec.cfo_acquisition_range_hz))
         return refused(plan, "The carrier-offset acquisition range must be 0 Hz or more.");
+    plan.cfo_acquisition_range_hz = spec.cfo_acquisition_range_hz;
     if (!std::isfinite(static_cast<double>(spec.pilot_boost_db)) ||
         spec.pilot_boost_db < 0.f || spec.pilot_boost_db > static_cast<float>(kMaxPilotBoostDb))
         return refused(plan, fmt("The pilot boost must be a finite number between 0 and "
@@ -393,17 +394,28 @@ std::string validateCarriers(const std::vector<CarrierPlan>& plans) {
     }
     // All plans now share a device rate and a route, so their occupied
     // edges are in the same frequency frame (device frequencies for real IF,
-    // offsets from the tuned center for an I/Q pair).
+    // offsets from the tuned center for an I/Q pair). Each carrier is
+    // searched for up to its acquisition range either side of where it is
+    // expected, so its band is widened by that range on both sides before
+    // the comparison.
     for (size_t i = 0; i < plans.size(); ++i) {
+        const double ri = plans[i].cfo_acquisition_range_hz;
+        const double lo_i = plans[i].occupied_low_hz - ri;
+        const double hi_i = plans[i].occupied_high_hz + ri;
         for (size_t j = i + 1; j < plans.size(); ++j) {
-            if (plans[i].occupied_low_hz < plans[j].occupied_high_hz &&
-                plans[j].occupied_low_hz < plans[i].occupied_high_hz)
-                return "Carriers " + std::to_string(i + 1) + " and " + std::to_string(j + 1) +
-                       " overlap in frequency (" + fmt("%.6g", plans[i].occupied_low_hz) +
-                       " to " + fmt("%.6g", plans[i].occupied_high_hz) + " Hz against " +
-                       fmt("%.6g", plans[j].occupied_low_hz) + " to " +
-                       fmt("%.6g", plans[j].occupied_high_hz) +
-                       " Hz); move one of them.";
+            const double rj = plans[j].cfo_acquisition_range_hz;
+            const double lo_j = plans[j].occupied_low_hz - rj;
+            const double hi_j = plans[j].occupied_high_hz + rj;
+            if (lo_i < hi_j && lo_j < hi_i) {
+                std::string msg = "Carriers " + std::to_string(i + 1) + " and " +
+                       std::to_string(j + 1) + " overlap in frequency (" +
+                       fmt("%.6g", lo_i) + " to " + fmt("%.6g", hi_i) + " Hz against " +
+                       fmt("%.6g", lo_j) + " to " + fmt("%.6g", hi_j) + " Hz";
+                if (ri > 0.0 || rj > 0.0)
+                    msg += ", each band widened by its carrier-offset acquisition range of " +
+                           fmt("%.6g", ri) + " and " + fmt("%.6g", rj) + " Hz";
+                return msg + "); move one of them or reduce the range.";
+            }
         }
     }
     return std::string();

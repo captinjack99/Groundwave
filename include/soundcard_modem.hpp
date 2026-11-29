@@ -231,9 +231,44 @@ ConverterFilterPlan planConverterFilters(const ModemConfig& cfg,
 // =========================================================================
 
 /**
+ * Synthetic FM stereo composite added to the real passband stream. Every level
+ * is a fraction of full scale (1.0 = a sample value of 1.0) and 0 leaves the
+ * component out. The levels are test parameters; they are not injection
+ * percentages of any regulation. The components, with the spectrum each one
+ * is built to occupy:
+ *   mono   : L+R audio, Gaussian noise band-limited to 50 Hz to 15 kHz
+ *            (Kaiser lowpass with its -6 dB point at 15 kHz, 2nd-order
+ *            Butterworth highpass at 50 Hz); level = RMS of the component.
+ *   pilot  : sine at 19 kHz; level = peak amplitude.
+ *   stereo : L-R audio (noise shaped like the mono component) times a
+ *            suppressed 38 kHz carrier locked to the pilot, so it occupies
+ *            23 to 53 kHz; level = RMS of the audio before the carrier.
+ *   rds    : RDS-like: random bits at 1187.5 bit/s, each sent as one period of
+ *            a sine (a smooth biphase symbol), on a 57 kHz carrier locked to
+ *            the pilot, about 2.4 kHz wide; level = peak amplitude of the
+ *            carrier envelope. It carries no RDS framing or coding.
+ * A component whose upper edge reaches half the sample rate is refused
+ * (std::invalid_argument), never aliased: pilot 19 kHz, mono 15 kHz, stereo
+ * 53 kHz, rds 59.4 kHz (57 kHz + 2.4 kHz).
+ */
+struct FmCompositeConfig {
+    double mono_level   = 0.0;
+    double pilot_level  = 0.0;
+    double stereo_level = 0.0;
+    double rds_level    = 0.0;
+
+    bool active() const {
+        return mono_level != 0.0 || pilot_level != 0.0 ||
+               stereo_level != 0.0 || rds_level != 0.0;
+    }
+};
+
+/**
  * What a link between two sound cards does to the real passband samples, for
  * the passband loopback (ModemConfig::loopback with complex_loopback off).
- * All three impairments are off at their defaults.
+ * Every impairment is off at its default. The stages run in this order on the
+ * interpolated stream: clock and delay, frequency shift, composite, rising
+ * noise, white noise.
  */
 struct LoopbackChannelConfig {
     /// Receiver clock error in parts per million of the transmitter's. The
@@ -258,8 +293,36 @@ struct LoopbackChannelConfig {
     /// Seed of the noise generator.
     uint32_t seed = 12345;
 
+    /// Sample rate in Hz of the stream the channel sees. Needed by the three
+    /// impairments below (they are defined in Hz) and refused when one is on
+    /// and this is not above 0. SoundcardModem::setLoopbackChannel fills it
+    /// from the transmit sample rate when it is 0.
+    double sample_rate_hz = 0.0;
+    /// Synthetic FM composite added to the signal; see FmCompositeConfig.
+    FmCompositeConfig composite;
+    /// Frequency shift in Hz of the whole real passband signal (an SSB
+    /// receiver's tuning error): a tone at f appears at f + freq_shift_hz.
+    /// Done as an analytic-signal shift with a 255-tap Hilbert FIR, so it adds
+    /// a fixed delay of 127 samples. The image (the tone at |f - shift|) is
+    /// not removed completely; the measured rejection is in the test and the
+    /// handoff. |shift| must be below sample_rate_hz / 2.
+    double freq_shift_hz = 0.0;
+    /// Noise whose power density rises 6 dB per octave (amplitude proportional
+    /// to frequency), the shape an FM discriminator gives. The level is the
+    /// one-sided amplitude density in full-scale units per square root of Hz at
+    /// fm_noise_ref_hz: the noise power in a band df around f is
+    /// fm_noise_density^2 * (f / fm_noise_ref_hz)^2 * df. Made by filtering
+    /// white noise with a 129-tap Kaiser-windowed FIR differentiator; the
+    /// slope achieved is measured in frontend_test. 0 = off.
+    double fm_noise_density = 0.0;
+    /// Reference frequency in Hz for fm_noise_density, above 0 and below half
+    /// the sample rate when the noise is on.
+    double fm_noise_ref_hz = 0.0;
+
     bool active() const {
-        return clock_ppm != 0.0 || delay_samples != 0.0 || snr_db > -100.0;
+        return clock_ppm != 0.0 || delay_samples != 0.0 || snr_db > -100.0 ||
+               composite.active() || freq_shift_hz != 0.0 ||
+               fm_noise_density != 0.0;
     }
 };
 
@@ -281,6 +344,9 @@ struct LoopbackChannelConfig {
 class LoopbackChannel {
 public:
     explicit LoopbackChannel(const LoopbackChannelConfig& cfg);
+    ~LoopbackChannel();
+    LoopbackChannel(LoopbackChannel&&) noexcept;
+    LoopbackChannel& operator=(LoopbackChannel&&) noexcept;
 
     /** Process `count` input samples and append the output samples that are
      *  now computable to `out` (cleared first). */
@@ -307,6 +373,8 @@ private:
     double                sig_energy_ = 0.0;   ///< sum of squares, nonzero samples
     uint64_t              sig_count_  = 0;
     std::mt19937          rng_;
+    struct Impairments;                       ///< shift, composite, rising noise
+    std::unique_ptr<Impairments> imp_;        ///< null when none is on
 };
 
 // =========================================================================

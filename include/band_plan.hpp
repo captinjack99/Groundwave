@@ -94,6 +94,12 @@ struct CarrierPlan {
     double occupied_low_hz  = 0.0;
     double occupied_high_hz = 0.0;
 
+    /** The carrier-offset acquisition range the plan was derived for,
+     *  copied from CarrierSpec::cfo_acquisition_range_hz. validateCarriers()
+     *  widens the occupied edges by it, because a carrier is searched for
+     *  that far either side of where it is expected. */
+    double cfo_acquisition_range_hz = 0.0;
+
     /** Active carriers whose signed index is a multiple of 4 (the comb the
      *  short training block uses). */
     size_t comb_tones = 0;
@@ -105,8 +111,9 @@ struct CarrierPlan {
 CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec);
 
 /** Check a set of carriers that share one device. Returns an empty string when
- *  fine, otherwise the reason: a plan that is not ok, or two RealIF carriers
- *  whose occupied bands overlap. */
+ *  fine, otherwise the reason: a plan that is not ok, plans that differ in
+ *  device rate or route, or two carriers whose occupied bands, each widened
+ *  by its own acquisition range on both sides, overlap. */
 std::string validateCarriers(const std::vector<CarrierPlan>& plans);
 
 } // namespace gw

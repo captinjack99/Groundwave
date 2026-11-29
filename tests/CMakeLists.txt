@@ -349,3 +349,15 @@ if(TEST exit_chart_selftest)
     set_tests_properties(exit_chart_selftest PROPERTIES
                          TIMEOUT ${GW_TEST_TIMEOUT_LONG})
 endif()
+
+# CarrierTx and the carrier_link.hpp configuration helpers.
+add_executable(carrier_tx_test carrier_tx_test.cpp)
+target_link_libraries(carrier_tx_test gw_core)
+add_test(NAME carrier_tx_test COMMAND carrier_tx_test)
+
+# CarrierRx behind CarrierTx: loopback, impairments, chunking, lock loss and
+# recovery, noise, mode changes.
+add_executable(carrier_link_test carrier_link_test.cpp)
+target_link_libraries(carrier_link_test gw_core)
+add_test(NAME carrier_link_test COMMAND carrier_link_test)
+set_tests_properties(carrier_link_test PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})

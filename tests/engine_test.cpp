@@ -51,6 +51,7 @@
 #include "sync_fsm.hpp"
 
 #include <QCoreApplication>
+#include <QEventLoop>
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -63,6 +64,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace gw;
@@ -105,6 +107,60 @@ struct Run {
     std::vector<std::string> notices;
 };
 
+// ---- Simulated time ------------------------------------------------------
+// Every run below advances the engine with AudioEngine::runSimulatedTicks (a
+// test seam): the timer is off, each tick is one call of processTick(), and
+// the loopback's virtual transmit clock advances by exactly the tick
+// interval. "3.0 s" in this file therefore means 3.0 s of simulated time on
+// any machine, however busy; the frame counts of a window do not depend on
+// the CPU. Only the wait for the engine thread to come up uses the wall
+// clock, and that waits for a condition with a generous timeout.
+
+struct SimEvent {
+    double t;                           // simulated seconds from the start
+    std::function<void(double)> fn;     // called with t
+};
+
+// Starts `eng` in simulated-time mode and waits (up to 60 s of wall time,
+// for the condition "running") until its thread is up.
+bool startSimulated(AudioEngine& eng) {
+    eng.enableSimulatedTicks();
+    eng.startup();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!eng.isRunning() && std::chrono::steady_clock::now() < deadline) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    check(eng.isRunning(), "the engine thread started");
+    return eng.isRunning();
+}
+
+// Runs `seconds` of simulated time, calling each event at its time, in time
+// order (equal times in the order given). False if the engine would not run.
+bool driveSim(AudioEngine& eng, double seconds, std::vector<SimEvent> events) {
+    const double interval_ms = static_cast<double>(eng.engineConfig().process_interval_ms);
+    auto ticksAt = [&](double s) {
+        return static_cast<long long>(std::llround(s * 1000.0 / interval_ms));
+    };
+    std::stable_sort(events.begin(), events.end(),
+                     [](const SimEvent& a, const SimEvent& b) { return a.t < b.t; });
+    long long now = 0;
+    auto advanceTo = [&](long long target) {
+        if (target <= now) return true;
+        if (!eng.runSimulatedTicks(static_cast<int>(target - now))) {
+            check(false, "the engine ran its simulated ticks");
+            return false;
+        }
+        now = target;
+        return true;
+    };
+    for (const SimEvent& ev : events) {
+        if (!advanceTo(ticksAt(ev.t))) return false;
+        ev.fn(ev.t);
+    }
+    return advanceTo(ticksAt(seconds));
+}
+
 Run runEngine(QCoreApplication& app,
               const std::function<void(AppState&, AudioEngineConfig&)>& setup,
               double seconds, const std::vector<Step>& steps,
@@ -122,17 +178,15 @@ Run runEngine(QCoreApplication& app,
     QObject::connect(&eng, &AudioEngine::engineError, &app,
                      [&r](const QString& m) { r.notices.push_back(m.toStdString()); });
     eng.setEngineConfig(ec);
-    eng.startup();
-    for (const Step& step : steps) {
-        QTimer::singleShot(static_cast<int>(step.seconds * 1000.0), &app,
-                           [&r, &eng, &st, &step]() {
-                               r.before_step.push_back(snapshot(st));
-                               step.act(eng, st);
-                           });
+    if (startSimulated(eng)) {
+        std::vector<SimEvent> events;
+        for (const Step& step : steps)
+            events.push_back({step.seconds, [&r, &eng, &st, &step](double) {
+                                  r.before_step.push_back(snapshot(st));
+                                  step.act(eng, st);
+                              }});
+        driveSim(eng, seconds, events);
     }
-    QTimer::singleShot(static_cast<int>(seconds * 1000.0), &app,
-                       &QCoreApplication::quit);
-    app.exec();
     r.end = snapshot(st);
     if (at_end) at_end(eng);
     eng.shutdown();
@@ -151,12 +205,12 @@ std::string counts(const ModemStats& s) {
     return b;
 }
 
-// Frames each window must deliver. The loopback runs in real time: at the
-// default configuration a QPSK 1/2 frame is 108.5 ms on air, about 9 frames
-// a second, and every window below is at least 2.5 s long (the first one
-// includes start-up and acquisition). The floor is a fraction of that so a
-// loaded CI machine or an unoptimised build that falls behind real time
-// still passes, while a link that stopped decoding cannot.
+// Frames each window must deliver. Windows are simulated time (see driveSim):
+// at the default configuration a QPSK 1/2 frame is 108.5 ms on air, about 9
+// frames a second, and every window below is at least 2.5 s long (the first
+// one includes start-up and acquisition). The floor is a fraction of that, so
+// a link that stopped decoding cannot pass. It no longer has to leave room
+// for a machine that falls behind real time: the counts do not depend on load.
 constexpr unsigned long long kMinFramesPerWindow = 5;
 
 void testSteady(QCoreApplication& app) {
@@ -528,39 +582,32 @@ LinkResult runLink(QCoreApplication& app,
                      [&r](const QString& m) { r.notices.push_back(m.toStdString()); });
     eng.setEngineConfig(ec);
 
-    const auto t0 = std::chrono::steady_clock::now();
-    auto elapsed = [&t0]() {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    };
     unsigned long long ok_lock = 0, bad_lock = 0;
     uint64_t acq_lock = 0;
     bool locked = false;
     struct Sample { double t, snr, clk, cfo; };
     std::vector<Sample> samples;
-    QTimer poll;
-    poll.setInterval(50);
-    QObject::connect(&poll, &QTimer::timeout, &app, [&]() {
+    // Sampled every 50 ms of simulated time; r.t_lock is simulated seconds.
+    auto poll = [&](double t) {
         const Snapshot s = snapshot(st);
         if (!locked && s.stats.sync_state >= SyncState::Locked) {
             locked   = true;
-            r.t_lock = elapsed();
+            r.t_lock = t;
             ok_lock  = s.stats.frames_ok;
             bad_lock = s.stats.frames_bad;
             acq_lock = eng.acquisitionCount();
         }
-        samples.push_back({elapsed(), static_cast<double>(s.stats.snr_db),
+        samples.push_back({t, static_cast<double>(s.stats.snr_db),
                            static_cast<double>(s.stats.clock_ppm),
                            static_cast<double>(s.stats.cfo_total_hz)});
-    });
-    eng.startup();
-    poll.start();
-    for (const Step& step : steps) {
-        QTimer::singleShot(static_cast<int>(step.seconds * 1000.0), &app,
-                           [&eng, &st, &step]() { step.act(eng, st); });
+    };
+    if (startSimulated(eng)) {
+        std::vector<SimEvent> events;
+        for (double t = 0.05; t <= seconds + 1e-9; t += 0.05) events.push_back({t, poll});
+        for (const Step& step : steps)
+            events.push_back({step.seconds, [&eng, &st, &step](double) { step.act(eng, st); }});
+        driveSim(eng, seconds, events);
     }
-    QTimer::singleShot(static_cast<int>(seconds * 1000.0), &app, &QCoreApplication::quit);
-    app.exec();
-    poll.stop();
     const Snapshot end = snapshot(st);
     r.acq_total   = eng.acquisitionCount();
     r.reacq       = locked ? r.acq_total - acq_lock : 0;

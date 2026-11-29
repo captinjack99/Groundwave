@@ -95,9 +95,9 @@ void encodePLS(const PLSBlock& pls, std::vector<uint8_t>& bits_out);
  *  @return true if CRC valid (dual-copy agreement checked) */
 bool decodePLS(const std::vector<uint8_t>& bits_in, PLSBlock& pls);
 
-/** CRC-8 for PLS (polynomial 0x07, init 0xFF). The second argument is a
- *  count of whole BYTES of `data`, whatever its name says. */
-uint8_t plsCRC8(const uint8_t* data, size_t bits);
+/** CRC-8 for PLS (polynomial 0x07, init 0xFF). `bytes` is the number of
+ *  bytes of `data` covered (not bits). */
+uint8_t plsCRC8(const uint8_t* data, size_t bytes);
 
 // =========================================================================
 // Coded PLS (first-order Reed-Muller FEC + soft-combining)

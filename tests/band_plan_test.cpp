@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -420,6 +421,45 @@ int main() {
         CarrierPlan bad = derivePlan(192000, makeSpec(500, 500, 93.75, 0.0025));
         check(!validateCarriers({pa, bad}).empty(), "a plan that is not ok is refused");
 
+        // Acquisition range: a and b are disjoint (70703 and 75953 Hz edges)
+        // until each is widened by its own range.
+        check(pa.cfo_acquisition_range_hz == 0.0, "plan stores range 0 by default");
+        {
+            CarrierSpec ra = a;
+            ra.cfo_acquisition_range_hz = 500.0;
+            check(derivePlan(192000, ra).cfo_acquisition_range_hz == 500.0,
+                  "derivePlan copies the acquisition range");
+            CarrierPlan wa = pa, wb = pb;
+            check(validateCarriers({wa, wb}).empty(), "range 0 pair passes");
+            wa.cfo_acquisition_range_hz = 1000.0;
+            wb.cfo_acquisition_range_hz = 1000.0;
+            check(validateCarriers({wa, wb}).empty(), "range 1000 each: still disjoint");
+            wa.cfo_acquisition_range_hz = 3000.0;
+            wb.cfo_acquisition_range_hz = 3000.0;
+            const std::string r = validateCarriers({wa, wb});
+            std::printf("  validate range overlap: %s\n", r.c_str());
+            check(r.find("overlap") != std::string::npos, "range 3000 each: refused");
+            check(r.find("acquisition range of 3000 and 3000 Hz") != std::string::npos,
+                  "refusal names the ranges");
+            wa.cfo_acquisition_range_hz = 6000.0;
+            wb.cfo_acquisition_range_hz = 0.0;
+            check(!validateCarriers({wa, wb}).empty(), "range on one carrier only: refused");
+            wa.cfo_acquisition_range_hz = 0.0;
+            check(validateCarriers({wa, wb}).empty(), "same pair at range 0 passes");
+        }
+        {
+            // I/Q carriers get the same widening.
+            CarrierPlan q1 = derivePlan(48000, makeSpec(-9000, -3000, 93.75, 0.001,
+                                                        CarrierRoute::IQPair));
+            CarrierPlan q2 = derivePlan(48000, makeSpec(3000, 9000, 93.75, 0.001,
+                                                        CarrierRoute::IQPair));
+            check(q1.ok && q2.ok && validateCarriers({q1, q2}).empty(), "I/Q pair passes");
+            q1.cfo_acquisition_range_hz = 3500.0;
+            q2.cfo_acquisition_range_hz = 3500.0;
+            check(validateCarriers({q1, q2}).find("acquisition range") != std::string::npos,
+                  "I/Q pair refused with ranges");
+        }
+
         // RA-06: I/Q carriers, device rates, routes.
         const CarrierSpec i1 = makeSpec(-9000, -3000, 93.75, 0.001, CarrierRoute::IQPair);
         const CarrierSpec i2 = makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair);
@@ -444,6 +484,84 @@ int main() {
         const std::string route = validateCarriers({p1, pr2});
         std::printf("  validate routes: %s\n", route.c_str());
         check(route.find("different routes") != std::string::npos, "mixed routes refused");
+    }
+
+    // ---- 8. occupiedBandEdgesHz -----------------------------------------
+    {
+        // Guard-derived defaults: edge to edge is occupiedBandwidthHz() plus
+        // one spacing when the DC null is on.
+        for (int fft : {64, 256, 1024}) {
+            for (bool dc : {true, false}) {
+                OFDMParams o;
+                o.fft_size = static_cast<uint16_t>(fft);
+                o.dc_null = dc;
+                const BandEdges e = occupiedBandEdgesHz(o);
+                const double sp = o.subcarrierSpacing();
+                const double want = o.occupiedBandwidthHz() + (dc ? sp : 0.0);
+                check(std::fabs((e.high_hz - e.low_hz) - want) < 1e-6,
+                      "guard-derived edges span occupiedBandwidthHz (+ one spacing with a DC null)",
+                      (e.high_hz - e.low_hz) - want);
+                check(e.low_hz < 0.0 && e.high_hz > 0.0, "guard-derived band straddles center");
+            }
+        }
+        {   // explicit guards, asymmetric
+            OFDMParams o;
+            o.fft_size = 256;
+            o.guard_left = 20;
+            o.guard_right = 50;
+            o.dc_null = true;
+            const BandEdges e = occupiedBandEdgesHz(o);
+            const double sp = o.subcarrierSpacing();
+            check(std::fabs(e.low_hz - (20 - 128 - 0.5) * sp) < 1e-9, "asymmetric guard low edge");
+            check(std::fabs(e.high_hz - (128 - 50 - 1 + 0.5) * sp) < 1e-9,
+                  "asymmetric guard high edge");
+        }
+        {   // explicit one-sided run, positive indices only
+            OFDMParams o;
+            o.fft_size = 256;
+            o.sample_rate = 48000;
+            o.explicit_runs = {CarrierRun{0, 40, 10, 0, 0}};
+            const BandEdges e = occupiedBandEdgesHz(o);
+            const double sp = 48000.0 / 256.0;
+            check(std::fabs(e.low_hz - 9.5 * sp) < 1e-9, "one-sided run low edge", e.low_hz);
+            check(std::fabs(e.high_hz - 49.5 * sp) < 1e-9, "one-sided run high edge", e.high_hz);
+            const CarrierIndexSpan s = occupiedIndexSpan(o);
+            check(s.low_index == 10 && s.high_index == 49, "one-sided index span");
+        }
+        {   // notched two-run plan: the gap lies inside the edges
+            CarrierSpec s;
+            s.segments = {{61500, 72500}, {84500, 95500}};
+            s.subcarrier_spacing_hz = 93.75;
+            s.cp_duration_s = 0.0025;
+            const CarrierPlan p = derivePlan(192000, s);
+            check(p.ok, "notched plan ok");
+            const BandEdges e = occupiedBandEdgesHz(p.ofdm);
+            const double sp = p.spacing_hz;
+            check(std::fabs(e.low_hz - (-180 - 0.5) * sp) < 1e-9, "notched low edge", e.low_hz);
+            check(std::fabs(e.high_hz - (65 + 116 - 1 + 0.5) * sp) < 1e-9,
+                  "notched high edge", e.high_hz);
+            check(std::fabs((p.center_hz + e.low_hz) - p.occupied_low_hz) < 1e-6 &&
+                  std::fabs((p.center_hz + e.high_hz) - p.occupied_high_hz) < 1e-6,
+                  "notched edges agree with the plan's occupied band");
+        }
+        {   // a run through index 0 (split by activeCarrierRuns)
+            OFDMParams o;
+            o.fft_size = 128;
+            o.sample_rate = 12000;
+            o.explicit_runs = {CarrierRun{0, 79, -39, 0, 0}};
+            const BandEdges e = occupiedBandEdgesHz(o);
+            const double sp = 12000.0 / 128.0;
+            check(std::fabs(e.low_hz - (-39.5) * sp) < 1e-9, "through-zero low edge", e.low_hz);
+            check(std::fabs(e.high_hz - 39.5 * sp) < 1e-9, "through-zero high edge", e.high_hz);
+        }
+        {   // no active carrier: loud
+            OFDMParams o;
+            o.fft_size = 256;
+            o.explicit_runs = {CarrierRun{0, 0, 5, 0, 0}};
+            bool threw = false;
+            try { (void)occupiedBandEdgesHz(o); } catch (const std::invalid_argument&) { threw = true; }
+            check(threw, "no active carrier throws");
+        }
     }
 
     if (g_fail) {

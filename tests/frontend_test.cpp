@@ -41,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -645,6 +646,349 @@ void testConverterFilterPlan() {
           !cplx.active, msg);
 }
 
+// ---------------------------------------------------------------------------
+// 6. LoopbackChannel impairments: FM composite, frequency shift, rising noise
+// ---------------------------------------------------------------------------
+
+// Run `in` through `ch` in irregular blocks; the output is concatenated.
+std::vector<float> runChannel(LoopbackChannel& ch, const std::vector<float>& in) {
+    static const size_t blocks[] = {4800, 997, 1, 480, 3333, 12000};
+    std::vector<float> out, tmp;
+    size_t pos = 0, b = 0;
+    while (pos < in.size()) {
+        const size_t n = std::min(blocks[b++ % 6], in.size() - pos);
+        ch.process(in.data() + pos, n, tmp);
+        out.insert(out.end(), tmp.begin(), tmp.end());
+        pos += n;
+    }
+    return out;
+}
+
+// Amplitude of the component at `f` Hz (single-bin DFT over x[from, to)).
+double toneAmp(const std::vector<float>& x, size_t from, size_t to,
+               double f, double fs) {
+    const double w = 2.0 * 3.14159265358979323846 * f / fs;
+    double re = 0.0, im = 0.0;
+    for (size_t i = from; i < to; ++i) {
+        re += x[i] * std::cos(w * static_cast<double>(i));
+        im -= x[i] * std::sin(w * static_cast<double>(i));
+    }
+    return 2.0 * std::sqrt(re * re + im * im) / static_cast<double>(to - from);
+}
+
+// Welch power spectrum: Hann window, 50 % overlap, radix-2 FFT of size n.
+// Returns the one-sided density in power per Hz (a unit sine of amplitude A
+// has total power A^2 / 2).
+std::vector<double> welchPsd(const std::vector<float>& x, size_t from,
+                             size_t n, double fs) {
+    const double pi = 3.14159265358979323846;
+    std::vector<double> win(n), psd(n / 2 + 1, 0.0);
+    double wpow = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        win[i] = 0.5 - 0.5 * std::cos(2.0 * pi * static_cast<double>(i) / static_cast<double>(n));
+        wpow += win[i] * win[i];
+    }
+    size_t segs = 0;
+    std::vector<std::complex<double>> a(n);
+    for (size_t s = from; s + n <= x.size(); s += n / 2) {
+        for (size_t i = 0; i < n; ++i) a[i] = x[s + i] * win[i];
+        for (size_t i = 1, j = 0; i < n; ++i) {            // bit reversal
+            size_t bit = n >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) std::swap(a[i], a[j]);
+        }
+        for (size_t len = 2; len <= n; len <<= 1) {
+            const std::complex<double> wl = std::polar(1.0, -2.0 * pi / static_cast<double>(len));
+            for (size_t i = 0; i < n; i += len) {
+                std::complex<double> w(1.0, 0.0);
+                for (size_t k = 0; k < len / 2; ++k) {
+                    const std::complex<double> u = a[i + k], v = a[i + k + len / 2] * w;
+                    a[i + k] = u + v; a[i + k + len / 2] = u - v; w *= wl;
+                }
+            }
+        }
+        for (size_t k = 0; k <= n / 2; ++k) psd[k] += std::norm(a[k]);
+        ++segs;
+    }
+    for (size_t k = 0; k <= n / 2; ++k) {
+        psd[k] *= (k == 0 || k == n / 2 ? 1.0 : 2.0) / (fs * wpow * static_cast<double>(segs));
+    }
+    return psd;
+}
+
+double bandPower(const std::vector<double>& psd, size_t n, double fs,
+                 double lo, double hi) {
+    const double df = fs / static_cast<double>(n);
+    double p = 0.0;
+    for (size_t k = 0; k < psd.size(); ++k) {
+        const double f = static_cast<double>(k) * df;
+        if (f >= lo && f < hi) p += psd[k] * df;
+    }
+    return p;
+}
+
+bool channelThrows(const LoopbackChannelConfig& c) {
+    try { LoopbackChannel ch(c); } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
+void testChannelImpairments() {
+    std::printf("\n=== 6. LoopbackChannel: composite, frequency shift, rising noise ===\n");
+    char msg[256];
+    const double fs = 192000.0;
+    const double pi = 3.14159265358979323846;
+
+    // 6a. Off = identical. Delay, ppm and noise as in the engine tests; the
+    // only difference is that the sample rate is set and the new fields are
+    // written out at their zero values. imp_ must not be built.
+    {
+        std::vector<float> in(48000);
+        for (size_t i = 0; i < in.size(); ++i)
+            in[i] = static_cast<float>(0.5 * std::sin(2.0 * pi * 12000.0 * static_cast<double>(i) / 48000.0));
+        LoopbackChannelConfig a; a.clock_ppm = 30.0; a.delay_samples = 0.5; a.snr_db = 30.0;
+        LoopbackChannelConfig b = a;
+        b.sample_rate_hz = 48000.0;
+        b.composite = FmCompositeConfig{};
+        b.freq_shift_hz = 0.0; b.fm_noise_density = 0.0; b.fm_noise_ref_hz = 0.0;
+        LoopbackChannel ca(a), cb(b);
+        const std::vector<float> oa = runChannel(ca, in), ob = runChannel(cb, in);
+        const bool same = oa.size() == ob.size() &&
+                          std::memcmp(oa.data(), ob.data(), oa.size() * sizeof(float)) == 0;
+        CHECK(same && LoopbackChannelConfig{}.active() == false,
+              "6a all three new impairments off: output bit-identical, config inactive");
+        // Only the new fields differ between a and b, and b.sample_rate_hz
+        // alone does not make a configuration active.
+        LoopbackChannelConfig only_rate; only_rate.sample_rate_hz = 48000.0;
+        CHECK(!only_rate.active(), "6a a sample rate alone is not an impairment");
+    }
+
+    // 6b. Composite levels and where they sit.
+    {
+        const size_t N = 192000;
+        const std::vector<float> zeros(N, 0.f);
+        const size_t skip = 4000;   // filter start-up
+        {   // pilot alone
+            LoopbackChannelConfig c; c.sample_rate_hz = fs; c.composite.pilot_level = 0.1;
+            LoopbackChannel ch(c);
+            const std::vector<float> o = runChannel(ch, zeros);
+            const double a = toneAmp(o, skip, o.size(), 19000.0, fs);
+            std::snprintf(msg, sizeof msg, "6b pilot alone: 19 kHz amplitude %.5f for 0.1 set", a);
+            CHECK(std::fabs(a - 0.1) < 0.001, msg);
+        }
+        {   // all four on, pilot measured among the others
+            LoopbackChannelConfig c; c.sample_rate_hz = fs;
+            c.composite.mono_level = 0.2; c.composite.pilot_level = 0.09;
+            c.composite.stereo_level = 0.2; c.composite.rds_level = 0.05;
+            LoopbackChannel ch(c);
+            const std::vector<float> o = runChannel(ch, zeros);
+            const double a = toneAmp(o, skip, o.size(), 19000.0, fs);
+            std::snprintf(msg, sizeof msg,
+                          "6b pilot with mono, stereo and rds on: %.5f for 0.09 set", a);
+            CHECK(std::fabs(a - 0.09) < 0.0045, msg);
+
+            const size_t n = 1 << 14;
+            const std::vector<double> psd = welchPsd(o, skip, n, fs);
+            const double tot = bandPower(psd, n, fs, 0.0, fs / 2.0);
+            const double in_bands = bandPower(psd, n, fs, 0.0, 17000.0) +
+                                    bandPower(psd, n, fs, 18900.0, 19100.0) +
+                                    bandPower(psd, n, fs, 22000.0, 54000.0) +
+                                    bandPower(psd, n, fs, 54500.0, 59400.0);
+            std::snprintf(msg, sizeof msg,
+                          "6b composite power within 0-17, 19, 22-54 and 54.5-59.4 kHz: %.4f of total",
+                          in_bands / tot);
+            CHECK(in_bands / tot > 0.99, msg);
+            const double above = bandPower(psd, n, fs, 60000.0, fs / 2.0);
+            std::snprintf(msg, sizeof msg, "6b power above 60 kHz: %.2e of total", above / tot);
+            CHECK(above / tot < 1e-3, msg);
+        }
+        {   // each noise component alone: RMS and band
+            LoopbackChannelConfig c; c.sample_rate_hz = fs; c.composite.mono_level = 0.1;
+            LoopbackChannel ch(c);
+            const std::vector<float> o = runChannel(ch, zeros);
+            double e = 0.0;
+            for (size_t i = skip; i < o.size(); ++i) e += o[i] * o[i];
+            const double rms = std::sqrt(e / static_cast<double>(o.size() - skip));
+            const size_t n = 1 << 14;
+            const std::vector<double> psd = welchPsd(o, skip, n, fs);
+            const double tot = bandPower(psd, n, fs, 0.0, fs / 2.0);
+            const double lo = bandPower(psd, n, fs, 0.0, 50.0) / tot;
+            const double hi = bandPower(psd, n, fs, 19000.0, fs / 2.0) / tot;
+            std::snprintf(msg, sizeof msg, "6b mono alone: RMS %.4f for 0.1 set", rms);
+            CHECK(std::fabs(rms - 0.1) < 0.006, msg);
+            std::snprintf(msg, sizeof msg,
+                          "6b mono alone: %.2e of power below 50 Hz, %.2e above 19 kHz", lo, hi);
+            CHECK(lo < 0.01 && hi < 1e-3, msg);
+        }
+        {
+            LoopbackChannelConfig c; c.sample_rate_hz = fs; c.composite.stereo_level = 0.1;
+            LoopbackChannel ch(c);
+            const std::vector<float> o = runChannel(ch, zeros);
+            double e = 0.0;
+            for (size_t i = skip; i < o.size(); ++i) e += o[i] * o[i];
+            const double rms = std::sqrt(e / static_cast<double>(o.size() - skip));
+            const size_t n = 1 << 14;
+            const std::vector<double> psd = welchPsd(o, skip, n, fs);
+            const double tot = bandPower(psd, n, fs, 0.0, fs / 2.0);
+            const double in = bandPower(psd, n, fs, 22000.0, 54000.0) / tot;
+            std::snprintf(msg, sizeof msg,
+                          "6b stereo alone: RMS %.4f (0.1 / sqrt 2 = 0.0707 expected), %.4f of power in 22-54 kHz",
+                          rms, in);
+            CHECK(std::fabs(rms - 0.1 / std::sqrt(2.0)) < 0.005 && in > 0.99, msg);
+        }
+        {
+            LoopbackChannelConfig c; c.sample_rate_hz = fs; c.composite.rds_level = 0.1;
+            LoopbackChannel ch(c);
+            const std::vector<float> o = runChannel(ch, zeros);
+            float pk = 0.f;
+            for (float v : o) pk = std::max(pk, std::fabs(v));
+            const size_t n = 1 << 14;
+            const std::vector<double> psd = welchPsd(o, skip, n, fs);
+            const double tot = bandPower(psd, n, fs, 0.0, fs / 2.0);
+            const double in = bandPower(psd, n, fs, 57000.0 - 2400.0, 57000.0 + 2400.0) / tot;
+            std::snprintf(msg, sizeof msg,
+                          "6b rds alone: peak %.4f for 0.1 set, %.4f of power within 57 kHz +- 2.4 kHz",
+                          static_cast<double>(pk), in);
+            CHECK(pk <= 0.1001f && pk > 0.095f && in > 0.9, msg);
+        }
+        {   // continuity across block sizes: same output for any block split
+            LoopbackChannelConfig c; c.sample_rate_hz = fs;
+            c.composite.mono_level = 0.1; c.composite.pilot_level = 0.1;
+            c.composite.stereo_level = 0.1; c.composite.rds_level = 0.1;
+            c.freq_shift_hz = 500.0; c.fm_noise_density = 1e-4; c.fm_noise_ref_hz = 10000.0;
+            std::vector<float> in(20000);
+            for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<float>(0.3 * std::sin(0.3 * static_cast<double>(i)));
+            LoopbackChannel c1(c), c2(c);
+            const std::vector<float> o1 = runChannel(c1, in);   // irregular blocks
+            std::vector<float> o2, tmp;
+            c2.process(in.data(), in.size(), tmp);              // one block
+            o2 = tmp;
+            double md = 0.0;
+            for (size_t i = 0; i < std::min(o1.size(), o2.size()); ++i)
+                md = std::max(md, static_cast<double>(std::fabs(o1[i] - o2[i])));
+            std::snprintf(msg, sizeof msg,
+                          "6b all impairments on: one block or irregular blocks, same sizes and max difference %.2e",
+                          md);
+            CHECK(o1.size() == o2.size() && md < 1e-5, msg);
+        }
+    }
+
+    // 6c. Frequency shift.
+    {
+        const size_t N = 192000;
+        const size_t skip = 2000;
+        const double tones[] = {3000.0, 12000.0, 40000.0, 80000.0};
+        const double shifts[] = {1700.0, -1700.0, 20000.0};
+        double worst_rej = 1e9, worst_err = 0.0, worst_gain = 0.0;
+        for (double f : tones) for (double d : shifts) {
+            std::vector<float> in(N);
+            for (size_t i = 0; i < N; ++i)
+                in[i] = static_cast<float>(0.5 * std::sin(2.0 * pi * f * static_cast<double>(i) / fs));
+            LoopbackChannelConfig c; c.sample_rate_hz = fs; c.freq_shift_hz = d;
+            LoopbackChannel ch(c);
+            const std::vector<float> o = runChannel(ch, in);
+            const double want_f = f + d, img_f = std::fabs(f - d);
+            // Skip cases where the shifted tone or its image leaves the band.
+            if (want_f >= 90000.0 || want_f <= 1000.0 || img_f >= 90000.0) continue;
+            const double a_main = toneAmp(o, skip, o.size(), want_f, fs);
+            const double a_img  = toneAmp(o, skip, o.size(), img_f, fs);
+            const double a_old  = toneAmp(o, skip, o.size(), f, fs);
+            const double rej = 20.0 * std::log10(a_main / std::max(std::max(a_img, a_old), 1e-12));
+            worst_rej = std::min(worst_rej, rej);
+            worst_err = std::max(worst_err, std::fabs(a_main - 0.5) / 0.5);
+            worst_gain = std::max(worst_gain, std::fabs(a_main / 0.5 - 1.0));
+            std::printf("    tone %6.0f Hz shift %+6.0f Hz: amplitude %.5f (0.5 in), image rejection %.1f dB\n",
+                        f, d, a_main, rej);
+        }
+        std::snprintf(msg, sizeof msg,
+                      "6c shift: every tone lands at f + shift, amplitude error at most %.4f", worst_err);
+        CHECK(worst_err < 0.01, msg);
+        std::snprintf(msg, sizeof msg,
+                      "6c shift: worst image rejection %.1f dB over tones 3 to 80 kHz", worst_rej);
+        CHECK(worst_rej > 70.0, msg);
+    }
+
+    // 6d. Noise rising with frequency.
+    {
+        const size_t N = 192000 * 10;
+        const double dens = 2.0e-4, fref = 10000.0;
+        const std::vector<float> zeros(N, 0.f);
+        LoopbackChannelConfig c; c.sample_rate_hz = fs; c.fm_noise_density = dens;
+        c.fm_noise_ref_hz = fref;
+        LoopbackChannel ch(c);
+        const std::vector<float> o = runChannel(ch, zeros);
+        const size_t n = 1 << 13;
+        const std::vector<double> psd = welchPsd(o, 2000, n, fs);
+        const double df = fs / static_cast<double>(n);
+        // Third-octave bands from 5 to 80 kHz: measured mean density against
+        // the model dens^2 (f / fref)^2 averaged over the same bins.
+        double worst_dev = 0.0;
+        std::vector<double> lf, ldb;
+        for (double lo = 5000.0; lo * 1.2599 <= 80500.0; lo *= 1.2599) {
+            const double hi = lo * 1.2599;
+            double m = 0.0, mod = 0.0; size_t cnt = 0;
+            for (size_t k = 0; k < psd.size(); ++k) {
+                const double f = static_cast<double>(k) * df;
+                if (f >= lo && f < hi) {
+                    m += psd[k]; mod += dens * dens * (f / fref) * (f / fref); ++cnt;
+                }
+            }
+            const double dev = 10.0 * std::log10(m / mod);
+            worst_dev = std::max(worst_dev, std::fabs(dev));
+            lf.push_back(std::log2(std::sqrt(lo * hi)));
+            ldb.push_back(10.0 * std::log10(m / static_cast<double>(cnt)));
+            std::printf("    %6.0f-%6.0f Hz: measured %+.2f dB against the model\n", lo, hi, dev);
+        }
+        double sx = 0, sy = 0, sxx = 0, sxy = 0; const double m = static_cast<double>(lf.size());
+        for (size_t i = 0; i < lf.size(); ++i) { sx += lf[i]; sy += ldb[i]; sxx += lf[i]*lf[i]; sxy += lf[i]*ldb[i]; }
+        const double slope = (m * sxy - sx * sy) / (m * sxx - sx * sx);
+        std::snprintf(msg, sizeof msg,
+                      "6d rising noise: slope %.3f dB per octave over 5-80 kHz at 192 kHz (6.02 ideal)", slope);
+        CHECK(std::fabs(slope - 6.0206) < 1.0, msg);
+        std::snprintf(msg, sizeof msg,
+                      "6d rising noise: every third-octave band within %.2f dB of the model, level set at 10 kHz", worst_dev);
+        CHECK(worst_dev < 1.0, msg);
+    }
+
+    // 6e. Refusals.
+    {
+        auto base = [] { LoopbackChannelConfig c; c.sample_rate_hz = 192000.0; return c; };
+        LoopbackChannelConfig c;
+        c = base(); c.composite.rds_level = 0.1; c.sample_rate_hz = 96000.0;
+        CHECK(channelThrows(c), "6e rds at 96 kHz (59.4 kHz above half rate) refused");
+        c = base(); c.composite.rds_level = 0.1; c.sample_rate_hz = 48000.0;
+        CHECK(channelThrows(c), "6e rds at 48 kHz refused");
+        c = base(); c.composite.stereo_level = 0.1; c.sample_rate_hz = 96000.0;
+        CHECK(channelThrows(c), "6e stereo (53 kHz) at 96 kHz refused");
+        c = base(); c.composite.pilot_level = 0.1; c.sample_rate_hz = 32000.0;
+        CHECK(channelThrows(c), "6e pilot at 32 kHz refused");
+        c = base(); c.composite.mono_level = 0.1; c.sample_rate_hz = 24000.0;
+        CHECK(channelThrows(c), "6e mono (15 kHz) at 24 kHz refused");
+        c = base(); c.composite.rds_level = 0.1;
+        CHECK(!channelThrows(c), "6e rds at 192 kHz accepted");
+        c = base(); c.composite.pilot_level = 0.1; c.sample_rate_hz = 48000.0;
+        CHECK(!channelThrows(c), "6e pilot alone at 48 kHz accepted");
+        c = base(); c.composite.pilot_level = -0.1;
+        CHECK(channelThrows(c), "6e negative level refused");
+        c = base(); c.composite.pilot_level = 1.5;
+        CHECK(channelThrows(c), "6e level above 1 refused");
+        c = base(); c.composite.pilot_level = std::nan("");
+        CHECK(channelThrows(c), "6e NaN level refused");
+        c = base(); c.freq_shift_hz = 96000.0;
+        CHECK(channelThrows(c), "6e shift of half the sample rate refused");
+        c = base(); c.freq_shift_hz = -100000.0;
+        CHECK(channelThrows(c), "6e shift beyond half the sample rate refused");
+        c = base(); c.freq_shift_hz = 1000.0; c.sample_rate_hz = 0.0;
+        CHECK(channelThrows(c), "6e shift with no sample rate refused");
+        c = base(); c.fm_noise_density = 1e-3; c.fm_noise_ref_hz = 0.0;
+        CHECK(channelThrows(c), "6e rising noise with no reference frequency refused");
+        c = base(); c.fm_noise_density = 1e-3; c.fm_noise_ref_hz = 96000.0;
+        CHECK(channelThrows(c), "6e rising noise with the reference at half the rate refused");
+        c = base(); c.fm_noise_density = -1e-3; c.fm_noise_ref_hz = 10000.0;
+        CHECK(channelThrows(c), "6e negative noise density refused");
+    }
+}
+
 int main() {
     std::printf("=== Front-end regressions ===\n");
     testIQPlayer();
@@ -652,6 +996,7 @@ int main() {
     testAgcBlocks();
     testAgcSquelchOpen();
     testConverterFilterPlan();
+    testChannelImpairments();
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

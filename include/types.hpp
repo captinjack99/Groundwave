@@ -431,6 +431,50 @@ inline std::vector<CarrierRun> activeCarrierRuns(const OFDMParams& p) {
     return runs;
 }
 
+/** Lowest and highest occupied frequency, in Hz relative to the carrier
+ *  center (the allocation's index 0). */
+struct BandEdges {
+    double low_hz;
+    double high_hz;
+};
+
+/** Lowest and highest occupied carrier by signed subcarrier index. */
+struct CarrierIndexSpan {
+    int low_index;
+    int high_index;
+};
+
+/** Signed index of the lowest and the highest active carrier, from
+ *  activeCarrierRuns(p). Throws std::invalid_argument when there is no
+ *  active carrier. */
+inline CarrierIndexSpan occupiedIndexSpan(const OFDMParams& p) {
+    const std::vector<CarrierRun> runs = activeCarrierRuns(p);
+    if (runs.empty())
+        throw std::invalid_argument("occupiedIndexSpan: no active carrier");
+    const CarrierRun& lo = runs.front();
+    const CarrierRun& hi = runs.back();
+    return CarrierIndexSpan{lo.first_freq,
+                            hi.first_freq + static_cast<int>(hi.count) - 1};
+}
+
+/** Occupied band edges relative to the carrier center. "Edge" means the
+ *  outer edge of the outermost carrier: the lowest carrier index times the
+ *  subcarrier spacing minus half a spacing, the highest plus half a spacing.
+ *  It is taken from activeCarrierRuns(), so it is right for an explicit run
+ *  list (one-sided, notched, crossing index 0) and for a guard-derived
+ *  allocation alike. Gaps between runs, the DC null included, lie inside the
+ *  edges. high_hz - low_hz is (N - guardLeft - guardRight) x spacing for a
+ *  guard-derived allocation, which is occupiedBandwidthHz() plus one spacing
+ *  when dc_null is set (occupiedBandwidthHz() leaves the null out of its
+ *  count; the band a filter must pass still contains it). Throws
+ *  std::invalid_argument when there is no active carrier. */
+inline BandEdges occupiedBandEdgesHz(const OFDMParams& p) {
+    const CarrierIndexSpan s = occupiedIndexSpan(p);
+    const double sp = p.subcarrierSpacing();
+    return BandEdges{(static_cast<double>(s.low_index) - 0.5) * sp,
+                     (static_cast<double>(s.high_index) + 0.5) * sp};
+}
+
 /** Checks OFDMParams::explicit_runs (a no-op when it is empty) and throws
  *  std::invalid_argument with the reason when the list cannot be an
  *  allocation: a run of zero carriers, a carrier index outside

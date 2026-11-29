@@ -1,0 +1,444 @@
+/**
+ * @file carrier_tx_test.cpp
+ * @brief CarrierTx and the configuration helpers of carrier_link.hpp: sample
+ *        counts, preamble cadence, round trips through a plain OFDM
+ *        demodulator at known timing, mode changes, net bit rate against
+ *        counted air time, refusals, and makeCarrierLinkConfig.
+ *
+ * CarrierRx is not used here (it is tested with its own file).
+ */
+#include "carrier_link.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <exception>
+#include <memory>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace gw;
+
+namespace {
+
+int g_failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok) { ++g_failures; std::printf("  FAIL: %s\n", what); }
+}
+
+int findMode(Modulation m, FECRate r, uint8_t repeat) {
+    for (unsigned i = 0; i < kLinkModeCapacity; ++i) {
+        const LinkMode* lm = linkMode(static_cast<uint8_t>(i));
+        if (lm && lm->mod == m && lm->rate == r && lm->repeat == repeat) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+OFDMParams twoRunParams() {
+    OFDMParams p;
+    p.fft_size = 256;
+    CarrierRun a; a.first_freq = -60; a.count = 50;
+    CarrierRun b; b.first_freq = 20;  b.count = 60;
+    p.explicit_runs = {a, b};
+    return p;
+}
+
+// One emitted frame: where it sits in the sample stream.
+struct Emitted {
+    size_t offset = 0, len = 0;
+    bool   preamble = false;
+    uint8_t mode = 0, counter = 0;
+};
+
+// Plain receiver at known timing: processPreamble on the two long symbols of
+// every preamble, demodulate each frame symbol, decode with LinkFrameDecoder.
+struct Harness {
+    CarrierLinkConfig cfg;
+    OFDMDemodulator   demod;
+    LinkFrameDecoder  dec;
+    LinkDepacketizer  sink;
+    bool have_pre = false;
+    explicit Harness(const CarrierLinkConfig& c) : cfg(c), demod(c.ofdm), dec(c.frame) {}
+
+    // Returns false when the demodulator refused something.
+    bool feed(const ComplexBuf& stream, const Emitted& e, LinkFrameResult& res) {
+        const size_t sym = cfg.ofdm.symbolLength();
+        size_t pos = e.offset;
+        if (e.preamble) {
+            const size_t shortn = kCarrierShortReps * (cfg.ofdm.fft_size / 4);
+            const ComplexBuf longs(stream.begin() + static_cast<std::ptrdiff_t>(pos + shortn),
+                                   stream.begin() + static_cast<std::ptrdiff_t>(pos + shortn + 2 * sym));
+            if (!demod.processPreamble(longs)) return false;
+            have_pre = true;
+            pos += carrierPreambleSamples(cfg);
+        }
+        if (!have_pre) return false;
+        const SubcarrierAllocation& alloc = demod.allocation();
+        const SampleBuf& nvbin = demod.noiseVariancePerBin();
+        const ComplexBuf& ch = demod.channelEstimate();
+        ComplexBuf cells;
+        std::vector<float> nv;
+        for (size_t s = 0; s < cfg.frame.symbols_per_frame; ++s) {
+            const ComplexBuf one(stream.begin() + static_cast<std::ptrdiff_t>(pos + s * sym),
+                                 stream.begin() + static_cast<std::ptrdiff_t>(pos + (s + 1) * sym));
+            ComplexBuf eq;
+            if (!demod.demodulate(one, eq) || eq.size() != alloc.dataCount()) return false;
+            for (size_t i = 0; i < eq.size(); ++i) {
+                const size_t bin = alloc.data_indices[i];
+                const float h2 = std::max(std::norm(ch[bin]), 1e-12f);
+                const float v = nvbin.empty() ? demod.noiseVariance() : nvbin[bin];
+                cells.push_back(eq[i]);
+                nv.push_back(v / h2);
+            }
+        }
+        res = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, sink);
+        return true;
+    }
+};
+
+std::vector<LinkPacket> drain(LinkDepacketizer& d) {
+    std::vector<LinkPacket> v;
+    LinkPacket p;
+    while (d.pop(p)) v.push_back(std::move(p));
+    return v;
+}
+
+// Queue random packets (streams 0..6) until `bytes` stream bytes are queued.
+std::vector<LinkPacket> fillQueue(std::mt19937& rng, CarrierTx& tx, size_t bytes) {
+    std::vector<LinkPacket> sent;
+    size_t total = 0;
+    while (total < bytes) {
+        LinkPacket p;
+        p.stream = static_cast<uint8_t>(rng() % 7);
+        p.data.resize(20 + rng() % 300);
+        for (auto& b : p.data) b = static_cast<uint8_t>(rng());
+        if (!tx.push(p.stream, p.data.data(), p.data.size())) { check(false, "push accepted"); break; }
+        total += p.data.size() + 2;
+        sent.push_back(std::move(p));
+    }
+    return sent;
+}
+
+bool samePackets(const std::vector<LinkPacket>& a, const std::vector<LinkPacket>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].stream != b[i].stream || a[i].data != b[i].data) return false;
+    return true;
+}
+
+Emitted emit(CarrierTx& tx, ComplexBuf& stream) {
+    Emitted e;
+    e.offset = stream.size();
+    e.preamble = tx.nextFrameHasPreamble();
+    e.mode = tx.mode();
+    e.counter = tx.frameCounter();
+    const size_t predicted = tx.nextFrameSamples();
+    const size_t n = tx.emitFrame(stream);
+    e.len = n;
+    check(n == predicted, "emitFrame returns nextFrameSamples()");
+    check(stream.size() == e.offset + n, "emitFrame appends exactly what it returns");
+    return e;
+}
+
+// ---------------------------------------------------------------------
+void testCounts() {
+    std::printf("=== 1: sample counts and preamble cadence ===\n");
+    struct Case { const char* name; CarrierLinkConfig cfg; };
+    OFDMParams big; big.fft_size = 4096; big.sample_rate = 192000;
+    std::vector<Case> cases;
+    cases.push_back({"default 256 / 48 kHz", makeCarrierLinkConfig(OFDMParams{}, 0)});
+    cases.push_back({"two runs", makeCarrierLinkConfig(twoRunParams(), 0)});
+    cases.push_back({"4096 / 192 kHz", makeCarrierLinkConfig(big, 0)});
+    for (auto& c : cases) {
+        CarrierTx tx(c.cfg);
+        const size_t pre = carrierPreambleSamples(c.cfg), fr = carrierFrameSamples(c.cfg);
+        check(pre == kCarrierShortReps * (c.cfg.ofdm.fft_size / 4) + 2 * c.cfg.ofdm.symbolLength(),
+              "preamble sample formula");
+        ComplexBuf probe;
+        {
+            OFDMModulator m(c.cfg.ofdm);
+            check(m.generatePreamble().size() == pre, "carrierPreambleSamples equals generatePreamble()");
+        }
+        check(fr == c.cfg.frame.symbols_per_frame * c.cfg.ofdm.symbolLength(), "frame sample formula");
+        check(tx.nextFrameHasPreamble() && tx.nextFrameSamples() == pre + fr, "first frame carries a preamble");
+        ComplexBuf buf;
+        tx.emitFrame(buf);
+        check(buf.size() == pre + fr, "first frame length");
+        check(!tx.nextFrameHasPreamble() || c.cfg.preamble_every_frames == 1, "second frame without preamble");
+        std::printf("  %s: frame %zu samples, preamble %zu, every %u frames\n", c.name, fr, pre,
+                    c.cfg.preamble_every_frames);
+    }
+
+    // Cadence over 300 frames with a discontinuity in the middle, against a
+    // plain model of the rule.
+    CarrierLinkConfig cfg = makeCarrierLinkConfig(OFDMParams{}, 0);
+    cfg.preamble_every_frames = 7;
+    CarrierTx tx(cfg);
+    ComplexBuf buf;
+    long last = -1000000;
+    bool disc = true;   // before the first frame
+    size_t preambles = 0, wrong = 0, wrong_counter = 0;
+    for (int i = 0; i < 300; ++i) {
+        if (i == 150 || i == 151) { tx.markDiscontinuity(); disc = true; }
+        if (i == 220) { tx.markDiscontinuity(); disc = true; tx.markDiscontinuity(); }
+        const bool want = disc || (i - last >= 7);
+        const uint8_t ctr = tx.frameCounter();
+        if (ctr != (i & 63)) ++wrong_counter;
+        buf.clear();
+        const Emitted e = emit(tx, buf);
+        if (e.preamble != want) ++wrong;
+        if (e.preamble) { ++preambles; last = i; disc = false; }
+        const size_t exp_len = carrierFrameSamples(cfg) + (want ? carrierPreambleSamples(cfg) : 0);
+        if (e.len != exp_len) ++wrong;
+    }
+    check(wrong == 0, "preamble cadence matches the rule (every 7th, first, after a discontinuity)");
+    check(wrong_counter == 0, "frame counter advances every frame and is not reset by a discontinuity");
+    check(tx.stats().preambles == preambles && tx.stats().frames == 300, "stats count frames and preambles");
+    std::printf("  300 frames, %zu preambles\n", preambles);
+
+    // Cadence 0: first frame and discontinuities only.
+    cfg.preamble_every_frames = 0;
+    CarrierTx t0(cfg);
+    size_t n0 = 0;
+    for (int i = 0; i < 100; ++i) { buf.clear(); if (emit(t0, buf).preamble) ++n0; }
+    check(n0 == 1, "cadence 0: one preamble in 100 frames");
+}
+
+// ---------------------------------------------------------------------
+void roundTrip(const char* label, const OFDMParams& ofdm, uint8_t mode, uint32_t seed) {
+    CarrierLinkConfig cfg = makeCarrierLinkConfig(ofdm, mode, 0.100, 0.3);
+    cfg.tx_mode = mode;
+    if (!validateCarrierLinkConfig(cfg).empty()) {
+        check(false, "round-trip configuration valid");
+        std::printf("    %s\n", validateCarrierLinkConfig(cfg).c_str());
+        return;
+    }
+    CarrierTx tx(cfg);
+    Harness rx(cfg);
+    std::mt19937 rng(seed);
+    const size_t pf = tx.framePayloadBytes();
+    const auto sent = fillQueue(rng, tx, 2 * pf + pf / 2);
+    ComplexBuf stream;
+    size_t frames = 0, cw = 0, ok = 0;
+    bool pls_all = true;
+    while (tx.queuedBytes() > 0 && frames < 20) {
+        const Emitted e = emit(tx, stream);
+        LinkFrameResult r;
+        if (!rx.feed(stream, e, r)) { check(false, "demodulation"); return; }
+        pls_all = pls_all && r.pls_ok && r.mode_used == mode && r.counter_used == e.counter;
+        cw += r.codewords; ok += r.codewords_ok;
+        ++frames;
+    }
+    const auto got = drain(rx.sink);
+    std::printf("  %s mode %u: %zu frames, %zu / %zu codewords, %zu / %zu packets\n", label,
+                static_cast<unsigned>(mode), frames, ok, cw, got.size(), sent.size());
+    check(pls_all, "PLS carries the mode and the counter of every frame");
+    check(ok == cw && cw > 0, "every codeword accepted");
+    check(samePackets(got, sent), "packets out equal packets in");
+    check(tx.stats().frames == frames, "tx frame count");
+}
+
+void testRoundTrips() {
+    std::printf("=== 2: round trips through a plain demodulator ===\n");
+    const int m_bpsk4 = findMode(Modulation::BPSK, FECRate::Rate_1_2, 4);
+    const int m_qpsk  = findMode(Modulation::QPSK, FECRate::Rate_1_2, 1);
+    const int m_q64   = findMode(Modulation::QAM64, FECRate::Rate_2_3, 1);
+    const int m_low   = static_cast<int>(kLinkModeLowRateFrom);   // BPSK LowRate 1/4
+    check(m_bpsk4 >= 0 && m_qpsk >= 0 && m_q64 >= 0, "modes found");
+    const uint8_t modes[] = {static_cast<uint8_t>(m_bpsk4), static_cast<uint8_t>(m_qpsk),
+                             static_cast<uint8_t>(m_q64), static_cast<uint8_t>(m_low)};
+    uint32_t seed = 0x1000;
+    for (uint8_t m : modes) roundTrip("default allocation", OFDMParams{}, m, ++seed);
+    for (uint8_t m : {modes[1], modes[2]}) roundTrip("two-run plan", twoRunParams(), m, ++seed);
+    OFDMParams big; big.fft_size = 4096; big.sample_rate = 192000;
+    roundTrip("4096 / 192 kHz", big, modes[1], ++seed);
+}
+
+// ---------------------------------------------------------------------
+void testSetMode() {
+    std::printf("=== 3: setMode mid-stream ===\n");
+    const uint8_t lowest = static_cast<uint8_t>(findMode(Modulation::BPSK, FECRate::Rate_1_2, 4));
+    CarrierLinkConfig cfg = makeCarrierLinkConfig(OFDMParams{}, lowest, 0.100, 0.5);
+    CarrierTx tx(cfg);
+    Harness rx(cfg);
+    std::mt19937 rng(0x77);
+    const uint8_t seq[] = {static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1)),
+                           static_cast<uint8_t>(findMode(Modulation::QAM64, FECRate::Rate_2_3, 1)),
+                           lowest,
+                           static_cast<uint8_t>(findMode(Modulation::QAM16, FECRate::Rate_3_4, 1))};
+    check(!tx.setMode(60), "setMode refuses an undefined mode");
+    std::vector<LinkPacket> sent;
+    ComplexBuf stream;
+    bool follow = true;
+    size_t cw = 0, ok = 0;
+    for (uint8_t m : seq) {
+        check(tx.setMode(m) && tx.mode() == m, "setMode accepted");
+        for (int k = 0; k < 2; ++k) {
+            auto v = fillQueue(rng, tx, tx.framePayloadBytes());
+            sent.insert(sent.end(), v.begin(), v.end());
+            while (tx.queuedBytes() > 0) {
+                const Emitted e = emit(tx, stream);
+                LinkFrameResult r;
+                if (!rx.feed(stream, e, r)) { check(false, "demodulation"); return; }
+                follow = follow && r.pls_ok && !r.used_fallback && r.mode_used == e.mode;
+                cw += r.codewords; ok += r.codewords_ok;
+            }
+        }
+    }
+    check(follow, "decoder follows every mode change through the PLS");
+    check(ok == cw && cw > 0, "every codeword accepted across mode changes");
+    check(samePackets(drain(rx.sink), sent), "packets out equal packets in across mode changes");
+}
+
+// ---------------------------------------------------------------------
+void testNetBitrate() {
+    std::printf("=== 4: carrierNetBitrate against counted air time ===\n");
+    OFDMParams big; big.fft_size = 4096; big.sample_rate = 192000;
+    const OFDMParams plans[] = {OFDMParams{}, twoRunParams(), big};
+    for (const OFDMParams& p : plans) {
+        CarrierLinkConfig cfg = makeCarrierLinkConfig(p, 0, 0.100, 1.0);
+        const uint8_t m = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+        cfg.tx_mode = m;
+        CarrierTx tx(cfg);
+        const uint32_t cad = cfg.preamble_every_frames;
+        const size_t frames = static_cast<size_t>(cad) * 40;
+        ComplexBuf buf;
+        size_t samples = 0;
+        for (size_t i = 0; i < frames; ++i) {
+            buf.clear();
+            samples += tx.emitFrame(buf);
+        }
+        const double air = static_cast<double>(samples) / cfg.ofdm.sample_rate;
+        const double measured = static_cast<double>(frames * tx.framePayloadBytes()) * 8.0 / air;
+        const double predicted = carrierNetBitrate(cfg, m);
+        const double err = std::fabs(predicted - measured) / measured;
+        std::printf("  fft %u: predicted %.1f bit/s, measured %.1f bit/s (%.4f %%), cadence %u\n",
+                    static_cast<unsigned>(cfg.ofdm.fft_size), predicted, measured, 100.0 * err, cad);
+        check(err < 0.005, "net bit rate within 0.5 % of counted air time");
+        check(tx.stats().preambles == 40, "forty preambles in forty periods");
+    }
+    const CarrierLinkConfig cfg = makeCarrierLinkConfig(OFDMParams{}, 0);
+    check(carrierNetBitrate(cfg, 60) == 0.0, "undefined mode has no rate");
+}
+
+// ---------------------------------------------------------------------
+bool mentions(const std::string& s, const char* word) { return s.find(word) != std::string::npos; }
+
+void testValidate() {
+    std::printf("=== 5: validateCarrierLinkConfig ===\n");
+    const CarrierLinkConfig good = makeCarrierLinkConfig(OFDMParams{}, 0);
+    check(validateCarrierLinkConfig(good).empty(), "a made configuration validates");
+
+    CarrierLinkConfig c = good;
+    c.frame.data_cells_per_symbol += 1;
+    std::string s = validateCarrierLinkConfig(c);
+    check(mentions(s, "data cells"), "cell-count mismatch names the data cells");
+    std::printf("  %s\n", s.c_str());
+
+    c = good; c.frame.symbols_per_frame = 0;
+    s = validateCarrierLinkConfig(c);
+    check(mentions(s, "no OFDM symbols"), "empty frame");
+    std::printf("  %s\n", s.c_str());
+
+    c = good; c.frame.symbols_per_frame = 1;
+    s = validateCarrierLinkConfig(c);
+    check(mentions(s, "too short"), "frame too short for the PLS or a codeword");
+    std::printf("  %s\n", s.c_str());
+
+    c = good; c.frame.pls_copies = 0;
+    s = validateCarrierLinkConfig(c);
+    check(mentions(s, "PLS"), "no PLS copies");
+    std::printf("  %s\n", s.c_str());
+
+    c = good; c.tx_mode = 60;
+    s = validateCarrierLinkConfig(c);
+    check(mentions(s, "not defined"), "undefined mode");
+    std::printf("  %s\n", s.c_str());
+
+    c = good;
+    CarrierRun r; r.first_freq = -5000; r.count = 20000;
+    c.ofdm.explicit_runs = {r};
+    s = validateCarrierLinkConfig(c);
+    check(mentions(s, "allocation"), "invalid allocation");
+    std::printf("  %s\n", s.c_str());
+
+    bool threw = false;
+    try { CarrierTx tx(c); } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "CarrierTx throws std::invalid_argument on a bad configuration");
+
+    CarrierTx tx(good);
+    const uint8_t b[4] = {1, 2, 3, 4};
+    check(!tx.push(7, b, 4), "push refuses stream 7");
+    check(!tx.push(0, b, 0), "push refuses an empty packet");
+    std::vector<uint8_t> huge(kLinkMaxPacketBytes + 1, 0);
+    check(!tx.push(0, huge.data(), huge.size()), "push refuses an over-long packet");
+    check(tx.queuedBytes() == 0, "refused packets leave nothing queued");
+    check(tx.push(6, b, 4) && tx.queuedBytes() > 6, "stream 6 accepted (packet overhead counted)");
+    tx.reset();
+    check(tx.queuedBytes() == 0 && tx.frameCounter() == 0 && tx.nextFrameHasPreamble() &&
+          tx.stats().frames == 0, "reset restores the construction state");
+}
+
+// ---------------------------------------------------------------------
+void testMake() {
+    std::printf("=== 6: makeCarrierLinkConfig ===\n");
+    OFDMParams big; big.fft_size = 4096; big.sample_rate = 192000;
+    struct Case { const char* name; OFDMParams p; uint8_t robust; };
+    const Case cases[] = {
+        {"256 / 48 kHz, mode 0", OFDMParams{}, 0},
+        {"256 / 48 kHz, QPSK 1/2", OFDMParams{}, 8},
+        {"256 / 48 kHz, LowRate 1/4", OFDMParams{}, kLinkModeLowRateFrom},
+        {"4096 / 192 kHz, mode 0", big, 0},
+    };
+    for (const Case& c : cases) {
+        const CarrierLinkConfig cfg = makeCarrierLinkConfig(c.p, c.robust);
+        const double sym = c.p.symbolDuration();
+        const double dur = static_cast<double>(cfg.frame.symbols_per_frame) * sym;
+        const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, c.robust);
+        std::printf("  %s: %zu symbols = %.1f ms, %zu codewords, %u PLS copies, preamble every %u frames\n",
+                    c.name, cfg.frame.symbols_per_frame, dur * 1000.0, g.codewords,
+                    static_cast<unsigned>(cfg.frame.pls_copies), cfg.preamble_every_frames);
+        check(g.ok && g.codewords >= 1, "frame holds a codeword of the most robust mode");
+        check(cfg.frame.pls_copies == linkPlsCopiesFor(c.robust), "PLS copies from linkPlsCopiesFor");
+        check(dur >= 0.100 - 1e-9, "frame reaches the target duration");
+        // Smallest count: one symbol less is either under the target or too small for a codeword.
+        LinkFrameConfig fewer = cfg.frame;
+        fewer.symbols_per_frame -= 1;
+        const bool minimal = (dur - sym < 0.100 - 1e-9) ||
+                             (fewer.symbols_per_frame == 0) ||
+                             linkFrameGeometry(fewer, c.robust).codewords < 1;
+        check(minimal, "no shorter frame would do");
+        const double want = std::max(1.0, std::round(1.0 / dur));
+        check(cfg.preamble_every_frames == static_cast<uint32_t>(want), "preamble cadence rounds 1 s over the frame");
+        check(validateCarrierLinkConfig(cfg).empty(), "made configuration validates");
+        check(cfg.ofdm.fft_size == c.p.fft_size && cfg.ofdm.sample_rate == c.p.sample_rate, "ofdm copied unchanged");
+    }
+    const CarrierLinkConfig off = makeCarrierLinkConfig(OFDMParams{}, 0, 0.100, 0.0);
+    check(off.preamble_every_frames == 0, "interval 0 gives cadence 0");
+    const CarrierLinkConfig tiny = makeCarrierLinkConfig(OFDMParams{}, 0, 0.100, 0.001);
+    check(tiny.preamble_every_frames == 1, "short interval gives cadence 1");
+    bool threw = false;
+    try { makeCarrierLinkConfig(OFDMParams{}, 60); } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "undefined most robust mode throws");
+}
+
+} // namespace
+
+int main() {
+    try {
+        testCounts();
+        testRoundTrips();
+        testSetMode();
+        testNetBitrate();
+        testValidate();
+        testMake();
+    } catch (const std::exception& e) {
+        std::printf("EXCEPTION: %s\n", e.what());
+        return 2;
+    }
+    if (g_failures) { std::printf("carrier_tx_test: %d FAILED\n", g_failures); return 1; }
+    std::printf("carrier_tx_test: all passed\n");
+    return 0;
+}

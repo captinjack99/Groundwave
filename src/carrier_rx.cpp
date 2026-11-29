@@ -1,0 +1,753 @@
+/**
+ * @file carrier_rx.cpp
+ * @brief CarrierRx: acquisition, frame cutting by counting, and the frame
+ *        decoder, on complex-baseband samples at the carrier's OFDM rate.
+ *
+ * This is the receive chain the GUI engine ran (acquire(), the tracking part of
+ * processRX(), consumeRx(), applyTimingCorrection(), dropLock()), moved into
+ * the library and put in front of LinkFrameDecoder. The stages, thresholds and
+ * loops are the engine's; what changed is only how a frame is cut (a fixed
+ * number of symbols, counted from the preamble) and what is done with it (one
+ * decodeFrame call on its equalized cells).
+ */
+
+#include "carrier_link.hpp"
+
+#include "sfo_resampler.hpp"
+#include "symbol_mapper.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <stdexcept>
+#include <utility>
+
+namespace gw {
+
+namespace {
+
+/// Acquisition evidence thresholds. Ordinary DATA symbols are not white
+/// noise to the preamble detectors: their pilots are constant values on a
+/// comb of every 8th carrier, which is periodic in time, so the short-block
+/// delay-and-correlate reads about the pilot power fraction on continuous
+/// data (measured 0.26-0.27 over a virtual cable, against the detector's own
+/// 0.25 threshold) and the Zadoff-Chu cross-correlation 0.26-0.36. Real
+/// preambles measured 0.93-1.00 (plateau and ZC) at high SNR and ZC >= 0.47
+/// at the low-SNR limit of the robust presets. Locking on a data symbol
+/// cost a full failure interval every time, so both are required clear of
+/// the data level. (Engine values, unchanged.)
+constexpr float kMinShortPlateau = 0.5f;
+constexpr float kMinZcMetric     = 0.45f;
+
+/// Signal gone: SIGNAL_GONE_FRAMES consecutive frames that failed AND whose
+/// samples carry less than SIGNAL_GONE_DB of the power the last accepted
+/// frames had (a running mean over accepted frames) drop the lock at once,
+/// which is a key-off, a squelch that closed, or a cable pulled, not a weak
+/// signal (a signal 20 dB down is not one the receiver was decoding). The
+/// buffered samples are kept, so a preamble that has already arrived is found
+/// by the next acquisition. (Engine values, unchanged.)
+constexpr int   SIGNAL_GONE_FRAMES = 3;
+constexpr float SIGNAL_GONE_DB     = -20.f;
+
+/// No codeword accepted for this long drops the lock. The engine dropped after
+/// RESYNC_FAIL_TICKS = 40 ticks in each of which a frame was decoded and none
+/// accepted; with one frame per tick that is 40 frames, "about 4.3 s at the
+/// Standard preset, whose frame is 108 ms" (audio_engine.hpp). 40 x 108 ms =
+/// 4.32 s. It is kept as a time and expressed in frames of this
+/// configuration, never fewer than kMinNoFrameFrames.
+constexpr double kNoFrameSeconds   = 4.32;
+constexpr size_t kMinNoFrameFrames = 8;
+
+/// Samples taken from the raw queue per SFO-resampler call. A fixed size, so
+/// the instants at which the resampler ratio is read do not depend on how the
+/// caller chunks its input.
+constexpr size_t kSfoBlock = 256;
+
+/// Reports kept for takeFrames(); the oldest go first (stats().frames still
+/// counts every frame).
+constexpr size_t kMaxFrameReports = 4096;
+
+} // namespace
+
+// ============================================================================
+// Impl
+// ============================================================================
+
+struct CarrierRx::Impl {
+    explicit Impl(const CarrierLinkConfig& c) : cfg(c) {
+        const std::string why = validateCarrierLinkConfig(cfg);
+        if (!why.empty()) throw std::invalid_argument(why);
+        N           = cfg.ofdm.fft_size;
+        cp          = cfg.ofdm.cpLength();
+        sym         = cfg.ofdm.symbolLength();
+        short_total = kCarrierShortReps * (N / 4);
+        pre_len     = short_total + 2 * sym;
+        S           = cfg.frame.symbols_per_frame;
+        frame_len   = S * sym;
+        hist_keep   = std::max<size_t>(64, 2 * cp);
+        cap         = static_cast<size_t>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u) * 2;
+        // Acquisition looks at a fixed window, so what it finds does not
+        // depend on how the caller chunks its input. Three preambles: after a
+        // miss the window advances by two and keeps one preamble of overlap,
+        // as the engine kept one preamble-length of tail.
+        acq_window  = 3 * pre_len;
+        build();
+    }
+
+    // ---- configuration ----
+    CarrierLinkConfig cfg;
+    size_t N = 0, cp = 0, sym = 0, short_total = 0, pre_len = 0;
+    size_t S = 0, frame_len = 0, hist_keep = 0, cap = 0, acq_window = 0;
+    size_t Nd = 0;
+    size_t no_frame_limit = 0;
+    bool   sfo_active = false;
+
+    // ---- components ----
+    std::unique_ptr<OFDMDemodulator>  demod;
+    std::unique_ptr<OFDMSynchronizer> sync;
+    SFOResampler                      sfo;
+    std::unique_ptr<LinkFrameDecoder> dec;
+    LinkDepacketizer                  dep;
+
+    // ---- sample buffers ----
+    // buf holds samples at the OFDM rate; [rd, size) is unconsumed and the
+    // hist_keep samples before rd are kept so a negative timing correction can
+    // put them back. raw holds input not yet through the SFO resampler (used
+    // only with AFC).
+    ComplexBuf buf;
+    size_t     rd = 0;
+    ComplexBuf raw;
+    size_t     raw_rd = 0;
+    size_t     pending_advance = 0;   ///< timing advance the buffer could not yet satisfy
+    size_t     acq_scan_from = 0;     ///< matched-filter positions before this are scanned
+    size_t     searched = 0;          ///< samples consumed since the lock was lost
+
+    // ---- receive state ----
+    CarrierRxState  state = CarrierRxState::Searching;
+    CarrierLockLoss last_loss = CarrierLockLoss::None;
+    bool            lost_by_samples = false;
+    size_t          frame_count = 0;
+    float           ref_power = 0.f;
+    int             silent_fails = 0;
+    size_t          consec_fail = 0;
+    bool            ever_locked = false;
+    LastMode        last_mode;
+    CarrierRxStats  st;
+    std::vector<CarrierRxFrame> frames;
+    ComplexBuf      last_cells;
+
+    // ---- per-mode caches (hard decisions and codeword cell positions) ----
+    std::map<uint8_t, std::unique_ptr<SymbolMapper>>        mappers;
+    std::map<uint8_t, std::vector<std::vector<size_t>>>     cw_cells;
+
+    // ---- scratch ----
+    ComplexBuf         one_sym, eq, cells, win;
+    std::vector<float> nv;
+
+    // ------------------------------------------------------------------
+    void build() {
+        demod = std::make_unique<OFDMDemodulator>(cfg.ofdm);
+        sync  = std::make_unique<OFDMSynchronizer>(cfg.ofdm);
+        Nd    = demod->allocation().dataCount();
+        dec   = std::make_unique<LinkFrameDecoder>(cfg.frame);
+        dec->setUsePWL(cfg.use_pwl_demap);
+        dep.reset();
+        sfo.reset();
+
+        if (cfg.use_mmse) {
+            demod->enableMMSE();
+            demod->setWienerAutoSelect(true);
+        }
+        // Sample-rate-offset measurement runs whether or not AFC is on: it
+        // only measures. ema_alpha 0.3: light smoothing of the position
+        // measurement; the resampler's loop does the rest. (Lower alpha lags
+        // the ramping position and destabilises the loop; see sfo_test.cpp.)
+        SROConfig sro; sro.ema_alpha = 0.30f;
+        demod->enableSROTracking(sro);
+        // AFC closes the SFO resampler loop and needs the phase PLL.
+        sfo_active = cfg.afc;
+        if (cfg.phase_tracker || cfg.afc) demod->enablePhaseTracker();
+        else                              demod->disablePhaseTracker();
+
+        // Fine timing: the pilot-phase-slope loop keeps the FFT window at the
+        // middle of the cyclic prefix, the position with the most margin
+        // against both delay spread and clock drift. With AFC the SFO
+        // resampler's loop holds the window on the same error, so the slips
+        // are only a backstop for an excursion beyond a quarter of the CP: two
+        // loops acting on one error at once fight (engine measurement at +-150
+        // ppm with both acting: 1,500-2,700 symbols for the rate to settle
+        // within 10 %, and no convergence at all with 44-symbol codewords;
+        // with the deadband, 240-440 symbols).
+        if (cfg.fine_timing) {
+            FineTimingConfig ft;
+            if (sfo_active) ft.deadband = 0.25f * static_cast<float>(cp);
+            demod->enableFineTiming(ft);
+        } else {
+            demod->disableFineTiming();
+        }
+
+        const double frame_s = static_cast<double>(frame_len) /
+            static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u);
+        no_frame_limit = std::max(kMinNoFrameFrames,
+            static_cast<size_t>(std::ceil(kNoFrameSeconds / frame_s)));
+    }
+
+    void resetAll() {
+        build();
+        buf.clear(); rd = 0; raw.clear(); raw_rd = 0;
+        pending_advance = 0; acq_scan_from = 0; searched = 0;
+        state = CarrierRxState::Searching;
+        last_loss = CarrierLockLoss::None;
+        lost_by_samples = false;
+        frame_count = 0; ref_power = 0.f; silent_fails = 0; consec_fail = 0;
+        ever_locked = false;
+        last_mode = LastMode();
+        st = CarrierRxStats();
+        frames.clear();
+        last_cells.clear();
+    }
+
+    // ------------------------------------------------------------------
+    // Buffers
+    // ------------------------------------------------------------------
+    size_t avail() const { return buf.size() - rd; }
+    size_t rawAvail() const { return raw.size() - raw_rd; }
+
+    void compact() {
+        const size_t keep = std::min(rd, hist_keep);
+        const size_t drop = rd - keep;
+        // Only when the dropped part is at least half the buffer: each sample
+        // is then moved a constant number of times, so the cost stays linear.
+        if (drop >= 32768 && drop * 2 >= buf.size()) {
+            buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(drop));
+            rd = keep;
+        }
+    }
+
+    void consume(size_t n) {
+        n = std::min(n, avail());
+        if (n == 0) return;
+        acq_scan_from = (acq_scan_from > n) ? acq_scan_from - n : 0;
+        rd += n;
+        if (state == CarrierRxState::Searching) searched += n;
+        compact();
+    }
+
+    void applyPending() {
+        if (pending_advance == 0) return;
+        const size_t d = std::min(pending_advance, avail());
+        consume(d);
+        pending_advance -= d;
+    }
+
+    /// Make at least `need` samples available. Without AFC everything pushed
+    /// is already in buf; with AFC the raw queue goes through the SFO
+    /// resampler in fixed blocks, only when the receiver needs more. False
+    /// when the input does not (yet) hold that many.
+    bool fill(size_t need) {
+        while (avail() < need) {
+            if (!sfo_active || rawAvail() < kSfoBlock) return false;
+            sfo.process(raw.data() + raw_rd, kSfoBlock, buf);
+            raw_rd += kSfoBlock;
+            if (raw_rd == raw.size()) { raw.clear(); raw_rd = 0; }
+            else if (raw_rd >= 32768 && raw_rd * 2 >= raw.size()) {
+                raw.erase(raw.begin(), raw.begin() + static_cast<ptrdiff_t>(raw_rd));
+                raw_rd = 0;
+            }
+            applyPending();
+        }
+        return true;
+    }
+
+    void push(const ComplexSample* s, size_t n) {
+        st.samples_in += n;
+        if (sfo_active) {
+            raw.insert(raw.end(), s, s + n);
+        } else {
+            buf.insert(buf.end(), s, s + n);
+            applyPending();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Timing correction (engine: applyTimingCorrection)
+    // ------------------------------------------------------------------
+    void applyTimingCorrection() {
+        if (!cfg.fine_timing) return;
+        // takeTimingCorrection() consumes the queued correction AND tells the
+        // demodulator it was applied (notifyWindowShift), so its pilot memory
+        // is rotated into the new timing frame. Positive = advance (drop
+        // samples), negative = retard (put consumed samples back).
+        const int corr = demod->takeTimingCorrection();
+        if (corr > 0) {
+            const size_t n = static_cast<size_t>(corr);
+            const size_t d = std::min(n, avail());
+            consume(d);
+            pending_advance += n - d;   // dropped as soon as they arrive
+        } else if (corr < 0) {
+            size_t n = static_cast<size_t>(-corr);
+            const size_t cancel = std::min(n, pending_advance);
+            pending_advance -= cancel;
+            n -= cancel;
+            const size_t h = std::min({n, rd, hist_keep});
+            rd -= h;
+            if (h < n) {
+                // Could not move back the whole way: tell the demodulator the
+                // part that was not applied, so its bookkeeping matches.
+                demod->notifyWindowShift(static_cast<int>(n - h));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Lock handling
+    // ------------------------------------------------------------------
+    void loseLock(CarrierLockLoss why) {
+        if (state != CarrierRxState::Locked) return;
+        state = CarrierRxState::Searching;
+        last_loss = why;
+        lost_by_samples = (why == CarrierLockLoss::SamplesLost);
+        ++st.locks_lost;
+        if (why == CarrierLockLoss::SignalGone) ++st.signal_gone;
+        // The buffered samples stay: a preamble that arrived while the frames
+        // were failing is in them, and acquisition scans them from the start.
+        acq_scan_from = 0;
+        searched = 0;
+        pending_advance = 0;
+        // Tell the depacketizer a loss occurred: the partial packet is dropped
+        // and the next container's pointer re-establishes sync.
+        dec->onFramesSkipped(1, dep);
+        ++st.frames_skipped;
+    }
+
+    /// Stage 1, 1b and 2 of the engine's acquire() on a fixed window. True
+    /// when something was consumed or locked (the caller may call again).
+    bool acquire() {
+        win.assign(buf.begin() + static_cast<ptrdiff_t>(rd),
+                   buf.begin() + static_cast<ptrdiff_t>(rd + acq_window));
+        const size_t W = win.size();
+
+        auto miss = [&]() {
+            // Keep one preamble-length of tail: a real preamble can straddle
+            // the window boundary.
+            consume(W - pre_len);
+        };
+
+        // Stage 1: the cheap delay-and-correlate on the short training
+        // block decides whether a burst is here at all and where its long
+        // preamble begins. One complex MAC per sample, and only a periodic
+        // signal of exactly the short block's period produces its plateau, so
+        // idle noise, data tails and a receiver keyed up before its
+        // transmitter never latch a fake lock.
+        SyncResult sr;
+        long body_guess = -1;
+        // The plateau metric is the correlation coefficient |P|/sqrt(Ra*Rb),
+        // bounded to [0, 1] for any input (so near-silence can no longer read
+        // above 1, as the old |P|/R form did). kMinShortPlateau sits above the
+        // 0.26-0.27 that the constant pilot comb of ordinary data reaches.
+        if (sync->detectShortPreamble(win, sr, kCarrierShortReps) && sr.valid &&
+            sr.timing_metric >= kMinShortPlateau) {
+            body_guess = sr.timing_offset;
+        } else {
+            // Stage 1b: the Zadoff-Chu matched filter over the positions not
+            // scanned yet. The delay-and-correlate plateau is S/(S+N), so its
+            // 0.25 threshold needs a per-sample SNR of about -4.8 dB; the
+            // matched filter's normalised correlation is about sqrt(S/(S+N))
+            // and reaches much lower. Measured in loopback by the engine: the
+            // Robust preset (BPSK 1/4, 41 of 256 carriers) never acquired at
+            // Es/N0 5, 3 or 1 dB on the trigger alone and decoded 24/24
+            // frames at each with this stage. On white noise the normalised
+            // correlation obeys |c|^2 * N ~ Exp(1), so the threshold is set
+            // for a false alarm probability of 1e-9 per scan of `positions`
+            // lags: sqrt(ln(positions / 1e-9) / N), and never below
+            // kMinZcMetric, the level ordinary data symbols reach. (At FFT 64
+            // the first term is about 0.68, where the trigger above is the
+            // more sensitive detector anyway.)
+            const size_t first_new = std::min(acq_scan_from, W - N);
+            const size_t hi = W - N + 1;
+            if (hi > first_new) {
+                const size_t positions = hi - first_new;
+                const double thr = std::max(
+                    static_cast<double>(kMinZcMetric),
+                    std::sqrt(std::log(static_cast<double>(positions) * 1e9) /
+                              static_cast<double>(N)));
+                SyncResult wr;
+                const size_t range = (hi - first_new) / 2 + 1;
+                const int centre = static_cast<int>(first_new + range - 1);
+                if (sync->fineSync(win, centre, wr, range) && wr.valid &&
+                    static_cast<double>(wr.timing_metric) >= thr) {
+                    body_guess = wr.timing_offset;
+                }
+                acq_scan_from = hi;
+            }
+        }
+        if (body_guess < 0) { miss(); return true; }
+
+        // The whole preamble (plus the refine window) must be inside the
+        // window before it can be used; until then drop only what lies before
+        // it.
+        const long margin = static_cast<long>(N / 8);
+        if (body_guess - static_cast<long>(cp) + 2 * static_cast<long>(sym) + margin >
+            static_cast<long>(W)) {
+            const long pre_start = body_guess - static_cast<long>(cp + short_total) - margin;
+            if (pre_start <= 0) { miss(); return true; }
+            consume(static_cast<size_t>(pre_start));
+            acq_scan_from = 0;   // the matched filter must see this preamble again
+            return true;
+        }
+
+        // Stage 2: pin the long-symbol body to the sample with the Zadoff-Chu
+        // cross-correlation, in the narrow window around the stage-1 estimate;
+        // the wide scan only when that fails (an estimate off by more than
+        // N/8, e.g. under heavy multipath).
+        SyncResult fr;
+        bool found = sync->fineSync(win, static_cast<int>(body_guess), fr) &&
+                     fr.valid && fr.timing_metric >= kMinZcMetric;
+        if (!found) {
+            found = sync->fineSync(win, static_cast<int>(W / 2), fr, W) &&
+                    fr.valid && fr.timing_metric >= kMinZcMetric;
+        }
+        if (!found) { miss(); return true; }
+        // Stage 2b (new here, not in the engine): which of the two long
+        // bodies is it? The long preamble is two identical symbols, so the
+        // correlation has two equal peaks one symbol apart, and noise can
+        // hand the maximum to the second. fineSync() prefers the earlier peak
+        // only when it is within 5 % of the maximum; at an Es/N0 near 0 dB
+        // that did not hold often enough: one noise seed in seven of
+        // BPSK 1/2 x4 at -0.4 dB anchored a symbol late (the channel
+        // estimate's second symbol was then payload: first-frame SNR
+        // estimate -17.6 dB against -0.5 dB, every frame failed until the
+        // no-frame limit dropped the lock). The two candidate pairs are
+        // compared instead: a peak one symbol before the found one against
+        // one a symbol after it. The found peak is the second body when the
+        // one before it is stronger (a symbol after the second body is
+        // payload; a symbol before the first body is the short block).
+        {
+            SyncResult pr, nx;
+            auto body = [&](long center, SyncResult& out) -> float {
+                out = SyncResult{};
+                if (center < 0 || center >= static_cast<long>(W)) return 0.f;
+                sync->fineSync(win, static_cast<int>(center), out);
+                return out.timing_metric;
+            };
+            const float m_prev = body(static_cast<long>(fr.timing_offset) - static_cast<long>(sym), pr);
+            const float m_next = body(static_cast<long>(fr.timing_offset) + static_cast<long>(sym), nx);
+            if (m_prev > m_next && m_prev >= 0.5f * fr.timing_metric && pr.timing_offset >= 0)
+                fr = pr;
+        }
+        // Open the FFT window half a cyclic prefix BEFORE the correlation
+        // peak. The peak is the centre of whatever the channel and the
+        // converter filters smeared the symbol over, so a window there puts
+        // the precursor half of that response into the previous symbol
+        // (engine measurement on the real-IF loop with real, mostly-zero
+        // payloads: 256-QAM EVM -26.5 dB at the peak against -68.7 dB cp/2
+        // earlier at FFT 1024). cp/2 early is also the fine-timing loop's set
+        // point, so the loop starts at zero error. The preamble is taken at
+        // the same offset, so the channel estimate carries the matching phase
+        // ramp.
+        const long peak_long = static_cast<long>(fr.timing_offset) - static_cast<long>(cp);
+        const long backoff = std::min(static_cast<long>(cp / 2), std::max(0L, peak_long));
+        const long long_start = peak_long - backoff;
+        if (long_start < 0 || static_cast<size_t>(long_start) + 2 * sym > W) {
+            miss();
+            return true;
+        }
+
+        ComplexBuf long_syms(win.begin() + long_start,
+                             win.begin() + long_start + static_cast<ptrdiff_t>(2 * sym));
+        const bool ok = demod->processPreamble(long_syms);
+        // Consume everything up to AND including the preamble, so the payload
+        // that follows is front-aligned for the frame loop.
+        const size_t used = static_cast<size_t>(long_start) + 2 * sym;
+        if (ok) {
+            // Frames that passed while the lock was gone, when the caller told
+            // us a hole was in the stream: counted from the samples consumed
+            // since (an estimate; the hole's own length is unknown). The
+            // counter position is unknown after any loss, so the counter
+            // tracker starts over (decodeFrame then accepts the first PLS and
+            // follows it, instead of rejecting a genuine jump once).
+            if (ever_locked && lost_by_samples) {
+                const double per_frame = static_cast<double>(frame_len) +
+                    (cfg.preamble_every_frames > 0
+                         ? static_cast<double>(pre_len) / cfg.preamble_every_frames : 0.0);
+                const size_t n = static_cast<size_t>(
+                    static_cast<double>(searched + static_cast<size_t>(long_start)) / per_frame);
+                if (n > 0) {
+                    dec->onFramesSkipped(static_cast<unsigned>(std::min<size_t>(n, 0x7FFFFFFFu)), dep);
+                    st.frames_skipped += n;
+                }
+            }
+            dec->reset();
+            lost_by_samples = false;
+            ever_locked = true;
+            state = CarrierRxState::Locked;
+            ++st.acquisitions;
+            // This preamble marks frame 0 of the (re)acquired stream; the
+            // frame loop counts from here to meet the next periodic preamble
+            // at the right cadence.
+            frame_count = 0;
+            ref_power = 0.f;
+            silent_fails = 0;
+            consec_fail = 0;
+            pre_pending_frame0 = true;
+        }
+        consume(used);
+        return true;
+    }
+    bool pre_pending_frame0 = false;   ///< the next frame is frame 0 of a lock (its preamble was consumed by acquire)
+
+    // ------------------------------------------------------------------
+    // One frame
+    // ------------------------------------------------------------------
+    const SymbolMapper& mapperFor(uint8_t mode) {
+        auto it = mappers.find(mode);
+        if (it == mappers.end()) {
+            const LinkMode* m = linkMode(mode);
+            it = mappers.emplace(mode, std::make_unique<SymbolMapper>(m->mod)).first;
+        }
+        return *it->second;
+    }
+
+    const std::vector<std::vector<size_t>>& cwCellsFor(uint8_t mode, size_t codewords) {
+        auto it = cw_cells.find(mode);
+        if (it == cw_cells.end()) {
+            std::vector<std::vector<size_t>> v(codewords);
+            for (size_t k = 0; k < codewords; ++k)
+                v[k] = linkCodewordCellIndices(cfg.frame, mode, k);
+            it = cw_cells.emplace(mode, std::move(v)).first;
+        }
+        return it->second;
+    }
+
+    /// Cut, demodulate and decode one frame. False when the buffer does not
+    /// hold it yet.
+    bool oneFrame() {
+        const bool every = cfg.preamble_every_frames > 0 && frame_count > 0 &&
+                           frame_count % cfg.preamble_every_frames == 0;
+        const size_t need = (every ? pre_len : 0) + frame_len;
+        if (!fill(need)) return false;
+
+        if (every) {
+            // Refresh the channel estimate from the retransmitted preamble,
+            // then consume it. The lock was never lost, so the demodulator
+            // keeps what its loops have learned (PLL frequency, clock rate,
+            // fine timing) and re-measures only the channel, noise and window
+            // delay.
+            ComplexBuf long_syms(
+                buf.begin() + static_cast<ptrdiff_t>(rd + short_total),
+                buf.begin() + static_cast<ptrdiff_t>(rd + pre_len));
+            demod->processPreamble(long_syms, PreambleUse::Refresh);
+            consume(pre_len);
+        }
+        const bool had_pre = every || pre_pending_frame0;
+        pre_pending_frame0 = false;
+
+        // Equalized cells of the whole frame, with the noise variance of each
+        // cell (noiseVariancePerBin()[bin] / |H[bin]|^2, the scalar when the
+        // per-bin vector is empty) taken at its own symbol.
+        cells.assign(S * Nd, ComplexSample(0.f, 0.f));
+        nv.assign(S * Nd, 0.f);   // 0 = erasure for the decoder
+        const auto& alloc = demod->allocation();
+        double power = 0.0;
+        for (size_t s = 0; s < S; ++s) {
+            one_sym.assign(buf.begin() + static_cast<ptrdiff_t>(rd + s * sym),
+                           buf.begin() + static_cast<ptrdiff_t>(rd + (s + 1) * sym));
+            for (const auto& v : one_sym) power += std::norm(v);
+            eq.clear();
+            if (!demod->demodulate(one_sym, eq) || eq.size() != Nd) continue;
+            const ComplexBuf& H = demod->channelEstimate();
+            const SampleBuf& nb = demod->noiseVariancePerBin();
+            for (size_t i = 0; i < Nd; ++i) {
+                const size_t bin = alloc.data_indices[i];
+                const float h2 = std::max(std::norm(H[bin]), 1e-12f);
+                const float v = nb.empty() ? demod->noiseVariance() : nb[bin];
+                cells[s * Nd + i] = eq[i];
+                nv[s * Nd + i] = v / h2;
+            }
+        }
+        power /= static_cast<double>(frame_len);
+        consume(frame_len);
+
+        const uint8_t* fb = last_mode.valid ? &last_mode.mode : nullptr;
+        const LinkFrameResult r = dec->decodeFrame(cells.data(), nv.data(), cells.size(), fb, dep);
+        const bool ok = r.codewords_ok > 0;
+
+        ++st.frames;
+        st.codewords    += r.codewords;
+        st.codewords_ok += r.codewords_ok;
+        if (!r.pls_ok) ++st.pls_failed;
+
+        CarrierRxFrame rep;
+        rep.link         = r;
+        rep.had_preamble = had_pre;
+        rep.power        = static_cast<float>(power);
+        rep.snr_db       = demod->snrEstimate();
+        rep.evm_db       = std::numeric_limits<float>::quiet_NaN();
+        rep.samples      = frame_len + (had_pre ? pre_len : 0);
+        if (ok) {
+            last_mode.valid = true;
+            last_mode.mode  = r.mode_used;
+            // Equalized cells of the accepted codewords against the hard
+            // decisions of the mode used.
+            const SymbolMapper& mp = mapperFor(r.mode_used);
+            const ComplexBuf& pts = mp.constellation();
+            const auto& idx = cwCellsFor(r.mode_used, r.codewords);
+            last_cells.clear();
+            double err = 0.0, ref = 0.0;
+            for (size_t k = 0; k < idx.size() && k < r.cw_ok.size(); ++k) {
+                if (!r.cw_ok[k]) continue;
+                for (size_t ci : idx[k]) {
+                    const ComplexSample y = cells[ci];
+                    const uint16_t d = mp.demapHard(y);
+                    const ComplexSample p = pts[std::min<size_t>(d, pts.size() - 1)];
+                    err += std::norm(y - p);
+                    ref += std::norm(p);
+                    last_cells.push_back(y);
+                }
+            }
+            if (ref > 0.0) {
+                // Floored at -120 dB so an exact loopback reads a number.
+                rep.evm_db = 10.f * std::log10(
+                    static_cast<float>(std::max(err / ref, 1e-12)));
+            }
+        }
+        if (frames.size() >= kMaxFrameReports) frames.erase(frames.begin());
+        frames.push_back(std::move(rep));
+
+        // Keep the FFT window at the CP centre.
+        applyTimingCorrection();
+
+        // Close the SFO loop: drive the resampler from the window position
+        // error, once per frame, with gains per OFDM symbol so the loop
+        // behaves the same at every FFT size and frame length (sfo_test.cpp
+        // section 6). The new ratio takes effect on the next block resampled.
+        if (sfo_active) {
+            sfo.trackWindow(demod->smoothedWindowOffsetSamples(),
+                            static_cast<double>(frame_len + (had_pre ? pre_len : 0)),
+                            static_cast<double>(sym));
+        }
+        ++frame_count;
+
+        // Signal gone: failed frames far below the power of the accepted
+        // ones are not a decoding problem, the transmitter has stopped. Drop
+        // the lock now so the next preamble is found at once, not after the
+        // no-frame limit.
+        if (ok) {
+            ref_power = (ref_power <= 0.f)
+                ? static_cast<float>(power)
+                : 0.9f * ref_power + 0.1f * static_cast<float>(power);
+            silent_fails = 0;
+            consec_fail = 0;
+        } else {
+            ++consec_fail;
+            if (ref_power > 0.f &&
+                power < static_cast<double>(ref_power) * std::pow(10.0, SIGNAL_GONE_DB / 10.0)) {
+                if (++silent_fails >= SIGNAL_GONE_FRAMES) {
+                    loseLock(CarrierLockLoss::SignalGone);
+                    return true;
+                }
+            } else {
+                silent_fails = 0;
+            }
+            if (consec_fail >= no_frame_limit) {
+                loseLock(CarrierLockLoss::NoFrames);
+                return true;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    size_t process(const ComplexSample* samples, size_t n, size_t max_frames) {
+        if (n > 0) push(samples, n);
+        size_t done = 0;
+        for (;;) {
+            if (state == CarrierRxState::Searching) {
+                if (!fill(acq_window)) break;
+                acquire();
+            } else {
+                if (max_frames != 0 && done >= max_frames) break;
+                const uint64_t before = st.frames;
+                if (!oneFrame()) break;
+                if (st.frames != before) ++done;
+            }
+        }
+        // Hard cap: keep at most ~2 s of samples (a producer outpacing the
+        // decode must not grow the buffer without bound). Dropping samples
+        // from a locked stream is a hole in it.
+        const size_t total = avail() + rawAvail();
+        if (total > cap) {
+            size_t excess = total - cap;
+            const size_t d = std::min(excess, avail());
+            if (state == CarrierRxState::Locked) loseLock(CarrierLockLoss::SamplesLost);
+            consume(d);
+            excess -= d;
+            if (excess > 0) { raw_rd += excess; }
+        }
+        return done;
+    }
+};
+
+// ============================================================================
+// Public interface
+// ============================================================================
+
+CarrierRx::CarrierRx(const CarrierLinkConfig& cfg) : impl_(std::make_unique<Impl>(cfg)) {}
+CarrierRx::~CarrierRx() = default;
+
+size_t CarrierRx::process(const ComplexSample* samples, size_t n, size_t max_frames) {
+    return impl_->process(samples, n, max_frames);
+}
+
+bool CarrierRx::pop(LinkPacket& out) { return impl_->dep.pop(out); }
+
+std::vector<CarrierRxFrame> CarrierRx::takeFrames() {
+    std::vector<CarrierRxFrame> out;
+    out.swap(impl_->frames);
+    return out;
+}
+
+void CarrierRx::notifySamplesLost() {
+    Impl& m = *impl_;
+    if (m.state == CarrierRxState::Locked) m.loseLock(CarrierLockLoss::SamplesLost);
+}
+
+void CarrierRx::dropLock() {
+    Impl& m = *impl_;
+    m.loseLock(CarrierLockLoss::Requested);
+}
+
+void CarrierRx::reset() {
+    impl_->resetAll();
+    impl_->last_loss = CarrierLockLoss::Requested;
+}
+
+CarrierRxState  CarrierRx::state() const { return impl_->state; }
+CarrierLockLoss CarrierRx::lastLockLoss() const { return impl_->last_loss; }
+CarrierRx::LastMode CarrierRx::lastMode() const { return impl_->last_mode; }
+size_t CarrierRx::buffered() const { return impl_->avail() + impl_->rawAvail(); }
+
+const CarrierLinkConfig&    CarrierRx::config() const { return impl_->cfg; }
+const SubcarrierAllocation& CarrierRx::allocation() const { return impl_->demod->allocation(); }
+const CarrierRxStats&       CarrierRx::stats() const { return impl_->st; }
+const LinkDepacketizerStats& CarrierRx::packetStats() const { return impl_->dep.stats(); }
+float CarrierRx::snrDb() const { return impl_->demod->snrEstimate(); }
+float CarrierRx::cfoHz() const {
+    return impl_->demod->fractionalCFOHz() + impl_->demod->trackedFreqHz();
+}
+float CarrierRx::clockPpm() const {
+    // A RATE: the SFO loop's estimate (its integral term) when it is running,
+    // the demodulator's measured drift otherwise. The pilot-slope window
+    // POSITION error goes to ~0 once the loop is locked whatever the real
+    // offset is, so it is only the loop's error input, never the readout.
+    return impl_->sfo_active ? static_cast<float>(impl_->sfo.rateEstimatePpm())
+                             : impl_->demod->clockRatePpm();
+}
+float CarrierRx::windowDelaySamples() const { return impl_->demod->windowDelaySamples(); }
+const ComplexBuf& CarrierRx::channelEstimate() const { return impl_->demod->channelEstimate(); }
+const ComplexBuf& CarrierRx::lastCells() const { return impl_->last_cells; }
+const OFDMDemodulator& CarrierRx::demodulator() const { return *impl_->demod; }
+
+} // namespace gw

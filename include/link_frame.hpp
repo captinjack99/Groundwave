@@ -23,7 +23,7 @@
  *
  * Constants and seeds (every one is implemented as written here):
  *
- *   kLinkModeTableId        1       mode-table identity, part of the plan check
+ *   kLinkModeTableId        3       mode-table identity, part of the plan check
  *   kLinkPlsBits            24      mode 6, counter 6, plan check 4, CRC-8 8
  *   kLinkPlsCellsPerCopy    128     four RM(32,6) codewords, BPSK
  *   kLinkPlsPermSeed        0x504C5332   PLS cell permutation (fixed)
@@ -50,10 +50,21 @@
  *               byte after the header to the first packet header that starts
  *               in this container; 0x7FF = none. CRC-32 (types.hpp crc32) is
  *               big-endian over header and data, computed before scrambling.
- *   packet      [hdr 2][bytes]; hdr = stream (3 bits), length 1..2047 (11
- *               bits), two flag bits that are zero. 0x0000 = padding to the
- *               end of the container. A header never straddles two
- *               containers: with one byte left it is a 0x00 pad byte.
+ *   packet      [hdr 2][data len][CRC-16 2]; hdr = stream (3 bits), length
+ *               1..2047 (11 bits, the data bytes only), two flag bits that are
+ *               zero. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no
+ *               reflection, no final XOR; known answer "123456789" -> 0x29B1)
+ *               over the 2 header bytes and the data, sent big-endian after
+ *               the data. A packet is len + 4 bytes on air. 0x0000 = padding
+ *               to the end of the container. A header never straddles two
+ *               containers: with one byte left it is a 0x00 pad byte. The
+ *               receiver drops a packet whose CRC fails (stats
+ *               packet_crc_failures): a silent loss of exactly 32 containers
+ *               (a multiple of the 5-bit sequence number) can otherwise
+ *               splice the head of one packet onto the tail of another.
+ *   bit order   LinkMode::bit_perm selects the permutation of the LDPC
+ *               codeword bits: 0 = the seeded permutation above, 1 = the
+ *               BitInterleaver default order (interleaver.hpp).
  */
 #pragma once
 
@@ -78,7 +89,7 @@ namespace gw {
  *  refuses nearly every frame (the plan check differs in 15 of 16 cases).
  *  The reserved range below is room for growth between releases, not a way to
  *  mix versions on one link: adding or changing any entry changes this id. */
-inline constexpr uint8_t kLinkModeTableId = 2;
+inline constexpr uint8_t kLinkModeTableId = 3;
 
 /** Table capacity (the PLS mode field is 6 bits).
  *    0 .. 43   standard run (Protograph Short, Reed-Solomon outer code)
@@ -102,6 +113,7 @@ struct LinkMode {
     uint8_t          repeat       = 1;     ///< copies of each codeword's cells; the RX adds their LLRs
     bool             rs_outer     = true;  ///< 16 parity bytes per RS codeword (RSOuterPlan)
     uint8_t          hierarchy    = 0;     ///< hierarchical-modulation setting; 0 = none (every entry today)
+    uint8_t          bit_perm     = 0;     ///< codeword bit order: 0 = seeded permutation, 1 = BitInterleaver default order
 };
 
 /** Mode `index` of the standard table, or nullptr when it is not defined.
@@ -158,6 +170,18 @@ double linkNetBitrate(const LinkFrameGeometry& g, double symbol_duration_s,
  *  interleaver_seed, kLinkModeTableId). Carried in the PLS so the two ends
  *  find out that they do not share a plan. */
 uint8_t linkPlanCheck(const LinkFrameConfig& cfg);
+
+/** PLS copies (LinkFrameConfig::pls_copies) a plan needs when `mode_index` is
+ *  its most robust mode: the PLS word error must reach 1e-3 at an Es/N0 at
+ *  least 2 dB below the mode's 1 % codeword-loss point (DESIGN.md 5.2). 0 for a
+ *  mode that is not defined. */
+uint8_t linkPlsCopiesFor(uint8_t mode_index);
+
+/** Test hook, not for production: make encoders and decoders created after
+ *  this call use `bit_perm` (0 or 1, see LinkMode::bit_perm) for mode
+ *  `mode_index` instead of the table entry's value; -1 removes the override.
+ *  The shipped table is not changed. */
+void linkTestOverrideBitPerm(uint8_t mode_index, int bit_perm);
 
 /** Frame cell indices (0 = first PLS cell) occupied by codeword `cw` of a
  *  frame in this mode, after the cell permutation. Empty when the geometry is
@@ -230,7 +254,8 @@ struct LinkPacket {
     std::vector<uint8_t> data;
 };
 
-inline constexpr size_t kLinkMaxPacketBytes = 2047;
+inline constexpr size_t kLinkMaxPacketBytes = 2047;     ///< data bytes (the 11-bit length field)
+inline constexpr size_t kLinkPacketCrcBytes = 2;        ///< CRC-16 after the data, not in the length
 inline constexpr unsigned kLinkMaxStreams   = 8;
 
 /** TX side: a queue of packets that fills containers. Copyable. */
@@ -266,6 +291,7 @@ struct LinkDepacketizerStats {
     uint64_t resyncs         = 0;  ///< times a pointer re-established sync
     uint64_t seq_gaps        = 0;  ///< containers whose sequence number was not the next one
     uint64_t bad_containers  = 0;  ///< pointer out of range, flag bits set
+    uint64_t packet_crc_failures = 0; ///< complete packets dropped because their CRC-16 failed
 };
 
 /** RX side: feed containers in order, get complete packets. */
@@ -303,6 +329,8 @@ private:
     bool    partial_  = false;
     LinkPacket partial_pkt_;
     size_t  partial_need_ = 0;
+    size_t  partial_len_  = 0;   ///< data length (header field) of the packet being assembled
+    void finishPacket();
 };
 
 // =========================================================================

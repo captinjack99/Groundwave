@@ -268,7 +268,7 @@ tools will share. Nothing transmits it yet.
   takes the rate at which pure noise passes as a PLS from 1.9e-4 to 3.4e-6;
   a transmitter restart costs one frame.
 - **Mode table.** A 6-bit index selects modulation, code, block size, outer
-  code, repetition, and hierarchy. The table (id 2) defines 48 modes: BPSK
+  code, repetition, and hierarchy. The table (id 3) defines 48 modes: BPSK
   and QPSK 1/2 sent four times and twice, BPSK through 4096-QAM on the
   existing Short codes with Reed-Solomon, and BPSK and QPSK on the new rate
   1/4 and 1/3 codes without it. BPSK 1/4 loses 1 % of its codewords at
@@ -283,9 +283,31 @@ tools will share. Nothing transmits it yet.
 - **Scrambler.** Container bytes and filler cells are scrambled with a PRBS
   seeded from the frame counter and the codeword index, so a mostly padded
   frame no longer piles its energy at the start of the symbol.
-- **Interleaving.** A seeded permutation spreads each codeword's bits over
-  every label position, and one permutation over the frame's cells spreads a
-  one-symbol hit across all its codewords.
+- **Interleaving.** One permutation over the frame's cells spreads a
+  one-symbol hit across all its codewords. The order of a codeword's bits is
+  chosen per mode from two measured on every mode of 256-QAM and above: a
+  seeded permutation, and the existing interleaver order, which is kept on
+  the seven modes where it measured better (256-QAM 2/3 and 5/6, and
+  4096-QAM at every rate but 4/5, by 0.05 to 0.42 dB).
+- **Every packet carries a CRC-16** after its data. A loss of exactly 32
+  containers that nobody reported could otherwise join the head of one packet
+  to the tail of another; the joined packet is now dropped and counted.
+- **PLS copies follow the plan's most robust mode** (`linkPlsCopiesFor`): one
+  copy for BPSK 3/4 and every mode less robust than it, two or three for the
+  modes below that, four for BPSK on the rate-1/4 code, and eight for BPSK
+  1/2 sent four times. The rule is that the PLS word error reaches 1e-3 at
+  least 2 dB below the mode's own 1 % loss point, on a flat channel and with
+  16 cells faded. It was measured for the modes up to 16-QAM 1/2; the modes
+  above that are far enough up that one copy is taken to be enough.
+- **`CarrierTx`, `CarrierRx`, and `CarrierLink`** (`carrier_link.hpp`) are one
+  carrier end to end: packets in, complex baseband at the carrier's OFDM
+  rate out, and back. The receiver is the engine's acquisition and tracking
+  with frames cut by counting. A preamble precedes the first frame, every
+  frame after a transmit discontinuity, and every N-th frame after that. In
+  loopback with a fractional delay at every tenth of a sample, ±100 ppm of
+  clock offset, and carrier offsets up to 20 Hz, no codeword fails after
+  lock at 3 dB above each mode's own loss point, and 60 s of noise produces
+  no acquisition and no packet.
 
 ### Modulation and mapping
 
@@ -486,7 +508,14 @@ level, and timing on notched allocations at every tenth of a sample),
 `wide_cfo_test`, `link_frame_test` (frame geometry against a brute-force
 count, every mode end to end, lost codewords, lost frames, and a transmitter
 restart), `link_pls_test` (word error by copy count and false accepts on
-2,000,000 noise vectors), and `ldpc_lowrate_test`. The AWGN waterfall gate's
+2,000,000 noise vectors), and `ldpc_lowrate_test`. `carrier_tx_test` and
+`carrier_link_test` cover the carrier classes, the second with the
+impairments a real link adds, a signal that goes away and comes back,
+dropped samples, and a transmitter restart. The test loopback channel can
+add a synthetic FM composite (audio, pilot, stereo subcarrier, and an
+RDS-like signal), a frequency shift, and noise that rises 6 dB per octave.
+`engine_test` runs on simulated time: its results no longer depend on how
+busy the machine is, and it takes about 40 s where it took 160 s. The AWGN waterfall gate's
 rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
 2.8 dB, and 16-QAM 9.5 to 8.4 dB.
 
@@ -502,13 +531,12 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
 - Carrier offsets beyond ±N/(2·symbol length) subcarriers (±83 Hz at FFT 256
   / 48 kHz) are not acquired. The wide estimate from the short training
   block exists but acquisition does not apply it yet.
-- Packets in the new link codec carry no CRC of their own. A silent loss of
-  exactly 32 containers could splice two packets; a 2-byte packet CRC is
-  planned before the codec goes on air.
-- The new bit permutation is not better on every mode: at 256-QAM it measured
-  0.70 dB better at rate 1/2 and 0.16 dB worse at rate 2/3. It is to be
-  measured on every mode of 256-QAM and above and the better permutation kept
-  for each.
+- The most robust modes give up most of their margin in the receiver. BPSK
+  1/2 sent four times loses 1 % of its codewords at −7.25 dB Es/N0 at the
+  frame codec and at −3.40 dB through the whole receiver; BPSK on the
+  rate-1/4 code at −4.79 dB and −1.29 dB. The Wiener estimator accounts for
+  1.4 dB of that on these two modes. QPSK 1/2 and 64-QAM 2/3 lose 0.8 and
+  0.4 dB.
 - With AFC off, a sample-clock offset leaves an EVM floor set by the pilot
   smoothing lag: at ±100 ppm the worst symbol measures −26.8 dB at FFT 512
   and −21.6 dB at FFT 1024 / 40 kHz.

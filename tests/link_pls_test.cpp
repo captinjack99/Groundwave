@@ -1,6 +1,6 @@
 /**
  * @file link_pls_test.cpp
- * @brief PLS v2: word error rate against Es/N0 for 1, 2, 4 and 8 copies, on a
+ * @brief PLS v2: word error rate against Es/N0 for 1, 2, 3, 4 and 8 copies, on a
  *        flat channel and on a channel with 16 adjacent cells faded to
  *        |H| = 0.05, plus the false-accept rate on pure noise.
  *
@@ -13,7 +13,11 @@
  *   default  reduced sweep (up to 2,000 trials a point, stops a point early
  *            once 100 word errors are counted); the two gated points always
  *            run 20,000 trials
- *   --full   20,000 trials a point (same early stop at 400 errors)
+ *   --full   20,000 trials a point (same early stop at 400 errors), 0.5 dB
+ *            steps; also finds the Es/N0 where each copy count reaches 1e-3
+ *            word error and checks linkPlsCopiesFor() against the rule of
+ *            DESIGN.md 5.2 (PLS 1e-3 at least 2 dB below the mode's 1 %
+ *            codeword-loss point) on both channels
  *   --out    where the table is written (default g2_pls_fer.txt in the
  *            current directory)
  */
@@ -93,6 +97,37 @@ std::string fmt(const Point& p) {
     return b;
 }
 
+// 1 % and 50 % codeword-loss Es/N0 of the modes that can need more than one PLS
+// copy, measured with `link_frame_test --losspoints` (400 codewords a point,
+// 0.25 dB steps, log-linear interpolation, 8 PLS copies; log
+// logs_p2/link/loss_a.txt and loss_b.txt of the 2026-11-29 phase 2 work).
+// Every other defined mode has a 1 % point above 6.9 dB (mode 12, 16-QAM 1/2,
+// measured 6.93 dB) and needs one copy; the loss point rises with the mode
+// index within a modulation, so this is not extrapolated across modulations.
+struct LossPoint { uint8_t mode; double one_pct_db; };
+const LossPoint kLossPoints[] = {
+    {0, -7.47}, {1, -4.47}, {2, -4.38}, {3, -1.31}, {4, -1.46}, {5, -0.25},
+    {6, 0.45},  {7, 1.53},  {8, 1.56},  {9, 2.70},  {10, 3.41}, {11, 4.47},
+    {12, 6.93}, {48, -4.79}, {49, -1.83}, {50, -3.63}, {51, -0.64},
+};
+
+struct Curve { std::vector<std::pair<double, double>> pts; };   // (Es/N0 dB, word error rate)
+
+// Es/N0 where the curve first falls to `level` (log-linear between grid points;
+// a point with no error is taken as half an error in its trial count). NaN when
+// the curve never reaches it.
+double crossLevel(const Curve& c, double level) {
+    for (size_t i = 1; i < c.pts.size(); ++i) {
+        const double a = c.pts[i - 1].second, b = c.pts[i].second;
+        if (a > level && b <= level) {
+            const double la = std::log10(a), lb = std::log10(std::max(b, 1e-6));
+            return c.pts[i - 1].first + (std::log10(level) - la) / (lb - la) *
+                                            (c.pts[i].first - c.pts[i - 1].first);
+        }
+    }
+    return std::nan("");
+}
+
 } // anonymous
 
 int main(int argc, char** argv) {
@@ -115,7 +150,9 @@ int main(int argc, char** argv) {
     cfg.symbols_per_frame = 10;
     const uint8_t plan = linkPlanCheck(cfg);
 
-    const uint8_t copies_list[4] = {1, 2, 4, 8};
+    const uint8_t copies_list[5] = {1, 2, 3, 4, 8};
+    const double snr_from = full ? -12.0 : -10.0, snr_step = full ? 0.5 : 1.0;
+    Curve curves[2][5];
     const size_t trials = full ? 20000 : 2000;
     const size_t stop_errors = full ? 400 : 100;
 
@@ -125,16 +162,20 @@ int main(int argc, char** argv) {
         const bool faded = ch == 1;
         std::snprintf(line, sizeof line,
                       "PLS word error rate, %s channel, %zu trials a point (early stop at %zu errors)\n"
-                      "  Es/N0 dB |  1 copy    2 copies  4 copies  8 copies\n",
+                      "  Es/N0 dB |  1 copy    2 copies  3 copies  4 copies  8 copies\n",
                       faded ? "16 adjacent cells faded to |H| = 0.05" : "flat (unit)",
                       trials, stop_errors);
         table += line;
         Rng rng(0x1000u + static_cast<uint32_t>(ch));
-        for (int snr = -10; snr <= 2; ++snr) {
-            std::snprintf(line, sizeof line, "  %+5d    |", snr);
+        for (int step = 0; snr_from + step * snr_step <= 2.0 + 1e-9; ++step) {
+            const double snr = snr_from + step * snr_step;
+            std::snprintf(line, sizeof line, "  %+6.1f   |", snr);
             table += line;
-            for (uint8_t c : copies_list) {
-                const Point p = runPoint(rng, c, snr, faded, trials, stop_errors, plan);
+            for (size_t ci = 0; ci < 5; ++ci) {
+                const Point p = runPoint(rng, copies_list[ci], snr, faded, trials, stop_errors, plan);
+                curves[ch][ci].pts.emplace_back(
+                    snr, p.errors ? static_cast<double>(p.errors) / static_cast<double>(p.trials)
+                                  : 0.5 / static_cast<double>(p.trials));
                 std::snprintf(line, sizeof line, " %-9s", fmt(p).c_str());
                 table += line;
             }
@@ -143,6 +184,54 @@ int main(int argc, char** argv) {
         table += "\n";
     }
     std::fputs(table.c_str(), stdout);
+
+    // ---- Es/N0 at 1e-3 word error per copy count; PLS copies against the rule ----
+    if (full) {
+        std::snprintf(line, sizeof line,
+                      "Es/N0 (dB) where the PLS word error reaches 1e-3 (log-linear between 0.5 dB points)\n"
+                      "  channel |  1 copy    2 copies  3 copies  4 copies  8 copies\n");
+        table += line;
+        double cross[2][5];
+        for (int ch = 0; ch < 2; ++ch) {
+            std::snprintf(line, sizeof line, "  %-7s |", ch ? "faded" : "flat");
+            table += line;
+            for (size_t ci = 0; ci < 5; ++ci) {
+                cross[ch][ci] = crossLevel(curves[ch][ci], 1e-3);
+                std::snprintf(line, sizeof line, " %-9.2f", cross[ch][ci]);
+                table += line;
+            }
+            table += "\n";
+        }
+        table += "\nPLS copies against the rule: 1e-3 at least 2 dB below the mode's 1 % codeword-loss point,\n"
+                 "on the flat and on the faded channel. Needed = fewest copies that meet it.\n"
+                 "  mode | 1 % loss dB | rule dB | needed | linkPlsCopiesFor\n";
+        for (const LossPoint& lp : kLossPoints) {
+            const double rule = lp.one_pct_db - 2.0;
+            int needed = 0;
+            for (size_t ci = 0; ci < 5 && !needed; ++ci)
+                if (cross[0][ci] <= rule && cross[1][ci] <= rule) needed = copies_list[ci];
+            const unsigned have = linkPlsCopiesFor(lp.mode);
+            const bool ok = needed != 0 && have >= static_cast<unsigned>(needed);
+            std::snprintf(line, sizeof line, "  %4u | %11.2f | %7.2f | %6d | %u%s\n",
+                          static_cast<unsigned>(lp.mode), lp.one_pct_db, rule, needed, have,
+                          ok ? (have == static_cast<unsigned>(needed) ? "" : "  (more than needed)")
+                             : "  FAIL");
+            table += line;
+            std::fputs(line, stdout);
+            if (!ok) ++failures;
+        }
+        // Every defined mode with no measured loss point needs one copy; undefined modes give 0.
+        bool rest_ok = true;
+        for (unsigned i = 0; i < kLinkModeCapacity; ++i) {
+            bool measured = false;
+            for (const LossPoint& lp : kLossPoints) measured = measured || lp.mode == i;
+            const unsigned have = linkPlsCopiesFor(static_cast<uint8_t>(i));
+            if (!linkMode(static_cast<uint8_t>(i))) rest_ok = rest_ok && have == 0;
+            else if (!measured) rest_ok = rest_ok && have == 1;
+        }
+        std::printf("  unmeasured defined modes need 1 copy, undefined modes 0  %s\n", gate(rest_ok));
+        table += rest_ok ? "unmeasured defined modes: 1 copy, undefined modes: 0\n" : "unmeasured modes: MISMATCH\n";
+    }
 
     // ---- false accepts on pure noise, one copy ----
     // Two rates from the same noise vectors: the PLS checks alone (CRC-8, mode,
@@ -247,6 +336,21 @@ int main(int argc, char** argv) {
                     g1.errors, g1.trials, w1, gate(w1 < 1e-3));
         std::printf("gate: 4 copies at -6 dB: %zu / %zu word errors (%.2e), limit 1e-3  %s\n",
                     g4.errors, g4.trials, w4, gate(w4 < 1e-3));
+    }
+
+    // ---- linkPlsCopiesFor: the values the full run checks against the rule ----
+    {
+        const struct { uint8_t mode; uint8_t copies; } want[] = {
+            {0, 8}, {1, 3}, {2, 3}, {3, 2}, {4, 2}, {5, 2}, {6, 2}, {7, 1}, {12, 1},
+            {48, 4}, {49, 2}, {50, 3}, {51, 2}, {43, 1}, {44, 0}, {47, 0}, {52, 0}, {63, 0},
+        };
+        bool ok = true;
+        for (const auto& w : want) ok = ok && linkPlsCopiesFor(w.mode) == w.copies;
+        for (unsigned i = 0; i < 256; ++i) {
+            const uint8_t c = linkPlsCopiesFor(static_cast<uint8_t>(i));
+            ok = ok && (linkMode(static_cast<uint8_t>(i)) ? c >= 1 : c == 0);
+        }
+        std::printf("linkPlsCopiesFor table and undefined modes  %s\n", gate(ok));
     }
 
     FILE* f = std::fopen(out_path.c_str(), "w");

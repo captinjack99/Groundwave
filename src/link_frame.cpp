@@ -4,12 +4,14 @@
  */
 #include "link_frame.hpp"
 
+#include "interleaver.hpp"    // BitInterleaver (LinkMode::bit_perm 1)
 #include "pls.hpp"            // plsCRC8
 #include "reed_solomon.hpp"
 #include "symbol_mapper.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -35,6 +37,17 @@ constexpr float    kNoiseVarMax = 1e6f;    // erasure
 constexpr float    kPlsLlrClamp = 50.f;    // per-cell PLS LLR limit
 constexpr size_t   kPlsBlocks   = 4;       // RM(32,6) codewords per PLS copy
 constexpr size_t   kRmLen       = 32;
+
+// CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no reflection, no final XOR).
+// Known answer: crc16Ccitt("123456789") == 0x29B1. types.hpp has no 16-bit CRC.
+uint16_t crc16Ccitt(const uint8_t* d, size_t len, uint16_t crc = 0xFFFFu) {
+    for (size_t i = 0; i < len; ++i) {
+        crc = static_cast<uint16_t>(crc ^ (static_cast<unsigned>(d[i]) << 8));
+        for (int b = 0; b < 8; ++b)
+            crc = static_cast<uint16_t>((crc & 0x8000u) ? ((crc << 1) ^ 0x1021u) : (crc << 1));
+    }
+    return crc;
+}
 
 uint32_t mix32(uint32_t a, uint32_t b, uint32_t c) {
     const uint32_t in[3] = {a, b, c};
@@ -93,6 +106,17 @@ ModeTable buildModeTable() {
     for (FECRate r : hi)  add(Modulation::QAM1024, r, 1);
     for (FECRate r : hi)  add(Modulation::QAM4096, r, 1);
 
+    // Bit permutation per mode. Both orders were measured on every mode of
+    // 256-QAM and above (AWGN, Es/N0 at FER 1e-2, two seeds, both arms on the
+    // same payloads and noise). The seeded permutation is never better than
+    // the BitInterleaver order by more than 0.03 dB; the BitInterleaver order
+    // is better on these seven modes, by the dB given:
+    //   26 256-QAM 2/3 0.11, 29 256-QAM 5/6 0.05,
+    //   38 4096-QAM 2/3 0.42, 39 4096-QAM 3/4 0.15, 41 4096-QAM 5/6 0.17,
+    //   42 4096-QAM 8/9 0.09, 43 4096-QAM 9/10 0.06.
+    // Modes 29 and 43 are within the spread between seeds (0.05 dB floor).
+    for (size_t k : {26u, 29u, 38u, 39u, 41u, 42u, 43u}) t.m[k].bit_perm = 1;
+
     // LowRate codes (decided 2026-11-29): BPSK and QPSK at 1/4 and 1/3, no
     // outer code, repeat 1, from index kLinkModeLowRateFrom. 44..47 stay free.
     i = kLinkModeLowRateFrom;
@@ -106,6 +130,17 @@ ModeTable buildModeTable() {
         }
     }
     return t;
+}
+
+// Test hook state (linkTestOverrideBitPerm): -1 = use the table entry.
+struct BitPermOverride {
+    std::array<std::atomic<int>, kLinkModeCapacity> v;
+    BitPermOverride() { for (auto& e : v) e.store(-1); }
+};
+
+std::array<std::atomic<int>, kLinkModeCapacity>& bitPermOverride() {
+    static BitPermOverride o;
+    return o.v;
 }
 
 const ModeTable& modeTable() {
@@ -256,8 +291,23 @@ std::unique_ptr<ModeCtx> buildCtx(const LinkFrameConfig& cfg, uint8_t mode_index
     c->info_bytes    = (d.k + 7) / 8;
     c->n_bytes       = (d.n + 7) / 8;
     c->rs = planRSOuter(c->payload_bytes, m->rs_outer);
-    c->bit_perm = linkPermutation(
-        d.n, mix32(cfg.interleaver_seed, static_cast<uint32_t>(d.n), kBitPermTag));
+    const int ov = bitPermOverride()[mode_index].load();
+    if (ov >= 0) c->mode.bit_perm = static_cast<uint8_t>(ov);
+    if (c->mode.bit_perm == 0) {
+        c->bit_perm = linkPermutation(
+            d.n, mix32(cfg.interleaver_seed, static_cast<uint32_t>(d.n), kBitPermTag));
+    } else if (c->mode.bit_perm == 1) {
+        // BitInterleaver default order: pass the indices through it, so that
+        // sent bit i = codeword bit bit_perm[i], as interleave() does.
+        BitInterleaver bi(d.n);
+        std::vector<float> in(d.n), out(d.n);
+        for (size_t i = 0; i < d.n; ++i) in[i] = static_cast<float>(i);
+        bi.interleave(in.data(), out.data());
+        c->bit_perm.resize(d.n);
+        for (size_t i = 0; i < d.n; ++i) c->bit_perm[i] = static_cast<uint32_t>(out[i]);
+    } else {
+        return nullptr;   // unknown selector: the mode cannot be built
+    }
     const size_t region = g.codewords * g.cells_per_codeword;
     c->cell_perm = linkPermutation(
         region, mix32(cfg.interleaver_seed, static_cast<uint32_t>(region), kCellPermTag));
@@ -349,6 +399,52 @@ uint8_t linkPlanCheck(const LinkFrameConfig& cfg) {
     h ^= h >> 8;
     h ^= h >> 4;
     return static_cast<uint8_t>(h & 0xFu);
+}
+
+uint8_t linkPlsCopiesFor(uint8_t mode_index) {
+    // Measured 2026-11-29 (WF\g2_pls_copies_p2.txt, written by
+    // link_pls_test --full; loss points from link_frame_test --losspoints).
+    // Rule (DESIGN.md 5.2): the PLS word error reaches 1e-3 at an Es/N0 at
+    // least 2 dB below the mode's 1 % codeword-loss point, on the flat channel
+    // and on the channel with 16 adjacent cells faded to |H| = 0.05. Es/N0 at
+    // 1e-3, flat / faded: 1 copy -2.03 / -1.42 dB, 2 copies -5.24 / -4.81,
+    // 3 copies -6.93 / -6.69, 4 copies -8.03 / -7.95, 8 copies -11.09 / -11.05.
+    // Copies are the smallest of {1, 2, 3, 4, 8} that meets the rule. Modes
+    // not listed here have a 1 % point above 6.9 dB (mode 12 measured 6.93 dB;
+    // the point rises with the rate and the constellation) and need one copy.
+    //   mode  1 % loss dB   rule dB   copies
+    //      0       -7.47      -9.47        8   BPSK 1/2 x4
+    //      1       -4.47      -6.47        3   BPSK 1/2 x2
+    //      2       -4.38      -6.38        3   QPSK 1/2 x4
+    //      3       -1.31      -3.31        2   QPSK 1/2 x2
+    //      4       -1.46      -3.46        2   BPSK 1/2
+    //      5       -0.25      -2.25        2   BPSK 3/5
+    //      6        0.45      -1.55        2   BPSK 2/3 (1 copy: faded -1.42)
+    //      7        1.53      -0.47        1   BPSK 3/4
+    //     48       -4.79      -6.79        4   BPSK LowRate 1/4 (3 copies: faded -6.69)
+    //     49       -1.83      -3.83        2   QPSK LowRate 1/4
+    //     50       -3.63      -5.63        3   BPSK LowRate 1/3
+    //     51       -0.64      -2.64        2   QPSK LowRate 1/3
+    if (!linkMode(mode_index)) return 0;
+    switch (mode_index) {
+        case 0:  return 8;
+        case 1:
+        case 2:
+        case 50: return 3;
+        case 3:
+        case 4:
+        case 5:
+        case 6:
+        case 49:
+        case 51: return 2;
+        case 48: return 4;
+        default: return 1;
+    }
+}
+
+void linkTestOverrideBitPerm(uint8_t mode_index, int bit_perm) {
+    if (mode_index >= kLinkModeCapacity) return;
+    bitPermOverride()[mode_index].store(bit_perm);
 }
 
 std::vector<size_t> linkCodewordCellIndices(const LinkFrameConfig& cfg,
@@ -511,12 +607,15 @@ bool linkContainerOpen(const uint8_t* container, size_t container_bytes,
 bool LinkPacketizer::push(uint8_t stream, const uint8_t* data, size_t len) {
     if (stream >= kLinkMaxStreams || len == 0 || len > kLinkMaxPacketBytes || !data)
         return false;
-    std::vector<uint8_t> p(2 + len);
+    std::vector<uint8_t> p(2 + len + kLinkPacketCrcBytes);
     const unsigned hdr = (static_cast<unsigned>(stream) << 13) |
                          (static_cast<unsigned>(len) << 2);
     p[0] = static_cast<uint8_t>(hdr >> 8);
     p[1] = static_cast<uint8_t>(hdr & 0xFFu);
     std::memcpy(p.data() + 2, data, len);
+    const uint16_t crc = crc16Ccitt(p.data(), 2 + len);
+    p[2 + len] = static_cast<uint8_t>(crc >> 8);
+    p[3 + len] = static_cast<uint8_t>(crc & 0xFFu);
     q_.push_back(std::move(p));
     return true;
 }
@@ -578,6 +677,7 @@ void LinkDepacketizer::reset() {
     partial_ = false;
     partial_pkt_ = LinkPacket();
     partial_need_ = 0;
+    partial_len_ = 0;
 }
 
 bool LinkDepacketizer::pop(LinkPacket& out) {
@@ -592,6 +692,36 @@ void LinkDepacketizer::dropPartial() {
     partial_ = false;
     partial_pkt_.data.clear();
     partial_need_ = 0;
+    partial_len_ = 0;
+}
+
+// partial_pkt_ holds the packet's data followed by its CRC-16 (partial_len_ + 2
+// bytes). Queue the packet when the CRC over header and data matches, count a
+// failure otherwise. Either way partial_pkt_ is emptied.
+void LinkDepacketizer::finishPacket() {
+    std::vector<uint8_t>& d = partial_pkt_.data;
+    const size_t len = partial_len_;
+    bool ok = (d.size() == len + kLinkPacketCrcBytes);
+    if (ok) {
+        const unsigned hdr = (static_cast<unsigned>(partial_pkt_.stream) << 13) |
+                             (static_cast<unsigned>(len) << 2);
+        const uint8_t h[2] = {static_cast<uint8_t>(hdr >> 8),
+                              static_cast<uint8_t>(hdr & 0xFFu)};
+        uint16_t crc = crc16Ccitt(h, 2);
+        crc = crc16Ccitt(d.data(), len, crc);
+        const uint16_t got = static_cast<uint16_t>((static_cast<unsigned>(d[len]) << 8) |
+                                                   d[len + 1]);
+        ok = (crc == got);
+    }
+    if (ok) {
+        d.resize(len);
+        out_.push_back(std::move(partial_pkt_));
+        ++stats_.packets;
+    } else {
+        ++stats_.packet_crc_failures;
+    }
+    partial_pkt_ = LinkPacket();
+    partial_len_ = 0;
 }
 
 void LinkDepacketizer::onLost(unsigned count) {
@@ -620,17 +750,17 @@ void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t 
         }
         const uint8_t stream = static_cast<uint8_t>((hdr >> 13) & 7u);
         pos += 2;
-        const size_t take = std::min(len, data_bytes - pos);
+        const size_t total = len + kLinkPacketCrcBytes;  // data, then CRC-16
+        const size_t take = std::min(total, data_bytes - pos);
         partial_pkt_.stream = stream;
         partial_pkt_.data.assign(data + pos, data + pos + take);
+        partial_len_ = len;
         pos += take;
-        if (take == len) {
-            out_.push_back(std::move(partial_pkt_));
-            partial_pkt_ = LinkPacket();
-            ++stats_.packets;
+        if (take == total) {
+            finishPacket();
         } else {
             partial_ = true;
-            partial_need_ = len - take;
+            partial_need_ = total - take;
             return;                                      // container is used up
         }
     }
@@ -673,10 +803,8 @@ void LinkDepacketizer::onContainer(const uint8_t* data, size_t data_bytes,
             ++stats_.bad_containers;
             dropPartial();
         } else {
-            out_.push_back(std::move(partial_pkt_));
-            partial_pkt_ = LinkPacket();
             partial_ = false;
-            ++stats_.packets;
+            finishPacket();
             if (pointer == kLinkNoPointer) return;       // the rest is padding
         }
         pos = pointer;
