@@ -32,6 +32,10 @@
  *   5. the transmitter keyed off for a second and on again: the first frame
  *      after key-on carries a preamble, and the receiver delivers frames again
  *      within a bound after it;
+ *   8. packet planning at the default configuration: the Opus rate is planned
+ *      on the average byte rate, so over 30 s nothing is discarded, the
+ *      packet count is that of the Opus frame period, and the transmit queue
+ *      never holds more than one frame;
  *   6. checkDeviceRates(): the rule that refuses a device whose actual rate
  *      cannot carry the band (the read-back from a real device is not tested
  *      here; it needs hardware).
@@ -897,6 +901,50 @@ void testRealIfLoopback(QCoreApplication& app) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 8. Packet planning at the default configuration. The Opus bitrate is sized
+// from the average byte rate the link carries (a packet may continue in the
+// next frame), so the muxer must never have to discard audio and the
+// transmitter's queue must stay within one frame.
+// ---------------------------------------------------------------------------
+void testPacketPlanning(QCoreApplication& app) {
+    std::printf("\n=== 8. Packet planning at the default configuration ===\n");
+    AudioEngine::StreamPacketCounts a, b;
+    size_t peak = 0;
+    std::vector<Step> steps;
+    steps.push_back({6.0, [&a](AudioEngine& e, AppState&) {
+                         a = e.streamPacketCounts(0, 0);
+                     }});
+    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 36.0, steps,
+                            [&](AudioEngine& e) {
+                                b    = e.streamPacketCounts(0, 0);
+                                peak = e.txQueuePeakBytes(0);
+                            });
+    const long long sent = static_cast<long long>(b.sent) - static_cast<long long>(a.sent);
+    const long long recv = static_cast<long long>(b.received) - static_cast<long long>(a.received);
+    char m[320];
+    std::snprintf(m, sizeof(m),
+                  "at 6 s: sent %llu, received %llu, dropped %llu; at 36 s: sent %llu, "
+                  "received %llu, dropped %llu; queue peak %zu of %zu bytes; %s",
+                  static_cast<unsigned long long>(a.sent), static_cast<unsigned long long>(a.received),
+                  static_cast<unsigned long long>(a.dropped), static_cast<unsigned long long>(b.sent),
+                  static_cast<unsigned long long>(b.received), static_cast<unsigned long long>(b.dropped),
+                  peak, r.end.status.frame_payload_bytes, counts(r.end.stats).c_str());
+    std::printf("  %s\n", m);
+    check(countNotices(r, "do not fit") == 0,
+          "the average-rate plan fits: no 'do not fit' notice");
+    check(b.dropped == 0, "no audio was discarded by the muxer");
+    std::snprintf(m, sizeof(m), "30 s of 20 ms packets: sent %lld, expected 1500 +/- 6", sent);
+    check(sent >= 1494 && sent <= 1506, m);
+    std::snprintf(m, sizeof(m), "packets sent minus received over the window: %lld, within 12",
+                  sent - recv);
+    check(std::llabs(sent - recv) <= 12, m);
+    check(peak <= r.end.status.frame_payload_bytes &&
+              r.end.stats.frames_bad == 0 &&
+              r.end.stats.sync_state >= SyncState::Locked,
+          "queue peak within one frame, no bad frames, locked at the end");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -914,6 +962,11 @@ int main(int argc, char** argv) {
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
+    if (argc > 1 && std::string(argv[1]) == "packets") {
+        testPacketPlanning(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
     testSteady(app);
     testVcmOnTheFly(app);
     testGuiRebuilds(app);
@@ -921,6 +974,7 @@ int main(int argc, char** argv) {
     testHierarchicalRefused(app);
     testTransmitterOnlyModcodChange(app);
     testKeyOffKeyOn(app);
+    testPacketPlanning(app);
     testRateCheck();
     testRealIfLoopback(app);
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);

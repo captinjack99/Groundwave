@@ -62,6 +62,7 @@ static void test_fail(const char* name, const char* why) {
                               static_cast<double>(a), static_cast<double>(b), static_cast<double>(tol)); \
                 test_fail(name, _buf); } } while(0)
 
+#ifndef GW_GUI_SESSION_TESTS
 // =========================================================================
 // Test 1: AppState default construction
 // =========================================================================
@@ -2054,3 +2055,352 @@ int main() {
 
     return (g_tests_fail == 0) ? 0 : 1;
 }
+
+#else  // GW_GUI_SESSION_TESTS
+
+// =========================================================================
+// Persistence call sites and drag-to-tune, against a real MainWindow
+// (built as gui_session_test: this file again, linked to the GUI library).
+//
+// Every settings store and session file used here lives in a scratch
+// directory beside the executable. The per-user locations the installed
+// application uses (%LOCALAPPDATA%\Groundwave, %APPDATA%\Groundwave) are
+// measured before and after and must not change.
+// =========================================================================
+
+#include "main_window.hpp"
+#include "widgets/spectrum_widget.hpp"
+#include "panels/param_edit.hpp"
+
+#include <QApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QMouseEvent>
+#include <QSettings>
+
+namespace {
+
+struct DirSnapshot {
+    bool   exists = false;
+    int    files  = 0;
+    qint64 newest = 0;   // ms since epoch of the newest file or directory
+    bool operator==(const DirSnapshot& o) const {
+        return exists == o.exists && files == o.files && newest == o.newest;
+    }
+};
+
+DirSnapshot snapshotDir(const QString& path) {
+    DirSnapshot s;
+    QFileInfo fi(path);
+    s.exists = fi.exists();
+    if (!s.exists) return s;
+    s.newest = fi.lastModified().toMSecsSinceEpoch();
+    QDirIterator it(path, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        ++s.files;
+        s.newest = std::max(s.newest,
+                            it.fileInfo().lastModified().toMSecsSinceEpoch());
+    }
+    return s;
+}
+
+QString envDir(const char* var) {
+    const QByteArray v = qgetenv(var);
+    return v.isEmpty() ? QString() : QDir::fromNativeSeparators(QString::fromLocal8Bit(v));
+}
+
+QString scratchRoot() {
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/gui_session_scratch");
+}
+
+// The directory the application keeps session.json in under the scratch
+// settings store: beside the QSettings file.
+QString sessionDir() {
+    QSettings s(QSettings::defaultFormat(), QSettings::UserScope,
+                QStringLiteral("Groundwave"), QStringLiteral("MainWindow"));
+    return QFileInfo(s.fileName()).absolutePath();
+}
+QString sessionPath() { return sessionDir() + QStringLiteral("/session.json"); }
+
+void resetScratch() {
+    QDir(scratchRoot()).removeRecursively();
+    QDir().mkpath(scratchRoot());
+}
+
+std::string readAll(const QString& path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QString::fromUtf8(f.readAll()).toStdString();
+}
+
+bool writeAll(const QString& path, const std::string& text) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    const QByteArray b = QByteArray::fromStdString(text);
+    return f.write(b) == b.size();
+}
+
+// Put "tx_enabled": true at the top level of a JSON document.
+std::string withTxOn(std::string json) {
+    const size_t brace = json.find('{');
+    if (brace == std::string::npos) return json;
+    json.insert(brace + 1, "\"tx_enabled\": true,");
+    return json;
+}
+
+constexpr float kMarkerGain = 7.5f;   // a persisted field that is not the default
+
+void test_session_saved_and_restored() {
+    resetScratch();
+    {
+        gw::AppState state;
+        gw::MainWindow window(state);
+        REQUIRE("session_none_at_first_start", !QFileInfo::exists(sessionPath()));
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.modem.rx_gain_db = kMarkerGain;
+            state.tx_enabled = true;
+        }
+        window.close();
+    }
+    REQUIRE("session_written_at_close", QFileInfo::exists(sessionPath()));
+    const std::string saved = readAll(sessionPath());
+    REQUIRE("session_has_no_transmit_flag", saved.find("tx_enabled") == std::string::npos);
+
+    gw::AppState state2;
+    {
+        gw::MainWindow window(state2);
+        {
+            std::lock_guard<std::mutex> lock(state2.mtx);
+            REQUIRE_NEAR("session_restored_at_start", state2.modem.rx_gain_db, kMarkerGain, 1e-4f);
+            REQUIRE("session_restores_transmit_off", !state2.tx_enabled);
+        }
+        window.close();
+    }
+    // The file the window wrote loads through the library call as well.
+    gw::AppState state3;
+    const gw::LoadResult r = gw::loadSessionState(state3, sessionPath().toStdString());
+    REQUIRE("session_file_loads", r.status == gw::LoadResult::Status::Loaded);
+    REQUIRE_NEAR("session_file_value", state3.modem.rx_gain_db, kMarkerGain, 1e-4f);
+}
+
+void test_session_transmit_never_restored() {
+    resetScratch();
+    // A valid session that someone edited to ask for transmit.
+    {
+        gw::AppState s;
+        std::string err;
+        std::lock_guard<std::mutex> lock(s.mtx);
+        s.modem.rx_gain_db = kMarkerGain;
+        QDir().mkpath(sessionDir());
+        REQUIRE("tx_fixture_saved", gw::saveSessionState(s, sessionPath().toStdString(), err));
+    }
+    const std::string tx_on = withTxOn(readAll(sessionPath()));
+    REQUIRE("tx_fixture_asks_for_transmit", tx_on.find("\"tx_enabled\": true") != std::string::npos);
+    REQUIRE("tx_fixture_written", writeAll(sessionPath(), tx_on));
+
+    gw::AppState state;
+    {
+        gw::MainWindow window(state);
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE_NEAR("tx_fixture_other_fields_loaded", state.modem.rx_gain_db, kMarkerGain, 1e-4f);
+            REQUIRE("session_file_cannot_turn_transmit_on", !state.tx_enabled);
+        }
+        window.close();
+    }
+}
+
+void test_config_file_never_turns_transmit_on() {
+    resetScratch();
+    gw::AppState src;
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lock(src.mtx);
+        src.modem.rx_gain_db = kMarkerGain;
+    }
+    const QString path = scratchRoot() + QStringLiteral("/config_tx.json");
+    REQUIRE("cfg_tx_fixture_saved", gw::saveConfigToFile(src, path.toStdString(), &err));
+    REQUIRE("cfg_tx_fixture_written", writeAll(path, withTxOn(readAll(path))));
+
+    gw::AppState dst;
+    dst.tx_enabled = true;   // already keyed before the load
+    std::vector<std::string> messages;
+    const bool ok = gw::loadConfigFromFile(path.toStdString(), dst, &messages);
+    REQUIRE("cfg_tx_load_ok", ok);
+    REQUIRE_NEAR("cfg_tx_values_loaded", dst.modem.rx_gain_db, kMarkerGain, 1e-4f);
+    REQUIRE("cfg_load_leaves_transmit_off", !dst.tx_enabled);
+}
+
+void test_damaged_session_refused() {
+    resetScratch();
+    const std::string junk = "{ \"this is not a session\": [1, 2,";
+    REQUIRE("damaged_fixture_written", writeAll(sessionPath(), junk));
+
+    gw::AppState state;
+    const gw::AppState defaults;
+    {
+        gw::MainWindow window(state);
+        REQUIRE("damaged_session_moved_aside",
+                QFileInfo::exists(sessionPath() + QStringLiteral(".refused")));
+        REQUIRE("damaged_session_kept_intact",
+                readAll(sessionPath() + QStringLiteral(".refused")) == junk);
+        REQUIRE("damaged_session_not_left_in_place", !QFileInfo::exists(sessionPath()));
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE_NEAR("damaged_session_defaults_fc", state.modem.center_freq,
+                         defaults.modem.center_freq, 1e-3f);
+            REQUIRE_NEAR("damaged_session_defaults_gain", state.modem.rx_gain_db,
+                         defaults.modem.rx_gain_db, 1e-4f);
+            REQUIRE("damaged_session_defaults_fft",
+                    state.ofdm.fft_size == defaults.ofdm.fft_size);
+            REQUIRE("damaged_session_transmit_off", !state.tx_enabled);
+        }
+        window.close();
+    }
+    // The refused copy survives the exit that writes a fresh session.
+    REQUIRE("damaged_session_copy_survives_exit",
+            readAll(sessionPath() + QStringLiteral(".refused")) == junk);
+}
+
+QMouseEvent mouse(QEvent::Type t, int x, int y, Qt::MouseButtons buttons) {
+    const QPointF p(x, y);
+    return QMouseEvent(t, p, p,
+                       t == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                       buttons, Qt::NoModifier);
+}
+
+void test_refused_drag_leaves_state() {
+    gw::AppState state;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.spectrum.sample_rate = 48000;
+        state.ofdm.fft_size = 64;
+        state.modem.center_freq = 12000.f;
+        state.modem.signal_bw = 2000.f;
+    }
+    gw::SpectrumWidget w(state);
+    w.resize(850, 400);
+    int changed = 0, refused = 0;
+    QString why;
+    QObject::connect(&w, &gw::SpectrumWidget::tuneChanged, [&]() { ++changed; });
+    QObject::connect(&w, &gw::SpectrumWidget::tuneRefused,
+                     [&](const QString& s) { ++refused; why = s; });
+
+    // Plot geometry the widget uses: left margin 42, right margin 8, full
+    // frequency window; any y inside the spectrum plot.
+    const int plot_w = w.width() - 42 - 8;
+    auto xOf = [&](float hz) {
+        return 42 + static_cast<int>(hz / 24000.f * static_cast<float>(plot_w));
+    };
+    const int y = 40;
+
+    // Precondition: the drop position really is one the shared check refuses
+    // (the widget moves Fc down to half the band plus a 200 Hz margin at the
+    // lowest), otherwise this test would pass without testing anything.
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        gw::ModemConfig drop = state.modem;
+        drop.center_freq = 1200.f;
+        REQUIRE("drag_start_state_is_clean",
+                gw::paramEditProblem(state.ofdm, state.frame, state.modem, false,
+                                     state.ofdm, state.frame, state.modem).empty());
+        REQUIRE("drag_drop_position_is_refused_by_the_check",
+                !gw::paramEditProblem(state.ofdm, state.frame, state.modem, false,
+                                      state.ofdm, state.frame, drop).empty());
+    }
+
+    float fc_before, bw_before;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        fc_before = state.modem.center_freq;
+        bw_before = state.modem.signal_bw;
+    }
+
+    QMouseEvent press = mouse(QEvent::MouseButtonPress, xOf(12000.f), y, Qt::LeftButton);
+    QApplication::sendEvent(&w, &press);
+    QMouseEvent mv = mouse(QEvent::MouseMove, xOf(300.f), y, Qt::LeftButton);
+    QApplication::sendEvent(&w, &mv);
+    QMouseEvent rel = mouse(QEvent::MouseButtonRelease, xOf(300.f), y, Qt::NoButton);
+    QApplication::sendEvent(&w, &rel);
+
+    REQUIRE("refused_drag_says_why", refused == 1 && !why.isEmpty());
+    REQUIRE("refused_drag_does_not_rebuild", changed == 0);
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE_NEAR("refused_drag_fc_unchanged", state.modem.center_freq, fc_before, 1e-3f);
+        REQUIRE_NEAR("refused_drag_bw_unchanged", state.modem.signal_bw, bw_before, 1e-3f);
+    }
+
+    // The same gesture to a position the check accepts is applied and fires
+    // the one rebuild signal.
+    refused = 0;
+    QMouseEvent press2 = mouse(QEvent::MouseButtonPress, xOf(12000.f), y, Qt::LeftButton);
+    QApplication::sendEvent(&w, &press2);
+    QMouseEvent mv2 = mouse(QEvent::MouseMove, xOf(14000.f), y, Qt::LeftButton);
+    QApplication::sendEvent(&w, &mv2);
+    QMouseEvent rel2 = mouse(QEvent::MouseButtonRelease, xOf(14000.f), y, Qt::NoButton);
+    QApplication::sendEvent(&w, &rel2);
+    REQUIRE("accepted_drag_fires_rebuild", changed == 1 && refused == 0);
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE("accepted_drag_moves_fc", state.modem.center_freq > 13000.f &&
+                                          state.modem.center_freq < 15000.f);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::printf("=== Groundwave GUI session and drag-to-tune tests ===\n\n");
+
+    QApplication app(argc, argv);
+    app.setApplicationName("Groundwave");
+    app.setOrganizationName("Groundwave");
+
+    // Real per-user locations: measured now, compared at the end.
+    std::vector<QString> real;
+    for (const char* var : {"LOCALAPPDATA", "APPDATA"}) {
+        const QString base = envDir(var);
+        if (!base.isEmpty()) real.push_back(base + QStringLiteral("/Groundwave"));
+    }
+    std::vector<DirSnapshot> before;
+    for (const auto& d : real) before.push_back(snapshotDir(d));
+
+    // Point every QSettings consumer, MainWindow's session file included, at
+    // the scratch directory before any window exists.
+    resetScratch();
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, scratchRoot());
+    std::printf("scratch store: %s\n", scratchRoot().toStdString().c_str());
+
+    try {
+        test_session_saved_and_restored();
+        test_session_transmit_never_restored();
+        test_config_file_never_turns_transmit_on();
+        test_damaged_session_refused();
+        test_refused_drag_leaves_state();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
+        return 1;
+    }
+
+    for (size_t i = 0; i < real.size(); ++i) {
+        const DirSnapshot after = snapshotDir(real[i]);
+        const std::string name = "real_location_untouched " + real[i].toStdString();
+        REQUIRE(name.c_str(), after == before[i]);
+    }
+
+    std::printf("--- Results: %d/%d passed", g_tests_pass, g_tests_run);
+    if (g_tests_fail > 0) std::printf(", %d FAILED", g_tests_fail);
+    std::printf(" ---\n");
+    return (g_tests_fail == 0) ? 0 : 1;
+}
+
+#endif  // GW_GUI_SESSION_TESTS

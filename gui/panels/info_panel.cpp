@@ -259,6 +259,12 @@ void InfoPanel::refreshEngine(const EngineStatus& es) {
     if (es.orbgrand_active)          dec = "ORBGRAND (BP fallback)";
     else if (es.orbgrand_requested)  dec = "Layered min-sum BP  (ORBGRAND refused)";
     else                             dec = "Layered min-sum BP";
+    // The engine's own sentence is shown on the row, not only in the
+    // tooltip: a refused request has to be seen without hovering.
+    if (!es.decoder_note.empty()) {
+        dec += "\n" + QString::fromStdString(es.decoder_note);
+    }
+    eng_decoder_->setWordWrap(true);
     eng_decoder_->setText(dec);
     eng_decoder_->setToolTip(es.decoder_note.empty()
         ? QString("The decoder the receive chain is running.")
@@ -267,6 +273,10 @@ void InfoPanel::refreshEngine(const EngineStatus& es) {
     QString hier = !es.hier_active ? QString("off")
                  : es.hier_ms      ? QString("on  ·  Mid/Side, two codewords")
                                    : QString("on  ·  HP/LP bit split");
+    if (!es.hier_note.empty()) {
+        hier += "\n" + QString::fromStdString(es.hier_note);
+    }
+    eng_hier_->setWordWrap(true);
     eng_hier_->setText(hier);
     eng_hier_->setToolTip(es.hier_note.empty()
         ? QString("Hierarchical modulation as the engine built it.")

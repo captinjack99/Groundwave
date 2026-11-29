@@ -43,7 +43,7 @@
  *                           zero bits that the decoder is not told about
  *                           (setKnownZeroTail stays off: measured no gain)
  *
- * Packets and containers (mirrors DESIGN.md 5.3):
+ * Packets and containers:
  *
  *   container   [hdr 2][data C-6][CRC-32 4]; hdr = pointer (11 bits, MSB
  *               first) then sequence (5 bits). pointer counts from the first
@@ -184,7 +184,7 @@ uint8_t linkPlanCheck(const LinkFrameConfig& cfg);
 
 /** PLS copies (LinkFrameConfig::pls_copies) a plan needs when `mode_index` is
  *  its most robust mode: the PLS word error must reach 1e-3 at an Es/N0 at
- *  least 2 dB below the mode's 1 % codeword-loss point (DESIGN.md 5.2). 0 for a
+ *  least 2 dB below the mode's 1 % codeword-loss point. 0 for a
  *  mode that is not defined. */
 uint8_t linkPlsCopiesFor(uint8_t mode_index);
 

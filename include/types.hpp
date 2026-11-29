@@ -25,6 +25,7 @@
 #include <string>
 #include <stdexcept>
 #include <functional>
+#include <limits>
 
 #ifndef M_PI
     #define M_PI 3.14159265358979323846
@@ -617,7 +618,7 @@ struct ModemStats {
     /// a normalised FFT-window POSITION and reads ~0 once the loop is locked
     /// no matter how large the real clock offset is.
     float      clock_ppm       = 0.f;
-    float      pre_fec_ber     = 1.f;     ///< Uncoded BER from LDPC syndrome
+    float      pre_fec_ber     = std::numeric_limits<float>::quiet_NaN();  ///< Uncoded BER; NaN = not available (the link layer does not measure it)
     float      papr_tx_db      = 0.f;     ///< Last computed TX PAPR
     float      agc_ripple_db   = 0.f;     ///< AGC pumping detector (peak-to-peak); NaN during IQ file playback
     float      rt_latency_ms   = 0.f;     ///< TX→RX round-trip in ms (loopback)

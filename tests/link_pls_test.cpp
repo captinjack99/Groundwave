@@ -15,8 +15,8 @@
  *            run 20,000 trials
  *   --full   20,000 trials a point (same early stop at 400 errors), 0.5 dB
  *            steps; also finds the Es/N0 where each copy count reaches 1e-3
- *            word error and checks linkPlsCopiesFor() against the rule of
- *            DESIGN.md 5.2 (PLS 1e-3 at least 2 dB below the mode's 1 %
+ *            word error and checks linkPlsCopiesFor() against the copy
+ *            rule (PLS 1e-3 at least 2 dB below the mode's 1 %
  *            codeword-loss point) on both channels
  *   --out    where the table is written (default g2_pls_fer.txt in the
  *            current directory)
@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
     // ---- false accepts on pure noise, one copy ----
     // Two rates from the same noise vectors: the PLS checks alone (CRC-8, mode,
     // plan check), and the same stream through the counter rule of a locked
-    // receiver (LinkCounterTracker). G2 (DESIGN.md 8) limits the second to 1e-5.
+    // receiver (LinkCounterTracker). The gate limits the second to 1e-5.
     {
         Rng rng(0x2000u);
         const size_t N = full ? 20000000 : 2000000;

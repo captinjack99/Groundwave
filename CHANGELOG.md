@@ -5,7 +5,7 @@
 A correctness pass over the whole modem. Most of it is invisible when the link
 is clean and decisive when it is not: timing, channel estimation, the real-IF
 front end, the transmit clock, the outer code and the configuration loader all
-changed. **Both ends of a link must run the same build** — the pilot pattern,
+changed. **Both ends of a link must run the same build**: the pilot pattern,
 the converter filters, the short training block, the preamble handling, and
 the `.raw` file format of the command-line tools differ from 0.1.0.
 
@@ -14,9 +14,7 @@ stated in Hz, carrier allocations given as explicit run lists, a carrier-offset
 estimate wide enough for SSB tuning errors, and the frame codec of the next air
 interface (`link_frame`). The engine and the command-line tools now send and
 receive through it, so the GUI, `gw_modem`, `gw_encode`, and `gw_decode` all
-put the same frames on the air. Where an entry below describes the earlier
-frame (one codeword per frame, a preamble every 50 frames, a PLS that sets
-the frame length), the "Link layer" section is what the build does now.
+put the same frames on the air.
 
 ### OFDM physical layer
 
@@ -28,13 +26,13 @@ the frame length), the "Link layer" section is what the build does now.
 - **FFT-window position no longer matters.** The channel estimator measures
   the window's own delay, divides the resulting phase ramp out before
   interpolating and puts it back after, per run. A window anywhere in the
-  cyclic prefix now equalises to float precision (about −135 dB EVM in
+  cyclic prefix now equalizes to float precision (about −135 dB EVM in
   complex loopback, previously up to +29 dB at 16 samples early).
   Acquisition searches the delay on the full-band preamble estimate, which is
   unambiguous over the whole FFT, so a window opened at the CP's first sample
   is found too (it used to alias onto delay 0 at FFT 1024: +36 dB EVM).
 - **MMSE/Wiener channel estimation rewritten**: complex correlation, a
-  distortionless solve, neighbour windows chosen inside the carrier's own run.
+  distortionless solve, neighbor windows chosen inside the carrier's own run.
   Its weights are now tuned to the SNR each preamble measures instead of a
   fixed 20 dB prior. With it enabled (the default in the GUI and the
   command-line tools; `--no-mmse` turns it off) every preamble picks the
@@ -65,11 +63,11 @@ the frame length), the "Link layer" section is what the build does now.
 - **Preamble SNR and noise estimates are unbiased.** The receive AGC's gain
   step between the two long training symbols is fitted out (a 0.5 dB step
   alone used to cap the estimate near 28 dB); the averaging bias at low SNR is
-  removed; noise is normalised by the carriers that actually contribute; a
+  removed; noise is normalized by the carriers that actually contribute; a
   per-carrier noise variance now weights the LLRs. A noiseless loopback reads
   as a 140 dB ceiling instead of 0 dB.
 - **Timing and clock.** A pilot-slope fine-timing loop parks the window at the
-  CP centre; the pilot tracker's memory follows every window move; the phase
+  CP center; the pilot tracker's memory follows every window move; the phase
   tracker runs closed-loop; the displayed clock offset is a true sample-rate
   offset in ppm. The CP-correlation timing gate (an API the engine does not
   use) compares equal-length windows, so an aligned window reads zero instead
@@ -89,7 +87,7 @@ the frame length), the "Link layer" section is what the build does now.
   but keeps the phase PLL's frequency, the measured clock rate and the
   fine-timing state; the clock readout no longer drops to 0 ppm at every
   preamble interval.
-- **Synchronisation.** A short-preamble detector (delay-and-correlate, bounded
+- **Synchronization.** A short-preamble detector (delay-and-correlate, bounded
   correlation coefficient) triggers acquisition; the CP-correlation coarse
   search covers the whole symbol period. The integer-CFO estimate (off by
   default) remains a diagnostic that is never applied: with this preamble a
@@ -183,7 +181,7 @@ the frame length), the "Link layer" section is what the build does now.
   0.5 dB per step, seeded from the first non-silent block, and locked by the
   engine once a frame is acquired. The seed is taken when the loop is first
   free to move, so a receiver that starts with the squelch shut (which holds
-  the AGC) reaches its gain as soon as the squelch opens — it used to walk
+  the AGC) reaches its gain as soon as the squelch opens. It used to walk
   there at 0.5 dB per block, about 8 dB in the first 0.1 s of a signal that
   needed 31 dB.
 - **Squelch reads the pre-AGC input** (its thresholds are true dBFS again) and
@@ -276,9 +274,8 @@ built on it. The engine and the command-line tools share both.
   directions tested. `gw_decode` exits 3 with one line when it finds no
   preamble, no frame, no accepted codeword, or no packet, and refuses a file
   from an earlier build. The default audio bitrate follows the mode, and a
-  `-b` the mode cannot carry is refused. `gw_modem` gains `--slip-notify`,
-  and its test slip is placed by frame count: a 37-sample slip without
-  notice costs 4 codewords of about 390 and no lock loss.
+  `-b` the mode cannot carry is refused. `gw_modem` sends and receives
+  through the same carrier, and places its test slip by frame count.
 - **Configuration files are version 4**: `device`, and `carriers` holding one
   or two carriers, each with its numerology or a band plan. Version 2 and 3
   files still load. A carrier saved with a band plan is derived again on
@@ -291,7 +288,16 @@ built on it. The engine and the command-line tools share both.
   so opening a configuration cannot key the transmitter. A session file that
   cannot be read is set aside and the application starts with defaults.
 - **Edits in the TX panel are checked before they apply.** One that the modem
-  cannot run goes back to the last valid value and says why.
+  cannot run goes back to the last valid value and says why. Dragging the
+  center frequency or bandwidth in the spectrum display is checked the same
+  way, and a refused drag leaves the tuning where it was.
+- **Audio bitrates are planned on the link's average rate.** A packet that
+  does not fit the end of one frame continues in the next, so the engine
+  sizes each stream to the bytes the link carries per second. The default
+  configuration (QPSK 1/2, 20 ms Opus frames) no longer reports that its
+  stream does not fit.
+- **The Info panel shows why hierarchical modulation or a requested decoder
+  is not in use.**
 
 - **Fixed-length frames.** A frame is a set number of OFDM symbols holding
   the PLS, as many whole codewords as fit, and filler. The receiver cuts
@@ -312,7 +318,7 @@ built on it. The engine and the command-line tools share both.
   −4.86 dB Es/N0 and BPSK 1/3 at −3.59 dB.
 - **Containers and packets.** Each codeword carries a 6-byte container (an
   11-bit pointer to the first packet that starts in it, a 5-bit sequence
-  number, and a CRC-32) in place of the 24 bytes of the current frame.
+  number, and a CRC-32).
   Packets have a 2-byte header (stream, length) and may continue into the
   next codeword, so a packet no longer has to fit one codeword. A lost
   codeword loses the packets that touch it and the pointer picks up at the
@@ -354,7 +360,7 @@ built on it. The engine and the command-line tools share both.
   cache that a recycled address could alias).
 - Per-carrier noise-variance demapping enforces its size contract.
 - Hierarchical modulation validates its split (no overflow at large splits),
-  reports the realised HP/LP distance ratio, and shares one TX/RX
+  reports the realized HP/LP distance ratio, and shares one TX/RX
   symbol-count contract.
 - The Side reconstructor is stable at every sample rate from 8 to 96 kHz.
 - The 2×N MIMO pipeline's modulator now uses the space-time Alamouti layout
@@ -392,12 +398,11 @@ built on it. The engine and the command-line tools share both.
   uses the audio application with FEC off. DRED sets the voice signal hint,
   since libopus only produces it on the SILK path. The protection each stream
   really embeds is shown in the Streams panel.
-- Encoders are CBR; a frame carries every Opus frame that is due; packets that
-  do not fit wait for the next frame. A frame holds at most 15 packets: a
-  stream set-up that needs more (short Opus frames, several streams) is now
-  reported with the share of audio it loses, instead of being accepted and
-  losing about a third of its audio silently. The Info panel shows the Opus
-  frames each stream has had dropped.
+- Encoders are CBR, and packets that do not fit in a frame wait for the next
+  one. A stream set-up that the frame cannot carry in real time is reported
+  when it is chosen, with the share of audio it would lose, instead of being
+  accepted and losing audio silently. The Info panel shows the Opus frames
+  each stream has had dropped.
 - Packet sizes are planned with libopus's own CBR arithmetic (nearest-byte
   rounding, the 300 kb/s-per-channel bitrate ceiling and the 1276-byte packet
   cap), checked against the library over 52,260 encodes (8–48 kHz, 2.5–60 ms,
@@ -412,33 +417,16 @@ built on it. The engine and the command-line tools share both.
 - **Transmit is device-clocked**: frames are produced on the playback device's
   demand with a bounded lead; loopback runs on a virtual clock. Audio sources
   run at exactly 1× on that clock.
-- TX and RX coding chains are separate, so a PLS-driven modcod change keeps the
-  channel estimate and timing.
-- Acquisition: short-preamble trigger, matched-filter second stage, then
-  fineSync; the FFT window opens half a CP early; the AGC locks on acquisition
-  and unlocks on loss; capture overruns force a clean resync. The overrun
-  notice comes at most once every 5 s, with the samples lost and the number
-  of device overruns since the last one.
+- A capture overrun forces a clean resync of the receiver. The overrun notice
+  comes at most once every 5 s, with the samples lost and the number of device
+  overruns since the last one. The AGC locks when the receiver locks and
+  unlocks when it loses the signal.
 - **A radio audio device that stops is noticed.** A device the system stops
   (USB interface unplugged, audio service restart) is reported at once and
   reopened, by identity, every 3 s until it is back; an output that stays
   open but stops consuming samples for a second is reported too (with a
   device-clocked transmitter it used to just stop sending, silently). The
   Info panel shows either state next to the TX queue.
-- **A frame is decoded with the modcod its own PLS announces.** A
-  transmitter that changed modulation or code rate used to cost the receiver
-  its framing, because the receiver waited for two matching PLS blocks while
-  the first new frame was already a different length (QPSK 1/2 to 16-QAM
-  1/2: 18 frames lost before it recovered; now none). A change the next PLS
-  does not confirm falls back to the last modcod that decoded. A PLS with
-  nonzero reserved bits or an impossible VCM slot is rejected, which takes
-  the rate at which pure noise passes as a PLS from 1 in 420 to 1 in 77,000.
-- **Every transmit discontinuity starts with a preamble.** The first frame
-  after key-on, after a playback underrun, and after the audio device is
-  reopened carries a preamble, and the 50-frame cadence restarts from it. A
-  receiver whose signal has gone drops its lock after three failed frames
-  at least 20 dB below the level it was decoding at. Recovery after a
-  one-second key-off went from 3.6 s to 0.2 s in loopback.
 - **The audio device's real sample rate is checked.** The rate the device
   runs at is read back after it opens. If it differs from the requested
   rate the engine says so, and if the signal band does not fit below half
@@ -446,45 +434,47 @@ built on it. The engine and the command-line tools share both.
   device is opened without the system's automatic rate conversion.
 - In complex loopback the receiver now sees an idle channel while the
   transmitter is keyed off, so key-off and key-on behave as they do on air.
-- Error notices ("Nothing can be transmitted", encoder failures, a PLS that
-  disagrees with the hierarchical setting) are reported once per occurrence,
-  again after a Stop/Start or a reconfiguration, instead of once per process.
-  A frame whose length disagrees with what the receiver slices is not sent.
+- Error notices (a setting the air interface cannot carry, a frame that cannot
+  be built, a packet the carrier refuses) are reported once per occurrence,
+  and again after a Stop/Start or a reconfiguration, instead of once per
+  process.
 - During IQ-file playback the AGC gain and ripple readouts show that the AGC
   is not in the signal path instead of the live input's AGC.
 - Loopback AWGN is the design Es/N0 (data-carrier symbol energy over the
   in-band noise density).
-- The audio monitor is a stereo mix (mono streams centred, Mid/Side decoded to
+- The audio monitor is a stereo mix (mono streams centered, Mid/Side decoded to
   left/right) with bounded latency; its state drives the status-bar
   indicator.
 - A new Engine section in the Info panel shows the outer code, decoder,
   hierarchy, converter filters, TX queue, device xruns, per-stream protection
   and the last engine notice.
-- The received constellation no longer shows the empty carriers of a
-  codeword's last symbol as a cluster at the origin.
-- GUI: light theme fixes, status colours via properties, layout reset and
+- The received constellation shows the data cells of the decoded codewords,
+  without the PLS and filler cells.
+- GUI: light theme fixes, status colors via properties, layout reset and
   Operate mode fixes, preset-menu leaks, spectrum axis and autorange checks.
 
 ### Command-line tools
 
-- `gw_modem` survives a clock slip. It now sends a preamble every 50 frames
-  (the engine's framing), refreshes its channel estimate from each one, runs
-  the fine-timing loop, and drops the lock after 8 consecutive CRC failures to
-  search for the next preamble; the summary counts lock losses. Measured in
-  the internal loop: a 3-sample slip is absorbed with no loss, a 37- or
-  150-sample slip costs one lock loss and 2 % of the frames (before, every
-  frame after the slip was lost). `--slip n` injects one for testing, and
-  both cases are ctest gates. `gw_modem` and `gw_decode` run the Wiener
-  estimator by default, like the GUI (`--no-mmse` for the local interpolator
-  only).
-- `gw_encode` writes the preamble at the start of the `.raw` file and
-  `gw_decode` acquires on it (files from 0.1.0 are refused with a message);
-  the window is backed off half a CP from the sync peak.
-- Capacity checks name the modcod and the packet size; a trailing partial audio
-  frame is kept; I/O errors are fatal and clean up; arguments are parsed
-  strictly; Ctrl-C stops cleanly.
-- `gw_modem`: device-paced TX, AGC lock on acquisition, stricter acquisition,
-  payload-match and xrun reporting; `--snr` is a per-sample passband SNR.
+- `gw_encode` takes `-m` and `-f` from the link mode table and refuses a pair
+  the table does not define, listing the 44 modes it accepts. At FFT 256 and
+  48 kHz seven of them net less than Opus's 6000 bit/s minimum (BPSK 1/2 to
+  2/3 and the four low-rate modes) and are refused with that figure. A
+  trailing partial audio frame is kept and the last frame is padded.
+- `gw_modem` survives a clock slip. Measured in the internal loop with QPSK
+  1/2 and about 390 frames, a 3-sample slip is absorbed with every codeword
+  accepted and no lock loss. A 37-sample slip the receiver is not told about
+  costs 4 codewords (99 % accepted) and no lock loss, and one it is told
+  about costs one lock loss and a new acquisition at the next preamble with
+  every codeword accepted. `--slip n` injects a slip and `--slip-notify`
+  tells the receiver; the three cases are ctest gates. `gw_modem` and
+  `gw_decode` run the Wiener estimator by default, like the GUI (`--no-mmse`
+  for the local interpolator only).
+- I/O errors are fatal and clean up, arguments are parsed strictly, and Ctrl-C
+  stops cleanly.
+- `gw_modem`: device-paced TX with a bounded lead and a preamble after a
+  playback underrun, AGC lock taken from the receiver state, payload-match
+  and xrun reporting; `--snr` is a per-sample passband SNR. The summary
+  counts frames, codewords, packets, acquisitions, and lock losses.
 - WAV input accepts 16/24/32-bit PCM and 32-bit float, plain or extensible.
 
 ### Build and CI
@@ -494,7 +484,7 @@ built on it. The engine and the command-line tools share both.
   translation unit of their own and are used only when the CPU and the OS
   support them. It used to be compiled with `/arch:AVX2` throughout, which
   let AVX instructions run ahead of any check (measured: no speed-up from it).
-- MIT licence. vcpkg manifest pins libopus (and an optional DRED feature).
+- MIT license. vcpkg manifest pins libopus (and an optional DRED feature).
 - `-DBUILD_GUI=OFF` builds the library, tools and every test with no Qt.
 - Install rules; per-test timeouts; an ASan/UBSan job and a ThreadSanitizer
   job for the threaded suites on Linux; an MSVC Debug leg (runtime checks and
@@ -513,7 +503,7 @@ the AGC locked, Es/N0-calibrated decoding gates (QPSK 1/2 at 4.5 dB, 64-QAM
 2/3 at 16 dB), narrow bands, the hierarchical TX/RX contract, front-end
 regressions (IQ files, resampler placement, AGC blocks, converter-filter
 plan, AGC seeding when the squelch opens), a `gw_encode` → `gw_decode` round
-trip at every rate, an AWGN waterfall gate against the threshold model,
+trip at every mode the tools accept, an AWGN waterfall gate against the threshold model,
 channel estimation on echoes, and the real engine run headless across
 on-the-fly VCM changes and GUI-style rebuilds (GUI builds only). Existing suites were made
 stricter: CRC-based acceptance, zero pre-decode errors on noiseless channels,
@@ -563,11 +553,6 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
   file and not yet in the engine, and nothing in the GUI edits a band plan.
 - Hierarchical modulation, ORBGRAND, and BICM-ID are not available on the new
   link layer.
-- With the default 20 ms Opus frames at QPSK 1/2 (FFT 256 / 48 kHz, 8.3 kb/s
-  net) the engine reports that the stream does not fit, because it plans for
-  six packets in every frame where the average is about 5.4.
-- Changing the center frequency or bandwidth by dragging in the spectrum
-  display is not checked the way TX panel edits are.
 - Carrier offsets beyond ±N/(2·symbol length) subcarriers (±83 Hz at FFT 256
   / 48 kHz) are not acquired. The wide estimate from the short training
   block exists but acquisition does not apply it yet.

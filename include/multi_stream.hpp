@@ -187,6 +187,9 @@ struct FrameAllocation {
     /// Worst-case packets one frame must carry: ceil(frame / F) per
     /// enabled stream (Mid; a Side frame carries at most as many).
     size_t packets_per_frame = 0;
+    /// Average packets per second the plan expects (allocateForByteRate);
+    /// 0 for allocateForFrame.
+    double packets_per_second = 0.0;
     /// packets_per_frame exceeds MAX_PACKETS_PER_FRAME (the header's
     /// 4-bit packet count): the surplus is deferred every frame until
     /// it ages out, whatever the bitrates.
@@ -415,16 +418,17 @@ public:
      *  which case the packet is counted as dropped, as for a full
      *  FrameBuilder. The caller owns the framing and the byte budget. */
     template <class Fits, class Add>
-    void encodeIntoPackets(Fits&& fits, Add&& add) {
+    void encodeIntoPackets(Fits&& fits, Add&& add,
+                           uint32_t stream_mask = 0xFFFFFFFFu) {
         encodeCore(std::forward<Fits>(fits), std::forward<Add>(add),
                    [](uint8_t, const uint8_t*, size_t) { return false; },
-                   false);
+                   false, stream_mask);
     }
 
 private:
     template <class Fits, class AddMid, class AddSide>
     void encodeCore(Fits&& fits, AddMid&& add_mid, AddSide&& add_side,
-                    bool side_on) {
+                    bool side_on, uint32_t stream_mask = 0xFFFFFFFFu) {
         std::lock_guard<std::mutex> lk(mtx_);
 
         // Service order for this frame: start at the rotating cursor, then
@@ -449,6 +453,7 @@ private:
         while (progress) {
             progress = false;
             for (uint8_t id : order) {
+                if (!((stream_mask >> id) & 1u)) continue;
                 if (!cfg_[id].enabled || !tx_mid_[id] || deferred[id]) continue;
                 const bool stereo = (cfg_[id].channels == 2);
                 const size_t frame_samples = tx_mid_[id]->config().frameSamples();
@@ -518,6 +523,8 @@ private:
             }
         }
         for (size_t id = 0; id < MAX_STREAMS; ++id) {
+            // Another carrier's streams are that carrier's to trim.
+            if (!((stream_mask >> id) & 1u)) continue;
             if (dropped[id] || deferred[id]) {
                 if (backlog_[id] < MAX_BACKLOG) ++backlog_[id];
             } else if (served[id]) {
@@ -753,10 +760,11 @@ public:
      *  lost frames is concealed with as much audio as was really lost and
      *  the decoded timeline stays at real time whatever the frame period is
      *  relative to the Opus frame duration. */
-    void onFrameLostDuration(double seconds) {
+    void onFrameLostDuration(double seconds,
+                             uint32_t stream_mask = 0xFFFFFFFFu) {
         if (!(seconds > 0.0)) return;
         std::lock_guard<std::mutex> lk(mtx_);
-        addLostFramesLocked(seconds, /*in_opus_frames=*/false);
+        addLostFramesLocked(seconds, /*in_opus_frames=*/false, stream_mask);
     }
 
     /** The loss protection each stream's encoder is really embedding
@@ -895,6 +903,72 @@ public:
         return fa.fits();
     }
 
+    /** Fit the enabled streams in `stream_mask` into a link that carries
+     *  `payload_bytes_per_second` of packet bytes (headers included) as a
+     *  byte stream: a packet may continue in the next frame (LinkPacketizer),
+     *  so only the average rate matters. A stream with Opus frame duration F
+     *  costs (packet + packet_header_bytes) / F bytes per second. The rate
+     *  left after every stream's headers is split by weight; each stream gets
+     *  the largest CBR bitrate whose packet fits its share times F.
+     *  @return false when some stream would get less than Opus's 6000 bps
+     *          (every stream in the mask is then set to 6000 and
+     *          detail->bitrate_floor is set): the average does not fit. */
+    bool allocateForByteRate(double payload_bytes_per_second,
+                             size_t packet_header_bytes,
+                             uint32_t stream_mask,
+                             FrameAllocation* detail = nullptr) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        FrameAllocation local;
+        FrameAllocation& fa = detail ? *detail : local;
+        fa = FrameAllocation{};
+        std::array<bool, MAX_STREAMS> in{};
+        float  total_weight = 0.f;
+        double hdr_rate = 0.0;
+        for (size_t id = 0; id < MAX_STREAMS; ++id) {
+            if (!((stream_mask >> id) & 1u)) continue;
+            if (!cfg_[id].enabled || cfg_[id].frame_ms == 0) continue;
+            const double f_s = static_cast<double>(cfg_[id].frame_ms) / 1000.0;
+            in[id] = true;
+            hdr_rate += static_cast<double>(packet_header_bytes) / f_s;
+            fa.packets_per_second += 1.0 / f_s;
+            total_weight += std::max(0.f, cfg_[id].weight);
+        }
+        if (total_weight <= 0.f) return true;
+        auto floorAll = [&]() {
+            for (size_t id = 0; id < MAX_STREAMS; ++id) {
+                if (in[id]) applyBitrateLocked(id, 6000u);
+            }
+            fa.bitrate_floor = true;
+            return false;
+        };
+        const double usable = payload_bytes_per_second - hdr_rate;
+        if (usable <= 0.0) return floorAll();
+        std::array<uint32_t, MAX_STREAMS> bps{};
+        for (size_t id = 0; id < MAX_STREAMS; ++id) {
+            if (!in[id]) continue;
+            const double f_s = static_cast<double>(cfg_[id].frame_ms) / 1000.0;
+            const double share = usable * static_cast<double>(
+                std::max(0.f, cfg_[id].weight) / total_weight);
+            // Whole bytes per packet, and the largest bitrate whose CBR
+            // packet is at most that long by libopus's own arithmetic.
+            const size_t pkt_bytes = static_cast<size_t>(std::floor(share * f_s));
+            const uint32_t b = opusCbrBitrateForBytes(
+                pkt_bytes, cfg_[id].sample_rate, static_cast<float>(cfg_[id].frame_ms));
+            if (b < 6000u) return floorAll();
+            // The stereo cap of allocateForFrame: mono Mid and Side encoders
+            // are capped by libopus at opusMaxBitrate(1).
+            const float beta = (cfg_[id].channels == 2)
+                ? std::clamp(cfg_[id].mid_side_split, 0.10f, 0.90f) : 1.f;
+            const uint32_t stream_cap = static_cast<uint32_t>(
+                static_cast<float>(opusMaxBitrate(1)) / beta);
+            bps[id] = std::min(b, stream_cap);
+        }
+        for (size_t id = 0; id < MAX_STREAMS; ++id) {
+            if (in[id]) applyBitrateLocked(id, bps[id]);
+        }
+        return true;
+    }
+
     /** Consecutive frames this stream has missed because its packet did not
      *  fit. Streams with the largest backlog are served first. */
     uint32_t backlog(size_t id) const {
@@ -967,8 +1041,10 @@ private:
 
     /** Extend every enabled stream's lost-run by `amount`, given either in
      *  Opus frames or in seconds of audio. Caller holds mtx_. */
-    void addLostFramesLocked(double amount, bool in_opus_frames) {
+    void addLostFramesLocked(double amount, bool in_opus_frames,
+                             uint32_t stream_mask = 0xFFFFFFFFu) {
         for (size_t id = 0; id < MAX_STREAMS; ++id) {
+            if (!((stream_mask >> id) & 1u)) continue;
             if (!cfg_[id].enabled || !rx_mid_[id]) continue;
             double frames = amount;
             if (!in_opus_frames) {

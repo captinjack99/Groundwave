@@ -315,6 +315,22 @@ if(TARGET gw_gui)
     endif()
 endif()
 
+# gui_test.cpp again, built with GW_GUI_SESSION_TESTS and linked to the GUI
+# library: the session save/restore call sites of MainWindow and the spectrum
+# drag-to-tune check, against a scratch settings store beside the executable.
+# It runs on Qt's offscreen platform; QT_PLUGIN_PATH points at the Qt plugin
+# directory of the Qt that was linked (the vcpkg layout puts it next to bin).
+if(TARGET gw_gui)
+    add_executable(gui_session_test gui_test.cpp)
+    target_compile_definitions(gui_session_test PRIVATE GW_GUI_SESSION_TESTS)
+    target_link_libraries(gui_session_test gw_gui)
+    add_test(NAME gui_session_test COMMAND gui_session_test)
+    if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+        set_tests_properties(gui_session_test PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=set:$<TARGET_FILE_DIR:Qt6::Core>/../Qt6/plugins;QT_QPA_PLATFORM=set:offscreen")
+    endif()
+endif()
+
 # The waterfall benchmark's default mode is a long sweep; register only its
 # FAST --smoke variant (a few SNR points) as the ctest gate, asserting the
 # BER/FER waterfall is finite and monotone-non-increasing. (#27)

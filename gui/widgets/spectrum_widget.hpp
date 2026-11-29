@@ -88,6 +88,10 @@ signals:
      *  deferred to the drop so a long drag doesn't queue dozens of DSP
      *  re-inits). */
     void tuneChanged();
+    /** The drop landed on a position the modem limits refuse (the same
+     *  check the TX panel uses). State is back at the values the drag
+     *  started from; `why` is the sentence for the status bar. */
+    void tuneRefused(const QString& why);
 
 protected:
     void initializeGL() override;
@@ -173,6 +177,12 @@ private:
 
     // Direct manipulation state
     DragTarget drag_ = DragTarget::None;
+    // Parameters at mouse press, and the reason the latest drag position was
+    // refused (empty when it passed); a refused drop restores the snapshot.
+    OFDMParams  drag_ofdm_;
+    FrameParams drag_frame_;
+    ModemConfig drag_modem_;
+    QString     drag_refusal_;
     int    hover_x_  = -1;
     int    hover_y_  = -1;
 

@@ -421,9 +421,9 @@ uint8_t linkPlanCheck(const LinkFrameConfig& cfg) {
 }
 
 uint8_t linkPlsCopiesFor(uint8_t mode_index) {
-    // Measured 2026-11-29 (WF\g2_pls_copies_p2.txt, written by
-    // link_pls_test --full; loss points from link_frame_test --losspoints).
-    // Rule (DESIGN.md 5.2): the PLS word error reaches 1e-3 at an Es/N0 at
+    // Measured 2026-11-29 with link_pls_test --full (PLS word error against
+    // Es/N0); loss points from link_frame_test --losspoints.
+    // Rule: the PLS word error reaches 1e-3 at an Es/N0 at
     // least 2 dB below the mode's 1 % codeword-loss point, on the flat channel
     // and on the channel with 16 adjacent cells faded to |H| = 0.05. Es/N0 at
     // 1e-3, flat / faded: 1 copy -2.03 / -1.42 dB, 2 copies -5.24 / -4.81,

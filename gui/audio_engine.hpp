@@ -35,6 +35,7 @@
 #pragma once
 
 #include "../include/app_state.hpp"
+#include "../include/band_plan.hpp"
 #include "../include/ofdm.hpp"
 #include "../include/carrier_link.hpp"
 #include "../include/frame.hpp"
@@ -62,6 +63,7 @@
 #include <map>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -278,6 +280,16 @@ public:
         return codewords_ok_.load(std::memory_order_relaxed);
     }
 
+    struct StreamPacketCounts { uint64_t sent = 0, received = 0, dropped = 0; };
+    /// Observation (tests): packets of stream `id` handed to carrier
+    /// `carrier`'s transmitter and taken from its receiver since the last
+    /// rebuild, and Opus frames the muxer discarded for the stream
+    /// (MultiStreamCoordinator::droppedPackets; carrier-independent).
+    StreamPacketCounts streamPacketCounts(size_t carrier, size_t id) const;
+    /// Observation (tests): the largest CarrierTx::queuedBytes() left after a
+    /// frame of carrier `carrier` since the last rebuild.
+    size_t txQueuePeakBytes(size_t carrier) const;
+
     /// TEST SEAM. Changes the mode of the TRANSMITTER only (CarrierTx::setMode),
     /// from the next frame on, without a rebuild: the receiver is not told and
     /// learns the change from the frame's PLS alone, as a receiver at the far
@@ -337,22 +349,79 @@ private slots:
     void processTick();
 
 private:
+    static constexpr size_t kMaxCarriers       = 2;
+    static constexpr size_t FER_DISPLAY_WINDOW = 128;
+    static constexpr size_t FER_SYNC_WINDOW    = 16;
+    static constexpr size_t PENDING_RING       = 64;   // the link's 6-bit frame counter
+
+    /** What the engine keeps for one carrier. Carrier 1 (index 0) is
+     *  AppState::ofdm, frame and modem.center_freq; carrier 2 (index 1) is
+     *  AppState::carrier2. Engine thread only, except the atomics. */
+    struct Carrier {
+        size_t      index   = 0;
+        bool        enabled = false;            ///< carrier 1 always; carrier 2 when AppState::carrier2.enabled
+        // ---- configuration snapshot (syncConfig) ----
+        OFDMParams  ofdm;                       ///< was ofdm_p_ (carrier 1)
+        FrameParams frame;                      ///< was frame_p_
+        double      center_hz   = 0.0;          ///< tuned center at the device
+        uint32_t    stream_mask = 0;            ///< bit i = stream_configs[i] rides this carrier
+        std::optional<CarrierSpec> plan;        ///< plan1 / carrier2.plan (start-up validation)
+        // ---- link (buildCarrierLink) ----
+        std::unique_ptr<CarrierLink> link;      ///< null while refused
+        CarrierLinkConfig    link_cfg;
+        bool                 link_ready = false;
+        std::vector<uint8_t> plan_modes;        ///< one per VCM slot, or the one mode
+        std::vector<uint8_t> alloc_modes;       ///< modes the Opus allocation was sized for
+        // ---- transmit ----
+        uint32_t frame_number      = 0;         ///< frames emitted since the rebuild (VCM slot)
+        double   tx_credit_samples = 0.0;       ///< loopback clock credit, this carrier's OFDM rate
+        bool     tx_mode_refusal_reported = false;
+        bool     tx_frame_fail_reported   = false;
+        float    level_db = 0.f;                ///< carrier level on the summed route (0 on the modem route)
+        std::array<std::chrono::steady_clock::time_point, PENDING_RING> pending_tx_times{};
+        std::atomic<size_t>   tx_queue_peak_bytes{0};   ///< largest CarrierTx::queuedBytes() after a frame
+        std::array<std::atomic<uint64_t>, MAX_STREAMS> sent_packets{};      ///< pushed to CarrierTx, per stream
+        std::array<std::atomic<uint64_t>, MAX_STREAMS> received_packets{};  ///< popped from CarrierRx, per stream
+        // ---- receive ----
+        CarrierRxState   rx_state_prev = CarrierRxState::Searching;
+        uint64_t         rx_acq_seen  = 0;
+        uint64_t         rx_gone_seen = 0;
+        bool             agc_lock_state = false;
+        FrameErrorWindow fer_display{FER_DISPLAY_WINDOW};
+        FrameErrorWindow fer_sync{FER_SYNC_WINDOW};
+        SyncFSM          sync_fsm;
+        ModemStats       stats;                 ///< carrier 2's readouts; carrier 1 writes live_stats_ (statsOf)
+        uint64_t         acquisitions = 0;      ///< this carrier's, since startup
+        // ---- summed real route (shift 2; null on the modem route) ----
+        std::unique_ptr<SoundcardModem> tx_chain;   ///< baseband -> real passband at the device rate
+        std::unique_ptr<SoundcardModem> rx_chain;   ///< real passband -> baseband at the OFDM rate
+    };
+    std::array<Carrier, kMaxCarriers> carriers_;
+    Carrier&       c1()       { return carriers_[0]; }
+    const Carrier& c1() const { return carriers_[0]; }
+    /** The ModemStats a carrier's readouts go to: live_stats_ (published as
+     *  AppState::stats) for carrier 1, Carrier::stats for carrier 2. */
+    ModemStats& statsOf(Carrier& c) { return c.index == 0 ? live_stats_ : c.stats; }
+
     // ---- Initialization (called in engine thread) ----
     void initDSP();
+    /** Return a carrier to its start-of-run state: no link, counters and
+     *  windows cleared, frame numbering from zero. */
+    void resetCarrierRuntime(Carrier& c);
     void teardownDSP();
-    /** Build the carrier link (link_) from the engine configuration. A
+    /** Build the carrier link (Carrier::link) from the engine configuration. A
      *  configuration the link layer cannot run (a modulation and code rate
      *  that are not in its mode table, a failed validateCarrierLinkConfig, a
      *  hierarchical setting, a VCM slot that does not fit) is refused with
-     *  one notify() message and link_ stays null: the engine then neither
+     *  one notify() message and the carrier's link stays null: the engine then neither
      *  transmits nor decodes with it. Nothing is substituted. */
-    void buildCarrierLink();
+    void buildCarrierLink(Carrier& c);
     /** Open the hardware duplex device, falling back to the default devices
      *  and then to loopback, each step reported to the user. */
     void startHardwareAudio();
     /** Size the Opus encoders to the frame capacity and duration of every
      *  mode the transmitter will use (the VCM slots, or the one mode). */
-    void allocateAudio();
+    void allocateAudio(Carrier& c);
 
     // ---- TX path ----
     /** Pacing driver. Emits frames while the transmit path has room for
@@ -363,54 +432,58 @@ private:
     /** Queue the packets the next frame has room for on the carrier's
      *  transmitter (CarrierTx::push): the streams' Opus packets, or the
      *  engine's own codec's when no stream is enabled. */
-    void queueTxPackets(CarrierTx& tx);
+    void queueTxPackets(Carrier& c);
     /** Build and queue exactly one frame (preamble when due, PLS, codewords).
      *  The whole frame is built before anything is queued, so a frame is
      *  either on the air complete or not at all.
      *  @return samples queued, at the OFDM rate; 0 when nothing was. */
-    size_t emitFrame();
+    size_t emitFrame(Carrier& c);
     /** Feed every enabled audio source `seconds` of audio: the duration of
      *  the frame about to be emitted, so sources run at exactly 1x the
      *  transmit clock whatever the mode's frame period is. */
-    void pumpAudioSources(double seconds);
+    void pumpAudioSources(double seconds, uint32_t stream_mask);
     /** Link mode index of the next frame: the VCM slot's, the test
      *  override's, or the configured one. -1: the pair is not in the mode
      *  table (or there is no link). */
-    int    nextTxMode() const;
+    int    nextTxMode(const Carrier& c) const;
     /** The transmitted sample stream is about to have (or has had) a gap or a
      *  restart: key-on, a playback underrun, a device reopen, a recovered
      *  stall. The next frame carries a preamble, and the periodic cadence
      *  restarts from it. */
-    void   requestTxPreamble() { if (link_) link_->tx().markDiscontinuity(); }
+    void   requestTxPreamble();
     /** Complex loopback with the transmitter keyed off: feed the receiver the
      *  idle channel in real time (AudioEngineConfig::loopback_idle_channel). */
     void   feedIdleChannel();
     /** Channel model for loopback: add AWGN to a burst once, on the way out,
      *  so no sample is ever noised twice. */
-    void   applyLoopbackAWGN(ComplexBuf& burst);
+    void   applyLoopbackAWGN(ComplexBuf& burst, const Carrier& c);
     void   generateTestAudio(float* pcm, size_t samples);
 
     // ---- RX path ----
     void processRX();
+    /** The decode loop of processRX for one carrier: feed `rx_new` to the
+     *  carrier's receiver, book every frame it reports, hand its packets to
+     *  the audio decoders. */
+    void processCarrierRx(Carrier& c, const ComplexBuf& rx_new);
     /** React to what the carrier receiver did since the last look: count
      *  acquisitions and signal-gone losses, restart the frame-error windows on
      *  a new lock, lock the AGC on lock and release it on loss, refresh the
      *  channel-response trace. */
-    void syncRxState();
+    void syncRxState(Carrier& c);
     /** Book one frame report: frame statistics, the frame-error windows, the
      *  sync FSM, EVM, concealment for the audio that was lost. */
-    void handleRxFrame(const CarrierRxFrame& f);
+    void handleRxFrame(Carrier& c, const CarrierRxFrame& f);
     /** Send the channel estimate of the last preamble to the GUI trace. */
-    void pushChannelResponse();
+    void pushChannelResponse(Carrier& c);
     /** Adaptive modulation: feed the measured SNR to the selector and write
      *  its recommendation back to AppState. */
-    void amcStep();
+    void amcStep(Carrier& c);
     /** Hand the packets of a received frame to the audio decoders. */
-    void deliverFrame(const ParsedFrame& parsed);
+    void deliverFrame(Carrier& c, const ParsedFrame& parsed);
     /** Account for `lost_s` seconds of audio that did not arrive. */
-    void frameLost(double lost_s);
+    void frameLost(Carrier& c, double lost_s);
     /** Refresh SNR, CFO, clock offset and FER from the carrier receiver. */
-    void updateRxMeasurements();
+    void updateRxMeasurements(Carrier& c);
     /** Open-time check of the device's real sample rates against the band
      *  (see checkDeviceRates in hw_audio.hpp). False = refused: the device
      *  has been closed and the user told. */
@@ -423,10 +496,10 @@ private:
     // ---- Shared helpers ----
     /** Record a frame outcome in the sliding window the sync FSM and the
      *  alarms are driven from. */
-    void  recordFrameOutcome(bool ok);
+    void  recordFrameOutcome(Carrier& c, bool ok);
     /** Freeze or release the AGC (the loop locks once a frame is acquired
      *  and unlocks on loss). */
-    void  setAgcLock(bool on);
+    void  setAgcLock(Carrier& c, bool on);
     /** Show a message to the user (engineError) and keep it in the status. */
     void  notify(const QString& msg);
 
@@ -461,8 +534,6 @@ private:
     mutable std::mutex ecfg_mtx_;
 
     // ---- Cached copies of AppState config (read under lock) ----
-    OFDMParams  ofdm_p_;
-    FrameParams frame_p_;
     ModemConfig modem_p_;
     bool        tx_enabled_ = false;
     bool        prev_tx_enabled_ = false;  ///< prior-tick TX state (ramp-down edge detect)
@@ -495,25 +566,15 @@ private:
     static std::string micKey(const StreamConfig& sc);
     /** Human-readable name of a stream's capture device, for notices. */
     static QString micLabel(const StreamConfig& sc);
-    // ---- The carrier link ----
-    // One carrier on the link layer (carrier_link.hpp): CarrierTx frames the
-    // packets and modulates, CarrierRx acquires, demodulates and decodes.
-    // Null while the configuration is refused (buildCarrierLink): the engine
-    // then neither transmits nor decodes.
-    std::unique_ptr<CarrierLink> link_;
-    CarrierLinkConfig            link_cfg_;      ///< what link_ was built from
-    bool                         link_ready_ = false;
-    /// Link mode indices the transmitter uses: one per VCM slot, or the one
-    /// configured mode.
-    std::vector<uint8_t>         plan_modes_;
-    CarrierRxState               rx_state_prev_ = CarrierRxState::Searching;
-    uint64_t                     rx_acq_seen_   = 0;   ///< CarrierRxStats::acquisitions already counted
-    uint64_t                     rx_gone_seen_  = 0;   ///< CarrierRxStats::signal_gone already counted
+    // ---- The carrier links ----
+    // Each carrier (Carrier, above) is one carrier on the link layer
+    // (carrier_link.hpp): CarrierTx frames the packets and modulates,
+    // CarrierRx acquires, demodulates and decodes. A carrier's link is null
+    // while its configuration is refused (buildCarrierLink): the engine then
+    // neither transmits nor decodes with it.
     // Report-once guards, cleared by initDSP(), so each condition is reported
     // once per episode.
     int  tx_skip_reports_            = 0;      ///< "processTX skipped" lines logged
-    bool tx_mode_refusal_reported_   = false;  ///< transmit mode not usable
-    bool tx_frame_fail_reported_     = false;  ///< built burst != planned length
     bool tx_push_refused_reported_   = false;  ///< the link refused a packet
     bool decoder_note_reported_      = false;  ///< ORBGRAND / BICM / DD request note
     bool stream8_reported_           = false;  ///< stream id 7 (reserved) was enabled
@@ -540,9 +601,6 @@ private:
     std::unique_ptr<PAPRReducer>        papr_;
 
     // ---- Frame processing state ----
-    /// Frames emitted since the last rebuild; selects the VCM slot. (The
-    /// link keeps its own 6-bit frame counter.)
-    uint32_t frame_number_ = 0;
     // Observation (see txFrameLog(), acquisitionCount(), signalLostCount()).
     static constexpr size_t TX_LOG_SIZE = 512;
     mutable std::mutex           tx_log_mtx_;
@@ -596,7 +654,6 @@ private:
     bool     rate_refusal_reported_ = false;  ///< the rate message goes out once per open
     bool     tx_streaming_      = false;
     uint64_t tx_seen_underruns_ = 0;   ///< device underrun count at the last TX tick
-    double   tx_credit_samples_ = 0.0;  ///< loopback virtual-clock credit (OFDM rate)
     size_t   tx_lead_samples_   = 0;    ///< bounded device-queue lead (TX rate)
     uint64_t tx_short_writes_   = 0;    ///< transmit() calls that could not take a burst
     /// Frames one tick may emit. A tick that has fallen behind catches up over
@@ -615,8 +672,6 @@ private:
     double   legacy_pump_frac_ = 0.0;
     double   legacy_lost_frac_ = 0.0;  ///< RX: lost audio not yet concealed (Opus frames)
     uint64_t legacy_dropped_packets_ = 0;
-    /// Link modes the current Opus allocation was sized for.
-    std::vector<uint8_t> alloc_modes_;
 
     // ---- Windowed frame-error rates ----
     // The sync FSM's Locked/Tracking gate and the FER alarm both want a
@@ -633,16 +688,9 @@ private:
     //     loopback, the 128-frame window alone left the FSM flapping
     //     Locked<->Lost for the whole restored stretch.
     // The cumulative counters remain in frames_ok / frames_bad.
-    static constexpr size_t FER_DISPLAY_WINDOW = 128;
-    static constexpr size_t FER_SYNC_WINDOW    = 16;
-    FrameErrorWindow fer_display_{FER_DISPLAY_WINDOW};
-    FrameErrorWindow fer_sync_{FER_SYNC_WINDOW};
     /// Longest the decoded-audio monitor may run behind, in samples: two
     /// frame periods plus 150 ms (see drainPlayback). Updated per frame.
     size_t monitor_backlog_limit_ = 12000;
-
-    // ---- AGC lock ----
-    bool agc_lock_state_ = false;
 
     // ---- Loopback channel model ----
     std::mt19937 awgn_rng_{0x9E3779B9u};
@@ -708,9 +756,6 @@ private:
     };
     std::array<std::unique_ptr<WavRecorder>, MAX_STREAMS> stream_recorders_{};
 
-    // ---- Sync FSM (Searching → Acquiring → Locked → Tracking → Lost) ----
-    SyncFSM    sync_fsm_;
-
     // ---- AMC selector (drives ModCod adaptation from measured SNR) ----
     AMCSelector amc_;
 
@@ -718,9 +763,6 @@ private:
     MultiStreamCoordinator streams_;
 
     // ---- Round-trip latency tracking (TX→RX in loopback) ----
-    static constexpr size_t PENDING_RING = 64;   // the link's 6-bit frame counter
-    std::array<std::chrono::steady_clock::time_point, PENDING_RING>
-        pending_tx_times_{};
 
     // ---- AGC pumping detector: rolling window of gain_db deltas ----
     static constexpr size_t AGC_WINDOW = 64;

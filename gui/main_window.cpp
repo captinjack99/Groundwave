@@ -172,6 +172,10 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
                 .arg(fc / 1000.f, 0, 'f', 2)
                 .arg(bw / 1000.f, 0, 'f', 2), 3000);
     });
+    connect(spectrum_widget_, &SpectrumWidget::tuneRefused, this,
+            [this](const QString& why) {
+        statusBar()->showMessage("Tuning not changed: " + why, 8000);
+    });
     connect(&bridge_, &DataBridge::constellationReady,
             constellation_widget_, &ConstellationWidget::onConstellationReady);
     connect(&bridge_, &DataBridge::metersUpdated,

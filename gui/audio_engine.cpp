@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <set>
 #include <limits>
 #include <map>
 #include <string>
@@ -32,7 +33,7 @@ namespace gw {
 // accepts) and deliberately INDEPENDENT of the RF/OFDM sample rate: audio
 // rides inside frames as bytes, so the modem's sample rate (96/192 kHz on
 // the wideband presets) is free to differ. Coupling the codec to
-// ofdm_p_.sample_rate made OpusAudioEncoder's ctor throw for every
+// the OFDM sample rate made OpusAudioEncoder's ctor throw for every
 // non-Opus RF rate — initDSP caught it, left the DSP null, and the engine
 // sat idle: the shipped Ultra HD (96 k) and Broadcast (192 k) presets
 // bricked the engine on selection.
@@ -61,11 +62,6 @@ const char* lockLossName(CarrierLockLoss l) {
 
 float powerDb(float p) { return (p > 1e-20f) ? 10.f * std::log10(p) : -60.f; }
 
-/// Bytes a CBR Opus packet of this configuration occupies.
-size_t cbrBytes(const OpusConfig& c) {
-    return opusCbrPacketBytes(c);
-}
-
 } // anonymous
 
 // =========================================================================
@@ -78,6 +74,7 @@ AudioEngine::AudioEngine(AppState& state, DataBridge& bridge, QObject* parent)
     , bridge_(bridge)
 {
     ecfg_req_ = ecfg_;
+    for (size_t i = 0; i < kMaxCarriers; ++i) carriers_[i].index = i;
     // Move this object to the worker thread
     this->moveToThread(&thread_);
 }
@@ -206,6 +203,33 @@ void AudioEngine::notify(const QString& msg) {
     emit engineError(msg);
 }
 
+void AudioEngine::resetCarrierRuntime(Carrier& c) {
+    c.link.reset();
+    c.link_cfg   = CarrierLinkConfig{};
+    c.link_ready = false;
+    c.plan_modes.clear();
+    c.alloc_modes.clear();
+    c.rx_acq_seen  = 0;   // a new link counts from zero
+    c.rx_gone_seen = 0;
+    c.rx_state_prev = CarrierRxState::Searching;
+    c.frame_number = 0;
+    c.tx_credit_samples = 0.0;
+    c.tx_mode_refusal_reported = false;
+    c.tx_frame_fail_reported   = false;
+    c.pending_tx_times.fill(std::chrono::steady_clock::time_point{});
+    // Windowed frame-error rates (see FER_DISPLAY_WINDOW).
+    c.fer_display.reset();
+    c.fer_sync.reset();
+    c.sync_fsm.reset();
+    c.stats = ModemStats{};
+    c.agc_lock_state = false;
+    c.tx_queue_peak_bytes.store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < MAX_STREAMS; ++i) {
+        c.sent_packets[i].store(0, std::memory_order_relaxed);
+        c.received_packets[i].store(0, std::memory_order_relaxed);
+    }
+}
+
 void AudioEngine::initDSP() {
     {
         const uint64_t seq = status_.notice_seq;
@@ -217,8 +241,6 @@ void AudioEngine::initDSP() {
     // Report-once flags are per configuration, not per process: after a
     // Stop/Start or a rebuild the same failure is announced again.
     tx_skip_reports_             = 0;
-    tx_mode_refusal_reported_    = false;
-    tx_frame_fail_reported_      = false;
     tx_push_refused_reported_    = false;
     decoder_note_reported_       = false;
     stream8_reported_            = false;
@@ -249,8 +271,8 @@ void AudioEngine::initDSP() {
         // FCC §73.319 mask compliance. ~5 ms at 48 kHz; scale with SR.
         modem_p_.enable_tx_ramp  = true;
         modem_p_.tx_ramp_samples = std::max<uint32_t>(
-            64, ofdm_p_.sample_rate / 200);   // ~5 ms
-        modem_ = std::make_unique<SoundcardModem>(modem_p_, ofdm_p_);
+            64, c1().ofdm.sample_rate / 200);   // ~5 ms
+        modem_ = std::make_unique<SoundcardModem>(modem_p_, c1().ofdm);
         if (modem_p_.loopback && !modem_p_.complex_loopback)
             modem_->setLoopbackChannel(ecfg_.loopback_channel);
         prev_tx_enabled_ = false;
@@ -261,26 +283,21 @@ void AudioEngine::initDSP() {
         // allocation; the link's modulator and demodulator must agree on that
         // split, so set the fraction on the OFDM params BEFORE building the
         // link. Zero when PAPR-TR is off: no carve, byte-identical allocation.
-        ofdm_p_.papr_reserve_fraction =
+        c1().ofdm.papr_reserve_fraction =
             ecfg_.papr.enabled ? ecfg_.papr.reserve_fraction : 0.f;
 
         // The carrier link: framing, FEC, preamble, acquisition, equalization
         // and packet extraction all live in CarrierLink. A configuration it
         // cannot run is refused with one message and the engine then neither
-        // transmits nor decodes with it (link_ stays null).
-        link_.reset();
-        link_cfg_ = CarrierLinkConfig{};
-        link_ready_ = false;
-        rx_acq_seen_  = 0;   // a new link counts from zero
-        rx_gone_seen_ = 0;
+        // transmits nor decodes with it (the carrier's link stays null).
+        for (auto& c : carriers_) resetCarrierRuntime(c);
         codewords_total_.store(0, std::memory_order_relaxed);
         codewords_ok_.store(0, std::memory_order_relaxed);
-        buildCarrierLink();
+        buildCarrierLink(c1());
 
         // AGC: gain steps at OFDM symbol boundaries (0 = one symbol at the
         // capture rate), and the loop runs free until a frame is acquired.
         modem_->setAgcBlockSize(modem_p_.agc.block_size);
-        agc_lock_state_ = false;
         modem_->agcLock(false);
 
         // Display upconverter for the transmit spectrum trace and TX meter,
@@ -294,7 +311,7 @@ void AudioEngine::initDSP() {
             // The band the run list really occupies, relative to the carrier
             // center (it may be one-sided or notched), widened to the
             // configured signal bandwidth.
-            const BandEdges edges = occupiedBandEdgesHz(ofdm_p_);
+            const BandEdges edges = occupiedBandEdgesHz(c1().ofdm);
             const float half_sig = 0.5f * modem_p_.signal_bw;
             const float lo_hz = std::min(static_cast<float>(edges.low_hz), -half_sig);
             const float hi_hz = std::max(static_cast<float>(edges.high_hz),  half_sig);
@@ -303,7 +320,7 @@ void AudioEngine::initDSP() {
                 spectrum_upconv_ = std::make_unique<IQUpconverter>(fs, fc);
                 ModemConfig real_if = modem_p_;
                 real_if.complex_loopback = false;
-                const ConverterFilterPlan plan = planConverterFilters(real_if, ofdm_p_);
+                const ConverterFilterPlan plan = planConverterFilters(real_if, c1().ofdm);
                 if (!plan.tx.taps.empty() &&
                     std::fabs(plan.tx.sample_rate - static_cast<double>(fs)) < 0.5) {
                     spectrum_upconv_->setLPF(plan.tx);
@@ -321,19 +338,18 @@ void AudioEngine::initDSP() {
         }
 
         opus_enc_.reset(); opus_dec_.reset();
-        alloc_modes_.clear();
 
         // PAPR reducer (tone reservation)
         papr_.reset();
-        if (ecfg_.papr.enabled && link_) {
-            const auto& alloc = link_->tx().allocation();
+        if (ecfg_.papr.enabled && c1().link) {
+            const auto& alloc = c1().link->tx().allocation();
             // Occupied span as 0-based indices (index 0 = lowest FFT slot
             // below DC), from the run list: a one-sided or notched allocation
             // has no guard counts to read.
-            const CarrierIndexSpan span = occupiedIndexSpan(ofdm_p_);
-            const int half_n = static_cast<int>(ofdm_p_.fft_size / 2);
+            const CarrierIndexSpan span = occupiedIndexSpan(c1().ofdm);
+            const int half_n = static_cast<int>(c1().ofdm.fft_size / 2);
             papr_ = std::make_unique<PAPRReducer>(
-                ofdm_p_.fft_size,
+                c1().ofdm.fft_size,
                 static_cast<size_t>(span.low_index + half_n),
                 static_cast<size_t>(span.high_index + 1 + half_n),
                 alloc.data_indices,
@@ -342,7 +358,7 @@ void AudioEngine::initDSP() {
             // Operate on the allocation's carved reserved tones (data-free)
             // instead of letting the reducer steal live data carriers.
             papr_->useReservedTones(alloc.reserved_indices);
-            link_->tx().setPAPRReducer(papr_.get());
+            c1().link->tx().setPAPRReducer(papr_.get());
         }
 
         // Playback rings: ring 0 = left output channel, ring 1 = right. The
@@ -392,12 +408,9 @@ void AudioEngine::initDSP() {
         }
 
         // Reset state
-        frame_number_      = 0;
-        rx_state_prev_     = CarrierRxState::Searching;
-        // Frame counters restart at 0: a timestamp stored under the old
-        // numbering would be paired with a new frame, and the AGC history
-        // belongs to the modem that was just destroyed.
-        pending_tx_times_.fill(std::chrono::steady_clock::time_point{});
+        // Frame counters restart at 0 (resetCarrierRuntime): a timestamp stored
+        // under the old numbering would be paired with a new frame. The AGC
+        // history belongs to the modem that was just destroyed.
         agc_history_.fill(0.f);
         agc_history_pos_    = 0;
         agc_history_filled_ = 0;
@@ -409,12 +422,11 @@ void AudioEngine::initDSP() {
         tone_phase_        = 0.f;
 
         // Size the Opus encoders to the transport (needs the link built above).
-        allocateAudio();
+        allocateAudio(c1());
 
         // Transmit pacing: start from an empty queue with no accumulated
         // credit.
         pace_started_       = false;
-        tx_credit_samples_  = 0.0;
         tx_short_writes_    = 0;
         tx_lead_samples_    = static_cast<size_t>(
             TX_LEAD_SECONDS * static_cast<double>(modem_->txRate()));
@@ -425,15 +437,10 @@ void AudioEngine::initDSP() {
         legacy_lost_frac_ = 0.0;
         legacy_dropped_packets_ = 0;
 
-        // Windowed frame-error rates
-        fer_display_.reset();
-        fer_sync_.reset();
-
         live_stats_ = ModemStats{};
         // The link decoder does not measure an uncoded BER: not available.
         live_stats_.pre_fec_ber = std::numeric_limits<float>::quiet_NaN();
-        sync_fsm_.reset();
-        live_stats_.sync_state = sync_fsm_.state();
+        live_stats_.sync_state = c1().sync_fsm.state();
 
         status_.rs_requested = modem_p_.enable_rs_outer;
     } catch (const std::exception& e) {
@@ -515,7 +522,7 @@ void AudioEngine::startHardwareAudio() {
         // writes vanish into a ring nobody reads and RX gets nothing.
         hw_audio_.reset();
         modem_p_.loopback = true;
-        modem_ = std::make_unique<SoundcardModem>(modem_p_, ofdm_p_);
+        modem_ = std::make_unique<SoundcardModem>(modem_p_, c1().ofdm);
     } else {
         // start() zeroed the device's I/O counters before it ran.
         status_.radio_audio_state = 1;
@@ -530,7 +537,7 @@ bool AudioEngine::verifyDeviceRates() {
     if (!hw_audio_) return false;
     const HWAudioRates r = hw_audio_->actualRates();
     const double bw = std::max(static_cast<double>(modem_p_.signal_bw),
-                               static_cast<double>(ofdm_p_.occupiedBandwidthHz()));
+                               static_cast<double>(c1().ofdm.occupiedBandwidthHz()));
     const RateCheck chk = checkDeviceRates(
         r, static_cast<double>(modem_p_.center_freq), bw);
     if (chk.verdict == RateVerdict::Ok) return true;
@@ -545,19 +552,22 @@ bool AudioEngine::verifyDeviceRates() {
     return true;
 }
 
-void AudioEngine::buildCarrierLink() {
-    plan_modes_.clear();
-    link_ready_ = false;
-    status_.hier_active = false;
-    status_.hier_ms     = false;
-    status_.hier_note.clear();
-    status_.orbgrand_requested = ecfg_.use_orbgrand;
-    status_.orbgrand_active    = false;
+void AudioEngine::buildCarrierLink(Carrier& c) {
+    c.plan_modes.clear();
+    c.link_ready = false;
+    const bool first = (c.index == 0);   // decoder note, hierarchy, VCM and status are carrier 1's
+    if (first) {
+        status_.hier_active = false;
+        status_.hier_ms     = false;
+        status_.hier_note.clear();
+        status_.orbgrand_requested = ecfg_.use_orbgrand;
+        status_.orbgrand_active    = false;
+    }
 
     // The inner decoder and the iterative demapper of the earlier engine are
     // not options of the link layer: its decoder is fixed. Say so once when
     // one of them was asked for (EngineStatus::decoder_note).
-    if ((ecfg_.use_orbgrand || ecfg_.use_bicm_id || ecfg_.use_dd_chest) &&
+    if (first && (ecfg_.use_orbgrand || ecfg_.use_bicm_id || ecfg_.use_dd_chest) &&
         !decoder_note_reported_) {
         decoder_note_reported_ = true;
         const QString note =
@@ -571,7 +581,7 @@ void AudioEngine::buildCarrierLink() {
 
     // Hierarchical modulation is not on the link layer yet: refuse it, with
     // one message, instead of falling back to uniform modulation.
-    if (ecfg_.hier.enabled) {
+    if (first && ecfg_.hier.enabled) {
         const QString msg =
             "Hierarchical modulation is not available on this air interface "
             "yet; turn it off in the TX panel to transmit and receive.";
@@ -587,15 +597,15 @@ void AudioEngine::buildCarrierLink() {
 
     // The modes the transmitter will use: the configured pair, or the VCM
     // slots. A pair the mode table does not have is refused, never replaced.
-    const int base = linkModeFor(ofdm_p_.modulation, frame_p_.fec_rate);
+    const int base = linkModeFor(c.ofdm.modulation, c.frame.fec_rate);
     if (base < 0) {
         notify(QString("%1 is not a mode of this air interface; choose another "
                        "modulation and code rate (for example QPSK 1/2). "
                        "Nothing is transmitted or decoded until then.")
-                   .arg(pairName(ofdm_p_.modulation, frame_p_.fec_rate)));
+                   .arg(pairName(c.ofdm.modulation, c.frame.fec_rate)));
         return;
     }
-    const bool vcm = ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1;
+    const bool vcm = first && ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1;
     std::vector<uint8_t> modes;
     if (vcm) {
         const size_t n_slots = std::min<size_t>(ecfg_.vcm.num_slots, VCM_MAX_SLOTS);
@@ -616,28 +626,28 @@ void AudioEngine::buildCarrierLink() {
 
     // One frame shape serves every mode: the one the most demanding mode
     // (the one whose codeword needs the most cells) needs.
-    CarrierLinkConfig c = makeCarrierLinkConfig(ofdm_p_, static_cast<uint8_t>(base), 0.100, 1.0);
+    CarrierLinkConfig lc = makeCarrierLinkConfig(c.ofdm, static_cast<uint8_t>(base), 0.100, 1.0);
     for (uint8_t m : modes) {
-        const CarrierLinkConfig alt = makeCarrierLinkConfig(ofdm_p_, m, 0.100, 1.0);
-        if (alt.frame.symbols_per_frame > c.frame.symbols_per_frame) c = alt;
+        const CarrierLinkConfig alt = makeCarrierLinkConfig(c.ofdm, m, 0.100, 1.0);
+        if (alt.frame.symbols_per_frame > lc.frame.symbols_per_frame) lc = alt;
     }
-    c.tx_mode = static_cast<uint8_t>(base);
+    lc.tx_mode = static_cast<uint8_t>(base);
     // The preamble cadence the user configured, in frames (0 = only at the
     // start and after a discontinuity).
-    c.preamble_every_frames = frame_p_.preamble_interval;
-    c.use_mmse       = ecfg_.use_mmse;
-    c.afc            = modem_p_.enable_afc;
-    c.phase_tracker  = modem_p_.enable_afc;   // the tracker ran with AFC only
-    c.fine_timing    = true;
-    c.use_pwl_demap  = ecfg_.use_pwl_llr;
+    lc.preamble_every_frames = c.frame.preamble_interval;
+    lc.use_mmse       = ecfg_.use_mmse;
+    lc.afc            = modem_p_.enable_afc;
+    lc.phase_tracker  = modem_p_.enable_afc;   // the tracker ran with AFC only
+    lc.fine_timing    = true;
+    lc.use_pwl_demap  = ecfg_.use_pwl_llr;
 
-    const std::string why = validateCarrierLinkConfig(c);
+    const std::string why = validateCarrierLinkConfig(lc);
     if (!why.empty()) {
         notify(QString::fromStdString(why));
         return;
     }
     for (uint8_t m : modes) {
-        const LinkFrameGeometry g = linkFrameGeometry(c.frame, m);
+        const LinkFrameGeometry g = linkFrameGeometry(lc.frame, m);
         if (!g.ok) {
             notify(QString("A VCM mode does not fit the frame: %1")
                        .arg(QString::fromStdString(g.reason)));
@@ -646,18 +656,19 @@ void AudioEngine::buildCarrierLink() {
     }
 
     try {
-        link_ = std::make_unique<CarrierLink>(c);
+        c.link = std::make_unique<CarrierLink>(lc);
     } catch (const std::exception& e) {
         notify(QString("The carrier link could not be built: %1").arg(e.what()));
         return;
     }
-    link_cfg_ = c;
-    plan_modes_ = vcm ? modes : std::vector<uint8_t>{static_cast<uint8_t>(base)};
-    link_ready_ = true;
+    c.link_cfg = lc;
+    c.plan_modes = vcm ? modes : std::vector<uint8_t>{static_cast<uint8_t>(base)};
+    c.link_ready = true;
 
-    // What the transmit chain is, for the status readouts.
-    const LinkFrameGeometry g = linkFrameGeometry(c.frame, c.tx_mode);
-    const LinkMode* lm = linkMode(c.tx_mode);
+    // What the transmit chain is, for the status readouts (carrier 1's).
+    if (!first) return;
+    const LinkFrameGeometry g = linkFrameGeometry(lc.frame, lc.tx_mode);
+    const LinkMode* lm = linkMode(lc.tx_mode);
     status_.frame_payload_bytes = g.payload_bytes_per_frame;
     status_.rs_codewords    = 0;
     status_.rs_parity_bytes = 0;
@@ -675,13 +686,13 @@ void AudioEngine::buildCarrierLink() {
     }
 }
 
-void AudioEngine::allocateAudio() {
-    alloc_modes_.clear();
-    if (!link_ || !modem_) return;
-    const CarrierLinkConfig& cfg = link_cfg_;
+void AudioEngine::allocateAudio(Carrier& c) {
+    c.alloc_modes.clear();
+    if (!c.link || !modem_) return;
+    const CarrierLinkConfig& cfg = c.link_cfg;
 
     // Every mode the transmitter will use.
-    alloc_modes_ = plan_modes_;
+    c.alloc_modes = c.plan_modes;
 
     // The most constraining mode: fewest frame payload bytes per second of
     // air time. The frame duration is averaged over the preamble cadence (a
@@ -694,8 +705,8 @@ void AudioEngine::allocateAudio() {
     const double T = (static_cast<double>(carrierFrameSamples(cfg)) + pre_avg) / fs;
     size_t best_cap = 0;
     double best_rate = std::numeric_limits<double>::infinity();
-    uint8_t best_mode = alloc_modes_.empty() ? cfg.tx_mode : alloc_modes_.front();
-    for (uint8_t m : alloc_modes_) {
+    uint8_t best_mode = c.alloc_modes.empty() ? cfg.tx_mode : c.alloc_modes.front();
+    for (uint8_t m : c.alloc_modes) {
         const size_t cap = linkFrameGeometry(cfg.frame, m).payload_bytes_per_frame;
         if (!(T > 0.0) || cap == 0) continue;
         const double rate = static_cast<double>(cap) / T;
@@ -703,20 +714,21 @@ void AudioEngine::allocateAudio() {
     }
     if (!(T > 0.0) || best_cap == 0) return;
     const double best_T = T;
-    // 1 % over the average frame duration so ceil(T/F) packets per frame
-    // always exceeds the average need, including when T/F is an integer.
+    // Packets may continue in the next frame (LinkPacketizer), so the plan is
+    // the average byte rate the link carries, not a packet count per frame.
+    // T_alloc keeps a 1 % margin over the average frame duration.
     const double T_alloc = best_T * 1.01;
     const double net_bps = carrierNetBitrate(cfg, best_mode);
+    const double bps_link = static_cast<double>(best_cap) / T_alloc;   // packet bytes per second
 
     FrameAllocation fa;
-    if (streams_.activeCount() > 0 &&
-        !streams_.allocateForFrame(best_cap, T_alloc, &fa,
-                                   kLinkPacketOverheadBytes,
-                                   /*max_packets_per_frame=*/0)) {
+    if (streams_.activeCount() > 0 && c.stream_mask != 0 &&
+        !streams_.allocateForByteRate(bps_link, kLinkPacketOverheadBytes,
+                                      c.stream_mask, &fa)) {
         if (fa.bitrate_floor) {
-            notify(QString("The enabled streams do not fit a %1-byte frame every "
-                           "%2 ms (net %3 kb/s) even at Opus's 6 kb/s minimum — they "
-                           "run at that minimum and audio will be dropped. "
+            notify(QString("The enabled streams do not fit %1 bytes per frame "
+                           "every %2 ms (net %3 kb/s) even at Opus's 6 kb/s minimum "
+                           "- they run at that minimum and audio will be dropped. "
                            "Disable a stream, use longer Opus frames, or choose a "
                            "stronger modulation / FEC rate or a wider bandwidth.")
                        .arg(best_cap).arg(best_T * 1000.0, 0, 'f', 1)
@@ -724,10 +736,16 @@ void AudioEngine::allocateAudio() {
         }
     }
 
+    // What loss protection each stream is really embedding, for the UI.
+    for (size_t i = 0; i < MAX_STREAMS; ++i) {
+        status_.stream_protection[i] = streams_.protectionName(i);
+    }
+    // The engine's own codec runs on carrier 1 only.
+    if (c.index != 0) return;
+
     // The engine's own codec (no stream enabled): the Opus frame duration
-    // and CBR bitrate that carry the most audio. Packets are whole per frame,
-    // so a frame of duration T needs ceil(T / F) packets of duration F; the
-    // link adds kLinkPacketOverheadBytes to each and has no packet limit.
+    // and CBR bitrate that carry the most audio on the average byte rate;
+    // the link adds kLinkPacketOverheadBytes to each packet.
     OpusConfig ocfg;
     ocfg.sample_rate = kAudioSampleRate;
     ocfg.channels    = 1;
@@ -737,10 +755,9 @@ void AudioEngine::allocateAudio() {
     float  best_fms = 20.f;
     for (float fms : {20.f, 40.f, 60.f}) {
         const double f_s = static_cast<double>(fms) / 1000.0;
-        const double ppf = std::max(1.0, std::ceil(T_alloc / f_s - 1e-9));
         // Whole bytes per packet, and the largest CBR bitrate whose packet
         // libopus makes no longer than that (opusCbrBitrateForBytes).
-        const double per_pkt = std::floor(static_cast<double>(best_cap) / ppf) -
+        const double per_pkt = std::floor(static_cast<double>(best_cap) * f_s / T_alloc) -
                                static_cast<double>(kLinkPacketOverheadBytes);
         if (per_pkt < 1.0) continue;
         // opusCbrBitrateForBytes caps at the mono encoder's limit, so a
@@ -760,15 +777,16 @@ void AudioEngine::allocateAudio() {
         // how much audio is lost.
         double best_carried = -1.0;
         for (float fms : {20.f, 40.f, 60.f}) {
+            const double f_s = static_cast<double>(fms) / 1000.0;
             const double pkt = 6000.0 * static_cast<double>(fms) / 8000.0;
-            const double k = std::floor(static_cast<double>(best_cap) /
-                                        (pkt + static_cast<double>(kLinkPacketOverheadBytes)));
-            const double carried = k * static_cast<double>(fms) / 1000.0;
+            // Seconds of audio per second the link carries at that duration.
+            const double carried = (static_cast<double>(best_cap) / T_alloc) /
+                                   ((pkt + static_cast<double>(kLinkPacketOverheadBytes)) / f_s);
             if (carried > best_carried) { best_carried = carried; best_fms = fms; }
         }
         ocfg.frame_ms = best_fms;
         ocfg.bitrate  = 6000;
-        const double lost_pct = std::max(0.0, 100.0 * (1.0 - best_carried / best_T));
+        const double lost_pct = std::max(0.0, 100.0 * (1.0 - best_carried));
         if (engine_codec_used) notify(QString("A %1-byte frame every %2 ms cannot carry a 6 kb/s Opus "
                        "stream in real time — about %3 % of the audio will be "
                        "dropped. Choose a stronger modulation / FEC rate or a "
@@ -778,11 +796,6 @@ void AudioEngine::allocateAudio() {
     }
     opus_enc_ = std::make_unique<OpusAudioEncoder>(ocfg);
     opus_dec_ = std::make_unique<OpusAudioDecoder>(ocfg);
-
-    // What loss protection each stream is really embedding, for the UI.
-    for (size_t i = 0; i < MAX_STREAMS; ++i) {
-        status_.stream_protection[i] = streams_.protectionName(i);
-    }
 }
 
 void AudioEngine::teardownDSP() {
@@ -809,8 +822,12 @@ void AudioEngine::teardownDSP() {
     }
     mic_captures_.clear();
     modem_.reset();
-    link_.reset();
-    link_ready_ = false;
+    for (auto& c : carriers_) {
+        c.link.reset();
+        c.link_ready = false;
+        c.tx_chain.reset();
+        c.rx_chain.reset();
+    }
     opus_enc_.reset();
     opus_dec_.reset();
     papr_.reset();
@@ -826,15 +843,17 @@ void AudioEngine::syncConfig() {
     std::array<StreamConfig, MAX_STREAMS> snapshot_streams;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        ofdm_p_     = state_.ofdm;
-        frame_p_    = state_.frame;
+        c1().ofdm     = state_.ofdm;
+        c1().frame    = state_.frame;
+        c1().center_hz = static_cast<double>(state_.modem.center_freq);
+        c1().plan     = state_.plan1;
         modem_p_    = state_.modem;
         tx_enabled_ = state_.tx_enabled;
         tx_gain_db_ = state_.tx_gain_db;
         snapshot_streams = state_.stream_configs;
         // Propagate the configured signal bandwidth into OFDMParams so the
         // guard calculation keeps the active subcarriers inside it.
-        ofdm_p_.target_bw_hz = state_.modem.signal_bw;
+        c1().ofdm.target_bw_hz = state_.modem.signal_bw;
         // Sync hierarchical mod config from AppState. The engine's
         // ecfg_.hier is the authoritative working copy used by initDSP;
         // AppState's `hier` is the user-facing edit point exposed to
@@ -879,6 +898,10 @@ void AudioEngine::syncConfig() {
         streams_.configureStream(i, snapshot_streams[i]);
     }
     tx_streams_ = snapshot_streams;
+    c1().enabled = true;
+    c1().stream_mask = 0;
+    for (size_t i = 0; i < MAX_STREAMS; ++i)
+        if (snapshot_streams[i].enabled) c1().stream_mask |= (1u << i);
 
     // Open / close per-device mic captures based on enabled streams.
     // Group enabled mic streams by device (micKey). For each distinct
@@ -1156,22 +1179,31 @@ void AudioEngine::setEngineConfig(const AudioEngineConfig& cfg) {
 // Transmit mode selection
 // =========================================================================
 
-int AudioEngine::nextTxMode() const {
-    if (!link_) return -1;
-    // A VCM schedule (it may be switched on while running, without a
-    // rebuild): the slot follows the frame number. A slot whose pair is not
-    // in the mode table gives -1 and stops the transmission with a message.
-    if (ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1) {
-        const VCMSlot& slot = ecfg_.vcm.slotForFrame(frame_number_);
-        return linkModeFor(slot.modulation, slot.fec_rate);
+int AudioEngine::nextTxMode(const Carrier& c) const {
+    if (!c.link) return -1;
+    // VCM and the test override apply to carrier 1 only.
+    if (c.index == 0) {
+        // A VCM schedule (it may be switched on while running, without a
+        // rebuild): the slot follows the frame number. A slot whose pair is
+        // not in the mode table gives -1 and stops the transmission with a
+        // message.
+        if (ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1) {
+            const VCMSlot& slot = ecfg_.vcm.slotForFrame(c.frame_number);
+            return linkModeFor(slot.modulation, slot.fec_rate);
+        }
+        // Test seam (setTxModcodOverride): the transmitter alone.
+        const int ov = tx_modcod_override_.load(std::memory_order_relaxed);
+        if (ov >= 0) {
+            return linkModeFor(static_cast<Modulation>((ov >> 8) & 0xFF),
+                                 static_cast<FECRate>(ov & 0xFF));
+        }
     }
-    // Test seam (setTxModcodOverride): the transmitter alone.
-    const int ov = tx_modcod_override_.load(std::memory_order_relaxed);
-    if (ov >= 0) {
-        return linkModeFor(static_cast<Modulation>((ov >> 8) & 0xFF),
-                             static_cast<FECRate>(ov & 0xFF));
-    }
-    return static_cast<int>(link_cfg_.tx_mode);   // the configured mode
+    return static_cast<int>(c.link_cfg.tx_mode);   // the configured mode
+}
+
+void AudioEngine::requestTxPreamble() {
+    for (auto& c : carriers_)
+        if (c.link) c.link->tx().markDiscontinuity();
 }
 
 void AudioEngine::setTxModcodOverride(Modulation mod, FECRate fec) {
@@ -1209,6 +1241,22 @@ bool AudioEngine::runSimulatedTicks(int n) {
 std::vector<AudioEngine::TxFrameRecord> AudioEngine::txFrameLog() const {
     std::lock_guard<std::mutex> lk(tx_log_mtx_);
     return tx_log_;
+}
+
+AudioEngine::StreamPacketCounts AudioEngine::streamPacketCounts(size_t carrier,
+                                                                size_t id) const {
+    StreamPacketCounts r;
+    if (carrier >= kMaxCarriers || id >= MAX_STREAMS) return r;
+    const Carrier& c = carriers_[carrier];
+    r.sent     = c.sent_packets[id].load(std::memory_order_relaxed);
+    r.received = c.received_packets[id].load(std::memory_order_relaxed);
+    r.dropped  = streams_.droppedPackets(id);
+    return r;
+}
+
+size_t AudioEngine::txQueuePeakBytes(size_t carrier) const {
+    if (carrier >= kMaxCarriers) return 0;
+    return carriers_[carrier].tx_queue_peak_bytes.load(std::memory_order_relaxed);
 }
 
 void AudioEngine::recoverAudioDevicesIfNeeded() {
@@ -1293,9 +1341,11 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
             tx_seen_underruns_ = 0;
             // Samples were lost across the outage: the frame alignment is
             // gone, so the receiver drops its lock and searches again.
-            if (link_ && link_->rx().state() == CarrierRxState::Locked) {
-                link_->rx().notifySamplesLost();
-                syncRxState();
+            for (auto& c : carriers_) {
+                if (c.link && c.link->rx().state() == CarrierRxState::Locked) {
+                    c.link->rx().notifySamplesLost();
+                    syncRxState(c);
+                }
             }
             notify("The radio audio device is back; transmission resumes and "
                    "the receiver re-acquires.");
@@ -1358,7 +1408,7 @@ void AudioEngine::processTick() {
             // stop the transmit clock so no credit accumulates while keyed off.
             modem_->endTransmission();
             pace_started_ = false;
-            tx_credit_samples_ = 0.0;
+            c1().tx_credit_samples = 0.0;
         }
         tx_streaming_ = false;
         feedIdleChannel();
@@ -1450,12 +1500,12 @@ void AudioEngine::processTX() {
     // refused was reported when it was refused (buildCarrierLink). The first
     // few skips after each (re)configuration are also logged here, so "TX
     // does nothing" is never silent.
-    if (!link_ || !modem_) {
+    if (!c1().link || !modem_) {
         if (tx_skip_reports_++ < 3) {
             std::fprintf(stderr,
                 "[engine] processTX skipped (no carrier link: the "
                 "configuration was refused): link=%d modem=%d\n",
-                link_ ? 1 : 0, modem_ ? 1 : 0);
+                c1().link ? 1 : 0, modem_ ? 1 : 0);
             std::fflush(stderr);
         }
         return;
@@ -1480,7 +1530,7 @@ void AudioEngine::processTX() {
     if (!pace_started_) {
         pace_started_ = true;
         pace_last_ = t;
-        tx_credit_samples_ = 0.0;
+        c1().tx_credit_samples = 0.0;
         tx_drain_seen_ = false;   // the drain watchdog starts over at key-up
     }
     double dt = std::chrono::duration<double>(t - pace_last_).count();
@@ -1491,23 +1541,23 @@ void AudioEngine::processTX() {
     const double ofdm_rate = static_cast<double>(modem_->ofdmRate());
     size_t frames = 0;
     if (modem_->isLoopback()) {
-        tx_credit_samples_ += dt * ofdm_rate;
+        c1().tx_credit_samples += dt * ofdm_rate;
         // MAX_FRAMES_PER_TICK keeps one tick from emitting an unbounded
         // burst after a stall: dt is clamped to 0.25 s above, which is at
         // most a few frames of the 100 ms the link plans for anyway.
         while (frames < MAX_FRAMES_PER_TICK) {
-            const size_t need = link_->tx().nextFrameSamples();
-            if (need == 0 || tx_credit_samples_ < static_cast<double>(need)) break;
-            const size_t n = emitFrame();
+            const size_t need = c1().link->tx().nextFrameSamples();
+            if (need == 0 || c1().tx_credit_samples < static_cast<double>(need)) break;
+            const size_t n = emitFrame(c1());
             if (n == 0) break;
-            tx_credit_samples_ -= static_cast<double>(n);
+            c1().tx_credit_samples -= static_cast<double>(n);
             ++frames;
         }
         // Never more than one lead plus a longest frame of banked credit.
         const double cap = TX_LEAD_SECONDS * ofdm_rate +
-                           static_cast<double>(carrierPreambleSamples(link_cfg_) +
-                                               carrierFrameSamples(link_cfg_));
-        if (tx_credit_samples_ > cap) tx_credit_samples_ = cap;
+                           static_cast<double>(carrierPreambleSamples(c1().link_cfg) +
+                                               carrierFrameSamples(c1().link_cfg));
+        if (c1().tx_credit_samples > cap) c1().tx_credit_samples = cap;
         status_.tx_queue_ms = 0.f;
     } else {
         RingBuffer& ring = modem_->txRing();
@@ -1562,10 +1612,10 @@ void AudioEngine::processTX() {
         while (frames < MAX_FRAMES_PER_TICK) {
             if (ring.available() >= tx_lead_samples_) break;
             const size_t need = static_cast<size_t>(std::ceil(
-                static_cast<double>(link_->tx().nextFrameSamples()) * ratio))
+                static_cast<double>(c1().link->tx().nextFrameSamples()) * ratio))
                 + modem_p_.tx_ramp_samples + 64;
             if (ring.space() < need) break;
-            if (emitFrame() == 0) break;
+            if (emitFrame(c1()) == 0) break;
             ++frames;
             tx_streaming_ = true;
         }
@@ -1575,8 +1625,18 @@ void AudioEngine::processTX() {
     }
 }
 
-void AudioEngine::pumpAudioSources(double seconds) {
+void AudioEngine::pumpAudioSources(double seconds, uint32_t stream_mask) {
     if (!(seconds > 0.0)) return;
+
+    // The capture devices the masked streams read: a device none of them
+    // uses is another carrier's to read.
+    std::set<std::string> mic_keys;
+    for (size_t id = 0; id < MAX_STREAMS; ++id) {
+        const StreamConfig& sc = tx_streams_[id];
+        if (((stream_mask >> id) & 1u) && sc.enabled &&
+            sc.source == StreamAudioSource::Microphone)
+            mic_keys.insert(micKey(sc));
+    }
 
     // Microphones: each device is read ONCE per frame and every stream on
     // it gets the same samples (a shared ring used to be split between its
@@ -1587,7 +1647,7 @@ void AudioEngine::pumpAudioSources(double seconds) {
     for (auto& kv : mic_captures_) {
         MicCapture& mc = kv.second;
         mc.frame.clear();
-        if (!mc.ring) continue;
+        if (!mc.ring || mic_keys.count(kv.first) == 0) continue;
         mc.pump_frac += seconds * static_cast<double>(kAudioSampleRate);
         const size_t n = static_cast<size_t>(mc.pump_frac);
         mc.pump_frac -= static_cast<double>(n);
@@ -1608,6 +1668,7 @@ void AudioEngine::pumpAudioSources(double seconds) {
 
     std::vector<float> pcm;
     for (size_t id = 0; id < MAX_STREAMS; ++id) {
+        if (!((stream_mask >> id) & 1u)) continue;
         const StreamConfig& sc = tx_streams_[id];
         if (!sc.enabled) continue;
         const size_t ch = (sc.channels == 2) ? 2 : 1;
@@ -1666,19 +1727,23 @@ void AudioEngine::pumpAudioSources(double seconds) {
     }
 }
 
-void AudioEngine::queueTxPackets(CarrierTx& tx) {
+void AudioEngine::queueTxPackets(Carrier& c) {
+    CarrierTx& tx = c.link->tx();
     // The frame about to be emitted carries tx.framePayloadBytes() (headers
-    // included); what the queue already holds counts against it. A packet the
-    // budget has no room for is DEFERRED, not dropped: its audio stays in the
-    // input ring for the next frame (see MultiStreamCoordinator), so the queue
-    // never holds more than about one frame and the latency stays bounded.
+    // included); what the queue already holds counts against it. A packet may
+    // continue in the next frame (LinkPacketizer), so the last packet pushed
+    // may take the budget past zero; once it is spent nothing more is pushed
+    // and the audio stays in the input ring for the next frame (see
+    // MultiStreamCoordinator). The queue holds at most one frame plus the
+    // tail of one packet after the frame is built, and the latency stays
+    // bounded.
     const size_t cap    = tx.framePayloadBytes();
     const size_t queued = tx.queuedBytes();
     if (queued >= cap) return;
     size_t budget = cap - queued;
 
     const auto take = [&](uint8_t stream, const uint8_t* data, size_t n) {
-        if (n + kLinkPacketOverheadBytes > budget) return false;
+        if (budget == 0) return false;
         if (!tx.push(stream, data, n)) {
             // A stream the link cannot carry (stream 7 is reserved for the
             // service descriptor): say so once, never drop it silently.
@@ -1692,27 +1757,29 @@ void AudioEngine::queueTxPackets(CarrierTx& tx) {
             }
             return false;
         }
-        budget -= n + kLinkPacketOverheadBytes;
+        const size_t cost = n + kLinkPacketOverheadBytes;
+        budget = (cost >= budget) ? 0 : budget - cost;
+        if (stream < MAX_STREAMS)
+            c.sent_packets[stream].fetch_add(1, std::memory_order_relaxed);
         return true;
     };
 
     if (streams_.activeCount() > 0) {
         streams_.encodeIntoPackets(
-            [&budget](size_t bytes) { return bytes + kLinkPacketOverheadBytes <= budget; },
-            take);
+            [&budget](size_t) { return budget > 0; },
+            take, c.stream_mask);
         return;
     }
 
-    // The engine's own codec (no stream enabled).
-    if (!opus_enc_) return;
+    // The engine's own codec (no stream enabled), carrier 1 only.
+    if (c.index != 0 || !opus_enc_) return;
     const size_t F = opus_enc_->config().frameSamples();
     if (F == 0) return;
-    const size_t pkt_bytes = cbrBytes(opus_enc_->config());
     size_t pos = 0;
     std::vector<uint8_t> pkt;
     while (legacy_pcm_.size() - pos >= F) {
-        // Defer, don't drop, a packet this frame has no room for.
-        if (pkt_bytes + kLinkPacketOverheadBytes > budget) break;
+        // Defer, don't drop: once the budget is spent the audio waits.
+        if (budget == 0) break;
         if (opus_enc_->encode(legacy_pcm_.data() + pos, pkt) &&
             !take(0, pkt.data(), pkt.size())) {
             ++legacy_dropped_packets_;
@@ -1732,17 +1799,17 @@ void AudioEngine::queueTxPackets(CarrierTx& tx) {
     }
 }
 
-size_t AudioEngine::emitFrame() {
-    if (!link_ || !modem_) return 0;
-    CarrierTx& tx = link_->tx();
+size_t AudioEngine::emitFrame(Carrier& c) {
+    if (!c.link || !modem_) return 0;
+    CarrierTx& tx = c.link->tx();
 
     // Mode of this frame (VCM slot, test override, or the configured one). A
     // change switches the transmitter only; the receiver learns it from the
     // frame's PLS.
-    const int mode = nextTxMode();
+    const int mode = nextTxMode(c);
     if (mode < 0 || (mode != tx.mode() && !tx.setMode(static_cast<uint8_t>(mode)))) {
-        if (!tx_mode_refusal_reported_) {
-            tx_mode_refusal_reported_ = true;
+        if (!c.tx_mode_refusal_reported) {
+            c.tx_mode_refusal_reported = true;
             const LinkMode* lm = (mode >= 0) ? linkMode(static_cast<uint8_t>(mode)) : nullptr;
             if (lm) {
                 notify(QString("Transmit mode %1 %2 does not fit the frame of "
@@ -1758,7 +1825,7 @@ size_t AudioEngine::emitFrame() {
         }
         return 0;
     }
-    tx_mode_refusal_reported_ = false;
+    c.tx_mode_refusal_reported = false;
 
     const bool   with_preamble = tx.nextFrameHasPreamble();
     const size_t frame_len     = tx.nextFrameSamples();
@@ -1768,21 +1835,26 @@ size_t AudioEngine::emitFrame() {
     // ---- 1. The audio due during this frame, then the packets ----
     // The frame is built completely before anything is queued: a frame is
     // either on the air complete or not at all.
-    pumpAudioSources(frame_s);
-    queueTxPackets(tx);
+    pumpAudioSources(frame_s, c.stream_mask);
+    queueTxPackets(c);
 
     // ---- 2. The frame (preamble when due, PLS, codewords) ----
     ComplexBuf burst;
     burst.reserve(frame_len);
     const uint8_t counter = tx.frameCounter();
     const size_t appended = tx.emitFrame(burst);
+    {
+        const size_t q = tx.queuedBytes();
+        if (q > c.tx_queue_peak_bytes.load(std::memory_order_relaxed))
+            c.tx_queue_peak_bytes.store(q, std::memory_order_relaxed);
+    }
     if (appended == 0 || burst.size() != frame_len) {
         // The receiver cuts frames by the same geometry; a burst of another
         // length would put every later frame boundary in the wrong place for
         // the far end. It is an internal inconsistency, so nothing is sent
         // and the user is told.
-        if (!tx_frame_fail_reported_) {
-            tx_frame_fail_reported_ = true;
+        if (!c.tx_frame_fail_reported) {
+            c.tx_frame_fail_reported = true;
             notify(QString("The transmitter built %1 samples where %2 were "
                            "planned — frames are not being sent.")
                        .arg(static_cast<qulonglong>(burst.size()))
@@ -1790,66 +1862,68 @@ size_t AudioEngine::emitFrame() {
         }
         return 0;
     }
-    tx_frame_fail_reported_ = false;
+    c.tx_frame_fail_reported = false;
 
     // ---- 5. TX gain on the transmitted signal ----
     // Upconversion is linear, so scaling the baseband scales the passband
     // the soundcard receives by exactly the same factor.
-    const float gain = std::pow(10.f, tx_gain_db_ / 20.f);
+    const float gain = std::pow(10.f, (tx_gain_db_ + c.level_db) / 20.f);
     if (gain != 1.f) {
         for (auto& s : burst) s *= gain;
     }
 
     // ---- 6. Transmitted-passband tap: spectrum, scope, TX meter ----
-    float bb_power = 0.f, bb_peak = 0.f;
-    for (const auto& s : burst) {
-        const float p = std::norm(s);
-        bb_power += p;
-        if (p > bb_peak) bb_peak = p;
-    }
-    if (!burst.empty()) bb_power /= static_cast<float>(burst.size());
-    float tx_rms_db  = powerDb(bb_power);
-    float tx_peak_db = powerDb(bb_peak);
-    if (spectrum_upconv_) {
-        spectrum_upconv_->upconvert(burst, spectrum_scratch_);
-        float pb_power = 0.f, pb_peak = 0.f;
-        for (float v : spectrum_scratch_) {
-            pb_power += v * v;
-            pb_peak = std::max(pb_peak, std::fabs(v));
+    if (c.index == 0) {   // the display taps and the TX meter show carrier 1
+        float bb_power = 0.f, bb_peak = 0.f;
+        for (const auto& s : burst) {
+            const float p = std::norm(s);
+            bb_power += p;
+            if (p > bb_peak) bb_peak = p;
         }
-        if (!spectrum_scratch_.empty())
-            pb_power /= static_cast<float>(spectrum_scratch_.size());
-        // The real samples the soundcard gets, in dBFS.
-        tx_rms_db  = powerDb(pb_power);
-        tx_peak_db = powerDb(pb_peak * pb_peak);
-        // Throttle the analyzer feed to one frame every third tick: each push
-        // runs an FFT and the waterfall does not need more.
-        if ((diag_tick_counter_ % 3) == 0 &&
-            spectrum_pushed_tick_ != diag_tick_counter_) {
-            spectrum_pushed_tick_ = diag_tick_counter_;
-            bridge_.pushSpectrumSamples(spectrum_scratch_.data(),
-                                        spectrum_scratch_.size());
-            if (spectrum_scratch_.size() >= 8 && (diag_tick_counter_ % 15) == 0) {
-                std::vector<float> scope_samples;
-                scope_samples.reserve(spectrum_scratch_.size() / 8);
-                for (size_t i = 0; i < spectrum_scratch_.size(); i += 8)
-                    scope_samples.push_back(spectrum_scratch_[i]);
-                bridge_.pushScopeSamples(scope_samples.data(), scope_samples.size());
+        if (!burst.empty()) bb_power /= static_cast<float>(burst.size());
+        float tx_rms_db  = powerDb(bb_power);
+        float tx_peak_db = powerDb(bb_peak);
+        if (spectrum_upconv_) {
+            spectrum_upconv_->upconvert(burst, spectrum_scratch_);
+            float pb_power = 0.f, pb_peak = 0.f;
+            for (float v : spectrum_scratch_) {
+                pb_power += v * v;
+                pb_peak = std::max(pb_peak, std::fabs(v));
+            }
+            if (!spectrum_scratch_.empty())
+                pb_power /= static_cast<float>(spectrum_scratch_.size());
+            // The real samples the soundcard gets, in dBFS.
+            tx_rms_db  = powerDb(pb_power);
+            tx_peak_db = powerDb(pb_peak * pb_peak);
+            // Throttle the analyzer feed to one frame every third tick: each push
+            // runs an FFT and the waterfall does not need more.
+            if ((diag_tick_counter_ % 3) == 0 &&
+                spectrum_pushed_tick_ != diag_tick_counter_) {
+                spectrum_pushed_tick_ = diag_tick_counter_;
+                bridge_.pushSpectrumSamples(spectrum_scratch_.data(),
+                                            spectrum_scratch_.size());
+                if (spectrum_scratch_.size() >= 8 && (diag_tick_counter_ % 15) == 0) {
+                    std::vector<float> scope_samples;
+                    scope_samples.reserve(spectrum_scratch_.size() / 8);
+                    for (size_t i = 0; i < spectrum_scratch_.size(); i += 8)
+                        scope_samples.push_back(spectrum_scratch_[i]);
+                    bridge_.pushScopeSamples(scope_samples.data(), scope_samples.size());
+                }
             }
         }
+        {
+            std::lock_guard<std::mutex> lock(state_.mtx);
+            state_.tx_meter.update(tx_rms_db, static_cast<float>(frame_s));
+        }
+        live_stats_.papr_tx_db   = (bb_power > 1e-20f)
+            ? 10.f * std::log10(bb_peak / bb_power) : 0.f;
+        live_stats_.tx_peak_dbfs = tx_peak_db;
+        live_stats_.tx_clipping  = (tx_peak_db >= -0.1f);
     }
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.tx_meter.update(tx_rms_db, static_cast<float>(frame_s));
-    }
-    live_stats_.papr_tx_db   = (bb_power > 1e-20f)
-        ? 10.f * std::log10(bb_peak / bb_power) : 0.f;
-    live_stats_.tx_peak_dbfs = tx_peak_db;
-    live_stats_.tx_clipping  = (tx_peak_db >= -0.1f);
 
     // ---- 7. Loopback channel ----
     if (modem_->isLoopback() && ecfg_.loopback_snr >= 0.f) {
-        applyLoopbackAWGN(burst);
+        applyLoopbackAWGN(burst, c);
     }
 
     // ---- 8. Queue ----
@@ -1872,11 +1946,11 @@ size_t AudioEngine::emitFrame() {
     }
 
     // ---- 9. Bookkeeping ----
-    {
+    if (c.index == 0) {
         std::lock_guard<std::mutex> lk(tx_log_mtx_);
         if (tx_log_.size() >= TX_LOG_SIZE) tx_log_.erase(tx_log_.begin());
         TxFrameRecord rec;
-        rec.frame_number = frame_number_;
+        rec.frame_number = c.frame_number;
         rec.preamble     = with_preamble;
         if (const LinkMode* lm = linkMode(tx.mode())) {
             rec.modulation = lm->mod;
@@ -1886,13 +1960,13 @@ size_t AudioEngine::emitFrame() {
     }
     // The receiver names a frame by its 6-bit counter, not the engine's
     // running number: stamp the transmit time under the counter.
-    pending_tx_times_[counter % PENDING_RING] = std::chrono::steady_clock::now();
-    live_stats_.frames_tx++;
-    frame_number_++;
+    c.pending_tx_times[counter % PENDING_RING] = std::chrono::steady_clock::now();
+    statsOf(c).frames_tx++;
+    c.frame_number++;
     return burst.size();
 }
 
-void AudioEngine::applyLoopbackAWGN(ComplexBuf& burst) {
+void AudioEngine::applyLoopbackAWGN(ComplexBuf& burst, const Carrier& c) {
     // Es/N0 as the test gates define it (data-carrier symbol energy over
     // the in-band noise density; see AudioEngineConfig::loopback_snr). The
     // modulator's IFFT is normalised by 1/N and the receiver's FFT is not, so a data
@@ -1906,9 +1980,9 @@ void AudioEngine::applyLoopbackAWGN(ComplexBuf& burst) {
     // backlog) and measured its "signal power" over samples that already
     // held earlier noise.
     const float esn0 = std::pow(10.f, ecfg_.loopback_snr / 10.f);
-    const float g    = std::pow(10.f, tx_gain_db_ / 20.f);
+    const float g    = std::pow(10.f, (tx_gain_db_ + c.level_db) / 20.f);
     const float es   = g * g;
-    const float N    = static_cast<float>(std::max<size_t>(1, ofdm_p_.fft_size));
+    const float N    = static_cast<float>(std::max<size_t>(1, c.ofdm.fft_size));
     const float var  = es / (N * esn0);
     std::normal_distribution<float> dist(0.f, std::sqrt(0.5f * var));
     for (auto& s : burst) s += ComplexSample(dist(awgn_rng_), dist(awgn_rng_));
@@ -1918,36 +1992,36 @@ void AudioEngine::applyLoopbackAWGN(ComplexBuf& burst) {
 // RX Path
 // =========================================================================
 
-void AudioEngine::setAgcLock(bool on) {
-    if (!modem_ || on == agc_lock_state_) return;
+void AudioEngine::setAgcLock(Carrier& c, bool on) {
+    if (!modem_ || on == c.agc_lock_state) return;
     modem_->agcLock(on);
-    agc_lock_state_ = on;
+    c.agc_lock_state = on;
 }
 
-void AudioEngine::recordFrameOutcome(bool ok) {
-    fer_display_.push(ok);
-    fer_sync_.push(ok);
+void AudioEngine::recordFrameOutcome(Carrier& c, bool ok) {
+    c.fer_display.push(ok);
+    c.fer_sync.push(ok);
 }
 
-void AudioEngine::updateRxMeasurements() {
-    if (!link_) return;
-    CarrierRx& rx = link_->rx();
+void AudioEngine::updateRxMeasurements(Carrier& c) {
+    if (!c.link) return;
+    CarrierRx& rx = c.link->rx();
 
     // Post-FEC frame-error rate over the recent window; the lifetime
     // counters stay in frames_ok / frames_bad.
-    if (!fer_display_.empty()) live_stats_.ber_estimate = fer_display_.fer();
+    if (!c.fer_display.empty()) statsOf(c).ber_estimate = c.fer_display.fer();
 
     // SNR from the preamble's channel estimate. The EVM is set per frame
     // from the frame's own cells (processRX).
-    live_stats_.snr_db = rx.snrDb();
+    statsOf(c).snr_db = rx.snrDb();
 
     // Carrier offset being corrected (the preamble derotation plus what the
     // phase tracker follows), and the clock offset as a rate, both as the
     // carrier receiver itself reports them (it runs the SFO loop when AFC is
     // on and measures the drift otherwise).
-    live_stats_.integer_cfo_bins = rx.demodulator().lastIntegerCFO();
-    live_stats_.cfo_total_hz     = rx.cfoHz();
-    live_stats_.clock_ppm        = rx.clockPpm();
+    statsOf(c).integer_cfo_bins = rx.demodulator().lastIntegerCFO();
+    statsOf(c).cfo_total_hz     = rx.cfoHz();
+    statsOf(c).clock_ppm        = rx.clockPpm();
 }
 
 void AudioEngine::feedIdleChannel() {
@@ -1978,7 +2052,7 @@ void AudioEngine::feedIdleChannel() {
     if (ecfg_.loopback_snr >= 0.f) {
         const float esn0 = std::pow(10.f, ecfg_.loopback_snr / 10.f);
         const float g    = std::pow(10.f, tx_gain_db_ / 20.f);
-        const float N    = static_cast<float>(std::max<size_t>(1, ofdm_p_.fft_size));
+        const float N    = static_cast<float>(std::max<size_t>(1, c1().ofdm.fft_size));
         const float var  = g * g / (N * esn0);
         std::normal_distribution<float> dist(0.f, std::sqrt(0.5f * var));
         for (auto& s : idle) s = ComplexSample(dist(awgn_rng_), dist(awgn_rng_));
@@ -2003,23 +2077,23 @@ void AudioEngine::playMono(const float* pcm, size_t n) {
     }
 }
 
-void AudioEngine::deliverFrame(const ParsedFrame& parsed) {
+void AudioEngine::deliverFrame(Carrier& c, const ParsedFrame& parsed) {
     // Round-trip latency: look up the TX timestamp of the frame actually
     // decoded (keyed by its frame_number).
-    auto tx_t = pending_tx_times_[parsed.frame_number % PENDING_RING];
+    auto tx_t = c.pending_tx_times[parsed.frame_number % PENDING_RING];
     double ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - tx_t).count();
     if (ms > 0 && ms < 2000) {
-        live_stats_.rt_latency_ms =
-            0.85f * live_stats_.rt_latency_ms + 0.15f * static_cast<float>(ms);
+        statsOf(c).rt_latency_ms =
+            0.85f * statsOf(c).rt_latency_ms + 0.15f * static_cast<float>(ms);
     }
 
     if (streams_.activeCount() > 0) {
         streams_.onParsedFrame(parsed);
         return;
     }
-    // No-stream path: every packet of stream 0, in order.
-    if (!opus_dec_) return;
+    // No-stream path (carrier 1 only): every packet of stream 0, in order.
+    if (c.index != 0 || !opus_dec_) return;
     std::vector<float> pcm_out;
     for (const auto& pkt : parsed.packets) {
         if (pkt.stream_id != 0) continue;
@@ -2041,11 +2115,11 @@ void AudioEngine::deliverFrame(const ParsedFrame& parsed) {
     }
 }
 
-void AudioEngine::frameLost(double frame_s) {
+void AudioEngine::frameLost(Carrier& c, double frame_s) {
     // A lost frame lost a frame period of audio, not one Opus frame: tell
     // the decoders the duration so concealment keeps real time.
-    streams_.onFrameLostDuration(frame_s);
-    if (streams_.activeCount() == 0 && opus_dec_) {
+    streams_.onFrameLostDuration(frame_s, c.stream_mask);
+    if (c.index == 0 && streams_.activeCount() == 0 && opus_dec_) {
         const double f_ms = static_cast<double>(opus_dec_->config().frame_ms);
         if (f_ms > 0.0) legacy_lost_frac_ += frame_s * 1000.0 / f_ms;
     }
@@ -2056,8 +2130,8 @@ void AudioEngine::processRX() {
     // refused) or no modem: nothing is decoded. The modem's capture is still
     // drained so a stopped receiver does not leave a device ring to overrun.
     if (!modem_) return;
-    if (!link_) {
-        (void)modem_->receive(ofdm_p_.sample_rate / 10);
+    if (!c1().link) {
+        (void)modem_->receive(c1().ofdm.sample_rate / 10);
         return;
     }
 
@@ -2096,13 +2170,17 @@ void AudioEngine::processRX() {
             // alignment is gone. The receiver drops its lock and searches for
             // the next preamble deliberately instead of decoding garbage.
             // Without a lock there is nothing to re-acquire from.
-            if (link_ && link_->rx().state() == CarrierRxState::Locked) {
-                std::fprintf(stderr, "[engine] re-acquiring: capture overrun\n");
-                std::fflush(stderr);
-                link_->rx().notifySamplesLost();
-                syncRxState();
-                ++status_.resyncs_forced;
-                ++overrun_unreported_resyncs_;
+            for (auto& c : carriers_) {
+                if (c.link && c.link->rx().state() == CarrierRxState::Locked) {
+                    std::fprintf(stderr,
+                                 "[engine] re-acquiring: capture overrun (carrier %zu)\n",
+                                 c.index + 1);
+                    std::fflush(stderr);
+                    c.link->rx().notifySamplesLost();
+                    syncRxState(c);
+                    ++status_.resyncs_forced;
+                    ++overrun_unreported_resyncs_;
+                }
             }
         }
         // Tell the user at most once per OVERRUN_NOTICE_INTERVAL_S, with
@@ -2140,7 +2218,7 @@ void AudioEngine::processRX() {
     }
 
     // ---- Input: live capture, or a recorded file replacing it ----
-    const size_t want = ofdm_p_.sample_rate / 10;
+    const size_t want = c1().ofdm.sample_rate / 10;
     ComplexBuf rx_new = modem_->receive(want);
     // IQ playback REPLACES the live input before anything looks at it, so
     // the level meter, the level alarms and a simultaneous IQ recording all
@@ -2213,13 +2291,17 @@ void AudioEngine::processRX() {
     }
 
     // Eye-diagram feed, throttled to 1 tick in 5.
-    if (ofdm_p_.fft_size > 0 && (diag_tick_counter_ % 5) == 0) {
+    if (c1().ofdm.fft_size > 0 && (diag_tick_counter_ % 5) == 0) {
         std::vector<float> eye_samples;
         eye_samples.reserve(rx_new.size());
         for (auto& s : rx_new) eye_samples.push_back(s.real());
-        bridge_.pushEyeSamples(eye_samples, static_cast<int>(ofdm_p_.fft_size));
+        bridge_.pushEyeSamples(eye_samples, static_cast<int>(c1().ofdm.fft_size));
     }
 
+    processCarrierRx(c1(), rx_new);
+}
+
+void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
     // Everything from here on is the carrier receiver's: acquisition, the
     // symbol count that cuts frames, equalization, decoding and packet
     // extraction. The engine feeds it the samples, books what each frame
@@ -2230,20 +2312,20 @@ void AudioEngine::processRX() {
     // stall: samples the loop does not reach stay buffered in the receiver
     // (it keeps its own two-second buffer) and are worked off by the next
     // ticks.
-    CarrierRx& rx = link_->rx();
+    CarrierRx& rx = c.link->rx();
     bool any_frame = false;
     bool first_call = true;
     for (size_t iter = 0; iter < MAX_FRAMES_PER_TICK; ++iter) {
         const size_t decoded = rx.process(
             rx_new.data(), first_call ? rx_new.size() : 0, 1);
         first_call = false;
-        syncRxState();
+        syncRxState(c);
 
         bool frame_decoded = false;
         uint8_t counter = 0;
         for (const CarrierRxFrame& f : rx.takeFrames()) {
             any_frame = true;
-            handleRxFrame(f);
+            handleRxFrame(c, f);
             if (f.link.decoded) {
                 frame_decoded = true;
                 counter = f.link.counter_used;
@@ -2251,7 +2333,7 @@ void AudioEngine::processRX() {
         }
         // Constellation of the frame just decoded: its codewords' own cells
         // (filler and PLS cells are not in it).
-        if (frame_decoded && !rx.lastCells().empty()) {
+        if (c.index == 0 && frame_decoded && !rx.lastCells().empty()) {
             std::lock_guard<std::mutex> lock(state_.mtx);
             state_.constellation.push(rx.lastCells());
         }
@@ -2263,68 +2345,76 @@ void AudioEngine::processRX() {
         while (rx.pop(pkt)) {
             ParsedFrame::Packet p;
             p.stream_id = pkt.stream;
+            if (pkt.stream < MAX_STREAMS)
+                c.received_packets[pkt.stream].fetch_add(
+                    1, std::memory_order_relaxed);
             p.data      = std::move(pkt.data);
             pf.packets.push_back(std::move(p));
         }
         pf.num_packets = static_cast<uint8_t>(std::min<size_t>(pf.packets.size(), 255));
-        if (!pf.packets.empty()) deliverFrame(pf);
+        if (!pf.packets.empty()) deliverFrame(c, pf);
         if (decoded == 0) break;
     }
 
     if (!any_frame && rx.state() == CarrierRxState::Searching) {
         // Nothing locked and nothing decoded: the sync state keeps following
         // the (absent) signal.
-        live_stats_.sync_state = sync_fsm_.feed(false, 0.0f, 1.0f);
+        statsOf(c).sync_state = c.sync_fsm.feed(false, 0.0f, 1.0f);
     }
     if (any_frame) {
-        updateRxMeasurements();
-        const CarrierRxStats& st = rx.stats();
-        codewords_total_.store(st.codewords, std::memory_order_relaxed);
-        codewords_ok_.store(st.codewords_ok, std::memory_order_relaxed);
-        amcStep();
+        updateRxMeasurements(c);
+        if (c.index == 0) {
+            const CarrierRxStats& st = rx.stats();
+            codewords_total_.store(st.codewords, std::memory_order_relaxed);
+            codewords_ok_.store(st.codewords_ok, std::memory_order_relaxed);
+        }
+        amcStep(c);
     }
 }
 
-void AudioEngine::syncRxState() {
-    CarrierRx& rx = link_->rx();
+void AudioEngine::syncRxState(Carrier& c) {
+    CarrierRx& rx = c.link->rx();
     const CarrierRxStats& st = rx.stats();
-    if (st.acquisitions != rx_acq_seen_) {
-        const uint64_t d = st.acquisitions - rx_acq_seen_;
-        rx_acq_seen_ = st.acquisitions;
-        acquisitions_.fetch_add(d, std::memory_order_relaxed);
+    if (st.acquisitions != c.rx_acq_seen) {
+        const uint64_t d = st.acquisitions - c.rx_acq_seen;
+        c.rx_acq_seen = st.acquisitions;
+        c.acquisitions += d;
+        if (c.index == 0) acquisitions_.fetch_add(d, std::memory_order_relaxed);
         // A new lock episode: the frame-error windows restart.
-        fer_display_.reset();
-        fer_sync_.reset();
+        c.fer_display.reset();
+        c.fer_sync.reset();
         std::fprintf(stderr,
-            "[engine] acquired: SNR %.1f dB, window %.1f samples into the CP\n",
+            "[engine] carrier %zu acquired: SNR %.1f dB, window %.1f samples into the CP\n",
+            c.index + 1,
             static_cast<double>(rx.snrDb()),
             static_cast<double>(rx.windowDelaySamples()));
         std::fflush(stderr);
-        pushChannelResponse();
+        if (c.index == 0) pushChannelResponse(c);
     }
-    if (st.signal_gone != rx_gone_seen_) {
-        signal_lost_.fetch_add(st.signal_gone - rx_gone_seen_, std::memory_order_relaxed);
-        rx_gone_seen_ = st.signal_gone;
+    if (st.signal_gone != c.rx_gone_seen) {
+        if (c.index == 0)
+            signal_lost_.fetch_add(st.signal_gone - c.rx_gone_seen, std::memory_order_relaxed);
+        c.rx_gone_seen = st.signal_gone;
     }
     const CarrierRxState now = rx.state();
-    if (now != rx_state_prev_) {
+    if (now != c.rx_state_prev) {
         // The AGC holds its gain for as long as a frame stream is acquired:
         // it is level control, not a per-symbol normaliser.
-        setAgcLock(now == CarrierRxState::Locked);
+        setAgcLock(c, now == CarrierRxState::Locked);
         if (now == CarrierRxState::Searching) {
-            std::fprintf(stderr, "[engine] lock lost (%s) — re-acquiring\n",
-                         lockLossName(rx.lastLockLoss()));
+            std::fprintf(stderr, "[engine] carrier %zu lock lost (%s) — re-acquiring\n",
+                         c.index + 1, lockLossName(rx.lastLockLoss()));
             std::fflush(stderr);
         }
-        rx_state_prev_ = now;
+        c.rx_state_prev = now;
     }
 }
 
-void AudioEngine::pushChannelResponse() {
+void AudioEngine::pushChannelResponse(Carrier& c) {
     // Channel-response trace: |H(k)| in dB over the active carriers in
     // ascending frequency (-Nyquist .. +Nyquist), run by run.
-    CarrierRx& rx = link_->rx();
-    const size_t N = ofdm_p_.fft_size;
+    CarrierRx& rx = c.link->rx();
+    const size_t N = c.ofdm.fft_size;
     const auto& alloc = rx.allocation();
     const auto& H     = rx.channelEstimate();
     std::vector<float> mag_db;
@@ -2343,7 +2433,7 @@ void AudioEngine::pushChannelResponse() {
     bridge_.pushChannelResponse(mag_db);
 }
 
-void AudioEngine::handleRxFrame(const CarrierRxFrame& f) {
+void AudioEngine::handleRxFrame(Carrier& c, const CarrierRxFrame& f) {
     const double ofdm_rate = static_cast<double>(modem_->ofdmRate());
     const double frame_s = static_cast<double>(f.samples) / ofdm_rate;
     // A frame is good when every codeword in it was accepted (RS and CRC
@@ -2352,49 +2442,50 @@ void AudioEngine::handleRxFrame(const CarrierRxFrame& f) {
     const bool ok = f.link.decoded && f.link.codewords > 0 &&
                     f.link.codewords_ok == f.link.codewords;
 
-    live_stats_.frames_rx++;
-    live_stats_.hier_active = false;
+    statsOf(c).frames_rx++;
+    statsOf(c).hier_active = false;
     if (f.link.decoded && !f.link.pls_ok) {
-        pls_failures_.fetch_add(1, std::memory_order_relaxed);
+        if (c.index == 0) pls_failures_.fetch_add(1, std::memory_order_relaxed);
     }
     if (ok) {
-        live_stats_.frames_ok++;
+        statsOf(c).frames_ok++;
     } else {
-        live_stats_.frames_bad++;
+        statsOf(c).frames_bad++;
         // The audio of the codewords that failed is lost; the packets of the
         // ones that decoded still go on (processRX).
         const double lost = (f.link.decoded && f.link.codewords > 0)
             ? 1.0 - static_cast<double>(f.link.codewords_ok) /
                     static_cast<double>(f.link.codewords)
             : 1.0;
-        frameLost(frame_s * lost);
+        frameLost(c, frame_s * lost);
     }
-    recordFrameOutcome(ok);
+    recordFrameOutcome(c, ok);
 
     // EVM from the frame's own decided cells; NaN = nothing was decoded, and
     // the previous reading is kept rather than substituted.
     if (!std::isnan(f.evm_db)) {
-        live_stats_.evm_percent = 100.f * std::pow(10.f, f.evm_db / 20.f);
+        statsOf(c).evm_percent = 100.f * std::pow(10.f, f.evm_db / 20.f);
     }
 
-    live_stats_.sync_state = sync_fsm_.feed(ok, 1.0f, fer_sync_.fer());
+    statsOf(c).sync_state = c.sync_fsm.feed(ok, 1.0f, c.fer_sync.fer());
     monitor_backlog_limit_ = std::min<size_t>(
         PLAYBACK_RING_SIZE,
         static_cast<size_t>((0.15 + 2.0 * frame_s) *
                             static_cast<double>(kAudioSampleRate)));
-    if (ecfg_.use_amc) amc_.reportFrameResult(ok);
+    if (c.index == 0 && ecfg_.use_amc) amc_.reportFrameResult(ok);
 }
 
-void AudioEngine::amcStep() {
+void AudioEngine::amcStep(Carrier& c) {
+    if (c.index != 0) return;   // adaptation drives carrier 1 only
     // ---- AMC live loop ----
     // Feed the measured SNR into the selector, accept its ModCod
     // recommendation and write it back into AppState; the PLS carries the
     // change to the receiver. A pair the link's mode table does not have is
     // not taken.
     if (!ecfg_.use_amc) return;
-    AMCEntry rec = amc_.recommend(live_stats_.snr_db, ofdm_p_.modulation,
-                                  frame_p_.fec_rate);
-    if (rec.mod == ofdm_p_.modulation && rec.fec == frame_p_.fec_rate) return;
+    AMCEntry rec = amc_.recommend(live_stats_.snr_db, c.ofdm.modulation,
+                                  c.frame.fec_rate);
+    if (rec.mod == c.ofdm.modulation && rec.fec == c.frame.fec_rate) return;
     if (linkModeFor(rec.mod, rec.fec) < 0) return;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
@@ -2551,7 +2642,7 @@ bool AudioEngine::isStreamRecording(size_t id) const {
 
 bool AudioEngine::startIQRecording(const std::string& path) {
     return iq_recorder_.open(path,
-        ofdm_p_.sample_rate ? ofdm_p_.sample_rate : 48000u);
+        c1().ofdm.sample_rate ? c1().ofdm.sample_rate : 48000u);
 }
 
 void AudioEngine::stopIQRecording() {

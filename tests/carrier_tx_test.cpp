@@ -8,6 +8,7 @@
  * CarrierRx is not used here (it is tested with its own file).
  */
 #include "carrier_link.hpp"
+#include "snr_calculator.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -324,6 +325,62 @@ void testNetBitrate() {
 }
 
 // ---------------------------------------------------------------------
+// The net rate of every defined mode is the payload bytes of one frame over
+// the frame time, with the preamble air time added to the period. A frame
+// holds whole codewords only, so the rate is not monotone in the code rate: a
+// larger codeword leaves a different filler remainder in the fixed frame, and
+// a frame sized for a compact mode holds few codewords of a large one.
+void netBitrateTable(const OFDMParams& ofdm, uint8_t most_robust) {
+    std::printf("=== 4b: carrierNetBitrate equals payload bytes per frame over frame time, plan floor mode %u ===\n",
+                static_cast<unsigned>(most_robust));
+    CarrierLinkConfig cfg = makeCarrierLinkConfig(ofdm, most_robust, 0.100, 1.0);
+    const double sym_s   = cfg.ofdm.symbolDuration();
+    const double frame_s = static_cast<double>(cfg.frame.symbols_per_frame) * sym_s;
+    const double pre_s   = static_cast<double>(carrierPreambleSamples(cfg)) /
+                           static_cast<double>(cfg.ofdm.sample_rate);
+    const double cad     = static_cast<double>(cfg.preamble_every_frames);
+    std::printf("  frame %zu symbols of %zu data cells, %.6f s, preamble %.6f s every %.0f frames\n",
+                cfg.frame.symbols_per_frame, cfg.frame.data_cells_per_symbol, frame_s, pre_s, cad);
+    std::printf("  mode modulation rate rep codewords payload_B/frame net_bit/s(no preamble) net_bit/s(with preamble)\n");
+    bool exact = true, exact_pre = true;
+    unsigned defined = 0, counted = 0;
+    for (unsigned i = 0; i < kLinkModeCapacity; ++i) {
+        const LinkMode* lm = linkMode(static_cast<uint8_t>(i));
+        if (!lm) continue;
+        ++defined;
+        const uint8_t m = static_cast<uint8_t>(i);
+        const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, m);
+        if (!g.ok) { std::printf("  %2u not ok: %s\n", i, g.reason.c_str()); continue; }
+        ++counted;
+        const double bits = static_cast<double>(g.payload_bytes_per_frame) * 8.0;
+        CarrierLinkConfig nopre = cfg;
+        nopre.preamble_every_frames = 0;
+        const double rate_nopre = carrierNetBitrate(nopre, m);
+        const double rate_pre   = carrierNetBitrate(cfg, m);
+        const double want_nopre = bits / frame_s;
+        const double want_pre   = bits * cad / (cad * frame_s + pre_s);
+        exact     = exact     && std::fabs(rate_nopre - want_nopre) <= 1e-6 * want_nopre;
+        exact_pre = exact_pre && std::fabs(rate_pre - want_pre) <= 1e-6 * want_pre;
+        std::printf("  %2u %-8s %-4s x%u %2zu %6zu %10.1f %10.1f\n", i, modulationName(lm->mod),
+                    fecRateName(lm->rate), static_cast<unsigned>(lm->repeat), g.codewords,
+                    g.payload_bytes_per_frame, rate_nopre, rate_pre);
+    }
+    check(defined > 0, "the mode table defines modes");
+    check(counted > 0, "the frame holds at least one mode");
+    check(exact, "net rate without preamble equals payload bytes per frame over frame time, every mode");
+    check(exact_pre, "net rate with preamble equals payload bytes over frame time plus preamble share, every mode");
+}
+
+void testNetBitrateTable() {
+    const uint8_t qpsk_half = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    netBitrateTable(OFDMParams{}, 0);
+    netBitrateTable(OFDMParams{}, qpsk_half);
+    OFDMParams narrow;
+    narrow.target_bw_hz = 6000.0f;
+    netBitrateTable(narrow, qpsk_half);
+}
+
+// ---------------------------------------------------------------------
 bool mentions(const std::string& s, const char* word) { return s.find(word) != std::string::npos; }
 
 void testValidate() {
@@ -432,6 +489,7 @@ int main() {
         testRoundTrips();
         testSetMode();
         testNetBitrate();
+        testNetBitrateTable();
         testValidate();
         testMake();
     } catch (const std::exception& e) {

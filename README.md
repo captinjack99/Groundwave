@@ -201,10 +201,13 @@ See [`vcpkg-overlay/README.md`](vcpkg-overlay/README.md).
 - **GUI**: launch `groundwave`. Pick a preset (Ctrl+1–Ctrl+8), press **TX** (F5), and the
   built-in software loopback runs the full TX→RX chain; the diagnostics
   panels show the live constellation, spectrum, eye, and sync state.
-- **CLI**: `gw_encode` / `gw_decode` move audio ↔ modem frames as
-  files; `gw_modem` runs a live session — software loopback (with
-  optional AWGN), TX/RX against real audio devices, or a virtual-cable
-  end-to-end loop. Run any tool with `--help` for options.
+- **CLI**: `gw_encode` / `gw_decode` move audio ↔ the carrier's frames as
+  files (the same frames the GUI sends; `-m`, `-f`, `-F`, `-s`, and `-c` pick
+  the mode, FFT size, sample rate, and center frequency, and both ends need the
+  same values); `gw_modem` runs a live session: software loopback (with
+  optional AWGN and a test clock slip), TX/RX against real audio devices, or a
+  virtual-cable end-to-end loop. `gw_decode` exits 3 when it finds nothing to
+  decode. Run any tool with `--help` for options.
 
 ## Tests
 
@@ -212,7 +215,7 @@ See [`vcpkg-overlay/README.md`](vcpkg-overlay/README.md).
 tolerance, LDPC, Reed-Solomon, PLS, SFO, DRED, hierarchical modulation, the
 real-IF passband link (clean-channel EVM floor, narrow bands, Es/N0-calibrated
 decoding gates), an AWGN waterfall gate against the threshold model, and a
-`gw_encode` → `gw_decode` round trip at every code rate. `ctest -N` lists
+`gw_encode` → `gw_decode` round trip at every mode the tools accept. `ctest -N` lists
 the current set. The integration tests drive the complete TX→RX DSP chain;
 the Qt engine itself is exercised by the GUI walker
 ([`tests/gui_walker.cpp`](tests/gui_walker.cpp)), a separate manual QA

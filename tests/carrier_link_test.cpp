@@ -22,6 +22,8 @@
  *  8. 60 s of pure noise: no packet, false acquisitions counted.
  *  9. setMode changes mid-stream followed with no lost frame.
  *  10. max_frames, dropLock(), reset().
+ *  11. At least 40 packets of 4 to 6 bytes in one frame, every mode: each
+ *      comes back once, in order per stream, with its own bytes.
  */
 #include "carrier_link.hpp"
 
@@ -68,17 +70,17 @@ int findMode(Modulation m, FECRate r, uint8_t repeat, bool lowrate = false) {
 struct ModeCase { const char* name; uint8_t mode; double loss1_db; };
 
 // Es/N0 per cell (dB) at 1 % codeword loss. kCell1 is the cell-level figure
-// (no OFDM): `--losspoints`, 400 codewords a point, 0.25 dB steps, 8 PLS copies,
-// output in WF\logs_p2\crx\losspoints.log. 64-QAM 2/3 and BPSK 1/2 x4 read the
+// (no OFDM): `--losspoints`, 400 codewords a point, 0.25 dB steps, 8 PLS copies.
+// 64-QAM 2/3 and BPSK 1/2 x4 read the
 // first grid point with no loss in 400 codewords (14.25 dB: 4.7 %, 14.50 dB: 0;
 // -7.50 dB: 2.2 %, -7.25 dB: 0), so those two are upper bounds within 0.25 dB.
 // kLoss1 is the same point measured through CarrierTx, noise and CarrierRx
 // with the default receiver (Wiener estimator on): `--ofdmloss`, 400 codewords
-// or 60 frames a point, 0.5 dB steps, output in WF\logs_p2\crx\ofdmloss.log.
+// or 60 frames a point, 0.5 dB steps.
 // It sits 0.8, 0.4, 3.9 and 3.5 dB above the cell-level figure: the gate of
 // items 2 and 3 is this one plus 3 dB, because the cell-level figure plus 3 dB
-// fails the two lowest modes (the Wiener estimator at those SNRs; see the
-// handoff, and WF\logs_p2\crx\ofdmloss_nowiener.log for the same sweep with it off).
+// fails the two lowest modes (the Wiener estimator at those SNRs; `--ofdmloss`
+// run with GW_PROBE_OFF=m gives the same sweep with it off).
 struct LossPoints { double qpsk_half, qam64_23, bpsk_half_x4, lowrate_bpsk_14; };
 constexpr LossPoints kCell1 = { 1.61, 14.50, -7.25, -4.79 };
 constexpr LossPoints kLoss1 = { 2.38, 14.93, -3.40, -1.29 };
@@ -982,6 +984,69 @@ int measureLossPoints() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// 11. Many short packets in one frame
+// ---------------------------------------------------------------------------
+
+void testManyPackets(const std::vector<ModeCase>& modes) {
+    std::printf("=== 11: many short packets in one frame ===\n");
+    struct Plan { const char* name; OFDMParams o; };
+    const Plan plans[] = { {"default FFT 256", defaultOfdm()}, {"notched FFT 512", notchedOfdm()} };
+    for (const Plan& pl : plans) {
+        for (const ModeCase& mc : modes) {
+            const CarrierLinkConfig cfg = makeCfg(pl.o, mc.mode, mc.mode);
+            CarrierTx tx(cfg);
+            Packets pk(0x5A110000u + mc.mode);
+            // 4 to 6 bytes each (the 4-byte id plus up to two more), streams 0..6,
+            // until one more would not fit: the whole queue is one frame's payload.
+            // Packets cost 4 bytes of header and CRC on top of their data.
+            const size_t capacity = tx.framePayloadBytes();
+            size_t wire = 0;
+            while (wire + 10 <= capacity) {
+                LinkPacket p;
+                p.stream = static_cast<uint8_t>(pk.rng() % 7);
+                p.data.resize(4 + pk.rng() % 3);
+                for (auto& b : p.data) b = static_cast<uint8_t>(pk.rng());
+                const uint32_t id = static_cast<uint32_t>(pk.sent.size());
+                std::memcpy(p.data.data(), &id, 4);
+                if (!tx.push(p.stream, p.data.data(), p.data.size())) { check(false, "push refused"); return; }
+                wire += p.data.size() + 4;
+                pk.sent.push_back(std::move(p));
+            }
+            // A frame too small for 16 such packets (the old limit was 15) is not a case here.
+            const size_t want_min = capacity >= 400 ? 40 : (capacity >= 160 ? 16 : 0);
+            const size_t n_sent = pk.sent.size();
+            Sig s;
+            // One frame carries the whole queue: every packet is in that frame.
+            tx.emitFrame(s.x);
+            const bool one_frame = (tx.queuedBytes() == 0);
+            for (int i = 0; i < 2; ++i) tx.emitFrame(s.x);
+            CarrierRx rx(cfg);
+            feedChunks(rx, s.x, 4800);
+            const RxOut o = finish(rx, pk.sent);
+            // Per stream the ids must be strictly increasing, and each id once.
+            bool per_stream = true;
+            std::vector<uint32_t> last(8, 0xFFFFFFFFu);
+            std::vector<bool> seen(n_sent, false);
+            bool once = true;
+            for (uint32_t id : o.d.ids) {
+                if (id >= n_sent || seen[id]) { once = false; continue; }
+                seen[id] = true;
+                const uint8_t st = pk.sent[id].stream;
+                if (last[st] != 0xFFFFFFFFu && id <= last[st]) per_stream = false;
+                last[st] = id;
+            }
+            char msg[256];
+            std::snprintf(msg, sizeof msg, "%s, %s: %zu packets (%zu wire bytes) in one frame of %zu payload bytes, %zu back, %zu corrupt",
+                          pl.name, mc.name, n_sent, wire, tx.framePayloadBytes(), o.d.ids.size(), o.d.corrupt);
+            const bool ok = one_frame && n_sent >= want_min && wire <= capacity &&
+                            o.d.ids.size() == n_sent && o.d.corrupt == 0 && once && per_stream && o.d.in_order;
+            std::printf("  %s%s\n", ok ? "" : "[FAIL] ", msg);
+            check(ok, msg);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1007,6 +1072,7 @@ int main(int argc, char** argv) {
         testModeChange();
         testControls(modes);
         testNoise();
+        testManyPackets(modes);
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("\ncarrier_link_test: %d checks, %d failed, %.1f s\n", g_checks, g_failures, secs);
         return g_failures == 0 ? 0 : 1;
