@@ -126,6 +126,17 @@ struct LinkMode {
  *  code, repeat 1). */
 const LinkMode* linkMode(uint8_t index);
 
+/** Index of the table mode with this modulation, rate, repetition, and code
+ *  construction (Short block), or -1 when the table has none. */
+int linkModeIndex(Modulation mod, FECRate rate, uint8_t repeat = 1,
+                  LDPCConstruction construction = LDPCConstruction::Protograph);
+
+/** The table mode a plain (modulation, code rate) choice means: the
+ *  unrepeated standard mode when the table has one, otherwise the unrepeated
+ *  LowRate mode (rates 1/4 and 1/3 exist only there). -1 when the table has
+ *  neither. */
+int linkModeFor(Modulation mod, FECRate rate);
+
 // =========================================================================
 // Frame geometry
 // =========================================================================

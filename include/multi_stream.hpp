@@ -42,6 +42,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #include <cstring>
 #include <algorithm>
@@ -394,6 +395,36 @@ public:
      *  discarded and counted in droppedPackets(). */
     void encodeIntoFrames(FrameBuilder& mid_fb, FrameBuilder* side_fb,
                           bool hier_active) {
+        const bool side_on = hier_active && side_fb != nullptr;
+        encodeCore(
+            [&mid_fb](size_t bytes) { return mid_fb.fits(bytes); },
+            [&mid_fb](uint8_t id, const uint8_t* d, size_t n) {
+                return mid_fb.addPacket(id, d, n);
+            },
+            [side_fb](uint8_t id, const uint8_t* d, size_t n) {
+                return side_fb->addPacket(id, d, n);
+            },
+            side_on);
+    }
+
+    /** The same selection and rotation as encodeIntoFrames(), delivering whole
+     *  packets to a sink instead of a FrameBuilder (Mid only, no Side).
+     *  `fits(bytes)` says whether a CBR packet of `bytes` bytes (the Opus
+     *  packet alone, without any framing) still has room; `add(stream, data,
+     *  size)` takes one encoded packet and returns false when it cannot, in
+     *  which case the packet is counted as dropped, as for a full
+     *  FrameBuilder. The caller owns the framing and the byte budget. */
+    template <class Fits, class Add>
+    void encodeIntoPackets(Fits&& fits, Add&& add) {
+        encodeCore(std::forward<Fits>(fits), std::forward<Add>(add),
+                   [](uint8_t, const uint8_t*, size_t) { return false; },
+                   false);
+    }
+
+private:
+    template <class Fits, class AddMid, class AddSide>
+    void encodeCore(Fits&& fits, AddMid&& add_mid, AddSide&& add_side,
+                    bool side_on) {
         std::lock_guard<std::mutex> lk(mtx_);
 
         // Service order for this frame: start at the rotating cursor, then
@@ -429,7 +460,7 @@ public:
                 // duration (opusCbrPacketBytes mirrors libopus's integer
                 // arithmetic; DTX only ever makes a silent packet smaller),
                 // so the fit is known before the audio is spent on an encode.
-                if (!mid_fb.fits(cbrPacketBytes(*tx_mid_[id]))) {
+                if (!fits(cbrPacketBytes(*tx_mid_[id]))) {
                     deferred[id] = true;
                     continue;
                 }
@@ -457,7 +488,7 @@ public:
                 // Encode Mid → mid_fb (always)
                 ByteVec mid_pkt;
                 if (!tx_mid_[id]->encode(mid_pcm_.data(), mid_pkt)) continue;
-                if (!mid_fb.addPacket(id, mid_pkt.data(), mid_pkt.size())) {
+                if (!add_mid(id, mid_pkt.data(), mid_pkt.size())) {
                     // No room for THIS packet. Keep scanning -- a later
                     // stream's packet may still fit in what is left -- and
                     // put this stream at the head of the queue next frame.
@@ -473,12 +504,11 @@ public:
                 served[id] = true;
 
                 // Encode Side → side_fb (only stereo streams under hier mod)
-                if (stereo && hier_active && side_fb && tx_side_[id] &&
+                if (stereo && side_on && tx_side_[id] &&
                     !side_blocked[id]) {
                     ByteVec side_pkt;
                     if (!tx_side_[id]->encode(side_pcm_.data(), side_pkt) ||
-                        !side_fb->addPacket(id, side_pkt.data(),
-                                            side_pkt.size())) {
+                        !add_side(id, side_pkt.data(), side_pkt.size())) {
                         // Side frame full: this stream carries no further
                         // Side this frame. The RX plays the Mid packets that
                         // have no partner with a synthesized Side.
@@ -510,6 +540,7 @@ public:
         }
     }
 
+public:
     /** Bytes a CBR Opus packet from `enc` occupies. */
     static size_t cbrPacketBytes(const OpusAudioEncoder& enc) {
         return opusCbrPacketBytes(enc.config());
@@ -799,7 +830,9 @@ public:
      *          stream is disabled, longer Opus frames are used, or a
      *          stronger modcod is chosen; `detail` says which. */
     bool allocateForFrame(size_t frame_payload_bytes, double frame_seconds,
-                          FrameAllocation* detail = nullptr) {
+                          FrameAllocation* detail = nullptr,
+                          size_t packet_header_bytes = PACKET_HEADER_BYTES,
+                          size_t max_packets_per_frame = MAX_PACKETS_PER_FRAME) {
         std::lock_guard<std::mutex> lk(mtx_);
         FrameAllocation local;
         FrameAllocation& fa = detail ? *detail : local;
@@ -813,11 +846,12 @@ public:
             const double f_s = static_cast<double>(cfg_[id].frame_ms) / 1000.0;
             ppf[id] = static_cast<size_t>(std::ceil(frame_seconds / f_s - 1e-9));
             if (ppf[id] == 0) ppf[id] = 1;
-            hdr += PACKET_HEADER_BYTES * ppf[id];
+            hdr += packet_header_bytes * ppf[id];
             fa.packets_per_frame += ppf[id];
             total_weight += std::max(0.f, cfg_[id].weight);
         }
-        fa.packet_limit = fa.packets_per_frame > MAX_PACKETS_PER_FRAME;
+        fa.packet_limit = max_packets_per_frame != 0 &&
+                         fa.packets_per_frame > max_packets_per_frame;
         if (total_weight <= 0.f) return fa.fits();
         auto floorAll = [&]() {
             for (size_t id = 0; id < MAX_STREAMS; ++id) {

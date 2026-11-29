@@ -72,6 +72,26 @@ private:
      *  save runs from closeEvent. */
     void restoreUiPrefs();
     void saveUiPrefs();
+
+    /** Session persistence (the whole AppState as JSON, config_json.hpp
+     *  saveSessionState / loadSessionState). Load runs once at the end of
+     *  the ctor, before the engine starts; save runs from closeEvent.
+     *  The file is session.json under QStandardPaths::AppConfigLocation, or
+     *  beside the QSettings store when the application has moved that store
+     *  out of the platform default (the GUI walker does). Neither call ever
+     *  blocks with a dialog, and a load never leaves transmit on. */
+    QString sessionFilePath() const;
+    void loadSessionAtStart();
+    void saveSessionAtExit();
+    /** Set when a session file was refused and could not be moved aside:
+     *  exit then leaves it alone rather than overwrite what the user may
+     *  want to recover. */
+    bool session_save_blocked_ = false;
+
+    /** Check that preset `slot` would leave valid modem/OFDM parameters
+     *  (validateParams on copies). On a problem `why` holds the sentence and
+     *  nothing is applied. Call with state_.mtx held. */
+    bool presetUsable(int slot, QString& why) const;
     /** Apply the dark or light palette: swap the application stylesheet and
      *  move the runtime theme token the custom-painted instruments read,
      *  then repaint everything (a stylesheet change alone never reaches a

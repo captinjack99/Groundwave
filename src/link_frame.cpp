@@ -327,6 +327,25 @@ const LinkMode* linkMode(uint8_t index) {
     return t.defined[index] ? &t.m[index] : nullptr;
 }
 
+int linkModeIndex(Modulation mod, FECRate rate, uint8_t repeat,
+                  LDPCConstruction construction) {
+    const ModeTable& t = modeTable();
+    for (size_t i = 0; i < kLinkModeCapacity; ++i) {
+        if (!t.defined[i]) continue;
+        const LinkMode& m = t.m[i];
+        if (m.mod == mod && m.rate == rate && m.repeat == repeat &&
+            m.construction == construction && m.block == LDPCBlockSize::Short)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int linkModeFor(Modulation mod, FECRate rate) {
+    const int standard = linkModeIndex(mod, rate, 1, LDPCConstruction::Protograph);
+    if (standard >= 0) return standard;
+    return linkModeIndex(mod, rate, 1, LDPCConstruction::LowRate);
+}
+
 LinkFrameGeometry linkFrameGeometry(const LinkFrameConfig& cfg, uint8_t mode_index) {
     LinkFrameGeometry g;
     g.symbols   = cfg.symbols_per_frame;

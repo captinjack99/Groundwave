@@ -1,36 +1,49 @@
 /**
  * @file cli_roundtrip_test.cpp
- * @brief gw_encode -> gw_decode round trip at every FEC rate.
+ * @brief gw_encode -> gw_decode at every mode the tools accept, the failure
+ *        exits, and the proof that the tools add nothing to the format.
  *
- * The command-line tools are the only complete transmit and receive programs
- * that run without a soundcard, and the only ones a user can script. They
- * have carried their own copies of the frame-capacity, rate-table and
- * CRC-offset arithmetic, and each copy has been wrong at some point: a
- * decoder rate table listing 5 of the 11 rates (silent fallback to 1/2), a
- * frame capacity taken from infoBytes() instead of payloadBytes() (the CRC
- * lands one byte late at every rate whose k is not a multiple of 8), a
- * decoder that demodulated one symbol per codeword and never decoded
- * anything. This test runs the real executables.
+ * gw_encode, gw_decode and gw_modem all send and receive through
+ * gw::CarrierTx / gw::CarrierRx. This test runs the real executables:
  *
- * For each of the 11 LDPC rates it writes a 16-bit mono 48 kHz WAV (a 1 kHz
- * tone, 20 Opus frames long), runs
+ *  1. Round trip. For every -m/-f pair in the link mode table that the tools
+ *     accept, a 20-frame 16-bit mono 48 kHz tone WAV goes through
  *
- *     gw_encode -i tone.wav -o tone.raw -f <rate> -b <bps> --headless
- *     gw_decode -i tone.raw -o out.wav  -f <rate>
+ *         gw_encode -i tone.wav -o tone.raw -m <mod> -f <rate> --headless
+ *         gw_decode -i tone.raw -o out.wav  -m <mod> -f <rate>
  *
- * (QPSK, FFT 256, 48 kHz, 12 kHz centre: the tools' defaults) and requires
- * both to exit 0 and the decoder's own report, "Frames: N ok, M failed CRC",
- * to show every encoded frame passing CRC and none failing. The Opus bitrate
- * is chosen per rate so one CBR packet fits the frame payload
- * payloadBytes() - FRAME_OVERHEAD, the same capacity the encoder enforces.
+ *     (FFT 256, 48 kHz, 12 kHz center: the tools' defaults). Both must exit 0
+ *     and the audio must come back with the expected length (20 Opus frames,
+ *     19200 samples). A mode whose net rate is below what Opus needs at its
+ *     6000 bps minimum is refused by gw_encode instead (exit 1, nothing
+ *     written); the test computes which modes those are from
+ *     carrierNetBitrate, independently of the tool.
+ *  2. Failures. A pair that is not in the table is refused with the list; an
+ *     Opus bitrate the mode cannot carry is refused; a file cut off inside the
+ *     preamble, a file of noise, and a file in the layout of the earlier
+ *     encoder (one preamble, then one codeword per frame) make gw_decode exit
+ *     nonzero with a line that says why; a file cut off inside a later frame
+ *     still decodes what is there, with a warning.
+ *  3. Interop (CLI-02). Complex baseband that CarrierTx made in this process
+ *     is up-converted into a file and decoded by gw_decode, and the audio
+ *     equals what the same packets decode to here; a file gw_encode wrote is
+ *     decoded by CarrierRx in this process and the packets equal the ones
+ *     the same Opus encoder makes here. Neither tool contributes anything to
+ *     the format beyond reading and writing the file.
  *
  * Usage (from ctest): cli_roundtrip_test <gw_encode> <gw_decode> <work dir>
  * Exits non-zero if any assertion fails.
  */
 
 #include "types.hpp"
-#include "frame.hpp"
+#include "ofdm.hpp"
 #include "ldpc.hpp"
+#include "link_frame.hpp"
+#include "carrier_link.hpp"
+#include "opus_codec.hpp"
+#include "iq_converter.hpp"
+#include "../cli/cli_link.hpp"
+#include "../cli/wav_io.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +51,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -60,11 +74,12 @@ int g_failed = 0;
     } while (0)
 
 constexpr uint32_t kRate        = 48000;
+constexpr float    kCenter      = 12000.f;
 constexpr size_t   kFrameSamps  = 960;   // 20 ms at 48 kHz
 constexpr size_t   kFrames      = 20;
 
-bool writeToneWav(const std::string& path) {
-    const size_t n = kFrameSamps * kFrames;
+bool writeToneWav(const std::string& path, size_t opus_frames) {
+    const size_t n = kFrameSamps * opus_frames;
     std::vector<uint8_t> v;
     auto put16 = [&](uint16_t x) { v.push_back(uint8_t(x)); v.push_back(uint8_t(x >> 8)); };
     auto put32 = [&](uint32_t x) { for (int i = 0; i < 4; ++i) v.push_back(uint8_t(x >> (8 * i))); };
@@ -108,6 +123,74 @@ std::string slurp(const std::string& path) {
     return ss.str();
 }
 
+bool fileExists(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return static_cast<bool>(in);
+}
+
+bool contains(const std::string& hay, const char* needle) {
+    return hay.find(needle) != std::string::npos;
+}
+
+bool writeFloats(const std::string& path, const float* v, size_t n) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const size_t w = std::fwrite(v, sizeof(float), n, f);
+    return std::fclose(f) == 0 && w == n;
+}
+
+std::vector<float> readFloats(const std::string& path) {
+    const std::string b = slurp(path);
+    std::vector<float> v(b.size() / sizeof(float));
+    if (!v.empty()) std::memcpy(v.data(), b.data(), v.size() * sizeof(float));
+    return v;
+}
+
+// The carrier the tools build for these arguments (cli_link.hpp is what they
+// call; the numbers it is given here are the tools' defaults).
+CarrierLinkConfig toolConfig(int mode, uint32_t fft = 256, uint32_t sr = kRate,
+                             float center = kCenter) {
+    OFDMParams ofdm;
+    ofdm.fft_size     = static_cast<uint16_t>(fft);
+    ofdm.modulation   = Modulation::QPSK;
+    ofdm.sample_rate  = sr;
+    const float nyq   = static_cast<float>(sr) / 2.f;
+    ofdm.target_bw_hz = 2.f * 0.8f * std::min(center, nyq - center);
+    return cli::makeCliLinkConfig(ofdm, mode, true);
+}
+
+// Complex baseband -> the real passband the tools write.
+std::vector<float> upconvert(const ComplexBuf& bb, uint32_t sr = kRate,
+                             float center = kCenter) {
+    IQUpconverter up(sr, center);
+    std::vector<float> pb;
+    up.upconvert(bb, pb);
+    return pb;
+}
+
+// A tone as float PCM, `frames` Opus frames long.
+std::vector<float> tonePcm(size_t frames) {
+    std::vector<float> pcm(kFrameSamps * frames);
+    for (size_t i = 0; i < pcm.size(); ++i)
+        pcm[i] = 0.5f * static_cast<float>(
+            std::sin(2.0 * M_PI * 1000.0 * static_cast<double>(i) / kRate));
+    return pcm;
+}
+
+OpusConfig toolOpus(uint32_t bps) {
+    OpusConfig oc;
+    oc.sample_rate = kRate;
+    oc.channels    = 1;
+    oc.bitrate     = bps;
+    oc.frame_ms    = 20.f;
+    oc.vbr         = false;
+    oc.content     = OpusContentType::Music;
+    oc.inband_fec  = false;
+    return oc;
+}
+
+constexpr int kQpskHalf = 8;   // QPSK 1/2 in the mode table
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -116,72 +199,310 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string enc = argv[1], dec = argv[2], dir = argv[3];
-    std::printf("=== gw_encode -> gw_decode round trip, every FEC rate ===\n");
 
-    const std::string wav = dir + "/cli_rt_tone.wav";
-    const std::string raw = dir + "/cli_rt_tone.raw";
-    const std::string out = dir + "/cli_rt_out.wav";
+    const std::string wav  = dir + "/cli_rt_tone.wav";
+    const std::string raw  = dir + "/cli_rt_tone.raw";
+    const std::string out  = dir + "/cli_rt_out.wav";
     const std::string elog = dir + "/cli_rt_enc.log";
     const std::string dlog = dir + "/cli_rt_dec.log";
-    CHECK(writeToneWav(wav), "wrote a 20-frame 16-bit mono 48 kHz tone WAV");
+    CHECK(linkMode(kQpskHalf) && linkMode(kQpskHalf)->mod == Modulation::QPSK &&
+          linkMode(kQpskHalf)->rate == FECRate::Rate_1_2,
+          "mode 8 is QPSK 1/2 (the tests below lean on it)");
+    CHECK(writeToneWav(wav, kFrames), "wrote a 20-frame 16-bit mono 48 kHz tone WAV");
 
-    struct R { FECRate r; const char* arg; };
-    const R rates[] = {
-        { FECRate::Rate_1_4, "1/4" }, { FECRate::Rate_1_3, "1/3" },
-        { FECRate::Rate_2_5, "2/5" }, { FECRate::Rate_1_2, "1/2" },
-        { FECRate::Rate_3_5, "3/5" }, { FECRate::Rate_2_3, "2/3" },
-        { FECRate::Rate_3_4, "3/4" }, { FECRate::Rate_4_5, "4/5" },
-        { FECRate::Rate_5_6, "5/6" }, { FECRate::Rate_8_9, "8/9" },
-        { FECRate::Rate_9_10, "9/10" },
-    };
+    // ---------------------------------------------------------------- 1
+    std::printf("\n=== 1. gw_encode -> gw_decode at every mode the tools accept ===\n");
+    int tried = 0, round_tripped = 0, refused_weak = 0;
+    for (unsigned i = 0; i < kLinkModeCapacity; ++i) {
+        const LinkMode* m = linkMode(static_cast<uint8_t>(i));
+        if (!m || m->repeat != 1) continue;
+        if (cli::cliLinkMode(m->mod, m->rate) != static_cast<int>(i)) continue;
+        ++tried;
+        const std::string mt = cli::modToken(m->mod), ft = cli::fecToken(m->rate);
 
-    for (const auto& rt : rates) {
-        LDPCEncoder probe(rt.r, LDPCBlockSize::Short);
-        const size_t cap = probe.payloadBytes() - constants::FRAME_OVERHEAD;
-        // One CBR packet (bps x 20 ms / 8 bytes) plus its 3-byte header must
-        // fit with a byte to spare; round down to a whole kbps, cap at the
-        // tools' 32 kbps default.
-        long bps = static_cast<long>((cap - PACKET_HEADER_BYTES - 1) * 8 * 50);
-        bps = std::min<long>(32000, (bps / 1000) * 1000);
+        const CarrierLinkConfig cfg = toolConfig(static_cast<int>(i));
+        const double net = carrierNetBitrate(cfg, static_cast<uint8_t>(i));
+        const bool opus_fits = net > 0.0 && cli::fitOpusBps(net) >= 6000;
 
         std::remove(raw.c_str());
         std::remove(out.c_str());
         const int rc_e = run(quote(enc) + " -i " + quote(wav) + " -o " + quote(raw) +
-                             " -f " + rt.arg + " -b " + std::to_string(bps) +
-                             " --headless 2> " + quote(elog));
+                             " -m " + mt + " -f " + ft + " --headless 2> " + quote(elog));
+        char msg[260];
+        if (!opus_fits) {
+            ++refused_weak;
+            std::snprintf(msg, sizeof(msg),
+                "mode %u %s %s (net %.0f bit/s, too little for Opus): gw_encode "
+                "refuses (exit %d) and writes nothing", i, mt.c_str(), ft.c_str(),
+                net, rc_e);
+            CHECK(rc_e == 1 && !fileExists(raw) && contains(slurp(elog), "6000"), msg);
+            continue;
+        }
         const int rc_d = (rc_e == 0)
             ? run(quote(dec) + " -i " + quote(raw) + " -o " + quote(out) +
-                  " -f " + rt.arg + " 2> " + quote(dlog))
+                  " -m " + mt + " -f " + ft + " 2> " + quote(dlog))
             : -1;
-
-        size_t ok = 0, bad = 0;
-        bool parsed = false;
-        if (rc_d >= 0) {
-            const std::string log = slurp(dlog);
-            const size_t at = log.find("Frames: ");
-            if (at != std::string::npos) {
-                unsigned long a = 0, b = 0;
-                parsed = std::sscanf(log.c_str() + at, "Frames: %lu ok, %lu failed",
-                                     &a, &b) == 2;
-                ok = a; bad = b;
-            }
-        }
         if (rc_e != 0) std::printf("    encoder said: %s", slurp(elog).c_str());
-        if (rc_d != 0 && rc_d != -1) std::printf("    decoder said: %s", slurp(dlog).c_str());
+        if (rc_d > 0)  std::printf("    decoder said: %s", slurp(dlog).c_str());
 
-        char msg[220];
+        std::vector<float> pcm;
+        wav::WavInfo info{};
+        std::string err;
+        const bool read_ok = rc_d == 0 && wav::readFloat(out, pcm, info, &err);
         std::snprintf(msg, sizeof(msg),
-                      "rate %-4s (payload %zu B, Opus %ld bps): encode exit %d, "
-                      "decode exit %d, %zu frames pass CRC, %zu fail (expect %zu/0)",
-                      rt.arg, probe.payloadBytes(), bps, rc_e, rc_d, ok, bad, kFrames);
-        CHECK(rc_e == 0 && rc_d == 0 && parsed && ok == kFrames && bad == 0, msg);
+            "mode %2u %-7s %-4s (net %6.0f bit/s): encode exit %d, decode exit %d, "
+            "%zu audio samples (expect %zu)", i, mt.c_str(), ft.c_str(), net, rc_e,
+            rc_d, read_ok ? pcm.size() : size_t(0), kFrames * kFrameSamps);
+        const bool good = rc_e == 0 && rc_d == 0 && read_ok &&
+                          pcm.size() == kFrames * kFrameSamps && info.channels == 1 &&
+                          info.sample_rate == kRate;
+        CHECK(good, msg);
+        if (good) ++round_tripped;
+    }
+    {
+        char msg[200];
+        std::snprintf(msg, sizeof(msg),
+            "%d modes tried: %d round-tripped, %d refused as too weak for Opus",
+            tried, round_tripped, refused_weak);
+        CHECK(tried >= 40 && round_tripped + refused_weak == tried && round_tripped >= 30, msg);
+    }
+    {
+        // Another numerology through both tools: FFT 512, 96 kHz, center 24 kHz.
+        std::remove(raw.c_str());
+        std::remove(out.c_str());
+        const int rc_e = run(quote(enc) + " -i " + quote(wav) + " -o " + quote(raw) +
+                             " -m qpsk -f 3/4 -F 512 -s 96000 -c 24000 --headless 2> " +
+                             quote(elog));
+        const int rc_d = (rc_e == 0)
+            ? run(quote(dec) + " -i " + quote(raw) + " -o " + quote(out) +
+                  " -m qpsk -f 3/4 -F 512 -s 96000 -c 24000 2> " + quote(dlog))
+            : -1;
+        std::vector<float> pcm;
+        wav::WavInfo info{};
+        std::string err;
+        const bool ok = rc_d == 0 && wav::readFloat(out, pcm, info, &err) &&
+                        pcm.size() == kFrames * kFrameSamps;
+        if (!ok) std::printf("    encoder said: %s    decoder said: %s",
+                             slurp(elog).c_str(), slurp(dlog).c_str());
+        CHECK(ok, "QPSK 3/4 at -F 512 -s 96000 -c 24000: round trip, 19200 samples");
     }
 
-    std::remove(wav.c_str());
-    std::remove(raw.c_str());
-    std::remove(out.c_str());
-    std::remove(elog.c_str());
-    std::remove(dlog.c_str());
+    // ---------------------------------------------------------------- 2
+    std::printf("\n=== 2. refusals and failure exits ===\n");
+    {
+        const int rc = run(quote(enc) + " -i " + quote(wav) + " -o " + quote(raw) +
+                           " -m qam64 -f 1/4 --headless 2> " + quote(elog));
+        const std::string log = slurp(elog);
+        CHECK(rc != 0 && contains(log, "not in the link mode table") &&
+              contains(log, "qpsk 1/2") && contains(log, "bpsk 1/4"),
+              "gw_encode refuses 64-QAM 1/4 (not in the table) and lists what is");
+        const int rc2 = run(quote(dec) + " -i " + quote(raw) + " -o " + quote(out) +
+                            " -m qam4096 -f 1/2 2> " + quote(dlog));
+        CHECK(rc2 != 0 && contains(slurp(dlog), "not in the link mode table"),
+              "gw_decode refuses 4096-QAM 1/2 the same way");
+    }
+    {
+        // BPSK 1/2: whatever it carries, 24 kbps Opus does not fit.
+        std::remove(raw.c_str());
+        const int rc = run(quote(enc) + " -i " + quote(wav) + " -o " + quote(raw) +
+                           " -m bpsk -f 1/2 -b 24000 --headless 2> " + quote(elog));
+        CHECK(rc != 0 && !fileExists(raw) && contains(slurp(elog), "bit/s"),
+              "gw_encode refuses an Opus bitrate the mode cannot carry, and writes nothing");
+    }
+
+    // A good QPSK 1/2 file, long enough to hold several frames.
+    const std::string wav2 = dir + "/cli_rt_tone2.wav";
+    const std::string good = dir + "/cli_rt_good.raw";
+    const size_t opus_frames2 = 100;   // 2 s
+    CHECK(writeToneWav(wav2, opus_frames2), "wrote a 100-frame tone WAV");
+    const int rc_g = run(quote(enc) + " -i " + quote(wav2) + " -o " + quote(good) +
+                         " -m qpsk -f 1/2 --headless 2> " + quote(elog));
+    const std::vector<float> good_pb = readFloats(good);
+    const CarrierLinkConfig qcfg = toolConfig(kQpskHalf);
+    const size_t P = carrierPreambleSamples(qcfg), F = carrierFrameSamples(qcfg);
+    CHECK(rc_g == 0 && good_pb.size() > P + 6 * F,
+          "gw_encode wrote a QPSK 1/2 file of more than six frames");
+    {
+        // The layout: whole frames and the preambles the carrier places.
+        const size_t every = qcfg.preamble_every_frames;
+        bool fits = false;
+        for (size_t nf = 1; nf < 10000 && !fits; ++nf) {
+            const size_t np = every ? (nf + every - 1) / every : 1;
+            fits = np * P + nf * F == good_pb.size();
+        }
+        CHECK(fits, "the file is a whole number of frames with the carrier's preambles");
+    }
+    {
+        // Cut off inside the first frame: nothing to decode.
+        const std::string cut = dir + "/cli_rt_cut.raw";
+        writeFloats(cut, good_pb.data(), P + F / 2);
+        std::remove(out.c_str());
+        const int rc = run(quote(dec) + " -i " + quote(cut) + " -o " + quote(out) +
+                           " -m qpsk -f 1/2 2> " + quote(dlog));
+        const std::string log = slurp(dlog);
+        CHECK(rc != 0 && !fileExists(out) &&
+              (contains(log, "no preamble was acquired") || contains(log, "no frame was decoded")),
+              "a file cut off in the first frame: gw_decode exits nonzero and says no preamble or no frame");
+        // Cut off inside a later frame: what is there still decodes.
+        writeFloats(cut, good_pb.data(), P + 3 * F + F / 2);
+        std::remove(out.c_str());
+        const int rc2 = run(quote(dec) + " -i " + quote(cut) + " -o " + quote(out) +
+                            " -m qpsk -f 1/2 2> " + quote(dlog));
+        std::vector<float> pcm;
+        wav::WavInfo info{};
+        std::string err;
+        const bool read_ok = rc2 == 0 && wav::readFloat(out, pcm, info, &err);
+        CHECK(rc2 == 0 && read_ok && !pcm.empty() && pcm.size() < opus_frames2 * kFrameSamps &&
+              contains(slurp(dlog), "does not end on a frame boundary"),
+              "a file cut off in a later frame: decodes the frames there, with a warning");
+        std::remove(cut.c_str());
+    }
+    {
+        // Noise: nothing to acquire.
+        const std::string noise = dir + "/cli_rt_noise.raw";
+        std::mt19937 rng(12345);
+        std::normal_distribution<float> nd(0.f, 0.2f);
+        std::vector<float> v(2 * kRate);
+        for (float& x : v) x = nd(rng);
+        writeFloats(noise, v.data(), v.size());
+        std::remove(out.c_str());
+        const int rc = run(quote(dec) + " -i " + quote(noise) + " -o " + quote(out) +
+                           " -m qpsk -f 1/2 2> " + quote(dlog));
+        CHECK(rc != 0 && !fileExists(out) && contains(slurp(dlog), "no preamble was acquired"),
+              "a file of noise: gw_decode exits nonzero, no preamble was acquired");
+        std::remove(noise.c_str());
+    }
+    {
+        // The layout of the earlier encoder: one preamble, then one
+        // codeword per frame, no frame structure.
+        const std::string old = dir + "/cli_rt_old.raw";
+        OFDMParams ofdm = qcfg.ofdm;
+        OFDMModulator om(ofdm);
+        LDPCEncoder ldpc(FECRate::Rate_1_2, LDPCBlockSize::Short);
+        std::mt19937 rng(7);
+        ComplexBuf bb = om.generatePreamble();
+        for (int c = 0; c < 4; ++c) {
+            std::vector<uint8_t> bits(ldpc.codewordBytes());
+            for (auto& b : bits) b = static_cast<uint8_t>(rng());
+            ComplexBuf cw;
+            om.modulateBits(bits.data(), ldpc.codewordBits(), cw);
+            bb.insert(bb.end(), cw.begin(), cw.end());
+        }
+        const std::vector<float> pb = upconvert(bb);
+        writeFloats(old, pb.data(), pb.size());
+        std::remove(out.c_str());
+        const int rc = run(quote(dec) + " -i " + quote(old) + " -o " + quote(out) +
+                           " -m qpsk -f 1/2 2> " + quote(dlog));
+        CHECK(rc != 0 && !fileExists(out) && contains(slurp(dlog), "older gw_encode"),
+              "a file in the earlier one-codeword-per-frame layout is refused with a message");
+        std::remove(old.c_str());
+    }
+
+    // ---------------------------------------------------------------- 3
+    std::printf("\n=== 3. interop: the tools add nothing to the format ===\n");
+    {
+        // (a) CarrierTx in this process -> file -> gw_decode.
+        const CarrierLinkConfig cfg = toolConfig(kQpskHalf);
+        const uint32_t bps = cli::fitOpusBps(carrierNetBitrate(cfg, kQpskHalf));
+        OpusAudioEncoder oenc(toolOpus(bps));
+        OpusAudioDecoder odec(toolOpus(32000));
+        const std::vector<float> pcm_in = tonePcm(kFrames);
+        std::vector<std::vector<uint8_t>> pkts_a;
+        for (size_t f = 0; f < kFrames; ++f) {
+            std::vector<uint8_t> p;
+            oenc.encode(pcm_in.data() + f * kFrameSamps, p);
+            pkts_a.push_back(std::move(p));
+        }
+        CarrierTx tx(cfg);
+        ComplexBuf bb;
+        for (const auto& p : pkts_a) {
+            tx.push(0, p.data(), p.size());
+            while (tx.queuedBytes() >= tx.framePayloadBytes()) tx.emitFrame(bb);
+        }
+        while (tx.queuedBytes() > 0) tx.emitFrame(bb);
+        const std::vector<float> pb = upconvert(bb);
+        const std::string mine = dir + "/cli_rt_mine.raw";
+        writeFloats(mine, pb.data(), pb.size());
+        std::remove(out.c_str());
+        const int rc = run(quote(dec) + " -i " + quote(mine) + " -o " + quote(out) +
+                           " -m qpsk -f 1/2 2> " + quote(dlog));
+        std::vector<float> got;
+        wav::WavInfo info{};
+        std::string err;
+        const bool read_ok = rc == 0 && wav::readFloat(out, got, info, &err);
+        // What the same packets decode to here.
+        std::vector<float> want;
+        for (const auto& p : pkts_a) {
+            std::vector<float> d;
+            if (odec.decode(p.data(), p.size(), d) > 0)
+                want.insert(want.end(), d.begin(), d.end());
+        }
+        bool same = read_ok && got.size() == want.size();
+        double worst = 0.0;
+        if (same)
+            for (size_t i = 0; i < got.size(); ++i)
+                worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - want[i]));
+        same = same && worst <= 1.5 / 32768.0;
+        char msg[220];
+        std::snprintf(msg, sizeof(msg),
+            "CarrierTx baseband made here, decoded by gw_decode: exit %d, %zu samples "
+            "(expect %zu), largest difference from the packets decoded here %.1e",
+            rc, read_ok ? got.size() : size_t(0), want.size(), worst);
+        CHECK(same, msg);
+        const std::string log = slurp(dlog);
+        char want_cw[80];
+        std::snprintf(want_cw, sizeof(want_cw), "Frames: %llu, codewords accepted ",
+                      static_cast<unsigned long long>(tx.stats().frames));
+        CHECK(contains(log, want_cw), "gw_decode's summary counts every frame CarrierTx emitted");
+        std::remove(mine.c_str());
+
+        // (b) gw_encode file -> CarrierRx in this process.
+        const std::string theirs = dir + "/cli_rt_theirs.raw";
+        const int rc_e = run(quote(enc) + " -i " + quote(wav) + " -o " + quote(theirs) +
+                             " -m qpsk -f 1/2 -b " + std::to_string(bps) +
+                             " --headless 2> " + quote(elog));
+        std::vector<float> tp = readFloats(theirs);
+        const float signal_bw = 2.f * 0.8f * std::min(kCenter, kRate / 2.f - kCenter);
+        constexpr size_t kTaps = 65;
+        tp.insert(tp.end(), (kTaps - 1) / 2, 0.f);
+        IQDownconverter dn(kRate, kCenter, signal_bw * 0.5f, kTaps);
+        ComplexBuf rb;
+        dn.downconvert(tp.data(), tp.size(), rb);
+        CarrierRx rx(cfg);
+        std::vector<std::vector<uint8_t>> got_pkts;
+        LinkPacket lp;
+        for (size_t pos = 0; pos < rb.size(); pos += 4096) {
+            rx.process(rb.data() + pos, std::min<size_t>(4096, rb.size() - pos));
+            while (rx.pop(lp)) got_pkts.push_back(lp.data);
+        }
+        // The packets the same Opus configuration makes from the same WAV
+        // samples (the encoder is deterministic).
+        std::vector<float> wav_pcm;
+        wav::WavInfo winfo{};
+        std::string werr;
+        std::vector<std::vector<uint8_t>> pkts;
+        if (wav::readFloat(wav, wav_pcm, winfo, &werr)) {
+            OpusAudioEncoder e2(toolOpus(bps));
+            for (size_t f = 0; f + kFrameSamps <= wav_pcm.size(); f += kFrameSamps) {
+                std::vector<uint8_t> p;
+                e2.encode(wav_pcm.data() + f, p);
+                pkts.push_back(std::move(p));
+            }
+        }
+        const bool equal = rc_e == 0 && !pkts.empty() && got_pkts == pkts;
+        std::snprintf(msg, sizeof(msg),
+            "gw_encode file decoded by CarrierRx here: exit %d, %zu packets (expect %zu), "
+            "byte-identical to the ones the same Opus encoder makes here: %s, %llu of %llu "
+            "codewords accepted", rc_e, got_pkts.size(), pkts.size(), equal ? "yes" : "no",
+            static_cast<unsigned long long>(rx.stats().codewords_ok),
+            static_cast<unsigned long long>(rx.stats().codewords));
+        CHECK(equal && rx.stats().codewords_ok == rx.stats().codewords &&
+              rx.stats().locks_lost == 0, msg);
+        std::remove(theirs.c_str());
+    }
+
+    for (const auto& f : {wav, wav2, raw, good, out, elog, dlog})
+        std::remove(f.c_str());
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

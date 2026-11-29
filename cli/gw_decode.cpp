@@ -1,20 +1,27 @@
 /**
  * @file gw_decode.cpp
- * @brief CLI: Groundwave baseband float file → WAV audio.
+ * @brief CLI: Groundwave passband float file -> WAV audio.
  *
- * Inverse of gw_encode. Reads passband floats, downconverts to baseband,
- * runs OFDM demodulation, soft demap, deinterleave, LDPC decode, frame
- * parse, Opus decode, and writes WAV.
+ * Inverse of gw_encode. Reads the real float32 passband, down-converts it to
+ * complex baseband and feeds a gw::CarrierRx, which finds the preamble, cuts
+ * frames by counting symbols and returns packets; stream-0 packets go to the
+ * Opus decoder and the audio is written as a WAV. Any file or signal made by
+ * a gw::CarrierTx at the same -m/-f/-F/-s/-c decodes here, whichever program
+ * wrote it.
+ *
+ * Exit status: 0 when at least one packet was delivered; 3 when no preamble
+ * was acquired, no frame was decoded, no codeword was accepted, or the file
+ * ended with zero packets delivered (one line on stderr says which).
  *
  * Usage:
  *   gw_decode -i input.raw -o output.wav [options]
  */
 #include "wav_io.hpp"
+#include "cli_link.hpp"
 #include "types.hpp"
 #include "ofdm.hpp"
-#include "frame.hpp"
 #include "ldpc.hpp"
-#include "interleaver.hpp"
+#include "carrier_link.hpp"
 #include "opus_codec.hpp"
 #include "iq_converter.hpp"
 
@@ -40,42 +47,15 @@ void usage() {
         "  -c: center frequency Hz (default: 12000)\n"
         "  --no-mmse: local pilot interpolation only (default: the Wiener\n"
         "             estimator, chosen per preamble against it)\n"
-        "Note: parameters must match those used at encode time.\n");
+        "-m/-f/-F/-s/-c must match the encoder: they set the frame layout the\n"
+        "receiver counts by. The mode of each frame is read from the frame.\n"
+        "Exit status 3, with a line on stderr, when no preamble was acquired,\n"
+        "no frame decoded, or no packet was delivered. A file written by an\n"
+        "older build (one codeword per frame, a single preamble) is refused.\n");
 }
 
-Modulation parseMod(const std::string& s, bool& ok) {
-    ok = true;
-    if (s == "bpsk") return Modulation::BPSK;
-    if (s == "qpsk") return Modulation::QPSK;
-    if (s == "qam16") return Modulation::QAM16;
-    if (s == "qam64") return Modulation::QAM64;
-    if (s == "qam256") return Modulation::QAM256;
-    if (s == "qam1024") return Modulation::QAM1024;
-    if (s == "qam4096") return Modulation::QAM4096;
-    ok = false;
-    return Modulation::QPSK;
-}
-
-// MUST match gw_encode's parseFec exactly — the previous decoder table
-// listed only 5 of the 11 rates and silently fell back to 1/2, so a stream
-// encoded at e.g. 2/3 decoded at the wrong rate and every frame failed CRC
-// with no warning.
-FECRate parseFec(const std::string& s, bool& ok) {
-    ok = true;
-    if (s == "1/4")  return FECRate::Rate_1_4;
-    if (s == "1/3")  return FECRate::Rate_1_3;
-    if (s == "2/5")  return FECRate::Rate_2_5;
-    if (s == "1/2")  return FECRate::Rate_1_2;
-    if (s == "3/5")  return FECRate::Rate_3_5;
-    if (s == "2/3")  return FECRate::Rate_2_3;
-    if (s == "3/4")  return FECRate::Rate_3_4;
-    if (s == "4/5")  return FECRate::Rate_4_5;
-    if (s == "5/6")  return FECRate::Rate_5_6;
-    if (s == "8/9")  return FECRate::Rate_8_9;
-    if (s == "9/10") return FECRate::Rate_9_10;
-    ok = false;
-    return FECRate::Rate_1_2;
-}
+using cli::parseMod;
+using cli::parseFec;
 
 /// Strict integer option parsing: "-F abc" must be an error, not FFT size 0.
 bool parseU32(const std::string& s, uint32_t& out) {
@@ -99,6 +79,20 @@ bool parseFloat(const std::string& s, float& out) {
 
 inline bool isPow2InRange(uint32_t n) {
     return n >= 64 && n <= 16384 && (n & (n - 1)) == 0;
+}
+
+/// Whether `total` samples are a whole number of frames with the preambles
+/// the carrier puts before them (the first frame, then every `every`-th;
+/// `every` of 0 means the first only).
+bool fitsCarrierLayout(size_t total, size_t preamble, size_t frame, size_t every) {
+    if (frame == 0) return false;
+    for (size_t nf = total / frame; nf >= 1; --nf) {
+        const size_t np = every ? (nf + every - 1) / every : 1;
+        const size_t t  = np * preamble + nf * frame;
+        if (t == total) return true;
+        if (t < total) return false;
+    }
+    return false;
 }
 
 } // anonymous
@@ -167,8 +161,8 @@ static int run(int argc, char** argv) {
                      sample_rate);
         return 1;
     }
-    // Center frequency must sit inside (0, Nyquist) — the IQ converter
-    // ctor throws otherwise (uncaught → terminate, no message).
+    // Center frequency must sit inside (0, Nyquist) -- the IQ converter
+    // ctor throws otherwise.
     const float nyquist = static_cast<float>(sample_rate) / 2.f;
     if (!(center_hz > 0.f && center_hz < nyquist)) {
         std::fprintf(stderr, "Error: center freq %.0f Hz must be inside "
@@ -177,6 +171,8 @@ static int run(int argc, char** argv) {
                      static_cast<double>(nyquist));
         return 1;
     }
+    const int mode = cli::requireCliLinkMode(mod, fec);
+    if (mode < 0) return 1;
 
     // Slurp passband file (64-bit safe; check ftell and the short-read).
     FILE* fin = std::fopen(in_path.c_str(), "rb");
@@ -208,92 +204,66 @@ static int run(int argc, char** argv) {
     ofdm.fft_size    = static_cast<uint16_t>(fft_size);
     ofdm.modulation  = mod;
     ofdm.sample_rate = sample_rate;
-
-    // IQ downconvert. Mirror gw_encode's bandwidth derivation so the
-    // OFDM allocation (target_bw_hz) and the LPF agree on both ends.
+    // Mirror gw_encode's bandwidth derivation so the OFDM allocation
+    // (target_bw_hz) and the down-converter's LPF agree on both ends.
     const float signal_bw = 2.f * 0.8f * std::min(center_hz, nyquist - center_hz);
     ofdm.target_bw_hz = signal_bw;
+    const CarrierLinkConfig cfg = cli::makeCliLinkConfig(ofdm, mode, use_mmse);
+
+    // Which layout is the file in? Whole frames with the preambles the
+    // carrier places: the current one. Otherwise, one preamble and then whole
+    // single-codeword frames (what earlier builds of gw_encode wrote): refuse.
+    // Neither: a cut-off file or other parameters; decode what is there and
+    // say so.
+    const size_t total_samples = passband.size();
+    const size_t P = carrierPreambleSamples(cfg);
+    const size_t F = carrierFrameSamples(cfg);
+    const bool current_layout =
+        fitsCarrierLayout(total_samples, P, F, cfg.preamble_every_frames);
+    if (!current_layout) {
+        LDPCDecoder old_ldpc(fec, LDPCBlockSize::Short);
+        OFDMModulator old_geom(ofdm);
+        const size_t bps_sym = old_geom.bitsPerOFDMSymbol();
+        if (bps_sym > 0) {
+            const size_t sym_len = ofdm.symbolLength();
+            const size_t old_cw  = ((old_ldpc.codewordBits() + bps_sym - 1) / bps_sym) * sym_len;
+            const size_t old_pre = 10 * (static_cast<size_t>(ofdm.fft_size) / 4) + 2 * sym_len;
+            if (total_samples > old_pre && old_cw > 0 &&
+                (total_samples - old_pre) % old_cw == 0) {
+                std::fprintf(stderr,
+                    "Error: %s is in the layout of an older gw_encode (one "
+                    "codeword per frame, one preamble at the start). This "
+                    "version decodes only the carrier layout; encode the audio "
+                    "again with the current gw_encode.\n", in_path.c_str());
+                return 3;
+            }
+        }
+        std::fprintf(stderr,
+            "Warning: %s does not end on a frame boundary of this carrier "
+            "(truncated, or -m/-f/-F/-s/-c differ from the encoder's); "
+            "decoding what is there.\n", in_path.c_str());
+    }
+    if (fsize % static_cast<long long>(sizeof(float)) != 0)
+        std::fprintf(stderr, "Warning: %lld trailing bytes are not a whole "
+                     "float32 sample and were ignored.\n",
+                     fsize % static_cast<long long>(sizeof(float)));
+
+    // IQ downconvert. Flush the linear-phase FIR with its group delay of
+    // zeros so the last frame comes out whole; without this the final
+    // (taps-1)/2 samples stay in the filter and the last frame of every file
+    // was dropped.
     constexpr size_t DN_TAPS = 65;
-    IQDownconverter dn(sample_rate, center_hz, signal_bw * 0.5f, DN_TAPS);
-    // Flush the linear-phase FIR with its group delay of zeros so the last
-    // codeword comes out whole; without this the final (taps-1)/2 samples
-    // stay in the filter and the last frame of every file was dropped.
     constexpr size_t GROUP_DELAY = (DN_TAPS - 1) / 2;
+    IQDownconverter dn(sample_rate, center_hz, signal_bw * 0.5f, DN_TAPS);
     passband.insert(passband.end(), GROUP_DELAY, 0.f);
     ComplexBuf bb;
     dn.downconvert(passband.data(), passband.size(), bb);
 
-    OFDMDemodulator demod(ofdm);
-    if (use_mmse) demod.enableMMSE();
-    OFDMModulator   mod_ref(ofdm);   // for bitsPerOFDMSymbol (TX geometry)
-    OFDMSynchronizer sync(ofdm);
+    CarrierRx rx(cfg);
 
-    // Acquire on the preamble gw_encode writes at the head of the stream,
-    // as a live receiver does: fineSync's wide scan finds the long-preamble
-    // body, and the two long symbols give the channel, noise and CFO
-    // estimates every payload symbol is equalised with.
-    //
-    // fineSync reports the correlation peak, i.e. the centre of the filter
-    // response, and a window opened there cuts off the response's precursor
-    // (inter-symbol interference, worst when a symbol's energy bunches at
-    // its start). The ISI-free range for a response shorter than the CP is
-    // [peak - cp + spread/2, peak - spread/2]; the window is opened in its
-    // middle, cp/2 before the peak.
-    const size_t sym_len     = ofdm.symbolLength();
-    const size_t cp          = ofdm.cpLength();
-    const size_t short_total = 10 * (ofdm.fft_size / 4);
-    const size_t pre_need    = short_total + 2 * sym_len;
-    const size_t backoff     = cp / 2;
-    size_t data_start = 0;
-    {
-        // The preamble opens the file; scan its span plus the filter delay
-        // and a few symbols of slack.
-        const size_t head_len = std::min(bb.size(), pre_need + 4 * sym_len);
-        if (head_len < pre_need) {
-            std::fprintf(stderr, "Error: %s is too short to hold a preamble.\n",
-                         in_path.c_str());
-            return 3;
-        }
-        const ComplexBuf head(bb.begin(), bb.begin() + static_cast<ptrdiff_t>(head_len));
-        SyncResult fr;
-        if (!sync.fineSync(head, static_cast<int>(head_len / 2), fr, head_len) ||
-            !fr.valid) {
-            std::fprintf(stderr, "Error: no preamble found at the start of %s "
-                         "(was it written by this version of gw_encode with "
-                         "the same -F/-s/-c?).\n", in_path.c_str());
-            return 3;
-        }
-        long ps = static_cast<long>(fr.timing_offset) - static_cast<long>(cp)
-                - static_cast<long>(short_total) - static_cast<long>(backoff);
-        if (ps < 0) {
-            // The preamble sits closer to the file start than the back-off:
-            // pad the front so the window keeps the same position.
-            bb.insert(bb.begin(), static_cast<size_t>(-ps), ComplexSample(0.f, 0.f));
-            ps = 0;
-        }
-        const size_t pre_start = static_cast<size_t>(ps);
-        if (pre_start + pre_need > bb.size()) {
-            std::fprintf(stderr, "Error: preamble in %s is truncated.\n",
-                         in_path.c_str());
-            return 3;
-        }
-        const ComplexBuf longp(
-            bb.begin() + static_cast<ptrdiff_t>(pre_start + short_total),
-            bb.begin() + static_cast<ptrdiff_t>(pre_start + pre_need));
-        if (!demod.processPreamble(longp)) {
-            std::fprintf(stderr, "Error: preamble in %s could not be "
-                         "processed.\n", in_path.c_str());
-            return 3;
-        }
-        data_start = pre_start + pre_need;
-    }
-
-    LDPCDecoder ldpc(fec, LDPCBlockSize::Short);
-    BitInterleaver inter(ldpc.codewordBits());
-
-    // Opus decodes to any legal Opus rate regardless of the encoder's
-    // input rate; use 48 kHz so the output WAV is always well-formed
-    // (the RF sample rate is unrelated to the audio rate).
+    // Opus decodes to any legal Opus rate regardless of the encoder's input
+    // rate; use 48 kHz so the output WAV is always well-formed (the RF sample
+    // rate is unrelated to the audio rate).
     constexpr uint32_t AUDIO_RATE = 48000;
     OpusConfig oc;
     oc.sample_rate = AUDIO_RATE;
@@ -302,87 +272,64 @@ static int run(int argc, char** argv) {
     oc.frame_ms    = 20.f;
     OpusAudioDecoder dec(oc);
 
-    // Each codeword spans ceil(codewordBits / bitsPerOFDMSymbol) whole OFDM
-    // symbols (modulateBits leaves the unused carriers of the last one
-    // empty; their LLRs are dropped here). Aggregate the LLRs across
-    // that span before deinterleave + LDPC decode.
-    const size_t cw_bits     = ldpc.codewordBits();
-    const size_t bps_per_sym = mod_ref.bitsPerOFDMSymbol();
-    if (bps_per_sym == 0) {
-        std::fprintf(stderr, "Error: degenerate OFDM config (no data bins)\n");
-        return 1;
-    }
-    const size_t syms_per_cw    = (cw_bits + bps_per_sym - 1) / bps_per_sym;
-    const size_t samples_per_cw = syms_per_cw * sym_len;
-
-    // The transmitted frame occupies exactly payloadBytes() = floor(k/8)
-    // bytes of the info block, and FrameParser reads the CRC from the last
-    // four bytes of whatever length it is handed -- so it must be handed
-    // payloadBytes(), never infoBytes() = ceil(k/8), whose extra padding
-    // byte would move the CRC field and fail every frame at the six rates
-    // whose k is not a multiple of 8.
-    const size_t payload_bytes = ldpc.payloadBytes();
-
+    // Feed in blocks well under CarrierRx's two-second buffer; the result does
+    // not depend on the block size.
     std::vector<float> all_pcm;
-    size_t frames_ok = 0, frames_bad = 0, frames_converged = 0;
-    size_t pos = data_start;
-    while (pos + samples_per_cw <= bb.size()) {
-        std::vector<float> all_llrs;
-        all_llrs.reserve(syms_per_cw * bps_per_sym);
-        for (size_t s = 0; s < syms_per_cw; ++s) {
-            ComplexBuf sym(
-                bb.begin() + static_cast<ptrdiff_t>(pos + s * sym_len),
-                bb.begin() + static_cast<ptrdiff_t>(pos + (s + 1) * sym_len));
-            std::vector<float> llrs;
-            demod.demodulateSoft(sym, llrs, demod.noiseVariance());
-            all_llrs.insert(all_llrs.end(), llrs.begin(), llrs.end());
-        }
-        pos += samples_per_cw;
-
-        all_llrs.resize(cw_bits, 0.f);
-        std::vector<float> deint(cw_bits);
-        inter.deinterleave(all_llrs.data(), deint.data());
-
-        // decodePayload() writes the payload REGARDLESS of convergence, so
-        // the frame CRC decides acceptance; a non-converged block very often
-        // carries bit-exact information bits.
-        std::vector<uint8_t> info(payload_bytes);
-        const LDPCDecodeResult dr = ldpc.decodePayload(deint.data(), info.data());
-        if (dr.converged) ++frames_converged;
-
-        // Parse frame and decode Opus
-        ParsedFrame pf;
-        if (FrameParser::parse(info.data(), info.size(), pf) && pf.crc_ok) {
-            ++frames_ok;
-            for (const auto& pkt : pf.packets) {
-                std::vector<float> pcm;
-                size_t n = dec.decode(pkt.data.data(), pkt.data.size(), pcm);
-                if (n > 0) all_pcm.insert(all_pcm.end(), pcm.begin(), pcm.end());
-            }
-        } else {
-            ++frames_bad;
-            // Keep the output on the stream's time line: conceal the lost
-            // frame rather than splicing the neighbours together.
+    uint64_t packets = 0, other_streams = 0, opus_failed = 0;
+    auto drain = [&]() {
+        LinkPacket pkt;
+        while (rx.pop(pkt)) {
+            if (pkt.stream != 0) { ++other_streams; continue; }
+            ++packets;
             std::vector<float> pcm;
-            if (dec.decodePLC(pcm) > 0)
+            if (dec.decode(pkt.data.data(), pkt.data.size(), pcm) > 0)
                 all_pcm.insert(all_pcm.end(), pcm.begin(), pcm.end());
+            else
+                ++opus_failed;
         }
+    };
+    constexpr size_t kBlock = 4096;
+    for (size_t pos = 0; pos < bb.size(); pos += kBlock) {
+        rx.process(bb.data() + pos, std::min(kBlock, bb.size() - pos));
+        drain();
     }
-    // The filter flush and the window back-off leave a few samples after the
-    // last codeword; more than that is a truncated final codeword.
-    const size_t leftover = bb.size() - std::min(bb.size(), pos);
-    if (leftover > GROUP_DELAY + backoff)
-        std::fprintf(stderr, "Warning: %zu trailing samples do not form a whole "
-                     "codeword (truncated file?) and were ignored.\n", leftover);
+    drain();
 
-    // Frame acceptance is the CRC, never the LDPC syndrome; the convergence
-    // count is reported alongside it purely as a decoder diagnostic.
-    std::fprintf(stderr, "Frames: %zu ok, %zu failed CRC (LDPC converged on "
-                 "%zu of %zu)\n",
-                 frames_ok, frames_bad, frames_converged,
-                 frames_ok + frames_bad);
-    if (all_pcm.empty()) {
-        std::fprintf(stderr, "No frames decoded successfully\n");
+    const CarrierRxStats& st = rx.stats();
+    std::fprintf(stderr, "Frames: %llu, codewords accepted %llu of %llu, "
+                 "packets %llu, lock losses %llu\n",
+                 static_cast<unsigned long long>(st.frames),
+                 static_cast<unsigned long long>(st.codewords_ok),
+                 static_cast<unsigned long long>(st.codewords),
+                 static_cast<unsigned long long>(packets),
+                 static_cast<unsigned long long>(st.locks_lost));
+    if (other_streams > 0)
+        std::fprintf(stderr, "Note: %llu packets on streams other than 0 were "
+                     "not decoded.\n", static_cast<unsigned long long>(other_streams));
+    if (opus_failed > 0)
+        std::fprintf(stderr, "Warning: Opus rejected %llu packets.\n",
+                     static_cast<unsigned long long>(opus_failed));
+
+    if (st.acquisitions == 0) {
+        std::fprintf(stderr, "Error: no preamble was acquired in %s (written "
+                     "by gw_encode with the same -m/-f/-F/-s/-c?).\n",
+                     in_path.c_str());
+        return 3;
+    }
+    if (st.frames == 0) {
+        std::fprintf(stderr, "Error: no frame was decoded: %s ends right after "
+                     "the preamble (truncated?).\n", in_path.c_str());
+        return 3;
+    }
+    if (st.codewords_ok == 0) {
+        std::fprintf(stderr, "Error: no frame was decoded: none of %llu "
+                     "codewords was accepted.\n",
+                     static_cast<unsigned long long>(st.codewords));
+        return 3;
+    }
+    if (packets == 0 || all_pcm.empty()) {
+        std::fprintf(stderr, "Error: the file ended with zero packets "
+                     "delivered.\n");
         return 3;
     }
     std::string wav_err;

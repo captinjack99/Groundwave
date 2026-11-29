@@ -200,6 +200,12 @@ add_executable(band_plan_test band_plan_test.cpp)
 target_link_libraries(band_plan_test gw_core)
 add_test(NAME band_plan_test COMMAND band_plan_test)
 
+# Configuration file version 4 (carriers, plans), the strict JSON parser, and
+# session persistence (loadSessionState / saveSessionState). Qt-free.
+add_executable(config_v4_test config_v4_test.cpp)
+target_link_libraries(config_v4_test gw_core)
+add_test(NAME config_v4_test COMMAND config_v4_test)
+
 # Air interface v2 frame codec: geometry, PLS v2, containers and packets,
 # loss handling, AWGN gates, repetition gain, OFDM end to end. link_pls_test
 # prints the PLS word-error table (reduced sweep by default, --full for the
@@ -242,18 +248,30 @@ if(TARGET gw_encode AND TARGET gw_decode)
                      $<TARGET_FILE:gw_decode> ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
-# gw_modem across a clock slip, end to end through the real executable.
+# gw_modem across a clock slip, end to end through the real executable. The
+# receiver is CarrierRx (frames cut by counting symbols from a preamble, a
+# preamble every 10 frames at this configuration, QPSK 1/2, one codeword per
+# frame). The slip is dropped at the first pass after a third of the run at
+# which the receiver has cut at least half a preamble period of frames, so it
+# always falls in the middle of a period.
 #  - 3 samples dropped (inside the cyclic prefix): the fine-timing loop absorbs
-#    it; no lock loss and every frame delivered.
-#  - 37 samples dropped (past the CP): the lock is lost, and the receiver must
-#    find the stream again at the next preamble (one every 50 frames) and keep
-#    delivering: at least one lock loss, at least 90 % of frames through CRC.
-#    Measured: 1 loss, 97.7 to 98.3 % (nine runs).
-#    The slip is placed a third of the way through the run by wall clock. The
-#    run is 13 s so that it falls well between two preambles: at 12 s it fell
-#    on the preamble of frame 150, and a slip just ahead of a preamble is
-#    repaired by that preamble with no lock loss (measured at 12 s: no loss
-#    in 5 runs of 7, one loss in the other 2).
+#    it; no lock loss and every codeword accepted.
+#    Measured, 5 runs at -d 8: 240 to 245 codewords, all accepted, 0 lock losses.
+#  - 37 samples dropped, receiver not told (past the CP): the lock is kept and
+#    the frames up to the next preamble fail, then the preamble's channel
+#    estimate puts the window back. Gate: at least 90 % of codewords accepted
+#    (delivery resumes: had it not, the rate would be about a third).
+#    Measured, 6 runs at -d 13: 4 failed codewords of 389 to 395 in every run
+#    (99.0 %), 0 lock losses, 1 acquisition. With the slip placed by wall clock
+#    alone (before it was tied to the frame count) the same six runs failed 4,
+#    4, 4, 1, 4 and 4 codewords, so the placement by frame count is what makes
+#    the number repeatable. The old gate (a lock loss, 97.7 to 98.3 %) described
+#    the previous receiver, which dropped its lock after 8 failed codewords.
+#  - 37 samples dropped and notifySamplesLost() called: the lock is dropped,
+#    the receiver searches and takes the next preamble. Gate: at least one lock
+#    loss, a second acquisition, and every codeword it did cut accepted.
+#    Measured, 5 runs at -d 13: 1 lock loss, 2 acquisitions, 378 to 396
+#    codewords, all accepted; the frames passed while searching are not cut.
 if(TARGET gw_modem)
     add_test(NAME gw_modem_slip_tracked_test
              COMMAND gw_modem --mode internal -d 8 --slip 3)
@@ -263,8 +281,13 @@ if(TARGET gw_modem)
     add_test(NAME gw_modem_reacquire_test
              COMMAND gw_modem --mode internal -d 13 --slip 37)
     set_tests_properties(gw_modem_reacquire_test PROPERTIES
-        PASS_REGULAR_EXPRESSION "Lock losses  : [1-9]"
-        FAIL_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\(([0-9]|[1-8][0-9])\\.[0-9]%\\);Lock losses  : 0 ")
+        PASS_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\((9[0-9]|100)\\.[0-9]%\\)"
+        FAIL_REGULAR_EXPRESSION "dropped never")
+    add_test(NAME gw_modem_slip_notify_test
+             COMMAND gw_modem --mode internal -d 13 --slip 37 --slip-notify)
+    set_tests_properties(gw_modem_slip_notify_test PROPERTIES
+        PASS_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\(100\\.0%\\)[^-]*Acquisitions : [2-9][^-]*Lock losses  : [1-9]"
+        FAIL_REGULAR_EXPRESSION "dropped never")
 endif()
 
 # The real AudioEngine, headless, across mid-flight modcod changes (VCM on the

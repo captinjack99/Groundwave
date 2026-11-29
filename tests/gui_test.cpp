@@ -596,7 +596,9 @@ static void test_json_roundtrip() {
 
     // Verify round-trip
     REQUIRE("json_rt_preset_slot",  loaded.active_preset_slot == orig.active_preset_slot);
-    REQUIRE("json_rt_tx_enabled",   loaded.tx_enabled == true);
+    // A configuration file never keys the transmitter (GUI-01): the saved
+    // file has no tx_enabled, and a load leaves transmit off.
+    REQUIRE("json_rt_tx_off_after_load", loaded.tx_enabled == false);
     REQUIRE_NEAR("json_rt_tx_gain", loaded.tx_gain_db, -6.5f, 0.01f);
     REQUIRE("json_rt_fft_size",     loaded.ofdm.fft_size == orig.ofdm.fft_size);
     REQUIRE("json_rt_modulation",   loaded.ofdm.modulation == orig.ofdm.modulation);

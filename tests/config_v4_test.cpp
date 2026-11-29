@@ -1,0 +1,792 @@
+/**
+ * @file config_v4_test.cpp
+ * @brief Configuration file version 4: carriers and plans, the strict parser,
+ *        and session persistence (loadSessionState / saveSessionState).
+ *
+ * Qt-free: it includes only app_state.hpp and config_json.hpp.
+ */
+#include "config_json.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace gw;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool ok, const std::string& what) {
+    if (ok) { ++g_pass; return; }
+    ++g_fail;
+    std::printf("  [FAIL] %s\n", what.c_str());
+}
+
+bool contains(const std::string& s, const std::string& part) {
+    return s.find(part) != std::string::npos;
+}
+
+void checkContains(const std::string& s, const std::string& part, const std::string& what) {
+    if (contains(s, part)) { ++g_pass; return; }
+    ++g_fail;
+    std::printf("  [FAIL] %s\n         message was: %s\n         expected to contain: %s\n",
+                what.c_str(), s.c_str(), part.c_str());
+}
+
+// ---- comparison of every persisted field --------------------------------
+
+bool eqOFDM(const OFDMParams& a, const OFDMParams& b) {
+    if (a.fft_size != b.fft_size || a.cyclic_prefix != b.cyclic_prefix ||
+        a.modulation != b.modulation || a.pilot_spacing != b.pilot_spacing ||
+        a.pilot_boost_db != b.pilot_boost_db || a.dc_null != b.dc_null ||
+        a.sample_rate != b.sample_rate || a.guard_left != b.guard_left ||
+        a.guard_right != b.guard_right || a.target_bw_hz != b.target_bw_hz ||
+        a.cp_window_taper_pct != b.cp_window_taper_pct ||
+        a.papr_reserve_fraction != b.papr_reserve_fraction ||
+        a.cp_samples != b.cp_samples || a.normalize_level != b.normalize_level ||
+        a.explicit_runs.size() != b.explicit_runs.size())
+        return false;
+    for (size_t i = 0; i < a.explicit_runs.size(); ++i)
+        if (a.explicit_runs[i].first_freq != b.explicit_runs[i].first_freq ||
+            a.explicit_runs[i].count != b.explicit_runs[i].count)
+            return false;
+    return true;
+}
+
+bool eqSegs(const std::vector<BandSegment>& a, const std::vector<BandSegment>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].f_low_hz != b[i].f_low_hz || a[i].f_high_hz != b[i].f_high_hz) return false;
+    return true;
+}
+
+bool eqSpec(const std::optional<CarrierSpec>& a, const std::optional<CarrierSpec>& b) {
+    if (a.has_value() != b.has_value()) return false;
+    if (!a.has_value()) return true;
+    return eqSegs(a->segments, b->segments) && eqSegs(a->keep_out, b->keep_out) &&
+           a->subcarrier_spacing_hz == b->subcarrier_spacing_hz &&
+           a->cp_duration_s == b->cp_duration_s && a->route == b->route &&
+           a->center_hz == b->center_hz &&
+           a->cfo_acquisition_range_hz == b->cfo_acquisition_range_hz &&
+           a->pilot_spacing == b->pilot_spacing && a->pilot_boost_db == b->pilot_boost_db;
+}
+
+bool eqFrame(const FrameParams& a, const FrameParams& b) {
+    return a.fec_rate == b.fec_rate && a.preamble_interval == b.preamble_interval;
+}
+
+bool eqCarriers(const AppState& a, const AppState& b, std::string& why) {
+    auto bad = [&](const char* w) { why = w; return false; };
+    if (!eqOFDM(a.ofdm, b.ofdm)) return bad("carrier 1 ofdm");
+    if (!eqFrame(a.frame, b.frame)) return bad("carrier 1 frame");
+    if (a.modem.center_freq != b.modem.center_freq) return bad("carrier 1 center");
+    if (!eqSpec(a.plan1, b.plan1)) return bad("carrier 1 plan");
+    if (a.carrier2.enabled != b.carrier2.enabled) return bad("carrier 2 enabled");
+    if (a.carrier2.enabled) {
+        if (!eqOFDM(a.carrier2.ofdm, b.carrier2.ofdm)) return bad("carrier 2 ofdm");
+        if (!eqFrame(a.carrier2.frame, b.carrier2.frame)) return bad("carrier 2 frame");
+        if (a.carrier2.center_hz != b.carrier2.center_hz) return bad("carrier 2 center");
+        if (a.carrier2.stream_mask != b.carrier2.stream_mask) return bad("carrier 2 streams");
+        if (!eqSpec(a.carrier2.plan, b.carrier2.plan)) return bad("carrier 2 plan");
+    }
+    return true;
+}
+
+bool eqModem(const ModemConfig& a, const ModemConfig& b) {
+    return a.sample_rate == b.sample_rate && a.center_freq == b.center_freq &&
+           a.signal_bw == b.signal_bw && a.lpf_taps == b.lpf_taps &&
+           a.tx_lpf_taps == b.tx_lpf_taps && a.enable_rs_outer == b.enable_rs_outer &&
+           a.enable_afc == b.enable_afc && a.enable_rx_squelch == b.enable_rx_squelch &&
+           a.enable_dc_blocker == b.enable_dc_blocker &&
+           a.enable_iq_balance == b.enable_iq_balance &&
+           a.dc_blocker_cutoff_hz == b.dc_blocker_cutoff_hz && a.rx_gain_db == b.rx_gain_db &&
+           a.agc.target_rms == b.agc.target_rms && a.agc.attack_ms == b.agc.attack_ms &&
+           a.agc.release_ms == b.agc.release_ms && a.agc.max_gain == b.agc.max_gain &&
+           a.agc.max_step_db == b.agc.max_step_db && a.agc.block_size == b.agc.block_size &&
+           a.squelch.open_threshold_db == b.squelch.open_threshold_db &&
+           a.squelch.close_threshold_db == b.squelch.close_threshold_db &&
+           a.enable_resampler == b.enable_resampler &&
+           a.ofdm_sample_rate == b.ofdm_sample_rate && a.tx_sample_rate == b.tx_sample_rate &&
+           a.rx_sample_rate == b.rx_sample_rate;
+}
+
+// ---- state builders -----------------------------------------------------
+
+CarrierSpec makeSpec(double lo, double hi, double spacing, double cp,
+                     CarrierRoute route = CarrierRoute::RealIF) {
+    CarrierSpec s;
+    s.segments.push_back({lo, hi});
+    s.subcarrier_spacing_hz = spacing;
+    s.cp_duration_s = cp;
+    s.route = route;
+    return s;
+}
+
+/** Give carrier 1 a plan: numerology and center from derivePlan(). */
+void setPlan1(AppState& a, const CarrierSpec& spec) {
+    const CarrierPlan p = derivePlan(a.modem.sample_rate, spec);
+    if (!p.ok) { std::printf("  test setup: plan refused: %s\n", p.refusal.c_str()); ++g_fail; }
+    detail::applyPlanNumerology(a.ofdm, p.ofdm);
+    a.modem.center_freq = static_cast<float>(p.center_hz);
+    a.ofdm.target_bw_hz = a.modem.signal_bw;
+    a.plan1 = spec;
+}
+
+void setPlan2(AppState& a, const CarrierSpec& spec) {
+    const CarrierPlan p = derivePlan(a.modem.sample_rate, spec);
+    if (!p.ok) { std::printf("  test setup: plan refused: %s\n", p.refusal.c_str()); ++g_fail; }
+    detail::applyPlanNumerology(a.carrier2.ofdm, p.ofdm);
+    a.carrier2.center_hz = p.center_hz;
+    a.carrier2.plan = spec;
+}
+
+/** A guard-based two-carrier state with non-default values everywhere. */
+std::unique_ptr<AppState> twoCarriersNoPlans() {
+    auto a = std::make_unique<AppState>();
+    a->modem.center_freq = 6000.f;
+    a->modem.signal_bw = 6000.f;
+    a->ofdm.target_bw_hz = 6000.f;
+    a->ofdm.fft_size = 256;
+    a->ofdm.modulation = Modulation::QAM16;
+    a->ofdm.cyclic_prefix = CyclicPrefix::CP_1_16;
+    a->ofdm.pilot_spacing = 7;
+    a->ofdm.pilot_boost_db = 4.5f;
+    a->ofdm.cp_window_taper_pct = 10.f;
+    a->ofdm.papr_reserve_fraction = 0.125f;
+    a->ofdm.normalize_level = true;
+    a->frame.fec_rate = FECRate::Rate_3_4;
+    a->frame.preamble_interval = 40;
+    a->plan1.reset();
+
+    CarrierState& c = a->carrier2;
+    c.enabled = true;
+    c.ofdm.fft_size = 512;
+    c.ofdm.modulation = Modulation::QAM64;
+    c.ofdm.cyclic_prefix = CyclicPrefix::CP_1_32;
+    c.ofdm.pilot_spacing = 6;
+    c.ofdm.pilot_boost_db = 2.5f;
+    c.ofdm.dc_null = false;
+    c.ofdm.sample_rate = 48000;
+    c.ofdm.target_bw_hz = 8000.f;
+    c.ofdm.cp_window_taper_pct = 5.f;
+    c.ofdm.papr_reserve_fraction = 0.25f;
+    c.ofdm.normalize_level = false;
+    c.frame.fec_rate = FECRate::Rate_2_3;
+    c.frame.preamble_interval = 25;
+    c.center_hz = 18000.0;
+    c.stream_mask = 0x6;   // streams 1 and 2
+    a->stream_configs[0].enabled = true;
+    a->stream_configs[1].enabled = true;
+    a->stream_configs[2].enabled = true;
+    return a;
+}
+
+std::unique_ptr<AppState> twoCarriersWithPlans() {
+    auto a = twoCarriersNoPlans();
+    a->modem.signal_bw = 7000.f;
+    a->ofdm.modulation = Modulation::QAM64;
+    CarrierSpec s1 = makeSpec(500, 6500, 46.875, 0.0025);
+    setPlan1(*a, s1);
+    a->ofdm.target_bw_hz = a->modem.signal_bw;
+
+    CarrierSpec s2 = makeSpec(10000, 16000, 46.875, 0.0025);
+    s2.center_hz = 13000.0;
+    s2.cfo_acquisition_range_hz = 150.0;
+    s2.pilot_spacing = 6;
+    s2.pilot_boost_db = 2.5f;
+    a->carrier2.ofdm = OFDMParams{};
+    a->carrier2.ofdm.modulation = Modulation::QAM64;
+    a->carrier2.ofdm.cyclic_prefix = CyclicPrefix::CP_1_32;
+    a->carrier2.ofdm.cp_window_taper_pct = 5.f;
+    a->carrier2.ofdm.papr_reserve_fraction = 0.25f;
+    a->carrier2.ofdm.normalize_level = true;
+    setPlan2(*a, s2);
+    return a;
+}
+
+std::string serializeOf(const AppState& a) { return serializeConfig(a); }
+
+bool sameDocument(const AppState& a, const AppState& b) {
+    return serializeConfig(a) == serializeConfig(b);
+}
+
+// ---- file helpers ---------------------------------------------------------
+
+const char* kTmp = "config_v4_test_tmp.json";
+
+void writeFile(const std::string& path, const std::string& text) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+std::string readFile(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+std::string v4(const std::string& carriers, const std::string& extra = "") {
+    return "{\"version\":4,\"device\":{\"sample_rate\":48000},\"carriers\":[" + carriers +
+           "]" + (extra.empty() ? "" : "," + extra) + "}";
+}
+
+/** Load `json` into a fresh non-default state; return the result and check
+ *  that a refusal left the state exactly as it was. */
+bool refused(const std::string& json, const std::string& must_contain, const std::string& what) {
+    AppState s;
+    s.tx_gain_db = -4.f;
+    s.modem.center_freq = 9000.f;
+    s.tx_enabled = true;                 // a refusal must not even clear this
+    const std::string before = serializeConfig(s);
+    std::vector<std::string> notes;
+    std::string refusal;
+    const bool ok = loadConfigDocument(json, s, notes, refusal);
+    check(!ok, what + ": refused");
+    if (ok) return false;
+    checkContains(refusal, must_contain, what + ": message");
+    check(serializeConfig(s) == before && s.tx_enabled, what + ": nothing applied");
+    return true;
+}
+
+// =========================================================================
+// Tests
+// =========================================================================
+
+void testRoundTripNoPlans() {
+    std::printf("\n=== round trip, two carriers, no plans ===\n");
+    auto a = twoCarriersNoPlans();
+    const std::string json = serializeConfig(*a);
+    check(contains(json, "\"version\":4"), "writes version 4");
+
+    AppState b;
+    std::vector<std::string> notes;
+    std::string refusal;
+    check(loadConfigDocument(json, b, notes, refusal), "loads: " + refusal);
+    std::string why;
+    check(eqCarriers(*a, b, why), "every carrier field equal (" + why + ")");
+    check(eqModem(a->modem, b.modem), "modem fields equal");
+    check(!b.plan1.has_value() && !b.carrier2.plan.has_value(), "no plans appear");
+    check(b.carrier1StreamMask() == 0x1u, "carrier 1 carries the enabled stream carrier 2 does not claim");
+    check(sameDocument(*a, b), "re-serialized document is identical");
+    check(notes.empty(), "no notes for a file this build wrote");
+    for (const auto& n : notes) std::printf("    note: %s\n", n.c_str());
+}
+
+void testRoundTripPlans() {
+    std::printf("\n=== round trip, two carriers, with plans ===\n");
+    auto a = twoCarriersWithPlans();
+    check(a->plan1.has_value() && a->carrier2.plan.has_value(), "test state has two plans");
+    const std::string json = serializeConfig(*a);
+    check(contains(json, "\"plan\""), "the plan is written");
+    {
+        const JsonValue root = JsonReader::parse(json);
+        const JsonValue& c0 = root.at("carriers").arr.at(0);
+        check(c0.has("plan") && !c0.has("fft_size") && !c0.has("center_hz") && !c0.has("sample_rate"),
+              "a planned carrier writes the plan, not the numerology it derives");
+    }
+
+    AppState b;
+    std::vector<std::string> notes;
+    std::string refusal;
+    check(loadConfigDocument(json, b, notes, refusal), "loads: " + refusal);
+    std::string why;
+    check(eqCarriers(*a, b, why), "every carrier field equal (" + why + ")");
+    check(b.carrier2.ofdm.explicit_runs.size() == a->carrier2.ofdm.explicit_runs.size() &&
+          !b.ofdm.explicit_runs.empty(), "run lists were derived at load");
+    check(b.plan1->segments.size() == 1 && b.carrier2.plan->center_hz.value_or(0) == 13000.0,
+          "optional center kept for carrier 2, unset for carrier 1");
+    check(!b.plan1->center_hz.has_value(), "carrier 1 center stays unset");
+    check(sameDocument(*a, b), "re-serialized document is identical");
+    for (const auto& n : notes) { check(false, "unexpected note: " + n); }
+
+    // One carrier with a plan, a keep-out, two segments, and an I/Q route.
+    AppState c;
+    CarrierSpec s = makeSpec(-9000, -1000, 93.75, 0.001, CarrierRoute::IQPair);
+    s.segments.push_back({2000, 3900});
+    s.segments.push_back({4600, 9000});
+    s.keep_out.push_back({4000, 4500});
+    s.cfo_acquisition_range_hz = 300.0;
+    setPlan1(c, s);
+    const std::string j2 = serializeConfig(c);
+    AppState d;
+    check(loadConfigDocument(j2, d, notes, refusal), "I/Q plan with keep-out loads: " + refusal);
+    check(eqCarriers(c, d, why), "I/Q plan round trip (" + why + ")");
+    check(d.plan1.has_value() && d.plan1->route == CarrierRoute::IQPair &&
+          d.plan1->keep_out.size() == 1 && d.plan1->segments.size() == 3,
+          "route, keep-out and segments kept");
+    check(!d.carrier2.enabled, "one carrier in the file leaves carrier 2 off");
+}
+
+void testKeyWalk() {
+    std::printf("\n=== a saved file holds no key that is not read back ===\n");
+    for (int variant = 0; variant < 2; ++variant) {
+        auto a = variant == 0 ? twoCarriersNoPlans() : twoCarriersWithPlans();
+        a->presets[7].setName("MyCustom");
+        a->presets[7].valid = true;
+        a->presets[7].ofdm.fft_size = 512;
+        a->stream_configs[3].enabled = true;
+        const std::string json = serializeConfig(*a);
+        bool parsed = false;
+        std::string err;
+        const JsonValue root = JsonReader::parse(json, &parsed, &err);
+        check(parsed, "own output parses: " + err);
+        AppState b;
+        std::vector<std::string> notes;
+        std::string refusal;
+        check(loadConfigDocument(json, b, notes, refusal), "loads: " + refusal);
+        size_t unread = 0;
+        for (const auto& n : notes)
+            if (contains(n, "ignored a key")) { ++unread; std::printf("    %s\n", n.c_str()); }
+        check(unread == 0, variant == 0 ? "no unread key (guard-based)" : "no unread key (planned)");
+        check(root.obj.size() > 8, "the document has its sections");
+    }
+    // The walk does catch an unread key.
+    AppState s;
+    std::vector<std::string> notes;
+    std::string refusal;
+    check(loadConfigDocument(v4("{\"florp\":1}"), s, notes, refusal), "unknown key loads");
+    bool found = false;
+    for (const auto& n : notes) found = found || contains(n, "carriers[0].florp");
+    check(found, "an unknown key is listed with its path");
+}
+
+void testOldVersions() {
+    std::printf("\n=== version 3 and version 2 fixtures ===\n");
+    // A version-3 file as the previous build wrote it, values chosen away from
+    // the defaults. The previous loader assigned exactly these values.
+    const std::string v3 = R"({"version":3,"active_preset":3,"tx_enabled":true,"tx_gain_db":-6.5,
+"ofdm":{"fft_size":512,"modulation":"QAM64","cyclic_prefix":"1/16","pilot_spacing":6,
+ "pilot_boost":4.5,"dc_null":false,"sample_rate":48000,"guard_left":176,"guard_right":176,
+ "cp_window_pct":10,"papr_reserve":0.125},
+"frame":{"fec_rate":"3/4","preamble_interval":40},
+"modem":{"sample_rate":48000,"center_freq":12500,"signal_bw":15000,"lpf_taps":129,"tx_lpf_taps":129,
+ "enable_rs_outer":false,"enable_afc":true,"enable_rx_squelch":true,"enable_dc_blocker":false,
+ "enable_iq_balance":true,"dc_blocker_cutoff_hz":7.5,"rx_gain_db":3.5,"agc_target_rms":0.3,
+ "agc_attack_ms":4,"agc_release_ms":60,"agc_max_gain":50,"agc_max_step_db":0.75,
+ "agc_block_size":128,"squelch_open_db":-45,"squelch_close_db":-50,"enable_resampler":false,
+ "ofdm_sample_rate":0,"tx_sample_rate":0,"rx_sample_rate":0},
+"hier":{"enabled":false,"mode":0,"alpha":2.5,"hp_bits":2,"lp_bits":2},
+"link_budget":{"tx_power_w":5,"tx_gain_db":3,"rx_gain_db":2,"cable_loss_db":1.5,"freq_mhz":146,
+ "tx_height_m":20,"rx_height_m":3,"terrain_idx":1,"nf_db":6,"margin_db":4},
+"alarms":{"snr_low_db":9,"ber_high":0.0001,"evm_high_pct":25,"level_low_db":-50,"level_high_db":-6,
+ "agc_ripple_db":5,"alarm_sync_loss":false,"alarm_audio_clip":true,"alarm_agc_pump":false},
+"streams":[{"enabled":true,"name":"Voice","bitrate_bps":24000,"weight":2,"channels":1,"frame_ms":20,
+ "sample_rate":48000,"source":"file","tone_freq_hz":800,"tone_amplitude":0.25,"file_path":"a.wav",
+ "input_device":2,"input_device_name":"Mic","opus_dred_frames":4,"app":1,"mid_side_split":0.5}],
+"presets":[{"name":"Mine","valid":true,"fft_size":1024,"modulation":"QAM16","cyclic_prefix":"1/8",
+ "pilot_spacing":8,"pilot_boost":3,"dc_null":true,"sample_rate":48000,"guard_left":0,
+ "guard_right":0,"cp_window_pct":0,"papr_reserve":0,"fec_rate":"1/2","preamble_interval":50,
+ "center_freq":12000,"signal_bw":16000}]})";
+
+    AppState s;
+    // Start from a two-carrier, planned state: a version-3 file replaces it
+    // with one guard-based carrier.
+    auto pre = twoCarriersWithPlans();
+    detail::copyConfigFields(s, *pre);
+    std::vector<std::string> notes;
+    std::string refusal;
+    check(loadConfigDocument(v3, s, notes, refusal), "v3 loads: " + refusal);
+    check(s.ofdm.fft_size == 512 && s.ofdm.modulation == Modulation::QAM64 &&
+          s.ofdm.cyclic_prefix == CyclicPrefix::CP_1_16 && s.ofdm.pilot_spacing == 6 &&
+          s.ofdm.pilot_boost_db == 4.5f && !s.ofdm.dc_null && s.ofdm.sample_rate == 48000 &&
+          s.ofdm.guard_left == 176 && s.ofdm.guard_right == 176 &&
+          s.ofdm.cp_window_taper_pct == 10.f && s.ofdm.papr_reserve_fraction == 0.125f,
+          "v3 ofdm fields");
+    check(s.ofdm.explicit_runs.empty() && s.ofdm.cp_samples == 0, "v3 carrier has no run list or CP length");
+    check(s.frame.fec_rate == FECRate::Rate_3_4 && s.frame.preamble_interval == 40, "v3 frame fields");
+    check(s.modem.center_freq == 12500.f && s.modem.signal_bw == 15000.f &&
+          s.modem.lpf_taps == 129 && s.modem.tx_lpf_taps == 129 && !s.modem.enable_rs_outer &&
+          s.modem.enable_afc && s.modem.enable_rx_squelch && !s.modem.enable_dc_blocker &&
+          s.modem.enable_iq_balance && s.modem.dc_blocker_cutoff_hz == 7.5f &&
+          s.modem.rx_gain_db == 3.5f && s.modem.agc.target_rms == 0.3f &&
+          s.modem.agc.attack_ms == 4.f && s.modem.agc.release_ms == 60.f &&
+          s.modem.agc.max_gain == 50.f && s.modem.agc.max_step_db == 0.75f &&
+          s.modem.agc.block_size == 128 && s.modem.squelch.open_threshold_db == -45.f &&
+          s.modem.squelch.close_threshold_db == -50.f, "v3 modem fields");
+    check(s.active_preset_slot == 3 && s.tx_gain_db == -6.5f, "v3 active preset and gain");
+    check(!s.tx_enabled, "v3 file asking for transmit on does not key the transmitter");
+    check(s.hier.alpha == 2.5f && s.link_budget.freq_mhz == 146.f && s.link_budget.terrain_idx == 1 &&
+          s.alarm_thresh.snr_low_db == 9.f && !s.alarm_thresh.alarm_sync_loss, "v3 hier, link budget, alarms");
+    check(s.stream_configs[0].enabled && std::string(s.stream_configs[0].name) == "Voice" &&
+          s.stream_configs[0].source == StreamAudioSource::File &&
+          s.stream_configs[0].weight == 2.f && s.stream_configs[0].input_device == 2 &&
+          std::string(s.stream_configs[0].file_path) == "a.wav" &&
+          s.stream_configs[0].mid_side_split == 0.5f, "v3 stream 0");
+    check(s.presets[0].valid && std::string(s.presets[0].name) == "Mine" &&
+          s.presets[0].ofdm.fft_size == 1024 && s.presets[0].ofdm.modulation == Modulation::QAM16 &&
+          s.presets[0].modem.center_freq == 12000.f && s.presets[0].modem.signal_bw == 16000.f,
+          "v3 preset slot 0");
+    check(!s.plan1.has_value() && !s.carrier2.enabled, "v3 lands in carrier 1 with no plan, carrier 2 off");
+    bool tx_note = false;
+    for (const auto& n : notes) tx_note = tx_note || contains(n, "transmit");
+    check(tx_note, "the transmit request is reported in the notes");
+
+    // Version 2: filter tap translation, no version key.
+    AppState t;
+    check(loadConfigDocument(R"({"version":2,"modem":{"lpf_taps":129,"tx_lpf_taps":0}})", t, notes, refusal),
+          "v2 loads");
+    check(t.modem.lpf_taps == 0 && t.modem.tx_lpf_taps == 1, "v2 129/0 -> auto/1");
+    AppState u;
+    check(loadConfigDocument(R"({"modem":{"lpf_taps":65}})", u, notes, refusal) && u.modem.lpf_taps == 65,
+          "no version key reads as version 2");
+
+    // The writer's version-3-era output (a v3 document with its own
+    // tx_enabled key) loads; the repaired-range path still repairs.
+    AppState r;
+    check(loadConfigDocument(R"({"version":3,"ofdm":{"fft_size":300}})", r, notes, refusal) &&
+          r.ofdm.fft_size == 256, "an out-of-range value is repaired, not refused");
+    bool range_note = false;
+    for (const auto& n : notes) range_note = range_note || contains(n, "fft_size");
+    check(range_note, "the repair is listed");
+}
+
+void testPlanRefusal() {
+    std::printf("\n=== plans that derivePlan refuses, and carrier checks ===\n");
+    // Above Nyquist at 48 kHz.
+    const CarrierSpec bad = makeSpec(30000, 40000, 46.875, 0.0025);
+    const CarrierPlan p = derivePlan(48000, bad);
+    check(!p.ok && !p.refusal.empty(), "setup: derivePlan refuses the plan");
+    const std::string plan_json =
+        "\"plan\":{\"segments\":[{\"low_hz\":30000,\"high_hz\":40000}],\"subcarrier_spacing_hz\":46.875,"
+        "\"cp_duration_s\":0.0025}";
+    // The carrier also carries numerology that would build: it must not be
+    // used as a substitute.
+    const std::string doc = v4("{" + plan_json + "}");
+    refused(doc, p.refusal, "refused plan carries derivePlan's sentence");
+    refused(doc, "Carrier 1", "refused plan names the carrier");
+    AppState s;
+    std::vector<std::string> notes;
+    std::string refusal;
+    const std::string two = v4(
+        "{\"fft_size\":256,\"center_hz\":6000,\"signal_bw\":4000},"
+        "{" + plan_json + ",\"streams\":[1]}");
+    check(!loadConfigDocument(two, s, notes, refusal), "second carrier with a refused plan fails the load");
+    checkContains(refusal, "Carrier 2", "names carrier 2");
+    checkContains(refusal, p.refusal, "carries the sentence");
+    check(!s.carrier2.enabled, "state untouched");
+
+    // A plan beside its own derived numerology: refused, not merged.
+    refused(v4("{\"fft_size\":256,\"plan\":{\"segments\":[{\"low_hz\":500,\"high_hz\":6500}],"
+               "\"subcarrier_spacing_hz\":46.875,\"cp_duration_s\":0.0025}}"),
+            "fft_size", "plan beside fft_size");
+    // A plan with a missing required key.
+    refused(v4("{\"plan\":{\"segments\":[{\"low_hz\":500,\"high_hz\":6500}],\"cp_duration_s\":0.0025}}"),
+            "subcarrier_spacing_hz: missing", "plan missing spacing");
+
+    // Overlapping carriers: validateCarriers' sentence.
+    auto a = twoCarriersWithPlans();
+    CarrierSpec s2 = makeSpec(3000, 9000, 46.875, 0.0025);
+    setPlan2(*a, s2);
+    const std::string overlap_msg = carriersProblem(*a);
+    check(!overlap_msg.empty() && contains(overlap_msg, "overlap"), "setup: validateCarriers reports an overlap");
+    // The writer refuses to write it...
+    std::string err;
+    check(!saveSessionState(*a, kTmp, err), "saving overlapping carriers is refused");
+    checkContains(err, "overlap", "save message");
+    std::remove(kTmp);
+    // ...and a hand-made file with it is refused on load. Build the document
+    // from a valid pair and move carrier 2.
+    auto ok2 = twoCarriersWithPlans();
+    std::string doc2 = serializeConfig(*ok2);
+    const std::string from = "\"low_hz\":10000,\"high_hz\":16000";
+    const size_t at = doc2.find(from);
+    check(at != std::string::npos, "setup: carrier 2 segment in the document");
+    if (at != std::string::npos) {
+        doc2.replace(at, from.size(), "\"low_hz\":3000,\"high_hz\":9000");
+        refused(doc2, "overlap", "overlapping carriers in a file");
+    }
+    // Overlap of two guard-based carriers.
+    refused(v4("{\"center_hz\":12000,\"signal_bw\":6000,\"fft_size\":256},"
+               "{\"center_hz\":13000,\"signal_bw\":6000,\"fft_size\":256}"),
+            "overlap", "two guard-based carriers at one place");
+    // Carrier count.
+    refused(v4(""), "0 entries", "no carriers");
+    refused(v4("{},{},{}"), "3 entries", "three carriers");
+    refused(v4("5"), "carrier 1", "a carrier that is not an object");
+    refused(v4("{},{\"streams\":[9]}"), "streams[0]", "a stream that does not exist");
+    // Device rate.
+    refused("{\"version\":4,\"device\":{\"sample_rate\":0},\"carriers\":[{}]}", "device sample_rate", "device rate 0");
+    refused("{\"version\":4,\"device\":{\"sample_rate\":48000}}", "carriers: missing", "no carriers key");
+}
+
+void testPersistence() {
+    std::printf("\n=== session persistence ===\n");
+    std::remove(kTmp);
+    std::string err;
+    // tx_enabled is never written.
+    {
+        AppState a;
+        a.tx_enabled = true;
+        a.tx_gain_db = -3.f;
+        check(saveSessionState(a, kTmp, err), "saves: " + err);
+        const std::string text = readFile(kTmp);
+        check(!contains(text, "tx_enabled"), "the file has no tx_enabled key, so 'on' is never written");
+        AppState b;
+        b.tx_enabled = true;                  // on before the load
+        const LoadResult r = loadSessionState(b, kTmp);
+        check(r.status == LoadResult::Status::Loaded && r.ok(), "loads: " + r.message);
+        check(!b.tx_enabled, "transmit is off after a load");
+        check(b.tx_gain_db == -3.f, "the rest is restored");
+        std::remove(kTmp);
+    }
+    // A hand-edited file that asks for transmit on.
+    {
+        std::string doc = serializeConfig(AppState{});
+        doc.insert(doc.size() - 1, ",\"tx_enabled\":true");
+        writeFile(kTmp, doc);
+        AppState b;
+        b.tx_enabled = true;
+        const LoadResult r = loadSessionState(b, kTmp);
+        check(r.ok() && r.status == LoadResult::Status::Loaded, "hand-edited file loads: " + r.message);
+        check(!b.tx_enabled, "a file that says tx_enabled true does not key the transmitter");
+        bool noted = false;
+        for (const auto& n : r.notes) noted = noted || contains(n, "transmit");
+        check(noted, "and the note says so");
+        // Same through the older entry points.
+        AppState c;
+        c.tx_enabled = true;
+        check(loadConfigFromFile(kTmp, c) && !c.tx_enabled, "loadConfigFromFile never keys either");
+        AppState d;
+        check(deserializeConfig(doc, d) && !d.tx_enabled, "deserializeConfig never keys either");
+        std::remove(kTmp);
+    }
+    // Missing file: not an error, nothing changed.
+    {
+        AppState b;
+        b.tx_gain_db = -9.f;
+        const LoadResult r = loadSessionState(b, "config_v4_test_no_such_file.json");
+        check(r.status == LoadResult::Status::NoFile && r.ok() && r.message.empty(), "a missing file is NoFile, no message");
+        check(b.tx_gain_db == -9.f, "and nothing is changed");
+    }
+    // Unreadable: a directory.
+    {
+        AppState b;
+        b.tx_gain_db = -9.f;
+        const LoadResult r = loadSessionState(b, ".");
+        check(r.status == LoadResult::Status::Refused && !r.message.empty(), "a directory is refused with a message");
+        check(b.tx_gain_db == -9.f, "and nothing is changed");
+    }
+    // Invalid file: refused, state untouched, message names the problem.
+    {
+        writeFile(kTmp, "{\"version\":4,\"tx_gain_db\":\"loud\",\"device\":{\"sample_rate\":48000},\"carriers\":[{}]}");
+        AppState b;
+        b.tx_gain_db = -9.f;
+        b.tx_enabled = true;
+        const LoadResult r = loadSessionState(b, kTmp);
+        check(r.status == LoadResult::Status::Refused && !r.ok(), "a wrong-typed field is refused");
+        checkContains(r.message, "tx_gain_db", "the message names the field");
+        check(b.tx_gain_db == -9.f && b.tx_enabled, "state is untouched, including the flag");
+        std::remove(kTmp);
+    }
+    // Save then load a full state through the file.
+    {
+        auto a = twoCarriersWithPlans();
+        check(saveSessionState(*a, kTmp, err), "two-carrier state saves: " + err);
+        AppState b;
+        const LoadResult r = loadSessionState(b, kTmp);
+        std::string why;
+        check(r.ok() && eqCarriers(*a, b, why), "and loads back through the file (" + why + r.message + ")");
+        // The earlier file is kept until the new one is in place: save again.
+        check(saveSessionState(*a, kTmp, err), "saving over an existing file works");
+        std::remove(kTmp);
+        std::remove((std::string(kTmp) + ".bak").c_str());
+    }
+    // States a file cannot hold.
+    {
+        auto a = twoCarriersNoPlans();
+        a->ofdm.explicit_runs.push_back(CarrierRun{0, 10, 5, 0, 0});
+        check(!saveSessionState(*a, kTmp, err), "explicit runs without a plan are not saved");
+        checkContains(err, "no plan", "message");
+        auto b = twoCarriersWithPlans();
+        b->ofdm.fft_size = 128;
+        check(!saveSessionState(*b, kTmp, err), "numerology that no longer matches its plan is not saved");
+        checkContains(err, "matches its plan", "message");
+        auto c = twoCarriersNoPlans();
+        c->carrier2.stream_mask = 0x100;
+        check(!saveSessionState(*c, kTmp, err), "a stream that does not exist is not saved");
+        std::ifstream probe(kTmp);
+        check(!probe.good(), "and nothing was written");
+    }
+    // applyPreset clears the plan.
+    {
+        auto a = twoCarriersWithPlans();
+        a->applyPreset(2);
+        check(!a->plan1.has_value(), "applyPreset clears carrier 1's plan");
+    }
+}
+
+void testStrictParser() {
+    std::printf("\n=== strict parser: cut-off, trailing text, duplicates, types ===\n");
+    // Truncation at every 53rd byte of a full document: every prefix is refused.
+    {
+        auto a = twoCarriersWithPlans();
+        const std::string full = serializeConfig(*a);
+        int refused_n = 0, total = 0;
+        for (size_t cut = 1; cut < full.size(); cut += 53) {
+            ++total;
+            AppState s;
+            std::vector<std::string> notes;
+            std::string refusal;
+            const bool ok = loadConfigDocument(full.substr(0, cut), s, notes, refusal);
+            if (!ok && (contains(refusal, "line") || contains(refusal, "empty"))) ++refused_n;
+            else std::printf("    cut at %zu: ok=%d message=%s\n", cut, ok ? 1 : 0, refusal.c_str());
+        }
+        check(refused_n == total, "every truncated prefix is refused with a position (" +
+              std::to_string(refused_n) + "/" + std::to_string(total) + ")");
+        const std::string half = full.substr(0, full.size() / 2);
+        refused(half, "cut off", "a file cut off half way says so");
+        refused(full.substr(0, full.size() - 1), "cut off", "a file missing its last brace");
+        refused("{\"version\":4,\"carriers\":[{\"fft_size\":2", "cut off", "cut inside a number");
+        refused("{\"version\":4,\"x\":\"abc", "not closed", "cut inside a string");
+        refused("{\"version\":4,\"x\":tru", "line 1", "cut inside a literal");
+    }
+    // Trailing text.
+    {
+        const std::string full = serializeConfig(AppState{});
+        refused(full + "xx", "after the end", "trailing garbage");
+        refused(full + "}", "after the end", "an extra closing brace");
+        refused(full + "\n{}", "after the end", "a second document");
+        AppState s;
+        std::vector<std::string> n;
+        std::string r;
+        check(loadConfigDocument(full + "\r\n  \n", s, n, r), "trailing whitespace is fine");
+        check(loadConfigDocument("\xEF\xBB\xBF" + full, s, n, r), "a UTF-8 byte-order mark is fine");
+    }
+    // Duplicate keys.
+    {
+        refused("{\"version\":4,\"version\":4}", "duplicate key \"version\"", "duplicate top-level key");
+        refused(v4("{\"fft_size\":256,\"fft_size\":512}"), "duplicate key \"fft_size\"", "duplicate key in a carrier");
+        refused("{\"version\":4,\n \"device\":{\"sample_rate\":48000,\n \"sample_rate\":96000},\"carriers\":[{}]}",
+                "line 3", "the duplicate's line is named");
+    }
+    // Wrong types.
+    {
+        refused(v4("{\"fft_size\":\"256\"}"), "carrier 1 fft_size", "a string where a number goes");
+        refused(v4("{\"modulation\":5}"), "carrier 1 modulation: not a string", "a number where a string goes");
+        refused(v4("{\"modulation\":\"QAM3\"}"), "carrier 1 modulation: unknown value 'QAM3'", "an unknown enum word");
+        refused(v4("{\"dc_null\":1}"), "carrier 1 dc_null: not a boolean", "a number where a boolean goes");
+        refused(v4("{\"fec_rate\":null}"), "carrier 1 fec_rate: not a string", "null where a string goes");
+        refused(v4("{}", "\"streams\":[{\"enabled\":\"yes\"}]"), "stream 0 enabled: not a boolean", "stream field type");
+        refused(v4("{}", "\"streams\":5"), "streams: not an array", "streams not an array");
+        refused(v4("{}", "\"streams\":[1]"), "stream 0: not an object", "a stream that is not an object");
+        refused(v4("{}", "\"presets\":[{\"valid\":true,\"fft_size\":[]}]"), "preset 0 fft_size", "preset field type");
+        refused(v4("{}", "\"hier\":5"), "hier: not an object", "a section that is not an object");
+        refused(v4("{}", "\"alarms\":{\"ber_high\":false}"), "alarms.ber_high", "alarm field type");
+        refused(v4("{}", "\"link_budget\":[1]"), "link_budget: not an object", "link budget shape");
+        refused("{\"version\":\"4\"}", "version", "version as a string");
+        refused("{\"version\":4.5}", "version", "version not whole");
+        refused("{\"version\":99}", "not supported", "version 99");
+        refused("{\"version\":1}", "not supported", "version 1");
+        refused("[1,2]", "top level", "a top level that is not an object");
+        refused("{\"version\":3,\"ofdm\":7}", "ofdm: not an object", "v3 section type");
+        refused("{\"version\":3,\"modem\":{\"center_freq\":\"low\"}}", "center_freq", "v3 field type");
+        refused("{\"version\":3,\"tx_enabled\":\"yes\"}", "tx_enabled", "tx_enabled of the wrong type");
+        refused(v4("{\"plan\":5}"), "plan: not an object", "plan of the wrong type");
+        refused(v4("{\"plan\":{\"segments\":3,\"subcarrier_spacing_hz\":46.875,\"cp_duration_s\":0.0025}}"),
+                "segments: not an array", "segments of the wrong type");
+        refused(v4("{\"plan\":{\"segments\":[{\"low_hz\":500}],\"subcarrier_spacing_hz\":46.875,"
+                   "\"cp_duration_s\":0.0025}}"), "high_hz: missing", "a segment without an end");
+        refused(v4("{\"plan\":{\"segments\":[{\"low_hz\":500,\"high_hz\":6500}],\"subcarrier_spacing_hz\":46.875,"
+                   "\"cp_duration_s\":0.0025,\"route\":\"radio\"}}"), "route: unknown value 'radio'", "unknown route");
+    }
+    // Malformed tokens.
+    {
+        refused("{\"version\":01}", "leading zero", "a leading zero");
+        refused("{\"version\":4,\"x\":1.}", "decimal point", "a number ending in a point");
+        refused("{\"version\":4,\"x\":+1}", "expected a value", "a plus sign");
+        refused("{\"version\":4,\"x\":NaN}", "expected a value", "NaN");
+        refused("{\"version\":4,\"x\":1e999}", "out of range", "a number too large");
+        refused("{\"version\":4,\"x\":1e}", "exponent", "an empty exponent");
+        refused("{\"version\":4,}", "quoted key", "a trailing comma in an object");
+        refused("{\"version\":4,\"x\":[1,]}", "expected a value", "a trailing comma in an array");
+        refused("{\"version\":4 \"x\":1}", "',' or '}'", "a missing comma");
+        refused("{\"version\":4,\"x\" 1}", "':'", "a missing colon");
+        refused("{version:4}", "quoted key", "an unquoted key");
+        refused("{\"version\":4,\"x\":\"a\\qb\"}", "unknown escape", "a bad escape");
+        refused("{\"version\":4,\"x\":\"\\u12g4\"}", "four hex digits", "a bad unicode escape");
+        refused("", "empty", "an empty file");
+        refused("  \n ", "empty", "a blank file");
+        refused("this is not json", "line 1, column 1", "text");
+        refused(std::string(100, '[') + std::string(100, ']'), "nests deeper", "deep nesting");
+    }
+    // Strings with escapes survive a round trip.
+    {
+        AppState a;
+        std::strncpy(a.stream_configs[1].file_path, "C:\\a b\\\"q\"\t\x01.wav",
+                     sizeof(a.stream_configs[1].file_path) - 1);
+        const std::string json = serializeConfig(a);
+        AppState b;
+        std::vector<std::string> notes;
+        std::string refusal;
+        check(loadConfigDocument(json, b, notes, refusal), "escapes load: " + refusal);
+        check(std::strcmp(a.stream_configs[1].file_path, b.stream_configs[1].file_path) == 0,
+              "a path with quotes, backslashes, a tab and a control byte round-trips");
+        bool parsed = true;
+        std::string err;
+        const JsonValue v = JsonReader::parse("{\"a\":\"\\u00e9\\ud83d\\ude00\\/\"}", &parsed, &err);
+        check(parsed && v.at("a").s == "\xC3\xA9\xF0\x9F\x98\x80/", "\\u escapes and surrogate pairs decode to UTF-8");
+    }
+}
+
+void testGuardReaders() {
+    std::printf("\n=== passband repair uses the occupied edges ===\n");
+    // A one-sided run list, 256-point FFT at 48 kHz (187.5 Hz spacing), carriers
+    // 10..49: edges 1781.25 to 9281.25 Hz around the center. With the center at
+    // 20000 Hz the top edge is past Nyquist; the band is recentered so its
+    // midpoint (5531.25 Hz) is at the middle of the passband (12000 Hz).
+    OFDMParams o;
+    o.fft_size = 256;
+    o.sample_rate = 48000;
+    o.explicit_runs.push_back(CarrierRun{0, 40, 10, 0, 0});
+    FrameParams f;
+    ModemConfig m;
+    m.sample_rate = 48000;
+    m.center_freq = 20000.f;
+    m.signal_bw = 0.f;
+    std::vector<std::string> errs;
+    validateParams(o, f, m, "", errs);
+    check(std::fabs(m.center_freq - (12000.f - 5531.25f)) < 1.f,
+          "recentered on the band midpoint, not on center_freq (" + std::to_string(m.center_freq) + ")");
+    check(!errs.empty(), "and the repair is reported");
+    // Fits as given: untouched.
+    ModemConfig m2;
+    m2.sample_rate = 48000;
+    m2.center_freq = 6000.f;
+    std::vector<std::string> errs2;
+    validateParams(o, f, m2, "", errs2);
+    check(m2.center_freq == 6000.f, "a band that fits keeps its center");
+    // Guard-derived, symmetric: the old rule (a band wider than the passband
+    // around the center is recentered) still holds.
+    OFDMParams g;
+    g.fft_size = 256;
+    g.sample_rate = 48000;
+    ModemConfig m3;
+    m3.sample_rate = 48000;
+    m3.center_freq = 6000.f;
+    m3.signal_bw = 6000.f;
+    g.target_bw_hz = 6000.f;
+    std::vector<std::string> errs3;
+    validateParams(g, f, m3, "", errs3);
+    check(m3.center_freq == 6000.f, "a symmetric band that fits is left alone");
+}
+
+} // namespace
+
+int main() {
+    std::printf("=== Configuration version 4, strict parser, session persistence ===\n");
+    testRoundTripNoPlans();
+    testRoundTripPlans();
+    testKeyWalk();
+    testOldVersions();
+    testPlanRefusal();
+    testPersistence();
+    testStrictParser();
+    testGuardReaders();
+    std::printf("\n--- config_v4_test: %d passed, %d failed ---\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

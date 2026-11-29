@@ -14,6 +14,7 @@
 #pragma once
 
 #include "types.hpp"
+#include "band_plan.hpp"
 #include "soundcard_modem.hpp"
 #include "multi_stream.hpp"
 #include "hierarchical_mod.hpp"
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <cstring>
 #include <cmath>
+#include <optional>
 
 namespace gw {
 
@@ -177,6 +179,46 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         setPresetBandwidth(p, 16000.f);
     }
 }
+
+// =========================================================================
+// Carriers
+// =========================================================================
+
+/** Second carrier of a two-carrier configuration.
+ *
+ *  Carrier 1 is not a CarrierState: it stays in AppState::ofdm,
+ *  AppState::frame and AppState::modem.center_freq (with AppState::plan1
+ *  when its numerology came from a band plan), so every existing reader keeps
+ *  working. A CarrierState carries the same things for carrier 2, with the
+ *  same meaning of each field:
+ *    - ofdm: the numerology. ofdm.sample_rate is the carrier's OFDM rate (for a
+ *      planned carrier, the device rate over the plan's decimation);
+ *      ofdm.modulation is the constellation of the transmit mode.
+ *    - frame: fec_rate (the code rate of the transmit mode) and
+ *      preamble_interval. The link mode index is
+ *      linkModeIndex(ofdm.modulation, frame.fec_rate) (link_frame.hpp), -1
+ *      when the mode table has none; consumers refuse that loudly.
+ *    - center_hz: tuned center at the device (RealIF) or 0 (IQPair).
+ *    - plan: when set, ofdm (fft_size, cp_samples, sample_rate, explicit_runs,
+ *      pilot_spacing, pilot_boost_db, dc_null, guards 0) and center_hz were
+ *      derived from it by derivePlan() at the device rate, and the plan is
+ *      what gets saved. Unset = guard-based numerology, saved field by field.
+ *
+ *  Streams: stream_mask selects, by bit (bit i = AppState::stream_configs[i]),
+ *  the streams that ride this carrier. Carrier 1 carries every enabled stream
+ *  not named here (AppState::carrier1StreamMask()), so a stream is on exactly
+ *  one carrier.
+ *
+ *  Not persisted when disabled: a carrier-2 entry exists in a saved file only
+ *  while enabled is true. */
+struct CarrierState {
+    bool        enabled   = false;
+    OFDMParams  ofdm;
+    FrameParams frame;
+    double      center_hz = 12000.0;
+    uint32_t    stream_mask = 0;
+    std::optional<CarrierSpec> plan;
+};
 
 // =========================================================================
 // Alarm System
@@ -580,6 +622,15 @@ struct AppState {
     FrameParams frame;
     ModemConfig modem;
 
+    // ---- Carriers ----
+    // Carrier 1 is ofdm / frame / modem.center_freq above. When its numerology
+    // was derived from a band plan, plan1 holds the plan (the saved form) and
+    // ofdm, modem.center_freq hold what derivePlan() made of it at
+    // modem.sample_rate. applyPreset() clears plan1: a preset is guard-based.
+    std::optional<CarrierSpec> plan1;
+    /// Optional second carrier (CarrierState::enabled). See CarrierState.
+    CarrierState carrier2;
+
     // ---- Presets ----
     std::array<PresetConfig, NUM_PRESETS> presets;
     int  active_preset_slot = -1;  ///< -1 = custom (not from preset)
@@ -658,6 +709,7 @@ struct AppState {
         ofdm               = presets[slot].ofdm;
         frame              = presets[slot].frame;
         modem              = presets[slot].modem;
+        plan1.reset();
         active_preset_slot = slot;
         preset_modified    = false;
         spectrum.initFreqs(static_cast<float>(ofdm.sample_rate));
@@ -677,6 +729,18 @@ struct AppState {
         if (src < 0 || src >= static_cast<int>(NUM_PRESETS)) return;
         if (dst < 0 || dst >= static_cast<int>(NUM_PRESETS)) return;
         presets[dst] = presets[src];
+    }
+
+    // ---- Carrier helpers ----
+
+    /** Streams riding carrier 1: every enabled stream that carrier 2 does not
+     *  claim (bit i = stream_configs[i]). */
+    uint32_t carrier1StreamMask() const {
+        uint32_t m = 0;
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if (stream_configs[i].enabled) m |= (1u << i);
+        if (carrier2.enabled) m &= ~carrier2.stream_mask;
+        return m;
     }
 
     // ---- Alarm operations ----

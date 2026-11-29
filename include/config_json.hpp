@@ -15,7 +15,18 @@
  *     range-checked as it is read,
  *   - validateAppState() then clamps the live params AND every preset slot
  *     through one shared validateParams(), returning a list of the fields it
- *     had to change so the caller can tell the user.
+ *     had to change so the caller can tell the user,
+ *   - the document is parsed strictly (a file cut off mid-way, text after the
+ *     end, a duplicate key, a malformed number are refused with the position),
+ *     a field of the wrong type refuses the file, and the whole file is
+ *     applied or none of it (loadConfigDocument),
+ *   - a configuration file never keys the transmitter.
+ *
+ * Version 4 (kConfigVersion) groups the device rates ("device"), lists one or
+ * two carriers ("carriers", each with its numerology or a band "plan"), and
+ * keeps the rest of version 3. Versions 2 and 3 still load, into carrier 1.
+ * Session persistence for the application is loadSessionState() and
+ * saveSessionState() at the end of this file.
  */
 #pragma once
 
@@ -33,6 +44,11 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#include <set>
+#include <memory>
+#include <optional>
+#include <filesystem>
+#include <system_error>
 
 namespace gw {
 
@@ -62,7 +78,17 @@ public:
                 case '"':  ss_ << "\\\""; break;
                 case '\\': ss_ << "\\\\"; break;
                 case '\n': ss_ << "\\n";  break;
-                default:   ss_ << *p;
+                case '\r': ss_ << "\\r";  break;
+                case '\t': ss_ << "\\t";  break;
+                default:
+                    if (static_cast<unsigned char>(*p) < 0x20) {
+                        char esc[8];
+                        std::snprintf(esc, sizeof(esc), "\\u%04x",
+                                      static_cast<unsigned>(static_cast<unsigned char>(*p)));
+                        ss_ << esc;
+                    } else {
+                        ss_ << *p;
+                    }
             }
         }
         ss_ << '"';
@@ -79,6 +105,19 @@ public:
         if (!std::isfinite(v)) v = 0.0;
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%.8g", v);
+        // Eight digits do not always bring a float back exactly; nine do.
+        if (static_cast<float>(std::strtod(buf, nullptr)) != static_cast<float>(v))
+            std::snprintf(buf, sizeof(buf), "%.9g", v);
+        ss_ << buf;
+    }
+    /** A double, in the shortest form that reads back to the same value. */
+    void valueDouble(double v) {
+        comma();
+        if (!std::isfinite(v)) v = 0.0;   // the writer's callers check first
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.15g", v);
+        if (std::strtod(buf, nullptr) != v)
+            std::snprintf(buf, sizeof(buf), "%.17g", v);
         ss_ << buf;
     }
 
@@ -92,10 +131,11 @@ private:
 // File format version
 // =========================================================================
 
-/// Version this build writes. Version 2 files are still read: the only
-/// difference is the meaning of the converter-filter tap counts, which the
-/// reader translates (see detail::readModemFields).
-constexpr int kConfigVersion = 3;
+/// Version this build writes. Versions 2 and 3 are still read, into carrier 1
+/// with no plan (version 2 differs from 3 in the meaning of the converter-
+/// filter tap counts, which the reader translates, see
+/// detail::readModemRestFields). Version 4 adds "device" and "carriers".
+constexpr int kConfigVersion = 4;
 
 // =========================================================================
 // Reader limits
@@ -136,13 +176,16 @@ struct JsonValue {
     std::string s;
     JsonObject  obj;
     JsonArray   arr;
+    /// Set when a reader fetched this value through at(); the loader lists
+    /// the keys nobody fetched (a typo, or a key a newer build wrote).
+    mutable bool touched = false;
 
     bool has(const char* key) const {
         for (auto& kv : obj) if (kv.first == key) return true;
         return false;
     }
     const JsonValue& at(const char* key) const {
-        for (auto& kv : obj) if (kv.first == key) return kv.second;
+        for (auto& kv : obj) if (kv.first == key) { kv.second.touched = true; return kv.second; }
         static JsonValue null_val;
         return null_val;
     }
@@ -168,159 +211,297 @@ struct JsonValue {
 
 class JsonReader {
 public:
-    /** Parse a JSON document.
-     *  @param ok  Optional structural result: false when the document
-     *             exceeds json_limits::MAX_INPUT_BYTES or nests deeper than
-     *             json_limits::MAX_DEPTH. Both abort the parse; the returned
-     *             value is then incomplete and must not be trusted. */
-    static JsonValue parse(const std::string& json, bool* ok = nullptr) {
+    /** Parse a JSON document, strictly: the whole input must be exactly one
+     *  JSON value (RFC 8259 grammar; a leading UTF-8 byte-order mark is
+     *  skipped). Anything else fails, and nothing is guessed or repaired:
+     *  a document cut off mid-way, characters after the value, a duplicate
+     *  key in one object, a malformed number or string, a trailing comma.
+     *  @param ok     Optional: false when the parse failed. The returned
+     *                value is then incomplete and must not be trusted.
+     *  @param error  Optional: on failure, one sentence naming what is wrong
+     *                and where (line, column, byte offset). */
+    static JsonValue parse(const std::string& json, bool* ok = nullptr,
+                           std::string* error = nullptr) {
+        if (error) error->clear();
         if (json.size() > json_limits::MAX_INPUT_BYTES) {
             if (ok) *ok = false;
+            if (error) *error = "the document is larger than 4 MiB";
             return JsonValue{};
         }
         JsonReader r(json);
-        JsonValue v = r.parseValue(0);
+        JsonValue v = r.parseDocument();
         if (ok) *ok = !r.failed_;
+        if (error) *error = r.error_;
         return v;
     }
 
 private:
     explicit JsonReader(const std::string& json) : src_(json), pos_(0) {}
 
-    /** Abandon the parse: mark failure and jump to EOF so every enclosing
-     *  loop hits its end-of-input guard and unwinds immediately. */
-    void abandon() { failed_ = true; pos_ = src_.size(); }
+    /** Record the first failure, with the position it was found at, and jump
+     *  to EOF so every enclosing loop unwinds at once. */
+    void fail(const std::string& what) {
+        if (failed_) return;
+        failed_ = true;
+        size_t line = 1, col = 1;
+        const size_t at = std::min(pos_, src_.size());
+        for (size_t i = 0; i < at; ++i) {
+            if (src_[i] == '\n') { ++line; col = 1; } else ++col;
+        }
+        error_ = what + " at line " + std::to_string(line) + ", column " +
+                 std::to_string(col) + " (byte " + std::to_string(at) + ")";
+        pos_ = src_.size();
+    }
+
+    static std::string describe(char c) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u >= 0x20 && u < 0x7f) return std::string("'") + c + "'";
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "byte 0x%02X", u);
+        return buf;
+    }
+
+    /** Failure for "something else was expected here". At end of input the
+     *  document stops short, which is what a cut-off file looks like. */
+    void unexpected(const char* expected) {
+        if (failed_) return;
+        if (pos_ >= src_.size())
+            fail(std::string("the document ends where ") + expected +
+                 " is expected (the file is cut off)");
+        else
+            fail(std::string("expected ") + expected + " but found " +
+                 describe(src_[pos_]));
+    }
 
     void skipWS() {
-        while (pos_ < src_.size() && std::isspace(static_cast<unsigned char>(src_[pos_])))
+        while (pos_ < src_.size() &&
+               (src_[pos_] == ' ' || src_[pos_] == '\t' ||
+                src_[pos_] == '\n' || src_[pos_] == '\r'))
             ++pos_;
     }
 
-    char peek() { skipWS(); return pos_ < src_.size() ? src_[pos_] : '\0'; }
-    char next() { skipWS(); return pos_ < src_.size() ? src_[pos_++] : '\0'; }
+    /** Skip whitespace; true when the input is used up. */
+    bool atEnd() { skipWS(); return pos_ >= src_.size(); }
+
+    JsonValue parseDocument() {
+        if (src_.compare(0, 3, "\xEF\xBB\xBF") == 0) pos_ = 3;
+        if (atEnd()) { fail("the document is empty"); return JsonValue{}; }
+        JsonValue v = parseValue(0);
+        if (failed_) return v;
+        if (!atEnd()) fail("unexpected characters after the end of the document");
+        return v;
+    }
 
     JsonValue parseValue(size_t depth) {
-        if (depth > json_limits::MAX_DEPTH) { abandon(); return JsonValue{}; }
-        char c = peek();
+        if (depth > json_limits::MAX_DEPTH) {
+            fail("the document nests deeper than " +
+                 std::to_string(json_limits::MAX_DEPTH) + " levels");
+            return JsonValue{};
+        }
+        if (atEnd()) { unexpected("a value"); return JsonValue{}; }
+        const char c = src_[pos_];
         if (c == '{') return parseObject(depth);
         if (c == '[') return parseArray(depth);
         if (c == '"') return parseString();
-        if (c == 't' || c == 'f') return parseBool();
-        if (c == 'n') return parseNull();
+        if (c == 't') return parseLiteral("true", JsonValue::Bool, true);
+        if (c == 'f') return parseLiteral("false", JsonValue::Bool, false);
+        if (c == 'n') return parseLiteral("null", JsonValue::Null, false);
         return parseNumber();
+    }
+
+    /** After a member or element: consume ',' (true) or the closing
+     *  character (false); anything else fails. */
+    bool nextOrClose(char close, bool& closed) {
+        closed = false;
+        if (atEnd()) { unexpected(close == '}' ? "',' or '}'" : "',' or ']'"); return false; }
+        if (src_[pos_] == ',') { ++pos_; return true; }
+        if (src_[pos_] == close) { ++pos_; closed = true; return true; }
+        unexpected(close == '}' ? "',' or '}'" : "',' or ']'");
+        return false;
     }
 
     JsonValue parseObject(size_t depth) {
         JsonValue v; v.type = JsonValue::Object;
-        next(); // '{'
-        if (peek() == '}') { next(); return v; }
+        ++pos_; // '{'
+        if (!atEnd() && src_[pos_] == '}') { ++pos_; return v; }
+        std::set<std::string> seen;
         while (true) {
-            // Truncated input: once we run out of bytes, every helper returns
-            // '\0'/empty WITHOUT advancing pos_, so the original `while(true)`
-            // spun forever appending empty entries (a malformed-input hang /
-            // OOM DoS — surfaced by the #25 fuzz suite). Bail on EOF.
-            if (pos_ >= src_.size()) break;
-            auto key = parseString();
-            next(); // ':'
-            auto val = parseValue(depth + 1);
-            v.obj.push_back({key.s, std::move(val)});
-            if (peek() == '}') { next(); return v; }
-            if (pos_ >= src_.size()) break;   // no closing '}' before EOF
-            next(); // ','
+            if (atEnd() || src_[pos_] != '"') { unexpected("a quoted key"); return v; }
+            const size_t key_pos = pos_;
+            JsonValue key = parseString();
+            if (failed_) return v;
+            if (!seen.insert(key.s).second) {
+                pos_ = key_pos;
+                fail("duplicate key \"" + key.s + "\"");
+                return v;
+            }
+            if (atEnd() || src_[pos_] != ':') { unexpected("':' after the key"); return v; }
+            ++pos_;
+            JsonValue val = parseValue(depth + 1);
+            if (failed_) return v;
+            v.obj.push_back({std::move(key.s), std::move(val)});
+            bool closed = false;
+            if (!nextOrClose('}', closed) || closed) return v;
         }
-        return v;
     }
 
     JsonValue parseArray(size_t depth) {
         JsonValue v; v.type = JsonValue::Array;
-        next(); // '['
-        if (peek() == ']') { next(); return v; }
+        ++pos_; // '['
+        if (!atEnd() && src_[pos_] == ']') { ++pos_; return v; }
         while (true) {
-            if (pos_ >= src_.size()) break;   // truncated input: stop at EOF
-            v.arr.push_back(parseValue(depth + 1));
-            if (peek() == ']') { next(); return v; }
-            if (pos_ >= src_.size()) break;   // no closing ']' before EOF
-            next(); // ','
+            JsonValue e = parseValue(depth + 1);
+            if (failed_) return v;
+            v.arr.push_back(std::move(e));
+            bool closed = false;
+            if (!nextOrClose(']', closed) || closed) return v;
         }
-        return v;
+    }
+
+    static void appendUtf8(std::string& s, uint32_t cp) {
+        if (cp < 0x80) s += static_cast<char>(cp);
+        else if (cp < 0x800) {
+            s += static_cast<char>(0xC0 | (cp >> 6));
+            s += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            s += static_cast<char>(0xE0 | (cp >> 12));
+            s += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            s += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            s += static_cast<char>(0xF0 | (cp >> 18));
+            s += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            s += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            s += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    }
+
+    /** Four hex digits at pos_; advances past them. */
+    bool hex4(uint32_t& out) {
+        if (pos_ + 4 > src_.size()) return false;
+        uint32_t v = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            const char c = src_[pos_ + i];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
+            else return false;
+        }
+        pos_ += 4;
+        out = v;
+        return true;
     }
 
     JsonValue parseString() {
         JsonValue v; v.type = JsonValue::String;
-        next(); // opening '"'
-        while (pos_ < src_.size() && src_[pos_] != '"') {
-            if (src_[pos_] == '\\') {
-                ++pos_;
-                if (pos_ < src_.size()) {
-                    switch (src_[pos_]) {
-                        case '"':  v.s += '"';  break;
-                        case '\\': v.s += '\\'; break;
-                        case 'n':  v.s += '\n'; break;
-                        case 't':  v.s += '\t'; break;
-                        default:   v.s += src_[pos_];
-                    }
-                }
-            } else {
-                v.s += src_[pos_];
+        ++pos_; // opening '"'
+        while (true) {
+            if (pos_ >= src_.size()) {
+                fail("a string is not closed (the file is cut off)");
+                return v;
             }
+            const char c = src_[pos_];
+            if (c == '"') { ++pos_; return v; }
+            if (c != '\\') { v.s += c; ++pos_; continue; }
             ++pos_;
+            if (pos_ >= src_.size()) {
+                fail("a string ends inside an escape (the file is cut off)");
+                return v;
+            }
+            const char e = src_[pos_++];
+            switch (e) {
+                case '"':  v.s += '"';  break;
+                case '\\': v.s += '\\'; break;
+                case '/':  v.s += '/';  break;
+                case 'b':  v.s += '\b'; break;
+                case 'f':  v.s += '\f'; break;
+                case 'n':  v.s += '\n'; break;
+                case 'r':  v.s += '\r'; break;
+                case 't':  v.s += '\t'; break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!hex4(cp)) { fail("a \\u escape is not four hex digits"); return v; }
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        uint32_t lo = 0;
+                        if (pos_ + 1 < src_.size() && src_[pos_] == '\\' &&
+                            src_[pos_ + 1] == 'u') {
+                            pos_ += 2;
+                            if (!hex4(lo) || lo < 0xDC00 || lo > 0xDFFF) {
+                                fail("a \\u surrogate pair is malformed");
+                                return v;
+                            }
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        } else {
+                            fail("a \\u high surrogate has no low surrogate");
+                            return v;
+                        }
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        fail("a \\u low surrogate stands alone");
+                        return v;
+                    }
+                    appendUtf8(v.s, cp);
+                    break;
+                }
+                default:
+                    --pos_;
+                    fail(std::string("unknown escape \\") + e);
+                    return v;
+            }
         }
-        if (pos_ < src_.size()) ++pos_; // closing '"'
-        return v;
     }
 
     JsonValue parseNumber() {
         JsonValue v; v.type = JsonValue::Number;
-        skipWS();
-        size_t start = pos_;
-        if (pos_ < src_.size() && (src_[pos_] == '-' || src_[pos_] == '+')) ++pos_;
-        while (pos_ < src_.size() && (std::isdigit(static_cast<unsigned char>(src_[pos_]))
-                || src_[pos_] == '.' || src_[pos_] == 'e' || src_[pos_] == 'E'
-                || src_[pos_] == '+' || src_[pos_] == '-'))
-            ++pos_;
-        if (pos_ == start) {
-            // Not a number at all — a bare NaN/Infinity token or stray
-            // punctuation. strtod() on the raw offset WOULD accept "NaN" and
-            // "inf" (they are not JSON), so scan first and convert only the
-            // span we actually recognised. Consume one byte so the caller's
-            // loop still makes progress on garbage.
-            if (pos_ < src_.size()) ++pos_;
-            v.type = JsonValue::Null;
+        const size_t start = pos_;
+        auto digit = [&](size_t i) {
+            return i < src_.size() && src_[i] >= '0' && src_[i] <= '9';
+        };
+        size_t p = pos_;
+        if (p < src_.size() && src_[p] == '-') ++p;
+        if (!digit(p)) { pos_ = p; unexpected("a value"); return v; }
+        if (src_[p] == '0') {
+            ++p;
+            if (digit(p)) { pos_ = p; fail("a number has a leading zero"); return v; }
+        } else {
+            while (digit(p)) ++p;
+        }
+        if (p < src_.size() && src_[p] == '.') {
+            ++p;
+            if (!digit(p)) { pos_ = p; fail("a number has no digit after the decimal point"); return v; }
+            while (digit(p)) ++p;
+        }
+        if (p < src_.size() && (src_[p] == 'e' || src_[p] == 'E')) {
+            ++p;
+            if (p < src_.size() && (src_[p] == '+' || src_[p] == '-')) ++p;
+            if (!digit(p)) { pos_ = p; fail("a number has no digit in its exponent"); return v; }
+            while (digit(p)) ++p;
+        }
+        const std::string tok = src_.substr(start, p - start);
+        const double d = std::strtod(tok.c_str(), nullptr);
+        if (!std::isfinite(d)) {
+            fail("the number " + tok + " is out of range");
             return v;
         }
-        const std::string tok = src_.substr(start, pos_ - start);
-        char* endp = nullptr;
-        const double d = std::strtod(tok.c_str(), &endp);
-        if (endp == tok.c_str() || !std::isfinite(d)) {
-            // Empty conversion, or an overflow such as 1e999 → ±inf. Report
-            // it as a non-value: the field readers then leave the
-            // destination at its default instead of propagating inf/NaN
-            // into the DSP chain.
-            v.type = JsonValue::Null;
-            return v;
-        }
+        pos_ = p;
         v.n = d;
         return v;
     }
 
-    JsonValue parseBool() {
-        JsonValue v; v.type = JsonValue::Bool;
-        if (src_.compare(pos_, 4, "true") == 0)       { v.b = true;  pos_ += 4; }
-        else if (src_.compare(pos_, 5, "false") == 0) { v.b = false; pos_ += 5; }
-        else { v.type = JsonValue::Null; ++pos_; }   // garbage: make progress
-        return v;
-    }
-
-    JsonValue parseNull() {
-        JsonValue v; v.type = JsonValue::Null;
-        pos_ += 4; // "null"
-        if (pos_ > src_.size()) pos_ = src_.size();
+    JsonValue parseLiteral(const char* word, JsonValue::Type t, bool b) {
+        JsonValue v; v.type = t; v.b = b;
+        const size_t n = std::strlen(word);
+        if (src_.compare(pos_, n, word) != 0) {
+            fail(std::string("expected a value but found ") + describe(src_[pos_]));
+            return v;
+        }
+        pos_ += n;
         return v;
     }
 
     const std::string& src_;
     size_t pos_;
     bool   failed_ = false;
+    std::string error_;
 };
 
 // =========================================================================
@@ -602,16 +783,23 @@ inline void readCharArray(const JsonValue& obj, const char* key,
  * was clamped, so a preset holding pilot_spacing=0 loaded cleanly and then
  * killed the process with an integer divide-by-zero the moment the user
  * recalled it.
+ *
+ * @param plan_numerology  The carrier's numerology (FFT size, OFDM rate,
+ *     pilots, guards, run list) and center were derived from a band plan, so
+ *     they are not checked or repaired here: the plan owns them. The user-level
+ *     fields and the modem's own fields are still checked.
  */
 inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
-                           const char* ctx, std::vector<std::string>& errors) {
+                           const char* ctx, std::vector<std::string>& errors,
+                           bool plan_numerology = false) {
     const size_t n_before = errors.size();
     auto note = [&](const std::string& msg) { cfgErr(errors, std::string(ctx) + msg); };
 
     // ---- FFT size: supported powers of two only ----
-    if (o.fft_size < constants::MIN_FFT_SIZE ||
-        o.fft_size > constants::MAX_FFT_SIZE ||
-        popcount32(o.fft_size) != 1) {
+    if (!plan_numerology &&
+        (o.fft_size < constants::MIN_FFT_SIZE ||
+         o.fft_size > constants::MAX_FFT_SIZE ||
+         popcount32(o.fft_size) != 1)) {
         note("fft_size " + std::to_string(o.fft_size) +
              " is not a supported power of two in [" +
              std::to_string(constants::MIN_FFT_SIZE) + ", " +
@@ -620,7 +808,7 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     }
 
     // ---- Sample rates: the set the front end offers ----
-    if (!isSupportedSampleRate(o.sample_rate)) {
+    if (!plan_numerology && !isSupportedSampleRate(o.sample_rate)) {
         const uint32_t snapped = nearestSupportedSampleRate(o.sample_rate);
         note("ofdm sample_rate " + std::to_string(o.sample_rate) +
              " Hz is not a supported rate — using " +
@@ -654,7 +842,9 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     // a run shorter than the spacing is pilots at both ends and nothing
     // between), so the range the DSP is built for is enforced here for the
     // live params and every preset alike.
-    if (o.pilot_spacing < 2) {
+    if (plan_numerology) {
+        // the plan chose the pilot spacing
+    } else if (o.pilot_spacing < 2) {
         note("pilot_spacing " + std::to_string(o.pilot_spacing) +
              " leaves no data carriers — using 2");
         o.pilot_spacing = 2;
@@ -672,19 +862,19 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     }
 
     // ---- Guard bands ----
-    if (o.guard_left >= o.fft_size / 2) {
+    if (!plan_numerology && o.guard_left >= o.fft_size / 2) {
         note("guard_left " + std::to_string(o.guard_left) +
              " leaves no carriers — using auto (0)");
         o.guard_left = 0;
     }
-    if (o.guard_right >= o.fft_size / 2) {
+    if (!plan_numerology && o.guard_right >= o.fft_size / 2) {
         note("guard_right " + std::to_string(o.guard_right) +
              " leaves no carriers — using auto (0)");
         o.guard_right = 0;
     }
 
     // ---- OFDM floats ----
-    if (!(o.pilot_boost_db >= -6.f && o.pilot_boost_db <= 12.f)) {
+    if (!plan_numerology && !(o.pilot_boost_db >= -6.f && o.pilot_boost_db <= 12.f)) {
         note("pilot_boost is outside [-6, 12] dB — using 3 dB");
         o.pilot_boost_db = 3.f;   // pow(10, boost/20) feeds the pilot amplitude
     }
@@ -711,10 +901,17 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     }
 
     // ---- Passband geometry ----
-    // The signal occupies [fc - bw/2, fc + bw/2] and both edges must sit
-    // inside (0, Nyquist), or the SoundcardModem constructor throws and the
-    // app is left with a dead engine from one hand-edited value.
-    {
+    // The signal occupies [fc + low, fc + high] (the run list's outer edges,
+    // see occupiedBandEdgesHz) and both edges must sit strictly inside
+    // (0, Nyquist), or the SoundcardModem constructor throws and the app is
+    // left with a dead engine from one hand-edited value. A planned carrier
+    // was already checked against the device by derivePlan.
+    if (plan_numerology) {
+        if (!(m.signal_bw >= 0.f)) {
+            note("signal_bw is not a valid bandwidth — using auto (0)");
+            m.signal_bw = 0.f;
+        }
+    } else {
         const float nyq = static_cast<float>(m.sample_rate) / 2.f;
         if (!(m.center_freq > 0.f && m.center_freq < nyq)) {
             note("center_freq is outside (0, Nyquist) — using " +
@@ -727,7 +924,11 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
         auto maxBwAround = [&](float fc) {
             return 2.f * std::min(fc, nyq - fc) * 0.98f;
         };
-        float max_bw = maxBwAround(m.center_freq);
+        auto fitsAround = [&](float fc, const BandEdges& e) {
+            return -e.low_hz <= 0.98 * static_cast<double>(fc) &&
+                   e.high_hz <= 0.98 * static_cast<double>(nyq - fc);
+        };
+        const float max_bw = maxBwAround(m.center_freq);
         if (!(m.signal_bw >= 0.f)) {
             note("signal_bw is not a valid bandwidth — using auto (0)");
             m.signal_bw = 0.f;
@@ -745,7 +946,8 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
             // Pin an explicit bandwidth in that case.
             OFDMParams probe = o;
             probe.target_bw_hz = 0.f;
-            const float occ = static_cast<float>(probe.occupiedBandwidthHz());
+            const BandEdges e = occupiedBandEdgesHz(probe);
+            const float occ = static_cast<float>(e.high_hz - e.low_hz);
             if (occ > max_bw) {
                 note("auto signal_bw (" + std::to_string(static_cast<int>(occ)) +
                      " Hz occupied) does not fit around center_freq — using " +
@@ -759,22 +961,26 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
         // the SoundcardModem constructor rejects carriers that would fold
         // through DC or Nyquist. Check the same thing here so a config that
         // cannot build is repaired at load time instead of leaving the engine
-        // dead: recentre the band in the passband when it does not fit.
+        // dead: recentre the band in the passband when it does not fit. The
+        // edges need not be symmetric about the center (a run list can be
+        // one-sided), so the band's midpoint, not center_freq, goes at the
+        // middle of the passband.
         {
             OFDMParams probe = o;
             probe.target_bw_hz = m.signal_bw;
-            const float occ = static_cast<float>(probe.occupiedBandwidthHz());
-            if (occ > max_bw) {
-                const float fc_mid = nyq * 0.5f;
+            const BandEdges e = occupiedBandEdgesHz(probe);
+            const float occ = static_cast<float>(e.high_hz - e.low_hz);
+            if (!fitsAround(m.center_freq, e)) {
+                const float mid = static_cast<float>(0.5 * (e.low_hz + e.high_hz));
+                const float fc_mid = nyq * 0.5f - mid;
                 note("the allocation occupies " +
                      std::to_string(static_cast<int>(occ)) +
                      " Hz, which does not fit around center_freq " +
                      std::to_string(static_cast<int>(m.center_freq)) +
                      " Hz — centring the band at " +
-                     std::to_string(static_cast<int>(fc_mid)) + " Hz");
+                     std::to_string(static_cast<int>(nyq * 0.5f)) + " Hz");
                 m.center_freq = fc_mid;
-                max_bw = maxBwAround(fc_mid);
-                if (occ > max_bw) {
+                if (!fitsAround(fc_mid, e)) {
                     note("the allocation (" +
                          std::to_string(static_cast<int>(occ)) +
                          " Hz) is wider than the passband at this sample "
@@ -783,11 +989,11 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
                 }
             }
         }
-        // The allocation's guard calculation is driven by target_bw_hz; the
-        // engine mirrors signal_bw into it on every sync, so keep the two
-        // consistent in the stored config as well.
-        o.target_bw_hz = m.signal_bw;
     }
+    // The allocation's guard calculation is driven by target_bw_hz; the
+    // engine mirrors signal_bw into it on every sync, so keep the two
+    // consistent in the stored config as well.
+    o.target_bw_hz = m.signal_bw;
 
     // ---- FIR tap counts ----
     // A negative JSON value cast through size_t is ~1.8e19 and the filter
@@ -899,7 +1105,26 @@ inline bool validateStreamConfig(StreamConfig& sc, const char* ctx,
 inline bool validateAppState(AppState& state, std::vector<std::string>& errors) {
     const size_t n_before = errors.size();
 
-    validateParams(state.ofdm, state.frame, state.modem, "", errors);
+    validateParams(state.ofdm, state.frame, state.modem, "", errors,
+                   state.plan1.has_value());
+
+    // Carrier 2: the same checks, against a modem whose center and bandwidth
+    // are the carrier's own.
+    if (state.carrier2.enabled) {
+        CarrierState& c = state.carrier2;
+        ModemConfig tmp = state.modem;
+        tmp.center_freq = static_cast<float>(c.center_hz);
+        tmp.signal_bw   = c.ofdm.target_bw_hz;
+        validateParams(c.ofdm, c.frame, tmp, "carrier 2 ", errors, c.plan.has_value());
+        if (!c.plan.has_value()) {
+            c.center_hz = static_cast<double>(tmp.center_freq);
+            c.ofdm.target_bw_hz = tmp.signal_bw;
+        }
+        if ((c.stream_mask >> MAX_STREAMS) != 0) {
+            cfgErr(errors, "carrier 2 claims a stream that does not exist — dropped");
+            c.stream_mask &= (1u << MAX_STREAMS) - 1u;
+        }
+    }
 
     for (size_t i = 0; i < NUM_PRESETS; ++i) {
         if (!state.presets[i].valid) continue;   // empty slot: never applied
@@ -977,25 +1202,43 @@ inline bool validateAppState(AppState& state, std::vector<std::string>& errors) 
     return errors.size() == n_before;
 }
 
-// =========================================================================
-// Serialize AppState config → JSON string
-// =========================================================================
 
 namespace detail {
 
-/** Write the OFDM parameter fields into the currently-open object. */
-inline void writeOFDMFields(JsonWriter& w, const OFDMParams& o) {
-    w.key("fft_size");      w.valueInt(o.fft_size);
+inline const char* routeToStr(CarrierRoute r) {
+    return r == CarrierRoute::IQPair ? "iq_pair" : "real_if";
+}
+
+inline bool strToRouteChecked(const std::string& s, CarrierRoute& out) {
+    if (s == "real_if") { out = CarrierRoute::RealIF; return true; }
+    if (s == "iq_pair") { out = CarrierRoute::IQPair; return true; }
+    return false;
+}
+
+/** The user-level OFDM fields: what the user picks whether or not the
+ *  numerology came from a plan. */
+inline void writeOFDMUserFields(JsonWriter& w, const OFDMParams& o) {
     w.key("modulation");    w.valueStr(modulationToStr(o.modulation));
     w.key("cyclic_prefix"); w.valueStr(cpToStr(o.cyclic_prefix));
+    w.key("cp_window_pct"); w.valueFloat(o.cp_window_taper_pct);
+    w.key("papr_reserve");  w.valueFloat(o.papr_reserve_fraction);
+}
+
+/** The guard-based numerology fields (a planned carrier derives these). */
+inline void writeOFDMNumerologyFields(JsonWriter& w, const OFDMParams& o) {
+    w.key("fft_size");      w.valueInt(o.fft_size);
     w.key("pilot_spacing"); w.valueInt(o.pilot_spacing);
     w.key("pilot_boost");   w.valueFloat(o.pilot_boost_db);
     w.key("dc_null");       w.valueBool(o.dc_null);
     w.key("sample_rate");   w.valueInt(o.sample_rate);
     w.key("guard_left");    w.valueInt(o.guard_left);
     w.key("guard_right");   w.valueInt(o.guard_right);
-    w.key("cp_window_pct"); w.valueFloat(o.cp_window_taper_pct);
-    w.key("papr_reserve");  w.valueFloat(o.papr_reserve_fraction);
+}
+
+/** Write the OFDM parameter fields (a preset's) into the open object. */
+inline void writeOFDMFields(JsonWriter& w, const OFDMParams& o) {
+    writeOFDMNumerologyFields(w, o);
+    writeOFDMUserFields(w, o);
 }
 
 inline void writeFrameFields(JsonWriter& w, const FrameParams& f) {
@@ -1003,28 +1246,23 @@ inline void writeFrameFields(JsonWriter& w, const FrameParams& f) {
     w.key("preamble_interval"); w.valueInt(f.preamble_interval);
 }
 
-/** Write the modem fields into the currently-open object.
- *
- *  @param flat  true for a preset object, where the OFDM and modem fields
- *               share one flat object: "sample_rate" there belongs to the
- *               OFDM block, so the modem's own rate is written under
- *               "modem_sample_rate" and only when it differs.
+/** Sample-rate adaptation fields of the modem. */
+inline void writeModemResamplerFields(JsonWriter& w, const ModemConfig& m) {
+    w.key("enable_resampler");  w.valueBool(m.enable_resampler);
+    w.key("ofdm_sample_rate");  w.valueInt(m.ofdm_sample_rate);
+    w.key("tx_sample_rate");    w.valueInt(m.tx_sample_rate);
+    w.key("rx_sample_rate");    w.valueInt(m.rx_sample_rate);
+}
+
+/** The modem fields that are neither the device rates nor the center:
+ *  bandwidth, converter filters, DSP toggles, AGC, squelch.
  *
  *  ModemConfig::loopback, complex_loopback, enable_tx_ramp and
  *  tx_ramp_samples are deliberately NOT persisted: AudioEngine::initDSP
  *  sets all four from the selected audio mode on every rebuild, so a
  *  stored value would be misleading, and a stored loopback=true could pin
  *  a restored session away from the radio. */
-inline void writeModemFields(JsonWriter& w, const ModemConfig& m, uint32_t ofdm_rate,
-                             bool flat) {
-    if (flat) {
-        if (m.sample_rate != ofdm_rate) {
-            w.key("modem_sample_rate"); w.valueInt(m.sample_rate);
-        }
-    } else {
-        w.key("sample_rate"); w.valueInt(m.sample_rate);
-    }
-    w.key("center_freq");  w.valueFloat(m.center_freq);
+inline void writeModemRestFields(JsonWriter& w, const ModemConfig& m) {
     w.key("signal_bw");    w.valueFloat(m.signal_bw);
     w.key("lpf_taps");     w.valueInt(static_cast<int64_t>(m.lpf_taps));
     w.key("tx_lpf_taps");  w.valueInt(static_cast<int64_t>(m.tx_lpf_taps));
@@ -1046,61 +1284,91 @@ inline void writeModemFields(JsonWriter& w, const ModemConfig& m, uint32_t ofdm_
     w.key("agc_block_size");    w.valueInt(m.agc.block_size);
     w.key("squelch_open_db");   w.valueFloat(m.squelch.open_threshold_db);
     w.key("squelch_close_db");  w.valueFloat(m.squelch.close_threshold_db);
-    // Optional sample-rate adaptation.
-    w.key("enable_resampler");  w.valueBool(m.enable_resampler);
-    w.key("ofdm_sample_rate");  w.valueInt(m.ofdm_sample_rate);
-    w.key("tx_sample_rate");    w.valueInt(m.tx_sample_rate);
-    w.key("rx_sample_rate");    w.valueInt(m.rx_sample_rate);
 }
 
-/** Read the OFDM parameter fields from `v` (an object). */
-inline void readOFDMFields(const JsonValue& v, OFDMParams& o,
-                           const char* ctx, std::vector<std::string>& errors) {
+/** Write all modem fields into the currently-open object (a preset's).
+ *
+ *  @param flat  true for a preset object, where the OFDM and modem fields
+ *               share one flat object: "sample_rate" there belongs to the
+ *               OFDM block, so the modem's own rate is written under
+ *               "modem_sample_rate" and only when it differs. */
+inline void writeModemFields(JsonWriter& w, const ModemConfig& m, uint32_t ofdm_rate,
+                             bool flat) {
+    if (flat) {
+        if (m.sample_rate != ofdm_rate) {
+            w.key("modem_sample_rate"); w.valueInt(m.sample_rate);
+        }
+    } else {
+        w.key("sample_rate"); w.valueInt(m.sample_rate);
+    }
+    w.key("center_freq");  w.valueFloat(m.center_freq);
+    writeModemRestFields(w, m);
+    writeModemResamplerFields(w, m);
+}
+
+/** Read an enum written as a string. A value that is not a string, or a
+ *  string the parser does not know, is reported (and refused by the loader). */
+template <typename E>
+inline void readEnum(const JsonValue& obj, const char* key, E& dst,
+                     bool (*parse)(const std::string&, E&),
+                     const char* ctx, std::vector<std::string>& errors) {
+    if (!obj.has(key)) return;
+    const JsonValue& v = obj.at(key);
+    if (v.type != JsonValue::String) {
+        cfgErr(errors, std::string(ctx) + key +
+               ": not a string — keeping the current value");
+        return;
+    }
+    E out{};
+    if (parse(v.s, out)) dst = out;
+    else cfgErr(errors, std::string(ctx) + key + ": unknown value '" + v.s +
+                "' — keeping the current value");
+}
+
+/** The user-level OFDM fields. */
+inline void readOFDMUserFields(const JsonValue& v, OFDMParams& o,
+                               const char* ctx, std::vector<std::string>& errors) {
+    readEnum (v, "modulation",    o.modulation,    strToModulationChecked, ctx, errors);
+    readEnum (v, "cyclic_prefix", o.cyclic_prefix, strToCPChecked,         ctx, errors);
+    readFloat(v, "cp_window_pct", 0.0, 100.0,  o.cp_window_taper_pct,  ctx, errors);
+    readFloat(v, "papr_reserve",  0.0, 1.0,    o.papr_reserve_fraction, ctx, errors);
+}
+
+/** The guard-based numerology fields. */
+inline void readOFDMNumerologyFields(const JsonValue& v, OFDMParams& o,
+                                     const char* ctx, std::vector<std::string>& errors) {
     readInt  (v, "fft_size",      0, 65535, o.fft_size,            ctx, errors);
-    if (v.has("modulation")) {
-        Modulation m;
-        if (strToModulationChecked(v.at("modulation").asStr(), m)) o.modulation = m;
-        else cfgErr(errors, std::string(ctx) + "modulation: unknown value '" +
-                    v.at("modulation").asStr() + "' — keeping the current value");
-    }
-    if (v.has("cyclic_prefix")) {
-        CyclicPrefix cp;
-        if (strToCPChecked(v.at("cyclic_prefix").asStr(), cp)) o.cyclic_prefix = cp;
-        else cfgErr(errors, std::string(ctx) + "cyclic_prefix: unknown value '" +
-                    v.at("cyclic_prefix").asStr() + "' — keeping the current value");
-    }
     readInt  (v, "pilot_spacing", 0, 255,      o.pilot_spacing,        ctx, errors);
     readFloat(v, "pilot_boost",  -60.0, 60.0,  o.pilot_boost_db,       ctx, errors);
     readBool (v, "dc_null",                    o.dc_null,              ctx, errors);
     readInt  (v, "sample_rate",   0, 1000000,  o.sample_rate,          ctx, errors);
     readInt  (v, "guard_left",    0, 65535,    o.guard_left,           ctx, errors);
     readInt  (v, "guard_right",   0, 65535,    o.guard_right,          ctx, errors);
-    readFloat(v, "cp_window_pct", 0.0, 100.0,  o.cp_window_taper_pct,  ctx, errors);
-    readFloat(v, "papr_reserve",  0.0, 1.0,    o.papr_reserve_fraction, ctx, errors);
+}
+
+/** Read the OFDM parameter fields (a preset's) from `v` (an object). */
+inline void readOFDMFields(const JsonValue& v, OFDMParams& o,
+                           const char* ctx, std::vector<std::string>& errors) {
+    readOFDMNumerologyFields(v, o, ctx, errors);
+    readOFDMUserFields(v, o, ctx, errors);
 }
 
 inline void readFrameFields(const JsonValue& v, FrameParams& f,
                             const char* ctx, std::vector<std::string>& errors) {
-    if (v.has("fec_rate")) {
-        FECRate r;
-        if (strToFECRateChecked(v.at("fec_rate").asStr(), r)) f.fec_rate = r;
-        else cfgErr(errors, std::string(ctx) + "fec_rate: unknown value '" +
-                    v.at("fec_rate").asStr() + "' — keeping the current value");
-    }
+    readEnum(v, "fec_rate", f.fec_rate, strToFECRateChecked, ctx, errors);
     readInt(v, "preamble_interval", 0, 1000000, f.preamble_interval, ctx, errors);
 }
 
-/** Read the modem fields from `v`. See writeModemFields for `flat`. */
-inline void readModemFields(const JsonValue& v, ModemConfig& m, bool flat,
-                            uint32_t ofdm_rate, int file_version,
-                            const char* ctx, std::vector<std::string>& errors) {
-    if (flat) {
-        m.sample_rate = ofdm_rate;          // preset default: follow the OFDM rate
-        readInt(v, "modem_sample_rate", 0, 1000000, m.sample_rate, ctx, errors);
-    } else {
-        readInt(v, "sample_rate", 0, 1000000, m.sample_rate, ctx, errors);
-    }
-    readFloat(v, "center_freq",  0.0, 1000000.0, m.center_freq, ctx, errors);
+inline void readModemResamplerFields(const JsonValue& v, ModemConfig& m,
+                                     const char* ctx, std::vector<std::string>& errors) {
+    readBool (v, "enable_resampler", m.enable_resampler, ctx, errors);
+    readInt  (v, "ofdm_sample_rate", 0, 1000000, m.ofdm_sample_rate, ctx, errors);
+    readInt  (v, "tx_sample_rate",   0, 1000000, m.tx_sample_rate,   ctx, errors);
+    readInt  (v, "rx_sample_rate",   0, 1000000, m.rx_sample_rate,   ctx, errors);
+}
+
+inline void readModemRestFields(const JsonValue& v, ModemConfig& m, int file_version,
+                                const char* ctx, std::vector<std::string>& errors) {
     readFloat(v, "signal_bw",    0.0, 1000000.0, m.signal_bw,   ctx, errors);
     readInt  (v, "lpf_taps",     0, 100000,      m.lpf_taps,    ctx, errors);
     readInt  (v, "tx_lpf_taps",  0, 100000,      m.tx_lpf_taps, ctx, errors);
@@ -1134,14 +1402,213 @@ inline void readModemFields(const JsonValue& v, ModemConfig& m, bool flat,
               m.squelch.open_threshold_db,  ctx, errors);
     readFloat(v, "squelch_close_db", -200.0, 200.0,
               m.squelch.close_threshold_db, ctx, errors);
-    readBool (v, "enable_resampler", m.enable_resampler, ctx, errors);
-    readInt  (v, "ofdm_sample_rate", 0, 1000000, m.ofdm_sample_rate, ctx, errors);
-    readInt  (v, "tx_sample_rate",   0, 1000000, m.tx_sample_rate,   ctx, errors);
-    readInt  (v, "rx_sample_rate",   0, 1000000, m.rx_sample_rate,   ctx, errors);
+}
+
+/** Read the modem fields from `v`. See writeModemFields for `flat`. */
+inline void readModemFields(const JsonValue& v, ModemConfig& m, bool flat,
+                            uint32_t ofdm_rate, int file_version,
+                            const char* ctx, std::vector<std::string>& errors) {
+    if (flat) {
+        m.sample_rate = ofdm_rate;          // preset default: follow the OFDM rate
+        readInt(v, "modem_sample_rate", 0, 1000000, m.sample_rate, ctx, errors);
+    } else {
+        readInt(v, "sample_rate", 0, 1000000, m.sample_rate, ctx, errors);
+    }
+    readFloat(v, "center_freq",  0.0, 1000000.0, m.center_freq, ctx, errors);
+    readModemRestFields(v, m, file_version, ctx, errors);
+    readModemResamplerFields(v, m, ctx, errors);
+}
+
+// ---- carriers (version 4) ----
+
+inline void writeSegments(JsonWriter& w, const char* key,
+                          const std::vector<BandSegment>& segs) {
+    w.key(key); w.beginArray();
+    for (const BandSegment& s : segs) {
+        w.beginObject();
+        w.key("low_hz");  w.valueDouble(s.f_low_hz);
+        w.key("high_hz"); w.valueDouble(s.f_high_hz);
+        w.endObject();
+    }
+    w.endArray();
+}
+
+inline void writePlanSpec(JsonWriter& w, const CarrierSpec& s) {
+    w.beginObject();
+    writeSegments(w, "segments", s.segments);
+    writeSegments(w, "keep_out", s.keep_out);
+    w.key("subcarrier_spacing_hz"); w.valueDouble(s.subcarrier_spacing_hz);
+    w.key("cp_duration_s");         w.valueDouble(s.cp_duration_s);
+    w.key("route");                 w.valueStr(routeToStr(s.route));
+    if (s.center_hz.has_value()) { w.key("center_hz"); w.valueDouble(*s.center_hz); }
+    w.key("cfo_acquisition_range_hz"); w.valueDouble(s.cfo_acquisition_range_hz);
+    w.key("pilot_spacing");         w.valueInt(s.pilot_spacing);
+    w.key("pilot_boost_db");        w.valueFloat(s.pilot_boost_db);
+    w.endObject();
+}
+
+/** One entry of the "carriers" array.
+ *  @param stream_mask  carrier 2 only (null for carrier 1: it carries the
+ *                      enabled streams carrier 2 does not claim)
+ *  @param target_bw    carrier 2 only: the guard-based bandwidth target
+ *                      (carrier 1's is modem.signal_bw) */
+inline void writeCarrier(JsonWriter& w, const OFDMParams& o, const FrameParams& f,
+                         double center_hz, const std::optional<CarrierSpec>& plan,
+                         const uint32_t* stream_mask, bool write_target_bw) {
+    w.beginObject();
+    writeOFDMUserFields(w, o);
+    w.key("normalize_level"); w.valueBool(o.normalize_level);
+    writeFrameFields(w, f);
+    if (plan.has_value()) {
+        w.key("plan");
+        writePlanSpec(w, *plan);
+    } else {
+        w.key("center_hz"); w.valueDouble(center_hz);
+        writeOFDMNumerologyFields(w, o);
+        if (write_target_bw) { w.key("signal_bw"); w.valueFloat(o.target_bw_hz); }
+    }
+    if (stream_mask) {
+        w.key("streams"); w.beginArray();
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if (*stream_mask & (1u << i)) w.valueInt(static_cast<int64_t>(i));
+        w.endArray();
+    }
+    w.endObject();
+}
+
+inline bool isFiniteSpec(const CarrierSpec& s) {
+    auto segOk = [](const std::vector<BandSegment>& v) {
+        for (const BandSegment& b : v)
+            if (!std::isfinite(b.f_low_hz) || !std::isfinite(b.f_high_hz)) return false;
+        return true;
+    };
+    return segOk(s.segments) && segOk(s.keep_out) &&
+           std::isfinite(s.subcarrier_spacing_hz) && std::isfinite(s.cp_duration_s) &&
+           std::isfinite(s.cfo_acquisition_range_hz) && std::isfinite(s.pilot_boost_db) &&
+           (!s.center_hz.has_value() || std::isfinite(*s.center_hz));
+}
+
+/** Copy the numerology a plan derived into `o` (fft_size, cp_samples, rate,
+ *  runs, pilot fields, dc_null, guards). The user-level fields stay. */
+inline void applyPlanNumerology(OFDMParams& o, const OFDMParams& derived) {
+    o.fft_size       = derived.fft_size;
+    o.cp_samples     = derived.cp_samples;
+    o.sample_rate    = derived.sample_rate;
+    o.explicit_runs  = derived.explicit_runs;
+    o.pilot_spacing  = derived.pilot_spacing;
+    o.pilot_boost_db = derived.pilot_boost_db;
+    o.dc_null        = derived.dc_null;
+    o.guard_left     = 0;
+    o.guard_right    = 0;
+    o.target_bw_hz   = 0.f;
+}
+
+/** True when `o` carries exactly the numerology `derived` has. */
+inline bool sameNumerology(const OFDMParams& o, const OFDMParams& derived) {
+    if (o.fft_size != derived.fft_size || o.cp_samples != derived.cp_samples ||
+        o.sample_rate != derived.sample_rate || o.pilot_spacing != derived.pilot_spacing ||
+        o.pilot_boost_db != derived.pilot_boost_db || o.dc_null != derived.dc_null ||
+        o.guard_left != 0 || o.guard_right != 0 ||
+        o.explicit_runs.size() != derived.explicit_runs.size())
+        return false;
+    for (size_t i = 0; i < o.explicit_runs.size(); ++i)
+        if (o.explicit_runs[i].first_freq != derived.explicit_runs[i].first_freq ||
+            o.explicit_runs[i].count != derived.explicit_runs[i].count)
+            return false;
+    return true;
 }
 
 } // namespace detail
 
+// =========================================================================
+// Carrier checks (shared by the loader and the writer)
+// =========================================================================
+
+/** The plan of carrier `index` (0 = carrier 1, 1 = carrier 2) as
+ *  validateCarriers() wants it: derived from the spec at the device rate
+ *  when the carrier has a plan, otherwise built from its guard-based
+ *  numerology (a real-IF carrier, edges from the run list, no acquisition
+ *  range). Never throws; a carrier that cannot be described comes back with
+ *  ok == false and a sentence in `refusal`. */
+inline CarrierPlan carrierPlanOf(const AppState& state, size_t index) {
+    const bool first = (index == 0);
+    const std::optional<CarrierSpec>& spec = first ? state.plan1 : state.carrier2.plan;
+    const uint32_t device_rate = state.modem.sample_rate;
+    if (spec.has_value()) return derivePlan(device_rate, *spec);
+
+    const OFDMParams& o = first ? state.ofdm : state.carrier2.ofdm;
+    const double center = first ? static_cast<double>(state.modem.center_freq)
+                                : state.carrier2.center_hz;
+    CarrierPlan p;
+    p.route = CarrierRoute::RealIF;
+    p.center_hz = center;
+    p.device_rate = device_rate;
+    p.ofdm = o;
+    p.ofdm_rate_hz = static_cast<double>(o.sample_rate);
+    p.spacing_hz = o.subcarrierSpacing();
+    try {
+        const BandEdges e = occupiedBandEdgesHz(o);
+        p.occupied_low_hz  = center + e.low_hz;
+        p.occupied_high_hz = center + e.high_hz;
+        p.ok = true;
+    } catch (const std::exception& ex) {
+        p.refusal = ex.what();
+    }
+    return p;
+}
+
+/** Empty when the enabled carriers can share the device; otherwise one
+ *  sentence (a plan that does not derive, different rates or routes,
+ *  overlapping bands). A single carrier with a plan is checked too. */
+inline std::string carriersProblem(const AppState& state) {
+    std::vector<CarrierPlan> plans;
+    plans.push_back(carrierPlanOf(state, 0));
+    if (state.carrier2.enabled) plans.push_back(carrierPlanOf(state, 1));
+    return validateCarriers(plans);
+}
+
+/** Empty when `state` can be written as a configuration file that reads back
+ *  to the same carriers; otherwise the reason it cannot. */
+inline std::string configSaveProblem(const AppState& state) {
+    for (size_t i = 0; i < (state.carrier2.enabled ? 2u : 1u); ++i) {
+        const std::string who = "Carrier " + std::to_string(i + 1);
+        const bool first = (i == 0);
+        const OFDMParams& o = first ? state.ofdm : state.carrier2.ofdm;
+        const std::optional<CarrierSpec>& spec = first ? state.plan1 : state.carrier2.plan;
+        const double center = first ? static_cast<double>(state.modem.center_freq)
+                                    : state.carrier2.center_hz;
+        if (!spec.has_value()) {
+            if (!o.explicit_runs.empty() || o.cp_samples != 0)
+                return who + " has an explicit carrier list or a cyclic-prefix length but no "
+                       "plan, so a configuration file cannot hold it; give it a plan.";
+            if (!std::isfinite(center))
+                return who + " has a center frequency that is not a number.";
+            continue;
+        }
+        if (!detail::isFiniteSpec(*spec))
+            return who + "'s plan holds a value that is not a number.";
+        const CarrierPlan p = derivePlan(state.modem.sample_rate, *spec);
+        if (!p.ok)
+            return who + "'s plan is refused at the device rate of " +
+                   std::to_string(state.modem.sample_rate) + " Hz: " + p.refusal;
+        if (!detail::sameNumerology(o, p.ofdm) ||
+            static_cast<float>(center) != static_cast<float>(p.center_hz))
+            return who + "'s numerology or center no longer matches its plan; the file "
+                   "stores the plan, so it would read back as something else.";
+    }
+    if (state.carrier2.enabled &&
+        (state.carrier2.stream_mask >> MAX_STREAMS) != 0)
+        return "Carrier 2 claims a stream that does not exist.";
+    return carriersProblem(state);
+}
+
+// =========================================================================
+// Serialize AppState config → JSON string
+// =========================================================================
+
+/** Write the configuration as a version-4 document.
+ *
+ *  tx_enabled is NOT written: the transmitter is never keyed by a file. */
 inline std::string serializeConfig(const AppState& state) {
     JsonWriter w;
     w.beginObject();
@@ -1151,22 +1618,29 @@ inline std::string serializeConfig(const AppState& state) {
 
     // ---- Active config ----
     w.key("active_preset"); w.valueInt(state.active_preset_slot);
-    w.key("tx_enabled");    w.valueBool(state.tx_enabled);
     w.key("tx_gain_db");    w.valueFloat(state.tx_gain_db);
 
-    // ---- Current OFDM params ----
-    w.key("ofdm"); w.beginObject();
-    detail::writeOFDMFields(w, state.ofdm);
+    // ---- Device: the converter rate and the rate adaptation ----
+    w.key("device"); w.beginObject();
+    w.key("sample_rate"); w.valueInt(state.modem.sample_rate);
+    detail::writeModemResamplerFields(w, state.modem);
     w.endObject();
 
-    // ---- Frame params ----
-    w.key("frame"); w.beginObject();
-    detail::writeFrameFields(w, state.frame);
-    w.endObject();
+    // ---- Carriers: 1 or 2 ----
+    w.key("carriers"); w.beginArray();
+    detail::writeCarrier(w, state.ofdm, state.frame,
+                         static_cast<double>(state.modem.center_freq), state.plan1,
+                         nullptr, /*write_target_bw=*/false);
+    if (state.carrier2.enabled) {
+        detail::writeCarrier(w, state.carrier2.ofdm, state.carrier2.frame,
+                             state.carrier2.center_hz, state.carrier2.plan,
+                             &state.carrier2.stream_mask, /*write_target_bw=*/true);
+    }
+    w.endArray();
 
-    // ---- Modem config ----
+    // ---- Modem tuning (everything that is not the device or a carrier) ----
     w.key("modem"); w.beginObject();
-    detail::writeModemFields(w, state.modem, state.ofdm.sample_rate, /*flat=*/false);
+    detail::writeModemRestFields(w, state.modem);
     w.endObject();
 
     // ---- Hierarchical modulation config ----
@@ -1263,186 +1737,536 @@ inline std::string serializeConfig(const AppState& state) {
 // Deserialize JSON string → AppState config
 // =========================================================================
 
-/**
- * Parse `json` into `state`.
- *
- * @param errors  Receives one message per field that was missing a valid
- *                value, out of range, or clamped — for the live params and
- *                for every preset slot. Always safe to ignore, but the GUI
- *                should show it: a silently-clamped config is how a preset
- *                ends up not doing what the user typed.
- * @return true when the document parsed as a version-2 or version-3
- *         (kConfigVersion) config. Field-level
- *         problems are reported through `errors`, not through the return
- *         value: a config with one bad number still loads, clamped.
- */
-inline bool deserializeConfig(const std::string& json, AppState& state,
-                              std::vector<std::string>& errors) {
-    try {
-        if (json.size() > json_limits::MAX_INPUT_BYTES) {
-            cfgErr(errors, "config is larger than 4 MiB — refusing to parse");
-            return false;
-        }
-        bool structural_ok = true;
-        auto root = JsonReader::parse(json, &structural_ok);
-        if (!structural_ok) {
-            cfgErr(errors, "config nests deeper than " +
-                   std::to_string(json_limits::MAX_DEPTH) +
-                   " levels — refusing to parse");
-            return false;
-        }
-        if (root.type != JsonValue::Object) return false;
+/** True for a reader message that means the file is wrong, not merely out of
+ *  range: a value of the wrong type, an enum word the build does not know, a
+ *  required key that is missing, a section of the wrong shape. A range
+ *  problem is repaired (clamped) and reported as a note; these are refused. */
+inline bool isRefusal(const std::string& msg) {
+    static const char* const marks[] = {
+        ": not a finite number", ": not a boolean", ": not a string",
+        ": unknown value '", ": not an object", ": not an array", ": missing"
+    };
+    for (const char* m : marks)
+        if (msg.find(m) != std::string::npos) return true;
+    return false;
+}
 
-        // Version check: this build writes kConfigVersion and still reads
-        // version 2 (translating the converter-filter fields, see
-        // readModemFields). A file with no version key is a version-2 file.
+namespace detail {
+
+/** Copy every persisted configuration field (not the live measurements, the
+ *  alarm log, or the mutex). */
+inline void copyConfigFields(AppState& d, const AppState& s) {
+    d.ofdm   = s.ofdm;
+    d.frame  = s.frame;
+    d.modem  = s.modem;
+    d.plan1  = s.plan1;
+    d.carrier2 = s.carrier2;
+    d.presets = s.presets;
+    d.active_preset_slot = s.active_preset_slot;
+    d.preset_modified    = s.preset_modified;
+    d.alarm_thresh = s.alarm_thresh;
+    d.tx_enabled   = s.tx_enabled;
+    d.tx_gain_db   = s.tx_gain_db;
+    d.stream_configs = s.stream_configs;
+    d.hier = s.hier;
+    d.link_budget = s.link_budget;
+    d.spectrum.initFreqs(static_cast<float>(
+        d.plan1.has_value() ? d.modem.sample_rate : d.ofdm.sample_rate));
+}
+
+/** Read a "segments" / "keep_out" array of {low_hz, high_hz}. */
+inline void readSegments(const JsonValue& obj, const char* key,
+                         std::vector<BandSegment>& out, const std::string& ctx,
+                         std::vector<std::string>& errors) {
+    if (!obj.has(key)) return;
+    const JsonValue& a = obj.at(key);
+    if (a.type != JsonValue::Array) {
+        cfgErr(errors, ctx + key + ": not an array — expected a list of {low_hz, high_hz}");
+        return;
+    }
+    out.clear();
+    for (size_t i = 0; i < a.arr.size(); ++i) {
+        const JsonValue& s = a.arr[i];
+        const std::string name = ctx + key + "[" + std::to_string(i) + "]";
+        const std::string c = name + " ";
+        if (s.type != JsonValue::Object) {
+            cfgErr(errors, name + ": not an object — expected {low_hz, high_hz}");
+            continue;
+        }
+        BandSegment b;
+        for (const char* k : {"low_hz", "high_hz"})
+            if (!s.has(k)) cfgErr(errors, c + k + ": missing");
+        readNumber(s, "low_hz",  -1e12, 1e12, b.f_low_hz,  c.c_str(), errors);
+        readNumber(s, "high_hz", -1e12, 1e12, b.f_high_hz, c.c_str(), errors);
+        out.push_back(b);
+    }
+}
+
+inline void readPlanSpec(const JsonValue& pv, CarrierSpec& spec, const std::string& ctx,
+                         std::vector<std::string>& errors) {
+    spec = CarrierSpec{};
+    for (const char* k : {"segments", "subcarrier_spacing_hz", "cp_duration_s"})
+        if (!pv.has(k)) cfgErr(errors, ctx + k + ": missing");
+    readSegments(pv, "segments", spec.segments, ctx, errors);
+    readSegments(pv, "keep_out", spec.keep_out, ctx, errors);
+    readFloat(pv, "subcarrier_spacing_hz", 0.0, 1e12, spec.subcarrier_spacing_hz, ctx.c_str(), errors);
+    readFloat(pv, "cp_duration_s",         0.0, 1e6,  spec.cp_duration_s,         ctx.c_str(), errors);
+    readEnum (pv, "route", spec.route, strToRouteChecked, ctx.c_str(), errors);
+    if (pv.has("center_hz")) {
+        double c = 0.0;
+        if (readNumber(pv, "center_hz", -1e12, 1e12, c, ctx.c_str(), errors))
+            spec.center_hz = c;
+    }
+    readFloat(pv, "cfo_acquisition_range_hz", 0.0, 1e12, spec.cfo_acquisition_range_hz,
+              ctx.c_str(), errors);
+    readInt  (pv, "pilot_spacing", 0, 255, spec.pilot_spacing, ctx.c_str(), errors);
+    readFloat(pv, "pilot_boost_db", -60.0, 60.0, spec.pilot_boost_db, ctx.c_str(), errors);
+}
+
+/** Read one entry of "carriers" into the carrier's fields.
+ *  @param index        0 = carrier 1, 1 = carrier 2
+ *  @param device_rate  the rate a plan is derived at
+ *  @param stream_mask  carrier 2 only
+ *  @return false with `fatal` set when the carrier cannot be built (a plan
+ *          that does not derive, a plan beside its own derived fields, a
+ *          stream that does not exist); the caller refuses the file. Reader
+ *          messages go to `errors`. */
+inline bool readCarrier(const JsonValue& cv, size_t index, uint32_t device_rate,
+                        OFDMParams& o, FrameParams& f, double& center,
+                        std::optional<CarrierSpec>& plan, uint32_t* stream_mask,
+                        std::vector<std::string>& errors, std::string& fatal) {
+    const std::string who = "carrier " + std::to_string(index + 1);
+    const std::string ctx = who + " ";
+    if (cv.type != JsonValue::Object) {
+        fatal = who + ": not an object";
+        return false;
+    }
+    readOFDMUserFields(cv, o, ctx.c_str(), errors);
+    readBool(cv, "normalize_level", o.normalize_level, ctx.c_str(), errors);
+    readFrameFields(cv, f, ctx.c_str(), errors);
+
+    if (cv.has("plan")) {
+        for (const char* k : {"center_hz", "fft_size", "pilot_spacing", "pilot_boost",
+                              "dc_null", "sample_rate", "guard_left", "guard_right",
+                              "signal_bw"}) {
+            if (cv.has(k)) {
+                // Touch it so it is not also reported as unknown.
+                (void)cv.at(k);
+                fatal = who + " has a plan and also carries " + k +
+                        ", which the plan derives; keep one of the two";
+                return false;
+            }
+        }
+        const JsonValue& pv = cv.at("plan");
+        if (pv.type != JsonValue::Object) {
+            fatal = who + " plan: not an object";
+            return false;
+        }
+        CarrierSpec spec;
+        std::vector<std::string> perr;
+        readPlanSpec(pv, spec, ctx + "plan ", perr);
+        for (const std::string& e : perr) {
+            if (isRefusal(e) && fatal.empty()) fatal = e;
+            cfgErr(errors, e);
+        }
+        if (!fatal.empty()) return false;
+        const CarrierPlan p = derivePlan(device_rate, spec);
+        if (!p.ok) {
+            fatal = "Carrier " + std::to_string(index + 1) + "'s plan is refused at the "
+                    "device rate of " + std::to_string(device_rate) + " Hz: " + p.refusal;
+            return false;
+        }
+        applyPlanNumerology(o, p.ofdm);
+        center = p.center_hz;
+        plan = spec;
+    } else {
+        o.explicit_runs.clear();
+        o.cp_samples = 0;
+        plan.reset();
+        readNumber(cv, "center_hz", 0.0, 1e12, center, ctx.c_str(), errors);
+        readOFDMNumerologyFields(cv, o, ctx.c_str(), errors);
+        if (index == 1)
+            readFloat(cv, "signal_bw", 0.0, 1000000.0, o.target_bw_hz, ctx.c_str(), errors);
+    }
+
+    if (stream_mask && cv.has("streams")) {
+        const JsonValue& a = cv.at("streams");
+        if (a.type != JsonValue::Array) {
+            cfgErr(errors, ctx + "streams: not an array — expected a list of stream numbers");
+        } else {
+            uint32_t mask = 0;
+            for (size_t i = 0; i < a.arr.size(); ++i) {
+                const JsonValue& e = a.arr[i];
+                if (!e.isFiniteNumber()) {
+                    cfgErr(errors, ctx + "streams[" + std::to_string(i) +
+                           "]: not a finite number");
+                    continue;
+                }
+                if (e.n != std::floor(e.n) || e.n < 0.0 ||
+                    e.n >= static_cast<double>(MAX_STREAMS)) {
+                    fatal = who + " streams[" + std::to_string(i) + "]: " + numToStr(e.n) +
+                            " is not a stream number (0 to " +
+                            std::to_string(MAX_STREAMS - 1) + ")";
+                    return false;
+                }
+                mask |= (1u << static_cast<unsigned>(e.n));
+            }
+            *stream_mask = mask;
+        }
+    }
+    return true;
+}
+
+/** Keys of the document no reader asked for, as dotted paths. */
+inline void collectUnreadKeys(const JsonValue& v, const std::string& path,
+                              std::vector<std::string>& out) {
+    if (v.type == JsonValue::Object) {
+        for (const auto& kv : v.obj) {
+            const std::string p = path.empty() ? kv.first : path + "." + kv.first;
+            if (!kv.second.touched) {
+                if (out.size() < json_limits::MAX_ERRORS) out.push_back(p);
+            } else {
+                collectUnreadKeys(kv.second, p, out);
+            }
+        }
+    } else if (v.type == JsonValue::Array) {
+        for (size_t i = 0; i < v.arr.size(); ++i)
+            collectUnreadKeys(v.arr[i], path + "[" + std::to_string(i) + "]", out);
+    }
+}
+
+} // namespace detail
+
+/**
+ * Parse `json` and apply it to `state`, all or nothing.
+ *
+ * The document is read into a scratch copy of `state` and checked there; only
+ * a configuration that passes every check is copied back. On false, `state`
+ * is exactly as it was and `refusal` holds one sentence naming the position
+ * or the field. A configuration that loads never keys the transmitter:
+ * state.tx_enabled is false afterwards whatever the file says.
+ *
+ * Refused: a file that is not one complete JSON document (cut off, text after
+ * the end, a duplicate key, a malformed number or string); a version this
+ * build does not read; a section or field of the wrong type; an enum word it
+ * does not know; a carrier plan that derivePlan() refuses (its own sentence is
+ * in `refusal`; the carrier's numerology is never substituted); two carriers
+ * that overlap or disagree on rate or route.
+ *
+ * Repaired, and listed in `notes`: a number outside its range (clamped, as
+ * validateAppState() does for every preset slot too), keys no reader asked
+ * for, and a file that asked for transmit on.
+ *
+ * Versions: 4 is what is written. 2 and 3 are read as one carrier with no
+ * plan in carrier 1 (the guard-based compatibility fill); version-2 filter
+ * tap counts are translated as before.
+ */
+inline bool loadConfigDocument(const std::string& json, AppState& state,
+                               std::vector<std::string>& notes, std::string& refusal) {
+    refusal.clear();
+    try {
+        bool parsed = true;
+        std::string perr;
+        const JsonValue root = JsonReader::parse(json, &parsed, &perr);
+        if (!parsed) {
+            refusal = "The configuration file is not valid JSON: " + perr + ".";
+            return false;
+        }
+        if (root.type != JsonValue::Object) {
+            refusal = "The configuration file's top level is not an object.";
+            return false;
+        }
+
+        // Version check: this build writes kConfigVersion and still reads 2
+        // and 3. A file with no version key is a version-2 file.
         int file_version = 2;
         if (root.has("version")) {
-            const int v = root.at("version").asInt();
-            if (v != 2 && v != kConfigVersion) return false;
-            file_version = static_cast<int>(v);
+            const JsonValue& vv = root.at("version");
+            if (!vv.isFiniteNumber() || vv.n != std::floor(vv.n)) {
+                refusal = "version: not a whole number.";
+                return false;
+            }
+            if (vv.n != 2.0 && vv.n != 3.0 && vv.n != static_cast<double>(kConfigVersion)) {
+                refusal = "Configuration version " + numToStr(vv.n) +
+                          " is not supported (this build reads versions 2, 3, and " +
+                          std::to_string(kConfigVersion) + ").";
+                return false;
+            }
+            file_version = static_cast<int>(vv.n);
         }
 
-        // Active config
-        readInt (root, "active_preset", -1000, 1000, state.active_preset_slot,
-                 "", errors);
-        readBool(root, "tx_enabled", state.tx_enabled, "", errors);
-        readFloat(root, "tx_gain_db", -200.0, 200.0, state.tx_gain_db, "", errors);
+        auto scratch = std::make_unique<AppState>();
+        detail::copyConfigFields(*scratch, state);
+        AppState& st = *scratch;
+        std::vector<std::string> errs;
+        std::string fatal;
 
-        // OFDM params
-        if (root.has("ofdm"))
-            detail::readOFDMFields(root.at("ofdm"), state.ofdm, "", errors);
+        auto section = [&](const char* key) -> const JsonValue* {
+            if (!root.has(key)) return nullptr;
+            const JsonValue& v = root.at(key);
+            if (v.type != JsonValue::Object) {
+                cfgErr(errs, std::string(key) + ": not an object — expected {...}");
+                return nullptr;
+            }
+            return &v;
+        };
 
-        // Frame params
-        if (root.has("frame"))
-            detail::readFrameFields(root.at("frame"), state.frame, "", errors);
+        // ---- Active config ----
+        readInt (root, "active_preset", -1000, 1000, st.active_preset_slot, "", errs);
+        // Read so a typed-wrong value is caught, then dropped: a file never
+        // keys the transmitter.
+        bool file_asked_tx = false;
+        readBool(root, "tx_enabled", file_asked_tx, "", errs);
+        readFloat(root, "tx_gain_db", -200.0, 200.0, st.tx_gain_db, "", errs);
 
-        // Modem config
-        if (root.has("modem"))
-            detail::readModemFields(root.at("modem"), state.modem, /*flat=*/false,
-                                    state.ofdm.sample_rate, file_version,
-                                    "", errors);
+        if (file_version < 4) {
+            if (const JsonValue* o = section("ofdm"))
+                detail::readOFDMFields(*o, st.ofdm, "", errs);
+            if (const JsonValue* f = section("frame"))
+                detail::readFrameFields(*f, st.frame, "", errs);
+            if (const JsonValue* m = section("modem"))
+                detail::readModemFields(*m, st.modem, /*flat=*/false,
+                                        st.ofdm.sample_rate, file_version, "", errs);
+            // The compatibility fill: one guard-based carrier, no plan.
+            st.ofdm.explicit_runs.clear();
+            st.ofdm.cp_samples = 0;
+            st.plan1.reset();
+            st.carrier2 = CarrierState{};
+        } else {
+            if (const JsonValue* d = section("device")) {
+                readInt(*d, "sample_rate", 0, 1000000, st.modem.sample_rate, "device ", errs);
+                detail::readModemResamplerFields(*d, st.modem, "device ", errs);
+            }
+            if (const JsonValue* m = section("modem"))
+                detail::readModemRestFields(*m, st.modem, file_version, "", errs);
 
-        // Hierarchical modulation config
-        if (root.has("hier")) {
-            auto& h = root.at("hier");
-            readBool(h, "enabled", state.hier.enabled, "hier.", errors);
-            int mode = static_cast<int>(state.hier.mode);
-            readInt(h, "mode", -1000, 1000, mode, "hier.", errors);
-            state.hier.mode = static_cast<HierarchicalMode>(mode);
-            readFloat(h, "alpha", 0.0, 1000.0, state.hier.alpha, "hier.", errors);
-            readInt(h, "hp_bits", 0, 255, state.hier.hp_bits, "hier.", errors);
-            readInt(h, "lp_bits", 0, 255, state.hier.lp_bits, "hier.", errors);
-        }
+            // A plan is derived at the device rate, so settle the rate first.
+            if (st.modem.sample_rate == 0) {
+                refusal = "device sample_rate: 0 is not a rate.";
+                return false;
+            }
+            if (!isSupportedSampleRate(st.modem.sample_rate)) {
+                const uint32_t snapped = nearestSupportedSampleRate(st.modem.sample_rate);
+                cfgErr(errs, "device sample_rate " + std::to_string(st.modem.sample_rate) +
+                       " Hz is not a supported rate — using " + std::to_string(snapped) + " Hz");
+                st.modem.sample_rate = snapped;
+            }
 
-        // Link-budget panel inputs
-        if (root.has("link_budget")) {
-            auto& lb = root.at("link_budget");
-            auto& d  = state.link_budget;
-            const char* ctx = "link_budget.";
-            readFloat(lb, "tx_power_w",    1e-9, 1e9,    d.tx_power_w,    ctx, errors);
-            readFloat(lb, "tx_gain_db",    -60.0, 90.0,  d.tx_gain_db,    ctx, errors);
-            readFloat(lb, "rx_gain_db",    -60.0, 90.0,  d.rx_gain_db,    ctx, errors);
-            readFloat(lb, "cable_loss_db",   0.0, 90.0,  d.cable_loss_db, ctx, errors);
-            readFloat(lb, "freq_mhz",       0.001, 1e6,  d.freq_mhz,      ctx, errors);
-            readFloat(lb, "tx_height_m",     0.0, 1e5,   d.tx_height_m,   ctx, errors);
-            readFloat(lb, "rx_height_m",     0.0, 1e5,   d.rx_height_m,   ctx, errors);
-            readInt  (lb, "terrain_idx",  -1000, 1000,   d.terrain_idx,   ctx, errors);
-            readFloat(lb, "nf_db",           0.0, 60.0,  d.nf_db,         ctx, errors);
-            readFloat(lb, "margin_db",     -60.0, 60.0,  d.margin_db,     ctx, errors);
-        }
-
-        // Alarm thresholds
-        if (root.has("alarms")) {
-            auto& a = root.at("alarms");
-            auto& t = state.alarm_thresh;
-            const char* ctx = "alarms.";
-            readFloat(a, "snr_low_db",    -60.0, 90.0, t.snr_low_db,    ctx, errors);
-            readFloat(a, "ber_high",        0.0,  1.0, t.ber_high,      ctx, errors);
-            readFloat(a, "evm_high_pct",    0.0, 1000.0, t.evm_high_pct, ctx, errors);
-            readFloat(a, "level_low_db", -120.0,  0.0, t.level_low_db,  ctx, errors);
-            readFloat(a, "level_high_db",-120.0,  0.0, t.level_high_db, ctx, errors);
-            readFloat(a, "agc_ripple_db",   0.0, 90.0, t.agc_ripple_db, ctx, errors);
-            readBool (a, "alarm_sync_loss",  t.alarm_sync_loss,  ctx, errors);
-            readBool (a, "alarm_audio_clip", t.alarm_audio_clip, ctx, errors);
-            readBool (a, "alarm_agc_pump",   t.alarm_agc_pump,   ctx, errors);
-        }
-
-        // Stream configs
-        if (root.has("streams")) {
-            auto& sa = root.at("streams");
-            for (size_t i = 0; i < sa.arr.size() && i < MAX_STREAMS; ++i) {
-                auto& sv = sa.arr[i];
-                auto& sc = state.stream_configs[i];
-                const std::string ctx_s = "stream " + std::to_string(i) + " ";
-                const char* ctx = ctx_s.c_str();
-                readBool (sv, "enabled", sc.enabled, ctx, errors);
-                readCharArray(sv, "name", sc.name, sizeof(sc.name), ctx, errors);
-                readInt  (sv, "bitrate_bps", 0, 10000000, sc.bitrate_bps, ctx, errors);
-                readFloat(sv, "weight",      0.0, 10000.0, sc.weight,     ctx, errors);
-                readInt  (sv, "channels",    0, 255,       sc.channels,   ctx, errors);
-                readInt  (sv, "frame_ms",    0, 100000,    sc.frame_ms,   ctx, errors);
-                readInt  (sv, "sample_rate", 0, 1000000,   sc.sample_rate, ctx, errors);
-                if (sv.has("source")) {
-                    StreamAudioSource src;
-                    if (strToStreamSourceChecked(sv.at("source").asStr(), src))
-                        sc.source = src;
-                    else
-                        cfgErr(errors, std::string(ctx) + "source: unknown value '" +
-                               sv.at("source").asStr() + "' — keeping the current value");
+            if (!root.has("carriers")) {
+                refusal = "carriers: missing (a version 4 file lists one or two carriers).";
+                return false;
+            }
+            const JsonValue& ca = root.at("carriers");
+            if (ca.type != JsonValue::Array) {
+                refusal = "carriers: not an array.";
+                return false;
+            }
+            if (ca.arr.empty() || ca.arr.size() > 2) {
+                refusal = "carriers holds " + std::to_string(ca.arr.size()) +
+                          " entries; a file lists one or two.";
+                return false;
+            }
+            {
+                OFDMParams o = st.ofdm;
+                FrameParams f = st.frame;
+                double center = static_cast<double>(st.modem.center_freq);
+                std::optional<CarrierSpec> plan;
+                if (!detail::readCarrier(ca.arr[0], 0, st.modem.sample_rate, o, f, center,
+                                         plan, nullptr, errs, fatal)) {
+                    refusal = "Not loaded: " + fatal + ".";
+                    return false;
                 }
-                readFloat(sv, "tone_freq_hz",   0.0, 1e6, sc.tone_freq_hz,   ctx, errors);
-                readFloat(sv, "tone_amplitude", 0.0, 100.0, sc.tone_amplitude, ctx, errors);
-                readCharArray(sv, "file_path", sc.file_path, sizeof(sc.file_path),
-                              ctx, errors);
-                readInt(sv, "input_device", -1000, 1000, sc.input_device, ctx, errors);
-                readCharArray(sv, "input_device_name", sc.input_device_name,
-                              sizeof(sc.input_device_name), ctx, errors);
-                readInt(sv, "opus_dred_frames", -1000, 1000, sc.opus_dred_frames,
-                        ctx, errors);
-                int app = static_cast<int>(sc.app);
-                readInt(sv, "app", -1000, 1000, app, ctx, errors);
-                sc.app = static_cast<OpusApplication>(app);
-                readFloat(sv, "mid_side_split", 0.0, 10.0, sc.mid_side_split,
-                          ctx, errors);
+                st.ofdm = o;
+                st.frame = f;
+                st.modem.center_freq = static_cast<float>(center);
+                st.plan1 = plan;
+            }
+            if (ca.arr.size() == 2) {
+                CarrierState c2 = st.carrier2;
+                c2.enabled = true;
+                if (!detail::readCarrier(ca.arr[1], 1, st.modem.sample_rate, c2.ofdm,
+                                         c2.frame, c2.center_hz, c2.plan, &c2.stream_mask,
+                                         errs, fatal)) {
+                    refusal = "Not loaded: " + fatal + ".";
+                    return false;
+                }
+                st.carrier2 = c2;
+            } else {
+                st.carrier2 = CarrierState{};
             }
         }
 
-        // Presets
-        if (root.has("presets")) {
-            auto& pa = root.at("presets");
-            for (size_t i = 0; i < pa.arr.size() && i < NUM_PRESETS; ++i) {
-                auto& pv = pa.arr[i];
-                auto& p = state.presets[i];
-                const std::string ctx_s = "preset " + std::to_string(i) + " ";
-                const char* ctx = ctx_s.c_str();
-                readCharArray(pv, "name", p.name, sizeof(p.name), ctx, errors);
-                readBool(pv, "valid", p.valid, ctx, errors);
-                if (p.valid) {
-                    detail::readOFDMFields(pv, p.ofdm, ctx, errors);
-                    detail::readFrameFields(pv, p.frame, ctx, errors);
-                    // Flat layout: "sample_rate" is the OFDM rate and the
-                    // modem follows it unless "modem_sample_rate" overrides.
-                    detail::readModemFields(pv, p.modem, /*flat=*/true,
-                                            p.ofdm.sample_rate, file_version,
-                                            ctx, errors);
+        // ---- Hierarchical modulation config ----
+        if (const JsonValue* h = section("hier")) {
+            readBool(*h, "enabled", st.hier.enabled, "hier.", errs);
+            int mode = static_cast<int>(st.hier.mode);
+            readInt(*h, "mode", -1000, 1000, mode, "hier.", errs);
+            st.hier.mode = static_cast<HierarchicalMode>(mode);
+            readFloat(*h, "alpha", 0.0, 1000.0, st.hier.alpha, "hier.", errs);
+            readInt(*h, "hp_bits", 0, 255, st.hier.hp_bits, "hier.", errs);
+            readInt(*h, "lp_bits", 0, 255, st.hier.lp_bits, "hier.", errs);
+        }
+
+        // ---- Link-budget panel inputs ----
+        if (const JsonValue* lb = section("link_budget")) {
+            auto& d = st.link_budget;
+            const char* ctx = "link_budget.";
+            readFloat(*lb, "tx_power_w",    1e-9, 1e9,    d.tx_power_w,    ctx, errs);
+            readFloat(*lb, "tx_gain_db",    -60.0, 90.0,  d.tx_gain_db,    ctx, errs);
+            readFloat(*lb, "rx_gain_db",    -60.0, 90.0,  d.rx_gain_db,    ctx, errs);
+            readFloat(*lb, "cable_loss_db",   0.0, 90.0,  d.cable_loss_db, ctx, errs);
+            readFloat(*lb, "freq_mhz",       0.001, 1e6,  d.freq_mhz,      ctx, errs);
+            readFloat(*lb, "tx_height_m",     0.0, 1e5,   d.tx_height_m,   ctx, errs);
+            readFloat(*lb, "rx_height_m",     0.0, 1e5,   d.rx_height_m,   ctx, errs);
+            readInt  (*lb, "terrain_idx",  -1000, 1000,   d.terrain_idx,   ctx, errs);
+            readFloat(*lb, "nf_db",           0.0, 60.0,  d.nf_db,         ctx, errs);
+            readFloat(*lb, "margin_db",     -60.0, 60.0,  d.margin_db,     ctx, errs);
+        }
+
+        // ---- Alarm thresholds ----
+        if (const JsonValue* a = section("alarms")) {
+            auto& t = st.alarm_thresh;
+            const char* ctx = "alarms.";
+            readFloat(*a, "snr_low_db",    -60.0, 90.0, t.snr_low_db,    ctx, errs);
+            readFloat(*a, "ber_high",        0.0,  1.0, t.ber_high,      ctx, errs);
+            readFloat(*a, "evm_high_pct",    0.0, 1000.0, t.evm_high_pct, ctx, errs);
+            readFloat(*a, "level_low_db", -120.0,  0.0, t.level_low_db,  ctx, errs);
+            readFloat(*a, "level_high_db",-120.0,  0.0, t.level_high_db, ctx, errs);
+            readFloat(*a, "agc_ripple_db",   0.0, 90.0, t.agc_ripple_db, ctx, errs);
+            readBool (*a, "alarm_sync_loss",  t.alarm_sync_loss,  ctx, errs);
+            readBool (*a, "alarm_audio_clip", t.alarm_audio_clip, ctx, errs);
+            readBool (*a, "alarm_agc_pump",   t.alarm_agc_pump,   ctx, errs);
+        }
+
+        // ---- Stream configs ----
+        if (root.has("streams")) {
+            const JsonValue& sa = root.at("streams");
+            if (sa.type != JsonValue::Array) {
+                cfgErr(errs, "streams: not an array — expected a list of stream objects");
+            } else {
+                for (size_t i = 0; i < sa.arr.size() && i < MAX_STREAMS; ++i) {
+                    const JsonValue& sv = sa.arr[i];
+                    auto& sc = st.stream_configs[i];
+                    const std::string ctx_s = "stream " + std::to_string(i) + " ";
+                    const char* ctx = ctx_s.c_str();
+                    if (sv.type != JsonValue::Object) {
+                        cfgErr(errs, "stream " + std::to_string(i) + ": not an object — expected {...}");
+                        continue;
+                    }
+                    readBool (sv, "enabled", sc.enabled, ctx, errs);
+                    readCharArray(sv, "name", sc.name, sizeof(sc.name), ctx, errs);
+                    readInt  (sv, "bitrate_bps", 0, 10000000, sc.bitrate_bps, ctx, errs);
+                    readFloat(sv, "weight",      0.0, 10000.0, sc.weight,     ctx, errs);
+                    readInt  (sv, "channels",    0, 255,       sc.channels,   ctx, errs);
+                    readInt  (sv, "frame_ms",    0, 100000,    sc.frame_ms,   ctx, errs);
+                    readInt  (sv, "sample_rate", 0, 1000000,   sc.sample_rate, ctx, errs);
+                    detail::readEnum(sv, "source", sc.source, strToStreamSourceChecked,
+                                     ctx, errs);
+                    readFloat(sv, "tone_freq_hz",   0.0, 1e6, sc.tone_freq_hz,   ctx, errs);
+                    readFloat(sv, "tone_amplitude", 0.0, 100.0, sc.tone_amplitude, ctx, errs);
+                    readCharArray(sv, "file_path", sc.file_path, sizeof(sc.file_path),
+                                  ctx, errs);
+                    readInt(sv, "input_device", -1000, 1000, sc.input_device, ctx, errs);
+                    readCharArray(sv, "input_device_name", sc.input_device_name,
+                                  sizeof(sc.input_device_name), ctx, errs);
+                    readInt(sv, "opus_dred_frames", -1000, 1000, sc.opus_dred_frames,
+                            ctx, errs);
+                    int app = static_cast<int>(sc.app);
+                    readInt(sv, "app", -1000, 1000, app, ctx, errs);
+                    sc.app = static_cast<OpusApplication>(app);
+                    readFloat(sv, "mid_side_split", 0.0, 10.0, sc.mid_side_split,
+                              ctx, errs);
                 }
+            }
+        }
+
+        // ---- Presets ----
+        if (root.has("presets")) {
+            const JsonValue& pa = root.at("presets");
+            if (pa.type != JsonValue::Array) {
+                cfgErr(errs, "presets: not an array — expected a list of preset objects");
+            } else {
+                for (size_t i = 0; i < pa.arr.size() && i < NUM_PRESETS; ++i) {
+                    const JsonValue& pv = pa.arr[i];
+                    auto& p = st.presets[i];
+                    const std::string ctx_s = "preset " + std::to_string(i) + " ";
+                    const char* ctx = ctx_s.c_str();
+                    if (pv.type != JsonValue::Object) {
+                        cfgErr(errs, "preset " + std::to_string(i) + ": not an object — expected {...}");
+                        continue;
+                    }
+                    readCharArray(pv, "name", p.name, sizeof(p.name), ctx, errs);
+                    readBool(pv, "valid", p.valid, ctx, errs);
+                    if (p.valid) {
+                        detail::readOFDMFields(pv, p.ofdm, ctx, errs);
+                        detail::readFrameFields(pv, p.frame, ctx, errs);
+                        // Flat layout: "sample_rate" is the OFDM rate and the
+                        // modem follows it unless "modem_sample_rate" overrides.
+                        detail::readModemFields(pv, p.modem, /*flat=*/true,
+                                                p.ofdm.sample_rate, file_version,
+                                                ctx, errs);
+                    }
+                }
+            }
+        }
+
+        // ---- Refuse a file that is wrong, before repairing anything ----
+        for (const std::string& e : errs) {
+            if (isRefusal(e)) {
+                refusal = "Not loaded: " + e + ".";
+                return false;
             }
         }
 
         // --- Validation: clamp everything that was loaded, live params AND
         // every preset slot, so a corrupt or hand-edited config can't build
         // an invalid DSP chain. ---
-        validateAppState(state, errors);
+        validateAppState(st, errs);
 
-        // Reinit spectrum freq bins
-        state.spectrum.initFreqs(static_cast<float>(state.ofdm.sample_rate));
+        if (st.carrier2.enabled) {
+            const std::string why = carriersProblem(st);
+            if (!why.empty()) {
+                refusal = "Not loaded: " + why;
+                return false;
+            }
+        }
 
+        // The transmitter is never keyed by a file.
+        st.tx_enabled = false;
+        if (file_asked_tx)
+            cfgErr(notes, "the file asked for transmit on; transmit stays off after a load");
+
+        std::vector<std::string> unread;
+        detail::collectUnreadKeys(root, "", unread);
+        for (const std::string& k : unread)
+            cfgErr(notes, "ignored a key this build does not read: " + k);
+        for (const std::string& e : errs) cfgErr(notes, e);
+
+        detail::copyConfigFields(state, st);
         return true;
     } catch (const std::exception& e) {
-        cfgErr(errors, std::string("config parse failed: ") + e.what());
+        refusal = std::string("The configuration could not be applied: ") + e.what();
         return false;
     }
+}
+
+/**
+ * Parse `json` into `state` (see loadConfigDocument for the rules).
+ *
+ * @param errors  Receives the refusal sentence when the result is false, and
+ *                otherwise one message per field that was repaired.
+ * @return true when the document loaded. On false `state` is untouched.
+ */
+inline bool deserializeConfig(const std::string& json, AppState& state,
+                              std::vector<std::string>& errors) {
+    std::vector<std::string> notes;
+    std::string refusal;
+    if (!loadConfigDocument(json, state, notes, refusal)) {
+        cfgErr(errors, refusal);
+        return false;
+    }
+    for (const std::string& n : notes) cfgErr(errors, n);
+    return true;
 }
 
 /** Backward-compatible overload that discards the field-level messages. */
@@ -1466,14 +2290,20 @@ inline bool deserializeConfig(const std::string& json, AppState& state) {
  * computed — so a disk-full or removed-volume save reported success while
  * leaving a truncated file where the user's working config had been.
  *
+ * A state the file cannot represent (configSaveProblem) is refused before
+ * anything is written.
+ *
  * @param error  Optional: receives a short reason on failure.
  */
 inline bool saveConfigToFile(const AppState& state, const std::string& path,
                              std::string* error = nullptr) {
-    auto fail = [&](const char* why) {
+    auto fail = [&](const std::string& why) {
         if (error) *error = why;
         return false;
     };
+
+    const std::string problem = configSaveProblem(state);
+    if (!problem.empty()) return fail(problem);
 
     const std::string json = serializeConfig(state);
     const std::string tmp  = path + ".tmp";
@@ -1505,36 +2335,138 @@ inline bool saveConfigToFile(const AppState& state, const std::string& path,
     return true;
 }
 
+namespace detail {
+
+enum class ReadStatus { Ok, Missing, Failed };
+
+/** Read a config file whole, bounded by json_limits::MAX_INPUT_BYTES. */
+inline ReadStatus readConfigFile(const std::string& path, std::string& json,
+                                 std::string& error) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const bool exists = fs::exists(fs::path(path), ec);
+    if (ec) {
+        error = "cannot check " + path + ": " + ec.message();
+        return ReadStatus::Failed;
+    }
+    if (!exists) {
+        error = "there is no file at " + path;
+        return ReadStatus::Missing;
+    }
+    if (!fs::is_regular_file(fs::path(path), ec)) {
+        error = path + " is not a regular file";
+        return ReadStatus::Failed;
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) {
+        error = "cannot open " + path + " for reading";
+        return ReadStatus::Failed;
+    }
+    // Bound the read: the parser is fed whatever this returns, and a huge
+    // file would otherwise be fully materialised before any check runs.
+    f.seekg(0, std::ios::end);
+    const std::streamoff size = f.tellg();
+    if (size < 0) {
+        error = "cannot determine the size of " + path;
+        return ReadStatus::Failed;
+    }
+    if (static_cast<uint64_t>(size) > json_limits::MAX_INPUT_BYTES) {
+        error = "config file is larger than 4 MiB — refusing to read it";
+        return ReadStatus::Failed;
+    }
+    f.seekg(0, std::ios::beg);
+    json.assign(static_cast<size_t>(size), '\0');
+    if (size > 0) f.read(&json[0], size);
+    if (static_cast<std::streamoff>(f.gcount()) != size) {
+        error = "reading " + path + " stopped early";
+        return ReadStatus::Failed;
+    }
+    return ReadStatus::Ok;
+}
+
+} // namespace detail
+
 /**
  * Read and parse a config file.
  *
- * @param errors  Optional: receives the field-level validation messages.
+ * @param errors  Optional: receives the refusal sentence, or the field-level
+ *                repair messages.
+ * @return false when the file is missing, unreadable, or refused; `state` is
+ *         untouched then.
  */
 inline bool loadConfigFromFile(const std::string& path, AppState& state,
                                std::vector<std::string>* errors = nullptr) {
     std::vector<std::string> local;
     std::vector<std::string>& errs = errors ? *errors : local;
 
-    std::ifstream f(path, std::ios::binary);
-    if (!f.is_open()) return false;
-
-    // Bound the read: the parser is fed whatever this returns, and a huge
-    // file would otherwise be fully materialised before any check runs.
-    f.seekg(0, std::ios::end);
-    const std::streamoff size = f.tellg();
-    if (size < 0) return false;
-    if (static_cast<uint64_t>(size) > json_limits::MAX_INPUT_BYTES) {
-        cfgErr(errs, "config file is larger than 4 MiB — refusing to read it");
+    std::string json, why;
+    if (detail::readConfigFile(path, json, why) != detail::ReadStatus::Ok) {
+        cfgErr(errs, why);
         return false;
     }
-    f.seekg(0, std::ios::beg);
-
-    std::string json;
-    json.resize(static_cast<size_t>(size));
-    if (size > 0) f.read(&json[0], size);
-    json.resize(static_cast<size_t>(f.gcount()));
-
     return deserializeConfig(json, state, errs);
+}
+
+// =========================================================================
+// Session persistence (start and exit of the application)
+// =========================================================================
+
+/** Result of loadSessionState(). */
+struct LoadResult {
+    enum class Status {
+        Loaded,    ///< the file was read and applied
+        NoFile,    ///< there is no file: first start, nothing was changed
+        Refused    ///< the file is unreadable or invalid: nothing was changed
+    };
+    Status status = Status::Loaded;
+    /// Refused: one sentence naming the field or the position. Empty otherwise.
+    std::string message;
+    /// Loaded: fields that were repaired (clamped) or ignored. Show them.
+    std::vector<std::string> notes;
+
+    bool ok() const { return status != Status::Refused; }
+};
+
+/** Save the session. Atomic (see saveConfigToFile). Never writes the
+ *  transmit flag. Returns false with a sentence in `error` when the state
+ *  cannot be represented or the disk write fails. The caller holds
+ *  state.mtx. */
+inline bool saveSessionState(const AppState& state, const std::string& path,
+                             std::string& error) {
+    std::string why;
+    if (saveConfigToFile(state, path, &why)) {
+        error.clear();
+        return true;
+    }
+    error = why;
+    return false;
+}
+
+/** Load the session. A missing file is not an error (NoFile). An unreadable
+ *  or invalid file leaves `state` untouched (Refused, with the message).
+ *  Loading never keys the transmitter: state.tx_enabled is false after a
+ *  Loaded result. The caller holds state.mtx. */
+inline LoadResult loadSessionState(AppState& state, const std::string& path) {
+    LoadResult r;
+    std::string json, why;
+    switch (detail::readConfigFile(path, json, why)) {
+        case detail::ReadStatus::Missing:
+            r.status = LoadResult::Status::NoFile;
+            return r;
+        case detail::ReadStatus::Failed:
+            r.status = LoadResult::Status::Refused;
+            r.message = why + ".";
+            return r;
+        case detail::ReadStatus::Ok:
+            break;
+    }
+    if (!loadConfigDocument(json, state, r.notes, r.message)) {
+        r.status = LoadResult::Status::Refused;
+        r.notes.clear();
+        return r;
+    }
+    r.status = LoadResult::Status::Loaded;
+    return r;
 }
 
 } // namespace gw

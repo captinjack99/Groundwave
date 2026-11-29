@@ -46,6 +46,10 @@
 #include <QToolBar>
 #include <QStyle>
 #include <QTimer>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
 #include <QHBoxLayout>
 
 namespace gw {
@@ -254,6 +258,13 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
     connect(&bridge_, &DataBridge::presetsChanged,
             this, &MainWindow::refreshPresetLabel);
 
+    // An edit the validator refused, or one that moved a dependent value:
+    // say so next to the control the user just used (the status bar).
+    connect(tx_panel_, &TxPanel::editRejected, this,
+            [this](const QString& why) { statusBar()->showMessage(why, 8000); });
+    connect(tx_panel_, &TxPanel::editNote, this,
+            [this](const QString& note) { statusBar()->showMessage(note, 6000); });
+
     // Refresh info panel when config changes
     connect(tx_panel_, &TxPanel::configChanged,
             info_panel_, &InfoPanel::refresh);
@@ -389,6 +400,10 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
     // BEFORE the engine starts, so the restored engine config is what the
     // first initDSP sees.
     restoreUiPrefs();
+
+    // Session state (AppState as of the last exit), also before the engine
+    // starts so the first initDSP sees it.
+    loadSessionAtStart();
 
     bridge_.start(33);   // ~30 fps
 
@@ -852,6 +867,11 @@ void MainWindow::buildMenuBar() {
     file_menu->addAction("New Config", [this]() {
         {
             std::lock_guard<std::mutex> lock(state_.mtx);
+            QString why;
+            if (!presetUsable(1, why)) {
+                statusBar()->showMessage("New config refused: " + why, 8000);
+                return;
+            }
             state_.applyPreset(1);     // reset to Standard
         }
         // Outside the lock: refresh panels (info panel re-locks) and
@@ -966,6 +986,12 @@ void MainWindow::buildMenuBar() {
                 {
                     std::lock_guard<std::mutex> lock(state_.mtx);
                     if (!state_.presets[i].valid) return;
+                    QString why;
+                    if (!presetUsable(static_cast<int>(i), why)) {
+                        statusBar()->showMessage(
+                            QString("Preset %1 not applied: %2").arg(i + 1).arg(why), 8000);
+                        return;
+                    }
                     state_.applyPreset(static_cast<int>(i));
                 }
                 tx_panel_->refreshFromState();
@@ -1301,10 +1327,26 @@ void MainWindow::buildMenuBar() {
         "rates). The Info panel shows the codeword count and the exact "
         "overhead for the current rate. When OFF, the engine relies on "
         "LDPC plus the frame CRC alone.");
-    connect(rs_action, &QAction::toggled, [this](bool on) {
+    connect(rs_action, &QAction::toggled, [this, rs_action](bool on) {
+        QString why;
         {
             std::lock_guard<std::mutex> lock(state_.mtx);
-            state_.modem.enable_rs_outer = on;
+            const OFDMParams  o0 = state_.ofdm;
+            const FrameParams f0 = state_.frame;
+            ModemConfig       m1 = state_.modem;
+            const ModemConfig m0 = m1;
+            m1.enable_rs_outer = on;
+            const std::string problem = paramEditProblem(
+                o0, f0, m0, state_.plan1.has_value(), o0, f0, m1);
+            if (problem.empty()) state_.modem = m1;
+            else why = QString::fromStdString(problem);
+        }
+        if (!why.isEmpty()) {
+            // Put the check mark back without re-entering this handler.
+            QSignalBlocker blocker(rs_action);
+            rs_action->setChecked(!on);
+            statusBar()->showMessage("Reed-Solomon setting not changed: " + why, 8000);
+            return;
         }
         engine_.onConfigChanged();
         if (info_panel_)        info_panel_->refresh();
@@ -1469,6 +1511,113 @@ void MainWindow::buildStatusBar() {
 }
 
 // =========================================================================
+// Session persistence
+// =========================================================================
+
+QString MainWindow::sessionFilePath() const {
+    QString dir;
+    if (QSettings::defaultFormat() != QSettings::NativeFormat) {
+        // The application moved its settings store (the walker points it at a
+        // scratch directory); the session file goes beside it, never into the
+        // operator's real per-user location.
+        dir = QFileInfo(UiSettings().fileName()).absolutePath();
+    } else {
+        dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    }
+    if (dir.isEmpty()) return {};
+    return QDir(dir).filePath(QStringLiteral("session.json"));
+}
+
+void MainWindow::loadSessionAtStart() {
+    const QString path = sessionFilePath();
+    if (path.isEmpty()) return;
+    LoadResult r;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        r = loadSessionState(state_, path.toStdString());
+    }
+    QString notice;
+    switch (r.status) {
+    case LoadResult::Status::NoFile:
+        return;
+    case LoadResult::Status::Loaded:
+        if (!r.notes.empty())
+            notice = QString("Session restored with %1 correction(s); first: %2")
+                         .arg(r.notes.size())
+                         .arg(QString::fromStdString(r.notes.front()));
+        break;
+    case LoadResult::Status::Refused: {
+        // State is untouched (defaults). Move the file aside so exit does not
+        // overwrite what the user may want to recover.
+        const QString aside = path + QStringLiteral(".refused");
+        QFile::remove(aside);
+        const bool moved = QFile::rename(path, aside);
+        if (!moved) session_save_blocked_ = true;
+        notice = QString("Saved session not loaded, starting with defaults: %1 (%2)")
+                     .arg(QString::fromStdString(r.message),
+                          moved ? "the file was kept as session.json.refused"
+                                : "the file was left in place and will not be overwritten");
+        break;
+    }
+    }
+    // Panels mirror AppState; the engine has not started, so no rebuild.
+    if (r.status == LoadResult::Status::Loaded) {
+        tx_panel_->refreshFromState();
+        link_budget_panel_->refreshFromState();
+        tuning_panel_->refreshFromState();
+        stream_panel_->refreshFromState();
+        info_panel_->refresh();
+        refreshPresetLabel();
+    }
+    if (!notice.isEmpty()) {
+        // Non-blocking, and after the window and the engine have settled so
+        // the first status message does not replace it at once.
+        QTimer::singleShot(800, this, [this, notice]() {
+            statusBar()->showMessage(notice, 20000);
+        });
+    }
+}
+
+void MainWindow::saveSessionAtExit() {
+    if (session_save_blocked_) return;
+    const QString path = sessionFilePath();
+    if (path.isEmpty()) return;
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+        const QString why = QStringLiteral("could not create ") +
+                            QFileInfo(path).absolutePath();
+        qWarning("Session not saved: %s", qPrintable(why));
+        statusBar()->showMessage("Session not saved: " + why, 8000);
+        return;
+    }
+    bool ok;
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        ok = saveSessionState(state_, path.toStdString(), err);
+    }
+    if (!ok) {
+        // Exit goes on: report where the window still shows it, and on stderr.
+        const QString why = QString::fromStdString(err);
+        qWarning("Session not saved: %s", qPrintable(why));
+        statusBar()->showMessage("Session not saved: " + why, 8000);
+    }
+}
+
+bool MainWindow::presetUsable(int slot, QString& why) const {
+    if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return true;
+    const PresetConfig& pc = state_.presets[static_cast<size_t>(slot)];
+    if (!pc.valid) return true;
+    // Preset slots are guard-based (applyPreset clears the plan), so the
+    // numerology is checked too.
+    std::vector<std::string> errors;
+    OFDMParams o = pc.ofdm; FrameParams f = pc.frame; ModemConfig m = pc.modem;
+    validateParams(o, f, m, "", errors, false);
+    if (errors.empty()) return true;
+    why = QString::fromStdString(errors.front());
+    return false;
+}
+
+// =========================================================================
 // Close
 // =========================================================================
 
@@ -1479,6 +1628,7 @@ void MainWindow::closeEvent(QCloseEvent* e) {
     settings.setValue("geometry",    saveGeometry());
     settings.setValue("windowState", saveState());
     saveUiPrefs();
+    saveSessionAtExit();
     QMainWindow::closeEvent(e);
 }
 
@@ -1515,6 +1665,12 @@ void MainWindow::buildKeyboardShortcuts() {
             {
                 std::lock_guard<std::mutex> lock(state_.mtx);
                 if (!state_.presets[static_cast<size_t>(i)].valid) return;
+                QString why;
+                if (!presetUsable(i, why)) {
+                    statusBar()->showMessage(
+                        QString("Preset %1 not applied: %2").arg(i + 1).arg(why), 8000);
+                    return;
+                }
                 state_.applyPreset(i);
                 preset_name  = QString::fromUtf8(
                     state_.presets[static_cast<size_t>(i)].name);
@@ -1596,13 +1752,22 @@ void MainWindow::loadConfigInteractive() {
     // config that loaded with fields silently clamped used to look
     // identical to one that loaded clean.
     std::vector<std::string> messages;
+    bool tx_was_on = false;
     {
         // Mutate AppState under the lock; the engine thread reads
         // ofdm/frame/modem every tick. deserializeConfig does NOT
         // re-lock, so holding state_.mtx here is safe (no recursion),
         // and the values are range-validated inside the deserializer.
         std::lock_guard<std::mutex> lock(state_.mtx);
+        tx_was_on = state_.tx_enabled;
         ok = gw::loadConfigFromFile(path.toStdString(), state_, &messages);
+        // A configuration never keys the transmitter: the loader leaves
+        // tx_enabled false. Hold it to that here as well, on the load path
+        // and nowhere else, so a regression in the loader cannot transmit.
+        if (ok && state_.tx_enabled) {
+            state_.tx_enabled = false;
+            messages.push_back("transmit was switched on by the file; it is off");
+        }
         if (ok) {
             // Clear stale live visualization/measurements so the display
             // doesn't show the previous config's constellation/levels/sync
@@ -1624,7 +1789,9 @@ void MainWindow::loadConfigInteractive() {
         refreshPresetLabel();
         engine_.onConfigChanged();
         if (messages.empty()) {
-            statusBar()->showMessage("Config loaded: " + path, 3000);
+            statusBar()->showMessage(
+                tx_was_on ? "Config loaded: " + path + "  (TX is off; switch it on again)"
+                          : "Config loaded: " + path, 5000);
         } else {
             statusBar()->showMessage(
                 QString("Config loaded with %1 correction(s): %2")

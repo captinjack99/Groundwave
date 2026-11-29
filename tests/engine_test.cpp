@@ -21,9 +21,14 @@
  *      each new modcod.
  *   4. a modcod change made by the TRANSMITTER ALONE (setTxModcodOverride),
  *      so the receiver learns it from the PLS and nothing else: QPSK 1/2 ->
- *      16-QAM 1/2 -> QPSK 1/2, and QPSK 1/2 -> QPSK 2/5. The receiver must
+ *      16-QAM 1/2 -> QPSK 1/2, and QPSK 1/2 -> QPSK 1/3 (was 2/5 before
+ *      the link layer: 2/5 is not in its mode table, see 3b). The receiver must
  *      follow without re-acquiring: a frame is cut with the modcod its own
  *      PLS announces;
+ *   3b/3c. a modulation and rate the mode table does not have (QPSK 2/5), and
+ *      a hierarchical setting, are refused with one notice and nothing is
+ *      transmitted; correcting the setting makes the engine transmit and
+ *      decode again without a restart.
  *   5. the transmitter keyed off for a second and on again: the first frame
  *      after key-on carries a preamble, and the receiver delivers frames again
  *      within a bound after it;
@@ -206,8 +211,8 @@ std::string counts(const ModemStats& s) {
 }
 
 // Frames each window must deliver. Windows are simulated time (see driveSim):
-// at the default configuration a QPSK 1/2 frame is 108.5 ms on air, about 9
-// frames a second, and every window below is at least 2.5 s long (the first
+// at the default configuration a QPSK 1/2 frame is about 103 ms on air (one
+// link frame on one carrier; section 7 counts 105 to 179 frames after lock), about 9.7 frames a second, and every window below is at least 2.5 s long (the first
 // one includes start-up and acquisition). The floor is a fraction of that, so
 // a link that stopped decoding cannot pass. It no longer has to leave room
 // for a machine that falls behind real time: the counts do not depend on load.
@@ -273,7 +278,7 @@ void testGuiRebuilds(QCoreApplication& app) {
     const std::vector<Step> steps = {
         {2.5, setModcod(Modulation::QAM16, FECRate::Rate_2_3)},
         {2.6, setModcod(Modulation::QAM64, FECRate::Rate_3_4)},   // supersedes
-        {5.5, setModcod(Modulation::QPSK,  FECRate::Rate_1_4)},
+        {5.5, setModcod(Modulation::QPSK,  FECRate::Rate_1_4)},   // low-rate mode via linkModeFor
     };
     const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 8.5, steps);
     if (r.before_step.size() != steps.size()) {
@@ -295,6 +300,90 @@ void testGuiRebuilds(QCoreApplication& app) {
               c.frames_ok >= kMinFramesPerWindow && c.frames_bad == 0 &&
               c.sync_state >= SyncState::Locked,
           "back to QPSK 1/4: rebuilt, re-acquired and decoding (" + counts(c) + ")");
+}
+
+size_t countNotices(const Run& r, const char* needle) {
+    size_t n = 0;
+    for (const auto& m : r.notices) if (m.find(needle) != std::string::npos) ++n;
+    return n;
+}
+
+// A pair the mode table does not have (QPSK 2/5), set at the start and then
+// corrected: one notice, nothing on the air, then a working link.
+void testRefusedPair(QCoreApplication& app) {
+    std::printf("\n=== 3b. Modulation and rate not in the mode table ===\n");
+    const std::vector<Step> steps = {
+        {2.0, [](AudioEngine& e, AppState& st) {
+             {
+                 std::lock_guard<std::mutex> lk(st.mtx);
+                 st.frame.fec_rate = FECRate::Rate_1_2;
+                 st.preset_modified = true;
+             }
+             e.onConfigChanged();
+         }},
+    };
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
+        st.ofdm.modulation = Modulation::QPSK;
+        st.frame.fec_rate  = FECRate::Rate_2_5;
+    }, 5.0, steps);
+    if (r.before_step.size() != steps.size()) {
+        check(false, "the scheduled change ran");
+        return;
+    }
+    const ModemStats& a = r.before_step[0].stats;
+    const ModemStats& c = r.end.stats;
+    // The other notice in the log is the capacity notice of the link that is
+    // built once the setting is corrected (the default 20 ms stream does not
+    // fit a 113-byte frame; the same notice is in every case of this file).
+    check(!r.notices.empty() &&
+              r.notices[0].find("is not a mode of this air interface") != std::string::npos &&
+              countNotices(r, "is not a mode of this air interface") == 1 &&
+              r.notices.size() == 1 + countNotices(r, "do not fit"),
+          "QPSK 2/5 is refused with one notice, first and only of its kind (" +
+              std::to_string(r.notices.size()) + " notices in all)");
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    check(a.frames_tx == 0 && a.frames_rx == 0,
+          "nothing is transmitted or received while the setting is refused (" +
+              counts(a) + ")");
+    check(r.end.modulation == Modulation::QPSK && r.end.fec == FECRate::Rate_1_2 &&
+              c.frames_ok >= kMinFramesPerWindow && c.frames_bad == 0,
+          "after the setting is corrected the engine transmits and decodes, no "
+          "restart (" + counts(c) + ")");
+}
+
+// Hierarchical modulation is refused the same way and recovers the same way.
+void testHierarchicalRefused(QCoreApplication& app) {
+    std::printf("\n=== 3c. Hierarchical setting refused ===\n");
+    const std::vector<Step> steps = {
+        {2.0, [](AudioEngine& e, AppState& st) {
+             {
+                 std::lock_guard<std::mutex> lk(st.mtx);
+                 st.hier.enabled = false;
+                 st.preset_modified = true;
+             }
+             e.onConfigChanged();
+         }},
+    };
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
+        st.hier.enabled = true;
+    }, 5.0, steps);
+    if (r.before_step.size() != steps.size()) {
+        check(false, "the scheduled change ran");
+        return;
+    }
+    const ModemStats& a = r.before_step[0].stats;
+    const ModemStats& c = r.end.stats;
+    check(!r.notices.empty() && r.notices[0].find("turn it off") != std::string::npos &&
+              countNotices(r, "turn it off") == 1 &&
+              r.notices.size() == 1 + countNotices(r, "do not fit"),
+          "hierarchical modulation is refused with one notice that says what to "
+          "turn off (" + std::to_string(r.notices.size()) + " notices in all)");
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    check(a.frames_tx == 0 && a.frames_rx == 0,
+          "nothing is transmitted or received while it is on (" + counts(a) + ")");
+    check(c.frames_ok >= kMinFramesPerWindow && c.frames_bad == 0,
+          "after it is turned off the engine transmits and decodes, no restart (" +
+              counts(c) + ")");
 }
 
 std::string logSummary(const std::vector<AudioEngine::TxFrameRecord>& log) {
@@ -330,7 +419,9 @@ void testTransmitterOnlyModcodChange(QCoreApplication& app) {
     };
     const Case cases[] = {
         {"QPSK 1/2 -> 16-QAM 1/2 -> QPSK 1/2", Modulation::QAM16, FECRate::Rate_1_2, true},
-        {"QPSK 1/2 -> QPSK 2/5",               Modulation::QPSK,  FECRate::Rate_2_5, false},
+        // Was QPSK 2/5. The link mode table has no 2/5 (decision), so the
+        // low-rate case is now QPSK 1/3, which exists only on the LowRate codes.
+        {"QPSK 1/2 -> QPSK 1/3",               Modulation::QPSK,  FECRate::Rate_1_3, false},
     };
     for (const Case& c : cases) {
         uint64_t acq_at_change = 0, acq_end = 0;
@@ -737,7 +828,7 @@ void setModcod(AppState& st, Modulation m, FECRate f) {
 // failure seen in n frames the 95 % upper limit on the rate is about 3 / n,
 // 0.02 at the smallest n, so the bound sits at what the data supports and a
 // third bad frame in the shortest run fails it. Each run is at least 12 s
-// (96 to 155 frames at QPSK 1/2: 108.5 ms a frame; 7e and 7f carry more
+// (105 to 179 frames at QPSK 1/2 after lock: about 103 ms a frame; 7e and 7f carry more
 // frames per second); the whole of section 7 takes about 2 minutes.
 void testRealIfLoopback(QCoreApplication& app) {
     testChannelModel();
@@ -826,6 +917,8 @@ int main(int argc, char** argv) {
     testSteady(app);
     testVcmOnTheFly(app);
     testGuiRebuilds(app);
+    testRefusedPair(app);
+    testHierarchicalRefused(app);
     testTransmitterOnlyModcodChange(app);
     testKeyOffKeyOn(app);
     testRateCheck();

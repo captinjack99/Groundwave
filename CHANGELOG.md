@@ -12,9 +12,11 @@ the `.raw` file format of the command-line tools differ from 0.1.0.
 The first part of the placement layer is in the library as well: a band plan
 stated in Hz, carrier allocations given as explicit run lists, a carrier-offset
 estimate wide enough for SSB tuning errors, and the frame codec of the next air
-interface (`link_frame`). The engine and the command-line tools still send the
-frames described under "Engine and application" and move to the new codec in
-the next round.
+interface (`link_frame`). The engine and the command-line tools now send and
+receive through it, so the GUI, `gw_modem`, `gw_encode`, and `gw_decode` all
+put the same frames on the air. Where an entry below describes the earlier
+frame (one codeword per frame, a preamble every 50 frames, a PLS that sets
+the frame length), the "Link layer" section is what the build does now.
 
 ### OFDM physical layer
 
@@ -251,10 +253,45 @@ the next round.
 - `LDPCDecoder` can be built from an explicit matrix and refuses a malformed
   one.
 
-### Link layer (new, not yet used by the engine)
+### Link layer (new)
 
-`link_frame.hpp` holds the frame codec that the engine and the command-line
-tools will share. Nothing transmits it yet.
+`link_frame.hpp` holds the frame codec and `carrier_link.hpp` the carrier
+built on it. The engine and the command-line tools share both.
+
+- **The engine runs on `CarrierLink`.** Frames are about 100 ms and hold as
+  many codewords as fit; a preamble goes out about once a second and after
+  every transmit discontinuity. A modulation or code-rate change is followed
+  from the PLS with no lost frame. The 15-packets-per-frame limit and the
+  per-tick frame caps are gone.
+- **Settings the air interface cannot carry are refused, not replaced.** A
+  modulation and code-rate pair with no mode in the table (QPSK 2/5, for
+  one) and hierarchical modulation each give one message and nothing is
+  transmitted until the setting is changed; no restart is needed after that.
+  ORBGRAND, BICM-ID, and decision-directed estimation are reported once as
+  not available and decoding carries on with BP. An eighth stream is
+  reported once as reserved and the other seven run. Pre-FEC BER is no
+  longer measured.
+- **The command-line tools use the same carrier.** A `gw_encode` file decodes
+  in the library receiver and library output decodes in `gw_decode`, both
+  directions tested. `gw_decode` exits 3 with one line when it finds no
+  preamble, no frame, no accepted codeword, or no packet, and refuses a file
+  from an earlier build. The default audio bitrate follows the mode, and a
+  `-b` the mode cannot carry is refused. `gw_modem` gains `--slip-notify`,
+  and its test slip is placed by frame count: a 37-sample slip without
+  notice costs 4 codewords of about 390 and no lock loss.
+- **Configuration files are version 4**: `device`, and `carriers` holding one
+  or two carriers, each with its numerology or a band plan. Version 2 and 3
+  files still load. A carrier saved with a band plan is derived again on
+  load, and a plan that is refused fails the load with its reason. The JSON
+  reader refuses cut-off input, trailing text, duplicate keys, and a field of
+  the wrong type, with the position or the field's name, and applies a file
+  whole or not at all.
+- **The application keeps its state between runs.** It is saved on exit and
+  loaded at start. Transmit is never saved as on and is off after any load,
+  so opening a configuration cannot key the transmitter. A session file that
+  cannot be read is set aside and the application starts with defaults.
+- **Edits in the TX panel are checked before they apply.** One that the modem
+  cannot run goes back to the last valid value and says why.
 
 - **Fixed-length frames.** A frame is a set number of OFDM symbols holding
   the PLS, as many whole codewords as fit, and filler. The receiver cuts
@@ -522,12 +559,15 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
 ### Known limitations
 
 - Not yet proven off-air on a real exciter and receiver.
-- The engine and the command-line tools do not use the band plan or the new
-  link codec yet. They still send one codeword per frame, and `gw_modem` and
-  the GUI still cannot decode each other.
-- A frame that is mostly zero padding concentrates symbol energy at the symbol
-  start. The scrambler that fixes this is in the new link codec, which the
-  engine does not send yet.
+- The engine runs one carrier. The second carrier is in the configuration
+  file and not yet in the engine, and nothing in the GUI edits a band plan.
+- Hierarchical modulation, ORBGRAND, and BICM-ID are not available on the new
+  link layer.
+- With the default 20 ms Opus frames at QPSK 1/2 (FFT 256 / 48 kHz, 8.3 kb/s
+  net) the engine reports that the stream does not fit, because it plans for
+  six packets in every frame where the average is about 5.4.
+- Changing the center frequency or bandwidth by dragging in the spectrum
+  display is not checked the way TX panel edits are.
 - Carrier offsets beyond ±N/(2·symbol length) subcarriers (±83 Hz at FFT 256
   / 48 kHz) are not acquired. The wide estimate from the short training
   block exists but acquisition does not apply it yet.

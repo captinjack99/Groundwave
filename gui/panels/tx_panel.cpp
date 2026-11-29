@@ -30,7 +30,11 @@ QString srLabel(uint32_t r) {
 // and Nyquist the config validator applies. Returns 0 when nothing fits.
 int autoBandwidthHz(OFDMParams o, float fc) {
     o.target_bw_hz = 0.f;
-    const double occ = o.occupiedBandwidthHz();
+    // Width of the occupied band, edge to edge (the run list's outermost
+    // carriers); equals occupiedBandwidthHz() plus one spacing when the DC
+    // carrier is nulled, because the band a filter must pass contains it.
+    const BandEdges e = occupiedBandEdgesHz(o);
+    const double occ = e.high_hz - e.low_hz;
     const float nyq = static_cast<float>(o.sample_rate ? o.sample_rate : 48000u) * 0.5f;
     const float max_bw = 2.f * std::min(fc, nyq - fc) * 0.98f;
     double bw = occ;
@@ -658,6 +662,32 @@ void TxPanel::refreshFromState() {
 // Slots
 // =========================================================================
 
+bool TxPanel::applyEdit(const char* what, const std::function<void(AppState&)>& mutate) {
+    std::string problem;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        const OFDMParams   o0 = state_.ofdm;
+        const FrameParams  f0 = state_.frame;
+        const ModemConfig  m0 = state_.modem;
+        const bool plan = state_.plan1.has_value();
+        mutate(state_);
+        problem = paramEditProblem(o0, f0, m0, plan,
+                                   state_.ofdm, state_.frame, state_.modem);
+        if (!problem.empty()) {
+            state_.ofdm  = o0;
+            state_.frame = f0;
+            state_.modem = m0;
+        }
+    }
+    if (!problem.empty()) {
+        emit editRejected(QString("%1 not changed: %2")
+                              .arg(QString::fromUtf8(what),
+                                   QString::fromStdString(problem)));
+        return false;
+    }
+    return true;
+}
+
 // Critical: these slots must NOT hold state_.mtx while emitting configChanged()
 // or calling refreshFromState(). Connected slots (InfoPanel::refresh, others)
 // re-lock the same non-recursive std::mutex, which is undefined behavior and
@@ -683,12 +713,12 @@ void TxPanel::onTxToggle() {
 
 void TxPanel::onModChanged(int idx) {
     if (idx < 0 || idx > 6) return;     // bounds: BPSK..QAM4096
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.ofdm.modulation = static_cast<Modulation>(idx);
-        state_.preset_modified = true;
-    }
+    const bool ok = applyEdit("Modulation", [idx](AppState& s) {
+        s.ofdm.modulation = static_cast<Modulation>(idx);
+        s.preset_modified = true;
+    });
     refreshFromState();
+    if (!ok) return;
     emit configChanged();
 }
 
@@ -698,38 +728,39 @@ void TxPanel::onFecChanged(int idx) {
     // path. idx maps 1:1 to FECRate 0..10. (#16)
     if (idx < 0 || idx > 10) return;
     FECRate r = static_cast<FECRate>(idx);
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.frame.fec_rate  = r;
-        state_.preset_modified = true;
-    }
+    const bool ok = applyEdit("Code rate", [r](AppState& s) {
+        s.frame.fec_rate  = r;
+        s.preset_modified = true;
+    });
     refreshFromState();
+    if (!ok) return;
     emit configChanged();
 }
 
 void TxPanel::onCpChanged(int idx) {
     if (idx < 0 || idx > 3) return;     // CP_1_4 .. CP_1_32
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.ofdm.cyclic_prefix = static_cast<CyclicPrefix>(idx);
-        state_.preset_modified = true;
-    }
+    const bool ok = applyEdit("Cyclic prefix", [idx](AppState& s) {
+        s.ofdm.cyclic_prefix = static_cast<CyclicPrefix>(idx);
+        s.preset_modified = true;
+    });
     refreshFromState();
+    if (!ok) return;
     emit configChanged();
 }
 
 void TxPanel::onFftSizeChanged(int idx) {
     static const int fft_vals[] = {64,128,256,512,1024,2048,4096,8192,16384};
     if (idx < 0 || idx >= static_cast<int>(sizeof(fft_vals) / sizeof(fft_vals[0]))) return;
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.ofdm.fft_size = static_cast<uint16_t>(fft_vals[idx]);
-        state_.preset_modified = true;
-    }
+    const int fft = fft_vals[idx];
+    const bool ok = applyEdit("FFT size", [fft](AppState& s) {
+        s.ofdm.fft_size = static_cast<uint16_t>(fft);
+        s.preset_modified = true;
+    });
     // Refresh panel-internal derived state (preset "*" modified marker, etc.)
     // before notifying the engine — every other modcod slot does this, but
     // onFftSizeChanged omitted it, leaving the panel's own state stale.
     refreshFromState();
+    if (!ok) return;
     emit configChanged();
 }
 
@@ -737,34 +768,42 @@ void TxPanel::onSampleRateChanged(int idx) {
     if (idx < 0 || idx >= sr_combo_->count()) return;
     uint32_t new_sr = sr_combo_->itemData(idx).toUInt();
     if (new_sr == 0) return;
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.ofdm.sample_rate  = new_sr;
-        state_.modem.sample_rate = new_sr;
-        // If the existing center freq + BW would now exceed the new Nyquist,
-        // clamp before the engine sees the changed config and rejects it.
-        float nyq = static_cast<float>(new_sr) * 0.5f;
-        if (state_.modem.signal_bw <= 0.f ||
-            state_.modem.signal_bw > nyq) {
-            state_.modem.signal_bw = nyq * 0.8f;
+    bool adjusted = false;
+    const bool ok = applyEdit("Sample rate", [new_sr, &adjusted](AppState& s) {
+        s.ofdm.sample_rate  = new_sr;
+        s.modem.sample_rate = new_sr;
+        // If the existing center freq + BW would no longer fit under the new
+        // Nyquist, move them so the new rate has a valid band. The status bar
+        // says so (editNote below); the widgets show the moved values.
+        const float nyq = static_cast<float>(new_sr) * 0.5f;
+        if (s.modem.signal_bw <= 0.f || s.modem.signal_bw > nyq) {
+            s.modem.signal_bw = nyq * 0.8f;
+            adjusted = true;
         }
-        float half_bw = state_.modem.signal_bw * 0.5f;
-        if (state_.modem.center_freq < half_bw) {
-            state_.modem.center_freq = half_bw;
+        const float half_bw = s.modem.signal_bw * 0.5f;
+        if (s.modem.center_freq < half_bw) {
+            s.modem.center_freq = half_bw;
+            adjusted = true;
         }
-        if (state_.modem.center_freq + half_bw > nyq) {
-            state_.modem.center_freq = nyq - half_bw;
+        if (s.modem.center_freq + half_bw > nyq) {
+            s.modem.center_freq = nyq - half_bw;
+            adjusted = true;
         }
+        s.preset_modified = true;
+    });
+    if (ok) {
         // The spectrum display derives its whole frequency mapping (axis,
         // band overlay, hover readout, FCC mask, drag-to-tune clamps) from
         // SpectrumData::sample_rate, and initFreqs is its only writer. Left
-        // stale, selecting 192 kHz kept a 24 kHz Nyquist axis: the band
-        // lines clamped off-plot and became ungrabbable, and a band drag
-        // retuned a 67 kHz carrier to ~20 kHz.
+        // stale, selecting 192 kHz kept a 24 kHz Nyquist axis.
+        std::lock_guard<std::mutex> lock(state_.mtx);
         state_.spectrum.initFreqs(static_cast<float>(new_sr));
-        state_.preset_modified = true;
     }
+    if (ok && adjusted)
+        emit editNote(QString("Sample rate %1: Fc and BW moved to fit under "
+                              "the new Nyquist limit").arg(srLabel(new_sr)));
     refreshFromState();        // re-bound the sliders/spinboxes
+    if (!ok) return;
     emit configChanged();
 }
 
@@ -816,10 +855,12 @@ void TxPanel::onFreqChanged(int hz) {
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.modem.center_freq = static_cast<float>(hz);
-        state_.preset_modified = true;
+    if (!applyEdit("Center frequency", [hz](AppState& s) {
+            s.modem.center_freq = static_cast<float>(hz);
+            s.preset_modified = true;
+        })) {
+        refreshFromState();     // widgets back to the last valid value
+        return;
     }
     freq_label_->setText(QString("%1 kHz").arg(hz / 1000.f, 0, 'f', 2));
     refreshBandLabel();
@@ -863,11 +904,13 @@ void TxPanel::onBandwidthChanged(int hz) {
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.modem.signal_bw   = static_cast<float>(hz);
-        state_.modem.center_freq = static_cast<float>(fc);
-        state_.preset_modified   = true;
+    if (!applyEdit("Bandwidth", [hz, fc](AppState& s) {
+            s.modem.signal_bw   = static_cast<float>(hz);
+            s.modem.center_freq = static_cast<float>(fc);
+            s.preset_modified   = true;
+        })) {
+        refreshFromState();     // widgets back to the last valid value
+        return;
     }
     freq_label_->setText(QString("%1 kHz").arg(fc / 1000.f, 0, 'f', 2));
     refreshBandLabel();
@@ -978,19 +1021,22 @@ void TxPanel::onChannelPresetSelected(int idx) {
         return; // "Custom" or out-of-range — leave settings as-is
     }
     const Preset& p = table[idx];
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.ofdm.sample_rate  = p.sample_rate;
-        state_.modem.sample_rate = p.sample_rate;
-        state_.modem.center_freq = static_cast<float>(p.fc_hz);
-        state_.modem.signal_bw   = static_cast<float>(p.bw_hz);
-        state_.ofdm.target_bw_hz = static_cast<float>(p.bw_hz);
+    const bool ok = applyEdit("Channel preset", [&p](AppState& s) {
+        s.ofdm.sample_rate  = p.sample_rate;
+        s.modem.sample_rate = p.sample_rate;
+        s.modem.center_freq = static_cast<float>(p.fc_hz);
+        s.modem.signal_bw   = static_cast<float>(p.bw_hz);
+        s.ofdm.target_bw_hz = static_cast<float>(p.bw_hz);
+        s.preset_modified   = true;
+    });
+    if (ok) {
         // Same reason as onSampleRateChanged: every channel preset here
         // also changes the sample rate.
+        std::lock_guard<std::mutex> lock(state_.mtx);
         state_.spectrum.initFreqs(static_cast<float>(p.sample_rate));
-        state_.preset_modified   = true;
     }
     refreshFromState();
+    if (!ok) return;
     emit configChanged();
 }
 

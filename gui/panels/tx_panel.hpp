@@ -4,6 +4,7 @@
  */
 #pragma once
 #include "../../include/app_state.hpp"
+#include "../../include/config_json.hpp"
 #include "../style.hpp"
 
 #include <QWidget>
@@ -13,6 +14,42 @@
 #include <QPushButton>
 #include <QLabel>
 #include <QCheckBox>
+#include <QString>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace gw {
+
+/**
+ * The first problem validateParams() finds in the parameter set a GUI edit
+ * produced that it did not already find in the set before the edit; empty
+ * when the edit is acceptable. A set that was already out of range before
+ * the edit does not block unrelated edits. validateParams repairs what it
+ * reports, so it is run on copies and its repairs are never applied.
+ */
+inline std::string paramEditProblem(const OFDMParams& o0, const FrameParams& f0,
+                                    const ModemConfig& m0, bool plan_numerology,
+                                    const OFDMParams& o1, const FrameParams& f1,
+                                    const ModemConfig& m1) {
+    std::vector<std::string> before, after;
+    {
+        OFDMParams o = o0; FrameParams f = f0; ModemConfig m = m0;
+        validateParams(o, f, m, "", before, plan_numerology);
+    }
+    {
+        OFDMParams o = o1; FrameParams f = f1; ModemConfig m = m1;
+        validateParams(o, f, m, "", after, plan_numerology);
+    }
+    for (const auto& a : after) {
+        bool known = false;
+        for (const auto& b : before) if (a == b) { known = true; break; }
+        if (!known) return a;
+    }
+    return {};
+}
+
+} // namespace gw
 
 namespace gw {
 
@@ -48,6 +85,16 @@ signals:
      *  visually obvious — hier mod IS a constellation choice. */
     void hierarchicalRequested();
 
+    /** A widget edit was refused because it would leave the modem or OFDM
+     *  parameters invalid. `reason` is the validator's sentence; the widget
+     *  has gone back to the last valid value. MainWindow shows it in the
+     *  status bar. */
+    void editRejected(const QString& reason);
+
+    /** An edit was applied and also moved a dependent value (Fc and BW
+     *  after a sample-rate change). Shown in the status bar. */
+    void editNote(const QString& note);
+
 private slots:
     void onTxToggle();
     void onModChanged(int idx);
@@ -73,6 +120,12 @@ private:
     void refreshRanges();
     /** Update the "Band: 69.0 – 96.0 kHz" readout from current Fc and BW. */
     void refreshBandLabel();
+
+    /** Apply `mutate` to AppState under the lock, then check the resulting
+     *  ofdm/frame/modem with paramEditProblem(). On a problem the three
+     *  structs are put back, editRejected() is emitted, and false is
+     *  returned (the caller refreshes the widgets). */
+    bool applyEdit(const char* what, const std::function<void(AppState&)>& mutate);
 
     AppState& state_;
 
