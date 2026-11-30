@@ -33,12 +33,19 @@ int autoBandwidthHz(const OFDMParams& o, float fc) {
     return static_cast<int>(std::floor(autoSignalBandwidthHz(sr, fc)));
 }
 
+// The first entry of the rate combo. Its item data is 0, which no rate is.
+QString automaticLabel(uint32_t resolved_hz) {
+    QString s = "Automatic (highest the devices share)";
+    if (resolved_hz > 0) s += QString(": %1").arg(srLabel(resolved_hz));
+    return s;
+}
+
 constexpr const char* kSampleRateTip =
-    "Audio sample rate (Hz). Sets the available passband: Fc + BW/2 "
-    "must fit under SR/2 (Nyquist). 48 kHz is standard; 96/192 kHz "
-    "give wider passband for super-wide SCA channels. The list is "
-    "populated from the selected HW device's reported native rates "
-    "when available.";
+    "Audio sample rate (Hz). Automatic uses the highest rate the selected "
+    "playback and capture devices both support; picking a rate by hand keeps "
+    "that rate. The rate sets the available passband: Fc + BW/2 must fit "
+    "under SR/2 (Nyquist). The list is populated from the selected HW "
+    "device's reported native rates when available.";
 } // anonymous
 
 // =========================================================================
@@ -216,7 +223,9 @@ void TxPanel::buildUi() {
     // contents at runtime via setAvailableSampleRates() without re-mapping
     // index → rate by hand. Default list is the typical soundcard rates;
     // a HW-device probe will replace this with what the device actually
-    // supports when a device is selected.
+    // supports when a device is selected. Entry 0 is "Automatic" (item data
+    // 0); picking it leaves the rates alone and sets the automatic flag.
+    sr_combo_->addItem(automaticLabel(0), QVariant::fromValue(0u));
     for (uint32_t r : {48000u, 96000u, 192000u, 384000u, 768000u}) {
         sr_combo_->addItem(srLabel(r),
                             QVariant::fromValue(r));
@@ -485,6 +494,7 @@ void TxPanel::refreshFromState() {
     CyclicPrefix       s_cp;
     uint16_t           s_fft;
     uint32_t           s_sr;
+    bool               s_sr_auto;
     float              s_gain, s_fc, s_bw;
     bool               s_tx_on;
     HierarchicalConfig s_hier;
@@ -499,7 +509,8 @@ void TxPanel::refreshFromState() {
         s_cp          = state_.ofdm.cyclic_prefix;
         s_fft         = state_.ofdm.fft_size;
         s_sr          = state_.ofdm.sample_rate;
-        s_gain        = state_.tx_gain_db;
+        s_sr_auto     = state_.device_rate_automatic;
+        s_gain       = state_.tx_gain_db;
         s_fc          = state_.modem.center_freq;
         s_bw          = state_.modem.signal_bw;
         s_tx_on       = state_.tx_enabled;
@@ -541,8 +552,12 @@ void TxPanel::refreshFromState() {
     // index 0 — otherwise the combo would display a different rate than the
     // engine is actually running, desynced with no indication.
     int sr_idx = -1;
-    for (int i = 0; i < sr_combo_->count(); ++i) {
-        if (sr_combo_->itemData(i).toUInt() == s_sr) { sr_idx = i; break; }
+    if (s_sr_auto) {
+        sr_idx = 0;                       // the Automatic entry (data 0)
+    } else {
+        for (int i = 1; i < sr_combo_->count(); ++i) {
+            if (sr_combo_->itemData(i).toUInt() == s_sr) { sr_idx = i; break; }
+        }
     }
     if (sr_idx < 0 && s_sr > 0) {
         sr_combo_->addItem(QString("%1 Hz").arg(s_sr), s_sr);
@@ -656,6 +671,7 @@ bool TxPanel::applyEdit(const char* what, const std::function<void(AppState&)>& 
         const FrameParams  f0 = state_.frame;
         const ModemConfig  m0 = state_.modem;
         const bool plan = state_.plan1.has_value();
+        const bool auto0 = state_.device_rate_automatic;
         mutate(state_);
         problem = paramEditProblem(o0, f0, m0, plan,
                                    state_.ofdm, state_.frame, state_.modem);
@@ -663,6 +679,7 @@ bool TxPanel::applyEdit(const char* what, const std::function<void(AppState&)>& 
             state_.ofdm  = o0;
             state_.frame = f0;
             state_.modem = m0;
+            state_.device_rate_automatic = auto0;
         }
     }
     if (!problem.empty()) {
@@ -753,9 +770,21 @@ void TxPanel::onFftSizeChanged(int idx) {
 void TxPanel::onSampleRateChanged(int idx) {
     if (idx < 0 || idx >= sr_combo_->count()) return;
     uint32_t new_sr = sr_combo_->itemData(idx).toUInt();
-    if (new_sr == 0) return;
+    if (new_sr == 0) {
+        // The Automatic entry: only the flag changes. modem.sample_rate and
+        // ofdm.sample_rate stay as they are (they are the rate in force).
+        const bool ok = applyEdit("Sample rate", [](AppState& s) {
+            s.device_rate_automatic = true;
+            s.preset_modified = true;
+        });
+        refreshFromState();
+        if (!ok) return;
+        emit configChanged();
+        return;
+    }
     bool adjusted = false;
     const bool ok = applyEdit("Sample rate", [new_sr, &adjusted](AppState& s) {
+        s.device_rate_automatic = false;
         s.ofdm.sample_rate  = new_sr;
         s.modem.sample_rate = new_sr;
         // If the existing center freq + BW would no longer fit under the new
@@ -934,12 +963,20 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& rates) {
     // The rate to preserve is the one AppState (and so the engine) runs at,
     // not whatever the combo happens to show.
     uint32_t prev;
+    bool     is_auto;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         prev = state_.ofdm.sample_rate;
+        is_auto = state_.device_rate_automatic;
     }
+    // The list a device pair reports is the rates it shares, so its top
+    // entry is what Automatic resolves to. Without a list (loopback, or a
+    // device that reports nothing) it is unknown and the entry says nothing.
+    auto_rate_hint_ = 0;
+    for (uint32_t r : rates) auto_rate_hint_ = std::max(auto_rate_hint_, r);
     sr_combo_->blockSignals(true);
     sr_combo_->clear();
+    sr_combo_->addItem(automaticLabel(auto_rate_hint_), QVariant::fromValue(0u));
     if (rates.empty()) {
         for (uint32_t r : {48000u, 96000u, 192000u, 384000u, 768000u}) {
             sr_combo_->addItem(srLabel(r),
@@ -958,8 +995,12 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& rates) {
     // flagged, and select it — the same escape hatch refreshFromState()
     // uses — so the mismatch is visible and the user chooses.
     int restore = -1;
-    for (int i = 0; i < sr_combo_->count(); ++i) {
-        if (sr_combo_->itemData(i).toUInt() == prev) { restore = i; break; }
+    if (is_auto) {
+        restore = 0;
+    } else {
+        for (int i = 1; i < sr_combo_->count(); ++i) {
+            if (sr_combo_->itemData(i).toUInt() == prev) { restore = i; break; }
+        }
     }
     bool unsupported = false;
     if (restore < 0 && prev > 0) {

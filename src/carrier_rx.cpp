@@ -121,19 +121,22 @@ constexpr float kWideActMinSubcarriers = 0.25f;
 constexpr double kDriftDeadbandSigmas = 3.0;
 constexpr double kDriftMaxStepSubcarriers = 0.15;
 
-/// Short-block plateau height at which the wide-offset search starts (the
-/// detector's own default is 0.25). The short block is transmitted 3.2 dB
-/// under the data symbols' mean power (measured, FFT 256: -3.18 dB on the
-/// 19-tone SSB plan, -3.16 dB on the default plan; comb tones of amplitude 1.5
-/// on every fourth carrier), so at a mode's 1 % loss point the plateau
-/// S/(S+N) sat under 0.25 and no estimate was made. QPSK 1/2 SSB plan, 40
-/// trials a cell, random offset within the range, locked at 1 dB under the 1 %
-/// point (4 or more packets back, none corrupt): 24 of 40 at 0.25, 38 of 40 at
-/// 0.15 (zero offset 40 of 40); 0.12 gave the same as 0.15. Noise only, 1200 s
-/// at each of four levels: no false acquisition at 0.15 (the position and the
-/// estimate are checked by the checks that follow, as before).
-constexpr float kWideShortTrigger = 0.15f;
-
+// The wide-offset search starts on the detector's own plateau trigger
+// (kShortTriggerDefault, 0.25), as the search without a range does. The short
+// block is transmitted at the data symbols' mean power (generatePreamble
+// TimeDomain: -0.01 dB on the SSB plan, the default plan, and a notched plan,
+// measured), so its plateau S/(S+N) reads 0.37 on average on the SSB plan
+// (lowest of 40 noise seeds 0.31) at a mode's 1 % loss point and 0.32 (0.25)
+// at 1 dB under it. While the block was sent 3.2 dB low the plateau at the
+// 1 % point read 0.22 (0.15 lowest), and a trigger of 0.15 was needed for a
+// carrier with an offset to lock: 38 of 40 locked against 24 of 40 at 0.25, 1
+// dB under the 1 % point, 40 trials, random offset within the range (that
+// run's noise was 0.28 dB low on this plan; see sigma2For in
+// tests/carrier_link_test.cpp). At the new level 0.25, 0.20, 0.15, and 0.12
+// give the same table (QPSK 1/2, SSB plan, 40 trials a cell, random offset:
+// 36 of 40 locked at 1 dB under the 1 % point, 40 of 40 from the 1 % point up,
+// none at 2 dB under), so a lower trigger buys nothing and only raises the
+// false-trigger rate.
 /// Reports kept for takeFrames(); the oldest go first (stats().frames still
 /// counts every frame).
 constexpr size_t kMaxFrameReports = 4096;
@@ -317,7 +320,6 @@ struct CarrierRx::Impl {
         return static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u);
     }
     bool wideRangeOn() const { return cfg.cfo_acquisition_range_hz > 0.0; }
-    float wideTrigger() const { return kWideShortTrigger; }
 
     /// Largest multiple-of-4 shift the estimate searches, in subcarriers: the
     /// offset is (fraction in (-2, 2]) + 4 g, and g runs to floor((r + 2) / 4)
@@ -593,15 +595,17 @@ struct CarrierRx::Impl {
         // bounded to [0, 1] for any input (so near-silence can no longer read
         // above 1, as the old |P|/R form did). kMinShortPlateau sits above the
         // 0.26-0.27 that the constant pilot comb of ordinary data reaches.
-        if (sync->detectShortPreamble(win, sr, kCarrierShortReps, wideRangeOn() ? wideTrigger() : kShortTriggerDefault) && sr.valid &&
+        if (sync->detectShortPreamble(win, sr, kCarrierShortReps) && sr.valid &&
             sr.timing_metric >= kMinShortPlateau) {
             body_guess = sr.timing_offset;
             wide_guess = body_guess;
         } else {
             // A plateau under kMinShortPlateau is not enough to lock on as
             // received, but with an offset range the short block it marks is
-            // what the offset is measured on: at an SSB carrier's threshold
-            // SNR the plateau reads about 0.4 and the matched filter below
+            // what the offset is measured on: at an SSB carrier's 1 % loss
+            // point the plateau reads 0.37 on average (0.31 lowest of 40 noise
+            // seeds, QPSK 1/2, measured) against kMinShortPlateau's 0.5, and the
+            // matched filter below
             // cannot work through a whole-subcarrier offset. The wide search
             // stands on its own checks (estimate confidence, then both long
             // bodies correlating once the offset is removed).

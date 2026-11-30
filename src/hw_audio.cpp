@@ -1019,11 +1019,26 @@ std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
     return supportedSampleRates(sel);
 }
 
-std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
-        const HWAudioConfig& sel) const
+DeviceRateChoice HWAudioDevice::resolveDeviceRate(const HWAudioConfig& sel) const
 {
-    std::vector<uint32_t> result;
-    if (!impl_ || !impl_->context_inited) return result;
+    std::vector<uint32_t> pb_rates;
+    std::vector<uint32_t> cap_rates;
+    if (!nativeRates(sel, pb_rates, cap_rates)) {
+        DeviceRateChoice c;
+        c.message = "The audio devices could not be listed, so no automatic "
+                    "sample rate can be chosen; pick a rate by hand.";
+        return c;
+    }
+    return resolveAutomaticDeviceRate(pb_rates, cap_rates);
+}
+
+bool HWAudioDevice::nativeRates(const HWAudioConfig& sel,
+                                std::vector<uint32_t>& pb_rates,
+                                std::vector<uint32_t>& cap_rates) const
+{
+    pb_rates.clear();
+    cap_rates.clear();
+    if (!impl_ || !impl_->context_inited) return false;
 
     // Take a snapshot of the device list. The pointers returned by
     // ma_context_get_devices are owned by the context; we must NOT mutate
@@ -1036,7 +1051,7 @@ std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
     if (::ma_context_get_devices(
             const_cast<::ma_context*>(&impl_->context),
             &pb_infos, &pb_count, &cap_infos, &cap_count) != MA_SUCCESS) {
-        return result;
+        return false;
     }
 
     auto collectFromInfo = [&](::ma_device_info* infos, ::ma_uint32 count,
@@ -1064,17 +1079,28 @@ std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
         }
     };
 
-    std::vector<uint32_t> pb_rates;
-    std::vector<uint32_t> cap_rates;
     collectFromInfo(pb_infos,  pb_count,  pb_devices_,  playbackSelection(sel),
                     ::ma_device_type_playback, "playback", pb_rates);
     collectFromInfo(cap_infos, cap_count, cap_devices_, captureSelection(sel),
                     ::ma_device_type_capture,  "capture",  cap_rates);
+    for (std::vector<uint32_t>* v : {&pb_rates, &cap_rates}) {
+        std::sort(v->begin(), v->end());
+        v->erase(std::unique(v->begin(), v->end()), v->end());
+    }
+    return true;
+}
+
+std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
+        const HWAudioConfig& sel) const
+{
+    std::vector<uint32_t> result;
+    std::vector<uint32_t> pb_rates;
+    std::vector<uint32_t> cap_rates;
+    if (!nativeRates(sel, pb_rates, cap_rates)) return result;
 
     // Intersection: rates supported by BOTH devices (so duplex works).
     if (pb_rates.empty() && cap_rates.empty()) {
-        // Nothing usable from either device — fall back to the standard
-        // soundcard rates so the SR combo still works.
+        // Nothing usable from either device: the caller offers its own list.
         return result;
     }
     if (pb_rates.empty()) result = cap_rates;

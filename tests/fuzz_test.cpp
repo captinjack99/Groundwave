@@ -157,6 +157,11 @@ void test_config_fuzz() {
         // Version 4 route, pass-through, and calibration keys. Each must
         // either load into a state whose routing validates or be refused
         // with the state untouched; none may throw.
+        // The automatic device rate marker: any type, with or without a rate.
+        { "v4 automatic wrong type",
+          R"({"version":4,"device":{"sample_rate":48000,"automatic":[1,{}]},"carriers":[{}]})" },
+        { "v4 automatic without a rate",
+          R"({"version":4,"device":{"automatic":true},"carriers":[{}]})" },
         { "v4 route wrong type",
           R"({"version":4,"carriers":[{"tx_route":7}]})" },
         { "v4 route garbage",

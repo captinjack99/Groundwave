@@ -304,16 +304,25 @@ double meanPower(const ComplexBuf& x) {
 }
 
 // Time-domain noise variance for a data-cell Es/N0 (dB). The forward FFT
-// gives each bin N sigma^2 of noise; the transmit power per sample is
-// (Nd + Np g) Es / N^2 with unit data cells (Es = 1 in cell units) and the
-// pilots boosted by g (link_impairment_test.cpp derives the same with all
-// carriers equal).
-double sigma2For(const CarrierLinkConfig& cfg, double payload_power, double esn0_db) {
+// gives each bin N sigma^2 of noise; the transmit power per sample of a data
+// symbol is (Nd + Np g) Es / N^2 with unit data cells (Es = 1 in cell units)
+// and the pilots boosted by g (link_impairment_test.cpp derives the same with
+// all carriers equal), times the square of levelScales().data when
+// normalize_level is on. It is the power of the DATA symbols that defines
+// Es/N0, not the mean power of the whole stream: the stream also holds the
+// preambles, whose level differs from the data's (the short block sat 3.2 dB
+// below it until its comb amplitude followed the plan), so a stream mean made
+// the same Es/N0 label mean noise 0.28 dB too low on a plan that sends a
+// preamble with every frame. Measured data-symbol power against this value:
+// within 0.01 dB (SSB plan, default plan, notched plan).
+double sigma2For(const CarrierLinkConfig& cfg, double esn0_db) {
     const SubcarrierAllocation a = computeAllocation(cfg.ofdm);
     const double g = std::pow(10.0, cfg.ofdm.pilot_boost_db / 10.0);
     const double carriers = static_cast<double>(a.dataCount()) + g * static_cast<double>(a.pilotCount());
-    return payload_power * static_cast<double>(cfg.ofdm.fft_size) /
-           (carriers * std::pow(10.0, esn0_db / 10.0));
+    const double ds = static_cast<double>(levelScales(cfg.ofdm, a).data);
+    const double n = static_cast<double>(cfg.ofdm.fft_size);
+    const double data_power = ds * ds * carriers / (n * n);
+    return data_power * n / (carriers * std::pow(10.0, esn0_db / 10.0));
 }
 
 // ---------------------------------------------------------------------------
@@ -415,7 +424,7 @@ ComplexBuf impaired(const CarrierLinkConfig& cfg, const ComplexBuf& tx, const Im
     ComplexBuf x = fracDelay(tx, im.delay);
     if (im.ppm != 0.0) x = resampleBy(x, 1.0 + im.ppm * 1e-6);
     rotateCarrier(x, im.cfo, cfg.ofdm.sample_rate);
-    if (im.esn0_db < 99.0) addNoise(x, sigma2For(cfg, meanPower(tx), im.esn0_db), seed);
+    if (im.esn0_db < 99.0) addNoise(x, sigma2For(cfg, im.esn0_db), seed);
     return x;
 }
 
@@ -565,7 +574,7 @@ void testSignalRemoved(const std::vector<ModeCase>& modes) {
     for (size_t i = gone_from; i < gone_to && i < x.size(); ++i) x[i] = ComplexSample(0.f, 0.f);
     // High SNR: the noise alone must sit more than 20 dB below the signal for the
     // signal-gone rule to apply.
-    addNoise(x, sigma2For(cfg, meanPower(s.x), 35.0), 0x5160u);
+    addNoise(x, sigma2For(cfg, 35.0), 0x5160u);
     CarrierRx rx(cfg);
     feedChunks(rx, x, 4800);
     const RxOut o = finish(rx, pk.sent);
@@ -630,7 +639,7 @@ void testSamplesDropped(const std::vector<ModeCase>& modes) {
         const size_t hole = 25 * fs + fs / 2;   // 25 frames in; preambles are at 0, 10, 20 and 30 frames
         ComplexBuf x(s.x.begin(), s.x.begin() + static_cast<ptrdiff_t>(hole));
         x.insert(x.end(), s.x.begin() + static_cast<ptrdiff_t>(hole + 37), s.x.end());
-        addNoise(x, sigma2For(cfg, meanPower(s.x), q.loss1_db + 3.0), 0x3737u);
+        addNoise(x, sigma2For(cfg, q.loss1_db + 3.0), 0x3737u);
         CarrierRx rx(cfg);
         feedChunks(rx, ComplexBuf(x.begin(), x.begin() + static_cast<ptrdiff_t>(hole)), 4800);
         const size_t acq_before = rx.stats().acquisitions;
@@ -715,7 +724,7 @@ void testTxRestart(const std::vector<ModeCase>& modes) {
     Sig b = transmit(tx2, pk2, 3 * P);
     ComplexBuf x = a.x;
     x.insert(x.end(), b.x.begin(), b.x.end());
-    addNoise(x, sigma2For(cfg, meanPower(x), q.loss1_db + 3.0), 0x7E51u);
+    addNoise(x, sigma2For(cfg, q.loss1_db + 3.0), 0x7E51u);
     CarrierRx rx(cfg);
     feedChunks(rx, x, 4800);
     const auto st = rx.stats();
@@ -751,7 +760,7 @@ void testTxRestart(const std::vector<ModeCase>& modes) {
             const Sig b1 = transmit(t1, p1, 5 * P);
             ComplexBuf y = a1.x;
             y.insert(y.end(), b1.x.begin(), b1.x.end());
-            addNoise(y, sigma2For(cfg, meanPower(y), q.loss1_db + 3.0), 0x7E52u + static_cast<uint32_t>(k));
+            addNoise(y, sigma2For(cfg, q.loss1_db + 3.0), 0x7E52u + static_cast<uint32_t>(k));
             CarrierRx rx1(cfg);
             feedChunks(rx1, y, 4800);
             const auto fr1 = rx1.takeFrames();
@@ -795,7 +804,7 @@ SlipRun slipRun(const CarrierLinkConfig& cfg, long slip, double esn0_db, uint32_
         x.insert(x.end(), s.x.begin() + static_cast<ptrdiff_t>(at) + slip, s.x.begin() + static_cast<ptrdiff_t>(at));
         x.insert(x.end(), s.x.begin() + static_cast<ptrdiff_t>(at), s.x.end());
     }
-    addNoise(x, sigma2For(cfg, meanPower(s.x), esn0_db), seed);
+    addNoise(x, sigma2For(cfg, esn0_db), seed);
     CarrierRx rx(cfg);
     for (size_t i = 0; i < x.size(); i += chunk)
         rx.process(x.data() + i, std::min(chunk, x.size() - i));
@@ -912,7 +921,7 @@ void testBigConfigs() {
         CarrierTx tx(cfg);
         Packets pk(0xB16C0000u + static_cast<uint32_t>(c.floor_mode));
         Sig s = transmit(tx, pk, c.frames);
-        addNoise(s.x, sigma2For(cfg, meanPower(s.x), 30.0), seed);
+        addNoise(s.x, sigma2For(cfg, 30.0), seed);
         // A burst needs trailing samples: the acquisition window is 3 preambles
         // (carrier_link.hpp, CarrierRx::process).
         s.x.insert(s.x.end(), 3 * carrierPreambleSamples(cfg), ComplexSample(0.f, 0.f));
@@ -1093,7 +1102,7 @@ void testModeChange() {
         }
     }
     ComplexBuf x = s.x;
-    addNoise(x, sigma2For(cfg, meanPower(x), 28.0), 0x30DEu);
+    addNoise(x, sigma2For(cfg, 28.0), 0x30DEu);
     CarrierRx rx(cfg);
     feedChunks(rx, x, 4800);
     const RxOut o = finish(rx, pk.sent);
@@ -1139,7 +1148,7 @@ int probe(int which, double esn0, uint32_t seed, double delay) {
     Packets pk(0x9B0BE000u + seed);
     const Sig s = transmit(tx, pk, 120);
     ComplexBuf x = fracDelay(s.x, delay);
-    addNoise(x, sigma2For(cfg, meanPower(s.x), esn0), seed);
+    addNoise(x, sigma2For(cfg, esn0), seed);
     CarrierLinkConfig rc = cfg;
     probeFlags(rc);
     CarrierRx rx(rc);
@@ -1176,14 +1185,13 @@ int measureOfdmLoss() {
         CarrierTx tx(cfg);
         Packets pk(0x0FD30000u + mc.mode);
         const Sig s = transmit(tx, pk, frames);
-        const double p = meanPower(s.x);
         std::printf("%-18s mode %2u (%zu codewords a frame, %zu frames):", mc.name, (unsigned)mc.mode, g.codewords, frames);
         std::vector<std::pair<double, double>> pts;
         int quiet = 0;
         for (int k = 0; k < 24; ++k) {
             const double snr = cell1_db - 0.5 + 0.5 * k;
             ComplexBuf x = s.x;
-            addNoise(x, sigma2For(cfg, p, snr), 0x0FD3u + static_cast<uint32_t>(k));
+            addNoise(x, sigma2For(cfg, snr), 0x0FD3u + static_cast<uint32_t>(k));
             CarrierLinkConfig rc = cfg;
             probeFlags(rc);
             CarrierRx rx(rc);
@@ -1387,7 +1395,7 @@ WideTrial wideTrial(const CarrierLinkConfig& cfg, double off_hz, double delay, d
         }
         end_off = off_hz + drift_hz_s * static_cast<double>(x.size()) / fs;
     }
-    if (esn0_db < 99.0) addNoise(x, sigma2For(cfg, meanPower(s.x), esn0_db), 0x5EED0000u + seed);
+    if (esn0_db < 99.0) addNoise(x, sigma2For(cfg, esn0_db), 0x5EED0000u + seed);
     CarrierRx rx(cfg);
     WideTrial r;
     const size_t chunk = 800;   // 0.1 s
@@ -1654,7 +1662,7 @@ void testFrontEndRetuned() {
         const Sig s = transmit(tx, pk, 40);
         ComplexBuf x = fracDelay(s.x, 0.35);
         rotateCarrier(x, off, fs);
-        addNoise(x, sigma2For(cfg, meanPower(s.x), esn0), 0x5EED0A00u + static_cast<uint32_t>(mode));
+        addNoise(x, sigma2For(cfg, esn0), 0x5EED0A00u + static_cast<uint32_t>(mode));
         CarrierRx rx(cfg);
         const size_t chunk = 800;
         const size_t lock_chunks = 160;           // 16 s: locked long before
@@ -1815,6 +1823,70 @@ void measureWide(int which) {
                         pl == 0 ? "SSB plan" : "default plan", ps, pl2, pd, 10 * std::log10(ps / pd), 10 * std::log10(pl2 / pd), pre, x.size() - pre);
         }
     }
+    if (which == 9) {
+        // The short block against the data symbols on three plans (SSB, default, notched):
+        // mean power, peak amplitude against the amplitude the data symbols exceed in 1e-4
+        // of their samples, and the delay-and-correlate plateau of detectShortPreamble() on
+        // the preamble in noise, 40 noise seeds a level, Es/N0 relative to QPSK 1/2's 1 % point.
+        struct Plan { const char* name; OFDMParams o; };
+        const Plan plans[] = { {"SSB 256 at 8 kHz", ssbOfdm()}, {"default 256 at 48 kHz", defaultOfdm()}, {"notched 512 at 48 kHz", notchedOfdm()} };
+        const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+        for (const Plan& pl : plans) {
+            const CarrierLinkConfig c = makeCfg(pl.o, q, q);
+            CarrierTx tx(c);
+            Packets pk(0x5107);
+            const size_t L = pl.o.fft_size / 4, sh = kCarrierShortReps * L;
+            const size_t pre = carrierPreambleSamples(c);
+            ComplexBuf first, data;
+            for (size_t f = 0; f < 80; ++f) {
+                pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+                const bool has_pre = tx.nextFrameHasPreamble();
+                ComplexBuf x;
+                tx.emitFrame(x);
+                if (f == 0) first = x;
+                data.insert(data.end(), x.begin() + (has_pre ? static_cast<std::ptrdiff_t>(pre) : 0), x.end());
+            }
+            auto pw = [&](const ComplexBuf& x, size_t a, size_t b) {
+                double s = 0.0;
+                for (size_t i = a; i < b; ++i) s += std::norm(x[i]);
+                return s / static_cast<double>(b - a);
+            };
+            const double ps = pw(first, 0, sh), pd = pw(data, 0, data.size());
+            double peak = 0.0;
+            for (size_t i = 0; i < sh; ++i) peak = std::max(peak, static_cast<double>(std::abs(first[i])));
+            std::vector<float> amp(data.size());
+            for (size_t i = 0; i < data.size(); ++i) amp[i] = std::abs(data[i]);
+            std::sort(amp.begin(), amp.end());
+            const double a4 = amp[static_cast<size_t>(static_cast<double>(amp.size()) * (1.0 - 1e-4))];
+            std::printf("  %s: short %.6f data %.6f | short/data %+.2f dB | short peak %.4f, data 1e-4 exceedance %.4f, data max %.4f | peak/exceedance %+.2f dB (%zu data samples)\n",
+                        pl.name, ps, pd, 10 * std::log10(ps / pd), peak, a4, static_cast<double>(amp.back()),
+                        20 * std::log10(peak / a4), data.size());
+            {
+                CarrierTx t12(c);
+                Packets p12(0x5108);
+                const Sig s12 = transmit(t12, p12, 12);
+                std::printf("     12-frame stream: %zu preambles, mean power %.6f = %+.2f dB against the data symbols, cadence %u frames\n",
+                            s12.preambles, meanPower(s12.x), 10 * std::log10(meanPower(s12.x) / pd),
+                            static_cast<unsigned>(c.preamble_every_frames));
+            }
+            OFDMSynchronizer sync(pl.o);
+            for (double rel : {-3.0, -1.0, 0.0, 1.0, 3.0}) {
+                const double s2 = sigma2For(c, kLoss1.qpsk_half + rel);
+                double sum = 0.0, lo = 1e9; int hit25 = 0, hit15 = 0;
+                for (uint32_t k = 0; k < 40; ++k) {
+                    ComplexBuf w(pre + 3 * pl.o.fft_size, ComplexSample(0.f, 0.f));
+                    std::copy(first.begin(), first.begin() + static_cast<std::ptrdiff_t>(std::min(first.size(), w.size())), w.begin());
+                    addNoise(w, s2, 0xC0FFEEu + k);
+                    SyncResult sr;
+                    sync.detectShortPreamble(w, sr, kCarrierShortReps, 0.01f);
+                    sum += sr.timing_metric; lo = std::min(lo, static_cast<double>(sr.timing_metric));
+                    if (sr.timing_metric >= 0.25f) ++hit25;
+                    if (sr.timing_metric >= 0.15f) ++hit15;
+                }
+                std::printf("     %+4.1f dB over 1%% point: plateau mean %.3f min %.3f, at or above 0.25: %d of 40, 0.15: %d of 40\n", rel, sum / 40.0, lo, hit25, hit15);
+            }
+        }
+    }
     if (which == 8) {
         // Frame loss with no drift at each mode's 1 % point: same seeds before and after a
         // change of the receiver. Offsets within +/-0.4 subcarrier.
@@ -1866,7 +1938,7 @@ void measureWide(int which) {
             const double a = std::fmod(2.0 * kPi * (off0 * t + 0.5 * rate * t * t), 2.0 * kPi);
             x[n] *= ComplexSample(static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
         }
-        addNoise(x, sigma2For(cfg, meanPower(s.x), kLoss1.qpsk_half + 3.0), 0x5EED0001u);
+        addNoise(x, sigma2For(cfg, kLoss1.qpsk_half + 3.0), 0x5EED0001u);
         CarrierRx rx(cfg);
         size_t lastf = 0;
         for (size_t i = 0; i < x.size(); i += 800) {

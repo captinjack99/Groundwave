@@ -136,8 +136,22 @@ double windowSearchJitterSamples(const OFDMParams& p, double pilot_snr_db);
  *  detection unless the caller passes its own. */
 constexpr float kShortTriggerDefault = 0.25f;
 
-/** Amplitude of every comb tone (before level normalization). */
+/** Nominal amplitude of every comb tone. It is the amplitude that is used
+ *  with OFDMParams::normalize_level on, where levelScales() brings the block to
+ *  the reference RMS whatever this value is. With normalize_level off the
+ *  transmitted amplitude is shortCombAmplitude(). */
 constexpr float SHORT_COMB_AMPLITUDE = 1.5f;
+
+/** Comb-tone amplitude that gives the short block the same mean power as the
+ *  data symbols when normalize_level is off: sqrt(data_sum / n_comb), with
+ *  data_sum = data carriers + pilot carriers x pilot_amp^2 (the sum levelScales
+ *  uses) and n_comb the number of comb tones of this plan. The time-domain
+ *  mean power of the block is then data_sum / N^2, that of a data symbol with
+ *  unit-power cells. Measured about 2.16 on the 2.4 kHz SSB plan and on the
+ *  default plan (against the fixed 1.5, which sat 3.2 dB low).
+ *  @throws std::invalid_argument when the plan has no comb tone or no data
+ *          carrier. */
+double shortCombAmplitude(const OFDMParams& p, const SubcarrierAllocation& a);
 
 /** One tone of the short training block's comb. */
 struct ShortCombTone {

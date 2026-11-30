@@ -471,12 +471,13 @@ void checkShortBlock(const std::string& name, const OFDMParams& p) {
         for (size_t j = 0; j < r.count; ++j) is_active[r.first_bin + j] = true;
     bool tones_ok = !comb.empty(), mult4 = true, active_only = true;
     double worst_tone_err = 0.0;
+    const double tone_amp = shortCombAmplitude(p, computeAllocation(p));
     for (const ShortCombTone& t : comb) {
         is_tone[t.bin] = true;
         if (t.index % 4 != 0) mult4 = false;
         if (!is_active[t.bin]) active_only = false;
         worst_tone_err = std::max(worst_tone_err, static_cast<double>(std::abs(
-            X[t.bin] - ComplexSample(t.sign * SHORT_COMB_AMPLITUDE, 0.f))));
+            X[t.bin] - ComplexSample(t.sign * static_cast<float>(tone_amp), 0.f))));
     }
     // Every active carrier on a multiple of 4 is a tone: nothing is left out.
     size_t expect = 0;
@@ -489,7 +490,7 @@ void checkShortBlock(const std::string& name, const OFDMParams& p) {
     // guard, notch, inactive DC, and the active bins off the comb. The worst
     // one is also reported separately for the inactive bins.
     double worst_all = 0.0, worst_inactive = 0.0;
-    const double tone_pw = static_cast<double>(SHORT_COMB_AMPLITUDE) * SHORT_COMB_AMPLITUDE;
+    const double tone_pw = tone_amp * tone_amp;
     for (size_t b = 0; b < N; ++b) {
         if (is_tone[b]) continue;
         const double rel = static_cast<double>(std::norm(X[b])) / tone_pw;
@@ -509,7 +510,7 @@ void checkShortBlock(const std::string& name, const OFDMParams& p) {
           name + ": comb = every active carrier at a multiple of 4 (" +
           std::to_string(comb.size()) + " tones), none elsewhere");
     CHECK(worst_tone_err < 1e-4,
-          name + ": every tone is its sign times 1.5 in the N-point spectrum " +
+          name + ": every tone is its sign times the comb amplitude in the N-point spectrum " +
           fmt("(worst error %.2e)", worst_tone_err));
     CHECK(db_inact < -100.0,
           name + ": power on inactive bins (guards, notches, DC) " +
@@ -723,15 +724,16 @@ std::vector<LevelCase> levelCases() {
 }
 
 // The unscaled preamble from its definition: `reps` periods of the comb block
-// (tones of SHORT_COMB_AMPLITUDE x sign on shortCombTones, inverse FFT, first
+// (tones of shortCombAmplitude() x sign on shortCombTones, inverse FFT, first
 // N/4 samples repeated), then `longs` copies of CP + long-preamble body.
 ComplexBuf referencePreamble(const OFDMParams& p, size_t reps, size_t longs) {
     FFTEngine fft(p.fft_size);
     const size_t N = p.fft_size, cp = p.cpLength();
     ComplexBuf out;
     ComplexBuf sf(N, ComplexSample(0.f, 0.f)), st;
+    const float amp = static_cast<float>(shortCombAmplitude(p, computeAllocation(p)));
     for (const ShortCombTone& t : shortCombTones(p))
-        sf[t.bin] = ComplexSample(t.sign * SHORT_COMB_AMPLITUDE, 0.f);
+        sf[t.bin] = ComplexSample(t.sign * amp, 0.f);
     fft.inverse(sf, st);
     for (size_t r = 0; r < reps; ++r)
         for (size_t i = 0; i < N / 4; ++i) out.push_back(st[i]);
@@ -762,8 +764,15 @@ void testLevel() {
         const std::string m = std::string(c.name) + ": data, long preamble, short block within 0.2 dB of -20 dBFS " +
                               fmt("(worst %.3f dB)", worst);
         CHECK(worst <= 0.2, m);
+        // Flag off: the short block has the data symbols' mean power as the
+        // modulator transmits them (it was 3.2 dB under with a fixed comb
+        // amplitude of 1.5).
+        const double short_vs_data = rmsDb(lo.shrt) - rmsDb(lo.data);
+        const std::string m0 = std::string(c.name) + ": normalize_level = false, short block against the data symbols " +
+                               fmt("%+.3f dB (within 0.1 dB of 0)", short_vs_data);
+        CHECK(std::fabs(short_vs_data) <= 0.1, m0);
         // Default off: the output is exactly the unscaled construction, built
-        // here from its definition (comb tones at amplitude 1.5, long
+        // here from its definition (comb tones at shortCombAmplitude(), long
         // preamble from the run table) and not by the generator under test.
         const bool same = sameBits(generatePreambleTimeDomain(off, 10, 2),
                                    referencePreamble(c.p, 10, 2));

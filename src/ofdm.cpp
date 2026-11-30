@@ -347,6 +347,19 @@ LevelScales levelScales(const OFDMParams& p, const SubcarrierAllocation& a) {
     return ls;
 }
 
+double shortCombAmplitude(const OFDMParams& p, const SubcarrierAllocation& a) {
+    const size_t n_comb = shortCombTones(p).size();
+    const double pa = std::pow(10.0, static_cast<double>(p.pilot_boost_db) / 20.0);
+    // The same sum levelScales() uses for the data symbols: the pilot boost is
+    // counted, the reserved (peak-reduction) tones are not.
+    const double data_sum = static_cast<double>(a.dataCount()) +
+                            static_cast<double>(a.pilotCount()) * pa * pa;
+    if (n_comb == 0 || !(data_sum > 0.0))
+        throw std::invalid_argument(
+            "short training block: no comb tone or no data carrier to match its level to");
+    return std::sqrt(data_sum / static_cast<double>(n_comb));
+}
+
 std::vector<size_t> windowSearchGroups(const std::vector<CarrierRun>& runs) {
     std::vector<size_t> group(runs.size(), 0);
     for (size_t r = 1; r < runs.size(); ++r) {
@@ -399,7 +412,8 @@ ComplexBuf generatePreambleTimeDomain(const OFDMParams& p,
 
     // Level normalization (opt-in): scales for the sections below.
     LevelScales lev;
-    if (p.normalize_level) lev = levelScales(p, computeAllocation(p));
+    const SubcarrierAllocation alloc = computeAllocation(p);
+    if (p.normalize_level) lev = levelScales(p, alloc);
 
     // --- Short preamble: repeated short sequence for AGC/detection ---
     // A comb on the active carriers whose signed index is a multiple of 4
@@ -414,10 +428,16 @@ ComplexBuf generatePreambleTimeDomain(const OFDMParams& p,
             throw std::invalid_argument(
                 "short training block: no active carrier has a signed index "
                 "that is a multiple of 4 (allocation too sparse)");
+        // Tone amplitude: with normalize_level on, SHORT_COMB_AMPLITUDE times the
+        // scale that brings the block to the reference RMS (the data are scaled
+        // to the same RMS); off, the amplitude that gives the block the data
+        // symbols' mean power as they are transmitted.
+        const float amp = p.normalize_level
+            ? SHORT_COMB_AMPLITUDE * lev.short_preamble
+            : static_cast<float>(shortCombAmplitude(p, alloc));
         ComplexBuf short_freq(N, ComplexSample(0.f, 0.f));
         for (const ShortCombTone& t : comb)
-            short_freq[t.bin] = ComplexSample(
-                t.sign * SHORT_COMB_AMPLITUDE * lev.short_preamble, 0.0f);
+            short_freq[t.bin] = ComplexSample(t.sign * amp, 0.0f);
 
         ComplexBuf short_td;
         fft.inverse(short_freq, short_td);

@@ -678,6 +678,14 @@ struct AppState {
     OFDMParams  ofdm;
     FrameParams frame;
     ModemConfig modem;
+    /// True when the device rate is to be the highest rate the selected
+    /// playback and capture devices share (see resolveAutomaticDeviceRate()),
+    /// false when modem.sample_rate was chosen by hand or read from a file
+    /// that carries no automatic marker. modem.sample_rate always holds the
+    /// rate in force: what software loopback runs at, and what the devices
+    /// resolved to the last time they were opened. A new state is automatic.
+    /// applyPreset() leaves it alone: a preset is numerology, not the device.
+    bool device_rate_automatic = true;
 
     // ---- Carriers ----
     // Carrier 1 is ofdm / frame / modem.center_freq above. When its numerology

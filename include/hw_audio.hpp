@@ -180,6 +180,56 @@ inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
     return out;
 }
 
+/** The result of resolveAutomaticDeviceRate(). */
+struct DeviceRateChoice {
+    uint32_t    rate = 0;      ///< the highest shared rate, 0 when there is none
+    std::string message;       ///< empty when rate is not 0, else what to do
+};
+
+/** The automatic device rate: the highest rate that both the playback device
+ *  and the capture device list among their native rates. A pure function of
+ *  the two lists (order and duplicates do not matter), so it runs without a
+ *  device.
+ *
+ *  A direction whose list is empty is one the device did not describe; it
+ *  does not limit the choice, and the highest rate of the other direction is
+ *  returned (the same convention as HWAudioDevice::supportedSampleRates()).
+ *  The rate the device then really runs at is read back after it opens
+ *  (HWAudioDevice::actualRates(), checkDeviceRates()). When both lists are
+ *  empty, or the two lists have no rate in common, rate is 0 and message says
+ *  what to do instead. */
+inline DeviceRateChoice resolveAutomaticDeviceRate(
+        const std::vector<uint32_t>& playback_rates,
+        const std::vector<uint32_t>& capture_rates) {
+    DeviceRateChoice out;
+    auto highest = [](const std::vector<uint32_t>& v) {
+        uint32_t best = 0;
+        for (uint32_t r : v) best = std::max(best, r);
+        return best;
+    };
+    if (playback_rates.empty() && capture_rates.empty()) {
+        out.message = "Neither the playback nor the capture device reports a "
+                      "sample rate, so no automatic rate can be chosen; pick a "
+                      "rate by hand or another device pair.";
+        return out;
+    }
+    if (playback_rates.empty()) {
+        out.rate = highest(capture_rates);
+    } else if (capture_rates.empty()) {
+        out.rate = highest(playback_rates);
+    } else {
+        for (uint32_t r : playback_rates) {
+            for (uint32_t c : capture_rates) {
+                if (r == c) { out.rate = std::max(out.rate, r); break; }
+            }
+        }
+    }
+    if (out.rate == 0)
+        out.message = "The playback and capture devices share no sample rate; "
+                      "pick a rate by hand or another device pair.";
+    return out;
+}
+
 #ifdef GW_ENABLE_AUDIO
 
 // Note: miniaudio's ma_device/ma_context are global-scope C structs. We
@@ -301,6 +351,20 @@ public:
      *  HWAudioConfig), resolved against a fresh enumeration. */
     std::vector<uint32_t> supportedSampleRates(const HWAudioConfig& sel) const;
 
+    /** The native rates of the selected playback device and of the selected
+     *  capture device, each as miniaudio reports them (sorted, no
+     *  duplicates; a direction whose device is not found or reports none
+     *  gets an empty list). The selection is resolved against a fresh
+     *  enumeration like start*(). False when init() has not succeeded or the
+     *  device list cannot be read. supportedSampleRates() is built on this. */
+    bool nativeRates(const HWAudioConfig& sel, std::vector<uint32_t>& playback,
+                     std::vector<uint32_t>& capture) const;
+
+    /** The automatic device rate for a selection: nativeRates() followed by
+     *  resolveAutomaticDeviceRate(). rate 0 and a sentence in message when
+     *  the lists cannot be read or the devices share no rate. */
+    DeviceRateChoice resolveDeviceRate(const HWAudioConfig& sel) const;
+
     /** Capture frames dropped because the RX ring was full, since the last
      *  resetIoCounters(). A non-zero value means the engine stalled long
      *  enough to lose samples: the hole shifts OFDM symbol timing, so the
@@ -372,6 +436,17 @@ public:
     }
     std::vector<uint32_t> supportedSampleRates(const HWAudioConfig&) const {
         return {};
+    }
+    bool nativeRates(const HWAudioConfig&, std::vector<uint32_t>& playback,
+                     std::vector<uint32_t>& capture) const {
+        playback.clear();
+        capture.clear();
+        return false;
+    }
+    DeviceRateChoice resolveDeviceRate(const HWAudioConfig&) const {
+        DeviceRateChoice c;
+        c.message = "Hardware audio is not compiled into this build.";
+        return c;
     }
     uint64_t captureOverrunFrames() const { return 0; }
     uint64_t captureOverrunEvents() const { return 0; }

@@ -447,3 +447,9 @@ set_tests_properties(carrier_link_test PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG
 add_executable(routing_test routing_test.cpp)
 target_link_libraries(routing_test gw_core)
 add_test(NAME routing_test COMMAND routing_test)
+
+# The automatic device rate (highest rate two devices share): the pure
+# resolution on lists of native rates; no device is opened.
+add_executable(device_rate_test device_rate_test.cpp)
+target_link_libraries(device_rate_test gw_core)
+add_test(NAME device_rate_test COMMAND device_rate_test)

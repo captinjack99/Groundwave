@@ -80,6 +80,14 @@ yet; it still uses one converter per carrier.
   No higher mode got worse: QPSK 1/2 moved from 2.15 to 1.72 dB, 64-QAM 2/3
   from 14.88 to 14.54 dB, and 1024-QAM 2/3 from 24.58 to 24.51 dB. A window
   shift now moves the estimator's delay with it.
+- **The short training block is sent at the data symbols' mean power.** With
+  `normalize_level` off it went out 3.2 dB low on a guard-based plan and
+  2.9 dB low on a notched one; the comb amplitude now comes from the plan's
+  own carrier counts (`shortCombAmplitude`). At QPSK 1/2's 1 % point on the
+  SSB plan the detector's plateau rose from 0.22 to 0.37. The block's peak
+  stays under the data symbols' 1e-4 amplitude on guard-based plans and
+  0.9 dB over it on the notched plan measured. With `normalize_level` on
+  nothing changes.
 - **The per-carrier noise variance is shrunk toward the scalar estimate**
   by as much as the carriers agree with each other. White noise costs about
   0.3 dB less at the most robust modes, and a band with a real noise step
@@ -509,9 +517,8 @@ built on it. The engine and the command-line tools share both.
   remove it, and then acquire as before; the correction is dropped at every
   lock loss and estimated again. On a 2.4 kHz SSB-style plan (FFT 256 at
   8 kHz, range ±312.5 Hz) every one of 60 trials across the range locks at
-  QPSK 1/2, 3 dB above its 1 % point, with no failed codeword. Down to 1 dB
-  under the 1 % point a carrier with an offset locks about as often as one
-  without (38 and 40 of 40). An offset outside the range gives no packet,
+  QPSK 1/2, 3 dB above its 1 % point, with no failed codeword. At 1 dB
+  under the 1 % point 36 of 40 trials with an offset still lock. An offset outside the range gives no packet,
   and 1,200 s of noise at each of four levels gives no acquisition. A range
   of 0 behaves as before.
 - **A locked receiver follows a drifting carrier.** At every periodic
@@ -554,6 +561,11 @@ built on it. The engine and the command-line tools share both.
   carrier's band plan (an I/Q plan on a real route or the reverse) is
   refused with the route to use. A state the loader would refuse or clamp
   is refused on save as well.
+- The device sample rate can be set to automatic, which is the default for
+  a new session and the first entry of the TX panel's rate list. A file
+  marks it with `automatic` in its device section; a file without the mark
+  keeps the rate it carries. The engine does not act on it yet and keeps
+  using the stored rate.
 - Presets round-trip every modem field and carry a real bandwidth that fits
   their centre frequency.
 - Frame header version is checked; streams are scheduled fairly when a frame
@@ -759,11 +771,7 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
 - Carrier offsets beyond ±N/(2·symbol length) subcarriers (±83 Hz at FFT 256
   / 48 kHz) are acquired only on a plan that states an acquisition range.
   The engine does not yet widen its receive filter by that range, so in the
-  engine the range is limited by the converter filter.
-- The short training block is sent 3.2 dB under the data symbols unless
-  `normalize_level` is on. The wide offset search allows for it with a
-  lower trigger; the level itself is not corrected yet.
-- The most robust modes still give up some margin in the receiver. BPSK 1/2
+  engine the range is limited by the converter filter.- The most robust modes still give up some margin in the receiver. BPSK 1/2
   sent four times loses 1 % of its codewords at −7.25 dB Es/N0 at the frame
   codec and at −6.30 dB through the whole receiver; BPSK on the rate-1/4
   code at −4.79 dB and −4.37 dB. About 0.5 % of streams at −6 to −5 dB miss

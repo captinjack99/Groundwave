@@ -1755,6 +1755,7 @@ inline std::string serializeConfig(const AppState& state) {
     // ---- Device: the converter rate and the rate adaptation ----
     w.key("device"); w.beginObject();
     w.key("sample_rate"); w.valueInt(state.modem.sample_rate);
+    w.key("automatic");   w.valueBool(state.device_rate_automatic);
     detail::writeModemResamplerFields(w, state.modem);
     w.endObject();
 
@@ -1920,6 +1921,7 @@ inline void copyConfigFields(AppState& d, const AppState& s) {
     d.ofdm   = s.ofdm;
     d.frame  = s.frame;
     d.modem  = s.modem;
+    d.device_rate_automatic = s.device_rate_automatic;
     d.plan1  = s.plan1;
     d.carrier2 = s.carrier2;
     d.carrier1_tx_route = s.carrier1_tx_route;
@@ -2222,6 +2224,8 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         readFloat(root, "tx_gain_db", -200.0, 200.0, st.tx_gain_db, "", errs);
 
         if (file_version < 4) {
+            // Older files carry the rate they were made with: explicit.
+            st.device_rate_automatic = false;
             if (const JsonValue* o = section("ofdm"))
                 detail::readOFDMFields(*o, st.ofdm, "", errs);
             if (const JsonValue* f = section("frame"))
@@ -2237,6 +2241,13 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         } else {
             if (const JsonValue* d = section("device")) {
                 readInt(*d, "sample_rate", 0, 1000000, st.modem.sample_rate, "device ", errs);
+                // "automatic": true marks a rate that follows the devices;
+                // modem.sample_rate stays the rate in force. A device section
+                // without the key (every file written before it existed), or
+                // with a value that is not a boolean, holds a rate chosen by
+                // hand, whatever the state held before.
+                st.device_rate_automatic = false;
+                readBool(*d, "automatic", st.device_rate_automatic, "device ", errs);
                 detail::readModemResamplerFields(*d, st.modem, "device ", errs);
             }
             if (const JsonValue* m = section("modem"))

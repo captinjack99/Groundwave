@@ -29,7 +29,9 @@ public:
     explicit TxPanel(AppState& state, QWidget* parent = nullptr);
     void refreshFromState();
 
-    /** Replace the sample-rate combo entries with `rates`. Falls back to
+    /** Replace the sample-rate combo entries with `rates` (the rates the
+     *  selected devices share). The first entry is always "Automatic"; its
+     *  label names the highest of `rates` when there is one. Falls back to
      *  the standard hardcoded list when `rates` is empty. */
     void setAvailableSampleRates(const std::vector<uint32_t>& rates);
 
@@ -107,6 +109,9 @@ private:
     QComboBox*   cp_combo_;
     QComboBox*   fft_combo_;
     QComboBox*   sr_combo_;
+    /// Highest rate the selected devices share, as last reported to
+    /// setAvailableSampleRates(); 0 when unknown (no device, or none listed).
+    uint32_t     auto_rate_hint_ = 0;
     QSlider*     gain_slider_;
     QLabel*      gain_label_;
 

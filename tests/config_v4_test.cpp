@@ -1256,6 +1256,99 @@ void testRoutingClamps() {
             "target of two pass-through entries", "identical duplicate entries");
 }
 
+// ---- automatic device rate -------------------------------------------------
+
+void testDeviceRateAutomatic() {
+    std::printf("\n=== device rate: automatic or explicit ===\n");
+    std::vector<std::string> notes;
+    std::string refusal;
+
+    AppState d;
+    check(d.device_rate_automatic, "a new state is automatic");
+    check(d.modem.sample_rate == 48000u, "a new state keeps modem.sample_rate = 48000");
+
+    // The writer says which form it holds, and the stored rate stays.
+    const std::string ja = serializeConfig(d);
+    checkContains(ja, "\"device\":{\"sample_rate\":48000,\"automatic\":true", "automatic written");
+    AppState b;
+    b.device_rate_automatic = false;
+    b.modem.sample_rate = 192000;
+    check(loadC(ja, b, notes, refusal), "automatic file loads: " + refusal);
+    check(b.device_rate_automatic && b.modem.sample_rate == 48000u, "automatic file loads as automatic");
+    check(notes.empty(), "automatic file loads with no note");
+    check(serializeConfig(b) == ja, "automatic round trip is stable");
+
+    // Explicit, at a rate other than the default.
+    AppState e;
+    e.device_rate_automatic = false;
+    e.modem.sample_rate = 96000;
+    e.ofdm.sample_rate = 96000;
+    const std::string je = serializeConfig(e);
+    checkContains(je, "\"sample_rate\":96000,\"automatic\":false", "explicit written");
+    AppState f;
+    check(loadC(je, f, notes, refusal), "explicit file loads: " + refusal);
+    check(!f.device_rate_automatic && f.modem.sample_rate == 96000u, "explicit file loads as explicit");
+    check(notes.empty(), "explicit file loads with no note");
+    check(serializeConfig(f) == je, "explicit round trip is stable");
+
+    // A file from before the marker existed carries a rate and no marker:
+    // explicit at that rate, whatever the state held, and no note.
+    AppState g;
+    check(g.device_rate_automatic, "target starts automatic");
+    check(loadC("{\"version\":4,\"device\":{\"sample_rate\":96000},\"carriers\":[{}]}",
+                g, notes, refusal), "old version 4 file loads: " + refusal);
+    check(!g.device_rate_automatic && g.modem.sample_rate == 96000u,
+          "a rate with no marker loads as explicit at that rate");
+    check(notes.empty(), "old version 4 file loads with no note");
+
+    // Version 2 and 3 files carry the rate they were made with.
+    AppState h;
+    check(loadC("{\"version\":3,\"modem\":{\"sample_rate\":48000}}", h, notes, refusal),
+          "version 3 file loads: " + refusal);
+    check(!h.device_rate_automatic, "a version 3 file loads as explicit");
+    AppState h2;
+    check(loadC("{\"version\":2,\"ofdm\":{\"fft_size\":256}}", h2, notes, refusal),
+          "version 2 file loads: " + refusal);
+    check(!h2.device_rate_automatic, "a version 2 file loads as explicit");
+
+    // A device section is absent: the state keeps what it had, as it does
+    // for the rate itself.
+    AppState k;
+    check(loadC("{\"version\":4,\"carriers\":[{}]}", k, notes, refusal),
+          "file without a device section loads: " + refusal);
+    check(k.device_rate_automatic && k.modem.sample_rate == 48000u,
+          "no device section leaves the state's rate and flag alone");
+
+    // Hostile markers: a value that is not a boolean is refused, like every
+    // other wrong-type key of a version 4 file, and the state stays as it was.
+    const char* bad[] = {"1", "\"true\"", "null", "[true]", "{}"};
+    for (const char* v : bad) {
+        const std::string doc = std::string("{\"version\":4,\"device\":{\"sample_rate\":48000,"
+                                            "\"automatic\":") + v + "},\"carriers\":[{}]}";
+        refused(doc, "automatic", std::string("marker ") + v);
+    }
+
+    // Automatic does not excuse a missing or unsupported rate.
+    {
+        AppState s;
+        s.tx_gain_db = -4.f;
+        check(!loadC("{\"version\":4,\"device\":{\"sample_rate\":0,\"automatic\":true},\"carriers\":[{}]}",
+                     s, notes, refusal) && contains(refusal, "0 is not a rate"),
+              "automatic with rate 0 is refused");
+        check(s.device_rate_automatic && s.tx_gain_db == -4.f, "a refusal leaves the flag alone");
+        AppState t;
+        check(loadC("{\"version\":4,\"device\":{\"sample_rate\":50000,\"automatic\":true},\"carriers\":[{}]}",
+                    t, notes, refusal), "automatic with an unsupported rate loads: " + refusal);
+        check(t.device_rate_automatic && t.modem.sample_rate == 48000u &&
+              anyNote(notes, "not a supported rate"),
+              "the stored rate is snapped and noted, the flag kept");
+    }
+
+    // Neither form is a reason to refuse a save.
+    check(configSaveProblem(d).empty() && configSaveProblem(e).empty(),
+          "both forms can be saved");
+}
+
 } // namespace
 
 int main() {
@@ -1273,6 +1366,7 @@ int main() {
     testRoutingRoundTrip();
     testRoutingRefusals();
     testRoutingClamps();
+    testDeviceRateAutomatic();
     std::printf("\n--- config_v4_test: %d passed, %d failed ---\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
