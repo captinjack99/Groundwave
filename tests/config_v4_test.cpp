@@ -149,7 +149,10 @@ void setPlan2(AppState& a, const CarrierSpec& spec) {
 /** A guard-based two-carrier state with non-default values everywhere. */
 std::unique_ptr<AppState> twoCarriersNoPlans() {
     auto a = std::make_unique<AppState>();
-    a->modem.center_freq = 6000.f;
+    // Carrier 1 at 5 kHz and carrier 2 at 18 kHz: the receive filters need 5,315.6 Hz
+    // between the bands at this numerology (measured by stepping carrier 2 up in 100 Hz
+    // steps), and the bands are 6,903 Hz apart.
+    a->modem.center_freq = 5000.f;
     a->modem.signal_bw = 6000.f;
     a->ofdm.target_bw_hz = 6000.f;
     a->ofdm.fft_size = 256;
@@ -195,8 +198,12 @@ std::unique_ptr<AppState> twoCarriersWithPlans() {
     setPlan1(*a, s1);
     a->ofdm.target_bw_hz = a->modem.signal_bw;
 
-    CarrierSpec s2 = makeSpec(10000, 16000, 46.875, 0.0025);
-    s2.center_hz = 13000.0;
+    // Carrier 1 ends at 6500 Hz. With carrier 2 at 10000 to 16000 Hz and its range of
+    // 150 Hz the bands were 3,396.88 Hz apart and the receive filters asked for
+    // 3,771.88 Hz between them at this numerology (the sentence, measured), so
+    // carrier 2 starts at 11000 Hz: 4,396.88 Hz apart.
+    CarrierSpec s2 = makeSpec(11000, 17000, 46.875, 0.0025);
+    s2.center_hz = 14000.0;
     s2.cfo_acquisition_range_hz = 150.0;
     s2.pilot_spacing = 6;
     s2.pilot_boost_db = 2.5f;
@@ -304,12 +311,13 @@ void testRoundTripPlans() {
     AppState b;
     std::vector<std::string> notes;
     std::string refusal;
-    check(loadConfigDocument(json, b, notes, refusal), "loads: " + refusal);
+    const bool loaded_plans = loadConfigDocument(json, b, notes, refusal);
+    check(loaded_plans, "loads: " + refusal);
     std::string why;
     check(eqCarriers(*a, b, why), "every carrier field equal (" + why + ")");
     check(b.carrier2.ofdm.explicit_runs.size() == a->carrier2.ofdm.explicit_runs.size() &&
           !b.ofdm.explicit_runs.empty(), "run lists were derived at load");
-    check(b.plan1->segments.size() == 1 && b.carrier2.plan->center_hz.value_or(0) == 13000.0,
+    check(b.plan1->segments.size() == 1 && b.carrier2.plan->center_hz.value_or(0) == 14000.0,
           "optional center kept for carrier 2, unset for carrier 1");
     check(!b.plan1->center_hz.has_value(), "carrier 1 center stays unset");
     check(sameDocument(*a, b), "re-serialized document is identical");
@@ -318,10 +326,14 @@ void testRoundTripPlans() {
 
     // One carrier with a plan, a keep-out, two segments, and an I/Q route.
     AppState c;
-    CarrierSpec s = makeSpec(-9000, -1000, 93.75, 0.001, CarrierRoute::IQPair);
+    // The keep-out lies beyond the carrier's hull (-9000 to 9000 Hz): a receive filter
+    // cannot remove a keep-out inside its own passband, and at 18000 Hz it needs 16
+    // OFDM samples, which a cyclic prefix of 0.003 s (144 samples, 36 for each
+    // direction) holds (at 0.001 s, 48 samples, it was refused: 16 against 12; at 0.002 s, 26 against 24).
+    CarrierSpec s = makeSpec(-9000, -1000, 93.75, 0.003, CarrierRoute::IQPair);
     s.segments.push_back({2000, 3900});
     s.segments.push_back({4600, 9000});
-    s.keep_out.push_back({4000, 4500});
+    s.keep_out.push_back({18000, 20000});
     s.cfo_acquisition_range_hz = 300.0;
     setPlan1(c, s);
     const std::string j2 = serializeConfig(c);
@@ -505,12 +517,47 @@ void testPlanRefusal() {
     // from a valid pair and move carrier 2.
     auto ok2 = twoCarriersWithPlans();
     std::string doc2 = serializeConfig(*ok2);
-    const std::string from = "\"low_hz\":10000,\"high_hz\":16000";
+    const std::string from = "\"low_hz\":11000,\"high_hz\":17000";
     const size_t at = doc2.find(from);
     check(at != std::string::npos, "setup: carrier 2 segment in the document");
     if (at != std::string::npos) {
         doc2.replace(at, from.size(), "\"low_hz\":3000,\"high_hz\":9000");
         refused(doc2, "overlap", "overlapping carriers in a file");
+    }
+    // Carriers that do not overlap but sit too close for their receive filters:
+    // the sentence names the gap the filters need, on save and on load.
+    {
+        auto close = twoCarriersWithPlans();
+        setPlan2(*close, makeSpec(10000, 16000, 46.875, 0.0025));   // 3,546.88 Hz from carrier 1 (no range)
+        const std::string gap_msg = carriersProblem(*close);
+        std::printf("  too close, real IF: %s\n", gap_msg.c_str());
+        check(contains(gap_msg, "are 3546.88 Hz apart; the receive filters need at least 3921.88 Hz"),
+              "real-IF pair 3546.88 Hz apart: the gap sentence names 3921.88 Hz");
+        std::string close_err;
+        check(!saveSessionState(*close, kTmp, close_err), "saving carriers that are too close is refused");
+        checkContains(close_err, "the receive filters need at least", "save message, too close");
+        std::remove(kTmp);
+        std::string doc3 = serializeConfig(*twoCarriersWithPlans());
+        const std::string from3 = "\"low_hz\":11000,\"high_hz\":17000";
+        const size_t at3 = doc3.find(from3);
+        check(at3 != std::string::npos, "setup: carrier 2 segment in the document, too close");
+        if (at3 != std::string::npos) {
+            doc3.replace(at3, from3.size(), "\"low_hz\":10000,\"high_hz\":16000");
+            refused(doc3, "the receive filters need at least", "carriers too close in a file");
+        }
+        // An I/Q pair, 6,093.75 Hz apart: the gap the filters need at this numerology.
+        AppState iq;
+        iq.modem.sample_rate = 48000;
+        iq.carrier2.enabled = true;
+        setPlan1(iq, makeSpec(-9000, -3000, 93.75, 0.001, CarrierRoute::IQPair));
+        setPlan2(iq, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair));
+        const std::string iq_msg = carriersProblem(iq);
+        std::printf("  too close, I/Q: %s\n", iq_msg.c_str());
+        check(contains(iq_msg, "the receive filters need at least 9656.25 Hz between their bands"),
+              "I/Q pair 6093.75 Hz apart: the gap sentence names 9656.25 Hz");
+        // The same pair moved to a gap that passes.
+        setPlan2(iq, makeSpec(7000, 13000, 93.75, 0.001, CarrierRoute::IQPair));
+        check(carriersProblem(iq).empty(), "the I/Q pair 10000 Hz apart is accepted: " + carriersProblem(iq));
     }
     // Overlap of two guard-based carriers.
     refused(v4("{\"center_hz\":12000,\"signal_bw\":6000,\"fft_size\":256},"
@@ -817,6 +864,392 @@ void testAutomaticBandwidth() {
           "a center outside (0, Nyquist) has no automatic bandwidth");
 }
 
+// ---- routes, pass-through, calibration -------------------------------------
+
+/** Load with fresh notes; print the refusal when it is refused. */
+bool loadC(const std::string& json, AppState& s, std::vector<std::string>& notes,
+           std::string& refusal) {
+    notes.clear();
+    const bool ok = loadConfigDocument(json, s, notes, refusal);
+    if (!ok) std::printf("    refused: %s\n", refusal.c_str());
+    return ok;
+}
+
+bool anyNote(const std::vector<std::string>& notes, const std::string& part) {
+    for (const auto& n : notes) if (contains(n, part)) return true;
+    return false;
+}
+
+bool defaultWiring(const AppState& s) {
+    const ChannelRoute d;
+    auto same = [&](const ChannelRoute& r) {
+        return r.kind == d.kind && r.ch == d.ch;   // ch_q is unused by a real route
+    };
+    const CalibrationSettings c;
+    return same(s.carrier1_tx_route) && same(s.carrier1_rx_route) &&
+           same(s.carrier2.tx_route) && same(s.carrier2.rx_route) &&
+           s.carrier1_injection_percent == 0.0 && s.carrier2.injection_percent == 0.0 &&
+           s.routing.capture_channels == 0 && s.routing.playback_channels == 0 &&
+           s.routing.pass_through.empty() &&
+           s.calibration.pilot_injection_percent == c.pilot_injection_percent &&
+           s.calibration.pilot_hz == c.pilot_hz &&
+           s.calibration.spectrum_check == c.spectrum_check &&
+           s.calibration.spectrum_check_s == c.spectrum_check_s &&
+           s.calibration.tone_level_dbfs_peak == c.tone_level_dbfs_peak &&
+           s.calibration.full_scale_volts_peak == c.full_scale_volts_peak;
+}
+
+std::string routing4(const std::string& body, const std::string& carrier = "{}") {
+    return v4(carrier, "\"routing\":{" + body + "}");
+}
+
+void testRoutingDefaults() {
+    std::printf("\n=== routing and calibration: defaults and old files ===\n");
+    AppState d;
+    check(defaultWiring(d), "a fresh state has the default wiring");
+    check(d.routing.capture_channels == 0 && d.calibration.spectrum_check &&
+          d.calibration.pilot_hz == 19000.0 && d.calibration.tone_level_dbfs_peak == -20.0,
+          "documented defaults");
+
+    // A file written from defaults carries the keys and reads back to a state
+    // that writes the same document.
+    const std::string j = serializeConfig(d);
+    checkContains(j, "\"tx_route\":\"real(0)\"", "default tx_route written");
+    checkContains(j, "\"rx_route\":\"real(0)\"", "default rx_route written");
+    checkContains(j, "\"routing\":{\"capture_channels\":0,\"playback_channels\":0,\"pass_through\":[]}",
+                  "default routing section written");
+    AppState b;
+    std::vector<std::string> notes;
+    std::string refusal;
+    check(loadConfigDocument(j, b, notes, refusal), "default file loads: " + refusal);
+    {
+        const std::string j2 = serializeConfig(b);
+        size_t k = 0;
+        while (k < j.size() && k < j2.size() && j[k] == j2[k]) ++k;
+        if (j2 != j)
+            std::printf("    first difference at %zu: [%s] vs [%s]\n", k,
+                        j.substr(k > 20 ? k - 20 : 0, 60).c_str(),
+                        j2.substr(k > 20 ? k - 20 : 0, 60).c_str());
+        check(defaultWiring(b) && j2 == j, "default round trip is stable");
+    }
+    check(!anyNote(notes, "route") && !anyNote(notes, "routing") && !anyNote(notes, "calibration"),
+          "no note about the new keys in a file that has them");
+
+    // A version 4 file without the keys (what the previous build wrote) loads
+    // to the defaults with no note, even into a state that held other wiring.
+    AppState c;
+    c.carrier1_tx_route = ChannelRoute{RouteKind::Real, 3, 1};
+    c.carrier1_injection_percent = 7.0;
+    c.routing.capture_channels = 4;
+    c.routing.playback_channels = 4;
+    c.routing.pass_through.push_back({0, 1, 5});
+    c.calibration.pilot_hz = 38000.0;
+    check(loadC(v4("{}"), c, notes, refusal), "v4 file without the keys loads: " + refusal);
+    check(defaultWiring(c), "absent keys load as defaults, not as the previous wiring");
+    check(!anyNote(notes, "route") && !anyNote(notes, "routing") && !anyNote(notes, "calibration"),
+          "no note for the absent keys");
+    check(!c.tx_enabled && c.plan1 == std::nullopt, "rest of the v4 load unchanged");
+
+    // Versions 2 and 3.
+    for (int ver : {2, 3}) {
+        AppState e;
+        e.routing.capture_channels = 2;
+        e.routing.playback_channels = 2;
+        e.carrier1_tx_route = ChannelRoute{RouteKind::Real, 1, 1};
+        const std::string v = "{\"version\":" + std::to_string(ver) + ",\"tx_gain_db\":-3}";
+        check(loadC(v, e, notes, refusal), "version " + std::to_string(ver) + " loads: " + refusal);
+        check(defaultWiring(e) && e.tx_gain_db == -3.f, "version " + std::to_string(ver) + " file loads to the default wiring");
+        // The rewritten file is version 4 and carries the defaults.
+        AppState f;
+        check(loadC(serializeConfig(e), f, notes, refusal) && defaultWiring(f),
+              "version " + std::to_string(ver) + " file rewrites and reloads");
+    }
+
+    // applyPreset leaves wiring alone.
+    AppState p;
+    p.carrier1_tx_route = ChannelRoute{RouteKind::Real, 2, 1};
+    p.routing.capture_channels = 4;
+    p.routing.playback_channels = 4;
+    p.calibration.pilot_hz = 38000.0;
+    p.applyPreset(1);
+    check(p.carrier1_tx_route.ch == 2 && p.routing.capture_channels == 4 &&
+          p.calibration.pilot_hz == 38000.0, "applyPreset keeps routes, routing, and calibration");
+}
+
+void testRoutingRoundTrip() {
+    std::printf("\n=== routing and calibration: round trip ===\n");
+    auto a = twoCarriersNoPlans();
+    a->routing.capture_channels = 4;
+    a->routing.playback_channels = 6;
+    a->routing.pass_through = {{0, 2, 480}, {1, 3, 0}, {1, 5, 1920000}};
+    a->carrier1_tx_route = ChannelRoute{RouteKind::Real, 4, 1};
+    a->carrier1_rx_route = ChannelRoute{RouteKind::Real, 3, 1};
+    a->carrier1_injection_percent = 12.5;
+    a->carrier2.tx_route = ChannelRoute{RouteKind::Real, 0, 1};
+    a->carrier2.rx_route = ChannelRoute{RouteKind::Real, 2, 1};
+    a->carrier2.injection_percent = 3.25;
+    a->calibration.pilot_injection_percent = 9.0;
+    a->calibration.pilot_hz = 19000.5;
+    a->calibration.spectrum_check = false;
+    a->calibration.spectrum_check_s = 4.5;
+    a->calibration.tone_level_dbfs_peak = -12.25;
+    a->calibration.full_scale_volts_peak = 1.75;
+    check(configSaveProblem(*a).empty(), "that state can be saved: " + configSaveProblem(*a));
+    const std::string j = serializeConfig(*a);
+    AppState b;
+    std::vector<std::string> notes;
+    std::string refusal;
+    check(loadC(j, b, notes, refusal), "loads: " + refusal);
+    check(b.routing.capture_channels == 4 && b.routing.playback_channels == 6 &&
+          b.routing.pass_through.size() == 3 && b.routing.pass_through[0].capture_ch == 0 &&
+          b.routing.pass_through[0].playback_ch == 2 && b.routing.pass_through[0].delay_samples == 480 &&
+          b.routing.pass_through[2].delay_samples == 1920000 &&
+          b.routing.pass_through[1].playback_ch == 3, "routing section kept");
+    check(b.carrier1_tx_route.ch == 4 && b.carrier1_rx_route.ch == 3 &&
+          b.carrier1_injection_percent == 12.5 && b.carrier2.tx_route.ch == 0 &&
+          b.carrier2.rx_route.ch == 2 && b.carrier2.injection_percent == 3.25 &&
+          b.carrier1_tx_route.kind == RouteKind::Real, "routes and injection kept");
+    check(b.calibration.pilot_injection_percent == 9.0 && b.calibration.pilot_hz == 19000.5 &&
+          !b.calibration.spectrum_check && b.calibration.spectrum_check_s == 4.5 &&
+          b.calibration.tone_level_dbfs_peak == -12.25 &&
+          b.calibration.full_scale_volts_peak == 1.75, "calibration kept");
+    check(serializeConfig(b) == j, "second write is the same document");
+    size_t unread = 0;
+    for (const auto& n : notes) if (contains(n, "ignored a key")) ++unread;
+    check(unread == 0, "no key of the new sections goes unread");
+
+    // An I/Q carrier on an I/Q pair, beside the second carrier's real route.
+    AppState c;
+    c.modem.sample_rate = 48000;
+    setPlan1(c, makeSpec(-9000, -1000, 93.75, 0.001, CarrierRoute::IQPair));
+    c.routing.capture_channels = 3;
+    c.routing.playback_channels = 3;
+    c.carrier1_tx_route = ChannelRoute{RouteKind::IQ, 0, 1};
+    c.carrier1_rx_route = ChannelRoute{RouteKind::IQ, 1, 2};
+    check(configSaveProblem(c).empty(), "I/Q state can be saved: " + configSaveProblem(c));
+    const std::string jc = serializeConfig(c);
+    checkContains(jc, "\"tx_route\":\"iq(0,1)\"", "I/Q route text written");
+    AppState d;
+    check(loadC(jc, d, notes, refusal), "I/Q routes load: " + refusal);
+    check(d.carrier1_tx_route.kind == RouteKind::IQ && d.carrier1_rx_route.ch == 1 &&
+          d.carrier1_rx_route.ch_q == 2 && serializeConfig(d) == jc, "I/Q routes round trip");
+}
+
+void testRoutingRefusals() {
+    std::printf("\n=== routing and calibration: refusals ===\n");
+    const std::string both = "\"capture_channels\":2,\"playback_channels\":2";
+
+    refused(routing4("\"capture_channels\":2"), "give both channel counts, or neither",
+            "one count only");
+    refused(routing4("\"playback_channels\":3"), "give both channel counts, or neither",
+            "other count only");
+    refused(v4("{\"tx_route\":\"real(1)\"}"), "set the channel counts",
+            "a route off real(0) with counts 0");
+    refused(v4("{\"rx_route\":\"iq(0,1)\"}"), "set the channel counts",
+            "an I/Q route with counts 0");
+    refused(routing4("\"pass_through\":[{\"capture\":0,\"playback\":0,\"delay_samples\":0}]"),
+            "no pass-through", "pass-through with counts 0");
+    refused(v4("{\"tx_route\":\"real(2)\"}", "\"routing\":{" + both + "}"),
+            "names channel 2", "a route past the device's channels");
+    refused(v4("{\"rx_route\":\"iq(0,0)\"}", "\"routing\":{" + both + "}"),
+            "uses one channel for both I and Q", "I/Q on one channel");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":0,\"playback\":1,\"delay_samples\":0},"
+                            "{\"capture\":1,\"playback\":1,\"delay_samples\":9}]"),
+            "target of two pass-through entries", "duplicate pass-through target");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":2,\"playback\":0,\"delay_samples\":0}]"),
+            "outside the device's channels", "pass-through capture channel past the device");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":0,\"playback\":9,\"delay_samples\":0}]"),
+            "outside the device's channels", "pass-through playback channel past the device");
+
+    // Route text.
+    refused(v4("{\"tx_route\":\"channel 1\"}"), "carrier 1 tx_route", "route text not a route");
+    refused(v4("{\"rx_route\":\"real(32)\"}"), "carrier 1 rx_route", "route channel at the limit");
+    refused(v4("{\"tx_route\":\"real(-1)\"}"), "not a route", "negative route channel");
+    refused(v4("{\"tx_route\":\"Real(0)\"}"), "not a route", "upper case route");
+    refused(v4("{\"tx_route\":5}"), "tx_route: not a string", "route as a number");
+    refused(v4("{\"rx_route\":null}"), "rx_route: not a string", "route as null");
+    refused(v4("{\"rx_route\":[\"real(0)\"]}"), "rx_route: not a string", "route as an array");
+    refused(v4("{},{\"tx_route\":\"x\"}"), "carrier 2 tx_route", "carrier 2 route text");
+
+    // Route kind against the plan.
+    {
+        const std::string iqplan = "{\"plan\":{\"segments\":[{\"low_hz\":-9000,\"high_hz\":-1000}],"
+                                   "\"subcarrier_spacing_hz\":93.75,\"cp_duration_s\":0.001,"
+                                   "\"route\":\"iq_pair\"}}";
+        // (center_hz is absent: an I/Q plan's center is 0.)
+        AppState probe;
+        std::vector<std::string> n; std::string r;
+        const bool loads_without = loadConfigDocument(v4(iqplan), probe, n, r);
+        check(loads_without, "an I/Q plan with no routing keys still loads: " + r);
+        refused(v4(iqplan, "\"routing\":{" + both + "}"),
+                "carrier 1's band plan is an I/Q pair but its tx_route is real(0)",
+                "I/Q plan with real routes");
+        refused(v4("{\"tx_route\":\"iq(0,1)\",\"rx_route\":\"iq(0,1)\"}", "\"routing\":{" + both + "}"),
+                "band plan is a real-IF carrier but its tx_route is iq(0,1)",
+                "real plan with I/Q routes");
+    }
+
+    // Counts and pass-through fields.
+    refused(routing4("\"capture_channels\":\"2\",\"playback_channels\":2"),
+            "capture_channels: not a whole number", "count as text");
+    refused(routing4("\"capture_channels\":1.5,\"playback_channels\":2"),
+            "capture_channels: not a whole number", "fractional count");
+    refused(routing4("\"capture_channels\":null,\"playback_channels\":2"),
+            "capture_channels: not a whole number", "count as null");
+    refused(routing4(both + ",\"pass_through\":{}"), "pass_through: not an array", "pass_through as object");
+    refused(routing4(both + ",\"pass_through\":[7]"), "pass_through[0]: not an object", "entry as number");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":0,\"playback\":1}]"),
+            "delay_samples: missing", "entry without a delay");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":0.5,\"playback\":1,\"delay_samples\":0}]"),
+            "capture: not a whole number", "fractional capture");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":0,\"playback\":\"1\",\"delay_samples\":0}]"),
+            "playback: not a whole number", "text playback");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":0,\"playback\":1,\"delay_samples\":true}]"),
+            "delay_samples: not a whole number", "boolean delay");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":0,\"playback\":1,\"delay_samples\":0.25}]"),
+            "delay_samples: not a whole number", "fractional delay");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":-1,\"playback\":1,\"delay_samples\":0}]"),
+            "is not a channel number", "negative capture channel");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":0,\"playback\":4294967296,\"delay_samples\":0}]"),
+            "is not a channel number", "channel beyond 16 bits");
+    refused(routing4(both + ",\"pass_through\":[{\"capture\":65536,\"playback\":0,\"delay_samples\":0}]"),
+            "is not a channel number", "channel just beyond 16 bits");
+    refused("{\"version\":4,\"device\":{\"sample_rate\":48000},\"carriers\":[{}],\"routing\":[]}",
+            "routing: not an object", "routing as an array");
+    refused("{\"version\":4,\"device\":{\"sample_rate\":48000},\"carriers\":[{}],\"calibration\":5}",
+            "calibration: not an object", "calibration as a number");
+    {
+        std::string many;
+        for (int i = 0; i < 33; ++i)
+            many += std::string(i ? "," : "") + "{\"capture\":0,\"playback\":0,\"delay_samples\":0}";
+        refused(routing4(both + ",\"pass_through\":[" + many + "]"), "lists 33 entries",
+                "more entries than playback channels");
+    }
+
+    // Wrong types in the clamped keys are refused, not clamped.
+    refused(v4("{\"injection_percent\":\"10\"}"), "injection_percent: not a finite number",
+            "injection as text");
+    refused(v4("{}", "\"calibration\":{\"pilot_hz\":\"19000\"}"), "pilot_hz: not a finite number",
+            "pilot_hz as text");
+    refused(v4("{}", "\"calibration\":{\"spectrum_check\":1}"), "spectrum_check: not a boolean",
+            "spectrum_check as number");
+    refused(v4("{}", "\"calibration\":{\"tone_level_dbfs_peak\":[]}"),
+            "tone_level_dbfs_peak: not a finite number", "tone level as array");
+    refused(v4("{}", "\"calibration\":{\"full_scale_volts_peak\":null}"),
+            "full_scale_volts_peak: not a finite number", "volts as null");
+
+    // The saver refuses what the loader would not take.
+    {
+        AppState s;
+        s.carrier1_tx_route = ChannelRoute{RouteKind::Real, 1, 1};
+        check(contains(configSaveProblem(s), "set the channel counts"), "save refuses a route with counts 0");
+    }
+    {
+        AppState s;
+        s.routing.capture_channels = 2;
+        check(contains(configSaveProblem(s), "both channel counts"), "save refuses one count");
+    }
+    {
+        AppState s;
+        s.carrier1_injection_percent = 150.0;
+        check(contains(configSaveProblem(s), "injection_percent"), "save refuses injection over 100");
+    }
+    {
+        AppState s;
+        s.calibration.pilot_hz = 5.0;
+        check(contains(configSaveProblem(s), "pilot_hz"), "save refuses a pilot below 1 kHz");
+    }
+    {
+        AppState s;
+        s.calibration.tone_level_dbfs_peak = std::nan("");
+        check(contains(configSaveProblem(s), "tone_level_dbfs_peak"),
+              "save refuses a tone level that is not a number");
+    }
+    {
+        AppState s;
+        s.routing.capture_channels = 2;
+        s.routing.playback_channels = 2;
+        s.routing.pass_through.push_back({0, 1, 4000000u});
+        check(contains(configSaveProblem(s), "pass-through delay"), "save refuses a delay over the limit");
+    }
+}
+
+void testRoutingClamps() {
+    std::printf("\n=== routing and calibration: clamps and hostile numbers ===\n");
+    AppState s;
+    std::vector<std::string> notes;
+    std::string refusal;
+
+    check(loadC(v4("{\"injection_percent\":150}"), s, notes, refusal), "loads: " + refusal);
+    check(s.carrier1_injection_percent == 100.0 && anyNote(notes, "carrier 1 injection_percent: 150"),
+          "injection over 100 is clamped with a note");
+    {
+        auto two = twoCarriersNoPlans();
+        two->carrier2.injection_percent = -5.0;
+        check(loadC(serializeConfig(*two), s, notes, refusal), "two carriers load");
+    }
+    check(s.carrier2.injection_percent == 0.0 && anyNote(notes, "carrier 2 injection_percent: -5"),
+          "negative injection is clamped with a note");
+    check(loadC(v4("{\"injection_percent\":1e308}"), s, notes, refusal) &&
+              s.carrier1_injection_percent == 100.0, "an enormous injection clamps");
+
+    check(loadC(routing4("\"capture_channels\":99,\"playback_channels\":99"), s, notes, refusal),
+          "counts out of range load");
+    check(s.routing.capture_channels == 32 && s.routing.playback_channels == 32 &&
+          anyNote(notes, "routing capture_channels: 99") &&
+          anyNote(notes, "routing playback_channels: 99"), "counts clamp to 32 with notes");
+    check(loadC(routing4("\"capture_channels\":-4,\"playback_channels\":-4"), s, notes, refusal),
+          "negative counts load");
+    check(s.routing.capture_channels == 0 && s.routing.playback_channels == 0 &&
+          anyNote(notes, "routing capture_channels: -4"), "counts clamp to 0 with a note");
+
+    check(loadC(
+              routing4("\"capture_channels\":2,\"playback_channels\":2,\"pass_through\":["
+                       "{\"capture\":0,\"playback\":0,\"delay_samples\":1e30},"
+                       "{\"capture\":1,\"playback\":1,\"delay_samples\":-12}]"),
+              s, notes, refusal), "huge and negative delays load: " + refusal);
+    check(s.routing.pass_through.size() == 2 &&
+          s.routing.pass_through[0].delay_samples == routing::kMaxPassThroughDelay &&
+          s.routing.pass_through[1].delay_samples == 0 &&
+          anyNote(notes, "pass_through[0] delay_samples") &&
+          anyNote(notes, "pass_through[1] delay_samples: -12"), "delay clamps to [0, 1920000] with notes");
+
+    const std::string cal = "\"calibration\":{\"pilot_injection_percent\":500,\"pilot_hz\":5,"
+                            "\"spectrum_check_s\":0.01,\"tone_level_dbfs_peak\":20,"
+                            "\"full_scale_volts_peak\":1000}";
+    check(loadC(v4("{}", cal), s, notes, refusal), "calibration out of range loads: " + refusal);
+    check(s.calibration.pilot_injection_percent == 100.0 && s.calibration.pilot_hz == 1000.0 &&
+          s.calibration.spectrum_check_s == 0.5 && s.calibration.tone_level_dbfs_peak == 0.0 &&
+          s.calibration.full_scale_volts_peak == 100.0, "each calibration field clamps");
+    for (const char* k : {"pilot_injection_percent: 500", "pilot_hz: 5", "spectrum_check_s: 0.01",
+                          "tone_level_dbfs_peak: 20", "full_scale_volts_peak: 1000"})
+        check(anyNote(notes, std::string("calibration ") + k), std::string("note for ") + k);
+    const std::string cal2 = "\"calibration\":{\"pilot_hz\":1e300,\"spectrum_check_s\":1e300,"
+                             "\"tone_level_dbfs_peak\":-1e300}";
+    check(loadC(v4("{}", cal2), s, notes, refusal) && s.calibration.pilot_hz == 100000.0 &&
+              s.calibration.spectrum_check_s == 30.0 && s.calibration.tone_level_dbfs_peak == -60.0,
+          "enormous calibration values clamp");
+
+    // An unknown key keeps the loader's policy: loaded, then listed.
+    check(loadC(routing4("\"florp\":1,\"pass_through\":[{\"capture\":0,\"playback\":0,"
+                                      "\"delay_samples\":0,\"extra\":2}],\"capture_channels\":1,"
+                                      "\"playback_channels\":1"), s, notes, refusal),
+          "unknown routing keys load: " + refusal);
+    check(anyNote(notes, "routing.florp") && anyNote(notes, "routing.pass_through[0].extra"),
+          "unknown keys in the new sections are listed with their paths");
+
+    // Duplicate identical entries: same playback twice is refused; same capture
+    // to two playbacks is allowed.
+    check(loadC(routing4("\"capture_channels\":1,\"playback_channels\":2,\"pass_through\":["
+                                      "{\"capture\":0,\"playback\":0,\"delay_samples\":0},"
+                                      "{\"capture\":0,\"playback\":1,\"delay_samples\":0}]"),
+                             s, notes, refusal), "one capture feeding two playbacks loads: " + refusal);
+    refused(routing4("\"capture_channels\":1,\"playback_channels\":2,\"pass_through\":["
+                     "{\"capture\":0,\"playback\":0,\"delay_samples\":0},"
+                     "{\"capture\":0,\"playback\":0,\"delay_samples\":0}]"),
+            "target of two pass-through entries", "identical duplicate entries");
+}
+
 } // namespace
 
 int main() {
@@ -830,6 +1263,10 @@ int main() {
     testStrictParser();
     testGuardReaders();
     testAutomaticBandwidth();
+    testRoutingDefaults();
+    testRoutingRoundTrip();
+    testRoutingRefusals();
+    testRoutingClamps();
     std::printf("\n--- config_v4_test: %d passed, %d failed ---\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

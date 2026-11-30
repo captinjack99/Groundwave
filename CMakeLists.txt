@@ -156,6 +156,7 @@ add_library(gw_core STATIC
     src/symbol_mapper.cpp
     src/ofdm.cpp
     src/band_plan.cpp
+    src/channelizer.cpp
     src/frame.cpp
     src/ldpc.cpp
     src/interleaver.cpp
@@ -166,6 +167,7 @@ add_library(gw_core STATIC
     src/orbgrand.cpp
     src/mmse_estimator.cpp
     src/hw_audio.cpp
+    src/routing.cpp
     src/papr_reducer.cpp
     src/hierarchical_mod.cpp
     src/pls.cpp
@@ -175,6 +177,7 @@ add_library(gw_core STATIC
     src/carrier_rx.cpp
     src/reed_solomon.cpp
     src/side_reconstructor.cpp
+    src/calibration.cpp
     src/simd_helpers.cpp
 )
 if(GW_SIMD_KERNELS)

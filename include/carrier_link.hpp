@@ -69,6 +69,23 @@ struct CarrierLinkConfig {
     bool  fine_timing   = true;
     bool  afc           = false;  ///< sample-rate tracking through the SFO resampler
     bool  use_pwl_demap = true;
+
+    /** Carrier-offset range the receiver acquires, in Hz either side of the
+     *  nominal position. 0 (default) = off: acquisition is exactly what it is
+     *  without the field, and the receiver only follows offsets under half a
+     *  subcarrier. Nonzero: before the ordinary acquisition CarrierRx measures
+     *  the offset on the short training block (a fraction of 4 subcarriers
+     *  from the N/4 delay-and-correlate, then the multiple of 4 from the
+     *  tone-to-tone products against the known comb signs), turns its input
+     *  back by that amount, and lets the ordinary acquisition run on a signal
+     *  whose offset is under half a subcarrier. The estimate is kept while
+     *  locked and measured again after a lock is lost. validateCarrierLinkConfig
+     *  refuses a nonzero range on an allocation with fewer than 16 short-block
+     *  comb tones and a range the estimate cannot tell apart. Only a preamble
+     *  whose short block the delay-and-correlate trigger finds is searched
+     *  for the offset; the matched-filter stage that finds weaker preambles
+     *  reads the signal as received. */
+    double cfo_acquisition_range_hz = 0.0;
 };
 
 /** Fill `frame` and `preamble_every_frames` for a plan.
@@ -286,7 +303,20 @@ public:
     const CarrierRxStats&       stats() const;
     const LinkDepacketizerStats& packetStats() const;
     float snrDb() const;              ///< preamble estimate, as OFDMDemodulator::snrEstimate
-    float cfoHz() const;              ///< offset being corrected
+    float cfoHz() const;              ///< offset being corrected: wideCfoHz() plus the fine estimate and loop
+    /** The part of cfoHz() the acquisition range measured and removed from
+     *  the input (0 with range 0, while searching, and whenever the
+     *  acquisition found no offset to remove). Positive = the signal arrived
+     *  higher in frequency than transmitted. */
+    float wideCfoHz() const;
+    /** Hook for a front end that widens a channel filter while a carrier is
+     *  being searched for. The offset range, in Hz either side, the receiver
+     *  is looking over: config().cfo_acquisition_range_hz while state() is
+     *  Searching, 0 while Locked (and always 0 with range 0). After a lock
+     *  the signal still sits wideCfoHz() from its nominal position, so a
+     *  filter narrowed then must be centered there or be left that much
+     *  wider. */
+    double searchRangeHz() const;
     float clockPpm() const;           ///< sample-rate offset estimate
     float windowDelaySamples() const;
     /** Channel estimate per FFT bin at the last preamble. */

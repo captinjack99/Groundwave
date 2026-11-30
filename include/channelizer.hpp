@@ -1,0 +1,593 @@
+/**
+ * @file channelizer.hpp
+ * @brief Per-carrier front end: device-rate samples to the carrier's complex
+ *        baseband at its OFDM rate and back, with squelch, AGC, and burst start.
+ *
+ * Receive, per carrier (RxChannelizer):
+ *
+ *   device-rate input (real IF channel, or complex I/Q pair)
+ *     -> mixer: NCO at -center_hz, phase continuous, retunable while running
+ *     -> channel lowpass at the device rate, decimating by M when the device
+ *        rate is a whole multiple of the OFDM rate; otherwise not decimating,
+ *        followed by a rational L/M resampler to the OFDM rate
+ *     -> squelch detector (in-band level, before the AGC) and its delay line
+ *     -> AGC (block stepped, seed step at burst start, burst hold, freeze)
+ *     -> complex baseband at the OFDM rate, for CarrierRx
+ *
+ * Transmit, per carrier (TxChannelizer):
+ *
+ *   complex baseband at the OFDM rate (CarrierTx)
+ *     -> level gain
+ *     -> lead-in (key-up) and lead-out (key-down), each ramped
+ *     -> interpolation to the device rate (zero-stuffing filter by L when the
+ *        device rate is a whole multiple, rational resampler otherwise)
+ *     -> mixer: NCO at +center_hz; real output = Re{x e^{+j w n}} for a real
+ *        IF route, complex output for an I/Q route
+ *
+ * Neither class knows about devices, channels, or other carriers. The routing
+ * layer (routing.hpp) hands each carrier its capture stream and sums the
+ * playback streams. The squelch and the AGC see only the carrier's own band,
+ * so a composite whose other components are far above the carrier does not
+ * drive them.
+ *
+ * Units. Frequencies are Hz. "Baseband Hz" is the one-sided distance from the
+ * carrier center after the mixer. Sample counts say which rate they are at:
+ * "device samples" or "OFDM samples". Levels in dBFS are 10 log10 of a mean
+ * square relative to a sample value of 1.0 (a full-scale sine reads -3.01
+ * dBFS). For a real input the in-band level is reported as the power of the
+ * in-band part of the real signal, which is half the power of the complex
+ * output of a unit-gain mixer (the mixer doubles the amplitude to keep a
+ * real tone of amplitude A at complex amplitude A).
+ *
+ * Threading: none inside. Each object is used from one thread at a time (the
+ * engine thread). No call blocks, allocates after construction except to grow
+ * the caller's output vector, or takes a lock.
+ */
+#pragma once
+
+#include "types.hpp"
+#include "band_plan.hpp"
+#include "iq_converter.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace gw {
+
+// =========================================================================
+// Rules the channel filters are chosen by
+// =========================================================================
+
+namespace channelizer {
+
+/// Design attenuation of every channel filter (Kaiser window). For a Kaiser
+/// design it is also the passband ripple: 50 dB is within +/-0.03 dB.
+constexpr float kAttenDb = 50.f;
+
+/// Combined transmit plus receive filter span allowed, as a fraction of the
+/// cyclic prefix. Each direction gets half of it first. The rest of the cyclic
+/// prefix is left for the channel's own delay spread and for timing error.
+constexpr float kCpFraction = 0.5f;
+
+/// A filter whose stop edge is the mixing image, the interpolation image, or
+/// the decimation alias is never shortened below the length that removes this
+/// much of it (power average over the image band), even past the budget. Past
+/// the budget the plan says so in `notes`; it is not refused.
+constexpr float kMinImageRejectionDb = 30.f;
+
+/// A receive filter whose stop edge is a keep-out or a neighbor carrier must
+/// remove at least this much of it (power average over the stop band
+/// [stop_edge, stop_edge + 2 x pass_edge]) inside the whole kCpFraction x CP
+/// span, or the plan is refused.
+constexpr float kMinForeignRejectionDb = 30.f;
+
+/// Longest receive or transmit filter, in device samples.
+constexpr size_t kMaxTaps = 1023;
+
+/// Largest whole-number device-to-OFDM rate factor (derivePlan's range).
+constexpr uint32_t kMaxDecimation = 64;
+
+/// Largest numerator or denominator of a reduced rational rate factor. 160
+/// covers the 44.1 kHz and 48 kHz families: 48000/44100 = 160/147, 48000/88200
+/// = 80/147, 48000/176400 = 40/147, 44100/48000 = 147/160.
+constexpr uint32_t kMaxRationalTerm = 160;
+
+/// Default key-up and key-down ramp duration.
+constexpr double kDefaultRampSeconds = 0.005;
+
+} // namespace channelizer
+
+// =========================================================================
+// Rate factor
+// =========================================================================
+
+/**
+ * How the device rate maps onto a carrier's OFDM rate.
+ *
+ * Supported, and nothing else:
+ *   - whole-number decimation: device = M x OFDM, M from 1 to
+ *     channelizer::kMaxDecimation (`decimation` = M, `up` = 1, `down` = M);
+ *   - a rational factor: OFDM / device = up / down after reduction by the
+ *     greatest common divisor, both terms at most channelizer::kMaxRationalTerm
+ *     (`decimation` = 0).
+ * There is no approximation of a ratio: a pair outside both forms is refused.
+ */
+struct RateFactor {
+    bool        ok = false;
+    std::string refusal;            ///< a sentence a user can act on; empty when ok
+    uint32_t    device_rate_hz = 0;
+    uint32_t    ofdm_rate_hz   = 0;
+    uint32_t    decimation = 0;     ///< M for whole-number decimation, 0 for rational
+    uint32_t    up   = 1;           ///< L of OFDM / device = L / M after reduction
+    uint32_t    down = 1;           ///< M of OFDM / device = L / M after reduction
+};
+
+/**
+ * Classify a device and OFDM rate pair. Never throws.
+ *
+ * Refusals (exact sentences, numbers filled in):
+ *   - either rate 0: "The device rate and the OFDM rate must both be above
+ *     0 Hz (device %u Hz, OFDM %u Hz)."
+ *   - unsupported pair: "The device rate of %u Hz and the OFDM rate of %u Hz
+ *     have the ratio %u/%u, which the channelizer does not convert: the
+ *     device rate must be a whole multiple of the OFDM rate up to 64, or the
+ *     two terms of the reduced ratio must be at most 160. Choose an OFDM rate
+ *     that divides the device rate."
+ */
+RateFactor planRateFactor(uint32_t device_rate_hz, uint32_t ofdm_rate_hz);
+
+// =========================================================================
+// Channel filter plan
+// =========================================================================
+
+/** What set a filter's stop edge (the nearest of them wins). */
+enum class StopEdgeSource : uint8_t {
+    None,       ///< nothing within the device band: pass-through
+    Image,      ///< real input: the mixing image at D - pass, D = min(2 fc, fs - 2 fc)
+    Alias,      ///< what folds onto the band at the OFDM rate: ofdm_rate - pass
+    KeepOut,    ///< a keep-out segment of the carrier's plan
+    Neighbor    ///< another carrier's occupied band, widened by its acquisition range
+};
+
+/** Inputs of planChannelFilters(). All frequencies in Hz. */
+struct ChannelFilterRequest {
+    uint32_t device_rate_hz = 0;
+    uint32_t ofdm_rate_hz   = 0;
+    /// Mixer frequency at the device: the carrier center for a real IF
+    /// route, the offset from the tuned center for an I/Q route (usually 0).
+    double   center_hz      = 0.0;
+    /// true for an I/Q pair route (no mixing image exists).
+    bool     complex_input  = false;
+    /// Narrow passband edge, baseband Hz: the outermost active carrier plus
+    /// one subcarrier spacing (channelPassEdgeHz()).
+    double   pass_edge_hz   = 0.0;
+    /// Carrier-offset acquisition range, Hz either side. While the receiver
+    /// searches, the passband edge is pass_edge_hz + this (the wide filter).
+    double   acquisition_range_hz = 0.0;
+    /// Nearest foreign signal, baseband Hz from the carrier center
+    /// (nearestForeignEdgeHz()); 0 = none. The filter is a real-coefficient
+    /// lowpass after the mixer, so it is symmetric: the nearer side sets it.
+    double   foreign_edge_hz = 0.0;
+    StopEdgeSource foreign_source = StopEdgeSource::None;   ///< KeepOut or Neighbor when foreign_edge_hz > 0
+    /// Cyclic prefix, OFDM samples (OFDMParams::cpLength()).
+    size_t   cp_samples = 0;
+    /// Non-zero: force that many device-sample taps (made odd; 1 = no filter;
+    /// above channelizer::kMaxTaps cut to it). A forced length is not bounded
+    /// against the cyclic prefix. The engine passes ModemConfig::lpf_taps and
+    /// tx_lpf_taps here for carrier 1.
+    size_t   forced_rx_taps = 0;
+    size_t   forced_tx_taps = 0;
+};
+
+/**
+ * The filters a carrier's channelizers get, with the numbers they were
+ * derived from. Frequencies are baseband Hz; spans and delays are OFDM
+ * samples unless the name says device samples.
+ */
+struct ChannelFilterPlan {
+    bool        ok = false;
+    std::string refusal;                 ///< a sentence a user can act on; empty when ok
+    std::vector<std::string> notes;      ///< non-fatal remarks (over budget for the image)
+
+    RateFactor  rate;
+
+    IQFilterDesign rx_narrow;            ///< after lock: passband to pass_edge_hz
+    IQFilterDesign rx_wide;              ///< while searching: passband to wide_pass_edge_hz; same length as rx_narrow
+    IQFilterDesign tx;                   ///< interpolation and image filter at the device rate
+
+    double pass_edge_hz      = 0.0;
+    double wide_pass_edge_hz = 0.0;      ///< pass_edge_hz + acquisition range
+    double rx_stop_edge_hz   = 0.0;      ///< the nearest of image, alias, and foreign edge
+    StopEdgeSource rx_stop_source = StopEdgeSource::None;
+    double tx_stop_edge_hz   = 0.0;      ///< the nearer of the interpolation image and the mixing image
+    StopEdgeSource tx_stop_source = StopEdgeSource::None;
+
+    /// Measured on the final taps (power average over [edge, edge + 2 x
+    /// pass_edge_hz], dB, <= 0). The foreign figure is 0 when there is no
+    /// foreign edge; the wide figure is the same band through rx_wide.
+    double rx_image_rejection_db   = 0.0;
+    double rx_foreign_rejection_db = 0.0;
+    double rx_wide_foreign_rejection_db = 0.0;
+    double tx_image_rejection_db   = 0.0;
+
+    double cp_samples      = 0.0;
+    double span_budget     = 0.0;        ///< kCpFraction x cp_samples (both directions together)
+    double rx_span         = 0.0;        ///< (rx taps - 1) / device-per-OFDM, plus the rational stage's span
+    double tx_span         = 0.0;
+    bool   over_budget     = false;      ///< rx_span + tx_span > span_budget (an image floor forced it)
+
+    /// Group delays the channelizers add, OFDM samples (fractional when the
+    /// filter's half span is not a whole number of OFDM samples). The
+    /// squelch delay line is separate (RxChannelizer::squelchDelaySamples()).
+    double rx_group_delay  = 0.0;
+    double tx_group_delay  = 0.0;
+};
+
+/**
+ * Choose a carrier's channel filters. Never throws.
+ *
+ * The rule, per direction, at the device rate:
+ *   1. The rate factor (planRateFactor) must be supported; its refusal is
+ *      returned as is.
+ *   2. Receive stop edge S = the nearest of: the mixing image D - P (real
+ *      input only, D = min(2 fc, fs - 2 fc), P = pass edge), the alias
+ *      ofdm_rate - P (when the OFDM rate is below the device rate), and the
+ *      foreign edge. Transmit stop edge = the nearer of the interpolation
+ *      image ofdm_rate - P (when the OFDM rate is below the device rate) and
+ *      the mixing image D - P (real output only).
+ *   3. Length: Kaiser's estimate for the transition P to S at kAttenDb,
+ *      odd, at most kMaxTaps. Each direction first gets half of the span
+ *      budget kCpFraction x CP and spends it on the narrowest transition that
+ *      length gives at kAttenDb, as planConverterFilters() does today (the
+ *      passband stays flat; a short filter widens the transition).
+ *   4. Image floor: when the stop edge is an image or the alias, a direction
+ *      is lengthened until it removes kMinImageRejectionDb, even past the
+ *      budget; over_budget and a note report it.
+ *   5. Foreign floor: when the stop edge is a keep-out or a neighbor, the
+ *      receive filter is lengthened toward kAttenDb at S, up to the whole
+ *      budget left after the transmit filter's span. If it then removes less
+ *      than kMinForeignRejectionDb, the plan is refused:
+ *      "The receive filter that keeps %s %.6g Hz from the carrier center
+ *      out of the band needs %.3g OFDM samples, more than the %.3g the
+ *      cyclic prefix of %.3g samples allows (it would remove %.1f dB, at
+ *      least 30 dB is needed); lengthen the cyclic prefix, or move the band
+ *      away from it." (%s = "the keep-out" or "the neighbor carrier"; the
+ *      engine prefixes "Carrier N: ".)
+ *   6. The wide receive filter has the same length as the narrow one, so the
+ *      group delay does not change at the switch; its transition is narrower
+ *      by the acquisition range and its rejection at S is reported. When
+ *      P + range >= S the plan is refused: "The acquisition range of %.6g Hz
+ *      reaches the %s %.6g Hz from the carrier center; reduce the range or
+ *      move the band."
+ *   7. The rational stage (when the rate is not a whole multiple) uses a
+ *      RationalResampler whose transition is (0.5 - P / ofdm_rate) of the
+ *      OFDM rate and whose stopband is kAttenDb, so it is flat to P; its span
+ *      counts in rx_span and tx_span and its delay in the group delays.
+ */
+ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& req);
+
+/**
+ * Narrow passband edge for an allocation, baseband Hz: the largest |index| of
+ * an active carrier plus one, times the subcarrier spacing at the OFDM rate
+ * (the rule planConverterFilters() uses). Throws std::invalid_argument when the
+ * allocation has no active carrier.
+ */
+double channelPassEdgeHz(const OFDMParams& ofdm);
+
+/** A frequency interval that belongs to someone else. */
+struct ForeignBand {
+    double low_hz  = 0.0;
+    double high_hz = 0.0;
+    StopEdgeSource source = StopEdgeSource::KeepOut;   ///< KeepOut or Neighbor
+};
+
+/**
+ * The nearest foreign signal to a carrier center, as a baseband distance:
+ * min over bands of the distance from `center_hz` to the nearest point of the
+ * band (0 when the center is inside one, which planChannelFilters refuses as
+ * an overlap). Returns 0 and source None for an empty list. Frequencies are in
+ * the frame the bands are given in (device Hz for real IF, offsets for I/Q).
+ */
+struct NearestForeign {
+    double         edge_hz = 0.0;
+    StopEdgeSource source  = StopEdgeSource::None;
+};
+NearestForeign nearestForeignEdgeHz(double center_hz, const std::vector<ForeignBand>& bands);
+
+// =========================================================================
+// Squelch and AGC behind the channel filter
+// =========================================================================
+
+/**
+ * Squelch on the carrier's in-band level, before the AGC. Times are seconds
+ * and are converted at the OFDM rate, so the behavior does not depend on the
+ * rate. Thresholds are in-band dBFS (see the file comment).
+ *
+ * The gated path runs through a delay line of squelchDelaySamples() = attack
+ * + 5 time constants, rounded up to whole OFDM samples, so the samples that
+ * opened the gate are passed, not zeroed. While closed the output is
+ * exactly 0.
+ *
+ * Refused by the RxChannelizer constructor (std::invalid_argument): open
+ * threshold not above the close threshold ("The squelch opens at %.1f dBFS
+ * and closes at %.1f dBFS; the opening level must be above the closing
+ * level."), a time not above 0, or a delay line longer than one second.
+ */
+struct ChannelSquelchConfig {
+    bool   enabled          = false;
+    float  open_dbfs        = -50.f;
+    float  close_dbfs       = -55.f;
+    double time_constant_s  = 0.000427;  ///< level EMA; 20.5 samples at 48 kHz (the old alpha 0.05)
+    double attack_s         = 0.00533;   ///< above the open level this long to open (256 samples at 48 kHz)
+    double hold_s           = 0.100;     ///< below the close level this long to close (4800 samples at 48 kHz)
+};
+
+/** Convert the sample-count squelch of ModemConfig (SquelchConfig, counted at
+ *  `legacy_rate_hz`) into times. ema_alpha a becomes the time constant
+ *  -1 / (ln(1 - a) x rate). Throws std::invalid_argument for a rate of 0 or
+ *  alpha outside (0, 1). */
+ChannelSquelchConfig squelchFromLegacy(bool enabled, float open_db, float close_db,
+                                       float ema_alpha, uint32_t attack_samples,
+                                       uint32_t hold_samples, uint32_t legacy_rate_hz);
+
+/**
+ * AGC on the complex output at the OFDM rate.
+ *
+ * Gain steps only at block boundaries (block = one OFDM symbol, fft + cp
+ * samples, unless block_samples says otherwise), at most max_step_db per
+ * boundary, as the AGC in iq_converter.hpp does. Two additions for bursts:
+ *
+ *  - Seed step: when the squelch opens, the gain is set outright from
+ *    the detector's mean power over the attack window (bounded by min and
+ *    max gain), and that gain is applied from the delayed sample the detector
+ *    puts the burst start at. The burst's first sample leaves the AGC at the
+ *    seeded gain; block boundaries restart there. With the default attack
+ *    shorter than the short training block (10 x N/4 samples), the seed is
+ *    measured on the short block itself.
+ *  - Burst hold: after a seed, the gain does not move until the
+ *    caller locks it (lockAgc(true) at acquisition), the squelch closes, or
+ *    burst_hold_s passes without a lock; then it tracks again.
+ *
+ * Without the squelch the AGC behaves as the existing one: the first
+ * non-silent block seeds the gain, later blocks step at most max_step_db.
+ *
+ * target_rms is the RMS of the complex output. The default is sqrt(2) x 0.25
+ * = 0.354, which is what the old chain delivered to the receiver (real
+ * passband AGC target 0.25, then a mixer that keeps a real tone's amplitude).
+ */
+struct ChannelAgcConfig {
+    float  target_rms     = 0.35355339f;
+    float  max_step_db    = 0.5f;
+    float  min_gain_db    = -20.f;
+    float  max_gain_db    = 60.f;
+    float  initial_gain_db = 0.f;
+    float  attack_s       = 0.005f;   ///< level estimate rise time constant
+    float  release_s      = 0.050f;   ///< level estimate fall time constant
+    size_t block_samples  = 0;        ///< 0 = one OFDM symbol
+    double burst_hold_s   = 2.0;      ///< hold after a seed when no lock arrives
+};
+
+/** Convert ModemConfig::agc (AGCConfig, real passband) into a ChannelAgcConfig:
+ *  target_rms x sqrt(2), times in seconds; block_size counted at
+ *  `legacy_rate_hz` becomes block_samples at `ofdm_rate_hz` (rounded; 0 stays
+ *  0). Throws std::invalid_argument for a rate of 0. */
+ChannelAgcConfig agcFromLegacy(const AGCConfig& agc, uint32_t legacy_rate_hz,
+                               uint32_t ofdm_rate_hz);
+
+/** Why the AGC gain is not moving (or that it is). */
+enum class AgcState : uint8_t {
+    Tracking,      ///< steps at block boundaries
+    SquelchHold,   ///< the squelch is closed
+    BurstHold,     ///< seeded at a burst start, waiting for the caller's lock
+    Locked         ///< lockAgc(true)
+};
+
+// =========================================================================
+// Receive channelizer
+// =========================================================================
+
+struct RxChannelizerConfig {
+    ChannelFilterPlan filters;          ///< from planChannelFilters(); must be ok
+    double   center_hz     = 0.0;       ///< initial NCO frequency (the plan's center_hz)
+    bool     complex_input = false;     ///< I/Q pair route
+    size_t   symbol_samples = 0;        ///< fft + cp, OFDM samples (AGC block default)
+    ChannelSquelchConfig squelch;
+    ChannelAgcConfig     agc;
+    bool     start_wide    = true;      ///< begin with rx_wide when the plan has an acquisition range
+};
+
+/**
+ * One carrier's receive front end.
+ *
+ * Numerical guarantees, measured by tests/channelizer_test.cpp:
+ *   - passband: a tone at center + f, |f| <= pass edge of the active filter,
+ *     leaves at complex amplitude A (input real amplitude A, or complex
+ *     amplitude A) within +/-0.03 dB, after the group delay;
+ *   - stopband: at and beyond rx_stop_edge_hz the gain is at most the plan's
+ *     reported rejection plus 1 dB of measurement allowance;
+ *   - mixer spurs at most -80 dBc;
+ *   - delay: output sample k corresponds to input time k / ofdm_rate -
+ *     totalDelaySamples() / ofdm_rate, within 0.01 OFDM sample (whole-number
+ *     factor) or 0.05 (rational);
+ *   - block independence: the output does not depend on how the input is cut
+ *     into calls (bit for bit).
+ */
+class RxChannelizer {
+public:
+    /** Throws std::invalid_argument with the plan's refusal when
+     *  !cfg.filters.ok, or with the sentences ChannelSquelchConfig lists. */
+    explicit RxChannelizer(const RxChannelizerConfig& cfg);
+    ~RxChannelizer();
+    RxChannelizer(RxChannelizer&&) noexcept;
+    RxChannelizer& operator=(RxChannelizer&&) noexcept;
+    RxChannelizer(const RxChannelizer&) = delete;
+    RxChannelizer& operator=(const RxChannelizer&) = delete;
+
+    /** Real input at the device rate (real IF route). `out` is cleared, then
+     *  receives every OFDM-rate sample now computable. Returns out.size().
+     *  Throws std::logic_error when constructed for complex input. */
+    size_t process(const float* in, size_t n, ComplexBuf& out);
+
+    /** Complex input at the device rate (I/Q route). As above; throws
+     *  std::logic_error when constructed for real input. */
+    size_t process(const ComplexSample* in, size_t n, ComplexBuf& out);
+
+    // ---- mixer ----
+
+    /** Move the NCO to `center_hz` from the next input sample, phase
+     *  continuous. Returns the index (in OFDM samples since construction or
+     *  reset, the count outputSamples() runs on) of the first output sample
+     *  that is entirely at the new frequency: the current output count plus
+     *  ceil(rx_span) plus the squelch delay. Samples before it are a mix of
+     *  both. Used by the wide-offset step: CarrierRx's coarse estimate moves
+     *  into the NCO, and the receiver is told the index. */
+    uint64_t retune(double center_hz);
+    double   centerHz() const;
+
+    // ---- acquisition range ----
+
+    /** Switch between rx_wide (true) and rx_narrow (false) from the next
+     *  input sample. Both have the same length, so the group delay does not
+     *  change; the outputs for ceil(rx_span) OFDM samples after the switch mix
+     *  both responses. A plan without an acquisition range ignores it. */
+    void setWide(bool wide);
+    bool isWide() const;
+
+    // ---- AGC ----
+
+    /** Freeze the gain (acquisition) or let it track (lock lost). Takes effect
+     *  on the next output sample; while locked the level estimate keeps
+     *  running for the displays. */
+    void lockAgc(bool on);
+    AgcState agcState() const;
+    float    agcGainDb() const;
+    /** Gain of the AGC at output sample index `k` if `k` is still within the
+     *  last second of output, for a receiver that wants to rescale; NaN
+     *  outside that range. */
+    float    agcGainDbAt(uint64_t k) const;
+
+    // ---- squelch ----
+    bool     squelchOpen() const;
+    float    inBandLevelDbfs() const;     ///< detector level (see the file comment)
+    size_t   squelchDelaySamples() const; ///< OFDM samples; 0 when the squelch is off
+
+    // ---- delay ----
+    /** OFDM samples from input to output: filters.rx_group_delay plus the
+     *  squelch delay. A receiver's timing is late by exactly this much. */
+    double   totalDelaySamples() const;
+
+    uint64_t inputSamples() const;        ///< device samples since construction or reset
+    uint64_t outputSamples() const;       ///< OFDM samples since construction or reset
+    const RxChannelizerConfig& config() const;
+
+    /** Back to the state after construction (filters, NCO phase, squelch,
+     *  AGC, counters). */
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// =========================================================================
+// Transmit channelizer
+// =========================================================================
+
+struct TxChannelizerConfig {
+    ChannelFilterPlan filters;          ///< from planChannelFilters(); must be ok
+    double   center_hz      = 0.0;
+    bool     complex_output = false;    ///< I/Q pair route
+    /// Period of the short training block, OFDM samples (fft_size / 4). The
+    /// lead-in is a whole number of these periods.
+    size_t   short_period_samples = 0;
+    /// FFT size, OFDM samples: the lead-out continues the last symbol body,
+    /// which repeats with this period.
+    size_t   fft_size = 0;
+    /// Ramp duration. The lead-in is ceil(ramp_s x ofdm_rate / period)
+    /// periods (at least 1); the lead-out is round(ramp_s x ofdm_rate)
+    /// samples (at least 1). 0 = no ramp, no lead-in, no lead-out.
+    double   ramp_s = channelizer::kDefaultRampSeconds;
+    float    level_db = 0.f;            ///< gain applied at the OFDM rate
+};
+
+/**
+ * One carrier's transmit front end.
+ *
+ * Burst start and end: the ramp never multiplies frame samples.
+ *   - keyUp(): the next process() call must start with a preamble (CarrierTx
+ *     guarantees it after markDiscontinuity()). Its first leadInSamples()
+ *     samples, which are whole periods of the short training block, are sent
+ *     once more ahead of it, ramped from 0 to 1 (amplitude sin(pi t / 2),
+ *     the PowerRamp shape). The receiver sees a longer short block; the
+ *     preamble itself leaves at full level.
+ *   - keyDown(): emits leadOutSamples() samples that continue the last symbol
+ *     body (sample k of the continuation is sample k - fft_size of the
+ *     signal, which is periodic over the body), ramped from 1 to 0, then
+ *     flushes the interpolation and image filter so nothing is cut.
+ * The check that the lead-in is periodic (the first period against the
+ * second, relative RMS difference above 1e-3) does not stop the burst; it is
+ * counted in leadInMismatches(), which a test gates at 0.
+ *
+ * Numerical guarantees, measured by tests/channelizer_test.cpp:
+ *   - a complex tone of amplitude A at baseband f, |f| <= pass edge, leaves
+ *     as a real tone of amplitude A at center + f (or a complex one for an
+ *     I/Q route) within +/-0.03 dB;
+ *   - images at and beyond tx_stop_edge_hz at most the plan's reported
+ *     rejection plus 1 dB;
+ *   - block independence, bit for bit;
+ *   - output count: over any sequence of calls, device samples out =
+ *     floor(OFDM samples in x up_factor) within 1, plus lead-in and lead-out.
+ */
+class TxChannelizer {
+public:
+    /** Throws std::invalid_argument with the plan's refusal when
+     *  !cfg.filters.ok, or "The transmit channelizer needs the short training
+     *  period and the FFT size when a ramp is set." */
+    explicit TxChannelizer(const TxChannelizerConfig& cfg);
+    ~TxChannelizer();
+    TxChannelizer(TxChannelizer&&) noexcept;
+    TxChannelizer& operator=(TxChannelizer&&) noexcept;
+    TxChannelizer(const TxChannelizer&) = delete;
+    TxChannelizer& operator=(const TxChannelizer&) = delete;
+
+    /** The next process() call starts a burst (see the class comment). */
+    void keyUp();
+
+    /** Complex baseband at the OFDM rate in; device-rate samples appended
+     *  to `out` (real IF route). Returns the samples appended. Throws
+     *  std::logic_error when constructed for complex output. */
+    size_t process(const ComplexSample* in, size_t n, std::vector<float>& out);
+    /** The same for an I/Q route; throws std::logic_error for real output. */
+    size_t process(const ComplexSample* in, size_t n, ComplexBuf& out);
+
+    /** End the burst: lead-out and filter flush appended. Returns the samples
+     *  appended; 0 when no burst is running. */
+    size_t keyDown(std::vector<float>& out);
+    size_t keyDown(ComplexBuf& out);
+
+    bool   inBurst() const;
+
+    /** Retune the NCO from the next output sample, phase continuous. */
+    void   setCenterHz(double center_hz);
+    double centerHz() const;
+
+    void   setLevelDb(float db);           ///< from the next input sample
+    float  levelDb() const;
+
+    size_t leadInSamples() const;          ///< OFDM samples
+    size_t leadOutSamples() const;         ///< OFDM samples
+    double groupDelaySamples() const;      ///< OFDM samples (filters.tx_group_delay)
+    uint64_t leadInMismatches() const;
+
+    const TxChannelizerConfig& config() const;
+    void reset();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace gw

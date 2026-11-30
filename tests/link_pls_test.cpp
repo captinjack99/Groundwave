@@ -1,6 +1,6 @@
 /**
  * @file link_pls_test.cpp
- * @brief PLS v2: word error rate against Es/N0 for 1, 2, 3, 4 and 8 copies, on a
+ * @brief PLS v2: word error rate against Es/N0 for 1, 2, 3, 4, 6 and 8 copies, on a
  *        flat channel and on a channel with 16 adjacent cells faded to
  *        |H| = 0.05, plus the false-accept rate on pure noise.
  *
@@ -150,9 +150,9 @@ int main(int argc, char** argv) {
     cfg.symbols_per_frame = 10;
     const uint8_t plan = linkPlanCheck(cfg);
 
-    const uint8_t copies_list[5] = {1, 2, 3, 4, 8};
+    const uint8_t copies_list[6] = {1, 2, 3, 4, 6, 8};
     const double snr_from = full ? -12.0 : -10.0, snr_step = full ? 0.5 : 1.0;
-    Curve curves[2][5];
+    Curve curves[2][6];
     const size_t trials = full ? 20000 : 2000;
     const size_t stop_errors = full ? 400 : 100;
 
@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
         const bool faded = ch == 1;
         std::snprintf(line, sizeof line,
                       "PLS word error rate, %s channel, %zu trials a point (early stop at %zu errors)\n"
-                      "  Es/N0 dB |  1 copy    2 copies  3 copies  4 copies  8 copies\n",
+                      "  Es/N0 dB |  1 copy    2 copies  3 copies  4 copies  6 copies  8 copies\n",
                       faded ? "16 adjacent cells faded to |H| = 0.05" : "flat (unit)",
                       trials, stop_errors);
         table += line;
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
             const double snr = snr_from + step * snr_step;
             std::snprintf(line, sizeof line, "  %+6.1f   |", snr);
             table += line;
-            for (size_t ci = 0; ci < 5; ++ci) {
+            for (size_t ci = 0; ci < 6; ++ci) {
                 const Point p = runPoint(rng, copies_list[ci], snr, faded, trials, stop_errors, plan);
                 curves[ch][ci].pts.emplace_back(
                     snr, p.errors ? static_cast<double>(p.errors) / static_cast<double>(p.trials)
@@ -189,13 +189,13 @@ int main(int argc, char** argv) {
     if (full) {
         std::snprintf(line, sizeof line,
                       "Es/N0 (dB) where the PLS word error reaches 1e-3 (log-linear between 0.5 dB points)\n"
-                      "  channel |  1 copy    2 copies  3 copies  4 copies  8 copies\n");
+                      "  channel |  1 copy    2 copies  3 copies  4 copies  6 copies  8 copies\n");
         table += line;
-        double cross[2][5];
+        double cross[2][6];
         for (int ch = 0; ch < 2; ++ch) {
             std::snprintf(line, sizeof line, "  %-7s |", ch ? "faded" : "flat");
             table += line;
-            for (size_t ci = 0; ci < 5; ++ci) {
+            for (size_t ci = 0; ci < 6; ++ci) {
                 cross[ch][ci] = crossLevel(curves[ch][ci], 1e-3);
                 std::snprintf(line, sizeof line, " %-9.2f", cross[ch][ci]);
                 table += line;
@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
         for (const LossPoint& lp : kLossPoints) {
             const double rule = lp.one_pct_db - 2.0;
             int needed = 0;
-            for (size_t ci = 0; ci < 5 && !needed; ++ci)
+            for (size_t ci = 0; ci < 6 && !needed; ++ci)
                 if (cross[0][ci] <= rule && cross[1][ci] <= rule) needed = copies_list[ci];
             const unsigned have = linkPlsCopiesFor(lp.mode);
             const bool ok = needed != 0 && have >= static_cast<unsigned>(needed);
@@ -341,7 +341,7 @@ int main(int argc, char** argv) {
     // ---- linkPlsCopiesFor: the values the full run checks against the rule ----
     {
         const struct { uint8_t mode; uint8_t copies; } want[] = {
-            {0, 8}, {1, 3}, {2, 3}, {3, 2}, {4, 2}, {5, 2}, {6, 2}, {7, 1}, {12, 1},
+            {0, 6}, {1, 3}, {2, 3}, {3, 2}, {4, 2}, {5, 2}, {6, 2}, {7, 1}, {12, 1},
             {48, 4}, {49, 2}, {50, 3}, {51, 2}, {43, 1}, {44, 0}, {47, 0}, {52, 0}, {63, 0},
         };
         bool ok = true;

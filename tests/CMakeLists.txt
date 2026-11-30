@@ -223,6 +223,20 @@ add_executable(ldpc_lowrate_test ldpc_lowrate_test.cpp)
 target_link_libraries(ldpc_lowrate_test gw_core)
 add_test(NAME ldpc_lowrate_test COMMAND ldpc_lowrate_test)
 
+# Per-carrier channelizer: rate factors, filter plan, passband, stopband, delay,
+# block independence, squelch delay line, AGC seed and hold, wide and narrow
+# filters, retune, transmit lead-in and lead-out, the neighbor and composite
+# gates, and the loopback through CarrierTx and CarrierRx.
+add_executable(channelizer_test channelizer_test.cpp)
+target_link_libraries(channelizer_test gw_core)
+add_test(NAME channelizer_test COMMAND channelizer_test)
+
+# Level calibration: pilot detector accuracy and refusals, injection
+# arithmetic, spectrum check on a synthetic composite, calibration tone.
+add_executable(calibration_test calibration_test.cpp)
+target_link_libraries(calibration_test gw_core)
+add_test(NAME calibration_test COMMAND calibration_test)
+
 # --- ctest registration ---
 foreach(T loopback_test frame_test fec_test codec_test modem_test
           gui_test dsp_primitives_test integration_test ldpc_encoder_test
@@ -403,7 +417,8 @@ foreach(T benchmark_waterfall_smoke benchmark_waterfall_awgn_gate
           ldpc_protograph_test labeling_test
           passband_loopback_test integration_test rs_chain_test
           dsp_primitives_test computed_params_test passband_snr_test
-          window_offset_test link_impairment_test engine_test)
+          window_offset_test link_impairment_test engine_test
+          channelizer_test)
     if(TEST ${T})
         set_tests_properties(${T} PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})
     endif()
@@ -424,3 +439,11 @@ add_executable(carrier_link_test carrier_link_test.cpp)
 target_link_libraries(carrier_link_test gw_core)
 add_test(NAME carrier_link_test COMMAND carrier_link_test)
 set_tests_properties(carrier_link_test PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})
+
+# Routing layer: route text, validation, deinterleave, pass-through bit
+# exactness, summing, I/Q routes, full-scale report, software loopback, and the
+# whole-frame ring copies of the multi-channel device path (the null backend
+# only; no real device is opened).
+add_executable(routing_test routing_test.cpp)
+target_link_libraries(routing_test gw_core)
+add_test(NAME routing_test COMMAND routing_test)

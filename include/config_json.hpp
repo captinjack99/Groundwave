@@ -25,6 +25,20 @@
  * Version 4 (kConfigVersion) groups the device rates ("device"), lists one or
  * two carriers ("carriers", each with its numerology or a band "plan"), and
  * keeps the rest of version 3. Versions 2 and 3 still load, into carrier 1.
+ *
+ * Wiring and calibration (all keys optional): each carrier's "tx_route",
+ * "rx_route" ("real(<channel>)" or "iq(<I>,<Q>)", 0-based) and
+ * "injection_percent"; the top-level "routing" (capture_channels,
+ * playback_channels, pass_through entries of capture, playback, and
+ * delay_samples) and "calibration" sections. A file without them, and every
+ * version 2 or 3 file, loads to the defaults: both channel counts 0 (the
+ * device is opened as one mixed channel), routes real(0), no injection, no
+ * pass-through. These keys always replace the previous wiring on a load; they
+ * never keep it. Numbers are clamped into range with a note; a value of the
+ * wrong type, a route that does not parse, a channel number that is not a
+ * whole number, or a wiring routingProblem() refuses is a refusal. The loader
+ * can compare routes with the channel counts written in the file; the real
+ * device's channel count is known only to the engine when it opens the device.
  * Session persistence for the application is loadSessionState() and
  * saveSessionState() at the end of this file.
  */
@@ -43,6 +57,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 #include <set>
 #include <memory>
@@ -735,6 +750,21 @@ inline void readFloat(const JsonValue& obj, const char* key,
     double d = 0.0;
     if (readNumber(obj, key, lo, hi, d, ctx, errors))
         dst = static_cast<T>(d);
+}
+
+/** A number that is clamped into [lo, hi] with a note rather than ignored:
+ *  the keys a person edits by hand to wire a station. A value of the wrong
+ *  type is a refusal (the same message readNumber gives). */
+inline void readClamped(const JsonValue& obj, const char* key, double lo, double hi,
+                        double& dst, const char* ctx, std::vector<std::string>& errors) {
+    double d = 0.0;
+    constexpr double kWide = std::numeric_limits<double>::max();
+    if (!readNumber(obj, key, -kWide, kWide, d, ctx, errors)) return;
+    const double c = d < lo ? lo : (d > hi ? hi : d);
+    if (c != d)
+        cfgErr(errors, std::string(ctx) + key + ": " + numToStr(d) + " is outside [" +
+               numToStr(lo) + ", " + numToStr(hi) + "] — using " + numToStr(c));
+    dst = c;
 }
 
 inline void readBool(const JsonValue& obj, const char* key, bool& dst,
@@ -1448,11 +1478,18 @@ inline void writePlanSpec(JsonWriter& w, const CarrierSpec& s) {
  *                      (carrier 1's is modem.signal_bw) */
 inline void writeCarrier(JsonWriter& w, const OFDMParams& o, const FrameParams& f,
                          double center_hz, const std::optional<CarrierSpec>& plan,
-                         const uint32_t* stream_mask, bool write_target_bw) {
+                         const uint32_t* stream_mask, bool write_target_bw,
+                         const ChannelRoute& tx_route, const ChannelRoute& rx_route,
+                         double injection_percent) {
     w.beginObject();
     writeOFDMUserFields(w, o);
     w.key("normalize_level"); w.valueBool(o.normalize_level);
     writeFrameFields(w, f);
+    const std::string tx_text = formatRoute(tx_route);
+    const std::string rx_text = formatRoute(rx_route);
+    w.key("tx_route");          w.valueStr(tx_text.c_str());
+    w.key("rx_route");          w.valueStr(rx_text.c_str());
+    w.key("injection_percent"); w.valueDouble(injection_percent);
     if (plan.has_value()) {
         w.key("plan");
         writePlanSpec(w, *plan);
@@ -1561,6 +1598,81 @@ inline std::string carriersProblem(const AppState& state) {
     return validateCarriers(plans);
 }
 
+/** Empty when the routes, channel counts, and pass-through of `state` can run;
+ *  otherwise one sentence. This is the check the loader and the saver share.
+ *
+ *  What it can and cannot know: the channel counts it compares routes with are
+ *  the ones in the state (routing.capture_channels, routing.playback_channels).
+ *  How many channels the opened device really has is known only when the
+ *  engine opens it, and the engine checks that again then. With both counts 0
+ *  the device is opened as one mixed channel, so every route must be real(0)
+ *  and there is no pass-through.
+ *
+ *  A carrier's route kind is compared with its band plan's route only when
+ *  the counts are set: a file with no routing keys keeps whatever plan it
+ *  had, and its real(0) routes are the old single-channel wiring. */
+inline std::string routingProblem(const AppState& state) {
+    const RoutingSettings& r = state.routing;
+    if ((r.capture_channels == 0) != (r.playback_channels == 0))
+        return "routing: give both channel counts, or neither.";
+    if (r.capture_channels > routing::kMaxChannels ||
+        r.playback_channels > routing::kMaxChannels)
+        return "routing: the channel counts are at most " +
+               std::to_string(routing::kMaxChannels) + " each (asked for " +
+               std::to_string(r.capture_channels) + " and " +
+               std::to_string(r.playback_channels) + ").";
+
+    const size_t n = state.carrier2.enabled ? 2u : 1u;
+    const ChannelRoute* tx[2] = {&state.carrier1_tx_route, &state.carrier2.tx_route};
+    const ChannelRoute* rx[2] = {&state.carrier1_rx_route, &state.carrier2.rx_route};
+    auto isReal0 = [](const ChannelRoute& c) {
+        return c.kind == RouteKind::Real && c.ch == 0;
+    };
+
+    if (r.capture_channels == 0) {
+        bool plain = r.pass_through.empty();
+        for (size_t i = 0; i < n; ++i)
+            plain = plain && isReal0(*tx[i]) && isReal0(*rx[i]);
+        if (plain) return std::string();
+        return "routing: with capture_channels and playback_channels 0 the device is "
+               "opened as one mixed channel, so every route must be real(0) and there "
+               "is no pass-through; set the channel counts.";
+    }
+
+    RoutingConfig rc;
+    rc.device_rate_hz = state.modem.sample_rate;
+    rc.capture_channels = r.capture_channels;
+    rc.playback_channels = r.playback_channels;
+    for (size_t i = 0; i < n; ++i) {
+        CarrierRouting cr;
+        cr.active = true;
+        cr.tx = *tx[i];
+        cr.rx = *rx[i];
+        rc.carriers.push_back(cr);
+    }
+    rc.pass_through = r.pass_through;
+    const std::string bad = validateRouting(rc);
+    if (!bad.empty()) return bad;
+
+    for (size_t i = 0; i < n; ++i) {
+        const std::optional<CarrierSpec>& spec = (i == 0) ? state.plan1 : state.carrier2.plan;
+        const bool iq_plan = spec.has_value() && spec->route == CarrierRoute::IQPair;
+        const std::string who = "carrier " + std::to_string(i + 1);
+        const struct { const char* name; const ChannelRoute* route; } dirs[2] = {
+            {"tx_route", tx[i]}, {"rx_route", rx[i]}};
+        for (const auto& d : dirs) {
+            const bool route_iq = d.route->kind == RouteKind::IQ;
+            if (iq_plan && !route_iq)
+                return who + "'s band plan is an I/Q pair but its " + d.name + " is " +
+                       formatRoute(*d.route) + "; use iq(<I>,<Q>) routes.";
+            if (!iq_plan && route_iq)
+                return who + "'s band plan is a real-IF carrier but its " + d.name + " is " +
+                       formatRoute(*d.route) + "; use real(<channel>) routes.";
+        }
+    }
+    return std::string();
+}
+
 /** Empty when `state` can be written as a configuration file that reads back
  *  to the same carriers; otherwise the reason it cannot. */
 inline std::string configSaveProblem(const AppState& state) {
@@ -1593,6 +1705,32 @@ inline std::string configSaveProblem(const AppState& state) {
     if (state.carrier2.enabled &&
         (state.carrier2.stream_mask >> MAX_STREAMS) != 0)
         return "Carrier 2 claims a stream that does not exist.";
+    {
+        // A value outside the loader's range would read back clamped.
+        struct Item { const char* name; double v, lo, hi; };
+        const Item items[] = {
+            {"carrier 1 injection_percent", state.carrier1_injection_percent, 0.0, 100.0},
+            {"carrier 2 injection_percent", state.carrier2.injection_percent, 0.0, 100.0},
+            {"calibration pilot_injection_percent", state.calibration.pilot_injection_percent, 0.0, 100.0},
+            {"calibration pilot_hz", state.calibration.pilot_hz, 1000.0, 100000.0},
+            {"calibration spectrum_check_s", state.calibration.spectrum_check_s, 0.5, 30.0},
+            {"calibration tone_level_dbfs_peak", state.calibration.tone_level_dbfs_peak, -60.0, 0.0},
+            {"calibration full_scale_volts_peak", state.calibration.full_scale_volts_peak, 0.0, 100.0}};
+        for (const Item& it : items)
+            if (!(it.v >= it.lo && it.v <= it.hi))
+                return std::string("The ") + it.name + " is " + numToStr(it.v) +
+                       "; a configuration file holds " + numToStr(it.lo) + " to " +
+                       numToStr(it.hi) + ".";
+        for (const PassThroughEntry& e : state.routing.pass_through)
+            if (e.delay_samples > routing::kMaxPassThroughDelay)
+                return "A pass-through delay is " + std::to_string(e.delay_samples) +
+                       " samples; a configuration file holds at most " +
+                       std::to_string(routing::kMaxPassThroughDelay) + ".";
+    }
+    {
+        const std::string why = routingProblem(state);
+        if (!why.empty()) return why;
+    }
     return carriersProblem(state);
 }
 
@@ -1624,13 +1762,42 @@ inline std::string serializeConfig(const AppState& state) {
     w.key("carriers"); w.beginArray();
     detail::writeCarrier(w, state.ofdm, state.frame,
                          static_cast<double>(state.modem.center_freq), state.plan1,
-                         nullptr, /*write_target_bw=*/false);
+                         nullptr, /*write_target_bw=*/false,
+                         state.carrier1_tx_route, state.carrier1_rx_route,
+                         state.carrier1_injection_percent);
     if (state.carrier2.enabled) {
         detail::writeCarrier(w, state.carrier2.ofdm, state.carrier2.frame,
                              state.carrier2.center_hz, state.carrier2.plan,
-                             &state.carrier2.stream_mask, /*write_target_bw=*/true);
+                             &state.carrier2.stream_mask, /*write_target_bw=*/true,
+                             state.carrier2.tx_route, state.carrier2.rx_route,
+                             state.carrier2.injection_percent);
     }
     w.endArray();
+
+    // ---- Device channels and pass-through ----
+    w.key("routing"); w.beginObject();
+    w.key("capture_channels");  w.valueInt(state.routing.capture_channels);
+    w.key("playback_channels"); w.valueInt(state.routing.playback_channels);
+    w.key("pass_through"); w.beginArray();
+    for (const PassThroughEntry& e : state.routing.pass_through) {
+        w.beginObject();
+        w.key("capture");       w.valueInt(e.capture_ch);
+        w.key("playback");      w.valueInt(e.playback_ch);
+        w.key("delay_samples"); w.valueInt(e.delay_samples);
+        w.endObject();
+    }
+    w.endArray();
+    w.endObject();
+
+    // ---- Calibration ----
+    w.key("calibration"); w.beginObject();
+    w.key("pilot_injection_percent"); w.valueDouble(state.calibration.pilot_injection_percent);
+    w.key("pilot_hz");                w.valueDouble(state.calibration.pilot_hz);
+    w.key("spectrum_check");          w.valueBool(state.calibration.spectrum_check);
+    w.key("spectrum_check_s");        w.valueDouble(state.calibration.spectrum_check_s);
+    w.key("tone_level_dbfs_peak");    w.valueDouble(state.calibration.tone_level_dbfs_peak);
+    w.key("full_scale_volts_peak");   w.valueDouble(state.calibration.full_scale_volts_peak);
+    w.endObject();
 
     // ---- Modem tuning (everything that is not the device or a carrier) ----
     w.key("modem"); w.beginObject();
@@ -1755,6 +1922,11 @@ inline void copyConfigFields(AppState& d, const AppState& s) {
     d.modem  = s.modem;
     d.plan1  = s.plan1;
     d.carrier2 = s.carrier2;
+    d.carrier1_tx_route = s.carrier1_tx_route;
+    d.carrier1_rx_route = s.carrier1_rx_route;
+    d.carrier1_injection_percent = s.carrier1_injection_percent;
+    d.routing = s.routing;
+    d.calibration = s.calibration;
     d.presets = s.presets;
     d.active_preset_slot = s.active_preset_slot;
     d.preset_modified    = s.preset_modified;
@@ -1828,6 +2000,8 @@ inline void readPlanSpec(const JsonValue& pv, CarrierSpec& spec, const std::stri
 inline bool readCarrier(const JsonValue& cv, size_t index, uint32_t device_rate,
                         OFDMParams& o, FrameParams& f, double& center,
                         std::optional<CarrierSpec>& plan, uint32_t* stream_mask,
+                        ChannelRoute& tx_route, ChannelRoute& rx_route,
+                        double& injection_percent,
                         std::vector<std::string>& errors, std::string& fatal) {
     const std::string who = "carrier " + std::to_string(index + 1);
     const std::string ctx = who + " ";
@@ -1908,6 +2082,28 @@ inline bool readCarrier(const JsonValue& cv, size_t index, uint32_t device_rate,
             *stream_mask = mask;
         }
     }
+
+    // Routes and injection: absent keys leave the caller's defaults.
+    const struct { const char* key; ChannelRoute* dst; } routes[2] = {
+        {"tx_route", &tx_route}, {"rx_route", &rx_route}};
+    for (const auto& rt : routes) {
+        if (!cv.has(rt.key)) continue;
+        const JsonValue& v = cv.at(rt.key);
+        if (v.type != JsonValue::String) {
+            fatal = who + " " + rt.key + ": not a string; write real(<channel>) or "
+                    "iq(<I channel>,<Q channel>)";
+            return false;
+        }
+        ChannelRoute parsed;
+        std::string why;
+        if (!parseRoute(v.s, parsed, why)) {
+            while (!why.empty() && why.back() == '.') why.pop_back();
+            fatal = who + " " + rt.key + ": " + why;
+            return false;
+        }
+        *rt.dst = parsed;
+    }
+    readClamped(cv, "injection_percent", 0.0, 100.0, injection_percent, ctx.c_str(), errors);
     return true;
 }
 
@@ -1995,6 +2191,18 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         std::vector<std::string> errs;
         std::string fatal;
 
+        // Wiring and calibration come from the file alone: a file without
+        // these keys loads to the defaults (one mixed channel, routes real(0),
+        // no injection, no pass-through), whatever the state held before.
+        st.carrier1_tx_route = ChannelRoute{};
+        st.carrier1_rx_route = ChannelRoute{};
+        st.carrier1_injection_percent = 0.0;
+        st.routing = RoutingSettings{};
+        st.calibration = CalibrationSettings{};
+        st.carrier2.tx_route = ChannelRoute{};
+        st.carrier2.rx_route = ChannelRoute{};
+        st.carrier2.injection_percent = 0.0;
+
         auto section = [&](const char* key) -> const JsonValue* {
             if (!root.has(key)) return nullptr;
             const JsonValue& v = root.at(key);
@@ -2066,7 +2274,9 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                 double center = static_cast<double>(st.modem.center_freq);
                 std::optional<CarrierSpec> plan;
                 if (!detail::readCarrier(ca.arr[0], 0, st.modem.sample_rate, o, f, center,
-                                         plan, nullptr, errs, fatal)) {
+                                         plan, nullptr, st.carrier1_tx_route,
+                                         st.carrier1_rx_route, st.carrier1_injection_percent,
+                                         errs, fatal)) {
                     refusal = "Not loaded: " + fatal + ".";
                     return false;
                 }
@@ -2080,6 +2290,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                 c2.enabled = true;
                 if (!detail::readCarrier(ca.arr[1], 1, st.modem.sample_rate, c2.ofdm,
                                          c2.frame, c2.center_hz, c2.plan, &c2.stream_mask,
+                                         c2.tx_route, c2.rx_route, c2.injection_percent,
                                          errs, fatal)) {
                     refusal = "Not loaded: " + fatal + ".";
                     return false;
@@ -2087,6 +2298,104 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                 st.carrier2 = c2;
             } else {
                 st.carrier2 = CarrierState{};
+            }
+
+            // ---- Device channels and pass-through ----
+            if (const JsonValue* rt = section("routing")) {
+                RoutingSettings& r = st.routing;
+                auto wholeCount = [&](const char* key, uint16_t& dst) -> bool {
+                    if (!rt->has(key)) return true;
+                    const JsonValue& v = rt->at(key);
+                    if (!v.isFiniteNumber() || v.n != std::floor(v.n)) {
+                        refusal = std::string("Not loaded: routing ") + key +
+                                  ": not a whole number; give a channel count from 0 to " +
+                                  std::to_string(routing::kMaxChannels) + ".";
+                        return false;
+                    }
+                    const double c = std::min<double>(
+                        std::max(v.n, 0.0), static_cast<double>(routing::kMaxChannels));
+                    if (c != v.n)
+                        cfgErr(errs, std::string("routing ") + key + ": " + numToStr(v.n) +
+                               " is outside [0, " + std::to_string(routing::kMaxChannels) +
+                               "] — using " + numToStr(c));
+                    dst = static_cast<uint16_t>(c);
+                    return true;
+                };
+                if (!wholeCount("capture_channels", r.capture_channels)) return false;
+                if (!wholeCount("playback_channels", r.playback_channels)) return false;
+                if (rt->has("pass_through")) {
+                    const JsonValue& pa = rt->at("pass_through");
+                    if (pa.type != JsonValue::Array) {
+                        refusal = "Not loaded: routing pass_through: not an array; give a list "
+                                  "of {capture, playback, delay_samples} entries.";
+                        return false;
+                    }
+                    if (pa.arr.size() > routing::kMaxChannels) {
+                        refusal = "Not loaded: routing pass_through lists " +
+                                  std::to_string(pa.arr.size()) + " entries; at most " +
+                                  std::to_string(routing::kMaxChannels) +
+                                  " are possible, one per playback channel.";
+                        return false;
+                    }
+                    for (size_t i = 0; i < pa.arr.size(); ++i) {
+                        const JsonValue& e = pa.arr[i];
+                        const std::string name = "routing pass_through[" + std::to_string(i) + "]";
+                        if (e.type != JsonValue::Object) {
+                            refusal = "Not loaded: " + name + ": not an object; write "
+                                      "{\"capture\": 0, \"playback\": 0, \"delay_samples\": 0}.";
+                            return false;
+                        }
+                        PassThroughEntry pe;
+                        for (const char* k : {"capture", "playback", "delay_samples"}) {
+                            if (!e.has(k)) {
+                                refusal = "Not loaded: " + name + " " + k + ": missing; an "
+                                          "entry needs capture, playback, and delay_samples.";
+                                return false;
+                            }
+                            const JsonValue& v = e.at(k);
+                            if (!v.isFiniteNumber() || v.n != std::floor(v.n)) {
+                                refusal = "Not loaded: " + name + " " + k + ": not a whole number.";
+                                return false;
+                            }
+                            const bool is_delay = (std::strcmp(k, "delay_samples") == 0);
+                            if (!is_delay && (v.n < 0.0 || v.n >= 65536.0)) {
+                                refusal = "Not loaded: " + name + " " + k + ": " + numToStr(v.n) +
+                                          " is not a channel number (0 to " +
+                                          std::to_string(routing::kMaxChannels - 1) + ").";
+                                return false;
+                            }
+                            if (is_delay) {
+                                const double hi = static_cast<double>(routing::kMaxPassThroughDelay);
+                                const double c = std::min(std::max(v.n, 0.0), hi);
+                                if (c != v.n)
+                                    cfgErr(errs, name + " delay_samples: " + numToStr(v.n) +
+                                           " is outside [0, " + numToStr(hi) + "] — using " +
+                                           numToStr(c));
+                                pe.delay_samples = static_cast<uint32_t>(c);
+                            } else if (std::strcmp(k, "capture") == 0) {
+                                pe.capture_ch = static_cast<uint16_t>(v.n);
+                            } else {
+                                pe.playback_ch = static_cast<uint16_t>(v.n);
+                            }
+                        }
+                        r.pass_through.push_back(pe);
+                    }
+                }
+            }
+
+            // ---- Calibration ----
+            if (const JsonValue* cb = section("calibration")) {
+                CalibrationSettings& c = st.calibration;
+                const char* ctx = "calibration ";
+                readClamped(*cb, "pilot_injection_percent", 0.0, 100.0,
+                            c.pilot_injection_percent, ctx, errs);
+                readClamped(*cb, "pilot_hz", 1000.0, 100000.0, c.pilot_hz, ctx, errs);
+                readBool(*cb, "spectrum_check", c.spectrum_check, ctx, errs);
+                readClamped(*cb, "spectrum_check_s", 0.5, 30.0, c.spectrum_check_s, ctx, errs);
+                readClamped(*cb, "tone_level_dbfs_peak", -60.0, 0.0, c.tone_level_dbfs_peak,
+                            ctx, errs);
+                readClamped(*cb, "full_scale_volts_peak", 0.0, 100.0, c.full_scale_volts_peak,
+                            ctx, errs);
             }
         }
 
@@ -2232,6 +2541,13 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
 
         if (st.carrier2.enabled) {
             const std::string why = carriersProblem(st);
+            if (!why.empty()) {
+                refusal = "Not loaded: " + why;
+                return false;
+            }
+        }
+        {
+            const std::string why = routingProblem(st);
             if (!why.empty()) {
                 refusal = "Not loaded: " + why;
                 return false;

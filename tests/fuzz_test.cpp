@@ -93,6 +93,9 @@ bool appStateSane(const AppState& s) {
     if (!paramsSane(s.ofdm, s.frame, s.modem)) return false;
     if (s.active_preset_slot < -1 ||
         s.active_preset_slot >= static_cast<int>(NUM_PRESETS)) return false;
+    // The wiring a load leaves behind must be able to run (or be the
+    // defaults a refused load leaves alone).
+    if (!routingProblem(s).empty()) return false;
     for (size_t i = 0; i < NUM_PRESETS; ++i) {
         if (!s.presets[i].valid) continue;
         if (!paramsSane(s.presets[i].ofdm, s.presets[i].frame,
@@ -151,6 +154,48 @@ void test_config_fuzz() {
         { "preset slot fec=none",
           R"({"version":2,"presets":[{"name":"bad","valid":true,)"
           R"("fec_rate":"none","modulation":"ZZTOP"}]})" },
+        // Version 4 route, pass-through, and calibration keys. Each must
+        // either load into a state whose routing validates or be refused
+        // with the state untouched; none may throw.
+        { "v4 route wrong type",
+          R"({"version":4,"carriers":[{"tx_route":7}]})" },
+        { "v4 route garbage",
+          R"j({"version":4,"carriers":[{"rx_route":"iq(0,0,0)"}]})j" },
+        { "v4 route huge channel",
+          R"j({"version":4,"carriers":[{"tx_route":"real(99999999999999999999)"}]})j" },
+        { "v4 injection NaN text",
+          R"({"version":4,"carriers":[{"injection_percent":"nan"}]})" },
+        { "v4 injection huge",
+          R"({"version":4,"carriers":[{"injection_percent":1e308}]})" },
+        { "v4 counts one-sided",
+          R"({"version":4,"carriers":[{}],"routing":{"capture_channels":8}})" },
+        { "v4 counts negative",
+          R"({"version":4,"carriers":[{}],"routing":{"capture_channels":-3,"playback_channels":-3}})" },
+        { "v4 counts huge",
+          R"({"version":4,"carriers":[{}],"routing":{"capture_channels":1e19,"playback_channels":1e19}})" },
+        { "v4 pass-through not array",
+          R"({"version":4,"carriers":[{}],"routing":{"capture_channels":2,"playback_channels":2,"pass_through":"x"}})" },
+        { "v4 pass-through hostile entry",
+          R"({"version":4,"carriers":[{}],"routing":{"capture_channels":2,"playback_channels":2,)"
+          R"("pass_through":[{"capture":-1,"playback":1e30,"delay_samples":-1e30},null,[],7]}})" },
+        { "v4 pass-through huge delay",
+          R"({"version":4,"carriers":[{}],"routing":{"capture_channels":2,"playback_channels":2,)"
+          R"("pass_through":[{"capture":0,"playback":1,"delay_samples":1e300}]}})" },
+        { "v4 pass-through duplicates",
+          R"({"version":4,"carriers":[{}],"routing":{"capture_channels":2,"playback_channels":2,)"
+          R"("pass_through":[{"capture":0,"playback":1,"delay_samples":0},)"
+          R"({"capture":0,"playback":1,"delay_samples":0}]}})" },
+        { "v4 routing is a string",
+          R"({"version":4,"carriers":[{}],"routing":"all of them"})" },
+        { "v4 calibration hostile",
+          R"({"version":4,"carriers":[{}],"calibration":{"pilot_hz":-1e300,"spectrum_check_s":1e300,)"
+          R"("tone_level_dbfs_peak":"loud","full_scale_volts_peak":[]}})" },
+        { "v4 calibration out of range",
+          R"({"version":4,"carriers":[{}],"calibration":{"pilot_injection_percent":-9,"pilot_hz":0,)"
+          R"("spectrum_check_s":0,"tone_level_dbfs_peak":99,"full_scale_volts_peak":1e6}})" },
+        { "v4 iq routes on a real plan",
+          R"j({"version":4,"carriers":[{"tx_route":"iq(0,1)","rx_route":"iq(0,1)"}],)j"
+          R"("routing":{"capture_channels":2,"playback_channels":2}})" },
     };
 
     for (auto& c : cases) {

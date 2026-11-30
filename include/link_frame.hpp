@@ -23,7 +23,7 @@
  *
  * Constants and seeds (every one is implemented as written here):
  *
- *   kLinkModeTableId        3       mode-table identity, part of the plan check
+ *   kLinkModeTableId        4       mode-table identity, part of the plan check
  *   kLinkPlsBits            24      mode 6, counter 6, plan check 4, CRC-8 8
  *   kLinkPlsCellsPerCopy    128     four RM(32,6) codewords, BPSK
  *   kLinkPlsPermSeed        0x504C5332   PLS cell permutation (fixed)
@@ -89,7 +89,7 @@ namespace gw {
  *  refuses nearly every frame (the plan check differs in 15 of 16 cases).
  *  The reserved range below is room for growth between releases, not a way to
  *  mix versions on one link: adding or changing any entry changes this id. */
-inline constexpr uint8_t kLinkModeTableId = 3;
+inline constexpr uint8_t kLinkModeTableId = 4;
 
 /** Table capacity (the PLS mode field is 6 bits).
  *    0 .. 43   standard run (Protograph Short, Reed-Solomon outer code)

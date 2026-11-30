@@ -9,6 +9,7 @@
 #include "types.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <exception>
 #include <limits>
@@ -451,22 +452,28 @@ int main() {
             // I/Q carriers get the same widening.
             CarrierPlan q1 = derivePlan(48000, makeSpec(-9000, -3000, 93.75, 0.001,
                                                         CarrierRoute::IQPair));
-            CarrierPlan q2 = derivePlan(48000, makeSpec(3000, 9000, 93.75, 0.001,
+            // 10000 Hz apart: the receive filters need 9656.25 Hz at this numerology.
+            CarrierPlan q2 = derivePlan(48000, makeSpec(7000, 13000, 93.75, 0.001,
                                                         CarrierRoute::IQPair));
             check(q1.ok && q2.ok && validateCarriers({q1, q2}).empty(), "I/Q pair passes");
-            q1.cfo_acquisition_range_hz = 3500.0;
-            q2.cfo_acquisition_range_hz = 3500.0;
+            q1.cfo_acquisition_range_hz = 5500.0;
+            q2.cfo_acquisition_range_hz = 5500.0;
             check(validateCarriers({q1, q2}).find("acquisition range") != std::string::npos,
                   "I/Q pair refused with ranges");
         }
 
         // RA-06: I/Q carriers, device rates, routes.
         const CarrierSpec i1 = makeSpec(-9000, -3000, 93.75, 0.001, CarrierRoute::IQPair);
-        const CarrierSpec i2 = makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair);
+        const CarrierSpec i2 = makeSpec(7000, 13000, 93.75, 0.001, CarrierRoute::IQPair);
         const CarrierSpec i3 = makeSpec(-9000, 3000, 93.75, 0.001, CarrierRoute::IQPair);
         const CarrierPlan p1 = derivePlan(48000, i1), p2 = derivePlan(48000, i2),
                           p3 = derivePlan(48000, i3);
         check(p1.ok && p2.ok && p3.ok, "validate: I/Q plans ok");
+        // 6093.75 Hz apart is refused with the gap the filters need.
+        const std::string tight = validateCarriers({p1, derivePlan(48000, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair))});
+        std::printf("  validate I/Q pair too close: %s%c", tight.c_str(), 10);
+        check(tight.find("the receive filters need at least 9656.25 Hz between their bands") != std::string::npos,
+              "I/Q carriers 6093.75 Hz apart refused with the needed gap");
         check(validateCarriers({p1, p2}).empty(), "disjoint I/Q carriers pass");
         const std::string iov = validateCarriers({p1, p3});
         std::printf("  validate I/Q overlap: %s\n", iov.c_str());
@@ -484,6 +491,99 @@ int main() {
         const std::string route = validateCarriers({p1, pr2});
         std::printf("  validate routes: %s\n", route.c_str());
         check(route.find("different routes") != std::string::npos, "mixed routes refused");
+    }
+
+    // ---- 7b. receive filter against neighbors and keep-outs ------------------
+    {
+        // The engine's own carrier plans: FFT 256 at 48 kHz, cyclic prefix 1/8, a 5 kHz
+        // band, the receiver's pull-in range fs / (2 symbol) on each.
+        auto enginePlan = [](double center, uint32_t device_rate = 48000) {
+            CarrierPlan p;
+            p.route = CarrierRoute::RealIF;
+            p.center_hz = center;
+            p.device_rate = device_rate;
+            p.decimation = device_rate / 48000;
+            p.ofdm.fft_size = 256;
+            p.ofdm.sample_rate = 48000;
+            p.ofdm.target_bw_hz = 5000.f;
+            p.ofdm_rate_hz = 48000.0;
+            p.spacing_hz = p.ofdm.subcarrierSpacing();
+            const BandEdges e = occupiedBandEdgesHz(p.ofdm);
+            p.occupied_low_hz = center + e.low_hz;
+            p.occupied_high_hz = center + e.high_hz;
+            p.cfo_acquisition_range_hz = 48000.0 / (2.0 * static_cast<double>(p.ofdm.symbolLength()));
+            p.ok = true;
+            return p;
+        };
+        const CarrierPlan a = enginePlan(8000.0);
+        const std::string close = validateCarriers({a, enginePlan(16000.0)});
+        std::printf("  validate engine pair 8 and 16 kHz: %s\n", close.c_str());
+        // Carrier 2's receive filter cannot be given room by any gap below the device
+        // Nyquist frequency at 48 kHz, so the sentence is the planner's own (a gap
+        // that does not exist is not named).
+        check(close.find("Carrier 2: The receive filter that keeps the neighbor carrier") == 0 &&
+                  close.find("lengthen the cyclic prefix") != std::string::npos,
+              "5 kHz carriers at 8 and 16 kHz centers refused: carrier 2's filter needs a longer cyclic prefix");
+        // At 48 kHz the second carrier would have to sit above the device Nyquist frequency
+        // (the sentence's gap puts it there), so the pass case runs at a 96 kHz device with
+        // the same numerology: the second carrier goes to the gap the sentence asks for.
+        const CarrierPlan a96 = enginePlan(8000.0, 96000);
+        const std::string close96 = validateCarriers({a96, enginePlan(16000.0, 96000)});
+        std::printf("  validate engine pair at a 96 kHz device: %s\n", close96.c_str());
+        // The gap the sentence names must be enough for both receive filters: one move by
+        // what is missing passes. (The sentence once named the lower carrier's need, the
+        // smaller of the two at 96 kHz, 11.2 kHz against 17.6 kHz, and a second refusal
+        // followed.) It also says which constraint sets the figure.
+        {
+            const size_t at1 = close96.find("at least ");
+            const size_t is1 = close96.find(" are ");
+            check(at1 != std::string::npos && is1 != std::string::npos, "the 96 kHz sentence carries its numbers");
+            const double c2_once = 16000.0 + std::atof(close96.c_str() + at1 + 9) -
+                                   std::atof(close96.c_str() + is1 + 5) + 1.0;
+            const std::string once = validateCarriers({a96, enginePlan(c2_once, 96000)});
+            std::printf("  after one move to %.1f Hz: [%s]%c", c2_once, once.c_str(), 10);
+            check(once.empty(), "one move by the gap the sentence names passes");
+            check(close96.find("a longer cyclic prefix lowers the figure") != std::string::npos &&
+                      (close96.find("has to fit in half the cyclic prefix") != std::string::npos ||
+                       close96.find("lies ") != std::string::npos),
+                  "the sentence says which constraint sets the figure");
+            // Closer than the figure but past the lower carrier's own need: the sentence
+            // still names the larger of the two (carrier 2's, set by the cyclic prefix).
+            const std::string mid = validateCarriers({a96, enginePlan(25300.0, 96000)});
+            std::printf("  96 kHz pair, carrier 2 at 25300 Hz: %s%c", mid.c_str(), 10);
+            check(mid.find("has to fit in half the cyclic prefix") != std::string::npos,
+                  "an upper carrier that sets the figure is said to be limited by the cyclic prefix");
+        }
+        // A user acts on the sentence: move the second carrier up by what is missing, and
+        // read the sentence again. Each carrier's own filter sets its need, so this takes
+        // more than one move; it must end in a pass within four.
+        double c2 = 16000.0;
+        std::string msg = close96;
+        for (int it = 0; it < 4 && !msg.empty(); ++it) {
+            const size_t at = msg.find("at least ");
+            const size_t is = msg.find(" are ");
+            if (at == std::string::npos || is == std::string::npos) break;
+            const double have = std::atof(msg.c_str() + is + 5);
+            const double need = std::atof(msg.c_str() + at + 9);
+            c2 += need - have + 1.0;
+            msg = validateCarriers({a96, enginePlan(c2, 96000)});
+        }
+        std::printf("  after moving carrier 2 to %.1f Hz: [%s]%c", c2, msg.c_str(), 10);
+        check(msg.empty(), "the pair passes after moving by the gaps the sentences ask for");
+        // Order and side do not matter.
+        check(!validateCarriers({enginePlan(16000.0), a}).empty(), "the same pair listed the other way is refused too");
+
+        // Keep-out: a segment whose filter cannot keep the keep-out out of the band in the
+        // cyclic prefix budget is refused by derivePlan with the planner's sentence.
+        CarrierSpec ks = makeSpec(500, 6500, 46.875, 0.0025);
+        ks.keep_out.push_back({6700, 7500});
+        const CarrierPlan kp = derivePlan(48000, ks);
+        std::printf("  keep-out just above the band: %s\n", kp.ok ? "planned" : kp.refusal.c_str());
+        check(!kp.ok && kp.refusal.find("cyclic prefix") != std::string::npos,
+              "a keep-out too close for the filter is refused");
+        CarrierSpec kf = makeSpec(500, 6500, 46.875, 0.0025);
+        kf.keep_out.push_back({20000, 22000});
+        check(derivePlan(48000, kf).ok, "a distant keep-out plans");
     }
 
     // ---- 8. occupiedBandEdgesHz -----------------------------------------

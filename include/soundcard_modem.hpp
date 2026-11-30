@@ -109,8 +109,20 @@ struct ModemConfig {
     bool     enable_iq_balance  = false;      ///< Adaptive I/Q imbalance correction
     bool     enable_rx_squelch  = false;      ///< Energy-detector mute on idle
     SquelchConfig squelch;
-    bool     enable_tx_ramp     = false;      ///< Raised-cosine TX keying
-    uint32_t tx_ramp_samples    = 256;        ///< ~5 ms @ 48 kHz
+    /// Raised-cosine TX keying. The ramp shapes a lead-in of extra short
+    /// training periods that the modem puts ahead of the first buffer after a
+    /// key-up, and a lead-out (the cyclic continuation of the last symbol)
+    /// that endTransmission() puts after the last one, so it never multiplies
+    /// a sample of the frames themselves. See SoundcardModem::transmit().
+    bool     enable_tx_ramp     = false;
+    /// Ramp length in samples at the OFDM rate (about 5 ms at 48 kHz); the
+    /// modem applies it as the same time at the transmit rate.
+    uint32_t tx_ramp_samples    = 256;
+    /// With the ramp on, put the lead-in ahead of the first buffer after a
+    /// key-up. Off: the ramp multiplies the first tx_ramp_samples samples of
+    /// the buffer itself (the first part of the preamble is attenuated).
+    /// Exists to measure what the lead-in buys; leave it on.
+    bool     enable_tx_lead_in  = true;
 
     // Automatic Frequency Correction. When ON, the OFDMDemodulator's
     // 2nd-order phase-tracker PLL runs each frame and the SRO estimator
@@ -395,7 +407,17 @@ public:
     // ----- TX (transmit) -----
 
     /** Queue complex baseband samples for transmission.
-     *  Samples are upconverted to center_freq and sent to soundcard. */
+     *  Samples are upconverted to center_freq and sent to soundcard.
+     *
+     *  With enable_tx_ramp, the first call after a key-up (construction,
+     *  reset() or endTransmission()) puts txLeadInSamples() samples of
+     *  extra short training periods ahead of `baseband` and ramps the
+     *  carrier up over the first txRampSamples() of them, so no sample of
+     *  `baseband` is attenuated. The lead-in is copies of one period of the
+     *  buffer's own short training block (the buffer must start with a
+     *  preamble: three or more periods of N/4 samples that repeat); a
+     *  buffer that does not is ramped in place as before and counted in
+     *  keyUpsWithoutLeadIn(). The return value counts the lead-in. */
     size_t transmit(const ComplexBuf& baseband);
 
     /** Queue raw real passband samples (already upconverted). */
@@ -404,7 +426,10 @@ public:
     /** Freeze the AGC gain (call on frame acquisition) or let it track
      *  again (call on loss of lock). While the gate is closed the squelch
      *  holds the gain too, so the AGC cannot ride the idle noise floor up. */
-    void agcLock(bool on) { agc_locked_ = on; }
+    void agcLock(bool on) {
+        agc_locked_ = on;
+        if (!on) burst_hold_left_ = 0;   // a release ends the burst hold too
+    }
     bool agcLocked() const { return agc_locked_; }
 
     /** Set the AGC gain-update granularity, in samples at the CAPTURE rate.
@@ -415,11 +440,31 @@ public:
     size_t agcBlockSize() const;
 
     /** Signal end-of-transmission (key-off). When the TX power ramp is
-     *  enabled, this emits the held trailing samples with a raised-cosine
-     *  fade to zero so the carrier ramps DOWN instead of being cut at full
-     *  amplitude (which radiates broadband splatter). Must be called by the
-     *  engine when TX transitions on→off. No-op when the ramp is disabled. */
+     *  enabled, this emits txLeadOutSamples() samples: first the rest of the
+     *  last frame still inside the converter filters, then the cyclic
+     *  continuation of the last symbol body with a raised-cosine fade to
+     *  zero, so the frames are never truncated and the carrier ramps DOWN
+     *  instead of being cut at full amplitude (which radiates broadband
+     *  splatter). It then clears the transmit converter state, so the next
+     *  key-up starts from silence. Must be called by the engine when TX
+     *  transitions on->off. No-op when the ramp is disabled or nothing was
+     *  sent since the last key-off. */
     void endTransmission();
+
+    /** Ramp length at the transmit rate (samples). 0 without the ramp. */
+    size_t txRampSamples() const { return cfg_.enable_tx_ramp ? tx_ramp_len_ : 0; }
+    /** Samples (at the transmit rate) a key-up puts ahead of the first
+     *  buffer: a whole number of short training periods covering the ramp and
+     *  the transmit filters' span, so the filters are settled when the first
+     *  sample of the buffer arrives. 0 without the ramp. */
+    size_t txLeadInSamples() const;
+    /** Samples (at the transmit rate) endTransmission() emits after the last
+     *  sample sent: the converter span, then the ramp. 0 without the ramp. */
+    size_t txLeadOutSamples() const;
+    /** Key-ups whose first buffer did not start with a short training block
+     *  and so were ramped in place (the legacy behavior). The burst path
+     *  should keep this at 0. */
+    uint64_t keyUpsWithoutLeadIn() const { return keyups_without_lead_in_; }
 
     // ----- RX (receive) -----
 
@@ -457,6 +502,20 @@ public:
     void setLoopbackChannel(const LoopbackChannelConfig& cfg);
 
     // ----- Status -----
+
+    /** Constant delay (samples at the capture rate) the squelch adds to the
+     *  receive path so that the samples that open the gate are not zeroed:
+     *  attack_samples plus five level-estimator time constants
+     *  (5 / ema_alpha). 0 when the squelch is off. The receiver's timing
+     *  sees this delay as a constant from the first sample. */
+    size_t squelchDelaySamples() const { return sq_delay_; }
+    /** Burst starts the receive path has seeded the AGC for, and whether the
+     *  gain is being held after a seed (until the engine locks and then
+     *  releases it, the gate closes, or kBurstHoldSeconds pass). */
+    uint64_t burstSeeds() const { return burst_seeds_; }
+    bool     agcBurstHold() const { return burst_hold_left_ > 0; }
+    /// Longest the AGC stays frozen after a burst seed when no lock arrives.
+    static constexpr double kBurstHoldSeconds = 2.0;
 
     float agcGainDB()     const;
     float agcSignalLevel() const;
@@ -514,11 +573,16 @@ private:
     IQBalance       iq_balance_;
     Squelch         squelch_;
     PowerRamp       tx_ramp_;
-    // One-buffer-tail delay line for the TX ramp: the last tx_ramp_samples
-    // of each transmitted buffer are held back so endTransmission() always
-    // has real samples to fade down to zero (no duplication / no hard cut).
-    // Only used when cfg_.enable_tx_ramp is set.
-    std::vector<float> tx_hold_;
+    // Keying state (only with cfg_.enable_tx_ramp). tx_tail_ holds the last
+    // fft_size baseband samples sent (the last symbol body, which is cyclic)
+    // for the lead-out; the lead-in and lead-out lengths are fixed at
+    // construction.
+    bool        tx_keyed_ = false;
+    ComplexBuf  tx_tail_;
+    size_t      tx_ramp_len_       = 0;   ///< ramp, transmit-rate samples
+    size_t      tx_span_           = 0;   ///< converter span, transmit-rate samples
+    size_t      lead_in_periods_   = 0;   ///< short periods ahead of a burst
+    uint64_t    keyups_without_lead_in_ = 0;
 
     // Rational resamplers between OFDM rate and audio rate. Allocated only
     // when `enable_resampler` is on and the rates differ.
@@ -546,12 +610,31 @@ private:
 
     // Scratch buffers reused across calls so the RX/TX paths do not
     // allocate per buffer.
-    std::vector<float> squelch_detect_;
     ComplexBuf         resample_scratch_;
 
     // Engine-requested AGC freeze (acquisition lock). Independent of the
     // squelch hold, which is derived per buffer.
     bool agc_locked_ = false;
+
+    // Squelch delay line and burst start (squelch armed only). The detector
+    // runs on the arriving samples; the AGC and everything after it see the
+    // same samples sq_delay_ later. sq_hist_ is the last sq_delay_ arrived
+    // samples (before the AGC).
+    size_t              sq_delay_ = 0;
+    std::vector<float>  sq_hist_;
+    std::vector<float>  sq_comb_;         ///< scratch: history + new samples
+    std::vector<float>  sq_gate_;         ///< scratch: nonzero where the gate is open
+    std::vector<float>  sq_seed_;         ///< scratch: seed window
+    size_t              agc_block_ = 0;   ///< gain-update block, capture-rate samples
+    size_t              burst_hold_left_ = 0;   ///< samples of burst hold left
+    uint64_t            burst_seeds_ = 0;
+
+    /// Resample (when the rates differ) and upconvert; the shared first half
+    /// of transmit() and the lead-out.
+    void shapeToPassband(const ComplexBuf& baseband, std::vector<float>& passband);
+    size_t writePassband(const std::vector<float>& passband);
+    /// The receive path with the squelch armed (see receive()).
+    void gateAndSeed(std::vector<float>& passband);
 };
 
 } // namespace gw

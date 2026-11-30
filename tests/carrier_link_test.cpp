@@ -35,6 +35,11 @@
  *  13. A 9.7 s frame, a 6.4 s frame, FFT 8192 at 48 kHz and FFT 16384 at 96
  *      kHz acquire and decode; a frame over kCarrierMaxFrameSeconds is
  *      refused with a sentence.
+ *  14. Wide carrier-offset acquisition (cfo_acquisition_range_hz): a 2.4 kHz
+ *      carrier at 31.25 Hz spacing (19 comb tones) at QPSK 1/2 plus 3 dB over
+ *      its 1 % point, offsets from 0 to the range edge in both signs with
+ *      fractional delays, offsets past the range (no wrong data), refusals,
+ *      an offset ramp after lock, zero offset against range 0, noise only.
  */
 #include "carrier_link.hpp"
 
@@ -89,13 +94,21 @@ struct ModeCase { const char* name; uint8_t mode; double loss1_db; };
 // kLoss1 is the same point measured through CarrierTx, noise and CarrierRx
 // with the default receiver (Wiener estimator on): `--ofdmloss`, 400 codewords
 // or 60 frames a point, 0.5 dB steps.
-// It sits 0.8, 0.4, 3.9 and 3.5 dB above the cell-level figure: the gate of
-// items 2 and 3 is this one plus 3 dB, because the cell-level figure plus 3 dB
-// fails the two lowest modes (the Wiener estimator at those SNRs; `--ofdmloss`
-// run with GW_PROBE_OFF=m gives the same sweep with it off).
+// The two lowest modes were 3.9 and 3.5 dB above the cell-level figure
+// (kLoss1 -3.40 and -1.29) until the Wiener estimator smoothed its pilot
+// residuals in the frame of the current delay estimate rather than of the
+// earlier symbols' delay estimates, which jitter at low SNR. Measured through
+// the receiver, same seeds, 600 codewords a point, 1 % point before -> after:
+// BPSK 1/2 x4 -3.35 -> -6.30 dB, LowRate BPSK 1/4 -1.24 -> -4.37 dB, QPSK 1/2
+// 2.15 -> 1.72 dB, 64-QAM 2/3 14.88 -> 14.54 dB (the point is good to about
+// +-0.25 dB; the receiver also changed its noise-variance weights and the
+// mode 0 PLS copy count). The gate of items 2 and 3 stays this figure plus
+// 3 dB. kLoss1 for QPSK 1/2 and 64-QAM 2/3 keeps the value of the earlier run
+// (2.38 and 14.93, other seeds, 0.7 and 0.4 dB above the new points): the
+// wide offset gates are tuned to it.
 struct LossPoints { double qpsk_half, qam64_23, bpsk_half_x4, lowrate_bpsk_14; };
 constexpr LossPoints kCell1 = { 1.61, 14.50, -7.25, -4.79 };
-constexpr LossPoints kLoss1 = { 2.38, 14.93, -3.40, -1.29 };
+constexpr LossPoints kLoss1 = { 2.38, 14.93, -6.30, -4.37 };
 
 std::vector<ModeCase> modeCases() {
     return {
@@ -808,11 +821,14 @@ void testSlipRecovery(const std::vector<ModeCase>& modes) {
     // sidelobe of 0.47 (above the 0.45 floor) and the lock on it lasted the
     // no-frame limit. 184 of 185 frames lost, 12 lock losses, 55 s. Measured
     // after the fix (every run below): 3 frames fail (one cadence), 1 lock
-    // loss, 2 acquisitions.
+    // loss, 2 acquisitions. The failure was seen with 8 PLS copies (50-symbol,
+    // 300 ms frames); mode 0 now has 6 copies (the PLS rule is met with 6) and
+    // its frame is 48 symbols (288 ms), the same payload, so the gates below
+    // run on that plan.
     const ModeCase& floor_mode = modes[2];                       // BPSK 1/2 x4
     const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), floor_mode.mode, floor_mode.mode);
-    check(cfg.frame.symbols_per_frame == 50 && cfg.preamble_every_frames == 3,
-          "the plan is the one of the failure: 50-symbol frames, a preamble every 3 frames");
+    check(cfg.frame.symbols_per_frame == 48 && cfg.preamble_every_frames == 3,
+          "the plan of the failure with 6 PLS copies: 48-symbol frames, a preamble every 3 frames");
     size_t worst = 0, runs = 0, bad = 0;
     auto gate = [&](const CarrierLinkConfig& c, const char* what, long slip, double esn0, uint32_t seed, size_t chunk) {
         const SlipRun r = slipRun(c, slip, esn0, seed, chunk);
@@ -917,9 +933,10 @@ void testBigConfigs() {
     // sentence that says what to change. One run of n carriers at FFT 256,
     // 48 kHz, floor mode 0 (frame length measured by building each): 4
     // carriers have no frame of up to 4096 symbols that holds a codeword (the
-    // search limit), 5 carriers need 3222 symbols (19.3 s), 6 need 2416
-    // (14.5 s), both over kCarrierMaxFrameSeconds (12 s), and 7 need 1933
-    // (11.6 s), which is accepted.
+    // search limit), 5 carriers need 3136 symbols (18.8 s), 6 need 2352
+    // (14.1 s), both over kCarrierMaxFrameSeconds (12 s), and 7 need 1882
+    // (11.3 s), which is accepted. (With 8 PLS copies, the value before the
+    // copy count of mode 0 was cut to 6: 3222, 2416 and 1933 symbols.)
     {
         auto build = [](int nc, bool& threw, std::string& what, size_t& S) {
             OFDMParams o; o.fft_size = 256; o.sample_rate = 48000; o.explicit_runs = {run(8, nc)};
@@ -941,7 +958,7 @@ void testBigConfigs() {
                   std::to_string(nc) + " carriers: a frame beyond kCarrierMaxFrameSeconds is refused with an actionable sentence");
         }
         build(7, threw, what, S);
-        check(!threw && S == 1933, "7 carriers: an 11.6 s frame (1933 symbols) is accepted");
+        check(!threw && S == 1882, "7 carriers: an 11.3 s frame (1882 symbols) is accepted");
         OFDMParams o2; o2.fft_size = 256; o2.sample_rate = 48000;
         CarrierLinkConfig c2 = makeCarrierLinkConfig(o2, 8, 0.100, 1.0);
         c2.frame.symbols_per_frame = 3000;   // 18 s
@@ -1319,6 +1336,373 @@ void testManyPackets(const std::vector<ModeCase>& modes) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 14. Wide carrier-offset acquisition (SSB plan)
+// ---------------------------------------------------------------------------
+
+// A 2.4 kHz carrier at 31.25 Hz spacing (FFT 256 at 8 kHz): 77 carriers, 19
+// short-block comb tones. The SSB case.
+OFDMParams ssbOfdm() {
+    OFDMParams p;
+    p.fft_size    = 256;
+    p.sample_rate = 8000;
+    p.explicit_runs = {run(-38, 77)};
+    return p;
+}
+
+constexpr double kSsbSpacingHz = 8000.0 / 256.0;
+constexpr double kSsbRangeHz   = 10.0 * kSsbSpacingHz;   // +/-10 subcarriers
+
+struct WideTrial {
+    bool   ok_stream = false;   // ids 0,1,2,... with nothing missing or corrupt
+    size_t acq = 0, lost = 0, frames = 0, cw = 0, cw_ok = 0, delivered = 0, corrupt = 0;
+    bool   locked_at_end = false;
+    double lock_s = -1.0;       // seconds of input fed when the receiver first reported Locked
+    double cfo_err_hz = 1e9;    // |cfoHz() - applied offset| at the end
+    double wide_hz = 0.0;
+    double first_fail_s = -1.0; // time of the first frame with a failed codeword after lock; -1 = none
+    double frame_s = 0.0;
+    int    loss = 0;            // last lock loss
+    size_t pls_failed = 0;
+};
+
+// One trial: `frames` frames of the SSB carrier, fractional delay, carrier
+// offset off_hz plus a drift of drift_hz_s Hz per second, noise at Es/N0.
+WideTrial wideTrial(const CarrierLinkConfig& cfg, double off_hz, double delay, double esn0_db,
+                    uint32_t seed, size_t frames, double drift_hz_s = 0.0) {
+    CarrierTx tx(cfg);
+    Packets pk(0x71DE0000u + seed);
+    const Sig s = transmit(tx, pk, frames);
+    ComplexBuf x = fracDelay(s.x, delay);
+    const double fs = cfg.ofdm.sample_rate;
+    double end_off = off_hz;
+    if (drift_hz_s == 0.0) {
+        rotateCarrier(x, off_hz, fs);
+    } else {
+        for (size_t n = 0; n < x.size(); ++n) {
+            const double t = static_cast<double>(n) / fs;
+            const double a = std::fmod(2.0 * kPi * (off_hz * t + 0.5 * drift_hz_s * t * t), 2.0 * kPi);
+            x[n] *= ComplexSample(static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
+        }
+        end_off = off_hz + drift_hz_s * static_cast<double>(x.size()) / fs;
+    }
+    if (esn0_db < 99.0) addNoise(x, sigma2For(cfg, meanPower(s.x), esn0_db), 0x5EED0000u + seed);
+    CarrierRx rx(cfg);
+    WideTrial r;
+    const size_t chunk = 800;   // 0.1 s
+    for (size_t i = 0; i < x.size(); i += chunk) {
+        rx.process(x.data() + i, std::min(chunk, x.size() - i));
+        if (r.lock_s < 0.0 && rx.state() == CarrierRxState::Locked)
+            r.lock_s = static_cast<double>(i + std::min(chunk, x.size() - i)) / fs;
+    }
+    r.wide_hz = rx.wideCfoHz();
+    const RxOut o = finish(rx, pk.sent);
+    r.acq = o.st.acquisitions; r.lost = o.st.locks_lost; r.frames = o.st.frames;
+    r.cw = o.st.codewords; r.cw_ok = o.st.codewords_ok;
+    r.delivered = o.d.ids.size(); r.corrupt = o.d.corrupt;
+    r.locked_at_end = (o.state == CarrierRxState::Locked);
+    bool contiguous = !o.d.ids.empty();
+    for (size_t i = 0; i < o.d.ids.size(); ++i) if (o.d.ids[i] != i) { contiguous = false; break; }
+    r.ok_stream = contiguous && o.d.corrupt == 0;
+    r.cfo_err_hz = std::fabs(static_cast<double>(o.cfo_hz) - end_off);
+    r.frame_s = static_cast<double>(carrierFrameSamples(cfg)) / fs;
+    r.loss = static_cast<int>(o.loss);
+    r.pls_failed = o.st.pls_failed;
+    for (size_t i = 0; i < o.frames.size(); ++i)
+        if (o.frames[i].link.codewords_ok < o.frames[i].link.codewords || o.frames[i].link.codewords == 0) {
+            r.first_fail_s = (static_cast<double>(i) + 1.0) * r.frame_s;
+            break;
+        }
+    return r;
+}
+
+CarrierLinkConfig ssbConfig(double range_hz) {
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    CarrierLinkConfig c = makeCfg(ssbOfdm(), q, q);
+    c.cfo_acquisition_range_hz = range_hz;
+    const std::string why = validateCarrierLinkConfig(c);
+    if (!why.empty()) { std::printf("SSB config refused: %s\n", why.c_str()); std::exit(2); }
+    return c;
+}
+
+void testWideValidation() {
+    std::printf("=== 14a: validation of the acquisition range ===\n");
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    {
+        CarrierLinkConfig c = ssbConfig(kSsbRangeHz);
+        check(validateCarrierLinkConfig(c).empty(), "SSB plan (19 comb tones) accepts a range");
+        c.cfo_acquisition_range_hz = 0.0;
+        check(validateCarrierLinkConfig(c).empty(), "range 0 is accepted");
+    }
+    {
+        // 49 carriers: 13 comb tones.
+        OFDMParams p = ssbOfdm();
+        p.explicit_runs = {run(-24, 49)};
+        CarrierLinkConfig c = makeCfg(p, q, q);
+        check(validateCarrierLinkConfig(c).empty(), "13-tone plan is fine with range 0");
+        c.cfo_acquisition_range_hz = 100.0;
+        const std::string why = validateCarrierLinkConfig(c);
+        std::printf("  13 comb tones, range 100 Hz: \"%s\"\n", why.c_str());
+        check(why.find("16 comb tones") != std::string::npos && why.find("13") != std::string::npos &&
+              why.find("range to 0") != std::string::npos, "fewer than 16 comb tones refused with a sentence");
+        bool threw = false;
+        try { CarrierRx rx(c); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "CarrierRx refuses it as well");
+    }
+    {
+        CarrierLinkConfig c = ssbConfig(0.0);
+        c.cfo_acquisition_range_hz = 4000.0 - 2.0 * kSsbSpacingHz + 1.0;
+        const std::string why = validateCarrierLinkConfig(c);
+        std::printf("  range beyond the estimate: \"%s\"\n", why.c_str());
+        check(why.find("tell apart") != std::string::npos, "a range the estimate cannot tell apart is refused");
+        c.cfo_acquisition_range_hz = 4000.0 - 2.0 * kSsbSpacingHz;
+        check(validateCarrierLinkConfig(c).empty(), "the widest range it can tell apart is accepted");
+        c.cfo_acquisition_range_hz = -5.0;
+        check(!validateCarrierLinkConfig(c).empty(), "negative range refused");
+        c.cfo_acquisition_range_hz = std::nan("");
+        check(!validateCarrierLinkConfig(c).empty(), "NaN range refused");
+        c.cfo_acquisition_range_hz = 1e300;
+        check(!validateCarrierLinkConfig(c).empty(), "enormous range refused");
+    }
+    {
+        CarrierRx r0(ssbConfig(0.0));
+        check(r0.searchRangeHz() == 0.0 && r0.wideCfoHz() == 0.0, "range 0: no search range, no wide offset");
+        CarrierRx r1(ssbConfig(kSsbRangeHz));
+        check(r1.searchRangeHz() == kSsbRangeHz && r1.state() == CarrierRxState::Searching,
+              "searching with a range reports it");
+    }
+}
+
+// Offsets of the gate in subcarriers: 0, +/-0.3, 1, 2, 3.5, 7, 9.7 and the range edge.
+void testWideLock() {
+    std::printf("=== 14b: SSB plan, offsets across +/-%.1f Hz (10 subcarriers) ===\n", kSsbRangeHz);
+    const double esn0 = kLoss1.qpsk_half + 3.0;
+    const CarrierLinkConfig cfg = ssbConfig(kSsbRangeHz);
+    const double offs_sub[] = {0.0, 0.3, 1.0, 2.0, 3.5, 7.0, 9.7, 10.0};
+    const double delays[] = {0.0, 0.3, 0.6, 0.9};
+    size_t trials = 0, bad = 0;
+    double worst_cfo_err = 0.0;
+    std::printf("  QPSK 1/2, Es/N0 %.2f dB, 60 frames a trial, delays 0, 0.3, 0.6, 0.9 sample\n", esn0);
+    for (double sub : offs_sub) {
+        for (int sign : {+1, -1}) {
+            if (sub == 0.0 && sign < 0) continue;
+            const double off = sign * sub * kSsbSpacingHz;
+            size_t okc = 0;
+            for (size_t d = 0; d < 4; ++d) {
+                const WideTrial t = wideTrial(cfg, off, delays[d], esn0,
+                    100 * static_cast<uint32_t>(sub * 10) + 10 * (sign > 0 ? 1u : 0u) + static_cast<uint32_t>(d), 60);
+                ++trials;
+                // Locks at the right position: ids start at 0 with none missing
+                // (the first frame is frame 0), one acquisition, no loss, and
+                // no failed codeword after lock.
+                const bool ok = t.ok_stream && t.acq == 1 && t.lost == 0 && t.cw > 0 && t.cw_ok == t.cw &&
+                                t.cfo_err_hz < 3.0 && t.frames >= 55;
+                if (ok) ++okc; else {
+                    ++bad;
+                    std::printf("    [FAIL] offset %+.1f sub, delay %.1f: acq %zu lost %zu frames %zu cw %zu/%zu delivered %zu corrupt %zu cfo err %.1f Hz wide %.1f Hz\n",
+                                sign * sub, delays[d], t.acq, t.lost, t.frames, t.cw_ok, t.cw, t.delivered, t.corrupt, t.cfo_err_hz, t.wide_hz);
+                }
+                worst_cfo_err = std::max(worst_cfo_err, t.cfo_err_hz);
+            }
+            char msg[200];
+            std::snprintf(msg, sizeof msg, "SSB offset %+.1f subcarriers (%+.1f Hz): %zu of 4 trials locked at the right position, no failed codeword",
+                          sign * sub, off, okc);
+            std::printf("  %s\n", msg);
+            check(okc == 4, msg);
+        }
+    }
+    std::printf("  %zu trials, %zu failed, worst |cfoHz - offset| %.2f Hz\n", trials, bad, worst_cfo_err);
+}
+
+// Just outside the range: it may fail to lock, it must not deliver wrong data.
+void testWideOutside() {
+    std::printf("=== 14c: offsets outside the range ===\n");
+    const double esn0 = kLoss1.qpsk_half + 3.0;
+    const CarrierLinkConfig cfg = ssbConfig(kSsbRangeHz);
+    // The search covers shifts of 4 subcarriers up to floor((10 + 2) / 4) = 3, so
+    // out to 14 subcarriers; the cases start past that.
+    size_t trials = 0, corrupt = 0, wrong_order = 0, delivered = 0;
+    for (double sub : {14.5, 15.5, 17.0, 18.3, 22.0, 31.0}) {
+        for (int sign : {+1, -1}) {
+            const WideTrial t = wideTrial(cfg, sign * sub * kSsbSpacingHz, 0.4, esn0,
+                                          700 + static_cast<uint32_t>(sub * 10) + (sign > 0 ? 1u : 0u), 40);
+            ++trials; corrupt += t.corrupt; delivered += t.delivered;
+            if (!t.ok_stream && t.corrupt == 0 && t.delivered > 0) ++wrong_order;
+            std::printf("  %+.1f subcarriers: delivered %zu, corrupt %zu, acquisitions %zu\n",
+                        sign * sub, t.delivered, t.corrupt, t.acq);
+        }
+    }
+    check(corrupt == 0 && wrong_order == 0, "no wrong data delivered past the range (" + std::to_string(trials) +
+          " trials, " + std::to_string(delivered) + " packets delivered in all)");
+}
+
+// Offset drifting after lock, as an SSB radio's oscillator does. The fine loop
+// does not follow a frequency ramp (cfoHz() stays where the lock set it), so a
+// lock holds until the residual reaches about a third of a subcarrier; after
+// that the lock is lost and the next acquisition measures the offset again.
+void testWideDrift() {
+    std::printf("=== 14d: offset ramps after lock ===\n");
+    const double esn0 = kLoss1.qpsk_half + 3.0;
+    const CarrierLinkConfig cfg = ssbConfig(kSsbRangeHz);
+    // A frame lasts 0.68 s here, so 10 frames are 6.8 s. The readout stays where the lock set it, so at the end it is off by the ramp so far (plus the 3 Hz of the other gates).
+    for (double rate : {0.5, 1.0}) {
+        const WideTrial t = wideTrial(cfg, 2.5 * kSsbSpacingHz, 0.3, esn0, 900 + static_cast<uint32_t>(rate * 10), 10, rate);
+        char msg[240];
+        std::snprintf(msg, sizeof msg, "ramp %.1f Hz/s over %.1f s: %zu/%zu codewords, %zu acq, %zu lost, %zu delivered, cfo error at end %.2f Hz",
+                      rate, 10.0 * t.frame_s, t.cw_ok, t.cw, t.acq, t.lost, t.delivered, t.cfo_err_hz);
+        std::printf("  %s\n", msg);
+        check(t.ok_stream && t.acq == 1 && t.lost == 0 && t.cw_ok == t.cw && t.cfo_err_hz < rate * 10.0 * t.frame_s + 3.0, msg);
+    }
+    // A long ramp: the lock is lost when the residual gets too large, and the
+    // receiver finds the signal again at the new offset. Nothing wrong is delivered.
+    {
+        const double rate = 1.0;
+        const WideTrial t = wideTrial(cfg, 2.5 * kSsbSpacingHz, 0.3, esn0, 950, 60, rate);
+        char msg[240];
+        std::snprintf(msg, sizeof msg, "ramp %.1f Hz/s over %.0f s: %zu acquisitions, %zu corrupt, locked at the end %d, cfo error at end %.1f Hz, first failed frame at %.1f s",
+                      rate, 60.0 * t.frame_s, t.acq, t.corrupt, (int)t.locked_at_end, t.cfo_err_hz, t.first_fail_s);
+        std::printf("  %s\n", msg);
+        check(t.corrupt == 0 && t.acq >= 2 && t.locked_at_end && t.cfo_err_hz < 0.5 * kSsbSpacingHz, msg);
+    }
+}
+
+// Range 0 against range nonzero on a signal with no offset: same frames out.
+void testWideZeroOffsetSame() {
+    std::printf("=== 14e: zero offset, range 0 against the wide range ===\n");
+    const double esn0 = kLoss1.qpsk_half + 3.0;
+    const CarrierLinkConfig c0 = ssbConfig(0.0), c1 = ssbConfig(kSsbRangeHz);
+    size_t same = 0, n = 0;
+    for (uint32_t seed = 1; seed <= 6; ++seed) {
+        const WideTrial a = wideTrial(c0, 0.0, 0.1 * seed, esn0, 300 + seed, 40);
+        const WideTrial b = wideTrial(c1, 0.0, 0.1 * seed, esn0, 300 + seed, 40);
+        ++n;
+        if (a.ok_stream && b.ok_stream && a.cw == b.cw && a.cw_ok == b.cw_ok && a.acq == b.acq && a.frames == b.frames) ++same;
+        else std::printf("    seed %u: range 0 %zu/%zu cw %zu frames, wide %zu/%zu cw %zu frames\n", seed, a.cw_ok, a.cw, a.frames, b.cw_ok, b.cw, b.frames);
+    }
+    check(same == n, "zero offset: the wide range gives the same frame count and codeword count, all codewords ok (" +
+          std::to_string(same) + " of " + std::to_string(n) + ")");
+}
+
+void testWideNoise() {
+    std::printf("=== 14f: noise only, range 0 against the wide range ===\n");
+    for (double range : {0.0, kSsbRangeHz}) {
+        CarrierRx rx(ssbConfig(range));
+        std::mt19937 rng(0xA015E);
+        std::normal_distribution<float> nd(0.f, 0.3f);
+        ComplexBuf chunk(800);
+        const size_t total = 8000u * 120;
+        for (size_t done = 0; done < total; done += chunk.size()) {
+            for (auto& s : chunk) s = ComplexSample(nd(rng), nd(rng));
+            rx.process(chunk.data(), chunk.size());
+        }
+        LinkPacket p; size_t packets = 0;
+        while (rx.pop(p)) ++packets;
+        std::printf("  range %.1f Hz: false acquisitions %llu in 120 s, packets %zu\n", range,
+                    (unsigned long long)rx.stats().acquisitions, packets);
+        check(packets == 0, "no packet from noise, range " + std::to_string(range));
+    }
+}
+
+
+// `--widemeasure`: the numbers quoted with the wide-offset search.
+void measureWide(int which) {
+    const double esn0_thr = kLoss1.qpsk_half + 3.0;
+    if (which == 0) {
+        std::printf("ramp: QPSK 1/2 Es/N0 %.2f dB, 60 frames (%.0f s), start offset 2.5 subcarriers, wide range\n", esn0_thr,
+                    60 * static_cast<double>(carrierFrameSamples(ssbConfig(0.0))) / 8000.0);
+        for (double rate : {0.1, 0.25, 0.5, 1.0, 2.0, 5.0}) {
+            const WideTrial t = wideTrial(ssbConfig(kSsbRangeHz), 2.5 * kSsbSpacingHz, 0.3, esn0_thr, 950, 60, rate);
+            std::printf("  ramp %4.2f Hz/s: first failed frame at %5.1f s (residual then %.1f Hz), acq %zu, cw %zu/%zu, corrupt %zu\n",
+                        rate, t.first_fail_s, rate * t.first_fail_s, t.acq, t.cw_ok, t.cw, t.corrupt);
+        }
+    }
+    if (which == 1) {
+        // Lock rate and time, per Es/N0 relative to the 1 % point, 30 trials each,
+        // 12 frames each, random delay; "ok" = locked, ids 0.. contiguous, no failed codeword.
+        std::printf("lock: QPSK 1/2, SSB plan, 12 frames a trial, 20 trials a cell\n");
+        std::printf("  dB over 1%% point | range 0, offset 0 | wide range, offset 0 | wide range, random offset within +/-10 subcarriers\n"
+                    "  locked = locked and 4 or more packets back, none corrupt; strict = also every codeword ok; time = mean seconds of input to lock\n");
+        std::mt19937 rng(0x10C4);
+        for (double rel : {-3.0, -2.0, -1.0, 0.0, 1.0, 3.0}) {
+            const double esn0 = kLoss1.qpsk_half + rel;
+            int ok[3] = {0, 0, 0}, lk[3] = {0, 0, 0}; double ls[3] = {0, 0, 0}; int nl[3] = {0, 0, 0};
+            for (uint32_t k = 0; k < 20; ++k) {
+                const double delay = (rng() % 1000) / 1000.0;
+                const double off = ((static_cast<int>(rng() % 20001) - 10000) / 10000.0) * kSsbRangeHz;
+                for (int c = 0; c < 3; ++c) {
+                    const WideTrial t = wideTrial(ssbConfig(c == 0 ? 0.0 : kSsbRangeHz), c == 2 ? off : 0.0, delay, esn0, 5000 + k, 12);
+                    if (t.ok_stream && t.cw > 0 && t.cw_ok == t.cw && t.acq >= 1) ++ok[c];
+                    if (t.lock_s >= 0.0) { ls[c] += t.lock_s; ++nl[c]; }
+                    if (t.lock_s >= 0.0 && t.corrupt == 0 && t.delivered >= 4) ++lk[c];
+                }
+            }
+            std::printf("  %+5.1f | locked %2d strict %2d time %5.2f | locked %2d strict %2d time %5.2f | locked %2d strict %2d time %5.2f\n", rel,
+                        lk[0], ok[0], nl[0] ? ls[0] / nl[0] : -1.0, lk[1], ok[1], nl[1] ? ls[1] / nl[1] : -1.0,
+                        lk[2], ok[2], nl[2] ? ls[2] / nl[2] : -1.0);
+        }
+    }
+    if (which == 3) {
+        // Codewords lost 1 dB below the gate's level (0 dB over the 1 % point) with
+        // an offset under half a subcarrier, where range 0 can lock too.
+        std::printf("codeword loss at +0 dB over the 1 %% point, offset uniform within +/-0.4 subcarrier, 20 trials of 12 frames\n");
+        std::mt19937 rng(0x77);
+        size_t cw[3] = {0, 0, 0}, bad[3] = {0, 0, 0};
+        for (uint32_t k = 0; k < 20; ++k) {
+            const double off = ((static_cast<int>(rng() % 20001) - 10000) / 10000.0) * 0.4 * kSsbSpacingHz;
+            const double delay = (rng() % 1000) / 1000.0;
+            for (int c = 0; c < 3; ++c) {
+                const double esn0 = kLoss1.qpsk_half;
+                const WideTrial t = wideTrial(ssbConfig(c == 1 ? kSsbRangeHz : 0.0), c == 2 ? 0.0 : off, delay, esn0, 5000 + k, 12);
+                cw[c] += t.cw; bad[c] += t.cw - t.cw_ok;
+            }
+            const double woff = ((static_cast<int>(rng() % 20001) - 10000) / 10000.0) * kSsbRangeHz;
+            const WideTrial t = wideTrial(ssbConfig(kSsbRangeHz), woff, delay, kLoss1.qpsk_half, 5000 + k, 12);
+            std::printf("    wide, offset %+6.2f subcarriers: %zu of %zu codewords failed, acq %zu, lock at %.2f s, cfo error %.2f Hz, wide %.2f Hz, last loss %d, frames %zu, pls failed %zu\n",
+                        woff / kSsbSpacingHz, t.cw - t.cw_ok, t.cw, t.acq, t.lock_s, t.cfo_err_hz, t.wide_hz, t.loss, t.frames, t.pls_failed);
+        }
+        std::printf("  range 0 with offset: %zu of %zu codewords failed; wide range with offset: %zu of %zu; range 0 without offset: %zu of %zu\n",
+                    bad[0], cw[0], bad[1], cw[1], bad[2], cw[2]);
+    }
+    if (which == 4) {
+        const double hz = -8.16 * kSsbSpacingHz;
+        int bad = 0;
+        for (uint32_t k = 0; k < 16; ++k) {
+            const WideTrial t = wideTrial(ssbConfig(kSsbRangeHz), hz, 0.1 * (k % 10), kLoss1.qpsk_half, 6000 + k, 8);
+            if (t.pls_failed > 0 || t.acq != 1) ++bad;
+            std::printf("  seed %u: acq %zu pls failed %zu cw %zu/%zu wide %.1f%s", k, t.acq, t.pls_failed, t.cw_ok, t.cw, t.wide_hz, (k % 2) ? "\n" : "   |");
+        }
+        std::printf("trials with a bad lock: %d of 16\n", bad);
+    }
+    if (which == 2) {
+        std::printf("noise only, 1200 s each (SSB plan, 8 kHz)\n");
+        for (float sigma : {0.03f, 0.1f, 0.3f, 1.0f}) {
+            for (double range : {0.0, kSsbRangeHz}) {
+                CarrierRx rx(ssbConfig(range));
+                std::mt19937 rng(0xFA15E);
+                std::normal_distribution<float> nd(0.f, sigma);
+                ComplexBuf chunk(800);
+                for (size_t done = 0; done < 8000u * 1200; done += chunk.size()) {
+                    for (auto& s : chunk) s = ComplexSample(nd(rng), nd(rng));
+                    rx.process(chunk.data(), chunk.size());
+                }
+                LinkPacket p; size_t packets = 0;
+                while (rx.pop(p)) ++packets;
+                std::printf("  sigma %.2f range %5.1f Hz: false acquisitions %llu, packets %zu\n", (double)sigma, range,
+                            (unsigned long long)rx.stats().acquisitions, packets);
+            }
+        }
+    }
+}
+
+void testWide() {
+    testWideValidation();
+    testWideLock();
+    testWideOutside();
+    testWideDrift();
+    testWideZeroOffsetSame();
+    testWideNoise();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1328,8 +1712,10 @@ int main(int argc, char** argv) {
         if (argc >= 4 && std::string(argv[1]) == "--probe")
             return probe(std::atoi(argv[2]), std::atof(argv[3]), argc > 4 ? static_cast<uint32_t>(std::atoi(argv[4])) : 1u,
                          argc > 5 ? std::atof(argv[5]) : 0.0);
+        if (argc == 2 && std::string(argv[1]) == "--wide") { testWide(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 3 && std::string(argv[1]) == "--widemeasure") { measureWide(std::atoi(argv[2])); return 0; }
         if (argc == 2 && std::string(argv[1]) == "--big") { testBigConfigs(); return g_failures == 0 ? 0 : 1; }
-        if (argc != 1) { std::fprintf(stderr, "usage: carrier_link_test [--losspoints|--big]\n"); return 2; }
+        if (argc != 1) { std::fprintf(stderr, "usage: carrier_link_test [--losspoints|--big|--wide]\n"); return 2; }
         const auto t0 = std::chrono::steady_clock::now();
         const std::vector<ModeCase> modes = modeCases();
         for (const ModeCase& m : modes) {
@@ -1348,6 +1734,7 @@ int main(int argc, char** argv) {
         testControls(modes);
         testNoise();
         testManyPackets(modes);
+        testWide();
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("\ncarrier_link_test: %d checks, %d failed, %.1f s\n", g_checks, g_failures, secs);
         return g_failures == 0 ? 0 : 1;

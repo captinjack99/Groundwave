@@ -161,6 +161,11 @@ public:
     void setCommonDelay(float samples) { common_delay_ = samples; }
     float commonDelay() const { return common_delay_; }
 
+    /** The caller moved its FFT window by `samples` (positive = later): move
+     *  the smoothed delay the estimator keeps into the new window's frame
+     *  (OFDMDemodulator::notifyWindowShift calls this). */
+    void shiftDelay(int samples);
+
     /**
      * Process preamble for initial high-quality estimate.
      * Uses two long training symbols averaged (same as OFDMDemodulator).
@@ -250,6 +255,12 @@ private:
     ComplexBuf h_res_pilot_;    // delay-removed, temporally smoothed residual
     bool       res_seeded_ = false;
     float      common_delay_ = 0.f;
+    float      smooth_delay_ = 0.f;   // smoothed copy of common_delay_ in use
+    float      delay_rate_   = 0.f;   // drift of the delay per symbol
+    static constexpr float kDelaySmoothing  = 0.05f;
+    static constexpr float kDelayRateGain   = 0.0013f;   // critically damped for 0.05
+    static constexpr float kDelayJumpSamples = 2.f;
+    static constexpr float kDelaySmoothBelowSnrDb = 8.f;
     float      noise_var_ = 0.1f;
     float      snr_db_    = 0.f;
 

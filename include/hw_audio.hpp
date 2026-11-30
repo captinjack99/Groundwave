@@ -61,7 +61,49 @@ struct HWAudioConfig {
     std::string          playback_name;
     std::vector<uint8_t> capture_raw_id;
     std::string          capture_name;
+
+    /// Channel counts to open the duplex device with in startDuplexChannels().
+    /// start() ignores them: it keeps its behavior (one capture channel mixed
+    /// down, mono duplicated on playback). startDuplexChannels() needs both
+    /// between 1 and kMaxDeviceChannels and opens the device with exactly
+    /// these counts and no channel conversion, or fails.
+    uint16_t capture_channels  = 0;
+    uint16_t playback_channels = 0;
 };
+
+/// Most channels startDuplexChannels() opens in either direction.
+constexpr uint32_t kMaxDeviceChannels = 32;
+
+/** Write whole interleaved frames into `ring`: as many as fit, never a part
+ *  of a frame. Returns the frames written; the caller counts the rest
+ *  (frames - returned) as dropped. A pure function of the ring's state, so it
+ *  runs without a device. Single producer, like RingBuffer itself. */
+inline size_t ringWriteWholeFrames(RingBuffer& ring, const float* interleaved,
+                                   size_t frames, uint32_t channels) {
+    if (channels == 0 || frames == 0) return 0;
+    const size_t fit = ring.space() / channels;
+    const size_t n = std::min(frames, fit);
+    if (n > 0) ring.write(interleaved, n * channels);
+    return n;
+}
+
+/** Read `frames` whole interleaved frames out of `ring` into `out`; frames
+ *  the ring does not hold are filled with zeros, whole. Returns the frames
+ *  read from the ring; the caller counts frames - returned as underrun.
+ *  Single consumer. */
+inline size_t ringReadWholeFrames(RingBuffer& ring, float* out, size_t frames,
+                                  uint32_t channels) {
+    if (channels == 0 || frames == 0) return 0;
+    const size_t have = ring.available() / channels;
+    const size_t n = std::min(frames, have);
+    if (n > 0) ring.read(out, n * channels);
+    if (n < frames) {
+        float* z = out + n * channels;
+        const size_t count = (frames - n) * channels;
+        for (size_t i = 0; i < count; ++i) z[i] = 0.f;
+    }
+    return n;
+}
 
 /** The sample rates of an open audio device. `requested` is what the device
  *  was asked for (HWAudioConfig::sample_rate); `playback` and `capture` are
@@ -184,6 +226,40 @@ public:
     bool startMultiChannelPlayback(const std::vector<RingBuffer*>& channel_rings,
                                    const HWAudioConfig& cfg = HWAudioConfig());
 
+    /** Duplex start with interleaved rings: `playback_ring` holds whole frames
+     *  of cfg.playback_channels floats, `capture_ring` receives whole frames of
+     *  cfg.capture_channels floats. No mono average, no duplication: the
+     *  callback moves whole frames only. A capture frame that does not fit is
+     *  dropped whole and counted in captureOverrunFrames() (and once per
+     *  callback in captureOverrunEvents()); a playback frame that is not there
+     *  is zero-filled whole and counted in playbackUnderrunFrames().
+     *
+     *  Fails (false, a sentence in lastError()) when a channel count is 0 or
+     *  above kMaxDeviceChannels, when the device cannot be opened with exactly
+     *  those counts, or when miniaudio would convert between the counts asked
+     *  for and the device's own (device.<dir>.converter.hasChannelConverter, or
+     *  internalChannels different from channels). There is no fallback to
+     *  another count. On Windows shared mode the device runs at the channel
+     *  count of its system format, so a card shown with 2 channels there
+     *  cannot be opened with 8 until its format is changed in the system's
+     *  sound settings. */
+    bool startDuplexChannels(RingBuffer& playback_ring, RingBuffer& capture_ring,
+                             const HWAudioConfig& cfg);
+
+    /** Capture channels the open device delivers per frame; 0 when not
+     *  running. After startDuplexChannels() it equals cfg.capture_channels. */
+    uint32_t actualCaptureChannels() const;
+
+    /** "" after a successful start*(); otherwise why the last start failed
+     *  (startDuplexChannels() fills it; the other start*() calls only clear
+     *  it). */
+    const std::string& lastError() const;
+
+    /** For tests: initialize the audio context with miniaudio's null backend
+     *  only, so that start*() opens a device that plays to nowhere and
+     *  captures silence, and nothing is heard or recorded. */
+    bool initNullBackend();
+
     /** Number of playback channels actually negotiated with the device.
      *  Valid only while running; 0 otherwise. */
     uint32_t actualPlaybackChannels() const;
@@ -269,6 +345,14 @@ public:
                const HWAudioConfig& /*cfg*/ = HWAudioConfig()) { return false; }
     bool startMultiChannelPlayback(const std::vector<RingBuffer*>& /*rings*/,
                const HWAudioConfig& /*cfg*/ = HWAudioConfig()) { return false; }
+    bool startDuplexChannels(RingBuffer& /*playback*/, RingBuffer& /*capture*/,
+               const HWAudioConfig& /*cfg*/) {
+        error_ = "Hardware audio is not compiled into this build.";
+        return false;
+    }
+    uint32_t actualCaptureChannels() const { return 0; }
+    const std::string& lastError() const { return error_; }
+    bool initNullBackend() { return false; }
     uint32_t actualPlaybackChannels() const { return 0; }
     HWAudioRates actualRates() const { return HWAudioRates{}; }
     bool startCaptureOnly(RingBuffer& /*cap*/,
@@ -293,6 +377,8 @@ public:
     uint64_t captureOverrunEvents() const { return 0; }
     uint64_t playbackUnderrunFrames() const { return 0; }
     void resetIoCounters() {}
+private:
+    std::string error_;
 };
 
 #endif // GW_ENABLE_AUDIO

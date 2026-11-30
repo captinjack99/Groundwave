@@ -56,7 +56,18 @@ constexpr float kConfidentZcMetric = 0.75f;
 /// correlation peak, within half a cyclic prefix of the expected position,
 /// reaches this. Below the acquisition threshold on purpose: a preamble too
 /// weak to be found again must not be a reason to give up a lock that decodes.
-constexpr float kMinPreambleCheckMetric = 0.35f;
+/// Was 0.35. Measured at FFT 256, 48 kHz, 499 periodic preambles a point, the
+/// smaller of the two long-symbol correlation peaks: the 1 % codeword-loss
+/// point of mode 0 is now -6.30 dB Es/N0 and of mode 48 -4.37 dB (the
+/// metric depends on the preamble only; the rates below were measured at the
+/// points of an earlier estimator, -6.09 and -4.22). At 0.35 a
+/// true preamble was found absent 8.0 % of the time at -6.5 dB, 2.0 % at -6.0,
+/// and 0 for mode 48 at -5.0 and above; at 0.30 it is 0 at -6.5 and -6.0 and
+/// 0.4 % at -7.0. A stream displaced by one
+/// symbol, 37, or +-150 samples never reached 0.243 (0.242 at -5.0 dB), and a
+/// payload symbol at high SNR reached at most 0.27, so 0.30 keeps 0.05 to 0.03
+/// of margin.
+constexpr float kMinPreambleCheckMetric = 0.30f;
 
 /// Signal gone: SIGNAL_GONE_FRAMES consecutive frames that failed AND whose
 /// samples carry less than SIGNAL_GONE_DB of the power the last accepted
@@ -81,6 +92,15 @@ constexpr size_t kMinNoFrameFrames = 8;
 /// the instants at which the resampler ratio is read do not depend on how the
 /// caller chunks its input.
 constexpr size_t kSfoBlock = 256;
+
+constexpr double kPi = 3.14159265358979323846;
+
+/// An estimated offset below this many subcarriers is left to the ordinary
+/// receiver (its own fractional estimate) when the preamble was found without
+/// the offset search. Measured: at 1 dB below a mode's 1 % loss point, acting
+/// on every estimate locked a zero-offset signal 14 times in 20 against 19 for
+/// the receiver with no range.
+constexpr float kWideActMinSubcarriers = 0.25f;
 
 /// Reports kept for takeFrames(); the oldest go first (stats().frames still
 /// counts every frame).
@@ -165,8 +185,19 @@ struct CarrierRx::Impl {
     std::map<uint8_t, std::unique_ptr<SymbolMapper>>        mappers;
     std::map<uint8_t, std::vector<std::vector<size_t>>>     cw_cells;
 
+    // ---- wide carrier offset (cfg.cfo_acquisition_range_hz != 0) ----
+    // The input is turned back by wide_hz: every sample that enters buf after
+    // a lock, and the buffered ones at that moment, are multiplied by
+    // exp(-j theta), theta advancing wide_step per sample. wide_theta is the
+    // phase of the next sample to enter buf. Phase continuous, so the fine
+    // loops and the channel estimate see an ordinary small offset.
+    bool   wide_on    = false;
+    double wide_hz    = 0.0;
+    double wide_step  = 0.0;   ///< rad per sample
+    double wide_theta = 0.0;
+
     // ---- scratch ----
-    ComplexBuf         one_sym, eq, cells, win;
+    ComplexBuf         one_sym, eq, cells, win, wk;
     std::vector<float> nv;
 
     // ------------------------------------------------------------------
@@ -221,6 +252,7 @@ struct CarrierRx::Impl {
         build();
         buf.clear(); rd = 0; raw.clear(); raw_rd = 0;
         pending_advance = 0; acq_scan_from = 0; searched = 0;
+        wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
         state = CarrierRxState::Searching;
         last_loss = CarrierLockLoss::None;
         frame_count = 0; ref_power = 0.f; silent_fails = 0; consec_fail = 0;
@@ -229,6 +261,71 @@ struct CarrierRx::Impl {
         st = CarrierRxStats();
         frames.clear();
         last_cells.clear();
+    }
+
+    // ------------------------------------------------------------------
+    // Wide carrier offset
+    // ------------------------------------------------------------------
+    double sampleRate() const {
+        return static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u);
+    }
+    bool wideRangeOn() const { return cfg.cfo_acquisition_range_hz > 0.0; }
+
+    /// Largest multiple-of-4 shift the estimate searches, in subcarriers: the
+    /// offset is (fraction in (-2, 2]) + 4 g, and g runs to floor((r + 2) / 4)
+    /// for a range of r subcarriers, which reaches r with a margin of at
+    /// least half a step of 4 (an offset exactly on a fraction boundary of
+    /// +-2 can be read as either neighbor).
+    int wideMaxSubcarriers() const {
+        const double r = cfg.cfo_acquisition_range_hz * static_cast<double>(N) / sampleRate();
+        return 4 * static_cast<int>(std::floor((r + 2.0) / 4.0));
+    }
+
+    /// p[i] *= exp(-j (theta0 + step i)).
+    static void rotateBlock(ComplexSample* p, size_t n, double theta0, double step) {
+        for (size_t i = 0; i < n; ++i) {
+            const double a = std::fmod(theta0 + step * static_cast<double>(i), 2.0 * kPi);
+            p[i] *= ComplexSample(static_cast<float>(std::cos(a)),
+                                  static_cast<float>(-std::sin(a)));
+        }
+    }
+
+    /// Samples buf[from, size) have just entered the buffer.
+    void rotateAppended(size_t from) {
+        if (!wide_on || from >= buf.size()) return;
+        const size_t n = buf.size() - from;
+        rotateBlock(buf.data() + from, n, wide_theta, wide_step);
+        wide_theta = std::fmod(wide_theta + wide_step * static_cast<double>(n), 2.0 * kPi);
+    }
+
+    /// A lock was made on a window turned back by f_hz, whose first sample was
+    /// `used` samples before buf[rd] (the preamble has just been consumed):
+    /// turn the buffer, its history, and everything that follows by the same
+    /// phase ramp (phase 0 at the window's first sample).
+    void commitWide(double f_hz, size_t used) {
+        wide_hz   = f_hz;
+        wide_step = 2.0 * kPi * f_hz / sampleRate();
+        const size_t back  = std::min(rd, hist_keep);
+        const size_t start = rd - back;
+        rotateBlock(buf.data() + start, buf.size() - start,
+                    wide_step * (static_cast<double>(used) - static_cast<double>(back)),
+                    wide_step);
+        wide_theta = std::fmod(wide_step * (static_cast<double>(buf.size() - rd) +
+                                            static_cast<double>(used)), 2.0 * kPi);
+        wide_on = true;
+    }
+
+    /// Give the buffer back as received and forget the offset (a lock was
+    /// lost: the next acquisition measures it again on the raw stream).
+    void clearWide() {
+        if (!wide_on) return;
+        const size_t back  = std::min(rd, hist_keep);
+        const size_t start = rd - back;
+        const size_t n = buf.size() - start;
+        // Sample i carries exp(-j theta_i), theta_i = wide_theta - step (end - i).
+        rotateBlock(buf.data() + start, n,
+                    -(wide_theta - wide_step * static_cast<double>(n)), -wide_step);
+        wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
     }
 
     // ------------------------------------------------------------------
@@ -271,7 +368,9 @@ struct CarrierRx::Impl {
     bool fill(size_t need) {
         while (avail() < need) {
             if (!sfo_active || rawAvail() < kSfoBlock) return false;
+            const size_t before = buf.size();
             sfo.process(raw.data() + raw_rd, kSfoBlock, buf);
+            rotateAppended(before);
             raw_rd += kSfoBlock;
             if (raw_rd == raw.size()) { raw.clear(); raw_rd = 0; }
             else if (raw_rd >= 32768 && raw_rd * 2 >= raw.size()) {
@@ -288,7 +387,9 @@ struct CarrierRx::Impl {
         if (sfo_active) {
             raw.insert(raw.end(), s, s + n);
         } else {
+            const size_t before = buf.size();
             buf.insert(buf.end(), s, s + n);
+            rotateAppended(before);
             applyPending();
         }
     }
@@ -332,6 +433,7 @@ struct CarrierRx::Impl {
         last_loss = why;
         ++st.locks_lost;
         if (why == CarrierLockLoss::SignalGone) ++st.signal_gone;
+        clearWide();
         // The buffered samples stay: a preamble that arrived while the frames
         // were failing is in them, and acquisition scans them from the start.
         acq_scan_from = 0;
@@ -366,6 +468,7 @@ struct CarrierRx::Impl {
         // transmitter never latch a fake lock.
         SyncResult sr;
         long body_guess = -1;
+        long wide_guess = -1;   // short-block based position for the wide-offset search
         // The plateau metric is the correlation coefficient |P|/sqrt(Ra*Rb),
         // bounded to [0, 1] for any input (so near-silence can no longer read
         // above 1, as the old |P|/R form did). kMinShortPlateau sits above the
@@ -373,7 +476,16 @@ struct CarrierRx::Impl {
         if (sync->detectShortPreamble(win, sr, kCarrierShortReps) && sr.valid &&
             sr.timing_metric >= kMinShortPlateau) {
             body_guess = sr.timing_offset;
+            wide_guess = body_guess;
         } else {
+            // A plateau under kMinShortPlateau is not enough to lock on as
+            // received, but with an offset range the short block it marks is
+            // what the offset is measured on: at an SSB carrier's threshold
+            // SNR the plateau reads about 0.4 and the matched filter below
+            // cannot work through a whole-subcarrier offset. The wide search
+            // stands on its own checks (estimate confidence, then both long
+            // bodies correlating once the offset is removed).
+            if (wideRangeOn() && sr.valid) wide_guess = sr.timing_offset;
             // Stage 1b: the Zadoff-Chu matched filter over the positions not
             // scanned yet. The delay-and-correlate plateau is S/(S+N), so its
             // 0.25 threshold needs a per-sample SNR of about -4.8 dB; the
@@ -427,21 +539,69 @@ struct CarrierRx::Impl {
                 break;
             }
         }
-        if (body_guess < 0) { miss(); return true; }
+        if (body_guess < 0 && wide_guess < 0) { miss(); return true; }
+        // A preamble found by the matched filter alone, with no usable plateau
+        // before it, may sit at a position the offset has shifted (the
+        // Zadoff-Chu body reads a whole-subcarrier offset as a timing shift),
+        // but it still says where the short block is to within a fraction of
+        // its length, which is all the offset estimate needs.
+        if (wide_guess < 0 && body_guess >= 0 && wideRangeOn()) wide_guess = body_guess;
+        const long guess = body_guess >= 0 ? body_guess : wide_guess;
 
         // The whole preamble (plus the refine window) must be inside the
         // window before it can be used; until then drop only what lies before
         // it.
         const long margin = static_cast<long>(N / 8);
-        if (body_guess - static_cast<long>(cp) + 2 * static_cast<long>(sym) + margin >
+        if (guess - static_cast<long>(cp) + 2 * static_cast<long>(sym) + margin >
             static_cast<long>(W)) {
-            const long pre_start = body_guess - static_cast<long>(cp + short_total) - margin;
+            const long pre_start = guess - static_cast<long>(cp + short_total) - margin;
             if (pre_start <= 0) { miss(); return true; }
             consume(static_cast<size_t>(pre_start));
             acq_scan_from = 0;   // the matched filter must see this preamble again
             return true;
         }
 
+        // Wide carrier offset: measured on the short block the trigger found,
+        // then the preamble is tried with the input turned back by it. When that
+        // finds nothing the preamble is tried as received, so a zero offset
+        // that the estimate got wrong (noise) costs a second attempt, not a
+        // missed preamble.
+        if (wide_guess >= 0 && wideRangeOn()) {
+            // One period into the block the guess marks. The guess can be off
+            // by tens of samples (a plateau placed by noise, or a matched-filter
+            // peak the offset shifted, which can put the block start before the
+            // window); the estimate takes any N + N/4 samples inside the 2.5 N
+            // block, so a start that is clamped to the window still lies in it.
+            const long s0 = std::max(0L, wide_guess - static_cast<long>(cp + short_total));
+            float f_sub = 0.f;
+            if (sync->estimateWideCFO(win, static_cast<size_t>(s0) + N / 4, wideMaxSubcarriers(), f_sub)) {
+                const double hz = static_cast<double>(f_sub) * sampleRate() / static_cast<double>(N);
+                // An offset under a quarter of a subcarrier is the ordinary
+                // receiver's own range: when the matched filter has already
+                // found the preamble, the signal is tried as received, exactly
+                // as with no range, and the estimate is not acted on.
+                const bool small = body_guess >= 0 && std::fabs(f_sub) < kWideActMinSubcarriers;
+                if (hz != 0.0 && !small && lockFrom(wide_guess, hz)) return true;
+            }
+        }
+        if (body_guess >= 0 && lockFrom(body_guess, 0.0)) return true;
+        miss();
+        return true;
+    }
+
+    /// Stage 2 onward on the window in `win`, for a preamble whose short block
+    /// the stage-1 trigger placed at `body_guess`. With wide_hz != 0 the window
+    /// is turned back by that offset first (a copy; `win` is left as received),
+    /// and a lock commits the same turn to the buffer and to the input that
+    /// follows. True when the preamble was used or consumed (the caller may
+    /// call again); false when no preamble was found, nothing consumed.
+    bool lockFrom(long body_guess, double wide_hz) {
+        const size_t W = win.size();
+        if (wide_hz != 0.0) {
+            wk = win;
+            rotateBlock(wk.data(), wk.size(), 0.0, 2.0 * kPi * wide_hz / sampleRate());
+        }
+        const ComplexBuf& w = (wide_hz != 0.0) ? wk : win;
         // Stage 2: pin the long-symbol body to the sample with the Zadoff-Chu
         // cross-correlation, in the narrow window around the stage-1 estimate;
         // the wide scan only when that fails (an estimate off by more than
@@ -460,18 +620,18 @@ struct CarrierRx::Impl {
         // narrow result is trusted only when it is clearly a preamble
         // (kConfidentZcMetric); otherwise the wide scan decides, and the
         // stronger of the two is taken.
-        bool found = sync->fineSync(win, static_cast<int>(body_guess), fr) &&
+        bool found = sync->fineSync(w, static_cast<int>(body_guess), fr) &&
                      fr.valid && fr.timing_metric >= kMinZcMetric;
         if (!found || fr.timing_metric < kConfidentZcMetric) {
             SyncResult wide;
-            const bool wide_found = sync->fineSync(win, static_cast<int>(W / 2), wide, W) &&
+            const bool wide_found = sync->fineSync(w, static_cast<int>(W / 2), wide, W) &&
                                     wide.valid && wide.timing_metric >= kMinZcMetric;
             if (wide_found && (!found || wide.timing_metric > fr.timing_metric)) {
                 fr = wide;
                 found = true;
             }
         }
-        if (!found) { miss(); return true; }
+        if (!found) { return false; }
         // Stage 2b (new here, not in the engine): which of the two long
         // bodies is it? The long preamble is two identical symbols, so the
         // correlation has two equal peaks one symbol apart, and noise can
@@ -491,7 +651,7 @@ struct CarrierRx::Impl {
             auto body = [&](long center, SyncResult& out) -> float {
                 out = SyncResult{};
                 if (center < 0 || center >= static_cast<long>(W)) return 0.f;
-                sync->fineSync(win, static_cast<int>(center), out);
+                sync->fineSync(w, static_cast<int>(center), out);
                 return out.timing_metric;
             };
             const float m_prev = body(static_cast<long>(fr.timing_offset) - static_cast<long>(sym), pr);
@@ -511,10 +671,10 @@ struct CarrierRx::Impl {
             const long c2 = static_cast<long>(fr.timing_offset) + static_cast<long>(sym);
             float m2 = 0.f;
             if (c2 < static_cast<long>(W)) {
-                sync->fineSync(win, static_cast<int>(c2), s2, std::max<size_t>(cp / 2, 1) + 1);
+                sync->fineSync(w, static_cast<int>(c2), s2, std::max<size_t>(cp / 2, 1) + 1);
                 m2 = s2.timing_metric;
             }
-            if (m2 < kMinPreambleCheckMetric) { miss(); return true; }
+            if (m2 < kMinPreambleCheckMetric) { return false; }
         }
         // Open the FFT window half a cyclic prefix BEFORE the correlation
         // peak. The peak is the centre of whatever the channel and the
@@ -530,12 +690,11 @@ struct CarrierRx::Impl {
         const long backoff = std::min(static_cast<long>(cp / 2), std::max(0L, peak_long));
         const long long_start = peak_long - backoff;
         if (long_start < 0 || static_cast<size_t>(long_start) + 2 * sym > W) {
-            miss();
-            return true;
+            return false;
         }
 
-        ComplexBuf long_syms(win.begin() + long_start,
-                             win.begin() + long_start + static_cast<ptrdiff_t>(2 * sym));
+        ComplexBuf long_syms(w.begin() + long_start,
+                             w.begin() + long_start + static_cast<ptrdiff_t>(2 * sym));
         const bool ok = demod->processPreamble(long_syms);
         // Consume everything up to AND including the preamble, so the payload
         // that follows is front-aligned for the frame loop.
@@ -572,6 +731,7 @@ struct CarrierRx::Impl {
             pre_pending_frame0 = true;
         }
         consume(used);
+        if (ok && wide_hz != 0.0) commitWide(wide_hz, used);
         return true;
     }
     bool pre_pending_frame0 = false;   ///< the next frame is frame 0 of a lock (its preamble was consumed by acquire)
@@ -873,7 +1033,12 @@ const CarrierRxStats&       CarrierRx::stats() const { return impl_->st; }
 const LinkDepacketizerStats& CarrierRx::packetStats() const { return impl_->dep.stats(); }
 float CarrierRx::snrDb() const { return impl_->demod->snrEstimate(); }
 float CarrierRx::cfoHz() const {
-    return impl_->demod->fractionalCFOHz() + impl_->demod->trackedFreqHz();
+    return static_cast<float>(impl_->wide_hz) + impl_->demod->fractionalCFOHz() +
+           impl_->demod->trackedFreqHz();
+}
+float CarrierRx::wideCfoHz() const { return static_cast<float>(impl_->wide_hz); }
+double CarrierRx::searchRangeHz() const {
+    return impl_->state == CarrierRxState::Searching ? impl_->cfg.cfo_acquisition_range_hz : 0.0;
 }
 float CarrierRx::clockPpm() const {
     // A RATE: the SFO loop's estimate (its integral term) when it is running,

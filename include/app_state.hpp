@@ -15,6 +15,7 @@
 
 #include "types.hpp"
 #include "band_plan.hpp"
+#include "routing.hpp"
 #include "soundcard_modem.hpp"
 #include "multi_stream.hpp"
 #include "hierarchical_mod.hpp"
@@ -214,6 +215,31 @@ struct CarrierState {
     double      center_hz = 12000.0;
     uint32_t    stream_mask = 0;
     std::optional<CarrierSpec> plan;
+    ChannelRoute tx_route;                 ///< device channels it transmits on; default real(0)
+    ChannelRoute rx_route;                 ///< device channels it receives from; default real(0)
+    /// Percent of the station's reference this carrier is set to; 0 = the
+    /// level comes from the transmit gain, as before routes existed.
+    double       injection_percent = 0.0;
+};
+
+/** Device channels, pass-through, and the capture side's fixed gain. */
+struct RoutingSettings {
+    /// 0 and 0 = the device is opened as before (one mixed capture channel,
+    /// mono duplicated on playback); every route must then be real(0) and
+    /// there is no pass-through.
+    uint16_t capture_channels  = 0;
+    uint16_t playback_channels = 0;
+    std::vector<PassThroughEntry> pass_through;
+};
+
+/** Pilot reference, spectrum check, and calibration tone. */
+struct CalibrationSettings {
+    double pilot_injection_percent = 0.0;   ///< station's pilot injection; 0 = no pilot reference
+    double pilot_hz                = 19000.0;
+    bool   spectrum_check          = true;  ///< before key-up, when a pass-through exists
+    double spectrum_check_s        = 2.0;
+    double tone_level_dbfs_peak    = -20.0;
+    double full_scale_volts_peak   = 0.0;   ///< display only; 0 = unknown
 };
 
 // =========================================================================
@@ -567,6 +593,17 @@ struct CarrierReadout {
     uint64_t    acquisitions = 0, codewords = 0, codewords_ok = 0;
 };
 
+/** What the calibration reference and spectrum check currently say. */
+struct CalibrationReadout {
+    bool   pilot_valid = false, pilot_present = false;
+    double pilot_amplitude_dbfs_peak = -200.0, pilot_hz = 0.0, pilot_snr_db = 0.0;
+    double fs_per_percent = 0.0;                 ///< 0 = no reference
+    bool   spectrum_checked = false, spectrum_clear = false;
+    std::string spectrum_result;                 ///< refusal sentence, or "" when clear
+    std::array<double, 2> injection_percent{};   ///< per carrier, as set
+    bool   tone_active = false;
+};
+
 /** State the engine reports alongside ModemStats: the choices it made or
  *  refused, so the UI can show what is on the air rather than what was
  *  requested. Written by the engine thread under AppState::mtx. */
@@ -621,6 +658,12 @@ struct EngineStatus {
     // ---- Carrier 2 ----
     CarrierReadout carrier2;
 
+    // ---- Calibration and device levels ----
+    CalibrationReadout calibration;
+    std::vector<float> capture_peak_dbfs;   ///< per capture channel, last tick
+    std::vector<float> playback_peak_dbfs;  ///< per playback channel, last tick
+    uint64_t capture_clipped_samples = 0;
+
     // ---- Last user-visible engine message ----
     std::string last_notice;
     uint64_t    notice_seq = 0;             ///< Bumped on every new notice
@@ -644,6 +687,13 @@ struct AppState {
     std::optional<CarrierSpec> plan1;
     /// Optional second carrier (CarrierState::enabled). See CarrierState.
     CarrierState carrier2;
+    /// Carrier 1's routes and injection (carrier 2's are in carrier2).
+    /// applyPreset() leaves all of these alone: a preset is numerology, not wiring.
+    ChannelRoute carrier1_tx_route;
+    ChannelRoute carrier1_rx_route;
+    double       carrier1_injection_percent = 0.0;
+    RoutingSettings     routing;
+    CalibrationSettings calibration;
 
     // ---- Presets ----
     std::array<PresetConfig, NUM_PRESETS> presets;

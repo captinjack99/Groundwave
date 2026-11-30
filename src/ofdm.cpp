@@ -878,6 +878,44 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
             }
         }
         noise_bin_mean_ = pst.noise_var;
+
+        // Shrink the per-bin values toward the scalar by the share of their
+        // spread across the band that white noise would not produce. White
+        // noise gives each 9-tap value a relative variance of 1 / taps (fewer
+        // at a run edge); the observed mean square of (bin / scalar - 1) over
+        // the active bins is compared with that, and the weight on the per-bin
+        // value is w = max(0, 1 - expected / observed), the positive-part
+        // James-Stein form. White noise then gets nearly the scalar, a band
+        // with a real noise slope or step keeps its per-bin values.
+        // Measured at FFT 256, 48 kHz, 600 codewords a point, same noise,
+        // genie timing and frame cut, 1 % codeword-loss Es/N0 of mode 0:
+        // white noise, plain box -6.35 dB, scalar -6.74, this rule -6.68 (mode 48:
+        // -4.26, -4.56, -4.56);
+        // noise 10 dB higher above bin 40 (mean power kept), plain box -9.20,
+        // this rule -9.19, scalar still losing 11.5 % of codewords at -8.0.
+        const double scalar = static_cast<double>(pst.noise_var);
+        if (scalar > 0.0) {
+            double observed = 0.0, expected = 0.0;
+            size_t counted = 0;
+            for (const CarrierRun& run : alloc_.runs) {
+                for (size_t j = 0; j < run.count; ++j) {
+                    const size_t lo = (j > SMOOTH_HALF) ? j - SMOOTH_HALF : 0;
+                    const size_t hi = std::min(j + SMOOTH_HALF + 1, run.count);
+                    const double d = static_cast<double>(noise_bin_[run.first_bin + j]) / scalar - 1.0;
+                    observed += d * d;
+                    expected += 1.0 / static_cast<double>(hi - lo);
+                    ++counted;
+                }
+            }
+            if (counted > 0 && observed > 0.0) {
+                const double w = std::min(1.0, std::max(0.0, 1.0 - expected / observed));
+                for (const CarrierRun& run : alloc_.runs)
+                    for (size_t j = 0; j < run.count; ++j) {
+                        float& v = noise_bin_[run.first_bin + j];
+                        v = static_cast<float>(w * static_cast<double>(v) + (1.0 - w) * scalar);
+                    }
+            }
+        }
     }
 
     // Seed the per-symbol pilot IIR from the preamble estimate, ALWAYS. The
@@ -1179,7 +1217,8 @@ void OFDMDemodulator::notifyWindowShift(int samples) {
     // delay by n, which multiplies H(f) by e^{+j2 pi f n / N}. Carry the pilot
     // IIR memory across the move so the next symbol's blend is between two
     // estimates in the SAME timing frame. (The MMSE path stores its pilot
-    // state with the common delay already divided out, so it is invariant.)
+    // state with the common delay already divided out, so only the delays
+    // it keeps move: shiftDelay.)
     const double a = 2.0 * M_PI * static_cast<double>(samples) /
                      static_cast<double>(N);
     for (size_t k = 0; k < pf_pos_.size(); ++k) {
@@ -1191,6 +1230,7 @@ void OFDMDemodulator::notifyWindowShift(int samples) {
     }
     window_delay_   -= static_cast<float>(samples);
     applied_timing_ += samples;
+    if (mmse_) mmse_->shiftDelay(samples);
     // The smoothed position (the SFO loop's input) is in the same frame.
     if (sro_) sro_->shiftWindow(static_cast<float>(samples), N);
 }

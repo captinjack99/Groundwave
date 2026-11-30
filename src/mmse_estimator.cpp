@@ -320,6 +320,34 @@ void MMSEChannelEstimator::computeWienerWeights() {
 
 void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
     const double two_pi = 2.0 * M_PI;
+    // Below kDelaySmoothBelowSnrDb the delay the ramp is removed and restored
+    // with is a smoothed copy of the per-symbol measurement. At low SNR the
+    // measurement jitters (sd 0.46 samples at -5 dB Es/N0, 0.08 at +0.5 dB;
+    // measured at FFT 256), and a delay error of d samples is a ramp of
+    // 2 pi f d / N across the band, so smoothing residuals formed with
+    // different delays averaged misaligned ramps (3 dB lost at the 1 % point of
+    // the two most robust modes). The smoother follows a steady drift (a
+    // sample-clock offset moves the window by a fixed step each symbol); a
+    // jump of more than kDelayJumpSamples from its prediction is a real change
+    // and is taken at once. At and above that SNR the jitter is a few hundredths
+    // of a sample and the raw measurement is used: the smoother's start-up
+    // from a zero drift rate cost single symbols at +-100 ppm (worst symbol EVM
+    // -12 dB against -25 dB, FFT 512, 16-QAM at 30 dB).
+    if (snr_db_ >= kDelaySmoothBelowSnrDb) {
+        smooth_delay_ = common_delay_;
+        delay_rate_   = 0.f;
+    } else {
+        const float predicted = smooth_delay_ + delay_rate_;
+        const float err = common_delay_ - predicted;
+        if (std::fabs(err) > kDelayJumpSamples) {
+            smooth_delay_ = common_delay_;
+            delay_rate_   = 0.f;
+        } else {
+            smooth_delay_ = predicted + kDelaySmoothing * err;
+            delay_rate_  += kDelayRateGain * err;
+        }
+    }
+    common_delay_ = smooth_delay_;
     const double a1 = (fft_size_ > 0)
         ? two_pi * static_cast<double>(common_delay_) / static_cast<double>(fft_size_)
         : 0.0;
@@ -648,6 +676,10 @@ LongPreambleStats combineLongPreamble(const ComplexBuf& h1,
     return st;
 }
 
+void MMSEChannelEstimator::shiftDelay(int samples) {
+    smooth_delay_ -= static_cast<float>(samples);
+}
+
 void MMSEChannelEstimator::initFromPreamble(const ComplexBuf& h1,
                                              const ComplexBuf& h2,
                                              float noise_scale) {
@@ -689,6 +721,7 @@ void MMSEChannelEstimator::initFromPreamble(const ComplexBuf& h1,
             ComplexSample(static_cast<float>(std::cos(a)),
                           static_cast<float>(std::sin(a)));
     }
+    smooth_delay_ = common_delay_;
     res_seeded_ = true;
     res_prev_valid_ = false;   // the next data symbol starts a new difference chain
     // The preamble's delay-removed estimate is also the reference the first
@@ -731,6 +764,8 @@ void MMSEChannelEstimator::reset() {
     res_prev_valid_ = false;
     res_raw_valid_ = false;
     common_delay_ = 0.f;
+    smooth_delay_ = 0.f;
+    delay_rate_ = 0.f;
     noise_var_ = 0.1f;
     snr_db_ = 0.f;
     noise_accum_ = 0.f;

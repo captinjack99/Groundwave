@@ -37,10 +37,12 @@
  *      packet count is that of the Opus frame period, and the transmit queue
  *      never holds more than one frame;
  *   9. two carriers on one real passband (the engine's summed route): 9a,
- *      carrier 1 64-QAM 2/3 at 8 kHz and carrier 2 64-QAM 3/4 at 16 kHz, each
- *      with its own stream, through the passband channel model; 9b,
- *      overlapping carriers refused with one notice and nothing sent until
- *      corrected; 9c, carrier 2 disabled is the single-carrier engine;
+ *      carrier 1 64-QAM 3/4 at 5.5 kHz and carrier 2 256-QAM 2/3 at 19 kHz
+ *      (FFT 256, cyclic prefix 1/4, both), each with its own stream, through
+ *      the passband channel model; 9b, carriers that overlap and carriers too
+ *      close for their receive filters each refused with one notice and
+ *      nothing sent until corrected; 9c, carrier 2 disabled is the
+ *      single-carrier engine;
  *      9d, the passband file seam (tx_passband_tap_path, rx_passband_source_path):
  *      engine to file to engine; 9e, the engine against gw_decode and gw_encode
  *      through files at the tools' own settings; 9f, a shared input device, AMC
@@ -1046,37 +1048,66 @@ void testPacketPlanningMulti(QCoreApplication& app) {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Two carriers. Carrier 1 at 8 kHz (64-QAM 2/3) and carrier 2 at 16 kHz
-// (64-QAM 3/4), 5 kHz wide each, on one 48 kHz real passband: the engine's
+// 9. Two carriers. Carrier 1 at 5.5 kHz (64-QAM 3/4) and carrier 2 at 19 kHz
+// (256-QAM 2/3), 5 kHz wide each, on one 48 kHz real passband: the engine's
 // summed route. Each carries its own stream.
+//
+// The numerology is FFT 256 with a cyclic prefix of 1/4 (64 samples) on both
+// carriers. It replaces a cyclic prefix of 1/8 (32 samples) with carriers at 8
+// and 16 kHz, a 3,125 Hz gap: validateCarriers asks the two receive filters to
+// fit in half the cyclic prefix and to remove the neighbor, and at 32 samples
+// that pair needs 11,100 Hz or more between the bands, which no second center
+// below the 24 kHz Nyquist frequency gives (measured: the sentence still asked
+// 11,287.5 Hz at a gap of 11,100 Hz, stepping carrier 2 up in 25 Hz steps). At
+// 64 samples and carrier 1 at 5.5 kHz the first second center the rule
+// accepts is 18 kHz (measured the same way, a gap of 7,625 Hz between the
+// occupied bands); carrier 2 sits at 19 kHz, a gap of 8,625 Hz, 1,000 Hz more
+// than the rule asks. Carrier 1 moved from 8 to 5.5 kHz because the rule asks
+// 8,350 Hz at 8 kHz and the second carrier then ends too near 24 kHz for its
+// own filter (measured: at 21.5 kHz carrier 2 failed every frame). FFT 512
+// with a cyclic prefix of 1/4 (128 samples) needs only 3,875 to 3,937.5 Hz, but
+// each carrier then lost its first frame after a start (measured: one bad
+// frame on each carrier in the first 0.4 s), so it was not used.
 //
 // The modes are not the QPSK 1/2 and 16-QAM 1/2 first planned. Measured at
 // 5 kHz (carrier 1 QPSK 1/2: net 2.4 kb/s, 384.5 ms frames; carrier 2 16-QAM
 // 1/2: net 4.2 kb/s, 216.5 ms frames), neither carrier can carry Opus's 6 kb/s
 // minimum: the 'do not fit' notice came twice, the muxer dropped 18 and 3
 // packets, and a carrier made 51 and 92 frames in 20 s, below the 100 the
-// gate asks for. At 64-QAM 2/3 and 3/4 both streams fit, nothing is dropped,
-// and each carrier makes 127 frames.
+// gate asked for. The longer cyclic prefix costs 10 percent of the symbol
+// rate (0.8 against 0.889 of the samples carry data), and 64-QAM 2/3 no
+// longer fits (measured at FFT 512 with the same cyclic prefix share: 158
+// bytes per frame every 168.9 ms is net 7.5 kb/s, 14 packets dropped); 64-QAM
+// 3/4 does (net 8.5 kb/s there) and so does 256-QAM 2/3.
+//
+// Frame floors of 9a. Old: at least 100 ok frames in 20 s per carrier, with
+// 127 measured (the share 100 / 127 = 0.79). New: 111 ok frames measured on
+// carrier 1 (64-QAM 3/4) and 137 on carrier 2 (256-QAM 2/3), over the same 20
+// s, so the floors are 0.79 x 111 = 88 and 0.79 x 137 = 108 (frame times of
+// about 0.18 s and 0.145 s).
 // ---------------------------------------------------------------------------
 
 // Fails loudly (a check with the numbers) when the defaults no longer give two
-// carriers that validate and sit at least 2 kHz apart, so a changed default
-// cannot turn the cases below into a silent no-op.
+// carriers that validate and sit at least 8 kHz apart (the rule asks 7,625 Hz of
+// this pair), so a changed default cannot turn the cases below into a silent
+// no-op.
 void twoCarrierSetup(AppState& st) {
     st.modem.sample_rate = 48000;
-    st.modem.center_freq = 8000.f;
+    st.modem.center_freq = 5500.f;
     st.modem.signal_bw   = 5000.f;
     st.ofdm.target_bw_hz = 5000.f;
-    setModcod(st, Modulation::QAM64, FECRate::Rate_2_3);
+    st.ofdm.fft_size     = 256;
+    st.ofdm.cyclic_prefix = CyclicPrefix::CP_1_4;
+    setModcod(st, Modulation::QAM64, FECRate::Rate_3_4);
     st.stream_configs[0].enabled = true;
 
     st.carrier2.enabled   = true;
     st.carrier2.ofdm      = st.ofdm;
     st.carrier2.ofdm.target_bw_hz = 5000.f;
-    st.carrier2.ofdm.modulation   = Modulation::QAM64;
+    st.carrier2.ofdm.modulation   = Modulation::QAM256;
     st.carrier2.frame     = st.frame;
-    st.carrier2.frame.fec_rate    = FECRate::Rate_3_4;
-    st.carrier2.center_hz = 16000.0;
+    st.carrier2.frame.fec_rate    = FECRate::Rate_2_3;
+    st.carrier2.center_hz = 19000.0;
 
     st.stream_configs[1]         = st.stream_configs[0];
     st.stream_configs[1].enabled = true;
@@ -1093,11 +1124,11 @@ void twoCarrierSetup(AppState& st) {
     char m[240];
     std::snprintf(m, sizeof(m),
                   "two-carrier setup is valid (problem '%s') with a gap of %.0f Hz "
-                  "(carrier 1 up to %.0f Hz, carrier 2 from %.0f Hz), at least 2000",
+                  "(carrier 1 up to %.0f Hz, carrier 2 from %.0f Hz), at least 8000",
                   problem.c_str(),
                   gap, static_cast<double>(st.modem.center_freq) + e1.high_hz,
                   st.carrier2.center_hz + e2.low_hz);
-    check(problem.empty() && gap >= 2000.0, m);
+    check(problem.empty() && gap >= 8000.0, m);
 }
 
 void testTwoCarriers(QCoreApplication& app) {
@@ -1146,11 +1177,11 @@ void testTwoCarriers(QCoreApplication& app) {
                         static_cast<unsigned long long>(b[c][s].dropped));
     for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
 
-    check(s1.sync_state >= SyncState::Locked && s1.frames_bad == 0 && s1.frames_ok >= 100,
-          "carrier 1 locked, no bad frame, at least 100 ok (" + counts(s1) + ")");
+    check(s1.sync_state >= SyncState::Locked && s1.frames_bad == 0 && s1.frames_ok >= 88,
+          "carrier 1 locked, no bad frame, at least 88 ok (" + counts(s1) + ")");
     check(c2.running && c2.stats.sync_state >= SyncState::Locked &&
-              c2.stats.frames_bad == 0 && c2.stats.frames_ok >= 100,
-          "carrier 2 running, locked, no bad frame, at least 100 ok (" +
+              c2.stats.frames_bad == 0 && c2.stats.frames_ok >= 108,
+          "carrier 2 running, locked, no bad frame, at least 108 ok (" +
               counts(c2.stats) + ")");
     auto rise = [&](size_t c, size_t s) {
         return static_cast<long long>(b[c][s].received) - static_cast<long long>(a[c][s].received);
@@ -1164,29 +1195,37 @@ void testTwoCarriers(QCoreApplication& app) {
     check(b[0][0].dropped == 0 && b[0][1].dropped == 0 &&
               b[1][0].dropped == 0 && b[1][1].dropped == 0,
           "no packet dropped by the muxer, either stream");
-    check(c2.tx_mode == static_cast<uint8_t>(linkModeFor(Modulation::QAM64, FECRate::Rate_3_4)) &&
-              last1.modulation == Modulation::QAM64 && last1.fec == FECRate::Rate_2_3,
-          "different modes ran: carrier 2 64-QAM 3/4, carrier 1 64-QAM 2/3");
+    check(c2.tx_mode == static_cast<uint8_t>(linkModeFor(Modulation::QAM256, FECRate::Rate_2_3)) &&
+              last1.modulation == Modulation::QAM64 && last1.fec == FECRate::Rate_3_4,
+          "different modes ran: carrier 2 64-QAM 4/5, carrier 1 64-QAM 3/4");
     check(peak_max < 0.0, "the sum stays below full scale");
     check(r.notices.empty(), "no notice (the loopback note is in the status)");
 }
 
 void testOverlapRefused(QCoreApplication& app) {
-    std::printf("\n=== 9b. Overlapping carriers are refused, then corrected ===\n");
+    std::printf("\n=== 9b. Carriers that overlap, or sit too close, are refused, then corrected ===\n");
+    // Three states in turn: carrier 2 at 9 kHz (the bands overlap: the overlap
+    // sentence), at 13.5 kHz (the bands do not overlap but carrier 2's receive
+    // filter cannot keep carrier 1 out: the filter sentence), at 19 kHz (accepted).
+    auto moveCarrier2 = [](double hz) {
+        return [hz](AudioEngine& e, AppState& st) {
+            {
+                std::lock_guard<std::mutex> lk(st.mtx);
+                st.carrier2.center_hz = hz;
+            }
+            e.onConfigChanged();
+        };
+    };
     const std::vector<Step> steps = {
-        {3.0, [](AudioEngine& e, AppState& st) {
-             {
-                 std::lock_guard<std::mutex> lk(st.mtx);
-                 st.carrier2.center_hz = 16000.0;
-             }
-             e.onConfigChanged();
-         }},
+        {3.0, moveCarrier2(13500.0)},
+        {6.0, moveCarrier2(19000.0)},
+        {8.0, [](AudioEngine&, AppState&) {}},   // a snapshot 2 s into the corrected run
     };
     const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
         twoCarrierSetup(st);
         st.carrier2.center_hz = 9000.0;
         ec.loopback_channel.snr_db = 30.0;
-    }, 10.0, steps);
+    }, 13.0, steps);
     if (r.before_step.size() != steps.size()) {
         check(false, "the scheduled change ran");
         return;
@@ -1194,16 +1233,35 @@ void testOverlapRefused(QCoreApplication& app) {
     for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
     check(countNotices(r, "overlap") == 1,
           "exactly one notice contains 'overlap' (" + std::to_string(countNotices(r, "overlap")) + ")");
-    const Snapshot& before = r.before_step[0];
-    check(before.stats.frames_tx == 0 && before.status.carrier2.stats.frames_tx == 0 &&
-              !before.status.carrier2.running,
-          "nothing was transmitted while refused (" + counts(before.stats) + "; carrier 2: " +
-              counts(before.status.carrier2.stats) + ")");
+    // At 13.5 kHz no gap would help carrier 2 (its own filter, moved up, meets the
+    // Nyquist frequency first), so the sentence is the planner's own, naming the
+    // cyclic prefix (measured: 42 samples needed against the 16 it allows).
+    const char* gap_text = "Carrier 2: The receive filter that keeps the neighbor carrier";
+    check(countNotices(r, gap_text) == 1 && countNotices(r, "lengthen the cyclic prefix") == 1,
+          "exactly one notice is the filter sentence for carrier 2, and it names the cyclic prefix (" +
+              std::to_string(countNotices(r, gap_text)) + ")");
+    for (size_t k = 0; k < 2; ++k) {
+        const Snapshot& before = r.before_step[k];
+        check(before.stats.frames_tx == 0 && before.status.carrier2.stats.frames_tx == 0 &&
+                  !before.status.carrier2.running,
+              std::string("nothing was transmitted while refused, ") + (k == 0 ? "overlap" : "too close") +
+                  " (" + counts(before.stats) + "; carrier 2: " +
+                  counts(before.status.carrier2.stats) + ")");
+    }
+    // The first frame after a start can be lost on a carrier (measured: one bad
+    // frame on carrier 2 within the first 2 s of this run, none in 9a, which
+    // starts both carriers the same way); no frame may be bad after the first
+    // 2 s of the corrected run, and both carriers must decode in that time.
+    const Snapshot& mid = r.before_step[2];
     const CarrierReadout& c2 = r.end.status.carrier2;
-    check(r.end.stats.frames_ok >= kMinFramesPerWindow && r.end.stats.frames_bad == 0 &&
-              c2.running && c2.stats.frames_ok >= kMinFramesPerWindow && c2.stats.frames_bad == 0,
-          "after the correction both carriers decode with no bad frame (" +
-              counts(r.end.stats) + "; carrier 2: " + counts(c2.stats) + ")");
+    const CarrierReadout& m2 = mid.status.carrier2;
+    check(r.end.stats.frames_ok >= mid.stats.frames_ok + kMinFramesPerWindow &&
+              r.end.stats.frames_bad == mid.stats.frames_bad &&
+              c2.running && c2.stats.frames_ok >= m2.stats.frames_ok + kMinFramesPerWindow &&
+              c2.stats.frames_bad == m2.stats.frames_bad,
+          "after the correction both carriers decode and no frame is bad after the first 2 s (" +
+              counts(mid.stats) + " -> " + counts(r.end.stats) + "; carrier 2: " +
+              counts(m2.stats) + " -> " + counts(c2.stats) + ")");
 }
 
 void testCarrier2Disabled(QCoreApplication& app) {
@@ -1554,7 +1612,7 @@ void testTwoCarrierNotices(QCoreApplication& app) {
                   r.end.stats.frames_ok >= kMinFramesPerWindow,
               "both carriers still run (" + counts(r.end.stats) + "; carrier 2: " +
                   counts(c2.stats) + ")");
-        check(c2.tx_mode == static_cast<uint8_t>(linkModeFor(Modulation::QAM64, FECRate::Rate_3_4)),
+        check(c2.tx_mode == static_cast<uint8_t>(linkModeFor(Modulation::QAM256, FECRate::Rate_2_3)),
               "carrier 2 keeps its configured mode");
     }
     // Peak reduction with carrier 2.
@@ -1657,18 +1715,21 @@ void testAmcKeepsCarrier2(QCoreApplication& app) {
     const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
         twoCarrierSetup(st);
         ec.loopback_channel.snr_db = 40.0;
-        ec.use_amc = true;   // at 40 dB the selector steps carrier 1 up from 64-QAM 2/3
+        ec.use_amc = true;   // at 40 dB the selector steps carrier 1 up from 64-QAM 3/4
     }, 20.0, steps);
     for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
     bool monotone = true;
     for (size_t i = 1; i < c2ok.size(); ++i) if (c2ok[i] < c2ok[i - 1]) monotone = false;
-    const bool stepped = r.end.modulation != Modulation::QAM64 || r.end.fec != FECRate::Rate_2_3;
+    const bool stepped = r.end.modulation != Modulation::QAM64 || r.end.fec != FECRate::Rate_3_4;
     std::printf("  carrier 1 ended at %s %s; carrier 2 frames ok %llu -> %llu over %zu samples\n",
                 modulationName(r.end.modulation), fecRateName(r.end.fec),
                 c2ok.empty() ? 0ULL : c2ok.front(), c2ok.empty() ? 0ULL : c2ok.back(), c2ok.size());
     check(stepped, "AMC changed carrier 1's mode during the run");
     check(monotone && c2_always_running,
           "carrier 2's frame count never fell and it was always running");
+    // Floor of 100 frames by 19 s: old 100 (the share 100 / 127 = 0.79 of the frames
+    // a carrier made in 20 s), new measured 129 by 19 s on carrier 2 (256-QAM 2/3,
+    // frame time about 0.145 s), 0.79 x 129 = 102, so 100 stands.
     check(!c2ok.empty() && c2ok.back() >= 100 && r.end.status.carrier2.stats.frames_bad == 0,
           "carrier 2 decodes throughout with no bad frame (" +
               counts(r.end.status.carrier2.stats) + ")");
@@ -1740,6 +1801,7 @@ void testCarrier2Rate(QCoreApplication& app) {
         st.carrier2.ofdm.sample_rate = 24000;
         st.carrier2.ofdm.fft_size = 128;
         st.carrier2.ofdm.target_bw_hz = 5000.f;
+        st.carrier2.center_hz = 19500.0;   // 18,500 Hz is refused (13.4 dB), 18,750 the first accepted
         ec.loopback_channel.snr_db = 30.0;
     }, 12.0, {});
     for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());

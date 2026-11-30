@@ -412,6 +412,57 @@ SoundcardModem::SoundcardModem(const ModemConfig& cfg,
         // installed in complex loopback: no real passband exists there.
         upconv_.setLPF(filter_plan_.tx);
     }
+
+    // Keying geometry. The ramp is cfg.tx_ramp_samples at the OFDM rate, so
+    // it lasts the same time at the transmit rate. The lead-in covers the
+    // ramp and the span of the transmit filters (taps at the transmit rate,
+    // plus the resampler's span), in whole periods of the short training
+    // block (N/4 samples), so the filters have settled by the time the first
+    // sample of the first buffer arrives.
+    if (cfg.enable_tx_ramp && !cfg.complex_loopback) {
+        const double ratio = static_cast<double>(tx_rate_) /
+                             static_cast<double>(std::max<uint32_t>(ofdm_rate_, 1));
+        tx_ramp_len_ = std::max<size_t>(1, static_cast<size_t>(std::llround(
+            static_cast<double>(cfg.tx_ramp_samples) * ratio)));
+        tx_ramp_.setRampSamples(static_cast<uint32_t>(tx_ramp_len_));
+        size_t span = filter_plan_.active ? filter_plan_.tx.length() : 0;
+        if (tx_resampler_)
+            span += static_cast<size_t>(std::ceil(
+                2.0 * tx_resampler_->groupDelayHighRate() /
+                static_cast<double>(tx_resampler_->M()))) + 1;
+        tx_span_ = span;
+        const size_t period = std::max<size_t>(1, ofdm_params.fft_size / 4);
+        const double need = std::ceil(static_cast<double>(tx_ramp_len_ + tx_span_) / ratio);
+        lead_in_periods_ = std::max<size_t>(
+            1, static_cast<size_t>(std::ceil(need / static_cast<double>(period))));
+    }
+
+    // Squelch delay line: attack plus five level-estimator time constants, so
+    // a sample that was part of the burst when the gate opened is still in
+    // the line.
+    if (cfg.enable_rx_squelch && cfg.squelch.enabled) {
+        if (!(cfg.squelch.ema_alpha > 0.f && cfg.squelch.ema_alpha <= 1.f))
+            throw std::invalid_argument(
+                "The squelch level smoothing (ema_alpha) must be above 0 and at most 1");
+        if (cfg.squelch.attack_samples == 0)
+            throw std::invalid_argument("The squelch attack must be at least one sample");
+        sq_delay_ = static_cast<size_t>(cfg.squelch.attack_samples) +
+                    5 * static_cast<size_t>(std::ceil(1.0 / static_cast<double>(cfg.squelch.ema_alpha)));
+        sq_hist_.assign(sq_delay_, 0.f);
+    }
+}
+
+size_t SoundcardModem::txLeadInSamples() const {
+    if (!cfg_.enable_tx_ramp || !cfg_.enable_tx_lead_in || cfg_.complex_loopback) return 0;
+    const size_t period = std::max<size_t>(1, ofdm_p_.fft_size / 4);
+    return static_cast<size_t>(std::llround(
+        static_cast<double>(lead_in_periods_ * period) *
+        static_cast<double>(tx_rate_) / static_cast<double>(std::max<uint32_t>(ofdm_rate_, 1))));
+}
+
+size_t SoundcardModem::txLeadOutSamples() const {
+    if (!cfg_.enable_tx_ramp || cfg_.complex_loopback) return 0;
+    return tx_span_ + tx_ramp_len_;
 }
 
 SoundcardModem::~SoundcardModem() = default;
@@ -835,12 +886,71 @@ size_t SoundcardModem::transmit(const ComplexBuf& baseband) {
         return baseband.size();
     }
 
+    // Key-up: a lead-in of short training periods goes ahead of the burst, and
+    // the ramp shapes the lead-in. The ramp then never multiplies a frame
+    // sample. The lead-in repeats one period of the burst's own short block
+    // (the second period, which a windowed first period cannot disturb), so
+    // it is the same signal, at the same level, the preamble goes on with.
+    const ComplexBuf* in = &baseband;
+    ComplexBuf joined;
+    if (cfg_.enable_tx_ramp) {
+        if (!tx_keyed_) {
+            tx_keyed_ = true;
+            const size_t P = std::max<size_t>(1, ofdm_p_.fft_size / 4);
+            bool short_block = cfg_.enable_tx_lead_in && baseband.size() >= 3 * P;
+            if (short_block) {
+                float peak = 0.f;
+                for (size_t i = P; i < 3 * P; ++i)
+                    peak = std::max(peak, std::abs(baseband[i]));
+                const float tol = 1e-4f * peak;
+                for (size_t i = P; i < 2 * P && short_block; ++i)
+                    if (std::abs(baseband[i] - baseband[i + P]) > tol) short_block = false;
+                if (peak <= 0.f) short_block = false;
+            }
+            if (short_block) {
+                joined.reserve(lead_in_periods_ * P + baseband.size());
+                for (size_t r = 0; r < lead_in_periods_; ++r)
+                    joined.insert(joined.end(), baseband.begin() + static_cast<ptrdiff_t>(P),
+                                  baseband.begin() + static_cast<ptrdiff_t>(2 * P));
+                joined.insert(joined.end(), baseband.begin(), baseband.end());
+                in = &joined;
+            } else if (cfg_.enable_tx_lead_in) {
+                ++keyups_without_lead_in_;
+            }
+        }
+        // The last symbol body, for the lead-out.
+        const size_t N = std::max<size_t>(1, ofdm_p_.fft_size);
+        if (baseband.size() >= N) {
+            tx_tail_.assign(baseband.end() - static_cast<ptrdiff_t>(N), baseband.end());
+        } else {
+            tx_tail_.insert(tx_tail_.end(), baseband.begin(), baseband.end());
+            if (tx_tail_.size() > N)
+                tx_tail_.erase(tx_tail_.begin(),
+                               tx_tail_.begin() + static_cast<ptrdiff_t>(tx_tail_.size() - N));
+        }
+    }
+
     // Resample the COMPLEX BASEBAND from the OFDM rate to the playback
-    // rate, then upconvert at the playback rate. Doing it the other way
-    // round (upconvert, then resample the real passband) leaves the NCO
-    // stepping at cfg.sample_rate while running on an OFDM-rate stream, so
-    // the emitted carrier lands at center_freq * ofdm_rate / audio_rate and
-    // the anti-alias filter is applied against the wrong Nyquist.
+    // rate, then upconvert at the playback rate (see shapeToPassband).
+    std::vector<float> passband;
+    shapeToPassband(*in, passband);
+
+    if (cfg_.enable_tx_ramp) {
+        tx_ramp_.setKey(true);
+        for (size_t i = 0; i < passband.size() && !tx_ramp_.isOn(); ++i)
+            passband[i] *= tx_ramp_.step();
+    }
+
+    return writePassband(passband);
+}
+
+void SoundcardModem::shapeToPassband(const ComplexBuf& baseband,
+                                     std::vector<float>& passband) {
+    // Doing the rate change on the real passband instead (upconvert, then
+    // resample) leaves the NCO stepping at cfg.sample_rate while running on
+    // an OFDM-rate stream, so the emitted carrier lands at
+    // center_freq * ofdm_rate / audio_rate and the anti-alias filter is
+    // applied against the wrong Nyquist.
     const ComplexBuf* src = &baseband;
     if (tx_resampler_) {
         const size_t L = tx_resampler_->L();
@@ -851,55 +961,59 @@ size_t SoundcardModem::transmit(const ComplexBuf& baseband) {
         resample_scratch_.resize(n);
         src = &resample_scratch_;
     }
-
-    // Upconvert to real passband at the playback rate
-    std::vector<float> passband;
     upconv_.upconvert(*src, passband);
+}
 
-    // TX power ramp: shapes the on/off transitions to reduce splatter.
-    // Keyed on while transmit() is being called; the leading edge ramps
-    // 0→1 over the first tx_ramp_samples. To also ramp DOWN cleanly at
-    // key-off (endTransmission), we run a one-buffer-tail delay line: the
-    // last tx_ramp_samples of each buffer are held back so there are always
-    // real samples available to fade to zero. This avoids both the hard
-    // full-amplitude cut (broadband splatter) and any sample duplication.
-    if (cfg_.enable_tx_ramp) {
-        tx_ramp_.setKey(true);
-        size_t hold = std::min<size_t>(cfg_.tx_ramp_samples, passband.size());
-        std::vector<float> out;
-        out.reserve(tx_hold_.size() + passband.size() - hold);
-        out.insert(out.end(), tx_hold_.begin(), tx_hold_.end());
-        out.insert(out.end(), passband.begin(),
-                   passband.end() - static_cast<ptrdiff_t>(hold));
-        tx_hold_.assign(passband.end() - static_cast<ptrdiff_t>(hold),
-                        passband.end());
-        tx_ramp_.apply(out.data(), out.size());
-        passband.swap(out);
-    }
-
+size_t SoundcardModem::writePassband(const std::vector<float>& passband) {
     if (cfg_.loopback) {
         const size_t w = loopback_ring_.write(passband.data(), passband.size());
         passband_unnoised_ += w;
         return w;
-    } else {
-        return tx_ring_.write(passband.data(), passband.size());
     }
+    return tx_ring_.write(passband.data(), passband.size());
 }
 
 void SoundcardModem::endTransmission() {
-    if (!cfg_.enable_tx_ramp) return;
-    tx_ramp_.setKey(false);
-    if (!tx_hold_.empty()) {
-        // Fade the held tail from the current envelope (≈1) down to 0.
-        std::vector<float> fade = tx_hold_;
-        tx_ramp_.apply(fade.data(), fade.size());
-        if (cfg_.loopback)
-            passband_unnoised_ += loopback_ring_.write(fade.data(), fade.size());
-        else
-            tx_ring_.write(fade.data(), fade.size());
-        tx_hold_.clear();
+    if (!cfg_.enable_tx_ramp || cfg_.complex_loopback || !tx_keyed_) return;
+
+    // Lead-out: the converter span (the last frame samples still inside the
+    // filters come out here, unramped), then the ramp down. The signal that
+    // carries them is the cyclic continuation of the last symbol body, so
+    // the filters see no step at the end of the last frame.
+    const size_t need = tx_span_ + tx_ramp_len_;
+    std::vector<float> tail;
+    if (tx_tail_.empty()) {
+        tail.assign(need, 0.f);
+    } else {
+        const double ratio = static_cast<double>(tx_rate_) /
+                             static_cast<double>(std::max<uint32_t>(ofdm_rate_, 1));
+        const size_t m = tx_tail_.size();
+        size_t k = 0;
+        ComplexBuf cont;
+        std::vector<float> chunk;
+        for (int it = 0; it < 16 && tail.size() < need; ++it) {
+            const size_t want = static_cast<size_t>(std::ceil(
+                static_cast<double>(need - tail.size()) / ratio)) + 2;
+            cont.resize(want);
+            for (size_t i = 0; i < want; ++i) cont[i] = tx_tail_[(k + i) % m];
+            k += want;
+            shapeToPassband(cont, chunk);
+            tail.insert(tail.end(), chunk.begin(), chunk.end());
+        }
+        if (tail.size() < need)
+            throw std::logic_error("SoundcardModem::endTransmission: the lead-out came out shorter than planned");
+        tail.resize(need);
     }
-    tx_ramp_.reset(false);   // ready for the next key-up (ramps from 0)
+    tx_ramp_.setKey(false);
+    for (size_t i = tx_span_; i < need; ++i) tail[i] *= tx_ramp_.step();
+    writePassband(tail);
+
+    // The next key-up starts from silence.
+    tx_ramp_.reset(false);
+    upconv_.reset();
+    if (tx_resampler_) tx_resampler_->reset();
+    tx_tail_.clear();
+    tx_keyed_ = false;
 }
 
 size_t SoundcardModem::transmitRaw(const float* samples, size_t count) {
@@ -946,8 +1060,8 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
         if (passband.empty()) return {};
     }
 
-    // RX chain: rx_gain → DC block → [squelch detector tap] → AGC → gate
-    //           → downconvert → resample.
+    // RX chain: rx_gain -> DC block -> [squelch detector, delay line, AGC
+    //           seed and hold, gate] -> downconvert -> resample.
     // rx_gain is applied first so the AGC sees a properly-leveled input
     // and adapts; useful when the OS-level mic boost is too low.
     if (cfg_.rx_gain_db != 0.f) {
@@ -958,24 +1072,12 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
         dc_blocker_.process(passband.data(), passband.size());
     }
 
-    // The squelch measures the signal BEFORE the AGC, so its thresholds are
-    // true input dBFS. Measured after the AGC they would read the AGC's
-    // target for any input between roughly -72 and +8 dBFS, which is why
-    // the gate could open on idle noise and never close again.
-    if (cfg_.enable_rx_squelch) {
-        squelch_detect_.assign(passband.begin(), passband.end());
-    }
-
-    // Hold the gain while the gate is shut so the AGC cannot climb its
-    // 60 dB of headroom on the idle noise floor, and while the engine has
-    // locked it after acquiring a frame.
-    const bool squelch_hold = cfg_.enable_rx_squelch && !squelch_.isOpen();
-    agc_.lock(agc_locked_ || squelch_hold);
-    agc_.process(passband.data(), passband.size());
-
-    if (cfg_.enable_rx_squelch) {
-        squelch_.applyFrom(squelch_detect_.data(), passband.data(),
-                           passband.size());
+    if (sq_delay_ > 0) {
+        gateAndSeed(passband);
+    } else {
+        // No squelch: the AGC runs free until the engine locks it.
+        agc_.lock(agc_locked_);
+        agc_.process(passband.data(), passband.size());
     }
 
     // Downconvert to complex baseband at the CAPTURE rate
@@ -1002,6 +1104,73 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
     }
 
     return baseband;
+}
+
+void SoundcardModem::gateAndSeed(std::vector<float>& x) {
+    // The squelch measures the signal BEFORE the AGC, so its thresholds are
+    // true input dBFS (measured after it they would read the AGC's target for
+    // any input between roughly -72 and +8 dBFS, and the gate could open on
+    // idle noise and never close). The detector runs on the arriving
+    // samples; the samples the AGC and the gate act on are the same ones
+    // sq_delay_ later, a constant delay from the first sample on, so the
+    // samples that made the gate open have not left yet when it does.
+    const size_t n = x.size();
+    const size_t D = sq_delay_;
+    sq_gate_.assign(n, 1.f);
+    const bool was_open = squelch_.isOpen();
+    squelch_.applyFrom(x.data(), sq_gate_.data(), n);
+
+    sq_comb_.resize(D + n);
+    std::copy(sq_hist_.begin(), sq_hist_.end(), sq_comb_.begin());
+    std::copy(x.begin(), x.end(), sq_comb_.begin() + static_cast<ptrdiff_t>(D));
+    std::copy(sq_comb_.begin(), sq_comb_.begin() + static_cast<ptrdiff_t>(n), x.begin());
+    std::copy(sq_comb_.begin() + static_cast<ptrdiff_t>(n), sq_comb_.end(), sq_hist_.begin());
+
+    const size_t hold_samples = static_cast<size_t>(
+        std::llround(kBurstHoldSeconds * static_cast<double>(rx_rate_)));
+    bool prev_open = was_open;
+    size_t a = 0;
+    while (a < n) {
+        const bool open = sq_gate_[a] != 0.f;
+        size_t b = a + 1;
+        while (b < n && (sq_gate_[b] != 0.f) == open) ++b;
+
+        if (open && !prev_open && !agc_locked_) {
+            // Burst start. The gain is set outright from the power of the
+            // attack window, the samples that kept the level above the open
+            // threshold (all of them inside the burst), and applies from the
+            // delayed sample at which the burst started. The seed runs the
+            // AGC itself over a copy of the window as one block, then the
+            // block boundaries restart here. From then on the gain does not
+            // move: no step inside the long training symbols or a frame.
+            const size_t W = std::min<size_t>(cfg_.squelch.attack_samples, D);
+            const auto first = sq_comb_.begin() + static_cast<ptrdiff_t>(D + a + 1 - W);
+            sq_seed_.assign(first, first + static_cast<ptrdiff_t>(W));
+            agc_.reset();
+            agc_.setBlockSize(W);
+            agc_.lock(false);
+            agc_.process(sq_seed_.data(), W);
+            agc_.setBlockSize(agc_block_);
+            burst_hold_left_ = hold_samples;
+            ++burst_seeds_;
+        }
+        if (!open) burst_hold_left_ = 0;
+
+        size_t pos = a;
+        while (pos < b) {
+            size_t take = b - pos;
+            const bool hold = open && burst_hold_left_ > 0;
+            if (hold) take = std::min(take, burst_hold_left_);
+            agc_.lock(agc_locked_ || !open || hold);
+            agc_.process(x.data() + pos, take);
+            if (hold) burst_hold_left_ -= take;
+            if (!open) std::fill(x.begin() + static_cast<ptrdiff_t>(pos),
+                                 x.begin() + static_cast<ptrdiff_t>(pos + take), 0.f);
+            pos += take;
+        }
+        prev_open = open;
+        a = b;
+    }
 }
 
 size_t SoundcardModem::receiveRaw(float* samples, size_t max_samples) {
@@ -1102,6 +1271,7 @@ void SoundcardModem::setAgcBlockSize(size_t samples) {
         }
         if (samples == 0) samples = AGC::kDefaultBlock;
     }
+    agc_block_ = samples;
     agc_.setBlockSize(samples);
 }
 
@@ -1118,7 +1288,10 @@ void SoundcardModem::reset() {
     iq_balance_.reset();
     squelch_.reset();
     tx_ramp_.reset(/*key_state=*/false);
-    tx_hold_.clear();
+    tx_keyed_ = false;
+    tx_tail_.clear();
+    sq_hist_.assign(sq_delay_, 0.f);
+    burst_hold_left_ = 0;
     if (tx_resampler_) tx_resampler_->reset();
     if (rx_resampler_) rx_resampler_->reset();
     tx_ring_.clear();

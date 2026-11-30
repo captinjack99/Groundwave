@@ -32,6 +32,15 @@ std::string frameTooLong(const CarrierLinkConfig& cfg, size_t data_carriers) {
            "or choose a less robust most-robust mode.";
 }
 
+// Fewest short-block comb tones a carrier-offset search can run on.
+constexpr size_t kCarrierMinCombTonesForRange = 16;
+
+std::string fmtHz(double hz) {
+    char b[48];
+    std::snprintf(b, sizeof b, "%.6g Hz", hz);
+    return b;
+}
+
 }  // namespace
 
 size_t carrierPreambleSamples(const CarrierLinkConfig& cfg) {
@@ -135,6 +144,34 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         return "The frame is too short or too long for transmit mode " +
                std::to_string(cfg.tx_mode) + " (" + g.reason +
                "): lengthen the frame, use fewer PLS copies, or choose a more compact mode.";
+    if (cfg.cfo_acquisition_range_hz != 0.0) {
+        const double range = cfg.cfo_acquisition_range_hz;
+        if (!std::isfinite(range) || range < 0.0)
+            return "The carrier-offset acquisition range must be a number of Hz of 0 or more: "
+                   "set it to 0 to turn the wide search off.";
+        const double rate = static_cast<double>(cfg.ofdm.sample_rate);
+        if (!(rate > 0.0))
+            return "The carrier-offset acquisition range needs the carrier's OFDM sample rate: "
+                   "set the sample rate, or set the range to 0.";
+        size_t comb = 0;
+        try {
+            comb = shortCombTones(cfg.ofdm).size();
+        } catch (const std::exception& e) {
+            return std::string("The short training block cannot be built (") + e.what() +
+                   "): change the carrier runs, or set the acquisition range to 0.";
+        }
+        if (comb < kCarrierMinCombTonesForRange)
+            return "Acquiring a carrier offset of +/-" + fmtHz(range) + " needs at least 16 "
+                   "comb tones in the short training block and this carrier has " +
+                   std::to_string(comb) + ": widen the carrier or use a finer subcarrier "
+                   "spacing, or set the acquisition range to 0.";
+        const double reach = rate / 2.0 - 2.0 * rate / static_cast<double>(cfg.ofdm.fft_size);
+        if (range > reach)
+            return "The acquisition range of +/-" + fmtHz(range) + " is more than the offset "
+                   "estimate can tell apart at this sample rate and FFT size (shifts of "
+                   "four subcarriers repeat every half sample rate): the most it covers is +/-" +
+                   fmtHz(reach) + ". Lower the range, or raise the OFDM sample rate.";
+    }
     return {};
 }
 

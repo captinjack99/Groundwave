@@ -427,12 +427,14 @@ uint8_t linkPlsCopiesFor(uint8_t mode_index) {
     // least 2 dB below the mode's 1 % codeword-loss point, on the flat channel
     // and on the channel with 16 adjacent cells faded to |H| = 0.05. Es/N0 at
     // 1e-3, flat / faded: 1 copy -2.03 / -1.42 dB, 2 copies -5.24 / -4.81,
-    // 3 copies -6.93 / -6.69, 4 copies -8.03 / -7.95, 8 copies -11.09 / -11.05.
-    // Copies are the smallest of {1, 2, 3, 4, 8} that meets the rule. Modes
+    // 3 copies -6.93 / -6.69, 4 copies -8.03 / -7.95, 5 copies -9.15 / -9.06,
+    // 6 copies -10.02 / -9.91, 8 copies -11.09 / -11.05 (the 5 and 6 copy values at 0.25 dB steps,
+    // 20,000 trials a point, as link_pls_test does).
+    // Copies are the smallest of {1, 2, 3, 4, 6, 8} that meets the rule. Modes
     // not listed here have a 1 % point above 6.9 dB (mode 12 measured 6.93 dB;
     // the point rises with the rate and the constellation) and need one copy.
     //   mode  1 % loss dB   rule dB   copies
-    //      0       -7.47      -9.47        8   BPSK 1/2 x4
+    //      0       -7.47      -9.47        6   BPSK 1/2 x4 (5 copies: faded -9.06)
     //      1       -4.47      -6.47        3   BPSK 1/2 x2
     //      2       -4.38      -6.38        3   QPSK 1/2 x4
     //      3       -1.31      -3.31        2   QPSK 1/2 x2
@@ -446,7 +448,7 @@ uint8_t linkPlsCopiesFor(uint8_t mode_index) {
     //     51       -0.64      -2.64        2   QPSK LowRate 1/3
     if (!linkMode(mode_index)) return 0;
     switch (mode_index) {
-        case 0:  return 8;
+        case 0:  return 6;
         case 1:
         case 2:
         case 50: return 3;
