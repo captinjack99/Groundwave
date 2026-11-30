@@ -35,6 +35,18 @@ public:
      *  the standard hardcoded list when `rates` is empty. */
     void setAvailableSampleRates(const std::vector<uint32_t>& rates);
 
+    /** Tell the panel what Automatic resolves to: `rate` is the rate the
+     *  engine's rule gives for the selected devices (0 when unknown, for
+     *  example in loopback), `resample_note` the sentence naming a resampled
+     *  direction (empty when none). Rewrites the Automatic entry's text and
+     *  tooltip only. Does not change the selection or the state, does not
+     *  mark the preset modified, and emits no signal. Call it after
+     *  setAvailableSampleRates(), which resets it. */
+    void setAutomaticRate(uint32_t rate, const QString& resample_note);
+
+    /** The rate the Automatic entry currently names; 0 when none. */
+    uint32_t automaticRate() const { return auto_rate_hint_; }
+
 signals:
     /** Emitted when a config change requires the engine to rebuild DSP
      *  (ModCod, FEC, FFT, sample rate — anything that changes the
@@ -109,9 +121,12 @@ private:
     QComboBox*   cp_combo_;
     QComboBox*   fft_combo_;
     QComboBox*   sr_combo_;
-    /// Highest rate the selected devices share, as last reported to
-    /// setAvailableSampleRates(); 0 when unknown (no device, or none listed).
+    /// What the Automatic entry names, as last reported to
+    /// setAutomaticRate() (or, until then, the top of the list given to
+    /// setAvailableSampleRates()); 0 when unknown.
     uint32_t     auto_rate_hint_ = 0;
+    /// The resampled-direction sentence shown in the Automatic entry's tooltip.
+    QString      auto_rate_note_;
     QSlider*     gain_slider_;
     QLabel*      gain_label_;
 

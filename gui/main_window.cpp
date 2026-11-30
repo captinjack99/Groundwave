@@ -326,6 +326,9 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
         // or writes the split back as disabled when it refuses it. Re-read
         // so the TX panel and link budget show what is running.
         if (tx_panel_)          tx_panel_->refreshFromState();
+        // The same notice carries the engine's write of the resolved device
+        // rate (the Automatic entry names it).
+        refreshAutomaticRateLabel();
         if (link_budget_panel_) link_budget_panel_->recompute();
         refreshEvmDetailAction();
     });
@@ -525,6 +528,7 @@ void MainWindow::restoreUiPrefs() {
                 cfg.capture_device_name = (cap >= 0) ? caps[static_cast<size_t>(cap)].name
                                                      : std::string();
                 engine_.setEngineConfig(cfg);
+                refreshDeviceRates();
             } else {
                 statusBar()->showMessage(
                     "Saved audio device not found — starting in loopback",
@@ -2008,6 +2012,38 @@ void MainWindow::showAboutDialog() {
 // Hardware Audio Device Selection
 // =========================================================================
 
+void MainWindow::refreshDeviceRates() {
+    if (!tx_panel_) return;
+    if (!engine_.engineConfig().use_hw_audio) {
+        tx_panel_->setAvailableSampleRates({});
+        return;
+    }
+    tx_panel_->setAvailableSampleRates(engine_.supportedSampleRates());
+    // The shared list is empty for devices that share no rate, and the
+    // engine's rule still gives a rate then; ask the rule itself.
+    const DeviceRateChoice choice = engine_.automaticDeviceRate();
+    tx_panel_->setAutomaticRate(choice.rate,
+                                QString::fromStdString(choice.resample_notice));
+}
+
+void MainWindow::refreshAutomaticRateLabel() {
+    if (!tx_panel_ || !engine_.engineConfig().use_hw_audio) return;
+    uint32_t stored;
+    bool     automatic;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        stored    = state_.modem.sample_rate;
+        automatic = state_.device_rate_automatic;
+    }
+    // The engine writes the resolved rate to modem.sample_rate before it
+    // says so. Nothing to do while the panel already names that rate, which
+    // also keeps this from probing the devices on every notice.
+    if (!automatic || stored == tx_panel_->automaticRate()) return;
+    const DeviceRateChoice choice = engine_.automaticDeviceRate();
+    tx_panel_->setAutomaticRate(choice.rate,
+                                QString::fromStdString(choice.resample_notice));
+}
+
 void MainWindow::showDeviceDialog() {
     // Non-modal tool palette: keep the meters/spectrum visible while
     // choosing devices. Single instance while open; recreated per open so
@@ -2074,11 +2110,7 @@ void MainWindow::showDeviceDialog() {
         // Refresh the TX panel's sample-rate combo with the rates this
         // specific device pair actually supports. If HW audio is disabled
         // (loopback), revert to the standard hardcoded list.
-        if (hw_on) {
-            tx_panel_->setAvailableSampleRates(engine_.supportedSampleRates());
-        } else {
-            tx_panel_->setAvailableSampleRates({});
-        }
+        refreshDeviceRates();
 
         auto devName = [](const std::string& name) {
             return name.empty() ? QString("system default")

@@ -20,8 +20,9 @@ The front end for several carriers is in the library too: a channelizer per
 carrier, a routing layer for real and I/Q channels with pass-through, and
 level calibration against the stereo pilot. The engine runs its carriers
 through the channelizers whenever two carriers share a device or a carrier's
-OFDM rate differs from the device rate; routing and calibration are not
-wired into it yet.
+OFDM rate differs from the device rate, and routes them to device channels
+when the configuration gives channel counts. Calibration is not wired into
+it yet.
 
 ### OFDM physical layer
 
@@ -420,6 +421,24 @@ built on it. The engine and the command-line tools share both.
   first frame after a start. Keying off and on five times with the squelch
   armed at 64-QAM 3/4 loses no frame while keyed on, and a frame decodes
   within 0.4 s of each key-on.
+- **The engine routes carriers to device channels.** With the channel counts
+  set in the configuration, each carrier is sent and received on its own
+  real channel or I/Q pair, several carriers can share a playback channel,
+  and a capture channel can be passed through to a playback channel with a
+  delay. The device is then opened with exactly those channel counts and
+  whole interleaved frames, and the source and tap files are interleaved
+  the same way. Pass-through measured bit exact over 240,000 frames at a
+  delay of 480 samples. A carrier added to a passed-through composite 20 dB
+  above it decodes from the output with no failed frame and leaves the
+  pilot untouched (123 dB down in the difference). Noise on another capture
+  channel does not reach a carrier (EVM unchanged at −62.85 dB). An I/Q
+  carrier locks on its pair and decodes nothing with I and Q exchanged. A
+  sum above full scale is reported once and is not limited. The capture
+  gain acts on the carriers only: pass-through and the channel peak and
+  clip readouts see the capture before it. With the channel counts at 0
+  the device is opened as before, one mixed channel. Pass-through needs a
+  capture to pace it, so it passes nothing in software loopback without a
+  source file, and the engine says so.
 - **The loader, the saver, and the GUI refuse the carrier pairs the engine
   refuses.** They now count the receiver's carrier-offset pull-in range when
   two carriers are checked; without it they accepted pairs that the engine
@@ -436,7 +455,9 @@ built on it. The engine and the command-line tools share both.
   resampled from which rate. In Windows shared mode a device lists one
   rate, its mix format, so that is the rate the carrier's converters run
   at. An explicit rate is kept, and software loopback keeps its configured
-  rate. Two devices that list no rate at all are refused.
+  rate. Two devices that list no rate at all are refused. The TX panel's
+  Automatic entry names the rate in use and says in its tooltip which
+  device is resampled.
 - **The engine and the command-line tools are tested against each other
   through files.** The engine's passband is decoded by `gw_decode`, and a
   file from `gw_encode` is decoded by the engine, at QPSK 1/2 with FFT 256,
@@ -790,13 +811,14 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
   7.5 kHz between occupied bands; at 1/8 no pair of 5 kHz carriers fits
   below the device Nyquist frequency. A higher device rate with decimation
   narrows the gap. Two carriers have not been run through a sound card.
-- The engine does not use the routing layer or the calibration yet: it
-  still opens one mixed channel, and a carrier's level comes from the TX
-  gain.
+- The engine does not use the calibration yet: a carrier's level comes from
+  the TX gain, and nothing checks the spectrum before keying. Routes,
+  channel counts, and pass-through are set in the configuration file only.
 - The TX panel's one rate list sets a carrier's OFDM rate and the device
-  rate together, so with the automatic device rate chosen the OFDM rate
-  cannot be picked there, and the panel does not show the rate the engine
-  resolved when the two devices share none.
+  rate together. With the automatic device rate chosen the carrier keeps
+  the OFDM rate it had and the panel does not show it; picking a rate by
+  hand to change it leaves automatic. A 48 kHz carrier on a 192 kHz device
+  is still limited to 24 kHz.
 - The automatic device rate has been tried only in Windows shared mode on
   two built-in devices and a virtual cable; exclusive mode and USB
   interfaces are not probed.

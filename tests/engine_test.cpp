@@ -85,8 +85,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1822,29 +1825,13 @@ double evmDb(float percent) {
     return 20.0 * std::log10(std::max(1e-6, static_cast<double>(percent) / 100.0));
 }
 
-// validateCarriers() on the plans the engine builds from `st`: carriersProblem
-// reads the AppState without the receiver's pull-in range (the Moose range,
-// fs / (2 x symbol length), which the engine adds to each carrier), so the
-// engine can refuse a pair it accepts. This is the engine's own rule.
-std::string engineProblem(const AppState& st) {
-    auto plan = [&](size_t i, const OFDMParams& o) {
-        CarrierPlan p = carrierPlanOf(st, i);
-        if (p.ok && o.symbolLength() > 0)
-            p.cfo_acquisition_range_hz = std::max(
-                p.cfo_acquisition_range_hz,
-                static_cast<double>(o.sample_rate) / (2.0 * static_cast<double>(o.symbolLength())));
-        return p;
-    };
-    return validateCarriers({plan(0, st.ofdm), plan(1, st.carrier2.ofdm)});
-}
-
 // The first center of carrier 2, scanning up from `from_hz` in `step_hz` steps,
-// that the engine's rule accepts with carrier 1 as it stands in `st`; 0 when
+// that the engine's rule (carriersProblem) accepts with carrier 1 as it stands in `st`; 0 when
 // none is accepted below 24 kHz.
 double firstAcceptedCenter2(AppState& st, double from_hz, double step_hz) {
     for (double c = from_hz; c <= 24000.0; c += step_hz) {
         st.carrier2.center_hz = c;
-        if (engineProblem(st).empty()) return c;
+        if (carriersProblem(st).empty()) return c;
     }
     return 0.0;
 }
@@ -1979,7 +1966,7 @@ void testChannelizerNeighbor(QCoreApplication& app) {
     check(c2 > 0.0, m);
     if (c2 <= 0.0) return;
     probe.carrier2.center_hz = c2 - 10.0;
-    check(!engineProblem(probe).empty(), "10 Hz closer is refused");
+    check(!carriersProblem(probe).empty(), "10 Hz closer is refused");
     // Two conditions. Without channel noise the EVM is the filters and the
     // neighbor's leakage alone (about -55 dB, so a leakage at -62 dB already
     // reads as 1 dB; measured), and the gate is the leakage itself: the
@@ -2302,6 +2289,432 @@ void testHighDeviceRate(QCoreApplication& app) {
                "384 kHz device: refused once with the notice above, nothing transmitted");
 }
 
+// ---- Routing layer: cases 14a to 14f ---------------------------------------
+
+std::vector<float> readFloats(const std::string& path) {
+    std::vector<float> v;
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        std::vector<float> b(4096);
+        size_t n;
+        while ((n = std::fread(b.data(), sizeof(float), b.size(), f)) > 0)
+            v.insert(v.end(), b.begin(), b.begin() + static_cast<std::ptrdiff_t>(n));
+        std::fclose(f);
+    }
+    return v;
+}
+
+bool writeFloats(const std::string& path, const std::vector<float>& v) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(v.data(), sizeof(float), v.size(), f) == v.size();
+    std::fclose(f);
+    return ok;
+}
+
+// Root mean square over the samples that are not exactly zero (the idle time
+// of a tap file is exact silence).
+double rmsNonZero(const std::vector<float>& x) {
+    double s = 0.0;
+    size_t n = 0;
+    for (float v : x)
+        if (v != 0.f) { s += static_cast<double>(v) * v; ++n; }
+    return n ? std::sqrt(s / static_cast<double>(n)) : 0.0;
+}
+
+// Power of the Hann-windowed DFT bin at `f_hz` over x[from, from + n).
+double binPower(const std::vector<float>& x, size_t from, size_t n, double f_hz, double fs) {
+    const double pi = 3.14159265358979323846;
+    double re = 0.0, im = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double w = 0.5 - 0.5 * std::cos(2.0 * pi * static_cast<double>(i) /
+                                              static_cast<double>(n - 1));
+        const double a = 2.0 * pi * f_hz * static_cast<double>(i) / fs;
+        re += w * x[from + i] * std::cos(a);
+        im -= w * x[from + i] * std::sin(a);
+    }
+    return (re * re + im * im) / (static_cast<double>(n) * static_cast<double>(n));
+}
+
+ChannelRoute realRoute(uint16_t ch) {
+    ChannelRoute r;
+    r.kind = RouteKind::Real;
+    r.ch   = ch;
+    return r;
+}
+
+ChannelRoute iqRoute(uint16_t i, uint16_t q) {
+    ChannelRoute r;
+    r.kind = RouteKind::IQ;
+    r.ch   = i;
+    r.ch_q = q;
+    return r;
+}
+
+void routingCounts(AppState& st, uint16_t cap, uint16_t pb) {
+    st.routing.capture_channels  = cap;
+    st.routing.playback_channels = pb;
+}
+
+// 14a. The PHASE3_PLAN gate: a pass-through copies a capture channel to a
+// playback channel bit for bit, carriers off.
+void testPassThroughExact(QCoreApplication& app) {
+    std::printf("\n=== 14a. Pass-through bit exact, carriers off ===\n");
+    const std::string src = outDir() + "/engine_pass_src_14a.f32";
+    const std::string tap = outDir() + "/engine_pass_tap_14a.f32";
+    std::remove(tap.c_str());
+    const size_t frames = 5 * 48000;
+    const size_t delay  = 480;
+    std::vector<float> in(frames * 2, 0.f);
+    {
+        std::mt19937 rng(14);
+        std::uniform_real_distribution<float> u(-1.f, 1.f);
+        for (size_t i = 0; i < frames; ++i) {
+            float v;
+            switch (i % 7) {
+            case 0:  v = -0.0f; break;
+            case 1:  v = std::numeric_limits<float>::denorm_min() *
+                         static_cast<float>(1 + rng() % 1000); break;
+            case 2:  v = 3.5f * u(rng); break;   // beyond full scale
+            default: v = u(rng); break;
+            }
+            in[2 * i] = v;
+        }
+    }
+    check(writeFloats(src, in), "the interleaved source file was written");
+    PassThroughStats ps;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        defaultSeamSetup(st);
+        routingCounts(st, 2, 2);
+        PassThroughEntry e;
+        e.capture_ch = 0; e.playback_ch = 0; e.delay_samples = static_cast<uint32_t>(delay);
+        st.routing.pass_through.push_back(e);
+        st.carrier1_tx_route = realRoute(1);
+        st.carrier1_rx_route = realRoute(1);
+        ec.rx_passband_source_path = src;
+        ec.tx_passband_tap_path = tap;
+    }, 6.0, {}, [&](AudioEngine& e) {
+        if (e.router()) ps = e.router()->passThroughStats(0);
+    }, false);
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    const std::vector<float> out = readFloats(tap);
+    const size_t out_frames = out.size() / 2;
+    std::printf("  source %zu frames, tap %zu frames, pass-through underrun %llu, dropped %llu, fill %zu\n",
+                frames, out_frames, static_cast<unsigned long long>(ps.underrun_samples),
+                static_cast<unsigned long long>(ps.dropped_samples), ps.fill);
+    check(out.size() % 2 == 0 && out_frames == frames,
+          "the tap holds every captured frame, two channels each (" +
+              std::to_string(out_frames) + " of " + std::to_string(frames) + ")");
+    bool exact = out_frames > delay;
+    bool lead_zero = true;
+    bool ch1_zero = true;
+    for (size_t i = 0; i < out_frames && exact; ++i) {
+        uint32_t a, b;
+        const float o = out[2 * i];
+        if (i < delay) {
+            std::memcpy(&a, &o, 4);
+            lead_zero = lead_zero && (a == 0u);
+        } else {
+            std::memcpy(&a, &o, 4);
+            std::memcpy(&b, &in[2 * (i - delay)], 4);
+            if (a != b) { exact = false; break; }
+        }
+    }
+    for (size_t i = 0; i < out_frames; ++i) {
+        uint32_t b;
+        std::memcpy(&b, &out[2 * i + 1], 4);
+        ch1_zero = ch1_zero && (b == 0u);
+    }
+    check(exact, "channel 0 of the tap equals the source delayed by 480, bit for bit, "
+                 "after the first 480");
+    check(lead_zero, "the first 480 frames of channel 0 are +0.0");
+    check(ch1_zero, "channel 1 of the tap is +0.0 throughout");
+    check(ps.underrun_samples == 0 && ps.dropped_samples == 0,
+          "no pass-through underrun and no drop");
+    check(r.end.stats.frames_tx == 0, "no frame was transmitted (carriers off)");
+    check(countNotices(r, "together reach") == 0,
+          "values beyond full scale on a pass-through are not reported as carrier clipping");
+}
+
+// 14b. A pass-through with a carrier on the same channel: the carrier is added
+// to the composite, the composite is not touched.
+void testPassThroughWithCarrier(QCoreApplication& app) {
+    std::printf("\n=== 14b. Pass-through with a carrier on the same channel ===\n");
+    const double fs = 192000.0;
+    const size_t delay = 480;
+    const size_t secs = 8;
+    const std::string lone = outDir() + "/engine_pass_lone_14b.f32";
+    const std::string comp = outDir() + "/engine_pass_comp_14b.f32";
+    const std::string tap1 = outDir() + "/engine_pass_tap_14b.f32";
+    std::remove(lone.c_str());
+    std::remove(tap1.c_str());
+    auto carrier = [](AppState& st) {
+        defaultSeamSetup(st);
+        st.device_rate_automatic = false;
+        st.modem.sample_rate = 192000;
+        st.modem.center_freq = 67000.f;
+        st.modem.signal_bw   = 5000.f;
+        st.ofdm.sample_rate  = 48000;
+        st.ofdm.target_bw_hz = 5000.f;
+        st.ofdm.fft_size     = 256;
+        st.ofdm.cyclic_prefix = CyclicPrefix::CP_1_4;
+        setModcod(st, Modulation::QAM64, FECRate::Rate_3_4);
+        st.tx_gain_db = -26.f;
+    };
+    // The carrier alone, to know its level.
+    (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        carrier(st);
+        ec.tx_passband_tap_path = lone;
+    }, 4.0, {});
+    const double carrier_rms = rmsNonZero(readFloats(lone));
+    check(carrier_rms > 0.0, "the lone carrier made a passband (rms " +
+                                 std::to_string(carrier_rms) + ")");
+    // The composite (mono, pilot, and stereo), scaled to 20 dB above the carrier.
+    LoopbackChannelConfig lc;
+    lc.sample_rate_hz = fs;
+    lc.composite.mono_level   = 0.05;
+    lc.composite.pilot_level  = 0.05;
+    lc.composite.stereo_level = 0.05;
+    LoopbackChannel gen(lc);
+    std::vector<float> composite, block;
+    const std::vector<float> zeros(static_cast<size_t>(fs), 0.f);
+    for (size_t s = 0; s < secs; ++s) {
+        gen.process(zeros.data(), zeros.size(), block);
+        composite.insert(composite.end(), block.begin(), block.end());
+    }
+    const double comp_rms = rmsNonZero(composite);
+    const float scale = static_cast<float>(carrier_rms * 10.0 / std::max(comp_rms, 1e-12));
+    for (float& v : composite) v *= scale;
+    check(writeFloats(comp, composite), "the composite source file was written");
+    std::printf("  carrier rms %.5f, composite rms %.5f (20 dB above)\n", carrier_rms,
+                rmsNonZero(composite));
+
+    // Run 1: composite on capture 0, pass-through 0 -> 0, the carrier on 0 too.
+    const Run r1 = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        carrier(st);
+        routingCounts(st, 1, 1);
+        PassThroughEntry e;
+        e.capture_ch = 0; e.playback_ch = 0; e.delay_samples = static_cast<uint32_t>(delay);
+        st.routing.pass_through.push_back(e);
+        ec.rx_passband_source_path = comp;
+        ec.tx_passband_tap_path = tap1;
+    }, static_cast<double>(secs), {});
+    for (const auto& n : r1.notices) std::printf("    run 1 notice: %s\n", n.c_str());
+    const std::vector<float> tap = readFloats(tap1);
+    std::printf("  run 1: tap %zu samples, composite %zu, %s\n", tap.size(), composite.size(),
+                counts(r1.end.stats).c_str());
+    check(tap.size() >= composite.size() - 4 * 19200 && tap.size() <= composite.size(),
+          "the tap is as long as the source (to within the last ticks)");
+
+    // The tap minus the delayed source is the carrier alone.
+    const size_t n = std::min(tap.size(), composite.size() + delay) - delay;
+    std::vector<float> diff(n);
+    for (size_t i = 0; i < n; ++i) diff[i] = tap[i + delay] - composite[i];
+    const size_t from = static_cast<size_t>(fs);   // one second in
+    const size_t len  = std::min<size_t>(n - from, static_cast<size_t>(fs) * 4);
+    const double s_pilot = binPower(composite, from, len, 19000.0, fs);
+    const double d_pilot = binPower(diff, from, len, 19000.0, fs);
+    double d_car = 0.0;
+    for (double f : {65000.0, 66000.0, 67000.0, 68000.0, 69000.0})
+        d_car += binPower(diff, from, len, f, fs) / 5.0;
+    char m[300];
+    std::snprintf(m, sizeof(m),
+                  "pilot bin of (tap - source) is %.1f dB below the source's (at least 60); "
+                  "carrier band is %.1f dB above that pilot bin (at least 40)",
+                  10.0 * std::log10(s_pilot / std::max(d_pilot, 1e-30)),
+                  10.0 * std::log10(d_car / std::max(d_pilot, 1e-30)));
+    check(d_pilot <= s_pilot * 1e-6 && d_car >= d_pilot * 1e4, m);
+    check(countNotices(r1, "together reach") == 0, "run 1 stays below full scale");
+
+    // Run 2: the tap as the only source, rx real(0), carriers off.
+    const Run r2 = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        carrier(st);
+        routingCounts(st, 1, 1);
+        ec.rx_passband_source_path = tap1;
+    }, static_cast<double>(secs) + 1.0, {}, nullptr, false);
+    for (const auto& nn : r2.notices) std::printf("    run 2 notice: %s\n", nn.c_str());
+    std::printf("  run 2: %s, EVM %.1f dB\n", counts(r2.end.stats).c_str(),
+                evmDb(r2.end.stats.evm_percent));
+    check(r2.end.stats.sync_state >= SyncState::Locked && r2.end.stats.frames_bad == 0 &&
+              r2.end.stats.frames_ok >= 40,
+          "run 2 locks on the carrier under a composite 20 dB above it: no bad frame, "
+          "at least 40 ok (" + counts(r2.end.stats) + ")");
+}
+
+// 14c. FE-04: a second capture channel with noise does not reach a carrier
+// that listens to the first.
+void testCaptureChannelsIndependent(QCoreApplication& app) {
+    std::printf("\n=== 14c. Capture channels are not averaged (FE-04) ===\n");
+    const std::string lone = outDir() + "/engine_cap_lone_14c.f32";
+    const std::string quiet = outDir() + "/engine_cap_quiet_14c.f32";
+    const std::string noisy = outDir() + "/engine_cap_noisy_14c.f32";
+    std::remove(lone.c_str());
+    (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        defaultSeamSetup(st);
+        ec.tx_passband_tap_path = lone;
+    }, 7.0, {});
+    const std::vector<float> car = readFloats(lone);
+    const double rms = rmsNonZero(car);
+    check(!car.empty() && rms > 0.0, "the carrier source was made");
+    std::vector<float> a(car.size() * 2, 0.f), b(car.size() * 2, 0.f);
+    std::mt19937 rng(144);
+    std::normal_distribution<float> g(0.f, static_cast<float>(rms));
+    for (size_t i = 0; i < car.size(); ++i) {
+        a[2 * i] = car[i];
+        b[2 * i] = car[i];
+        b[2 * i + 1] = g(rng);   // independent noise of the carrier's power
+    }
+    check(writeFloats(quiet, a) && writeFloats(noisy, b), "the two-channel sources were written");
+    auto run = [&](const std::string& path) {
+        return runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            defaultSeamSetup(st);
+            routingCounts(st, 2, 2);
+            ec.rx_passband_source_path = path;
+        }, 8.0, {}, nullptr, false);
+    };
+    const Run rq = run(quiet);
+    const Run rn = run(noisy);
+    const double eq = evmDb(rq.end.stats.evm_percent), en = evmDb(rn.end.stats.evm_percent);
+    std::printf("  channel 1 silent: %s, EVM %.2f dB\n", counts(rq.end.stats).c_str(), eq);
+    std::printf("  channel 1 noise : %s, EVM %.2f dB\n", counts(rn.end.stats).c_str(), en);
+    check(rq.end.stats.frames_ok >= 40 && rq.end.stats.frames_bad == 0,
+          "the reference run decodes (" + counts(rq.end.stats) + ")");
+    char m[200];
+    std::snprintf(m, sizeof(m), "EVM with noise on channel 1 is %.2f dB, within 0.3 dB of %.2f dB",
+                  en, eq);
+    check(std::fabs(en - eq) <= 0.3 && rn.end.stats.frames_bad == 0, m);
+}
+
+// A carrier plan on an I/Q pair: one segment, -3 to 3 kHz around the tuned 0.
+void iqPlanSetup(AppState& st) {
+    defaultSeamSetup(st);
+    st.device_rate_automatic = false;
+    st.modem.sample_rate = 48000;
+    CarrierSpec s;
+    s.segments.push_back({-3000.0, 3000.0});
+    s.subcarrier_spacing_hz = 93.75;
+    s.cp_duration_s = 0.0025;
+    s.route = CarrierRoute::IQPair;
+    const CarrierPlan p = derivePlan(st.modem.sample_rate, s);
+    check(p.ok, "the I/Q plan derives (" + p.refusal + ")");
+    gw::detail::applyPlanNumerology(st.ofdm, p.ofdm);
+    st.modem.center_freq = static_cast<float>(p.center_hz);
+    st.modem.signal_bw   = 0.f;
+    st.plan1 = s;
+    st.carrier1_tx_route = iqRoute(0, 1);
+    st.carrier1_rx_route = iqRoute(0, 1);
+    routingCounts(st, 2, 2);
+    setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+}
+
+// 14d. The I/Q route: the pair carries I and Q, and only as a pair.
+void testIqRoute(QCoreApplication& app) {
+    std::printf("\n=== 14d. I/Q route through a software loopback ===\n");
+    auto run = [&](const std::vector<int>& patch) {
+        return runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            iqPlanSetup(st);
+            ec.loopback_channel.snr_db = 30.0;
+            ec.loopback_patch = patch;
+        }, 10.0, {});
+    };
+    const Run r = run({});
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    std::printf("  identity: %s, SNR %.1f dB, EVM %.1f dB\n", counts(r.end.stats).c_str(),
+                static_cast<double>(r.end.stats.snr_db), evmDb(r.end.stats.evm_percent));
+    check(r.end.stats.sync_state >= SyncState::Locked && r.end.stats.frames_bad == 0 &&
+              r.end.stats.frames_ok >= 20,
+          "the I/Q carrier locks through I and Q: no bad frame, at least 20 ok (" +
+              counts(r.end.stats) + ")");
+    const Run sw = run({1, 0});
+    for (const auto& n : sw.notices) std::printf("    swapped notice: %s\n", n.c_str());
+    std::printf("  I and Q exchanged: %s\n", counts(sw.end.stats).c_str());
+    check(sw.end.stats.frames_tx > 0 && sw.end.stats.frames_ok == 0,
+          "with I and Q exchanged (the conjugate spectrum) nothing decodes (" +
+              counts(sw.end.stats) + ")");
+}
+
+// 14e. Two carriers on one playback channel at +12 dB: reported, not limited.
+void testFullScale(QCoreApplication& app) {
+    std::printf("\n=== 14e. Full scale: reported once, never limited (+30 dB) ===\n");
+    const std::string tap = outDir() + "/engine_full_tap_14e.f32";
+    std::remove(tap.c_str());
+    float peak_status = -200.f;
+    std::vector<Step> steps;
+    for (int i = 300; i <= 800; i += 10)
+        steps.push_back({0.01 * i, [&peak_status](AudioEngine&, AppState& st) {
+                             const Snapshot s = snapshot(st);
+                             if (!s.status.playback_peak_dbfs.empty())
+                                 peak_status = std::max(peak_status, s.status.playback_peak_dbfs[0]);
+                         }});
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        twoCarrierSetup(st);
+        routingCounts(st, 2, 2);
+        st.carrier1_tx_route = realRoute(0);
+        st.carrier2.tx_route = realRoute(0);
+        st.carrier1_rx_route = realRoute(0);
+        st.carrier2.rx_route = realRoute(0);
+        // 0 dBFS is reached at about +25 dB with this pair (measured: a peak
+        // of -13.4 dBFS at +12 dB), so +30 dB runs well above it.
+        st.tx_gain_db = 30.f;
+        ec.tx_passband_tap_path = tap;
+    }, 8.0, steps);
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    const std::vector<float> out = readFloats(tap);
+    float top = 0.f, other = 0.f;
+    for (size_t i = 0; i + 1 < out.size(); i += 2) {
+        top   = std::max(top, std::fabs(out[i]));
+        other = std::max(other, std::fabs(out[i + 1]));
+    }
+    std::printf("  tap channel 0 peak %.3f, channel 1 peak %.3f, status peak %.2f dBFS\n",
+                static_cast<double>(top), static_cast<double>(other),
+                static_cast<double>(peak_status));
+    check(countNotices(r, "together reach") == 1,
+          "exactly one 'together reach' notice (" +
+              std::to_string(countNotices(r, "together reach")) + ")");
+    check(top > 1.0f, "the tap holds values above 1.0: the engine does not limit");
+    check(other == 0.f, "playback channel 1, which nothing is routed to, is silent");
+    check(peak_status > 0.f, "the status reports a playback peak above 0 dBFS on channel 0");
+}
+
+// 14f. The device as before: channel counts 0 and 0.
+void testLegacyDevice(QCoreApplication& app) {
+    std::printf("\n=== 14f. Channel counts 0 and 0: the 9a run, through a 1 by 1 router ===\n");
+    uint16_t cap = 0, pb = 0;
+    size_t carriers = 0, passes = 99;
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+        twoCarrierSetup(st);
+        ec.loopback_channel.snr_db = 30.0;
+    }, 12.0, {}, [&](AudioEngine& e) {
+        if (!e.router()) return;
+        cap = e.router()->config().capture_channels;
+        pb  = e.router()->config().playback_channels;
+        carriers = e.router()->config().carriers.size();
+        passes = e.router()->config().pass_through.size();
+    });
+    const ModemStats& s1 = r.end.stats;
+    const CarrierReadout& c2 = r.end.status.carrier2;
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    std::printf("  carrier 1: %s; carrier 2: %s; router %u by %u, %zu carriers, %zu pass-through\n",
+                counts(s1).c_str(), counts(c2.stats).c_str(), static_cast<unsigned>(cap),
+                static_cast<unsigned>(pb), carriers, passes);
+    check(cap == 1 && pb == 1 && passes == 0, "the router was built 1 by 1 with no pass-through");
+    check(s1.sync_state >= SyncState::Locked && s1.frames_bad == 0 && s1.frames_ok >= 40,
+          "carrier 1 locked, no bad frame, at least 40 ok (" + counts(s1) + ")");
+    check(c2.running && c2.stats.sync_state >= SyncState::Locked &&
+              c2.stats.frames_bad == 0 && c2.stats.frames_ok >= 50,
+          "carrier 2 running, locked, no bad frame, at least 50 ok (" + counts(c2.stats) + ")");
+    check(r.notices.empty(), "no notice");
+}
+
+void testRouting(QCoreApplication& app) {
+    testLegacyDevice(app);
+    testPassThroughExact(app);
+    testCaptureChannelsIndependent(app);
+    testIqRoute(app);
+    testFullScale(app);
+    testPassThroughWithCarrier(app);
+}
+
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     g_argv0 = argv[0];
@@ -2363,6 +2776,11 @@ int main(int argc, char** argv) {
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
+    if (argc > 1 && std::string(argv[1]) == "routing") {
+        testRouting(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
     if (argc > 1 && std::string(argv[1]) == "packets") {
         testPacketPlanning(app);
         testPacketPlanningMulti(app);
@@ -2392,6 +2810,7 @@ int main(int argc, char** argv) {
     testChannelizerCases(app);
     testAutomaticRate(app);
     testHighDeviceRate(app);
+    testRouting(app);
     testRateCheck();
     testRealIfLoopback(app);
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);

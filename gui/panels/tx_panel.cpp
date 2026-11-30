@@ -40,6 +40,16 @@ QString automaticLabel(uint32_t resolved_hz) {
     return s;
 }
 
+// Tooltip of the Automatic entry: the rule, and the resampled direction when
+// the devices share no rate.
+QString automaticTip(const QString& resample_note) {
+    QString t = "The rate both devices list, highest first. When they share "
+                "none, the higher of the two devices' rates is used and the "
+                "audio system resamples the other device.";
+    if (!resample_note.isEmpty()) t += "\n" + resample_note;
+    return t;
+}
+
 constexpr const char* kSampleRateTip =
     "Audio sample rate (Hz). Automatic uses the highest rate the selected "
     "playback and capture devices both list; when they share none, the higher "
@@ -977,10 +987,12 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& rates) {
     // Automatic takes the higher of the two) it is unknown and the entry
     // says nothing.
     auto_rate_hint_ = 0;
+    auto_rate_note_.clear();
     for (uint32_t r : rates) auto_rate_hint_ = std::max(auto_rate_hint_, r);
     sr_combo_->blockSignals(true);
     sr_combo_->clear();
     sr_combo_->addItem(automaticLabel(auto_rate_hint_), QVariant::fromValue(0u));
+    sr_combo_->setItemData(0, automaticTip(auto_rate_note_), Qt::ToolTipRole);
     if (rates.empty()) {
         for (uint32_t r : {48000u, 96000u, 192000u, 384000u, 768000u}) {
             sr_combo_->addItem(srLabel(r),
@@ -1021,6 +1033,17 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& rates) {
                   "native rates. The engine is still configured for it — "
                   "pick a listed rate to switch.").arg(srLabel(prev))
         : QString::fromLatin1(kSampleRateTip));
+}
+
+void TxPanel::setAutomaticRate(uint32_t rate, const QString& resample_note) {
+    auto_rate_hint_ = rate;
+    auto_rate_note_ = resample_note;
+    // Entry 0 is always Automatic (data 0). Changing its text and tooltip
+    // raises no currentIndexChanged, so nothing is applied or emitted.
+    if (sr_combo_->count() > 0 && sr_combo_->itemData(0).toUInt() == 0u) {
+        sr_combo_->setItemText(0, automaticLabel(rate));
+        sr_combo_->setItemData(0, automaticTip(resample_note), Qt::ToolTipRole);
+    }
 }
 
 void TxPanel::onChannelPresetSelected(int idx) {

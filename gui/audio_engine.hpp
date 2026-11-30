@@ -52,6 +52,7 @@
 #include "../include/amc.hpp"
 #include "../include/multi_stream.hpp"
 #include "../include/iq_io.hpp"
+#include "../include/routing.hpp"
 #include "data_bridge.hpp"
 
 #include <QObject>
@@ -136,8 +137,14 @@ struct AudioEngineConfig {
     /// (the format gw_encode writes and gw_decode reads). Selects the summed
     /// route even with one carrier. A file that cannot be opened is refused
     /// with one notice and nothing is transmitted or decoded. Never set by
-    /// the GUI.
+    /// the GUI. With routing.playback_channels set the file is interleaved,
+    /// playback_channels floats per frame; with 0 it is mono.
     std::string tx_passband_tap_path;
+    /// TEST SEAM. Software loopback channel map (softwareLoopback()'s
+    /// `source`): capture channel c receives playback channel loopback_patch[c]
+    /// (-1 = zeros). Empty = identity. Used only with the routing channel
+    /// counts set. Never set by the GUI.
+    std::vector<int> loopback_patch;
     /// TEST SEAM. True: the automatic device rate is resolved as if a hardware
     /// pair were selected, from test_playback_rates and test_capture_rates (the
     /// native rates of the two directions, each possibly empty) instead of
@@ -151,7 +158,9 @@ struct AudioEngineConfig {
     /// the loopback, at the device rate on the engine's clock (simulated time
     /// under runSimulatedTicks). At the end of the file one notice is given
     /// and nothing more is received. Selects the summed route. A file that
-    /// cannot be opened is refused like the tap.
+    /// cannot be opened is refused like the tap. With routing.capture_channels
+    /// set the file is interleaved, capture_channels floats per frame; with 0
+    /// it is mono.
     std::string rx_passband_source_path;
     bool   generate_tone  = true;   ///< Generate test tone for TX (vs silence)
     float  tone_freq_hz   = 1000.f;  ///< Test tone frequency
@@ -225,6 +234,11 @@ class AudioEngine : public QObject {
 public:
     AudioEngine(AppState& state, DataBridge& bridge, QObject* parent = nullptr);
     ~AudioEngine() override;
+
+    /** The routing layer the DSP was built with (null while no carrier runs).
+     *  For tests: read it only from the engine's own thread or while the
+     *  engine is stopped. */
+    const Router* router() const { return router_.get(); }
 
     /** Start recording the decoded audio from stream `id` to a 16-bit PCM
      *  WAV file. Returns true if the file opened successfully.
@@ -436,7 +450,9 @@ private:
         std::unique_ptr<RxChannelizer> rx_chan;   ///< device-rate real passband -> baseband
         ChannelFilterPlan  filter_plan;           ///< what buildChannelizers() chose
         std::vector<float> tx_pending;            ///< passband made and not yet mixed
-        size_t             tx_pending_head = 0;   ///< first unmixed sample of tx_pending
+        ComplexBuf         tx_pending_iq;         ///< the same for an I/Q transmit route
+        size_t             tx_pending_head = 0;   ///< first unmixed sample of tx_pending (or tx_pending_iq)
+        DCBlocker          rx_dc;                 ///< modem_p_.enable_dc_blocker, real receive route
         bool               key_up_pending  = true;///< the next emitted frame starts a burst
         ComplexBuf         rx_out;                ///< RxChannelizer output of this tick
     };
@@ -456,8 +472,12 @@ private:
     enum class PassbandRoute { Modem, Summed };
     PassbandRoute route_ = PassbandRoute::Modem;
     std::unique_ptr<LoopbackChannel> sum_channel_;    ///< loopback channel model on the summed route
-    DCBlocker   sum_dc_;                              ///< modem_p_.enable_dc_blocker on the summed route
-    float       rx_gain_db_live_ = 0.f;               ///< fixed capture gain on the summed route
+    /// Fixed capture gain on the carriers' receive inputs, read live from the
+    /// state every tick (no rebuild). It lives here and not in the router's
+    /// capture_gain_db (which stays 0): the router's gain is fixed at
+    /// construction, and pass-through and the pilot tap must see the capture
+    /// before any gain.
+    float       rx_gain_db_live_ = 0.f;
     bool        sum_clip_reported_ = false;
     size_t      sum_clip_clear_samples_ = 0;   ///< samples below full scale since the notice (re-arm after one second)
     bool        carrier1_only_amc_reported_  = false;  ///< the "carrier 1 only" notices, once per run of the condition
@@ -483,13 +503,53 @@ private:
     /** Build tx_chan and rx_chan for every carrier with a link (summed
      *  route). False = refused with one notice; the caller resets every link. */
     bool buildChannelizers();
-    size_t pendingOf(const Carrier& c) const { return c.tx_pending.size() - c.tx_pending_head; }
-    /** Sum the carriers' pending passband into the device queue; `flush`
-     *  zero-pads the shorter ones (key-off tails). Returns samples written. */
+    size_t pendingOf(const Carrier& c) const {
+        const size_t made = (routes_tx_[c.index].kind == RouteKind::IQ)
+                                ? c.tx_pending_iq.size() : c.tx_pending.size();
+        return made - c.tx_pending_head;
+    }
+    /** Mix what the carriers have made into one playback block and send it:
+     *  the shortest pending (or, with `flush`, the longest, the shorter ones
+     *  zero-padded: key-off tails), or the frames captured this tick while a
+     *  pass-through runs. Returns frames written. */
     size_t mixCarriers(bool flush);
-    /** Summed route: read the loopback ring, apply the channel model, and
-     *  feed every rx_chan. */
-    void feedRxChains();
+
+    // ---- Routing layer (summed route) ----
+    std::unique_ptr<Router> router_;          ///< summed route: every carrier's routes
+    RoutingConfig      routing_cfg_;          ///< what router_ was built from
+    RoutingSettings    routing_snap_;         ///< state_.routing at syncConfig
+    uint16_t           cap_ch_ = 1, pb_ch_ = 1;
+    bool               multi_channel_ = false;///< routing.capture_channels > 0
+    bool               pass_active_   = false;///< router_ has pass-through entries
+    std::unique_ptr<RingBuffer> mc_tx_ring_, mc_rx_ring_;   ///< interleaved device rings
+    std::unique_ptr<RingBuffer> mc_loop_ring_;               ///< interleaved software loopback
+    std::vector<std::unique_ptr<LoopbackChannel>> cap_channel_models_; ///< one per capture channel
+    std::vector<float> cap_frames_, pb_frames_, loop_scratch_;
+    std::vector<float> plane_in_, plane_out_;  ///< one channel through its model
+    std::vector<ComplexSample> iq_scratch_;
+    size_t             captured_this_tick_ = 0;
+    ChannelRoute       routes_tx_[kMaxCarriers], routes_rx_[kMaxCarriers];   ///< snapshot
+    std::vector<uint64_t> cap_clip_seen_;      ///< per capture channel, clipped_samples at the last tick
+    std::vector<uint8_t>  cap_clip_reported_;
+    std::vector<size_t>   cap_clip_clean_;     ///< frames since the last clipped sample
+    /** True when a pass-through exists and the capture has a source of its
+     *  own (the device or a source file), so the playback block can follow
+     *  the capture. In software loopback the capture is the playback, and
+     *  the carriers pace themselves. */
+    bool passPaced() const {
+        return pass_active_ &&
+               (hw_audio_ != nullptr || !ecfg_.rx_passband_source_path.empty());
+    }
+    bool rx_iq(const Carrier& c) const { return routes_rx_[c.index].kind == RouteKind::IQ; }
+
+    /** routing_cfg_ from the snapshot; "" or the sentence that refuses it. */
+    std::string buildRoutingConfig();
+    /** Read this tick's capture (device ring, loopback ring, or source file),
+     *  run the channel models, router_->capture(), and feed every rx_chan. */
+    void captureTick();
+    /** One playback block of `frames`: pass-through, carriers from their
+     *  pending passband, then the device ring, loopback ring, and tap. */
+    size_t playbackTick(size_t frames);
     /** Meter, ripple, IQ record and eye block of processRX, on carrier 1's
      *  baseband. */
     void rxDiagnostics(const ComplexBuf& b);
@@ -649,6 +709,7 @@ private:
 
     // ---- DSP components (owned, created in engine thread) ----
     std::unique_ptr<SoundcardModem>   modem_;
+    std::unique_ptr<SoundcardModem>   makeModem() const;   ///< from modem_p_ and carrier 1
     std::unique_ptr<HWAudioDevice>    hw_audio_;       ///< modulated TX/RX duplex
     std::unique_ptr<HWAudioDevice>    audio_monitor_;  ///< plays decoded RX audio
     uint32_t                          monitor_channels_ = 0;

@@ -2073,7 +2073,10 @@ int main() {
 #include "panels/param_edit.hpp"
 #include "panels/tx_panel.hpp"
 
+#include "hw_audio.hpp"
+
 #include <QApplication>
+#include <QComboBox>
 #include <QElapsedTimer>
 #include <QStatusBar>
 #include <QThread>
@@ -2381,6 +2384,64 @@ void test_auto_bandwidth_is_shared() {
     }
 }
 
+// The Rate combo's Automatic entry names the rate the engine's rule gives,
+// also for devices that share no rate (an empty shared list), and a later
+// update changes only the entry's text and tooltip.
+void test_automatic_rate_entry() {
+    gw::AppState state;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.device_rate_automatic = true;
+        state.preset_modified = false;
+        state.ofdm.sample_rate = 48000;
+        state.modem.sample_rate = 48000;
+    }
+    gw::TxPanel panel(state);
+    panel.refreshFromState();
+    int rebuilt = 0;
+    QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+
+    // No shared rate: the lists of two devices that share nothing.
+    const gw::DeviceRateChoice choice =
+        gw::resolveAutomaticDeviceRate({48000}, {192000});
+    REQUIRE("auto_entry_rule_gives_192k", choice.rate == 192000u);
+    panel.setAvailableSampleRates({});
+    panel.setAutomaticRate(choice.rate, QString::fromStdString(choice.resample_notice));
+
+    QComboBox* combo = nullptr;
+    for (QComboBox* c : panel.findChildren<QComboBox*>())
+        if (c->count() > 0 && c->itemData(0).toUInt() == 0u &&
+            c->itemText(0).startsWith(QStringLiteral("Automatic")))
+            combo = c;
+    REQUIRE("auto_entry_combo_found", combo != nullptr);
+    if (!combo) return;
+    REQUIRE("auto_entry_text_names_rate",
+            combo->itemText(0) ==
+                QStringLiteral("Automatic (the devices' own rate): 192 kHz"));
+    REQUIRE("auto_entry_tooltip_names_resampled_direction",
+            combo->itemData(0, Qt::ToolTipRole).toString()
+                .contains(QString::fromStdString(choice.resample_notice)));
+    REQUIRE("auto_entry_stays_selected", combo->currentIndex() == 0);
+    REQUIRE("auto_entry_reports_rate", panel.automaticRate() == 192000u);
+
+    // A shared rate: no resampling sentence, the tooltip loses it.
+    panel.setAutomaticRate(96000, QString());
+    REQUIRE("auto_entry_text_updates",
+            combo->itemText(0) ==
+                QStringLiteral("Automatic (the devices' own rate): 96 kHz"));
+    REQUIRE("auto_entry_tooltip_without_sentence",
+            !combo->itemData(0, Qt::ToolTipRole).toString().contains(
+                QStringLiteral("resamples it")));
+
+    REQUIRE("auto_entry_still_selected", combo->currentIndex() == 0);
+    REQUIRE("auto_entry_no_rebuild", rebuilt == 0);
+    std::lock_guard<std::mutex> lock(state.mtx);
+    REQUIRE("auto_entry_not_modified", !state.preset_modified);
+    REQUIRE("auto_entry_flag_kept", state.device_rate_automatic);
+    REQUIRE("auto_entry_state_rates_untouched",
+            state.ofdm.sample_rate == 48000u && state.modem.sample_rate == 48000u);
+}
+
 // Carrier 1 from a band plan, as a version 4 file leaves it.
 void givePlan(gw::AppState& state) {
     gw::CarrierSpec s;
@@ -2585,6 +2646,7 @@ int main(int argc, char** argv) {
         test_refused_drag_leaves_state();
         test_planned_carrier_edits_refused();
         test_auto_bandwidth_is_shared();
+        test_automatic_rate_entry();
         test_unsaveable_session_is_reported();
         test_refused_copies_are_numbered();
     } catch (const std::exception& e) {

@@ -101,6 +101,14 @@ private:
      *  update the status-bar preset label. The single sink for every path
      *  that applies, saves or renames a preset. */
     void refreshPresetLabel();
+    /// Give the TX panel the device pair's shared rates and what Automatic
+    /// resolves to for it (the engine's rule, also for pairs that share no
+    /// rate). Loopback: the panel's standard list and no resolved rate.
+    void refreshDeviceRates();
+    /// The engine rewrote modem.sample_rate or the devices changed: update
+    /// the Automatic entry's text if the rule now gives another rate. Reads
+    /// and displays only; touches neither the selection nor the state.
+    void refreshAutomaticRateLabel();
     /** Apply the theme to the status-bar labels, whose colours are set with
      *  per-widget stylesheets and so are out of the application sheet's
      *  reach. The dynamic ones (sync / tick / engine) re-colour themselves

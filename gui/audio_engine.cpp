@@ -17,6 +17,7 @@
 #include "../include/polyphase.hpp"
 #include "../include/reed_solomon.hpp"
 #include "../include/snr_calculator.hpp"
+#include "../include/config_json.hpp"
 #include <QCoreApplication>
 #include <cctype>
 #include <cmath>
@@ -345,12 +346,31 @@ void AudioEngine::initDSP() {
         // The passband test seam (a tap or a source file) also takes this
         // route, with one carrier, and so does a carrier whose OFDM rate is
         // not the device rate (the modem route does not convert rates).
+        // Channel counts in the routing settings do too: the routing layer
+        // lives on the summed route.
+        multi_channel_ = routing_snap_.capture_channels > 0 &&
+                         routing_snap_.playback_channels > 0;
+        cap_ch_ = multi_channel_ ? routing_snap_.capture_channels : uint16_t{1};
+        pb_ch_  = multi_channel_ ? routing_snap_.playback_channels : uint16_t{1};
         route_ = (carriers_[1].enabled || !ecfg_.tx_passband_tap_path.empty() ||
                   !ecfg_.rx_passband_source_path.empty() ||
-                  c1().ofdm.sample_rate != modem_p_.sample_rate)
+                  c1().ofdm.sample_rate != modem_p_.sample_rate ||
+                  routing_snap_.capture_channels > 0 ||
+                  routing_snap_.playback_channels > 0)
                      ? PassbandRoute::Summed : PassbandRoute::Modem;
         closePassbandFiles();
         sum_channel_.reset();
+        cap_channel_models_.clear();
+        router_.reset();
+        routing_cfg_ = RoutingConfig{};
+        pass_active_ = false;
+        mc_tx_ring_.reset();
+        mc_rx_ring_.reset();
+        mc_loop_ring_.reset();
+        cap_clip_seen_.assign(cap_ch_, 0);
+        cap_clip_reported_.assign(cap_ch_, 0);
+        cap_clip_clean_.assign(cap_ch_, 0);
+        captured_this_tick_ = 0;
         sum_clip_reported_ = false;
         sum_clip_clear_samples_ = 0;
         if (route_ == PassbandRoute::Summed) {
@@ -372,7 +392,7 @@ void AudioEngine::initDSP() {
         // On the summed route modem_ only carries raw samples; the
         // channelizers ramp each burst.
         if (route_ == PassbandRoute::Summed) modem_p_.enable_tx_ramp = false;
-        modem_ = std::make_unique<SoundcardModem>(modem_p_, c1().ofdm);
+        modem_ = makeModem();
         if (route_ == PassbandRoute::Modem && modem_p_.loopback &&
             !modem_p_.complex_loopback)
             modem_->setLoopbackChannel(ecfg_.loopback_channel);
@@ -381,12 +401,28 @@ void AudioEngine::initDSP() {
         startHardwareAudio();
         // startHardwareAudio() may have fallen back to loopback: the channel
         // model follows what the modem finally is.
-        if (route_ == PassbandRoute::Summed && modem_p_.loopback &&
-            ecfg_.loopback_channel.active()) {
+        if (route_ == PassbandRoute::Summed && modem_p_.loopback) {
             LoopbackChannelConfig lcc = ecfg_.loopback_channel;
             if (lcc.sample_rate_hz <= 0.0)
                 lcc.sample_rate_hz = static_cast<double>(modem_p_.sample_rate);
-            sum_channel_ = std::make_unique<LoopbackChannel>(lcc);
+            if (multi_channel_) {
+                // The software loopback carries whole interleaved frames of
+                // the capture channel count; each capture channel has its own
+                // channel model, with the noise seed moved by the channel so
+                // the channels' noise is independent.
+                mc_loop_ring_ = std::make_unique<RingBuffer>(
+                    static_cast<size_t>(modem_p_.sample_rate) * 2u * cap_ch_);
+                if (ecfg_.loopback_channel.active()) {
+                    for (uint16_t ch = 0; ch < cap_ch_; ++ch) {
+                        LoopbackChannelConfig m = lcc;
+                        m.seed = lcc.seed + ch;
+                        cap_channel_models_.push_back(
+                            std::make_unique<LoopbackChannel>(m));
+                    }
+                }
+            } else if (ecfg_.loopback_channel.active()) {
+                sum_channel_ = std::make_unique<LoopbackChannel>(lcc);
+            }
         }
 
         // PAPR tone-reservation carves data-free carriers out of the
@@ -477,16 +513,37 @@ void AudioEngine::initDSP() {
                     }
                 }
                 if (route_ == PassbandRoute::Summed && c1().link) {
-                    if (!buildChannelizers()) {
+                    const std::string rp = buildRoutingConfig();
+                    if (!rp.empty()) {
+                        notify(QString::fromStdString(rp) +
+                               " Nothing is transmitted or decoded.");
+                        closePassbandFiles();
+                        for (auto& c : carriers_) {
+                            c.link.reset();
+                            c.link_ready = false;
+                        }
+                    } else if (!buildChannelizers()) {
+                        router_.reset();
+                        pass_active_ = false;
                         for (auto& c : carriers_) {
                             c.link.reset();
                             c.link_ready = false;
                         }
                     } else {
-                        sum_dc_ = DCBlocker();
-                        sum_dc_.setCutoff(modem_p_.dc_blocker_cutoff_hz,
-                                          static_cast<float>(modem_p_.sample_rate));
+                        for (Carrier& c : carriers_) {
+                            c.rx_dc = DCBlocker();
+                            c.rx_dc.setCutoff(modem_p_.dc_blocker_cutoff_hz,
+                                              static_cast<float>(modem_p_.sample_rate));
+                        }
                         rx_gain_db_live_ = modem_p_.rx_gain_db;
+                        status_.capture_peak_dbfs.assign(cap_ch_, -200.f);
+                        status_.playback_peak_dbfs.assign(pb_ch_, -200.f);
+                        if (pass_active_ && modem_p_.loopback &&
+                            ecfg_.rx_passband_source_path.empty()) {
+                            notify("A pass-through needs the capture device or a "
+                                   "source file; in software loopback it passes "
+                                   "nothing.");
+                        }
                     }
                 }
                 // Said once while the condition holds: an AMC change of
@@ -700,15 +757,31 @@ void AudioEngine::initDSP() {
             c.rx_chan.reset();
             c.filter_plan = ChannelFilterPlan{};
             c.tx_pending.clear();
+            c.tx_pending_iq.clear();
             c.tx_pending_head = 0;
             c.rx_out.clear();
             c.key_up_pending = true;
         }
+        router_.reset();
+        pass_active_ = false;
         papr_.reset();
         closePassbandFiles();
         notify(QString("DSP init failed: %1. Nothing is transmitted or decoded "
                        "until the configuration is changed.").arg(e.what()));
     }
+}
+
+// The soundcard modem the engine keeps for its rings and its loopback. On the
+// summed route it converts nothing, but it is built from a tuned center and a
+// bandwidth inside the passband; an I/Q carrier has no tuned center (its band
+// is around 0 on a channel pair), so the modem gets a stand-in.
+std::unique_ptr<SoundcardModem> AudioEngine::makeModem() const {
+    ModemConfig mc = modem_p_;
+    if (multi_channel_ && rx_iq(c1())) {
+        mc.center_freq = static_cast<float>(mc.sample_rate) / 4.f;
+        mc.signal_bw   = static_cast<float>(mc.sample_rate) / 8.f;
+    }
+    return std::make_unique<SoundcardModem>(mc, c1().ofdm);
 }
 
 void AudioEngine::startHardwareAudio() {
@@ -733,7 +806,10 @@ void AudioEngine::startHardwareAudio() {
     bool hw_ok = false;
     if (hw_audio_->init()) {
         HWAudioConfig hacfg;
-        hacfg.sample_rate     = modem_->txRate();
+        // The rate is the one resolveDeviceRate() settled (the modem was built
+        // at it); a multi-channel open takes it from the configuration.
+        hacfg.sample_rate     = multi_channel_ ? modem_p_.sample_rate
+                                               : modem_->txRate();
         hacfg.buffer_frames   = 512;
         hacfg.playback_device = ecfg_.playback_device;
         hacfg.capture_device  = ecfg_.capture_device;
@@ -744,8 +820,25 @@ void AudioEngine::startHardwareAudio() {
         hacfg.playback_name   = ecfg_.playback_device_name;
         hacfg.capture_raw_id  = ecfg_.capture_device_id;
         hacfg.capture_name    = ecfg_.capture_device_name;
-        hw_cfg_ = hacfg;
-        if (hw_audio_->start(modem_->txRing(), modem_->rxRing(), hacfg)) {
+        bool opened = false;
+        if (multi_channel_) {
+            // Whole interleaved frames, two seconds each way. The device is
+            // opened with exactly these channel counts or not at all.
+            hacfg.capture_channels  = cap_ch_;
+            hacfg.playback_channels = pb_ch_;
+            mc_tx_ring_ = std::make_unique<RingBuffer>(
+                static_cast<size_t>(hacfg.sample_rate) * 2u * pb_ch_);
+            mc_rx_ring_ = std::make_unique<RingBuffer>(
+                static_cast<size_t>(hacfg.sample_rate) * 2u * cap_ch_);
+            hw_cfg_ = hacfg;
+            opened = hw_audio_->startDuplexChannels(*mc_tx_ring_, *mc_rx_ring_, hacfg);
+            if (!opened && !hw_audio_->lastError().empty())
+                notify(QString::fromStdString(hw_audio_->lastError()));
+        } else {
+            hw_cfg_ = hacfg;
+            opened = hw_audio_->start(modem_->txRing(), modem_->rxRing(), hacfg);
+        }
+        if (opened) {
             // A device that opened but runs at another rate, or cannot carry
             // the band at the rate it runs at, is refused here and falls into
             // the same fallback as a device that would not open (the refusal
@@ -785,7 +878,7 @@ void AudioEngine::startHardwareAudio() {
         // writes vanish into a ring nobody reads and RX gets nothing.
         hw_audio_.reset();
         modem_p_.loopback = true;
-        modem_ = std::make_unique<SoundcardModem>(modem_p_, c1().ofdm);
+        modem_ = makeModem();
     } else {
         // start() zeroed the device's I/O counters before it ran.
         status_.radio_audio_state = 1;
@@ -853,13 +946,18 @@ bool AudioEngine::verifyDeviceRates() {
     const HWAudioRates r = hw_audio_->actualRates();
     const double bw = std::max(static_cast<double>(modem_p_.signal_bw),
                                static_cast<double>(c1().ofdm.occupiedBandwidthHz()));
+    // An I/Q carrier's band is around 0 on its channel pair, not at a tuned
+    // center; the rate is what the check is about, so it gets a center the
+    // band fits around.
+    const double fs_dev = static_cast<double>(modem_p_.sample_rate);
     RateCheck chk = checkDeviceRates(
-        r, static_cast<double>(modem_p_.center_freq), bw);
+        r, (multi_channel_ && rx_iq(c1())) ? fs_dev / 4.0
+                                           : static_cast<double>(modem_p_.center_freq), bw);
     // With a second carrier the band it occupies has to fit the device too;
     // the worse verdict of the two decides.
     if (carriers_[1].enabled) {
         const RateCheck chk2 = checkDeviceRates(
-            r, carriers_[1].center_hz,
+            r, (multi_channel_ && rx_iq(carriers_[1])) ? fs_dev / 4.0 : carriers_[1].center_hz,
             static_cast<double>(carriers_[1].ofdm.occupiedBandwidthHz()));
         if (chk2.verdict != RateVerdict::Ok &&
             (chk.verdict == RateVerdict::Ok ||
@@ -1084,13 +1182,10 @@ CarrierPlan AudioEngine::enginePlanOf(const Carrier& c) const {
             p.refusal = ex.what();
         }
     }
-    if (p.ok && c.ofdm.symbolLength() > 0) {
-        p.cfo_acquisition_range_hz = std::max(
-            p.cfo_acquisition_range_hz,
-            static_cast<double>(c.ofdm.sample_rate) /
-                (2.0 * static_cast<double>(c.ofdm.symbolLength())));
-    }
-    return p;
+    // The receiver's real pull-in, read from the plan's own numerology
+    // (which is the carrier's: the loader and the GUI set the carrier's
+    // numerology from its plan).
+    return withReceiverPullIn(std::move(p));
 }
 
 // The first sentence that stops two carriers from starting; "" = may start.
@@ -1271,6 +1366,12 @@ void AudioEngine::teardownDSP() {
     mic_captures_.clear();
     modem_.reset();
     sum_channel_.reset();
+    cap_channel_models_.clear();
+    router_.reset();
+    pass_active_ = false;
+    mc_tx_ring_.reset();
+    mc_rx_ring_.reset();
+    mc_loop_ring_.reset();
     closePassbandFiles();
     for (auto& c : carriers_) {
         c.link.reset();
@@ -1279,6 +1380,7 @@ void AudioEngine::teardownDSP() {
         c.rx_chan.reset();
         c.filter_plan = ChannelFilterPlan{};
         c.tx_pending.clear();
+        c.tx_pending_iq.clear();
         c.tx_pending_head = 0;
         c.rx_out.clear();
         c.key_up_pending = true;
@@ -1331,6 +1433,13 @@ void AudioEngine::syncConfig() {
                 modem_p_.sample_rate, static_cast<float>(carriers_[1].center_hz));
         }
         carrier2_stream_claim_ = state_.carrier2.stream_mask;
+        // The routing: the channel counts, the pass-through, and each
+        // carrier's routes, as the router and the converters are built from.
+        routing_snap_   = state_.routing;
+        routes_tx_[0]   = state_.carrier1_tx_route;
+        routes_rx_[0]   = state_.carrier1_rx_route;
+        routes_tx_[1]   = state_.carrier2.tx_route;
+        routes_rx_[1]   = state_.carrier2.rx_route;
         // Sync hierarchical mod config from AppState. The engine's
         // ecfg_.hier is the authoritative working copy used by initDSP;
         // AppState's `hier` is the user-facing edit point exposed to
@@ -1844,7 +1953,10 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
                 return;
             }
         }
-        if (hw_audio_->start(modem_->txRing(), modem_->rxRing(), hw_cfg_)) {
+        const bool reopened = (multi_channel_ && mc_tx_ring_ && mc_rx_ring_)
+            ? hw_audio_->startDuplexChannels(*mc_tx_ring_, *mc_rx_ring_, hw_cfg_)
+            : hw_audio_->start(modem_->txRing(), modem_->rxRing(), hw_cfg_);
+        if (reopened) {
             // start() zeroed the device's I/O counters before it ran.
             last_capture_overruns_       = 0;
             last_capture_overrun_events_ = 0;
@@ -1938,11 +2050,18 @@ void AudioEngine::processTick() {
             // stop the transmit clock so no credit accumulates while keyed off.
             if (route_ == PassbandRoute::Summed) {
                 for (Carrier& c : carriers_) {
-                    if (c.tx_chan && c.tx_chan->inBurst())
-                        c.tx_chan->keyDown(c.tx_pending);
+                    if (c.tx_chan && c.tx_chan->inBurst()) {
+                        if (routes_tx_[c.index].kind == RouteKind::IQ)
+                            c.tx_chan->keyDown(c.tx_pending_iq);
+                        else
+                            c.tx_chan->keyDown(c.tx_pending);
+                    }
                     c.key_up_pending = true;
                 }
-                mixCarriers(true);   // the fade-down tails, zero-padded to the longest
+                // The fade-down tails, zero-padded to the longest. With a
+                // pass-through the playback block is the capture's size, and
+                // the tails go out in the blocks that follow.
+                if (!passPaced()) mixCarriers(true);
             } else {
                 modem_->endTransmission();
             }
@@ -1950,6 +2069,9 @@ void AudioEngine::processTick() {
             for (Carrier& c : carriers_) c.tx_credit_samples = 0.0;
         }
         tx_streaming_ = false;
+        // With a pass-through the playback never stops, key state or not:
+        // the composite goes on, with whatever carrier tail is left added.
+        if (passPaced() && router_ && c1().link) mixCarriers(false);
         feedIdleChannel();
     }
     prev_tx_enabled_ = tx_enabled_;
@@ -2141,7 +2263,10 @@ void AudioEngine::processTX() {
         if (summed) mixCarriers(false);
         status_.tx_queue_ms = 0.f;
     } else {
-        RingBuffer& ring = modem_->txRing();
+        RingBuffer& ring = multi_channel_ ? *mc_tx_ring_ : modem_->txRing();
+        // The ring's level and room in device frames (the multi-channel
+        // ring holds interleaved frames).
+        const size_t rch = multi_channel_ ? pb_ch_ : size_t{1};
         // A playback underrun while streaming is a hole in the transmitted
         // samples: every frame boundary after it is shifted for a receiver
         // that was locked, so the next frame carries a preamble. Read before
@@ -2159,7 +2284,7 @@ void AudioEngine::processTX() {
         // Drain watchdog (see tx_drain_seen_): the only way the level can be
         // below the end of the previous tick is the device consuming.
         {
-            const size_t level = ring.available();
+            const size_t level = ring.available() / rch;
             if (!tx_drain_seen_) {
                 // Key-up restarts the stall timer but proves nothing about
                 // the device: a stall reported before un-keying stands until
@@ -2197,18 +2322,24 @@ void AudioEngine::processTX() {
                 // On the summed route the carrier's own converter holds what
                 // it has made and the mix has not taken yet.
                 const size_t pending = summed ? pendingOf(c) : 0;
-                if (ring.available() + pending >= tx_lead_samples_) break;
                 const size_t need = static_cast<size_t>(std::ceil(
                     static_cast<double>(c.link->tx().nextFrameSamples()) * ratio))
                     + modem_p_.tx_ramp_samples + 64;
-                if (ring.space() < need + pending) break;
+                if (passPaced()) {
+                    // The playback block is the capture's size: the carrier
+                    // stays ahead of it by the lead, whatever the ring holds.
+                    if (pending >= captured_this_tick_ + tx_lead_samples_) break;
+                } else {
+                    if (ring.available() / rch + pending >= tx_lead_samples_) break;
+                    if (ring.space() / rch < need + pending) break;
+                }
                 if (emitFrame(c) == 0) break;
                 ++frames;
                 tx_streaming_ = true;
             }
         }
         if (summed) mixCarriers(false);
-        tx_ring_level_ = ring.available();
+        tx_ring_level_ = ring.available() / rch;
         status_.tx_queue_ms = 1000.f * static_cast<float>(tx_ring_level_) /
                               static_cast<float>(std::max<uint32_t>(1u, modem_->txRate()));
     }
@@ -2536,7 +2667,10 @@ size_t AudioEngine::emitFrame(Carrier& c) {
             c.tx_chan->keyUp();
             c.key_up_pending = false;
         }
-        c.tx_chan->process(burst.data(), burst.size(), c.tx_pending);
+        if (routes_tx_[c.index].kind == RouteKind::IQ)
+            c.tx_chan->process(burst.data(), burst.size(), c.tx_pending_iq);
+        else
+            c.tx_chan->process(burst.data(), burst.size(), c.tx_pending);
     } else {
         const size_t wrote = modem_->transmit(burst);
         const double expect = static_cast<double>(burst.size()) *
@@ -2665,6 +2799,13 @@ void AudioEngine::feedIdleChannel() {
     if (n == 0) return;
     rx_idle_credit_ -= static_cast<double>(n);
     if (summed) {
+        if (multi_channel_) {
+            // The playback block of a pass-through already feeds the loopback.
+            if (passPaced() || !mc_loop_ring_) return;
+            const std::vector<float> silence(n * cap_ch_, 0.f);
+            (void)ringWriteWholeFrames(*mc_loop_ring_, silence.data(), n, cap_ch_);
+            return;
+        }
         const std::vector<float> silence(n, 0.f);
         modem_->transmitRaw(silence.data(), n);
         return;
@@ -2757,8 +2898,18 @@ void AudioEngine::processRX() {
     const bool summed = (route_ == PassbandRoute::Summed);
     if (!c1().link) {
         if (summed) {
-            raw_scratch_.resize(modem_->rxRate() / 10);
-            (void)modem_->receiveRaw(raw_scratch_.data(), raw_scratch_.size());
+            if (multi_channel_) {
+                // Whatever the device or the loopback holds is dropped.
+                RingBuffer* ring = hw_audio_ ? mc_rx_ring_.get() : mc_loop_ring_.get();
+                if (ring) {
+                    loop_scratch_.resize(ring->available());
+                    if (!loop_scratch_.empty())
+                        ring->read(loop_scratch_.data(), loop_scratch_.size());
+                }
+            } else {
+                raw_scratch_.resize(modem_->rxRate() / 10);
+                (void)modem_->receiveRaw(raw_scratch_.data(), raw_scratch_.size());
+            }
         } else {
             (void)modem_->receive(c1().ofdm.sample_rate / 10);
         }
@@ -2860,7 +3011,7 @@ void AudioEngine::processRX() {
             agc_history_pos_    = 0;
             agc_history_filled_ = 0;
         }
-        feedRxChains();
+        captureTick();
         for (Carrier& c : carriers_) {
             if (!c.link || !c.rx_chan) continue;
             if (c.rx_out.empty()) continue;
@@ -2966,6 +3117,7 @@ bool AudioEngine::buildChannelizers() {
         c.rx_chan.reset();
         c.filter_plan = ChannelFilterPlan{};
         c.tx_pending.clear();
+        c.tx_pending_iq.clear();
         c.tx_pending_head = 0;
         c.rx_out.clear();
         c.key_up_pending = true;
@@ -2995,7 +3147,7 @@ bool AudioEngine::buildChannelizers() {
             RxChannelizerConfig rc;
             rc.filters        = c.filter_plan;
             rc.center_hz      = c.center_hz;
-            rc.complex_input  = false;
+            rc.complex_input  = rx_iq(c);
             rc.symbol_samples = c.ofdm.symbolLength();
             rc.squelch = modem_p_.enable_rx_squelch
                 ? squelchFromLegacy(true, sq.open_threshold_db, sq.close_threshold_db,
@@ -3007,7 +3159,7 @@ bool AudioEngine::buildChannelizers() {
             TxChannelizerConfig tc;
             tc.filters              = c.filter_plan;
             tc.center_hz            = c.center_hz;
-            tc.complex_output       = false;
+            tc.complex_output       = (routes_tx_[c.index].kind == RouteKind::IQ);
             tc.short_period_samples = c.ofdm.fft_size / 4;
             tc.fft_size             = c.ofdm.fft_size;
             tc.ramp_s               = channelizer::kDefaultRampSeconds;
@@ -3029,7 +3181,7 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     r.device_rate_hz = modem_p_.sample_rate;
     r.ofdm_rate_hz   = c.ofdm.sample_rate;
     r.center_hz      = c.center_hz;
-    r.complex_input  = false;
+    r.complex_input  = rx_iq(c);
     r.pass_edge_hz   = channelPassEdgeHz(c.ofdm);
     // The same pull-in range validateCarriers() checked the pair with.
     r.acquisition_range_hz = enginePlanOf(c).cfo_acquisition_range_hz;
@@ -3065,44 +3217,167 @@ void AudioEngine::closePassbandFiles() {
     rx_src_ended_   = false;
 }
 
-size_t AudioEngine::mixCarriers(bool flush) {
-    size_t n = flush ? 0 : std::numeric_limits<size_t>::max();
-    bool any = false;
-    for (Carrier& c : carriers_) {
-        if (!c.link || !c.tx_chan) continue;
-        const size_t a = pendingOf(c);
-        n = flush ? std::max(n, a) : std::min(n, a);
-        any = true;
+// ---- Routing layer ----
+
+std::string AudioEngine::buildRoutingConfig() {
+    router_.reset();
+    pass_active_ = false;
+    routing_cfg_ = RoutingConfig{};
+    const RoutingSettings& rs = routing_snap_;
+    if ((rs.capture_channels == 0) != (rs.playback_channels == 0))
+        return "Routing: give both channel counts, or neither.";
+    auto isReal0 = [](const ChannelRoute& r) {
+        return r.kind == RouteKind::Real && r.ch == 0;
+    };
+    if (!multi_channel_) {
+        // The device is opened as one mixed channel: every route is real(0)
+        // and there is no pass-through.
+        bool plain = rs.pass_through.empty();
+        for (const Carrier& c : carriers_)
+            if (c.enabled)
+                plain = plain && isReal0(routes_tx_[c.index]) &&
+                        isReal0(routes_rx_[c.index]);
+        if (!plain)
+            return "Routing: with the capture and playback channel counts 0 "
+                   "the device is opened as one mixed channel, so every route "
+                   "must be real(0) and there is no pass-through; set the "
+                   "channel counts.";
     }
-    if (!any || n == 0) return 0;
-    mix_scratch_.assign(n, 0.f);
+    RoutingConfig cfg;
+    cfg.device_rate_hz    = modem_p_.sample_rate;
+    cfg.capture_channels  = cap_ch_;
+    cfg.playback_channels = pb_ch_;
+    for (const Carrier& c : carriers_) {
+        CarrierRouting cr;
+        cr.active = (c.link != nullptr);
+        cr.tx     = routes_tx_[c.index];
+        cr.rx     = routes_rx_[c.index];
+        cfg.carriers.push_back(cr);
+    }
+    cfg.pass_through = rs.pass_through;
+    // The fixed gain is applied by the engine on the carriers' own copies (it
+    // changes live and the pass-through must not see it), not by the router.
+    cfg.capture_gain_db = 0.f;
+    cfg.iq_dc_cutoff_hz = modem_p_.enable_dc_blocker
+                              ? static_cast<double>(modem_p_.dc_blocker_cutoff_hz)
+                              : 0.0;
+    const std::string bad = validateRouting(cfg);
+    if (!bad.empty()) return bad;
+    if (multi_channel_) {
+        // A route's kind must match its carrier's band plan (the loader's
+        // check, for a state edited without a file). With the channel counts
+        // 0 an I/Q plan with real(0) routes is the old wiring and runs as it
+        // did.
+        for (const Carrier& c : carriers_) {
+            if (!c.link) continue;
+            const bool iq_plan = c.plan.has_value() &&
+                                 c.plan->route == CarrierRoute::IQPair;
+            const struct { const char* name; const ChannelRoute* r; } dirs[2] = {
+                {"tx_route", &routes_tx_[c.index]},
+                {"rx_route", &routes_rx_[c.index]}};
+            for (const auto& d : dirs) {
+                const bool route_iq = d.r->kind == RouteKind::IQ;
+                if (iq_plan && !route_iq)
+                    return "Carrier " + std::to_string(c.index + 1) +
+                           "'s band plan is an I/Q pair but its " + d.name +
+                           " is " + formatRoute(*d.r) +
+                           "; use iq(<I>,<Q>) routes.";
+                if (!iq_plan && route_iq)
+                    return "Carrier " + std::to_string(c.index + 1) +
+                           "'s band plan is a real-IF carrier but its " +
+                           d.name + " is " + formatRoute(*d.r) +
+                           "; use real(<channel>) routes.";
+            }
+        }
+    }
+    routing_cfg_ = cfg;
+    router_       = std::make_unique<Router>(routing_cfg_);
+    pass_active_  = !cfg.pass_through.empty();
+    return "";
+}
+
+size_t AudioEngine::mixCarriers(bool flush) {
+    if (!router_) return 0;
+    size_t frames = 0;
+    if (passPaced()) {
+        // The playback block is the capture's size, so the pass-through
+        // stays in step with the device clock.
+        frames = captured_this_tick_;
+    } else {
+        size_t n = flush ? 0 : std::numeric_limits<size_t>::max();
+        bool any = false;
+        for (Carrier& c : carriers_) {
+            if (!c.link || !c.tx_chan) continue;
+            const size_t a = pendingOf(c);
+            n = flush ? std::max(n, a) : std::min(n, a);
+            any = true;
+        }
+        if (!any) return 0;
+        frames = n;
+        if (multi_channel_ && hw_audio_ && !flush) {
+            // The device ring takes whole frames; never more than it holds
+            // room for.
+            frames = std::min(frames, mc_tx_ring_->space() / pb_ch_);
+        }
+    }
+    return playbackTick(frames);
+}
+
+size_t AudioEngine::playbackTick(size_t frames) {
+    if (!router_ || frames == 0) return 0;
+    router_->beginPlayback(frames);
+    bool carrier_added = false;
     for (Carrier& c : carriers_) {
         if (!c.link || !c.tx_chan) continue;
-        const size_t got = std::min(n, pendingOf(c));
-        // A carrier that holds fewer samples than the others (a key-off tail)
-        // contributes silence for the rest.
-        const float* src = c.tx_pending.data() + c.tx_pending_head;
-        for (size_t i = 0; i < got; ++i) mix_scratch_[i] += src[i];
-        c.tx_pending_head += got;
-        if (c.tx_pending_head == c.tx_pending.size()) {
+        const size_t got = std::min(frames, pendingOf(c));
+        // A carrier that holds fewer samples than the block (a key-off tail,
+        // or one that has not made its next frame yet) contributes silence
+        // for the rest.
+        if (got > 0) {
+            carrier_added = true;
+            if (routes_tx_[c.index].kind == RouteKind::IQ)
+                router_->addIQ(c.index, c.tx_pending_iq.data() + c.tx_pending_head, got);
+            else
+                router_->addReal(c.index, c.tx_pending.data() + c.tx_pending_head, got);
+            c.tx_pending_head += got;
+        }
+        const bool iq = routes_tx_[c.index].kind == RouteKind::IQ;
+        const size_t made = iq ? c.tx_pending_iq.size() : c.tx_pending.size();
+        if (c.tx_pending_head == made) {
             c.tx_pending.clear();
+            c.tx_pending_iq.clear();
             c.tx_pending_head = 0;
         } else if (c.tx_pending_head > (size_t{1} << 20)) {
-            c.tx_pending.erase(c.tx_pending.begin(),
-                               c.tx_pending.begin() +
-                                   static_cast<std::ptrdiff_t>(c.tx_pending_head));
+            if (iq)
+                c.tx_pending_iq.erase(c.tx_pending_iq.begin(),
+                                      c.tx_pending_iq.begin() +
+                                          static_cast<std::ptrdiff_t>(c.tx_pending_head));
+            else
+                c.tx_pending.erase(c.tx_pending.begin(),
+                                   c.tx_pending.begin() +
+                                       static_cast<std::ptrdiff_t>(c.tx_pending_head));
             c.tx_pending_head = 0;
         }
     }
+    pb_frames_.resize(frames * pb_ch_);
+    router_->endPlayback(pb_frames_.data());
+
     float peak = 0.f;
-    for (float v : mix_scratch_) peak = std::max(peak, std::fabs(v));
+    for (uint16_t ch = 0; ch < pb_ch_; ++ch) {
+        const PlaybackChannelStats& ps = router_->playbackStats(ch);
+        peak = std::max(peak, ps.peak);
+        if (ch < status_.playback_peak_dbfs.size())
+            status_.playback_peak_dbfs[ch] = ps.peak_dbfs;
+    }
     const float peak_db = powerDb(peak * peak);
     live_stats_.tx_peak_dbfs = peak_db;
     live_stats_.tx_clipping  = (peak_db >= -0.1f);
     // The notice is armed again after one second of output below full scale:
     // peaks that hover around 0 dBFS must not repeat it with every chunk that
     // happens to fall just under.
-    if (peak >= 1.0f) {
+    // A pass-through that carries values beyond full scale (the station's
+    // own composite) is copied as it came and is not a carrier clipping.
+    if (router_->overFullScale() && carrier_added) {
         sum_clip_clear_samples_ = 0;
         if (!sum_clip_reported_) {
             sum_clip_reported_ = true;
@@ -3111,39 +3386,75 @@ size_t AudioEngine::mixCarriers(bool flush) {
                            "does not limit.").arg(peak_db, 0, 'f', 1));
         }
     } else if (sum_clip_reported_) {
-        sum_clip_clear_samples_ += n;
-        if (sum_clip_clear_samples_ >= modem_->txRate()) {
+        sum_clip_clear_samples_ += frames;
+        if (sum_clip_clear_samples_ >= modem_p_.sample_rate) {
             sum_clip_reported_      = false;
             sum_clip_clear_samples_ = 0;
         }
     }
-    if (tx_tap_ && std::fwrite(mix_scratch_.data(), sizeof(float), n, tx_tap_) != n) {
+    const size_t floats = frames * pb_ch_;
+    if (tx_tap_ && std::fwrite(pb_frames_.data(), sizeof(float), floats, tx_tap_) != floats) {
         notify("The passband tap file could not be written (disk full?); the "
                "file is incomplete.");
         std::fclose(tx_tap_);
         tx_tap_ = nullptr;
     }
-    const size_t wrote = modem_->transmitRaw(mix_scratch_.data(), n);
-    if (wrote < n && tx_short_writes_++ == 0) {
+    size_t wrote = 0;
+    if (multi_channel_) {
+        if (hw_audio_) {
+            wrote = ringWriteWholeFrames(*mc_tx_ring_, pb_frames_.data(), frames, pb_ch_);
+        } else if (mc_loop_ring_) {
+            // Software loopback: capture channel c hears playback channel
+            // loopback_patch[c] (identity when the patch is empty).
+            loop_scratch_.assign(frames * cap_ch_, 0.f);
+            softwareLoopback(pb_frames_.data(), pb_ch_, loop_scratch_.data(), cap_ch_,
+                             frames, ecfg_.loopback_patch);
+            wrote = ringWriteWholeFrames(*mc_loop_ring_, loop_scratch_.data(), frames, cap_ch_);
+        }
+    } else {
+        wrote = modem_->transmitRaw(pb_frames_.data(), frames);
+    }
+    if (wrote < frames && tx_short_writes_++ == 0) {
         notify(QString("The summed passband did not fit the transmit queue "
                        "(%1 of %2 samples written) - the on-air signal was cut.")
                    .arg(static_cast<qulonglong>(wrote))
-                   .arg(static_cast<qulonglong>(n)));
+                   .arg(static_cast<qulonglong>(frames)));
     }
     return wrote;
 }
 
-void AudioEngine::feedRxChains() {
+void AudioEngine::captureTick() {
+    captured_this_tick_ = 0;
+    if (!router_) return;
     // Up to 100 ms of the device's (or the loopback's) real passband per tick.
-    const size_t want = modem_->rxRate() / 10;
-    raw_scratch_.resize(want);
-    size_t n = modem_->receiveRaw(raw_scratch_.data(), want);
-    if (ecfg_.rx_passband_source_path.empty() == false) {
+    const size_t want = modem_p_.sample_rate / 10;
+    const size_t ch   = cap_ch_;
+    cap_frames_.resize(want * ch);
+    size_t frames = 0;
+    const bool from_file = !ecfg_.rx_passband_source_path.empty();
+    if (!from_file) {
+        if (multi_channel_) {
+            RingBuffer* ring = hw_audio_ ? mc_rx_ring_.get() : mc_loop_ring_.get();
+            if (ring) {
+                frames = std::min(want, ring->available() / ch);
+                if (frames > 0) ring->read(cap_frames_.data(), frames * ch);
+            }
+        } else {
+            frames = modem_->receiveRaw(cap_frames_.data(), want);
+        }
+    } else {
         // The source file replaces the device and the loopback: the loopback
-        // ring was drained above and is discarded, and the file is read at
-        // the device rate on the engine's clock (the pattern of
-        // feedIdleChannel).
-        n = 0;
+        // ring is drained and discarded, and the file is read at the device
+        // rate on the engine's clock (the pattern of feedIdleChannel).
+        if (multi_channel_) {
+            if (mc_loop_ring_) {
+                const size_t drop = mc_loop_ring_->available();
+                loop_scratch_.resize(drop);
+                if (drop > 0) mc_loop_ring_->read(loop_scratch_.data(), drop);
+            }
+        } else {
+            (void)modem_->receiveRaw(cap_frames_.data(), want);
+        }
         if (!rx_src_) return;   // ended, or never opened (refused at start)
         const auto t = engineNow();
         if (!rx_src_started_) {
@@ -3160,40 +3471,98 @@ void AudioEngine::feedRxChains() {
         const size_t ask = static_cast<size_t>(rx_src_credit_);
         if (ask == 0) return;
         rx_src_credit_ -= static_cast<double>(ask);
-        raw_scratch_.resize(ask);
-        n = std::fread(raw_scratch_.data(), sizeof(float), ask, rx_src_);
-        if (n < ask) {
+        cap_frames_.resize(ask * ch);
+        const size_t got = std::fread(cap_frames_.data(), sizeof(float), ask * ch, rx_src_);
+        frames = got / ch;
+        if (got < ask * ch) {
             std::fclose(rx_src_);
             rx_src_ = nullptr;
             rx_src_ended_ = true;
             notify("The passband source file ended; nothing more is received.");
         }
     }
-    if (n == 0) return;
-    const float* p = raw_scratch_.data();
-    size_t cnt = n;
-    if (sum_channel_) {
-        sum_channel_->process(raw_scratch_.data(), n, chan_scratch_);
+    if (frames == 0) return;
+
+    // The channel model of the software loopback, per capture channel.
+    const float* p = cap_frames_.data();
+    if (multi_channel_ && !cap_channel_models_.empty()) {
+        std::vector<std::vector<float>> out(ch);
+        size_t n_out = std::numeric_limits<size_t>::max();
+        for (size_t k = 0; k < ch; ++k) {
+            plane_in_.resize(frames);
+            for (size_t i = 0; i < frames; ++i) plane_in_[i] = cap_frames_[i * ch + k];
+            cap_channel_models_[k]->process(plane_in_.data(), frames, out[k]);
+            n_out = std::min(n_out, out[k].size());
+        }
+        if (n_out == 0) return;
+        loop_scratch_.resize(n_out * ch);
+        for (size_t k = 0; k < ch; ++k)
+            for (size_t i = 0; i < n_out; ++i) loop_scratch_[i * ch + k] = out[k][i];
+        p = loop_scratch_.data();
+        frames = n_out;
+    } else if (!multi_channel_ && sum_channel_) {
+        sum_channel_->process(cap_frames_.data(), frames, chan_scratch_);
         p = chan_scratch_.data();
-        cnt = chan_scratch_.size();
-        if (cnt == 0) return;
+        frames = chan_scratch_.size();
+        if (frames == 0) return;
     }
-    // Fixed capture gain and the DC blocker, on a copy that the carriers'
-    // channelizers all read.
+
+    router_->capture(p, frames);
+    captured_this_tick_ = frames;
+
+    // Peaks and the input clip detector, per capture channel.
+    uint64_t clipped = 0;
+    for (uint16_t k = 0; k < cap_ch_; ++k) {
+        const CaptureChannelStats& cs = router_->captureStats(k);
+        clipped += cs.clipped_samples;
+        if (k < status_.capture_peak_dbfs.size())
+            status_.capture_peak_dbfs[k] = (cs.peak > 0.f)
+                ? 20.f * std::log10(cs.peak) : -200.f;
+        if (cs.clipped_samples != cap_clip_seen_[k]) {
+            cap_clip_seen_[k]  = cs.clipped_samples;
+            cap_clip_clean_[k] = 0;
+            if (!cap_clip_reported_[k]) {
+                cap_clip_reported_[k] = 1;
+                notify(QString("Capture channel %1 reaches full scale; lower the "
+                               "level ahead of the converter.").arg(k));
+            }
+        } else if (cap_clip_reported_[k]) {
+            cap_clip_clean_[k] += frames;
+            if (cap_clip_clean_[k] >= modem_p_.sample_rate) {
+                cap_clip_reported_[k] = 0;
+                cap_clip_clean_[k]    = 0;
+            }
+        }
+    }
+    status_.capture_clipped_samples = clipped;
+
+    // The carriers' inputs: a copy each (the fixed gain and the DC blocker
+    // are theirs; the router's views stay as captured).
     const bool gain = (rx_gain_db_live_ != 0.f);
-    if (gain || modem_p_.enable_dc_blocker) {
-        if (p != chan_scratch_.data()) {
-            chan_scratch_.assign(p, p + cnt);
-            p = chan_scratch_.data();
+    const float k = gain ? std::pow(10.f, rx_gain_db_live_ / 20.f) : 1.f;
+    for (Carrier& c : carriers_) {
+        if (!c.link || !c.rx_chan) continue;
+        if (rx_iq(c)) {
+            const ComplexSample* v = router_->rxIQ(c.index);
+            if (!v) continue;
+            iq_scratch_.assign(v, v + frames);
+            if (gain)
+                for (ComplexSample& s : iq_scratch_) s *= k;
+            c.rx_chan->process(iq_scratch_.data(), frames, c.rx_out);
+        } else {
+            const float* v = router_->rxReal(c.index);
+            if (!v) continue;
+            const float* q = v;
+            if (gain || modem_p_.enable_dc_blocker) {
+                chan_scratch_.assign(v, v + frames);
+                q = chan_scratch_.data();
+                if (gain)
+                    for (size_t i = 0; i < frames; ++i) chan_scratch_[i] *= k;
+                if (modem_p_.enable_dc_blocker) c.rx_dc.process(chan_scratch_.data(), frames);
+            }
+            c.rx_chan->process(q, frames, c.rx_out);
         }
-        if (gain) {
-            const float k = std::pow(10.f, rx_gain_db_live_ / 20.f);
-            for (size_t i = 0; i < cnt; ++i) chan_scratch_[i] *= k;
-        }
-        if (modem_p_.enable_dc_blocker) sum_dc_.process(chan_scratch_.data(), cnt);
     }
-    for (Carrier& c : carriers_)
-        if (c.link && c.rx_chan) c.rx_chan->process(p, cnt, c.rx_out);
 }
 
 void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
@@ -3296,6 +3665,8 @@ void AudioEngine::syncRxState(Carrier& c) {
         // The AGC holds its gain for as long as a frame stream is acquired:
         // it is level control, not a per-symbol normaliser.
         setAgcLock(c, now == CarrierRxState::Locked);
+        // An I/Q balance does not adapt while a frame is being received.
+        if (router_) router_->freezeIqBalance(c.index, now == CarrierRxState::Locked);
         if (now == CarrierRxState::Searching) {
             std::fprintf(stderr, "[engine] carrier %zu lock lost (%s) — re-acquiring\n",
                          c.index + 1, lockLossName(rx.lastLockLoss()));
