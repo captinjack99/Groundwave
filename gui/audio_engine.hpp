@@ -70,6 +70,7 @@
 #include <optional>
 #include <random>
 #include <cstdio>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -322,6 +323,19 @@ public:
 
     // ---- Observation (diagnostics and tests; safe from any thread) ----
 
+    /// Tests and diagnostics; atomics. keyUp() calls of a carrier's converter
+    /// since the start, its unit peak as last set (0 = none yet), and its
+    /// passband made and not yet mixed at the end of the last mix.
+    uint64_t txBurstStarts(size_t carrier) const {
+        return carrier < carriers_.size() ? carriers_[carrier].burst_starts.load(std::memory_order_relaxed) : 0;
+    }
+    double carrierUnitPeak(size_t carrier) const {
+        return carrier < carriers_.size() ? carriers_[carrier].unit_peak_now.load(std::memory_order_relaxed) : 0.0;
+    }
+    size_t txPendingSamples(size_t carrier) const {
+        return carrier < carriers_.size() ? carriers_[carrier].pending_now.load(std::memory_order_relaxed) : 0;
+    }
+
     /// One transmitted frame, as the transmitter built it.
     struct TxFrameRecord {
         uint32_t   frame_number = 0;
@@ -368,6 +382,7 @@ public:
         uint64_t drift_handovers = 0;
         uint64_t handbacks       = 0;
         uint64_t drift_retunes   = 0;   ///< the receiver's own drift retunes at periodic preambles
+        uint64_t drift_limit     = 0;   ///< locks the receiver dropped because the carrier drifted past its limit
     };
     RxHandoverInfo rxHandover(size_t carrier) const {
         RxHandoverInfo r;
@@ -379,6 +394,7 @@ public:
         r.drift_handovers = c.drift_handovers.load(std::memory_order_relaxed);
         r.handbacks       = c.handbacks.load(std::memory_order_relaxed);
         r.drift_retunes   = c.rx_drift_retunes.load(std::memory_order_relaxed);
+        r.drift_limit     = c.rx_drift_limit.load(std::memory_order_relaxed);
         return r;
     }
 
@@ -493,6 +509,20 @@ private:
     static constexpr size_t FER_SYNC_WINDOW    = 16;
     static constexpr size_t PENDING_RING       = 64;   // the link's 6-bit frame counter
 
+    /** The result of one unit-peak measurement (see startUnitPeak()). */
+    struct UnitPeakResult { double peak = 0.0; std::string why; };
+    /** Everything a unit-peak measurement reads, copied at the build so the
+     *  worker touches no engine member. */
+    struct UnitPeakInput {
+        CarrierLinkConfig   link_cfg;
+        TxChannelizerConfig chan;
+        OFDMParams          ofdm;
+        PAPRConfig          papr_cfg;
+        bool                papr = false;   ///< carrier 1 with a peak reducer
+        bool                iq   = false;
+        size_t              index = 0;
+    };
+
     /** What the engine keeps for one carrier. Carrier 1 (index 0) is
      *  AppState::ofdm, frame and modem.center_freq; carrier 2 (index 1) is
      *  AppState::carrier2. Engine thread only, except the atomics. */
@@ -517,6 +547,8 @@ private:
         bool     tx_mode_refusal_reported = false;
         double   last_frame_s = 0.0;   ///< duration of the last received frame, in this carrier's own rate
         bool     tx_frame_fail_reported   = false;
+        bool     tx_held = false;               ///< emits nothing: injection blocked, or mode or frame refused
+        bool     tx_stall_said = false;         ///< "the mix has not taken its samples" was said (loopback)
         float    level_db = 0.f;                ///< carrier level on the summed route (0 on the modem route)
         std::array<std::chrono::steady_clock::time_point, PENDING_RING> pending_tx_times{};
         std::atomic<size_t>   tx_queue_peak_bytes{0};   ///< largest CarrierTx::queuedBytes() after a frame
@@ -553,14 +585,24 @@ private:
         std::atomic<uint64_t> drift_handovers{0};       ///< drift handovers since the rebuild
         std::atomic<uint64_t> handbacks{0};             ///< returns to the center after a lock loss
         std::atomic<uint64_t> rx_drift_retunes{0};      ///< receiver stats().drift_retunes as last read
+        std::atomic<uint64_t> rx_drift_limit{0};        ///< receiver stats().drift_limit as last read
+        uint64_t           rx_sample_base = 0;    ///< converter output count when this link's receiver started
         // ---- calibration ----
         double             unit_peak = 0.0;       ///< peak at the device at unit gain (0 = not measured)
+        std::future<UnitPeakResult> peak_job;     ///< valid() while the unit peak is measured
+        std::atomic<double>   unit_peak_now{0.0}; ///< unit_peak as last set (carrierUnitPeak())
+        std::atomic<uint64_t> burst_starts{0};    ///< keyUp() calls of tx_chan since the start
+        std::atomic<size_t>   pending_now{0};     ///< pendingOf() at the end of the last mix
         bool               inj_ready = false;     ///< level_db was set from the injection reference
         bool               inj_reported = false;  ///< why it is not keyed was said
         bool               inj_gain_said = false; ///< "TX gain does not apply" was said
         std::string        inj_why;               ///< why the injection could not be applied
+        std::string        peak_why;              ///< why the unit peak could not be measured
     };
     std::array<Carrier, kMaxCarriers> carriers_;
+    /// Unit-peak jobs of carriers rebuilt while still running; dropped once
+    /// ready, never waited for on the engine thread.
+    std::vector<std::future<UnitPeakResult>> stale_peak_jobs_;
     Carrier&       c1()       { return carriers_[0]; }
     const Carrier& c1() const { return carriers_[0]; }
     /** The ModemStats a carrier's readouts go to: live_stats_ (published as
@@ -708,9 +750,29 @@ private:
     double              injection_pct_[kMaxCarriers] = {0.0, 0.0};
     std::unique_ptr<PilotDetector>   pilot_;          ///< on the pass-through's capture channel
     bool                pilot_seen_present_ = false;
+    size_t              pilot_present_frames_ = 0;    ///< capture frames the pilot has been present
     std::string         pilot_refusal_;               ///< why the detector could not be built
     InjectionReference  inj_ref_;                     ///< fs per percent; from the pilot or the tone
     bool                inj_ref_from_tone_ = false;   ///< kept across rebuilds
+    ChannelRoute        inj_ref_route_;               ///< the transmit route the reference was measured on
+    /// What the tone's reference was measured against; a change voids it.
+    struct ToneRefKey {
+        bool                 hw = false;
+        int                  pb_index = -1;
+        std::vector<uint8_t> pb_id;
+        std::string          pb_name;
+        uint32_t             rate = 0;
+        ChannelRoute         route;
+    } tone_ref_key_;
+    ToneRefKey          toneRefKeyNow(size_t carrier) const;
+    std::string         spec_setup_problem_;          ///< why the spectrum check cannot be set up
+    size_t              check_entry_ = 0;             ///< pass-through entry the pilot and the check read
+    // ---- Recovery (device and rate) ----
+    bool                rate_retry_ = false;          ///< the automatic rate resolved to 0 at the last full build
+    bool                hw_open_retry_ = false;       ///< the selected device did not open
+    int                 hw_open_tries_ = 0;
+    bool                rate_was_automatic_ = false;  ///< the last full build resolved the rate automatically
+    DeviceRateChoice    probeAutomaticRate(bool* no_device_layer = nullptr) const;   ///< the choice alone: no notice, no state
     enum class SpecState : uint8_t { Idle, Measuring, Clear, Refused };
     SpecState           spec_state_ = SpecState::Idle;
     std::unique_ptr<SpectrumCheck>   spec_check_;
@@ -730,6 +792,13 @@ private:
      *  configuration, with the peak reducer when one runs). 0 and `why`
      *  when it cannot be measured. Cached in Carrier::unit_peak. */
     double carrierPeakAtUnitGain(Carrier& c, std::string& why);
+    /** Start measuring c's unit peak on a worker (on the calling thread,
+     *  deferred, under simulated ticks); a measurement still running for the
+     *  carrier is moved to stale_peak_jobs_. The figure is applied when it is
+     *  ready (pollUnitPeaks(), or at once when deferred). */
+    void   startUnitPeak(Carrier& c);
+    void   finishUnitPeak(Carrier& c);                ///< take a ready job's result
+    void   pollUnitPeaks();                           ///< each tick: finish ready jobs, drop ready stale ones
     /** Set c.level_db from inj_ref_ and the carrier's injection; false and
      *  Carrier::inj_why when it cannot be. */
     bool   applyInjection(Carrier& c);
@@ -755,6 +824,13 @@ private:
     void   publishCalibration();
     void   toneTick();                                ///< tone with nothing else playing
     std::unique_ptr<PAPRReducer> makePaprFor(const Carrier& c, CarrierTx& tx) const;
+    /// The reducer of one carrier from its parameters alone (also run by the
+    /// unit-peak worker).
+    static std::unique_ptr<PAPRReducer> makePaprReducer(const OFDMParams& ofdm,
+                                                        const CarrierTx& tx,
+                                                        const PAPRConfig& cfg);
+    /// The unit-peak measurement: reads only its input, touches no engine member.
+    static UnitPeakResult measureUnitPeak(UnitPeakInput in);
     TxChannelizerConfig txChannelizerConfigOf(const Carrier& c) const;
 
     /** Read this tick's capture (device ring, loopback ring, or source file),
@@ -870,6 +946,9 @@ private:
     void frameLost(Carrier& c, double lost_s);
     /** Refresh SNR, CFO, clock offset and FER from the carrier receiver. */
     void updateRxMeasurements(Carrier& c);
+    /** The verdict on the open device's real rates for the carriers as built;
+     *  reads only, stops nothing. */
+    RateCheck deviceRateVerdict();
     /** Open-time check of the device's real sample rates against the band
      *  (see checkDeviceRates in hw_audio.hpp). False = refused: the device
      *  has been closed and the user told. */

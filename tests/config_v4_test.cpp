@@ -578,6 +578,52 @@ void testPlanRefusal() {
         // Overlapping I/Q bands are still refused by the overlap rule.
         setPlan2(iq, makeSpec(-8000, -2000, 93.75, 0.001, CarrierRoute::IQPair));
         check(contains(carriersProblem(iq), "overlap"), "overlapping I/Q bands are refused: " + carriersProblem(iq));
+
+        // With the receive routes in the state, two I/Q carriers on one pair of
+        // channels are refused with validateCarriers' sentence, and saving them is refused.
+        const auto iqRoute = [](uint16_t i, uint16_t q) {
+            ChannelRoute r;
+            r.kind = RouteKind::IQ;
+            r.ch = i;
+            r.ch_q = q;
+            return r;
+        };
+        setPlan2(iq, makeSpec(7000, 13000, 93.75, 0.001, CarrierRoute::IQPair));
+        iq.carrier1_rx_route = iqRoute(0, 1);
+        iq.carrier2.rx_route = iqRoute(0, 1);
+        const std::string shared = carriersProblem(iq);
+        std::printf("  I/Q carriers on one pair: [%s]\n", shared.c_str());
+        check(contains(shared, "share one I/Q pair") && contains(shared, "I/Q pair of its own"),
+              "two I/Q carriers on one channel pair are refused with the share sentence: " + shared);
+        std::string shared_err;
+        iq.routing.capture_channels = 4;   // the routes need a multichannel device to be valid
+        iq.routing.playback_channels = 4;
+        iq.carrier1_tx_route = iqRoute(0, 1);
+        iq.carrier2.tx_route = iqRoute(2, 3);
+        check(!saveSessionState(iq, kTmp, shared_err), "saving two I/Q carriers on one pair is refused");
+        checkContains(shared_err, "share one I/Q pair", "save message, shared I/Q pair");
+        std::remove(kTmp);
+        // The same two channels in the other order are the same pair.
+        iq.carrier2.rx_route = iqRoute(1, 0);
+        check(contains(carriersProblem(iq), "share one I/Q pair"),
+              "the same two channels in the other order are one pair: " + carriersProblem(iq));
+        // On different pairs the same two carriers are not refused for that reason, and
+        // bands that overlap in frequency do not interact.
+        iq.carrier2.rx_route = iqRoute(2, 3);
+        check(carriersProblem(iq).empty(), "the same two I/Q carriers on different pairs pass: " + carriersProblem(iq));
+        iq.carrier2.rx_route = iqRoute(1, 2);
+        check(carriersProblem(iq).empty(), "one channel in common is not one pair: " + carriersProblem(iq));
+        iq.carrier2.rx_route = iqRoute(2, 3);
+        setPlan2(iq, makeSpec(-8000, -2000, 93.75, 0.001, CarrierRoute::IQPair));
+        check(carriersProblem(iq).empty(),
+              "overlapping I/Q bands on different pairs pass: " + carriersProblem(iq));
+        // Real routes: nothing changes. Equal channel numbers on a real route are not a pair.
+        iq.carrier1_rx_route = ChannelRoute{};
+        iq.carrier2.rx_route = ChannelRoute{};
+        check(contains(carriersProblem(iq), "overlap"),
+              "real routes: overlapping I/Q bands are refused as before: " + carriersProblem(iq));
+        setPlan2(iq, makeSpec(7000, 13000, 93.75, 0.001, CarrierRoute::IQPair));
+        check(carriersProblem(iq).empty(), "real routes: the I/Q pair 10000 Hz apart is accepted: " + carriersProblem(iq));
     }
     // Guard-based carriers: the receiver's carrier-offset pull-in (the OFDM
     // rate over twice the symbol length) widens each band in the check, as it

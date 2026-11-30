@@ -2442,6 +2442,43 @@ void test_automatic_rate_entry() {
             state.ofdm.sample_rate == 48000u && state.modem.sample_rate == 48000u);
 }
 
+// A channel preset with Automatic on leaves the device rate automatic and the
+// device rate as it is; it still sets the OFDM rate, the center, and the band.
+// With Automatic off it writes both rates, as before.
+void test_preset_with_automatic_rate() {
+    for (const bool automatic : {true, false}) {
+        const std::string tag = automatic ? "preset_auto_on_" : "preset_auto_off_";
+        gw::AppState state;
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.device_rate_automatic = automatic;
+            state.preset_modified = false;
+            state.ofdm.sample_rate = 192000;
+            state.modem.sample_rate = 192000;
+        }
+        gw::TxPanel panel(state);
+        panel.refreshFromState();
+        QComboBox* combo = nullptr;
+        for (QComboBox* c : panel.findChildren<QComboBox*>())
+            if (c->count() == 9 && c->itemText(0) == QStringLiteral("Custom") &&
+                c->itemText(8) == QStringLiteral("Wide 24 kHz @ 12k"))
+                combo = c;
+        REQUIRE((tag + "combo_found").c_str(), combo != nullptr);
+        if (!combo) return;
+        int rebuilt = 0;
+        QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+        combo->setCurrentIndex(7);   // HF Narrowband: 48000 Hz, center 12000 Hz, 3000 Hz wide
+        REQUIRE((tag + "rebuilt").c_str(), rebuilt == 1);
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE((tag + "ofdm_rate_is_presets").c_str(), state.ofdm.sample_rate == 48000u);
+        REQUIRE((tag + "flag_unchanged").c_str(), state.device_rate_automatic == automatic);
+        REQUIRE((tag + "device_rate").c_str(),
+                state.modem.sample_rate == (automatic ? 192000u : 48000u));
+        REQUIRE_NEAR((tag + "center").c_str(), state.modem.center_freq, 12000.f, 0.5f);
+        REQUIRE_NEAR((tag + "bandwidth").c_str(), state.modem.signal_bw, 3000.f, 0.5f);
+    }
+}
+
 // Carrier 1 from a band plan, as a version 4 file leaves it.
 void givePlan(gw::AppState& state) {
     gw::CarrierSpec s;
@@ -2647,6 +2684,7 @@ int main(int argc, char** argv) {
         test_planned_carrier_edits_refused();
         test_auto_bandwidth_is_shared();
         test_automatic_rate_entry();
+        test_preset_with_automatic_rate();
         test_unsaveable_session_is_reported();
         test_refused_copies_are_numbered();
     } catch (const std::exception& e) {

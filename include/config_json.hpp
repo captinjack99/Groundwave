@@ -1612,7 +1612,20 @@ inline std::string carriersProblem(const AppState& state) {
     std::vector<CarrierPlan> plans;
     plans.push_back(carrierPlanOf(state, 0));
     if (state.carrier2.enabled) plans.push_back(carrierPlanOf(state, 1));
-    return validateCarriers(plans);
+    // The receive pair of each carrier, as validateCarriers() takes it: -1 for
+    // a real route, otherwise one non-negative key for the two channels of an
+    // I/Q route, so routes on the same two channels (in either order) are one
+    // pair.
+    const auto pairKey = [](const ChannelRoute& r) {
+        if (r.kind != RouteKind::IQ) return -1;
+        const int lo = std::min<int>(r.ch, r.ch_q);
+        const int hi = std::max<int>(r.ch, r.ch_q);
+        return lo * 65536 + hi;
+    };
+    std::vector<int> pair;
+    pair.push_back(pairKey(state.carrier1_rx_route));
+    if (state.carrier2.enabled) pair.push_back(pairKey(state.carrier2.rx_route));
+    return validateCarriers(plans, pair);
 }
 
 /** Empty when the routes, channel counts, and pass-through of `state` can run;

@@ -311,8 +311,8 @@ injection when a pilot or a calibration tone gives it a reference.
   carrier's own segment is refused: a band 10 dB up across one segment
   reads 10.6 dB over the floor. A plan that leaves fewer than 32 floor bins
   is refused as one the check cannot judge. A signal that fills a segment
-  and its guards alike still reads clear unless a reference band elsewhere
-  is given.
+  and its guards alike reads clear unless a reference band elsewhere is
+  given; the engine gives one per carrier.
 - **The wide receive filter has a floor too.** While a receiver searches
   its acquisition range its filter is wide; it must still remove 20 dB of
   a neighbor or keep-out, or the plan lengthens the filter or is refused.
@@ -465,7 +465,19 @@ built on it. The engine and the command-line tools share both.
   device each pass-through adds a fixed margin of 50 ms to its configured
   delay so that a late engine tick does not cut the signal; an underrun is
   made up so the delay stays constant, counted, and reported once. That
-  margin has not yet been run on a device.
+  margin has not yet been run on a device. A carrier edit is checked again
+  against the rates the open device runs at, without reopening it.
+- **Device recovery.** An automatic device rate that resolved to 0 is
+  looked for again every few seconds, and the audio is built when the
+  devices give a rate. A selected radio device that did not open is looked
+  for again and the audio rebuilt, up to three times; that retry has not
+  been run on a device. An OFDM rate above an automatically chosen device
+  rate is refused with a sentence that names both rates.
+- **Two I/Q carriers on one receive pair are refused at Start and at
+  load,** with the sentence that says they share the pair; the receive
+  filter request of an I/Q carrier is centered on 0. Choosing a channel
+  preset while the device rate is Automatic no longer writes the device
+  rate; the preset still sets the OFDM rate, center, and bandwidth.
 - **Carrier level by injection.** With a pass-through and the station's
   pilot injection in the configuration, the engine reads the 19 kHz pilot
   on the passed-through channel, ahead of the capture gain, and sets each
@@ -477,24 +489,58 @@ built on it. The engine and the command-line tools share both.
   reference comes from a calibration tone at the carrier's center
   (`startCalibrationTone`, `stopCalibrationTone`) and the reading the
   station's monitor gives for it (`setMonitorInjection`); the tone is
-  refused while the transmitter is keyed.
+  refused while the transmitter is keyed. The tone's reference is dropped,
+  with a notice, when the playback device, the device rate, or the route
+  it was measured on changes, and when the engine is stopped. A pilot
+  measured on the chain replaces it, and a monitor reading is refused
+  while a pilot reference exists. A carrier on another route than the one
+  the reference was measured on is held, and the notice names both routes.
+  The pilot reference is taken once the pilot has been present for a full
+  averaging window: a pilot that appeared after silence used to give a
+  reference 200 times too small. The carrier's peak is measured on a
+  worker thread when the carriers are built, so no tick waits for it (it
+  took 24 ms of one tick). Across a carrier edit or an adaptive-modulation
+  step the last figure stays as the level until the new one arrives; it
+  moved 0.10 dB across a step.
 - **The spectrum is checked before key-up.** When a pass-through runs and
   the check is on, the engine listens for 2 s at each key-on with the
   carriers silent and the pass-through still playing. A segment that is
   occupied is not keyed and one message names it; a tone 30 dB over the
   floor inside the segment is refused, and the pass-through stays bit
-  exact meanwhile.
+  exact meanwhile. The engine adds a reference band of 32 subcarrier
+  spacings beside each carrier, outside every carrier's segments and
+  guards, so a signal that fills a segment and its guards is refused too
+  (noise across both read 26.4 dB over the floor). The check and the pilot
+  read the pass-through entry that carries carrier 1's channel. A carrier
+  on another entry's channel, a band that cannot be built, or a plan with
+  no free stretch for the reference refuses keying while the check is on,
+  with one sentence.
 - **A carrier offset inside the plan's acquisition range is acquired and
   handed to the converter.** The engine now passes the plan's range to the
   receiver (it did not, so only the fine estimator's range was searched).
   At lock it retunes the carrier's converter by the offset the receiver
   found and narrows the receive filter; at a lock loss it retunes back and
   widens. On a 2.4 kHz plan at a 16 kHz OFDM rate, offsets of ±4,669 Hz
-  lock, and a 60 s run at 64-QAM 2/3 keeps one lock. The handover costs
-  the frame that follows it at 64-QAM and above, because the receiver's
-  channel estimate was made through the wide filter at the old frequency;
-  QPSK 1/2 loses none. With AFC on the filter stays wide and the engine
-  says so.
+  lock, and a 60 s run at 64-QAM 2/3 keeps one lock. The engine gives the
+  receiver the exact instant of the converter's step, and the handover
+  loses no frame: 0 failed frames after the first lock at both offsets, at
+  QPSK 1/2 and 64-QAM 2/3, and over the 60 s run (176 frames). With AFC on
+  the filter stays wide and the engine says so. A carrier that drifts at
+  5 Hz/s on that plan is followed at QPSK 1/2 (33 of 34 frames, 16 drift
+  handovers, no lock lost); 64-QAM 2/3 loses about two frames in three
+  under the same drift and 1024-QAM 8/9 decodes nothing.
+- **An adaptive-modulation step on carrier 1 rebuilds only its link.** The
+  converters, the transmit queue, and the burst stay; the receive
+  oscillator goes back to the center for the new receiver's search, and the
+  offset is handed over again after the new lock (measured back at
+  +900.005 Hz for a 900 Hz shift, one burst for the whole run, no failed
+  frame). It used to leave the converter retuned with a receiver that
+  searched around the wrong frequency. With one carrier on channel routes
+  the DSP is no longer rebuilt for the step.
+- **A held carrier no longer stops the other.** A carrier that waits for
+  its injection reference, or whose mode or frame was refused, ends its
+  burst and takes no part in the mix; the other carrier goes on
+  transmitting.
 - **Bursts.** The receive AGC's hold after a burst seed lasts three
   preamble-and-frame lengths, at least 0.5 s. Every frame the transmitter
   makes in a burst decodes, first and last included, with the squelch on

@@ -1079,7 +1079,10 @@ void TxPanel::onChannelPresetSelected(int idx) {
     const Preset& p = table[idx];
     const bool ok = applyEdit("Channel preset", [&p](AppState& s) {
         s.ofdm.sample_rate  = p.sample_rate;
-        s.modem.sample_rate = p.sample_rate;
+        // With Automatic on the device rate is the device's own and is not the
+        // preset's to set: writing it here would be undone when the rate is
+        // resolved, leaving the preset's OFDM rate above it.
+        if (!s.device_rate_automatic) s.modem.sample_rate = p.sample_rate;
         s.modem.center_freq = static_cast<float>(p.fc_hz);
         s.modem.signal_bw   = static_cast<float>(p.bw_hz);
         s.ofdm.target_bw_hz = static_cast<float>(p.bw_hz);
@@ -1087,9 +1090,10 @@ void TxPanel::onChannelPresetSelected(int idx) {
     });
     if (ok) {
         // Same reason as onSampleRateChanged: every channel preset here
-        // also changes the sample rate.
+        // also changes the sample rate (the device rate, unless Automatic
+        // kept it).
         std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.spectrum.initFreqs(static_cast<float>(p.sample_rate));
+        state_.spectrum.initFreqs(static_cast<float>(state_.modem.sample_rate));
     }
     refreshFromState();
     if (!ok) return;
