@@ -26,6 +26,7 @@ public slots:
 private:
     void buildUi();
     void refreshEngine(const EngineStatus& es);
+    void refreshCarrier2(const CarrierReadout& c2);
     QLabel* addRow(QLayout* layout, const QString& field);
 
     AppState& state_;
@@ -67,6 +68,20 @@ private:
     QLabel* eng_protect_      = nullptr;  ///< per-stream Opus protection
     QLabel* eng_notice_title_ = nullptr;
     QLabel* eng_notice_       = nullptr;  ///< last engine notice (persistent)
+
+    // Carrier 2 (EngineStatus::carrier2). The whole block is hidden unless
+    // carrier 2 is enabled, so a single-carrier panel is unchanged.
+    QWidget* c2_box_      = nullptr;
+    QLabel*  c2_state_    = nullptr;
+    QLabel*  c2_note_     = nullptr;
+    QLabel*  c2_mode_     = nullptr;
+    QLabel*  c2_streams_  = nullptr;
+    QLabel*  c2_sync_     = nullptr;
+    QLabel*  c2_snr_      = nullptr;
+    QLabel*  c2_fer_      = nullptr;
+    QLabel*  c2_frames_   = nullptr;
+    QLabel*  c2_level_    = nullptr;
+    QLabel*  c2_payload_  = nullptr;
 };
 
 } // namespace gw

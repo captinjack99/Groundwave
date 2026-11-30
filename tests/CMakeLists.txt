@@ -299,6 +299,15 @@ if(TARGET gw_gui)
     add_executable(engine_test engine_test.cpp)
     target_link_libraries(engine_test gw_gui)
     add_test(NAME engine_test COMMAND engine_test)
+    # Case 9d writes files, 9e runs the tools: the output directory and the tool paths.
+    target_compile_definitions(engine_test PRIVATE
+        GW_TEST_OUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    if(TARGET gw_encode AND TARGET gw_decode)
+        add_dependencies(engine_test gw_encode gw_decode)
+        target_compile_definitions(engine_test PRIVATE
+            GW_ENCODE_EXE="$<TARGET_FILE:gw_encode>"
+            GW_DECODE_EXE="$<TARGET_FILE:gw_decode>")
+    endif()
     if(WIN32)
         if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
             set_tests_properties(engine_test PROPERTIES ENVIRONMENT_MODIFICATION

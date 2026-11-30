@@ -65,6 +65,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -126,6 +127,20 @@ struct AudioEngineConfig {
     /// Channel model on the real passband stream (clock offset in ppm, fixed
     /// delay, noise); used only with loopback_real_if. See LoopbackChannel.
     LoopbackChannelConfig loopback_channel;
+    /// TEST SEAM. Non-empty: the real passband the engine sends to the device
+    /// is also appended to this file, headerless float32 at the device rate
+    /// (the format gw_encode writes and gw_decode reads). Selects the summed
+    /// route even with one carrier. A file that cannot be opened is refused
+    /// with one notice and nothing is transmitted or decoded. Never set by
+    /// the GUI.
+    std::string tx_passband_tap_path;
+    /// TEST SEAM. Non-empty: the receiver's real passband comes from this
+    /// file (headerless float32 at the device rate) instead of the device or
+    /// the loopback, at the device rate on the engine's clock (simulated time
+    /// under runSimulatedTicks). At the end of the file one notice is given
+    /// and nothing more is received. Selects the summed route. A file that
+    /// cannot be opened is refused like the tap.
+    std::string rx_passband_source_path;
     bool   generate_tone  = true;   ///< Generate test tone for TX (vs silence)
     float  tone_freq_hz   = 1000.f;  ///< Test tone frequency
     float  tone_amplitude = 0.5f;    ///< Test tone amplitude
@@ -402,6 +417,45 @@ private:
     /** The ModemStats a carrier's readouts go to: live_stats_ (published as
      *  AppState::stats) for carrier 1, Carrier::stats for carrier 2. */
     ModemStats& statsOf(Carrier& c) { return c.index == 0 ? live_stats_ : c.stats; }
+
+    /// Real-passband route: Modem = SoundcardModem converts carrier 1 (one
+    /// carrier: today's path); Summed = each carrier has its own converter
+    /// chains (Carrier::tx_chain / rx_chain) and the engine sums their
+    /// passbands into modem_->transmitRaw() and feeds modem_->receiveRaw() to
+    /// every rx_chain. Summed when carrier 2 is enabled or a passband test seam is set.
+    enum class PassbandRoute { Modem, Summed };
+    PassbandRoute route_ = PassbandRoute::Modem;
+    std::unique_ptr<LoopbackChannel> sum_channel_;    ///< loopback channel model on the summed route
+    bool        sum_clip_reported_ = false;
+    bool        carrier1_only_amc_reported_  = false;  ///< the "carrier 1 only" notices, once per run of the condition
+    bool        carrier1_only_papr_reported_ = false;
+    std::FILE*  tx_tap_   = nullptr;                  ///< tx_passband_tap_path, open while the DSP runs
+    std::FILE*  rx_src_   = nullptr;                  ///< rx_passband_source_path, open until its end
+    double      rx_src_credit_ = 0.0;
+    bool        rx_src_started_ = false;
+    bool        rx_src_ended_ = false;
+    std::chrono::steady_clock::time_point rx_src_last_{};
+    void closePassbandFiles();
+    std::vector<float> mix_scratch_, raw_scratch_, chan_scratch_;
+    uint32_t    carrier2_stream_claim_ = 0;           ///< AppState::carrier2.stream_mask at syncConfig
+
+    /** Check the two carriers and the stream split; "" = may start. */
+    std::string carriersStartProblem();
+    /** validateCarriers() input for one carrier from the engine's snapshot. */
+    CarrierPlan enginePlanOf(const Carrier& c) const;
+    /** Build tx_chain and rx_chain for every carrier with a link (summed
+     *  route). False = refused with one notice. */
+    bool buildChains();
+    /** Sum the carriers' pending passband into the device queue; `flush`
+     *  zero-pads the shorter ones (key-off tails). Returns samples written. */
+    size_t mixCarriers(bool flush);
+    /** Summed route: read the loopback ring, apply the channel model, and
+     *  feed every rx_chain. */
+    void feedRxChains();
+    SoundcardModem& rxModemOf(Carrier& c) { return c.rx_chain ? *c.rx_chain : *modem_; }
+    /** Meter, ripple, IQ record and eye block of processRX, on carrier 1's
+     *  baseband. */
+    void rxDiagnostics(const ComplexBuf& b);
 
     // ---- Initialization (called in engine thread) ----
     void initDSP();
@@ -776,7 +830,8 @@ private:
     /// file replaces the input.
     float agcDisplayDb() const {
         if (rx_from_file_) return std::numeric_limits<float>::quiet_NaN();
-        return modem_ ? modem_->agcGainDB() : 0.f;
+        if (!modem_) return 0.f;
+        return c1().rx_chain ? c1().rx_chain->agcGainDB() : modem_->agcGainDB();
     }
 
     // ---- IQ record / playback ----

@@ -6,6 +6,8 @@
 #include <QHBoxLayout>
 #include <QFrame>
 #include <QStringList>
+#include "../../include/link_frame.hpp"
+#include "../../include/snr_calculator.hpp"
 #include <cmath>
 
 namespace gw {
@@ -130,6 +132,38 @@ void InfoPanel::buildUi() {
     eng_notice_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     root->addWidget(eng_notice_);
 
+    // ---- Carrier 2 (hidden unless enabled) ----
+    c2_box_ = new QWidget;
+    auto* c2 = new QVBoxLayout(c2_box_);
+    c2->setContentsMargins(0, 0, 0, 0);
+    c2->setSpacing(style::dim::ITEM_SPACING);
+    {
+        auto* f = new QFrame;
+        f->setFrameShape(QFrame::HLine);
+        f->setStyleSheet("background:#1C1C28;max-height:1px;border:none;");
+        c2->addSpacing(4); c2->addWidget(f); c2->addSpacing(2);
+        auto* l = new QLabel(QString("Carrier 2").toUpper());
+        l->setObjectName("sectionTitle");
+        c2->addWidget(l);
+    }
+    c2_state_   = addRow(c2, "State");
+    c2_mode_    = addRow(c2, "Link mode");
+    c2_streams_ = addRow(c2, "Streams");
+    c2_sync_    = addRow(c2, "Sync");
+    c2_snr_     = addRow(c2, "SNR");
+    c2_fer_     = addRow(c2, "FER");
+    c2_frames_  = addRow(c2, "Frames OK/bad");
+    c2_level_   = addRow(c2, "Level");
+    c2_payload_ = addRow(c2, "Frame payload");
+    c2_note_ = new QLabel("—");
+    c2_note_->setObjectName("valueLabel");
+    c2_note_->setWordWrap(true);
+    c2_note_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    c2->addWidget(new QLabel("Restriction in force"));
+    c2->addWidget(c2_note_);
+    c2_box_->setVisible(false);
+    root->addWidget(c2_box_);
+
     root->addStretch();
 }
 
@@ -185,6 +219,7 @@ void InfoPanel::refreshLive() {
         es = state_.engine_status;
     }
     refreshEngine(es);
+    refreshCarrier2(es.carrier2);
 
     // ---- Hierarchical-layer status ----
     // Badge: 0 = disabled, 1 = stereo, 2 = mono fallback, 3 = loss. Its
@@ -228,6 +263,54 @@ void InfoPanel::refreshLive() {
         lp_frames_->setText(QString("%1 / %2")
             .arg(st.lp_frames_ok).arg(st.lp_frames_bad));
     }
+}
+
+static const char* c2SyncName(SyncState s) {
+    switch (s) {
+        case SyncState::Searching: return "Searching";
+        case SyncState::Acquiring: return "Acquiring";
+        case SyncState::Locked:    return "Locked";
+        case SyncState::Tracking:  return "Tracking";
+        case SyncState::Lost:      return "SYNC LOST";
+        default: return "—";
+    }
+}
+
+void InfoPanel::refreshCarrier2(const CarrierReadout& c2) {
+    c2_box_->setVisible(c2.enabled);
+    if (!c2.enabled) return;
+
+    c2_state_->setText(c2.running ? "Running" : "Not running (refused)");
+
+    const LinkMode* lm = linkMode(c2.tx_mode);
+    c2_mode_->setText(lm ? QString("%1  ·  rate %2")
+                               .arg(modulationName(lm->mod))
+                               .arg(fecRateName(lm->rate))
+                         : QString("—"));
+
+    QStringList sl;
+    for (int i = 0; i < 32; ++i)
+        if (c2.stream_mask & (1u << i)) sl << QString::number(i);
+    c2_streams_->setText(sl.isEmpty() ? QString("—") : sl.join(", "));
+
+    c2_sync_->setText(c2SyncName(c2.stats.sync_state));
+    c2_snr_->setText(std::isfinite(c2.stats.snr_db)
+        ? QString("%1 dB").arg(c2.stats.snr_db, 0, 'f', 1) : QString("—"));
+    if (!std::isfinite(c2.stats.ber_estimate))
+        c2_fer_->setText("—");
+    else if (c2.stats.ber_estimate < 1e-9f)
+        c2_fer_->setText("< 1e-9");
+    else
+        c2_fer_->setText(QString("%1").arg(c2.stats.ber_estimate, 0, 'e', 2));
+    c2_frames_->setText(QString("%1 / %2")
+        .arg(static_cast<qulonglong>(c2.stats.frames_ok))
+        .arg(static_cast<qulonglong>(c2.stats.frames_bad)));
+    c2_level_->setText(c2.running && std::isfinite(c2.level_db)
+        ? QString("%1 dB").arg(c2.level_db, 0, 'f', 1) : QString("—"));
+    c2_payload_->setText(c2.frame_payload_bytes > 0
+        ? QString("%1 B audio").arg(c2.frame_payload_bytes) : QString("—"));
+    c2_note_->setText(c2.note.empty()
+        ? QString("—") : QString::fromStdString(c2.note));
 }
 
 void InfoPanel::refreshEngine(const EngineStatus& es) {

@@ -556,6 +556,21 @@ struct LinkBudgetInputs {
 // Engine status (what the running DSP chain is ACTUALLY doing)
 // =========================================================================
 
+/** What the engine reports for carrier 2. Carrier 1 stays in the
+ *  EngineStatus fields and in AppState::stats, so existing readers are
+ *  unchanged. */
+struct CarrierReadout {
+    bool        enabled  = false;   ///< AppState::carrier2.enabled when the engine was built
+    bool        running  = false;   ///< its link was built: it transmits and decodes
+    std::string note;               ///< restriction in force ("" = none)
+    ModemStats  stats;              ///< carrier 2's frames, SNR, EVM, FER, sync state, offsets
+    size_t      frame_payload_bytes = 0;
+    uint8_t     tx_mode     = 0;    ///< link mode index
+    uint32_t    stream_mask = 0;    ///< streams it carries
+    float       level_db    = 0.f;  ///< level applied on the summed route
+    uint64_t    acquisitions = 0, codewords = 0, codewords_ok = 0;
+};
+
 /** State the engine reports alongside ModemStats: the choices it made or
  *  refused, so the UI can show what is on the air rather than what was
  *  requested. Written by the engine thread under AppState::mtx. */
@@ -606,6 +621,9 @@ struct EngineStatus {
     size_t tx_lpf_taps     = 0;
     size_t rx_lpf_taps     = 0;
     bool   lpf_over_budget = false;
+
+    // ---- Carrier 2 ----
+    CarrierReadout carrier2;
 
     // ---- Last user-visible engine message ----
     std::string last_notice;

@@ -298,6 +298,28 @@ built on it. The engine and the command-line tools share both.
   stream does not fit.
 - **The Info panel shows why hierarchical modulation or a requested decoder
   is not in use.**
+- **The engine runs a second carrier.** With carrier 2 enabled in the
+  configuration, each carrier has its own converter and its own streams,
+  the two real passbands are summed to the device with each carrier 6 dB
+  below the single-carrier level, and each receiver takes its carrier out
+  of the sum. A sum above full scale is reported and is not limited.
+  Adaptive modulation, VCM, peak reduction, the spectrum trace, and IQ
+  record and playback act on carrier 1; carrier 2 keeps its configured mode
+  and the engine says so once. The Info panel shows carrier 2's state, link
+  mode, streams, sync, SNR, FER, frame counts, level, and any restriction
+  in force.
+- **Two carriers start together or not at all.** Bands that overlap once
+  each carrier's acquisition range is added, a mode the air interface does
+  not have, a carrier with no stream, or one input device feeding both
+  carriers is refused with one message, and neither carrier transmits until
+  the setting is corrected.
+- **A carrier whose OFDM rate is not the rate its converter runs at is
+  refused at start** on the single-carrier route. It used to run at the
+  wrong rate.
+- **The engine and the command-line tools are tested against each other
+  through files.** The engine's passband is decoded by `gw_decode`, and a
+  file from `gw_encode` is decoded by the engine, at QPSK 1/2, FFT 256, and
+  48 kHz.
 
 - **Fixed-length frames.** A frame is a set number of OFDM symbols holding
   the PLS, as many whole codewords as fit, and filler. The receiver cuts
@@ -549,8 +571,12 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
 ### Known limitations
 
 - Not yet proven off-air on a real exciter and receiver.
-- The engine runs one carrier. The second carrier is in the configuration
-  file and not yet in the engine, and nothing in the GUI edits a band plan.
+- Nothing in the GUI edits a band plan or the second carrier yet. They are
+  set in the configuration file.
+- Two carriers are separated only by each converter's low-pass filter. They
+  are tested in loopback with a 3,125 Hz gap between occupied bands. How
+  close they can sit has not been measured, and two carriers have not been
+  run through a sound card.
 - Hierarchical modulation, ORBGRAND, and BICM-ID are not available on the new
   link layer.
 - Carrier offsets beyond ±N/(2·symbol length) subcarriers (±83 Hz at FFT 256
