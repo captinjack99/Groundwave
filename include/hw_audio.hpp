@@ -19,6 +19,7 @@
 
 #include "types.hpp"
 #include "soundcard_modem.hpp"
+#include "config_json.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -134,9 +135,15 @@ struct RateCheck {
  *  actually runs at, in each direction that is open; at or above that the
  *  band is lost (or folded back) and the result is Refuse. A pure function:
  *  the read-back of the rates from the device is HWAudioDevice::actualRates(),
- *  and cannot be exercised without hardware. */
+ *  and cannot be exercised without hardware. A non-zero `predicted_playback`
+ *  or `predicted_capture` is the rate that direction was announced to run at
+ *  (DeviceRateChoice::playback_resampled_from / capture_resampled_from): a
+ *  direction that runs at exactly that rate gives no Resampled sentence, any
+ *  other resampled direction still does. */
 inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
-                                  double occupied_bw_hz) {
+                                  double occupied_bw_hz,
+                                  uint32_t predicted_playback = 0,
+                                  uint32_t predicted_capture = 0) {
     RateCheck out;
     const double upper = center_hz + 0.5 * occupied_bw_hz;
     char buf[640];
@@ -163,8 +170,13 @@ inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
             return out;
         }
     }
-    for (const Dir& d : dirs) {
+    const uint32_t predicted[] = { predicted_playback, predicted_capture };
+    for (int di = 0; di < 2; ++di) {
+        const Dir& d = dirs[di];
         if (d.actual == 0 || d.actual == rates.requested) continue;
+        // A direction the automatic rate said would be resampled, and that
+        // runs at exactly the rate it was said to run at, is not news.
+        if (predicted[di] != 0 && d.actual == predicted[di]) continue;
         std::snprintf(buf, sizeof(buf),
             "The %s device runs at %u Hz, not the %u Hz requested: the system "
             "is resampling the modem signal. The band (up to %.0f Hz) fits "
@@ -194,63 +206,161 @@ struct DeviceRateChoice {
     std::string resample_notice;
 };
 
-/** The automatic device rate. The one place that decides it:
- *    1. the highest rate that both the playback and the capture device list;
- *    2. when they share none, the higher of the two directions' highest
- *       rates, the other direction being resampled by the audio backend
- *       (playback_resampled_from / capture_resampled_from and resample_notice
- *       say which, from what rate);
- *    3. a direction whose list is empty is one the device did not describe; it
- *       does not limit the choice (rule 1 and 2 use the other list alone, the
- *       same convention as HWAudioDevice::supportedSampleRates());
- *    4. when neither direction lists a rate, rate is 0 and message says what
+/** The same check with the prediction taken from the automatic rate's choice,
+ *  so that only the resampling that was announced is quiet. */
+inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
+                                  double occupied_bw_hz,
+                                  const DeviceRateChoice& predicted) {
+    return checkDeviceRates(rates, center_hz, occupied_bw_hz,
+                            predicted.playback_resampled_from,
+                            predicted.capture_resampled_from);
+}
+
+/** The automatic device rate. The one place that decides it. It is chosen
+ *  among the rates the program supports (supportedSampleRates(): 48000 Hz and
+ *  up), from the two lists of rates the devices report:
+ *    1. the highest supported rate that both the playback and the capture
+ *       device list; nothing is resampled;
+ *    2. otherwise the higher of the two directions' highest rates, the other
+ *       direction being resampled by the audio backend; when that rate is a
+ *       supported one it is the choice;
+ *    3. when it is not (44100, 88200, 176400 and the like), the lowest
+ *       supported rate at or above it (48000, 96000, 192000), and every
+ *       direction that lists no such rate is resampled by the audio backend;
+ *    4. a direction whose list is empty is one the device did not describe; it
+ *       does not limit the choice (the same convention as
+ *       HWAudioDevice::supportedSampleRates());
+ *    5. when neither direction lists a rate, rate is 0 and message says what
  *       to do.
- *  A pure function of the two lists (order, duplicates, and zero entries do
- *  not matter), so it runs without a device. The rate the device then really
- *  runs at is read back after it opens (HWAudioDevice::actualRates(),
- *  checkDeviceRates()). */
+ *  playback_resampled_from / capture_resampled_from carry the highest rate the
+ *  resampled direction's device lists, and resample_notice says it in one
+ *  sentence with both figures.
+ *  `below`, when not 0, takes only rates under it into account: the choice
+ *  after a rate that would not open. A pure function of the lists (order,
+ *  duplicates, and zero entries do not matter), so it runs without a device.
+ *  The rate the device then really runs at is read back after it opens
+ *  (HWAudioDevice::actualRates(), checkDeviceRates()). */
 inline DeviceRateChoice resolveAutomaticDeviceRate(
         const std::vector<uint32_t>& playback_rates,
-        const std::vector<uint32_t>& capture_rates) {
+        const std::vector<uint32_t>& capture_rates,
+        uint32_t below = 0) {
     DeviceRateChoice out;
+    auto usable = [below](const std::vector<uint32_t>& v) {
+        std::vector<uint32_t> r;
+        for (uint32_t x : v)
+            if (x != 0 && (below == 0 || x < below)) r.push_back(x);
+        return r;
+    };
     auto highest = [](const std::vector<uint32_t>& v) {
         uint32_t best = 0;
         for (uint32_t r : v) best = std::max(best, r);
         return best;
     };
-    const uint32_t pb_top  = highest(playback_rates);
-    const uint32_t cap_top = highest(capture_rates);
+    auto has = [](const std::vector<uint32_t>& v, uint32_t x) {
+        return std::find(v.begin(), v.end(), x) != v.end();
+    };
+    const std::vector<uint32_t> pb  = usable(playback_rates);
+    const std::vector<uint32_t> cap = usable(capture_rates);
+    const uint32_t pb_top  = highest(pb);
+    const uint32_t cap_top = highest(cap);
+    char buf[640];
     if (pb_top == 0 && cap_top == 0) {
+        if (below != 0) {
+            std::snprintf(buf, sizeof(buf),
+                "The devices list no sample rate below %u Hz, so no lower "
+                "automatic rate can be tried. Pick another device pair or a "
+                "rate by hand.", static_cast<unsigned>(below));
+            out.message = buf;
+            return out;
+        }
         out.message = "Neither the playback nor the capture device reports a "
                       "sample rate, so no automatic rate can be chosen. "
                       "Reconnect the devices, pick another device pair, or pick "
                       "a rate by hand.";
         return out;
     }
-    if (pb_top == 0) { out.rate = cap_top; return out; }
-    if (cap_top == 0) { out.rate = pb_top; return out; }
-    for (uint32_t r : playback_rates) {
-        if (r == 0) continue;
-        for (uint32_t c : capture_rates) {
-            if (r == c) { out.rate = std::max(out.rate, r); break; }
-        }
+
+    // 1. The highest supported rate both directions list (an empty direction
+    //    does not limit the other).
+    for (uint32_t r : supportedSampleRates()) {
+        if ((pb.empty() || has(pb, r)) && (cap.empty() || has(cap, r)))
+            out.rate = std::max(out.rate, r);
     }
     if (out.rate != 0) return out;
-    // No shared rate: the higher top rate wins, the other direction is
-    // resampled by the audio backend.
-    out.rate = std::max(pb_top, cap_top);
-    const bool playback_lower = pb_top < out.rate;
-    (playback_lower ? out.playback_resampled_from : out.capture_resampled_from) =
-        playback_lower ? pb_top : cap_top;
-    char buf[320];
-    std::snprintf(buf, sizeof(buf),
-        "The playback and capture devices share no sample rate. Both are opened "
-        "at %u Hz; the %s device runs at %u Hz at most, so the audio system "
-        "resamples it between %u Hz and %u Hz.",
-        static_cast<unsigned>(out.rate), playback_lower ? "playback" : "capture",
-        static_cast<unsigned>(playback_lower ? pb_top : cap_top),
-        static_cast<unsigned>(playback_lower ? pb_top : cap_top),
-        static_cast<unsigned>(out.rate));
+
+    // 2. No supported rate in common: start from the highest rate on offer.
+    uint32_t top = 0;
+    for (uint32_t r : pb) if (has(cap, r)) top = std::max(top, r);
+    if (top == 0) top = std::max(pb_top, cap_top);
+    uint32_t target = top;
+    const bool top_supported = isSupportedSampleRate(top);
+    if (!top_supported) {
+        // 3. The lowest supported rate at or above it (the highest supported
+        //    one when the devices run faster than any the program offers).
+        target = 0;
+        for (uint32_t r : supportedSampleRates()) {
+            if (r >= top) { target = r; break; }
+        }
+        if (target == 0) target = supportedSampleRates().back();
+        if (below != 0 && target >= below) {
+            std::snprintf(buf, sizeof(buf),
+                "The devices list no supported sample rate below %u Hz (they "
+                "run at %u Hz at most), so no lower automatic rate can be "
+                "tried. Pick another device pair or a rate by hand.",
+                static_cast<unsigned>(below), static_cast<unsigned>(top));
+            out.message = buf;
+            return out;
+        }
+    }
+    out.rate = target;
+    const bool pb_resampled  = !pb.empty()  && !has(pb, target);
+    const bool cap_resampled = !cap.empty() && !has(cap, target);
+    if (pb_resampled)  out.playback_resampled_from = pb_top;
+    if (cap_resampled) out.capture_resampled_from  = cap_top;
+    if (!pb_resampled && !cap_resampled) return out;
+
+    if (top_supported) {
+        const bool playback_lower = pb_resampled;
+        const uint32_t from = playback_lower ? pb_top : cap_top;
+        std::snprintf(buf, sizeof(buf),
+            "The playback and capture devices share no sample rate. Both are "
+            "opened at %u Hz; the %s device runs at %u Hz at most, so the "
+            "audio system resamples it between %u Hz and %u Hz.",
+            static_cast<unsigned>(out.rate), playback_lower ? "playback" : "capture",
+            static_cast<unsigned>(from), static_cast<unsigned>(from),
+            static_cast<unsigned>(out.rate));
+    } else {
+        std::string who;
+        std::string span;
+        char part[160];
+        if (pb_resampled) {
+            std::snprintf(part, sizeof(part), "the playback device (%u Hz)",
+                          static_cast<unsigned>(pb_top));
+            who += part;
+            std::snprintf(part, sizeof(part), "playback between %u Hz and %u Hz",
+                          static_cast<unsigned>(pb_top),
+                          static_cast<unsigned>(out.rate));
+            span += part;
+        }
+        if (cap_resampled) {
+            std::snprintf(part, sizeof(part), "the capture device (%u Hz)",
+                          static_cast<unsigned>(cap_top));
+            if (!who.empty())  who += " and ";
+            who += part;
+            std::snprintf(part, sizeof(part), "capture between %u Hz and %u Hz",
+                          static_cast<unsigned>(cap_top),
+                          static_cast<unsigned>(out.rate));
+            if (!span.empty()) span += " and ";
+            span += part;
+        }
+        std::snprintf(buf, sizeof(buf),
+            "The program works only at %u Hz and above, and nothing higher "
+            "is listed for %s. Both devices are opened at %u Hz and the "
+            "audio system resamples %s.",
+            static_cast<unsigned>(supportedSampleRates()[0]),
+            who.c_str(),
+            static_cast<unsigned>(out.rate), span.c_str());
+    }
     out.resample_notice = buf;
     return out;
 }
@@ -388,7 +498,21 @@ public:
     /** The automatic device rate for a selection: nativeRates() followed by
      *  resolveAutomaticDeviceRate(). rate 0 and a sentence in message when
      *  the lists cannot be read or neither device lists a rate. */
-    DeviceRateChoice resolveDeviceRate(const HWAudioConfig& sel) const;
+    DeviceRateChoice resolveDeviceRate(const HWAudioConfig& sel,
+                                       uint32_t below = 0) const;
+
+    /** The rate the last open was asked for (HWAudioConfig::sample_rate of the
+     *  last start*() call), also when that open failed; 0 before any. After a
+     *  failed automatic open, resolveDeviceRate(sel, lastRequestedRate())
+     *  gives the next rate down. */
+    uint32_t lastRequestedRate() const;
+
+    /** How many times the audio system moved a System Default direction to a
+     *  new default device while the device was open (a reroute notification),
+     *  since this object was made. The channel counts and the rate of the new
+     *  device were not checked; a caller that sees this move should rebuild
+     *  the audio (a full open runs those checks). */
+    uint32_t rerouteCount() const;
 
     /** Capture frames dropped because the RX ring was full, since the last
      *  resetIoCounters(). A non-zero value means the engine stalled long
@@ -468,11 +592,13 @@ public:
         capture.clear();
         return false;
     }
-    DeviceRateChoice resolveDeviceRate(const HWAudioConfig&) const {
+    DeviceRateChoice resolveDeviceRate(const HWAudioConfig&, uint32_t = 0) const {
         DeviceRateChoice c;
         c.message = "Hardware audio is not compiled into this build.";
         return c;
     }
+    uint32_t lastRequestedRate() const { return 0; }
+    uint32_t rerouteCount() const { return 0; }
     uint64_t captureOverrunFrames() const { return 0; }
     uint64_t captureOverrunEvents() const { return 0; }
     uint64_t playbackUnderrunFrames() const { return 0; }

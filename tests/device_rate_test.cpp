@@ -112,6 +112,103 @@ int main() {
               "a list of zeros does not limit the other side");
     }
     {
+        // Rates outside the supported list (44100, 88200, 176400): the lowest
+        // supported rate at or above, both directions resampled, a notice
+        // with both figures. The supported list is 48000, 96000, 192000, ...
+        struct Row { uint32_t dev; uint32_t want; };
+        const Row rows[] = { {44100, 48000}, {88200, 96000}, {176400, 192000} };
+        for (const Row& row : rows) {
+            const gw::DeviceRateChoice c =
+                gw::resolveAutomaticDeviceRate({row.dev}, {row.dev});
+            check(c.rate == row.want && c.message.empty(),
+                  "an unsupported device rate lifts to the next supported rate");
+            check(c.playback_resampled_from == row.dev &&
+                  c.capture_resampled_from == row.dev,
+                  "both directions are named as resampled from the device rate");
+            const std::string both = std::to_string(row.dev) + " Hz and " +
+                                     std::to_string(row.want) + " Hz";
+            check(c.resample_notice.find("playback between " + both) != std::string::npos &&
+                  c.resample_notice.find("capture between " + both) != std::string::npos,
+                  "the notice carries both figures for each direction");
+            check(gw::isSupportedSampleRate(c.rate),
+                  "the chosen rate is one the program supports");
+        }
+        // Whatever the lists, a non-zero choice is a supported rate.
+        const Rates lists[] = { {44100}, {44100, 88200}, {88200, 176400},
+                                {22050, 32000}, {44100, 48000}, {44100, 96000},
+                                {176400, 384000}, {8000} };
+        for (const Rates& a : lists) {
+            for (const Rates& b : lists) {
+                const gw::DeviceRateChoice c = gw::resolveAutomaticDeviceRate(a, b);
+                check(c.rate != 0 && gw::isSupportedSampleRate(c.rate),
+                      "every pair of lists resolves to a supported rate");
+            }
+        }
+        // A supported rate wins over a higher unsupported one both list.
+        const gw::DeviceRateChoice m = gw::resolveAutomaticDeviceRate(
+            {44100, 48000, 88200}, {44100, 48000, 88200});
+        check(m.rate == 48000 && m.resample_notice.empty(),
+              "a common supported rate beats a higher common unsupported one");
+        // Mixed: one device lists a supported rate, the other only 44100.
+        const gw::DeviceRateChoice x = gw::resolveAutomaticDeviceRate({44100, 48000}, {44100});
+        check(x.rate == 48000 && x.playback_resampled_from == 0 &&
+              x.capture_resampled_from == 44100 &&
+              x.resample_notice.find("capture between 44100 Hz and 48000 Hz") !=
+                  std::string::npos,
+              "mixed lists: only the direction without the rate is resampled");
+        const gw::DeviceRateChoice y = gw::resolveAutomaticDeviceRate({44100}, {88200, 96000});
+        check(y.rate == 96000 && y.playback_resampled_from == 44100 &&
+              y.capture_resampled_from == 0, "unsupported against a supported top");
+        const gw::DeviceRateChoice z = gw::resolveAutomaticDeviceRate({}, {44100});
+        check(z.rate == 48000 && z.playback_resampled_from == 0 &&
+              z.capture_resampled_from == 44100,
+              "an empty direction does not limit an unsupported other one");
+        // Above every supported rate: the highest supported one.
+        const gw::DeviceRateChoice h = gw::resolveAutomaticDeviceRate({1536000}, {1536000});
+        check(h.rate == 768000 && h.playback_resampled_from == 1536000,
+              "devices above every supported rate open at the highest supported one");
+    }
+    {
+        // The next choice below a rate that would not open.
+        const Rates top{48000, 96000, 192000};
+        const gw::DeviceRateChoice a = gw::resolveAutomaticDeviceRate(top, top, 192000);
+        check(a.rate == 96000, "below 192000 the next rate is 96000");
+        const gw::DeviceRateChoice b = gw::resolveAutomaticDeviceRate(top, top, 96000);
+        check(b.rate == 48000, "below 96000 the next rate is 48000");
+        const gw::DeviceRateChoice c = gw::resolveAutomaticDeviceRate(top, top, 48000);
+        check(c.rate == 0 && !c.message.empty(),
+              "nothing below the lowest listed rate: refused with a sentence");
+        const gw::DeviceRateChoice d = gw::resolveAutomaticDeviceRate({44100}, {44100}, 48000);
+        check(d.rate == 0 && !d.message.empty(),
+              "the unsupported-device case has nothing below 48000 either");
+        const gw::DeviceRateChoice e = gw::resolveAutomaticDeviceRate({44100}, {44100}, 96000);
+        check(e.rate == 48000, "below 96000 a 44100 device is lifted to 48000");
+    }
+    {
+        // A read-back is quiet only for the resampling that was announced.
+        const gw::DeviceRateChoice c = gw::resolveAutomaticDeviceRate({48000}, {192000});
+        gw::HWAudioRates r;
+        r.requested = 192000; r.playback = 48000; r.capture = 192000;
+        check(gw::checkDeviceRates(r, 10000, 6000).verdict == gw::RateVerdict::Resampled,
+              "the read-back without a prediction reports the resampling");
+        check(gw::checkDeviceRates(r, 10000, 6000, c).verdict == gw::RateVerdict::Ok,
+              "the announced resampling is quiet");
+        r.capture = 96000;   // the other direction now also differs
+        const gw::RateCheck loud = gw::checkDeviceRates(r, 10000, 6000, c);
+        check(loud.verdict == gw::RateVerdict::Resampled &&
+              loud.message.find("capture") != std::string::npos &&
+              loud.message.find("playback") == std::string::npos,
+              "an unannounced resampled direction is still reported");
+        r.capture = 192000; r.playback = 44100;   // not the announced rate
+        const gw::RateCheck other = gw::checkDeviceRates(r, 10000, 6000, c);
+        check(other.verdict == gw::RateVerdict::Resampled &&
+              other.message.find("playback") != std::string::npos,
+              "the announced direction at another rate is reported");
+        r.playback = 8000;   // the band no longer fits: a refusal is never quiet
+        check(gw::checkDeviceRates(r, 10000, 6000, c).verdict == gw::RateVerdict::Refuse,
+              "a refusal is not silenced by a prediction");
+    }
+    {
         // The device object: never initialised, it lists nothing and says why.
         gw::HWAudioDevice dev;
         gw::HWAudioConfig sel;
@@ -122,6 +219,44 @@ int main() {
         check(!dev.nativeRates(sel, pb, cap) && pb.empty() && cap.empty(),
               "nativeRates on an uninitialised device is false and clears both lists");
     }
+
+#ifdef GW_ENABLE_AUDIO
+    {
+        // This machine's devices, no stream started. With System Default
+        // selected for both directions the lists are the default devices'
+        // rates, and the automatic rate is not 0 when a default device exists.
+        gw::HWAudioDevice dev;
+        gw::HWAudioConfig sel;   // both directions: -1, System Default
+        if (!dev.init()) {
+            std::printf("  note: the audio system could not be initialized; "
+                        "the default-device case is not run\n");
+        } else {
+            auto hasDefault = [](const std::vector<gw::AudioDeviceInfo>& v) {
+                for (const gw::AudioDeviceInfo& d : v) if (d.is_default) return true;
+                return false;
+            };
+            const bool pb_default  = hasDefault(dev.playbackDevices());
+            const bool cap_default = hasDefault(dev.captureDevices());
+            Rates pb, cap;
+            check(dev.nativeRates(sel, pb, cap), "nativeRates reads a default selection");
+            const gw::DeviceRateChoice c = dev.resolveDeviceRate(sel);
+            if (!pb_default && !cap_default) {
+                std::printf("  note: no default device on this machine; the "
+                            "default-device case is not gated\n");
+            } else {
+                std::printf("  default selection: playback %zu rate(s), capture "
+                            "%zu rate(s), automatic rate %u Hz\n",
+                            pb.size(), cap.size(), static_cast<unsigned>(c.rate));
+                if (pb_default)  check(!pb.empty(),  "a default playback device lists its rates");
+                if (cap_default) check(!cap.empty(), "a default capture device lists its rates");
+                check(c.rate != 0 && c.message.empty(),
+                      "System Default on both sides resolves to a non-zero automatic rate");
+                check(c.rate == 0 || gw::isSupportedSampleRate(c.rate),
+                      "the automatic rate of the default devices is a supported rate");
+            }
+        }
+    }
+#endif
 
     std::printf("\n--- device_rate_test: %d passed, %d failed ---\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

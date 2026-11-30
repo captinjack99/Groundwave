@@ -157,7 +157,7 @@ std::string validateRouting(const RoutingConfig& cfg) {
                 if (names[k] >= count) {
                     return fmt("Carrier %zu's %s route %s names channel %u; the "
                                "device has %u %s channels (0 to %u).",
-                               i, dir == 0 ? "transmit" : "receive",
+                               i + 1, dir == 0 ? "transmit" : "receive",
                                formatRoute(r).c_str(), names[k], count,
                                dir == 0 ? "playback" : "capture", count - 1);
                 }
@@ -173,7 +173,7 @@ std::string validateRouting(const RoutingConfig& cfg) {
             const ChannelRoute& r = dir == 0 ? c.tx : c.rx;
             if (r.kind == RouteKind::IQ && r.ch == r.ch_q) {
                 return fmt("Carrier %zu's %s route %s uses one channel for both "
-                           "I and Q.", i, dir == 0 ? "transmit" : "receive",
+                           "I and Q.", i + 1, dir == 0 ? "transmit" : "receive",
                            formatRoute(r).c_str());
             }
         }
@@ -185,7 +185,7 @@ std::string validateRouting(const RoutingConfig& cfg) {
         if (!c.active) continue;
         if (c.tx.kind != c.rx.kind) {
             return fmt("Carrier %zu's transmit route is %s and its receive route "
-                       "is %s; both must be real or both I/Q.", i,
+                       "is %s; both must be real or both I/Q.", i + 1,
                        formatRoute(c.tx).c_str(), formatRoute(c.rx).c_str());
         }
     }
@@ -204,7 +204,7 @@ std::string validateRouting(const RoutingConfig& cfg) {
                     return fmt("Playback channel %u carries an I/Q half of "
                                "carrier %zu and also carrier %zu's real route; a "
                                "channel of an I/Q pair carries nothing else.",
-                               static_cast<unsigned>(ch), i, j);
+                               static_cast<unsigned>(ch), i + 1, j + 1);
                 }
                 if (d.tx.kind == RouteKind::IQ) {
                     const uint16_t other = half == 0 ? d.tx.ch_q : d.tx.ch;
@@ -213,7 +213,7 @@ std::string validateRouting(const RoutingConfig& cfg) {
                                    "carrier %zu and also the other half of "
                                    "another pair; a channel of an I/Q pair "
                                    "carries nothing else.",
-                                   static_cast<unsigned>(ch), i);
+                                   static_cast<unsigned>(ch), i + 1);
                     }
                 }
             }
@@ -222,7 +222,7 @@ std::string validateRouting(const RoutingConfig& cfg) {
                     return fmt("Playback channel %u carries an I/Q half of "
                                "carrier %zu and also a pass-through; a channel "
                                "of an I/Q pair carries nothing else.",
-                               static_cast<unsigned>(ch), i);
+                               static_cast<unsigned>(ch), i + 1);
                 }
             }
         }
@@ -246,7 +246,7 @@ std::string validateRouting(const RoutingConfig& cfg) {
                     for (int y = 0; y < 2; ++y)
                         if (ha[x] == hb[y]) {
                             return fmt("Carriers %zu and %zu share channel %u but "
-                                       "not the same I/Q pair.", a, b,
+                                       "not the same I/Q pair.", a + 1, b + 1,
                                        static_cast<unsigned>(ha[x]));
                         }
             }
@@ -362,6 +362,7 @@ struct Router::Impl {
 
     // Playback (planar).
     std::vector<std::vector<float>> pb;
+    std::vector<float> pt_scratch;             ///< popped pass-through block while skipping or inserting
     size_t pb_frames = 0;
     bool   in_block = false;
     std::vector<PlaybackChannelStats> pb_stats;
@@ -535,23 +536,38 @@ void Router::freezeIqBalance(size_t carrier, bool frozen) {
     s.applyFreeze(static_cast<size_t>(p));
 }
 
-void Router::beginPlayback(size_t frames) {
+size_t Router::beginPlayback(size_t frames, size_t pass_skip, size_t pass_insert) {
     Impl& s = *impl_;
     const size_t M = s.cfg.playback_channels;
-    s.pb_frames = frames;
+    // `frames` frames leave every pass-through FIFO. The block built from
+    // them is `pass_insert` zero frames followed by the popped frames from
+    // index `skip` on; with both counts 0 it is the popped frames as they
+    // are, copied straight into the channel.
+    const size_t skip = std::min(pass_skip, frames);
+    const size_t len = frames - skip + pass_insert;
+    s.pb_frames = len;
     s.in_block = true;
     for (size_t c = 0; c < M; ++c) {
         std::vector<float>& ch = s.pb[c];
-        ch.assign(frames, 0.f);
+        ch.assign(len, 0.f);
         const int e = s.pt_target[c];
         if (e < 0) continue;
         Fifo& f = s.fifo[static_cast<size_t>(e)];
         PassThroughStats& st = s.pt_stats[static_cast<size_t>(e)];
         const size_t have = std::min(frames, f.size);
-        if (have > 0) f.pop(ch.data(), have);
+        if (skip == 0 && pass_insert == 0) {
+            if (have > 0) f.pop(ch.data(), have);
+        } else {
+            s.pt_scratch.assign(frames, 0.f);
+            if (have > 0) f.pop(s.pt_scratch.data(), have);
+            if (frames > skip)
+                std::memcpy(ch.data() + pass_insert, s.pt_scratch.data() + skip,
+                            (frames - skip) * sizeof(float));
+        }
         if (have < frames) st.underrun_samples += frames - have;
         st.fill = f.size;
     }
+    return len;
 }
 
 void Router::addReal(size_t carrier, const float* x, size_t n) {
@@ -697,6 +713,30 @@ void softwareLoopback(const float* playback_interleaved, uint16_t playback_chann
                            &playback_interleaved[k * M + static_cast<size_t>(map[c])]);
         }
     }
+}
+
+double iqDcBlockerMaxCutoffHz(double nearest_used_hz) {
+    if (!(nearest_used_hz > 0.0)) return 0.0;
+    return nearest_used_hz * std::pow(10.0, kIqDcTailMaxDb / 20.0);
+}
+
+std::string iqDcBlockerProblem(double cutoff_hz, double nearest_used_hz) {
+    if (!(cutoff_hz > 0.0)) return std::string();
+    const double limit = iqDcBlockerMaxCutoffHz(nearest_used_hz);
+    if (cutoff_hz <= limit * (1.0 + 1e-9)) return std::string();
+    const double tail_ms = 1000.0 / (2.0 * 3.14159265358979323846 * cutoff_hz);
+    if (!(nearest_used_hz > 0.0)) {
+        return fmt("The I/Q DC blocker (cutoff %.3g Hz) removes the subcarrier at 0 Hz that this "
+                   "carrier uses; turn the DC blocker off or move the carrier's lowest subcarrier "
+                   "away from 0 Hz.", cutoff_hz);
+    }
+    return fmt("The I/Q DC blocker's cutoff of %.3g Hz leaves a tail of about %.0f ms that puts "
+               "interference about %.0f dB down on this carrier's subcarrier nearest 0 Hz (%.4g Hz "
+               "away); the highest orders (1024-QAM 8/9) need it %.0f dB down or better. Lower the "
+               "cutoff to %.3g Hz or less, turn the DC blocker off, or move the carrier's band "
+               "away from 0 Hz.", cutoff_hz, tail_ms,
+               -20.0 * std::log10(cutoff_hz / nearest_used_hz), nearest_used_hz,
+               -kIqDcTailMaxDb, limit);
 }
 
 } // namespace gw

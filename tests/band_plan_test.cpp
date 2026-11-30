@@ -5,6 +5,7 @@
  *        modulator, a demodulator and an allocation that agree with it.
  */
 #include "band_plan.hpp"
+#include "routing.hpp"
 #include "channelizer.hpp"
 #include "ofdm.hpp"
 #include "types.hpp"
@@ -678,6 +679,42 @@ int main() {
             }
         }
 
+        // The gap a sentence names must be one a placement can realize: moving the upper
+        // carrier up by what is missing keeps its far edge under the device Nyquist
+        // frequency, or moving the lower carrier down by it keeps its far edge above 0 Hz.
+        // (The search bound once counted only the upper carrier's near edge, so it kept
+        // growing the gap past the point where the band would cross half the rate.)
+        // 48 kHz device, 5 kHz bands, six pairs from 5.5 and 13.5 kHz to 8.5 and 19.5 kHz (7.5 and 17.5 kHz, and 8.5 and 19.5 kHz,
+        // named a gap that put the neighbor past Nyquist before the search stopped one step short).
+        {
+            size_t sentences = 0, unplaceable = 0;
+            double first_bad_lo = 0.0, first_bad_hi = 0.0;
+            const double pairs[][2] = {{5500, 13500}, {6000, 12000}, {7500, 17500}, {8500, 19500}, {9000, 16000}, {10000, 15000}};
+            for (const auto& pr : pairs) {
+                const double c_lo = pr[0], c_hi = pr[1];
+                {
+                    const CarrierPlan lo = enginePlan(c_lo), hi = enginePlan(c_hi);
+                    const std::string m = validateCarriers({lo, hi});
+                    const size_t at_n = m.find("at least "), is_n = m.find(" are ");
+                    if (at_n == std::string::npos || is_n == std::string::npos) continue;
+                    ++sentences;
+                    const double move = std::atof(m.c_str() + at_n + 9) - std::atof(m.c_str() + is_n + 5);
+                    const bool placeable = hi.occupied_high_hz + hi.cfo_acquisition_range_hz + move < 0.5 * 48000.0 ||
+                                           lo.occupied_low_hz - lo.cfo_acquisition_range_hz - move > 0.0;
+                    if (!placeable) { if (!unplaceable) { first_bad_lo = c_lo; first_bad_hi = c_hi; } ++unplaceable; std::printf("    unplaceable %.0f / %.0f: %s%c", c_lo, c_hi, m.c_str(), 10); }
+                }
+            }
+            std::printf("  gap sentences over the pairs: %zu, naming a gap no placement realizes: %zu (first at %.0f and %.0f Hz)%c",
+                        sentences, unplaceable, first_bad_lo, first_bad_hi, 10);
+            for (const double* pr : {pairs[2], pairs[3]}) {
+                const std::string m = validateCarriers({enginePlan(pr[0]), enginePlan(pr[1])});
+                std::printf("    %.0f / %.0f: [%s]%c", pr[0], pr[1], m.c_str(), 10);
+                check(!m.empty() && m.find("between their bands") == std::string::npos,
+                      "a pair whose only named gap would put the neighbor past Nyquist gets the planner's sentence, with no gap");
+            }
+            check(unplaceable == 0, "every gap a sentence names can be placed", static_cast<double>(unplaceable));
+        }
+
         // The wide filter (the one a receiver uses while it searches its acquisition range)
         // sets the figure when the range is large. Two 6.5 kHz carriers at a 48 kHz device,
         // OFDM rate 12 kHz, spacing 93.75 Hz, cyclic prefix 64 samples. Measured gap between
@@ -839,6 +876,65 @@ int main() {
             try { (void)occupiedBandEdgesHz(o); } catch (const std::invalid_argument&) { threw = true; }
             check(threw, "no active carrier throws");
         }
+    }
+
+    // ---- DC blocker against the subcarrier nearest 0 Hz (I/Q plans) ------------
+    {
+        // The SSB band at complex baseband: 4 ms prefix, a band that
+        // straddles 0 Hz with the DC bin unused. The blocker's tail must stay under -20 dB
+        // at the nearest used subcarrier, one spacing away (23.44 Hz at the rate the plan picks
+        // for this band): a cutoff up to a tenth of that.
+        const CarrierPlan ssb = derivePlan(48000, makeSpec(-1200, 1200, 31.25, 0.004, CarrierRoute::IQPair));
+        check(ssb.ok, "the SSB I/Q plan derives");
+        const double nearest = iqNearestUsedHz(ssb);
+        std::printf("  SSB I/Q plan: nearest used subcarrier %.4g Hz from the tuned frequency, spacing %.6g Hz%c",
+                    nearest, ssb.spacing_hz, 10);
+        check(std::fabs(nearest - ssb.spacing_hz) < 1e-9, "the DC bin is unused: the nearest subcarrier is one spacing from 0 Hz", nearest);
+        check(iqDcBlockerProblem(ssb, 0.0).empty(), "blocker off: no problem");
+        check(iqDcBlockerProblem(ssb, 0.9 * iqDcBlockerMaxCutoffHz(nearest)).empty(), "0.9 of the limit is inside the rule");
+        check(!iqDcBlockerProblem(ssb, 5.0).empty(), "the router's default 5 Hz is outside it");
+        const CarrierPlan real = derivePlan(48000, makeSpec(1000, 3400, 31.25, 0.004));
+        check(real.ok && iqNearestUsedHz(real) < 0.0 && iqDcBlockerProblem(real, 5.0).empty(), "a real-IF plan is not asked");
+        // A band away from 0 Hz: far more room.
+        const CarrierPlan off = derivePlan(48000, makeSpec(2000, 4400, 31.25, 0.004, CarrierRoute::IQPair));
+        check(off.ok && iqNearestUsedHz(off) > 1500.0 && iqDcBlockerProblem(off, 5.0).empty(), "an I/Q band 2 kHz from 0 Hz takes the default cutoff");
+    }
+
+    // ---- The band plan counts the neighbor's transmit image ----------------------
+    {
+        // FFT 64 at 12 kHz (spacing 187.5 Hz), 29 carriers, cyclic prefix 8 samples, 192 kHz
+        // device, decimation 16. The receive filter alone is accepted from a gap of 35
+        // spacings; two carriers at that gap measure -25.6 dB of interference (the
+        // neighbor's own transmit filter leaves its interpolation image in this band),
+        // outside the -28.2 dB the design allows. The plan accepts from 36 spacings
+        // (-29.1 dB measured), 6750 Hz.
+        auto decim = [](double center) {
+            CarrierPlan p;
+            p.route = CarrierRoute::RealIF;
+            p.center_hz = center;
+            p.device_rate = 192000;
+            p.decimation = 16;
+            p.ofdm.fft_size = 64;
+            p.ofdm.sample_rate = 12000;
+            p.ofdm.cp_samples = 8;
+            CarrierRun r; r.first_freq = -14; r.count = 29;
+            p.ofdm.explicit_runs = {r};
+            p.ofdm_rate_hz = 12000.0;
+            p.spacing_hz = 187.5;
+            const BandEdges e = occupiedBandEdgesHz(p.ofdm);
+            p.occupied_low_hz = center + e.low_hz;
+            p.occupied_high_hz = center + e.high_hz;
+            p.ok = true;
+            return p;
+        };
+        const CarrierPlan a = decim(60000.0);
+        const double width = a.occupied_high_hz - a.occupied_low_hz;
+        auto atGap = [&](double gap_hz) { return validateCarriers({a, decim(60000.0 + width + gap_hz)}); };
+        const std::string at35 = atGap(35 * 187.5), at36 = atGap(36 * 187.5);
+        std::printf("  192 kHz, FFT 64 at 12 kHz, cyclic prefix 8: gap 35 spacings: %s%c", at35.c_str(), 10);
+        std::printf("  gap 36 spacings: [%s]%c", at36.c_str(), 10);
+        check(!at35.empty() && at35.find("at least 6750 Hz") != std::string::npos, "35 spacings is refused and 6750 Hz (36 spacings) is named");
+        check(at36.empty(), "36 spacings is accepted");
     }
 
     if (g_fail) {

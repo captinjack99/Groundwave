@@ -71,6 +71,24 @@ constexpr float kConfidentZcMetric = 0.75f;
 /// of margin.
 constexpr float kMinPreambleCheckMetric = 0.30f;
 
+/// The same check at a small FFT. The metric of a real preamble depends on the
+/// SNR only, the metric a payload symbol reaches by chance grows as 1 / sqrt(N),
+/// so below FFT 256 the two overlap at the lowest modes and 0.30 misses real
+/// preambles (a lock loss as SamplesLost). Measured through CarrierTx, noise,
+/// and the receiver's own check (cp/2 + 1 positions), 1000 preambles and 3000
+/// payload positions a cell, QPSK 1/2 frames with a preamble on every frame, at
+/// mode 0's 1 % point (-6.30 dB Es/N0): preambles under 0.30 / payload at or
+/// above 0.30 were 98 / 1 at FFT 64 (CP 8), 92 / 11 at FFT 64 (CP 16), 22 / 0
+/// at FFT 128 (CP 16), 1 / 0 at FFT 256 (CP 32), 0 / 0 at FFT 1024 (CP 128).
+/// At 0.25: 27 / 87, 24 / 275, 1 / 0 at 64 (CP 8), 64 (CP 16), 128. At 0.20:
+/// 1 / 1002, 0 / 1890 at FFT 64 (misses and alarms; no threshold separates them
+/// there), 0 / 51 at FFT 128, 0 / 0 at FFT 256. A miss costs a lock at once, a
+/// payload read as a preamble only delays the answer to a slip until the next
+/// preamble check, so the threshold falls by 0.05 for each halving of the FFT
+/// below 256, to 0.25 at 128 and 0.20 at 64 and below.
+constexpr float kPreambleCheckStepPerHalving = 0.05f;
+constexpr float kMinPreambleCheckMetricFloor = 0.20f;
+
 /// Signal gone: SIGNAL_GONE_FRAMES consecutive frames that failed AND whose
 /// samples carry less than SIGNAL_GONE_DB of the power the last accepted
 /// frames had (a running mean over accepted frames) drop the lock at once,
@@ -121,6 +139,28 @@ constexpr float kWideActMinSubcarriers = 0.25f;
 constexpr double kDriftDeadbandSigmas = 3.0;
 constexpr double kDriftMaxStepSubcarriers = 0.15;
 
+/// Drift-rate follower (updateDriftRate). The retune above leaves the offset
+/// to grow by the drift rate times the preamble interval before the next one,
+/// and the offset inside the FFT window leaks power between subcarriers
+/// ((pi e)^2 / 3 of the signal for e subcarriers; measured on the SSB plan:
+/// 1024-QAM 8/9 at 45 dB lost 35 % of its codewords at 1 Hz/s and all at 2
+/// Hz/s). The rate is estimated from the residuals of successive preambles by
+/// a scalar Kalman filter, so a noisy residual weighs little and a clean one a
+/// lot. The measured residual's standard deviation is the demodulator's
+/// predicted figure times kDriftSigmaScale (measured on the SSB plan: 0.73 Hz
+/// against 0.51 predicted at the 1 % point, 0.85 against 0.61 one dB under,
+/// 0.43 against 0.32 three dB over, ratios 1.34 to 1.43). The rate may change
+/// by kDriftRateProcessFraction of its bound between preambles in the
+/// filter's model (the process noise), may move by at most
+/// kDriftRateMaxChange of the bound at one update, is bounded by the rate the
+/// retune's own cap can follow (kDriftMaxStepSubcarriers per interval), and
+/// is applied only when it is more than kDriftRateDeadbandSigmas of its own
+/// posterior standard deviation from zero.
+constexpr double kDriftSigmaScale = 1.5;
+constexpr double kDriftRateProcessFraction = 0.25;
+constexpr double kDriftRateMaxChange = 1.0;
+constexpr double kDriftRateDeadbandSigmas = 3.0;
+
 // The wide-offset search starts on the detector's own plateau trigger
 // (kShortTriggerDefault, 0.25), as the search without a range does. The short
 // block is transmitted at the data symbols' mean power (generatePreamble
@@ -155,6 +195,9 @@ struct CarrierRx::Impl {
         cp          = cfg.ofdm.cpLength();
         sym         = cfg.ofdm.symbolLength();
         short_total = kCarrierShortReps * (N / 4);
+        pcheck_thr  = kMinPreambleCheckMetric;
+        for (size_t n = N; n < 256 && pcheck_thr > kMinPreambleCheckMetricFloor; n *= 2)
+            pcheck_thr = std::max(kMinPreambleCheckMetricFloor, pcheck_thr - kPreambleCheckStepPerHalving);
         pre_len     = short_total + 2 * sym;
         S           = cfg.frame.symbols_per_frame;
         frame_len   = S * sym;
@@ -180,6 +223,7 @@ struct CarrierRx::Impl {
     size_t N = 0, cp = 0, sym = 0, short_total = 0, pre_len = 0;
     size_t S = 0, frame_len = 0, hist_keep = 0, cap = 0, acq_window = 0;
     size_t Nd = 0;
+    float  pcheck_thr = 0.30f;   ///< preamble-check threshold for this FFT size
     size_t no_frame_limit = 0;
     bool   sfo_active = false;
 
@@ -245,6 +289,67 @@ struct CarrierRx::Impl {
     struct FrontEvent { uint64_t from; double delta_hz; double early; };
     std::vector<FrontEvent> fe_pending;
 
+    // ---- drift rate (cfg.follow_drift_rate) ----
+    // The quadratic phase of the rate since the last measured preamble is
+    // removed from each symbol's copy before demodulation (buf itself keeps
+    // only the piecewise-constant correction, which is what the preamble
+    // residual is measured against).
+    double dr_n        = 0.0;    ///< samples from the last measured preamble's long-symbol center to buf[rd]
+    double dr_rate     = 0.0;    ///< filter state, Hz/s
+    double dr_var      = 0.0;    ///< filter variance, (Hz/s)^2
+    double dr_applied  = 0.0;    ///< the rate the symbols are turned back by, Hz/s (0 inside the deadband)
+    bool   dr_have_prev = false; ///< a residual of this lock has been measured
+    double dr_prev_sigma = 0.0;  ///< its standard deviation, Hz
+    double dr_prev_left  = 0.0;  ///< what the retune left of it, Hz
+
+    void resetDriftRate(double n_at_frame_start) {
+        dr_n = n_at_frame_start;
+        dr_rate = 0.0; dr_var = 0.0; dr_applied = 0.0;
+        dr_have_prev = false; dr_prev_sigma = 0.0; dr_prev_left = 0.0;
+    }
+
+    /// A preamble residual r (std sigma, both Hz) was measured at buf[rd] and
+    /// the retune took `step` of it; cap is the retune's own limit. Update the
+    /// rate and move the reference to this preamble's long-symbol center.
+    void updateDriftRate(double r, double sigma, double step, double cap) {
+        const double center = dr_n + static_cast<double>(short_total + sym);
+        dr_n = -static_cast<double>(short_total + sym);   // the caller adds pre_len: frame 0 starts sym after the center
+        if (!cfg.follow_drift_rate) return;
+        const double dt = center / sampleRate();
+        if (!(dt > 0.0)) return;
+        const double rmax = cap / dt;
+        const double sg = kDriftSigmaScale * sigma;
+        if (!dr_have_prev) { dr_var = rmax * rmax; dr_rate = 0.0; }
+        const double sp = dr_have_prev ? dr_prev_sigma : sg;
+        const double lo = dr_have_prev ? dr_prev_left : 0.0;
+        // What the carrier moved since the last preamble: this residual less
+        // what the last one left behind.
+        double z = (r - lo) / dt;
+        z = std::max(-rmax, std::min(rmax, z));
+        const double rm = (sg * sg + sp * sp) / (dt * dt);
+        const double pp = dr_var + (kDriftRateProcessFraction * rmax) * (kDriftRateProcessFraction * rmax);
+        const double k = pp / (pp + rm);
+        double d = k * (z - dr_rate);
+        const double dmax = kDriftRateMaxChange * rmax;
+        d = std::max(-dmax, std::min(dmax, d));
+        dr_rate = std::max(-rmax, std::min(rmax, dr_rate + d));
+        dr_var = (1.0 - k) * pp;
+        dr_prev_sigma = sg;
+        dr_prev_left = r - step;
+        dr_have_prev = true;
+        dr_applied = std::fabs(dr_rate) > kDriftRateDeadbandSigmas * std::sqrt(dr_var) ? dr_rate : 0.0;
+    }
+
+    /// v[i] *= exp(-j pi rate t^2), t = (n0 + i) / fs.
+    void removeDriftChirp(ComplexBuf& v, double n0) const {
+        const double fs = sampleRate();
+        for (size_t i = 0; i < v.size(); ++i) {
+            const double t = (n0 + static_cast<double>(i)) / fs;
+            const double a = std::fmod(kPi * dr_applied * t * t, 2.0 * kPi);
+            v[i] *= ComplexSample(static_cast<float>(std::cos(a)), static_cast<float>(-std::sin(a)));
+        }
+    }
+
     // ---- scratch ----
     ComplexBuf         one_sym, eq, cells, win, wk;
     std::vector<float> nv;
@@ -303,6 +408,7 @@ struct CarrierRx::Impl {
         pending_advance = 0; acq_scan_from = 0; searched = 0;
         wsegs.clear(); buf_abs0 = 0; fe_pending.clear();
         wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
+        resetDriftRate(0.0);
         state = CarrierRxState::Searching;
         last_loss = CarrierLockLoss::None;
         frame_count = 0; ref_power = 0.f; silent_fails = 0; consec_fail = 0;
@@ -591,6 +697,7 @@ struct CarrierRx::Impl {
         if (why == CarrierLockLoss::SignalGone) ++st.signal_gone;
         if (why == CarrierLockLoss::DriftLimit) ++st.drift_limit;
         clearWide();
+        resetDriftRate(0.0);
         // The buffered samples stay: a preamble that arrived while the frames
         // were failing is in them, and acquisition scans them from the start.
         acq_scan_from = 0;
@@ -837,7 +944,7 @@ struct CarrierRx::Impl {
                 sync->fineSync(w, static_cast<int>(c2), s2, std::max<size_t>(cp / 2, 1) + 1);
                 m2 = s2.timing_metric;
             }
-            if (m2 < kMinPreambleCheckMetric) { return false; }
+            if (m2 < pcheck_thr) { return false; }
         }
         // Open the FFT window half a cyclic prefix BEFORE the correlation
         // peak. The peak is the centre of whatever the channel and the
@@ -892,6 +999,8 @@ struct CarrierRx::Impl {
             silent_fails = 0;
             consec_fail = 0;
             pre_pending_frame0 = true;
+            // The frame starts one symbol after the middle of the two long ones.
+            resetDriftRate(static_cast<double>(sym));
         }
         consume(used);
         if (ok && wide_hz != 0.0) commitWide(wide_hz, used);
@@ -933,7 +1042,7 @@ struct CarrierRx::Impl {
     /// correlation is searched around the positions the lock set the window
     /// to (cp/2 before each long body, which fine timing keeps), within
     /// cp/2 samples, and the preamble is present when BOTH long bodies reach
-    /// kMinPreambleCheckMetric. Both, because the two bodies are identical:
+    /// pcheck_thr (kMinPreambleCheckMetric at FFT 256 and up). Both, because the two bodies are identical:
     /// a stream displaced by exactly one symbol (a dropped or repeated symbol
     /// length, which the timing loop then trims to the cyclic prefix) shows a
     /// strong peak at the first position that is really the second body.
@@ -957,7 +1066,7 @@ struct CarrierRx::Impl {
         ep.metric = std::min(b1.timing_metric, b2.timing_metric);
         ep.deviation = static_cast<int>(b1.timing_offset) - static_cast<int>(centre);
         const int dev2 = static_cast<int>(b2.timing_offset) - static_cast<int>(centre + static_cast<long>(sym));
-        ep.present = ep.metric >= kMinPreambleCheckMetric &&
+        ep.present = ep.metric >= pcheck_thr &&
                      static_cast<size_t>(std::abs(ep.deviation)) <= tol &&
                      static_cast<size_t>(std::abs(dev2)) <= tol;
         ep.silent = !ep.present && ref_power > 0.f &&
@@ -1011,9 +1120,11 @@ struct CarrierRx::Impl {
         const double spacing = sampleRate() / static_cast<double>(N);
         // Within three standard deviations of nothing, or dust: leave the
         // correction as it is (a clean stream stays byte for byte what it was).
-        if (std::fabs(r) < kDriftDeadbandSigmas * sigma) return false;
-        if (std::fabs(r) < 2e-5 * spacing) return false;
-        const double cap  = kDriftMaxStepSubcarriers * spacing;
+        const double cap = kDriftMaxStepSubcarriers * spacing;
+        if (std::fabs(r) < kDriftDeadbandSigmas * sigma || std::fabs(r) < 2e-5 * spacing) {
+            updateDriftRate(r, sigma, 0.0, cap);
+            return false;
+        }
         const double step = std::max(-cap, std::min(cap, r));
         const double next = wide_hz + step;
         if (std::fabs(next) > driftLimitHz() && std::fabs(next) > std::fabs(wide_hz)) {
@@ -1022,6 +1133,7 @@ struct CarrierRx::Impl {
         }
         retuneFrom(rd, step);
         ++st.drift_retunes;   // cannot be refused: a step composes with the pieces after rd
+        updateDriftRate(r, sigma, step, cap);
         return false;
     }
 
@@ -1063,6 +1175,7 @@ struct CarrierRx::Impl {
                 buf.begin() + static_cast<ptrdiff_t>(rd + pre_len));
             demod->processPreamble(long_syms, PreambleUse::Refresh);
             consume(pre_len);
+            dr_n += static_cast<double>(pre_len);
         }
         const bool had_pre = every || pre_pending_frame0;
         pre_pending_frame0 = false;
@@ -1078,6 +1191,7 @@ struct CarrierRx::Impl {
             one_sym.assign(buf.begin() + static_cast<ptrdiff_t>(rd + s * sym),
                            buf.begin() + static_cast<ptrdiff_t>(rd + (s + 1) * sym));
             for (const auto& v : one_sym) power += std::norm(v);
+            if (dr_applied != 0.0) removeDriftChirp(one_sym, dr_n + static_cast<double>(s * sym));
             eq.clear();
             if (!demod->demodulate(one_sym, eq) || eq.size() != Nd) continue;
             const ComplexBuf& H = demod->channelEstimate();
@@ -1092,6 +1206,7 @@ struct CarrierRx::Impl {
         }
         power /= static_cast<double>(frame_len);
         consume(frame_len);
+        dr_n += static_cast<double>(frame_len);
 
         const uint8_t* fb = last_mode.valid ? &last_mode.mode : nullptr;
         const LinkFrameResult r = dec->decodeFrame(cells.data(), nv.data(), cells.size(), fb, dep);
@@ -1295,6 +1410,8 @@ void CarrierRx::frontEndRetuned(double delta_hz, uint64_t from_sample, double ea
     m.fe_hz += delta_hz;
 }
 double CarrierRx::driftLimitHz() const { return impl_->driftLimitHz(); }
+double CarrierRx::driftRateHzPerS() const { return impl_->dr_applied; }
+float CarrierRx::preambleCheckThreshold() const { return impl_->pcheck_thr; }
 double CarrierRx::searchRangeHz() const {
     return impl_->state == CarrierRxState::Searching ? impl_->cfg.cfo_acquisition_range_hz : 0.0;
 }

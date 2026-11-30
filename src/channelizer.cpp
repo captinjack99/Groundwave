@@ -126,6 +126,36 @@ RateFactor planRateFactor(uint32_t device_rate_hz, uint32_t ofdm_rate_hz) {
 // Channel filter plan
 // =========================================================================
 
+NeighborGapCheck checkNeighborGap(const ChannelFilterRequest& req, double spacing_hz) {
+    NeighborGapCheck r;
+    ChannelFilterRequest nearer = req;
+    nearer.foreign_edge_hz = std::max(req.foreign_edge_hz - spacing_hz, 0.0);
+    r.nearer = planChannelFilters(nearer);
+    if (!r.nearer.ok) { r.refusal = r.nearer.refusal; return r; }
+    r.plan = planChannelFilters(req);
+    if (!r.plan.ok) { r.refusal = r.plan.refusal; return r; }
+    r.ok = true;
+    const ChannelFilterPlan& p = r.plan;
+    // A transmit image rejection of 0 means the plan did not measure one.
+    if (req.ofdm_rate_hz < req.device_rate_hz && p.tx_image_rejection_db < 0.0) {
+        const double rx = std::pow(10.0, p.rx_foreign_rejection_db / 10.0);
+        const double tx = std::pow(10.0, p.tx_image_rejection_db / 10.0);
+        r.combined_db = 10.0 * std::log10(rx + tx);
+        if (r.combined_db > -static_cast<double>(channelizer::kMaxNeighborInterferenceDb)) {
+            r.ok = false;
+            r.image_limited = true;
+            r.refusal = fmtStr("The receive filter leaves %.1f dB of the neighbor carrier and the "
+                               "neighbor's own transmit filter leaves its interpolation image %.1f dB "
+                               "down in this carrier's band; together %.1f dB, and at least %.1f dB is "
+                               "needed.", -p.rx_foreign_rejection_db, -p.tx_image_rejection_db,
+                               -r.combined_db, static_cast<double>(channelizer::kMaxNeighborInterferenceDb));
+        }
+    } else {
+        r.combined_db = p.rx_foreign_rejection_db;
+    }
+    return r;
+}
+
 double channelPassEdgeHz(const OFDMParams& ofdm) {
     int k_max = 0;
     bool any = false;

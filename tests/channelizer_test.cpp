@@ -1471,6 +1471,20 @@ int planGapMinSpacings(const NeighborSetup& s) {
     return -1;
 }
 
+// Smallest gap, in whole spacings, the band plan accepts: the plan keeps the neighbor
+// out one spacing nearer, and the neighbor's transmit image is counted (checkNeighborGap,
+// the rule neighborNeed in band_plan.cpp applies); -1 when none fits below Nyquist.
+int gateGapMinSpacings(const NeighborSetup& s) {
+    const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
+    for (int k = 0; k < 2000; ++k) {
+        bool fits = true;
+        const ChannelFilterRequest q = neighborRequest(s, k * sp, &fits);
+        if (!fits) return -1;
+        if (checkNeighborGap(q, sp).ok) return k;
+    }
+    return -1;
+}
+
 struct NeighborPoint {
     bool planned = false;
     std::string refusal;
@@ -1664,15 +1678,20 @@ void testNeighbor() {
                 -gate_db, snr_th);
     for (const NeighborSetup& s : neighborConfigs()) {
         const int kmin = planGapMinSpacings(s);
+        // The gap the band plan accepts: one spacing past the filter plan's own
+        // minimum, and further where the neighbor's transmit image sets it.
+        const int kg = gateGapMinSpacings(s);
         const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
         if (kmin < 0) std::printf("  %s: no gap below the device Nyquist frequency makes the plan accept a neighbor\n", s.name.c_str());
-        else std::printf("  %s: smallest gap the plan accepts: %d spacings = %.1f Hz\n", s.name.c_str(), kmin, kmin * sp);
-        // Default run: a short table (no gap, the plan's threshold gap, and the next
-        // one) with 4 frames a point; --full: the whole grid, 10 frames.
+        else std::printf("  %s: smallest gap the filter plan accepts: %d spacings = %.1f Hz; the band plan accepts from %d spacings = %.1f Hz\n",
+                         s.name.c_str(), kmin, kmin * sp, kg, kg * sp);
+        check((kmin < 0) == (kg < 0) && kg >= kmin, s.name + ": the band plan's gap is not below the filter plan's");
+        // Default run: a short table (no gap, the filter plan's threshold gap, and the
+        // band plan's) with 4 frames a point; --full: the whole grid, 10 frames.
         std::vector<int> table = gapGrid(kmin);
         if (!g_full) {
             std::vector<int> few = {0};
-            if (kmin >= 0) for (int d : {0, 1}) if (kmin + d >= 0) few.push_back(kmin + d);
+            if (kmin >= 0) for (int k : {kmin, kg}) if (k >= 0) few.push_back(k);
             std::sort(few.begin(), few.end());
             few.erase(std::unique(few.begin(), few.end()), few.end());
             table = few;
@@ -1680,25 +1699,45 @@ void testNeighbor() {
         const auto t_tab = std::chrono::steady_clock::now();
         printNeighbor(s, mode, g_full ? 10 : 4, table);
         std::printf("    [table %.1f s]\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tab).count());
-        // The codeword-loss confirmation is gated in both runs: 200 frames (4,800
-        // codewords) with --full, 45 frames (1,080 codewords, above the 1,000 the check
-        // asks for) by default; the allowance scales with the lost count in both.
+        // The codeword-loss confirmation at the band plan's own gap, every setup: 200
+        // frames with --full, 45 by default (1,080 codewords at FFT 256; the frame
+        // count is raised where a frame carries fewer codewords so every run decodes
+        // above the 1,000 the check asks for); the allowance scales with the lost count.
         const auto t_fer = std::chrono::steady_clock::now();
-        if (kmin >= 0 && (s.ofdm.cpLength() == 32 || s.ofdm.cpLength() == 64))
-            ferCheck(s, kmin + 1, g_full ? 200 : 45);
+        if (kg >= 0) ferCheck(s, kg, g_full ? 200 : 45);
         std::printf("    [codeword-loss check %.1f s]\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fer).count());
         if (kmin >= 0) {
-            // From which gap on, with the plan accepting it, the measured interference
-            // stays at or below the gate (to 6 spacings past the plan's smallest gap with --full, 1 by default).
+            // The interference rule alone, with no one-spacing margin (spacing 0), against
+            // the measurement at the filter plan's own minimum gap: where the neighbor's
+            // transmit image takes the measurement over the gate (FFT 64 at 12 kHz with a
+            // prefix of 8 or 16 samples, -25.6 and -25.0 dB), the rule refuses by the
+            // image; elsewhere it accepts. The rule's figure is within 1.5 dB of what the
+            // two carriers measure at the gap past it (-28.6 against -29.1 dB there).
+            bool fits = true;
+            const NeighborGapCheck cg = checkNeighborGap(neighborRequest(s, kmin * sp, &fits), 0.0);
+            const NeighborPoint at_min = neighborPoint(s, kmin * sp, mode, g_full ? 10 : 4, true);
+            const bool measured_ok = at_min.i_over_s_db <= gate_db;
+            std::printf("    at the filter plan's minimum gap: measured %.1f dB, rule %.1f dB (%s)%c", at_min.i_over_s_db,
+                        cg.combined_db, cg.ok ? "accepts" : (cg.image_limited ? "refuses by the image" : "refuses"), 10);
+            check(cg.ok == measured_ok && (cg.ok || cg.image_limited),
+                  s.name + ": the interference rule agrees with the measurement at the filter plan's minimum gap");
+        }
+        if (kg >= 0) {
+            // The measured interference at the band plan's gap must be inside the
+            // gate, and stay inside it at every wider gap measured (to 6 spacings past
+            // with --full, none by default).
+            const int k_top = g_full ? kg + 6 : kg;
             int k_gate = -1;
-            const int k_top = g_full ? kmin + 6 : kmin + 1;
-            for (int k = k_top; k >= kmin; --k) {
+            for (int k = k_top; k >= kg; --k) {
                 const NeighborPoint np = neighborPoint(s, k * sp, mode, g_full ? 10 : 4, true);
                 if (np.beyond_nyquist) continue;
                 if (np.i_over_s_db <= gate_db) k_gate = k; else break;
+                if (k == kg) std::printf("    measured interference at the band plan's gap, %d spacings: %.1f dB (gate %.1f dB)\n",
+                                         kg, np.i_over_s_db, gate_db);
             }
-            std::printf("  %s: plan accepts from %d spacings; measured interference stays within the gate from %d spacings%s",
-                        s.name.c_str(), kmin, k_gate, "\n");
+            std::printf("  %s: the band plan accepts from %d spacings; measured interference stays within the gate from %d spacings%s",
+                        s.name.c_str(), kg, k_gate, "\n");
+            check(k_gate == kg, s.name + ": measured interference at the band plan's minimum gap is within the gate");
         }
     }
 }

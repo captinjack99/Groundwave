@@ -1311,6 +1311,25 @@ void testBurstFirstFrame() {
                       "7a %s: with the lead-in and AGC seed and hold the first frame after key-up decodes as often as the later frames (%zu of %zu against %.0f %%)",
                       m.name, r.first_ok, r.bursts, 100.0 * r.laterShare());
         CHECK(firstAsGoodAsLater(r), msg);
+        // The QPSK arms all decode 60 of 60 at the 1 % point + 3 dB, and at every
+        // margin from + 1 dB to - 1 dB (60/60/60 at +1 and 0 dB; 45, 46, and 47 of 60 at
+        // - 1 dB, the same share as the later frames; none at - 2 dB, measured with
+        // 60 bursts each): QPSK 1/2 is not sensitive to the first-frame measures, so
+        // the share check above cannot fail for it on a regression of the lead-in or
+        // the AGC seed. What can fail for every order is a key-up that decodes fewer
+        // first frames than no key-up measures at all, and (64-QAM, 37 of 60 without
+        // the measures against 60 with them) the bench losing the power to tell the
+        // two apart.
+        std::snprintf(msg, sizeof(msg),
+                      "7a %s: the key-up measures never decode fewer first frames than none at all (%zu against %zu of %zu)",
+                      m.name, r.first_ok, a.first_ok, a.bursts);
+        CHECK(r.first_ok + 2 >= a.first_ok, msg);
+        if (m.mod == Modulation::QAM64) {
+            std::snprintf(msg, sizeof(msg),
+                          "7a %s: the bench tells the arms apart (first frame %zu of %zu with no key-up measures, %zu with them)",
+                          m.name, a.first_ok, a.bursts, r.first_ok);
+            CHECK(r.first_ok >= a.first_ok + 10, msg);
+        }
         std::snprintf(msg, sizeof(msg),
                       "7b %s: with the AGC held fixed the first frame decodes as often as the later frames with no key-up measures at all (%zu of %zu against %.0f %%)",
                       m.name, h.first_ok, h.bursts, 100.0 * h.laterShare());

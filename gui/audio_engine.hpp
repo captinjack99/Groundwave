@@ -332,6 +332,15 @@ public:
     double carrierUnitPeak(size_t carrier) const {
         return carrier < carriers_.size() ? carriers_[carrier].unit_peak_now.load(std::memory_order_relaxed) : 0.0;
     }
+    /// Test seam. While held, a unit-peak measurement runs on its worker
+    /// thread even under simulated ticks and does not start measuring until
+    /// released, so a test can see a carrier between a rebuild and its new
+    /// figure. Release it before shutdown (shutdown releases it too).
+    void holdUnitPeaksForTest(bool hold) { peak_hold_.store(hold); }
+    /// The spectrum check's bands (segments, guards, reference bands) as the
+    /// last build set them. Read it only while the engine thread is idle
+    /// (between simulated ticks, or after a run).
+    std::vector<SpectrumBand> spectrumBandsForTest() const { return spec_bands_; }
     size_t txPendingSamples(size_t carrier) const {
         return carrier < carriers_.size() ? carriers_[carrier].pending_now.load(std::memory_order_relaxed) : 0;
     }
@@ -521,6 +530,7 @@ private:
         bool                papr = false;   ///< carrier 1 with a peak reducer
         bool                iq   = false;
         size_t              index = 0;
+        const std::atomic<bool>* hold = nullptr;   ///< test seam: wait while true
     };
 
     /** What the engine keeps for one carrier. Carrier 1 (index 0) is
@@ -590,6 +600,8 @@ private:
         // ---- calibration ----
         double             unit_peak = 0.0;       ///< peak at the device at unit gain (0 = not measured)
         std::future<UnitPeakResult> peak_job;     ///< valid() while the unit peak is measured
+        std::string        peak_job_key;          ///< unitPeakKey() of the input peak_job reads
+        std::string        unit_peak_key;         ///< unitPeakKey() of the input unit_peak was measured from
         std::atomic<double>   unit_peak_now{0.0}; ///< unit_peak as last set (carrierUnitPeak())
         std::atomic<uint64_t> burst_starts{0};    ///< keyUp() calls of tx_chan since the start
         std::atomic<size_t>   pending_now{0};     ///< pendingOf() at the end of the last mix
@@ -603,6 +615,7 @@ private:
     /// Unit-peak jobs of carriers rebuilt while still running; dropped once
     /// ready, never waited for on the engine thread.
     std::vector<std::future<UnitPeakResult>> stale_peak_jobs_;
+    std::atomic<bool> peak_hold_{false};   ///< holdUnitPeaksForTest()
     Carrier&       c1()       { return carriers_[0]; }
     const Carrier& c1() const { return carriers_[0]; }
     /** The ModemStats a carrier's readouts go to: live_stats_ (published as
@@ -687,6 +700,16 @@ private:
                (hw_audio_ != nullptr || !ecfg_.rx_passband_source_path.empty());
     }
     bool rx_iq(const Carrier& c) const { return routes_rx_[c.index].kind == RouteKind::IQ; }
+    /** The receive pair of a carrier: -1 for a real route, otherwise one key
+     *  for the two channels of an I/Q route, equal for the same two channels
+     *  in either order. */
+    int rxPairKey(const Carrier& c) const {
+        const ChannelRoute& r = routes_rx_[c.index];
+        if (r.kind != RouteKind::IQ) return -1;
+        const int lo = std::min<int>(r.ch, r.ch_q);
+        const int hi = std::max<int>(r.ch, r.ch_q);
+        return lo * 65536 + hi;
+    }
 
     // ---- Rebuild kinds (onConfigChanged) ----
     /** What the device layer was built from. A rebuild that leaves this
@@ -708,6 +731,10 @@ private:
     bool        force_full_rebuild_ = false;
     std::string router_carriers_off_;   ///< the routing sentence when the router runs with every carrier inactive
     DeviceKey   deviceKeyNow() const;   ///< from state_ (under its lock) and ecfg_
+    /// The same key from the snapshot syncConfig took (what the device layer
+    /// and the router are built from), not from the live state.
+    DeviceKey   deviceKeyOfSnapshot() const;
+    bool        snap_rate_automatic_ = false;   ///< AppState::device_rate_automatic as syncConfig read it
     /** "" when equal, else the name of the first field that differs, for the
      *  notice that a rebuild interrupts the pass-through. */
     static std::string deviceKeyDifference(const DeviceKey& a, const DeviceKey& b);
@@ -772,7 +799,11 @@ private:
     bool                hw_open_retry_ = false;       ///< the selected device did not open
     int                 hw_open_tries_ = 0;
     bool                rate_was_automatic_ = false;  ///< the last full build resolved the rate automatically
-    DeviceRateChoice    probeAutomaticRate(bool* no_device_layer = nullptr) const;   ///< the choice alone: no notice, no state
+    DeviceRateChoice    probeAutomaticRate(bool* no_device_layer = nullptr, uint32_t below = 0) const;   ///< the choice alone: no notice, no state; `below` > 0 takes only rates under it
+    std::string         dc_notice_said_;      ///< the I/Q DC blocker notice last said (said again only when it changes)
+    uint32_t            rate_below_ = 0;      ///< the automatic rate that failed to open: the next resolve takes a lower one (0 = none failed)
+    uint32_t            predicted_playback_ = 0, predicted_capture_ = 0;   ///< the automatic choice's announced resampling, for the read-back
+    uint32_t            reroute_seen_ = 0;    ///< hw_audio_->rerouteCount() when the device was opened
     enum class SpecState : uint8_t { Idle, Measuring, Clear, Refused };
     SpecState           spec_state_ = SpecState::Idle;
     std::unique_ptr<SpectrumCheck>   spec_check_;
@@ -815,7 +846,7 @@ private:
     /// The pilot detector's inputs; a soft rebuild keeps the detector, and with
     /// it a pilot-derived reference, while they are unchanged.
     uint16_t            pilot_key_cap_ch_ = 0;
-    double              pilot_key_hz_ = 0.0, pilot_key_pct_ = 0.0, pilot_key_volts_ = 0.0;
+    double              pilot_key_hz_ = 0.0, pilot_key_pct_ = 0.0;
     uint32_t            pilot_key_rate_ = 0;
     void   setupCalibration(bool soft = false);       ///< pilot detector and spectrum bands (initDSP)
     void   calibrationCapture(const float* p, size_t frames);   ///< feed pilot and check (captureTick)
@@ -831,6 +862,12 @@ private:
                                                         const PAPRConfig& cfg);
     /// The unit-peak measurement: reads only its input, touches no engine member.
     static UnitPeakResult measureUnitPeak(UnitPeakInput in);
+    /// What a unit-peak measurement of this carrier reads, as built now.
+    UnitPeakInput unitPeakInputOf(const Carrier& c) const;
+    /// What sets the peak at unit gain: the allocation, the frame shape, the
+    /// converter (center, route kind, taps, rate), and the peak reducer. Not
+    /// the constellation or the code rate: an AMC step does not move the peak.
+    static std::string unitPeakKey(const UnitPeakInput& in);
     TxChannelizerConfig txChannelizerConfigOf(const Carrier& c) const;
 
     /** Read this tick's capture (device ring, loopback ring, or source file),
@@ -861,6 +898,7 @@ private:
     void buildCarrierLink(Carrier& c);
     /// Restricts amc_ to the modes carrier `c`'s link can run, ranked by net rate.
     void configureAmcModes(const Carrier& c);
+    int  highestModulationBits(const Carrier& c) const;   ///< bits per symbol of the densest constellation the carrier can use
     /// An AMC step with two carriers running: queues a rebuild of carrier 1's
     /// link alone (carrier 2, the converters and the streams keep running).
     void rebuildCarrier1();
@@ -1134,7 +1172,6 @@ private:
     std::string resample_notice_given_;
     /// True while the last automatic resolution predicted a resampled
     /// direction and said so: the open-time read-back then does not say it again.
-    bool     auto_resample_noted_ = false;
     std::atomic<uint64_t> dsp_builds_{0};
     bool     tx_streaming_      = false;
     uint64_t tx_seen_underruns_ = 0;   ///< device underrun count at the last TX tick

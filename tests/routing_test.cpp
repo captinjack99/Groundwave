@@ -9,6 +9,8 @@
  */
 #include "routing.hpp"
 #include "hw_audio.hpp"
+#include "carrier_link.hpp"
+#include "soundcard_modem.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -138,15 +140,15 @@ void test_validate() {
     }
     {
         RoutingConfig c = baseCfg(4, 4); c.carriers = {realCarrier(0, 0), realCarrier(4, 0)};
-        expect(c, "Carrier 1's transmit route real(4) names channel 4; the device has 4 playback "
+        expect(c, "Carrier 2's transmit route real(4) names channel 4; the device has 4 playback "
                   "channels (0 to 3).", "transmit channel outside");
         c = baseCfg(2, 4); c.carriers = {iqCarrier(0, 1, 0, 2)};
-        expect(c, "Carrier 0's receive route iq(0,2) names channel 2; the device has 2 capture "
+        expect(c, "Carrier 1's receive route iq(0,2) names channel 2; the device has 2 capture "
                   "channels (0 to 1).", "receive I/Q channel outside");
     }
     {
         RoutingConfig c = baseCfg(4, 4); c.carriers = {iqCarrier(1, 1, 0, 1)};
-        expect(c, "Carrier 0's transmit route iq(1,1) uses one channel for both I and Q.",
+        expect(c, "Carrier 1's transmit route iq(1,1) uses one channel for both I and Q.",
                "I and Q on one channel");
     }
     {
@@ -154,28 +156,28 @@ void test_validate() {
         CarrierRouting k; k.tx.kind = RouteKind::Real; k.tx.ch = 0;
         k.rx.kind = RouteKind::IQ; k.rx.ch = 0; k.rx.ch_q = 1;
         c.carriers = {k};
-        expect(c, "Carrier 0's transmit route is real(0) and its receive route is iq(0,1); both "
+        expect(c, "Carrier 1's transmit route is real(0) and its receive route is iq(0,1); both "
                   "must be real or both I/Q.", "kind mismatch");
     }
     {
         RoutingConfig c = baseCfg(4, 4); c.carriers = {iqCarrier(0, 1, 0, 1), realCarrier(1, 3)};
-        expect(c, "Playback channel 1 carries an I/Q half of carrier 0 and also carrier 1's real "
+        expect(c, "Playback channel 1 carries an I/Q half of carrier 1 and also carrier 2's real "
                   "route; a channel of an I/Q pair carries nothing else.", "I/Q half and a real route");
         c = baseCfg(4, 4); c.carriers = {iqCarrier(0, 1, 0, 1)};
         PassThroughEntry p; p.capture_ch = 2; p.playback_ch = 0;
         c.pass_through = {p};
-        expect(c, "Playback channel 0 carries an I/Q half of carrier 0 and also a pass-through; a "
+        expect(c, "Playback channel 0 carries an I/Q half of carrier 1 and also a pass-through; a "
                   "channel of an I/Q pair carries nothing else.", "I/Q half and a pass-through");
         c = baseCfg(4, 4); c.carriers = {iqCarrier(0, 1, 0, 1), iqCarrier(1, 2, 2, 3)};
-        expect(c, "Playback channel 1 carries an I/Q half of carrier 0 and also the other half of "
+        expect(c, "Playback channel 1 carries an I/Q half of carrier 1 and also the other half of "
                   "another pair; a channel of an I/Q pair carries nothing else.",
                "I half of one pair is the Q half of another");
     }
     {
         RoutingConfig c = baseCfg(4, 4); c.carriers = {iqCarrier(0, 1, 0, 1), iqCarrier(0, 2, 2, 3)};
-        expect(c, "Carriers 0 and 1 share channel 0 but not the same I/Q pair.", "pairs overlap");
+        expect(c, "Carriers 1 and 2 share channel 0 but not the same I/Q pair.", "pairs overlap");
         c = baseCfg(4, 4); c.carriers = {iqCarrier(0, 1, 0, 1), iqCarrier(2, 3, 0, 2)};
-        expect(c, "Carriers 0 and 1 share channel 0 but not the same I/Q pair.",
+        expect(c, "Carriers 1 and 2 share channel 0 but not the same I/Q pair.",
                "receive pairs overlap");
     }
     {
@@ -404,6 +406,91 @@ void test_pass_through_with_carrier() {
     }
     CHECK(bitSum, "pass-through plus a carrier equals the float sum pass + carrier, bit for bit");
     CHECK(rounding, "output minus carrier equals the delayed input within 2^-23 (|pass| + |carrier|)");
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Pass-through skip and insert: the margin's correction shifts the
+// pass-through and leaves the carrier's samples where they are
+// ---------------------------------------------------------------------------
+void test_pass_shift() {
+    std::printf("[pass_shift]\n");
+    const size_t F = 480, delay = 480, blocks = 20;
+    // Per block: frames to skip from the head of the pass-through, frames of
+    // zeros to put ahead of it.
+    struct Corr { size_t skip, insert; };
+    const Corr corr[blocks] = {
+        {0, 0}, {0, 0}, {7, 0}, {0, 0}, {0, 5}, {0, 0}, {0, 0}, {480, 0}, {0, 0}, {0, 0},
+        {3, 0}, {0, 480}, {0, 0}, {900, 0}, {0, 0}, {11, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}};
+    std::mt19937 rng(31);
+    std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+    const size_t total = F * blocks;
+    std::vector<float> x(total), a(total * 2);
+    for (float& v : x) v = u(rng);
+    for (float& v : a) v = u(rng);
+    // A quiet capture (all +0.0) gives the carrier's own samples alone.
+    for (int silent = 0; silent < 2; ++silent) {
+        RoutingConfig c = baseCfg(2, 2);
+        PassThroughEntry p; p.capture_ch = 0; p.playback_ch = 0; p.delay_samples = delay;
+        c.pass_through = {p};
+        c.carriers = {realCarrier(0, 1)};
+        Router r(c);
+        std::vector<float> out0, expect;
+        size_t apos = 0;        // carrier samples consumed so far
+        size_t popped = 0;      // pass-through frames popped so far
+        bool lenOk = true;
+        for (size_t blk = 0; blk < blocks; ++blk) {
+            std::vector<float> in(F * 2, 0.f);
+            if (!silent) for (size_t k = 0; k < F; ++k) in[2 * k] = x[blk * F + k];
+            r.capture(in.data(), F);
+            const size_t skip = std::min(corr[blk].skip, F), ins = corr[blk].insert;
+            const size_t L = r.beginPlayback(F, corr[blk].skip, ins);
+            lenOk = lenOk && L == F - skip + ins;
+            r.addReal(0, &a[apos], L);
+            std::vector<float> out(L * 2);
+            const size_t got = r.endPlayback(out.data());
+            lenOk = lenOk && got == L;
+            for (size_t k = 0; k < L; ++k) out0.push_back(out[2 * k]);
+            // Expected pass-through of this block: ins zeros, then the popped
+            // frames skip..F-1 (the popped stream is the input delayed).
+            for (size_t k = 0; k < L; ++k) {
+                float pass = 0.f;
+                if (k >= ins) {
+                    const size_t n = popped + skip + (k - ins);
+                    pass = (!silent && n >= delay) ? x[n - delay] : 0.f;
+                }
+                expect.push_back(pass + a[apos + k]);
+            }
+            apos += L;
+            popped += F;
+        }
+        CHECK(lenOk, silent ? "silent capture: every block is frames - skip + insert long"
+                            : "every block is frames - skip + insert long, endPlayback returns it");
+        bool exact = out0.size() == expect.size();
+        for (size_t n = 0; exact && n < out0.size(); ++n)
+            exact = floatToBits(out0[n]) == floatToBits(expect[n]);
+        CHECK(exact, silent ? "the carrier's samples come out in order, unchanged by any skip or insert"
+                            : "pass-through is the input shifted by exactly skip and insert, carrier samples unchanged (bit for bit sum)");
+        CHECK(r.passThroughStats(0).underrun_samples == 0,
+              "a skip or insert is not an underrun; the FIFO gave frames every block");
+    }
+    // Insert and skip of 0 leave the exact path alone: the bit-exact copy of
+    // the pass-through with an explicit (0, 0).
+    {
+        RoutingConfig c = baseCfg(1, 1);
+        PassThroughEntry p; p.capture_ch = 0; p.playback_ch = 0; p.delay_samples = 5;
+        c.pass_through = {p};
+        Router r(c);
+        std::vector<float> in(100);
+        for (size_t i = 0; i < in.size(); ++i) in[i] = bitsToFloat(0x7fc00001u + static_cast<uint32_t>(i));
+        in[3] = -0.f; in[4] = bitsToFloat(1u);
+        r.capture(in.data(), 100);
+        const size_t L = r.beginPlayback(100, 0, 0);
+        std::vector<float> out(L);
+        r.endPlayback(out.data());
+        bool ok = L == 100;
+        for (size_t i = 5; i < 100; ++i) ok = ok && floatToBits(out[i]) == floatToBits(in[i - 5]);
+        CHECK(ok, "skip 0, insert 0: bit-exact delayed copy including NaN payloads, -0.0 and subnormals");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -732,6 +819,140 @@ void test_iq_receive() {
 }
 
 // ---------------------------------------------------------------------------
+// 10. An I/Q OFDM carrier through the router with the DC blocker on
+// ---------------------------------------------------------------------------
+
+// The band of an I/Q carrier that straddles 0 Hz (the SSB plan at complex baseband:
+// FFT 256 at 8 kHz, spacing 31.25 Hz, cyclic prefix 1/8 = 4 ms, subcarriers -38..-1
+// and 1..38, the DC bin unused as derivePlan leaves it) is sent through
+// CarrierTx, noise, the router's I/Q receive path (balance off, so the blocker is
+// the only change), and CarrierRx.
+int linkMode(Modulation m, FECRate r) {
+    for (unsigned i = 0; i < kLinkModeCapacity; ++i) {
+        const LinkMode* lm = gw::linkMode(static_cast<uint8_t>(i));
+        if (lm && lm->mod == m && lm->rate == r && lm->repeat == 1 && i < kLinkModeLowRateFrom)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+struct DcLink {
+    size_t cw = 0, ok = 0;
+};
+
+// `first` and `count` give one run [first, first + count) of subcarriers, or two when
+// `first2` is nonzero. `cp` is the cyclic prefix in samples.
+DcLink dcLink(double cutoff_hz, Modulation m, FECRate r, double esn0_db, size_t nframes,
+              uint32_t seeds, int first, size_t count, int first2, size_t count2,
+              uint32_t fft = 256, uint32_t rate = 8000, uint32_t cp = 32) {
+    DcLink res;
+    for (uint32_t sd = 1; sd <= seeds; ++sd) {
+        OFDMParams o;
+        o.fft_size = static_cast<uint16_t>(fft); o.sample_rate = rate; o.cp_samples = cp;
+        CarrierRun a; a.first_freq = first; a.count = count;
+        o.explicit_runs = {a};
+        if (count2) { CarrierRun b; b.first_freq = first2; b.count = count2; o.explicit_runs.push_back(b); }
+        const int q = linkMode(Modulation::QPSK, FECRate::Rate_1_2);
+        const int mi = linkMode(m, r);
+        CarrierLinkConfig cfg = makeCarrierLinkConfig(o, static_cast<uint8_t>(q), 0.100, 1.0);
+        cfg.tx_mode = static_cast<uint8_t>(mi);
+        const std::string why = validateCarrierLinkConfig(cfg);
+        if (!why.empty()) { std::printf("    config refused: %s\n", why.c_str()); return res; }
+        CarrierTx tx(cfg);
+        std::mt19937 rng(0x7EC10000u + sd);
+        ComplexBuf x;
+        for (size_t f = 0; f < nframes; ++f) {
+            while (tx.queuedBytes() < 2 * tx.framePayloadBytes() + 64) {
+                std::vector<uint8_t> d(120);
+                for (auto& b : d) b = static_cast<uint8_t>(rng());
+                tx.push(0, d.data(), d.size());
+            }
+            tx.emitFrame(x);
+        }
+        // Noise for a data-cell Es/N0, the convention of carrier_link_test.
+        const SubcarrierAllocation al = computeAllocation(cfg.ofdm);
+        const double g = std::pow(10.0, cfg.ofdm.pilot_boost_db / 10.0);
+        const double carriers = static_cast<double>(al.dataCount()) + g * static_cast<double>(al.pilotCount());
+        const double ds = static_cast<double>(levelScales(cfg.ofdm, al).data);
+        const double n = static_cast<double>(cfg.ofdm.fft_size);
+        const double sigma2 = ds * ds * carriers / (n * n) * n / (carriers * std::pow(10.0, esn0_db / 10.0));
+        std::mt19937 nr(0x5EED8000u + sd);
+        std::normal_distribution<double> nd(0.0, std::sqrt(sigma2 / 2.0));
+        float peak = 0.f;
+        for (auto& v : x) {
+            v += ComplexSample(static_cast<float>(nd(nr)), static_cast<float>(nd(nr)));
+            peak = std::max(peak, std::max(std::fabs(v.real()), std::fabs(v.imag())));
+        }
+        const float sc = 0.5f / peak;
+        RoutingConfig rc = baseCfg(2, 2);
+        rc.device_rate_hz = rate;
+        rc.carriers = {iqCarrier(0, 1, 0, 1)};
+        rc.iq_balance = false;
+        rc.iq_dc_cutoff_hz = cutoff_hz;
+        Router router(rc);
+        CarrierRx rx(cfg);
+        const size_t T = 400;
+        std::vector<float> in(2 * T);
+        ComplexBuf out(T);
+        for (size_t i = 0; i < x.size(); i += T) {
+            const size_t F = std::min(T, x.size() - i);
+            for (size_t k = 0; k < F; ++k) { in[2 * k] = x[i + k].real() * sc; in[2 * k + 1] = x[i + k].imag() * sc; }
+            router.capture(in.data(), F);
+            const ComplexSample* z = router.rxIQ(0);
+            for (size_t k = 0; k < F; ++k) out[k] = ComplexSample(z[k].real() / sc, z[k].imag() / sc);
+            rx.process(out.data(), F);
+        }
+        res.cw += rx.stats().codewords;
+        res.ok += rx.stats().codewords_ok;
+    }
+    return res;
+}
+
+void test_iq_dc_carrier() {
+    std::printf("[iq_dc_carrier]\n");
+    // The rule: cutoff at most a tenth of the nearest used subcarrier's distance from 0 Hz.
+    CHECK(std::fabs(iqDcBlockerMaxCutoffHz(31.25) - 3.125) < 1e-9, "limit for a nearest subcarrier at 31.25 Hz is 3.125 Hz");
+    CHECK(iqDcBlockerMaxCutoffHz(0.0) == 0.0, "a used subcarrier at 0 Hz leaves no safe cutoff");
+    CHECK(iqDcBlockerProblem(0.0, 31.25).empty(), "blocker off: no problem");
+    CHECK(iqDcBlockerProblem(3.0, 31.25).empty(), "3 Hz against 31.25 Hz: no problem");
+    {
+        const std::string why = iqDcBlockerProblem(5.0, 31.25);
+        std::printf("    sentence at 5 Hz: %s\n", why.c_str());
+        CHECK(why.find("cutoff of 5 Hz") != std::string::npos && why.find("Lower the cutoff to 3.12") != std::string::npos &&
+              why.find("1024-QAM 8/9") != std::string::npos, "5 Hz against 31.25 Hz: sentence names the cutoff and the cutoff to use");
+        const std::string dc = iqDcBlockerProblem(1.0, 0.0);
+        CHECK(dc.find("subcarrier at 0 Hz") != std::string::npos, "a used subcarrier at 0 Hz: sentence says the blocker removes it");
+    }
+    // Measured: 1024-QAM 8/9 at 45 dB Es/N0, three seeds of 20 frames, through CarrierTx, noise,
+    // the router's I/Q receive path (balance off), and CarrierRx. The SSB plan (FFT 256 at 8 kHz,
+    // spacing 31.25 Hz, 4 ms prefix, subcarriers -38..-1 and 1..38) and a coarser one
+    // (FFT 128, spacing 62.5 Hz, subcarriers -19..-1 and 1..19).
+    struct V { const char* name; uint32_t fft, cp; int last; double nearest; };
+    const V vs[] = {{"SSB plan, FFT 256 at 8 kHz, 4 ms prefix", 256, 32, 38, 31.25},
+                    {"FFT 128 at 8 kHz, 2 ms prefix", 128, 16, 19, 62.5}};
+    for (const V& v : vs) {
+        std::printf("    %s, 1024-QAM 8/9 at 45 dB:\n", v.name);
+        for (double fc : {0.0, 1.0, 3.0, 5.0, 7.0, 10.0, 20.0}) {
+            const DcLink l = dcLink(fc, Modulation::QAM1024, FECRate::Rate_8_9, 45.0, 20, 3, -v.last, static_cast<size_t>(v.last), 1,
+                                    static_cast<size_t>(v.last), v.fft, 8000, v.cp);
+            const bool safe = iqDcBlockerProblem(fc, v.nearest).empty();
+            std::printf("      cutoff %4.0f Hz: %3zu of %zu codewords; rule says %s\n", fc, l.ok, l.cw, safe ? "safe" : "unsafe");
+            char msg[200];
+            if (safe) {
+                std::snprintf(msg, sizeof msg, "%s, cutoff %.0f Hz is within the rule: no codeword lost (%zu of %zu)", v.name, fc, l.ok, l.cw);
+                CHECK(l.cw >= 200 && l.ok == l.cw, msg);
+            } else if (fc >= 10.0) {
+                std::snprintf(msg, sizeof msg, "%s, cutoff %.0f Hz is outside the rule: under a quarter of the codewords survive (%zu of %zu)", v.name, fc, l.ok, l.cw);
+                CHECK(l.cw >= 200 && l.ok * 4 < l.cw, msg);
+            } else {
+                std::snprintf(msg, sizeof msg, "%s, cutoff %.0f Hz is outside the rule: codewords are lost (%zu of %zu)", v.name, fc, l.ok, l.cw);
+                CHECK(l.cw >= 200 && l.ok < l.cw, msg);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 11. softwareLoopback
 // ---------------------------------------------------------------------------
 void test_loopback() {
@@ -946,9 +1167,11 @@ int main() {
     test_deinterleave();
     test_pass_through_exact();
     test_pass_through_with_carrier();
+    test_pass_shift();
     test_summing();
     test_full_scale();
     test_iq_receive();
+    test_iq_dc_carrier();
     test_loopback();
     test_underrun_drop();
     test_hw_frames();

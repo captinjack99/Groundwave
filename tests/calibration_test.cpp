@@ -613,6 +613,37 @@ void testSpectrumFloorOutsideSegments() {
         const SpectrumCheckResult r = run(two, hot);
         check(!r.clear, "overlap of a guard with another segment does not feed the floor");
     }
+    {
+        // The same, with the overlap holding most of the floor: the quiet lower guard
+        // is 43 bins (125 Hz), the upper guard is another carrier's whole segment,
+        // 600 Hz and hot, 205 bins. Counting the hot bins would put the 25th percentile
+        // inside them (43 of 248 bins, 17 %, are quiet), the floor would read 10 dB high,
+        // the carrier's own hot segment would read 0 dB over it, and the check would
+        // clear. Excluding them leaves the quiet guard as the floor.
+        const std::vector<SpectrumBand> bands = {
+            {1000.0, 3406.0, SpectrumBandKind::Segment, 0},
+            {875.0, 1000.0, SpectrumBandKind::Guard, 0},
+            {3406.0, 4006.0, SpectrumBandKind::Guard, 0},
+            {3406.0, 4006.0, SpectrumBandKind::Segment, 1}};
+        const std::vector<float> hot = withBand(1000.0, 4006.0, 10.0, 26);
+        const SpectrumCheckResult r = run(bands, hot);
+        double carrier0 = 0.0;
+        for (const SpectrumBandPower& b : r.bands)
+            if (b.band.kind == SpectrumBandKind::Segment && b.band.carrier == 0) carrier0 = b.excess_db;
+        std::printf("ACC floor-outside overlap holds most of the floor: floor %.2f dBFS/Hz (noise %.2f), carrier 0 excess %.2f dB, clear=%d\n",
+                    r.floor_psd_dbfs_hz, 10.0 * std::log10(noise_psd), carrier0, int(r.clear));
+        check(!r.clear && carrier0 > 8.0 && carrier0 < 13.0,
+              "a hot overlap holding most of the floor bins leaves carrier 0's own segment reading about 10 dB over the quiet guard", carrier0);
+        check(std::fabs(r.floor_psd_dbfs_hz - 10.0 * std::log10(noise_psd)) < 2.0,
+              "the floor reads the quiet guard's noise density within 2 dB", r.floor_psd_dbfs_hz);
+        // Control: the same signal with the upper guard left to count as floor (no
+        // other segment there) does read high, so the case above does tell the two apart.
+        const SpectrumCheckResult c = run({bands[0], bands[1], bands[2]}, hot);
+        std::printf("ACC floor-outside control, hot guard counted: floor %.2f dBFS/Hz, carrier 0 excess %.2f dB, clear=%d\n",
+                    c.floor_psd_dbfs_hz, segExcess(c), int(c.clear));
+        check(c.floor_psd_dbfs_hz > 10.0 * std::log10(noise_psd) + 5.0,
+              "control: with the hot guard counted the floor reads high", c.floor_psd_dbfs_hz);
+    }
 }
 
 // ---------------------------------------------------------------- tone

@@ -78,6 +78,14 @@ struct HWAudioDevice::Impl {
     // false on device loss, so recovery was dead code.
     std::atomic<bool> device_lost{false};
 
+    // Reroute notifications: the audio library moved a direction that was
+    // opened on the System Default to the new default device (it does so by
+    // itself unless wasapi.noAutoStreamRouting is set, and only for a null
+    // device id: "Otherwise we want to just stop the device outright and let
+    // the application handle it"). The new device was not checked for channel
+    // counts or rate. Monotonic; the engine compares it with the value it saw.
+    std::atomic<uint32_t> reroute_count{0};
+
     // I/O loss counters. RingBuffer::write clamps to the space available
     // and returns how much it took, so a full RX ring silently discards the
     // newest samples; without a counter that failure is undiagnosable.
@@ -314,6 +322,9 @@ static void device_notification_callback(
     if (pNotification->type == ma_device_notification_type_stopped ||
         pNotification->type == ma_device_notification_type_interruption_began) {
         impl->device_lost.store(true, std::memory_order_relaxed);
+    }
+    if (pNotification->type == ma_device_notification_type_rerouted) {
+        impl->reroute_count.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -603,6 +614,14 @@ bool HWAudioDevice::start(RingBuffer& tx_ring, RingBuffer& rx_ring,
             impl_->device_inited = false;
         }
     }
+    {
+        char m[320];
+        std::snprintf(m, sizeof(m),
+            "The device could not be opened at %u Hz (%s).",
+            static_cast<unsigned>(cfg.sample_rate),
+            ::ma_result_description(last_err));
+        impl_->last_error = m;
+    }
     return false;
 }
 
@@ -693,9 +712,10 @@ bool HWAudioDevice::startDuplexChannels(RingBuffer& playback_ring,
             ::ma_device_init(&impl_->context, &config, &impl_->device);
         if (r != MA_SUCCESS) {
             std::snprintf(msg, sizeof(msg),
-                "The device could not be opened with %u capture and %u playback "
-                "channels (%s). Choose a device that has these channels, or "
-                "lower the channel counts.",
+                "The device could not be opened at %u Hz with %u capture and %u "
+                "playback channels (%s). Choose a device that has these "
+                "channels, or lower the channel counts.",
+                static_cast<unsigned>(cfg.sample_rate),
                 static_cast<unsigned>(want_cap), static_cast<unsigned>(want_pb),
                 ::ma_result_description(r));
             failure = msg;
@@ -1019,7 +1039,8 @@ std::vector<uint32_t> HWAudioDevice::supportedSampleRates(
     return supportedSampleRates(sel);
 }
 
-DeviceRateChoice HWAudioDevice::resolveDeviceRate(const HWAudioConfig& sel) const
+DeviceRateChoice HWAudioDevice::resolveDeviceRate(const HWAudioConfig& sel,
+                                                  uint32_t below) const
 {
     std::vector<uint32_t> pb_rates;
     std::vector<uint32_t> cap_rates;
@@ -1029,7 +1050,15 @@ DeviceRateChoice HWAudioDevice::resolveDeviceRate(const HWAudioConfig& sel) cons
                     "sample rate can be chosen; pick a rate by hand.";
         return c;
     }
-    return resolveAutomaticDeviceRate(pb_rates, cap_rates);
+    return resolveAutomaticDeviceRate(pb_rates, cap_rates, below);
+}
+
+uint32_t HWAudioDevice::lastRequestedRate() const {
+    return impl_ ? impl_->requested_rate : 0;
+}
+
+uint32_t HWAudioDevice::rerouteCount() const {
+    return impl_ ? impl_->reroute_count.load(std::memory_order_relaxed) : 0;
 }
 
 bool HWAudioDevice::nativeRates(const HWAudioConfig& sel,
@@ -1060,20 +1089,30 @@ bool HWAudioDevice::nativeRates(const HWAudioConfig& sel,
                                 const char* label,
                                 std::vector<uint32_t>& sink) {
         ::ma_device_id* id = nullptr;
-        if (resolveDevice(cached, which, infos, count, label, &id) !=
-            DevLookup::Found) {
-            return;
-        }
+        const DevLookup found =
+            resolveDevice(cached, which, infos, count, label, &id);
+        if (found == DevLookup::Missing) return;
         // Copy the id (only the id field is reliably stable across the
         // returned pointer's lifetime), then query into a LOCAL info struct.
+        // The system default is asked for with a null id: the header of the
+        // audio library says a null id in a device-info query describes the
+        // default device, the same device a start opens with a null id.
         ::ma_device_info detailed{};
-        detailed.id = *id;
+        const ::ma_device_id* query_id = nullptr;
+        if (found == DevLookup::Found) {
+            detailed.id = *id;
+            query_id = &detailed.id;
+        }
         if (::ma_context_get_device_info(
                 const_cast<::ma_context*>(&impl_->context),
-                kind, &detailed.id, &detailed) != MA_SUCCESS) {
+                kind, query_id, &detailed) != MA_SUCCESS) {
             return;
         }
         for (::ma_uint32 i = 0; i < detailed.nativeDataFormatCount; ++i) {
+            // Every open here is shared mode: an entry only an exclusive-mode
+            // open could use is not a rate the device will run at.
+            if (detailed.nativeDataFormats[i].flags & MA_DATA_FORMAT_FLAG_EXCLUSIVE_MODE)
+                continue;
             ::ma_uint32 sr = detailed.nativeDataFormats[i].sampleRate;
             if (sr > 0) sink.push_back(sr);
         }

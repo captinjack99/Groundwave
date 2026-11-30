@@ -128,4 +128,16 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec);
 std::string validateCarriers(const std::vector<CarrierPlan>& plans,
                              const std::vector<int>& iq_pair = {});
 
+/** Distance in Hz from the tuned frequency to the nearest subcarrier an I/Q
+ *  plan uses (the smallest |index| of its runs times the realized spacing;
+ *  0 when it uses the subcarrier at 0 Hz). A real-IF or a refused plan gives
+ *  a negative number: the question does not apply. */
+double iqNearestUsedHz(const CarrierPlan& plan);
+
+/** The sentence routing.hpp's iqDcBlockerProblem() gives for this plan's
+ *  nearest used subcarrier and the router's I/Q DC blocker cutoff; empty when
+ *  the cutoff is safe, the blocker is off (cutoff 0 or less), or the plan is
+ *  not an I/Q plan. The engine asks it once per I/Q carrier at start. */
+std::string iqDcBlockerProblem(const CarrierPlan& plan, double cutoff_hz);
+
 } // namespace gw

@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -37,6 +38,22 @@ void checkContains(const std::string& s, const std::string& part, const std::str
     ++g_fail;
     std::printf("  [FAIL] %s\n         message was: %s\n         expected to contain: %s\n",
                 what.c_str(), s.c_str(), part.c_str());
+}
+
+/** The two figures of the planner's gap sentence "... are A Hz apart; the
+ *  receive filters need at least N Hz ...": the distance between the occupied
+ *  bands and the least the receive filters need. False when the sentence is
+ *  not of that form. The figures are the planner's own, so a test gates the
+ *  relation between them and what the check then accepts, never the digits. */
+bool gapFigures(const std::string& msg, double& apart, double& needed) {
+    const std::string mid = " Hz apart; the receive filters need at least ";
+    const size_t at = msg.find(mid);
+    if (at == std::string::npos) return false;
+    const size_t start = msg.rfind(' ', at - 1);
+    if (start == std::string::npos) return false;
+    apart = std::atof(msg.substr(start + 1, at - start - 1).c_str());
+    needed = std::atof(msg.c_str() + at + mid.size());
+    return apart > 0.0 && needed > 0.0;
 }
 
 // ---- comparison of every persisted field --------------------------------
@@ -540,10 +557,24 @@ void testPlanRefusal() {
         setPlan2(*close, makeSpec(10000, 16000, 46.875, 0.0025));
         const std::string gap_msg = carriersProblem(*close);
         std::printf("  too close, real IF: %s\n", gap_msg.c_str());
-        // Before the pull-in range was part of the plan this read "are 3546.88
-        // Hz apart ... at least 3921.88 Hz"; measured now: 3504.92 and 3926.79.
-        check(contains(gap_msg, "are 3504.92 Hz apart; the receive filters need at least 3926.79 Hz"),
-              "real-IF pair 3546.88 Hz between edges: the gap sentence names 3504.92 Hz apart, 3926.79 Hz needed");
+        double apart = 0.0, needed = 0.0;
+        check(gapFigures(gap_msg, apart, needed),
+              "real-IF pair too close: the sentence names the gap and what the filters need");
+        check(apart > 0.0 && needed > apart,
+              "real-IF pair too close: the gap named is below what the filters need");
+        if (needed > apart) {
+            // Carrier 2 moved up by the shortfall plus 1 Hz is accepted; a
+            // move by half the shortfall is still refused.
+            const double move = needed - apart;
+            auto shifted = twoCarriersWithPlans();
+            setPlan2(*shifted, makeSpec(10000 + move + 1.0, 16000 + move + 1.0, 46.875, 0.0025));
+            check(carriersProblem(*shifted).empty(),
+                  "real-IF pair moved by the named shortfall is accepted: " +
+                  carriersProblem(*shifted));
+            setPlan2(*shifted, makeSpec(10000 + move * 0.5, 16000 + move * 0.5, 46.875, 0.0025));
+            check(contains(carriersProblem(*shifted), "the receive filters need at least"),
+                  "real-IF pair moved by half the shortfall is still refused");
+        }
         std::string close_err;
         check(!saveSessionState(*close, kTmp, close_err), "saving carriers that are too close is refused");
         checkContains(close_err, "the receive filters need at least", "save message, too close");
@@ -646,11 +677,10 @@ void testPlanRefusal() {
         g.carrier2.center_hz = 17800.0;
         const std::string near_msg = carriersProblem(g);
         std::printf("  carrier 2 at 17800 Hz: %s\n", near_msg.c_str());
-        // Old sentence: "Carrier 2: The receive filter that keeps the neighbor carrier ... lengthen the
-        // cyclic prefix" with no gap, because carrier 2's gap search (a neighbor below) was bounded
-        // by an upward reach that ended at half the device rate. Now (measured): the pair is
-        // 7268.75 Hz apart and the filters need 7393.75 Hz, set by carrier 2's mixing image.
-        check(contains(near_msg, "are 7268.75 Hz apart; the receive filters need at least 7393.75 Hz") &&
+        // The sentence names the gap and the gap the filters need (set by
+        // carrier 2's mixing image) and advises a longer cyclic prefix.
+        double apart2 = 0.0, needed2 = 0.0;
+        check(gapFigures(near_msg, apart2, needed2) && needed2 > apart2 &&
               contains(near_msg, "cyclic prefix"),
               "carrier 2 at 17800 Hz (32 kHz OFDM rate) is refused with the gap the filters need");
         std::string near_err;
@@ -659,9 +689,14 @@ void testPlanRefusal() {
         std::remove(kTmp);
         const std::string near_doc = serializeConfig(g);
         refused(near_doc, "the receive filters need at least", "the 17800 Hz pair in a file");
-        // One move by the gap the sentence names (125 Hz) is accepted.
-        g.carrier2.center_hz = 17800.0 + 125.0;
-        check(carriersProblem(g).empty(), "carrier 2 at 17925 Hz is accepted: " + carriersProblem(g));
+        // One move by the shortfall the sentence names (plus 1 Hz) is
+        // accepted; half of it is not.
+        if (needed2 > apart2) {
+            const double short_hz = needed2 - apart2;
+            g.carrier2.center_hz = 17800.0 + short_hz + 1.0;
+            check(carriersProblem(g).empty(),
+                  "carrier 2 moved by the named shortfall is accepted: " + carriersProblem(g));
+        }
         // A little farther apart is accepted, on check, save, and load.
         g.carrier2.center_hz = 18000.0;
         check(carriersProblem(g).empty(), "carrier 2 at 18000 Hz is accepted: " + carriersProblem(g));
@@ -1415,21 +1450,56 @@ void testDeviceRateAutomatic() {
           "version 2 file loads: " + refusal);
     check(!h2.device_rate_automatic, "a version 2 file loads as explicit");
 
-    // A device section is absent: the state keeps what it had, as it does
-    // for the rate itself.
-    AppState k;
-    check(loadC("{\"version\":4,\"carriers\":[{}]}", k, notes, refusal),
-          "file without a device section loads: " + refusal);
-    check(k.device_rate_automatic && k.modem.sample_rate == 48000u,
-          "no device section leaves the state's rate and flag alone");
+    // A device section is absent: the section takes its defaults (Automatic,
+    // 48000 Hz as the last rate, no rate adaptation) with a note, whatever
+    // the session held. The same file loads the same into two sessions.
+    {
+        const std::string trimmed = "{\"version\":4,\"carriers\":[{}]}";
+        AppState fresh;
+        AppState manual;
+        manual.device_rate_automatic = false;
+        manual.modem.sample_rate = 192000;
+        manual.ofdm.sample_rate = 192000;
+        manual.modem.enable_resampler = true;
+        manual.modem.tx_sample_rate = 96000;
+        std::vector<std::string> notes_fresh, notes_manual;
+        check(loadC(trimmed, fresh, notes_fresh, refusal),
+              "file without a device section loads into a new session: " + refusal);
+        check(loadC(trimmed, manual, notes_manual, refusal),
+              "file without a device section loads into a manual session: " + refusal);
+        check(fresh.device_rate_automatic && fresh.modem.sample_rate == 48000u,
+              "no device section: automatic, 48000 Hz (new session)");
+        check(manual.device_rate_automatic && manual.modem.sample_rate == 48000u &&
+              !manual.modem.enable_resampler && manual.modem.tx_sample_rate == 0u,
+              "no device section: the same defaults in a session set by hand");
+        check(anyNote(notes_fresh, "no device section") && anyNote(notes_manual, "no device section"),
+              "no device section is noted in both sessions");
+        check(fresh.modem.ofdm_sample_rate == manual.modem.ofdm_sample_rate &&
+              fresh.modem.rx_sample_rate == manual.modem.rx_sample_rate &&
+              fresh.modem.tx_sample_rate == manual.modem.tx_sample_rate &&
+              fresh.modem.enable_resampler == manual.modem.enable_resampler,
+              "the same trimmed file gives the same rate adaptation in both sessions");
+        // A device section without a rate follows the same rule.
+        AppState norate;
+        norate.modem.sample_rate = 192000;
+        norate.ofdm.sample_rate = 192000;
+        check(loadC("{\"version\":4,\"device\":{\"automatic\":false},\"carriers\":[{}]}",
+                    norate, notes, refusal), "device section without a rate loads: " + refusal);
+        check(norate.modem.sample_rate == 48000u && !norate.device_rate_automatic &&
+              anyNote(notes, "sample_rate is absent"),
+              "device section without a rate: 48000 Hz with a note, not the session's rate");
+    }
 
     // Hostile markers: a value that is not a boolean is refused, like every
     // other wrong-type key of a version 4 file, and the state stays as it was.
+    // The sentence says what to write and does not claim anything is kept.
     const char* bad[] = {"1", "\"true\"", "null", "[true]", "{}"};
     for (const char* v : bad) {
         const std::string doc = std::string("{\"version\":4,\"device\":{\"sample_rate\":48000,"
                                             "\"automatic\":") + v + "},\"carriers\":[{}]}";
-        refused(doc, "automatic", std::string("marker ") + v);
+        refused(doc, "Not loaded: device automatic must be true or false; write true to follow "
+                     "the devices' own rate or false to hold the sample_rate given.",
+                std::string("marker ") + v);
     }
 
     // Automatic does not excuse a missing or unsupported rate.
@@ -1440,12 +1510,82 @@ void testDeviceRateAutomatic() {
                      s, notes, refusal) && contains(refusal, "0 is not a rate"),
               "automatic with rate 0 is refused");
         check(s.device_rate_automatic && s.tx_gain_db == -4.f, "a refusal leaves the flag alone");
+
+        // Automatic with a rate this build would snap: refused, so nothing is
+        // derived from a snapped figure; the sentence names the rates to write.
         AppState t;
-        check(loadC("{\"version\":4,\"device\":{\"sample_rate\":50000,\"automatic\":true},\"carriers\":[{}]}",
-                    t, notes, refusal), "automatic with an unsupported rate loads: " + refusal);
-        check(t.device_rate_automatic && t.modem.sample_rate == 48000u &&
+        const std::string before_t = serializeConfig(t);
+        check(!loadC("{\"version\":4,\"device\":{\"sample_rate\":50000,\"automatic\":true},\"carriers\":[{}]}",
+                     t, notes, refusal), "automatic with an unsupported rate is refused");
+        checkContains(refusal, "device sample_rate 50000 Hz is not a rate this build runs at",
+                      "automatic unsupported rate: the sentence names the rate");
+        checkContains(refusal, "48000, 96000, 192000, 384000, or 768000 Hz",
+                      "automatic unsupported rate: the sentence names the rates");
+        check(serializeConfig(t) == before_t, "automatic unsupported rate: nothing applied");
+
+        // Explicit with such a rate keeps the snap, with the note.
+        AppState u;
+        check(loadC("{\"version\":4,\"device\":{\"sample_rate\":50000,\"automatic\":false},\"carriers\":[{}]}",
+                    u, notes, refusal), "explicit with an unsupported rate loads: " + refusal);
+        check(!u.device_rate_automatic && u.modem.sample_rate == 48000u &&
               anyNote(notes, "not a supported rate"),
-              "the stored rate is snapped and noted, the flag kept");
+              "an explicit unsupported rate is snapped and noted");
+    }
+
+    // Save and load agree on the device rate: every rate the save check
+    // accepts loads back unchanged (no note, same flag), and every rate the
+    // loader would snap is refused at save.
+    for (const bool automatic : {true, false}) {
+        for (const uint32_t rate : {44100u, 88200u, 176400u, 50000u, 32000u, 8000u,
+                                    48000u, 96000u, 192000u, 384000u, 768000u}) {
+            AppState src;
+            src.device_rate_automatic = automatic;
+            src.modem.sample_rate = rate;   // the carrier stays at its 48000 Hz OFDM rate
+            const std::string what = std::string(automatic ? "automatic " : "explicit ") +
+                                     std::to_string(rate) + " Hz";
+            const std::string problem = configSaveProblem(src);
+            if (isSupportedSampleRate(rate)) {
+                check(problem.empty(), what + ": the save check accepts it: " + problem);
+                AppState back;
+                std::vector<std::string> n;
+                std::string r;
+                const bool ok = loadC(serializeConfig(src), back, n, r);
+                check(ok, what + ": the written file loads: " + r);
+                std::string joined;
+                for (const auto& x : n) joined += " [" + x + "]";
+                check(ok && back.modem.sample_rate == rate &&
+                      back.device_rate_automatic == automatic && n.empty(),
+                      what + ": loads back as the same rate and flag with no note:" + joined);
+            } else {
+                checkContains(problem, "cannot be saved", what + ": the save check refuses it");
+                checkContains(problem, "Rate list", what + ": the sentence says where to choose");
+                std::string err;
+                check(!saveSessionState(src, kTmp, err), what + ": saving is refused");
+                std::remove(kTmp);
+            }
+        }
+    }
+    // A planned carrier survives an automatic rate the check accepts, and an
+    // unsupported device rate is refused at save.
+    {
+        AppState pl;
+        pl.device_rate_automatic = true;
+        pl.modem.sample_rate = 96000;
+        pl.ofdm.sample_rate = 96000;
+        setPlan1(pl, makeSpec(500, 6500, 46.875, 0.0025));
+        check(configSaveProblem(pl).empty(), "planned carrier at an automatic 96000 Hz saves: " +
+                                             configSaveProblem(pl));
+        AppState back;
+        std::vector<std::string> n;
+        std::string r;
+        check(loadC(serializeConfig(pl), back, n, r), "planned carrier at 96000 Hz loads: " + r);
+        check(back.modem.sample_rate == 96000u && back.device_rate_automatic && n.empty() &&
+              back.plan1.has_value() && back.ofdm.sample_rate == pl.ofdm.sample_rate &&
+              back.ofdm.fft_size == pl.ofdm.fft_size,
+              "planned carrier at an automatic 96000 Hz reads back as the same numerology");
+        pl.modem.sample_rate = 88200;
+        checkContains(configSaveProblem(pl), "88200 Hz cannot be saved",
+                      "a planned carrier at an automatic 88200 Hz is refused at save");
     }
 
     // Neither form is a reason to refuse a save.

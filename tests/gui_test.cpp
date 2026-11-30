@@ -2069,6 +2069,7 @@ int main() {
 // =========================================================================
 
 #include "main_window.hpp"
+#include "data_bridge.hpp"
 #include "widgets/spectrum_widget.hpp"
 #include "panels/param_edit.hpp"
 #include "panels/tx_panel.hpp"
@@ -2076,7 +2077,10 @@ int main() {
 #include "hw_audio.hpp"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
+#include <QSpinBox>
+#include <cmath>
 #include <QElapsedTimer>
 #include <QStatusBar>
 #include <QThread>
@@ -2455,6 +2459,7 @@ void test_preset_with_automatic_rate() {
             state.preset_modified = false;
             state.ofdm.sample_rate = 192000;
             state.modem.sample_rate = 192000;
+            state.spectrum.initFreqs(192000.f);   // the axis of the rate before the preset
         }
         gw::TxPanel panel(state);
         panel.refreshFromState();
@@ -2476,6 +2481,246 @@ void test_preset_with_automatic_rate() {
                 state.modem.sample_rate == (automatic ? 192000u : 48000u));
         REQUIRE_NEAR((tag + "center").c_str(), state.modem.center_freq, 12000.f, 0.5f);
         REQUIRE_NEAR((tag + "bandwidth").c_str(), state.modem.signal_bw, 3000.f, 0.5f);
+        // The analyzer runs at the OFDM rate, so the axis takes that rate
+        // whether or not Automatic kept the device at 192000.
+        REQUIRE((tag + "axis_rate_is_ofdm_rate").c_str(),
+                state.spectrum.sample_rate == static_cast<float>(state.ofdm.sample_rate));
+    }
+}
+
+// The rate the spectrum data really is at: a tone at a known frequency, pushed
+// at the OFDM rate through the bridge the analyzer lives in, must land on that
+// frequency on the axis the panel left after a preset with Automatic on and a
+// device rate four times the OFDM rate.
+void test_spectrum_axis_matches_data() {
+    gw::AppState state;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.device_rate_automatic = true;
+        state.ofdm.sample_rate = 192000;
+        state.modem.sample_rate = 192000;
+        state.spectrum.initFreqs(192000.f);
+    }
+    gw::TxPanel panel(state);
+    panel.refreshFromState();
+    QComboBox* combo = nullptr;
+    for (QComboBox* c : panel.findChildren<QComboBox*>())
+        if (c->count() == 9 && c->itemText(0) == QStringLiteral("Custom")) combo = c;
+    REQUIRE("axis_data_combo_found", combo != nullptr);
+    if (!combo) return;
+    combo->setCurrentIndex(7);   // HF Narrowband: OFDM 48000 Hz
+    uint32_t ofdm_rate;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        ofdm_rate = state.ofdm.sample_rate;
+    }
+    REQUIRE("axis_data_ofdm_rate_is_presets", ofdm_rate == 48000u);
+
+    gw::DataBridge bridge(state);
+    const double tone_hz = 6000.0;
+    std::vector<float> x(gw::SPECTRUM_BINS * 2 * 4);
+    for (size_t n = 0; n < x.size(); ++n)
+        x[n] = 0.5f * static_cast<float>(
+            std::sin(2.0 * 3.14159265358979323846 * tone_hz * static_cast<double>(n) /
+                     static_cast<double>(ofdm_rate)));
+    bridge.pushSpectrumSamples(x.data(), x.size());
+    QMetaObject::invokeMethod(&bridge, "onTimer");
+    std::lock_guard<std::mutex> lock(state.mtx);
+    size_t peak = 0;
+    for (size_t i = 1; i < gw::SPECTRUM_BINS; ++i)
+        if (state.spectrum.power_db[i] > state.spectrum.power_db[peak]) peak = i;
+    const float peak_hz = state.spectrum.freqs_hz[peak];
+    REQUIRE("axis_data_tone_found", state.spectrum.power_db[peak] > -60.f);
+    const float bin_hz = state.spectrum.sample_rate / (2.f * static_cast<float>(gw::SPECTRUM_BINS));
+    REQUIRE_NEAR("axis_data_tone_lands_on_its_frequency", peak_hz,
+                 static_cast<float>(tone_hz), 2.f * bin_hz);
+    REQUIRE("axis_data_rate_equals_data_rate",
+            state.spectrum.sample_rate == static_cast<float>(ofdm_rate));
+}
+
+QComboBox* rateCombo(gw::TxPanel& panel) {
+    QComboBox* combo = nullptr;
+    for (QComboBox* c : panel.findChildren<QComboBox*>())
+        if (c->count() > 0 && c->itemData(0).toUInt() == 0u &&
+            c->itemText(0).startsWith(QStringLiteral("Automatic")))
+            combo = c;
+    return combo;
+}
+
+// The two spin boxes of center and bandwidth, found by their value.
+void findSpins(gw::TxPanel& panel, int fc, int bw, QSpinBox*& fc_spin, QSpinBox*& bw_spin) {
+    fc_spin = bw_spin = nullptr;
+    for (QSpinBox* b : panel.findChildren<QSpinBox*>()) {
+        if (b->value() == fc && b->maximum() >= 20000) fc_spin = b;
+        else if (b->value() == bw && b->minimum() == 200) bw_spin = b;
+    }
+}
+
+// The TX panel names the DEVICE rate and places the carrier in the device's
+// band, not the OFDM rate's: a carrier at 67 kHz on an OFDM rate of 48 kHz
+// under a 192 kHz device.
+void test_panel_uses_device_rate() {
+    for (const bool planned : {false, true}) {
+        const std::string tag = planned ? "devrate_plan_" : "devrate_guard_";
+        gw::AppState state;
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.device_rate_automatic = false;
+            state.modem.sample_rate = 192000;
+            state.ofdm.sample_rate = 48000;
+            state.modem.center_freq = 67000.f;
+            state.modem.signal_bw = 7500.f;
+            state.ofdm.target_bw_hz = 7500.f;
+            if (planned) {
+                gw::CarrierSpec spec;
+                spec.segments.push_back({66000.0, 69000.0});
+                spec.subcarrier_spacing_hz = 46.875;
+                spec.cp_duration_s = 0.0025;
+                const gw::CarrierPlan pl = gw::derivePlan(192000u, spec);
+                REQUIRE((tag + "plan_derives").c_str(), pl.ok);
+                gw::detail::applyPlanNumerology(state.ofdm, pl.ofdm);
+                state.modem.center_freq = static_cast<float>(pl.center_hz);
+                state.modem.signal_bw = 3000.f;
+                state.ofdm.target_bw_hz = 3000.f;
+                state.plan1 = spec;
+            }
+            REQUIRE((tag + "ofdm_rate_below_device").c_str(), state.ofdm.sample_rate < 192000u);
+        }
+        const int fc0 = static_cast<int>(state.modem.center_freq);
+        const int bw0 = static_cast<int>(state.modem.signal_bw);
+        gw::TxPanel panel(state);
+        panel.setAvailableSampleRates({});
+        panel.refreshFromState();
+        QComboBox* rate = rateCombo(panel);
+        REQUIRE((tag + "rate_combo_found").c_str(), rate != nullptr);
+        if (!rate) return;
+        REQUIRE((tag + "rate_shown_is_device_rate").c_str(),
+                rate->currentData().toUInt() == 192000u && rate->currentText() == QStringLiteral("192 kHz"));
+        QSpinBox *fc_spin, *bw_spin;
+        findSpins(panel, fc0, bw0, fc_spin, bw_spin);
+        REQUIRE((tag + "spins_found").c_str(), fc_spin && bw_spin);
+        if (!fc_spin || !bw_spin) return;
+        REQUIRE((tag + "ranges_are_device_nyquist").c_str(),
+                fc_spin->maximum() == 96000 && bw_spin->maximum() == 96000);
+        REQUIRE((tag + "range_admits_67k").c_str(), fc_spin->value() == fc0);
+
+        QString note;
+        int rejected = 0;
+        QObject::connect(&panel, &gw::TxPanel::editNote, [&](const QString& n) { note = n; });
+        QObject::connect(&panel, &gw::TxPanel::editRejected, [&](const QString&) { ++rejected; });
+        if (!planned) {
+            // A bandwidth edit leaves the center where it was.
+            bw_spin->setValue(8000);
+            {
+                std::lock_guard<std::mutex> lock(state.mtx);
+                REQUIRE_NEAR((tag + "bw_edit_center_stays").c_str(), state.modem.center_freq,
+                             67000.f, 0.5f);
+                REQUIRE_NEAR((tag + "bw_edit_applied").c_str(), state.modem.signal_bw, 8000.f, 0.5f);
+            }
+            REQUIRE((tag + "bw_edit_no_note").c_str(), note.isEmpty() && rejected == 0);
+            // A center edit above the OFDM Nyquist is honored too.
+            fc_spin->setValue(80000);
+            {
+                std::lock_guard<std::mutex> lock(state.mtx);
+                REQUIRE_NEAR((tag + "fc_edit_applied").c_str(), state.modem.center_freq,
+                             80000.f, 0.5f);
+            }
+            // A bandwidth that cannot fit around the center is refused with the
+            // edit check's message, and nothing else moves.
+            rejected = 0;
+            QString why;
+            QObject::connect(&panel, &gw::TxPanel::editRejected, [&](const QString& w) { why = w; });
+            bw_spin->setValue(60000);
+            REQUIRE((tag + "unfit_bw_refused").c_str(),
+                    rejected == 1 && why.startsWith(QStringLiteral("Bandwidth not changed")));
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE_NEAR((tag + "refused_bw_unchanged").c_str(), state.modem.signal_bw, 8000.f, 0.5f);
+            REQUIRE_NEAR((tag + "refused_center_unchanged").c_str(), state.modem.center_freq,
+                         80000.f, 0.5f);
+        } else {
+            // A planned carrier: the plan owns both fields and the edit is
+            // refused; picking another device rate is refused too (its
+            // numerology is derived at this one), and the combo goes back.
+            bw_spin->setValue(bw0 + 500);
+            REQUIRE((tag + "plan_bw_edit_refused").c_str(), rejected == 1);
+            int idx96 = -1;
+            for (int i = 1; i < rate->count(); ++i)
+                if (rate->itemData(i).toUInt() == 96000u) idx96 = i;
+            REQUIRE((tag + "96k_listed").c_str(), idx96 > 0);
+            rejected = 0;
+            rate->setCurrentIndex(idx96);
+            REQUIRE((tag + "plan_rate_edit_refused").c_str(), rejected == 1);
+            REQUIRE((tag + "plan_rate_combo_back").c_str(), rate->currentData().toUInt() == 192000u);
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE((tag + "plan_rates_unchanged").c_str(),
+                    state.modem.sample_rate == 192000u && state.plan1.has_value());
+        }
+    }
+}
+
+// Every rate the Rate list offers passes the edit check, whatever the devices
+// report, and choosing it sets the device rate, the flag, and the axis;
+// choosing Automatic again keeps the rates and sets the flag.
+void test_rate_list_walk() {
+    const std::vector<std::vector<uint32_t>> lists = {
+        {},                                  // no device list: the standard five
+        {48000, 96000, 192000},
+        {44100, 48000, 88200, 96000},        // rates the check does not admit are not offered
+        {44100},                             // a 44.1 kHz pair
+        {48000, 96000, 192000, 384000, 768000}};
+    int list_no = 0;
+    for (const auto& list : lists) {
+        ++list_no;
+        const std::string lt = "ratewalk" + std::to_string(list_no) + "_";
+        gw::AppState probe;
+        gw::TxPanel panel(probe);
+        panel.setAvailableSampleRates(list);
+        QComboBox* combo = rateCombo(panel);
+        REQUIRE((lt + "combo_found").c_str(), combo != nullptr);
+        if (!combo) return;
+        std::vector<uint32_t> offered;
+        for (int i = 1; i < combo->count(); ++i) offered.push_back(combo->itemData(i).toUInt());
+        REQUIRE((lt + "something_offered").c_str(), !offered.empty());
+        for (uint32_t r : offered)
+            REQUIRE((lt + "offered_" + std::to_string(r) + "_is_admitted").c_str(),
+                    gw::isSupportedSampleRate(r));
+        for (uint32_t r : offered) {
+            const std::string tag = lt + std::to_string(r) + "_";
+            gw::AppState state;
+            gw::TxPanel p(state);
+            p.setAvailableSampleRates(list);
+            p.refreshFromState();
+            QComboBox* c = rateCombo(p);
+            int rejected = 0, rebuilt = 0;
+            QObject::connect(&p, &gw::TxPanel::editRejected, [&](const QString&) { ++rejected; });
+            QObject::connect(&p, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+            int idx = -1;
+            for (int i = 1; i < c->count(); ++i)
+                if (c->itemData(i).toUInt() == r) idx = i;
+            REQUIRE((tag + "listed").c_str(), idx > 0);
+            c->setCurrentIndex(idx);
+            REQUIRE((tag + "passes_the_edit_check").c_str(), rejected == 0 && rebuilt == 1);
+            {
+                std::lock_guard<std::mutex> lock(state.mtx);
+                REQUIRE((tag + "sets_device_rate").c_str(),
+                        state.modem.sample_rate == r && state.ofdm.sample_rate == r &&
+                        !state.device_rate_automatic);
+                REQUIRE((tag + "axis_follows").c_str(),
+                        state.spectrum.sample_rate == static_cast<float>(r));
+                REQUIRE((tag + "band_fits").c_str(),
+                        state.modem.center_freq > 0.f &&
+                        state.modem.center_freq + 0.5f * state.modem.signal_bw <
+                            0.5f * static_cast<float>(r));
+            }
+            REQUIRE((tag + "shows_the_rate").c_str(), c->currentData().toUInt() == r);
+            // And back to Automatic: the flag changes, the rates stay.
+            c->setCurrentIndex(0);
+            REQUIRE((tag + "automatic_applies").c_str(), rejected == 0 && rebuilt == 2);
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE((tag + "automatic_sets_flag").c_str(),
+                    state.device_rate_automatic && state.modem.sample_rate == r &&
+                    state.ofdm.sample_rate == r);
+        }
     }
 }
 
@@ -2685,6 +2930,9 @@ int main(int argc, char** argv) {
         test_auto_bandwidth_is_shared();
         test_automatic_rate_entry();
         test_preset_with_automatic_rate();
+        test_spectrum_axis_matches_data();
+        test_panel_uses_device_rate();
+        test_rate_list_walk();
         test_unsaveable_session_is_reported();
         test_refused_copies_are_numbered();
     } catch (const std::exception& e) {

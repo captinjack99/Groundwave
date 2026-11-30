@@ -86,6 +86,21 @@ struct CarrierLinkConfig {
      *  for the offset; the matched-filter stage that finds weaker preambles
      *  reads the signal as received. */
     double cfo_acquisition_range_hz = 0.0;
+
+    /** Follow the carrier's drift rate between periodic preambles. At each
+     *  preamble the receiver retunes its own correction by the residual it
+     *  measures there; a drifting carrier then moves away from that correction
+     *  again until the next preamble, and the offset inside the FFT window
+     *  leaks power between subcarriers (inter-carrier interference of about
+     *  (pi e)^2 / 3 of the signal for e subcarriers of offset), which the high
+     *  orders do not survive. With this on, the receiver also estimates the
+     *  drift rate in Hz per second from successive preamble residuals and
+     *  turns each symbol of a frame back by the quadratic phase that rate
+     *  builds since the last preamble. The estimate is variance weighted,
+     *  bounded, and ignored while it is within three of its own standard
+     *  deviations of zero, so a carrier that does not drift is received
+     *  exactly as with this off. Off only for measuring what it buys. */
+    bool follow_drift_rate = true;
 };
 
 /** Fill `frame` and `preamble_every_frames` for a plan.
@@ -343,6 +358,18 @@ public:
      *  offset over with frontEndRetuned() keeps the correction small and so
      *  never meets it. */
     double driftLimitHz() const;
+    /** The drift rate in Hz per second the receiver now removes between
+     *  periodic preambles (config().follow_drift_rate); 0 while searching, in
+     *  the first interval after a lock, and while the estimate is not
+     *  distinguishable from zero. It is a carrier-frequency rate at the
+     *  receiver's input, so a front end retune does not change it. */
+    double driftRateHzPerS() const;
+    /** The correlation metric (0 to 1) both long symbols of a periodic
+     *  preamble must reach for the receiver to find it where the frame count
+     *  says it is, and for a lock to be accepted: 0.30 from FFT 256 up, lower
+     *  at smaller FFT sizes (0.25 at 128, 0.20 at 64 and below), where a real
+     *  preamble's metric at a low SNR spreads more. */
+    float preambleCheckThreshold() const;
     /** The same value as coarseOffsetHz(), as a float. Kept for callers
      *  written before the double existed. */
     float wideCfoHz() const;

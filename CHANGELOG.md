@@ -322,6 +322,14 @@ injection when a pilot or a calibration tone gives it a reference.
   centered on the tuned frequency, so each carrier's passband contains the
   other's band. `validateCarriers` says so when it is told the carriers'
   pairs; it used to name a gap that the filter planner then refused.
+- **The neighbor gap counts the transmit image.** At an OFDM rate below
+  the device rate a neighbor's transmit filter leaves an image in the
+  receiver's band. Two carriers are accepted only where the receive
+  rejection and that image together stay 28.2 dB under the signal. At
+  192 kHz with decimation 16 and a short prefix, 35 spacings measured
+  -25.6 dB and 36 spacings -29.1 dB; 36 is the minimum. The gap search no
+  longer names a gap that would put the neighbor past half the device
+  rate. Routing refusals number carriers from 1.
 
 ### FEC and outer code
 
@@ -465,14 +473,39 @@ built on it. The engine and the command-line tools share both.
   device each pass-through adds a fixed margin of 50 ms to its configured
   delay so that a late engine tick does not cut the signal; an underrun is
   made up so the delay stays constant, counted, and reported once. That
-  margin has not yet been run on a device. A carrier edit is checked again
-  against the rates the open device runs at, without reopening it.
+  margin has not yet been run on a device. The frames dropped or inserted
+  to make up a gap shift the passed-through signal only; the carriers'
+  samples stay where they are. A carrier edit is checked again against the
+  rates the open device runs at, without reopening it, and a carrier the
+  device's real rate cannot carry is refused while the pass-through keeps
+  running.
 - **Device recovery.** An automatic device rate that resolved to 0 is
   looked for again every few seconds, and the audio is built when the
   devices give a rate. A selected radio device that did not open is looked
   for again and the audio rebuilt, up to three times; that retry has not
   been run on a device. An OFDM rate above an automatically chosen device
-  rate is refused with a sentence that names both rates.
+  rate is refused with a sentence that names both rates. A device that
+  does not open at its automatic rate is tried at the next lower rate the
+  devices list, and a System Default device that the audio system moves to
+  another card rebuilds the audio.
+- **The automatic device rate works with System Default and with 44.1 kHz
+  devices.** With System Default selected the rate lists came back empty,
+  so the first hardware run with default settings transmitted nothing. The
+  automatic rate is now always one the program supports: the highest
+  supported rate both devices list, else the lowest supported rate at or
+  above what they offer (48000 for 44100), with the audio system
+  resampling and a notice that names both figures.
+- **The TX panel shows and sets the device rate.** It showed the OFDM
+  rate as the Rate, limited center and bandwidth to half the OFDM rate,
+  and a bandwidth edit could move a carrier at 67 kHz below 24 kHz. An
+  edit that moves another field now says so. The Rate list offers only
+  rates the edit check accepts, and the spectrum axis follows the OFDM
+  rate, the rate its data is at.
+- **Save and load agree on the device rate.** A device rate the loader
+  would change is refused at save, a file with Automatic on and such a
+  rate is refused at load, and a version 4 file without a device section
+  loads Automatic and 48000 Hz with a note instead of the session's
+  values.
 - **Two I/Q carriers on one receive pair are refused at Start and at
   load,** with the sentence that says they share the pair; the receive
   filter request of an I/Q carrier is centered on 0. Choosing a channel
@@ -527,8 +560,31 @@ built on it. The engine and the command-line tools share both.
   QPSK 1/2 and 64-QAM 2/3, and over the 60 s run (176 frames). With AFC on
   the filter stays wide and the engine says so. A carrier that drifts at
   5 Hz/s on that plan is followed at QPSK 1/2 (33 of 34 frames, 16 drift
-  handovers, no lock lost); 64-QAM 2/3 loses about two frames in three
-  under the same drift and 1024-QAM 8/9 decodes nothing.
+  handovers, no lock lost) and at 64-QAM 2/3 at 35 dB (86 of 88 frames,
+  14 drift handovers).
+- **The receiver follows the drift rate.** It used to correct a drifting
+  carrier only at each periodic preamble, so the offset that built up
+  between two preambles leaked power between subcarriers. It now estimates
+  the rate from successive preambles and removes it inside each frame. On
+  the 2.4 kHz plan 1024-QAM 8/9 at 45 dB decodes 98 % of codewords at
+  1 Hz/s (65 % before) and 95 % at 2 Hz/s (none before), and 64-QAM 2/3 at
+  35 dB loses nothing at 5 Hz/s. The rate is used only when it stands
+  clear of its own noise, and a carrier that does not drift is received
+  exactly as before. `CarrierLinkConfig::follow_drift_rate` turns it off.
+- **The preamble check threshold depends on the FFT size** (0.30 from 256,
+  0.25 at 128, 0.20 at 64 and below). The fixed 0.30 read 10 % of real
+  preambles as absent at FFT 64 and 2 % at 128 at the lowest mode's
+  threshold SNR. At FFT 64 the lower threshold lets a third to two thirds
+  of payload positions pass as a preamble, so a slipped frame is caught by
+  one check in two or three there.
+- **Two I/Q carriers on different pairs run.** The filter request counted
+  a carrier on another I/Q pair as a neighbor and refused the pair.
+- **An I/Q carrier and the DC blocker.** With the blocker on, a cutoff
+  above a tenth of the distance from 0 Hz to the carrier's nearest used
+  subcarrier refuses a carrier that can run 256-QAM or above and gives the
+  others a notice. On a carrier straddling 0 Hz at 31.25 Hz spacing,
+  1024-QAM 8/9 decodes 240 of 240 codewords up to 3 Hz, 211 at 5 Hz, and
+  none at 20 Hz.
 - **An adaptive-modulation step on carrier 1 rebuilds only its link.** The
   converters, the transmit queue, and the burst stay; the receive
   oscillator goes back to the center for the new receiver's search, and the

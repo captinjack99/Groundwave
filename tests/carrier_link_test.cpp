@@ -1657,6 +1657,255 @@ void testWideDrift() {
     }
 }
 
+// One run of the SSB plan (range 0, start offset 5 Hz) at one mode, with the
+// carrier's frequency moving at `rate` Hz/s: shape 0 a ramp, 1 a ramp that
+// reverses sign at half the run, 2 no drift.
+struct DriftRun { size_t cw = 0, cw_ok = 0, lost = 0, acq = 0, frames = 0; double rate_end = 0.0; };
+
+DriftRun driftRun(Modulation m, FECRate fr, double esn0, double rate, int shape, bool follow,
+                  uint32_t seed, size_t nframes) {
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    const int mi = findMode(m, fr, 1);
+    if (mi < 0) { check(false, "driftRun: mode exists"); return DriftRun(); }
+    CarrierLinkConfig cfg = makeCfg(ssbOfdm(), q, static_cast<uint8_t>(mi));
+    cfg.follow_drift_rate = follow;
+    CarrierTx tx(cfg);
+    Packets pk(0x7EC00000u + seed);
+    ComplexBuf x;
+    for (size_t f = 0; f < nframes; ++f) {
+        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+        tx.emitFrame(x);
+    }
+    const double fs = cfg.ofdm.sample_rate;
+    const double total = static_cast<double>(x.size()) / fs;
+    double ph = 0.0;
+    for (size_t n = 0; n < x.size(); ++n) {
+        const double t = static_cast<double>(n) / fs;
+        double f = 5.0;
+        if (shape == 0) f += rate * t;
+        else if (shape == 1) f += rate * (t < 0.5 * total ? t : total - t);
+        x[n] *= ComplexSample(static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph)));
+        ph = std::fmod(ph + 2.0 * kPi * f / fs, 2.0 * kPi);
+    }
+    if (esn0 < 99.0) addNoise(x, sigma2For(cfg, esn0), 0x5EED7000u + seed);
+    CarrierRx rx(cfg);
+    for (size_t i = 0; i < x.size(); i += 800) rx.process(x.data() + i, std::min<size_t>(800, x.size() - i));
+    const CarrierRxStats st = rx.stats();
+    DriftRun r;
+    r.cw = st.codewords; r.cw_ok = st.codewords_ok; r.lost = st.locks_lost; r.acq = st.acquisitions;
+    r.frames = st.frames; r.rate_end = rx.driftRateHzPerS();
+    return r;
+}
+
+struct DriftCase { const char* name; Modulation m; FECRate r; double esn0; };
+
+// Measurement: the table of the drift-rate follower, with and without it.
+void measureDriftRate(size_t nframes, uint32_t seeds) {
+    const DriftCase cases[] = {
+        {"QPSK 1/2 at 20 dB", Modulation::QPSK, FECRate::Rate_1_2, 20.0},
+        {"64-QAM 2/3 at 35 dB", Modulation::QAM64, FECRate::Rate_2_3, 35.0},
+        {"1024-QAM 8/9 at 45 dB", Modulation::QAM1024, FECRate::Rate_8_9, 45.0},
+    };
+    for (const DriftCase& c : cases) {
+        for (double rate : {0.0, 0.5, 1.0, 2.0, 3.0, 5.0}) {
+            for (int shape : {0, 1}) {
+                if (rate == 0.0 && shape == 1) continue;
+                for (int follow = 0; follow < 2; ++follow) {
+                    size_t ok = 0, all = 0, lost = 0;
+                    for (uint32_t s = 1; s <= seeds; ++s) {
+                        const DriftRun r = driftRun(c.m, c.r, c.esn0, rate, rate == 0.0 ? 2 : shape, follow != 0, s, nframes);
+                        ok += r.cw_ok; all += r.cw; lost += r.lost;
+                    }
+                    std::printf("%-22s %.1f Hz/s %-8s follow %d: codewords %zu/%zu ok, locks lost %zu\n",
+                                c.name, rate, rate == 0.0 ? "fixed" : (shape == 0 ? "ramp" : "reversing"),
+                                follow, ok, all, lost);
+                    std::fflush(stdout);
+                }
+            }
+        }
+    }
+}
+
+// Measurement: no drift, at each mode's 1 % loss point and 1 dB under it, with
+// the follower on and off (same seeds, so the only difference is the follower).
+void measureDriftZero(size_t nframes, uint32_t seeds) {
+    const DriftCase cases[] = {
+        {"QPSK 1/2", Modulation::QPSK, FECRate::Rate_1_2, kLoss1.qpsk_half},
+        {"64-QAM 2/3", Modulation::QAM64, FECRate::Rate_2_3, kLoss1.qam64_23},
+        {"1024-QAM 8/9", Modulation::QAM1024, FECRate::Rate_8_9, 31.0},
+    };
+    for (const DriftCase& c : cases) {
+        for (double rel : {0.0, -1.0}) {
+            size_t ok[2] = {0, 0}, all[2] = {0, 0}, lost[2] = {0, 0};
+            for (int follow = 0; follow < 2; ++follow)
+                for (uint32_t s = 1; s <= seeds; ++s) {
+                    const DriftRun r = driftRun(c.m, c.r, c.esn0 + rel, 0.0, 2, follow != 0, s, nframes);
+                    ok[follow] += r.cw_ok; all[follow] += r.cw; lost[follow] += r.lost;
+                }
+            std::printf("%-13s %.2f dB (1 %% point %+.0f dB), no drift: follower off %zu/%zu ok (%zu lost), on %zu/%zu ok (%zu lost)\n",
+                        c.name, c.esn0 + rel, rel, ok[0], all[0], lost[0], ok[1], all[1], lost[1]);
+            std::fflush(stdout);
+        }
+    }
+}
+
+// 14p: the drift-rate follower on the SSB plan (preamble interval 0.836 s).
+// Between preambles the receiver's correction used to stand still, and the
+// offset the drift built inside the interval leaked power between subcarriers:
+// before the follower, measured through this harness (3 seeds of 20 frames),
+// 1024-QAM 8/9 at 45 dB kept 65 % of its codewords at 1 Hz/s and none at 2 Hz/s
+// (the lock lost again and again), 64-QAM 2/3 at 35 dB kept 93 % at 5 Hz/s
+// (the figures printed on each line below as "without the follower").
+// The loss that remains is the first preamble interval after a lock (no rate
+// is known yet) and the interval in which the sign reverses.
+void testDriftRate() {
+    std::printf("=== 14p: drift-rate follower ===\n");
+    struct G { const char* name; Modulation m; FECRate r; double esn0, rate; int shape; double min_share; };
+    const G gates[] = {
+        {"64-QAM 2/3, 35 dB, 5 Hz/s ramp",          Modulation::QAM64,   FECRate::Rate_2_3, 35.0, 5.0, 0, 0.97},
+        {"1024-QAM 8/9, 45 dB, 1 Hz/s ramp",        Modulation::QAM1024, FECRate::Rate_8_9, 45.0, 1.0, 0, 0.95},
+        {"1024-QAM 8/9, 45 dB, 2 Hz/s ramp",        Modulation::QAM1024, FECRate::Rate_8_9, 45.0, 2.0, 0, 0.90},
+        {"1024-QAM 8/9, 45 dB, 2 Hz/s reversing",   Modulation::QAM1024, FECRate::Rate_8_9, 45.0, 2.0, 1, 0.85},
+        {"64-QAM 2/3, 35 dB, 5 Hz/s reversing",     Modulation::QAM64,   FECRate::Rate_2_3, 35.0, 5.0, 1, 0.93},
+    };
+    for (const G& g : gates) {
+        size_t ok = 0, all = 0, lost = 0, ok_off = 0;
+        for (uint32_t s = 1; s <= 3; ++s) {
+            const DriftRun on = driftRun(g.m, g.r, g.esn0, g.rate, g.shape, true, s, 20);
+            ok += on.cw_ok; all += on.cw; lost += on.lost;
+            ok_off += driftRun(g.m, g.r, g.esn0, g.rate, g.shape, false, s, 20).cw_ok;
+        }
+        const double share = all ? static_cast<double>(ok) / static_cast<double>(all) : 0.0;
+        char msg[260];
+        std::snprintf(msg, sizeof msg, "%s: %zu/%zu codewords good (%.1f %%, gate %.0f %%), %zu locks lost; without the follower %zu good",
+                      g.name, ok, all, 100.0 * share, 100.0 * g.min_share, lost, ok_off);
+        std::printf("  %s\n", msg);
+        check(all > 0 && share >= g.min_share && lost == 0, msg);
+    }
+    // No drift: the follower costs nothing at a mode's 1 % point (measured: the
+    // same codewords with it on and off for QPSK 1/2, 64-QAM 2/3, and
+    // 1024-QAM 8/9 at the point and 1 dB under it, 6 seeds of 40 frames).
+    {
+        size_t on = 0, off = 0, all = 0;
+        for (uint32_t s = 1; s <= 3; ++s) {
+            const DriftRun a = driftRun(Modulation::QAM64, FECRate::Rate_2_3, kLoss1.qam64_23, 0.0, 2, true, s, 20);
+            const DriftRun b = driftRun(Modulation::QAM64, FECRate::Rate_2_3, kLoss1.qam64_23, 0.0, 2, false, s, 20);
+            on += a.cw_ok; off += b.cw_ok; all += a.cw;
+        }
+        char msg[200];
+        std::snprintf(msg, sizeof msg, "64-QAM 2/3 at its 1 %% point, no drift: %zu/%zu good with the follower, %zu without", on, all, off);
+        std::printf("  %s\n", msg);
+        check(on + 1 >= off, msg);
+    }
+}
+
+// The periodic-preamble check of CarrierRx (kMinPreambleCheckMetric) asked the
+// way the receiver asks it, at each position it can be asked: for a real
+// preamble (a miss is a metric under `thr` in either long body) and for a
+// stretch of payload starting `shift` samples off a preamble (a false alarm
+// is both bodies at or above `thr`). The search width is the receiver's
+// (cp/2 + 1 positions either side of the expected one, +1 for the window).
+struct PcheckResult { std::vector<float> pre, pay; };
+
+PcheckResult preambleCheckMetrics(uint32_t fft, uint32_t rate, uint32_t cp_samples, double esn0_db,
+                                  size_t frames, uint32_t seed) {
+    OFDMParams o; o.fft_size = static_cast<uint16_t>(fft); o.sample_rate = rate; o.cp_samples = static_cast<uint16_t>(cp_samples);
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    CarrierLinkConfig cfg = makeCfg(o, q, q);
+    cfg.preamble_every_frames = 1;
+    const std::string why = validateCarrierLinkConfig(cfg);
+    if (!why.empty()) { std::printf("pcheck config refused: %s\n", why.c_str()); check(false, "pcheck config validates"); return PcheckResult(); }
+    CarrierTx tx(cfg);
+    Packets pk(0x9C000000u + seed);
+    ComplexBuf x;
+    std::vector<size_t> pre_at;
+    for (size_t f = 0; f < frames; ++f) {
+        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+        pre_at.push_back(x.size());
+        tx.emitFrame(x);
+    }
+    addNoise(x, sigma2For(cfg, esn0_db), 0x9C100000u + seed);
+    OFDMSynchronizer sync(cfg.ofdm);
+    const size_t sym = cfg.ofdm.symbolLength(), cp = cfg.ofdm.cpLength();
+    const size_t short_total = kCarrierShortReps * (fft / 4);
+    const size_t pre_len = short_total + 2 * sym;
+    const int centre = static_cast<int>(short_total + cp + cp / 2);
+    const size_t tol = std::max<size_t>(cp / 2, 1);
+    PcheckResult r;
+    auto ask = [&](size_t start, float& out) {
+        if (start + pre_len + sym > x.size()) return false;
+        const ComplexBuf seg(x.begin() + static_cast<ptrdiff_t>(start), x.begin() + static_cast<ptrdiff_t>(start + pre_len + sym));
+        SyncResult b1, b2;
+        sync.fineSync(seg, centre, b1, tol + 1);
+        sync.fineSync(seg, centre + static_cast<int>(sym), b2, tol + 1);
+        out = std::min(b1.timing_metric, b2.timing_metric);
+        return true;
+    };
+    for (size_t a : pre_at) {
+        float m = 0.f;
+        if (ask(a, m)) r.pre.push_back(m);
+        // Payload: starts that put the check's window inside the frame's data,
+        // away from either preamble.
+        for (size_t k = 1; k <= 3; ++k)
+            if (ask(a + pre_len + 2 * sym + k * (sym / 3 + 1), m)) r.pay.push_back(m);
+    }
+    return r;
+}
+
+// 14q: the receiver's preamble check across FFT sizes, at the lowest mode's 1 %
+// point (-6.30 dB). With one threshold (0.30) for every size, a real preamble
+// read as absent in 9.8 % of the checks at FFT 64 (CP 8), 9.2 % at FFT 64 (CP
+// 16), and 2.2 % at FFT 128 (1000 preambles a cell, measured through CarrierTx,
+// noise, and the receiver's own check). The gate asks the receiver for its
+// threshold and counts real preambles under it: at most 0.5 % at each size.
+// Payload read as a preamble is printed, not gated: it only delays the answer
+// to a slip until the next check, and at FFT 64 no threshold separates it
+// from a real preamble at this SNR (630 of 1800 positions over 0.20 at CP 8,
+// 1135 at CP 16).
+void testPreambleCheckSmallFft() {
+    std::printf("=== 14q: preamble check threshold by FFT size ===\n");
+    struct P { const char* name; uint32_t fft, rate, cp; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", 64, 12000, 8}, {"FFT 64 at 12 kHz, CP 16", 64, 12000, 16},
+                     {"FFT 128 at 24 kHz, CP 16", 128, 24000, 16}, {"FFT 256 at 48 kHz, CP 32", 256, 48000, 32} };
+    for (const P& p : ps) {
+        OFDMParams o; o.fft_size = static_cast<uint16_t>(p.fft); o.sample_rate = p.rate;
+        o.cp_samples = static_cast<uint16_t>(p.cp);
+        const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+        CarrierLinkConfig cfg = makeCfg(o, q, q);
+        const float thr = CarrierRx(cfg).preambleCheckThreshold();
+        const PcheckResult r = preambleCheckMetrics(p.fft, p.rate, p.cp, kLoss1.bpsk_half_x4, 600, 1);
+        size_t miss = 0, alarm = 0;
+        for (float m : r.pre) if (m < thr) ++miss;
+        for (float m : r.pay) if (m >= thr) ++alarm;
+        char msg[240];
+        std::snprintf(msg, sizeof msg, "%s at %.2f dB, threshold %.2f: %zu of %zu real preambles under it, %zu of %zu payload positions over it",
+                      p.name, kLoss1.bpsk_half_x4, static_cast<double>(thr), miss, r.pre.size(), alarm, r.pay.size());
+        std::printf("  %s\n", msg);
+        check(!r.pre.empty() && miss * 200 <= r.pre.size(), msg);
+    }
+}
+
+void measurePreambleCheck(size_t frames) {
+    struct P { const char* name; uint32_t fft, rate, cp; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", 64, 12000, 8}, {"FFT 64 at 12 kHz, CP 16", 64, 12000, 16},
+                     {"FFT 128 at 24 kHz, CP 16", 128, 24000, 16}, {"FFT 256 at 48 kHz, CP 32", 256, 48000, 32},
+                     {"FFT 1024 at 48 kHz, CP 128", 1024, 48000, 128} };
+    for (double esn0 : {kLoss1.bpsk_half_x4, kLoss1.lowrate_bpsk_14, kLoss1.qpsk_half}) {
+        for (const P& p : ps) {
+            const PcheckResult r = preambleCheckMetrics(p.fft, p.rate, p.cp, esn0, frames, 1);
+            std::printf("%-27s Es/N0 %6.2f dB (%zu preambles, %zu payload):", p.name, esn0, r.pre.size(), r.pay.size());
+            for (double thr : {0.15, 0.20, 0.25, 0.30}) {
+                size_t miss = 0, alarm = 0;
+                for (float m : r.pre) if (m < thr) ++miss;
+                for (float m : r.pay) if (m >= thr) ++alarm;
+                std::printf("  thr %.2f: miss %zu alarm %zu;", thr, miss, alarm);
+            }
+            std::printf("\n");
+            std::fflush(stdout);
+        }
+    }
+}
+
 // A-06: the receiver's own correction follows drift without limit unless it is
 // bounded. Past the limit (the acquisition range plus a spacing, or 16 spacings without one)
 // the lock is dropped as DriftLimit and counted; the ramps of 14d, which reach
@@ -1908,8 +2157,8 @@ void testUndoLeavesHistory() {
 // window of three preambles holds two, 77,824 samples each, 170k apart), range
 // 10 subcarriers (58.6 Hz), the carrier 1.5 subcarriers off in each direction,
 // three noise seeds, six frames, 30 dB.
-void testWideEarliestPreamble() {
-    std::printf("=== 14m: the wide path takes the earliest of two preambles ===\n");
+void testWideEarliestPreambleAt(double esn0_db, size_t seeds_used) {
+    std::printf("=== 14m: the wide path takes the earliest of two preambles, Es/N0 %.2f dB ===\n", esn0_db);
     OFDMParams o; o.fft_size = 16384; o.sample_rate = 96000;
     const uint8_t floor_mode = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
     CarrierLinkConfig cfg = makeCarrierLinkConfig(o, floor_mode, 0.100, 1.0);
@@ -1918,13 +2167,28 @@ void testWideEarliestPreamble() {
     const std::string why = validateCarrierLinkConfig(cfg);
     if (!why.empty()) { std::printf("14m config refused: %s\n", why.c_str()); check(false, "14m config validates"); return; }
     size_t runs = 0, full = 0;
-    for (const uint32_t seed : {0xB16Cu, 11u, 3u}) {
+    // Frames the receiver cuts from this stream when it locks on the first
+    // preamble (no noise): a lock on the later preamble cuts fewer.
+    size_t ref_cut = 0;
+    {
+        CarrierTx tx(cfg);
+        Packets pk(0xB16D0000u + 0xB16Cu);
+        Sig s = transmit(tx, pk, 6);
+        rotateCarrier(s.x, 1.5 * spacing, 96000.0);
+        s.x.insert(s.x.end(), 3 * carrierPreambleSamples(cfg), ComplexSample(0.f, 0.f));
+        CarrierRx rx(cfg);
+        feedChunks(rx, s.x, 4800);
+        ref_cut = rx.takeFrames().size();
+    }
+    const uint32_t seed_list[] = {0xB16Cu, 11u, 3u, 5u, 7u, 13u, 17u, 19u};
+    for (size_t si = 0; si < seeds_used; ++si) {
+        const uint32_t seed = seed_list[si];
         for (const double sign : {1.0, -1.0}) {
             CarrierTx tx(cfg);
             Packets pk(0xB16D0000u + seed);
             Sig s = transmit(tx, pk, 6);
             rotateCarrier(s.x, sign * 1.5 * spacing, 96000.0);
-            addNoise(s.x, sigma2For(cfg, 30.0), seed);
+            addNoise(s.x, sigma2For(cfg, esn0_db), seed);
             s.x.insert(s.x.end(), 3 * carrierPreambleSamples(cfg), ComplexSample(0.f, 0.f));
             CarrierRx rx(cfg);
             feedChunks(rx, s.x, 4800);
@@ -1932,15 +2196,23 @@ void testWideEarliestPreamble() {
             size_t ok_frames = 0;
             for (const auto& f : r.frames) if (f.link.codewords_ok > 0) ++ok_frames;
             ++runs;
-            const bool good = ok_frames == 6 && r.st.acquisitions == 1 && r.d.corrupt == 0 && r.d.in_order;
+            // At a level where a frame may fail on its own account, what says the lock
+            // was on the first preamble is the number of frames cut.
+            const bool good = (esn0_db >= 20.0 ? ok_frames == 6 : ok_frames >= 5) && r.frames.size() == ref_cut &&
+                              r.st.acquisitions == 1 && r.d.corrupt == 0 && r.d.in_order;
             if (good) ++full;
-            std::printf("  seed %u, offset %+.1f Hz: %zu of 6 frames decoded, %llu acquisitions, %zu corrupt%s\n", seed,
-                        sign * 1.5 * spacing, ok_frames, (unsigned long long)r.st.acquisitions, r.d.corrupt, good ? "" : "   <--");
+            std::printf("  seed %u, offset %+.1f Hz: %zu of 6 frames decoded (%zu cut), %llu acquisitions, %zu corrupt%s\n", seed,
+                        sign * 1.5 * spacing, ok_frames, r.frames.size(), (unsigned long long)r.st.acquisitions, r.d.corrupt, good ? "" : "   <--");
         }
     }
     check(full == runs, "every frame decodes from the first preamble in all " + std::to_string(runs) + " runs (" +
                         std::to_string(full) + " did)");
 }
+
+// The second run is at the QPSK 1/2 1 % point plus 1 dB, where the short block's
+// plateau reads about 0.3 to 0.4 (below the 0.5 that takes the narrow path):
+// 8 runs, every one locks on the first preamble.
+void testWideEarliestPreamble() { testWideEarliestPreambleAt(30.0, 3); testWideEarliestPreambleAt(kLoss1.qpsk_half + 1.0, 4); }
 
 // The handover as the engine makes it, through a real RxChannelizer: the
 // receiver locks on a carrier far off center seen through the wide filter, the
@@ -2452,6 +2724,8 @@ void testWide() {
     testWideLock();
     testWideOutside();
     testWideDrift();
+    testDriftRate();
+    testPreambleCheckSmallFft();
     testFrontEndRetuned();
     testDriftWithFrontEnd();
     testRetuneWindow();
@@ -2474,6 +2748,19 @@ int main(int argc, char** argv) {
                          argc > 5 ? std::atof(argv[5]) : 0.0);
         if (argc == 2 && std::string(argv[1]) == "--wide") { testWide(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--retune") { testRetuneWindow(); testUndoLeavesHistory(); testWideEarliestPreamble(); testDriftLimit(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc >= 3 && std::string(argv[1]) == "--earliest") { testWideEarliestPreambleAt(std::atof(argv[2]), argc > 3 ? static_cast<size_t>(std::atoi(argv[3])) : 3u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--smallfft") { testPreambleCheckSmallFft();std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc >= 2 && std::string(argv[1]) == "--pcheck") { measurePreambleCheck(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 400); return 0; }
+        if (argc >= 2 && std::string(argv[1]) == "--driftzero") {
+            measureDriftZero(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 40,
+                             argc > 3 ? static_cast<uint32_t>(std::atoi(argv[3])) : 6u);
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--driftrate") {
+            measureDriftRate(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 30,
+                             argc > 3 ? static_cast<uint32_t>(std::atoi(argv[3])) : 3u);
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--handover") { testHandover(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 3 && std::string(argv[1]) == "--widemeasure") { measureWide(std::atoi(argv[2])); return 0; }
         if (argc == 2 && std::string(argv[1]) == "--big") { testBigConfigs(); return g_failures == 0 ? 0 : 1; }

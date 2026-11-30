@@ -28,9 +28,17 @@ QString srLabel(uint32_t r) {
 // automatic bandwidth in the project follows (the engine, the configuration
 // loader, and the command-line tools resolve a signal_bw of 0 to the same
 // value). Returns 0 when the center is outside (0, Nyquist).
-int autoBandwidthHz(const OFDMParams& o, float fc) {
-    const double sr = static_cast<double>(o.sample_rate ? o.sample_rate : 48000u);
+int autoBandwidthHz(uint32_t device_rate, float fc) {
+    const double sr = static_cast<double>(device_rate ? device_rate : 48000u);
     return static_cast<int>(std::floor(autoSignalBandwidthHz(sr, fc)));
+}
+
+// The rate of the converters: the band the carrier is placed in (center,
+// bandwidth, Nyquist) is the device's, whatever OFDM rate the carrier's
+// numerology runs at. Caller holds state.mtx.
+uint32_t deviceRateOf(const AppState& s) {
+    if (s.modem.sample_rate) return s.modem.sample_rate;
+    return s.ofdm.sample_rate ? s.ofdm.sample_rate : 48000u;
 }
 
 // The first entry of the rate combo. Its item data is 0, which no rate is.
@@ -444,7 +452,7 @@ void TxPanel::refreshRanges() {
     uint32_t sr;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        sr = state_.ofdm.sample_rate ? state_.ofdm.sample_rate : 48000u;
+        sr = deviceRateOf(state_);
     }
     int nyquist = static_cast<int>(sr / 2u);
 
@@ -474,8 +482,7 @@ void TxPanel::refreshBandLabel() {
     int nyq;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        nyq = static_cast<int>((state_.ofdm.sample_rate
-                                 ? state_.ofdm.sample_rate : 48000u) / 2);
+        nyq = static_cast<int>(deviceRateOf(state_) / 2);
     }
     bool out_of_band = (lo < 0) || (hi > nyq);
     QString text = QString("Band: %1 – %2 kHz   (Nyquist %3 kHz)")
@@ -520,7 +527,7 @@ void TxPanel::refreshFromState() {
         s_fec         = state_.frame.fec_rate;
         s_cp          = state_.ofdm.cyclic_prefix;
         s_fft         = state_.ofdm.fft_size;
-        s_sr          = state_.ofdm.sample_rate;
+        s_sr          = deviceRateOf(state_);
         s_sr_auto     = state_.device_rate_automatic;
         s_gain       = state_.tx_gain_db;
         s_fc          = state_.modem.center_freq;
@@ -588,7 +595,7 @@ void TxPanel::refreshFromState() {
         // everywhere: autoSignalBandwidthHz. SpectrumWidget disables
         // drag-to-tune and the FCC mask on a zero bandwidth, so write the
         // resolved value back so display, state and engine agree.
-        bw = autoBandwidthHz(s_ofdm, s_fc);
+        bw = autoBandwidthHz(s_sr, s_fc);
         if (bw > 0) {
             std::lock_guard<std::mutex> lock(state_.mtx);
             state_.modem.signal_bw   = static_cast<float>(bw);
@@ -795,6 +802,21 @@ void TxPanel::onSampleRateChanged(int idx) {
         return;
     }
     bool adjusted = false;
+    bool plan_refused = false;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        plan_refused = state_.plan1.has_value() && state_.modem.sample_rate != new_sr;
+    }
+    if (plan_refused) {
+        // Carrier 1's numerology was derived from its plan at the device rate
+        // in force; a different device rate would leave it stale.
+        emit editRejected(QString("Sample rate not changed: carrier 1 follows a "
+                                  "band plan from the configuration file, whose "
+                                  "numerology is derived at the device rate; "
+                                  "change the device rate in the file."));
+        refreshFromState();
+        return;
+    }
     const bool ok = applyEdit("Sample rate", [new_sr, &adjusted](AppState& s) {
         s.device_rate_automatic = false;
         s.ofdm.sample_rate  = new_sr;
@@ -820,15 +842,23 @@ void TxPanel::onSampleRateChanged(int idx) {
             s.modem.center_freq = nyq - half_bw;
             adjusted = true;
         }
+        // The band the carriers occupy can be wider than the bandwidth (the
+        // allocation keeps a minimum carrier count, which spans more at a
+        // higher rate), so the center is placed where that band fits: the
+        // same repair the loader makes, reported to the user the same way.
+        std::vector<std::string> repairs;
+        validateParams(s.ofdm, s.frame, s.modem, "", repairs, s.plan1.has_value());
+        if (!repairs.empty()) adjusted = true;
         s.preset_modified = true;
     });
     if (ok) {
         // The spectrum display derives its whole frequency mapping (axis,
         // band overlay, hover readout, FCC mask, drag-to-tune clamps) from
-        // SpectrumData::sample_rate, and initFreqs is its only writer. Left
-        // stale, selecting 192 kHz kept a 24 kHz Nyquist axis.
+        // SpectrumData::sample_rate, and initFreqs is its only writer. The
+        // analyzer runs at the OFDM rate (the rate of the carrier's own
+        // signal), so that is the rate the axis takes.
         std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.spectrum.initFreqs(static_cast<float>(new_sr));
+        state_.spectrum.initFreqs(static_cast<float>(state_.ofdm.sample_rate));
     }
     if (ok && adjusted)
         emit editNote(QString("Sample rate %1: Fc and BW moved to fit under "
@@ -869,20 +899,24 @@ void TxPanel::onFreqChanged(int hz) {
     int nyq;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        nyq = static_cast<int>(
-            (state_.ofdm.sample_rate ? state_.ofdm.sample_rate : 48000u) / 2);
+        nyq = static_cast<int>(deviceRateOf(state_) / 2);
     }
+    QString moved_note;
     if (center_in_band_->isChecked()) {
         int half_bw = bw / 2;
         if (hz < half_bw) hz = half_bw;
         if (hz + half_bw > nyq) hz = nyq - half_bw;
         if (hz != freq_spin_->value()) {
+            const int asked = freq_spin_->value();
             freq_spin_->blockSignals(true);
             freq_slider_->blockSignals(true);
             freq_spin_->setValue(hz);
             freq_slider_->setValue(hz);
             freq_spin_->blockSignals(false);
             freq_slider_->blockSignals(false);
+            moved_note = QString("Center frequency %1 Hz moved to %2 Hz to keep "
+                                 "the band inside 0 to %3 Hz (Auto-clamp is on)")
+                             .arg(asked).arg(hz).arg(nyq);
         }
     }
 
@@ -895,6 +929,7 @@ void TxPanel::onFreqChanged(int hz) {
     }
     freq_label_->setText(QString("%1 kHz").arg(hz / 1000.f, 0, 'f', 2));
     refreshBandLabel();
+    if (!moved_note.isEmpty()) emit editNote(moved_note);
     emit configChanged();
 }
 
@@ -914,24 +949,28 @@ void TxPanel::onBandwidthChanged(int hz) {
     int nyq;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        nyq = static_cast<int>(
-            (state_.ofdm.sample_rate ? state_.ofdm.sample_rate : 48000u) / 2);
+        nyq = static_cast<int>(deviceRateOf(state_) / 2);
     }
 
     // If auto-clamp is on, slide Fc to keep the band inside Nyquist when
     // BW grows. Otherwise show the warning and let the user fix it.
     int fc = freq_spin_->value();
+    QString moved_note;
     if (center_in_band_->isChecked()) {
         int half_bw = hz / 2;
         if (fc - half_bw < 0)    fc = half_bw;
         if (fc + half_bw > nyq)  fc = nyq - half_bw;
         if (fc != freq_spin_->value()) {
+            const int was = freq_spin_->value();
             freq_spin_->blockSignals(true);
             freq_slider_->blockSignals(true);
             freq_spin_->setValue(fc);
             freq_slider_->setValue(fc);
             freq_spin_->blockSignals(false);
             freq_slider_->blockSignals(false);
+            moved_note = QString("Center frequency moved from %1 Hz to %2 Hz so the "
+                                 "wider band stays inside 0 to %3 Hz (Auto-clamp is on)")
+                             .arg(was).arg(fc).arg(nyq);
         }
     }
 
@@ -945,6 +984,7 @@ void TxPanel::onBandwidthChanged(int hz) {
     }
     freq_label_->setText(QString("%1 kHz").arg(fc / 1000.f, 0, 'f', 2));
     refreshBandLabel();
+    if (!moved_note.isEmpty()) emit editNote(moved_note);
     emit configChanged();
 }
 
@@ -957,18 +997,26 @@ void TxPanel::onAutoBandwidth() {
     // Snap BW to the automatic bandwidth at the current Fc
     // (autoSignalBandwidthHz), the same resolution refreshFromState()
     // applies to a stored "auto".
-    OFDMParams o;
+    uint32_t device_rate;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        o = state_.ofdm;
+        device_rate = deviceRateOf(state_);
     }
-    const int hz = autoBandwidthHz(o, static_cast<float>(freq_spin_->value()));
+    const int hz = autoBandwidthHz(device_rate, static_cast<float>(freq_spin_->value()));
     if (hz <= 0) return;
     // Apply via the normal change path (spinbox range, auto-clamp, engine).
     bw_spin_->setValue(hz);
 }
 
-void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& rates) {
+void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& reported) {
+    // Only rates the edit check admits are offered, so every entry of the list
+    // can be chosen: a rate such as 44100 that the devices list but the modem
+    // does not run at stays out (Automatic then opens another rate and the
+    // audio system resamples). A pair that lists nothing the modem runs at
+    // gets the standard list, as a pair that lists nothing does.
+    std::vector<uint32_t> rates;
+    for (uint32_t r : reported)
+        if (isSupportedSampleRate(r)) rates.push_back(r);
     // Rebuild the SR combo with the supplied rates, preserving the currently
     // selected rate if it's in the new list. Fall back to defaults when the
     // input is empty (e.g., no HW audio context).
@@ -978,7 +1026,7 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& rates) {
     bool     is_auto;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        prev = state_.ofdm.sample_rate;
+        prev = deviceRateOf(state_);
         is_auto = state_.device_rate_automatic;
     }
     // The list a device pair reports is the rates it shares, so its top
@@ -1089,11 +1137,12 @@ void TxPanel::onChannelPresetSelected(int idx) {
         s.preset_modified   = true;
     });
     if (ok) {
-        // Same reason as onSampleRateChanged: every channel preset here
-        // also changes the sample rate (the device rate, unless Automatic
-        // kept it).
+        // Same reason as onSampleRateChanged: every channel preset sets the
+        // OFDM rate, which is the rate the spectrum analyzer runs at, so it
+        // is the rate of the axis whether or not Automatic kept the device
+        // rate.
         std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.spectrum.initFreqs(static_cast<float>(state_.modem.sample_rate));
+        state_.spectrum.initFreqs(static_cast<float>(state_.ofdm.sample_rate));
     }
     refreshFromState();
     if (!ok) return;

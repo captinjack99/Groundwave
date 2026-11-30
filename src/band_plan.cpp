@@ -2,6 +2,7 @@
 
 #include "ofdm.hpp"
 #include "channelizer.hpp"
+#include "routing.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -447,11 +448,12 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
     return plan;
 }
 
-// What a carrier's receive filter needs of a neighbor. The plan must accept the
-// neighbor one subcarrier spacing nearer than it is: the measured interference
-// of two carriers is within the 64-QAM 2/3 threshold gate from the smallest gap
-// the plan accepts, or one spacing above it at the shortest cyclic prefixes.
-// When the plan refuses, the gap is grown in whole spacings until it accepts.
+// What a carrier's receive filter needs of a neighbor. checkNeighborGap() decides
+// whether a gap is enough: the plan must accept the neighbor one subcarrier spacing
+// nearer than it is, and where the OFDM rate is below the device rate the receive
+// filter's leftover of the neighbor plus the neighbor's own transmit image in this
+// carrier's band must stay under the interference the 64-QAM 2/3 threshold allows.
+// When the check refuses, the gap is grown in whole spacings until it accepts.
 
 namespace {
 
@@ -468,6 +470,10 @@ struct NeighborNeed {
     /// The wide filter (used while the receiver searches its acquisition range)
     /// is what set the needed gap: one spacing less was refused for its sake.
     bool wide_limited = false;
+    /// The receive filter's rejection alone was enough one spacing earlier; the
+    /// neighbor's own transmit image in this carrier's band set the gap.
+    bool image_limited = false;
+    std::string image_sentence;   ///< what the last refused gap said about it
 };
 
 // The gap search grows the gap while the pair can still be moved that far apart: the
@@ -492,11 +498,10 @@ NeighborNeed neighborNeed(const CarrierPlan& rx, double edge_hz_at_gap0, double 
     q.cp_samples = rx.ofdm.cpLength();
     const double sp = rx.spacing_hz;
     auto planAt = [&](double gap) {
-        // One subcarrier spacing nearer than the real gap: the measured margin.
-        q.foreign_edge_hz = edge_hz_at_gap0 + gap - sp;
-        return planChannelFilters(q);
+        q.foreign_edge_hz = edge_hz_at_gap0 + gap;
+        return checkNeighborGap(q, sp);
     };
-    const ChannelFilterPlan now = planAt(gap_hz);
+    const NeighborGapCheck now = planAt(gap_hz);
     if (now.ok) return r;
     r.ok = false;
     const double nyq = 0.5 * static_cast<double>(rx.device_rate);
@@ -504,25 +509,30 @@ NeighborNeed neighborNeed(const CarrierPlan& rx, double edge_hz_at_gap0, double 
     const double step = sp > 0.0 ? sp : 1.0;
     const std::string wide_prefix = "The wide receive filter";
     std::string last = now.refusal;
+    bool last_image_limited = now.image_limited;
     auto fitsAt = [&](double gap) {
         const double extra = gap - gap_hz;
         const double self_reach = edge_hz_at_gap0;   // from the filter center to its own edge on that side
-        if (neighbor_above)   // neighbor moves up, or this carrier moves down
-            return at + self_reach + gap < nyq || at - self_reach - extra > 0.0;
+        if (neighbor_above)   // neighbor moves up (its far edge stays under Nyquist), or this carrier moves down
+            return at + self_reach + gap + neighbor_width_hz < nyq || at - self_reach - extra > 0.0;
         // neighbor moves down (its far edge stays above 0), or this carrier moves up
         return at - self_reach - gap - neighbor_width_hz > 0.0 || at + self_reach + gap < nyq;
     };
-    for (int n = 0; n < 4000 && fitsAt(g); ++n) {
+    for (int n = 0; n < 4000; ++n) {
+        if (!fitsAt(g + step)) break;   // the gap to test must be one a placement can realize
         g += step;
-        const ChannelFilterPlan fp = planAt(g);
+        const NeighborGapCheck fp = planAt(g);
         if (fp.ok) {
             r.need_gap_hz = g;
-            r.limit_source = fp.rx_stop_source;
-            r.limit_edge_hz = fp.rx_stop_edge_hz;
+            r.limit_source = fp.nearer.rx_stop_source;
+            r.limit_edge_hz = fp.nearer.rx_stop_edge_hz;
             r.wide_limited = last.compare(0, wide_prefix.size(), wide_prefix) == 0;
+            r.image_limited = last_image_limited;
+            r.image_sentence = last_image_limited ? last : std::string();
             return r;
         }
         last = fp.refusal;
+        last_image_limited = fp.image_limited;
     }
     r.reason = now.refusal;
     return r;
@@ -692,6 +702,11 @@ std::string validateCarriers(const std::vector<CarrierPlan>& plans,
                 (back.need_gap_hz > need.need_gap_hz || back.need_gap_hz == 0.0)) {
                 need = back;
                 rx = j;
+            } else if (!back.ok && need.need_gap_hz == 0.0 && back.need_gap_hz == 0.0) {
+                // No gap helps either filter: name the neighbor's, as when only its filter
+                // had none.
+                need = back;
+                rx = j;
             }
             if (need.need_gap_hz > 0.0) {
                 std::string msg = "Carriers " + std::to_string(i + 1) + " and " + std::to_string(j + 1) +
@@ -699,7 +714,9 @@ std::string validateCarriers(const std::vector<CarrierPlan>& plans,
                        fmt("%.6g", need.need_gap_hz) + " Hz between their bands at this numerology; "
                        "move one of them.";
                 // Which constraint sets the figure, so the user knows what to change.
-                if (need.limit_source == StopEdgeSource::Neighbor && need.wide_limited)
+                if (need.image_limited)
+                    msg += " " + need.image_sentence + " A longer cyclic prefix lowers the figure.";
+                else if (need.limit_source == StopEdgeSource::Neighbor && need.wide_limited)
                     msg += " Carrier " + std::to_string(rx + 1) + "'s wide receive filter, the one it "
                            "uses while it searches its carrier-offset acquisition range of " +
                            fmt("%.6g", plans[rx].cfo_acquisition_range_hz) + " Hz, has to fit in half "
@@ -723,6 +740,26 @@ std::string validateCarriers(const std::vector<CarrierPlan>& plans,
         }
     }
     return std::string();
+}
+
+double iqNearestUsedHz(const CarrierPlan& plan) {
+    if (!plan.ok || plan.route != CarrierRoute::IQPair) return -1.0;
+    const SubcarrierAllocation a = computeAllocation(plan.ofdm);
+    double best = -1.0;
+    for (const CarrierRun& r : a.runs) {
+        if (r.count == 0) continue;
+        const double f_lo = plan.center_hz + static_cast<double>(r.first_freq) * plan.spacing_hz;
+        const double f_hi = f_lo + static_cast<double>(r.count - 1) * plan.spacing_hz;
+        const double d = (f_lo <= 0.0 && f_hi >= 0.0) ? 0.0 : std::min(std::fabs(f_lo), std::fabs(f_hi));
+        if (best < 0.0 || d < best) best = d;
+    }
+    return best;
+}
+
+std::string iqDcBlockerProblem(const CarrierPlan& plan, double cutoff_hz) {
+    const double nearest = iqNearestUsedHz(plan);
+    if (nearest < 0.0) return std::string();
+    return iqDcBlockerProblem(cutoff_hz, nearest);
 }
 
 } // namespace gw

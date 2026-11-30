@@ -680,6 +680,17 @@ inline uint32_t nearestSupportedSampleRate(uint32_t sr) {
     return best;
 }
 
+/** The supported rates as a sentence fragment: "48000, 96000, ..., or 768000". */
+inline std::string supportedSampleRatesText() {
+    const auto& r = supportedSampleRates();
+    std::string t;
+    for (size_t i = 0; i < r.size(); ++i) {
+        if (i > 0) t += (i + 1 == r.size()) ? ", or " : ", ";
+        t += std::to_string(r[i]);
+    }
+    return t;
+}
+
 /** Opus sample rates. Anything else fails encoder construction. */
 inline bool isSupportedOpusRate(uint32_t sr) {
     return sr == 8000u || sr == 12000u || sr == 16000u ||
@@ -1706,6 +1717,16 @@ inline std::string routingProblem(const AppState& state) {
 /** Empty when `state` can be written as a configuration file that reads back
  *  to the same carriers; otherwise the reason it cannot. */
 inline std::string configSaveProblem(const AppState& state) {
+    // The loader runs the device only at the rates the Rate list offers and
+    // snaps any other to the nearest, which would read back as a different
+    // rate (and derive a band plan at the snapped one). With Automatic on the
+    // stored rate is the last one in force, and is held to the same set.
+    if (!isSupportedSampleRate(state.modem.sample_rate)) {
+        return "The device rate of " + std::to_string(state.modem.sample_rate) +
+               " Hz cannot be saved: a configuration file holds " +
+               supportedSampleRatesText() +
+               " Hz. Choose one of those rates in the Rate list.";
+    }
     for (size_t i = 0; i < (state.carrier2.enabled ? 2u : 1u); ++i) {
         const std::string who = "Carrier " + std::to_string(i + 1);
         const bool first = (i == 0);
@@ -1968,8 +1989,9 @@ inline void copyConfigFields(AppState& d, const AppState& s) {
     d.stream_configs = s.stream_configs;
     d.hier = s.hier;
     d.link_budget = s.link_budget;
-    d.spectrum.initFreqs(static_cast<float>(
-        d.plan1.has_value() ? d.modem.sample_rate : d.ofdm.sample_rate));
+    // The spectrum analyzer runs at carrier 1's OFDM rate, so the axis does too
+    // (a planned carrier's OFDM rate can be below the device rate).
+    d.spectrum.initFreqs(static_cast<float>(d.ofdm.sample_rate));
 }
 
 /** Read a "segments" / "keep_out" array of {low_hz, high_hz}. */
@@ -2269,15 +2291,46 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             st.plan1.reset();
             st.carrier2 = CarrierState{};
         } else {
-            if (const JsonValue* d = section("device")) {
-                readInt(*d, "sample_rate", 0, 1000000, st.modem.sample_rate, "device ", errs);
+            // The device section follows the rule for every section a file
+            // can leave out: its fields take the defaults, with a note, and
+            // never what the session held before. The defaults are the
+            // converters' own rate (Automatic) with 48000 Hz as the last rate
+            // in force and no rate adaptation.
+            {
+                const ModemConfig def_modem;
+                st.modem.sample_rate      = 48000;
+                st.modem.enable_resampler = def_modem.enable_resampler;
+                st.modem.ofdm_sample_rate = def_modem.ofdm_sample_rate;
+                st.modem.tx_sample_rate   = def_modem.tx_sample_rate;
+                st.modem.rx_sample_rate   = def_modem.rx_sample_rate;
+                st.device_rate_automatic  = true;
+            }
+            const JsonValue* d = section("device");
+            if (d == nullptr) {
+                cfgErr(errs, "the file has no device section: using Automatic as "
+                             "the device rate, with 48000 Hz as the last rate in "
+                             "force");
+            } else {
+                if (d->has("sample_rate")) {
+                    readInt(*d, "sample_rate", 0, 1000000, st.modem.sample_rate, "device ", errs);
+                } else {
+                    cfgErr(errs, "device sample_rate is absent: using 48000 Hz");
+                }
                 // "automatic": true marks a rate that follows the devices;
                 // modem.sample_rate stays the rate in force. A device section
-                // without the key (every file written before it existed), or
-                // with a value that is not a boolean, holds a rate chosen by
-                // hand, whatever the state held before.
+                // without the key (every file written before it existed)
+                // holds a rate chosen by hand, whatever the state held before.
                 st.device_rate_automatic = false;
-                readBool(*d, "automatic", st.device_rate_automatic, "device ", errs);
+                if (d->has("automatic")) {
+                    const JsonValue& av = d->at("automatic");
+                    if (av.type != JsonValue::Bool) {
+                        refusal = "Not loaded: device automatic must be true or "
+                                  "false; write true to follow the devices' own "
+                                  "rate or false to hold the sample_rate given.";
+                        return false;
+                    }
+                    st.device_rate_automatic = av.b;
+                }
                 detail::readModemResamplerFields(*d, st.modem, "device ", errs);
             }
             if (const JsonValue* m = section("modem"))
@@ -2286,6 +2339,17 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             // A plan is derived at the device rate, so settle the rate first.
             if (st.modem.sample_rate == 0) {
                 refusal = "device sample_rate: 0 is not a rate.";
+                return false;
+            }
+            if (!isSupportedSampleRate(st.modem.sample_rate) && st.device_rate_automatic) {
+                // With Automatic on the stored rate is only the last rate in
+                // force, and nothing may be derived from a rate this build
+                // would have to snap: a band plan derived at another rate
+                // reads back as other numerology.
+                refusal = "Not loaded: device sample_rate " +
+                          std::to_string(st.modem.sample_rate) +
+                          " Hz is not a rate this build runs at. Write " +
+                          supportedSampleRatesText() + " Hz.";
                 return false;
             }
             if (!isSupportedSampleRate(st.modem.sample_rate)) {

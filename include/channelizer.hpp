@@ -101,6 +101,17 @@ constexpr float kMinForeignRejectionDb = 30.f;
 /// stronger). 20 dB leaves 7.9 dB over the complete-decode point.
 constexpr float kMinWideForeignRejectionDb = 20.f;
 
+/// The most interference a neighbor carrier may put into the receiver's band,
+/// as a power ratio to the wanted carrier, summing what the receive filter
+/// leaves of the neighbor's band and what the neighbor's own transmit filter
+/// leaves of its interpolation image (which lies on the receiver's band when the
+/// OFDM rate is below the device rate). 64-QAM 2/3 loses 1 % of its codewords at
+/// 14.93 dB (Es/N0); interference 13.3 dB below that threshold costs 0.2 dB of
+/// it (I/N = 0.047). Measured against the whole link in channelizer_test: the
+/// interference of two equal carriers is within 1 dB of the sum of the two
+/// figures at gaps of 36 spacings and more.
+constexpr float kMaxNeighborInterferenceDb = 28.2f;
+
 /// Longest receive or transmit filter, in device samples.
 constexpr size_t kMaxTaps = 1023;
 
@@ -295,6 +306,31 @@ struct ChannelFilterPlan {
  *      counts in rx_span and tx_span and its delay in the group delays.
  */
 ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& req);
+
+/** What checkNeighborGap() found. */
+struct NeighborGapCheck {
+    bool ok = false;
+    /// The receive filter alone is fine but the neighbor's transmit image
+    /// pushes the sum over kMaxNeighborInterferenceDb.
+    bool image_limited = false;
+    std::string refusal;          ///< a sentence a user can act on when not ok
+    double combined_db = 0.0;     ///< receive leftover plus transmit image, power sum
+    ChannelFilterPlan plan;       ///< the plan at the real gap (when the nearer one was accepted)
+    ChannelFilterPlan nearer;     ///< the plan one spacing nearer, the one the margin asks of the planner
+};
+
+/**
+ * Whether a receive filter keeps a neighbor carrier out well enough. `req`
+ * names the neighbor's real near edge (foreign_edge_hz, source Neighbor);
+ * `spacing_hz` is the subcarrier spacing. The plan must accept the neighbor
+ * one spacing nearer than it is (the measured margin), and at the real gap the
+ * power sum of the receive filter's rejection of the neighbor's band and the
+ * transmit filter's rejection of its interpolation image (the neighbor is
+ * taken to have this carrier's numerology; the image is only counted when the
+ * OFDM rate is below the device rate) must be at most
+ * -kMaxNeighborInterferenceDb. The planner alone counted only the first.
+ */
+NeighborGapCheck checkNeighborGap(const ChannelFilterRequest& req, double spacing_hz);
 
 /**
  * Narrow passband edge for an allocation, baseband Hz: the largest |index| of
