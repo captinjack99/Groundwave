@@ -114,9 +114,9 @@ RateFactor planRateFactor(uint32_t device_rate_hz, uint32_t ofdm_rate_hz) {
     rf.down = down;
     rf.refusal = fmtStr("The device rate of %.0f Hz and the OFDM rate of %.0f Hz have the "
                         "ratio %.0f/%.0f, which the channelizer does not convert: the device "
-                        "rate must be a whole multiple of the OFDM rate up to 64, or the two "
-                        "terms of the reduced ratio must be at most 160. Choose an OFDM rate "
-                        "that divides the device rate.",
+                        "rate must be a whole multiple of the OFDM rate up to 64, or the "
+                        "reduced ratio must have a numerator above 1 and both terms at most "
+                        "160. Choose an OFDM rate that divides the device rate.",
                         static_cast<double>(device_rate_hz), static_cast<double>(ofdm_rate_hz),
                         static_cast<double>(up), static_cast<double>(down));
     return rf;
@@ -141,6 +141,13 @@ double channelPassEdgeHz(const OFDMParams& ofdm) {
     const double spacing = static_cast<double>(ofdm.sample_rate) /
                            static_cast<double>(ofdm.fft_size);
     return static_cast<double>(k_max + 1) * spacing;
+}
+
+ChannelGeometry receiveGeometry(const OFDMParams& ofdm, double plan_center_hz, bool iq) {
+    ChannelGeometry g;
+    g.center_hz    = iq ? 0.0 : plan_center_hz;
+    g.pass_edge_hz = channelPassEdgeHz(ofdm);
+    return g;
 }
 
 NearestForeign nearestForeignEdgeHz(double center_hz, const std::vector<ForeignBand>& bands) {
@@ -289,9 +296,9 @@ ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& q) {
     };
     // Smallest odd length above `lo` (which fails the floor) up to `hi` that
     // removes `floor_db` of the band starting at S; `hi` when none does.
-    auto smallestMeeting = [&](size_t lo, size_t hi, double S, double floor_db) {
+    auto smallestMeeting = [&](size_t lo, size_t hi, double S, double floor_db, double pass) {
         if (hi <= lo) return lo;
-        auto ok = [&](size_t n) { return meanDb(design(P, S, n), S) <= -floor_db; };
+        auto ok = [&](size_t n) { return meanDb(design(pass, S, n), S) <= -floor_db; };
         if (!ok(hi)) return hi;
         while (hi - lo > 2) {
             size_t mid = lo + (hi - lo) / 2;
@@ -314,10 +321,13 @@ ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& q) {
     if (p.rate.decimation == 0) {
         const PolyphaseConfig pc = rationalConfig(p.rate, P + R);
         if (pc.transition_bw < 0.02f) {
-            p.refusal = fmtStr("The occupied band reaches %.6g Hz from the carrier center, too "
-                               "close to half of the lower of the device rate (%.0f Hz) and the "
-                               "OFDM rate (%.0f Hz) for the rate converter; narrow the band or "
-                               "raise the rates.", P, fd, fo);
+            p.refusal = fmtStr("The occupied band reaches %.6g Hz from the carrier center",
+                               P + R);
+            if (R > 0.0)
+                p.refusal += fmtStr(" (%.6g Hz and the acquisition range of %.6g Hz)", P, R);
+            p.refusal += fmtStr(", too close to half of the lower of the device rate (%.0f Hz) "
+                                "and the OFDM rate (%.0f Hz) for the rate converter; narrow the "
+                                "band or raise the rates.", fd, fo);
             return p;
         }
         rx_rat_len = rationalLength(p.rate.up, p.rate.down, pc);
@@ -348,7 +358,7 @@ ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& q) {
         IQFilterDesign d = design(P, rx_edge.hz, rx_n);
         if (meanDb(d, rx_edge.hz) > -static_cast<double>(kMinImageRejectionDb) && rx_n < kMaxTaps) {
             rx_n = smallestMeeting(rx_n, cappedNeed(rx_edge.hz, rx_n), rx_edge.hz,
-                                   static_cast<double>(kMinImageRejectionDb));
+                                   static_cast<double>(kMinImageRejectionDb), P);
             if ((static_cast<double>(rx_n - 1) / r + rx_rat_span) > half + 1e-9) over_for_image = true;
         }
     } else if (!forced_rx && rx_image_stop && rx_edge.hz <= P) {
@@ -370,7 +380,7 @@ ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& q) {
             IQFilterDesign d = design(P, tx_edge.hz, tx_n);
             if (meanDb(d, tx_edge.hz) > -static_cast<double>(kMinImageRejectionDb) && tx_n < kMaxTaps) {
                 tx_n = smallestMeeting(tx_n, cappedNeed(tx_edge.hz, tx_n), tx_edge.hz,
-                                       static_cast<double>(kMinImageRejectionDb));
+                                       static_cast<double>(kMinImageRejectionDb), P);
             }
         } else if (tx_edge.src != StopEdgeSource::None) {
             notes.push_back(std::string("The transmit ") +
@@ -404,7 +414,7 @@ ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& q) {
         const double rej = meanDb(d, S);
         if (rej > -static_cast<double>(kMinForeignRejectionDb)) {
             const size_t n30 = smallestMeeting(rx_n, cappedNeed(S, rx_n), S,
-                                               static_cast<double>(kMinForeignRejectionDb));
+                                               static_cast<double>(kMinForeignRejectionDb), P);
             const double need_span = static_cast<double>(n30 - 1) / r + rx_rat_span;
             p.refusal = std::string("The receive filter that keeps ") + edgeName(rx_edge.src) +
                 fmtStr(" %.6g Hz from the carrier center out of the band needs %.3g OFDM "
@@ -413,6 +423,34 @@ ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& q) {
                        "cyclic prefix, or move the band away from it.",
                        S, need_span, allowed, p.cp_samples, -rej);
             return p;
+        }
+        // The wide filter (passband to P + R, same length) removes less of the
+        // same band: its transition is R narrower. It must still remove
+        // kMinWideForeignRejectionDb; a longer filter within the same budget is
+        // tried before the plan is refused.
+        if (R > 0.0 && rx_n >= 3) {
+            const double wide_floor = static_cast<double>(kMinWideForeignRejectionDb);
+            const double wide_rej = meanDb(design(P + R, S, rx_n), S);
+            if (wide_rej > -wide_floor) {
+                size_t hi = iqLowpassLength(fd, S - P - R, A);
+                if (hi == 0 || hi > kMaxTaps) hi = kMaxTaps;
+                hi = std::min<size_t>(std::max(hi, rx_n + 2) | 1u, kMaxTaps);
+                const size_t nw = smallestMeeting(rx_n, hi, S, wide_floor, P + R);
+                if (nw <= cap && meanDb(design(P + R, S, nw), S) <= -wide_floor) {
+                    rx_n = nw;
+                } else {
+                    const double need_span = static_cast<double>(nw - 1) / r + rx_rat_span;
+                    p.refusal = std::string("The wide receive filter that keeps ") + edgeName(rx_edge.src) +
+                        fmtStr(" %.6g Hz from the carrier center out of the band while the receiver "
+                               "searches its acquisition range of %.6g Hz (passband to %.6g Hz) needs",
+                               S, R, P + R) +
+                        fmtStr(" %.3g OFDM samples, more than the %.3g the cyclic prefix of %.3g samples "
+                               "allows (it would remove %.1f dB, at least %.0f dB is needed); lengthen "
+                               "the cyclic prefix, reduce the acquisition range, or move the band away "
+                               "from it.", need_span, allowed, p.cp_samples, -wide_rej, wide_floor);
+                    return p;
+                }
+            }
         }
     }
 
@@ -444,6 +482,11 @@ ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& q) {
         if (have_fgn) {
             p.rx_foreign_rejection_db = std::min(0.0, meanDb(p.rx_narrow, fgn.hz));
             p.rx_wide_foreign_rejection_db = std::min(0.0, meanDb(p.rx_wide, fgn.hz));
+            if (R > 0.0 && !forced_rx && p.rx_wide_foreign_rejection_db > -static_cast<double>(kMinForeignRejectionDb))
+                notes.push_back(std::string("While the receiver searches, the wide receive filter removes ") +
+                                fmtStr("%.1f dB of ", -p.rx_wide_foreign_rejection_db) + edgeName(fgn.src) +
+                                fmtStr(" (%.1f dB once it has locked and the filter narrows).",
+                                       -p.rx_foreign_rejection_db));
         }
     }
     (void)have_img; (void)have_alias;

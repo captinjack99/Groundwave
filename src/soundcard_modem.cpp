@@ -623,6 +623,9 @@ struct LoopbackChannel::Impairments {
     // frequency shift
     double shift_hz = 0.0;
     double shift_phase = 0.0;
+    double ramp_hz_s = 0.0;       // freq_shift_ramp_hz_per_s
+    double shift_dth = 0.0;       // phase step per sample now, rad (carried across calls)
+    bool   shift_on = false;      // a shift or a ramp is set
     StreamFir hilbert;
     std::vector<float> hil_out, hil_delayed;
     // composite
@@ -642,9 +645,13 @@ struct LoopbackChannel::Impairments {
     std::vector<float> fm_white, fm_out;
 
     explicit Impairments(const LoopbackChannelConfig& c)
-        : fs(c.sample_rate_hz), shift_hz(c.freq_shift_hz), comp(c.composite),
+        : fs(c.sample_rate_hz), shift_hz(c.freq_shift_hz), ramp_hz_s(c.freq_shift_ramp_hz_per_s),
+          shift_on(c.freq_shift_hz != 0.0 || c.freq_shift_ramp_hz_per_s != 0.0), comp(c.composite),
           rds_rng(c.seed + 3u), fm_density(c.fm_noise_density), fm_rng(c.seed + 4u) {
-        if (shift_hz != 0.0) hilbert = StreamFir(designHilbert(kHilbertHalf, 8.0));
+        // Phase of output sample n: 2 pi (f0 n / fs + r (n / fs)^2 / 2), so its
+        // step from n to n + 1 is 2 pi f0 / fs + 2 pi r (2 n + 1) / (2 fs^2).
+        shift_dth = 2.0 * kPi * shift_hz / fs + kPi * ramp_hz_s / (fs * fs);
+        if (shift_on) hilbert = StreamFir(designHilbert(kHilbertHalf, 8.0));
         if (comp.mono_level > 0.0)
             mono = std::make_unique<AudioNoise>(fs, comp.mono_level, c.seed + 1u);
         if (comp.stereo_level > 0.0)
@@ -664,18 +671,22 @@ struct LoopbackChannel::Impairments {
     void apply(std::vector<float>& x) {
         const size_t n = x.size();
         if (n == 0) return;
-        if (shift_hz != 0.0) {
+        if (shift_on) {
             hil_out.resize(n); hil_delayed.resize(n);
             hilbert.run(x.data(), n, hil_out.data(), hil_delayed.data());
-            const double dth = 2.0 * kPi * shift_hz / fs;
+            const double ddth = 2.0 * kPi * ramp_hz_s / (fs * fs);   // the ramp's change of step per sample
             for (size_t i = 0; i < n; ++i) {
                 // Re{(x + j H{x}) e^{j theta}} = x cos(theta) - H{x} sin(theta)
                 x[i] = static_cast<float>(hil_delayed[i] * std::cos(shift_phase) -
                                           hil_out[i] * std::sin(shift_phase));
-                shift_phase += dth;
+                shift_phase += shift_dth;
+                shift_dth += ddth;
                 if (shift_phase > kPi) shift_phase -= 2.0 * kPi;
                 else if (shift_phase < -kPi) shift_phase += 2.0 * kPi;
             }
+            if (!(std::fabs(shift_dth) < kPi))
+                throw std::runtime_error(
+                    "LoopbackChannel: the frequency ramp has carried the shift to half the sample rate or more");
         }
         if (comp.active()) {
             if (mono) mono->generate(n, mono_buf);
@@ -722,7 +733,8 @@ LoopbackChannel::LoopbackChannel(const LoopbackChannelConfig& cfg)
     // Frequency shift, composite and rising noise are defined in Hz and need
     // the rate; refuse what cannot be built rather than alias or guess.
     const FmCompositeConfig& cp = cfg_.composite;
-    if (cp.active() || cfg_.freq_shift_hz != 0.0 || cfg_.fm_noise_density != 0.0) {
+    if (cp.active() || cfg_.freq_shift_hz != 0.0 || cfg_.freq_shift_ramp_hz_per_s != 0.0 ||
+        cfg_.fm_noise_density != 0.0) {
         const double fs = cfg_.sample_rate_hz;
         if (!(fs > 0.0) || !std::isfinite(fs))
             throw std::invalid_argument(
@@ -745,6 +757,8 @@ LoopbackChannel::LoopbackChannel(const LoopbackChannelConfig& cfg)
         if (!std::isfinite(cfg_.freq_shift_hz) || std::fabs(cfg_.freq_shift_hz) >= nyq)
             throw std::invalid_argument(
                 "LoopbackChannel: freq_shift_hz must be finite and below half the sample rate");
+        if (!std::isfinite(cfg_.freq_shift_ramp_hz_per_s))
+            throw std::invalid_argument("LoopbackChannel: freq_shift_ramp_hz_per_s must be finite");
         if (cfg_.fm_noise_density != 0.0) {
             if (!(cfg_.fm_noise_density > 0.0) || !std::isfinite(cfg_.fm_noise_density))
                 throw std::invalid_argument("LoopbackChannel: fm_noise_density must be above 0");

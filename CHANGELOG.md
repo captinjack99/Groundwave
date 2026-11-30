@@ -306,7 +306,22 @@ injection when a pilot or a calibration tone gives it a reference.
   monitor. A spectrum check refuses to key a carrier onto a segment whose
   mean level is more than 6 dB over the floor or that holds a line more than
   20 dB over it; those two thresholds are settings and have not been tried
-  on a real composite.
+  on a real composite. The floor is read from the guard and reference
+  bands only (their 25th percentile), so a signal that fills just a
+  carrier's own segment is refused: a band 10 dB up across one segment
+  reads 10.6 dB over the floor. A plan that leaves fewer than 32 floor bins
+  is refused as one the check cannot judge. A signal that fills a segment
+  and its guards alike still reads clear unless a reference band elsewhere
+  is given.
+- **The wide receive filter has a floor too.** While a receiver searches
+  its acquisition range its filter is wide; it must still remove 20 dB of
+  a neighbor or keep-out, or the plan lengthens the filter or is refused.
+  With a neighbor 10 dB stronger every burst still decodes down to 12.1 dB
+  of rejection and fails near 10 dB.
+- **Two I/Q carriers cannot share one I/Q pair.** The channel filter is
+  centered on the tuned frequency, so each carrier's passband contains the
+  other's band. `validateCarriers` says so when it is told the carriers'
+  pairs; it used to name a gap that the filter planner then refused.
 
 ### FEC and outer code
 
@@ -439,6 +454,18 @@ built on it. The engine and the command-line tools share both.
   the device is opened as before, one mixed channel. Pass-through needs a
   capture to pace it, so it passes nothing in software loopback without a
   source file, and the engine says so.
+- **The pass-through does not depend on the carriers.** It runs whenever
+  the routing is valid and a device or source file exists, also when a
+  carrier is refused or keyed off. A carrier edit or an adaptive-modulation
+  step rebuilds only the carriers: the device, the router, and the delay
+  stay as they are, and the passed-through signal is bit exact across the
+  rebuild. A change of device, rate, channel counts, routes, or
+  pass-through entries still reopens the device, and the engine says which
+  change it was and that the pass-through stops, before it does. On a real
+  device each pass-through adds a fixed margin of 50 ms to its configured
+  delay so that a late engine tick does not cut the signal; an underrun is
+  made up so the delay stays constant, counted, and reported once. That
+  margin has not yet been run on a device.
 - **Carrier level by injection.** With a pass-through and the station's
   pilot injection in the configuration, the engine reads the 19 kHz pilot
   on the passed-through channel, ahead of the capture gain, and sets each
@@ -615,11 +642,23 @@ built on it. The engine and the command-line tools share both.
   subcarrier at a time. On the SSB plan a drift of 5 Hz/s is held for a
   minute with no failed codeword, with or without an acquisition range; a
   drift of 1 Hz/s used to hold 7.5 s. It stops following between 5 and
-  6 Hz/s there, which is the limit per preamble.
+  6 Hz/s there, which is the limit per preamble. A correction that would
+  pass the acquisition range plus one spacing (16 spacings on a plan with
+  no range) drops the lock with its own counted reason, so a carrier that
+  walks out of the filter is searched for again and not followed blind.
+- **With an acquisition range, the earliest preamble in the search window
+  is taken.** The wide path could lock on a later one and skip the frames
+  between (at FFT 16384, five of six runs decoded nothing).
 - **`CarrierRx::coarseOffsetHz()` and `frontEndRetuned()`** let a front end
   that retunes to the carrier take over the receiver's offset correction at
   a stated sample without losing a codeword. `cfoHz()` reports the signal's
-  whole offset, including what the front end has taken over.
+  whole offset, including what the front end has taken over. The handover
+  takes the fraction of a sample at which the converter's step falls: a
+  step put on a whole sample is a 105 degree phase error at 4,669 Hz and a
+  16 kHz rate and cost the frame it landed in. With the exact instant, 80
+  of 80 handovers lose nothing, up to 1024-QAM 8/9. A receiver drift
+  retune and a front-end retune reported after it now add up; the drift
+  retune used to be dropped, which lost the lock under 5 Hz/s.
 
 ### Modulation and mapping
 

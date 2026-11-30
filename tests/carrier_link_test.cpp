@@ -42,6 +42,8 @@
  *      an offset ramp after lock, zero offset against range 0, noise only.
  */
 #include "carrier_link.hpp"
+#include "channelizer.hpp"
+#include "soundcard_modem.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1373,12 +1375,13 @@ struct WideTrial {
     int    loss = 0;            // last lock loss
     size_t pls_failed = 0;
     size_t drift_retunes = 0;
+    size_t drift_limit = 0;     // locks lost at the drift limit
 };
 
 // One trial: `frames` frames of the SSB carrier, fractional delay, carrier
 // offset off_hz plus a drift of drift_hz_s Hz per second, noise at Es/N0.
 WideTrial wideTrial(const CarrierLinkConfig& cfg, double off_hz, double delay, double esn0_db,
-                    uint32_t seed, size_t frames, double drift_hz_s = 0.0) {
+                    uint32_t seed, size_t frames, double drift_hz_s = 0.0, bool fe_reports = false) {
     CarrierTx tx(cfg);
     Packets pk(0x71DE0000u + seed);
     const Sig s = transmit(tx, pk, frames);
@@ -1399,10 +1402,18 @@ WideTrial wideTrial(const CarrierLinkConfig& cfg, double off_hz, double delay, d
     CarrierRx rx(cfg);
     WideTrial r;
     const size_t chunk = 800;   // 0.1 s
+    double fe_sign = 1.0;
     for (size_t i = 0; i < x.size(); i += chunk) {
         rx.process(x.data() + i, std::min(chunk, x.size() - i));
         if (r.lock_s < 0.0 && rx.state() == CarrierRxState::Locked)
             r.lock_s = static_cast<double>(i + std::min(chunk, x.size() - i)) / fs;
+        // A front end that reports a retune at the end of every block: a
+        // net-zero pair of 1 mHz steps, so the signal is not changed, only the
+        // receiver's record of where its correction changed.
+        if (fe_reports && rx.state() == CarrierRxState::Locked) {
+            rx.frontEndRetuned(1e-3 * fe_sign, rx.stats().samples_in);
+            fe_sign = -fe_sign;
+        }
     }
     r.wide_hz = rx.wideCfoHz();
     const RxOut o = finish(rx, pk.sent);
@@ -1418,6 +1429,7 @@ WideTrial wideTrial(const CarrierLinkConfig& cfg, double off_hz, double delay, d
     r.loss = static_cast<int>(o.loss);
     r.pls_failed = o.st.pls_failed;
     r.drift_retunes = o.st.drift_retunes;
+    r.drift_limit = o.st.drift_limit;
     for (size_t i = 0; i < o.frames.size(); ++i)
         if (o.frames[i].link.codewords_ok < o.frames[i].link.codewords || o.frames[i].link.codewords == 0) {
             r.first_fail_s = (static_cast<double>(i) + 1.0) * r.frame_s;
@@ -1637,11 +1649,87 @@ void testWideDrift() {
     for (const Ramp& r : ramps) {
         const WideTrial t = wideTrial(ssbConfig(r.range_hz), r.start_hz, 0.3, esn0, seed++, 90, r.rate);
         char msg[300];
-        std::snprintf(msg, sizeof msg, "%s over %.0f s: %zu/%zu codewords ok, %zu acquisitions, %zu lost, %zu corrupt, %zu drift retunes, cfo error at end %.2f Hz, first failed frame at %.1f s",
-                      r.name, 90.0 * t.frame_s, t.cw_ok, t.cw, t.acq, t.lost, t.corrupt, t.drift_retunes, t.cfo_err_hz, t.first_fail_s);
+        std::snprintf(msg, sizeof msg, "%s over %.0f s: %zu/%zu codewords ok, %zu acquisitions, %zu lost, %zu corrupt, %zu drift retunes, correction at end %.1f Hz, cfo error at end %.2f Hz, first failed frame at %.1f s",
+                      r.name, 90.0 * t.frame_s, t.cw_ok, t.cw, t.acq, t.lost, t.corrupt, t.drift_retunes, t.wide_hz, t.cfo_err_hz, t.first_fail_s);
         std::printf("  %s\n", msg);
         check(t.ok_stream && t.acq == 1 && t.lost == 0 && t.cw_ok == t.cw && t.cw > 0 &&
               t.cfo_err_hz < r.rate * t.frame_s + 3.0, msg);   // the correction lags by up to one preamble interval
+    }
+}
+
+// A-06: the receiver's own correction follows drift without limit unless it is
+// bounded. Past the limit (the acquisition range plus a spacing, or 16 spacings without one)
+// the lock is dropped as DriftLimit and counted; the ramps of 14d, which reach
+// 372.5 Hz of correction at range 0 (11.9 spacings) and 222.9 Hz with the range
+// (312.5 Hz), stay under it. 6 Hz/s is about the fastest the retune can follow
+// (0.15 subcarrier, 4.7 Hz, per 0.68 s preamble interval is 6.9 Hz/s).
+void testDriftLimit() {
+    std::printf("=== 14n: drift past the limit drops the lock ===\n");
+    const double esn0 = kLoss1.qpsk_half + 3.0;
+    struct Case { const char* name; double range_hz; double limit_hz; };
+    const Case cases[] = {
+        {"range 0", 0.0, kCarrierDriftLimitSubcarriers * kSsbSpacingHz},
+        {"range 312.5 Hz", kSsbRangeHz, kSsbRangeHz + kSsbSpacingHz},
+    };
+    uint32_t seed = 1700;
+    for (const Case& c : cases) {
+        const CarrierLinkConfig cfg = ssbConfig(c.range_hz);
+        {
+            CarrierRx rx(cfg);
+            check(std::fabs(rx.driftLimitHz() - c.limit_hz) < 1e-9, std::string(c.name) + ": driftLimitHz() is " + std::to_string(c.limit_hz) + " Hz");
+        }
+        const WideTrial t = wideTrial(cfg, 5.0, 0.3, esn0, seed++, 200, 5.0);
+        // The time the lock ended: the frames cut while locked, each frame_s.
+        char msg[300];
+        std::snprintf(msg, sizeof msg,
+                      "%s, 5 Hz/s over 200 frames (limit %.1f Hz): %zu acquisitions, %zu lost, %zu at the drift limit, last loss %d, %zu frames locked (%.0f s), %zu corrupt",
+                      c.name, c.limit_hz, t.acq, t.lost, t.drift_limit, t.loss, t.frames, static_cast<double>(t.frames) * t.frame_s, t.corrupt);
+        std::printf("  %s\n", msg);
+        if (c.range_hz == 0.0) {
+            // The limit is reached once (what locks afterwards on the far offset
+            // is not a lock on the carrier and ends as SamplesLost, no data).
+            check(t.drift_limit == 1 && t.corrupt == 0, msg);
+            // The ramp from 5 Hz at 5 Hz/s reaches the limit after (limit - 5) / 5 s,
+            // a frame with its share of the periodic preamble being this many
+            // samples on air; the lock must have lasted until near then.
+            const double per_frame = static_cast<double>(carrierFrameSamples(cfg)) +
+                                     static_cast<double>(carrierPreambleSamples(cfg)) / static_cast<double>(cfg.preamble_every_frames);
+            const double reach_frames = (c.limit_hz - 5.0) / 5.0 * 8000.0 / per_frame;
+            check(static_cast<double>(t.frames) > 0.8 * reach_frames && static_cast<double>(t.frames) < 1.2 * reach_frames,
+                  std::string(c.name) + ": the lock lasted until the correction neared the limit");
+        } else {
+            // With a range the receiver may lock again at the edge of it and be
+            // dropped again at the next step: each drop is counted.
+            check(t.drift_limit >= 1 && t.corrupt == 0, msg);
+        }
+    }
+}
+
+// A front end that reports a retune after every block, under a ramp the receiver
+// has to follow by itself (range 0, no handover by an engine). Before the
+// receiver composed a drift retune with later front-end retunes, every drift
+// retune at a periodic preamble that had a front-end retune buffered after it
+// was dropped and still counted: measured on this plan, 5 Hz/s, 25 frames, 30 dB:
+// 5/25 codewords ok, 11 acquisitions, 10 locks lost, the coarse offset stuck at
+// 0.00 Hz while drift_retunes climbed to 12.
+void testDriftWithFrontEnd() {
+    std::printf("=== 14i: a ramp with a front end that reports retunes ===\n");
+    const double esn0 = kLoss1.qpsk_half + 3.0;
+    for (double range : {0.0, kSsbRangeHz}) {
+        const CarrierLinkConfig cfg = ssbConfig(range);
+        const WideTrial plain = wideTrial(cfg, 5.0, 0.3, esn0, 1500, 25, 5.0, false);
+        const WideTrial fe    = wideTrial(cfg, 5.0, 0.3, esn0, 1500, 25, 5.0, true);
+        char msg[300];
+        std::snprintf(msg, sizeof msg,
+                      "range %.0f Hz, 5 Hz/s, front end reports a retune after every block: %zu/%zu codewords ok, %zu acquisitions, %zu lost, %zu drift retunes (%zu without the reports), coarse offset %.1f Hz",
+                      range, fe.cw_ok, fe.cw, fe.acq, fe.lost, fe.drift_retunes, plain.drift_retunes, fe.wide_hz);
+        std::printf("  %s\n", msg);
+        check(fe.ok_stream && fe.acq == 1 && fe.lost == 0 && fe.cw > 0 && fe.cw_ok == fe.cw, msg);
+        // The retunes counted are the ones that took effect: the correction
+        // follows the ramp (5 Hz/s over 17 s is 85 Hz) as it does without the reports.
+        check(std::fabs(fe.wide_hz - plain.wide_hz) < 3.0 && fe.drift_retunes > 0,
+              "the correction follows the ramp as it does without the reports (" + std::to_string(fe.wide_hz) +
+              " against " + std::to_string(plain.wide_hz) + " Hz)");
     }
 }
 
@@ -1723,6 +1811,359 @@ void testFrontEndRetuned() {
         threw = false;
         try { rx.frontEndRetuned(10.0, 0); } catch (const std::invalid_argument&) { threw = true; }
         check(threw, "frontEndRetuned refuses a first sample older than the input the receiver still holds");
+    }
+}
+
+// A front-end report older than the input the receiver still holds is
+// refused; one inside the documented window (every unconsumed sample and the
+// at least 64 samples or twice the cyclic prefix before them) is accepted.
+void testRetuneWindow() {
+    std::printf("=== 14k: how far back frontEndRetuned reaches ===\n");
+    const CarrierLinkConfig cfg = ssbConfig(0.0);
+    CarrierTx tx(cfg);
+    Packets pk(0x71DE0C00u);
+    const Sig s = transmit(tx, pk, 40);
+    ComplexBuf x = fracDelay(s.x, 0.3);
+    rotateCarrier(x, 5.0, 8000.0);
+    addNoise(x, sigma2For(cfg, kLoss1.qpsk_half + 10.0), 0x5EED0C00u);
+    CarrierRx rx(cfg);
+    const size_t feed = x.size() * 25 / 40;
+    for (size_t i = 0; i < feed; i += 800) rx.process(x.data() + i, std::min<size_t>(800, feed - i));
+    check(rx.state() == CarrierRxState::Locked && rx.stats().frames >= 15, "locked after 25 of 40 frames");
+    const size_t keep = std::max<size_t>(64, 2 * cfg.ofdm.cpLength());
+    // No afc, no pending drop: the receiver holds samples_in - buffered() - keep and up.
+    const uint64_t oldest = rx.stats().samples_in - rx.buffered() - keep;
+    const float cfo0 = rx.cfoHz();
+    bool threw = false;
+    try { rx.frontEndRetuned(1e-3, oldest - 1); } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "one sample older than the window: refused");
+    check(rx.cfoHz() == cfo0, "the refused call changed nothing");
+    threw = false;
+    try { rx.frontEndRetuned(1e-3, oldest); } catch (const std::invalid_argument&) { threw = true; }
+    check(!threw, "the oldest sample of the window: accepted");
+    threw = false;
+    try { rx.frontEndRetuned(-1e-3, rx.stats().samples_in - rx.buffered()); } catch (const std::invalid_argument&) { threw = true; }
+    check(!threw, "the first unconsumed sample: accepted");
+    threw = false;
+    try { rx.frontEndRetuned(0.0, rx.stats().samples_in); } catch (const std::invalid_argument&) { threw = true; }
+    check(!threw, "the newest sample: accepted");
+    const RxOut o = finish(rx, pk.sent);
+    check(o.st.codewords_ok == o.st.codewords && o.st.acquisitions == 1 && o.st.locks_lost == 0 && o.d.corrupt == 0,
+          "the stream still decodes in full after the accepted reports");
+}
+
+// A-08: a front-end retune while locked at range 0 (no ramp yet) rotates the
+// input only from the reported sample on. Dropping the lock undoes the ramp:
+// the history before that sample, never rotated, must be left alone, and the
+// receiver must lock again on the rest of the stream. The history itself
+// cannot be read from outside, and the receiver's search starts at the read
+// position, so with the first ramp piece started at the retune sample instead
+// of the buffer's first sample this test passes as well: it guards the path
+// (retune, drop, search, lock), not the phase of those few history samples.
+void testUndoLeavesHistory() {
+    std::printf("=== 14l: dropping the lock after a front-end retune ===\n");
+    const CarrierLinkConfig cfg = ssbConfig(0.0);
+    CarrierTx tx(cfg);
+    Packets pk(0x71DE0D00u);
+    const Sig s = transmit(tx, pk, 40);
+    ComplexBuf x = fracDelay(s.x, 0.3);
+    const double fs = 8000.0;
+    rotateCarrier(x, 5.0, fs);
+    addNoise(x, sigma2For(cfg, kLoss1.qpsk_half + 10.0), 0x5EED0D00u);
+    CarrierRx rx(cfg);
+    const size_t feed = x.size() * 20 / 40;
+    for (size_t i = 0; i < feed; i += 800) rx.process(x.data() + i, std::min<size_t>(800, feed - i));
+    check(rx.state() == CarrierRxState::Locked, "locked");
+    // The front end takes the 5 Hz off from the next sample on.
+    const uint64_t at = rx.stats().samples_in;
+    for (size_t n = static_cast<size_t>(at); n < x.size(); ++n) {
+        const double a = std::fmod(-2.0 * kPi * 5.0 * static_cast<double>(n - at) / fs, 2.0 * kPi);
+        x[n] *= ComplexSample(static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
+    }
+    const double coarse_before = rx.coarseOffsetHz();   // a drift retune may already hold part of the 5 Hz
+    rx.frontEndRetuned(5.0, at);
+    check(std::fabs(rx.coarseOffsetHz() - (coarse_before - 5.0)) < 1e-9, "the receiver's correction dropped by the reported shift");
+    rx.dropLock();
+    check(rx.state() == CarrierRxState::Searching && rx.coarseOffsetHz() == 0.0 && rx.lastLockLoss() == CarrierLockLoss::Requested,
+          "dropLock undoes the ramp: searching, correction 0");
+    for (size_t i = feed; i < x.size(); i += 800) rx.process(x.data() + i, std::min<size_t>(800, x.size() - i));
+    const RxOut o = finish(rx, pk.sent);
+    size_t tail_ok = 0, tail_n = 0;
+    for (size_t i = o.frames.size() > 12 ? o.frames.size() - 12 : 0; i < o.frames.size(); ++i) {
+        ++tail_n;
+        if (o.frames[i].link.codewords > 0 && o.frames[i].link.codewords_ok == o.frames[i].link.codewords) ++tail_ok;
+    }
+    char msg[200];
+    std::snprintf(msg, sizeof msg, "locked again on the rest: %zu acquisitions, %zu lost, last %zu frames %zu ok, %zu corrupt",
+                  (size_t)o.st.acquisitions, (size_t)o.st.locks_lost, tail_n, tail_ok, o.d.corrupt);
+    std::printf("  %s\n", msg);
+    check(o.st.acquisitions == 2 && o.st.locks_lost == 1 && o.state == CarrierRxState::Locked && tail_n > 0 &&
+          tail_ok == tail_n && o.d.corrupt == 0, msg);
+}
+
+// A-05: two preambles in one acquisition window and a carrier offset inside the
+// acquisition range. The earliest-preamble rule moved the narrow path to the
+// first preamble; the wide path kept the later plateau and locked on the later
+// preamble, so the frames between were never decoded. FFT 16384 at 96 kHz (a
+// window of three preambles holds two, 77,824 samples each, 170k apart), range
+// 10 subcarriers (58.6 Hz), the carrier 1.5 subcarriers off in each direction,
+// three noise seeds, six frames, 30 dB.
+void testWideEarliestPreamble() {
+    std::printf("=== 14m: the wide path takes the earliest of two preambles ===\n");
+    OFDMParams o; o.fft_size = 16384; o.sample_rate = 96000;
+    const uint8_t floor_mode = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    CarrierLinkConfig cfg = makeCarrierLinkConfig(o, floor_mode, 0.100, 1.0);
+    const double spacing = 96000.0 / 16384.0;
+    cfg.cfo_acquisition_range_hz = 10.0 * spacing;
+    const std::string why = validateCarrierLinkConfig(cfg);
+    if (!why.empty()) { std::printf("14m config refused: %s\n", why.c_str()); check(false, "14m config validates"); return; }
+    size_t runs = 0, full = 0;
+    for (const uint32_t seed : {0xB16Cu, 11u, 3u}) {
+        for (const double sign : {1.0, -1.0}) {
+            CarrierTx tx(cfg);
+            Packets pk(0xB16D0000u + seed);
+            Sig s = transmit(tx, pk, 6);
+            rotateCarrier(s.x, sign * 1.5 * spacing, 96000.0);
+            addNoise(s.x, sigma2For(cfg, 30.0), seed);
+            s.x.insert(s.x.end(), 3 * carrierPreambleSamples(cfg), ComplexSample(0.f, 0.f));
+            CarrierRx rx(cfg);
+            feedChunks(rx, s.x, 4800);
+            const RxOut r = finish(rx, pk.sent);
+            size_t ok_frames = 0;
+            for (const auto& f : r.frames) if (f.link.codewords_ok > 0) ++ok_frames;
+            ++runs;
+            const bool good = ok_frames == 6 && r.st.acquisitions == 1 && r.d.corrupt == 0 && r.d.in_order;
+            if (good) ++full;
+            std::printf("  seed %u, offset %+.1f Hz: %zu of 6 frames decoded, %llu acquisitions, %zu corrupt%s\n", seed,
+                        sign * 1.5 * spacing, ok_frames, (unsigned long long)r.st.acquisitions, r.d.corrupt, good ? "" : "   <--");
+        }
+    }
+    check(full == runs, "every frame decodes from the first preamble in all " + std::to_string(runs) + " runs (" +
+                        std::to_string(full) + " did)");
+}
+
+// The handover as the engine makes it, through a real RxChannelizer: the
+// receiver locks on a carrier far off center seen through the wide filter, the
+// converter's oscillator then takes the offset over (retune), the receiver is
+// told when the oscillator stepped (frontEndRetuned), and the filter narrows
+// once the oscillator step has left the converter (setWide(false)).
+// The signal is a 77-carrier plan at 31.25 Hz spacing carried at 48 kHz (sample
+// hold on route 0, a windowed-sinc interpolator on the real routes, then the
+// offset). Routes: 0 complex baseband with white noise added at
+// the device rate, 1 a real stream at a 13.2 kHz IF shifted exactly (no noise),
+// 2 the same through the loopback channel (analytic shift, wideband noise).
+//
+// Measured with the step reported on the converter's whole output sample (at
+// minus half the filter span, as the engine did): the one symbol that holds
+// the step has its EVM at -10 to -28 dB against -31 to -45 dB for the others,
+// and the frame it is in fails at 1024-QAM 8/9 (not at 64-QAM 2/3), whatever
+// the noise (also with none). The step is at an instant between two samples:
+// the carrier's phase after it depends on that instant, and one whole sample is
+// 105 degrees at 4668.8 Hz and a 16 kHz rate. Reporting the instant as
+// k / (device samples per OFDM sample) + the converter's delay, with its
+// fraction, gave -31.0 dB for that symbol and a sharp optimum: a quarter of a
+// sample either side costs 5 to 9 dB, a whole sample 20.
+struct HandoverRun {
+    size_t frames = 0, bad_frames = 0, cw = 0, cw_ok = 0, acq = 0, lost = 0;
+    bool   handed = false;
+    double coarse_after = 1e9;
+};
+
+HandoverRun handoverRun(size_t fft, uint32_t rate, double range_hz, double off_hz, double esn0_db, uint32_t seed,
+                        size_t nframes, Modulation mod, FECRate fec, int route, size_t chunk, bool exact_instant) {
+    constexpr double kIfHz = 13200.0;
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    const uint8_t m = static_cast<uint8_t>(findMode(mod, fec, 1));
+    OFDMParams op = ssbOfdm();
+    op.fft_size = static_cast<decltype(op.fft_size)>(fft);
+    op.sample_rate = rate;
+    CarrierLinkConfig cfg = makeCfg(op, q, m);
+    cfg.cfo_acquisition_range_hz = range_hz;
+    {
+        const std::string why = validateCarrierLinkConfig(cfg);
+        if (!why.empty()) { std::printf("handover config refused: %s\n", why.c_str()); std::exit(2); }
+    }
+    ChannelFilterRequest rq;
+    rq.device_rate_hz = 48000;
+    rq.ofdm_rate_hz = rate;
+    rq.center_hz = route ? kIfHz : 0.0;
+    rq.complex_input = route == 0;
+    rq.pass_edge_hz = channelPassEdgeHz(cfg.ofdm);
+    rq.acquisition_range_hz = range_hz;
+    rq.cp_samples = cfg.ofdm.cpLength();
+    RxChannelizerConfig rc;
+    rc.filters = planChannelFilters(rq);
+    if (!rc.filters.ok) { std::printf("handover plan refused: %s\n", rc.filters.refusal.c_str()); std::exit(2); }
+    rc.center_hz = route ? kIfHz : 0.0;
+    rc.complex_input = route == 0;
+    rc.symbol_samples = cfg.ofdm.symbolLength();
+    rc.start_wide = true;
+    RxChannelizer chan(rc);
+
+    CarrierTx tx(cfg);
+    Packets pk(0x71DE0B00u + seed);
+    const Sig s = transmit(tx, pk, nframes);
+    const ComplexBuf x = fracDelay(s.x, 0.35);
+    const size_t up = 48000u / rate;
+    ComplexBuf dev(x.size() * up);
+    std::vector<float> real_dev;
+    if (route == 0) {
+        for (size_t n = 0; n < dev.size(); ++n) {
+            const double a = std::fmod(2.0 * kPi * off_hz * static_cast<double>(n) / 48000.0, 2.0 * kPi);
+            dev[n] = x[n / up] * ComplexSample(static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
+        }
+    } else {
+        const double shift = route == 1 ? off_hz : 0.0;
+        real_dev.resize(dev.size());
+        // A sample hold leaves images of the signal 16 kHz (or 8 kHz) either
+        // side, 7.7 dB down; mixed to the IF at 8.5 kHz one of them lands inside
+        // the receiver's wide filter. A windowed-sinc interpolator removes them.
+        {
+            constexpr int kHalf = 24;   // input samples each side of the centre tap
+            const int taps = 2 * kHalf * static_cast<int>(up) + 1;
+            std::vector<double> h(static_cast<size_t>(taps));
+            for (int j = 0; j < taps; ++j) {
+                const double t = static_cast<double>(j - kHalf * static_cast<int>(up)) / static_cast<double>(up);
+                const double sinc = t == 0.0 ? 1.0 : std::sin(kPi * t) / (kPi * t);
+                const double w = 0.5 + 0.5 * std::cos(kPi * t / static_cast<double>(kHalf));
+                h[static_cast<size_t>(j)] = sinc * w;
+            }
+            for (size_t n = 0; n < dev.size(); ++n) {
+                ComplexSample acc(0.0f, 0.0f);
+                // n = k * up + p; tap index = kHalf * up + p - m * up for input k + m
+                const size_t k = n / up, p = n % up;
+                for (int mm = -kHalf; mm <= kHalf; ++mm) {
+                    const long kk = static_cast<long>(k) + mm;
+                    if (kk < 0 || kk >= static_cast<long>(x.size())) continue;
+                    const long j = static_cast<long>(kHalf) * static_cast<long>(up) + static_cast<long>(p) - static_cast<long>(mm) * static_cast<long>(up);
+                    if (j < 0 || j >= taps) continue;
+                    acc += x[static_cast<size_t>(kk)] * static_cast<float>(h[static_cast<size_t>(j)]);
+                }
+                dev[n] = acc;
+            }
+        }
+        const double amp = 0.5 / std::sqrt(std::max(meanPower(x), 1e-12));
+        for (size_t n = 0; n < dev.size(); ++n) {
+            const double a = std::fmod(2.0 * kPi * (kIfHz + shift) * static_cast<double>(n) / 48000.0, 2.0 * kPi);
+            const ComplexSample u = dev[n];
+            real_dev[n] = static_cast<float>(amp * (u.real() * std::cos(a) - u.imag() * std::sin(a)));
+        }
+        if (route == 2) {
+            LoopbackChannelConfig lc;
+            lc.sample_rate_hz = 48000.0;
+            lc.freq_shift_hz = off_hz;
+            lc.snr_db = esn0_db;
+            LoopbackChannel ch(lc);
+            std::vector<float> shifted;
+            ch.process(real_dev.data(), real_dev.size(), shifted);
+            real_dev = shifted;
+        }
+    }
+    CarrierRx rx(cfg);
+    std::mt19937 rng(0x5EED0B00u + seed);
+    // Noise at the device rate: the same density in the signal's band as sigma2For gives at the OFDM rate.
+    std::normal_distribution<double> nd(0.0, std::sqrt(sigma2For(cfg, esn0_db) * static_cast<double>(up) / 2.0));
+    HandoverRun r;
+    bool narrow_due = false;
+    uint64_t settled_at = 0;
+    ComplexBuf out, noisy;
+    const size_t total_dev = route == 0 ? dev.size() : real_dev.size();
+    for (size_t i = 0; i < total_dev; i += chunk) {
+        const size_t cnt = std::min(chunk, total_dev - i);
+        if (route == 0) {
+            noisy.assign(dev.begin() + static_cast<ptrdiff_t>(i), dev.begin() + static_cast<ptrdiff_t>(i + cnt));
+            for (auto& v : noisy) v += ComplexSample(static_cast<float>(nd(rng)), static_cast<float>(nd(rng)));
+            chan.process(noisy.data(), noisy.size(), out);
+        } else {
+            chan.process(real_dev.data() + i, cnt, out);
+        }
+        rx.process(out.data(), out.size());
+        if (rx.state() == CarrierRxState::Locked) chan.lockAgc(true);
+        if (!r.handed && rx.state() == CarrierRxState::Locked && rx.stats().samples_in == chan.outputSamples()) {
+            const double delta = rx.coarseOffsetHz();
+            const uint64_t in = rx.stats().samples_in;
+            const uint64_t k_sw = chan.inputSamples();   // the oscillator moves from this device sample on
+            const uint64_t at = chan.retune((route ? kIfHz : 0.0) + delta);
+            if (exact_instant) {
+                const double t0 = static_cast<double>(k_sw) * static_cast<double>(rate) / 48000.0 + chan.totalDelaySamples();
+                const double first = std::ceil(t0);
+                rx.frontEndRetuned(delta, static_cast<uint64_t>(first), first - t0);
+            } else {
+                const uint64_t half = static_cast<uint64_t>(std::llround(0.5 * rc.filters.rx_span));
+                rx.frontEndRetuned(delta, (at >= in + half) ? at - half : in);
+            }
+            settled_at = at;
+            narrow_due = true;
+            r.handed = true;
+        } else if (narrow_due && chan.outputSamples() >= settled_at) {
+            narrow_due = false;
+            chan.setWide(false);
+        }
+    }
+    const RxOut o = finish(rx, pk.sent);
+    r.frames = o.st.frames; r.cw = o.st.codewords; r.cw_ok = o.st.codewords_ok;
+    r.acq = o.st.acquisitions; r.lost = o.st.locks_lost;
+    r.coarse_after = rx.coarseOffsetHz();
+    for (const CarrierRxFrame& f : o.frames)
+        if (f.link.codewords == 0 || f.link.codewords_ok != f.link.codewords) ++r.bad_frames;
+    return r;
+}
+
+// The handover with the step reported at its instant: no failed codeword, one
+// acquisition, no lock lost, the oscillator's offset out of the receiver's
+// correction. At 64-QAM 2/3 at the 1 % point plus 10 dB on both plans, and at
+// 1024-QAM 8/9 at 45 dB (the engine's measurement: that frame was lost), each
+// with the receiver's frame boundary at several places against the step (the
+// input in chunks of 160 to 1600 OFDM samples), both signs, three routes.
+void testHandover() {
+    std::printf("=== 14j: the handover through a real converter ===\n");
+    struct Plan { const char* name; size_t fft; uint32_t rate; double range; };
+    const Plan plans[] = {
+        {"FFT 256 at 8 kHz, range 312.5 Hz", 256, 8000, kSsbRangeHz},
+        {"FFT 512 at 16 kHz, range 5187.5 Hz", 512, 16000, 5187.5},
+    };
+    struct Case { const char* name; Modulation mod; FECRate fec; double esn0; };
+    const Case cases[] = {
+        {"64-QAM 2/3 at the 1 % point + 10 dB", Modulation::QAM64, FECRate::Rate_2_3, kLoss1.qam64_23 + 10.0},
+        {"1024-QAM 8/9 at 45 dB", Modulation::QAM1024, FECRate::Rate_8_9, 45.0},
+    };
+    size_t runs = 0, bad_runs = 0;
+    for (const Plan& pl : plans) {
+        for (const Case& cs : cases) {
+            for (int route : {0, 1, 2}) {
+                if (route == 2 && cs.mod != Modulation::QAM1024) continue;   // the analytic shift's noise is wideband
+                for (size_t chunk : {480u, 1000u, 2048u, 4800u}) {
+                    for (double sign : {1.0, -1.0}) {
+                        const double off = sign * 0.9 * pl.range;
+                        const HandoverRun r = handoverRun(pl.fft, pl.rate, pl.range, off, cs.esn0, 11 + static_cast<uint32_t>(chunk),
+                                                          24, cs.mod, cs.fec, route, chunk, true);
+                        ++runs;
+                        const bool ok = r.handed && r.acq == 1 && r.lost == 0 && r.bad_frames == 0 &&
+                                        std::fabs(r.coarse_after) < 3.0;
+                        if (!ok) {
+                            ++bad_runs;
+                            std::printf("    [FAIL] %s, %s, route %d, chunk %zu, offset %+.1f Hz: handed %d, %zu bad of %zu frames, %zu acq, %zu lost, coarse after %.2f Hz\n",
+                                        pl.name, cs.name, route, chunk, off, r.handed ? 1 : 0, r.bad_frames, r.frames, r.acq, r.lost, r.coarse_after);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("  %zu runs (2 plans, 2 modes, routes, 4 input chunk sizes, both signs), %zu failed\n", runs, bad_runs);
+    check(bad_runs == 0, "handover at 0.9 x range with the step reported at its instant: no failed frame in any of " +
+                         std::to_string(runs) + " runs");
+    // For the record: the same run with the step reported on a whole sample.
+    {
+        const Plan& pl = plans[1];
+        size_t failed = 0, total = 0;
+        for (size_t chunk : {1000u, 2048u}) {
+            const HandoverRun r = handoverRun(pl.fft, pl.rate, pl.range, 0.9 * pl.range, 45.0, 3, 24, Modulation::QAM1024,
+                                              FECRate::Rate_8_9, 0, chunk, false);
+            ++total;
+            if (r.bad_frames > 0) ++failed;
+        }
+        std::printf("  for the record, 1024-QAM 8/9 with the step on a whole sample: %zu of %zu runs lose a frame\n", failed, total);
     }
 }
 
@@ -2012,6 +2453,12 @@ void testWide() {
     testWideOutside();
     testWideDrift();
     testFrontEndRetuned();
+    testDriftWithFrontEnd();
+    testRetuneWindow();
+    testUndoLeavesHistory();
+    testWideEarliestPreamble();
+    testDriftLimit();
+    testHandover();
     testWideZeroOffsetSame();
     testWideNoise();
 }
@@ -2026,6 +2473,8 @@ int main(int argc, char** argv) {
             return probe(std::atoi(argv[2]), std::atof(argv[3]), argc > 4 ? static_cast<uint32_t>(std::atoi(argv[4])) : 1u,
                          argc > 5 ? std::atof(argv[5]) : 0.0);
         if (argc == 2 && std::string(argv[1]) == "--wide") { testWide(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--retune") { testRetuneWindow(); testUndoLeavesHistory(); testWideEarliestPreamble(); testDriftLimit(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--handover") { testHandover(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 3 && std::string(argv[1]) == "--widemeasure") { measureWide(std::atoi(argv[2])); return 0; }
         if (argc == 2 && std::string(argv[1]) == "--big") { testBigConfigs(); return g_failures == 0 ? 0 : 1; }
         if (argc != 1) { std::fprintf(stderr, "usage: carrier_link_test [--losspoints|--big|--wide]\n"); return 2; }

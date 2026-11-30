@@ -5,6 +5,7 @@
  *        modulator, a demodulator and an allocation that agree with it.
  */
 #include "band_plan.hpp"
+#include "channelizer.hpp"
 #include "ofdm.hpp"
 #include "types.hpp"
 
@@ -452,14 +453,83 @@ int main() {
             // I/Q carriers get the same widening.
             CarrierPlan q1 = derivePlan(48000, makeSpec(-9000, -3000, 93.75, 0.001,
                                                         CarrierRoute::IQPair));
-            // 10000 Hz apart: the receive filters need 9656.25 Hz at this numerology.
+            // 10000 Hz apart. Old rule: accepted (it asked for 9656.25 Hz between the bands, with a
+            // filter centered on the middle of the occupied band that nothing builds). The built
+            // filter is centered on 0 and passes out to the carrier's own outermost subcarrier
+            // plus one spacing, so on one pair these are refused at any gap; on two pairs they
+            // do not interact.
             CarrierPlan q2 = derivePlan(48000, makeSpec(7000, 13000, 93.75, 0.001,
                                                         CarrierRoute::IQPair));
-            check(q1.ok && q2.ok && validateCarriers({q1, q2}).empty(), "I/Q pair passes");
+            check(q1.ok && q2.ok && validateCarriers({q1, q2}).empty(),
+                  "I/Q pair with no pair information passes (not judged for filter separation)");
+            check(validateCarriers({q1, q2}, {0, 1}).empty(),
+                  "I/Q carriers on two pairs pass");
+            const std::string same = validateCarriers({q1, q2}, {0, 0});
+            std::printf("  validate I/Q carriers on one pair: %s\n", same.c_str());
+            check(same.find("share one I/Q pair") != std::string::npos &&
+                      same.find("I/Q pair of its own") != std::string::npos &&
+                      same.find("at least") == std::string::npos,
+                  "I/Q carriers on one pair are refused, with no gap named");
             q1.cfo_acquisition_range_hz = 5500.0;
             q2.cfo_acquisition_range_hz = 5500.0;
             check(validateCarriers({q1, q2}).find("acquisition range") != std::string::npos,
                   "I/Q pair refused with ranges");
+            check(validateCarriers({q1, q2}, {0, 1}).empty(),
+                  "ranges that overlap in frequency do not matter on two pairs");
+        }
+        {
+            // The reviewer's case, 48 kHz, spacing 187.5 Hz, 6000 Hz bands, mirrored about 0
+            // (inner edges 2000 and 6000 Hz). Old rule: accepted at every inner edge tried;
+            // the request the engine builds (center 0, passband to the outermost subcarrier,
+            // nearest foreign edge from 0) is refused. Now validation asks the planner the
+            // same thing and refuses.
+            for (double inner : {2000.0, 6000.0}) {
+                const CarrierPlan up = derivePlan(48000, makeSpec(inner, inner + 6000, 187.5, 0.00267,
+                                                                  CarrierRoute::IQPair));
+                const CarrierPlan dn = derivePlan(48000, makeSpec(-inner - 6000, -inner, 187.5, 0.00267,
+                                                                  CarrierRoute::IQPair));
+                check(up.ok && dn.ok, "mirrored I/Q plans derive");
+                int refused_by_planner = 0;
+                for (int d = 0; d < 2; ++d) {
+                    const CarrierPlan& rx = d == 0 ? up : dn;
+                    const CarrierPlan& other = d == 0 ? dn : up;
+                    ChannelFilterRequest q;
+                    q.device_rate_hz = 48000;
+                    q.ofdm_rate_hz = rx.ofdm.sample_rate;
+                    q.center_hz = 0.0;
+                    q.complex_input = true;
+                    q.pass_edge_hz = channelPassEdgeHz(rx.ofdm);
+                    const NearestForeign nf = nearestForeignEdgeHz(
+                        0.0, {{other.occupied_low_hz, other.occupied_high_hz, StopEdgeSource::Neighbor}});
+                    q.foreign_edge_hz = nf.edge_hz;
+                    q.foreign_source = nf.source;
+                    q.cp_samples = rx.ofdm.cpLength();
+                    if (!planChannelFilters(q).ok) ++refused_by_planner;
+                }
+                const std::string v = validateCarriers({up, dn}, {0, 0});
+                std::printf("  mirrored I/Q pair, inner edge %.0f Hz: planner refuses %d of 2, "
+                            "validation: %s\n", inner, refused_by_planner, v.c_str());
+                check(refused_by_planner == 2, "the planner refuses the mirrored pair in both directions");
+                check(!v.empty() && v.find("share one I/Q pair") != std::string::npos,
+                      "validation refuses what the planner refuses (mirrored I/Q pair)");
+                check(validateCarriers({up, dn}, {0, 1}).empty(), "the same bands on two pairs pass");
+                // Same side, one behind the other.
+                const CarrierPlan far = derivePlan(48000, makeSpec(inner + 7000, inner + 13000, 187.5,
+                                                                   0.00267, CarrierRoute::IQPair));
+                if (far.ok) {
+                    check(!validateCarriers({up, far}, {2, 2}).empty(),
+                          "validation refuses two I/Q carriers on one side of one pair");
+                    check(validateCarriers({up, far}, {2, 3}).empty(),
+                          "two I/Q carriers on one side of two pairs pass");
+                }
+            }
+            // A third carrier on its own pair does not change the verdict for the two on one pair.
+            const CarrierPlan x = derivePlan(48000, makeSpec(2000, 8000, 187.5, 0.00267, CarrierRoute::IQPair));
+            const CarrierPlan y = derivePlan(48000, makeSpec(-8000, -2000, 187.5, 0.00267, CarrierRoute::IQPair));
+            check(validateCarriers({x, y, x}, {0, 1, 2}).empty(),
+                  "three carriers on three pairs pass");
+            check(!validateCarriers({x, y, x}, {0, 0, 2}).empty(),
+                  "two of three on one pair are refused");
         }
 
         // RA-06: I/Q carriers, device rates, routes.
@@ -469,15 +539,22 @@ int main() {
         const CarrierPlan p1 = derivePlan(48000, i1), p2 = derivePlan(48000, i2),
                           p3 = derivePlan(48000, i3);
         check(p1.ok && p2.ok && p3.ok, "validate: I/Q plans ok");
-        // 6093.75 Hz apart is refused with the gap the filters need.
-        const std::string tight = validateCarriers({p1, derivePlan(48000, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair))});
-        std::printf("  validate I/Q pair too close: %s%c", tight.c_str(), 10);
-        check(tight.find("the receive filters need at least 9656.25 Hz between their bands") != std::string::npos,
-              "I/Q carriers 6093.75 Hz apart refused with the needed gap");
+        // 6093.75 Hz apart. Old: refused, "the receive filters need at least 9656.25 Hz between
+        // their bands" (a gap measured with a filter nothing builds). Now: on one pair the
+        // refusal says the pair cannot be shared and names no gap; on two pairs it passes.
+        const CarrierPlan p4 = derivePlan(48000, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair));
+        const std::string tight = validateCarriers({p1, p4}, {5, 5});
+        std::printf("  validate I/Q pair too close, one pair: %s%c", tight.c_str(), 10);
+        check(tight.find("share one I/Q pair") != std::string::npos &&
+                  tight.find("at least") == std::string::npos,
+              "I/Q carriers 6093.75 Hz apart on one pair refused, no gap named");
+        check(validateCarriers({p1, p4}, {5, 6}).empty(), "the same two on two pairs pass");
         check(validateCarriers({p1, p2}).empty(), "disjoint I/Q carriers pass");
         const std::string iov = validateCarriers({p1, p3});
         std::printf("  validate I/Q overlap: %s\n", iov.c_str());
         check(iov.find("overlap") != std::string::npos, "overlapping I/Q carriers refused");
+        check(validateCarriers({p1, p3}, {0, 1}).empty(),
+              "overlapping I/Q bands on two pairs pass (each pair is its own baseband)");
         const CarrierSpec r1 = makeSpec(3000, 9000, 46.875, 0.0025);
         const CarrierPlan pr48 = derivePlan(48000, r1), pr96 = derivePlan(96000, r1);
         check(pr48.ok && pr96.ok, "validate: plans at two device rates ok");
@@ -572,6 +649,83 @@ int main() {
         check(msg.empty(), "the pair passes after moving by the gaps the sentences ask for");
         // Order and side do not matter.
         check(!validateCarriers({enginePlan(16000.0), a}).empty(), "the same pair listed the other way is refused too");
+
+        // A carrier high in the band with a lower neighbor too close (96 kHz device, 5 kHz bands,
+        // upper carrier at 40 kHz). Old: the gap search stopped where the upper carrier's own
+        // upward reach met half the device rate (a bound for a neighbor above), so both
+        // listings gave the planner's sentence with no gap in it ("Carrier 1: The receive
+        // filter that keeps the neighbor carrier 6385.42 Hz ... at least 30 dB is needed").
+        // Now both name 17645.8 Hz between the bands (measured).
+        {
+            const CarrierPlan hi = enginePlan(40000.0, 96000);
+            const CarrierPlan lo = enginePlan(31000.0, 96000);
+            const std::string below = validateCarriers({hi, lo});
+            const std::string above = validateCarriers({lo, hi});
+            std::printf("  upper carrier 40 kHz, lower neighbor at 31 kHz: %s%c", below.c_str(), 10);
+            std::printf("  the same pair, lower listed first: %s%c", above.c_str(), 10);
+            check(below.find("the receive filters need at least ") != std::string::npos,
+                  "a lower neighbor of a high carrier is refused with the gap the filters need");
+            check(above.find("the receive filters need at least ") != std::string::npos,
+                  "the pair listed the other way names the gap too");
+            // One move by the gap named passes.
+            const size_t at_b = below.find("at least "), is_b = below.find(" are ");
+            if (at_b != std::string::npos && is_b != std::string::npos) {
+                const double lo2 = 31000.0 - (std::atof(below.c_str() + at_b + 9) -
+                                              std::atof(below.c_str() + is_b + 5)) - 1.0;
+                const std::string moved = validateCarriers({hi, enginePlan(lo2, 96000)});
+                std::printf("  lower carrier moved to %.1f Hz: [%s]%c", lo2, moved.c_str(), 10);
+                check(moved.empty(), "one move of the lower carrier by the gap named passes");
+            }
+        }
+
+        // The wide filter (the one a receiver uses while it searches its acquisition range)
+        // sets the figure when the range is large. Two 6.5 kHz carriers at a 48 kHz device,
+        // OFDM rate 12 kHz, spacing 93.75 Hz, cyclic prefix 64 samples. Measured gap between
+        // the widened bands that passes: 1,700 Hz at range 0, 1,300 Hz at 400 Hz and at
+        // 1000 Hz. The narrow filter's transition grows with the range (the carrier's own
+        // widened edge is further out) while the wide filter's does not, so at 1000 Hz it is
+        // the wide filter that holds the figure there; the sentence says so, and one move by
+        // what it names passes.
+        {
+            auto pairAt = [&](double g, double R, CarrierPlan* pa_out) {
+                CarrierSpec sa = makeSpec(6000, 12500, 93.75, 0.00533);
+                sa.cfo_acquisition_range_hz = R;
+                CarrierSpec sb = makeSpec(12500 + g + 2 * R, 19000 + g + 2 * R, 93.75, 0.00533);
+                sb.cfo_acquisition_range_hz = R;
+                const CarrierPlan x = derivePlan(48000, sa), y = derivePlan(48000, sb);
+                check(x.ok && y.ok, "the 48k/12k pair derives");
+                if (pa_out) *pa_out = x;
+                return validateCarriers({x, y});
+            };
+            for (double R : {0.0, 400.0, 1000.0}) {
+                std::string first;
+                double first_g = 0.0;
+                for (double g = 0.0; g < 12000.0; g += 50.0) {
+                    const std::string m = pairAt(g, R, nullptr);
+                    if (first.empty() && !m.empty()) first = m;
+                    if (m.empty()) { first_g = g; break; }
+                }
+                std::printf("  48k/12k pair, range %.0f Hz: passes from %.0f Hz between the widened bands; first sentence: %s\n",
+                            R, first_g, first.c_str());
+                const bool wide_said = first.find("wide receive filter, the one it uses while it searches") != std::string::npos;
+                if (R == 1000.0) {
+                    check(wide_said && first.find("acquisition range of 1000 Hz") != std::string::npos,
+                          "range 1000 Hz: the sentence says the wide filter sets the figure");
+                    // One move by the named gap passes (it satisfies both filters).
+                    const size_t at = first.find("at least "), is = first.find(" are ");
+                    check(at != std::string::npos && is != std::string::npos, "the sentence carries its numbers");
+                    if (at != std::string::npos && is != std::string::npos) {
+                        const double move = std::atof(first.c_str() + at + 9) - std::atof(first.c_str() + is + 5);
+                        const std::string once = pairAt(move + 1.0, R, nullptr);
+                        std::printf("  after one move by %.2f Hz: [%s]\n", move, once.c_str());
+                        check(once.empty(), "range 1000 Hz: one move by the gap the sentence names passes");
+                        check(!pairAt(move - 200.0, R, nullptr).empty(), "range 1000 Hz: 200 Hz short of it is still refused");
+                    }
+                } else {
+                    check(!wide_said && !first.empty(), "a range of 0 or 400 Hz: the narrow filter sets the figure");
+                }
+            }
+        }
 
         // Keep-out: a segment whose filter cannot keep the keep-out out of the band in the
         // cyclic prefix budget is refused by derivePlan with the planner's sentence.

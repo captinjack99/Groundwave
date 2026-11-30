@@ -112,8 +112,20 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec);
 
 /** Check a set of carriers that share one device. Returns an empty string when
  *  fine, otherwise the reason: a plan that is not ok, plans that differ in
- *  device rate or route, or two carriers whose occupied bands, each widened
- *  by its own acquisition range on both sides, overlap. */
-std::string validateCarriers(const std::vector<CarrierPlan>& plans);
+ *  device rate or route, two carriers whose occupied bands, each widened
+ *  by its own acquisition range on both sides, overlap, or a receive filter
+ *  that cannot keep its neighbor out of the band.
+ *
+ *  `iq_pair` gives, for I/Q carriers, the receive pair each one is on (any
+ *  non-negative key; equal keys are one pair; indexed like `plans`). The plan
+ *  alone cannot say: the receive filter of an I/Q carrier is centered on 0 and
+ *  symmetric, so two carriers on one pair are accepted only when the planner
+ *  accepts them (in practice never, since the farther carrier's passband
+ *  contains the nearer one's band), and carriers on different pairs do not
+ *  interact at all. Without `iq_pair` (the default), I/Q carriers are not
+ *  judged for filter separation, and bands that overlap in frequency are still
+ *  refused. */
+std::string validateCarriers(const std::vector<CarrierPlan>& plans,
+                             const std::vector<int>& iq_pair = {});
 
 } // namespace gw

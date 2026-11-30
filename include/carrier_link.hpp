@@ -216,8 +216,17 @@ enum class CarrierLockLoss : uint8_t {
     SamplesLost,     ///< a hole in the stream: reported by the caller, or found by the receiver when
                      ///< the periodic preamble is not where the frame count says (an unreported
                      ///< slip, a transmit discontinuity or restart off the cadence)
-    Requested        ///< dropLock() or reset()
+    Requested,       ///< dropLock() or reset()
+    DriftLimit       ///< the carrier drifted until the receiver's own correction would pass driftLimitHz()
 };
+
+/** With no acquisition range, the most the receiver's own carrier correction
+ *  may reach by following drift, in subcarrier spacings. Measured on the SSB
+ *  plan (FFT 256 at 8 kHz, 31.25 Hz spacing, QPSK 1/2, 90 frames, 5 Hz/s from
+ *  5 Hz, range 0): the correction reached 372.5 Hz (11.9 spacings) and every
+ *  codeword decoded; 16 leaves 34 % above that. With a range the limit is the
+ *  range plus one spacing. */
+constexpr double kCarrierDriftLimitSubcarriers = 16.0;
 
 /** One received frame, in order. */
 struct CarrierRxFrame {
@@ -240,6 +249,7 @@ struct CarrierRxStats {
     uint64_t codewords_ok   = 0;
     uint64_t samples_in     = 0;   ///< samples passed to process(), every one counted once (reset() sets it to 0)
     uint64_t drift_retunes  = 0;   ///< times a periodic preamble moved the receiver's carrier correction
+    uint64_t drift_limit    = 0;   ///< locks lost as DriftLimit (also counted in locks_lost)
 };
 
 class CarrierRx {
@@ -322,6 +332,17 @@ public:
      *  offset over: retune it by this much, then call
      *  frontEndRetuned(coarseOffsetHz(), first_sample_at_new_frequency). */
     double coarseOffsetHz() const;
+    /** The most coarseOffsetHz() may reach by following drift at periodic
+     *  preambles: config().cfo_acquisition_range_hz plus one subcarrier spacing
+     *  when that is above 0 (a carrier acquired at the edge of the range must
+     *  not be dropped by the first noisy retune), else
+     *  kCarrierDriftLimitSubcarriers spacings. A retune that would take the
+     *  correction past it, further out than it is, is not made: the lock is
+     *  dropped (lastLockLoss() DriftLimit, stats().drift_limit) and the receiver
+     *  searches again on the input as received. A front end that takes the
+     *  offset over with frontEndRetuned() keeps the correction small and so
+     *  never meets it. */
+    double driftLimitHz() const;
     /** The same value as coarseOffsetHz(), as a float. Kept for callers
      *  written before the double existed. */
     float wideCfoHz() const;
@@ -344,13 +365,26 @@ public:
      *  from_sample in the future (>= samples_in): applied when that sample is
      *  passed. In the past: applied to the samples the receiver still holds
      *  from there on; throws std::invalid_argument when from_sample is before
-     *  the oldest sample held (every unconsumed sample and a short stretch
-     *  before them, at least 64 samples and twice the cyclic prefix) or before
-     *  the last change of the receiver's own correction (a drift retune at the
-     *  periodic preamble of a frame still being decoded counts). Also throws with afc on
-     *  (the resampler breaks the sample-index mapping) and for a non-finite
-     *  delta_hz. */
-    void frontEndRetuned(double delta_hz, uint64_t from_sample);
+     *  the oldest sample held (every unconsumed sample and the short stretch
+     *  before them that a timing correction can put back: at least 64 samples
+     *  and twice the cyclic prefix; samples the demodulator has already used
+     *  beyond that are refused, not silently changed). A retune reported
+     *  before the receiver's own latest correction change (a drift retune at
+     *  the periodic preamble of a frame still being decoded) composes with it:
+     *  the two steps add. Also throws with afc on (the resampler breaks the
+     *  sample-index mapping) and for a non-finite delta_hz.
+     *
+     *  early_samples, at least 0 and less than 1 (else it throws): the
+     *  front end's frequency really changed this fraction of a sample before
+     *  the first changed sample from_sample, so the receiver's correction
+     *  starts with the phase it has built up over that fraction. A step is
+     *  never exactly on a sample: the phase of the carrier after it is set by
+     *  the instant, and a receiver that puts the step on a whole sample is out
+     *  by delta_hz x (the fraction) x 360 degrees for every sample after it
+     *  (105 degrees for a whole sample at 4.7 kHz and a 16 kHz rate). That
+     *  error is a phase step inside the one symbol that holds the change.
+     *  0 puts the step on the sample. */
+    void frontEndRetuned(double delta_hz, uint64_t from_sample, double early_samples = 0.0);
     /** Hook for a front end that widens a channel filter while a carrier is
      *  being searched for. The offset range, in Hz either side, the receiver
      *  is looking over: config().cfo_acquisition_range_hz while state() is

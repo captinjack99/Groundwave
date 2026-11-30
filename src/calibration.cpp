@@ -467,6 +467,9 @@ std::vector<SpectrumBand> spectrumBandsFor(const std::vector<BandSegment>& segme
     return out;
 }
 
+constexpr size_t kMinFloorBins = 32;
+constexpr size_t kMinSegments = 8;
+
 struct SpectrumCheck::Impl {
     uint32_t fs = 0;
     std::vector<SpectrumBand> bands;
@@ -477,6 +480,7 @@ struct SpectrumCheck::Impl {
     double sw2 = 0.0;
     std::vector<std::vector<size_t>> band_bins;
     std::vector<size_t> uniq;
+    std::vector<size_t> floor_bins;
     uint64_t needed = 0;
     std::vector<double> acc;
     size_t nseg = 0;
@@ -485,34 +489,64 @@ struct SpectrumCheck::Impl {
     Fft fft;
     std::vector<cd> work;
 
-    static size_t chooseLength(uint32_t rate, const std::vector<SpectrumBand>& b) {
+    /** Bins whose centers fall inside a band at length len (the same rule the
+     *  constructor uses for every band). */
+    static std::vector<size_t> binsOf(const SpectrumBand& b, uint32_t rate, size_t len) {
+        std::vector<size_t> out;
+        const double bin = static_cast<double>(rate) / static_cast<double>(len);
+        const double nyq = 0.5 * static_cast<double>(rate);
+        for (size_t k = 0; k <= len / 2; ++k) {
+            const double f = static_cast<double>(k) * bin;
+            if (f >= b.low_hz && (f < b.high_hz || (b.high_hz >= nyq && f <= nyq))) out.push_back(k);
+        }
+        return out;
+    }
+
+    /** The bins of every Guard band that no Segment band holds, ascending:
+     *  the bins the floor is taken from. */
+    static std::vector<size_t> floorBinsAt(uint32_t rate, size_t len, const std::vector<SpectrumBand>& b) {
+        std::vector<char> in_seg(len / 2 + 1, 0), in_guard(len / 2 + 1, 0);
+        for (const SpectrumBand& x : b)
+            for (size_t k : binsOf(x, rate, len))
+                (x.kind == SpectrumBandKind::Segment ? in_seg : in_guard)[k] = 1;
+        std::vector<size_t> out;
+        for (size_t k = 0; k <= len / 2; ++k)
+            if (in_guard[k] && !in_seg[k]) out.push_back(k);
+        return out;
+    }
+
+    /** Smallest power of two (from 256) that gives at least 8 bins in the
+     *  narrowest band, then longer while the floor has fewer than kMinFloorBins
+     *  bins, but never so long that fewer than kMinSegments Welch segments
+     *  are averaged and never past 65536. */
+    static size_t chooseLength(uint32_t rate, const std::vector<SpectrumBand>& b, double average_s) {
         double wmin = std::numeric_limits<double>::max();
         for (const SpectrumBand& x : b) wmin = std::min(wmin, x.high_hz - x.low_hz);
         const double want = 8.0 * static_cast<double>(rate) / wmin;
         size_t len = 256;
         while (static_cast<double>(len) < want && len < 65536) len <<= 1;
+        const double total = std::max(std::ceil(average_s * static_cast<double>(rate)), static_cast<double>(len));
+        while (floorBinsAt(rate, len, b).size() < kMinFloorBins && len < 65536 &&
+               2.0 * total / static_cast<double>(len << 1) - 1.0 >= static_cast<double>(kMinSegments))
+            len <<= 1;
         return len;
     }
 
     Impl(uint32_t rate, const std::vector<SpectrumBand>& b, const SpectrumCheckConfig& c)
-        : fs(rate), bands(b), cfg(c), L(chooseLength(rate, b)), fft(L) {
+        : fs(rate), bands(b), cfg(c), L(chooseLength(rate, b, c.average_s)), fft(L) {
         hop = L / 2;
         bin_hz = static_cast<double>(fs) / static_cast<double>(L);
         win = blackmanHarris(L);
         for (double w : win) sw2 += w * w;
-        const double nyq = 0.5 * static_cast<double>(fs);
         band_bins.resize(bands.size());
         std::vector<char> used(L / 2 + 1, 0);
         for (size_t i = 0; i < bands.size(); ++i) {
-            for (size_t k = 0; k <= L / 2; ++k) {
-                const double f = static_cast<double>(k) * bin_hz;
-                const bool in = f >= bands[i].low_hz &&
-                                (f < bands[i].high_hz || (bands[i].high_hz >= nyq && f <= nyq));
-                if (in) { band_bins[i].push_back(k); used[k] = 1; }
-            }
+            band_bins[i] = binsOf(bands[i], fs, L);
+            for (size_t k : band_bins[i]) used[k] = 1;
         }
         for (size_t k = 0; k <= L / 2; ++k)
             if (used[k]) uniq.push_back(k);
+        floor_bins = floorBinsAt(fs, L, bands);
         const double want = std::ceil(cfg.average_s * static_cast<double>(fs));
         needed = std::max<uint64_t>(static_cast<uint64_t>(want), L);
         acc.assign(L / 2 + 1, 0.0);
@@ -555,9 +589,17 @@ struct SpectrumCheck::Impl {
         std::vector<double> psd(acc.size());
         for (size_t k = 0; k < acc.size(); ++k) psd[k] = acc[k] / static_cast<double>(nseg);
 
+        if (floor_bins.size() < kMinFloorBins) {
+            res.refusal = fmt("The spectrum check cannot judge the composite: the guards and reference bands "
+                              "hold only %zu bins at %.4g Hz resolution (at least %zu are needed to find the "
+                              "floor outside the segments). Widen the guards, or add a reference band that "
+                              "is not part of any segment.",
+                              floor_bins.size(), bin_hz, kMinFloorBins);
+            return res;
+        }
         std::vector<double> vals;
-        vals.reserve(uniq.size());
-        for (size_t k : uniq) vals.push_back(psd[k]);
+        vals.reserve(floor_bins.size());
+        for (size_t k : floor_bins) vals.push_back(psd[k]);
         std::sort(vals.begin(), vals.end());
         const size_t fi = static_cast<size_t>(cfg.floor_percentile * static_cast<double>(vals.size() - 1));
         const double floor_lin = vals[fi];

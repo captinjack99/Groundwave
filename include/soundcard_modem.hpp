@@ -321,6 +321,15 @@ struct LoopbackChannelConfig {
     /// not removed completely; the measured rejection is in the test and the
     /// handoff. |shift| must be below sample_rate_hz / 2.
     double freq_shift_hz = 0.0;
+    /// A drift of the shift, in Hz per second, on top of freq_shift_hz: the
+    /// shift at time t (seconds of input from the first sample) is
+    /// freq_shift_hz + freq_shift_ramp_hz_per_s * t, and the phase is
+    /// continuous (the integral of it). The same analytic-signal shift is
+    /// used, so the 127-sample delay applies. 0 = no drift, and the output is
+    /// then bit for bit what it was before this field existed. Needs
+    /// sample_rate_hz like the shift does; process() throws when the shift has
+    /// grown to half the sample rate or more.
+    double freq_shift_ramp_hz_per_s = 0.0;
     /// Noise whose power density rises 6 dB per octave (amplitude proportional
     /// to frequency), the shape an FM discriminator gives. The level is the
     /// one-sided amplitude density in full-scale units per square root of Hz at
@@ -335,7 +344,7 @@ struct LoopbackChannelConfig {
 
     bool active() const {
         return clock_ppm != 0.0 || delay_samples != 0.0 || snr_db > -100.0 ||
-               composite.active() || freq_shift_hz != 0.0 ||
+               composite.active() || freq_shift_hz != 0.0 || freq_shift_ramp_hz_per_s != 0.0 ||
                fm_noise_density != 0.0;
     }
 };

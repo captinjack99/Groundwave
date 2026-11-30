@@ -911,6 +911,64 @@ void testChannelImpairments() {
         CHECK(worst_rej > 70.0, msg);
     }
 
+    // 6c2. Frequency ramp on top of the shift: phase continuous, the shift at
+    // time t is shift + ramp * t. A 12 kHz tone, shift 1700 Hz, ramp 300 Hz/s,
+    // 1 s at 192 kHz: the output, turned back by the ideal phase (the tone's
+    // 127-sample delay, then the shift's integral), has a mean of 0.25 (half the
+    // 0.5 amplitude); turned back by the phase of a fixed shift it averages out.
+    {
+        const size_t N = 192000;
+        const double f = 12000.0, shift = 1700.0, ramp = 300.0;
+        std::vector<float> in(N);
+        for (size_t i = 0; i < N; ++i)
+            in[i] = static_cast<float>(0.5 * std::sin(2.0 * pi * f * static_cast<double>(i) / fs));
+        LoopbackChannelConfig c; c.sample_rate_hz = fs; c.freq_shift_hz = shift; c.freq_shift_ramp_hz_per_s = ramp;
+        LoopbackChannel ch(c);
+        const std::vector<float> o = runChannel(ch, in);
+        auto meanMag = [&](double r) {
+            double re = 0.0, im = 0.0; size_t cnt = 0;
+            for (size_t n = 2000; n < o.size(); ++n, ++cnt) {
+                const double t = static_cast<double>(n) / fs;
+                const double ph = 2.0 * pi * (f * (static_cast<double>(n) - 127.0) / fs + shift * t + 0.5 * r * t * t);
+                re += o[n] * std::cos(ph); im -= o[n] * std::sin(ph);
+            }
+            return std::sqrt(re * re + im * im) / static_cast<double>(cnt);
+        };
+        const double with_ramp = meanMag(ramp), without = meanMag(0.0);
+        std::snprintf(msg, sizeof msg,
+                      "6c2 ramp: mean after the ideal phase %.4f (0.25 expected), after a fixed shift's phase %.4f",
+                      with_ramp, without);
+        CHECK(std::fabs(with_ramp - 0.25) < 0.005 && without < 0.02, msg);
+        // The output's frequency at the end: shift + ramp * 1 s above the tone, from a block of the last 0.1 s.
+        const double f_end = f + shift + ramp * 0.95;   // mid-point of the last 0.1 s
+        double best_f = 0.0, best_a = 0.0;
+        for (double g = f_end - 40.0; g <= f_end + 40.0; g += 2.0) {
+            const double a = toneAmp(o, o.size() - 19200, o.size(), g, fs);
+            if (a > best_a) { best_a = a; best_f = g; }
+        }
+        std::snprintf(msg, sizeof msg, "6c2 ramp: in the last 0.1 s the strongest component is at %.0f Hz (%.0f expected at its middle)", best_f, f_end);
+        CHECK(std::fabs(best_f - f_end) <= 16.0, msg);   // the 0.1 s block's bin width is 10 Hz and the ramp sweeps 30 Hz across it
+        // Block split independence with a ramp.
+        {
+            LoopbackChannel c2(c);
+            std::vector<float> one;
+            c2.process(in.data(), in.size(), one);
+            double md = 0.0;
+            for (size_t i = 0; i < std::min(o.size(), one.size()); ++i)
+                md = std::max(md, static_cast<double>(std::fabs(o[i] - one[i])));
+            std::snprintf(msg, sizeof msg, "6c2 ramp: one block or irregular blocks, same sizes and max difference %.2e", md);
+            CHECK(o.size() == one.size() && md < 1e-5, msg);
+        }
+        // A ramp that carries the shift to half the rate is refused while running.
+        {
+            LoopbackChannelConfig r2; r2.sample_rate_hz = fs; r2.freq_shift_ramp_hz_per_s = 1.0e6;
+            LoopbackChannel ch2(r2);
+            bool threw = false;
+            try { runChannel(ch2, in); } catch (const std::runtime_error&) { threw = true; }
+            CHECK(threw, "6c2 ramp: a shift that reaches half the sample rate throws");
+        }
+    }
+
     // 6d. Noise rising with frequency.
     {
         const size_t N = 192000 * 10;

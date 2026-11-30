@@ -368,8 +368,8 @@ void testRate() {
     const std::string unsup =
         "The device rate of %u Hz and the OFDM rate of %u Hz have the ratio %u/%u, which the "
         "channelizer does not convert: the device rate must be a whole multiple of the OFDM "
-        "rate up to 64, or the two terms of the reduced ratio must be at most 160. Choose an "
-        "OFDM rate that divides the device rate.";
+        "rate up to 64, or the reduced ratio must have a numerator above 1 and both terms at "
+        "most 160. Choose an OFDM rate that divides the device rate.";
     auto expect = [&](uint32_t fd, uint32_t fo, uint32_t up, uint32_t down) {
         char b[600];
         std::snprintf(b, sizeof(b), unsup.c_str(), fd, fo, up, down);
@@ -379,6 +379,14 @@ void testRate() {
     check(!a.ok && a.refusal == expect(48000, 44101, 44101, 48000), "48000/44101 refused, sentence");
     const RateFactor b = planRateFactor(65000, 1000);
     check(!b.ok && b.refusal == expect(65000, 1000, 1, 65), "M = 65 refused, sentence");
+    // Old sentence for a whole multiple above 64 said "the two terms of the reduced ratio must
+    // be at most 160", which 1 and 96 satisfy: it refused a pair the sentence allowed.
+    const RateFactor w = planRateFactor(384000, 4000);
+    check(!w.ok && w.up == 1 && w.down == 96 && w.refusal == expect(384000, 4000, 1, 96),
+          "384000/4000 (1/96) refused, sentence says a numerator above 1 is needed");
+    check(w.refusal.find("numerator above 1") != std::string::npos &&
+              w.refusal.find("two terms") == std::string::npos,
+          "the 1/96 sentence no longer claims the terms rule allows it");
     const RateFactor z = planRateFactor(48000, 0);
     check(!z.ok && z.refusal == "The device rate and the OFDM rate must both be above 0 Hz "
                                 "(device 48000 Hz, OFDM 0 Hz).", "rate 0 refused, sentence");
@@ -969,6 +977,84 @@ void testWide() {
     }
 }
 
+// The wide filter's neighbor floor: at the first foreign edge the plan accepts, the
+// wide filter removes at least kMinWideForeignRejectionDb as well. Before the floor
+// existed the same four requests were accepted at 4328, 4325, 2362 and 2362 Hz with
+// the wide filter removing 23.8, 12.9, 18.6 and 18.1 dB.
+void testWideFloor() {
+    std::printf("=== 14b: the wide filter's neighbor floor ===\n");
+    struct W { uint32_t fd, fo; double P, R, fc; size_t cp; bool cplx; const char* name; double old_edge, old_wide; };
+    const W ws[] = {
+        {48000, 12000, 2600.0, 312.5, 5500.0, 64, false, "48k/12k real P2600 R312.5 cp64", 4328.0, -23.8},
+        {48000, 12000, 2600.0, 1000.0, 5500.0, 64, false, "48k/12k real P2600 R1000 cp64", 4325.0, -12.9},
+        {48000, 8000, 1250.0, 312.5, 0.0, 64, true, "48k/8k iq P1250 R312.5 cp64", 2362.0, -18.6},
+        {8000, 8000, 1250.0, 312.5, 0.0, 64, true, "8k/8k iq P1250 R312.5 cp64 (SSB)", 2362.0, -18.1},
+    };
+    for (const W& w : ws) {
+        bool saw_wide_refusal = false;
+        double first = 0.0;
+        ChannelFilterPlan fp;
+        for (double edge = w.P + w.R + 5.0; edge < 0.5 * w.fd; edge += 5.0) {
+            ChannelFilterRequest q;
+            q.device_rate_hz = w.fd; q.ofdm_rate_hz = w.fo; q.center_hz = w.cplx ? 0.0 : w.fc;
+            q.complex_input = w.cplx; q.pass_edge_hz = w.P; q.acquisition_range_hz = w.R;
+            q.cp_samples = w.cp; q.foreign_edge_hz = edge; q.foreign_source = StopEdgeSource::Neighbor;
+            const ChannelFilterPlan p = planChannelFilters(q);
+            if (!p.ok) {
+                if (p.refusal.find("The wide receive filter that keeps the neighbor carrier ") == 0) saw_wide_refusal = true;
+                continue;
+            }
+            first = edge; fp = p;
+            break;
+        }
+        std::printf("  %-36s first accepted edge %.0f Hz (was %.0f): narrow %.1f dB, wide %.1f dB (was %.1f), taps %zu, wide refusals on the way %d\n",
+                    w.name, first, w.old_edge, fp.rx_foreign_rejection_db, fp.rx_wide_foreign_rejection_db, w.old_wide,
+                    fp.rx_narrow.taps.size(), saw_wide_refusal ? 1 : 0);
+        check(first > 0.0, std::string(w.name) + ": some edge is accepted");
+        check(fp.rx_wide_foreign_rejection_db <= -static_cast<double>(channelizer::kMinWideForeignRejectionDb),
+              std::string(w.name) + num(": wide filter removes %.1f dB at the first accepted edge", -fp.rx_wide_foreign_rejection_db));
+        check(fp.rx_foreign_rejection_db <= -static_cast<double>(channelizer::kMinForeignRejectionDb),
+              std::string(w.name) + ": narrow filter still removes 30 dB");
+        // The figure is the filter's own: measured here on the final taps.
+        const double S = first;
+        const double m = static_cast<double>(iqFilterMeanGainDb(fp.rx_wide, static_cast<float>(S), static_cast<float>(S + 2.0 * w.P)));
+        check(std::fabs(std::min(0.0, m) - fp.rx_wide_foreign_rejection_db) < 0.05, std::string(w.name) + ": the reported wide rejection is the measured one");
+        // A request with the old edge is not accepted when the old wide figure was under the floor.
+        if (w.old_wide > -static_cast<double>(channelizer::kMinWideForeignRejectionDb)) {
+            ChannelFilterRequest q;
+            q.device_rate_hz = w.fd; q.ofdm_rate_hz = w.fo; q.center_hz = w.cplx ? 0.0 : w.fc;
+            q.complex_input = w.cplx; q.pass_edge_hz = w.P; q.acquisition_range_hz = w.R;
+            q.cp_samples = w.cp; q.foreign_edge_hz = w.old_edge; q.foreign_source = StopEdgeSource::Neighbor;
+            const ChannelFilterPlan p = planChannelFilters(q);
+            check(!p.ok || p.rx_wide_foreign_rejection_db <= -static_cast<double>(channelizer::kMinWideForeignRejectionDb),
+                  std::string(w.name) + ": the old edge is refused or now gets a filter that meets the wide floor");
+        }
+    }
+    // A wide-filter refusal names the filter and the way out; one range-0 request is unchanged.
+    {
+        ChannelFilterRequest q;
+        q.device_rate_hz = 48000; q.ofdm_rate_hz = 12000; q.center_hz = 5500.0;
+        q.pass_edge_hz = 2600.0; q.acquisition_range_hz = 1000.0; q.cp_samples = 64;
+        q.foreign_source = StopEdgeSource::Neighbor;
+        std::string wide_sentence;
+        for (double edge = 3700.0; edge < 5000.0 && wide_sentence.empty(); edge += 5.0) {
+            q.foreign_edge_hz = edge;
+            const ChannelFilterPlan p = planChannelFilters(q);
+            if (!p.ok && p.refusal.find("The wide receive filter that keeps the neighbor carrier ") == 0) wide_sentence = p.refusal;
+        }
+        std::printf("  wide refusal: %s\n", wide_sentence.c_str());
+        check(!wide_sentence.empty() &&
+              wide_sentence.find("(passband to 3600 Hz)") != std::string::npos &&
+              wide_sentence.find("at least 20 dB is needed); lengthen the cyclic prefix, reduce the acquisition range, "
+                                 "or move the band away from it.") != std::string::npos,
+              "the wide-filter refusal names the filter, the passband, the floor, and three ways out");
+        q.acquisition_range_hz = 0.0;
+        q.foreign_edge_hz = 4325.0;
+        const ChannelFilterPlan p0 = planChannelFilters(q);
+        check(p0.ok && p0.rx_wide_foreign_rejection_db == p0.rx_foreign_rejection_db, "a range of 0 plans as before (wide is the narrow filter)");
+    }
+}
+
 void testRetune() {
     std::printf("=== 15: retune ===\n");
     for (const Case& c : {caseA(), caseB(), caseC()}) {
@@ -1162,6 +1248,31 @@ void testRefuse() {
     TxChannelizerConfig tc;
     tc.filters = bad;
     check(throwsWith<std::invalid_argument>([&] { TxChannelizer t(tc); }, "no plan"), "tx constructor on a refused plan");
+    {
+        // The rational stage is checked on the passband plus the acquisition range; the
+        // sentence used to print the passband alone (14800 Hz here, which is inside the
+        // limit of 0.48 x 32000 = 15360 Hz), so a user could not see why it was refused;
+        // the check used 15400 Hz. Device 48 kHz, OFDM 32 kHz (2/3), I/Q.
+        ChannelFilterRequest q;
+        q.device_rate_hz = 48000;
+        q.ofdm_rate_hz = 32000;
+        q.complex_input = true;
+        q.pass_edge_hz = 14800.0;
+        q.acquisition_range_hz = 600.0;
+        q.cp_samples = 64;
+        const ChannelFilterPlan rp = planChannelFilters(q);
+        std::printf("  rational stage refusal: %s\n", rp.refusal.c_str());
+        check(!rp.ok && rp.refusal.compare(0, 52, "The occupied band reaches 15400 Hz from the carrier ") == 0 &&
+                  rp.refusal.find("(14800 Hz and the acquisition range of 600 Hz)") != std::string::npos,
+              "rational-stage refusal prints the passband plus the range, and says so");
+        q.acquisition_range_hz = 0.0;
+        q.pass_edge_hz = 15500.0;
+        const ChannelFilterPlan rq = planChannelFilters(q);
+        check(!rq.ok && rq.refusal.find("reaches 15500 Hz from the carrier center, too close") !=
+                            std::string::npos &&
+                  rq.refusal.find("acquisition range") == std::string::npos,
+              "rational-stage refusal without a range prints the passband alone");
+    }
     const ChannelFilterPlan p = planOf(c, false);
     RxChannelizerConfig r2 = rxCfg(c, p, false);
     r2.squelch.enabled = true;
@@ -1593,6 +1704,197 @@ void testNeighbor() {
 }
 
 // ---------------------------------------------------------------------------
+// Acquisition next to a neighbor, through the wide filter
+// ---------------------------------------------------------------------------
+
+// Baseband of the receive channelizer started wide (the filter used while the
+// receiver searches), padded the way rxDecode pads.
+ComplexBuf rxBasebandWide(const Case& c, const CarrierLinkConfig& cfg, const std::vector<float>& dev,
+                          const ChannelFilterPlan& rxplan, double center_hz) {
+    RxChannelizerConfig rc = rxCfg(c, rxplan, false);
+    rc.center_hz = center_hz;
+    rc.agc = ChannelAgcConfig();
+    rc.start_wide = true;
+    RxChannelizer rx(rc);
+    std::vector<float> in = dev;
+    in.resize(dev.size() + static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
+                                               static_cast<double>(c.fd) / static_cast<double>(c.fo)), 0.f);
+    ComplexBuf bb, out;
+    const size_t chunk = 4096;
+    for (size_t i = 0; i < in.size(); i += chunk) {
+        rx.process(in.data() + i, std::min(chunk, in.size() - i), out);
+        bb.insert(bb.end(), out.begin(), out.end());
+    }
+    return bb;
+}
+
+struct WideTally {
+    int trials = 0;
+    int locked = 0;          // acquisitions > 0
+    int framed = 0;          // at least one frame with every codeword ok
+};
+
+struct WideResult {
+    bool planned = false;
+    std::string refusal;
+    double wide_rej_db = 0.0, narrow_rej_db = 0.0;
+    double wide_actual_db = 0.0, narrow_actual_db = 0.0;   // at B's real nearest edge
+    WideTally alone, with_eq, with_hi, only_eq, only_hi;   // hi = neighbor 10 dB stronger
+};
+
+// Carrier A (acquisition range R, offset +0.8 R toward the neighbor) with carrier B
+// (range R, offset -0.8 R toward A) `k` spacings above it (nominal gap between the
+// occupied band edges). The plan is asked the way validateCarriers() asks: the
+// neighbor's edge widened by its range and one spacing nearer. A decodes through the
+// wide filter at `esn0_db` (noise added after the filter, the convention of the
+// codeword-loss check). Bursts of two frames, `trials` of them.
+WideResult widePoint(const NeighborSetup& s, int k, double R, uint8_t mode, double esn0_db, int trials,
+                     const ChannelFilterPlan* plan_in = nullptr) {
+    WideResult res;
+    const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
+    bool fits = true;
+    ChannelFilterRequest q = neighborRequest(s, k * sp, &fits);
+    q.acquisition_range_hz = R;
+    q.foreign_edge_hz -= R + sp;
+    const ChannelFilterPlan prx = plan_in ? *plan_in : planChannelFilters(q);
+    res.planned = fits && prx.ok;
+    if (!fits) { res.refusal = "beyond the device Nyquist frequency"; return res; }
+    if (!prx.ok) { res.refusal = prx.refusal; return res; }
+    res.wide_rej_db = prx.rx_wide_foreign_rejection_db;
+    res.narrow_rej_db = prx.rx_foreign_rejection_db;
+    {
+        // Through the filters actually built, over B's occupied band as it is
+        // received (B offset by -0.8 R toward A), 2 x pass edge wide.
+        const double e_true = (neighborRequest(s, k * sp, &fits).foreign_edge_hz) - 0.8 * R;
+        const double P = prx.pass_edge_hz;
+        res.wide_actual_db = iqFilterMeanGainDb(prx.rx_wide, static_cast<float>(e_true), static_cast<float>(e_true + 2.0 * P));
+        res.narrow_actual_db = iqFilterMeanGainDb(prx.rx_narrow, static_cast<float>(e_true), static_cast<float>(e_true + 2.0 * P));
+    }
+    Case ca;
+    ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
+    const double half_band = occupiedBandEdgesHz(s.ofdm).high_hz;
+    const double fcB = s.fcA + 2.0 * half_band + k * sp;
+    Case cb = ca; cb.fc = fcB;
+    CarrierLinkConfig lc = linkCfg(s.ofdm, mode);
+    CarrierLinkConfig lr = lc;
+    lr.cfo_acquisition_range_hz = R;
+    const std::string why = validateCarrierLinkConfig(lr);
+    if (!why.empty()) { std::printf("link configuration with the range refused: %s\n", why.c_str()); std::exit(2); }
+    auto tally = [&](WideTally& t, const LinkResult& r) {
+        ++t.trials;
+        if (r.locked) ++t.locked;
+        if (r.frames >= 1 && r.codewords > 0 && r.ok == r.codewords) ++t.framed;
+    };
+    for (int t = 0; t < trials; ++t) {
+        const uint32_t sa = 500 + 2 * static_cast<uint32_t>(t), sb = 501 + 2 * static_cast<uint32_t>(t);
+        const std::vector<float> a = txDevice(ca, lc, 2, sa, true, s.fcA + 0.8 * R);
+        const std::vector<float> b = txDevice(cb, lc, 2, sb, true, fcB - 0.8 * R);
+        std::mt19937 orng(900 + static_cast<uint32_t>(t));
+        const size_t off_b = orng() % 4000;
+        auto mix = [&](bool with_a, double gb) {
+            std::vector<float> sum(a.size() + 4000 + off_b, 0.f);
+            for (size_t i = 0; i < sum.size(); ++i) {
+                float v = 0.f;
+                if (with_a && i < a.size()) v += a[i];
+                if (gb > 0.0 && i >= off_b && i - off_b < b.size()) v += static_cast<float>(gb) * b[i - off_b];
+                sum[i] = v;
+            }
+            return sum;
+        };
+        const ComplexBuf bb_alone = rxBasebandWide(ca, lr, mix(true, 0.0), prx, s.fcA);
+        double pw = 0.0;
+        const size_t npw = bb_alone.size() * 9 / 10;
+        for (size_t i = 0; i < npw; ++i) pw += std::norm(bb_alone[i]);
+        pw /= static_cast<double>(npw);
+        const double sg = std::sqrt(noiseSigma2(lc, pw, esn0_db) / 2.0);
+        auto noisy = [&](ComplexBuf x, uint32_t seed) {
+            std::mt19937 rng(seed);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            for (auto& v : x) v += ComplexSample(static_cast<float>(sg * nd(rng)), static_cast<float>(sg * nd(rng)));
+            return x;
+        };
+        const uint32_t ns = 3000 + static_cast<uint32_t>(t);
+        tally(res.alone, decode(lr, noisy(bb_alone, ns)));
+        tally(res.with_eq, decode(lr, noisy(rxBasebandWide(ca, lr, mix(true, 1.0), prx, s.fcA), ns)));
+        tally(res.with_hi, decode(lr, noisy(rxBasebandWide(ca, lr, mix(true, 3.1623), prx, s.fcA), ns)));
+        // A silent: anything the receiver acquires is the neighbor.
+        auto bonly = [&](double gb, WideTally& tt) {
+            const LinkResult r = decode(lr, noisy(rxBasebandWide(ca, lr, mix(false, gb), prx, s.fcA), ns));
+            ++tt.trials;
+            if (r.locked) ++tt.locked;
+            if (r.frames >= 1) ++tt.framed;
+        };
+        bonly(1.0, res.only_eq);
+        bonly(3.1623, res.only_hi);
+    }
+    return res;
+}
+
+void printWide(const char* tag, int k, const WideResult& r) {
+    if (!r.planned) { std::printf("    %-8s k=%3d  refused: %s\n", tag, k, r.refusal.c_str()); return; }
+    auto f = [](const WideTally& t) {
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "%d/%d,%d", t.locked, t.trials, t.framed);
+        return std::string(buf);
+    };
+    std::printf("    %-8s k=%3d  planned narrow %.1f wide %.1f, at B narrow %.1f wide %.1f dB | lock,framed: alone %s  B=0dB %s  B=+10dB %s | A silent: B=0dB %s  B=+10dB %s\n",
+                tag, k, r.narrow_rej_db, r.wide_rej_db, r.narrow_actual_db, r.wide_actual_db, f(r.alone).c_str(), f(r.with_eq).c_str(),
+                f(r.with_hi).c_str(), f(r.only_eq).c_str(), f(r.only_hi).c_str());
+    std::fflush(stdout);
+}
+
+void testWideAcquire() {
+    std::printf("=== 9b: acquisition next to a neighbor, wide filter ===\n");
+    const uint8_t mode = modeQpsk12();
+    const double esn0 = 2.38 + 3.0;
+    // 65 carriers: the offset search needs at least 16 comb tones in the short block.
+    NeighborSetup w;
+    w.name = "FFT 128 at 24 kHz, M=8 (device 192 kHz)";
+    w.fd = 192000; w.fo = 24000;
+    w.ofdm = symmetricOfdm(128, 24000, 32);
+    w.fcA = 60000.0;
+    for (const NeighborSetup& s : {withCp(w, 32), withCp(w, 64)}) {
+        const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
+        const double R = 312.5;
+        std::printf("  %s: spacing %.2f Hz, range %.1f Hz, QPSK 1/2 at Es/N0 %.2f dB\n", s.name.c_str(), sp, R, esn0);
+        int kmin = -1;
+        for (int k = 0; k < 400; ++k) {
+            bool fits = true;
+            ChannelFilterRequest q = neighborRequest(s, k * sp, &fits);
+            q.acquisition_range_hz = R;
+            q.foreign_edge_hz -= R + sp;
+            if (!fits) break;
+            if (planChannelFilters(q).ok) { kmin = k; break; }
+        }
+        if (kmin < 0) { std::printf("    no gap fits\n"); continue; }
+        for (int d : {0, 4, 12}) {
+            const WideResult wr = widePoint(s, kmin + d, R, mode, esn0, g_full ? 20 : 6);
+            printWide("plan", kmin + d, wr);
+            const std::string tag = s.name + num(" k=%.0f", kmin + d);
+            check(wr.planned, tag + ": planned");
+            check(wr.wide_actual_db <= -static_cast<double>(channelizer::kMinWideForeignRejectionDb),
+                  tag + num(": wide filter removes %.1f dB of the neighbor", -wr.wide_actual_db));
+            // At the gaps the plan accepts: every burst locks and decodes completely alone,
+            // with the neighbor at equal power, and with it 10 dB stronger; the receiver never
+            // acquires the neighbor when the wanted carrier is silent.
+            check(wr.alone.framed == wr.alone.trials && wr.with_eq.framed == wr.with_eq.trials &&
+                  wr.with_hi.framed == wr.with_hi.trials, tag + ": every burst decodes with the neighbor present");
+            check(wr.only_eq.locked == 0 && wr.only_hi.locked == 0 && wr.only_eq.framed == 0 && wr.only_hi.framed == 0,
+                  tag + ": no lock on the neighbor");
+        }
+        // The filter of the smallest accepted gap, the neighbor moved nearer.
+        bool fits0 = true;
+        ChannelFilterRequest q0 = neighborRequest(s, kmin * sp, &fits0);
+        q0.acquisition_range_hz = R;
+        q0.foreign_edge_hz -= R + sp;
+        const ChannelFilterPlan p0 = planChannelFilters(q0);
+        if (g_full)
+            for (int k : {kmin - 6, kmin - 12, kmin - 18, kmin - 24, kmin - 30, kmin - 36})
+                if (k >= 3) printWide("nearer", k, widePoint(s, k, R, mode, esn0, 20, &p0));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Composite gate
 // ---------------------------------------------------------------------------
 
@@ -1733,12 +2035,14 @@ int main(int argc, char** argv) {
         run("block", testBlock);
         run("agc", [] { testSquelch(); testAgc(); });
         run("wide", testWide);
+        run("widefloor", testWideFloor);
         run("retune", testRetune);
         run("tx", testTx);
         run("refuse", testRefuse);
         run("loop", testLoop);
         run("composite", testComposite);
         run("neighbor", testNeighbor);
+        run("wideacq", testWideAcquire);
         // The ungated neighbor-gap table over the whole grid (14 frames a point):
         // with --full, or when named.
         if (full || !want.empty()) run("sweep", [] {

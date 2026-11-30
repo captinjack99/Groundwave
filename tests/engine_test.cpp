@@ -3342,6 +3342,323 @@ void testSquelchOffFirstFrame(QCoreApplication& app) {
     }
 }
 
+// ---- 15. The pass-through does not depend on the carriers (fix round B, shift 1) ----
+
+// 14a's setup: 2 by 2, entry 0 to 0 with a delay of 480, carrier 1 on real(1),
+// a source file and a tap.
+void fb1Setup(AppState& st, AudioEngineConfig& ec, const std::string& src, const std::string& tap) {
+    defaultSeamSetup(st);
+    routingCounts(st, 2, 2);
+    PassThroughEntry e;
+    e.capture_ch = 0; e.playback_ch = 0; e.delay_samples = 480;
+    st.routing.pass_through.push_back(e);
+    st.carrier1_tx_route = realRoute(1);
+    st.carrier1_rx_route = realRoute(1);
+    ec.rx_passband_source_path = src;
+    ec.tx_passband_tap_path = tap;
+}
+
+// Source of `frames` frames, channel 0 random in (-0.5, 0.5), channel 1 zero.
+std::vector<float> fb1Source(const std::string& path, size_t frames) {
+    std::vector<float> in(frames * 2, 0.f);
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+    for (size_t i = 0; i < frames; ++i) in[2 * i] = u(rng);
+    writeFloats(path, in);
+    return in;
+}
+
+// Channel `tap_ch_of` of the tap, frames [from, to), equals the source's channel 0
+// delayed by `delay`, bit for bit. `src_ch` and `tap_ch` are the interleave widths.
+bool fb1Exact(const std::vector<float>& tap, size_t tap_ch, const std::vector<float>& src,
+              size_t src_ch, size_t delay, size_t from, size_t to) {
+    if (to * tap_ch > tap.size() || from < delay || to <= from) return false;
+    for (size_t i = from; i < to; ++i) {
+        if ((i - delay) * src_ch >= src.size()) return false;
+        uint32_t a, b;
+        std::memcpy(&a, &tap[tap_ch * i], 4);
+        std::memcpy(&b, &src[src_ch * (i - delay)], 4);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+// 15a. A carrier refused by every kind of cause leaves the pass-through
+// running, keyed or not.
+void testFixB1Refused(QCoreApplication& app) {
+    std::printf("\n=== 15a. The pass-through without a carrier ===\n");
+    const std::string src = outDir() + "/engine_fixb_src_15a.f32";
+    const std::string tap = outDir() + "/engine_fixb_tap_15a.f32";
+    const size_t frames = 5 * 48000;
+    const std::vector<float> in = fb1Source(src, frames);
+    struct Out { Run r; bool router = false; std::vector<float> tap; };
+    auto run = [&](bool keyed, const std::function<void(AppState&)>& tweak) {
+        std::remove(tap.c_str());
+        Out o;
+        o.r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            fb1Setup(st, ec, src, tap);
+            tweak(st);
+        }, 6.0, {}, [&](AudioEngine& e) { o.router = (e.router() != nullptr); }, keyed);
+        for (const auto& n : o.r.notices) std::printf("    notice: %s\n", n.c_str());
+        o.tap = readFloats(tap);
+        return o;
+    };
+    const Out a = run(false, [](AppState& st) { st.ofdm.sample_rate = 44101; });
+    check(a.router, "run 1 (a rate the converter refuses, keyed off): the router stands");
+    check(a.tap.size() == 2 * frames, "run 1: the tap holds 240000 frames (" +
+                                          std::to_string(a.tap.size() / 2) + ")");
+    check(fb1Exact(a.tap, 2, in, 2, 480, 480, frames), "run 1: channel 0 is the source delayed by 480, bit for bit");
+    check(countNotices(a.r, "The pass-through keeps running.") == 1,
+          "run 1: one notice says the pass-through keeps running (" +
+              std::to_string(countNotices(a.r, "The pass-through keeps running.")) + ")");
+    const Out b = run(true, [](AppState& st) { st.ofdm.sample_rate = 44101; });
+    check(b.router && b.tap.size() == 2 * frames && fb1Exact(b.tap, 2, in, 2, 480, 480, frames),
+          "run 2 (keyed on): the router stands and the tap is exact");
+    check(b.r.end.stats.frames_tx == 0, "run 2: no carrier frame was sent (" +
+                                            std::to_string(b.r.end.stats.frames_tx) + ")");
+    const Out c = run(false, [](AppState& st) {
+        st.carrier1_tx_route = realRoute(5);
+        st.carrier1_rx_route = realRoute(5);
+    });
+    check(c.router && c.tap.size() == 2 * frames && fb1Exact(c.tap, 2, in, 2, 480, 480, frames),
+          "run 3 (carrier 1 on a channel the device does not have): the router stands and the tap is exact");
+    size_t both = 0;
+    for (const auto& n : c.r.notices)
+        if (n.find("the pass-through keeps running") != std::string::npos &&
+            n.find("channel 5") != std::string::npos) ++both;
+    check(both == 1, "run 3: exactly one notice names channel 5 and says the pass-through keeps running (" +
+                         std::to_string(both) + ")");
+}
+
+// 15b and 15c. A carrier edit rebuilds only the carriers; a change the device
+// layer was built from says so and restarts it.
+void testFixB1Rebuild(QCoreApplication& app) {
+    std::printf("\n=== 15b. A soft rebuild keeps the composite; 15c. a full one says it stops it ===\n");
+    const std::string src = outDir() + "/engine_fixb_src_15b.f32";
+    const std::string tap = outDir() + "/engine_fixb_tap_15b.f32";
+    const size_t frames = 5 * 48000;
+    const std::vector<float> in = fb1Source(src, frames);
+    auto wall = [] { return std::chrono::steady_clock::now(); };
+    using Tp = std::chrono::steady_clock::time_point;
+    for (int keyed = 0; keyed < 2; ++keyed) {
+        std::remove(tap.c_str());
+        uint64_t builds = 0;
+        Tp t_a{}, t_b{}, t_c{}, t_d{};
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            fb1Setup(st, ec, src, tap);
+        }, 6.0, {
+            {1.5, [&](AudioEngine&, AppState&) { t_a = wall(); }},
+            {1.51, [&](AudioEngine&, AppState&) { t_b = wall(); }},
+            {2.5, [&](AudioEngine& e, AppState& st) {
+                 t_c = wall();
+                 {
+                     std::lock_guard<std::mutex> lk(st.mtx);
+                     setModcod(st, Modulation::QAM16, FECRate::Rate_1_2);
+                 }
+                 e.onConfigChanged();
+             }},
+            {2.51, [&](AudioEngine&, AppState&) { t_d = wall(); }},
+        }, [&](AudioEngine& e) { builds = e.dspBuildCount(); }, keyed != 0);
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        const double base_ms = std::chrono::duration<double, std::milli>(t_b - t_a).count();
+        const double reb_ms  = std::chrono::duration<double, std::milli>(t_d - t_c).count();
+        std::printf("  run %d: wall time of one tick %.1f ms; of the tick that carries the soft rebuild %.1f ms "
+                    "(about %.1f ms for the rebuild; informational)\n",
+                    keyed + 1, base_ms, reb_ms, reb_ms - base_ms);
+        const std::vector<float> out = readFloats(tap);
+        const std::string tag = keyed ? "run 2 (keyed on)" : "run 1 (keyed off)";
+        check(builds == 2, tag + ": two DSP builds (" + std::to_string(builds) + ")");
+        check(out.size() == 2 * frames, tag + ": the tap holds 240000+ frames, not truncated (" +
+                                            std::to_string(out.size() / 2) + " of " +
+                                            std::to_string(frames) + ")");
+        check(fb1Exact(out, 2, in, 2, 480, 480, std::min(out.size() / 2, frames)),
+              tag + ": channel 0 is the source delayed by 480, bit for bit, across the rebuild");
+        check(countNotices(r, "restart") == 0, tag + ": no notice says the device restarts");
+        if (keyed) {
+            check(r.end.stats.frames_tx >= 20, "run 2: carrier 1 transmits after the rebuild (" +
+                                                   std::to_string(r.end.stats.frames_tx) + " frames)");
+            size_t first = 0;
+            const size_t from = static_cast<size_t>(2.5 * 48000);
+            for (size_t i = from; i < out.size() / 2; ++i)
+                if (out[2 * i + 1] != 0.f) { first = i; break; }
+            const double after = first ? (static_cast<double>(first) - static_cast<double>(from)) / 48000.0 : -1.0;
+            char m[160];
+            std::snprintf(m, sizeof(m), "run 2: channel 1 is nonzero within 0.2 s of the rebuild (first at +%.3f s)", after);
+            check(first != 0 && after >= 0.0 && after <= 0.2, m);
+            double late = 0.0;
+            for (size_t i = 4 * 48000; i < out.size() / 2; ++i) late += std::fabs(out[2 * i + 1]);
+            check(late > 0.0, "run 2: channel 1 carries the carrier from 4 s on");
+        }
+    }
+
+    // 15c. A pass-through setting is device-layer state.
+    std::remove(tap.c_str());
+    uint64_t builds = 0;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        fb1Setup(st, ec, src, tap);
+    }, 6.0, {
+        {2.5, [&](AudioEngine& e, AppState& st) {
+             {
+                 std::lock_guard<std::mutex> lk(st.mtx);
+                 st.routing.pass_through[0].delay_samples = 960;
+             }
+             e.onConfigChanged();
+         }},
+    }, [&](AudioEngine& e) { builds = e.dspBuildCount(); }, false);
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    const std::vector<float> out = readFloats(tap);
+    check(builds == 2, "15c: two DSP builds (" + std::to_string(builds) + ")");
+    size_t both = 0;
+    for (const auto& n : r.notices)
+        if (n.find("pass-through settings changed") != std::string::npos &&
+            n.find("composite stops") != std::string::npos) ++both;
+    check(both == 1, "15c: exactly one notice says the pass-through settings changed and the composite stops (" +
+                         std::to_string(both) + ")");
+    bool lead = out.size() / 2 > 960;
+    for (size_t i = 0; lead && i < 960; ++i) lead = (out[2 * i] == 0.f);
+    check(lead && fb1Exact(out, 2, in, 2, 960, 960, out.size() / 2),
+          "15c: the reopened tap holds the source from its start, delayed by 960, bit for bit (" +
+              std::to_string(out.size() / 2) + " frames)");
+}
+
+// 15d. The spectrum check and the pilot reference across a soft rebuild.
+void testFixB1Calibration(QCoreApplication& app) {
+    std::printf("\n=== 15d. Spectrum check and pilot across a soft rebuild ===\n");
+    const double fs = 192000.0;
+    const size_t delay = 480, secs = 12;
+    const std::string src = outDir() + "/engine_fixb_src_15d.f32";
+    const std::vector<float> comp = calComposite(secs, 0.09, 3e-4, 0.0, 0.0, 0, 13);
+    check(writeFloats(src, comp), "the composite source file was written");
+    auto setup = [&](AppState& st, AudioEngineConfig& ec, const std::string& tap) {
+        calCarrier(st, 10.0);
+        st.tx_gain_db = -26.f;
+        st.calibration.pilot_injection_percent = 9.0;
+        PassThroughEntry e;
+        e.capture_ch = 0; e.playback_ch = 0; e.delay_samples = static_cast<uint32_t>(delay);
+        st.routing.pass_through.push_back(e);
+        ec.papr.enabled = true;
+        ec.papr.target_papr_db = 7.0f;
+        ec.rx_passband_source_path = src;
+        ec.tx_passband_tap_path = tap;
+    };
+    auto quiet = [](AudioEngine&, AppState&) {};
+    // Run 1: a modulation change at 6.0 s.
+    {
+        const std::string tap = outDir() + "/engine_fixb_tap_15d1.f32";
+        std::remove(tap.c_str());
+        uint64_t builds = 0;
+        std::chrono::steady_clock::time_point w[4];
+        auto stamp = [&](int i) {
+            return [&w, i](AudioEngine&, AppState&) { w[i] = std::chrono::steady_clock::now(); };
+        };
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) { setup(st, ec, tap); },
+                                static_cast<double>(secs), {
+            {5.9, stamp(0)},
+            {5.91, stamp(1)},
+            {6.0, [&w](AudioEngine& e, AppState& st) {
+                 w[2] = std::chrono::steady_clock::now();
+                 {
+                     std::lock_guard<std::mutex> lk(st.mtx);
+                     setModcod(st, Modulation::QAM64, FECRate::Rate_2_3);
+                 }
+                 e.onConfigChanged();
+             }},
+            {6.01, stamp(3)},
+            {6.3, quiet},
+            {6.6, quiet},
+        }, [&](AudioEngine& e) { builds = e.dspBuildCount(); });
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        if (r.before_step.size() != 6) { check(false, "15d run 1: the steps ran"); return; }
+        std::printf("  run 1: wall time of one tick %.1f ms; of the tick that carries the soft rebuild "
+                    "(pilot reference kept, unit peak measured again) %.1f ms (informational)\n",
+                    std::chrono::duration<double, std::milli>(w[1] - w[0]).count(),
+                    std::chrono::duration<double, std::milli>(w[3] - w[2]).count());
+        const double f59 = r.before_step[0].status.calibration.fs_per_percent;
+        const double f63 = r.before_step[4].status.calibration.fs_per_percent;
+        const unsigned long long t63 = r.before_step[4].stats.frames_tx;
+        const unsigned long long t66 = r.before_step[5].stats.frames_tx;
+        std::printf("  run 1: fs/percent %.6f at 5.9 s, %.6f at 6.3 s; frames_tx %llu at 6.3 s, %llu at 6.6 s, %llu at the end\n",
+                    f59, f63, t63, t66, static_cast<unsigned long long>(r.end.stats.frames_tx));
+        check(f59 > 0.0 && f63 == f59, "run 1: the pilot reference is the same after the rebuild, no new pilot wait");
+        check(t66 > t63, "run 1: the carrier was not held after the rebuild (frames_tx " +
+                             std::to_string(t63) + " at 6.3 s, " + std::to_string(t66) + " at 6.6 s)");
+        check(countNotices(r, "no reference yet") == 0, "run 1: no 'no reference yet' notice");
+        check(builds == 2, "run 1: two DSP builds (" + std::to_string(builds) + ")");
+    }
+    // Run 2: the carrier moves by 1000 Hz at 6.0 s: its bands change, a new check runs.
+    {
+        const std::string tap = outDir() + "/engine_fixb_tap_15d2.f32";
+        std::remove(tap.c_str());
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) { setup(st, ec, tap); },
+                                static_cast<double>(secs), {
+            {6.0, [](AudioEngine& e, AppState& st) {
+                 {
+                     std::lock_guard<std::mutex> lk(st.mtx);
+                     st.modem.center_freq = 68000.f;
+                 }
+                 e.onConfigChanged();
+             }},
+            {6.3, quiet},
+            {7.5, quiet},
+            {8.5, quiet},
+        });
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        if (r.before_step.size() != 4) { check(false, "15d run 2: the steps ran"); return; }
+        const unsigned long long t63 = r.before_step[1].stats.frames_tx;
+        const unsigned long long t75 = r.before_step[2].stats.frames_tx;
+        const unsigned long long t85 = r.before_step[3].stats.frames_tx;
+        const unsigned long long te  = r.end.stats.frames_tx;
+        std::printf("  run 2: frames_tx %llu at 6.3 s, %llu at 7.5 s, %llu at 8.5 s, %llu at the end\n",
+                    t63, t75, t85, te);
+        check(t75 == t63, "run 2: the carrier is silent while the new check runs (frames_tx " +
+                              std::to_string(t63) + " at 6.3 s, " + std::to_string(t75) + " at 7.5 s)");
+        check(te > t85, "run 2: the carrier went out after the check (" + std::to_string(t85) +
+                            " at 8.5 s, " + std::to_string(te) + " at the end)");
+        const std::vector<float> t = readFloats(tap);
+        const size_t from = static_cast<size_t>(6.3 * fs), to = static_cast<size_t>(7.9 * fs);
+        check(fb1Exact(t, 1, comp, 1, delay, from, to),
+              "run 2: the composite is bit exact, delayed by 480, from 6.3 s to 7.9 s (carrier silent)");
+    }
+}
+
+// 15e. The margin bookkeeping of the playback block (passMarginStep). The device
+// path itself needs a device; engine_test opens none.
+void testFixB1Margin() {
+    std::printf("\n=== 15e. Pass-through margin arithmetic ===\n");
+    {
+        uint64_t ins = 0, drop = 300;
+        const PassMarginStep s = passMarginStep(ins, drop, 480, 10000);
+        check(s.drop == 300 && s.insert == 0 && ins == 0 && drop == 0, "(a) owed drop 300 is taken from the block");
+    }
+    {
+        uint64_t ins = 0, drop = 700;
+        const PassMarginStep s = passMarginStep(ins, drop, 480, 10000);
+        check(s.drop == 480 && s.insert == 0 && drop == 220, "(b) owed drop 700: 480 taken, 220 left");
+    }
+    {
+        uint64_t ins = 200, drop = 0;
+        const PassMarginStep s = passMarginStep(ins, drop, 480, 1000);
+        check(s.insert == 200 && s.drop == 0 && ins == 0, "(c) owed insert 200 fits the ring");
+    }
+    {
+        uint64_t ins = 200, drop = 0;
+        const PassMarginStep s = passMarginStep(ins, drop, 480, 500);
+        check(s.insert == 20 && ins == 180, "(d) owed insert 200 with room for 20: 20 inserted, 180 left");
+    }
+    {
+        uint64_t ins = 100, drop = 250;
+        const PassMarginStep s = passMarginStep(ins, drop, 480, 10000);
+        check(s.drop == 150 && s.insert == 0 && ins == 0 && drop == 0, "(e) insert 100 and drop 250 cancel to a drop of 150");
+    }
+}
+
+void testFixB1(QCoreApplication& app) {
+    testFixB1Refused(app);
+    testFixB1Rebuild(app);
+    testFixB1Calibration(app);
+    testFixB1Margin();
+}
+
 void testBurstCases(QCoreApplication& app) {
     testBurstStart(app);
     testWideOffset(app);
@@ -3434,6 +3751,11 @@ int main(int argc, char** argv) {
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
+    if (argc > 1 && std::string(argv[1]) == "fixb1") {
+        testFixB1(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
     if (argc > 1 && std::string(argv[1]) == "burst-d") {
         testBurstStart(app);
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
@@ -3481,6 +3803,7 @@ int main(int argc, char** argv) {
     testRouting(app);
     testCalibration(app);
     testBurstCases(app);
+    testFixB1(app);
     testRateCheck();
     testRealIfLoopback(app);
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);

@@ -84,6 +84,23 @@ constexpr float kMinImageRejectionDb = 30.f;
 /// span, or the plan is refused.
 constexpr float kMinForeignRejectionDb = 30.f;
 
+/// The wide receive filter (the one used while the receiver searches, passband
+/// to the pass edge plus the acquisition range) must remove at least this much
+/// of the same foreign band, or the plan is refused. Lower than the narrow
+/// floor because the receiver only has to find the carrier through it; the
+/// engine narrows the filter at lock. Measured through CarrierRx with the
+/// neighbor 10 dB stronger than the wanted carrier, noise at the QPSK 1/2
+/// 1 % point plus 3 dB (Es/N0 5.38 dB), both carriers offset 0.8 x range
+/// toward each other, 20 bursts of two frames a point, FFT 128 at 24 kHz,
+/// spacing 187.5 Hz, range 312.5 Hz (channelizer_test --full wideacq): lock
+/// and complete decode hold in 20 of 20 bursts from 12.1 dB of wide rejection
+/// up; at 10.0 dB 20 of 20 lock and 8 of 20 decode completely, at 7.6 dB
+/// 11 of 20 lock; with the neighbor at equal power every burst decodes down
+/// to 5.9 dB; with the wanted carrier silent the receiver never acquires the
+/// neighbor (0 of 20 at every rejection tried, down to 5.9 dB, neighbor 10 dB
+/// stronger). 20 dB leaves 7.9 dB over the complete-decode point.
+constexpr float kMinWideForeignRejectionDb = 20.f;
+
 /// Longest receive or transmit filter, in device samples.
 constexpr size_t kMaxTaps = 1023;
 
@@ -134,8 +151,8 @@ struct RateFactor {
  *   - unsupported pair: "The device rate of %u Hz and the OFDM rate of %u Hz
  *     have the ratio %u/%u, which the channelizer does not convert: the
  *     device rate must be a whole multiple of the OFDM rate up to 64, or the
- *     two terms of the reduced ratio must be at most 160. Choose an OFDM rate
- *     that divides the device rate."
+ *     reduced ratio must have a numerator above 1 and both terms at most
+ *     160. Choose an OFDM rate that divides the device rate."
  */
 RateFactor planRateFactor(uint32_t device_rate_hz, uint32_t ofdm_rate_hz);
 
@@ -258,7 +275,17 @@ struct ChannelFilterPlan {
  *      engine prefixes "Carrier N: ".)
  *   6. The wide receive filter has the same length as the narrow one, so the
  *      group delay does not change at the switch; its transition is narrower
- *      by the acquisition range and its rejection at S is reported. When
+ *      by the acquisition range and its rejection at S is reported. With a
+ *      foreign stop edge and a range above 0 the wide filter must remove
+ *      kMinWideForeignRejectionDb of the same band: the filter is lengthened
+ *      within the budget until it does, or the plan is refused ("The wide
+ *      receive filter that keeps %s %.6g Hz from the carrier center out of
+ *      the band while the receiver searches its acquisition range of %.6g Hz
+ *      (passband to %.6g Hz) needs %.3g OFDM samples, more than the %.3g the
+ *      cyclic prefix of %.3g samples allows (it would remove %.1f dB, at
+ *      least %.0f dB is needed); lengthen the cyclic prefix, reduce the
+ *      acquisition range, or move the band away from it."). A wide rejection
+ *      under kMinForeignRejectionDb adds a note that gives both figures. When
  *      P + range >= S the plan is refused: "The acquisition range of %.6g Hz
  *      reaches the %s %.6g Hz from the carrier center; reduce the range or
  *      move the band."
@@ -276,6 +303,22 @@ ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& req);
  * allocation has no active carrier.
  */
 double channelPassEdgeHz(const OFDMParams& ofdm);
+
+/**
+ * Where a carrier's receive filter is centered and how far its passband
+ * reaches from there: the one answer both the engine and the band plan ask the
+ * planner with. Real IF: at the carrier center, out to channelPassEdgeHz().
+ * I/Q pair: the receiver mixes by 0 (the pair is already at baseband around the
+ * tuned frequency), so the filter is centered on 0 and symmetric, out to
+ * channelPassEdgeHz() on both sides. It is not centered on the middle of the
+ * occupied band: nothing in the receive chain mixes an I/Q carrier to its own
+ * band center.
+ */
+struct ChannelGeometry {
+    double center_hz    = 0.0;
+    double pass_edge_hz = 0.0;
+};
+ChannelGeometry receiveGeometry(const OFDMParams& ofdm, double plan_center_hz, bool iq);
 
 /** A frequency interval that belongs to someone else. */
 struct ForeignBand {

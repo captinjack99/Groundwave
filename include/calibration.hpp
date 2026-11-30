@@ -208,13 +208,23 @@ std::vector<SpectrumBand> spectrumBandsFor(const std::vector<BandSegment>& segme
  * With every carrier off, the composite in each planned segment and guard.
  *
  * Method: Welch average, Blackman-Harris window, 50 % overlap, FFT length the
- * smallest power of two that gives at least 8 bins in the narrowest band
- * (capped at 65536), over average_s. A band's power is the sum of the bins
- * whose centers fall inside it times the bin width, corrected for the
- * window's noise bandwidth.
+ * smallest power of two that gives at least 8 bins in the narrowest band,
+ * made longer while the floor has fewer than 32 bins and at least 8 Welch
+ * segments would still be averaged (capped at 65536), over average_s. A
+ * band's power is the sum of the bins whose centers fall inside it times the
+ * bin width, corrected for the window's noise bandwidth.
  *
- * Floor: the 10th percentile of the PSD over all bins of all bands (the
- * empty parts of the plan).
+ * Floor: the floor_percentile (default 0.25) of the PSD over the bins of the
+ * Guard bands that
+ * no Segment band holds. Segment bins never enter the floor, so a signal that
+ * fills a segment cannot raise the reference it is compared with. Any band
+ * given with kind Guard counts, so a caller can add a reference band away
+ * from every segment (spectrumBandsFor only makes the guards next to a
+ * segment). The floor needs at least 32 such bins; with fewer the check does
+ * not judge, it refuses: "The spectrum check cannot judge the composite: the
+ * guards and reference bands hold only %zu bins at %.4g Hz resolution (at
+ * least 32 are needed to find the floor outside the segments). Widen the
+ * guards, or add a reference band that is not part of any segment."
  *
  * Refusal threshold: a segment is occupied when its mean PSD is more than
  * segment_excess_db above the floor, or any of its bins is more than
@@ -230,15 +240,24 @@ std::vector<SpectrumBand> spectrumBandsFor(const std::vector<BandSegment>& segme
  * the digital-silence level of -200 dBFS/Hz, is a refusal: "The spectrum
  * check cannot judge the composite: %s." (%s says which.)
  *
- * Limitation, stated: the floor is relative. A plan whose segments and
- * guards are all occupied reads as clear; the absolute figures are in the
- * result for the operator.
+ * Limitation, stated: the floor is relative to the guards and reference
+ * bands. A signal that fills a segment and every guard and reference band
+ * reads as clear, because nothing outside it is left to compare with (the
+ * absolute figures are in the result for the operator). A signal that fills
+ * the segment but not its guards is refused (measured: a +10 dB noise band
+ * in a segment 2.4 kHz wide, guards of 125 Hz, read 1.0 dB above the
+ * floor before the floor came from the guards only, and reads 10.6 to 10.8 dB
+ * now). Percentile: a flat floor read 1.8 to 2.4 dB over the 10th percentile
+ * of the guard bins (5 kHz segment, guards of 78 Hz, 4 seeds), 0.6 to 1.7 dB
+ * over the 25th, and -0.1 to 0.4 dB over the median; the 25th is the default so
+ * the 6 dB limit is not eaten by estimator spread, while a guard that is half
+ * occupied still leaves the quieter guard to set the floor.
  */
 struct SpectrumCheckConfig {
     double average_s          = 2.0;
     double segment_excess_db  = 6.0;
     double tone_excess_db     = 20.0;
-    double floor_percentile   = 0.10;
+    double floor_percentile   = 0.25;   ///< was 0.10 while the floor included segment bins
 };
 
 struct SpectrumBandPower {

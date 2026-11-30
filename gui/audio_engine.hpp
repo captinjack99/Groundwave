@@ -225,6 +225,27 @@ struct FrameErrorWindow {
     size_t bad    = 0;
 };
 
+/// One block of the pass-through margin bookkeeping (AudioEngine::playbackTick).
+/// Owed inserts and drops cancel first; then up to `block_frames` frames are
+/// dropped from the head of the block, and up to the ring's room left after the
+/// block are inserted ahead of it as zero frames. The owed counts are reduced
+/// by what is returned.
+struct PassMarginStep { size_t insert = 0; size_t drop = 0; };
+inline PassMarginStep passMarginStep(uint64_t& owed_insert, uint64_t& owed_drop,
+                                     size_t block_frames, size_t ring_space_frames) {
+    const uint64_t both = std::min(owed_insert, owed_drop);
+    owed_insert -= both;
+    owed_drop   -= both;
+    PassMarginStep s;
+    s.drop = static_cast<size_t>(std::min<uint64_t>(owed_drop, block_frames));
+    owed_drop -= s.drop;
+    const size_t kept = block_frames - s.drop;
+    const size_t room = ring_space_frames > kept ? ring_space_frames - kept : 0;
+    s.insert = static_cast<size_t>(std::min<uint64_t>(owed_insert, room));
+    owed_insert -= s.insert;
+    return s;
+}
+
 // =========================================================================
 // Audio Engine
 // =========================================================================
@@ -236,7 +257,8 @@ public:
     AudioEngine(AppState& state, DataBridge& bridge, QObject* parent = nullptr);
     ~AudioEngine() override;
 
-    /** The routing layer the DSP was built with (null while no carrier runs).
+    /** The routing layer the DSP was built with (null while the routing or a
+     *  passband file is refused; it does not depend on the carriers).
      *  For tests: read it only from the engine's own thread or while the
      *  engine is stopped. */
     const Router* router() const { return router_.get(); }
@@ -358,6 +380,25 @@ public:
         r.handbacks       = c.handbacks.load(std::memory_order_relaxed);
         r.drift_retunes   = c.rx_drift_retunes.load(std::memory_order_relaxed);
         return r;
+    }
+
+    /// The pass-through on a device: the fixed margin it keeps ahead of the
+    /// playback device, and what kept its delay constant since the device opened.
+    struct PassThroughHealth {
+        size_t   margin_frames   = 0;   ///< 0 without a device or a pass-through
+        uint64_t gaps            = 0;   ///< playback underruns seen while it ran
+        uint64_t gap_frames      = 0;
+        uint64_t dropped_frames  = 0;   ///< taken back after underruns
+        uint64_t inserted_frames = 0;   ///< zero frames after capture overruns
+    };
+    PassThroughHealth passThroughHealth() const {
+        PassThroughHealth h;
+        h.margin_frames   = pass_margin_now_.load(std::memory_order_relaxed);
+        h.gaps            = pass_gaps_.load(std::memory_order_relaxed);
+        h.gap_frames      = pass_gap_frames_.load(std::memory_order_relaxed);
+        h.dropped_frames  = pass_dropped_.load(std::memory_order_relaxed);
+        h.inserted_frames = pass_inserted_.load(std::memory_order_relaxed);
+        return h;
     }
 
     struct StreamPacketCounts { uint64_t sent = 0, received = 0, dropped = 0; };
@@ -605,6 +646,63 @@ private:
     }
     bool rx_iq(const Carrier& c) const { return routes_rx_[c.index].kind == RouteKind::IQ; }
 
+    // ---- Rebuild kinds (onConfigChanged) ----
+    /** What the device layer was built from. A rebuild that leaves this
+     *  unchanged is soft: only the carriers are rebuilt. */
+    struct DeviceKey {
+        bool hw = false;
+        int  pb_index = -1, cap_index = -1;
+        std::vector<uint8_t> pb_id, cap_id;
+        std::string pb_name, cap_name;
+        bool     automatic = false;
+        uint32_t rate = 0;
+        uint16_t cap_ch = 0, pb_ch = 0;
+        std::string tap_path, src_path;
+        LoopbackChannelConfig loop;     ///< the software loopback's channel model
+        RoutingConfig routing;          ///< as plannedRouting() would build it
+    };
+    DeviceKey   device_key_;            ///< at the last full build
+    bool        device_up_ = false;     ///< the device layer of the last full build is up (counts > 0, router built)
+    bool        force_full_rebuild_ = false;
+    std::string router_carriers_off_;   ///< the routing sentence when the router runs with every carrier inactive
+    DeviceKey   deviceKeyNow() const;   ///< from state_ (under its lock) and ecfg_
+    /** "" when equal, else the name of the first field that differs, for the
+     *  notice that a rebuild interrupts the pass-through. */
+    static std::string deviceKeyDifference(const DeviceKey& a, const DeviceKey& b);
+    /** The RoutingConfig the router is built from; `refusal` when it cannot run
+     *  at all, `carriers_off` (and every carrier inactive in the result) when it
+     *  runs only without the carriers. Pure: used by deviceKeyNow and the build. */
+    static RoutingConfig plannedRouting(const RoutingSettings& rs, const ChannelRoute tx[kMaxCarriers],
+                                        const ChannelRoute rx[kMaxCarriers], const bool enabled[kMaxCarriers],
+                                        uint32_t rate, bool dc_blocker, float dc_cutoff_hz,
+                                        std::string& refusal, std::string& carriers_off);
+    /** A carrier route that does not match its band plan (a real-IF plan on an
+     *  I/Q route, or the reverse); "" when none. Reads the carriers with a link. */
+    std::string routingCarrierProblem() const;
+    void rebuildDSP();                  ///< soft or full; runs in onConfigChanged's queued call
+    void requestFullRebuild() { force_full_rebuild_ = true; onConfigChanged(); }
+    bool buildDeviceLayer();            ///< full build: modem, device, rings, files, router
+    void buildCarriers(bool soft);      ///< links, carrier routing checks, converters
+    void teardownCarriers();            ///< soft rebuild: carriers go, the device layer and the tails stay
+    void endCarrierBurst(Carrier& c);   ///< key a carrier's converter down into its pending
+    void deviceHealth();                ///< the radio device's loss, overrun, and underrun reports (processRX)
+    QString passNote() const {          ///< appended to a carrier refusal while the composite flows
+        return (pass_active_ && passPaced()) ? QStringLiteral(" The pass-through keeps running.") : QString();
+    }
+
+    // ---- Pass-through margin on a device ----
+    static constexpr double PASS_MARGIN_SECONDS = 0.050;
+    size_t   pass_margin_frames_ = 0;
+    bool     pass_primed_        = false;   ///< margin written since the device opened
+    bool     pass_margin_said_   = false;   ///< the margin notice was said for this device open
+    uint64_t pass_ur_seen_ = 0, pass_ov_seen_ = 0;
+    uint64_t pass_owed_insert_ = 0, pass_owed_drop_ = 0;
+    bool     pass_gap_said_ = false;
+    std::chrono::steady_clock::time_point pass_gap_last_{};
+    std::atomic<uint64_t> pass_gaps_{0}, pass_gap_frames_{0}, pass_dropped_{0}, pass_inserted_{0};
+    std::atomic<size_t>   pass_margin_now_{0};
+    std::vector<float>    zero_frames_;
+
     // ---- Level calibration ----
     CalibrationSettings cal_;                         ///< snapshot (syncConfig)
     double              injection_pct_[kMaxCarriers] = {0.0, 0.0};
@@ -645,7 +743,12 @@ private:
         return (injection_pct_[c.index] > 0.0 && c.inj_ready)
             ? c.level_db : tx_gain_db_ + c.level_db;
     }
-    void   setupCalibration();                        ///< pilot detector and spectrum bands (initDSP)
+    /// The pilot detector's inputs; a soft rebuild keeps the detector, and with
+    /// it a pilot-derived reference, while they are unchanged.
+    uint16_t            pilot_key_cap_ch_ = 0;
+    double              pilot_key_hz_ = 0.0, pilot_key_pct_ = 0.0, pilot_key_volts_ = 0.0;
+    uint32_t            pilot_key_rate_ = 0;
+    void   setupCalibration(bool soft = false);       ///< pilot detector and spectrum bands (initDSP)
     void   calibrationCapture(const float* p, size_t frames);   ///< feed pilot and check (captureTick)
     void   beginSpectrumCheck();                      ///< at the key-on edge
     void   finishSpectrumCheck();
@@ -654,8 +757,6 @@ private:
     std::unique_ptr<PAPRReducer> makePaprFor(const Carrier& c, CarrierTx& tx) const;
     TxChannelizerConfig txChannelizerConfigOf(const Carrier& c) const;
 
-    /** routing_cfg_ from the snapshot; "" or the sentence that refuses it. */
-    std::string buildRoutingConfig();
     /** Read this tick's capture (device ring, loopback ring, or source file),
      *  run the channel models, router_->capture(), and feed every rx_chan. */
     void captureTick();
@@ -667,10 +768,13 @@ private:
     void rxDiagnostics(const ComplexBuf& b);
 
     // ---- Initialization (called in engine thread) ----
-    void initDSP();
+    void initDSP(bool soft = false);
     /** Return a carrier to its start-of-run state: no link, counters and
      *  windows cleared, frame numbering from zero. */
     void resetCarrierRuntime(Carrier& c);
+    /** The link and everything counted with it; not the converters, the
+     *  handover, or the transmit queue. */
+    void resetCarrierLink(Carrier& c);
     void teardownDSP();
     /** Build the carrier link (Carrier::link) from the engine configuration. A
      *  configuration the link layer cannot run (a modulation and code rate

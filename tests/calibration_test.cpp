@@ -6,7 +6,7 @@
  *
  * Test input for the composite comes from LoopbackChannel's synthetic FM
  * composite (mono, pilot, stereo, RDS-like), fed zeros. The spectrum-check
- * thresholds (6 dB mean, 20 dB single bin, 10th percentile floor) are
+ * thresholds (6 dB mean, 20 dB single bin, 25th percentile floor) are
  * settings, not measurements; these tests exercise them as specified.
  *
  * Run with:  ./calibration_test
@@ -527,6 +527,94 @@ void testSpectrum() {
     }
 }
 
+
+/** The floor comes from the guards and reference bands, never from segment
+ *  bins: a signal that fills only the carrier's own segment must be refused. */
+void testSpectrumFloorOutsideSegments() {
+    std::printf("[7b] spectrum floor from the guards only\n");
+    const uint32_t fs = 48000;
+    const size_t n = 131072;
+    const double sigma = 1e-3;
+    const double noise_psd = 2.0 * sigma * sigma / fs;
+    std::vector<float> base(n, 0.0f);
+    addNoise(base, sigma, 11);
+    auto withBand = [&](double lo, double hi, double add_db, uint32_t seed) {
+        std::vector<float> x = base;
+        const std::vector<float> bn = bandNoise(fs, n, lo, hi, noise_psd * (std::pow(10.0, add_db / 10.0) - 1.0), seed);
+        for (size_t i = 0; i < n; ++i) x[i] += bn[i];
+        return x;
+    };
+    auto run = [&](const std::vector<SpectrumBand>& bands, const std::vector<float>& x) {
+        SpectrumCheck s(fs, bands, scfg());
+        feed(s, x);
+        return s.result();
+    };
+    auto segExcess = [](const SpectrumCheckResult& r) {
+        for (const SpectrumBandPower& b : r.bands)
+            if (b.band.kind == SpectrumBandKind::Segment) return b.excess_db;
+        return 0.0;
+    };
+    struct Seg { const char* name; double lo, hi, guard; };
+    const Seg segs[] = {{"SSB segment, guard 125 Hz", 1000.0, 3406.0, 125.0},
+                        {"5 kHz segment, guard 78 Hz", 4000.0, 9000.0, 78.125}};
+    for (const Seg& sg : segs) {
+        const std::vector<SpectrumBand> bands = spectrumBandsFor({{sg.lo, sg.hi}}, 0, sg.guard, fs);
+        const SpectrumCheckResult flat = run(bands, base);
+        std::printf("ACC floor-outside %s: flat floor excess %.2f dB, clear=%d, resolution %.2f Hz\n",
+                    sg.name, segExcess(flat), int(flat.clear), flat.resolution_hz);
+        check(flat.clear && flat.refusal.empty(), "a flat floor is clear", segExcess(flat));
+        check(segExcess(flat) < 3.0, "flat floor reads under 3 dB over the guard floor", segExcess(flat));
+        const SpectrumCheckResult hot = run(bands, withBand(sg.lo, sg.hi, 10.0, 21));
+        std::printf("ACC floor-outside %s: +10 dB in the segment only: excess %.2f dB, clear=%d\n",
+                    sg.name, segExcess(hot), int(hot.clear));
+        check(!hot.clear && hot.refusal.find("Carrier 1 is not keyed: segment ") == 0,
+              "a +10 dB band filling exactly the segment is refused", segExcess(hot));
+        check(segExcess(hot) > 8.0 && segExcess(hot) < 13.0, "segment reads about 10 dB over the floor", segExcess(hot));
+        const SpectrumCheckResult mild = run(bands, withBand(sg.lo, sg.hi, 3.0, 22));
+        check(mild.clear, "a +3 dB band in the segment stays under the 6 dB limit", segExcess(mild));
+    }
+    {
+        // Segment and both guards filled: nothing outside is left to compare
+        // with, so the plan reads as clear (the stated limitation) ...
+        const std::vector<SpectrumBand> bands = spectrumBandsFor({{1000.0, 3406.0}}, 0, 125.0, fs);
+        const std::vector<float> all = withBand(875.0, 3531.0, 10.0, 23);
+        const SpectrumCheckResult r = run(bands, all);
+        std::printf("ACC floor-outside segment and guards filled, no reference band: clear=%d excess %.2f dB\n",
+                    int(r.clear), segExcess(r));
+        check(r.clear, "segment and guards all occupied reads clear without a reference band", segExcess(r));
+        // ... and refused once a reference band away from the segment is given.
+        std::vector<SpectrumBand> with_ref = bands;
+        with_ref.push_back({8000.0, 10000.0, SpectrumBandKind::Guard, 0});
+        const SpectrumCheckResult r2 = run(with_ref, all);
+        std::printf("ACC floor-outside same, reference band 8000 to 10000 Hz: clear=%d excess %.2f dB\n",
+                    int(r2.clear), segExcess(r2));
+        check(!r2.clear && r2.refusal.find("Carrier 1 is not keyed: segment ") == 0,
+              "a reference band outside the filled region refuses it", segExcess(r2));
+    }
+    {
+        // Too few floor bins: refuse, never clear.
+        const std::vector<float> hot = withBand(1000.0, 3406.0, 10.0, 24);
+        const SpectrumCheckResult none = run({{1000.0, 3406.0, SpectrumBandKind::Segment, 0}}, hot);
+        std::printf("ACC floor-outside no guard: %s\n", none.refusal.c_str());
+        check(!none.clear && none.refusal.find("The spectrum check cannot judge the composite: the guards and "
+                                               "reference bands hold only 0 bins") == 0,
+              "a segment with no guard cannot be judged");
+        const SpectrumCheckResult thin = run(spectrumBandsFor({{1000.0, 3406.0}}, 0, 3.0, fs), hot);
+        std::printf("ACC floor-outside guard 3 Hz: %s\n", thin.refusal.c_str());
+        check(!thin.clear && thin.refusal.find("cannot judge the composite: the guards and reference bands hold only ") != std::string::npos &&
+                  thin.refusal.find("Widen the guards, or add a reference band") != std::string::npos,
+              "guards too narrow for 32 bins cannot be judged");
+    }
+    {
+        // A guard bin that another carrier's segment holds is not a floor bin.
+        std::vector<SpectrumBand> two = spectrumBandsFor({{1000.0, 3406.0}}, 0, 125.0, fs);
+        two.push_back({3406.0, 3500.0, SpectrumBandKind::Segment, 1});
+        const std::vector<float> hot = withBand(1000.0, 3500.0, 10.0, 25);
+        const SpectrumCheckResult r = run(two, hot);
+        check(!r.clear, "overlap of a guard with another segment does not feed the floor");
+    }
+}
+
 // ---------------------------------------------------------------- tone
 
 /** Peak interpolation on a zero-padded Blackman-Harris spectrum; returns Hz. */
@@ -676,6 +764,7 @@ int main() {
     testInjection();
     testBandsFor();
     testSpectrum();
+    testSpectrumFloorOutsideSegments();
     testTone();
     if (g_fail) {
         std::printf("calibration_test: %d check(s) FAILED\n", g_fail);
