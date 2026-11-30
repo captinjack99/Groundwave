@@ -1555,17 +1555,34 @@ inline bool sameNumerology(const OFDMParams& o, const OFDMParams& derived) {
 // Carrier checks (shared by the loader and the writer)
 // =========================================================================
 
+/** `p` with the carrier-offset pull-in range the receiver really has: the
+ *  larger of the plan's own acquisition range and the fine estimator's
+ *  (Moose) range, the OFDM rate over twice the symbol length. This is the
+ *  range validateCarriers() must see, because a carrier offset of that size
+ *  moves the occupied band toward its neighbor. A plan that is not ok, or
+ *  has no symbol length, comes back unchanged. The engine and the
+ *  configuration checks both call this, so they refuse the same pairs. */
+inline CarrierPlan withReceiverPullIn(CarrierPlan p) {
+    if (!p.ok) return p;
+    const size_t sym = p.ofdm.symbolLength();
+    if (sym == 0) return p;
+    p.cfo_acquisition_range_hz = std::max(
+        p.cfo_acquisition_range_hz,
+        static_cast<double>(p.ofdm.sample_rate) / (2.0 * static_cast<double>(sym)));
+    return p;
+}
+
 /** The plan of carrier `index` (0 = carrier 1, 1 = carrier 2) as
  *  validateCarriers() wants it: derived from the spec at the device rate
- *  when the carrier has a plan, otherwise built from its guard-based
- *  numerology (a real-IF carrier, edges from the run list, no acquisition
- *  range). Never throws; a carrier that cannot be described comes back with
+ *  when the carrier has a plan (otherwise built from its guard-based
+ *  numerology, a real-IF carrier with edges from the run list), with the
+ *  receiver's pull-in range in both cases. Never throws; a carrier that cannot be described comes back with
  *  ok == false and a sentence in `refusal`. */
 inline CarrierPlan carrierPlanOf(const AppState& state, size_t index) {
     const bool first = (index == 0);
     const std::optional<CarrierSpec>& spec = first ? state.plan1 : state.carrier2.plan;
     const uint32_t device_rate = state.modem.sample_rate;
-    if (spec.has_value()) return derivePlan(device_rate, *spec);
+    if (spec.has_value()) return withReceiverPullIn(derivePlan(device_rate, *spec));
 
     const OFDMParams& o = first ? state.ofdm : state.carrier2.ofdm;
     const double center = first ? static_cast<double>(state.modem.center_freq)
@@ -1585,7 +1602,7 @@ inline CarrierPlan carrierPlanOf(const AppState& state, size_t index) {
     } catch (const std::exception& ex) {
         p.refusal = ex.what();
     }
-    return p;
+    return withReceiverPullIn(std::move(p));
 }
 
 /** Empty when the enabled carriers can share the device; otherwise one

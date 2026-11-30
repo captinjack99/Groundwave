@@ -228,6 +228,12 @@ static int run(int argc, char** argv) {
     const size_t F = carrierFrameSamples(cfg);
     const bool current_layout =
         fitsCarrierLayout(total_samples, P, F, cfg.preamble_every_frames);
+    // The length of an older gw_encode file is only a hint, and a current
+    // file (a lead-in, silence before it, samples after it) can satisfy the
+    // same divisibility by chance. So the file is always tried with the
+    // current receiver first, and the older-layout explanation is given only
+    // when that decode produced nothing.
+    bool old_layout_hint = false;
     if (!current_layout) {
         LDPCDecoder old_ldpc(fec, LDPCBlockSize::Short);
         OFDMModulator old_geom(ofdm);
@@ -236,15 +242,8 @@ static int run(int argc, char** argv) {
             const size_t sym_len = ofdm.symbolLength();
             const size_t old_cw  = ((old_ldpc.codewordBits() + bps_sym - 1) / bps_sym) * sym_len;
             const size_t old_pre = 10 * (static_cast<size_t>(ofdm.fft_size) / 4) + 2 * sym_len;
-            if (total_samples > old_pre && old_cw > 0 &&
-                (total_samples - old_pre) % old_cw == 0) {
-                std::fprintf(stderr,
-                    "Error: %s is in the layout of an older gw_encode (one "
-                    "codeword per frame, one preamble at the start). This "
-                    "version decodes only the carrier layout; encode the audio "
-                    "again with the current gw_encode.\n", in_path.c_str());
-                return 3;
-            }
+            old_layout_hint = total_samples > old_pre && old_cw > 0 &&
+                              (total_samples - old_pre) % old_cw == 0;
         }
         std::fprintf(stderr,
             "Warning: %s does not end on a frame boundary of this carrier "
@@ -318,6 +317,14 @@ static int run(int argc, char** argv) {
         std::fprintf(stderr, "Warning: Opus rejected %llu packets.\n",
                      static_cast<unsigned long long>(opus_failed));
 
+    if (old_layout_hint && (st.acquisitions == 0 || st.codewords_ok == 0)) {
+        std::fprintf(stderr,
+            "Error: %s is in the layout of an older gw_encode (one "
+            "codeword per frame, one preamble at the start). This "
+            "version decodes only the carrier layout; encode the audio "
+            "again with the current gw_encode.\n", in_path.c_str());
+        return 3;
+    }
     if (st.acquisitions == 0) {
         std::fprintf(stderr, "Error: no preamble was acquired in %s (written "
                      "by gw_encode with the same -m/-f/-F/-s/-c?).\n",

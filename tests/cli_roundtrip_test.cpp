@@ -425,6 +425,58 @@ int main(int argc, char** argv) {
               "a file in the earlier one-codeword-per-frame layout is refused with a message");
         std::remove(old.c_str());
     }
+    {
+        // A file in the current layout whose length also satisfies the old
+        // layout's divisibility test (the length is a hint, not a proof):
+        // trailing silence, then leading silence plus trailing silence, each
+        // sized so (length - old preamble) is a multiple of the old codeword.
+        // Each must decode like the clean file, with no older-layout refusal.
+        const OFDMParams ofdm = qcfg.ofdm;
+        OFDMModulator om(ofdm);
+        LDPCEncoder ldpc(FECRate::Rate_1_2, LDPCBlockSize::Short);
+        const size_t bps_sym = om.bitsPerOFDMSymbol();
+        const size_t sym_len = ofdm.symbolLength();
+        const size_t old_cw  = ((ldpc.codewordBits() + bps_sym - 1) / bps_sym) * sym_len;
+        const size_t old_pre = 10 * (static_cast<size_t>(ofdm.fft_size) / 4) + 2 * sym_len;
+        CHECK(bps_sym > 0 && old_cw > 0, "old-layout geometry is available for the padding cases");
+
+        std::remove(out.c_str());
+        const int rc_ref = run(quote(dec) + " -i " + quote(good) + " -o " + quote(out) +
+                               " -m qpsk -f 1/2 2> " + quote(dlog));
+        std::vector<float> ref;
+        wav::WavInfo info{};
+        std::string err;
+        const bool ref_ok = rc_ref == 0 && wav::readFloat(out, ref, info, &err);
+        CHECK(ref_ok && !ref.empty(), "the clean QPSK 1/2 file decodes (reference for the padded files)");
+
+        for (int variant = 0; variant < 2; ++variant) {
+            const size_t lead = variant == 0 ? 0 : 3000;
+            std::vector<float> v(lead, 0.f);
+            v.insert(v.end(), good_pb.begin(), good_pb.end());
+            // Trailing zeros, at least one, until the old test is satisfied.
+            size_t pad = 1;
+            while ((v.size() + pad - old_pre) % old_cw != 0) ++pad;
+            v.resize(v.size() + pad, 0.f);
+            const bool coincides = (v.size() - old_pre) % old_cw == 0;
+            const std::string padded = dir + "/cli_rt_padded.raw";
+            writeFloats(padded, v.data(), v.size());
+            std::remove(out.c_str());
+            const int rc = run(quote(dec) + " -i " + quote(padded) + " -o " + quote(out) +
+                               " -m qpsk -f 1/2 2> " + quote(dlog));
+            const std::string log = slurp(dlog);
+            std::vector<float> pcm;
+            const bool ok = rc == 0 && wav::readFloat(out, pcm, info, &err);
+            char msg[240];
+            std::snprintf(msg, sizeof(msg),
+                "a current-layout file with %zu leading and %zu trailing silent samples, "
+                "length %zu satisfying the old-layout divisibility: decodes, %zu audio samples "
+                "(clean file %zu), no older-layout refusal", lead, pad, v.size(),
+                ok ? pcm.size() : size_t(0), ref.size());
+            CHECK(coincides && ok && !contains(log, "older gw_encode") && pcm.size() >= ref.size() * 9 / 10,
+                  msg);
+            std::remove(padded.c_str());
+        }
+    }
 
     // ---------------------------------------------------------------- 3
     std::printf("\n=== 3. interop: the tools add nothing to the format ===\n");

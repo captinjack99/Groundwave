@@ -182,22 +182,33 @@ inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
 
 /** The result of resolveAutomaticDeviceRate(). */
 struct DeviceRateChoice {
-    uint32_t    rate = 0;      ///< the highest shared rate, 0 when there is none
+    uint32_t    rate = 0;      ///< the rate to open both directions at, 0 when there is none
     std::string message;       ///< empty when rate is not 0, else what to do
+    /// Non-zero: that direction's device lists no rate equal to `rate`, so the
+    /// audio backend resamples it between `rate` and the value given (the
+    /// highest rate that device lists). Both are 0 when nothing is resampled.
+    uint32_t    playback_resampled_from = 0;
+    uint32_t    capture_resampled_from  = 0;
+    /// One sentence naming the device direction that is resampled, from which
+    /// rate to which; empty when nothing is resampled.
+    std::string resample_notice;
 };
 
-/** The automatic device rate: the highest rate that both the playback device
- *  and the capture device list among their native rates. A pure function of
- *  the two lists (order and duplicates do not matter), so it runs without a
- *  device.
- *
- *  A direction whose list is empty is one the device did not describe; it
- *  does not limit the choice, and the highest rate of the other direction is
- *  returned (the same convention as HWAudioDevice::supportedSampleRates()).
- *  The rate the device then really runs at is read back after it opens
- *  (HWAudioDevice::actualRates(), checkDeviceRates()). When both lists are
- *  empty, or the two lists have no rate in common, rate is 0 and message says
- *  what to do instead. */
+/** The automatic device rate. The one place that decides it:
+ *    1. the highest rate that both the playback and the capture device list;
+ *    2. when they share none, the higher of the two directions' highest
+ *       rates, the other direction being resampled by the audio backend
+ *       (playback_resampled_from / capture_resampled_from and resample_notice
+ *       say which, from what rate);
+ *    3. a direction whose list is empty is one the device did not describe; it
+ *       does not limit the choice (rule 1 and 2 use the other list alone, the
+ *       same convention as HWAudioDevice::supportedSampleRates());
+ *    4. when neither direction lists a rate, rate is 0 and message says what
+ *       to do.
+ *  A pure function of the two lists (order, duplicates, and zero entries do
+ *  not matter), so it runs without a device. The rate the device then really
+ *  runs at is read back after it opens (HWAudioDevice::actualRates(),
+ *  checkDeviceRates()). */
 inline DeviceRateChoice resolveAutomaticDeviceRate(
         const std::vector<uint32_t>& playback_rates,
         const std::vector<uint32_t>& capture_rates) {
@@ -207,26 +218,40 @@ inline DeviceRateChoice resolveAutomaticDeviceRate(
         for (uint32_t r : v) best = std::max(best, r);
         return best;
     };
-    if (playback_rates.empty() && capture_rates.empty()) {
+    const uint32_t pb_top  = highest(playback_rates);
+    const uint32_t cap_top = highest(capture_rates);
+    if (pb_top == 0 && cap_top == 0) {
         out.message = "Neither the playback nor the capture device reports a "
-                      "sample rate, so no automatic rate can be chosen; pick a "
-                      "rate by hand or another device pair.";
+                      "sample rate, so no automatic rate can be chosen. "
+                      "Reconnect the devices, pick another device pair, or pick "
+                      "a rate by hand.";
         return out;
     }
-    if (playback_rates.empty()) {
-        out.rate = highest(capture_rates);
-    } else if (capture_rates.empty()) {
-        out.rate = highest(playback_rates);
-    } else {
-        for (uint32_t r : playback_rates) {
-            for (uint32_t c : capture_rates) {
-                if (r == c) { out.rate = std::max(out.rate, r); break; }
-            }
+    if (pb_top == 0) { out.rate = cap_top; return out; }
+    if (cap_top == 0) { out.rate = pb_top; return out; }
+    for (uint32_t r : playback_rates) {
+        if (r == 0) continue;
+        for (uint32_t c : capture_rates) {
+            if (r == c) { out.rate = std::max(out.rate, r); break; }
         }
     }
-    if (out.rate == 0)
-        out.message = "The playback and capture devices share no sample rate; "
-                      "pick a rate by hand or another device pair.";
+    if (out.rate != 0) return out;
+    // No shared rate: the higher top rate wins, the other direction is
+    // resampled by the audio backend.
+    out.rate = std::max(pb_top, cap_top);
+    const bool playback_lower = pb_top < out.rate;
+    (playback_lower ? out.playback_resampled_from : out.capture_resampled_from) =
+        playback_lower ? pb_top : cap_top;
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+        "The playback and capture devices share no sample rate. Both are opened "
+        "at %u Hz; the %s device runs at %u Hz at most, so the audio system "
+        "resamples it between %u Hz and %u Hz.",
+        static_cast<unsigned>(out.rate), playback_lower ? "playback" : "capture",
+        static_cast<unsigned>(playback_lower ? pb_top : cap_top),
+        static_cast<unsigned>(playback_lower ? pb_top : cap_top),
+        static_cast<unsigned>(out.rate));
+    out.resample_notice = buf;
     return out;
 }
 
@@ -362,7 +387,7 @@ public:
 
     /** The automatic device rate for a selection: nativeRates() followed by
      *  resolveAutomaticDeviceRate(). rate 0 and a sentence in message when
-     *  the lists cannot be read or the devices share no rate. */
+     *  the lists cannot be read or neither device lists a rate. */
     DeviceRateChoice resolveDeviceRate(const HWAudioConfig& sel) const;
 
     /** Capture frames dropped because the RX ring was full, since the last

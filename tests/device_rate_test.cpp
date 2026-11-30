@@ -54,25 +54,52 @@ int main() {
         check(c.rate == 48000 && c.message.empty(), "single shared rate");
     }
     {
+        // No shared rate: the higher top rate wins and the other direction is
+        // named as resampled, both ways round.
+        const gw::DeviceRateChoice a = gw::resolveAutomaticDeviceRate({48000}, {192000});
+        check(a.rate == 192000 && a.message.empty(), "48000 against 192000 opens at 192000");
+        check(a.playback_resampled_from == 48000 && a.capture_resampled_from == 0,
+              "the playback side is the resampled one");
+        check(a.resample_notice.find("playback") != std::string::npos &&
+              a.resample_notice.find("48000 Hz and 192000 Hz") != std::string::npos,
+              "the notice names the playback device and both rates");
+        const gw::DeviceRateChoice b = gw::resolveAutomaticDeviceRate({192000}, {48000});
+        check(b.rate == 192000 && b.message.empty(), "192000 against 48000 opens at 192000");
+        check(b.capture_resampled_from == 48000 && b.playback_resampled_from == 0,
+              "the capture side is the resampled one");
+        check(b.resample_notice.find("capture") != std::string::npos &&
+              b.resample_notice.find("48000 Hz and 192000 Hz") != std::string::npos,
+              "the notice names the capture device and both rates");
+        // Several rates each, none shared: the highest of all wins, the other
+        // side is resampled from its own highest.
         const gw::DeviceRateChoice c = gw::resolveAutomaticDeviceRate(
             {44100, 88200}, {48000, 96000});
-        check(c.rate == 0, "no shared rate gives 0");
-        check(c.message.find("share no sample rate") != std::string::npos &&
-              c.message.find("pick a rate by hand") != std::string::npos,
-              "no shared rate says what to do");
+        check(c.rate == 96000 && c.playback_resampled_from == 88200 &&
+              c.capture_resampled_from == 0, "several rates each, none shared");
+        // A shared rate means nothing is resampled.
+        const gw::DeviceRateChoice d = gw::resolveAutomaticDeviceRate(
+            {48000, 96000}, {44100, 96000, 192000});
+        check(d.rate == 96000 && d.playback_resampled_from == 0 &&
+              d.capture_resampled_from == 0 && d.resample_notice.empty(),
+              "a shared rate is not resampled even when a side lists higher");
+        const gw::DeviceRateChoice e = gw::resolveAutomaticDeviceRate({48000}, {48000});
+        check(e.resample_notice.empty(), "a common rate has no resampling notice");
     }
     {
         // A direction that reported nothing does not limit the other.
         const gw::DeviceRateChoice a = gw::resolveAutomaticDeviceRate(
             {}, {44100, 48000, 96000});
-        check(a.rate == 96000 && a.message.empty(), "empty playback list: capture decides");
+        check(a.rate == 96000 && a.message.empty() && a.resample_notice.empty(),
+              "empty playback list: capture decides");
         const gw::DeviceRateChoice b = gw::resolveAutomaticDeviceRate(
             {48000, 192000}, {});
-        check(b.rate == 192000 && b.message.empty(), "empty capture list: playback decides");
+        check(b.rate == 192000 && b.message.empty() && b.resample_notice.empty(),
+              "empty capture list: playback decides");
     }
     {
         const gw::DeviceRateChoice c = gw::resolveAutomaticDeviceRate({}, {});
-        check(c.rate == 0 && !c.message.empty(), "both lists empty is refused with a sentence");
+        check(c.rate == 0 && c.message.find("pick a rate by hand") != std::string::npos,
+              "both lists empty is refused with a sentence");
     }
     {
         // A zero entry is not a rate.
@@ -80,6 +107,9 @@ int main() {
         check(c.rate == 0 && !c.message.empty(), "a list of zeros is refused with a sentence");
         const gw::DeviceRateChoice d = gw::resolveAutomaticDeviceRate({0, 96000}, {0, 96000});
         check(d.rate == 96000, "a zero entry beside a real rate is ignored");
+        const gw::DeviceRateChoice e = gw::resolveAutomaticDeviceRate({0}, {48000});
+        check(e.rate == 48000 && e.resample_notice.empty(),
+              "a list of zeros does not limit the other side");
     }
     {
         // The device object: never initialised, it lists nothing and says why.

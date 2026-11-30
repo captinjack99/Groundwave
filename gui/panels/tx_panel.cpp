@@ -35,17 +35,19 @@ int autoBandwidthHz(const OFDMParams& o, float fc) {
 
 // The first entry of the rate combo. Its item data is 0, which no rate is.
 QString automaticLabel(uint32_t resolved_hz) {
-    QString s = "Automatic (highest the devices share)";
+    QString s = "Automatic (the devices' own rate)";
     if (resolved_hz > 0) s += QString(": %1").arg(srLabel(resolved_hz));
     return s;
 }
 
 constexpr const char* kSampleRateTip =
     "Audio sample rate (Hz). Automatic uses the highest rate the selected "
-    "playback and capture devices both support; picking a rate by hand keeps "
-    "that rate. The rate sets the available passband: Fc + BW/2 must fit "
-    "under SR/2 (Nyquist). The list is populated from the selected HW "
-    "device's reported native rates when available.";
+    "playback and capture devices both list; when they share none, the higher "
+    "of the two devices' rates, and the audio system resamples the other "
+    "device. Picking a rate by hand keeps that rate. The rate sets the "
+    "available passband: Fc + BW/2 must fit under SR/2 (Nyquist). The list "
+    "is populated from the selected HW device's reported native rates when "
+    "available.";
 } // anonymous
 
 // =========================================================================
@@ -970,8 +972,10 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& rates) {
         is_auto = state_.device_rate_automatic;
     }
     // The list a device pair reports is the rates it shares, so its top
-    // entry is what Automatic resolves to. Without a list (loopback, or a
-    // device that reports nothing) it is unknown and the entry says nothing.
+    // entry is what Automatic resolves to. Without a list (loopback, a
+    // device that reports nothing, or devices that share no rate, where
+    // Automatic takes the higher of the two) it is unknown and the entry
+    // says nothing.
     auto_rate_hint_ = 0;
     for (uint32_t r : rates) auto_rate_hint_ = std::max(auto_rate_hint_, r);
     sr_combo_->blockSignals(true);

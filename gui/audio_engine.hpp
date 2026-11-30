@@ -42,6 +42,8 @@
 #include "../include/opus_codec.hpp"
 #include "../include/soundcard_modem.hpp"
 #include "../include/iq_converter.hpp"
+#include "../include/channelizer.hpp"
+#include "../include/dc_blocker.hpp"
 #include "../include/hw_audio.hpp"
 #include "../include/papr_reducer.hpp"
 #include "../include/hierarchical_mod.hpp"
@@ -111,7 +113,9 @@ struct AudioEngineConfig {
     /// the idle channel (noise at the loopback level, silence when it is
     /// noiseless) in real time, as a real receiver hears while nobody
     /// transmits. Off, the receiver sees no samples at all while keyed off,
-    /// so a key-off never moves a frame boundary the way it does on air.
+    /// so a key-off never moves a frame boundary the way it does on air. On
+    /// the summed route (loopback through the real passband) the idle channel
+    /// is silence at the device rate; loopback_channel adds the noise.
     bool   loopback_idle_channel = true;
     /// Software loopback through the real passband instead of the complex
     /// baseband: transmit baseband -> the modem's up-converter -> real samples
@@ -134,6 +138,14 @@ struct AudioEngineConfig {
     /// with one notice and nothing is transmitted or decoded. Never set by
     /// the GUI.
     std::string tx_passband_tap_path;
+    /// TEST SEAM. True: the automatic device rate is resolved as if a hardware
+    /// pair were selected, from test_playback_rates and test_capture_rates (the
+    /// native rates of the two directions, each possibly empty) instead of
+    /// from the devices. No device is opened; the engine stays in loopback.
+    /// Never set by the GUI.
+    bool   test_rate_lists = false;
+    std::vector<uint32_t> test_playback_rates;
+    std::vector<uint32_t> test_capture_rates;
     /// TEST SEAM. Non-empty: the receiver's real passband comes from this
     /// file (headerless float32 at the device rate) instead of the device or
     /// the loopback, at the device rate on the engine's clock (simulated time
@@ -253,6 +265,17 @@ public:
     /// isn't available. Used by the TX panel to populate its SR combo with
     /// rates the device actually supports (vs. the hardcoded list).
     std::vector<uint32_t> supportedSampleRates() const;
+
+    /// What the automatic device rate resolves to for the device pair most
+    /// recently requested (resolveAutomaticDeviceRate() on the pair's native
+    /// rates): the rate, whether a direction would be resampled, or the
+    /// sentence that says why there is none. rate 0 with an empty message
+    /// never occurs. Like supportedSampleRates(), a fresh probe, any thread.
+    DeviceRateChoice automaticDeviceRate() const;
+
+    /// Number of times the DSP chain has been built since the engine was
+    /// constructed (startup and every rebuild). Diagnostics and tests.
+    uint64_t dspBuildCount() const { return dsp_builds_.load(std::memory_order_relaxed); }
 
     /// Enumerate available capture (microphone / line-in) devices.
     /// Spins up a temporary HWAudioDevice just for enumeration if no
@@ -408,9 +431,14 @@ private:
         SyncFSM          sync_fsm;
         ModemStats       stats;                 ///< carrier 2's readouts; carrier 1 writes live_stats_ (statsOf)
         uint64_t         acquisitions = 0;      ///< this carrier's, since startup
-        // ---- summed real route (shift 2; null on the modem route) ----
-        std::unique_ptr<SoundcardModem> tx_chain;   ///< baseband -> real passband at the device rate
-        std::unique_ptr<SoundcardModem> rx_chain;   ///< real passband -> baseband at the OFDM rate
+        // ---- summed route (null on the modem route) ----
+        std::unique_ptr<TxChannelizer> tx_chan;   ///< baseband -> device-rate real passband
+        std::unique_ptr<RxChannelizer> rx_chan;   ///< device-rate real passband -> baseband
+        ChannelFilterPlan  filter_plan;           ///< what buildChannelizers() chose
+        std::vector<float> tx_pending;            ///< passband made and not yet mixed
+        size_t             tx_pending_head = 0;   ///< first unmixed sample of tx_pending
+        bool               key_up_pending  = true;///< the next emitted frame starts a burst
+        ComplexBuf         rx_out;                ///< RxChannelizer output of this tick
     };
     std::array<Carrier, kMaxCarriers> carriers_;
     Carrier&       c1()       { return carriers_[0]; }
@@ -421,12 +449,15 @@ private:
 
     /// Real-passband route: Modem = SoundcardModem converts carrier 1 (one
     /// carrier: today's path); Summed = each carrier has its own converter
-    /// chains (Carrier::tx_chain / rx_chain) and the engine sums their
+    /// channelizers (Carrier::tx_chan / rx_chan) and the engine sums their
     /// passbands into modem_->transmitRaw() and feeds modem_->receiveRaw() to
-    /// every rx_chain. Summed when carrier 2 is enabled or a passband test seam is set.
+    /// every rx_chan. Summed when carrier 2 is enabled, a passband test seam
+    /// is set, or carrier 1's OFDM rate differs from the device rate.
     enum class PassbandRoute { Modem, Summed };
     PassbandRoute route_ = PassbandRoute::Modem;
     std::unique_ptr<LoopbackChannel> sum_channel_;    ///< loopback channel model on the summed route
+    DCBlocker   sum_dc_;                              ///< modem_p_.enable_dc_blocker on the summed route
+    float       rx_gain_db_live_ = 0.f;               ///< fixed capture gain on the summed route
     bool        sum_clip_reported_ = false;
     size_t      sum_clip_clear_samples_ = 0;   ///< samples below full scale since the notice (re-arm after one second)
     bool        carrier1_only_amc_reported_  = false;  ///< the "carrier 1 only" notices, once per run of the condition
@@ -445,16 +476,20 @@ private:
     std::string carriersStartProblem();
     /** validateCarriers() input for one carrier from the engine's snapshot. */
     CarrierPlan enginePlanOf(const Carrier& c) const;
-    /** Build tx_chain and rx_chain for every carrier with a link (summed
-     *  route). False = refused with one notice. */
-    bool buildChains();
+    /** The filter request for carrier c: its pass edge, acquisition range,
+     *  keep-outs and the other running carrier as foreign bands, its CP, and
+     *  carrier 1's forced lengths (modem_p_.lpf_taps / tx_lpf_taps). */
+    ChannelFilterRequest filterRequestOf(const Carrier& c) const;
+    /** Build tx_chan and rx_chan for every carrier with a link (summed
+     *  route). False = refused with one notice; the caller resets every link. */
+    bool buildChannelizers();
+    size_t pendingOf(const Carrier& c) const { return c.tx_pending.size() - c.tx_pending_head; }
     /** Sum the carriers' pending passband into the device queue; `flush`
      *  zero-pads the shorter ones (key-off tails). Returns samples written. */
     size_t mixCarriers(bool flush);
     /** Summed route: read the loopback ring, apply the channel model, and
-     *  feed every rx_chain. */
+     *  feed every rx_chan. */
     void feedRxChains();
-    SoundcardModem& rxModemOf(Carrier& c) { return c.rx_chain ? *c.rx_chain : *modem_; }
     /** Meter, ripple, IQ record and eye block of processRX, on carrier 1's
      *  baseband. */
     void rxDiagnostics(const ComplexBuf& b);
@@ -552,6 +587,14 @@ private:
      *  (see checkDeviceRates in hw_audio.hpp). False = refused: the device
      *  has been closed and the user told. */
     bool verifyDeviceRates();
+    /** The automatic device rate (AppState::device_rate_automatic), resolved
+     *  before the DSP is built so the route, the plans and the device open
+     *  all see the same rate: with a hardware pair selected it is
+     *  resolveAutomaticDeviceRate() on the pair's native rates, written back
+     *  to AppState::modem.sample_rate and said once when it changed. False =
+     *  refused (no rate can be chosen; the user has been told and the DSP is
+     *  not built). Explicit rate or software loopback: nothing happens. */
+    bool resolveDeviceRate();
     /** Mix every stream's decoded audio into the two playback rings. */
     void drainPlayback();
     /** Queue mono decoded audio on both monitor channels. */
@@ -719,6 +762,13 @@ private:
     /// the transmitted stream; one counted before the first frame of a key-up
     /// (the device zero-filling an empty ring) is not.
     bool     rate_refusal_reported_ = false;  ///< the rate message goes out once per open
+    /// The automatic rate's resampling notice last given; the same sentence is
+    /// not repeated by a rebuild, and a different one is (startup() clears it).
+    std::string resample_notice_given_;
+    /// True while the last automatic resolution predicted a resampled
+    /// direction and said so: the open-time read-back then does not say it again.
+    bool     auto_resample_noted_ = false;
+    std::atomic<uint64_t> dsp_builds_{0};
     bool     tx_streaming_      = false;
     uint64_t tx_seen_underruns_ = 0;   ///< device underrun count at the last TX tick
     size_t   tx_lead_samples_   = 0;    ///< bounded device-queue lead (TX rate)
@@ -844,7 +894,7 @@ private:
     float agcDisplayDb() const {
         if (rx_from_file_) return std::numeric_limits<float>::quiet_NaN();
         if (!modem_) return 0.f;
-        return c1().rx_chain ? c1().rx_chain->agcGainDB() : modem_->agcGainDB();
+        return c1().rx_chan ? c1().rx_chan->agcGainDb() : modem_->agcGainDB();
     }
 
     // ---- IQ record / playback ----

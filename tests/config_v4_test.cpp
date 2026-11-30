@@ -534,11 +534,16 @@ void testPlanRefusal() {
     // the sentence names the gap the filters need, on save and on load.
     {
         auto close = twoCarriersWithPlans();
-        setPlan2(*close, makeSpec(10000, 16000, 46.875, 0.0025));   // 3,546.88 Hz from carrier 1 (no range)
+        // 3,546.88 Hz between the occupied edges; the receiver's pull-in
+        // range (fs / (2 x symbol length) for each carrier) narrows the gap
+        // the check sees to 3,504.92 Hz.
+        setPlan2(*close, makeSpec(10000, 16000, 46.875, 0.0025));
         const std::string gap_msg = carriersProblem(*close);
         std::printf("  too close, real IF: %s\n", gap_msg.c_str());
-        check(contains(gap_msg, "are 3546.88 Hz apart; the receive filters need at least 3921.88 Hz"),
-              "real-IF pair 3546.88 Hz apart: the gap sentence names 3921.88 Hz");
+        // Before the pull-in range was part of the plan this read "are 3546.88
+        // Hz apart ... at least 3921.88 Hz"; measured now: 3504.92 and 3926.79.
+        check(contains(gap_msg, "are 3504.92 Hz apart; the receive filters need at least 3926.79 Hz"),
+              "real-IF pair 3546.88 Hz between edges: the gap sentence names 3504.92 Hz apart, 3926.79 Hz needed");
         std::string close_err;
         check(!saveSessionState(*close, kTmp, close_err), "saving carriers that are too close is refused");
         checkContains(close_err, "the receive filters need at least", "save message, too close");
@@ -551,7 +556,9 @@ void testPlanRefusal() {
             doc3.replace(at3, from3.size(), "\"low_hz\":10000,\"high_hz\":16000");
             refused(doc3, "the receive filters need at least", "carriers too close in a file");
         }
-        // An I/Q pair, 6,093.75 Hz apart: the gap the filters need at this numerology.
+        // An I/Q pair, 6,093.75 Hz between the edges (6,008.04 Hz once the
+        // pull-in range is counted): the gap the filters need at this
+        // numerology. Before the pull-in range was counted: 6093.75 and 9656.25.
         AppState iq;
         iq.modem.sample_rate = 48000;
         iq.carrier2.enabled = true;
@@ -559,11 +566,48 @@ void testPlanRefusal() {
         setPlan2(iq, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair));
         const std::string iq_msg = carriersProblem(iq);
         std::printf("  too close, I/Q: %s\n", iq_msg.c_str());
-        check(contains(iq_msg, "the receive filters need at least 9656.25 Hz between their bands"),
-              "I/Q pair 6093.75 Hz apart: the gap sentence names 9656.25 Hz");
+        check(contains(iq_msg, "are 6008.04 Hz apart; the receive filters need at least 9570.54 Hz between their bands"),
+              "I/Q pair 6093.75 Hz between edges: the gap sentence names 6008.04 Hz apart, 9570.54 Hz needed");
         // The same pair moved to a gap that passes.
         setPlan2(iq, makeSpec(7000, 13000, 93.75, 0.001, CarrierRoute::IQPair));
         check(carriersProblem(iq).empty(), "the I/Q pair 10000 Hz apart is accepted: " + carriersProblem(iq));
+    }
+    // Guard-based carriers: the receiver's carrier-offset pull-in (the OFDM
+    // rate over twice the symbol length) widens each band in the check, as it
+    // does in the engine. Carrier 1 at 5500 Hz, FFT 256, CP 1/4, 5 kHz wide;
+    // carrier 2 the same numerology at a 32 kHz OFDM rate.
+    {
+        AppState g;
+        g.modem.sample_rate = 48000;
+        g.modem.center_freq = 5500.f;
+        g.modem.signal_bw   = 5000.f;
+        g.ofdm.target_bw_hz = 5000.f;
+        g.ofdm.fft_size     = 256;
+        g.ofdm.cyclic_prefix = CyclicPrefix::CP_1_4;
+        g.carrier2.enabled  = true;
+        g.carrier2.ofdm     = g.ofdm;
+        g.carrier2.ofdm.sample_rate = 32000;
+        // Measured: with the pull-in the first accepted center of carrier 2
+        // (10 Hz steps from 12 kHz) is 17,810 Hz; the check without the
+        // pull-in accepted 17,800 Hz, and the engine refused it at Start.
+        g.carrier2.center_hz = 17800.0;
+        const std::string near_msg = carriersProblem(g);
+        std::printf("  carrier 2 at 17800 Hz: %s\n", near_msg.c_str());
+        check(contains(near_msg, "Carrier 2: The receive filter that keeps the neighbor carrier") &&
+              contains(near_msg, "cyclic prefix"),
+              "carrier 2 at 17800 Hz (32 kHz OFDM rate) is refused with the filter sentence");
+        std::string near_err;
+        check(!saveSessionState(g, kTmp, near_err), "saving the 17800 Hz pair is refused");
+        checkContains(near_err, "Carrier 2: The receive filter", "save message, 17800 Hz");
+        std::remove(kTmp);
+        const std::string near_doc = serializeConfig(g);
+        refused(near_doc, "Carrier 2: The receive filter", "the 17800 Hz pair in a file");
+        // A little farther apart is accepted, on check, save, and load.
+        g.carrier2.center_hz = 18000.0;
+        check(carriersProblem(g).empty(), "carrier 2 at 18000 Hz is accepted: " + carriersProblem(g));
+        std::string far_err;
+        check(saveSessionState(g, kTmp, far_err), "saving the 18000 Hz pair works: " + far_err);
+        std::remove(kTmp);
     }
     // Overlap of two guard-based carriers.
     refused(v4("{\"center_hz\":12000,\"signal_bw\":6000,\"fft_size\":256},"

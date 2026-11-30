@@ -1248,18 +1248,16 @@ void testOverlapRefused(QCoreApplication& app) {
                   " (" + counts(before.stats) + "; carrier 2: " +
                   counts(before.status.carrier2.stats) + ")");
     }
-    // The first frame after a start can be lost on a carrier (measured: one bad
-    // frame on carrier 2 within the first 2 s of this run, none in 9a, which
-    // starts both carriers the same way); no frame may be bad after the first
-    // 2 s of the corrected run, and both carriers must decode in that time.
+    // No frame may be bad after the correction, from the first one on (with
+    // the channelizers on the summed route: 5 of 5 runs, see the handoff).
     const Snapshot& mid = r.before_step[2];
     const CarrierReadout& c2 = r.end.status.carrier2;
     const CarrierReadout& m2 = mid.status.carrier2;
     check(r.end.stats.frames_ok >= mid.stats.frames_ok + kMinFramesPerWindow &&
-              r.end.stats.frames_bad == mid.stats.frames_bad &&
+              r.end.stats.frames_bad == 0 &&
               c2.running && c2.stats.frames_ok >= m2.stats.frames_ok + kMinFramesPerWindow &&
-              c2.stats.frames_bad == m2.stats.frames_bad,
-          "after the correction both carriers decode and no frame is bad after the first 2 s (" +
+              c2.stats.frames_bad == 0,
+          "after the correction both carriers decode and no frame is bad (" +
               counts(mid.stats) + " -> " + counts(r.end.stats) + "; carrier 2: " +
               counts(m2.stats) + " -> " + counts(c2.stats) + ")");
 }
@@ -1812,6 +1810,498 @@ void testCarrier2Rate(QCoreApplication& app) {
               counts(c2.stats) + ")");
 }
 
+// ---------------------------------------------------------------------------
+// Case 11: the summed route's channelizers. 11a a planned carrier whose OFDM
+// rate is the device rate divided by a whole number (no second carrier); 11b a
+// rational rate and a ratio the channelizer refuses; 11c two carriers at the
+// smallest gap validateCarriers accepts; 11d key-off and key-on cycles with
+// two carriers and the squelch; 11e two carriers at FFT 512.
+// ---------------------------------------------------------------------------
+
+double evmDb(float percent) {
+    return 20.0 * std::log10(std::max(1e-6, static_cast<double>(percent) / 100.0));
+}
+
+// validateCarriers() on the plans the engine builds from `st`: carriersProblem
+// reads the AppState without the receiver's pull-in range (the Moose range,
+// fs / (2 x symbol length), which the engine adds to each carrier), so the
+// engine can refuse a pair it accepts. This is the engine's own rule.
+std::string engineProblem(const AppState& st) {
+    auto plan = [&](size_t i, const OFDMParams& o) {
+        CarrierPlan p = carrierPlanOf(st, i);
+        if (p.ok && o.symbolLength() > 0)
+            p.cfo_acquisition_range_hz = std::max(
+                p.cfo_acquisition_range_hz,
+                static_cast<double>(o.sample_rate) / (2.0 * static_cast<double>(o.symbolLength())));
+        return p;
+    };
+    return validateCarriers({plan(0, st.ofdm), plan(1, st.carrier2.ofdm)});
+}
+
+// The first center of carrier 2, scanning up from `from_hz` in `step_hz` steps,
+// that the engine's rule accepts with carrier 1 as it stands in `st`; 0 when
+// none is accepted below 24 kHz.
+double firstAcceptedCenter2(AppState& st, double from_hz, double step_hz) {
+    for (double c = from_hz; c <= 24000.0; c += step_hz) {
+        st.carrier2.center_hz = c;
+        if (engineProblem(st).empty()) return c;
+    }
+    return 0.0;
+}
+
+void testChannelizerPlanned(QCoreApplication& app) {
+    std::printf("\n=== 11a. Planned carrier 1 on a 48 kHz device, whole-number decimation ===\n");
+    CarrierSpec spec;
+    spec.segments.push_back({8000.0, 11000.0});
+    spec.subcarrier_spacing_hz = 46.875;
+    spec.cp_duration_s = 0.002;
+    const CarrierPlan p = derivePlan(48000, spec);
+    char m[300];
+    std::snprintf(m, sizeof(m), "the plan is accepted ('%s') with a decimation of %u (at least 2), "
+                  "OFDM rate %.0f Hz", p.refusal.c_str(), static_cast<unsigned>(p.decimation),
+                  p.ofdm_rate_hz);
+    check(p.ok && p.decimation >= 2, m);
+    if (!p.ok || p.decimation < 2) return;
+    AudioEngine::StreamPacketCounts a, b;
+    const std::vector<Step> steps = {
+        {4.0, [&a](AudioEngine& e, AppState&) { a = e.streamPacketCounts(0, 0); }},
+    };
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        st.modem.sample_rate = 48000;
+        detail::applyPlanNumerology(st.ofdm, p.ofdm);
+        st.modem.center_freq = static_cast<float>(p.center_hz);
+        st.ofdm.target_bw_hz = st.modem.signal_bw;
+        st.plan1 = spec;
+        // 1024-QAM 3/4: the 3 kHz band at QPSK 1/2 carries 1.5 kb/s (a frame
+        // lasts 587 ms; measured), at 256-QAM 3/4 still not the 6 kb/s Opus
+        // needs at its minimum plus the packet overhead (notice, 316 to 360
+        // packets rise instead of 400).
+        setModcod(st, Modulation::QAM1024, FECRate::Rate_3_4);
+        st.stream_configs[0].enabled = true;
+        toneStreams(st);
+        ec.loopback_channel.snr_db = 35.0;
+    }, 14.0, steps, [&b](AudioEngine& e) { b = e.streamPacketCounts(0, 0); });
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    const ModemStats& s = r.end.stats;
+    std::printf("  %s, SNR %.1f dB, EVM %.1f dB, stream 0 received %llu -> %llu\n",
+                counts(s).c_str(), static_cast<double>(s.snr_db),
+                evmDb(s.evm_percent), static_cast<unsigned long long>(a.received),
+                static_cast<unsigned long long>(b.received));
+    check(r.notices.empty(), "no notice");
+    check(s.sync_state >= SyncState::Locked && s.frames_bad == 0 && s.frames_ok >= 40,
+          "locked, no bad frame, at least 40 ok (" + counts(s) + ")");
+    const long long rise = static_cast<long long>(b.received) - static_cast<long long>(a.received);
+    // 10 s from 4 s to the end at 20 ms a packet is 500 packets: at least 400
+    // (0.8 of them). The plan's 400 over 8 s is the whole 400 sent in 8 s; the
+    // first 12 s run measured 398.
+    check(rise >= 400, "stream 0 received rises by " + std::to_string(rise) +
+                           " from 4 s to 14 s (at least 400 of the 500 sent)");
+}
+
+void testChannelizerRates(QCoreApplication& app) {
+    std::printf("\n=== 11b. Carrier 2 at a rational OFDM rate, then at a ratio the channelizer refuses ===\n");
+    {
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+            twoCarrierSetup(st);
+            st.carrier2.ofdm.sample_rate = 32000;   // 2/3 of the device rate
+            const double c = firstAcceptedCenter2(st, 12000.0, 50.0);
+            std::printf("  carrier 2 center %.0f Hz (the first that the engine's rule accepts)\n", c);
+            if (c > 0.0) st.carrier2.center_hz = c;
+            ec.loopback_channel.snr_db = 30.0;
+        }, 15.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        const CarrierReadout& c2 = r.end.status.carrier2;
+        std::printf("  carrier 1: %s, EVM %.1f dB; carrier 2: %s, EVM %.1f dB\n",
+                    counts(r.end.stats).c_str(), evmDb(r.end.stats.evm_percent),
+                    counts(c2.stats).c_str(), evmDb(c2.stats.evm_percent));
+        check(r.notices.empty(), "no notice");
+        check(r.end.stats.sync_state >= SyncState::Locked && r.end.stats.frames_bad == 0 &&
+                  r.end.stats.frames_ok >= 20 && c2.running &&
+                  c2.stats.sync_state >= SyncState::Locked && c2.stats.frames_bad == 0 &&
+                  c2.stats.frames_ok >= 20,
+              "both carriers lock with no bad frame (" + counts(r.end.stats) + "; carrier 2: " +
+                  counts(c2.stats) + ")");
+    }
+    {
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+            twoCarrierSetup(st);
+            st.carrier2.ofdm.sample_rate = 44101;   // 48000 / 44101 reduces to a ratio past 160
+            ec.loopback_channel.snr_db = 30.0;
+        }, 4.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(countNotices(r, "does not convert") == 1 && r.notices.size() == 1,
+              "exactly one notice, and it says the channelizer does not convert the ratio (" +
+                  std::to_string(r.notices.size()) + " notices)");
+        check(r.end.stats.frames_tx == 0 && r.end.status.carrier2.stats.frames_tx == 0,
+              "no carrier transmitted (" + counts(r.end.stats) + "; carrier 2: " +
+                  counts(r.end.status.carrier2.stats) + ")");
+    }
+}
+
+// One run of the 9a pair with the center of carrier 2 at `c2_center`. `other`:
+// 0 both carriers, 1 carrier 1 alone, 2 carrier 2's settings alone on carrier 1.
+Run neighborRun(QCoreApplication& app, double c2_center, int other, double snr_db) {
+    return runEngine(app, [=](AppState& st, AudioEngineConfig& ec) {
+        twoCarrierSetup(st);
+        st.carrier2.center_hz = c2_center;
+        ec.loopback_channel.snr_db = snr_db;
+        if (other != 0) {
+            // A single carrier takes the summed route (the channelizers, the
+            // same front end as the pair) only when a passband seam is set;
+            // otherwise it is the modem route's complex loopback, which has
+            // no filters at all.
+            ec.tx_passband_tap_path = outDir() + "/engine_11c_tap.f32";
+            // Carrier 2's stream goes with it; both on one carrier would not
+            // fit (the packet planner says so).
+            st.stream_configs[1].enabled = false;
+        }
+        if (other == 1) {
+            st.carrier2.enabled = false;
+        } else if (other == 2) {
+            st.carrier2.enabled = false;
+            st.modem.center_freq = static_cast<float>(c2_center);
+            setModcod(st, Modulation::QAM256, FECRate::Rate_2_3);
+        }
+    }, 12.0, {});
+}
+
+void testChannelizerNeighbor(QCoreApplication& app) {
+    std::printf("\n=== 11c. Two carriers at the smallest gap validateCarriers accepts ===\n");
+    AppState probe;
+    twoCarrierSetup(probe);
+    const double c2 = firstAcceptedCenter2(probe, 12000.0, 10.0);
+    const BandEdges e1 = occupiedBandEdgesHz(probe.ofdm);
+    const BandEdges e2 = occupiedBandEdgesHz(probe.carrier2.ofdm);
+    const double gap = (c2 + e2.low_hz) - (static_cast<double>(probe.modem.center_freq) + e1.high_hz);
+    char m[300];
+    std::snprintf(m, sizeof(m), "carrier 2 at %.0f Hz is the first center (10 Hz steps) that "
+                  "validateCarriers accepts: gap %.0f Hz", c2, gap);
+    check(c2 > 0.0, m);
+    if (c2 <= 0.0) return;
+    probe.carrier2.center_hz = c2 - 10.0;
+    check(!engineProblem(probe).empty(), "10 Hz closer is refused");
+    // Two conditions. Without channel noise the EVM is the filters and the
+    // neighbor's leakage alone (about -55 dB, so a leakage at -62 dB already
+    // reads as 1 dB; measured), and the gate is the leakage itself: the
+    // difference of the two EVM powers, at least 50 dB below the signal. With
+    // channel noise at 30 dB (wideband, as in 9a) the EVM is -28 to -34 dB and
+    // the 0.5 dB gate of the plan applies. A carrier alone sees the same
+    // noise per carrier only 3.01 dB lower in noise power relative to the
+    // pair: the pair's two carriers are each 6.02 dB below the sum the noise
+    // is set against, a lone carrier is not. So the lone runs take
+    // 3.01 dB less SNR.
+    for (int pass = 0; pass < 2; ++pass) {
+        const double snr = (pass == 0) ? -200.0 : 30.0;
+        const double snr_solo = (pass == 0) ? -200.0 : 30.0 - 3.01;
+        std::printf("  -- %s\n", pass == 0 ? "no channel noise" : "channel SNR 30 dB (26.99 dB alone)");
+        const Run both  = neighborRun(app, c2, 0, snr);
+        const Run solo1 = neighborRun(app, c2, 1, snr_solo);
+        const Run solo2 = neighborRun(app, c2, 2, snr_solo);
+        for (const auto& n : both.notices) std::printf("    notice (both): %s\n", n.c_str());
+        for (const auto& n : solo1.notices) std::printf("    notice (carrier 1 alone): %s\n", n.c_str());
+        for (const auto& n : solo2.notices) std::printf("    notice (carrier 2 alone): %s\n", n.c_str());
+        const CarrierReadout& b2 = both.end.status.carrier2;
+        check(both.notices.empty() && both.end.stats.frames_bad == 0 && b2.stats.frames_bad == 0 &&
+                  both.end.stats.frames_ok >= 20 && b2.stats.frames_ok >= 20,
+              "both carriers: no notice, no bad frame (" + counts(both.end.stats) + "; carrier 2: " +
+                  counts(b2.stats) + ")");
+        const double e_both[2] = {evmDb(both.end.stats.evm_percent), evmDb(b2.stats.evm_percent)};
+        const double e_solo[2] = {evmDb(solo1.end.stats.evm_percent), evmDb(solo2.end.stats.evm_percent)};
+        std::printf("  EVM carrier 1: %.2f dB with the neighbor, %.2f dB alone; carrier 2: %.2f dB with the "
+                    "neighbor, %.2f dB alone\n", e_both[0], e_solo[0], e_both[1], e_solo[1]);
+        check(solo1.end.stats.frames_bad == 0 && solo2.end.stats.frames_bad == 0 &&
+                  solo1.end.stats.frames_ok >= 20 && solo2.end.stats.frames_ok >= 20 &&
+                  solo1.notices.empty() && solo2.notices.empty(),
+              "each carrier alone: no notice, no bad frame (" + counts(solo1.end.stats) + "; " +
+                  counts(solo2.end.stats) + ")");
+        for (size_t c = 0; c < 2; ++c) {
+            if (pass == 0) {
+                const double leak = std::pow(10.0, e_both[c] / 10.0) - std::pow(10.0, e_solo[c] / 10.0);
+                const double leak_db = 10.0 * std::log10(std::max(leak, 1e-12));
+                std::snprintf(m, sizeof(m), "carrier %zu: the neighbor's leakage is at least 50 dB below "
+                              "the signal (%.1f dB; 1e-12 = no measurable leakage)", c + 1, leak_db);
+                check(leak_db <= -50.0, m);
+            } else {
+                std::snprintf(m, sizeof(m), "carrier %zu EVM with the neighbor is within 0.5 dB of alone "
+                              "(%+.2f dB)", c + 1, e_both[c] - e_solo[c]);
+                check(std::fabs(e_both[c] - e_solo[c]) <= 0.5, m);
+            }
+        }
+    }
+    std::remove((outDir() + "/engine_11c_tap.f32").c_str());
+}
+
+void testChannelizerBursts(QCoreApplication& app) {
+    std::printf("\n=== 11d. Five key-off and key-on cycles, two carriers, squelch on ===\n");
+    constexpr double kStart = 3.0, kPeriod = 3.0, kOffFor = 1.0, kEnd = 20.0, kProbe = 0.05, kWatch = 1.5;
+    constexpr int kCycles = 5;
+    auto setKey = [](bool on, AppState& st) {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.tx_enabled = on;
+    };
+    unsigned long long ok_at_on[kCycles][2] = {};
+    unsigned long long bad_at[kCycles][2][2] = {};   // [cycle][carrier][0 = at key-off, 1 = at key-on]
+    std::vector<std::vector<std::array<unsigned long long, 2>>> probes(kCycles);
+    std::vector<Step> steps;
+    for (int k = 0; k < kCycles; ++k) {
+        const double off = kStart + k * kPeriod, on = off + kOffFor;
+        steps.push_back({off, [=, &bad_at](AudioEngine&, AppState& st) {
+                             const Snapshot s = snapshot(st);
+                             bad_at[k][0][0] = s.stats.frames_bad;
+                             bad_at[k][1][0] = s.status.carrier2.stats.frames_bad;
+                             setKey(false, st);
+                         }});
+        steps.push_back({on, [=, &ok_at_on, &bad_at](AudioEngine&, AppState& st) {
+                             setKey(true, st);
+                             const Snapshot s = snapshot(st);
+                             ok_at_on[k][0] = s.stats.frames_ok;
+                             ok_at_on[k][1] = s.status.carrier2.stats.frames_ok;
+                             bad_at[k][0][1] = s.stats.frames_bad;
+                             bad_at[k][1][1] = s.status.carrier2.stats.frames_bad;
+                         }});
+        for (double t = on + kProbe; t <= on + kWatch; t += kProbe)
+            steps.push_back({t, [k, &probes](AudioEngine&, AppState& st) {
+                                 const Snapshot s = snapshot(st);
+                                 probes[static_cast<size_t>(k)].push_back(
+                                     {s.stats.frames_ok, s.status.carrier2.stats.frames_ok});
+                             }});
+    }
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+        twoCarrierSetup(st);
+        st.modem.enable_rx_squelch = true;
+        ec.loopback_channel.snr_db = 30.0;
+    }, kEnd, steps);
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    const CarrierReadout& c2 = r.end.status.carrier2;
+    std::printf("  carrier 1: %s; carrier 2: %s\n", counts(r.end.stats).c_str(),
+                counts(c2.stats).c_str());
+    // A receiver that is locked when the signal stops counts the frame that
+    // never arrives as one bad frame (case 5 on the modem route measures the
+    // same: one bad frame in its one gap, signal-gone drops 1). Measured here:
+    // 1 to 2 such frames per gap and none while keyed on. So the gates are no
+    // bad frame between a key-on and the next key-off (the burst start loses
+    // nothing), and at most 2 in each gap.
+    bool keyed_clean = true, gaps_short = true;
+    for (int k = 0; k < kCycles; ++k) {
+        std::printf("  cycle %d bad frames (carrier 1, carrier 2): at key-off %llu, %llu; at key-on %llu, %llu\n",
+                    k + 1, bad_at[k][0][0], bad_at[k][1][0], bad_at[k][0][1], bad_at[k][1][1]);
+        for (size_t c = 0; c < 2; ++c) {
+            const unsigned long long prev_on = (k == 0) ? 0ULL : bad_at[k - 1][c][1];
+            if (bad_at[k][c][0] != prev_on) keyed_clean = false;
+            if (bad_at[k][c][1] - bad_at[k][c][0] > 2) gaps_short = false;
+        }
+    }
+    const unsigned long long end_bad[2] = {r.end.stats.frames_bad, c2.stats.frames_bad};
+    for (size_t c = 0; c < 2; ++c)
+        if (end_bad[c] != bad_at[kCycles - 1][c][1]) keyed_clean = false;
+    check(keyed_clean, "no bad frame while keyed on, either carrier");
+    check(gaps_short, "at most 2 bad frames in each key-off gap, either carrier");
+    // A frame lasts the keyed time over the frames made (the preambles are in
+    // the mean).
+    const double keyed = kEnd - kCycles * kOffFor;
+    const double frame_s[2] = {keyed / static_cast<double>(std::max<unsigned long long>(1, r.end.stats.frames_tx)),
+                               keyed / static_cast<double>(std::max<unsigned long long>(1, c2.stats.frames_tx))};
+    for (int k = 0; k < kCycles; ++k) {
+        for (int c = 0; c < 2; ++c) {
+            double rec = -1.0;
+            const auto& pr = probes[static_cast<size_t>(k)];
+            for (size_t i = 0; i < pr.size(); ++i)
+                if (pr[i][static_cast<size_t>(c)] > ok_at_on[k][c]) {
+                    rec = (static_cast<double>(i) + 1.0) * kProbe;
+                    break;
+                }
+            char b[240];
+            // Two frame durations (the first frame after a start is not
+            // decoded: the receiver acquires on its preamble) plus 0.1 s for
+            // the preamble itself, the lead-in, the squelch delay, and the
+            // probe step. Measured 0.40 s and 0.35 s in every cycle.
+            std::snprintf(b, sizeof(b), "cycle %d, carrier %d: a frame decodes %.2f s after key-on "
+                          "(at most 2 frame durations = %.2f s, plus 0.1 s)",
+                          k + 1, c + 1, rec, 2.0 * frame_s[c]);
+            check(rec > 0.0 && rec <= 2.0 * frame_s[c] + 0.1, b);
+        }
+    }
+}
+
+void testChannelizerFft512(QCoreApplication& app) {
+    std::printf("\n=== 11e. Two carriers at FFT 512, cyclic prefix 1/4 ===\n");
+    // Carrier 2 at the first center the engine's rule accepts, and at 18 kHz
+    // (where an earlier measurement through the old converter chains lost the
+    // first frame of each carrier after a start).
+    for (int pass = 0; pass < 2; ++pass) {
+        const Run r = runEngine(app, [pass](AppState& st, AudioEngineConfig& ec) {
+            twoCarrierSetup(st);
+            st.ofdm.fft_size = 512;
+            st.carrier2.ofdm.fft_size = 512;
+            const double c = (pass == 0) ? firstAcceptedCenter2(st, 12000.0, 250.0) : 18000.0;
+            std::printf("  carrier 2 center %.0f Hz (%s)\n", c,
+                        pass == 0 ? "the first in 250 Hz steps that the engine's rule accepts" : "fixed");
+            if (c > 0.0) st.carrier2.center_hz = c;
+            ec.loopback_channel.snr_db = 30.0;
+        }, 15.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        const CarrierReadout& c2 = r.end.status.carrier2;
+        std::printf("  carrier 1: %s, EVM %.1f dB; carrier 2: %s, EVM %.1f dB\n",
+                    counts(r.end.stats).c_str(), evmDb(r.end.stats.evm_percent),
+                    counts(c2.stats).c_str(), evmDb(c2.stats.evm_percent));
+        check(r.notices.empty(), "no notice");
+        check(r.end.stats.sync_state >= SyncState::Locked && r.end.stats.frames_bad == 0 &&
+                  r.end.stats.frames_ok >= 20 && c2.running &&
+                  c2.stats.sync_state >= SyncState::Locked && c2.stats.frames_bad == 0 &&
+                  c2.stats.frames_ok >= 20,
+              "both carriers lock with no bad frame, the first frame after the start included (" +
+                  counts(r.end.stats) + "; carrier 2: " + counts(c2.stats) + ")");
+    }
+}
+
+void testChannelizerCases(QCoreApplication& app) {
+    testChannelizerPlanned(app);
+    testChannelizerRates(app);
+    testChannelizerNeighbor(app);
+    testChannelizerBursts(app);
+    testChannelizerFft512(app);
+}
+
+// ---------------------------------------------------------------------------
+// Case 12: the automatic device rate. 12a to 12d resolve it from two lists of
+// native rates through the engine's test seam (no device is opened; the engine
+// stays in software loopback), 12e runs a carrier at its own 48 kHz OFDM rate
+// on a device rate of 192 and 384 kHz in software loopback.
+// ---------------------------------------------------------------------------
+
+void testAutomaticRate(QCoreApplication& app) {
+    std::printf("\n=== 12a to 12d. The automatic device rate from two lists of native rates ===\n");
+    auto lists = [](AudioEngineConfig& ec, std::vector<uint32_t> pb, std::vector<uint32_t> cap) {
+        ec.test_rate_lists     = true;
+        ec.test_playback_rates = std::move(pb);
+        ec.test_capture_rates  = std::move(cap);
+        ec.loopback_channel.snr_db = 30.0;
+    };
+    {
+        uint32_t stored = 0;
+        uint64_t builds = 0;
+        AppState* sp = nullptr;
+        const std::vector<Step> steps = {
+            {3.0, [](AudioEngine& e, AppState&) { e.onConfigChanged(); }},
+        };
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            sp = &st;
+            st.device_rate_automatic = true;
+            st.modem.sample_rate = 48000;
+            lists(ec, {48000}, {192000});
+        }, 7.0, steps, [&](AudioEngine& e) {
+            builds = e.dspBuildCount();
+            std::lock_guard<std::mutex> lk(sp->mtx);
+            stored = sp->modem.sample_rate;
+        });
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        std::printf("  %s, %llu DSP builds\n", counts(r.end.stats).c_str(),
+                    static_cast<unsigned long long>(builds));
+        check(stored == 192000, "12a: 48000 against 192000 resolves to 192000 and is written back (" +
+                                    std::to_string(stored) + ")");
+        check(countNotices(r, "The device rate is now 192000 Hz (automatic); it was 48000 Hz") == 1,
+              "12a: the rate-change notice comes once across a rebuild");
+        check(countNotices(r, "the playback device runs at 48000 Hz at most, so the audio system "
+                              "resamples it between 48000 Hz and 192000 Hz") == 1,
+              "12a: the resampling notice names the playback device and both rates, once");
+        check(builds == 2, "12a: one DSP build at the start and one for the rebuild, no loop (" +
+                               std::to_string(builds) + ")");
+        check(r.end.stats.sync_state >= SyncState::Locked && r.end.stats.frames_ok >= 20,
+              "12a: the carrier runs at the resolved rate (" + counts(r.end.stats) + ")");
+    }
+    {
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            st.device_rate_automatic = true;
+            st.modem.sample_rate = 48000;
+            lists(ec, {44100, 48000, 96000}, {48000, 96000});
+        }, 4.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(countNotices(r, "The device rate is now 96000 Hz (automatic)") == 1 &&
+                  countNotices(r, "resamples") == 0 && r.notices.size() == 1,
+              "12b: lists sharing 96000 and 48000 resolve to 96000, with no resampling notice");
+    }
+    {
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            st.device_rate_automatic = false;
+            st.modem.sample_rate = 48000;
+            lists(ec, {44100, 48000, 96000}, {48000, 96000});
+        }, 4.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(r.notices.empty() && r.end.stats.sync_state >= SyncState::Locked,
+              "12c: an explicit 48000 stays 48000 with no notice (" + counts(r.end.stats) + ")");
+    }
+    {
+        uint32_t stored = 0;
+        AppState* sp = nullptr;
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            sp = &st;
+            st.device_rate_automatic = true;
+            st.modem.sample_rate = 48000;
+            lists(ec, {}, {});
+        }, 3.0, {}, [&](AudioEngine&) {
+            std::lock_guard<std::mutex> lk(sp->mtx);
+            stored = sp->modem.sample_rate;
+        });
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(countNotices(r, "Neither the playback nor the capture device reports a sample rate") == 1 &&
+                  r.notices.size() == 1 && r.end.stats.frames_tx == 0 && stored == 48000,
+              "12d: two empty lists are refused once with the sentence, nothing is transmitted, "
+              "the stored rate is untouched");
+    }
+}
+
+// One run of the default carrier (a 48 kHz OFDM rate, QPSK 1/2, the default
+// guard-based numerology) through the real passband loopback with the device
+// rate `device_hz`; `wall_s` receives the wall-clock time of the whole run.
+Run deviceRateRun(QCoreApplication& app, uint32_t device_hz, double seconds, double& wall_s) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const Run r = runEngine(app, [device_hz](AppState& st, AudioEngineConfig& ec) {
+        st.device_rate_automatic = false;
+        st.modem.sample_rate = device_hz;
+        st.ofdm.sample_rate  = 48000;
+        // The same occupied band at every device rate: the automatic rule
+        // depends on the device rate and would change the carrier otherwise.
+        st.modem.signal_bw = autoSignalBandwidthHz(48000.0, st.modem.center_freq);
+        ec.loopback_real_if = true;
+        ec.loopback_channel.snr_db = 30.0;
+    }, seconds, {});
+    wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return r;
+}
+
+void testHighDeviceRate(QCoreApplication& app) {
+    std::printf("\n=== 12e. A 48 kHz OFDM rate on a 192 and a 384 kHz device rate (software loopback) ===\n");
+    const double seconds = 12.0;
+    double w48 = 0.0, w192 = 0.0, w384 = 0.0;
+    const Run r48  = deviceRateRun(app, 48000, seconds, w48);
+    const Run r192 = deviceRateRun(app, 192000, seconds, w192);
+    const Run r384 = deviceRateRun(app, 384000, seconds, w384);
+    for (const auto& n : r192.notices) std::printf("    192 kHz notice: %s\n", n.c_str());
+    for (const auto& n : r384.notices) std::printf("    384 kHz notice: %s\n", n.c_str());
+    std::printf("  48 kHz: %s, EVM %.1f dB, wall %.2f s for %.0f s simulated (%.2f x)\n",
+                counts(r48.end.stats).c_str(), evmDb(r48.end.stats.evm_percent), w48, seconds, w48 / seconds);
+    std::printf("  192 kHz: %s, EVM %.1f dB, wall %.2f s (%.2f x)\n",
+                counts(r192.end.stats).c_str(), evmDb(r192.end.stats.evm_percent), w192, w192 / seconds);
+    std::printf("  384 kHz: %s, EVM %.1f dB, wall %.2f s (%.2f x)\n",
+                counts(r384.end.stats).c_str(), evmDb(r384.end.stats.evm_percent), w384, w384 / seconds);
+    const double ok48 = static_cast<double>(r48.end.stats.frames_ok);
+    check(r48.end.stats.sync_state >= SyncState::Locked && r48.end.stats.frames_ok >= 20,
+          "the 48 kHz reference run locks (" + counts(r48.end.stats) + ")");
+    auto gate = [&](const char* what, const Run& r) {
+        const ModemStats& s = r.end.stats;
+        const double share = ok48 > 0.0 ? static_cast<double>(s.frames_ok) / ok48 : 0.0;
+        char m[260];
+        std::snprintf(m, sizeof(m), "%s: locked, no bad frame, frames_ok %llu is %.2f of the 48 kHz run's %.0f (at least 0.9)",
+                      what, static_cast<unsigned long long>(s.frames_ok), share, ok48);
+        check(r.notices.empty() && s.sync_state >= SyncState::Locked && s.frames_bad == 0 &&
+                  share >= 0.9, m);
+    };
+    gate("192 kHz device, decimation 4", r192);
+    if (r384.notices.empty()) gate("384 kHz device, decimation 8", r384);
+    else check(r384.notices.size() == 1 && r384.end.stats.frames_tx == 0,
+               "384 kHz device: refused once with the notice above, nothing transmitted");
+}
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     g_argv0 = argv[0];
@@ -1835,6 +2325,11 @@ int main(int argc, char** argv) {
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
+    if (argc > 1 && std::string(argv[1]) == "overlap") {
+        testOverlapRefused(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
     if (argc > 1 && std::string(argv[1]) == "seam") {
         testPassbandFileSeam(app);
         testAgainstTools(app);
@@ -1848,6 +2343,23 @@ int main(int argc, char** argv) {
         testNoticesOnce(app);
         testStartRefusals(app);
         testCarrier2Rate(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (argc > 1 && std::string(argv[1]) == "channelizer") {
+        testChannelizerCases(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (argc > 1 && (std::string(argv[1]) == "channelizer-a" || std::string(argv[1]) == "channelizer-c")) {
+        if (std::string(argv[1]) == "channelizer-a") testChannelizerPlanned(app);
+        else testChannelizerNeighbor(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (argc > 1 && std::string(argv[1]) == "rate") {
+        testAutomaticRate(app);
+        testHighDeviceRate(app);
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
@@ -1877,6 +2389,9 @@ int main(int argc, char** argv) {
     testNoticesOnce(app);
     testStartRefusals(app);
     testCarrier2Rate(app);
+    testChannelizerCases(app);
+    testAutomaticRate(app);
+    testHighDeviceRate(app);
     testRateCheck();
     testRealIfLoopback(app);
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);

@@ -18,8 +18,10 @@ put the same frames on the air.
 
 The front end for several carriers is in the library too: a channelizer per
 carrier, a routing layer for real and I/Q channels with pass-through, and
-level calibration against the stereo pilot. The engine does not run on them
-yet; it still uses one converter per carrier.
+level calibration against the stereo pilot. The engine runs its carriers
+through the channelizers whenever two carriers share a device or a carrier's
+OFDM rate differs from the device rate; routing and calibration are not
+wired into it yet.
 
 ### OFDM physical layer
 
@@ -254,7 +256,7 @@ yet; it still uses one converter per carrier.
 - The squelch no longer locks the AGC for good when `squelch.enabled` is
   false.
 
-### Front end for several carriers (new, not yet used by the engine)
+### Front end for several carriers (new)
 
 - **Channelizer** (`channelizer.hpp`). One per carrier and direction: a
   mixer, a channel filter that decimates by a whole number up to 64 or
@@ -403,9 +405,38 @@ built on it. The engine and the command-line tools share both.
   not have, a carrier with no stream, or one input device feeding both
   carriers is refused with one message, and neither carrier transmits until
   the setting is corrected.
-- **A carrier whose OFDM rate is not the rate its converter runs at is
-  refused at start** on the single-carrier route. It used to run at the
-  wrong rate.
+- **A carrier's OFDM rate no longer has to be the device rate.** The engine
+  puts such a carrier on a channelizer, which decimates by a whole number
+  or converts by a ratio: a planned carrier decimated by 8 from 48 kHz, a
+  32 kHz carrier on a 48 kHz device, and a 48 kHz carrier on 192 and
+  384 kHz devices all run with no failed frame. A pair of rates the
+  channelizer cannot convert exactly is refused with one message and
+  nothing is transmitted. It used to run at the wrong rate.
+- **Two carriers run on channelizers.** Each receiver's filter is planned
+  against the other carrier, so a neighbor at the smallest gap the plan
+  accepts (7,455 Hz at FFT 256, 48 kHz, cyclic prefix 1/4) leaks 64 dB or
+  more below the carrier and moves its EVM by 0.2 dB or less at 30 dB SNR.
+  Two carriers at FFT 512 with a cyclic prefix of 1/4 no longer lose their
+  first frame after a start. Keying off and on five times with the squelch
+  armed at 64-QAM 3/4 loses no frame while keyed on, and a frame decodes
+  within 0.4 s of each key-on.
+- **The loader, the saver, and the GUI refuse the carrier pairs the engine
+  refuses.** They now count the receiver's carrier-offset pull-in range when
+  two carriers are checked; without it they accepted pairs that the engine
+  then refused at Start.
+- **`gw_decode` no longer refuses a file by its length.** Every file goes
+  through the current receiver, and the older `gw_encode` layout is named
+  only when nothing decoded. A recording that begins with a lead-in or with
+  silence, and happened to match the older layout's length, used to be
+  refused.
+- **The device rate can follow the device.** With the automatic setting and
+  a hardware device pair, the engine takes the highest rate both devices
+  list. When they share none it takes the higher of the two, lets the audio
+  backend resample the other direction, and says once which device is
+  resampled from which rate. In Windows shared mode a device lists one
+  rate, its mix format, so that is the rate the carrier's converters run
+  at. An explicit rate is kept, and software loopback keeps its configured
+  rate. Two devices that list no rate at all are refused.
 - **The engine and the command-line tools are tested against each other
   through files.** The engine's passband is decoded by `gw_decode`, and a
   file from `gw_encode` is decoded by the engine, at QPSK 1/2 with FFT 256,
@@ -564,8 +595,7 @@ built on it. The engine and the command-line tools share both.
 - The device sample rate can be set to automatic, which is the default for
   a new session and the first entry of the TX panel's rate list. A file
   marks it with `automatic` in its device section; a file without the mark
-  keeps the rate it carries. The engine does not act on it yet and keeps
-  using the stored rate.
+  keeps the rate it carries.
 - Presets round-trip every modem field and carry a real bandwidth that fits
   their centre frequency.
 - Frame header version is checked; streams are scheduled fairly when a frame
@@ -756,12 +786,20 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
 - Not yet proven off-air on a real exciter and receiver.
 - Nothing in the GUI edits a band plan or the second carrier yet. They are
   set in the configuration file.
-- In the engine two carriers are still separated only by each converter's
-  low-pass filter, and the configuration is held to the gap the channelizer
-  needs. At a 48 kHz device rate that means a cyclic prefix of 1/4 and about
-  8 kHz between occupied bands (tested at 5.5 and 19 kHz); at 1/8 no pair of
-  5 kHz carriers fits below the device Nyquist frequency. Two carriers have
-  not been run through a sound card.
+- Two carriers at a 48 kHz device rate need a cyclic prefix of 1/4 and about
+  7.5 kHz between occupied bands; at 1/8 no pair of 5 kHz carriers fits
+  below the device Nyquist frequency. A higher device rate with decimation
+  narrows the gap. Two carriers have not been run through a sound card.
+- The engine does not use the routing layer or the calibration yet: it
+  still opens one mixed channel, and a carrier's level comes from the TX
+  gain.
+- The TX panel's one rate list sets a carrier's OFDM rate and the device
+  rate together, so with the automatic device rate chosen the OFDM rate
+  cannot be picked there, and the panel does not show the rate the engine
+  resolved when the two devices share none.
+- The automatic device rate has been tried only in Windows shared mode on
+  two built-in devices and a virtual cable; exclusive mode and USB
+  interfaces are not probed.
 - The front end for several carriers has not met hardware. Pass-through is
   bit exact only where the device carries float32 untouched, the pilot
   calibration has not been compared with a modulation monitor, and nothing
