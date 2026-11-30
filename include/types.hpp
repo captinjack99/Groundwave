@@ -17,6 +17,7 @@
     #endif
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include <complex>
@@ -474,6 +475,19 @@ inline BandEdges occupiedBandEdgesHz(const OFDMParams& p) {
     const double sp = p.subcarrierSpacing();
     return BandEdges{(static_cast<double>(s.low_index) - 0.5) * sp,
                      (static_cast<double>(s.high_index) + 0.5) * sp};
+}
+
+/** The signal bandwidth "automatic" stands for: 80 % of the symmetric fit
+ *  around the center, 2 x 0.8 x min(center, Nyquist - center). Every automatic
+ *  bandwidth in the project (a signal_bw of 0 in the engine, the GUI, a
+ *  configuration file, and the command-line tools) resolves to this value.
+ *  Returns 0 when the center is not inside (0, Nyquist), which no bandwidth
+ *  fits. Float arithmetic, so the tools and the engine get the same bits. */
+inline float autoSignalBandwidthHz(double sample_rate_hz, double center_hz) {
+    const float nyquist = static_cast<float>(sample_rate_hz) * 0.5f;
+    const float center  = static_cast<float>(center_hz);
+    if (!(center > 0.f && center < nyquist)) return 0.f;
+    return 2.f * 0.8f * std::min(center, nyquist - center);
 }
 
 /** Checks OFDMParams::explicit_runs (a no-op when it is empty) and throws

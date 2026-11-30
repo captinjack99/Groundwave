@@ -60,14 +60,10 @@ struct PresetConfig {
  *  the active subcarriers inside that window (AudioEngine::syncConfig
  *  mirrors one into the other on every sync).
  *
- *  Leaving signal_bw at its 0 ("auto") default was not a neutral choice: auto
- *  means the allocation's own occupied bandwidth, which at the default
- *  5%-per-side guard is ~90% of the sample rate — 42.9 kHz for FFT 256 at
- *  48 kHz. That does not fit around a 12 kHz centre frequency, so the
- *  SoundcardModem constructor threw "Signal bandwidth exceeds available
- *  passband" and the engine was left dead on a factory preset. Every slot
- *  now carries a real bandwidth that fits inside (0, Nyquist) around its
- *  centre frequency.
+ *  Every factory slot carries a real bandwidth that fits inside (0, Nyquist)
+ *  around its center frequency. A signal_bw of 0 means automatic, which the
+ *  engine, the tools, and the configuration loader all resolve with
+ *  autoSignalBandwidthHz().
  */
 inline void setPresetBandwidth(PresetConfig& p, float bw_hz) {
     p.modem.signal_bw   = bw_hz;
@@ -844,6 +840,11 @@ struct AppState {
         // OFDMModulator (see audio_engine.cpp syncConfig).
         OFDMParams o = ofdm;
         o.target_bw_hz = modem.signal_bw;
+        // A signal_bw of 0 is "automatic": the engine resolves it to
+        // autoSignalBandwidthHz, so the displayed numbers do the same. A
+        // planned carrier's run list does not read target_bw_hz.
+        if (o.target_bw_hz == 0.f && !plan1.has_value())
+            o.target_bw_hz = autoSignalBandwidthHz(modem.sample_rate, modem.center_freq);
         return ComputedParams::compute(o, frame, modem.enable_rs_outer);
     }
 

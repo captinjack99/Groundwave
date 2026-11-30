@@ -274,28 +274,32 @@ endif()
 if(TARGET gw_modem)
     # The gates are gw_modem's own exit status (0 only when the run met its
     # limits: --min-accepted percent of the received codewords accepted, at most
-    # --max-lock-losses lock losses; 3, 5, 6 otherwise) plus a floor on the
-    # codewords received, so a run that decoded almost nothing cannot pass. No
+    # --max-lock-losses lock losses, and --min-received percent of the frames
+    # the run itself transmitted cut by the receiver; 3, 5, 6, 7 otherwise). No
     # PASS_REGULAR_EXPRESSION: ctest would then ignore the exit status.
-    # Floors are below the measured counts (240 to 245 at -d 8, 378 to 396 at
-    # -d 13) by about 20 percent, which covers the run-to-run frame count.
+    # --min-received replaces a floor on the absolute codeword count, which
+    # failed on a loaded machine: the run lasts a fixed wall-clock time, and
+    # one run sent only 299 frames (293 received, a correct result) against a
+    # floor of 300. Measured share received: 249 of 250 and 256 of 257 with
+    # the 3-sample slip, 415 of 416 and 416 of 417 with the unreported
+    # 37-sample slip, 411 of 417, 409 of 415, and 420 of 426 with the reported
+    # one (the frames passed while searching are not cut). The gate is 90 %.
     add_test(NAME gw_modem_slip_tracked_test
-             COMMAND gw_modem --mode internal -d 8 --slip 3)
-    set_tests_properties(gw_modem_slip_tracked_test PROPERTIES
-        FAIL_REGULAR_EXPRESSION "RX codewords : ([0-9]|[0-9][0-9]|1[0-9][0-9])[^0-9]")
+             COMMAND gw_modem --mode internal -d 8 --slip 3 --min-received 90)
     add_test(NAME gw_modem_reacquire_test
              COMMAND gw_modem --mode internal -d 13 --slip 37 --min-accepted 90
-                     --max-lock-losses 1)
+                     --max-lock-losses 1 --min-received 90)
     set_tests_properties(gw_modem_reacquire_test PROPERTIES
-        FAIL_REGULAR_EXPRESSION "dropped never;RX codewords : ([0-9]|[0-9][0-9]|[12][0-9][0-9])[^0-9]")
+        FAIL_REGULAR_EXPRESSION "dropped never")
     add_test(NAME gw_modem_slip_notify_test
              COMMAND gw_modem --mode internal -d 13 --slip 37 --slip-notify
-                     --max-lock-losses 1)
-    # Exit status covers: all codewords accepted, at most 1 lock loss. The
-    # regular expressions cover the rest: at least one lock loss and a second
-    # acquisition (the point of the test).
+                     --max-lock-losses 1 --min-received 90)
+    # Exit status covers: all codewords accepted, at most 1 lock loss, at
+    # least 90 % of the transmitted frames received. The regular expressions
+    # cover the rest: at least one lock loss and a second acquisition (the
+    # point of the test).
     set_tests_properties(gw_modem_slip_notify_test PROPERTIES
-        FAIL_REGULAR_EXPRESSION "dropped never;Lock losses  : 0[^0-9];Acquisitions : [01][^0-9];RX codewords : ([0-9]|[0-9][0-9]|[12][0-9][0-9])[^0-9]")
+        FAIL_REGULAR_EXPRESSION "dropped never;Lock losses  : 0[^0-9];Acquisitions : [01][^0-9]")
 endif()
 
 set(GW_TEST_MONITOR_DEVICE "none" CACHE STRING "Playback device the engine's audio monitor uses under ctest; none = no device")

@@ -2359,6 +2359,28 @@ void test_refused_drag_leaves_state() {
     }
 }
 
+// "Automatic" bandwidth: a state with signal_bw 0 shows and stores the value
+// every other part of the project resolves it to.
+void test_auto_bandwidth_is_shared() {
+    for (const float fc : {6000.f, 12000.f, 18000.f}) {
+        gw::AppState state;
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.modem.sample_rate = 48000;
+            state.ofdm.sample_rate = 48000;
+            state.modem.center_freq = fc;
+            state.modem.signal_bw = 0.f;
+        }
+        gw::TxPanel panel(state);
+        panel.refreshFromState();
+        const float want = std::floor(gw::autoSignalBandwidthHz(48000.0, fc));
+        REQUIRE("auto_bw_value_positive", want > 0.f);
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE_NEAR("auto_bw_panel_resolves_to_shared_rule", state.modem.signal_bw, want, 1.f);
+        REQUIRE_NEAR("auto_bw_target_mirrors", state.ofdm.target_bw_hz, want, 1.f);
+    }
+}
+
 // Carrier 1 from a band plan, as a version 4 file leaves it.
 void givePlan(gw::AppState& state) {
     gw::CarrierSpec s;
@@ -2562,6 +2584,7 @@ int main(int argc, char** argv) {
         test_damaged_session_refused();
         test_refused_drag_leaves_state();
         test_planned_carrier_edits_refused();
+        test_auto_bandwidth_is_shared();
         test_unsaveable_session_is_reported();
         test_refused_copies_are_numbered();
     } catch (const std::exception& e) {

@@ -1214,7 +1214,14 @@ void AudioEngine::syncConfig() {
         snapshot_streams = state_.stream_configs;
         // Propagate the configured signal bandwidth into OFDMParams so the
         // guard calculation keeps the active subcarriers inside it.
-        c1().ofdm.target_bw_hz = state_.modem.signal_bw;
+        // A signal_bw of 0 is "automatic" and resolves here, before the value
+        // reaches the modem or target_bw_hz, to the rule the tools use. A
+        // planned carrier's run list does not read it, so it stays 0.
+        if (modem_p_.signal_bw == 0.f && !state_.plan1.has_value()) {
+            modem_p_.signal_bw = autoSignalBandwidthHz(modem_p_.sample_rate,
+                                                       modem_p_.center_freq);
+        }
+        c1().ofdm.target_bw_hz = modem_p_.signal_bw;
         // Carrier 2 (AppState::carrier2). Its occupied band is set by its own
         // target_bw_hz; peak reduction is carrier 1's only.
         carriers_[1].enabled   = state_.carrier2.enabled;
@@ -1223,6 +1230,12 @@ void AudioEngine::syncConfig() {
         carriers_[1].frame     = state_.carrier2.frame;
         carriers_[1].center_hz = state_.carrier2.center_hz;
         carriers_[1].plan      = state_.carrier2.plan;
+        // The same automatic rule as carrier 1: a carrier 2 with no declared
+        // width and no plan takes the width that fits around its own center.
+        if (carriers_[1].ofdm.target_bw_hz == 0.f && !carriers_[1].plan.has_value()) {
+            carriers_[1].ofdm.target_bw_hz = autoSignalBandwidthHz(
+                modem_p_.sample_rate, static_cast<float>(carriers_[1].center_hz));
+        }
         carrier2_stream_claim_ = state_.carrier2.stream_mask;
         // Sync hierarchical mod config from AppState. The engine's
         // ecfg_.hier is the authoritative working copy used by initDSP;

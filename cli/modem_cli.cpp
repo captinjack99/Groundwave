@@ -99,9 +99,12 @@ void usage() {
         "                     codewords were accepted (default 100)\n"
         "  --max-lock-losses n  Exit 6 when the receiver lost lock more than n\n"
         "                     times (default 0)\n"
-        "Exit status: 0 the run met both limits; 3 nothing decoded (no preamble,\n"
+        "  --min-received p   Exit 7 when the receiver cut fewer than p percent of\n"
+        "                     the frames this run transmitted (default 0; modes\n"
+        "                     with a local transmitter)\n"
+        "Exit status: 0 the run met its limits; 3 nothing decoded (no preamble,\n"
         "or no accepted codeword); 5 too few codewords accepted; 6 too many lock\n"
-        "losses; 1 usage, configuration, or encoder error; 130 interrupted. A tx\n"
+        "losses; 7 too few of the transmitted frames received; 1 usage, configuration, or encoder error; 130 interrupted. A tx\n"
         "run has no receiver and exits 0 when it completes.\n"
         "Ctrl-C stops the run cleanly and still prints the summary.\n");
 }
@@ -201,6 +204,7 @@ static int run(int argc, char** argv) {
     bool  slip_notify  = false; // --slip-notify: tell the receiver about it
     float min_accepted_pct = 100.f;   // --min-accepted: exit 5 below this share
     int   max_lock_losses  = 0;       // --max-lock-losses: exit 6 above this
+    float min_received_pct = 0.f;     // --min-received: exit 7 below this share of TX frames
     bool list_only = false;
     bool use_mmse = true;       // Wiener channel estimation, as the GUI engine
 
@@ -218,7 +222,8 @@ static int run(int argc, char** argv) {
             (a == "--mode" || a == "--pb" || a == "--cap" || a == "--bw" ||
              a == "--tone" || a == "--snr" || a == "--slip" || a == "-d" || a == "-c" ||
              a == "-s" || a == "-F" || a == "-m" || a == "-f" ||
-             a == "--min-accepted" || a == "--max-lock-losses");
+             a == "--min-accepted" || a == "--max-lock-losses" ||
+             a == "--min-received");
         if (!takes_value) {
             std::fprintf(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
@@ -249,6 +254,9 @@ static int run(int argc, char** argv) {
                  min_accepted_pct <= 100.f;
         else if (a == "--max-lock-losses")
             ok = parseInt(v, max_lock_losses) && max_lock_losses >= 0;
+        else if (a == "--min-received")
+            ok = parseFloat(v, min_received_pct) && min_received_pct >= 0.f &&
+                 min_received_pct <= 100.f;
         else if (a == "-d")     ok = parseInt(v, duration_sec);
         else if (a == "-c")    ok = parseFloat(v, center_hz);
         else if (a == "-s")     ok = parseU32(v, sample_rate);
@@ -327,7 +335,7 @@ static int run(int argc, char** argv) {
         return 1;
     }
     if (signal_bw_hz <= 0.f) {   // auto: 80% of the symmetric fit
-        signal_bw_hz = 2.f * 0.8f * std::min(center_hz, nyquist - center_hz);
+        signal_bw_hz = autoSignalBandwidthHz(sample_rate, center_hz);
     }
     if (center_hz - signal_bw_hz * 0.5f <= 0.f ||
         center_hz + signal_bw_hz * 0.5f >= nyquist) {
@@ -728,6 +736,18 @@ static int run(int argc, char** argv) {
                      "(exit status 6).\n",
                      static_cast<unsigned long long>(st.locks_lost), max_lock_losses);
         return 6;
+    }
+    // Judged against what this run itself sent, so the limit holds on a loaded
+    // machine where fewer frames fit in the same wall-clock time.
+    if (mode != "rx" && min_received_pct > 0.f &&
+        pct(st.frames, frames_tx) < static_cast<double>(min_received_pct)) {
+        std::fprintf(stderr, "Error: %llu of %llu transmitted frames were received; "
+                     "%.1f%% is below --min-received %.1f (exit status 7).\n",
+                     static_cast<unsigned long long>(st.frames),
+                     static_cast<unsigned long long>(frames_tx),
+                     pct(st.frames, frames_tx),
+                     static_cast<double>(min_received_pct));
+        return 7;
     }
     return 0;
 }

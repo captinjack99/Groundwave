@@ -211,9 +211,10 @@ static int run(int argc, char** argv) {
     ofdm.fft_size    = static_cast<uint16_t>(fft_size);
     ofdm.modulation  = mod;
     ofdm.sample_rate = sample_rate;
-    // Mirror gw_encode's bandwidth derivation so the OFDM allocation
-    // (target_bw_hz) and the down-converter's LPF agree on both ends.
-    const float signal_bw = 2.f * 0.8f * std::min(center_hz, nyquist - center_hz);
+    // The same automatic bandwidth as gw_encode (autoSignalBandwidthHz), so
+    // the OFDM allocation (target_bw_hz) and the down-converter's LPF agree
+    // on both ends.
+    const float signal_bw = autoSignalBandwidthHz(sample_rate, center_hz);
     ofdm.target_bw_hz = signal_bw;
     const CarrierLinkConfig cfg = cli::makeCliLinkConfig(ofdm, mode, use_mmse);
 

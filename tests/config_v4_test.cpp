@@ -785,6 +785,36 @@ void testGuardReaders() {
     std::vector<std::string> errs3;
     validateParams(g, f, m3, "", errs3);
     check(m3.center_freq == 6000.f, "a symmetric band that fits is left alone");
+    check(m3.signal_bw == 6000.f && g.target_bw_hz == 6000.f,
+          "an explicit bandwidth loads unchanged");
+}
+
+void testAutomaticBandwidth() {
+    std::printf("\n=== signal_bw 0 resolves to autoSignalBandwidthHz ===\n");
+    for (const float fc : {6000.f, 12000.f, 18000.f}) {
+        OFDMParams o;
+        o.fft_size = 256;
+        o.sample_rate = 48000;
+        FrameParams f;
+        ModemConfig m;
+        m.sample_rate = 48000;
+        m.center_freq = fc;
+        m.signal_bw = 0.f;
+        std::vector<std::string> errs;
+        validateParams(o, f, m, "", errs);
+        const float want = autoSignalBandwidthHz(48000.0, fc);
+        check(want > 0.f && m.signal_bw == want && o.target_bw_hz == want,
+              "center " + std::to_string(static_cast<int>(fc)) + " Hz: " +
+              std::to_string(m.signal_bw) + " Hz, target " + std::to_string(o.target_bw_hz) +
+              ", expected " + std::to_string(want));
+    }
+    check(std::fabs(autoSignalBandwidthHz(48000.0, 6000.0) - 9600.f) < 1.f &&
+          std::fabs(autoSignalBandwidthHz(48000.0, 12000.0) - 19200.f) < 1.f &&
+          std::fabs(autoSignalBandwidthHz(48000.0, 18000.0) - 9600.f) < 1.f,
+          "the rule is 2 x 0.8 x min(center, Nyquist - center)");
+    check(autoSignalBandwidthHz(48000.0, 0.0) == 0.f &&
+          autoSignalBandwidthHz(48000.0, 24000.0) == 0.f,
+          "a center outside (0, Nyquist) has no automatic bandwidth");
 }
 
 } // namespace
@@ -799,6 +829,7 @@ int main() {
     testPersistence();
     testStrictParser();
     testGuardReaders();
+    testAutomaticBandwidth();
     std::printf("\n--- config_v4_test: %d passed, %d failed ---\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

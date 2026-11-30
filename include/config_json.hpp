@@ -938,22 +938,12 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
                  std::to_string(static_cast<int>(max_bw)) + " Hz");
             m.signal_bw = max_bw;
         }
-        if (m.signal_bw == 0.f) {
-            // "Auto" means the allocation's own occupied bandwidth. At the
-            // default 5%-per-side guard that is ~90% of the sample rate,
-            // which does NOT fit around a low center frequency — the modem
-            // ctor throws "Signal bandwidth exceeds available passband".
-            // Pin an explicit bandwidth in that case.
-            OFDMParams probe = o;
-            probe.target_bw_hz = 0.f;
-            const BandEdges e = occupiedBandEdgesHz(probe);
-            const float occ = static_cast<float>(e.high_hz - e.low_hz);
-            if (occ > max_bw) {
-                note("auto signal_bw (" + std::to_string(static_cast<int>(occ)) +
-                     " Hz occupied) does not fit around center_freq — using " +
-                     std::to_string(static_cast<int>(max_bw)) + " Hz");
-                m.signal_bw = max_bw;
-            }
+        // "Auto" (0) is autoSignalBandwidthHz, the one rule the engine, the
+        // GUI, and the command-line tools share. It is resolved here so the
+        // stored configuration carries the value the modem will use.
+        const bool was_auto = (m.signal_bw == 0.f);
+        if (was_auto) {
+            m.signal_bw = autoSignalBandwidthHz(m.sample_rate, m.center_freq);
         }
         // What the modem checks is the band the CARRIERS occupy, which can be
         // wider than signal_bw: the allocation keeps a minimum carrier count
@@ -980,6 +970,10 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
                      " Hz — centring the band at " +
                      std::to_string(static_cast<int>(nyq * 0.5f)) + " Hz");
                 m.center_freq = fc_mid;
+                if (was_auto) {
+                    // Automatic follows the center it is resolved at.
+                    m.signal_bw = autoSignalBandwidthHz(m.sample_rate, m.center_freq);
+                }
                 if (!fitsAround(fc_mid, e)) {
                     note("the allocation (" +
                          std::to_string(static_cast<int>(occ)) +

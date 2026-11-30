@@ -1284,26 +1284,26 @@ void defaultSeamSetup(AppState& st) {
 }
 
 // The engine configured as a user sets it for the tools' -m <mod> -f <rate>
-// -F <fft> -s 48000 -c <center>: those five values, and the bandwidth. The
-// tools derive the bandwidth from -s and -c (2 * 0.8 * min(center, nyquist -
-// center)) while the engine takes it as a setting with no derived default, so
-// it is set by hand here; it is the only link parameter that is. Nothing
-// else is copied from the tools: the frame target, the preamble cadence (a
+// -F <fft> -s 48000 -c <center>: those five values. The bandwidth is left at
+// 0, "automatic", which the engine resolves from the sample rate and the
+// center with the rule the tools use (autoSignalBandwidthHz); nothing is
+// copied from the tools by hand. The frame target, the preamble cadence (a
 // time, 1 s, in both), and the receiver options are the engine's own. The
-// tools' link configuration is returned only for the printout.
+// tools' link configuration is returned only for the printout, and carries
+// the same resolved bandwidth.
 CarrierLinkConfig toolMatchedSetup(AppState& st, float center, Modulation mod,
                                    FECRate rate, uint16_t fft) {
     st.modem.sample_rate = 48000;
     st.modem.center_freq = center;
-    const float bw = 2.f * 0.8f * std::min(center, 24000.f - center);
-    st.modem.signal_bw   = bw;
+    st.modem.signal_bw   = 0.f;
     st.ofdm.fft_size     = fft;
     st.ofdm.sample_rate  = 48000;
-    st.ofdm.target_bw_hz = bw;
+    st.ofdm.target_bw_hz = 0.f;
     st.ofdm.modulation   = mod;
     st.frame.fec_rate    = rate;
     st.stream_configs[0].enabled = true;
     OFDMParams o = st.ofdm;
+    o.target_bw_hz = autoSignalBandwidthHz(48000.0, center);
     return cli::makeCliLinkConfig(o, cli::cliLinkMode(mod, rate), true);
 }
 

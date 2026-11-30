@@ -323,6 +323,12 @@ built on it. The engine and the command-line tools share both.
   the same 0.1 s frame target and 1 s preamble cadence as the tools. The
   `preamble_interval` setting is no longer used by the link layer, and a
   configuration file that carries another value loads with a note.
+- **An automatic bandwidth is the same number everywhere.** The engine, the
+  TX panel, the configuration loader, and the tools all take 80 % of the
+  widest band that fits symmetrically around the center frequency (19.2 kHz
+  at a 12 kHz center and 48 kHz sampling). The TX panel used to take up to
+  98 %, and the engine run without the GUI passed the unresolved zero on.
+  An explicit bandwidth is unchanged.
 - **A locked receiver checks where each periodic preamble falls.** When the
   preamble is missing or displaced the receiver drops its lock there and
   searches again, so a transmitter restart or an unreported clock slip
@@ -343,7 +349,8 @@ built on it. The engine and the command-line tools share both.
 - **`gw_decode` and `gw_modem` report partial failure in their exit
   status.** `gw_decode` exits 0 when everything decoded, 5 when some
   codewords failed or lock was lost, and 3 when nothing decoded. `gw_modem`
-  exits 0, 3, 5, or 6 against `--min-accepted` and `--max-lock-losses`.
+  exits 0, 3, 5, 6, or 7 against `--min-accepted`, `--max-lock-losses`, and
+  `--min-received` (the share of the frames the run itself sent).
 - **Adaptive modulation only steps between modes the link has,** ranked by
   net link rate. With two carriers a step rebuilds carrier 1's link alone,
   and carrier 2 keeps its lock.

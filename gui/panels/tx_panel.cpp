@@ -24,22 +24,13 @@ QString srLabel(uint32_t r) {
     return QString("%1 kHz").arg(r / 1000.0, 0, 'f', 1);
 }
 
-// The bandwidth "auto" stands for: the allocation's own occupied bandwidth
-// with no target constraint (the 5 %-of-SR-per-side default guards), cut to
-// what fits around the centre frequency with the same 2 % margin from DC
-// and Nyquist the config validator applies. Returns 0 when nothing fits.
-int autoBandwidthHz(OFDMParams o, float fc) {
-    o.target_bw_hz = 0.f;
-    // Width of the occupied band, edge to edge (the run list's outermost
-    // carriers); equals occupiedBandwidthHz() plus one spacing when the DC
-    // carrier is nulled, because the band a filter must pass contains it.
-    const BandEdges e = occupiedBandEdgesHz(o);
-    const double occ = e.high_hz - e.low_hz;
-    const float nyq = static_cast<float>(o.sample_rate ? o.sample_rate : 48000u) * 0.5f;
-    const float max_bw = 2.f * std::min(fc, nyq - fc) * 0.98f;
-    double bw = occ;
-    if (max_bw > 0.f && bw > static_cast<double>(max_bw)) bw = max_bw;
-    return (max_bw > 0.f) ? static_cast<int>(std::floor(bw)) : 0;
+// The bandwidth "auto" stands for: autoSignalBandwidthHz, the one rule every
+// automatic bandwidth in the project follows (the engine, the configuration
+// loader, and the command-line tools resolve a signal_bw of 0 to the same
+// value). Returns 0 when the center is outside (0, Nyquist).
+int autoBandwidthHz(const OFDMParams& o, float fc) {
+    const double sr = static_cast<double>(o.sample_rate ? o.sample_rate : 48000u);
+    return static_cast<int>(std::floor(autoSignalBandwidthHz(sr, fc)));
 }
 
 constexpr const char* kSampleRateTip =
@@ -566,15 +557,10 @@ void TxPanel::refreshFromState() {
     int fc = static_cast<int>(s_fc);
     int bw = static_cast<int>(s_bw);
     if (bw <= 0) {
-        // signal_bw == 0 is the config's "auto", and auto means exactly one
-        // thing to the modem: the allocation's own occupied bandwidth. The
-        // panel used to display sample_rate x 0.4 instead — a number that
-        // existed in no state field and matched neither the engine's LPF
-        // cutoffs nor the band overlay, while SpectrumWidget disabled
-        // drag-to-tune and the FCC mask on the still-zero value. Resolve it
-        // the way the engine does, clamp it into the passband around Fc the
-        // way the config validator does, and write it back so display,
-        // state and engine agree.
+        // signal_bw == 0 is the config's "auto", and auto means one value
+        // everywhere: autoSignalBandwidthHz. SpectrumWidget disables
+        // drag-to-tune and the FCC mask on a zero bandwidth, so write the
+        // resolved value back so display, state and engine agree.
         bw = autoBandwidthHz(s_ofdm, s_fc);
         if (bw > 0) {
             std::lock_guard<std::mutex> lock(state_.mtx);
@@ -777,7 +763,11 @@ void TxPanel::onSampleRateChanged(int idx) {
         // says so (editNote below); the widgets show the moved values.
         const float nyq = static_cast<float>(new_sr) * 0.5f;
         if (s.modem.signal_bw <= 0.f || s.modem.signal_bw > nyq) {
-            s.modem.signal_bw = nyq * 0.8f;
+            // The automatic bandwidth at the (possibly re-centered) center,
+            // the same rule everywhere else.
+            if (!(s.modem.center_freq > 0.f && s.modem.center_freq < nyq))
+                s.modem.center_freq = nyq * 0.5f;
+            s.modem.signal_bw = autoSignalBandwidthHz(new_sr, s.modem.center_freq);
             adjusted = true;
         }
         const float half_bw = s.modem.signal_bw * 0.5f;
@@ -923,11 +913,9 @@ void TxPanel::onCenterInBandToggled(bool /*on*/) {
 }
 
 void TxPanel::onAutoBandwidth() {
-    // Snap BW to the allocation's occupied bandwidth at the default guards,
-    // cut to what fits around the current Fc — the same resolution
-    // refreshFromState() applies to a stored "auto". This used to assume
-    // 10 % guards per side; OFDMParams' default is 5 % of the sample rate
-    // per side, so the button chose a band the allocation never produced.
+    // Snap BW to the automatic bandwidth at the current Fc
+    // (autoSignalBandwidthHz), the same resolution refreshFromState()
+    // applies to a stored "auto".
     OFDMParams o;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);

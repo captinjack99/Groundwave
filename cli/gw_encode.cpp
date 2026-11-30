@@ -219,13 +219,14 @@ static int run(int argc, char** argv) {
     }
 
     // The carrier. target_bw_hz keeps the active subcarriers inside the
-    // passband around center_hz (same derivation as gw_decode and gw_modem,
-    // so their allocations agree by default).
+    // passband around center_hz (autoSignalBandwidthHz, the same rule as
+    // gw_decode, gw_modem, and the engine, so their allocations agree by
+    // default).
     OFDMParams ofdm;
     ofdm.fft_size    = static_cast<uint16_t>(fft_size);
     ofdm.modulation  = mod;
     ofdm.sample_rate = sample_rate;
-    ofdm.target_bw_hz = 2.f * 0.8f * std::min(center_hz, nyquist - center_hz);
+    ofdm.target_bw_hz = autoSignalBandwidthHz(sample_rate, center_hz);
     const CarrierLinkConfig cfg = cli::makeCliLinkConfig(ofdm, mode, true);
     CarrierTx tx(cfg);
 

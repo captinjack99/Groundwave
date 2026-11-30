@@ -83,8 +83,10 @@ private:
 struct ModemConfig {
     uint32_t sample_rate   = 48000;   // Audio sample rate (Hz)
     float    center_freq   = 12000.f; // RF center frequency (Hz)
-    /// Declared signal bandwidth (Hz), 0 = the allocation's occupied
-    /// bandwidth. Used to validate the band against DC and Nyquist; the
+    /// Declared signal bandwidth (Hz). 0 here means the allocation's occupied
+    /// bandwidth; the engine, the tools, and the configuration loader resolve
+    /// an automatic bandwidth with autoSignalBandwidthHz() before it gets
+    /// here. Used to validate the band against DC and Nyquist; the
     /// converter filters follow the carriers the allocation really uses.
     float    signal_bw     = 0.f;
     /// Converter lowpass lengths. 0 = automatic (planConverterFilters:
