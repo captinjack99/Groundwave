@@ -1364,6 +1364,7 @@ struct WideTrial {
     double frame_s = 0.0;
     int    loss = 0;            // last lock loss
     size_t pls_failed = 0;
+    size_t drift_retunes = 0;
 };
 
 // One trial: `frames` frames of the SSB carrier, fractional delay, carrier
@@ -1408,6 +1409,7 @@ WideTrial wideTrial(const CarrierLinkConfig& cfg, double off_hz, double delay, d
     r.frame_s = static_cast<double>(carrierFrameSamples(cfg)) / fs;
     r.loss = static_cast<int>(o.loss);
     r.pls_failed = o.st.pls_failed;
+    r.drift_retunes = o.st.drift_retunes;
     for (size_t i = 0; i < o.frames.size(); ++i)
         if (o.frames[i].link.codewords_ok < o.frames[i].link.codewords || o.frames[i].link.codewords == 0) {
             r.first_fail_s = (static_cast<double>(i) + 1.0) * r.frame_s;
@@ -1470,6 +1472,61 @@ void testWideValidation() {
         CarrierRx r1(ssbConfig(kSsbRangeHz));
         check(r1.searchRangeHz() == kSsbRangeHz && r1.state() == CarrierRxState::Searching,
               "searching with a range reports it");
+    }
+}
+
+// searchRangeHz() follows state(): the configured range while Searching, 0
+// while Locked, the range again after a lock is lost, always 0 with range 0.
+void testWideSearchRange() {
+    std::printf("=== 14g: searchRangeHz() follows state() ===\n");
+    for (double range : {kSsbRangeHz, 0.0}) {
+        const CarrierLinkConfig cfg = ssbConfig(range);
+        CarrierTx tx(cfg);
+        Packets pk(0x5EA4C000u);
+        const Sig s = transmit(tx, pk, 12);
+        CarrierRx rx(cfg);
+        const std::string tag = range > 0.0 ? "range" : "range 0";
+        const double want_search = range;
+        check(rx.state() == CarrierRxState::Searching && rx.searchRangeHz() == want_search,
+              tag + ": before any sample, Searching reports the configured range");
+        // Feed the burst in 0.1 s chunks; the state is read after every chunk.
+        bool locked_seen = false, bad_while_locked = false, bad_while_searching = false;
+        const size_t chunk = 800;
+        for (size_t i = 0; i < s.x.size(); i += chunk) {
+            rx.process(s.x.data() + i, std::min(chunk, s.x.size() - i));
+            if (rx.state() == CarrierRxState::Locked) {
+                locked_seen = true;
+                if (rx.searchRangeHz() != 0.0) bad_while_locked = true;
+            } else if (rx.searchRangeHz() != want_search) bad_while_searching = true;
+        }
+        check(locked_seen, tag + ": the receiver locked");
+        check(!bad_while_locked, tag + ": 0 at every chunk while Locked");
+        check(!bad_while_searching, tag + ": the configured range at every chunk while Searching");
+        // Lock lost on request, then again by the signal disappearing.
+        rx.dropLock();
+        check(rx.state() == CarrierRxState::Searching && rx.searchRangeHz() == want_search,
+              tag + ": after dropLock() the range is back");
+        CarrierTx tx2(cfg);
+        Packets pk2(0x5EA4C001u);
+        const Sig s2 = transmit(tx2, pk2, 8);
+        for (size_t i = 0; i < s2.x.size(); i += chunk)
+            rx.process(s2.x.data() + i, std::min(chunk, s2.x.size() - i));
+        const bool relocked = rx.state() == CarrierRxState::Locked;
+        check(relocked && rx.searchRangeHz() == 0.0, tag + ": locked again, 0");
+        std::mt19937 rng(0x2A2A);
+        std::normal_distribution<float> nd(0.f, 0.01f);
+        ComplexBuf quiet(chunk);
+        size_t fed = 0;
+        for (; fed < 8000u * 60 && rx.state() == CarrierRxState::Locked; fed += chunk) {
+            for (auto& v : quiet) v = ComplexSample(nd(rng), nd(rng));
+            rx.process(quiet.data(), quiet.size());
+            if (rx.state() == CarrierRxState::Locked && rx.searchRangeHz() != 0.0) bad_while_locked = true;
+        }
+        check(rx.state() == CarrierRxState::Searching && rx.lastLockLoss() != CarrierLockLoss::None &&
+              rx.lastLockLoss() != CarrierLockLoss::Requested && rx.searchRangeHz() == want_search,
+              tag + ": after the signal went away (lost after " + std::to_string(fed / 8000.0) +
+              " s of silence) the range is back");
+        check(!bad_while_locked, tag + ": 0 at every chunk while Locked during the loss");
     }
 }
 
@@ -1536,15 +1593,17 @@ void testWideOutside() {
           " trials, " + std::to_string(delivered) + " packets delivered in all)");
 }
 
-// Offset drifting after lock, as an SSB radio's oscillator does. The fine loop
-// does not follow a frequency ramp (cfoHz() stays where the lock set it), so a
-// lock holds until the residual reaches about a third of a subcarrier; after
-// that the lock is lost and the next acquisition measures the offset again.
+// Offset drifting after lock, as an SSB radio's oscillator does. The receiver
+// measures the residual offset on every periodic preamble and retunes its own
+// correction by it. Before that retune existed the fine loop did not follow a
+// frequency ramp, frames began to fail when the residual reached 7.5 to 10 Hz
+// (0.25 to 0.33 subcarrier here) and a ramp of 1 Hz/s was held for 7.5 s
+// (measured: 0.1 Hz/s 41 s or more, 0.25 29 s, 0.5 15 s, 1 7.5 s, 2 4 s, 5 2 s).
 void testWideDrift() {
     std::printf("=== 14d: offset ramps after lock ===\n");
     const double esn0 = kLoss1.qpsk_half + 3.0;
     const CarrierLinkConfig cfg = ssbConfig(kSsbRangeHz);
-    // A frame lasts 0.68 s here, so 10 frames are 6.8 s. The readout stays where the lock set it, so at the end it is off by the ramp so far (plus the 3 Hz of the other gates).
+    // A frame lasts 0.68 s here, so 10 frames are 6.8 s.
     for (double rate : {0.5, 1.0}) {
         const WideTrial t = wideTrial(cfg, 2.5 * kSsbSpacingHz, 0.3, esn0, 900 + static_cast<uint32_t>(rate * 10), 10, rate);
         char msg[240];
@@ -1553,16 +1612,109 @@ void testWideDrift() {
         std::printf("  %s\n", msg);
         check(t.ok_stream && t.acq == 1 && t.lost == 0 && t.cw_ok == t.cw && t.cfo_err_hz < rate * 10.0 * t.frame_s + 3.0, msg);
     }
-    // A long ramp: the lock is lost when the residual gets too large, and the
-    // receiver finds the signal again at the new offset. Nothing wrong is delivered.
-    {
-        const double rate = 1.0;
-        const WideTrial t = wideTrial(cfg, 2.5 * kSsbSpacingHz, 0.3, esn0, 950, 60, rate);
-        char msg[240];
-        std::snprintf(msg, sizeof msg, "ramp %.1f Hz/s over %.0f s: %zu acquisitions, %zu corrupt, locked at the end %d, cfo error at end %.1f Hz, first failed frame at %.1f s",
-                      rate, 60.0 * t.frame_s, t.acq, t.corrupt, (int)t.locked_at_end, t.cfo_err_hz, t.first_fail_s);
+    // Long ramps, at the 1 % point plus 3 dB, 90 frames (61.6 s): one lock all the
+    // way, no failed codeword. 1 Hz/s from +2.5 subcarriers, 5 Hz/s from -150 Hz
+    // (ends at +158 Hz). The same at range 0, where the signal starts inside the
+    // ordinary receiver's reach (5 Hz, 0.16 subcarrier). Replaces a gate that
+    // expected the lock to be lost and found again (acq >= 2, 41 s of ramp):
+    // the receiver no longer loses it.
+    struct Ramp { const char* name; double range_hz; double start_hz; double rate; };
+    const Ramp ramps[] = {
+        {"wide range, 1 Hz/s", kSsbRangeHz, 2.5 * kSsbSpacingHz, 1.0},
+        {"wide range, 5 Hz/s", kSsbRangeHz, -150.0, 5.0},
+        {"range 0, 1 Hz/s", 0.0, 5.0, 1.0},
+        {"range 0, 5 Hz/s", 0.0, 5.0, 5.0},
+    };
+    uint32_t seed = 950;
+    for (const Ramp& r : ramps) {
+        const WideTrial t = wideTrial(ssbConfig(r.range_hz), r.start_hz, 0.3, esn0, seed++, 90, r.rate);
+        char msg[300];
+        std::snprintf(msg, sizeof msg, "%s over %.0f s: %zu/%zu codewords ok, %zu acquisitions, %zu lost, %zu corrupt, %zu drift retunes, cfo error at end %.2f Hz, first failed frame at %.1f s",
+                      r.name, 90.0 * t.frame_s, t.cw_ok, t.cw, t.acq, t.lost, t.corrupt, t.drift_retunes, t.cfo_err_hz, t.first_fail_s);
         std::printf("  %s\n", msg);
-        check(t.corrupt == 0 && t.acq >= 2 && t.locked_at_end && t.cfo_err_hz < 0.5 * kSsbSpacingHz, msg);
+        check(t.ok_stream && t.acq == 1 && t.lost == 0 && t.cw_ok == t.cw && t.cw > 0 &&
+              t.cfo_err_hz < r.rate * t.frame_s + 3.0, msg);   // the correction lags by up to one preamble interval
+    }
+}
+
+// A front end ahead of the receiver takes over the receiver's own offset
+// correction: the test retunes the input itself, from a stated sample, by the
+// receiver's coarse offset, and tells the receiver. `mode` is when the call is
+// made relative to the first changed sample: 0 before it is pushed, 1 exactly
+// at it, 2 after 600 more samples have been pushed.
+void testFrontEndRetuned() {
+    std::printf("=== 14h: the front end takes over the offset (frontEndRetuned) ===\n");
+    const double esn0 = kLoss1.qpsk_half + 3.0;
+    const CarrierLinkConfig cfg = ssbConfig(kSsbRangeHz);
+    const double off = 3.5 * kSsbSpacingHz;
+    const double fs = 8000.0;
+    for (int mode = 0; mode < 3; ++mode) {
+        CarrierTx tx(cfg);
+        Packets pk(0x71DE0A00u + static_cast<uint32_t>(mode));
+        const Sig s = transmit(tx, pk, 40);
+        ComplexBuf x = fracDelay(s.x, 0.35);
+        rotateCarrier(x, off, fs);
+        addNoise(x, sigma2For(cfg, meanPower(s.x), esn0), 0x5EED0A00u + static_cast<uint32_t>(mode));
+        CarrierRx rx(cfg);
+        const size_t chunk = 800;
+        const size_t lock_chunks = 160;           // 16 s: locked long before
+        size_t pos = 0;
+        for (size_t c = 0; c < lock_chunks; ++c, pos += chunk) rx.process(x.data() + pos, chunk);
+        const bool locked = rx.state() == CarrierRxState::Locked;
+        const double coarse_before = rx.coarseOffsetHz();
+        const double total_before = rx.cfoHz();
+        // The first changed sample: 1200 samples ahead of what has been pushed, or the pushed position, or 600 samples back.
+        const uint64_t at = pos + (mode == 0 ? 1200 : 0);
+        const double delta = coarse_before;
+        // The test's own front end: the stream from `at` on is shifted by -delta, phase continuous at `at`.
+        for (size_t n = static_cast<size_t>(at); n < x.size(); ++n) {
+            const double a = std::fmod(-2.0 * kPi * delta * static_cast<double>(n - at) / fs, 2.0 * kPi);
+            x[n] *= ComplexSample(static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
+        }
+        if (mode != 2) rx.frontEndRetuned(delta, at);
+        const size_t more = (mode == 2) ? 600 : 0;
+        if (more) {
+            rx.process(x.data() + pos, more);
+            pos += more;
+            rx.frontEndRetuned(delta, at);       // 600 samples in the past
+        }
+        for (; pos < x.size(); pos += chunk) rx.process(x.data() + pos, std::min(chunk, x.size() - pos));
+        const RxOut o = finish(rx, pk.sent);
+        char msg[300];
+        std::snprintf(msg, sizeof msg,
+                      "call %s: locked %d, coarse %.2f Hz before, %.2f after; cfoHz %.2f before, %.2f after (signal at %.2f); %zu/%zu codewords ok, %zu acquisitions, %zu lost, %zu corrupt",
+                      mode == 0 ? "before the first changed sample" : mode == 1 ? "at the first changed sample" : "600 samples after it",
+                      (int)locked, coarse_before, rx.coarseOffsetHz(), total_before, static_cast<double>(o.cfo_hz), off,
+                      (size_t)o.st.codewords_ok, (size_t)o.st.codewords, (size_t)o.st.acquisitions, (size_t)o.st.locks_lost, o.d.corrupt);
+        std::printf("  %s\n", msg);
+        check(locked && std::fabs(coarse_before - off) < 3.0, "front end retune, mode " + std::to_string(mode) + ": locked with the coarse offset at the signal's");
+        check(o.st.codewords_ok == o.st.codewords && o.st.acquisitions == 1 && o.st.locks_lost == 0 && o.d.corrupt == 0, msg);
+        check(std::fabs(rx.coarseOffsetHz()) < 3.0, "front end retune, mode " + std::to_string(mode) + ": coarse offset reads 0 after the handover");
+        check(std::fabs(static_cast<double>(o.cfo_hz) - off) < 3.0, "front end retune, mode " + std::to_string(mode) + ": cfoHz still reports the signal's total offset");
+    }
+    // Refusals.
+    {
+        CarrierRx rx(ssbConfig(kSsbRangeHz));
+        bool threw = false;
+        try { rx.frontEndRetuned(std::nan(""), 0); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "frontEndRetuned refuses a NaN shift");
+        CarrierLinkConfig c = ssbConfig(0.0);
+        c.afc = true;
+        CarrierRx ra(c);
+        threw = false;
+        try { ra.frontEndRetuned(10.0, 0); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "frontEndRetuned refuses afc");
+        // Input long gone: noise through a searching receiver until its buffer has been trimmed.
+        std::mt19937 rng(0x77AA);
+        std::normal_distribution<float> nd(0.f, 0.1f);
+        ComplexBuf chunk(800);
+        for (size_t done = 0; done < 8000u * 30; done += chunk.size()) {
+            for (auto& v : chunk) v = ComplexSample(nd(rng), nd(rng));
+            rx.process(chunk.data(), chunk.size());
+        }
+        threw = false;
+        try { rx.frontEndRetuned(10.0, 0); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "frontEndRetuned refuses a first sample older than the input the receiver still holds");
     }
 }
 
@@ -1610,23 +1762,23 @@ void measureWide(int which) {
     if (which == 0) {
         std::printf("ramp: QPSK 1/2 Es/N0 %.2f dB, 60 frames (%.0f s), start offset 2.5 subcarriers, wide range\n", esn0_thr,
                     60 * static_cast<double>(carrierFrameSamples(ssbConfig(0.0))) / 8000.0);
-        for (double rate : {0.1, 0.25, 0.5, 1.0, 2.0, 5.0}) {
-            const WideTrial t = wideTrial(ssbConfig(kSsbRangeHz), 2.5 * kSsbSpacingHz, 0.3, esn0_thr, 950, 60, rate);
-            std::printf("  ramp %4.2f Hz/s: first failed frame at %5.1f s (residual then %.1f Hz), acq %zu, cw %zu/%zu, corrupt %zu\n",
-                        rate, t.first_fail_s, rate * t.first_fail_s, t.acq, t.cw_ok, t.cw, t.corrupt);
+        for (double rate : {0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 6.0, 7.0, 8.0, 12.0, 20.0}) {
+            const WideTrial t = wideTrial(ssbConfig(kSsbRangeHz), -150.0, 0.3, esn0_thr, 950, 60, rate);
+            std::printf("  ramp %4.2f Hz/s: first failed frame at %5.1f s, acq %zu, lost %zu, cw %zu/%zu, corrupt %zu, delivered %zu, end offset %+.0f Hz\n",
+                        rate, t.first_fail_s, t.acq, t.lost, t.cw_ok, t.cw, t.corrupt, t.delivered, -150.0 + rate * 60.0 * t.frame_s);
         }
     }
     if (which == 1) {
         // Lock rate and time, per Es/N0 relative to the 1 % point, 30 trials each,
         // 12 frames each, random delay; "ok" = locked, ids 0.. contiguous, no failed codeword.
-        std::printf("lock: QPSK 1/2, SSB plan, 12 frames a trial, 20 trials a cell\n");
+        std::printf("lock: QPSK 1/2, SSB plan, 12 frames a trial, 40 trials a cell\n");
         std::printf("  dB over 1%% point | range 0, offset 0 | wide range, offset 0 | wide range, random offset within +/-10 subcarriers\n"
                     "  locked = locked and 4 or more packets back, none corrupt; strict = also every codeword ok; time = mean seconds of input to lock\n");
         std::mt19937 rng(0x10C4);
         for (double rel : {-3.0, -2.0, -1.0, 0.0, 1.0, 3.0}) {
             const double esn0 = kLoss1.qpsk_half + rel;
             int ok[3] = {0, 0, 0}, lk[3] = {0, 0, 0}; double ls[3] = {0, 0, 0}; int nl[3] = {0, 0, 0};
-            for (uint32_t k = 0; k < 20; ++k) {
+            for (uint32_t k = 0; k < 40; ++k) {
                 const double delay = (rng() % 1000) / 1000.0;
                 const double off = ((static_cast<int>(rng() % 20001) - 10000) / 10000.0) * kSsbRangeHz;
                 for (int c = 0; c < 3; ++c) {
@@ -1639,6 +1791,93 @@ void measureWide(int which) {
             std::printf("  %+5.1f | locked %2d strict %2d time %5.2f | locked %2d strict %2d time %5.2f | locked %2d strict %2d time %5.2f\n", rel,
                         lk[0], ok[0], nl[0] ? ls[0] / nl[0] : -1.0, lk[1], ok[1], nl[1] ? ls[1] / nl[1] : -1.0,
                         lk[2], ok[2], nl[2] ? ls[2] / nl[2] : -1.0);
+        }
+    }
+    if (which == 5) {
+        // Mean power of the short block, the long symbols and the data symbols as
+        // transmitted (first frame, with its preamble), for the SSB plan and the default plan.
+        for (int pl = 0; pl < 2; ++pl) {
+            const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+            const OFDMParams o = pl == 0 ? ssbOfdm() : defaultOfdm();
+            const CarrierLinkConfig c = makeCfg(o, q, q);
+            CarrierTx tx(c);
+            ComplexBuf x;
+            tx.emitFrame(x);
+            const size_t L = o.fft_size / 4, sh = kCarrierShortReps * L;
+            const size_t pre = carrierPreambleSamples(c);
+            auto pw = [&](size_t a, size_t b) {
+                double s = 0.0;
+                for (size_t i = a; i < b; ++i) s += std::norm(x[i]);
+                return s / static_cast<double>(b - a);
+            };
+            const double ps = pw(0, sh), pl2 = pw(sh, pre), pd = pw(pre, x.size());
+            std::printf("  %s: short %.5f long %.5f data %.5f | short/data %+.2f dB, long/data %+.2f dB (preamble %zu samples, frame %zu)\n",
+                        pl == 0 ? "SSB plan" : "default plan", ps, pl2, pd, 10 * std::log10(ps / pd), 10 * std::log10(pl2 / pd), pre, x.size() - pre);
+        }
+    }
+    if (which == 8) {
+        // Frame loss with no drift at each mode's 1 % point: same seeds before and after a
+        // change of the receiver. Offsets within +/-0.4 subcarrier.
+        struct Plan { const char* name; CarrierLinkConfig c; };
+        const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+        const uint8_t b4 = static_cast<uint8_t>(findMode(Modulation::BPSK, FECRate::Rate_1_2, 4));
+        std::vector<Plan> plans;
+        plans.push_back({"SSB range 0, QPSK 1/2", ssbConfig(0.0)});
+        plans.push_back({"SSB wide range, QPSK 1/2", ssbConfig(kSsbRangeHz)});
+        {
+            CarrierLinkConfig c = makeCfg(defaultOfdm(), q, q);
+            plans.push_back({"default 48 kHz, QPSK 1/2", c});
+            CarrierLinkConfig d = makeCfg(defaultOfdm(), b4, b4);
+            plans.push_back({"default 48 kHz, BPSK 1/2 x4", d});
+        }
+        const double pts[] = {kLoss1.qpsk_half - 1.0, kLoss1.qpsk_half - 1.0, kLoss1.qpsk_half - 1.0, kLoss1.bpsk_half_x4};
+        for (size_t pi = 0; pi < plans.size(); ++pi) {
+            std::mt19937 rng(0x88);
+            size_t cw = 0, bad = 0, frames = 0, acq = 0, retunes = 0;
+            for (uint32_t k = 0; k < 40; ++k) {
+                const double sp = static_cast<double>(plans[pi].c.ofdm.sample_rate) / plans[pi].c.ofdm.fft_size;
+                const double off = ((static_cast<int>(rng() % 20001) - 10000) / 10000.0) * 0.4 * sp;
+                const double delay = (rng() % 1000) / 1000.0;
+                const WideTrial t = wideTrial(plans[pi].c, off, delay, pts[pi], 9000 + k, pi < 2 ? 20 : 60);
+                cw += t.cw; bad += t.cw - t.cw_ok; frames += t.frames; acq += t.acq; retunes += t.drift_retunes;
+            }
+            std::printf("  %s at %.2f dB: %zu of %zu codewords failed, %zu frames, %zu acquisitions, %zu drift retunes\n",
+                        plans[pi].name, pts[pi], bad, cw, frames, acq, retunes);
+        }
+    }
+    if (which == 7) {
+        // Fixed offsets, no drift: run with GW_DRIFTDBG set to print every preamble's residual.
+        const double rel = std::atof(std::getenv("GW_REL") ? std::getenv("GW_REL") : "3");
+        for (uint32_t k = 0; k < 20; ++k)
+            wideTrial(ssbConfig(kSsbRangeHz), (static_cast<int>(k % 11) - 5) * 0.9 * kSsbSpacingHz, 0.05 * k,
+                      kLoss1.qpsk_half + rel, 8000 + k, 12);
+    }
+    if (which == 6) {
+        // Ramp trace: what the receiver's offset readouts do under a ramp.
+        const double rate = 1.0;
+        const CarrierLinkConfig cfg = ssbConfig(kSsbRangeHz);
+        CarrierTx tx(cfg);
+        Packets pk(0x71DE0001u);
+        const Sig s = transmit(tx, pk, 40);
+        ComplexBuf x = s.x;
+        const double fs = 8000.0, off0 = 2.5 * kSsbSpacingHz;
+        for (size_t n = 0; n < x.size(); ++n) {
+            const double t = static_cast<double>(n) / fs;
+            const double a = std::fmod(2.0 * kPi * (off0 * t + 0.5 * rate * t * t), 2.0 * kPi);
+            x[n] *= ComplexSample(static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
+        }
+        addNoise(x, sigma2For(cfg, meanPower(s.x), kLoss1.qpsk_half + 3.0), 0x5EED0001u);
+        CarrierRx rx(cfg);
+        size_t lastf = 0;
+        for (size_t i = 0; i < x.size(); i += 800) {
+            rx.process(x.data() + i, std::min<size_t>(800, x.size() - i));
+            if (rx.stats().frames >= lastf + 4) {
+                lastf = rx.stats().frames;
+                const double t = static_cast<double>(i) / fs;
+                std::printf("  t %5.1f s true %7.2f Hz | wide %7.2f frac %6.2f tracked %6.2f cfoHz %7.2f | residual vs true %6.2f | frames %zu cw %zu/%zu\n",
+                            t, off0 + rate * t, rx.wideCfoHz(), rx.demodulator().fractionalCFOHz(), rx.demodulator().trackedFreqHz(), rx.cfoHz(),
+                            off0 + rate * t - rx.cfoHz(), (size_t)rx.stats().frames, (size_t)rx.stats().codewords_ok, (size_t)rx.stats().codewords);
+            }
         }
     }
     if (which == 3) {
@@ -1696,9 +1935,11 @@ void measureWide(int which) {
 
 void testWide() {
     testWideValidation();
+    testWideSearchRange();
     testWideLock();
     testWideOutside();
     testWideDrift();
+    testFrontEndRetuned();
     testWideZeroOffsetSame();
     testWideNoise();
 }

@@ -238,7 +238,8 @@ struct CarrierRxStats {
     uint64_t pls_failed     = 0;   ///< frames with no accepted PLS
     uint64_t codewords      = 0;
     uint64_t codewords_ok   = 0;
-    uint64_t samples_in     = 0;
+    uint64_t samples_in     = 0;   ///< samples passed to process(), every one counted once (reset() sets it to 0)
+    uint64_t drift_retunes  = 0;   ///< times a periodic preamble moved the receiver's carrier correction
 };
 
 class CarrierRx {
@@ -303,12 +304,53 @@ public:
     const CarrierRxStats&       stats() const;
     const LinkDepacketizerStats& packetStats() const;
     float snrDb() const;              ///< preamble estimate, as OFDMDemodulator::snrEstimate
-    float cfoHz() const;              ///< offset being corrected: wideCfoHz() plus the fine estimate and loop
-    /** The part of cfoHz() the acquisition range measured and removed from
-     *  the input (0 with range 0, while searching, and whenever the
-     *  acquisition found no offset to remove). Positive = the signal arrived
-     *  higher in frequency than transmitted. */
+    /** Carrier offset of the signal, signal minus nominal, in Hz: what the
+     *  front end has removed (the sum of the delta_hz given to
+     *  frontEndRetuned()), plus coarseOffsetHz(), plus the demodulator's
+     *  fine estimate and loop. Reported while locked; while searching it is
+     *  not meaningful. It does not change when the front end takes over part
+     *  of the correction. */
+    float cfoHz() const;
+    /** The offset the receiver itself is turning its input back by, in Hz,
+     *  signal minus nominal (positive = the signal sits higher than
+     *  transmitted): the offset the acquisition range measured, plus the
+     *  retunes made at periodic preambles to follow a drifting carrier (see
+     *  stats().drift_retunes), minus what frontEndRetuned() handed to the
+     *  front end. Phase continuous. 0 while searching and after a lock is
+     *  lost; 0 with range 0 until a drift retune or a front-end retune
+     *  moves it. This is the number to give a front end that is to take the
+     *  offset over: retune it by this much, then call
+     *  frontEndRetuned(coarseOffsetHz(), first_sample_at_new_frequency). */
+    double coarseOffsetHz() const;
+    /** The same value as coarseOffsetHz(), as a float. Kept for callers
+     *  written before the double existed. */
     float wideCfoHz() const;
+    /** A front end ahead of this receiver has retuned: from input sample
+     *  `from_sample` on, the input it delivers is shifted by -delta_hz (the
+     *  front end removes delta_hz of the carrier offset). While locked the
+     *  receiver's own correction drops by delta_hz from that sample on, phase
+     *  continuous, so coarseOffsetHz() falls by delta_hz and cfoHz() does not
+     *  change. While searching nothing is corrected, so only cfoHz()'s
+     *  bookkeeping changes.
+     *
+     *  Sample index: the count of samples passed to process() so far
+     *  (stats().samples_in): the first sample ever passed is 0, every sample
+     *  counts once, none is skipped, and notifySamplesLost() and dropLock() do
+     *  not change it; reset() sets it back to 0 and forgets pending retunes.
+     *  The index of the first sample at the new frequency is what a retuning
+     *  front end reports (a front end that delivers n samples between two
+     *  calls to process() has samples_in = n at the end of the first).
+     *
+     *  from_sample in the future (>= samples_in): applied when that sample is
+     *  passed. In the past: applied to the samples the receiver still holds
+     *  from there on; throws std::invalid_argument when from_sample is before
+     *  the oldest sample held (every unconsumed sample and a short stretch
+     *  before them, at least 64 samples and twice the cyclic prefix) or before
+     *  the last change of the receiver's own correction (a drift retune at the
+     *  periodic preamble of a frame still being decoded counts). Also throws with afc on
+     *  (the resampler breaks the sample-index mapping) and for a non-finite
+     *  delta_hz. */
+    void frontEndRetuned(double delta_hz, uint64_t from_sample);
     /** Hook for a front end that widens a channel filter while a carrier is
      *  being searched for. The offset range, in Hz either side, the receiver
      *  is looking over: config().cfo_acquisition_range_hz while state() is

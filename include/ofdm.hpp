@@ -132,6 +132,10 @@ double windowSearchJitterSamples(const OFDMParams& p, double pilot_snr_db);
 // Short training block: comb tones and their sign rule
 // =========================================================================
 
+/** Plateau height at which OFDMSynchronizer::detectShortPreamble() reports a
+ *  detection unless the caller passes its own. */
+constexpr float kShortTriggerDefault = 0.25f;
+
 /** Amplitude of every comb tone (before level normalization). */
 constexpr float SHORT_COMB_AMPLITUDE = 1.5f;
 
@@ -844,9 +848,18 @@ public:
      *                 freq_offset_hz = fractional CFO from the correlation
      *                 phase, unambiguous over ±2·(sample_rate/fft_size).
      *  @param short_reps Repetitions the transmitter sends (default 10, the
-     *                 value OFDMModulator::generatePreamble() uses). */
+     *                 value OFDMModulator::generatePreamble() uses).
+     *  @param min_plateau Lowest plateau height reported as a detection:
+     *                 result.valid is set only above it. Default
+     *                 kShortTriggerDefault (0.25), the trigger every caller
+     *                 used before the parameter existed. A caller that only
+     *                 wants to know where a short block probably is, and
+     *                 checks the position itself, may lower it; on noise the
+     *                 best plateau over a window grows as the window gets
+     *                 longer, so the false-trigger rate rises as it falls. */
     bool detectShortPreamble(const ComplexBuf& samples, SyncResult& result,
-                             size_t short_reps = 10);
+                             size_t short_reps = 10,
+                             float min_plateau = kShortTriggerDefault);
 
     /** Carrier offset of a received short training block, wider than the
      *  +/-2 subcarriers detectShortPreamble() reports. For a signal that has

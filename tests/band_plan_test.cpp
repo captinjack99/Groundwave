@@ -584,6 +584,29 @@ int main() {
         CarrierSpec kf = makeSpec(500, 6500, 46.875, 0.0025);
         kf.keep_out.push_back({20000, 22000});
         check(derivePlan(48000, kf).ok, "a distant keep-out plans");
+
+        // A keep-out in the notch between two segments of one carrier, on bins the
+        // carrier does not use, is accepted with a note; the filter is not asked to
+        // remove it.
+        CarrierSpec notched = makeSpec(500, 3000, 46.875, 0.0025);
+        notched.segments.push_back({4500, 6500});
+        notched.keep_out.push_back({3500, 4000});
+        const CarrierPlan np = derivePlan(48000, notched);
+        std::printf("  keep-out in the notch: %s\n", np.ok ? "planned" : np.refusal.c_str());
+        check(np.ok, "a keep-out in the notch between segments plans");
+        check(hasNote(np, "does not remove it") && hasNote(np, "3500 to 4000 Hz"),
+              "the notch keep-out plan carries the note about the unused subcarriers");
+        // Without the keep-out the same carrier carries no such note.
+        notched.keep_out.clear();
+        check(!hasNote(derivePlan(48000, notched), "does not remove it"),
+              "no keep-out, no notch note");
+        // A keep-out that reaches a used bin is refused.
+        notched.keep_out.push_back({2900, 4000});
+        checkRefused("keep-out overlapping a used bin", 48000, notched, "overlaps the keep-out");
+        // A keep-out outside the hull still goes through the filter rule.
+        notched.keep_out.clear();
+        notched.keep_out.push_back({6700, 7500});
+        checkRefused("keep-out just above a notched carrier", 48000, notched, "cyclic prefix");
     }
 
     // ---- 8. occupiedBandEdgesHz -----------------------------------------

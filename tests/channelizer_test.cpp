@@ -18,6 +18,7 @@
 #include "soundcard_modem.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -37,6 +38,7 @@ namespace {
 
 int g_failures = 0;
 int g_checks   = 0;
+bool g_full    = false;   // --full: the long sweeps and confirmations
 
 void check(bool ok, const std::string& what) {
     ++g_checks;
@@ -1554,14 +1556,33 @@ void testNeighbor() {
         const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
         if (kmin < 0) std::printf("  %s: no gap below the device Nyquist frequency makes the plan accept a neighbor\n", s.name.c_str());
         else std::printf("  %s: smallest gap the plan accepts: %d spacings = %.1f Hz\n", s.name.c_str(), kmin, kmin * sp);
-        printNeighbor(s, mode, 10, gapGrid(kmin));
-        if (kmin >= 0 && (s.ofdm.cpLength() == 32 || s.ofdm.cpLength() == 64)) ferCheck(s, kmin + 1, 200);
+        // Default run: a short table (no gap, the plan's threshold gap, and the next
+        // one) with 4 frames a point; --full: the whole grid, 10 frames.
+        std::vector<int> table = gapGrid(kmin);
+        if (!g_full) {
+            std::vector<int> few = {0};
+            if (kmin >= 0) for (int d : {0, 1}) if (kmin + d >= 0) few.push_back(kmin + d);
+            std::sort(few.begin(), few.end());
+            few.erase(std::unique(few.begin(), few.end()), few.end());
+            table = few;
+        }
+        const auto t_tab = std::chrono::steady_clock::now();
+        printNeighbor(s, mode, g_full ? 10 : 4, table);
+        std::printf("    [table %.1f s]\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tab).count());
+        // The codeword-loss confirmation is gated in both runs: 200 frames (4,800
+        // codewords) with --full, 45 frames (1,080 codewords, above the 1,000 the check
+        // asks for) by default; the allowance scales with the lost count in both.
+        const auto t_fer = std::chrono::steady_clock::now();
+        if (kmin >= 0 && (s.ofdm.cpLength() == 32 || s.ofdm.cpLength() == 64))
+            ferCheck(s, kmin + 1, g_full ? 200 : 45);
+        std::printf("    [codeword-loss check %.1f s]\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fer).count());
         if (kmin >= 0) {
             // From which gap on, with the plan accepting it, the measured interference
-            // stays at or below the gate (to 6 spacings past the plan's smallest gap).
+            // stays at or below the gate (to 6 spacings past the plan's smallest gap with --full, 1 by default).
             int k_gate = -1;
-            for (int k = kmin + 6; k >= kmin; --k) {
-                const NeighborPoint np = neighborPoint(s, k * sp, mode, 10, true);
+            const int k_top = g_full ? kmin + 6 : kmin + 1;
+            for (int k = k_top; k >= kmin; --k) {
+                const NeighborPoint np = neighborPoint(s, k * sp, mode, g_full ? 10 : 4, true);
                 if (np.beyond_nyquist) continue;
                 if (np.i_over_s_db <= gate_db) k_gate = k; else break;
             }
@@ -1605,7 +1626,7 @@ void testComposite() {
         return;
     }
     const CarrierLinkConfig lc = linkCfg(c.ofdm, modeQpsk12());
-    const std::vector<float> dev = txDevice(c, lc, 80, 31, true, c.fc);
+    const std::vector<float> dev = txDevice(c, lc, g_full ? 80 : 24, 31, true, c.fc);
     // Carrier RMS (over the non-zero part).
     double e = 0.0;
     for (float v : dev) e += static_cast<double>(v) * v;
@@ -1682,31 +1703,47 @@ void testComposite() {
 
 int main(int argc, char** argv) {
     std::vector<std::string> want;
-    for (int i = 1; i < argc; ++i) want.emplace_back(argv[i]);
+    bool full = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--full") == 0) full = true;
+        else want.emplace_back(argv[i]);
+    }
+    g_full = full;
     auto on = [&](const char* name) {
         if (want.empty()) return true;
         for (const auto& w : want) if (w == name) return true;
         return false;
     };
+    // Each section is timed so the cost of a section is visible in the log.
+    auto run = [&](const char* name, void (*fn)()) {
+        if (!on(name)) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        std::printf("    [section %s: %.1f s]\n", name,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    };
+    std::printf("channelizer_test: %s run\n", full ? "full" : "default");
     try {
-        if (on("rate")) testRate();
-        if (on("plan")) testPlan();
-        if (on("foreign")) testForeign();
-        if (on("pass")) testPass();
-        if (on("stop")) testStop();
-        if (on("delay")) testDelay();
-        if (on("block")) testBlock();
-        if (on("agc")) { testSquelch(); testAgc(); }
-        if (on("wide")) testWide();
-        if (on("retune")) testRetune();
-        if (on("tx")) testTx();
-        if (on("refuse")) testRefuse();
-        if (on("loop")) testLoop();
-        if (on("composite")) testComposite();
-        if (on("neighbor")) testNeighbor();
-        if (on("sweep")) {
+        run("rate", testRate);
+        run("plan", testPlan);
+        run("foreign", testForeign);
+        run("pass", testPass);
+        run("stop", testStop);
+        run("delay", testDelay);
+        run("block", testBlock);
+        run("agc", [] { testSquelch(); testAgc(); });
+        run("wide", testWide);
+        run("retune", testRetune);
+        run("tx", testTx);
+        run("refuse", testRefuse);
+        run("loop", testLoop);
+        run("composite", testComposite);
+        run("neighbor", testNeighbor);
+        // The ungated neighbor-gap table over the whole grid (14 frames a point):
+        // with --full, or when named.
+        if (full || !want.empty()) run("sweep", [] {
             for (const NeighborSetup& s : neighborConfigs()) printNeighbor(s, modeQpsk12(), 14, gapGrid(planGapMinSpacings(s)));
-        }
+        });
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         return 2;

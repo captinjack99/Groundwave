@@ -395,10 +395,40 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
     // The receive filter must keep the nearest keep-out out of the band inside the
     // cyclic prefix budget; a plan whose filter cannot is refused with the planner's
     // own sentence.
+    // A keep-out that lies in the notch between two of the carrier's own segments,
+    // on bins the carrier does not use, is not filtered: the receiver relies on those
+    // bins being unused, and the plan says so in a note. A keep-out that touches a
+    // used bin is refused; one outside the carrier's hull, or crossing its edge, is
+    // handled by the filter rule below.
     if (!spec.keep_out.empty()) {
         std::vector<ForeignBand> bands;
-        for (const BandSegment& k : spec.keep_out)
+        for (const BandSegment& k : spec.keep_out) {
+            const bool in_hull = k.f_low_hz >= plan.occupied_low_hz - kHzEps &&
+                                 k.f_high_hz <= plan.occupied_high_hz + kHzEps;
+            if (in_hull) {
+                bool on_used = false;
+                for (const CarrierRun& r : runs) {
+                    const double lo = center + (r.first_freq - 0.5) * plan.spacing_hz;
+                    const double hi = center +
+                        (r.first_freq + static_cast<double>(r.count) - 0.5) * plan.spacing_hz;
+                    if (k.f_low_hz < hi - kHzEps && lo < k.f_high_hz - kHzEps) {
+                        on_used = true;
+                        break;
+                    }
+                }
+                if (on_used)
+                    return refused(plan, fmt("The keep-out %.6g to %.6g Hz lies on subcarriers "
+                                             "the carrier uses; move the keep-out into the gap "
+                                             "between two segments or move the segments clear "
+                                             "of it.", k.f_low_hz, k.f_high_hz));
+                plan.notes.push_back(fmt("The keep-out %.6g to %.6g Hz lies in the gap between "
+                                         "this carrier's segments. The channel filter does not "
+                                         "remove it; the receiver relies on those subcarriers "
+                                         "being unused.", k.f_low_hz, k.f_high_hz));
+                continue;
+            }
             bands.push_back({k.f_low_hz, k.f_high_hz, StopEdgeSource::KeepOut});
+        }
         double at = 0.0, pass_edge = 0.0;
         filterGeometry(plan, &at, &pass_edge);
         const NearestForeign nf = nearestForeignEdgeHz(at, bands);

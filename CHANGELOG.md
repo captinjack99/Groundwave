@@ -16,6 +16,11 @@ interface (`link_frame`). The engine and the command-line tools now send and
 receive through it, so the GUI, `gw_modem`, `gw_encode`, and `gw_decode` all
 put the same frames on the air.
 
+The front end for several carriers is in the library too: a channelizer per
+carrier, a routing layer for real and I/Q channels with pass-through, and
+level calibration against the stereo pilot. The engine does not run on them
+yet; it still uses one converter per carrier.
+
 ### OFDM physical layer
 
 - **Carrier allocation is a list of contiguous runs.** Pilots sit on the first
@@ -66,6 +71,19 @@ put the same frames on the air.
   removed; noise is normalized by the carriers that actually contribute; a
   per-carrier noise variance now weights the LLRs. A noiseless loopback reads
   as a 140 dB ceiling instead of 0 dB.
+- **The Wiener estimator holds up at negative SNR.** Below an estimated SNR
+  of 8 dB it removes and restores the delay ramp with a smoothed delay that
+  follows a clock drift, where it used to blend pilots taken with a delay
+  estimate that jittered from symbol to symbol. Through the whole receiver,
+  BPSK 1/2 sent four times now loses 1 % of its codewords at −6.30 dB Es/N0
+  (was −3.35 dB) and BPSK on the rate-1/4 code at −4.37 dB (was −1.24 dB).
+  No higher mode got worse: QPSK 1/2 moved from 2.15 to 1.72 dB, 64-QAM 2/3
+  from 14.88 to 14.54 dB, and 1024-QAM 2/3 from 24.58 to 24.51 dB. A window
+  shift now moves the estimator's delay with it.
+- **The per-carrier noise variance is shrunk toward the scalar estimate**
+  by as much as the carriers agree with each other. White noise costs about
+  0.3 dB less at the most robust modes, and a band with a real noise step
+  (10 dB across part of the band) keeps its per-carrier weights.
 - **Timing and clock.** A pilot-slope fine-timing loop parks the window at the
   CP center; the pilot tracker's memory follows every window move; the phase
   tracker runs closed-loop; the displayed clock offset is a true sample-rate
@@ -214,6 +232,70 @@ put the same frames on the air.
   after the failure. Recordings past 4 GiB clamp the header to the largest
   size a RIFF header can state instead of wrapping it.
 - The loopback AWGN helper noises each sample exactly once.
+- **Burst start.** A transmit key-up sends a short lead-in of the burst's own
+  training periods and ramps only that, so no preamble or frame sample is
+  attenuated; key-off sends a lead-out. `enable_tx_lead_in` set to false
+  gives the old ramp over the first samples of the buffer. With the receive
+  squelch armed, the audio passes through a fixed delay line so the samples
+  that opened the gate are kept, the AGC is seeded from the first samples of
+  each burst, and its gain is held until the receiver locks, the gate
+  closes, or two seconds pass. At 64-QAM 2/3, 3 dB above its 1 % point, the
+  first frame after key-up decodes in 60 of 60 bursts; with the AGC running
+  free it decoded in 35 of 60, because the gain was still moving during the
+  preamble. The seed needs a burst at least 10 dB over the idle floor.
+- The squelch no longer locks the AGC for good when `squelch.enabled` is
+  false.
+
+### Front end for several carriers (new, not yet used by the engine)
+
+- **Channelizer** (`channelizer.hpp`). One per carrier and direction: a
+  mixer, a channel filter that decimates by a whole number up to 64 or
+  converts by a ratio with both terms at most 160, a squelch with a delay
+  line, an AGC with a burst seed and hold, wide and narrow receive filters
+  of one length for acquisition with a carrier offset, and the transmit
+  lead-in and lead-out. A rate pair outside those ratios is refused; nothing
+  is approximated. Loopback through both directions decodes with no failed
+  codeword at 48 kHz, at 192 kHz decimated by 16, at 48 kHz to 32 kHz, at
+  44.1 kHz to 48 kHz, and at 19.2 kHz.
+- **The filter plan refuses what does not fit.** The channel filters of both
+  directions together get half the cyclic prefix. A keep-out or a neighbor
+  carrier that the receive filter cannot remove by 30 dB inside that budget
+  is refused when the band is planned, with the cyclic prefix or the
+  distance to change. A mixing image may still lengthen the filter past the
+  budget, with a note, as before. A keep-out in the notch between two
+  segments of one carrier, on subcarriers the carrier does not use, is
+  accepted: the plan notes that the channel filter does not remove it and
+  the receiver relies on those subcarriers being unused.
+- **Two carriers on one device need a measured gap.** `validateCarriers`
+  asks both receive filters and names the gap that works for both, and
+  whether the cyclic prefix or a carrier's own mixing image sets it. At FFT
+  256 and 48 kHz undecimated the gap between occupied bands is 6,562.5 Hz
+  with a cyclic prefix of 32 or 64 samples and 3,750 Hz with 128. At 192 kHz
+  decimated by 16 it is 35, 21, and 10 subcarrier spacings at a cyclic
+  prefix of 8, 32, and 64 samples. At those gaps a neighbor of equal power
+  costs less than 0.2 dB at the 64-QAM 2/3 threshold. A composite with L+R
+  and L−R 20 dB above the carrier moves the carrier's AGC by 0.001 dB and
+  does not open its squelch.
+- **Routing layer** (`routing.hpp`). Real and I/Q routes per carrier and
+  direction, several carriers summed on one output channel, and pass-through
+  of a capture channel to a playback channel with a whole-sample delay.
+  Pass-through is a copy and is bit exact in float32, including negative
+  zero and NaN payloads. A sum above full scale is reported and never
+  limited. The I/Q receive path has a complex DC blocker and a balance
+  correction that is frozen during frames. Channels are numbered from 0 in
+  route strings: `real(0)`, `iq(0,1)`.
+- **Multi-channel device I/O.** `HWAudioDevice::startDuplexChannels` carries
+  whole interleaved frames with no mono average on capture and no
+  duplication on playback, and refuses a device that cannot open the channel
+  counts asked for instead of letting the audio system convert.
+- **Calibration** (`calibration.hpp`). A pilot detector reads the 19 kHz
+  pilot of the captured composite (within 0.041 dB on a synthetic composite
+  at 192 and 384 kHz, 30 dB pilot SNR in 100 Hz, ten noise seeds). A carrier's level is set as an injection in
+  percent from the pilot or from a calibration tone read on the station's
+  monitor. A spectrum check refuses to key a carrier onto a segment whose
+  mean level is more than 6 dB over the floor or that holds a line more than
+  20 dB over it; those two thresholds are settings and have not been tried
+  on a real composite.
 
 ### FEC and outer code
 
@@ -333,7 +415,10 @@ built on it. The engine and the command-line tools share both.
   preamble is missing or displaced the receiver drops its lock there and
   searches again, so a transmitter restart or an unreported clock slip
   costs about one preamble period (2 to 9 frames measured at a cadence of
-  10) where it used to cost the whole no-frame limit of 4.4 to 5.6 s.
+  10) where it used to cost the whole no-frame limit of 4.4 to 5.6 s. The
+  check passes a preamble whose metric is 0.30 or more: true preambles of
+  the most robust mode all pass down to −6.5 dB Es/N0, and a stream
+  displaced by a symbol or by 150 samples never measured above 0.243.
 - **Acquisition no longer locks on a sidelobe or on the later of two
   preambles.** A search window that opened inside the short training block
   could lock at the same wrong position on every attempt and never recover;
@@ -379,7 +464,7 @@ built on it. The engine and the command-line tools share both.
   takes the rate at which pure noise passes as a PLS from 1.9e-4 to 3.4e-6;
   a transmitter restart costs one frame.
 - **Mode table.** A 6-bit index selects modulation, code, block size, outer
-  code, repetition, and hierarchy. The table (id 3) defines 48 modes: BPSK
+  code, repetition, and hierarchy. The table (id 4) defines 48 modes: BPSK
   and QPSK 1/2 sent four times and twice, BPSK through 4096-QAM on the
   existing Short codes with Reed-Solomon, and BPSK and QPSK on the new rate
   1/4 and 1/3 codes without it. BPSK 1/4 loses 1 % of its codewords at
@@ -405,8 +490,8 @@ built on it. The engine and the command-line tools share both.
   to the tail of another; the joined packet is now dropped and counted.
 - **PLS copies follow the plan's most robust mode** (`linkPlsCopiesFor`): one
   copy for BPSK 3/4 and every mode less robust than it, two or three for the
-  modes below that, four for BPSK on the rate-1/4 code, and eight for BPSK
-  1/2 sent four times. The rule is that the PLS word error reaches 1e-3 at
+  modes below that, four for BPSK on the rate-1/4 code, and six for BPSK
+  1/2 sent four times (its frame is 48 symbols at FFT 256). The rule is that the PLS word error reaches 1e-3 at
   least 2 dB below the mode's own 1 % loss point, on a flat channel and with
   16 cells faded. It was measured for the modes up to 16-QAM 1/2; the modes
   above that are far enough up that one copy is taken to be enough.
@@ -419,6 +504,27 @@ built on it. The engine and the command-line tools share both.
   clock offset, and carrier offsets up to 20 Hz, no codeword fails after
   lock at 3 dB above each mode's own loss point, and 60 s of noise produces
   no acquisition and no packet.
+- **Acquisition with a wide carrier offset.** A plan with an acquisition
+  range makes `CarrierRx` estimate the offset on the short training block,
+  remove it, and then acquire as before; the correction is dropped at every
+  lock loss and estimated again. On a 2.4 kHz SSB-style plan (FFT 256 at
+  8 kHz, range ±312.5 Hz) every one of 60 trials across the range locks at
+  QPSK 1/2, 3 dB above its 1 % point, with no failed codeword. Down to 1 dB
+  under the 1 % point a carrier with an offset locks about as often as one
+  without (38 and 40 of 40). An offset outside the range gives no packet,
+  and 1,200 s of noise at each of four levels gives no acquisition. A range
+  of 0 behaves as before.
+- **A locked receiver follows a drifting carrier.** At every periodic
+  preamble it measures the offset left on the two long training symbols and
+  retunes its own correction by it, phase continuous and by at most 0.15
+  subcarrier at a time. On the SSB plan a drift of 5 Hz/s is held for a
+  minute with no failed codeword, with or without an acquisition range; a
+  drift of 1 Hz/s used to hold 7.5 s. It stops following between 5 and
+  6 Hz/s there, which is the limit per preamble.
+- **`CarrierRx::coarseOffsetHz()` and `frontEndRetuned()`** let a front end
+  that retunes to the carrier take over the receiver's offset correction at
+  a stated sample without losing a codeword. `cfoHz()` reports the signal's
+  whole offset, including what the front end has taken over.
 
 ### Modulation and mapping
 
@@ -440,6 +546,14 @@ built on it. The engine and the command-line tools share both.
   limits), every field range-checked and clamped with a message, saved
   atomically. Files are written as version 3; version-2 files are migrated
   (their old fixed filter lengths become automatic).
+- Version 4 files can name each carrier's transmit and receive route, its
+  injection in percent, the device's channel counts, pass-through entries
+  with a delay, and the calibration settings. A file without these keys
+  loads as before: one mixed channel, no pass-through, level from the TX
+  gain. With the channel counts set, a route that does not match the
+  carrier's band plan (an I/Q plan on a real route or the reverse) is
+  refused with the route to use. A state the loader would refuse or clamp
+  is refused on save as well.
 - Presets round-trip every modem field and carry a real bandwidth that fits
   their centre frequency.
 - Frame header version is checked; streams are scheduled fairly when a frame
@@ -609,6 +723,17 @@ impairments a real link adds, a signal that goes away and comes back,
 dropped samples, and a transmitter restart. The test loopback channel can
 add a synthetic FM composite (audio, pilot, stereo subcarrier, and an
 RDS-like signal), a frequency shift, and noise that rises 6 dB per octave.
+`channelizer_test`, `routing_test`, and `calibration_test` cover the front
+end for several carriers: filter plans and their refusals, passband ripple
+within 0.03 dB, block-size independence bit for bit, the neighbor and
+composite gates, bit-exact pass-through, I/Q image rejection, and the pilot
+reading across ten noise seeds. `channelizer_test` runs in about a minute;
+its long neighbor sweeps and codeword-loss confirmations run with `--full`.
+The integration case for persistent decision-directed tracking moved from
+14 to 13 dB, where the better estimator still leaves it something to gain:
+89 failed codewords against 108 without it over ten seeds. At 14 dB both
+arms now lose 16. The gain holds only for a slow phase walk (0.02 rad per
+symbol); at 0.05 rad per symbol and above, persistence costs bit errors.
 `engine_test` runs on simulated time: its results no longer depend on how
 busy the machine is, and it takes about 40 s where it took 160 s. The AWGN waterfall gate's
 rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
@@ -619,21 +744,30 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
 - Not yet proven off-air on a real exciter and receiver.
 - Nothing in the GUI edits a band plan or the second carrier yet. They are
   set in the configuration file.
-- Two carriers are separated only by each converter's low-pass filter. They
-  are tested in loopback with a 3,125 Hz gap between occupied bands. How
-  close they can sit has not been measured, and two carriers have not been
-  run through a sound card.
+- In the engine two carriers are still separated only by each converter's
+  low-pass filter, and the configuration is held to the gap the channelizer
+  needs. At a 48 kHz device rate that means a cyclic prefix of 1/4 and about
+  8 kHz between occupied bands (tested at 5.5 and 19 kHz); at 1/8 no pair of
+  5 kHz carriers fits below the device Nyquist frequency. Two carriers have
+  not been run through a sound card.
+- The front end for several carriers has not met hardware. Pass-through is
+  bit exact only where the device carries float32 untouched, the pilot
+  calibration has not been compared with a modulation monitor, and nothing
+  has been run at 92 kHz on a 192 kHz converter.
 - Hierarchical modulation, ORBGRAND, and BICM-ID are not available on the new
   link layer.
 - Carrier offsets beyond ±N/(2·symbol length) subcarriers (±83 Hz at FFT 256
-  / 48 kHz) are not acquired. The wide estimate from the short training
-  block exists but acquisition does not apply it yet.
-- The most robust modes give up most of their margin in the receiver. BPSK
-  1/2 sent four times loses 1 % of its codewords at −7.25 dB Es/N0 at the
-  frame codec and at −3.40 dB through the whole receiver; BPSK on the
-  rate-1/4 code at −4.79 dB and −1.29 dB. The Wiener estimator accounts for
-  1.4 dB of that on these two modes. QPSK 1/2 and 64-QAM 2/3 lose 0.8 and
-  0.4 dB.
+  / 48 kHz) are acquired only on a plan that states an acquisition range.
+  The engine does not yet widen its receive filter by that range, so in the
+  engine the range is limited by the converter filter.
+- The short training block is sent 3.2 dB under the data symbols unless
+  `normalize_level` is on. The wide offset search allows for it with a
+  lower trigger; the level itself is not corrected yet.
+- The most robust modes still give up some margin in the receiver. BPSK 1/2
+  sent four times loses 1 % of its codewords at −7.25 dB Es/N0 at the frame
+  codec and at −6.30 dB through the whole receiver; BPSK on the rate-1/4
+  code at −4.79 dB and −4.37 dB. About 0.5 % of streams at −6 to −5 dB miss
+  their first preamble.
 - With AFC off, a sample-clock offset leaves an EVM floor set by the pilot
   smoothing lag: at ±100 ppm the worst symbol measures −26.8 dB at FFT 512
   and −21.6 dB at FFT 1024 / 40 kHz.

@@ -2026,7 +2026,8 @@ bool OFDMSynchronizer::coarseSync(const ComplexBuf& samples, SyncResult& result)
 
 bool OFDMSynchronizer::detectShortPreamble(const ComplexBuf& samples,
                                             SyncResult& result,
-                                            size_t short_reps) {
+                                            size_t short_reps,
+                                            float min_plateau) {
     result = SyncResult{};
 
     const size_t N  = p_.fft_size;
@@ -2096,7 +2097,7 @@ bool OFDMSynchronizer::detectShortPreamble(const ComplexBuf& samples,
         Rb += std::norm(b_in) - std::norm(b_out);
     }
 
-    if (best_metric <= threshold_) return false;
+    if (best_metric <= min_plateau) return false;
 
     result.valid = true;
     // The long preamble's first body sample: short block, then its CP.

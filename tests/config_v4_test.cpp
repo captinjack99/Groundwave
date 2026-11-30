@@ -326,19 +326,25 @@ void testRoundTripPlans() {
 
     // One carrier with a plan, a keep-out, two segments, and an I/Q route.
     AppState c;
-    // The keep-out lies beyond the carrier's hull (-9000 to 9000 Hz): a receive filter
-    // cannot remove a keep-out inside its own passband, and at 18000 Hz it needs 16
-    // OFDM samples, which a cyclic prefix of 0.003 s (144 samples, 36 for each
-    // direction) holds (at 0.001 s, 48 samples, it was refused: 16 against 12; at 0.002 s, 26 against 24).
-    CarrierSpec s = makeSpec(-9000, -1000, 93.75, 0.003, CarrierRoute::IQPair);
+    // The keep-out 4000 to 4500 Hz lies in the notch between the second and third
+    // segments, on subcarriers the carrier does not use; the plan keeps it and notes
+    // that the channel filter does not remove it.
+    CarrierSpec s = makeSpec(-9000, -1000, 93.75, 0.001, CarrierRoute::IQPair);
     s.segments.push_back({2000, 3900});
     s.segments.push_back({4600, 9000});
-    s.keep_out.push_back({18000, 20000});
+    s.keep_out.push_back({4000, 4500});
     s.cfo_acquisition_range_hz = 300.0;
     setPlan1(c, s);
     const std::string j2 = serializeConfig(c);
     AppState d;
-    check(loadConfigDocument(j2, d, notes, refusal), "I/Q plan with keep-out loads: " + refusal);
+    notes.clear();
+    const bool loaded_iq = loadConfigDocument(j2, d, notes, refusal);
+    check(loaded_iq, "I/Q plan with keep-out loads: " + refusal);
+    // Plan notes are not load corrections; they come with the plan itself.
+    const CarrierPlan notch_plan = derivePlan(c.modem.sample_rate, s);
+    bool notch_noted = false;
+    for (const auto& n : notch_plan.notes) notch_noted = notch_noted || contains(n, "does not remove it");
+    check(notch_plan.ok && notch_noted, "the plan of the notched I/Q carrier carries the notch note");
     check(eqCarriers(c, d, why), "I/Q plan round trip (" + why + ")");
     check(d.plan1.has_value() && d.plan1->route == CarrierRoute::IQPair &&
           d.plan1->keep_out.size() == 1 && d.plan1->segments.size() == 3,

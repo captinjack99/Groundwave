@@ -1715,8 +1715,26 @@ void test_persistent_dd_tracking() {
     // positions across the echo's frequency response), so the stress point
     // is 14 dB now; at 15 dB both arms decoded everything and the strict
     // ON<OFF gate had nothing to measure.
+    //
+    // Stress point moved from 14 dB to 13 dB. Old point: SNR 14 dB, 10 seeds,
+    // OFF 16 / ON 16 failed codewords, bits 827 / 908 (the gate failed after the
+    // estimator gained delay smoothing and per-bin noise shrink: both arms
+    // improved to about one failed codeword per seed, so there was nothing left
+    // to separate). New point: SNR 13 dB, same echo, drift, and phase walk, the
+    // same 10 seeds: OFF 108 / ON 89 failed codewords (-18 %), bits 8380 / 6627
+    // (-21 %), and ON is below OFF in each of the 10 seeds. Measured with a
+    // temporary sweep of this same helper (QAM16 3/4, 16 codewords per stream,
+    // 40 seeds per point, paired by seed). Persistent ON still wins at 12.5 dB
+    // (OFF 581 / ON 509) and 13.5 dB (215 / 169); the paired per-seed
+    // difference at 13 dB is 2.20 codewords with a standard deviation of 1.22
+    // (standard error 0.19, z 11.4). The gate asks ON to be at least 10 % below
+    // OFF on both counts: a margin of about 11 codewords against a 10-seed
+    // standard error of about 3.9. The benefit is limited to a slow phase walk:
+    // at 0.05 rad per symbol or more, ON has more bit errors than OFF at every
+    // SNR measured (11 to 15 dB) and no clear codeword gain (e.g. 14 dB, 0.05:
+    // OFF 375 / ON 446 of 640 codewords).
     {
-        auto ab = sweep(/*snr*/ 14.f, /*amp*/ 0.90f, /*drift*/ 0.05f, /*ps*/ 0.02f);
+        auto ab = sweep(/*snr*/ 13.f, /*amp*/ 0.90f, /*drift*/ 0.05f, /*ps*/ 0.02f);
         std::printf("    time-varying selective: OFF cw=%d bits=%ld | "
                     "ON cw=%d bits=%ld\n",
                     ab.off_cw, ab.off_bits, ab.on_cw, ab.on_bits);
@@ -1725,8 +1743,10 @@ void test_persistent_dd_tracking() {
             "time-varying selective: persistent ON beats OFF "
             "(cw %d->%d, bits %ld->%ld)",
             ab.off_cw, ab.on_cw, ab.off_bits, ab.on_bits);
-        // Headline: ON strictly fewer codeword errors AND fewer info-bit errors.
-        CHECK(ab.built && ab.on_cw < ab.off_cw && ab.on_bits < ab.off_bits,
+        // Headline: ON at least 10 % fewer codeword errors AND info-bit errors.
+        CHECK(ab.built && ab.off_cw > 0 &&
+              ab.on_cw * 10 <= ab.off_cw * 9 &&
+              ab.on_bits * 10 <= ab.off_bits * 9,
               label);
     }
 }
@@ -1736,7 +1756,6 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--quick") == 0) quick = true;
     }
-
     std::printf("=== Groundwave Integration Test ===\n");
     auto start = std::chrono::steady_clock::now();
 

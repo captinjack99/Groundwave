@@ -18,7 +18,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -101,6 +103,36 @@ constexpr double kPi = 3.14159265358979323846;
 /// on every estimate locked a zero-offset signal 14 times in 20 against 19 for
 /// the receiver with no range.
 constexpr float kWideActMinSubcarriers = 0.25f;
+
+/// Drift retune at a periodic preamble (retuneForDrift): the residual offset is
+/// measured on the two long symbols (the phase between them, range +-0.44
+/// subcarrier) and acted on when it is more than kDriftDeadbandSigmas of the
+/// measurement's predicted standard deviation, and then by at most
+/// kDriftMaxStepSubcarriers of a subcarrier spacing per preamble.
+/// Measured on the SSB plan (FFT 256 at 8 kHz, spacing 31.25 Hz, QPSK 1/2, 220
+/// preambles a level, fixed offsets, no drift, retunes allowed): the residual
+/// had a standard deviation of 0.43 Hz at the 1 % loss point plus 3 dB (the
+/// predicted figure averaged 0.32 Hz), 0.73 Hz at the 1 % point (0.51 Hz) and
+/// 0.85 Hz at 1 dB below it (0.61 Hz), largest value 2.34 Hz (0.075 subcarrier).
+/// The cap of 0.15 subcarrier (4.7 Hz here) is twice that largest value, so one
+/// wild estimate moves the correction by no more than half of the 0.25 to 0.33
+/// subcarrier of residual at which frames failed before the retune existed, and
+/// it still follows 5 Hz/s over the 0.68 s between this plan's preambles (3.4 Hz).
+constexpr double kDriftDeadbandSigmas = 3.0;
+constexpr double kDriftMaxStepSubcarriers = 0.15;
+
+/// Short-block plateau height at which the wide-offset search starts (the
+/// detector's own default is 0.25). The short block is transmitted 3.2 dB
+/// under the data symbols' mean power (measured, FFT 256: -3.18 dB on the
+/// 19-tone SSB plan, -3.16 dB on the default plan; comb tones of amplitude 1.5
+/// on every fourth carrier), so at a mode's 1 % loss point the plateau
+/// S/(S+N) sat under 0.25 and no estimate was made. QPSK 1/2 SSB plan, 40
+/// trials a cell, random offset within the range, locked at 1 dB under the 1 %
+/// point (4 or more packets back, none corrupt): 24 of 40 at 0.25, 38 of 40 at
+/// 0.15 (zero offset 40 of 40); 0.12 gave the same as 0.15. Noise only, 1200 s
+/// at each of four levels: no false acquisition at 0.15 (the position and the
+/// estimate are checked by the checks that follow, as before).
+constexpr float kWideShortTrigger = 0.15f;
 
 /// Reports kept for takeFrames(); the oldest go first (stats().frames still
 /// counts every frame).
@@ -191,10 +223,24 @@ struct CarrierRx::Impl {
     // exp(-j theta), theta advancing wide_step per sample. wide_theta is the
     // phase of the next sample to enter buf. Phase continuous, so the fine
     // loops and the channel estimate see an ordinary small offset.
+    // The correction changes frequency in steps (a lock, a drift retune at a
+    // periodic preamble, a front-end retune), phase continuous. wsegs holds
+    // the pieces: sample a (absolute index in the stream pushed to buf) of a
+    // piece starting at `from` has been multiplied by exp(-j (theta0 + step (a
+    // - from))). A piece extends backward to cover the history before the
+    // first one. wide_on is true exactly when wsegs is not empty.
+    struct WideSeg { uint64_t from; double theta0; double step; };
+    std::vector<WideSeg> wsegs;
+    uint64_t buf_abs0 = 0;      ///< absolute index of buf[0] (samples pushed to buf before it)
     bool   wide_on    = false;
-    double wide_hz    = 0.0;
-    double wide_step  = 0.0;   ///< rad per sample
-    double wide_theta = 0.0;
+    double wide_hz    = 0.0;    ///< the correction now: what the input is turned back by
+    double wide_step  = 0.0;    ///< rad per sample
+    double wide_theta = 0.0;    ///< phase of the next sample to enter buf
+    double fe_hz      = 0.0;    ///< net shift the front end reports having removed (frontEndRetuned)
+
+    /// Front-end retunes whose first sample has not been pushed yet, oldest first.
+    struct FrontEvent { uint64_t from; double delta_hz; };
+    std::vector<FrontEvent> fe_pending;
 
     // ---- scratch ----
     ComplexBuf         one_sym, eq, cells, win, wk;
@@ -252,6 +298,7 @@ struct CarrierRx::Impl {
         build();
         buf.clear(); rd = 0; raw.clear(); raw_rd = 0;
         pending_advance = 0; acq_scan_from = 0; searched = 0;
+        wsegs.clear(); buf_abs0 = 0; fe_pending.clear();
         wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
         state = CarrierRxState::Searching;
         last_loss = CarrierLockLoss::None;
@@ -270,6 +317,7 @@ struct CarrierRx::Impl {
         return static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u);
     }
     bool wideRangeOn() const { return cfg.cfo_acquisition_range_hz > 0.0; }
+    float wideTrigger() const { return kWideShortTrigger; }
 
     /// Largest multiple-of-4 shift the estimate searches, in subcarriers: the
     /// offset is (fraction in (-2, 2]) + 4 g, and g runs to floor((r + 2) / 4)
@@ -310,9 +358,30 @@ struct CarrierRx::Impl {
         rotateBlock(buf.data() + start, buf.size() - start,
                     wide_step * (static_cast<double>(used) - static_cast<double>(back)),
                     wide_step);
+        // The window's first sample: `used` samples before buf[rd].
+        wsegs.clear();
+        wsegs.push_back({buf_abs0 + rd - used, 0.0, wide_step});
         wide_theta = std::fmod(wide_step * (static_cast<double>(buf.size() - rd) +
                                             static_cast<double>(used)), 2.0 * kPi);
         wide_on = true;
+    }
+
+    /// buf[start, end) is multiplied by exp(-j theta) of the ramp (undo:
+    /// exp(+j theta)), theta per sample from the pieces in wsegs.
+    void rampBlock(size_t start, bool undo) {
+        size_t s = 0;
+        for (size_t i = start; i < buf.size();) {
+            const uint64_t a = buf_abs0 + i;
+            while (s + 1 < wsegs.size() && wsegs[s + 1].from <= a) ++s;
+            size_t end = buf.size();
+            if (s + 1 < wsegs.size())
+                end = std::min(end, static_cast<size_t>(wsegs[s + 1].from - buf_abs0));
+            const WideSeg& g = wsegs[s];
+            const double th0 = g.theta0 + g.step * static_cast<double>(
+                static_cast<int64_t>(a) - static_cast<int64_t>(g.from));
+            rotateBlock(buf.data() + i, end - i, undo ? -th0 : th0, undo ? -g.step : g.step);
+            i = end;
+        }
     }
 
     /// Give the buffer back as received and forget the offset (a lock was
@@ -320,12 +389,32 @@ struct CarrierRx::Impl {
     void clearWide() {
         if (!wide_on) return;
         const size_t back  = std::min(rd, hist_keep);
-        const size_t start = rd - back;
-        const size_t n = buf.size() - start;
-        // Sample i carries exp(-j theta_i), theta_i = wide_theta - step (end - i).
-        rotateBlock(buf.data() + start, n,
-                    -(wide_theta - wide_step * static_cast<double>(n)), -wide_step);
+        rampBlock(rd - back, true);
+        wsegs.clear();
         wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
+    }
+
+    /// From buf[idx] on, the correction changes by delta_hz (the input is
+    /// turned back by wide_hz + delta_hz): the buffered samples from idx are
+    /// turned by the difference, phase continuous at idx, and so is everything
+    /// that follows. False (nothing changed) when idx lies before the start of
+    /// the latest piece of the ramp, which cannot be changed without redoing
+    /// the pieces after it.
+    bool retuneFrom(size_t idx, double delta_hz) {
+        if (delta_hz == 0.0) return true;
+        const uint64_t a0 = buf_abs0 + idx;
+        if (!wsegs.empty() && a0 < wsegs.back().from) return false;
+        const double dstep = 2.0 * kPi * delta_hz / sampleRate();
+        double th = 0.0;
+        if (wide_on)
+            th = std::fmod(wide_theta - wide_step * static_cast<double>(buf.size() - idx), 2.0 * kPi);
+        rotateBlock(buf.data() + idx, buf.size() - idx, 0.0, dstep);
+        wide_hz  += delta_hz;
+        wide_step += dstep;
+        wsegs.push_back({a0, th, wide_step});
+        wide_theta = std::fmod(th + wide_step * static_cast<double>(buf.size() - idx), 2.0 * kPi);
+        wide_on = true;
+        return true;
     }
 
     // ------------------------------------------------------------------
@@ -342,6 +431,11 @@ struct CarrierRx::Impl {
         if (drop >= 32768 && drop * 2 >= buf.size()) {
             buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(drop));
             rd = keep;
+            buf_abs0 += drop;
+            // A piece that ended before the buffer's first sample is no longer needed.
+            size_t dead = 0;
+            while (dead + 1 < wsegs.size() && wsegs[dead + 1].from <= buf_abs0) ++dead;
+            if (dead > 0) wsegs.erase(wsegs.begin(), wsegs.begin() + static_cast<ptrdiff_t>(dead));
         }
     }
 
@@ -383,15 +477,41 @@ struct CarrierRx::Impl {
     }
 
     void push(const ComplexSample* s, size_t n) {
+        const uint64_t first = st.samples_in;   // input index of s[0]
         st.samples_in += n;
         if (sfo_active) {
             raw.insert(raw.end(), s, s + n);
         } else {
-            const size_t before = buf.size();
-            buf.insert(buf.end(), s, s + n);
-            rotateAppended(before);
+            size_t done = 0;
+            while (done < n) {
+                // A front-end retune whose first sample is inside this call
+                // splits it: the samples before it go in under the old ramp.
+                size_t take = n - done;
+                if (!fe_pending.empty() && fe_pending.front().from < first + n)
+                    take = static_cast<size_t>(fe_pending.front().from - (first + done));
+                if (take > 0) {
+                    const size_t before = buf.size();
+                    buf.insert(buf.end(), s + done, s + done + take);
+                    rotateAppended(before);
+                    done += take;
+                }
+                if (!fe_pending.empty() && fe_pending.front().from <= first + done) {
+                    applyFrontEvent(buf.size(), fe_pending.front().delta_hz);
+                    fe_pending.erase(fe_pending.begin());
+                }
+            }
             applyPending();
         }
+    }
+
+    /// The front end has removed delta_hz from the input starting at buf[idx]:
+    /// the receiver's own correction drops by the same amount from there. A
+    /// receiver that holds no lock corrects nothing, so it has nothing to
+    /// drop; its next acquisition measures the offset on the stream as it
+    /// arrives.
+    void applyFrontEvent(size_t idx, double delta_hz) {
+        if (state != CarrierRxState::Locked) return;
+        retuneFrom(idx, -delta_hz);
     }
 
     // ------------------------------------------------------------------
@@ -473,7 +593,7 @@ struct CarrierRx::Impl {
         // bounded to [0, 1] for any input (so near-silence can no longer read
         // above 1, as the old |P|/R form did). kMinShortPlateau sits above the
         // 0.26-0.27 that the constant pilot comb of ordinary data reaches.
-        if (sync->detectShortPreamble(win, sr, kCarrierShortReps) && sr.valid &&
+        if (sync->detectShortPreamble(win, sr, kCarrierShortReps, wideRangeOn() ? wideTrigger() : kShortTriggerDefault) && sr.valid &&
             sr.timing_metric >= kMinShortPlateau) {
             body_guess = sr.timing_offset;
             wide_guess = body_guess;
@@ -801,6 +921,56 @@ struct CarrierRx::Impl {
                     e < static_cast<double>(ref_power) * std::pow(10.0, SIGNAL_GONE_DB / 10.0);
         return ep;
     }
+    /// Carrier offset left on the periodic preamble at buf[rd], after the
+    /// receiver's own correction (the input turn-back plus the demodulator's
+    /// derotation): the phase between the two long symbols (Moose), taken as
+    /// the alias nearest the derotation already in force. sigma_hz is the
+    /// measurement's standard deviation as the demodulator computes it from
+    /// the symbols' coherence. False when the two symbols carry no energy.
+    bool longSymbolResidual(double& r_hz, double& sigma_hz) const {
+        const ComplexSample* a = buf.data() + rd + short_total + cp;
+        const ComplexSample* b = a + sym;
+        std::complex<double> corr(0.0, 0.0);
+        double ea = 0.0, eb = 0.0;
+        for (size_t i = 0; i < N; ++i) {
+            const std::complex<double> x(a[i]), y(b[i]);
+            corr += std::conj(x) * y;
+            ea += std::norm(x);
+            eb += std::norm(y);
+        }
+        if (!(std::norm(corr) > 0.0) || !(ea > 0.0) || !(eb > 0.0)) return false;
+        const double period = 2.0 * kPi / static_cast<double>(sym);    // rad per sample
+        const double inforce = static_cast<double>(demod->fractionalCFOHz()) * 2.0 * kPi / sampleRate();
+        double d = std::arg(corr) / static_cast<double>(sym) - inforce;
+        d -= period * std::round(d / period);
+        const double coh = std::min(1.0, std::abs(corr) / std::sqrt(ea * eb));
+        const double inv_snr = std::max(1.0 / coh - 1.0, 1e-9);
+        const double sigma = std::sqrt((inv_snr + 0.5 * inv_snr * inv_snr) / static_cast<double>(N)) /
+                             static_cast<double>(sym);
+        r_hz = d * sampleRate() / (2.0 * kPi);
+        sigma_hz = sigma * sampleRate() / (2.0 * kPi);
+        return true;
+    }
+
+    /// At a periodic preamble of a locked receiver, before the channel
+    /// estimate is refreshed from it: measure the offset left on the long
+    /// symbols and retune the correction by it, from the start of the
+    /// preamble, phase continuous. Without this the fine loops carry a
+    /// drifting offset as a rotation per symbol that grows until the
+    /// carriers lose their orthogonality (a third of a subcarrier).
+    void retuneForDrift() {
+        double r = 0.0, sigma = 0.0;
+        if (!longSymbolResidual(r, sigma)) return;
+        const double spacing = sampleRate() / static_cast<double>(N);
+        // Within three standard deviations of nothing, or dust: leave the
+        // correction as it is (a clean stream stays byte for byte what it was).
+        if (std::fabs(r) < kDriftDeadbandSigmas * sigma) return;
+        if (std::fabs(r) < 2e-5 * spacing) return;
+        const double cap = kDriftMaxStepSubcarriers * spacing;
+        retuneFrom(rd, std::max(-cap, std::min(cap, r)));
+        ++st.drift_retunes;
+    }
+
     ComplexBuf pre_seg;
     ComplexBuf early_win;   // acquire(): the window up to a found plateau
 
@@ -828,6 +998,7 @@ struct CarrierRx::Impl {
                     return true;
                 }
             }
+            retuneForDrift();
             // Refresh the channel estimate from the retransmitted preamble,
             // then consume it. The lock was never lost, so the demodulator
             // keeps what its loops have learned (PLL frequency, clock rate,
@@ -1033,10 +1204,38 @@ const CarrierRxStats&       CarrierRx::stats() const { return impl_->st; }
 const LinkDepacketizerStats& CarrierRx::packetStats() const { return impl_->dep.stats(); }
 float CarrierRx::snrDb() const { return impl_->demod->snrEstimate(); }
 float CarrierRx::cfoHz() const {
-    return static_cast<float>(impl_->wide_hz) + impl_->demod->fractionalCFOHz() +
+    return static_cast<float>(impl_->fe_hz + impl_->wide_hz) + impl_->demod->fractionalCFOHz() +
            impl_->demod->trackedFreqHz();
 }
+double CarrierRx::coarseOffsetHz() const { return impl_->wide_hz; }
 float CarrierRx::wideCfoHz() const { return static_cast<float>(impl_->wide_hz); }
+
+void CarrierRx::frontEndRetuned(double delta_hz, uint64_t from_sample) {
+    Impl& m = *impl_;
+    if (!std::isfinite(delta_hz))
+        throw std::invalid_argument("frontEndRetuned: the shift must be a finite number of Hz");
+    if (m.sfo_active)
+        throw std::invalid_argument(
+            "frontEndRetuned: not available with afc on (the sample-rate resampler changes "
+            "the sample count, so an input sample index no longer says where a sample is)");
+    const uint64_t now = m.st.samples_in;
+    if (from_sample > now) {
+        // Not pushed yet: applied when the sample arrives. Kept in order.
+        auto it = m.fe_pending.begin();
+        while (it != m.fe_pending.end() && it->from <= from_sample) ++it;
+        m.fe_pending.insert(it, Impl::FrontEvent{from_sample, delta_hz});
+    } else {
+        // Already pushed: the buffered samples from there on are corrected.
+        if (from_sample < m.buf_abs0)
+            throw std::invalid_argument(
+                "frontEndRetuned: from_sample is before the oldest input the receiver still holds");
+        if (m.state == CarrierRxState::Locked &&
+            !m.retuneFrom(static_cast<size_t>(from_sample - m.buf_abs0), -delta_hz))
+            throw std::invalid_argument(
+                "frontEndRetuned: from_sample is before the last change of the receiver's own correction");
+    }
+    m.fe_hz += delta_hz;
+}
 double CarrierRx::searchRangeHz() const {
     return impl_->state == CarrierRxState::Searching ? impl_->cfg.cfo_acquisition_range_hz : 0.0;
 }
