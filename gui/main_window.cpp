@@ -1541,9 +1541,21 @@ void MainWindow::loadSessionAtStart() {
         r = loadSessionState(state_, path.toStdString());
     }
     QString notice;
+    // What the last exit could not save (see saveSessionAtExit). Shown once.
+    QString unsaved;
+    {
+        const QString np = path + QStringLiteral(".notice");
+        QFile nf(np);
+        if (nf.open(QIODevice::ReadOnly)) {
+            unsaved = QString::fromUtf8(nf.readAll()).trimmed();
+            nf.close();
+            QFile::remove(np);
+        }
+    }
     switch (r.status) {
     case LoadResult::Status::NoFile:
-        return;
+        if (unsaved.isEmpty()) return;
+        break;
     case LoadResult::Status::Loaded:
         if (!r.notes.empty())
             notice = QString("Session restored with %1 correction(s); first: %2")
@@ -1553,16 +1565,23 @@ void MainWindow::loadSessionAtStart() {
     case LoadResult::Status::Refused: {
         // State is untouched (defaults). Move the file aside so exit does not
         // overwrite what the user may want to recover.
-        const QString aside = path + QStringLiteral(".refused");
-        QFile::remove(aside);
-        const bool moved = QFile::rename(path, aside);
+        // An earlier refused file is never replaced: take the first free
+        // name (session.json.refused, then .refused.1, .refused.2, ...).
+        QString aside = path + QStringLiteral(".refused");
+        for (int n = 1; QFileInfo::exists(aside) && n < 1000; ++n)
+            aside = path + QStringLiteral(".refused.") + QString::number(n);
+        const bool moved = !QFileInfo::exists(aside) && QFile::rename(path, aside);
         if (!moved) session_save_blocked_ = true;
         notice = QString("Saved session not loaded, starting with defaults: %1 (%2)")
                      .arg(QString::fromStdString(r.message),
-                          moved ? "the file was kept as session.json.refused"
-                                : "the file was left in place and will not be overwritten");
+                          moved ? QString("the file was kept as %1")
+                                      .arg(QFileInfo(aside).fileName())
+                                : QString("the file was left in place and will not be overwritten"));
         break;
     }
+    }
+    if (!unsaved.isEmpty()) {
+        notice = notice.isEmpty() ? unsaved : unsaved + QStringLiteral("  ") + notice;
     }
     // Panels mirror AppState; the engine has not started, so no rebuild.
     if (r.status == LoadResult::Status::Loaded) {
@@ -1599,11 +1618,25 @@ void MainWindow::saveSessionAtExit() {
         std::lock_guard<std::mutex> lock(state_.mtx);
         ok = saveSessionState(state_, path.toStdString(), err);
     }
-    if (!ok) {
-        // Exit goes on: report where the window still shows it, and on stderr.
+    const QString notice_path = path + QStringLiteral(".notice");
+    if (ok) {
+        QFile::remove(notice_path);   // a stale report from an earlier exit
+    } else {
+        // saveSessionState wrote nothing: the session file from the earlier
+        // run is untouched. Exit goes on, so leave the reason beside it for
+        // the next start to show (the window is closing, and a GUI build has
+        // no console).
         const QString why = QString::fromStdString(err);
         qWarning("Session not saved: %s", qPrintable(why));
         statusBar()->showMessage("Session not saved: " + why, 8000);
+        const QString text =
+            QStringLiteral("Your last session could not be saved: ") + why +
+            QStringLiteral(" The session file from before that run was kept.");
+        QFile nf(notice_path);
+        if (!nf.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            nf.write(text.toUtf8()) < 0) {
+            qWarning("Session notice not written to %s", qPrintable(notice_path));
+        }
     }
 }
 

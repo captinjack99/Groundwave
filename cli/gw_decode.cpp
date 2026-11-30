@@ -9,9 +9,12 @@
  * a gw::CarrierTx at the same -m/-f/-F/-s/-c decodes here, whichever program
  * wrote it.
  *
- * Exit status: 0 when at least one packet was delivered; 3 when no preamble
- * was acquired, no frame was decoded, no codeword was accepted, or the file
- * ended with zero packets delivered (one line on stderr says which).
+ * Exit status: 0 when every codeword after lock was accepted and lock was
+ * never lost; 5 when the WAV was written but some codewords failed or lock was
+ * lost (the counts are on stderr); 3 when no preamble was acquired, no frame
+ * was decoded, no codeword was accepted, or the file ended with zero packets
+ * delivered (one line on stderr says which); 1 for a usage or configuration
+ * error, 2 for an unreadable input file, 4 when the WAV cannot be written.
  *
  * Usage:
  *   gw_decode -i input.raw -o output.wav [options]
@@ -49,9 +52,13 @@ void usage() {
         "             estimator, chosen per preamble against it)\n"
         "-m/-f/-F/-s/-c must match the encoder: they set the frame layout the\n"
         "receiver counts by. The mode of each frame is read from the frame.\n"
-        "Exit status 3, with a line on stderr, when no preamble was acquired,\n"
-        "no frame decoded, or no packet was delivered. A file written by an\n"
-        "older build (one codeword per frame, a single preamble) is refused.\n");
+        "Exit status: 0 every codeword after lock was accepted and lock was\n"
+        "  never lost; 5 the WAV was written but some codewords failed or lock\n"
+        "  was lost (counts on stderr); 3 nothing decoded (no preamble, no\n"
+        "  frame, no accepted codeword, or no packet); 1 usage or configuration\n"
+        "  error; 2 unreadable input; 4 WAV not written.\n"
+        "A file written by an older build (one codeword per frame, a single\n"
+        "preamble) is refused.\n");
 }
 
 using cli::parseMod;
@@ -339,6 +346,16 @@ static int run(int argc, char** argv) {
         return 4;
     }
     std::fprintf(stderr, "Decoded %zu samples -> %s\n", all_pcm.size(), out_path.c_str());
+    // Some codewords after lock failed, or lock was lost: the WAV is written
+    // but has gaps. Say how many, and exit with a code of its own.
+    if (st.codewords_ok < st.codewords || st.locks_lost > 0) {
+        std::fprintf(stderr, "Warning: incomplete decode: %llu of %llu codewords "
+                     "failed, %llu lock losses; the audio has gaps (exit status 5).\n",
+                     static_cast<unsigned long long>(st.codewords - st.codewords_ok),
+                     static_cast<unsigned long long>(st.codewords),
+                     static_cast<unsigned long long>(st.locks_lost));
+        return 5;
+    }
     return 0;
 }
 

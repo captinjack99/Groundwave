@@ -2071,8 +2071,12 @@ int main() {
 #include "main_window.hpp"
 #include "widgets/spectrum_widget.hpp"
 #include "panels/param_edit.hpp"
+#include "panels/tx_panel.hpp"
 
 #include <QApplication>
+#include <QElapsedTimer>
+#include <QStatusBar>
+#include <QThread>
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
@@ -2355,6 +2359,177 @@ void test_refused_drag_leaves_state() {
     }
 }
 
+// Carrier 1 from a band plan, as a version 4 file leaves it.
+void givePlan(gw::AppState& state) {
+    gw::CarrierSpec s;
+    s.segments.push_back({500.0, 6500.0});
+    s.subcarrier_spacing_hz = 46.875;
+    s.cp_duration_s = 0.0025;
+    const gw::CarrierPlan p = gw::derivePlan(state.modem.sample_rate, s);
+    if (!p.ok) throw std::runtime_error("test setup: plan refused: " + p.refusal);
+    gw::detail::applyPlanNumerology(state.ofdm, p.ofdm);
+    state.modem.center_freq = static_cast<float>(p.center_hz);
+    state.ofdm.target_bw_hz = state.modem.signal_bw;
+    state.plan1 = s;
+}
+
+void test_planned_carrier_edits_refused() {
+    gw::AppState state;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.spectrum.sample_rate = state.modem.sample_rate;
+        givePlan(state);
+    }
+    float fc_before, bw_before;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        fc_before = state.modem.center_freq;
+        bw_before = state.modem.signal_bw;
+        // The shared check itself, both ways.
+        gw::ModemConfig moved = state.modem;
+        moved.center_freq += 3000.f;
+        const std::string p1 = gw::paramEditProblem(state.ofdm, state.frame, state.modem, true,
+                                                    state.ofdm, state.frame, moved);
+        REQUIRE("plan_check_refuses_center_move", p1.find("band plan") != std::string::npos);
+        gw::ModemConfig wider = state.modem;
+        wider.signal_bw += 1000.f;
+        REQUIRE("plan_check_refuses_bandwidth_change",
+                !gw::paramEditProblem(state.ofdm, state.frame, state.modem, true,
+                                      state.ofdm, state.frame, wider).empty());
+        REQUIRE("plan_check_accepts_unrelated_edit",
+                gw::paramEditProblem(state.ofdm, state.frame, state.modem, true,
+                                     state.ofdm, state.frame, state.modem).empty());
+    }
+
+    // Spectrum drag of the center.
+    {
+        gw::SpectrumWidget w(state);
+        w.resize(850, 400);
+        int changed = 0, refused = 0;
+        QString why;
+        QObject::connect(&w, &gw::SpectrumWidget::tuneChanged, [&]() { ++changed; });
+        QObject::connect(&w, &gw::SpectrumWidget::tuneRefused,
+                         [&](const QString& s) { ++refused; why = s; });
+        const int plot_w = w.width() - 42 - 8;
+        auto xOf = [&](float hz) {
+            return 42 + static_cast<int>(hz / 24000.f * static_cast<float>(plot_w));
+        };
+        const int y = 40;
+        QMouseEvent press = mouse(QEvent::MouseButtonPress, xOf(fc_before), y, Qt::LeftButton);
+        QApplication::sendEvent(&w, &press);
+        QMouseEvent mv = mouse(QEvent::MouseMove, xOf(fc_before + 3000.f), y, Qt::LeftButton);
+        QApplication::sendEvent(&w, &mv);
+        QMouseEvent rel = mouse(QEvent::MouseButtonRelease, xOf(fc_before + 3000.f), y,
+                                Qt::NoButton);
+        QApplication::sendEvent(&w, &rel);
+        REQUIRE("plan_drag_refused_with_reason",
+                refused == 1 && why.contains(QStringLiteral("band plan")));
+        REQUIRE("plan_drag_does_not_rebuild", changed == 0);
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE_NEAR("plan_drag_fc_unchanged", state.modem.center_freq, fc_before, 1e-3f);
+        REQUIRE_NEAR("plan_drag_bw_unchanged", state.modem.signal_bw, bw_before, 1e-3f);
+    }
+
+    // Typed center and bandwidth in the TX panel.
+    {
+        gw::TxPanel panel(state);
+        panel.refreshFromState();
+        int rejected = 0, rebuilt = 0;
+        QString why;
+        QObject::connect(&panel, &gw::TxPanel::editRejected,
+                         [&](const QString& s) { ++rejected; why = s; });
+        QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+        QMetaObject::invokeMethod(&panel, "onFreqChanged", Q_ARG(int, static_cast<int>(fc_before) + 2000));
+        REQUIRE("plan_typed_fc_refused", rejected == 1 && why.contains(QStringLiteral("band plan")));
+        QMetaObject::invokeMethod(&panel, "onBandwidthChanged", Q_ARG(int, static_cast<int>(bw_before) + 1000));
+        REQUIRE("plan_typed_bw_refused", rejected == 2);
+        REQUIRE("plan_typed_edit_does_not_rebuild", rebuilt == 0);
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE_NEAR("plan_typed_fc_unchanged", state.modem.center_freq, fc_before, 1e-3f);
+        REQUIRE_NEAR("plan_typed_bw_unchanged", state.modem.signal_bw, bw_before, 1e-3f);
+    }
+}
+
+void waitMs(int ms) {
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < ms) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QThread::msleep(10);
+    }
+}
+
+void test_unsaveable_session_is_reported() {
+    resetScratch();
+    // A saved session that carries a plan.
+    {
+        gw::AppState s;
+        std::string err;
+        std::lock_guard<std::mutex> lock(s.mtx);
+        givePlan(s);
+        s.modem.rx_gain_db = kMarkerGain;
+        QDir().mkpath(sessionDir());
+        REQUIRE("unsaveable_fixture_saved", gw::saveSessionState(s, sessionPath().toStdString(), err));
+    }
+    const std::string fixture = readAll(sessionPath());
+    REQUIRE("unsaveable_fixture_read", !fixture.empty());
+    const QString notice = sessionPath() + QStringLiteral(".notice");
+
+    {
+        gw::AppState state;
+        gw::MainWindow window(state);
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE("unsaveable_plan_loaded", state.plan1.has_value());
+            // The center leaves the plan: the file cannot represent this.
+            state.modem.center_freq += 3000.f;
+            REQUIRE("unsaveable_state_is_refused_by_save",
+                    !gw::configSaveProblem(state).empty());
+        }
+        window.close();
+    }
+    REQUIRE("unsaveable_previous_session_untouched", readAll(sessionPath()) == fixture);
+    const std::string said = readAll(notice);
+    REQUIRE("unsaveable_reason_kept_for_next_start",
+            said.find("could not be saved") != std::string::npos);
+
+    {
+        gw::AppState state;
+        gw::MainWindow window(state);
+        window.show();
+        waitMs(1300);
+        REQUIRE("unsaveable_reason_shown_at_next_start",
+                window.statusBar()->currentMessage().contains(QStringLiteral("could not be saved")));
+        REQUIRE("unsaveable_notice_shown_once", !QFileInfo::exists(notice));
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE_NEAR("unsaveable_previous_session_restored", state.modem.rx_gain_db,
+                         kMarkerGain, 1e-4f);
+        }
+        window.close();
+    }
+    // That exit saved cleanly, so no notice is left behind.
+    REQUIRE("unsaveable_no_stale_notice", !QFileInfo::exists(notice));
+}
+
+void test_refused_copies_are_numbered() {
+    resetScratch();
+    const QString refused = sessionPath() + QStringLiteral(".refused");
+    const std::string older = "older refused copy";
+    const std::string junk = "{ \"second damaged session\": [1,";
+    REQUIRE("numbered_fixture_older", writeAll(refused, older));
+    REQUIRE("numbered_fixture_junk", writeAll(sessionPath(), junk));
+    {
+        gw::AppState state;
+        gw::MainWindow window(state);
+        REQUIRE("numbered_older_copy_kept", readAll(refused) == older);
+        REQUIRE("numbered_new_copy_named",
+                readAll(refused + QStringLiteral(".1")) == junk);
+        REQUIRE("numbered_original_moved", !QFileInfo::exists(sessionPath()));
+        window.close();
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2386,6 +2561,9 @@ int main(int argc, char** argv) {
         test_config_file_never_turns_transmit_on();
         test_damaged_session_refused();
         test_refused_drag_leaves_state();
+        test_planned_carrier_edits_refused();
+        test_unsaveable_session_is_reported();
+        test_refused_copies_are_numbered();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
         return 1;

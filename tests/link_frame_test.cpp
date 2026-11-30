@@ -444,7 +444,13 @@ void testLoss() {
             if (f == 1) for (size_t i = 0; i < 128; ++i) { cells[i] = ComplexSample(0, 0); nv[i] = 1e6f; }
             const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size(), nullptr, dz);
             check(r.pls_ok == (f != 1), "PLS fails only in the destroyed frame");
-            if (f == 1) check(r.codewords == 0 && !r.decoded, "no PLS and no fallback decodes nothing");
+            if (f == 1) {
+                check(r.codewords == 0 && !r.decoded, "no PLS and no fallback decodes nothing");
+                // The frame's containers are reported lost: as many as the
+                // last decoded frame held (this plan: every frame has g.codewords).
+                check(dz.stats().containers_lost == g.codewords,
+                      "the destroyed frame is reported to the depacketizer as the last frame's codewords lost");
+            }
             if (f == 1) before_last = dz.available();
             if (f == 2) after_last = dz.available();
         }
@@ -1102,6 +1108,108 @@ int measureLossPoints(const char* out_path, const std::vector<unsigned>& only) {
     return bad ? 1 : 0;
 }
 
+// =========================================================================
+// 11. Depacketizer: the pending-packet cap and onStreamBreak
+// =========================================================================
+void testDepacketizerLimits() {
+    std::printf("=== 11: depacketizer cap and stream break ===\n");
+    const size_t D = 64;
+    auto packetWithId = [](uint32_t id, size_t len, uint8_t fill) {
+        LinkPacket p;
+        p.stream = static_cast<uint8_t>(id % 7);
+        p.data.assign(len, fill);
+        std::memcpy(p.data.data(), &id, 4);
+        return p;
+    };
+    auto idOf = [](const LinkPacket& p) { uint32_t id = 0; std::memcpy(&id, p.data.data(), 4); return id; };
+    // The cap. N packets of 4 data bytes (8 on the wire, 8 per container),
+    // fed without a single pop().
+    {
+        const size_t N = kLinkMaxPendingPackets + 100;
+        LinkPacketizer pz;
+        for (uint32_t i = 0; i < N; ++i) { const LinkPacket p = packetWithId(i, 4, 0); pz.push(p.stream, p.data.data(), p.data.size()); }
+        LinkDepacketizer dz;
+        size_t c = 0, max_avail = 0;
+        while (!pz.empty()) {
+            std::vector<uint8_t> buf(D);
+            uint16_t ptr = 0;
+            pz.fillContainer(buf.data(), buf.size(), ptr);
+            dz.onContainer(buf.data(), buf.size(), ptr, static_cast<uint8_t>(c++ & 31));
+            max_avail = std::max(max_avail, dz.available());
+        }
+        std::printf("  %zu packets fed unread: %zu waiting (cap %zu), %llu dropped, %llu counted\n", N, dz.available(),
+                    kLinkMaxPendingPackets, static_cast<unsigned long long>(dz.stats().packets_dropped_full),
+                    static_cast<unsigned long long>(dz.stats().packets));
+        check(max_avail == kLinkMaxPendingPackets && dz.available() == kLinkMaxPendingPackets,
+              "no more than kLinkMaxPendingPackets wait for pop()");
+        check(dz.stats().packets_dropped_full == N - kLinkMaxPendingPackets,
+              "packets_dropped_full counts every packet over the cap");
+        check(dz.stats().packets == N, "stats().packets still counts every complete packet");
+        const auto got = drain(dz);
+        bool consecutive = got.size() == kLinkMaxPendingPackets;
+        for (size_t i = 0; i < got.size(); ++i)
+            if (idOf(got[i]) != N - kLinkMaxPendingPackets + i) { consecutive = false; break; }
+        check(consecutive, "the oldest packets were dropped: the newest kLinkMaxPendingPackets come out in order");
+        // A consumer that keeps popping loses nothing.
+        LinkPacketizer pz2;
+        for (uint32_t i = 0; i < N; ++i) { const LinkPacket p = packetWithId(i, 4, 0); pz2.push(p.stream, p.data.data(), p.data.size()); }
+        LinkDepacketizer dz2;
+        size_t popped = 0; c = 0;
+        while (!pz2.empty()) {
+            std::vector<uint8_t> buf(D);
+            uint16_t ptr = 0;
+            pz2.fillContainer(buf.data(), buf.size(), ptr);
+            dz2.onContainer(buf.data(), buf.size(), ptr, static_cast<uint8_t>(c++ & 31));
+            LinkPacket p;
+            while (dz2.pop(p)) ++popped;
+        }
+        check(popped == N && dz2.stats().packets_dropped_full == 0, "a consumer that pops loses nothing to the cap");
+    }
+    // onStreamBreak. A is 100 data bytes (104 on the wire), B and C are 10
+    // (14 each): container 0 holds the first 64 bytes of A, container 1 the
+    // last 40 of A, all of B and the first 10 bytes of C, container 2 the rest of C.
+    {
+        auto build = [&](std::vector<std::vector<uint8_t>>& cs, std::vector<uint16_t>& ptrs) {
+            LinkPacketizer pz;
+            for (uint32_t i = 0; i < 3; ++i) {
+                const LinkPacket p = packetWithId(i, i == 0 ? 100 : 10, static_cast<uint8_t>(0x30 + i));
+                pz.push(p.stream, p.data.data(), p.data.size());
+            }
+            for (int k = 0; k < 3; ++k) {
+                cs.emplace_back(D);
+                ptrs.push_back(0);
+                pz.fillContainer(cs.back().data(), D, ptrs.back());
+            }
+        };
+        std::vector<std::vector<uint8_t>> cs; std::vector<uint16_t> ptrs;
+        build(cs, ptrs);
+        LinkDepacketizer brk;
+        brk.onContainer(cs[0].data(), D, ptrs[0], 0);
+        brk.onStreamBreak();
+        brk.onContainer(cs[1].data(), D, ptrs[1], 1);
+        brk.onContainer(cs[2].data(), D, ptrs[2], 2);
+        const auto got = drain(brk);
+        std::printf("  stream break: %zu packets, %llu partials dropped, %llu containers lost, %llu seq gaps\n", got.size(),
+                    static_cast<unsigned long long>(brk.stats().partials_dropped),
+                    static_cast<unsigned long long>(brk.stats().containers_lost),
+                    static_cast<unsigned long long>(brk.stats().seq_gaps));
+        check(got.size() == 2 && idOf(got[0]) == 1 && idOf(got[1]) == 2 && got[0].data.size() == 10,
+              "after onStreamBreak the packet cut by the break is gone and the packets that follow arrive intact");
+        check(brk.stats().partials_dropped == 1, "the partial packet is counted as dropped");
+        check(brk.stats().containers_lost == 0 && brk.stats().seq_gaps == 0,
+              "onStreamBreak counts no container as lost (the frame counter reports those)");
+        // The same stream with onLost(1) counts the container.
+        LinkDepacketizer lost;
+        lost.onContainer(cs[0].data(), D, ptrs[0], 0);
+        lost.onLost(1);
+        check(lost.stats().containers_lost == 1, "onLost counts the container (the difference onStreamBreak is for)");
+        // A break with no partial packet drops nothing.
+        LinkDepacketizer idle;
+        idle.onStreamBreak();
+        check(idle.stats().partials_dropped == 0 && idle.available() == 0, "a break with nothing in flight drops nothing");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && std::string(argv[1]) == "--losspoints") {
         std::vector<unsigned> only;
@@ -1123,6 +1231,7 @@ int main(int argc, char** argv) {
     testCounterRule();
     testPacketCrc();
     testBitPerm();
+    testDepacketizerLimits();
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("link_frame_test: %s (%d failed checks, %.1f s)\n",
                 g_failures ? "FAILED" : "PASSED", g_failures, secs);

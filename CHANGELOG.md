@@ -318,8 +318,47 @@ built on it. The engine and the command-line tools share both.
   wrong rate.
 - **The engine and the command-line tools are tested against each other
   through files.** The engine's passband is decoded by `gw_decode`, and a
-  file from `gw_encode` is decoded by the engine, at QPSK 1/2, FFT 256, and
-  48 kHz.
+  file from `gw_encode` is decoded by the engine, at QPSK 1/2 with FFT 256,
+  16-QAM 3/4 with FFT 512, and 64-QAM 2/3 with FFT 1024. The engine uses
+  the same 0.1 s frame target and 1 s preamble cadence as the tools. The
+  `preamble_interval` setting is no longer used by the link layer, and a
+  configuration file that carries another value loads with a note.
+- **A locked receiver checks where each periodic preamble falls.** When the
+  preamble is missing or displaced the receiver drops its lock there and
+  searches again, so a transmitter restart or an unreported clock slip
+  costs about one preamble period (2 to 9 frames measured at a cadence of
+  10) where it used to cost the whole no-frame limit of 4.4 to 5.6 s.
+- **Acquisition no longer locks on a sidelobe or on the later of two
+  preambles.** A search window that opened inside the short training block
+  could lock at the same wrong position on every attempt and never recover;
+  one 150-sample slip then cost 184 of 185 frames. A weak narrow-search
+  peak now brings in the wide scan, both long training bodies must
+  correlate, and the earliest preamble in the window is taken.
+- **The receive buffer is sized from the configuration.** Long frames on
+  narrow plans and FFT 8192 and 16384 now decode. A frame longer than 12 s
+  is refused when the carrier is configured.
+- **Queues have limits.** The transmit packet queue refuses a push past
+  1 MiB, and the receive side holds at most 4,096 undelivered packets and
+  counts what it drops.
+- **`gw_decode` and `gw_modem` report partial failure in their exit
+  status.** `gw_decode` exits 0 when everything decoded, 5 when some
+  codewords failed or lock was lost, and 3 when nothing decoded. `gw_modem`
+  exits 0, 3, 5, or 6 against `--min-accepted` and `--max-lock-losses`.
+- **Adaptive modulation only steps between modes the link has,** ranked by
+  net link rate. With two carriers a step rebuilds carrier 1's link alone,
+  and carrier 2 keeps its lock.
+- **Bitrate planning with unequal stream weights** gives a starved stream
+  the 6 kb/s minimum and splits the rest by weight. A stereo stream is sent
+  as mono and the engine says so once.
+- **A center frequency or bandwidth edit on a carrier that follows a band
+  plan is refused,** from the spectrum display and the TX panel alike.
+- **A session that cannot be saved at exit is not lost.** The previous
+  session file is kept and the reason is shown at the next start. Refused
+  session files are kept under numbered names.
+- **`GW_MONITOR_DEVICE` selects the audio monitor's playback device.**
+  `none` opens no device, and a device name opens that device with no
+  fallback to the default. The test suite runs with `none` unless
+  `GW_TEST_MONITOR_DEVICE` names a device at configure time.
 
 - **Fixed-length frames.** A frame is a set number of OFDM symbols holding
   the PLS, as many whole codewords as fit, and filler. The receiver cuts

@@ -358,6 +358,34 @@ int main(int argc, char** argv) {
         std::remove(cut.c_str());
     }
     {
+        // Exit status 5 (and the counts) when the WAV is written but some
+        // codewords failed. Gate: the clean file exits 0 with every codeword
+        // accepted; the same file with two frames drowned in noise exits 5,
+        // names how many codewords failed, and still writes the WAV.
+        const std::string bad = dir + "/cli_rt_damaged.raw";
+        std::remove(out.c_str());
+        const int rc_clean = run(quote(dec) + " -i " + quote(good) + " -o " + quote(out) +
+                                 " -m qpsk -f 1/2 2> " + quote(dlog));
+        const std::string clean_log = slurp(dlog);
+        CHECK(rc_clean == 0 && fileExists(out) && !contains(clean_log, "incomplete decode"),
+              "a clean file: gw_decode exits 0 and reports no incomplete decode");
+
+        std::vector<float> dmg = good_pb;
+        std::mt19937 rng(99);
+        std::normal_distribution<float> nd(0.f, 3.0f);
+        for (size_t i = P + 3 * F; i < P + 5 * F && i < dmg.size(); ++i) dmg[i] += nd(rng);
+        writeFloats(bad, dmg.data(), dmg.size());
+        std::remove(out.c_str());
+        const int rc_bad = run(quote(dec) + " -i " + quote(bad) + " -o " + quote(out) +
+                               " -m qpsk -f 1/2 2> " + quote(dlog));
+        const std::string bad_log = slurp(dlog);
+        std::printf("    damaged file, decoder said: %s", bad_log.c_str());
+        CHECK(rc_bad == 5 && fileExists(out) && contains(bad_log, "incomplete decode") &&
+              contains(bad_log, "codewords failed"),
+              "two frames drowned in noise: gw_decode exits 5, prints the counts, writes the WAV");
+        std::remove(bad.c_str());
+    }
+    {
         // Noise: nothing to acquire.
         const std::string noise = dir + "/cli_rt_noise.raw";
         std::mt19937 rng(12345);

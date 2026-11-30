@@ -2223,6 +2223,19 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         // an invalid DSP chain. ---
         validateAppState(st, errs);
 
+        // The link layer sends its preamble on a fixed 1 s cadence and does
+        // not read preamble_interval. The field is still read and written so
+        // an existing file loads and saves unchanged; say so when a file
+        // carries something other than the default.
+        {
+            const uint32_t def = FrameParams{}.preamble_interval;
+            if (st.frame.preamble_interval != def ||
+                (st.carrier2.enabled && st.carrier2.frame.preamble_interval != def)) {
+                cfgErr(errs, "preamble_interval is not used: the link layer now "
+                             "sends its preamble on a fixed 1 s cadence");
+            }
+        }
+
         if (st.carrier2.enabled) {
             const std::string why = carriersProblem(st);
             if (!why.empty()) {

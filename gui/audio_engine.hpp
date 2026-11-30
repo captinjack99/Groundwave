@@ -391,6 +391,7 @@ private:
         uint32_t frame_number      = 0;         ///< frames emitted since the rebuild (VCM slot)
         double   tx_credit_samples = 0.0;       ///< loopback clock credit, this carrier's OFDM rate
         bool     tx_mode_refusal_reported = false;
+        double   last_frame_s = 0.0;   ///< duration of the last received frame, in this carrier's own rate
         bool     tx_frame_fail_reported   = false;
         float    level_db = 0.f;                ///< carrier level on the summed route (0 on the modem route)
         std::array<std::chrono::steady_clock::time_point, PENDING_RING> pending_tx_times{};
@@ -427,6 +428,7 @@ private:
     PassbandRoute route_ = PassbandRoute::Modem;
     std::unique_ptr<LoopbackChannel> sum_channel_;    ///< loopback channel model on the summed route
     bool        sum_clip_reported_ = false;
+    size_t      sum_clip_clear_samples_ = 0;   ///< samples below full scale since the notice (re-arm after one second)
     bool        carrier1_only_amc_reported_  = false;  ///< the "carrier 1 only" notices, once per run of the condition
     bool        carrier1_only_papr_reported_ = false;
     std::FILE*  tx_tap_   = nullptr;                  ///< tx_passband_tap_path, open while the DSP runs
@@ -470,6 +472,14 @@ private:
      *  one notify() message and the carrier's link stays null: the engine then neither
      *  transmits nor decodes with it. Nothing is substituted. */
     void buildCarrierLink(Carrier& c);
+    /// Restricts amc_ to the modes carrier `c`'s link can run, ranked by net rate.
+    void configureAmcModes(const Carrier& c);
+    /// An AMC step with two carriers running: queues a rebuild of carrier 1's
+    /// link alone (carrier 2, the converters and the streams keep running).
+    void rebuildCarrier1();
+    void rebuildCarrier1Now();
+    bool amc_restricted_      = false;   ///< amc_'s table is limited to this link's modes
+    bool amc_skip_reported_   = false;   ///< a recommendation outside the mode table was said
     /** Open the hardware duplex device, falling back to the default devices
      *  and then to loopback, each step reported to the user. */
     void startHardwareAudio();
@@ -632,6 +642,9 @@ private:
     bool tx_push_refused_reported_   = false;  ///< the link refused a packet
     bool decoder_note_reported_      = false;  ///< ORBGRAND / BICM / DD request note
     bool stream8_reported_           = false;  ///< stream id 7 (reserved) was enabled
+    bool monitor_notice_reported_    = false;  ///< the GW_MONITOR_DEVICE notice was said this start
+    uint32_t mic_rate_reported_      = 0;     ///< bit per stream: the microphone-rate notice was said while it lasts
+    uint32_t stereo_mid_reported_    = 0;      ///< bit per stream: the stereo-is-sent-as-Mid notice was said while it lasts
     // The engine's own Opus codec for the no-stream path.
     std::unique_ptr<OpusAudioEncoder> opus_enc_;
     std::unique_ptr<OpusAudioDecoder> opus_dec_;

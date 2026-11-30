@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace gw {
 
@@ -28,7 +29,7 @@ struct AMCEntry {
     Modulation mod;
     FECRate    fec;
     float      threshold_db;       ///< Es/N0 for FER 1e-2 (computeThreshold)
-    float      spectral_eff_bps_hz;///< Net coded bits per Hz
+    float      spectral_eff_bps_hz;///< Net coded bits per Hz (net link bit/s after restrictTo)
 };
 
 struct AMCConfig {
@@ -50,6 +51,14 @@ struct AMCConfig {
     float olla_target_bler = 0.05f;  ///< Target block-error rate
     float olla_step_db     = 0.2f;   ///< Up-step on a failure
     float olla_max_bias_db = 6.0f;   ///< Clamp on the accumulated bias
+};
+
+/** One mode a link can run, with the net bit rate it carries (the caller's
+ *  carrierNetBitrate of the frame built for it). */
+struct AMCLinkMode {
+    Modulation mod;
+    FECRate    fec;
+    double     net_bps;
 };
 
 class AMCSelector {
@@ -75,6 +84,35 @@ public:
                   [](const AMCEntry& a, const AMCEntry& b){
                       return a.threshold_db < b.threshold_db;
                   });
+    }
+
+    /** Restrict the table to the modes a link can run, ranked by the net
+     *  rate the link carries instead of the nominal bits per Hz (the two
+     *  differ: a frame holds whole codewords, so a higher nominal rate can
+     *  carry fewer bytes). The entries' spectral_eff_bps_hz then holds the
+     *  net bit/s. An entry another mode beats (a net rate at least as high at
+     *  an equal or lower required SNR) is removed, so along the table the net
+     *  rate and the required SNR both rise: the highest feasible entry is the
+     *  fastest, and the fall-back for a link below every threshold is the most
+     *  robust mode the link has. recommend() then names only pairs in
+     *  `modes`. An empty `modes` leaves an empty table: nothing is
+     *  recommended. The smoothed SNR and the dwell count are kept. */
+    void restrictTo(const std::vector<AMCLinkMode>& modes) {
+        rebuildTable();   // thresholds sorted ascending
+        std::vector<AMCEntry> out;
+        for (AMCEntry e : table_) {
+            const AMCLinkMode* m = nullptr;
+            for (const auto& lm : modes)
+                if (lm.mod == e.mod && lm.fec == e.fec) { m = &lm; break; }
+            if (!m) continue;
+            e.spectral_eff_bps_hz = static_cast<float>(m->net_bps);
+            if (!out.empty() && e.spectral_eff_bps_hz <= out.back().spectral_eff_bps_hz)
+                continue;   // beaten by a mode that needs no more SNR
+            while (!out.empty() && out.back().threshold_db >= e.threshold_db)
+                out.pop_back();   // same threshold, lower rate
+            out.push_back(e);
+        }
+        table_ = std::move(out);
     }
 
     /** Feed measured SNR (dB) and current ModCod. Returns the recommended

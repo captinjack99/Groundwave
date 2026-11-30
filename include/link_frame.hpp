@@ -235,8 +235,10 @@ void linkPlsEncode(const LinkPls& pls, uint8_t pls_copies, ComplexSample* out);
 bool linkPlsDecodeLlr(const float* cell_llr, uint8_t pls_copies,
                       uint8_t expected_plan_check, LinkPls& out);
 
-/** Decode from equalized cells and their noise variances (per cell LLR =
- *  2 Re(y) / variance). */
+/** Decode from equalized cells and their noise variances. The per-cell LLR is
+ *  4 Re(y) / variance with the complex noise variance, clamped to
+ *  +-50: the BPSK scale of the data path (SymbolMapper). A PLS cell
+ *  is BPSK, so the real part carries half of the complex variance. */
 bool linkPlsDecode(const ComplexSample* cells, const float* cell_noise_var,
                    uint8_t pls_copies, uint8_t expected_plan_check, LinkPls& out);
 
@@ -269,6 +271,17 @@ inline constexpr size_t kLinkMaxPacketBytes = 2047;     ///< data bytes (the 11-
 inline constexpr size_t kLinkPacketCrcBytes = 2;        ///< CRC-16 after the data, not in the length
 inline constexpr unsigned kLinkMaxStreams   = 8;
 
+/** Bytes (with packet headers) a transmit queue may hold. CarrierTx::push
+ *  refuses a packet that would take the queue past this: 1 MiB is 85 s of
+ *  backlog at 100 kbit/s and over 2 hours at 1 kbit/s, so a producer that
+ *  outruns a stopped or slow transmitter is told, not left to grow memory. */
+inline constexpr size_t kLinkMaxQueuedBytes = size_t(1) << 20;
+
+/** Complete packets a LinkDepacketizer holds for pop(). When a consumer stops
+ *  popping, the oldest packet is dropped for each new one and counted in
+ *  LinkDepacketizerStats::packets_dropped_full. */
+inline constexpr size_t kLinkMaxPendingPackets = 4096;
+
 /** TX side: a queue of packets that fills containers. Copyable. */
 class LinkPacketizer {
 public:
@@ -286,11 +299,12 @@ public:
     bool   empty() const { return q_.empty(); }
     size_t queuedPackets() const { return q_.size(); }
     /** Bytes (with headers) still to be sent. */
-    size_t queuedBytes() const;
+    size_t queuedBytes() const { return bytes_ - off_; }
     void   clear();
 
 private:
     std::deque<std::vector<uint8_t>> q_;  ///< header + payload per packet
+    size_t bytes_ = 0;                    ///< total size of everything in q_
     size_t off_ = 0;                      ///< bytes of q_.front() already sent
 };
 
@@ -303,6 +317,7 @@ struct LinkDepacketizerStats {
     uint64_t seq_gaps        = 0;  ///< containers whose sequence number was not the next one
     uint64_t bad_containers  = 0;  ///< pointer out of range, flag bits set
     uint64_t packet_crc_failures = 0; ///< complete packets dropped because their CRC-16 failed
+    uint64_t packets_dropped_full = 0; ///< complete packets dropped unread: kLinkMaxPendingPackets were waiting
 };
 
 /** RX side: feed containers in order, get complete packets. */
@@ -320,6 +335,13 @@ public:
      *  sequence number alone cannot reveal a loss of 32 containers or a
      *  multiple of it, so every loss must be reported. */
     void onLost(unsigned count = 1);
+
+    /** The stream broke at a point where the containers lost cannot be told
+     *  (a receiver lock loss): the partial packet is dropped and the next
+     *  container's pointer re-establishes sync. Unlike onLost it counts no
+     *  container as lost; whoever knows how many were lost reports that with
+     *  LinkFrameDecoder::onFramesSkipped. */
+    void onStreamBreak();
 
     /** Next complete packet, oldest first. False when none is waiting. */
     bool pop(LinkPacket& out);
@@ -466,8 +488,9 @@ public:
      *  nothing is read, `bad_input` is set and `sink.onLost()` is called once.
      *  Every accepted codeword goes to `sink.onContainer`, every other one to
      *  `sink.onLost`. With no PLS (or a rejected one, see LinkCounterTracker)
-     *  and no `fallback_mode` nothing can be decoded and `sink.onLost()` is
-     *  called once. With a fallback mode that mode is used with the counter
+     *  and no `fallback_mode` nothing can be decoded and `sink.onLost(k)` is
+     *  called once, k being the codeword count of the last frame decoded (1
+     *  when none has been). With a fallback mode that mode is used with the counter
      *  taken as the tracked one (`counter_unknown` is set when none was ever
      *  accepted). A codeword is accepted when the Reed-Solomon code (if the
      *  mode has one) decodes and the container CRC-32 passes; the BP converged

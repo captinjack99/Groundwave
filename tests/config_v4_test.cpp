@@ -273,8 +273,19 @@ void testRoundTripNoPlans() {
     check(!b.plan1.has_value() && !b.carrier2.plan.has_value(), "no plans appear");
     check(b.carrier1StreamMask() == 0x1u, "carrier 1 carries the enabled stream carrier 2 does not claim");
     check(sameDocument(*a, b), "re-serialized document is identical");
-    check(notes.empty(), "no notes for a file this build wrote");
+    // The test state carries preamble_interval 40 and 25: the one note a file
+    // this build wrote may produce (the field is read but no longer used).
+    check(notes.size() == 1 && contains(notes[0], "preamble_interval is not used") &&
+          contains(notes[0], "1 s"),
+          "a non-default preamble_interval is the only note, and names the fixed 1 s cadence");
     for (const auto& n : notes) std::printf("    note: %s\n", n.c_str());
+    {
+        AppState d;
+        std::vector<std::string> dn;
+        std::string dr;
+        check(loadConfigDocument(serializeConfig(d), d, dn, dr) && dn.empty(),
+              "a default preamble_interval gives no note");
+    }
 }
 
 void testRoundTripPlans() {
@@ -302,7 +313,8 @@ void testRoundTripPlans() {
           "optional center kept for carrier 2, unset for carrier 1");
     check(!b.plan1->center_hz.has_value(), "carrier 1 center stays unset");
     check(sameDocument(*a, b), "re-serialized document is identical");
-    for (const auto& n : notes) { check(false, "unexpected note: " + n); }
+    for (const auto& n : notes)
+        if (!contains(n, "preamble_interval is not used")) check(false, "unexpected note: " + n);
 
     // One carrier with a plan, a keep-out, two segments, and an I/Q route.
     AppState c;

@@ -95,6 +95,14 @@ void usage() {
         "                     not told and has to cope by itself.\n"
         "  --slip-notify      With --slip: also call notifySamplesLost() on the\n"
         "                     receiver, which then searches for the next preamble\n"
+        "  --min-accepted p   Exit 5 when fewer than p percent of the received\n"
+        "                     codewords were accepted (default 100)\n"
+        "  --max-lock-losses n  Exit 6 when the receiver lost lock more than n\n"
+        "                     times (default 0)\n"
+        "Exit status: 0 the run met both limits; 3 nothing decoded (no preamble,\n"
+        "or no accepted codeword); 5 too few codewords accepted; 6 too many lock\n"
+        "losses; 1 usage, configuration, or encoder error; 130 interrupted. A tx\n"
+        "run has no receiver and exits 0 when it completes.\n"
         "Ctrl-C stops the run cleanly and still prints the summary.\n");
 }
 
@@ -191,6 +199,8 @@ static int run(int argc, char** argv) {
     float signal_bw_hz = 0.f;   // 0 = auto-fit to the passband
     int   slip_samples = 0;     // --slip: samples dropped once (internal mode)
     bool  slip_notify  = false; // --slip-notify: tell the receiver about it
+    float min_accepted_pct = 100.f;   // --min-accepted: exit 5 below this share
+    int   max_lock_losses  = 0;       // --max-lock-losses: exit 6 above this
     bool list_only = false;
     bool use_mmse = true;       // Wiener channel estimation, as the GUI engine
 
@@ -207,7 +217,8 @@ static int run(int argc, char** argv) {
         const bool takes_value =
             (a == "--mode" || a == "--pb" || a == "--cap" || a == "--bw" ||
              a == "--tone" || a == "--snr" || a == "--slip" || a == "-d" || a == "-c" ||
-             a == "-s" || a == "-F" || a == "-m" || a == "-f");
+             a == "-s" || a == "-F" || a == "-m" || a == "-f" ||
+             a == "--min-accepted" || a == "--max-lock-losses");
         if (!takes_value) {
             std::fprintf(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
@@ -233,8 +244,13 @@ static int run(int argc, char** argv) {
             awgn_enabled = ok;
         }
         else if (a == "--slip") ok = parseInt(v, slip_samples) && slip_samples > 0;
+        else if (a == "--min-accepted")
+            ok = parseFloat(v, min_accepted_pct) && min_accepted_pct >= 0.f &&
+                 min_accepted_pct <= 100.f;
+        else if (a == "--max-lock-losses")
+            ok = parseInt(v, max_lock_losses) && max_lock_losses >= 0;
         else if (a == "-d")     ok = parseInt(v, duration_sec);
-        else if (a == "-c")     ok = parseFloat(v, center_hz);
+        else if (a == "-c")    ok = parseFloat(v, center_hz);
         else if (a == "-s")     ok = parseU32(v, sample_rate);
         else if (a == "-F")     ok = parseU32(v, fft_size);
         else if (a == "-m") {
@@ -682,8 +698,38 @@ static int run(int argc, char** argv) {
 #endif
 
     // 128 + SIGINT, the shell convention, so a script can tell a run cut
-    // short from one that completed.
-    return interrupted ? 130 : 0;
+    // short from one that completed. The statistics of a cut run are partial,
+    // so they are not judged.
+    if (interrupted) return 130;
+
+    // A transmit-only run has no receiver to judge.
+    if (mode == "tx") return 0;
+    if (st.acquisitions == 0) {
+        std::fprintf(stderr, "Error: no preamble was acquired (exit status 3).\n");
+        return 3;
+    }
+    if (st.codewords_ok == 0) {
+        std::fprintf(stderr, "Error: none of %llu codewords was accepted "
+                     "(exit status 3).\n",
+                     static_cast<unsigned long long>(st.codewords));
+        return 3;
+    }
+    if (pct(st.codewords_ok, st.codewords) < static_cast<double>(min_accepted_pct)) {
+        std::fprintf(stderr, "Error: %llu of %llu codewords failed; %.1f%% accepted "
+                     "is below --min-accepted %.1f (exit status 5).\n",
+                     static_cast<unsigned long long>(st.codewords - st.codewords_ok),
+                     static_cast<unsigned long long>(st.codewords),
+                     pct(st.codewords_ok, st.codewords),
+                     static_cast<double>(min_accepted_pct));
+        return 5;
+    }
+    if (st.locks_lost > static_cast<uint64_t>(max_lock_losses)) {
+        std::fprintf(stderr, "Error: %llu lock losses is above --max-lock-losses %d "
+                     "(exit status 6).\n",
+                     static_cast<unsigned long long>(st.locks_lost), max_lock_losses);
+        return 6;
+    }
+    return 0;
 }
 
 // The DSP and codec constructors throw std::invalid_argument on a

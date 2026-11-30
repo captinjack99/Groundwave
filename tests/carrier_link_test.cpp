@@ -18,12 +18,23 @@
  *  5. Signal removed for 1 s and returned: SignalGone, re-acquired at the
  *     next preamble, no corrupt packet.
  *  6. 37 samples dropped without notice, and with notifySamplesLost().
- *  7. Transmitter restart (counter back to 0) while locked.
+ *     Without notice at most one preamble cadence of frames fail.
+ *  7. Transmitter restart (counter back to 0) while locked, on the receiver's
+ *     preamble cadence and off it (reset() and markDiscontinuity()): at most
+ *     one cadence of frames lost.
  *  8. 60 s of pure noise: no packet, false acquisitions counted.
  *  9. setMode changes mid-stream followed with no lost frame.
  *  10. max_frames, dropLock(), reset().
  *  11. At least 40 packets of 4 to 6 bytes in one frame, every mode: each
  *      comes back once, in order per stream, with its own bytes.
+ *  12. Unreported slips of 60 to 500 samples (both directions) at the floor
+ *      modes, three noise seeds and chunk sizes from 1,000 samples to one
+ *      call: one lock loss and at most one cadence of failed frames (the
+ *      re-acquisition loop of the 150-sample slip at BPSK 1/2 x4 is the
+ *      case this exists for).
+ *  13. A 9.7 s frame, a 6.4 s frame, FFT 8192 at 48 kHz and FFT 16384 at 96
+ *      kHz acquire and decode; a frame over kCarrierMaxFrameSeconds is
+ *      refused with a sentence.
  */
 #include "carrier_link.hpp"
 
@@ -36,6 +47,7 @@
 #include <exception>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -544,28 +556,53 @@ void testSignalRemoved(const std::vector<ModeCase>& modes) {
     CarrierRx rx(cfg);
     feedChunks(rx, x, 4800);
     const RxOut o = finish(rx, pk.sent);
-    // Packets whose frames were sent after the signal came back.
-    const size_t back_frame = gone_to / fs + 2;
-    (void)back_frame;
+    // The first frame whose preamble starts after the signal came back: the
+    // receiver can lock from there. Frame f's preamble is at the start of
+    // frame f when f is a multiple of the cadence; walk the stream by samples.
+    const size_t P = cfg.preamble_every_frames;
+    const size_t ps = carrierPreambleSamples(cfg);
+    size_t back_frame = 0;
+    {
+        size_t pos = 0;
+        for (size_t f = 0; f < s.frames; ++f) {
+            if (f % P == 0) {
+                if (pos >= gone_to) { back_frame = f; break; }
+                pos += ps;
+            }
+            pos += fs;
+        }
+    }
+    size_t ok_frames = 0;
+    for (const auto& f : o.frames) if (f.link.codewords_ok > 0) ++ok_frames;
     char msg[300];
     std::snprintf(msg, sizeof msg,
-        "lost %llu (signal gone %llu, last loss %d), acquisitions %llu, %zu packets of %zu sent, %zu corrupt, state %s",
+        "lost %llu (signal gone %llu, last loss %d), acquisitions %llu, %zu packets of %zu sent, %zu corrupt, state %s, "
+        "first frame back %zu, %zu frames decoded, frames_skipped %llu",
         (unsigned long long)o.st.locks_lost, (unsigned long long)o.st.signal_gone, (int)o.loss,
         (unsigned long long)o.st.acquisitions, o.d.ids.size(), pk.sent.size(), o.d.corrupt,
-        o.state == CarrierRxState::Locked ? "locked" : "searching");
+        o.state == CarrierRxState::Locked ? "locked" : "searching", back_frame, ok_frames,
+        (unsigned long long)o.st.frames_skipped);
     std::printf("  %s\n", msg);
     check(o.st.signal_gone == 1 && o.st.locks_lost == 1, "dropped as SignalGone exactly once");
     check(o.st.acquisitions == 2 && o.state == CarrierRxState::Locked, "re-acquired at the next preamble and locked at the end");
     check(o.d.corrupt == 0 && o.d.in_order, "no corrupt packet, order kept");
-    // Packets resume: some id from the last 10 frames' worth arrives.
-    const size_t n_before = o.d.ids.empty() ? 0 : o.d.ids.size();
-    check(n_before > 0 && !o.d.ids.empty() && o.d.ids.back() + 30 >= pk.sent.size() - std::min<size_t>(pk.sent.size(), 40) ,
-          "packets resume after the signal returns");
-    // The last frames of the run decode.
+    // Every frame from the first preamble after the return decodes, and the
+    // packets they carry come back: the newest delivered packet is within the
+    // last 4 frames' worth of what was sent (the transmit queue is kept two
+    // frames ahead, so the last 2 frames' packets are never on air).
+    const size_t after_back = s.frames - back_frame;
     size_t tail_ok = 0;
-    for (size_t i = o.frames.size() >= 10 ? o.frames.size() - 10 : 0; i < o.frames.size(); ++i)
+    for (size_t i = o.frames.size() >= after_back ? o.frames.size() - after_back : 0; i < o.frames.size(); ++i)
         if (o.frames[i].link.codewords_ok > 0) ++tail_ok;
-    check(tail_ok == std::min<size_t>(10, o.frames.size()), "the last 10 frames decode");
+    check(back_frame > 0 && tail_ok == std::min(after_back, o.frames.size()),
+          "every frame from the first preamble after the return decodes");
+    const size_t per_frame_pk = pk.sent.size() / (s.frames + 2) + 1;
+    check(!o.d.ids.empty() && o.d.ids.back() + 4 * per_frame_pk >= pk.sent.size(),
+          "packets resume: the newest delivered is within 4 frames of the newest sent");
+    // The frames that passed with no lock are estimated from the samples consumed:
+    // the silence lasts 9.8 frames and the wait for the next preamble the rest.
+    check(o.st.frames_skipped >= 5 && o.st.frames_skipped <= back_frame - 25 + 1,
+          "frames_skipped is the frames that passed with no lock, not one per loss");
 }
 
 void testSamplesDropped(const std::vector<ModeCase>& modes) {
@@ -615,14 +652,20 @@ void testSamplesDropped(const std::vector<ModeCase>& modes) {
             // plus the 60 from frame 30 on (the last one may still be short).
             check(o.frames.size() >= 25 + 59, "re-acquired at the very next preamble");
         } else {
-            // Measured: the lock is NOT lost. The frames after the hole are 37 samples
-            // early; the receiver keeps counting, the frames fail until the timing
-            // loop and a periodic preamble refresh bring the window back. The gate is
-            // that it recovers within the no-frame limit (4.32 s) and nothing is corrupt.
+            // The frames after the hole are 37 samples early (more than half the cyclic
+            // prefix of 32), so the periodic preamble is not where the count says it is:
+            // the receiver drops the lock at the next expected preamble and finds the
+            // displaced one at once. Measured: 5 frames fail (25 to 29, the frames up
+            // to the preamble at 30), 1 lock lost as SamplesLost, 2 acquisitions. The
+            // gate is one preamble cadence; it was 20 frames (the no-frame limit
+            // allowed 43) before the receiver checked the periodic preamble.
             size_t failed = 0;
             for (const auto& f : o.frames) if (f.link.codewords_ok == 0) ++failed;
             std::printf("    lock %s; %zu frames failed\n", o.st.locks_lost ? "lost and re-acquired" : "kept", failed);
-            check(o.state == CarrierRxState::Locked && failed <= 20, "recovered at a later preamble within 20 frames");
+            check(o.state == CarrierRxState::Locked && failed <= cfg.preamble_every_frames,
+                  "recovered at the next preamble: at most one cadence of frames fail");
+            check(o.st.locks_lost == 1 && o.loss == CarrierLockLoss::SamplesLost,
+                  "the displaced preamble is reported as SamplesLost, once");
         }
         check(o.d.corrupt == 0 && o.d.in_order, "no corrupt packet, order kept");
         // Frames after the recovery all decode: the last 20 frames.
@@ -677,6 +720,235 @@ void testTxRestart(const std::vector<ModeCase>& modes) {
     check(failed_before == 0, "no failed frame before the restart");
     check(failed_after <= 1, "at most one frame lost at the restart");
     check(st.acquisitions == 1 && st.locks_lost == 0, "no lock loss");
+
+    // Off the receiver's cadence: reset() and markDiscontinuity() after
+    // frames the receiver does not expect a preamble at. The transmitter's new
+    // preamble is not where the receiver's count puts one; the receiver finds
+    // that out at its next expected preamble and takes the transmitter's next
+    // one, so at most one cadence of frames is lost. Measured (QPSK 1/2,
+    // cadence 10): restart after frame 11, 15, 25, 27, 38 lost 9, 5, 5, 3, 2
+    // frames, 1 lock loss each; the receiver took 4.4 to 5.6 s (43 to 55
+    // frames) before it checked the preamble.
+    for (int kind = 0; kind < 2; ++kind) {
+        for (size_t k : {size_t(11), size_t(15), size_t(25), size_t(27), size_t(38)}) {
+            CarrierTx t1(cfg);
+            Packets p1(0x7E520001u + static_cast<uint32_t>(k));
+            Sig a1 = transmit(t1, p1, k);
+            if (kind == 0) t1.reset(); else t1.markDiscontinuity();
+            const Sig b1 = transmit(t1, p1, 5 * P);
+            ComplexBuf y = a1.x;
+            y.insert(y.end(), b1.x.begin(), b1.x.end());
+            addNoise(y, sigma2For(cfg, meanPower(y), q.loss1_db + 3.0), 0x7E52u + static_cast<uint32_t>(k));
+            CarrierRx rx1(cfg);
+            feedChunks(rx1, y, 4800);
+            const auto fr1 = rx1.takeFrames();
+            size_t failed1 = 0;
+            for (const auto& f : fr1) if (f.link.codewords_ok == 0) ++failed1;
+            size_t tail_ok1 = 0;
+            for (size_t i = fr1.size() >= 20 ? fr1.size() - 20 : 0; i < fr1.size(); ++i)
+                if (fr1[i].link.codewords_ok > 0) ++tail_ok1;
+            char m1[240];
+            std::snprintf(m1, sizeof m1, "%s after frame %zu: %zu frames failed (cadence %zu), acquisitions %llu, lost %llu",
+                          kind == 0 ? "reset()" : "markDiscontinuity()", k, failed1, P,
+                          (unsigned long long)rx1.stats().acquisitions, (unsigned long long)rx1.stats().locks_lost);
+            std::printf("  %s\n", m1);
+            check(failed1 <= P && tail_ok1 == std::min<size_t>(20, fr1.size()) && rx1.stats().locks_lost <= 1, m1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Unreported slips do not trap the receiver
+// ---------------------------------------------------------------------------
+
+// One run: 200 frames, an unreported drop of `slip` samples at frame 15.5,
+// noise at `esn0_db`, input in chunks of `chunk` samples.
+struct SlipRun { size_t failed = 0, acq = 0, lost = 0, cadence = 0, tail_ok = 0, tail_n = 0, corrupt = 0; bool locked = false; };
+
+SlipRun slipRun(const CarrierLinkConfig& cfg, long slip, double esn0_db, uint32_t seed, size_t chunk) {
+    CarrierTx tx(cfg);
+    Packets pk(0x5110000u + seed);
+    const Sig s = transmit(tx, pk, 200);
+    const size_t P = cfg.preamble_every_frames;
+    const size_t fs = carrierFrameSamples(cfg), ps = carrierPreambleSamples(cfg);
+    // The hole is in the middle of frame 15, after the preambles of frames 0,
+    // P, 2P, ... up to 15.
+    const size_t n_pre = P ? 15 / P + 1 : 1;
+    const size_t at = 15 * fs + fs / 2 + n_pre * ps;
+    ComplexBuf x(s.x.begin(), s.x.begin() + static_cast<ptrdiff_t>(at));
+    if (slip > 0) {
+        x.insert(x.end(), s.x.begin() + static_cast<ptrdiff_t>(at) + slip, s.x.end());
+    } else {   // a repeat: the last -slip samples again
+        x.insert(x.end(), s.x.begin() + static_cast<ptrdiff_t>(at) + slip, s.x.begin() + static_cast<ptrdiff_t>(at));
+        x.insert(x.end(), s.x.begin() + static_cast<ptrdiff_t>(at), s.x.end());
+    }
+    addNoise(x, sigma2For(cfg, meanPower(s.x), esn0_db), seed);
+    CarrierRx rx(cfg);
+    for (size_t i = 0; i < x.size(); i += chunk)
+        rx.process(x.data() + i, std::min(chunk, x.size() - i));
+    const RxOut o = finish(rx, pk.sent);
+    SlipRun r;
+    for (const auto& f : o.frames) if (f.link.codewords_ok == 0) ++r.failed;
+    for (size_t i = o.frames.size() >= 20 ? o.frames.size() - 20 : 0; i < o.frames.size(); ++i) {
+        ++r.tail_n; if (o.frames[i].link.codewords_ok > 0) ++r.tail_ok;
+    }
+    r.acq = o.st.acquisitions; r.lost = o.st.locks_lost; r.cadence = P; r.corrupt = o.d.corrupt;
+    r.locked = o.state == CarrierRxState::Locked;
+    return r;
+}
+
+void testSlipRecovery(const std::vector<ModeCase>& modes) {
+    std::printf("=== 12: unreported slips do not trap the receiver ===\n");
+    // The failure this guards: FFT 256 at 48 kHz, floor mode BPSK 1/2 x4 (300 ms
+    // frames, preamble every 3 frames, no-frame limit 15), one unreported drop
+    // of 150 samples at frame 15.5, noise 20 dB below the signal. The receiver
+    // re-acquired at the same phase of the transmitted stream every time: the
+    // window opened inside the preamble's short block, the detector put the
+    // preamble's start at the window's first sample, the narrow search found a
+    // sidelobe of 0.47 (above the 0.45 floor) and the lock on it lasted the
+    // no-frame limit. 184 of 185 frames lost, 12 lock losses, 55 s. Measured
+    // after the fix (every run below): 3 frames fail (one cadence), 1 lock
+    // loss, 2 acquisitions.
+    const ModeCase& floor_mode = modes[2];                       // BPSK 1/2 x4
+    const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), floor_mode.mode, floor_mode.mode);
+    check(cfg.frame.symbols_per_frame == 50 && cfg.preamble_every_frames == 3,
+          "the plan is the one of the failure: 50-symbol frames, a preamble every 3 frames");
+    size_t worst = 0, runs = 0, bad = 0;
+    auto gate = [&](const CarrierLinkConfig& c, const char* what, long slip, double esn0, uint32_t seed, size_t chunk) {
+        const SlipRun r = slipRun(c, slip, esn0, seed, chunk);
+        ++runs;
+        worst = std::max(worst, r.failed);
+        const bool ok = r.failed <= r.cadence && r.locked && r.lost <= 1 && r.tail_ok == r.tail_n &&
+                        r.tail_n > 0 && r.corrupt == 0;
+        if (!ok) {
+            ++bad;
+            std::printf("  [FAIL] %s: slip %ld, Es/N0 %.1f dB, seed %u, chunk %zu: %zu frames failed (cadence %zu), acq %zu, lost %zu, last 20: %zu/%zu, %zu corrupt, %s\n",
+                        what, slip, esn0, seed, chunk, r.failed, r.cadence, r.acq, r.lost, r.tail_ok, r.tail_n, r.corrupt,
+                        r.locked ? "locked" : "searching");
+        }
+        check(ok, std::string(what) + ": recovers within one cadence");
+    };
+    // The failing case, at a high Es/N0 and at the mode's 1 % loss point + 3 dB:
+    // three noise seeds, three chunk sizes.
+    for (uint32_t seed : {3u, 4u, 5u})
+        for (size_t chunk : {size_t(1000), size_t(4800), size_t(100000000)}) {
+            gate(cfg, "floor mode, slip 150, high SNR", 150, 20.0, seed, chunk);
+            gate(cfg, "floor mode, slip 150, 1 % point + 3 dB", 150, floor_mode.loss1_db + 3.0, seed, chunk);
+        }
+    // Other slip sizes, both directions.
+    for (long slip : {60L, 100L, 200L, 250L, 300L, 500L, -150L})
+        gate(cfg, "floor mode", slip, floor_mode.loss1_db + 3.0, 3u, 4800);
+    // The other two floors.
+    for (uint8_t fm : {uint8_t(48), uint8_t(8)}) {
+        const CarrierLinkConfig c2 = makeCfg(defaultOfdm(), fm, fm);
+        for (long slip : {150L, 500L})
+            gate(c2, fm == 48 ? "floor mode 48" : "floor mode 8", slip, 12.0, 3u, 4800);
+    }
+    std::printf("  %zu runs, worst %zu failed frames (cadence %u), %zu outside the gate\n", runs, worst, cfg.preamble_every_frames, bad);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Configurations with long frames and large FFTs
+// ---------------------------------------------------------------------------
+
+void testBigConfigs() {
+    std::printf("=== 13: long frames, large FFT ===\n");
+    // Every configuration validateCarrierLinkConfig accepts must decode: the
+    // receive buffer is sized from the configuration (a fixed 2 s never held a
+    // 9.7 s frame, nor the 116,736-sample acquisition window of FFT 8192 at
+    // 48 kHz). Before: 0 frames cut, one lock loss per call, forever.
+    struct Case { const char* name; OFDMParams o; uint8_t floor_mode; size_t frames; };
+    std::vector<Case> cases;
+    {   // 8 carriers, floor mode 0: the longest frame a plan can have.
+        OFDMParams o; o.fft_size = 256; o.sample_rate = 48000; o.explicit_runs = {run(8, 8)};
+        cases.push_back({"FFT 256, one run of 8 carriers, floor mode 0 (9.7 s frames)", o, 0, 4});
+    }
+    {   // 12 carriers: second long-frame plan, 6.4 s.
+        OFDMParams o; o.fft_size = 256; o.sample_rate = 48000; o.explicit_runs = {run(8, 12)};
+        cases.push_back({"FFT 256, one run of 12 carriers, floor mode 0 (6.4 s frames)", o, 0, 4});
+    }
+    {
+        OFDMParams o; o.fft_size = 8192; o.sample_rate = 48000;
+        cases.push_back({"FFT 8192 at 48 kHz, floor QPSK 1/2", o, static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1)), 8});
+    }
+    {
+        OFDMParams o; o.fft_size = 16384; o.sample_rate = 96000;
+        cases.push_back({"FFT 16384 at 96 kHz, floor QPSK 1/2", o, static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1)), 6});
+    }
+    for (const Case& c : cases) {
+        CarrierLinkConfig cfg;
+        try {
+            cfg = makeCarrierLinkConfig(c.o, c.floor_mode, 0.100, 1.0);
+        } catch (const std::exception& e) {
+            std::printf("  [FAIL] %s: refused: %s\n", c.name, e.what());
+            check(false, std::string(c.name) + " builds");
+            continue;
+        }
+        const std::string why = validateCarrierLinkConfig(cfg);
+        check(why.empty(), std::string(c.name) + " validates");
+        if (!why.empty()) continue;
+        // Three noise seeds: with the first, FFT 16384 at 96 kHz (a window of
+        // three preambles holds two, 77,824 samples each, 170k apart) went to
+        // the second preamble and decoded 1 of 6 frames; seeds 11 and 3 went
+        // to the first. Measured after the earliest-preamble rule in
+        // acquire(): 6 of 6 with all three.
+        for (const uint32_t seed : {0xB16Cu, 11u, 3u}) {
+        CarrierTx tx(cfg);
+        Packets pk(0xB16C0000u + static_cast<uint32_t>(c.floor_mode));
+        Sig s = transmit(tx, pk, c.frames);
+        addNoise(s.x, sigma2For(cfg, meanPower(s.x), 30.0), seed);
+        // A burst needs trailing samples: the acquisition window is 3 preambles
+        // (carrier_link.hpp, CarrierRx::process).
+        s.x.insert(s.x.end(), 3 * carrierPreambleSamples(cfg), ComplexSample(0.f, 0.f));
+        CarrierRx rx(cfg);
+        feedChunks(rx, s.x, 4800);
+        const RxOut o = finish(rx, pk.sent);
+        size_t ok_frames = 0;
+        for (const auto& f : o.frames) if (f.link.codewords_ok > 0) ++ok_frames;
+        char msg[300];
+        std::snprintf(msg, sizeof msg, "%s, seed %u: frame %.2f s, %zu frames sent, %zu decoded, %zu packets back, %zu corrupt, %llu acquisitions",
+                      c.name, seed, double(carrierFrameSamples(cfg)) / cfg.ofdm.sample_rate, c.frames, ok_frames,
+                      o.d.ids.size(), o.d.corrupt, (unsigned long long)o.st.acquisitions);
+        std::printf("  %s\n", msg);
+        check(ok_frames == c.frames && o.st.acquisitions == 1 && o.d.corrupt == 0 && o.d.in_order && !o.d.ids.empty(), msg);
+        }
+    }
+    // A configuration no receiver should be asked to hold is refused with a
+    // sentence that says what to change. One run of n carriers at FFT 256,
+    // 48 kHz, floor mode 0 (frame length measured by building each): 4
+    // carriers have no frame of up to 4096 symbols that holds a codeword (the
+    // search limit), 5 carriers need 3222 symbols (19.3 s), 6 need 2416
+    // (14.5 s), both over kCarrierMaxFrameSeconds (12 s), and 7 need 1933
+    // (11.6 s), which is accepted.
+    {
+        auto build = [](int nc, bool& threw, std::string& what, size_t& S) {
+            OFDMParams o; o.fft_size = 256; o.sample_rate = 48000; o.explicit_runs = {run(8, nc)};
+            threw = false; what.clear(); S = 0;
+            try { S = makeCarrierLinkConfig(o, 0, 0.100, 1.0).frame.symbols_per_frame; }
+            catch (const std::invalid_argument& e) { threw = true; what = e.what(); }
+        };
+        bool threw; std::string what; size_t S;
+        build(4, threw, what, S);
+        std::printf("  4 carriers, floor mode 0: %s\n", threw ? what.c_str() : "built");
+        check(threw && what.find("no frame of up to") != std::string::npos &&
+              what.find("Widen the carrier") != std::string::npos,
+              "4 carriers: no frame within the search limit, refused with an actionable sentence");
+        for (int nc : {5, 6}) {
+            build(nc, threw, what, S);
+            std::printf("  %d carriers, floor mode 0: %s\n", nc, threw ? what.c_str() : "built");
+            check(threw && what.find("longer than the 12 s") != std::string::npos &&
+                  what.find("Widen the carrier") != std::string::npos,
+                  std::to_string(nc) + " carriers: a frame beyond kCarrierMaxFrameSeconds is refused with an actionable sentence");
+        }
+        build(7, threw, what, S);
+        check(!threw && S == 1933, "7 carriers: an 11.6 s frame (1933 symbols) is accepted");
+        OFDMParams o2; o2.fft_size = 256; o2.sample_rate = 48000;
+        CarrierLinkConfig c2 = makeCarrierLinkConfig(o2, 8, 0.100, 1.0);
+        c2.frame.symbols_per_frame = 3000;   // 18 s
+        const std::string why = validateCarrierLinkConfig(c2);
+        check(!why.empty() && why.find("longer than") != std::string::npos,
+              "validateCarrierLinkConfig refuses an 18 s frame");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,7 +1328,8 @@ int main(int argc, char** argv) {
         if (argc >= 4 && std::string(argv[1]) == "--probe")
             return probe(std::atoi(argv[2]), std::atof(argv[3]), argc > 4 ? static_cast<uint32_t>(std::atoi(argv[4])) : 1u,
                          argc > 5 ? std::atof(argv[5]) : 0.0);
-        if (argc != 1) { std::fprintf(stderr, "usage: carrier_link_test [--losspoints]\n"); return 2; }
+        if (argc == 2 && std::string(argv[1]) == "--big") { testBigConfigs(); return g_failures == 0 ? 0 : 1; }
+        if (argc != 1) { std::fprintf(stderr, "usage: carrier_link_test [--losspoints|--big]\n"); return 2; }
         const auto t0 = std::chrono::steady_clock::now();
         const std::vector<ModeCase> modes = modeCases();
         for (const ModeCase& m : modes) {
@@ -1068,6 +1341,8 @@ int main(int argc, char** argv) {
         testChunking(modes);
         testSignalRemoved(modes);
         testSamplesDropped(modes);
+        testSlipRecovery(modes);
+        testBigConfigs();
         testTxRestart(modes);
         testModeChange();
         testControls(modes);

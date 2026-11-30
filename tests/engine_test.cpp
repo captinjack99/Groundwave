@@ -199,7 +199,12 @@ Run runEngine(QCoreApplication& app,
     AudioEngine eng(st, bridge);
     Run r;
     QObject::connect(&eng, &AudioEngine::engineError, &app,
-                     [&r](const QString& m) { r.notices.push_back(m.toStdString()); });
+                     [&r](const QString& m) {
+                         // The monitor notice depends on GW_MONITOR_DEVICE (ctest sets "none"), not on
+                         // what a case tests.
+                         if (m.startsWith("The audio monitor is off")) return;
+                         r.notices.push_back(m.toStdString());
+                     });
     eng.setEngineConfig(ec);
     if (startSimulated(eng)) {
         std::vector<SimEvent> events;
@@ -688,7 +693,12 @@ LinkResult runLink(QCoreApplication& app,
     AudioEngine eng(st, bridge);
     LinkResult r;
     QObject::connect(&eng, &AudioEngine::engineError, &app,
-                     [&r](const QString& m) { r.notices.push_back(m.toStdString()); });
+                     [&r](const QString& m) {
+                         // The monitor notice depends on GW_MONITOR_DEVICE (ctest sets "none"), not on
+                         // what a case tests.
+                         if (m.startsWith("The audio monitor is off")) return;
+                         r.notices.push_back(m.toStdString());
+                     });
     eng.setEngineConfig(ec);
 
     unsigned long long ok_lock = 0, bad_lock = 0;
@@ -921,6 +931,27 @@ void testRealIfLoopback(QCoreApplication& app) {
 // next frame), so the muxer must never have to discard audio and the
 // transmitter's queue must stay within one frame.
 // ---------------------------------------------------------------------------
+// Every enabled stream carries a 440 Hz tone at 0.3: the encoder has audio to
+// code, so DTX does not shrink the packets.
+void toneStreams(AppState& st) {
+    for (auto& sc : st.stream_configs) {
+        if (!sc.enabled) continue;
+        sc.tone_amplitude = 0.3f;
+        sc.tone_freq_hz   = 440.f;
+    }
+}
+
+// Enables stream `i` as a copy of stream 0 with its own frame duration, weight,
+// and channel count.
+void setStreamShape(AppState& st, size_t i, uint32_t frame_ms, float weight, uint8_t channels) {
+    auto& sc = st.stream_configs[i];
+    sc = st.stream_configs[0];
+    sc.enabled   = true;
+    sc.frame_ms  = frame_ms;
+    sc.weight    = weight;
+    sc.channels  = channels;
+}
+
 void testPacketPlanning(QCoreApplication& app) {
     std::printf("\n=== 8. Packet planning at the default configuration ===\n");
     AudioEngine::StreamPacketCounts a, b;
@@ -929,7 +960,10 @@ void testPacketPlanning(QCoreApplication& app) {
     steps.push_back({6.0, [&a](AudioEngine& e, AppState&) {
                          a = e.streamPacketCounts(0, 0);
                      }});
-    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 36.0, steps,
+    // A tone, not silence: with DTX a silent stream makes packets of a few
+    // bytes, so nothing here could fail (review B-03).
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) { toneStreams(st); },
+                            36.0, steps,
                             [&](AudioEngine& e) {
                                 b    = e.streamPacketCounts(0, 0);
                                 peak = e.txQueuePeakBytes(0);
@@ -957,6 +991,58 @@ void testPacketPlanning(QCoreApplication& app) {
               r.end.stats.frames_bad == 0 &&
               r.end.stats.sync_state >= SyncState::Locked,
           "queue peak within one frame, no bad frames, locked at the end");
+}
+
+// Case 8b: what the plan accepts is never dropped, what it cannot fit is
+// reported by the plan. All with a tone, 30 s of simulated time after a 6 s
+// start. Measured before the fix (review B-03, QPSK 1/2: 113 bytes per 108.5
+// ms frame, net 8.3 kb/s): three streams of 20, 40, and 60 ms at weights 1,
+// 2, and 3 dropped 1,141, 461, and 193 packets with one "do not fit" notice,
+// because three Opus minimums of 6 kb/s are more than 8.3 kb/s: the plan was
+// right and said so; the muxer dropped what it was told it would.
+void testPacketPlanningMulti(QCoreApplication& app) {
+    std::printf("\n=== 8b. Packet planning with several streams and a tone ===\n");
+    auto drops = [](AudioEngine& e, AudioEngine::StreamPacketCounts* out) {
+        for (size_t s = 0; s < 3; ++s) out[s] = e.streamPacketCounts(0, s);
+    };
+    {   // cannot fit: reported by the plan
+        AudioEngine::StreamPacketCounts d[3];
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
+            setStreamShape(st, 0, 20, 1.f, 1);
+            setStreamShape(st, 1, 40, 2.f, 1);
+            setStreamShape(st, 2, 60, 3.f, 1);
+            toneStreams(st);
+        }, 30.0, {}, [&](AudioEngine& e) { drops(e, d); });
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        std::printf("  QPSK 1/2, 20/40/60 ms, weights 1/2/3: dropped %llu, %llu, %llu\n",
+                    static_cast<unsigned long long>(d[0].dropped),
+                    static_cast<unsigned long long>(d[1].dropped),
+                    static_cast<unsigned long long>(d[2].dropped));
+        check(countNotices(r, "do not fit") == 1,
+              "three streams that cannot fit QPSK 1/2: the plan says so, once (" +
+                  std::to_string(countNotices(r, "do not fit")) + ")");
+        check(d[0].dropped + d[1].dropped + d[2].dropped > 0,
+              "the audio the plan said would be dropped is dropped (the notice is the "
+              "only warning, so it must not be a false one)");
+    }
+    {   // fits: nothing dropped, no notice
+        AudioEngine::StreamPacketCounts d[3];
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
+            setModcod(st, Modulation::QAM64, FECRate::Rate_2_3);
+            setStreamShape(st, 0, 20, 1.f, 1);
+            setStreamShape(st, 1, 20, 3.f, 1);
+            toneStreams(st);
+        }, 30.0, {}, [&](AudioEngine& e) { drops(e, d); });
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        std::printf("  64-QAM 2/3, two 20 ms streams, weights 1/3: dropped %llu, %llu\n",
+                    static_cast<unsigned long long>(d[0].dropped),
+                    static_cast<unsigned long long>(d[1].dropped));
+        check(countNotices(r, "do not fit") == 0,
+              "two streams that fit 64-QAM 2/3: no 'do not fit' notice (a small weighted "
+              "share is not a failure; review B-04)");
+        check(d[0].dropped == 0 && d[1].dropped == 0,
+              "what the plan accepts drops nothing with a tone (30 s)");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -994,7 +1080,7 @@ void twoCarrierSetup(AppState& st) {
 
     st.stream_configs[1]         = st.stream_configs[0];
     st.stream_configs[1].enabled = true;
-    st.stream_configs[1].tone_amplitude = 0.f;
+    toneStreams(st);   // a tone on both: with silence, DTX makes the packets tiny (review B-03)
     std::snprintf(st.stream_configs[1].name, sizeof(st.stream_configs[1].name),
                   "Stream 1");
     st.carrier2.stream_mask = 1u << 1;
@@ -1197,27 +1283,28 @@ void defaultSeamSetup(AppState& st) {
     st.stream_configs[0].enabled = true;
 }
 
-// The engine configured as the command-line tools configure their carrier for
-// -m qpsk -f 1/2 -F 256 -s 48000 -c <center> (cli::makeCliLinkConfig): the
-// frame target and the preamble interval come from the same function the
-// tools call, the bandwidth is 2 * 0.8 * min(center, nyquist - center), and
-// the receiver options are the ones the engine reads from its own settings.
-// Returns the tools' link configuration for the printout.
-CarrierLinkConfig toolMatchedSetup(AppState& st, float center) {
+// The engine configured as a user sets it for the tools' -m <mod> -f <rate>
+// -F <fft> -s 48000 -c <center>: those five values, and the bandwidth. The
+// tools derive the bandwidth from -s and -c (2 * 0.8 * min(center, nyquist -
+// center)) while the engine takes it as a setting with no derived default, so
+// it is set by hand here; it is the only link parameter that is. Nothing
+// else is copied from the tools: the frame target, the preamble cadence (a
+// time, 1 s, in both), and the receiver options are the engine's own. The
+// tools' link configuration is returned only for the printout.
+CarrierLinkConfig toolMatchedSetup(AppState& st, float center, Modulation mod,
+                                   FECRate rate, uint16_t fft) {
     st.modem.sample_rate = 48000;
     st.modem.center_freq = center;
     const float bw = 2.f * 0.8f * std::min(center, 24000.f - center);
     st.modem.signal_bw   = bw;
-    st.ofdm.fft_size     = 256;
+    st.ofdm.fft_size     = fft;
     st.ofdm.sample_rate  = 48000;
     st.ofdm.target_bw_hz = bw;
-    st.ofdm.modulation   = Modulation::QPSK;
-    st.frame.fec_rate    = FECRate::Rate_1_2;
-    const int mode = cli::cliLinkMode(Modulation::QPSK, FECRate::Rate_1_2);
-    const CarrierLinkConfig cfg = cli::makeCliLinkConfig(st.ofdm, mode, true);
-    st.frame.preamble_interval = cfg.preamble_every_frames;
+    st.ofdm.modulation   = mod;
+    st.frame.fec_rate    = rate;
     st.stream_configs[0].enabled = true;
-    return cfg;
+    OFDMParams o = st.ofdm;
+    return cli::makeCliLinkConfig(o, cli::cliLinkMode(mod, rate), true);
 }
 
 void printLinkConfig(const char* who, const CarrierLinkConfig& c) {
@@ -1309,36 +1396,41 @@ bool parseDecodeLog(const std::string& log, long long& samples, long long& cw_ok
     return samples >= 0 && cw_ok >= 0 && cw_all >= 0;
 }
 
-void testAgainstTools(QCoreApplication& app) {
-    std::printf("\n=== 9e. Engine against gw_decode and gw_encode (QPSK 1/2, FFT 256, 48 kHz) ===\n");
+void testAgainstToolsAt(QCoreApplication& app, Modulation mod, FECRate rate,
+                        uint16_t fft, const char* modTok, const char* fecTok,
+                        const char* tag) {
+    std::printf("\n=== 9e. Engine against gw_decode and gw_encode (%s %s, FFT %u, 48 kHz) ===\n",
+                modTok, fecTok, static_cast<unsigned>(fft));
+    const std::string toolArgs = std::string(" -m ") + modTok + " -f " + fecTok +
+                                 " -F " + std::to_string(fft) + " -s 48000 -c 12000";
 #if defined(GW_ENCODE_EXE) && defined(GW_DECODE_EXE)
     const std::string enc = GW_ENCODE_EXE, dec = GW_DECODE_EXE;
     const std::string dir = outDir();
     const float center = 12000.f;
     {
         AppState probe;
-        const CarrierLinkConfig cfg = toolMatchedSetup(probe, center);
+        const CarrierLinkConfig cfg = toolMatchedSetup(probe, center, mod, rate, fft);
         printLinkConfig("tools' configuration (cli::makeCliLinkConfig)", cfg);
         std::printf("  frame %zu samples, preamble %zu samples\n",
                     carrierFrameSamples(cfg), carrierPreambleSamples(cfg));
     }
 
     // ---- a. engine -> tap file -> gw_decode
-    const std::string tap = dir + "/engine_tap_9e.f32";
-    const std::string wavout = dir + "/engine_tap_9e_decoded.wav";
-    const std::string dlog = dir + "/engine_tap_9e_decode.log";
+    const std::string tap = dir + "/engine_tap_9e_" + std::string(tag) + ".f32";
+    const std::string wavout = dir + "/engine_tap_9e_" + std::string(tag) + "_decoded.wav";
+    const std::string dlog = dir + "/engine_tap_9e_" + std::string(tag) + "_decode.log";
     std::remove(tap.c_str());
     std::remove(wavout.c_str());
     AudioEngine::StreamPacketCounts sent;
     const double tx_seconds = 8.0;
     const Run ra = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-        toolMatchedSetup(st, center);
+        toolMatchedSetup(st, center, mod, rate, fft);
         ec.tx_passband_tap_path = tap;
     }, tx_seconds, {}, [&](AudioEngine& e) { sent = e.streamPacketCounts(0, 0); });
     for (const auto& n : ra.notices) std::printf("    notice: %s\n", n.c_str());
     const long long bytes = fileSize(tap);
     const std::string cmd_a = quoteArg(dec) + " -i " + quoteArg(tap) + " -o " + quoteArg(wavout) +
-                              " -m qpsk -f 1/2 -F 256 -s 48000 -c 12000";
+                              toolArgs;
     std::printf("  a. engine: %s, stream 0 sent %llu packets, tap %lld bytes (%.3f s)\n",
                 counts(ra.end.stats).c_str(), static_cast<unsigned long long>(sent.sent),
                 bytes, static_cast<double>(bytes) / 4.0 / 48000.0);
@@ -1361,9 +1453,9 @@ void testAgainstTools(QCoreApplication& app) {
     check(parsed && cw_all > 0 && cw_ok == cw_all, m);
 
     // ---- b. gw_encode -> file -> engine
-    const std::string wavin  = dir + "/engine_tools_9e_in.wav";
-    const std::string rawin  = dir + "/engine_tools_9e_enc.f32";
-    const std::string elog   = dir + "/engine_tools_9e_encode.log";
+    const std::string wavin  = dir + "/engine_tools_9e_" + std::string(tag) + "_in.wav";
+    const std::string rawin  = dir + "/engine_tools_9e_" + std::string(tag) + "_enc.f32";
+    const std::string elog   = dir + "/engine_tools_9e_" + std::string(tag) + "_encode.log";
     const double tone_s = 6.0;
     {
         std::vector<float> pcm(static_cast<size_t>(tone_s * 48000.0));
@@ -1377,7 +1469,7 @@ void testAgainstTools(QCoreApplication& app) {
     }
     std::remove(rawin.c_str());
     const std::string cmd_b = quoteArg(enc) + " -i " + quoteArg(wavin) + " -o " + quoteArg(rawin) +
-                              " -m qpsk -f 1/2 -F 256 -s 48000 -c 12000 --headless";
+                              toolArgs + " --headless";
     std::printf("  b. command: %s 2> %s\n", cmd_b.c_str(), elog.c_str());
     const int rc_b = runCommand(cmd_b + " 2> " + quoteArg(elog));
     const long long rawbytes = fileSize(rawin);
@@ -1389,7 +1481,7 @@ void testAgainstTools(QCoreApplication& app) {
     AudioEngine::StreamPacketCounts got;
     uint64_t acq = 0;
     const Run rb = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-        toolMatchedSetup(st, center);
+        toolMatchedSetup(st, center, mod, rate, fft);
         ec.rx_passband_source_path = rawin;
     }, file_s + 1.0, {}, [&](AudioEngine& e) { got = e.streamPacketCounts(0, 0); acq = e.acquisitionCount(); }, false);
     for (const auto& n : rb.notices) std::printf("    notice: %s\n", n.c_str());
@@ -1411,6 +1503,12 @@ void testAgainstTools(QCoreApplication& app) {
     std::printf("  NOT RUN: gw_encode and gw_decode were not built (GW_ENCODE_EXE and "
                 "GW_DECODE_EXE are not defined)\n");
 #endif
+}
+
+void testAgainstTools(QCoreApplication& app) {
+    testAgainstToolsAt(app, Modulation::QPSK,  FECRate::Rate_1_2, 256,  "qpsk",  "1/2", "qpsk12_256");
+    testAgainstToolsAt(app, Modulation::QAM16, FECRate::Rate_3_4, 512,  "qam16", "3/4", "qam16_34_512");
+    testAgainstToolsAt(app, Modulation::QAM64, FECRate::Rate_2_3, 1024, "qam64", "2/3", "qam64_23_1024");
 }
 
 // ---------------------------------------------------------------------------
@@ -1480,6 +1578,178 @@ void testTwoCarrierNotices(QCoreApplication& app) {
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// Case 10: engine fixes of the Phase 2 review (B-05 and B-07 to B-17).
+// ---------------------------------------------------------------------------
+
+// B-08: with the table restricted to the link's modes, every recommendation is
+// a link mode, the table rises in net rate and required SNR together, and a
+// mode the SNR no longer supports is left at once.
+void testAmcLinkModes() {
+    std::printf("\n=== 10a. AMC recommends link modes only, by net rate ===\n");
+    OFDMParams ofdm;
+    ofdm.fft_size = 256;
+    ofdm.sample_rate = 48000;
+    ofdm.target_bw_hz = 19200.f;
+    std::vector<AMCLinkMode> modes;
+    size_t pairs = 0;
+    const Modulation mods[] = {Modulation::BPSK, Modulation::QPSK, Modulation::QAM16,
+                               Modulation::QAM64, Modulation::QAM256, Modulation::QAM1024,
+                               Modulation::QAM4096};
+    const FECRate fecs[] = {FECRate::Rate_1_4, FECRate::Rate_1_3, FECRate::Rate_2_5,
+                            FECRate::Rate_1_2, FECRate::Rate_3_5, FECRate::Rate_2_3,
+                            FECRate::Rate_3_4, FECRate::Rate_4_5, FECRate::Rate_5_6,
+                            FECRate::Rate_8_9, FECRate::Rate_9_10};
+    for (Modulation mod : mods) {
+        for (FECRate fec : fecs) {
+            ++pairs;
+            const int idx = linkModeFor(mod, fec);
+            if (idx < 0) continue;
+            const CarrierLinkConfig lc = makeCarrierLinkConfig(
+                ofdm, static_cast<uint8_t>(idx), 0.100, 1.0);
+            modes.push_back({mod, fec, carrierNetBitrate(lc, static_cast<uint8_t>(idx))});
+        }
+    }
+    AMCSelector amc;
+    amc.restrictTo(modes);
+    const auto& t = amc.table();
+    std::printf("  %zu pairs in the AMC space, %zu are link modes, %zu left after removing "
+                "modes another beats\n", pairs, modes.size(), t.size());
+    bool rising = !t.empty();
+    for (size_t i = 1; i < t.size(); ++i)
+        if (!(t[i].spectral_eff_bps_hz > t[i - 1].spectral_eff_bps_hz &&
+              t[i].threshold_db > t[i - 1].threshold_db)) rising = false;
+    check(rising, "net rate and required SNR both rise along the table");
+    bool all_modes = true, held_downgrade = false;
+    for (float snr = -6.f; snr <= 42.f; snr += 0.5f) {
+        AMCSelector a;
+        a.restrictTo(modes);
+        AMCEntry rec{};
+        for (int k = 0; k < 8; ++k)
+            rec = a.recommend(snr, Modulation::QAM64, FECRate::Rate_3_4);
+        if (linkModeFor(rec.mod, rec.fec) < 0) all_modes = false;
+        // A current mode whose threshold is more than the down margin above
+        // the SNR must be left.
+        float cur_thr = -1000.f;
+        for (const auto& e : a.table())
+            if (e.mod == Modulation::QAM64 && e.fec == FECRate::Rate_3_4) cur_thr = e.threshold_db;
+        if (cur_thr > -999.f && cur_thr - a.config().down_margin_db > snr + 0.5f &&
+            rec.mod == Modulation::QAM64 && rec.fec == FECRate::Rate_3_4)
+            held_downgrade = true;
+    }
+    check(all_modes, "every recommendation from -6 to 42 dB is a link mode");
+    check(!held_downgrade, "a mode the SNR no longer supports is never held");
+}
+
+// B-07: an AMC step on carrier 1 leaves carrier 2 running: its frame count
+// never drops and it is never without a link.
+void testAmcKeepsCarrier2(QCoreApplication& app) {
+    std::printf("\n=== 10b. AMC step on carrier 1 leaves carrier 2 running ===\n");
+    std::vector<unsigned long long> c2ok;
+    bool c2_always_running = true;
+    std::vector<Step> steps;
+    for (int i = 4; i <= 38; ++i)
+        steps.push_back({0.5 * i, [&](AudioEngine&, AppState& st) {
+                             const Snapshot s = snapshot(st);
+                             c2ok.push_back(s.status.carrier2.stats.frames_ok);
+                             if (!s.status.carrier2.running) c2_always_running = false;
+                         }});
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+        twoCarrierSetup(st);
+        ec.loopback_channel.snr_db = 40.0;
+        ec.use_amc = true;   // at 40 dB the selector steps carrier 1 up from 64-QAM 2/3
+    }, 20.0, steps);
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    bool monotone = true;
+    for (size_t i = 1; i < c2ok.size(); ++i) if (c2ok[i] < c2ok[i - 1]) monotone = false;
+    const bool stepped = r.end.modulation != Modulation::QAM64 || r.end.fec != FECRate::Rate_2_3;
+    std::printf("  carrier 1 ended at %s %s; carrier 2 frames ok %llu -> %llu over %zu samples\n",
+                modulationName(r.end.modulation), fecRateName(r.end.fec),
+                c2ok.empty() ? 0ULL : c2ok.front(), c2ok.empty() ? 0ULL : c2ok.back(), c2ok.size());
+    check(stepped, "AMC changed carrier 1's mode during the run");
+    check(monotone && c2_always_running,
+          "carrier 2's frame count never fell and it was always running");
+    check(!c2ok.empty() && c2ok.back() >= 100 && r.end.status.carrier2.stats.frames_bad == 0,
+          "carrier 2 decodes throughout with no bad frame (" +
+              counts(r.end.status.carrier2.stats) + ")");
+}
+
+// B-09, B-14: a stereo stream and the reserved eighth stream are each said
+// once, however many rebuilds follow; the stereo stream is planned as mono at
+// its whole share and nothing is dropped.
+void testNoticesOnce(QCoreApplication& app) {
+    std::printf("\n=== 10c. Stereo notice, and notices once across rebuilds ===\n");
+    AudioEngine::StreamPacketCounts d;
+    const std::vector<Step> steps = {
+        {3.0, [](AudioEngine& e, AppState&) { e.onConfigChanged(); }},
+        {5.0, [](AudioEngine& e, AppState&) { e.onConfigChanged(); }},
+    };
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
+        setModcod(st, Modulation::QAM64, FECRate::Rate_2_3);
+        st.stream_configs[0].enabled = true;
+        st.stream_configs[0].channels = 2;
+        st.stream_configs[MAX_STREAMS - 1] = st.stream_configs[0];
+        st.stream_configs[MAX_STREAMS - 1].enabled = true;
+        toneStreams(st);
+    }, 12.0, steps, [&](AudioEngine& e) { d = e.streamPacketCounts(0, 0); });
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    check(countNotices(r, "is stereo") == 1,
+          "the stereo notice comes once across two rebuilds (" +
+              std::to_string(countNotices(r, "is stereo")) + ")");
+    check(countNotices(r, "the eighth") == 1,
+          "the reserved-stream notice comes once across two rebuilds (" +
+              std::to_string(countNotices(r, "the eighth")) + ")");
+    check(d.dropped == 0 && countNotices(r, "do not fit") == 0,
+          "the stereo stream, planned as mono, drops nothing (" +
+              std::to_string(d.dropped) + ")");
+}
+
+// B-16, B-13: refusals with one notice each, nothing transmitted.
+void testStartRefusals(QCoreApplication& app) {
+    std::printf("\n=== 10d. Carrier 1 without a stream, and equal tap and source paths ===\n");
+    {
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+            twoCarrierSetup(st);
+            ec.loopback_channel.snr_db = 30.0;
+            st.carrier2.stream_mask = (1u << 0) | (1u << 1);   // carrier 2 claims both
+        }, 3.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(countNotices(r, "Carrier 1 carries no enabled stream") == 1 &&
+                  r.end.stats.frames_tx == 0 && r.end.status.carrier2.stats.frames_tx == 0,
+              "carrier 1 with no stream is refused once, nothing is transmitted");
+    }
+    {
+        const std::string same = outDir() + "/engine_same_path.f32";
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            defaultSeamSetup(st);
+            ec.tx_passband_tap_path = same;
+            ec.rx_passband_source_path = same;
+        }, 2.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(countNotices(r, "are the same file") == 1 && r.end.stats.frames_tx == 0,
+              "equal tap and source paths are refused once, nothing is transmitted");
+        std::remove(same.c_str());
+    }
+}
+
+// B-05: carrier 2 at another OFDM rate decodes (its frame length is its own).
+void testCarrier2Rate(QCoreApplication& app) {
+    std::printf("\n=== 10e. Carrier 2 at a 24 kHz OFDM rate ===\n");
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+        twoCarrierSetup(st);
+        st.carrier2.ofdm.sample_rate = 24000;
+        st.carrier2.ofdm.fft_size = 128;
+        st.carrier2.ofdm.target_bw_hz = 5000.f;
+        ec.loopback_channel.snr_db = 30.0;
+    }, 12.0, {});
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    const CarrierReadout& c2 = r.end.status.carrier2;
+    check(r.end.stats.frames_ok >= 20 && c2.running && c2.stats.frames_ok >= 20 &&
+              c2.stats.frames_bad == 0 && r.end.stats.frames_bad == 0,
+          "both carriers decode with no bad frame (" + counts(r.end.stats) + "; carrier 2: " +
+              counts(c2.stats) + ")");
+}
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     g_argv0 = argv[0];
@@ -1510,8 +1780,18 @@ int main(int argc, char** argv) {
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
+    if (argc > 1 && std::string(argv[1]) == "phase2") {
+        testAmcLinkModes();
+        testAmcKeepsCarrier2(app);
+        testNoticesOnce(app);
+        testStartRefusals(app);
+        testCarrier2Rate(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
     if (argc > 1 && std::string(argv[1]) == "packets") {
         testPacketPlanning(app);
+        testPacketPlanningMulti(app);
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
@@ -1523,12 +1803,18 @@ int main(int argc, char** argv) {
     testTransmitterOnlyModcodChange(app);
     testKeyOffKeyOn(app);
     testPacketPlanning(app);
+    testPacketPlanningMulti(app);
     testTwoCarriers(app);
     testOverlapRefused(app);
     testCarrier2Disabled(app);
     testPassbandFileSeam(app);
     testAgainstTools(app);
     testTwoCarrierNotices(app);
+    testAmcLinkModes();
+    testAmcKeepsCarrier2(app);
+    testNoticesOnce(app);
+    testStartRefusals(app);
+    testCarrier2Rate(app);
     testRateCheck();
     testRealIfLoopback(app);
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);

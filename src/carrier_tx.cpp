@@ -41,6 +41,12 @@ CarrierTx::~CarrierTx() = default;
 
 bool CarrierTx::push(uint8_t stream, const uint8_t* data, size_t len) {
     if (stream > 6) return false;
+    // A bounded queue: a producer that outruns a stopped or slow transmitter
+    // is refused, not left to grow memory (kLinkMaxQueuedBytes, with the
+    // 4 bytes of header and CRC a packet adds).
+    if (len > kLinkMaxPacketBytes ||
+        impl_->pk.queuedBytes() + len + 2 + kLinkPacketCrcBytes > kLinkMaxQueuedBytes)
+        return false;
     return impl_->pk.push(stream, data, len);
 }
 

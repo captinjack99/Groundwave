@@ -481,6 +481,36 @@ void testMake() {
     check(threw, "undefined most robust mode throws");
 }
 
+// ---------------------------------------------------------------------
+void testQueueLimit() {
+    std::printf("=== 7: transmit queue limit ===\n");
+    const CarrierLinkConfig cfg = makeCarrierLinkConfig(OFDMParams{}, 0);
+    CarrierTx tx(cfg);
+    const std::vector<uint8_t> data(kLinkMaxPacketBytes, 0x5A);
+    size_t accepted = 0, per_packet = 0;
+    for (; accepted < 4000 && tx.push(0, data.data(), data.size()); ++accepted)
+        if (accepted == 0) per_packet = tx.queuedBytes();
+    std::printf("  %zu packets of %zu queued bytes accepted, %zu queued, limit %zu\n",
+                accepted, per_packet, tx.queuedBytes(), kLinkMaxQueuedBytes);
+    check(per_packet > kLinkMaxPacketBytes, "a queued packet counts its header and CRC");
+    check(accepted == kLinkMaxQueuedBytes / per_packet, "push accepts exactly as many full packets as fit under the limit");
+    check(tx.queuedBytes() <= kLinkMaxQueuedBytes, "the queue never passes kLinkMaxQueuedBytes");
+    check(tx.queuedBytes() + per_packet > kLinkMaxQueuedBytes, "the next full packet would have passed the limit");
+    const size_t before = tx.queuedBytes();
+    check(!tx.push(0, data.data(), data.size()), "a packet that would pass the limit is refused");
+    check(tx.queuedBytes() == before, "a refused push queues nothing");
+    // A packet that still fits is accepted (the refusal is about the limit,
+    // not about the queue having been full once).
+    const size_t overhead = per_packet - kLinkMaxPacketBytes;
+    const bool fits = before + overhead + 1 <= kLinkMaxQueuedBytes;
+    check(tx.push(0, data.data(), 1) == fits, "a one-byte packet is accepted exactly when it fits");
+    // Frames drain the queue and push accepts again.
+    ComplexBuf out;
+    for (size_t f = 0; f < 100000 && tx.queuedBytes() > 0; ++f) tx.emitFrame(out);
+    check(tx.queuedBytes() == 0, "emitFrame drains the queue");
+    check(tx.push(0, data.data(), data.size()), "push accepts again after the queue drained");
+}
+
 } // namespace
 
 int main() {
@@ -492,6 +522,7 @@ int main() {
         testNetBitrateTable();
         testValidate();
         testMake();
+        testQueueLimit();
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         return 2;

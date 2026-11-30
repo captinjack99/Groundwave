@@ -635,18 +635,14 @@ bool LinkPacketizer::push(uint8_t stream, const uint8_t* data, size_t len) {
     const uint16_t crc = crc16Ccitt(p.data(), 2 + len);
     p[2 + len] = static_cast<uint8_t>(crc >> 8);
     p[3 + len] = static_cast<uint8_t>(crc & 0xFFu);
+    bytes_ += p.size();
     q_.push_back(std::move(p));
     return true;
 }
 
-size_t LinkPacketizer::queuedBytes() const {
-    size_t n = 0;
-    for (const auto& p : q_) n += p.size();
-    return n - off_;
-}
-
 void LinkPacketizer::clear() {
     q_.clear();
+    bytes_ = 0;
     off_ = 0;
 }
 
@@ -663,7 +659,7 @@ size_t LinkPacketizer::fillContainer(uint8_t* data, size_t data_bytes,
         off_ += take;
         pos += take;
         taken += take;
-        if (off_ == f.size()) { q_.pop_front(); off_ = 0; }
+        if (off_ == f.size()) { bytes_ -= f.size(); q_.pop_front(); off_ = 0; }
     }
     while (pos < data_bytes && !q_.empty()) {
         const size_t rem = data_bytes - pos;
@@ -677,7 +673,7 @@ size_t LinkPacketizer::fillContainer(uint8_t* data, size_t data_bytes,
         std::memcpy(data + pos, f.data(), take);
         pos += take;
         taken += take;
-        if (take == f.size()) q_.pop_front(); else off_ = take;
+        if (take == f.size()) { bytes_ -= f.size(); q_.pop_front(); } else off_ = take;
     }
     if (pos < data_bytes) std::memset(data + pos, 0, data_bytes - pos);
     return taken;
@@ -736,6 +732,10 @@ void LinkDepacketizer::finishPacket() {
         d.resize(len);
         out_.push_back(std::move(partial_pkt_));
         ++stats_.packets;
+        if (out_.size() > kLinkMaxPendingPackets) {   // nobody is popping: drop the oldest, loudly
+            out_.pop_front();
+            ++stats_.packets_dropped_full;
+        }
     } else {
         ++stats_.packet_crc_failures;
     }
@@ -749,6 +749,11 @@ void LinkDepacketizer::onLost(unsigned count) {
     dropPartial();
     resync_ = true;
     expect_seq_ = static_cast<uint8_t>((expect_seq_ + count) & 31u);
+}
+
+void LinkDepacketizer::onStreamBreak() {
+    dropPartial();
+    resync_ = true;
 }
 
 void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t pos) {
@@ -1064,7 +1069,9 @@ LinkFrameResult LinkFrameDecoder::decodeFrame(const ComplexSample* cells,
                                    : static_cast<uint8_t>(0);
             r.counter_unknown = !trk.locked();
         } else {
-            sink.onLost(1);
+            // The frame held a whole number of codewords of a mode nobody
+            // knows: as many as the last frame decoded had, one when none was.
+            sink.onLost(static_cast<unsigned>(std::max<size_t>(impl_->last_codewords, 1)));
             return r;
         }
     }

@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <stdexcept>
+#include <string>
 
 namespace gw {
 
@@ -15,6 +17,20 @@ namespace {
 
 // Longest frame makeCarrierLinkConfig will search for, in OFDM symbols.
 constexpr size_t kMaxSearchSymbols = 4096;
+
+// Empty when the frame fits kCarrierMaxFrameSeconds; otherwise the sentence.
+std::string frameTooLong(const CarrierLinkConfig& cfg, size_t data_carriers) {
+    const double frame_s = static_cast<double>(carrierFrameSamples(cfg)) /
+                           static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u);
+    if (frame_s <= kCarrierMaxFrameSeconds) return {};
+    char b[64];
+    std::snprintf(b, sizeof b, "%.1f s", frame_s);
+    return std::string("The frame lasts ") + b + ", longer than the " +
+           std::to_string(static_cast<int>(kCarrierMaxFrameSeconds)) +
+           " s a receiver can hold: the carrier has " + std::to_string(data_carriers) +
+           " data carriers, too few for a frame of that mode. Widen the carrier, "
+           "or choose a less robust most-robust mode.";
+}
 
 }  // namespace
 
@@ -61,7 +77,18 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
         throw std::invalid_argument("makeCarrierLinkConfig: no frame of up to " +
                                     std::to_string(kMaxSearchSymbols) +
                                     " OFDM symbols holds a codeword of mode " +
-                                    std::to_string(most_robust_mode) + " (" + last_reason + ").");
+                                    std::to_string(most_robust_mode) + " (" + last_reason +
+                                    "). The carrier has " + std::to_string(alloc.dataCount()) +
+                                    " data carriers, too few for that mode. Widen the carrier, "
+                                    "or choose a less robust most-robust mode.");
+    {
+        const std::string why = frameTooLong(cfg, alloc.dataCount());
+        if (!why.empty())
+            throw std::invalid_argument("makeCarrierLinkConfig: mode " +
+                                        std::to_string(most_robust_mode) + " needs a frame of " +
+                                        std::to_string(cfg.frame.symbols_per_frame) +
+                                        " OFDM symbols. " + why);
+    }
 
     cfg.preamble_every_frames = 0;
     if (preamble_interval_s > 0.0) {
@@ -96,6 +123,10 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         return "The frame has no OFDM symbols: set at least one symbol per frame.";
     if (cfg.frame.pls_copies == 0)
         return "The frame has no PLS copies: at least one is needed.";
+    {
+        const std::string why = frameTooLong(cfg, alloc.dataCount());
+        if (!why.empty()) return why;
+    }
     if (!linkMode(cfg.tx_mode))
         return "The transmit mode " + std::to_string(cfg.tx_mode) +
                " is not defined in the link mode table: choose a mode from the table.";

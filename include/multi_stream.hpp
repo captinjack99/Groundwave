@@ -259,6 +259,7 @@ public:
         // overshooting the frame and tripping FrameBuilder's full-frame
         // `break` that halts every remaining stream. So fall back to mono
         // (Mid only, full rate) for such low-rate streams. (#71)
+        mid_only_[id] = false;
         const bool stereo = (cfg.channels == 2) && (cfg.bitrate_bps >= 12000u);
         const float beta  = std::clamp(cfg.mid_side_split, 0.10f, 0.90f);
         uint32_t mid_bps  = stereo
@@ -910,13 +911,24 @@ public:
      *  costs (packet + packet_header_bytes) / F bytes per second. The rate
      *  left after every stream's headers is split by weight; each stream gets
      *  the largest CBR bitrate whose packet fits its share times F.
-     *  @return false when some stream would get less than Opus's 6000 bps
-     *          (every stream in the mask is then set to 6000 and
-     *          detail->bitrate_floor is set): the average does not fit. */
+     *
+     *  A stream whose weighted share is below Opus's 6000 bps minimum gets
+     *  the minimum, and what that costs is taken out of the rate before the
+     *  other streams split the rest by weight (repeated until no further
+     *  stream falls below the minimum). Only when the minimums of the
+     *  starved streams do not fit the usable rate is the plan refused.
+     *
+     *  `side_sent` says whether a stereo stream's Side packets are sent. When
+     *  they are not (the link layer carries Mid only), a stereo stream is
+     *  planned as mono: its whole share goes to the Mid encoder.
+     *  @return false when the minimums do not fit (every stream in the mask
+     *          is then set to 6000 and detail->bitrate_floor is set): the
+     *          average does not fit. */
     bool allocateForByteRate(double payload_bytes_per_second,
                              size_t packet_header_bytes,
                              uint32_t stream_mask,
-                             FrameAllocation* detail = nullptr) {
+                             FrameAllocation* detail = nullptr,
+                             bool side_sent = true) {
         std::lock_guard<std::mutex> lk(mtx_);
         FrameAllocation local;
         FrameAllocation& fa = detail ? *detail : local;
@@ -936,35 +948,67 @@ public:
         if (total_weight <= 0.f) return true;
         auto floorAll = [&]() {
             for (size_t id = 0; id < MAX_STREAMS; ++id) {
-                if (in[id]) applyBitrateLocked(id, 6000u);
+                if (in[id]) applyBitrateLocked(id, 6000u, !side_sent);
             }
             fa.bitrate_floor = true;
             return false;
         };
         const double usable = payload_bytes_per_second - hdr_rate;
         if (usable <= 0.0) return floorAll();
-        std::array<uint32_t, MAX_STREAMS> bps{};
+
+        // What a stream held at the 6000 bps minimum costs, in packet bytes
+        // per second (headers not included; they are in hdr_rate).
+        std::array<double, MAX_STREAMS> floor_rate{};
         for (size_t id = 0; id < MAX_STREAMS; ++id) {
             if (!in[id]) continue;
             const double f_s = static_cast<double>(cfg_[id].frame_ms) / 1000.0;
-            const double share = usable * static_cast<double>(
-                std::max(0.f, cfg_[id].weight) / total_weight);
-            // Whole bytes per packet, and the largest bitrate whose CBR
-            // packet is at most that long by libopus's own arithmetic.
-            const size_t pkt_bytes = static_cast<size_t>(std::floor(share * f_s));
-            const uint32_t b = opusCbrBitrateForBytes(
-                pkt_bytes, cfg_[id].sample_rate, static_cast<float>(cfg_[id].frame_ms));
-            if (b < 6000u) return floorAll();
-            // The stereo cap of allocateForFrame: mono Mid and Side encoders
-            // are capped by libopus at opusMaxBitrate(1).
-            const float beta = (cfg_[id].channels == 2)
-                ? std::clamp(cfg_[id].mid_side_split, 0.10f, 0.90f) : 1.f;
-            const uint32_t stream_cap = static_cast<uint32_t>(
-                static_cast<float>(opusMaxBitrate(1)) / beta);
-            bps[id] = std::min(b, stream_cap);
+            floor_rate[id] = static_cast<double>(opusCbrPacketBytes(
+                6000u, cfg_[id].sample_rate, static_cast<float>(cfg_[id].frame_ms), 1)) / f_s;
+        }
+
+        std::array<uint32_t, MAX_STREAMS> bps{};
+        std::array<bool, MAX_STREAMS> starved{};
+        for (size_t pass = 0; pass <= MAX_STREAMS; ++pass) {
+            double remaining = usable;
+            float  weight_left = 0.f;
+            for (size_t id = 0; id < MAX_STREAMS; ++id) {
+                if (!in[id]) continue;
+                if (starved[id]) remaining -= floor_rate[id];
+                else weight_left += std::max(0.f, cfg_[id].weight);
+            }
+            if (remaining < 0.0) return floorAll();   // the minimums alone do not fit
+            bool changed = false;
+            for (size_t id = 0; id < MAX_STREAMS; ++id) {
+                if (!in[id] || starved[id]) continue;
+                const double f_s = static_cast<double>(cfg_[id].frame_ms) / 1000.0;
+                const double share = (weight_left > 0.f)
+                    ? remaining * static_cast<double>(
+                          std::max(0.f, cfg_[id].weight) / weight_left)
+                    : 0.0;
+                // Whole bytes per packet, and the largest bitrate whose CBR
+                // packet is at most that long by libopus's own arithmetic.
+                const size_t pkt_bytes = static_cast<size_t>(std::floor(share * f_s));
+                const uint32_t b = opusCbrBitrateForBytes(
+                    pkt_bytes, cfg_[id].sample_rate, static_cast<float>(cfg_[id].frame_ms));
+                if (b < 6000u) {
+                    starved[id] = true;
+                    changed = true;
+                    continue;
+                }
+                // The stereo cap of allocateForFrame: mono Mid and Side
+                // encoders are capped by libopus at opusMaxBitrate(1). With
+                // no Side sent the stream is mono.
+                const float beta = (cfg_[id].channels == 2 && side_sent)
+                    ? std::clamp(cfg_[id].mid_side_split, 0.10f, 0.90f) : 1.f;
+                const uint32_t stream_cap = static_cast<uint32_t>(
+                    static_cast<float>(opusMaxBitrate(1)) / beta);
+                bps[id] = std::min(b, stream_cap);
+            }
+            if (!changed) break;
         }
         for (size_t id = 0; id < MAX_STREAMS; ++id) {
-            if (in[id]) applyBitrateLocked(id, bps[id]);
+            if (!in[id]) continue;
+            applyBitrateLocked(id, starved[id] ? 6000u : bps[id], !side_sent);
         }
         return true;
     }
@@ -1014,10 +1058,12 @@ private:
     /** Set one stream's total bitrate and retune its live encoders, splitting
      *  a stereo stream between Mid and Side by mid_side_split. Caller holds
      *  mtx_. */
-    void applyBitrateLocked(size_t id, uint32_t bps) {
-        if (cfg_[id].bitrate_bps == bps) return;
+    void applyBitrateLocked(size_t id, uint32_t bps, bool mid_only = false) {
+        if (cfg_[id].bitrate_bps == bps && mid_only_[id] == mid_only) return;
         cfg_[id].bitrate_bps = bps;
-        const bool stereo = (cfg_[id].channels == 2);
+        mid_only_[id] = mid_only;
+        // Mid only (Side is not sent): the whole rate goes to the Mid encoder.
+        const bool stereo = (cfg_[id].channels == 2) && !mid_only;
         const float beta  = std::clamp(cfg_[id].mid_side_split, 0.10f, 0.90f);
         uint32_t mid_bps  = stereo
             ? static_cast<uint32_t>(static_cast<float>(bps) * beta)
@@ -1104,6 +1150,9 @@ private:
     uint8_t  rr_start_ = 0;
     std::array<uint32_t, MAX_STREAMS> backlog_{};
     std::array<uint64_t, MAX_STREAMS> dropped_packets_{};
+    /// Set by applyBitrateLocked(mid_only): the stream's whole rate is on its
+    /// Mid encoder (no Side is sent). configureStream() clears it.
+    std::array<bool, MAX_STREAMS> mid_only_{};
     static constexpr uint32_t MAX_BACKLOG = 1000;
     // Opus frames of audio a stream may hold back for later frames before
     // the oldest is discarded (see encodeIntoFrames).

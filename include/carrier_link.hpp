@@ -78,6 +78,8 @@ struct CarrierLinkConfig {
  *  with the PLS copies that mode needs (linkPlsCopiesFor). The preamble
  *  cadence is preamble_interval_s over the frame duration, rounded to the
  *  nearest whole frame and at least 1; an interval of 0 or less gives 0.
+ *  Throws std::invalid_argument when that frame is longer than
+ *  kCarrierMaxFrameSeconds (the sentence names the bandwidth and the mode).
  *  `ofdm` is copied into the result unchanged. tx_mode keeps its default
  *  unless that mode does not fit the frame, in which case it is set to
  *  `most_robust_mode`. */
@@ -86,9 +88,16 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
                                         double frame_target_s = 0.100,
                                         double preamble_interval_s = 1.0);
 
+/** Longest frame, in seconds, a configuration may have. The receiver buffers
+ *  two of them (and a preamble) and the lock logic waits a few frames to
+ *  decide, so a frame beyond this is refused where it is configured, not left
+ *  to a link that is slow to lock and slow to give up. */
+inline constexpr double kCarrierMaxFrameSeconds = 12.0;
+
 /** Empty when the configuration can run; otherwise one sentence a user can
  *  act on (allocation invalid, data-cell count mismatch, a frame too short
- *  for its PLS or for one codeword of tx_mode, an undefined mode). */
+ *  for its PLS or for one codeword of tx_mode, a frame longer than
+ *  kCarrierMaxFrameSeconds, an undefined mode). */
 std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg);
 
 /** Samples of one preamble for this configuration. */
@@ -125,7 +134,9 @@ public:
 
     /** Queue one packet for transmission. False (nothing queued) for a
      *  stream above 6 (stream 7 is reserved for the service descriptor), an
-     *  empty packet, or one longer than kLinkMaxPacketBytes. */
+     *  empty packet, one longer than kLinkMaxPacketBytes, or when the queue
+     *  already holds so much that the packet (with its 4 bytes of header and
+     *  CRC) would take it past kLinkMaxQueuedBytes (1 MiB). */
     bool push(uint8_t stream, const uint8_t* data, size_t len);
 
     /** Bytes (with packet headers) waiting to be sent. */
@@ -185,7 +196,9 @@ enum class CarrierLockLoss : uint8_t {
     None,
     SignalGone,      ///< failed frames far below the power of accepted ones
     NoFrames,        ///< no codeword accepted for the configured number of frames
-    SamplesLost,     ///< the caller reported a hole in the stream
+    SamplesLost,     ///< a hole in the stream: reported by the caller, or found by the receiver when
+                     ///< the periodic preamble is not where the frame count says (an unreported
+                     ///< slip, a transmit discontinuity or restart off the cadence)
     Requested        ///< dropLock() or reset()
 };
 
@@ -204,7 +217,7 @@ struct CarrierRxStats {
     uint64_t locks_lost     = 0;
     uint64_t signal_gone    = 0;   ///< locks lost as SignalGone
     uint64_t frames         = 0;   ///< frames cut while locked
-    uint64_t frames_skipped = 0;   ///< frames reported to the decoder as skipped
+    uint64_t frames_skipped = 0;   ///< frames that passed while no lock was held, reported to the decoder as skipped (an estimate from the samples consumed)
     uint64_t pls_failed     = 0;   ///< frames with no accepted PLS
     uint64_t codewords      = 0;
     uint64_t codewords_ok   = 0;
@@ -222,10 +235,22 @@ public:
     /** Feed complex-baseband samples at the carrier's OFDM rate and process
      *  everything that is complete: acquisition while searching, then whole
      *  frames. At most `max_frames` frames are decoded per call (0 = no
-     *  limit); the rest stay buffered. Returns the frames decoded. */
+     *  limit); the rest stay buffered. Returns the frames decoded.
+     *
+     *  Limits. While searching, the receiver examines a window of three
+     *  preambles (3 x carrierPreambleSamples) and does nothing until that many
+     *  samples are buffered, so a burst that is shorter than the window ends
+     *  unexamined unless trailing samples follow it: a caller decoding a file
+     *  or a capture of one burst appends that many samples of silence. On air
+     *  the device keeps delivering samples and nothing needs appending. The
+     *  buffer holds at least two seconds, and more when the configuration
+     *  needs it (two of the acquisition window or of a frame and its
+     *  preamble). */
     size_t process(const ComplexSample* samples, size_t n, size_t max_frames = 0);
 
-    /** Next complete packet, oldest first. False when none is waiting. */
+    /** Next complete packet, oldest first. False when none is waiting. At most
+     *  kLinkMaxPendingPackets wait: past that the oldest is dropped for each
+     *  new one and counted in packetStats().packets_dropped_full. */
     bool pop(LinkPacket& out);
 
     /** Per-frame reports since the last call, oldest first. */

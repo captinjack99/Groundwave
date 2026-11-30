@@ -257,39 +257,48 @@ endif()
 #  - 3 samples dropped (inside the cyclic prefix): the fine-timing loop absorbs
 #    it; no lock loss and every codeword accepted.
 #    Measured, 5 runs at -d 8: 240 to 245 codewords, all accepted, 0 lock losses.
-#  - 37 samples dropped, receiver not told (past the CP): the lock is kept and
-#    the frames up to the next preamble fail, then the preamble's channel
-#    estimate puts the window back. Gate: at least 90 % of codewords accepted
-#    (delivery resumes: had it not, the rate would be about a third).
-#    Measured, 6 runs at -d 13: 4 failed codewords of 389 to 395 in every run
-#    (99.0 %), 0 lock losses, 1 acquisition. With the slip placed by wall clock
-#    alone (before it was tied to the frame count) the same six runs failed 4,
-#    4, 4, 1, 4 and 4 codewords, so the placement by frame count is what makes
-#    the number repeatable. The old gate (a lock loss, 97.7 to 98.3 %) described
-#    the previous receiver, which dropped its lock after 8 failed codewords.
+#  - 37 samples dropped, receiver not told (past the CP): the frames up to the
+#    next periodic preamble fail; the receiver finds that preamble displaced,
+#    drops its lock there, and takes it again from the same preamble. Gate: at
+#    least 90 % of codewords accepted (delivery resumes: had it not, the rate
+#    would be about a third) and at most 1 lock loss.
+#    Measured, 5 runs at -d 13: 4 failed codewords in every run, 1 lock loss,
+#    2 acquisitions. Before the receiver checked the position of the periodic
+#    preamble it kept its lock here (0 lock losses, the same 4 failed
+#    codewords) and re-estimated the channel wherever it expected a preamble.
 #  - 37 samples dropped and notifySamplesLost() called: the lock is dropped,
 #    the receiver searches and takes the next preamble. Gate: at least one lock
 #    loss, a second acquisition, and every codeword it did cut accepted.
 #    Measured, 5 runs at -d 13: 1 lock loss, 2 acquisitions, 378 to 396
 #    codewords, all accepted; the frames passed while searching are not cut.
 if(TARGET gw_modem)
+    # The gates are gw_modem's own exit status (0 only when the run met its
+    # limits: --min-accepted percent of the received codewords accepted, at most
+    # --max-lock-losses lock losses; 3, 5, 6 otherwise) plus a floor on the
+    # codewords received, so a run that decoded almost nothing cannot pass. No
+    # PASS_REGULAR_EXPRESSION: ctest would then ignore the exit status.
+    # Floors are below the measured counts (240 to 245 at -d 8, 378 to 396 at
+    # -d 13) by about 20 percent, which covers the run-to-run frame count.
     add_test(NAME gw_modem_slip_tracked_test
              COMMAND gw_modem --mode internal -d 8 --slip 3)
     set_tests_properties(gw_modem_slip_tracked_test PROPERTIES
-        PASS_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\(100\\.0%\\)"
-        FAIL_REGULAR_EXPRESSION "Lock losses  : [1-9]")
+        FAIL_REGULAR_EXPRESSION "RX codewords : ([0-9]|[0-9][0-9]|1[0-9][0-9])[^0-9]")
     add_test(NAME gw_modem_reacquire_test
-             COMMAND gw_modem --mode internal -d 13 --slip 37)
+             COMMAND gw_modem --mode internal -d 13 --slip 37 --min-accepted 90
+                     --max-lock-losses 1)
     set_tests_properties(gw_modem_reacquire_test PROPERTIES
-        PASS_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\((9[0-9]|100)\\.[0-9]%\\)"
-        FAIL_REGULAR_EXPRESSION "dropped never")
+        FAIL_REGULAR_EXPRESSION "dropped never;RX codewords : ([0-9]|[0-9][0-9]|[12][0-9][0-9])[^0-9]")
     add_test(NAME gw_modem_slip_notify_test
-             COMMAND gw_modem --mode internal -d 13 --slip 37 --slip-notify)
+             COMMAND gw_modem --mode internal -d 13 --slip 37 --slip-notify
+                     --max-lock-losses 1)
+    # Exit status covers: all codewords accepted, at most 1 lock loss. The
+    # regular expressions cover the rest: at least one lock loss and a second
+    # acquisition (the point of the test).
     set_tests_properties(gw_modem_slip_notify_test PROPERTIES
-        PASS_REGULAR_EXPRESSION "RX OK \\(CRC\\)  : [0-9]+ \\(100\\.0%\\)[^-]*Acquisitions : [2-9][^-]*Lock losses  : [1-9]"
-        FAIL_REGULAR_EXPRESSION "dropped never")
+        FAIL_REGULAR_EXPRESSION "dropped never;Lock losses  : 0[^0-9];Acquisitions : [01][^0-9];RX codewords : ([0-9]|[0-9][0-9]|[12][0-9][0-9])[^0-9]")
 endif()
 
+set(GW_TEST_MONITOR_DEVICE "none" CACHE STRING "Playback device the engine's audio monitor uses under ctest; none = no device")
 # The real AudioEngine, headless, across mid-flight modcod changes (VCM on the
 # fly, GUI-style rebuilds). It needs Qt Core, so it exists only in GUI builds.
 # Qt's DLLs are not deployed next to the test executables (BUILD_WINDOWS.md,
@@ -299,6 +308,7 @@ if(TARGET gw_gui)
     add_executable(engine_test engine_test.cpp)
     target_link_libraries(engine_test gw_gui)
     add_test(NAME engine_test COMMAND engine_test)
+    set_property(TEST engine_test APPEND PROPERTY ENVIRONMENT "GW_MONITOR_DEVICE=${GW_TEST_MONITOR_DEVICE}")
     # Case 9d writes files, 9e runs the tools: the output directory and the tool paths.
     target_compile_definitions(engine_test PRIVATE
         GW_TEST_OUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
@@ -334,6 +344,7 @@ if(TARGET gw_gui)
     target_compile_definitions(gui_session_test PRIVATE GW_GUI_SESSION_TESTS)
     target_link_libraries(gui_session_test gw_gui)
     add_test(NAME gui_session_test COMMAND gui_session_test)
+    set_property(TEST gui_session_test APPEND PROPERTY ENVIRONMENT "GW_MONITOR_DEVICE=${GW_TEST_MONITOR_DEVICE}")
     if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
         set_tests_properties(gui_session_test PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=set:$<TARGET_FILE_DIR:Qt6::Core>/../Qt6/plugins;QT_QPA_PLATFORM=set:offscreen")

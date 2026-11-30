@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -40,6 +41,22 @@ namespace {
 /// the data level. (Engine values, unchanged.)
 constexpr float kMinShortPlateau = 0.5f;
 constexpr float kMinZcMetric     = 0.45f;
+
+/// A narrow-window Zadoff-Chu peak at or above this is taken as the preamble
+/// without the wide scan. Peaks of real preambles at the 1 % codeword-loss
+/// point of each mode (FFT 256 plan, 78 to 266 preambles a mode): QPSK 1/2
+/// 0.74 to 0.87, 64-QAM 2/3 0.98 to 0.99, BPSK 1/2 x4 0.46 to 0.68, low-rate
+/// BPSK 1/4 0.56 to 0.76. A peak below this is confirmed by the wide scan
+/// (the stronger of the two is kept), so a weak preamble costs scan time,
+/// not lock. The mislocated peak of the stream-phase failure measured 0.465
+/// to 0.476.
+constexpr float kConfidentZcMetric = 0.75f;
+
+/// The periodic preamble of a locked receiver is present when its
+/// correlation peak, within half a cyclic prefix of the expected position,
+/// reaches this. Below the acquisition threshold on purpose: a preamble too
+/// weak to be found again must not be a reason to give up a lock that decodes.
+constexpr float kMinPreambleCheckMetric = 0.35f;
 
 /// Signal gone: SIGNAL_GONE_FRAMES consecutive frames that failed AND whose
 /// samples carry less than SIGNAL_GONE_DB of the power the last accepted
@@ -87,12 +104,19 @@ struct CarrierRx::Impl {
         S           = cfg.frame.symbols_per_frame;
         frame_len   = S * sym;
         hist_keep   = std::max<size_t>(64, 2 * cp);
-        cap         = static_cast<size_t>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u) * 2;
         // Acquisition looks at a fixed window, so what it finds does not
         // depend on how the caller chunks its input. Three preambles: after a
         // miss the window advances by two and keeps one preamble of overlap,
         // as the engine kept one preamble-length of tail.
         acq_window  = 3 * pre_len;
+        // The buffer must be able to hold what the receiver waits for: the
+        // acquisition window while searching, a frame and its preamble while
+        // locked. A producer that outpaces the decode is cut at the cap, so
+        // the cap is 2 s of samples or two of those needs, whichever is more
+        // (a fixed 2 s never decoded a frame longer than that, and never
+        // filled the window of FFT 8192 at 48 kHz).
+        const size_t two_s = static_cast<size_t>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u) * 2;
+        cap         = std::max(two_s, 2 * std::max(acq_window, pre_len + frame_len) + kSfoBlock);
         build();
     }
 
@@ -127,7 +151,6 @@ struct CarrierRx::Impl {
     // ---- receive state ----
     CarrierRxState  state = CarrierRxState::Searching;
     CarrierLockLoss last_loss = CarrierLockLoss::None;
-    bool            lost_by_samples = false;
     size_t          frame_count = 0;
     float           ref_power = 0.f;
     int             silent_fails = 0;
@@ -200,7 +223,6 @@ struct CarrierRx::Impl {
         pending_advance = 0; acq_scan_from = 0; searched = 0;
         state = CarrierRxState::Searching;
         last_loss = CarrierLockLoss::None;
-        lost_by_samples = false;
         frame_count = 0; ref_power = 0.f; silent_fails = 0; consec_fail = 0;
         ever_locked = false;
         last_mode = LastMode();
@@ -308,7 +330,6 @@ struct CarrierRx::Impl {
         if (state != CarrierRxState::Locked) return;
         state = CarrierRxState::Searching;
         last_loss = why;
-        lost_by_samples = (why == CarrierLockLoss::SamplesLost);
         ++st.locks_lost;
         if (why == CarrierLockLoss::SignalGone) ++st.signal_gone;
         // The buffered samples stay: a preamble that arrived while the frames
@@ -316,10 +337,12 @@ struct CarrierRx::Impl {
         acq_scan_from = 0;
         searched = 0;
         pending_advance = 0;
-        // Tell the depacketizer a loss occurred: the partial packet is dropped
-        // and the next container's pointer re-establishes sync.
-        dec->onFramesSkipped(1, dep);
-        ++st.frames_skipped;
+        // Tell the depacketizer the stream broke: the partial packet is
+        // dropped and the next container's pointer re-establishes sync. No
+        // frame is counted here: every frame cut before the loss was decoded
+        // and reported, and the frames that pass until the lock returns are
+        // counted by acquire() from the samples consumed meanwhile.
+        dep.onStreamBreak();
     }
 
     /// Stage 1, 1b and 2 of the engine's acquire() on a fixed window. True
@@ -383,6 +406,27 @@ struct CarrierRx::Impl {
                 acq_scan_from = hi;
             }
         }
+        // The detector reports the strongest plateau in the window. A window
+        // that holds two preambles (a long preamble and a short cadence at a
+        // large FFT: FFT 16384 at 96 kHz fits two in the three-preamble
+        // window) therefore goes to whichever of the two the noise made
+        // slightly higher, and when that is the later one the frames between
+        // them are never decoded (measured: 5 of 6 frames, one noise seed in
+        // two). The earliest preamble is the one to take: look for another
+        // plateau before the one found, and repeat.
+        while (body_guess >= 0 && sr.valid) {
+            const long later_start = body_guess - static_cast<long>(cp + short_total);
+            if (later_start < static_cast<long>(short_total)) break;
+            early_win.assign(win.begin(), win.begin() + later_start);
+            SyncResult er;
+            if (sync->detectShortPreamble(early_win, er, kCarrierShortReps) && er.valid &&
+                er.timing_metric >= kMinShortPlateau) {
+                body_guess = er.timing_offset;
+                sr = er;
+            } else {
+                break;
+            }
+        }
         if (body_guess < 0) { miss(); return true; }
 
         // The whole preamble (plus the refine window) must be inside the
@@ -403,11 +447,29 @@ struct CarrierRx::Impl {
         // the wide scan only when that fails (an estimate off by more than
         // N/8, e.g. under heavy multipath).
         SyncResult fr;
+        //
+        // The stage-1 estimate is the START of the plateau the detector saw.
+        // When the window opens inside the short block (the preamble began
+        // before it) the plateau "starts" at the window's first sample and the
+        // estimate is late by however much of the block was cut off. The
+        // narrow search then lands on a sidelobe that can clear kMinZcMetric
+        // (measured: 0.465 to 0.476 at a stream phase 144 samples into the
+        // short block of FFT 256, against 0.99 at the real body), the two
+        // "long symbols" handed on are not the preamble, and the next
+        // acquisition, at the same stream phase, repeats the mistake. So the
+        // narrow result is trusted only when it is clearly a preamble
+        // (kConfidentZcMetric); otherwise the wide scan decides, and the
+        // stronger of the two is taken.
         bool found = sync->fineSync(win, static_cast<int>(body_guess), fr) &&
                      fr.valid && fr.timing_metric >= kMinZcMetric;
-        if (!found) {
-            found = sync->fineSync(win, static_cast<int>(W / 2), fr, W) &&
-                    fr.valid && fr.timing_metric >= kMinZcMetric;
+        if (!found || fr.timing_metric < kConfidentZcMetric) {
+            SyncResult wide;
+            const bool wide_found = sync->fineSync(win, static_cast<int>(W / 2), wide, W) &&
+                                    wide.valid && wide.timing_metric >= kMinZcMetric;
+            if (wide_found && (!found || wide.timing_metric > fr.timing_metric)) {
+                fr = wide;
+                found = true;
+            }
         }
         if (!found) { miss(); return true; }
         // Stage 2b (new here, not in the engine): which of the two long
@@ -437,6 +499,23 @@ struct CarrierRx::Impl {
             if (m_prev > m_next && m_prev >= 0.5f * fr.timing_metric && pr.timing_offset >= 0)
                 fr = pr;
         }
+        // Stage 2c: the second long body must be there as well, one symbol
+        // after the first. A peak that clears kMinZcMetric by chance (the
+        // tail of a preamble whose second body was already partly consumed,
+        // payload) has nothing at that position, and a lock on it would last
+        // until the next periodic preamble or the no-frame limit (measured:
+        // a first-body metric of 0.464 and a preamble SNR estimate of
+        // -9.5 dB). Refused, the search goes on.
+        {
+            SyncResult s2;
+            const long c2 = static_cast<long>(fr.timing_offset) + static_cast<long>(sym);
+            float m2 = 0.f;
+            if (c2 < static_cast<long>(W)) {
+                sync->fineSync(win, static_cast<int>(c2), s2, std::max<size_t>(cp / 2, 1) + 1);
+                m2 = s2.timing_metric;
+            }
+            if (m2 < kMinPreambleCheckMetric) { miss(); return true; }
+        }
         // Open the FFT window half a cyclic prefix BEFORE the correlation
         // peak. The peak is the centre of whatever the channel and the
         // converter filters smeared the symbol over, so a window there puts
@@ -462,13 +541,13 @@ struct CarrierRx::Impl {
         // that follows is front-aligned for the frame loop.
         const size_t used = static_cast<size_t>(long_start) + 2 * sym;
         if (ok) {
-            // Frames that passed while the lock was gone, when the caller told
-            // us a hole was in the stream: counted from the samples consumed
-            // since (an estimate; the hole's own length is unknown). The
-            // counter position is unknown after any loss, so the counter
-            // tracker starts over (decodeFrame then accepts the first PLS and
-            // follows it, instead of rejecting a genuine jump once).
-            if (ever_locked && lost_by_samples) {
+            // Frames that passed while the lock was gone, whatever the reason:
+            // counted from the samples consumed since (an estimate; a hole's
+            // own length is unknown). The counter position is unknown after
+            // any loss, so the counter tracker starts over (decodeFrame then
+            // accepts the first PLS and follows it, instead of rejecting a
+            // genuine jump once).
+            if (ever_locked) {
                 const double per_frame = static_cast<double>(frame_len) +
                     (cfg.preamble_every_frames > 0
                          ? static_cast<double>(pre_len) / cfg.preamble_every_frames : 0.0);
@@ -480,7 +559,6 @@ struct CarrierRx::Impl {
                 }
             }
             dec->reset();
-            lost_by_samples = false;
             ever_locked = true;
             state = CarrierRxState::Locked;
             ++st.acquisitions;
@@ -521,6 +599,51 @@ struct CarrierRx::Impl {
         return it->second;
     }
 
+    struct ExpectedPreamble {
+        bool  present   = false;
+        bool  silent    = false;   ///< absent because the samples are far below the signal's power
+        float metric    = 0.f;
+        int   deviation = 0;       ///< samples from where the lock put the window
+    };
+
+    /// Is the periodic preamble at buf[rd, rd + pre_len)? The Zadoff-Chu
+    /// correlation is searched around the positions the lock set the window
+    /// to (cp/2 before each long body, which fine timing keeps), within
+    /// cp/2 samples, and the preamble is present when BOTH long bodies reach
+    /// kMinPreambleCheckMetric. Both, because the two bodies are identical:
+    /// a stream displaced by exactly one symbol (a dropped or repeated symbol
+    /// length, which the timing loop then trims to the cyclic prefix) shows a
+    /// strong peak at the first position that is really the second body.
+    /// Payload measured at most 0.27 inside these windows, against 0.46 and
+    /// above for real preambles at the 1 % loss point of every mode.
+    ExpectedPreamble checkExpectedPreamble() {
+        ExpectedPreamble ep;
+        // The preamble and one symbol of the frame after it (a frame is at
+        // least one symbol): the second body's search window reaches past
+        // the preamble's end.
+        pre_seg.assign(buf.begin() + static_cast<ptrdiff_t>(rd),
+                       buf.begin() + static_cast<ptrdiff_t>(rd + pre_len + sym));
+        double e = 0.0;
+        for (size_t i = 0; i < pre_len; ++i) e += std::norm(pre_seg[i]);
+        e /= static_cast<double>(pre_len);
+        const long centre = static_cast<long>(short_total + cp + cp / 2);
+        const size_t tol = std::max<size_t>(cp / 2, 1);
+        SyncResult b1, b2;
+        sync->fineSync(pre_seg, static_cast<int>(centre), b1, tol + 1);
+        sync->fineSync(pre_seg, static_cast<int>(centre + static_cast<long>(sym)), b2, tol + 1);
+        ep.metric = std::min(b1.timing_metric, b2.timing_metric);
+        ep.deviation = static_cast<int>(b1.timing_offset) - static_cast<int>(centre);
+        const int dev2 = static_cast<int>(b2.timing_offset) - static_cast<int>(centre + static_cast<long>(sym));
+        ep.present = ep.metric >= kMinPreambleCheckMetric &&
+                     static_cast<size_t>(std::abs(ep.deviation)) <= tol &&
+                     static_cast<size_t>(std::abs(dev2)) <= tol;
+        ep.silent = !ep.present && ref_power > 0.f &&
+                    e < static_cast<double>(ref_power) * std::pow(10.0, SIGNAL_GONE_DB / 10.0);
+        return ep;
+    }
+    ComplexBuf pre_seg;
+    ComplexBuf early_win;   // acquire(): the window up to a found plateau
+
     /// Cut, demodulate and decode one frame. False when the buffer does not
     /// hold it yet.
     bool oneFrame() {
@@ -530,6 +653,21 @@ struct CarrierRx::Impl {
         if (!fill(need)) return false;
 
         if (every) {
+            // The periodic preamble must be where the count says it is. When
+            // it is not, a transmit discontinuity, an unreported slip or a
+            // transmitter restart has moved the stream, and everything cut by
+            // counting from here is misaligned: refreshing the channel
+            // estimate from these samples would overwrite a good estimate
+            // with payload. Nothing is consumed: the lock is dropped and the
+            // acquisition scans these very samples, where the displaced
+            // preamble (or the transmitter's next one) is.
+            {
+                const ExpectedPreamble ep = checkExpectedPreamble();
+                if (!ep.present) {
+                    loseLock(ep.silent ? CarrierLockLoss::SignalGone : CarrierLockLoss::SamplesLost);
+                    return true;
+                }
+            }
             // Refresh the channel estimate from the retransmitted preamble,
             // then consume it. The lock was never lost, so the demodulator
             // keeps what its loops have learned (PLL frequency, clock rate,

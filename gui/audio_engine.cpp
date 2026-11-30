@@ -18,7 +18,9 @@
 #include "../include/reed_solomon.hpp"
 #include "../include/snr_calculator.hpp"
 #include <QCoreApplication>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <set>
@@ -61,6 +63,45 @@ const char* lockLossName(CarrierLockLoss l) {
 }
 
 float powerDb(float p) { return (p > 1e-20f) ? 10.f * std::log10(p) : -60.f; }
+
+/// What GW_MONITOR_DEVICE asks of the audio monitor, read once: unset or
+/// empty = the system default, "none" (any case) = no device, anything else =
+/// the playback device of exactly that name.
+struct MonitorRequest {
+    bool        off = false;
+    std::string name;
+};
+const MonitorRequest& monitorRequest() {
+    static const MonitorRequest req = [] {
+        MonitorRequest r;
+        const char* v = std::getenv("GW_MONITOR_DEVICE");
+        if (!v || !*v) return r;
+        std::string s = v;
+        std::string lower = s;
+        for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (lower == "none") r.off = true;
+        else r.name = s;
+        return r;
+    }();
+    return req;
+}
+
+/// True when two passband file paths name the same file by their text
+/// (separators and, on Windows, case are ignored). Two empty paths are not
+/// "the same file".
+bool samePassbandPath(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return false;
+    auto norm = [](std::string s) {
+        for (char& ch : s) {
+            if (ch == '\\') ch = '/';
+#ifdef _WIN32
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+#endif
+        }
+        return s;
+    };
+    return norm(a) == norm(b);
+}
 
 } // anonymous
 
@@ -121,6 +162,14 @@ void AudioEngine::startup() {
         // could never execute. F10 (or closing the window) within the
         // startup second could wedge the engine for the session.
         if (shutdown_requested_.load()) return;
+        // The notices about the configuration itself (decoder request,
+        // reserved stream, microphone rate, stereo) are said once per start;
+        // a rebuild while running does not say them again (initDSP).
+        decoder_note_reported_ = false;
+        stream8_reported_      = false;
+        mic_rate_reported_     = 0;
+        stereo_mid_reported_   = 0;
+        monitor_notice_reported_ = false;
         initDSP();
         timer_ = new QTimer(this);
         timer_->setTimerType(Qt::PreciseTimer);
@@ -215,6 +264,7 @@ void AudioEngine::resetCarrierRuntime(Carrier& c) {
     c.frame_number = 0;
     c.tx_credit_samples = 0.0;
     c.tx_mode_refusal_reported = false;
+    c.last_frame_s             = 0.0;
     c.tx_frame_fail_reported   = false;
     c.pending_tx_times.fill(std::chrono::steady_clock::time_point{});
     // Windowed frame-error rates (see FER_DISPLAY_WINDOW).
@@ -238,12 +288,13 @@ void AudioEngine::initDSP() {
         status_.notice_seq  = seq;
         status_.last_notice = last;
     }
-    // Report-once flags are per configuration, not per process: after a
-    // Stop/Start or a rebuild the same failure is announced again.
+    // Failure report-once flags are per configuration: after a rebuild the
+    // same failure is announced again. The notices that restate a setting
+    // (decoder_note_reported_, stream8_reported_, mic_rate_reported_,
+    // stereo_mid_reported_) are per start, so an AMC step that rebuilds does
+    // not repeat them (startup() clears them).
     tx_skip_reports_             = 0;
     tx_push_refused_reported_    = false;
-    decoder_note_reported_       = false;
-    stream8_reported_            = false;
 
     // Read initial config from AppState (also configures the streams, opens
     // microphone captures and loads file sources).
@@ -276,6 +327,7 @@ void AudioEngine::initDSP() {
         closePassbandFiles();
         sum_channel_.reset();
         sum_clip_reported_ = false;
+        sum_clip_clear_samples_ = 0;
         if (route_ == PassbandRoute::Summed) {
             modem_p_.complex_loopback = false;
             if (modem_p_.loopback) {
@@ -363,6 +415,21 @@ void AudioEngine::initDSP() {
                                .arg(modem_->ofdmRate()));
                     c1().link.reset();
                     c1().link_ready = false;
+                }
+                if (route_ == PassbandRoute::Summed && c1().link &&
+                    !ecfg_.tx_passband_tap_path.empty() &&
+                    samePassbandPath(ecfg_.tx_passband_tap_path,
+                                     ecfg_.rx_passband_source_path)) {
+                    // The tap is opened for writing and would truncate the
+                    // source it is also asked to read.
+                    notify(QString("The passband tap file and the passband source "
+                                   "file are the same file (%1); nothing is "
+                                   "transmitted or decoded.")
+                               .arg(QString::fromStdString(ecfg_.tx_passband_tap_path)));
+                    for (auto& c : carriers_) {
+                        c.link.reset();
+                        c.link_ready = false;
+                    }
                 }
                 if (route_ == PassbandRoute::Summed && c1().link) {
                     if (!ecfg_.tx_passband_tap_path.empty()) {
@@ -512,11 +579,21 @@ void AudioEngine::initDSP() {
         // the whole M/S right channel used to disappear.
         monitor_channels_ = 0;
         audio_monitor_.reset();
-        if (audio_monitor_ = std::make_unique<HWAudioDevice>(); audio_monitor_->init()) {
+        const MonitorRequest mon = monitorRequest();
+        if (mon.off) {
+            // GW_MONITOR_DEVICE=none: no device is opened; the rings and the
+            // decoded-audio path run as usual.
+            status_.monitor_state = 0;
+            if (!monitor_notice_reported_) {
+                monitor_notice_reported_ = true;
+                notify("The audio monitor is off (GW_MONITOR_DEVICE=none).");
+            }
+        } else if (audio_monitor_ = std::make_unique<HWAudioDevice>(); audio_monitor_->init()) {
             HWAudioConfig pc;
             pc.sample_rate     = kAudioSampleRate;  // decoded-audio rate, not RF
             pc.buffer_frames   = 1024;
             pc.playback_device = -1;  // system default
+            pc.playback_name   = mon.name;   // empty = the system default
             std::vector<RingBuffer*> rings;
             rings.reserve(PLAYBACK_RING_COUNT);
             for (auto& r : playback_rings_) rings.push_back(r.get());
@@ -525,8 +602,16 @@ void AudioEngine::initDSP() {
                 status_.monitor_state = 1;
             } else {
                 status_.monitor_state = 2;
-                notify("The default playback device could not be opened — "
-                       "decoded audio is being decoded but will not be heard.");
+                if (!monitor_notice_reported_) {
+                    monitor_notice_reported_ = true;
+                    notify(mon.name.empty()
+                        ? QString("The default playback device could not be opened — "
+                                  "decoded audio is being decoded but will not be heard.")
+                        : QString("The playback device \"%1\" (GW_MONITOR_DEVICE) could "
+                                  "not be opened; decoded audio is being decoded but "
+                                  "will not be heard.")
+                              .arg(QString::fromStdString(mon.name)));
+                }
                 audio_monitor_.reset();
             }
         } else {
@@ -575,7 +660,20 @@ void AudioEngine::initDSP() {
 
         status_.rs_requested = modem_p_.enable_rs_outer;
     } catch (const std::exception& e) {
-        notify(QString("DSP init failed: %1").arg(e.what()));
+        // An exception after the links were built (the spectrum converter,
+        // the peak reducer, the rings, the monitor) must not leave the engine
+        // transmitting on a half-built chain: drop every link and chain so
+        // processTX and processRX stop, and say so.
+        for (auto& c : carriers_) {
+            c.link.reset();
+            c.link_ready = false;
+            c.tx_chain.reset();
+            c.rx_chain.reset();
+        }
+        papr_.reset();
+        closePassbandFiles();
+        notify(QString("DSP init failed: %1. Nothing is transmitted or decoded "
+                       "until the configuration is changed.").arg(e.what()));
     }
 }
 
@@ -695,10 +793,45 @@ bool AudioEngine::verifyDeviceRates() {
     return true;
 }
 
+void AudioEngine::configureAmcModes(const Carrier& c) {
+    // A pair is a candidate when the mode table has it and a frame sized for
+    // it fits this carrier (the frame an AMC step would build). Its rate is
+    // the net rate of that frame, preamble share included. A pair whose
+    // frame cannot be built on this carrier's OFDM parameters is not a mode
+    // of this link and is left out.
+    std::vector<AMCLinkMode> modes;
+    for (const Modulation mod : {Modulation::BPSK, Modulation::QPSK, Modulation::QAM16,
+                                 Modulation::QAM64, Modulation::QAM256,
+                                 Modulation::QAM1024, Modulation::QAM4096}) {
+        for (const FECRate fec : {FECRate::Rate_1_4, FECRate::Rate_1_3, FECRate::Rate_2_5,
+                                  FECRate::Rate_1_2, FECRate::Rate_3_5, FECRate::Rate_2_3,
+                                  FECRate::Rate_3_4, FECRate::Rate_4_5, FECRate::Rate_5_6,
+                                  FECRate::Rate_8_9, FECRate::Rate_9_10}) {
+            const int idx = linkModeFor(mod, fec);
+            if (idx < 0) continue;
+            try {
+                CarrierLinkConfig lc = makeCarrierLinkConfig(
+                    c.ofdm, static_cast<uint8_t>(idx), 0.100, 1.0);
+                if (!validateCarrierLinkConfig(lc).empty()) continue;
+                if (!linkFrameGeometry(lc.frame, static_cast<uint8_t>(idx)).ok) continue;
+                modes.push_back({mod, fec, carrierNetBitrate(lc, static_cast<uint8_t>(idx))});
+            } catch (const std::invalid_argument&) {
+                continue;   // no frame for this pair on these OFDM parameters
+            }
+        }
+    }
+    amc_.restrictTo(modes);
+    amc_restricted_ = true;
+    if (amc_.table().empty())
+        notify("Adaptive modulation has no mode this carrier can run; it "
+               "stays at the configured mode.");
+}
+
 void AudioEngine::buildCarrierLink(Carrier& c) {
     c.plan_modes.clear();
     c.link_ready = false;
     const bool first = (c.index == 0);   // decoder note, hierarchy, VCM and status are carrier 1's
+    if (first) amc_restricted_ = false;  // the OFDM parameters may have changed
     if (first) {
         status_.hier_active = false;
         status_.hier_ms     = false;
@@ -710,16 +843,20 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     // The inner decoder and the iterative demapper of the earlier engine are
     // not options of the link layer: its decoder is fixed. Say so once when
     // one of them was asked for (EngineStatus::decoder_note).
-    if (first && (ecfg_.use_orbgrand || ecfg_.use_bicm_id || ecfg_.use_dd_chest) &&
-        !decoder_note_reported_) {
-        decoder_note_reported_ = true;
+    const bool decoder_requested =
+        ecfg_.use_orbgrand || ecfg_.use_bicm_id || ecfg_.use_dd_chest;
+    if (first && !decoder_requested) decoder_note_reported_ = false;
+    if (first && decoder_requested) {
         const QString note =
             "ORBGRAND, iterative demapping, and decision-directed channel "
             "estimation are not available on this air interface yet: the link layer "
             "always decodes with its layered min-sum decoder and estimates "
             "the channel from the preamble and pilots.";
-        status_.decoder_note = note.toStdString();
-        notify(note);
+        status_.decoder_note = note.toStdString();   // every build: the status was reset
+        if (!decoder_note_reported_) {
+            decoder_note_reported_ = true;
+            notify(note);
+        }
     }
 
     // Hierarchical modulation is not on the link layer yet: refuse it, with
@@ -775,10 +912,11 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         if (alt.frame.symbols_per_frame > lc.frame.symbols_per_frame) lc = alt;
     }
     lc.tx_mode = static_cast<uint8_t>(base);
-    // The preamble cadence the user configured, in frames (0 = only at the
-    // start and after a discontinuity).
-    lc.preamble_every_frames = c.frame.preamble_interval;
-    lc.use_mmse       = ecfg_.use_mmse;
+    // The preamble cadence is a time (1 s, from makeCarrierLinkConfig above),
+    // the same as the command-line tools use, so an engine carrier and a tool
+    // at the same -m/-f/-F/-s/-c decode each other. FrameParams::preamble_interval
+    // is not read here.
+    lc.use_mmse      = ecfg_.use_mmse;
     lc.afc            = modem_p_.enable_afc;
     lc.phase_tracker  = modem_p_.enable_afc;   // the tracker ran with AFC only
     lc.fine_timing    = true;
@@ -807,6 +945,10 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     c.link_cfg = lc;
     c.plan_modes = vcm ? modes : std::vector<uint8_t>{static_cast<uint8_t>(base)};
     c.link_ready = true;
+
+    // Adaptive modulation recommends only what this link can run, ranked by
+    // the net rate it carries (carrier 1's).
+    if (first && ecfg_.use_amc) configureAmcModes(c);
 
     // What the transmit chain is, for the status readouts (carrier 1's).
     if (!first) return;
@@ -877,6 +1019,11 @@ std::string AudioEngine::carriersStartProblem() {
         return "Carrier 2 carries no enabled stream; assign one in the stream "
                "panel or turn carrier 2 off.";
     }
+    if (c1().stream_mask == 0) {
+        return "Carrier 1 carries no enabled stream (carrier 2 claims them "
+               "all); leave at least one stream to carrier 1 or turn carrier 2 "
+               "off.";
+    }
     // One input device feeds one carrier: a microphone read is per call, by
     // the streams of that call's carrier.
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
@@ -936,7 +1083,7 @@ void AudioEngine::allocateAudio(Carrier& c) {
     FrameAllocation fa;
     if (streams_.activeCount() > 0 && c.stream_mask != 0 &&
         !streams_.allocateForByteRate(bps_link, kLinkPacketOverheadBytes,
-                                      c.stream_mask, &fa)) {
+                                      c.stream_mask, &fa, false)) {   // Mid only: no Side is sent
         if (fa.bitrate_floor) {
             notify(QString("The enabled streams do not fit %1 bytes per frame "
                            "every %2 ms (net %3 kb/s) even at Opus's 6 kb/s minimum "
@@ -1095,12 +1242,32 @@ void AudioEngine::syncConfig() {
     // wrong speed. Run microphone streams at the capture rate.
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
         auto& sc = snapshot_streams[i];
+        const uint32_t bit = 1u << i;
         if (sc.enabled && sc.source == StreamAudioSource::Microphone &&
             sc.sample_rate != kAudioSampleRate) {
-            notify(QString("Stream %1: microphone input is captured at %2 Hz; "
-                           "the stream is coded at %2 Hz instead of %3 Hz.")
-                       .arg(i).arg(kAudioSampleRate).arg(sc.sample_rate));
+            // Said once while the condition lasts; a rebuild (an AMC step, a
+            // mode edit) does not say it again.
+            if (!(mic_rate_reported_ & bit)) {
+                mic_rate_reported_ |= bit;
+                notify(QString("Stream %1: microphone input is captured at %2 Hz; "
+                               "the stream is coded at %2 Hz instead of %3 Hz.")
+                           .arg(i).arg(kAudioSampleRate).arg(sc.sample_rate));
+            }
             sc.sample_rate = kAudioSampleRate;
+        } else {
+            mic_rate_reported_ &= ~bit;
+        }
+        // The link layer carries one channel per stream (Mid, the mono mix):
+        // a stereo stream is sent as mono, with its whole share of the link.
+        if (sc.enabled && sc.channels == 2 && i != MAX_STREAMS - 1) {
+            if (!(stereo_mid_reported_ & bit)) {
+                stereo_mid_reported_ |= bit;
+                notify(QString("Stream %1 is stereo; this air interface carries "
+                               "one channel per stream, so it is sent as the mono "
+                               "mix (Mid) and received in both channels.").arg(i));
+            }
+        } else {
+            stereo_mid_reported_ &= ~bit;
         }
     }
     // The eighth stream (id 7) is reserved by the link for the service
@@ -1504,6 +1671,7 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
         pc.sample_rate     = kAudioSampleRate;  // decoded-audio rate, not RF
         pc.buffer_frames   = 1024;
         pc.playback_device = -1;
+        pc.playback_name   = monitorRequest().name;   // GW_MONITOR_DEVICE; no fallback
         std::vector<RingBuffer*> rings;
         rings.reserve(PLAYBACK_RING_COUNT);
         for (auto& r : playback_rings_) rings.push_back(r.get());
@@ -1771,8 +1939,19 @@ void AudioEngine::processTX() {
         return;
     }
     {
+        // Live edits that need no rebuild (tone level and pitch) are read
+        // every tick. What syncConfig repaired is kept from its snapshot: the
+        // enabled flag (the reserved eighth stream stays off) and the coding
+        // rate (microphone streams run at the capture rate, and a file source
+        // was resampled to the snapshot's rate).
         std::lock_guard<std::mutex> lock(state_.mtx);
-        tx_streams_ = state_.stream_configs;
+        for (size_t i = 0; i < MAX_STREAMS; ++i) {
+            const bool     enabled = tx_streams_[i].enabled;
+            const uint32_t rate    = tx_streams_[i].sample_rate;
+            tx_streams_[i]         = state_.stream_configs[i];
+            tx_streams_[i].enabled     = enabled;
+            tx_streams_[i].sample_rate = rate;
+        }
     }
 
     // The tick is a scheduler, not a sample source. Frames are emitted only
@@ -2707,15 +2886,23 @@ size_t AudioEngine::mixCarriers(bool flush) {
     const float peak_db = powerDb(peak * peak);
     live_stats_.tx_peak_dbfs = peak_db;
     live_stats_.tx_clipping  = (peak_db >= -0.1f);
+    // The notice is armed again after one second of output below full scale:
+    // peaks that hover around 0 dBFS must not repeat it with every chunk that
+    // happens to fall just under.
     if (peak >= 1.0f) {
+        sum_clip_clear_samples_ = 0;
         if (!sum_clip_reported_) {
             sum_clip_reported_ = true;
             notify(QString("The carriers together reach %1 dBFS at the output "
                            "(above full scale); lower the TX gain. The engine "
                            "does not limit.").arg(peak_db, 0, 'f', 1));
         }
-    } else {
-        sum_clip_reported_ = false;
+    } else if (sum_clip_reported_) {
+        sum_clip_clear_samples_ += n;
+        if (sum_clip_clear_samples_ >= modem_->txRate()) {
+            sum_clip_reported_      = false;
+            sum_clip_clear_samples_ = 0;
+        }
     }
     if (tx_tap_ && std::fwrite(mix_scratch_.data(), sizeof(float), n, tx_tap_) != n) {
         notify("The passband tap file could not be written (disk full?); the "
@@ -2915,8 +3102,11 @@ void AudioEngine::pushChannelResponse(Carrier& c) {
 }
 
 void AudioEngine::handleRxFrame(Carrier& c, const CarrierRxFrame& f) {
-    const double ofdm_rate = static_cast<double>(modem_->ofdmRate());
+    // f.samples counts this carrier's own OFDM-rate samples: carrier 2 may
+    // run at another rate than carrier 1 (the modem's).
+    const double ofdm_rate = static_cast<double>(c.ofdm.sample_rate);
     const double frame_s = static_cast<double>(f.samples) / ofdm_rate;
+    c.last_frame_s = frame_s;
     // A frame is good when every codeword in it was accepted (RS and CRC
     // inside the link layer). A frame the decoder could not read at all
     // (no mode, bad input) is bad.
@@ -2949,9 +3139,12 @@ void AudioEngine::handleRxFrame(Carrier& c, const CarrierRxFrame& f) {
     }
 
     statsOf(c).sync_state = c.sync_fsm.feed(ok, 1.0f, c.fer_sync.fer());
+    // The monitor backlog covers the longest frame of any running carrier.
+    const double longest_s = std::max(carriers_[0].last_frame_s,
+                                      carriers_[1].enabled ? carriers_[1].last_frame_s : 0.0);
     monitor_backlog_limit_ = std::min<size_t>(
         PLAYBACK_RING_SIZE,
-        static_cast<size_t>((0.15 + 2.0 * frame_s) *
+        static_cast<size_t>((0.15 + 2.0 * longest_s) *
                             static_cast<double>(kAudioSampleRate)));
     if (c.index == 0 && ecfg_.use_amc) amc_.reportFrameResult(ok);
 }
@@ -2964,17 +3157,76 @@ void AudioEngine::amcStep(Carrier& c) {
     // change to the receiver. A pair the link's mode table does not have is
     // not taken.
     if (!ecfg_.use_amc) return;
+    // AMC switched on while running: limit it to this link's modes first.
+    if (!amc_restricted_) configureAmcModes(c);
     AMCEntry rec = amc_.recommend(live_stats_.snr_db, c.ofdm.modulation,
                                   c.frame.fec_rate);
     if (rec.mod == c.ofdm.modulation && rec.fec == c.frame.fec_rate) return;
-    if (linkModeFor(rec.mod, rec.fec) < 0) return;
+    if (linkModeFor(rec.mod, rec.fec) < 0) {
+        // The table holds link modes only (configureAmcModes), so this is a
+        // defect, not a channel condition: say so once instead of holding the
+        // mode in silence.
+        if (!amc_skip_reported_) {
+            amc_skip_reported_ = true;
+            notify(QString("Adaptive modulation recommended %1 %2, which is not a "
+                           "mode of this air interface; the mode is held.")
+                       .arg(QString::fromUtf8(modulationName(rec.mod)),
+                            QString::fromUtf8(fecRateName(rec.fec))));
+        }
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         state_.ofdm.modulation = rec.mod;
         state_.frame.fec_rate  = rec.fec;
         state_.preset_modified = true;
     }
-    onConfigChanged();
+    // With two carriers running, only carrier 1's link is rebuilt: carrier 2,
+    // the converters, and the streams keep their lock and counters. With one
+    // carrier, the whole DSP is rebuilt as before.
+    if (carriers_[1].enabled && carriers_[1].link && route_ == PassbandRoute::Summed)
+        rebuildCarrier1();
+    else
+        onConfigChanged();
+}
+
+void AudioEngine::rebuildCarrier1() {
+    const uint64_t gen = config_gen_.load();
+    QMetaObject::invokeMethod(this, [this, gen]() {
+        if (gen != config_gen_.load()) return;       // a full rebuild is queued: it reads the same state
+        if (shutdown_requested_.load()) return;
+        rebuildCarrier1Now();
+    }, Qt::QueuedConnection);
+}
+
+void AudioEngine::rebuildCarrier1Now() {
+    // Only the transmit and receive mode of carrier 1 changed (amcStep wrote
+    // it to AppState). Its frame is sized for the new mode, so its link is
+    // rebuilt; everything else stays as it is.
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        c1().ofdm.modulation = state_.ofdm.modulation;
+        c1().frame.fec_rate  = state_.frame.fec_rate;
+    }
+    resetCarrierRuntime(c1());
+    buildCarrierLink(c1());
+    if (!c1().link) {
+        // Not buildable (it was reported): both carriers start together or
+        // not at all, which is the full rebuild's rule.
+        onConfigChanged();
+        return;
+    }
+    if (papr_) c1().link->tx().setPAPRReducer(papr_.get());
+    allocateAudio(c1());
+    codewords_total_.store(0, std::memory_order_relaxed);
+    codewords_ok_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(tx_log_mtx_);
+        tx_log_.clear();
+    }
+    live_stats_ = ModemStats{};
+    live_stats_.pre_fec_ber = std::numeric_limits<float>::quiet_NaN();
+    live_stats_.sync_state = c1().sync_fsm.state();
 }
 
 void AudioEngine::drainPlayback() {
