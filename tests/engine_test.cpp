@@ -70,6 +70,7 @@
 #include "data_bridge.hpp"
 #include "sync_fsm.hpp"
 #include "../include/config_json.hpp"
+#include "../include/calibration.hpp"
 #include "../cli/cli_link.hpp"
 #include "../cli/wav_io.hpp"
 
@@ -2492,6 +2493,9 @@ void testPassThroughWithCarrier(QCoreApplication& app) {
     const Run r1 = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
         carrier(st);
         routingCounts(st, 1, 1);
+        // This case measures the pass-through; the check before key-up holds the
+        // carrier back for its 2 s average, which 13b covers.
+        st.calibration.spectrum_check = false;
         PassThroughEntry e;
         e.capture_ch = 0; e.playback_ch = 0; e.delay_samples = static_cast<uint32_t>(delay);
         st.routing.pass_through.push_back(e);
@@ -2705,6 +2709,645 @@ void testLegacyDevice(QCoreApplication& app) {
     check(r.notices.empty(), "no notice");
 }
 
+// ---- 13. Calibration, burst start, and wide offset through the engine ----
+
+// A composite at 192 kHz: mono, pilot, and stereo from the stage A generator,
+// scaled so the pilot's peak amplitude is `pilot_amp` (read back with a
+// Hann-window bin, an estimate independent of the engine's detector), plus white
+// noise of standard deviation `sigma` (the floor the spectrum check needs) and
+// optionally a sine at `tone_hz` of amplitude `tone_amp` for the first
+// `tone_until` samples.
+std::vector<float> calComposite(size_t secs, double pilot_amp, double sigma, double tone_amp,
+                                double tone_hz, size_t tone_until, unsigned seed) {
+    const double fs = 192000.0;
+    const double pi = 3.14159265358979323846;
+    LoopbackChannelConfig lc;
+    lc.sample_rate_hz = fs;
+    lc.composite.mono_level   = 0.04;
+    lc.composite.pilot_level  = 0.09;
+    lc.composite.stereo_level = 0.04;
+    LoopbackChannel gen(lc);
+    std::vector<float> composite, block;
+    const std::vector<float> zeros(static_cast<size_t>(fs), 0.f);
+    for (size_t s = 0; s < secs; ++s) {
+        gen.process(zeros.data(), zeros.size(), block);
+        composite.insert(composite.end(), block.begin(), block.end());
+    }
+    const size_t from = static_cast<size_t>(fs);
+    const size_t len  = std::min<size_t>(composite.size() - from, static_cast<size_t>(fs) * 4);
+    const double est  = 4.0 * std::sqrt(binPower(composite, from, len, 19000.0, fs));
+    const float scale = static_cast<float>(pilot_amp / std::max(est, 1e-12));
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.f, static_cast<float>(sigma));
+    for (size_t i = 0; i < composite.size(); ++i) {
+        composite[i] = composite[i] * scale + nd(rng);
+        if (i < tone_until)
+            composite[i] += static_cast<float>(
+                tone_amp * std::sin(2.0 * pi * tone_hz * static_cast<double>(i) / fs));
+    }
+    return composite;
+}
+
+double peakDb(double peak, double ref) { return 20.0 * std::log10(std::max(peak, 1e-30) / ref); }
+
+// The carrier of 14b (67 kHz, 5 kHz wide, 64-QAM 3/4 on a 48 kHz OFDM clock) on
+// a 192 kHz device with one channel each way, set from its injection.
+void calCarrier(AppState& st, double injection_percent) {
+    defaultSeamSetup(st);
+    st.device_rate_automatic = false;
+    st.modem.sample_rate = 192000;
+    st.modem.center_freq = 67000.f;
+    st.modem.signal_bw   = 5000.f;
+    st.ofdm.sample_rate  = 48000;
+    st.ofdm.target_bw_hz = 5000.f;
+    st.ofdm.fft_size     = 256;
+    st.ofdm.cyclic_prefix = CyclicPrefix::CP_1_4;
+    setModcod(st, Modulation::QAM64, FECRate::Rate_3_4);
+    routingCounts(st, 1, 1);
+    st.carrier1_injection_percent = injection_percent;
+}
+
+// The tap minus the delayed source is what the carrier added. Peak (the 1e-4
+// exceedance level) of it from sample `from` on.
+std::vector<float> tapMinusSource(const std::vector<float>& tap, const std::vector<float>& src,
+                                  size_t delay) {
+    const size_t n = std::min(tap.size(), src.size() + delay) - delay;
+    std::vector<float> d(n);
+    for (size_t i = 0; i < n; ++i) d[i] = tap[i + delay] - src[i];
+    return d;
+}
+
+double peakFrom(const std::vector<float>& x, size_t from) {
+    std::string why;
+    const double p = measuredPeak(x.data() + from, x.size() - from, 1e-4, why);
+    if (p <= 0.0) std::printf("    peak measurement: %s\n", why.c_str());
+    return p;
+}
+
+// 13a. A pilot of amplitude 0.09 at 9 % fixes 0.01 per percent; a carrier set to
+// 10 % peaks at 0.1 in the tap. Peak reduction runs (7 dB).
+void testCalibrationPilot(QCoreApplication& app) {
+    std::printf("\n=== 13a. Pilot reference and injection ===\n");
+    const double fs = 192000.0;
+    const size_t delay = 480, secs = 12;
+    const std::string src = outDir() + "/engine_cal_src_13a.f32";
+    const std::string tap = outDir() + "/engine_cal_tap_13a.f32";
+    std::remove(tap.c_str());
+    const std::vector<float> comp = calComposite(secs, 0.09, 3e-4, 0.0, 0.0, 0, 13);
+    check(writeFloats(src, comp), "the composite source file was written");
+    auto setup = [&](AppState& st, AudioEngineConfig& ec, const std::string& source,
+                     const std::string& tap_path) {
+        calCarrier(st, 10.0);
+        st.tx_gain_db = -26.f;   // the injection replaces it
+        st.calibration.pilot_injection_percent = 9.0;
+        PassThroughEntry e;
+        e.capture_ch = 0; e.playback_ch = 0; e.delay_samples = static_cast<uint32_t>(delay);
+        st.routing.pass_through.push_back(e);
+        ec.papr.enabled = true;
+        ec.papr.target_papr_db = 7.0f;
+        ec.rx_passband_source_path = source;
+        ec.tx_passband_tap_path = tap_path;
+    };
+    const Run r1 = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        setup(st, ec, src, tap);
+    }, static_cast<double>(secs), {});
+    for (const auto& n : r1.notices) std::printf("    notice: %s\n", n.c_str());
+    const CalibrationReadout& cal = r1.end.status.calibration;
+    std::printf("  pilot present %d, %.3f dBFS peak, %.4f Hz, SNR %.1f dB, fs/percent %.6f, %s\n",
+                cal.pilot_present ? 1 : 0, cal.pilot_amplitude_dbfs_peak, cal.pilot_hz,
+                cal.pilot_snr_db, cal.fs_per_percent, counts(r1.end.stats).c_str());
+    check(cal.pilot_present && std::fabs(cal.fs_per_percent / 0.01 - 1.0) <= 0.012,
+          "fs per percent is within 1.2 % of 0.01 (" + std::to_string(cal.fs_per_percent) + ")");
+    const std::vector<float> t = readFloats(tap);
+    const std::vector<float> d = tapMinusSource(t, comp, delay);
+    const double peak = d.size() > static_cast<size_t>(6 * fs) ? peakFrom(d, static_cast<size_t>(5 * fs)) : 0.0;
+    char m[200];
+    std::snprintf(m, sizeof(m), "the carrier's peak in the tap is %.5f, %.2f dB from 0.1 (gate 0.5 dB)",
+                  peak, peakDb(peak, 0.1));
+    check(peak > 0.0 && std::fabs(peakDb(peak, 0.1)) <= 0.5, m);
+    check(r1.end.stats.frames_tx >= 40, "the carrier transmitted (" + counts(r1.end.stats) + ")");
+    check(countNotices(r1, "no reference yet") == 0, "no 'no reference' notice");
+    const Run r2 = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        calCarrier(st, 0.0);
+        st.tx_gain_db = -26.f;
+        // The reserved tones of the peak reducer are part of the allocation the
+        // receiver reads.
+        ec.papr.enabled = true;
+        ec.papr.target_papr_db = 7.0f;
+        ec.rx_passband_source_path = tap;
+    }, static_cast<double>(secs) + 1.0, {}, nullptr, false);
+    std::printf("  run 2: %s, EVM %.1f dB\n", counts(r2.end.stats).c_str(),
+                evmDb(r2.end.stats.evm_percent));
+    check(r2.end.stats.sync_state >= SyncState::Locked && r2.end.stats.frames_bad == 0 &&
+              r2.end.stats.frames_ok >= 30,
+          "run 2 decodes the tap: no bad frame, at least 30 ok (" + counts(r2.end.stats) + ")");
+}
+
+// 13b. A signal on the carrier's segment refuses the key-up; the pass-through
+// stays exact; after the signal is gone the next key-up is checked again and
+// goes out.
+void testCalibrationSpectrum(QCoreApplication& app) {
+    std::printf("\n=== 13b. Spectrum check before key-up ===\n");
+    const double fs = 192000.0;
+    const size_t delay = 480, secs = 16, tone_secs = 6;
+    const std::string src = outDir() + "/engine_cal_src_13b.f32";
+    const std::string tap = outDir() + "/engine_cal_tap_13b.f32";
+    std::remove(tap.c_str());
+    const std::vector<float> comp = calComposite(
+        secs, 0.09, 3e-4, 0.001, 67000.0, static_cast<size_t>(tone_secs * fs), 14);
+    check(writeFloats(src, comp), "the composite source file was written");
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        calCarrier(st, 10.0);
+        st.calibration.pilot_injection_percent = 9.0;
+        PassThroughEntry e;
+        e.capture_ch = 0; e.playback_ch = 0; e.delay_samples = static_cast<uint32_t>(delay);
+        st.routing.pass_through.push_back(e);
+        ec.rx_passband_source_path = src;
+        ec.tx_passband_tap_path = tap;
+    }, static_cast<double>(secs),
+    {   // key off while the tone is still in the source, key on after it ended
+        {5.5, [](AudioEngine&, AppState& st) { st.tx_enabled = false; }},
+        {8.0, [](AudioEngine&, AppState& st) { st.tx_enabled = true; }},
+    });
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    check(countNotices(r, "is not keyed: segment") == 1,
+          "exactly one 'is not keyed: segment' notice (" +
+              std::to_string(countNotices(r, "is not keyed: segment")) + ")");
+    check(r.before_step.size() == 2 && r.before_step[0].stats.frames_tx == 0,
+          "no frame was transmitted while the segment was occupied");
+    const std::vector<float> t = readFloats(tap);
+    // Until the second key-up (8 s) the tap is the delayed source and nothing else.
+    const size_t upto = static_cast<size_t>(8.0 * fs);
+    bool exact = t.size() > upto;
+    for (size_t i = delay; i < upto && exact; ++i) {
+        uint32_t a, b;
+        std::memcpy(&a, &t[i], 4);
+        std::memcpy(&b, &comp[i - delay], 4);
+        if (a != b) { exact = false; std::printf("    first difference at %zu\n", i); }
+    }
+    check(exact, "the pass-through is bit exact up to the second key-up, whatever the carrier did");
+    check(r.end.stats.frames_tx >= 20,
+          "after the signal ended the next key-up was checked and went out (" +
+              counts(r.end.stats) + ")");
+    const Run r2 = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        calCarrier(st, 0.0);
+        ec.rx_passband_source_path = tap;
+    }, static_cast<double>(secs) + 1.0, {}, nullptr, false);
+    std::printf("  decode of the tap: %s\n", counts(r2.end.stats).c_str());
+    check(r2.end.stats.sync_state >= SyncState::Locked && r2.end.stats.frames_bad == 0 &&
+              r2.end.stats.frames_ok >= 15,
+          "the tap decodes: no bad frame, at least 15 ok (" + counts(r2.end.stats) + ")");
+}
+
+// 13c. Direct mode: the calibration tone sounds at the carrier's center at its
+// stated peak; it is refused while keyed; the monitor reading makes the
+// carrier at the same percent peak where the tone did.
+void testCalibrationTone(QCoreApplication& app) {
+    std::printf("\n=== 13c. Calibration tone ===\n");
+    const double fs = 192000.0;
+    const std::string tap = outDir() + "/engine_cal_tap_13c.f32";
+    std::remove(tap.c_str());
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        calCarrier(st, 10.0);
+        st.tx_gain_db = -26.f;
+        ec.tx_passband_tap_path = tap;
+    }, 12.0,
+    {
+        {0.5, [](AudioEngine& e, AppState&) { e.startCalibrationTone(0); }},
+        {2.0, [](AudioEngine& e, AppState&) { e.setMonitorInjection(10.0); }},
+        {3.0, [](AudioEngine& e, AppState&) { e.stopCalibrationTone(); }},
+        {4.0, [](AudioEngine&, AppState& st) { st.tx_enabled = true; }},
+        {4.2, [](AudioEngine& e, AppState&) { e.startCalibrationTone(0); }},
+    }, nullptr, false);
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+    const std::vector<float> t = readFloats(tap);
+    check(t.size() > static_cast<size_t>(10 * fs) - 20000, "the tap holds the tone and the carrier");
+    double tone_peak = 0.0;
+    for (size_t i = static_cast<size_t>(0.1 * fs); i < static_cast<size_t>(2.4 * fs) && i < t.size(); ++i)
+        tone_peak = std::max(tone_peak, static_cast<double>(std::fabs(t[i])));
+    char m[200];
+    std::snprintf(m, sizeof(m), "the tone's peak is %.8f, relative error %.2e from 0.1 (gate 1e-5)",
+                  tone_peak, std::fabs(tone_peak / 0.1 - 1.0));
+    check(std::fabs(tone_peak / 0.1 - 1.0) <= 1e-5, m);
+    const size_t from = static_cast<size_t>(0.5 * fs), len = static_cast<size_t>(1.0 * fs);
+    const double p_c = binPower(t, from, len, 67000.0, fs);
+    const double p_lo = binPower(t, from, len, 66000.0, fs);
+    const double p_hi = binPower(t, from, len, 68000.0, fs);
+    std::snprintf(m, sizeof(m), "the tone is at 67000 Hz: %.1f dB over 66000 and %.1f dB over 68000 (gate 60)",
+                  10.0 * std::log10(p_c / std::max(p_lo, 1e-30)),
+                  10.0 * std::log10(p_c / std::max(p_hi, 1e-30)));
+    check(p_c >= p_lo * 1e6 && p_c >= p_hi * 1e6, m);
+    check(countNotices(r, "refused while the transmitter is keyed") == 1,
+          "a tone requested while keyed is refused with one notice");
+    // The carrier at 10 %: its peak after the tone, from the first nonzero sample on.
+    size_t first = static_cast<size_t>(3.2 * fs);
+    while (first < t.size() && t[first] == 0.f) ++first;
+    double car = 0.0;
+    if (first + static_cast<size_t>(1.0 * fs) < t.size())
+        car = peakFrom(t, first + static_cast<size_t>(0.5 * fs));
+    std::snprintf(m, sizeof(m), "the carrier at 10 %% peaks at %.5f, %.2f dB from the tone's %.5f (gate 0.5 dB)",
+                  car, peakDb(car, tone_peak), tone_peak);
+    check(car > 0.0 && std::fabs(peakDb(car, tone_peak)) <= 0.5, m);
+    check(r.end.stats.frames_tx >= 20, "the carrier transmitted (" + counts(r.end.stats) + ")");
+}
+
+void testCalibration(QCoreApplication& app) {
+    testCalibrationPilot(app);
+    testCalibrationSpectrum(app);
+    testCalibrationTone(app);
+}
+
+// ---------------------------------------------------------------------------
+// Case 13d and 13e (burst start and the wide offset), and the squelch-off
+// measurement. A key cycle is key-off for `off` seconds then key-on for `on`.
+// ---------------------------------------------------------------------------
+
+struct BurstPt {
+    double t = 0.0;
+    unsigned long long ok[2] = {0, 0}, bad[2] = {0, 0}, tx[2] = {0, 0};
+    float agc = 0.f;
+};
+
+BurstPt grabPt(AppState& st, double t) {
+    const Snapshot s = snapshot(st);
+    BurstPt p;
+    p.t = t;
+    p.ok[0]  = s.stats.frames_ok;  p.bad[0] = s.stats.frames_bad;  p.tx[0] = s.stats.frames_tx;
+    p.ok[1]  = s.status.carrier2.stats.frames_ok;
+    p.bad[1] = s.status.carrier2.stats.frames_bad;
+    p.tx[1]  = s.status.carrier2.stats.frames_tx;
+    std::lock_guard<std::mutex> lk(st.mtx);
+    p.agc = st.agc_gain_db;
+    return p;
+}
+
+struct BurstRun {
+    Run run;
+    int cycles = 0;
+    double on_s = 0.0, off_s = 0.0, end_s = 0.0;
+    std::vector<BurstPt> at_off, at_on;           // per cycle, at the key-off and the key-on
+    std::vector<std::vector<BurstPt>> probes;     // per cycle, after the key-on, every 50 ms
+};
+
+BurstRun runBursts(QCoreApplication& app,
+                   const std::function<void(AppState&, AudioEngineConfig&)>& setup,
+                   double start_s, int cycles, double on_s, double off_s) {
+    BurstRun b;
+    b.cycles = cycles; b.on_s = on_s; b.off_s = off_s;
+    b.end_s = start_s + cycles * (on_s + off_s);
+    b.at_off.resize(static_cast<size_t>(cycles));
+    b.at_on.resize(static_cast<size_t>(cycles));
+    b.probes.resize(static_cast<size_t>(cycles));
+    auto setKey = [](bool on, AppState& st) {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.tx_enabled = on;
+    };
+    std::vector<Step> steps;
+    for (int k = 0; k < cycles; ++k) {
+        const double off = start_s + k * (on_s + off_s), on = off + off_s;
+        const size_t kk = static_cast<size_t>(k);
+        steps.push_back({off, [=, &b](AudioEngine&, AppState& st) {
+                             b.at_off[kk] = grabPt(st, off);
+                             setKey(false, st);
+                         }});
+        steps.push_back({on, [=, &b](AudioEngine&, AppState& st) {
+                             setKey(true, st);
+                             b.at_on[kk] = grabPt(st, on);
+                         }});
+        for (double t = on + 0.05; t < on + on_s - 1e-6; t += 0.05)
+            steps.push_back({t, [=, &b](AudioEngine&, AppState& st) {
+                                 b.probes[kk].push_back(grabPt(st, t));
+                             }});
+    }
+    b.run = runEngine(app, setup, b.end_s, steps);
+    return b;
+}
+
+// Per carrier and burst: seconds from the key-on to the first probe at which
+// a frame has decoded (-1 = none in the window), the frames made and the ones
+// that decoded in the burst, and the AGC gain at that probe and at the last.
+// ok_through and tx_through run to the next key-on (the end of the gap that
+// follows the burst): the frame in flight at the key-off decodes one frame
+// time later, inside that gap. They are -1 for the last burst, which the run
+// ends in mid-air.
+struct BurstStats {
+    double first_s = -1.0;
+    unsigned long long tx = 0, ok = 0, bad = 0;
+    long long tx_through = -1, ok_through = -1;
+    float agc_first = 0.f, agc_steady = 0.f;
+};
+
+BurstStats burstStats(const BurstRun& b, int k, size_t c) {
+    BurstStats s;
+    const size_t kk = static_cast<size_t>(k);
+    const BurstPt& on = b.at_on[kk];
+    const bool last = (k + 1 == b.cycles);
+    const unsigned long long end_ok  = last ? (c == 0 ? b.run.end.stats.frames_ok
+                                                     : b.run.end.status.carrier2.stats.frames_ok)
+                                            : b.at_off[kk + 1].ok[c];
+    const unsigned long long end_tx  = last ? (c == 0 ? b.run.end.stats.frames_tx
+                                                     : b.run.end.status.carrier2.stats.frames_tx)
+                                            : b.at_off[kk + 1].tx[c];
+    const unsigned long long end_bad = last ? (c == 0 ? b.run.end.stats.frames_bad
+                                                     : b.run.end.status.carrier2.stats.frames_bad)
+                                            : b.at_off[kk + 1].bad[c];
+    s.tx  = end_tx - on.tx[c];
+    s.ok  = end_ok - on.ok[c];
+    s.bad = end_bad - on.bad[c];
+    if (!last) {
+        const BurstPt& next_on = b.at_on[kk + 1];
+        s.tx_through = static_cast<long long>(next_on.tx[c] - on.tx[c]);
+        s.ok_through = static_cast<long long>(next_on.ok[c] - on.ok[c]);
+    }
+    for (const BurstPt& p : b.probes[kk])
+        if (p.ok[c] > on.ok[c]) {
+            s.first_s = p.t - on.t;
+            s.agc_first = p.agc;
+            break;
+        }
+    if (!b.probes[kk].empty()) s.agc_steady = b.probes[kk].back().agc;
+    return s;
+}
+
+// 13d. Burst start: no bad frame while keyed on, at most 2 in each gap (the
+// frame that never arrives; case 11d measured 1 to 2), every burst's first
+// frame decoded, and the AGC gain at that frame within 0.5 dB of the gain at
+// the end of the burst.
+void testBurstStart(QCoreApplication& app) {
+    std::printf("\n=== 13d. Burst start: two carriers, squelch on, 64-QAM 3/4, 6 key cycles of 1 s off and 1 s on ===\n");
+    const BurstRun b = runBursts(app, [](AppState& st, AudioEngineConfig& ec) {
+        twoCarrierSetup(st);
+        st.carrier2.ofdm.modulation = Modulation::QAM64;
+        st.carrier2.frame.fec_rate  = FECRate::Rate_3_4;
+        st.modem.enable_rx_squelch = true;
+        ec.loopback_channel.snr_db = 30.0;
+    }, 4.0, 6, 1.0, 1.0);
+    for (const auto& n : b.run.notices) std::printf("    notice: %s\n", n.c_str());
+    bool keyed_clean = true, gaps_short = true, first_ok = true, agc_ok = true, all_decoded = true;
+    for (size_t c = 0; c < 2; ++c) {
+        for (int k = 0; k < b.cycles; ++k) {
+            const size_t kk = static_cast<size_t>(k);
+            const BurstStats s = burstStats(b, k, c);
+            const unsigned long long gap = b.at_on[kk].bad[c] - b.at_off[kk].bad[c];
+            std::printf("  carrier %zu burst %d: first frame decoded %.2f s after key-on, %llu made, %llu ok, "
+                        "%llu bad keyed, %llu bad in the gap before it, AGC %.2f dB at it and %.2f dB at the end\n",
+                        c + 1, k + 1, s.first_s, s.tx, s.ok, s.bad, gap,
+                        static_cast<double>(s.agc_first), static_cast<double>(s.agc_steady));
+            if (s.tx_through >= 0)
+                std::printf("    made %lld, decoded by the end of the next gap %lld\n", s.tx_through, s.ok_through);
+            if (s.tx_through >= 0 && s.ok_through != s.tx_through) all_decoded = false;
+            if (s.bad != 0) keyed_clean = false;
+            if (gap > 2) gaps_short = false;
+            if (s.first_s < 0.0) first_ok = false;
+            if (c == 0 && std::fabs(static_cast<double>(s.agc_first - s.agc_steady)) > 0.5) agc_ok = false;
+        }
+    }
+    check(keyed_clean, "no bad frame while keyed on, either carrier");
+    check(gaps_short, "at most 2 bad frames in each key-off gap, either carrier");
+    check(first_ok, "every burst of both carriers decodes a frame within its 1 s");
+    // Measured with the frame counters (every frame sent in all 12 bursts of
+    // two carriers was received, the last of each burst one frame time after
+    // the key-off): a burst loses neither its first nor its last frame.
+    check(all_decoded, "every frame the transmitter made in a burst decodes by the end of the gap after it, either carrier");
+    check(agc_ok, "carrier 1's AGC gain at each burst's first decoded frame is within 0.5 dB of its gain at the end of the burst");
+}
+
+// The largest acquisition range (a multiple of the spacing) that derivePlan
+// and the link's own check accept for the 2.4 kHz SSB band at 48 kHz.
+CarrierSpec ssbSpec(double range_hz) {
+    CarrierSpec s;
+    s.segments.push_back({12000.0, 14400.0});
+    s.subcarrier_spacing_hz = 31.25;
+    s.cp_duration_s = 0.004;
+    s.cfo_acquisition_range_hz = range_hz;
+    return s;
+}
+
+double largestSsbRange(CarrierPlan& plan_out) {
+    double best = 0.0;
+    for (int n = 1; n <= 400; ++n) {
+        const double r = 31.25 * n;
+        const CarrierPlan p = derivePlan(48000, ssbSpec(r));
+        if (!p.ok) break;
+        // Past 5187.5 Hz the plan can no longer keep 31.25 Hz (the converter
+        // runs at the device rate, FFT 2048, 23.4 Hz); the case stops there.
+        if (std::fabs(p.spacing_hz - 31.25) > 0.0125 * 31.25) {
+            std::printf("    range %.2f Hz: the plan accepts it but at %.3f Hz spacing (decimation %u); not used\n",
+                        r, p.spacing_hz, static_cast<unsigned>(p.decimation));
+            break;
+        }
+        CarrierLinkConfig lc;
+        try {
+            lc = makeCarrierLinkConfig(p.ofdm, 0, 0.100, 1.0);
+        } catch (const std::exception&) {
+            break;
+        }
+        lc.cfo_acquisition_range_hz = r;
+        if (!validateCarrierLinkConfig(lc).empty()) break;
+        if (n == 1 || p.decimation != plan_out.decimation)
+            std::printf("    range %.2f Hz: decimation %u, OFDM rate %.0f Hz, FFT %llu, spacing %.3f Hz\n",
+                        r, static_cast<unsigned>(p.decimation), p.ofdm_rate_hz,
+                        static_cast<unsigned long long>(p.ofdm.fft_size), p.spacing_hz);
+        best = r;
+        plan_out = p;
+    }
+    return best;
+}
+
+bool onlyCapacityNotices(const std::vector<std::string>& n) {
+    for (const auto& m : n)
+        if (m.find("cannot carry") == std::string::npos) return false;
+    return true;
+}
+
+struct WideRun {
+    Run run;
+    AudioEngine::RxHandoverInfo h;
+    uint64_t acq = 0, lost = 0;
+    std::vector<std::string> timeline;   // every 0.5 s: frames ok and bad, handovers so far
+    unsigned long long bad_at_3s = 0;    // bad frames up to 3 s (lock and handover are done by then)
+};
+
+WideRun runWide(QCoreApplication& app, double range_hz, double shift_hz, double seconds,
+                Modulation mod = Modulation::QAM1024, FECRate fec = FECRate::Rate_8_9,
+                double snr_db = 45.0) {
+    WideRun w;
+    const CarrierSpec spec = ssbSpec(range_hz);
+    const CarrierPlan p = derivePlan(48000, spec);
+    std::vector<Step> steps;
+    for (double t = 0.5; t < seconds; t += 0.5)
+        steps.push_back({t, [&w, t](AudioEngine& e, AppState& st) {
+                             const Snapshot s = snapshot(st);
+                             char b[96];
+                             std::snprintf(b, sizeof b, "%.1f s: ok %llu bad %llu handovers %llu",
+                                           t, static_cast<unsigned long long>(s.stats.frames_ok),
+                                           static_cast<unsigned long long>(s.stats.frames_bad),
+                                           static_cast<unsigned long long>(e.rxHandover(0).handovers));
+                             w.timeline.push_back(b);
+                             if (t == 3.0) w.bad_at_3s = static_cast<unsigned long long>(s.stats.frames_bad);
+                         }});
+    w.run = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        st.modem.sample_rate = 48000;
+        st.device_rate_automatic = false;
+        detail::applyPlanNumerology(st.ofdm, p.ofdm);
+        st.modem.center_freq = static_cast<float>(p.center_hz);
+        st.ofdm.target_bw_hz = st.modem.signal_bw;
+        st.plan1 = spec;
+        setModcod(st, mod, fec);
+        // No stream: the engine's own codec carries the audio. At 1024-QAM
+        // 3/4 this 2.4 kHz band holds 180 bytes a frame (5.8 kb/s net), less
+        // than Opus at 6 kb/s plus packet headers, and the engine says so;
+        // the default mode here is 8/9, which holds enough, so a notice
+        // in the 1024-QAM runs means something else is wrong. The lower orders
+        // carry less and the engine says so; that notice is expected there.
+        st.stream_configs[0].enabled = false;
+        ec.loopback_channel.snr_db = snr_db;
+        ec.loopback_channel.freq_shift_hz = shift_hz;
+    }, seconds, steps, [&w](AudioEngine& e) {
+        w.h = e.rxHandover(0);
+        w.acq = e.acquisitionCount();
+        w.lost = e.signalLostCount();
+    });
+    return w;
+}
+
+// 13e. The wide offset through the engine: the largest range the plan accepts,
+// the channel shifted by +0.9 and -0.9 of it, the receive filter narrow after
+// lock and no bad frame after the first lock; range 0 and no shift is what it
+// was before the handover existed.
+void testWideOffset(QCoreApplication& app) {
+    std::printf("\n=== 13e. Wide offset: 2.4 kHz SSB plan (spacing 31.25 Hz), shifts of +-0.9 of the largest range ===\n");
+    CarrierPlan plan;
+    const double range = largestSsbRange(plan);
+    std::printf("  largest accepted range %.2f Hz (OFDM rate %.0f Hz, FFT %llu)\n", range,
+                plan.ofdm_rate_hz, static_cast<unsigned long long>(plan.ofdm.fft_size));
+    check(range > 0.0, "the band plan accepts an acquisition range");
+    if (range <= 0.0) return;
+    for (double sign : {1.0, -1.0}) {
+        const WideRun w = runWide(app, range, sign * 0.9 * range, 20.0);
+        for (const auto& n : w.run.notices) std::printf("    notice: %s\n", n.c_str());
+        const ModemStats& s = w.run.end.stats;
+        std::printf("  shift %+.1f Hz: %s, SNR %.1f dB, acquisitions %llu, locks lost %llu, wide %d, NCO %+.2f Hz, "
+                    "handovers %llu, drift handovers %llu, handbacks %llu\n",
+                    sign * 0.9 * range, counts(s).c_str(), static_cast<double>(s.snr_db),
+                    static_cast<unsigned long long>(w.acq), static_cast<unsigned long long>(w.lost),
+                    w.h.wide ? 1 : 0, w.h.nco_offset_hz,
+                    static_cast<unsigned long long>(w.h.handovers),
+                    static_cast<unsigned long long>(w.h.drift_handovers),
+                    static_cast<unsigned long long>(w.h.handbacks));
+        for (size_t i = 0; i < w.timeline.size() && i < 12; ++i)
+            std::printf("    %s\n", w.timeline[i].c_str());
+        check(w.run.notices.empty(), "no notice");
+        check(s.sync_state >= SyncState::Locked && w.acq >= 1 && s.frames_ok >= 20,
+              "the receiver locks at the shifted carrier (" + counts(s) + ")");
+        check(!w.h.wide && w.h.handovers >= 1, "the receive filter is the narrow one after lock, the offset handed over");
+        // Measured: the receiver's first channel estimate is made through the
+        // wide filter with the carrier at 0.9 of the range, and its frame
+        // after the handover is lost at 1024-QAM 3/4 (the estimate improves
+        // frame by frame from a 33 dB SNR reading to 54 dB). One lost frame
+        // per handover is what the engine cannot avoid without the receiver
+        // refreshing its estimate; it is never later than the frame after.
+        check(s.frames_bad <= w.h.handovers + w.h.drift_handovers && s.frames_bad == w.bad_at_3s,
+              "at most one bad frame per handover and none after 3 s (" + counts(s) + ")");
+        check(std::fabs(w.h.nco_offset_hz - sign * 0.9 * range) < 0.5 * range,
+              "the oscillator took over most of the shift");
+    }
+    // Lower orders at the same shift: QPSK 1/2 at 20 dB and 64-QAM 2/3 at
+    // 35 dB (each well over its 1 % point). Printed with the bad frame count
+    // so the cost of the handover can be read against the mode.
+    for (int m = 0; m < 2; ++m) {
+        const Modulation mod = m == 0 ? Modulation::QPSK : Modulation::QAM64;
+        const FECRate fec = m == 0 ? FECRate::Rate_1_2 : FECRate::Rate_2_3;
+        const double snr = m == 0 ? 20.0 : 35.0;
+        const WideRun w = runWide(app, range, 0.9 * range, 20.0, mod, fec, snr);
+        const ModemStats& ms = w.run.end.stats;
+        std::printf("  %s at %+.1f Hz: %s, handovers %llu, bad frames after 3 s: %llu\n",
+                    m == 0 ? "QPSK 1/2" : "64-QAM 2/3", 0.9 * range, counts(ms).c_str(),
+                    static_cast<unsigned long long>(w.h.handovers),
+                    static_cast<unsigned long long>(ms.frames_bad - w.bad_at_3s));
+        check(onlyCapacityNotices(w.run.notices), "no notice but the stream capacity one (lower order)");
+        check(w.h.handovers >= 1 && !w.h.wide && ms.frames_ok >= 10, "locked and handed over (lower order)");
+        check(ms.frames_bad <= w.h.handovers + w.h.drift_handovers && ms.frames_bad == w.bad_at_3s,
+              "at most one bad frame per handover, none after 3 s (lower order, " + counts(ms) + ")");
+    }
+    // Soak: a fixed offset of 0.9 of the range for 60 s at 64-QAM 2/3. The
+    // loopback channel has no frequency ramp, so drift cannot be tested here;
+    // this checks that a handed-over carrier stays locked and decodes.
+    {
+        const WideRun w = runWide(app, range, 0.9 * range, 60.0, Modulation::QAM64, FECRate::Rate_2_3, 35.0);
+        const ModemStats& ms = w.run.end.stats;
+        std::printf("  soak 60 s at %+.1f Hz, 64-QAM 2/3: %s, acquisitions %llu, locks lost %llu, handovers %llu, "
+                    "drift handovers %llu, receiver drift retunes %llu, bad after 3 s %llu\n",
+                    0.9 * range, counts(ms).c_str(), static_cast<unsigned long long>(w.acq),
+                    static_cast<unsigned long long>(w.lost), static_cast<unsigned long long>(w.h.handovers),
+                    static_cast<unsigned long long>(w.h.drift_handovers),
+                    static_cast<unsigned long long>(w.h.drift_retunes),
+                    static_cast<unsigned long long>(ms.frames_bad - w.bad_at_3s));
+        check(onlyCapacityNotices(w.run.notices), "no notice but the stream capacity one (soak)");
+        check(w.lost == 0 && w.acq == 1 && w.h.handovers == 1 && !w.h.wide,
+              "the soak locks once, loses no lock, hands over once and stays narrow");
+        check(ms.frames_bad == w.bad_at_3s && ms.frames_ok >= 100,
+              "the soak decodes with no bad frame after 3 s (" + counts(ms) + ")");
+    }
+    // Range 0, no shift: the handover does not run, so the run is the same as
+    // before it existed (the same two figures printed by the run at the
+    // commit before; see the handoff).
+    const WideRun z = runWide(app, 0.0, 0.0, 20.0);
+    const ModemStats& s = z.run.end.stats;
+    std::printf("  range 0, no shift: %s, SNR %.2f dB, wide %d, handovers %llu\n", counts(s).c_str(),
+                static_cast<double>(s.snr_db), z.h.wide ? 1 : 0,
+                static_cast<unsigned long long>(z.h.handovers));
+    check(s.sync_state >= SyncState::Locked && s.frames_bad == 0 && z.h.handovers == 0,
+          "range 0: locked, no bad frame, no handover");
+}
+
+// Squelch off: the share of bursts whose first frame decodes, 64-QAM 2/3,
+// channel noise 30 dB under the carrier. A measurement, printed; the only
+// gate is that the runs transmitted.
+void testSquelchOffFirstFrame(QCoreApplication& app) {
+    std::printf("\n=== 13f. Squelch off: first frame of each burst, 64-QAM 2/3, noise 30 dB under, 30 bursts ===\n");
+    for (int route = 0; route < 2; ++route) {
+        const BurstRun b = runBursts(app, [route](AppState& st, AudioEngineConfig& ec) {
+            if (route == 0) {
+                st.modem.sample_rate = 48000;
+                st.device_rate_automatic = false;
+                st.stream_configs[0].enabled = true;
+                toneStreams(st);
+                setModcod(st, Modulation::QAM64, FECRate::Rate_2_3);
+            } else {
+                twoCarrierSetup(st);
+                setModcod(st, Modulation::QAM64, FECRate::Rate_2_3);
+                st.carrier2.ofdm.modulation = Modulation::QAM64;
+                st.carrier2.frame.fec_rate  = FECRate::Rate_2_3;
+            }
+            st.modem.enable_rx_squelch = false;
+            ec.loopback_channel.snr_db = 30.0;
+        }, 4.0, 30, 1.0, 0.5);
+        for (const auto& n : b.run.notices) std::printf("    notice: %s\n", n.c_str());
+        for (size_t c = 0; c < (route == 0 ? 1u : 2u); ++c) {
+            int whole = 0, any = 0, judged = 0;
+            for (int k = 0; k < b.cycles; ++k) {
+                const BurstStats s = burstStats(b, k, c);
+                if (s.first_s >= 0.0) ++any;
+                if (s.tx_through >= 0) {
+                    ++judged;
+                    if (s.ok_through == s.tx_through) ++whole;
+                }
+            }
+            std::printf("  %s, carrier %zu: %d of %d bursts decode a frame; %d of %d (all but the last burst) have every frame made decoded by the end of the gap after it\n",
+                        route == 0 ? "modem route" : "summed route", c + 1, any, b.cycles, whole, judged);
+            check(any == b.cycles && whole == judged,
+                  "squelch off: every burst decodes, and every frame made decodes (" + counts(b.run.end.stats) + ")");
+        }
+    }
+}
+
+void testBurstCases(QCoreApplication& app) {
+    testBurstStart(app);
+    testWideOffset(app);
+    testSquelchOffFirstFrame(app);
+}
+
 void testRouting(QCoreApplication& app) {
     testLegacyDevice(app);
     testPassThroughExact(app);
@@ -2781,6 +3424,31 @@ int main(int argc, char** argv) {
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
+    if (argc > 1 && std::string(argv[1]) == "calibration") {
+        testCalibration(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (argc > 1 && std::string(argv[1]) == "burst") {
+        testBurstCases(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (argc > 1 && std::string(argv[1]) == "burst-d") {
+        testBurstStart(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (argc > 1 && std::string(argv[1]) == "burst-f") {
+        testSquelchOffFirstFrame(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (argc > 1 && std::string(argv[1]) == "burst-e") {
+        testWideOffset(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
     if (argc > 1 && std::string(argv[1]) == "packets") {
         testPacketPlanning(app);
         testPacketPlanningMulti(app);
@@ -2811,6 +3479,8 @@ int main(int argc, char** argv) {
     testAutomaticRate(app);
     testHighDeviceRate(app);
     testRouting(app);
+    testCalibration(app);
+    testBurstCases(app);
     testRateCheck();
     testRealIfLoopback(app);
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);

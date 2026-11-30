@@ -21,8 +21,8 @@ carrier, a routing layer for real and I/Q channels with pass-through, and
 level calibration against the stereo pilot. The engine runs its carriers
 through the channelizers whenever two carriers share a device or a carrier's
 OFDM rate differs from the device rate, and routes them to device channels
-when the configuration gives channel counts. Calibration is not wired into
-it yet.
+when the configuration gives channel counts, and sets their level by
+injection when a pilot or a calibration tone gives it a reference.
 
 ### OFDM physical layer
 
@@ -439,6 +439,42 @@ built on it. The engine and the command-line tools share both.
   the device is opened as before, one mixed channel. Pass-through needs a
   capture to pace it, so it passes nothing in software loopback without a
   source file, and the engine says so.
+- **Carrier level by injection.** With a pass-through and the station's
+  pilot injection in the configuration, the engine reads the 19 kHz pilot
+  on the passed-through channel, ahead of the capture gain, and sets each
+  carrier that has an injection in percent from it. A carrier's peak is
+  measured on a copy of its own transmit chain, so the figure holds with
+  and without peak reduction. On a synthetic composite a 10 % carrier
+  peaks 0.08 dB from its target. A carrier with an injection and no
+  reference yet is not keyed, and the engine says why. In direct mode the
+  reference comes from a calibration tone at the carrier's center
+  (`startCalibrationTone`, `stopCalibrationTone`) and the reading the
+  station's monitor gives for it (`setMonitorInjection`); the tone is
+  refused while the transmitter is keyed.
+- **The spectrum is checked before key-up.** When a pass-through runs and
+  the check is on, the engine listens for 2 s at each key-on with the
+  carriers silent and the pass-through still playing. A segment that is
+  occupied is not keyed and one message names it; a tone 30 dB over the
+  floor inside the segment is refused, and the pass-through stays bit
+  exact meanwhile.
+- **A carrier offset inside the plan's acquisition range is acquired and
+  handed to the converter.** The engine now passes the plan's range to the
+  receiver (it did not, so only the fine estimator's range was searched).
+  At lock it retunes the carrier's converter by the offset the receiver
+  found and narrows the receive filter; at a lock loss it retunes back and
+  widens. On a 2.4 kHz plan at a 16 kHz OFDM rate, offsets of ±4,669 Hz
+  lock, and a 60 s run at 64-QAM 2/3 keeps one lock. The handover costs
+  the frame that follows it at 64-QAM and above, because the receiver's
+  channel estimate was made through the wide filter at the old frequency;
+  QPSK 1/2 loses none. With AFC on the filter stays wide and the engine
+  says so.
+- **Bursts.** The receive AGC's hold after a burst seed lasts three
+  preamble-and-frame lengths, at least 0.5 s. Every frame the transmitter
+  makes in a burst decodes, first and last included, with the squelch on
+  and off, on one carrier and on two (64-QAM 2/3 and 3/4, noise 30 dB
+  under the carrier, 30 bursts with the squelch off). Between bursts a
+  receiver still counts one or two failed frames: decodes of noise whose
+  PLS is not accepted.
 - **The loader, the saver, and the GUI refuse the carrier pairs the engine
   refuses.** They now count the receiver's carrier-offset pull-in range when
   two carriers are checked; without it they accepted pairs that the engine
@@ -811,9 +847,14 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
   7.5 kHz between occupied bands; at 1/8 no pair of 5 kHz carriers fits
   below the device Nyquist frequency. A higher device rate with decimation
   narrows the gap. Two carriers have not been run through a sound card.
-- The engine does not use the calibration yet: a carrier's level comes from
-  the TX gain, and nothing checks the spectrum before keying. Routes,
-  channel counts, and pass-through are set in the configuration file only.
+- Routes, channel counts, pass-through, injection, and the calibration
+  settings are set in the configuration file only; nothing in the GUI
+  starts the calibration tone or enters the monitor reading yet.
+- The spectrum check's thresholds (6 dB mean, 20 dB for a line) and the
+  pilot reading have been tried on synthetic composites only.
+- Handing a carrier offset to the converter costs one frame at 64-QAM and
+  above. A drifting carrier has not been run through the engine: its test
+  channel has no frequency ramp.
 - The TX panel's one rate list sets a carrier's OFDM rate and the device
   rate together. With the automatic device rate chosen the carrier keeps
   the OFDM rate it had and the panel does not show it; picking a rate by

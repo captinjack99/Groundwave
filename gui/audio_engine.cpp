@@ -287,6 +287,7 @@ void AudioEngine::resetCarrierRuntime(Carrier& c) {
     c.sync_fsm.reset();
     c.stats = ModemStats{};
     c.agc_lock_state = false;
+    resetCarrierHandover(c);
     c.tx_pending.clear();
     c.tx_pending_head = 0;
     c.rx_out.clear();
@@ -626,24 +627,12 @@ void AudioEngine::initDSP() {
         // PAPR reducer (tone reservation)
         papr_.reset();
         if (ecfg_.papr.enabled && c1().link) {
-            const auto& alloc = c1().link->tx().allocation();
-            // Occupied span as 0-based indices (index 0 = lowest FFT slot
-            // below DC), from the run list: a one-sided or notched allocation
-            // has no guard counts to read.
-            const CarrierIndexSpan span = occupiedIndexSpan(c1().ofdm);
-            const int half_n = static_cast<int>(c1().ofdm.fft_size / 2);
-            papr_ = std::make_unique<PAPRReducer>(
-                c1().ofdm.fft_size,
-                static_cast<size_t>(span.low_index + half_n),
-                static_cast<size_t>(span.high_index + 1 + half_n),
-                alloc.data_indices,
-                alloc.pilot_indices,
-                ecfg_.papr);
-            // Operate on the allocation's carved reserved tones (data-free)
-            // instead of letting the reducer steal live data carriers.
-            papr_->useReservedTones(alloc.reserved_indices);
+            papr_ = makePaprFor(c1(), c1().link->tx());
             c1().link->tx().setPAPRReducer(papr_.get());
         }
+
+        // Pilot reference, spectrum-check bands, injection levels.
+        setupCalibration();
 
         // Playback rings: ring 0 = left output channel, ring 1 = right. The
         // engine mixes every enabled stream into them (drainPlayback).
@@ -775,6 +764,28 @@ void AudioEngine::initDSP() {
 // summed route it converts nothing, but it is built from a tuned center and a
 // bandwidth inside the passband; an I/Q carrier has no tuned center (its band
 // is around 0 on a channel pair), so the modem gets a stand-in.
+// The peak reducer of carrier `c` (tone reservation on its allocation), for
+// the transmitter `tx` built from the carrier's configuration.
+std::unique_ptr<PAPRReducer> AudioEngine::makePaprFor(const Carrier& c, CarrierTx& tx) const {
+    const auto& alloc = tx.allocation();
+    // Occupied span as 0-based indices (index 0 = lowest FFT slot below DC),
+    // from the run list: a one-sided or notched allocation has no guard
+    // counts to read.
+    const CarrierIndexSpan span = occupiedIndexSpan(c.ofdm);
+    const int half_n = static_cast<int>(c.ofdm.fft_size / 2);
+    auto p = std::make_unique<PAPRReducer>(
+        c.ofdm.fft_size,
+        static_cast<size_t>(span.low_index + half_n),
+        static_cast<size_t>(span.high_index + 1 + half_n),
+        alloc.data_indices,
+        alloc.pilot_indices,
+        ecfg_.papr);
+    // Operate on the allocation's carved reserved tones (data-free) instead
+    // of letting the reducer steal live data carriers.
+    p->useReservedTones(alloc.reserved_indices);
+    return p;
+}
+
 std::unique_ptr<SoundcardModem> AudioEngine::makeModem() const {
     ModemConfig mc = modem_p_;
     if (multi_channel_ && rx_iq(c1())) {
@@ -1108,6 +1119,10 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     lc.phase_tracker  = modem_p_.enable_afc;   // the tracker ran with AFC only
     lc.fine_timing    = true;
     lc.use_pwl_demap  = ecfg_.use_pwl_llr;
+    // The receiver searches as far either side as the band plan asks for (the
+    // converter's wide filter is built for the same range). A carrier without
+    // a plan has the fine estimator's own pull-in only, range 0 here.
+    lc.cfo_acquisition_range_hz = c.plan.has_value() ? c.plan->cfo_acquisition_range_hz : 0.0;
 
     const std::string why = validateCarrierLinkConfig(lc);
     if (!why.empty()) {
@@ -1388,6 +1403,10 @@ void AudioEngine::teardownDSP() {
     opus_enc_.reset();
     opus_dec_.reset();
     papr_.reset();
+    pilot_.reset();
+    spec_check_.reset();
+    spec_state_ = SpecState::Idle;
+    cal_tone_.reset();
     spectrum_upconv_.reset();
     for (auto& r : playback_rings_) r.reset();
 }
@@ -1397,6 +1416,12 @@ void AudioEngine::teardownDSP() {
 // =========================================================================
 
 void AudioEngine::syncConfig() {
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        cal_ = state_.calibration;
+        injection_pct_[0] = state_.carrier1_injection_percent;
+        injection_pct_[1] = state_.carrier2.injection_percent;
+    }
     std::array<StreamConfig, MAX_STREAMS> snapshot_streams;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
@@ -2040,10 +2065,24 @@ void AudioEngine::processTick() {
         if (!prev_tx_enabled_) {
             requestTxPreamble();
             for (Carrier& c : carriers_) c.key_up_pending = true;
+            // Keying ends the calibration tone, and a pass-through composite
+            // is checked for what already sits on the carriers' segments
+            // before any carrier goes out.
+            if (cal_tone_) cal_tone_->stop();
+            beginSpectrumCheck();
         }
         rx_idle_started_ = false;
-        processTX();
+        if (spec_state_ == SpecState::Measuring || spec_state_ == SpecState::Refused) {
+            // Keyed but silent: no frame is made while the check runs, or
+            // after it refused. The composite keeps passing through.
+            if (passPaced() && router_ && c1().link) mixCarriers(false);
+            feedIdleChannel();
+        } else {
+            processTX();
+        }
     } else {
+        spec_state_ = SpecState::Idle;
+        spec_check_.reset();
         if (prev_tx_enabled_) {
             // TX just transitioned on→off: ramp the carrier down smoothly so
             // the un-key doesn't radiate broadband splatter (issue #5), and
@@ -2072,6 +2111,7 @@ void AudioEngine::processTick() {
         // With a pass-through the playback never stops, key state or not:
         // the composite goes on, with whatever carrier tail is left added.
         if (passPaced() && router_ && c1().link) mixCarriers(false);
+        else toneTick();
         feedIdleChannel();
     }
     prev_tx_enabled_ = tx_enabled_;
@@ -2116,6 +2156,7 @@ void AudioEngine::processTick() {
     live_stats_.tick_max_ms = t_max;
     live_stats_.tick_avg_ms = t_sum / static_cast<float>(TICK_LATENCY_WINDOW);
     status_.tx_short_writes = tx_short_writes_;
+    publishCalibration();
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
         status_.stream_dropped_packets[i] = streams_.droppedPackets(i);
     }
@@ -2239,7 +2280,7 @@ void AudioEngine::processTX() {
     };
     if (modem_->isLoopback()) {
         for (Carrier& c : carriers_) {
-            if (!c.link) continue;
+            if (!c.link || injectionBlocked(c)) continue;
             const double ofdm_rate = rateOf(c);
             size_t frames = 0;
             c.tx_credit_samples += dt * ofdm_rate;
@@ -2315,16 +2356,23 @@ void AudioEngine::processTX() {
             }
         }
         for (Carrier& c : carriers_) {
-            if (!c.link) continue;
+            if (!c.link || injectionBlocked(c)) continue;
             const double ratio = static_cast<double>(modem_->txRate()) / rateOf(c);
             size_t frames = 0;
             while (frames < MAX_FRAMES_PER_TICK) {
                 // On the summed route the carrier's own converter holds what
                 // it has made and the mix has not taken yet.
                 const size_t pending = summed ? pendingOf(c) : 0;
+                // Room for the frame, and on the modem route for the lead-in
+                // a key-up puts ahead of it and the lead-out key-off puts
+                // after it (both 0 without the ramp). The summed route's
+                // converters ramp inside their own pending buffer.
+                const size_t margin = summed
+                    ? static_cast<size_t>(modem_p_.tx_ramp_samples) + 64
+                    : modem_->txLeadInSamples() + modem_->txLeadOutSamples();
                 const size_t need = static_cast<size_t>(std::ceil(
                     static_cast<double>(c.link->tx().nextFrameSamples()) * ratio))
-                    + modem_p_.tx_ramp_samples + 64;
+                    + margin;
                 if (passPaced()) {
                     // The playback block is the capture's size: the carrier
                     // stays ahead of it by the lead, whatever the ring holds.
@@ -2594,7 +2642,7 @@ size_t AudioEngine::emitFrame(Carrier& c) {
     // ---- 5. TX gain on the transmitted signal ----
     // Upconversion is linear, so scaling the baseband scales the passband
     // the soundcard receives by exactly the same factor.
-    const float gain = std::pow(10.f, (tx_gain_db_ + c.level_db) / 20.f);
+    const float gain = std::pow(10.f, carrierGainDb(c) / 20.f);
     if (gain != 1.f) {
         for (auto& s : burst) s *= gain;
     }
@@ -2676,7 +2724,9 @@ size_t AudioEngine::emitFrame(Carrier& c) {
         const double expect = static_cast<double>(burst.size()) *
                               static_cast<double>(modem_->txRate()) /
                               static_cast<double>(modem_->ofdmRate());
-        if (static_cast<double>(wrote + modem_p_.tx_ramp_samples + 64) < expect) {
+        // wrote counts the lead-in of a key-up, so it is never below the
+        // frame's own samples; a resampled frame may round by a sample.
+        if (static_cast<double>(wrote) + 2.0 < expect) {
             // The pacing only emits a frame the queue has room for, so this
             // is an internal inconsistency, not a symptom of a device that
             // stopped draining: then the queue sits at its lead and the
@@ -2727,7 +2777,7 @@ void AudioEngine::applyLoopbackAWGN(ComplexBuf& burst, const Carrier& c) {
     // backlog) and measured its "signal power" over samples that already
     // held earlier noise.
     const float esn0 = std::pow(10.f, ecfg_.loopback_snr / 10.f);
-    const float g    = std::pow(10.f, (tx_gain_db_ + c.level_db) / 20.f);
+    const float g    = std::pow(10.f, carrierGainDb(c) / 20.f);
     const float es   = g * g;
     const float N    = static_cast<float>(std::max<size_t>(1, c.ofdm.fft_size));
     const float var  = es / (N * esn0);
@@ -2799,6 +2849,8 @@ void AudioEngine::feedIdleChannel() {
     if (n == 0) return;
     rx_idle_credit_ -= static_cast<double>(n);
     if (summed) {
+        // A sounding calibration tone is the playback; its block feeds the loopback.
+        if (cal_tone_ && cal_tone_->active()) return;
         if (multi_channel_) {
             // The playback block of a pass-through already feeds the loopback.
             if (passPaced() || !mc_loop_ring_) return;
@@ -3121,6 +3173,7 @@ bool AudioEngine::buildChannelizers() {
         c.tx_pending_head = 0;
         c.rx_out.clear();
         c.key_up_pending = true;
+        resetCarrierHandover(c);
     }
     // The summed passband is at the device rate; the chains run at it.
     if (modem_->txRate() != modem_p_.sample_rate ||
@@ -3156,16 +3209,17 @@ bool AudioEngine::buildChannelizers() {
                 : ChannelSquelchConfig{};
             rc.agc = agcFromLegacy(modem_p_.agc, modem_p_.sample_rate,
                                    c.ofdm.sample_rate);
-            TxChannelizerConfig tc;
-            tc.filters              = c.filter_plan;
-            tc.center_hz            = c.center_hz;
-            tc.complex_output       = (routes_tx_[c.index].kind == RouteKind::IQ);
-            tc.short_period_samples = c.ofdm.fft_size / 4;
-            tc.fft_size             = c.ofdm.fft_size;
-            tc.ramp_s               = channelizer::kDefaultRampSeconds;
-            tc.level_db             = 0.f;   // the carrier gain stays in emitFrame
+            // After the AGC is seeded at a burst start it holds for three
+            // frame periods (preamble plus frame) without a lock, at least
+            // half a second; the default of 2 s is longer than a short
+            // burst needs and shorter than a long frame at a low rate.
+            rc.agc.burst_hold_s = std::max(
+                0.5, 3.0 * static_cast<double>(carrierPreambleSamples(c.link_cfg) +
+                                               carrierFrameSamples(c.link_cfg)) /
+                         static_cast<double>(c.ofdm.sample_rate));
             c.rx_chan = std::make_unique<RxChannelizer>(rc);
-            c.tx_chan = std::make_unique<TxChannelizer>(tc);
+            resetCarrierHandover(c);
+            c.tx_chan = std::make_unique<TxChannelizer>(txChannelizerConfigOf(c));
         } catch (const std::invalid_argument& e) {
             notify(QString("The converter of carrier %1 could not be built: %2 "
                            "Neither carrier transmits or decodes.")
@@ -3174,6 +3228,18 @@ bool AudioEngine::buildChannelizers() {
         }
     }
     return true;
+}
+
+TxChannelizerConfig AudioEngine::txChannelizerConfigOf(const Carrier& c) const {
+    TxChannelizerConfig tc;
+    tc.filters              = c.filter_plan;
+    tc.center_hz            = c.center_hz;
+    tc.complex_output       = (routes_tx_[c.index].kind == RouteKind::IQ);
+    tc.short_period_samples = c.ofdm.fft_size / 4;
+    tc.fft_size             = c.ofdm.fft_size;
+    tc.ramp_s               = channelizer::kDefaultRampSeconds;
+    tc.level_db             = 0.f;   // the carrier gain stays in emitFrame
+    return tc;
 }
 
 ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
@@ -3359,6 +3425,30 @@ size_t AudioEngine::playbackTick(size_t frames) {
             c.tx_pending_head = 0;
         }
     }
+    if (cal_tone_) {
+        if (cal_tone_->active()) {
+            const size_t k = cal_tone_carrier_;
+            if (routes_tx_[k].kind == RouteKind::IQ) {
+                tone_iq_.resize(frames);
+                cal_tone_->generate(tone_iq_.data(), frames);
+                tone_buf_.resize(frames);
+                tone_buf_q_.resize(frames);
+                for (size_t i = 0; i < frames; ++i) {
+                    tone_buf_[i]   = tone_iq_[i].real();
+                    tone_buf_q_[i] = tone_iq_[i].imag();
+                }
+                router_->addToChannel(routes_tx_[k].ch, tone_buf_.data(), frames);
+                router_->addToChannel(routes_tx_[k].ch_q, tone_buf_q_.data(), frames);
+            } else {
+                tone_buf_.resize(frames);
+                cal_tone_->generate(tone_buf_.data(), frames);
+                router_->addToChannel(routes_tx_[k].ch, tone_buf_.data(), frames);
+            }
+            carrier_added = true;
+        } else {
+            cal_tone_.reset();
+        }
+    }
     pb_frames_.resize(frames * pb_ch_);
     router_->endPlayback(pb_frames_.data());
 
@@ -3509,6 +3599,9 @@ void AudioEngine::captureTick() {
 
     router_->capture(p, frames);
     captured_this_tick_ = frames;
+    // The pilot detector and the spectrum check read the pass-through's
+    // capture channel as captured, before the carriers' fixed gain.
+    calibrationCapture(p, frames);
 
     // Peaks and the input clip detector, per capture channel.
     uint64_t clipped = 0;
@@ -3563,6 +3656,368 @@ void AudioEngine::captureTick() {
             c.rx_chan->process(q, frames, c.rx_out);
         }
     }
+}
+
+// =========================================================================
+// Level calibration
+// =========================================================================
+
+// Pilot detector and spectrum-check bands for this build. Runs in initDSP
+// after the carriers' converters and the peak reducer exist.
+void AudioEngine::setupCalibration() {
+    pilot_.reset();
+    pilot_seen_present_ = false;
+    pilot_refusal_.clear();
+    spec_check_.reset();
+    spec_state_ = SpecState::Idle;
+    spec_bands_.clear();
+    cal_tone_.reset();
+    tone_clock_started_ = false;
+    tone_credit_        = 0.0;
+    if (!inj_ref_from_tone_) inj_ref_ = InjectionReference{};
+    for (Carrier& c : carriers_) {
+        c.unit_peak    = 0.0;
+        c.inj_ready    = false;
+        c.inj_reported = false;
+        c.inj_gain_said = false;
+        c.inj_why.clear();
+    }
+    status_.calibration = CalibrationReadout{};
+    for (size_t i = 0; i < kMaxCarriers; ++i)
+        status_.calibration.injection_percent[i] = injection_pct_[i];
+
+    if (route_ == PassbandRoute::Summed && router_ && pass_active_ &&
+        !routing_cfg_.pass_through.empty()) {
+        const PassThroughEntry& e = routing_cfg_.pass_through.front();
+        cal_cap_ch_ = e.capture_ch;
+        if (cal_.pilot_injection_percent > 0.0) {
+            try {
+                PilotDetectorConfig pc;
+                pc.pilot_hz = cal_.pilot_hz;
+                pilot_ = std::make_unique<PilotDetector>(modem_p_.sample_rate, pc);
+            } catch (const std::invalid_argument& ex) {
+                pilot_refusal_ = ex.what();
+                notify(QString("The pilot reference is off: %1")
+                           .arg(QString::fromUtf8(ex.what())));
+            }
+        }
+        if (cal_.spectrum_check) {
+            for (const Carrier& c : carriers_) {
+                if (!c.link || !c.tx_chan) continue;
+                if (routes_tx_[c.index].kind != RouteKind::Real ||
+                    routes_tx_[c.index].ch != e.playback_ch) continue;
+                std::vector<BandSegment> segs;
+                if (c.plan.has_value()) {
+                    segs = c.plan->segments;
+                } else {
+                    const BandEdges edges = occupiedBandEdgesHz(c.ofdm);
+                    segs.push_back({c.center_hz + edges.low_hz, c.center_hz + edges.high_hz});
+                }
+                try {
+                    const std::vector<SpectrumBand> b = spectrumBandsFor(
+                        segs, c.index,
+                        kSpectrumGuardSpacings * c.ofdm.subcarrierSpacing(),
+                        modem_p_.sample_rate);
+                    spec_bands_.insert(spec_bands_.end(), b.begin(), b.end());
+                } catch (const std::exception& ex) {
+                    notify(QString("The spectrum check of carrier %1 is off: %2")
+                               .arg(c.index + 1).arg(QString::fromUtf8(ex.what())));
+                }
+            }
+        }
+    } else if (cal_.pilot_injection_percent > 0.0 && route_ == PassbandRoute::Summed) {
+        pilot_refusal_ = "The pilot injection is set, but there is no pass-through "
+                         "to read the pilot from.";
+    }
+    applyInjectionAll();
+}
+
+double AudioEngine::carrierPeakAtUnitGain(Carrier& c, std::string& why) {
+    if (c.unit_peak > 0.0) return c.unit_peak;
+    if (!c.link || !c.tx_chan) {
+        why = "The carrier has no converter to measure.";
+        return 0.0;
+    }
+    try {
+        CarrierTx tx(c.link_cfg);
+        std::unique_ptr<PAPRReducer> pr;
+        if (c.index == 0 && papr_) {
+            pr = makePaprFor(c, tx);
+            tx.setPAPRReducer(pr.get());
+        }
+        TxChannelizer chan(txChannelizerConfigOf(c));
+        const bool iq = (routes_tx_[c.index].kind == RouteKind::IQ);
+        std::vector<float> out, flat;
+        ComplexBuf burst;
+        ComplexBuf out_iq;
+        std::mt19937 rng(0x5eed + static_cast<unsigned>(c.index));
+        tx.markDiscontinuity();
+        chan.keyUp();
+        const size_t want = 480000;   // device samples; the estimate needs at least 100,000
+        size_t have = 0;
+        std::vector<uint8_t> payload;
+        for (size_t frames = 0; have < want && frames < 100000; ++frames) {
+            const size_t room = tx.framePayloadBytes();
+            if (room > 8) {
+                payload.resize(std::min<size_t>(room - 8, kLinkMaxPacketBytes));
+                for (uint8_t& b : payload) b = static_cast<uint8_t>(rng());
+                (void)tx.push(0, payload.data(), payload.size());
+            }
+            burst.clear();
+            if (tx.emitFrame(burst) == 0) break;
+            if (iq) {
+                chan.process(burst.data(), burst.size(), out_iq);
+                for (const ComplexSample& s : out_iq) {
+                    flat.push_back(s.real());
+                    flat.push_back(s.imag());
+                }
+                have += out_iq.size();
+                out_iq.clear();
+            } else {
+                chan.process(burst.data(), burst.size(), out);
+                flat.insert(flat.end(), out.begin(), out.end());
+                have += out.size();
+                out.clear();
+            }
+        }
+        std::string pw;
+        const double peak = measuredPeak(flat.data(), flat.size(), 1e-4, pw);
+        if (!(peak > 0.0)) {
+            why = pw.empty() ? std::string("The carrier's peak could not be measured.") : pw;
+            return 0.0;
+        }
+        c.unit_peak = peak;
+        return peak;
+    } catch (const std::exception& ex) {
+        why = std::string("The carrier's peak could not be measured: ") + ex.what();
+        return 0.0;
+    }
+}
+
+bool AudioEngine::applyInjection(Carrier& c) {
+    c.inj_ready = false;
+    c.inj_why.clear();
+    const double pct = injection_pct_[c.index];
+    if (!(pct > 0.0)) return false;
+    if (!inj_ref_.ok) return false;
+    if (route_ != PassbandRoute::Summed || !c.link || !c.tx_chan) return false;
+    std::string why;
+    const double peak = carrierPeakAtUnitGain(c, why);
+    double g = 0.0;
+    if (peak > 0.0) g = carrierGainForInjection(inj_ref_, pct, peak, c.index, why);
+    if (!(g > 0.0)) {
+        c.inj_why = why;
+        notify(QString::fromStdString(why));
+        return false;
+    }
+    c.level_db    = static_cast<float>(20.0 * std::log10(g));
+    c.inj_ready   = true;
+    c.inj_reported = false;
+    if (tx_gain_db_ != 0.f && !c.inj_gain_said) {
+        c.inj_gain_said = true;
+        notify(QString("Carrier %1's level is set by its injection (%2 %); the TX "
+                       "gain does not apply to it.").arg(c.index + 1).arg(pct, 0, 'g', 6));
+    }
+    return true;
+}
+
+void AudioEngine::applyInjectionAll() {
+    for (Carrier& c : carriers_)
+        if (c.link && injection_pct_[c.index] > 0.0) (void)applyInjection(c);
+}
+
+bool AudioEngine::injectionBlocked(Carrier& c) {
+    const double pct = injection_pct_[c.index];
+    if (!(pct > 0.0) || c.inj_ready) return false;
+    if (!c.inj_reported) {
+        std::string reason;
+        if (route_ != PassbandRoute::Summed) {
+            reason = "an injection needs the routing layer: set the capture and "
+                     "playback channel counts";
+        } else if (inj_ref_.ok) {
+            reason = c.inj_why.empty() ? std::string("its level could not be set")
+                                       : c.inj_why;
+        } else if (pilot_) {
+            const PilotReading r = pilot_->reading();
+            // The pilot needs its averaging time; that is waiting, not a fault.
+            if (!r.valid) return true;
+            reason = r.problem;
+        } else if (!pilot_refusal_.empty()) {
+            reason = pilot_refusal_;
+        } else {
+            reason = "no pilot injection is set and no monitor reading was entered "
+                     "for the calibration tone";
+        }
+        c.inj_reported = true;
+        notify(QString("Carrier %1 has an injection of %2 % but no reference yet: %3. "
+                       "It is not keyed until the pilot is measured or the tone is "
+                       "calibrated.")
+                   .arg(c.index + 1).arg(pct, 0, 'g', 6)
+                   .arg(QString::fromStdString(reason)));
+    }
+    return true;
+}
+
+void AudioEngine::calibrationCapture(const float* p, size_t frames) {
+    if (!pilot_ && spec_state_ != SpecState::Measuring) return;
+    const size_t ch = cap_ch_;
+    if (cal_cap_ch_ >= ch) return;
+    cal_plane_.resize(frames);
+    for (size_t i = 0; i < frames; ++i) cal_plane_[i] = p[i * ch + cal_cap_ch_];
+    if (pilot_) {
+        pilot_->process(cal_plane_.data(), frames);
+        const PilotReading r = pilot_->reading();
+        if (r.present && !pilot_seen_present_) {
+            pilot_seen_present_ = true;
+            if (!inj_ref_.ok || !inj_ref_from_tone_) {
+                inj_ref_ = injectionFromPilot(r, cal_.pilot_injection_percent,
+                                              cal_.full_scale_volts_peak);
+                inj_ref_from_tone_ = false;
+                if (!inj_ref_.ok) notify(QString::fromStdString(inj_ref_.refusal));
+                else applyInjectionAll();
+            }
+        }
+    }
+    if (spec_state_ == SpecState::Measuring && spec_check_) {
+        spec_check_->process(cal_plane_.data(), frames);
+        if (spec_check_->complete()) finishSpectrumCheck();
+    }
+}
+
+void AudioEngine::beginSpectrumCheck() {
+    spec_check_.reset();
+    spec_state_ = SpecState::Idle;
+    if (!pass_active_ || !passPaced() || !cal_.spectrum_check || spec_bands_.empty()) return;
+    try {
+        SpectrumCheckConfig sc;
+        sc.average_s = cal_.spectrum_check_s;
+        spec_check_ = std::make_unique<SpectrumCheck>(modem_p_.sample_rate, spec_bands_, sc);
+        spec_state_ = SpecState::Measuring;
+        status_.calibration.spectrum_checked = false;
+        status_.calibration.spectrum_clear   = false;
+        status_.calibration.spectrum_result.clear();
+    } catch (const std::invalid_argument& ex) {
+        // A check that cannot be built must not let the carrier go out unchecked.
+        spec_state_ = SpecState::Refused;
+        status_.calibration.spectrum_checked = true;
+        status_.calibration.spectrum_result  = ex.what();
+        notify(QString("The spectrum check cannot run, so no carrier is keyed: %1")
+                   .arg(QString::fromUtf8(ex.what())));
+    }
+}
+
+void AudioEngine::finishSpectrumCheck() {
+    const SpectrumCheckResult r = spec_check_->result();
+    for (const std::string& n : r.notes) notify(QString::fromStdString(n));
+    status_.calibration.spectrum_checked = true;
+    status_.calibration.spectrum_clear   = r.clear;
+    status_.calibration.spectrum_result  = r.clear ? std::string() : r.refusal;
+    if (r.clear) {
+        spec_state_ = SpecState::Clear;
+    } else {
+        spec_state_ = SpecState::Refused;
+        notify(QString::fromStdString(r.refusal));
+    }
+    spec_check_.reset();
+}
+
+void AudioEngine::publishCalibration() {
+    CalibrationReadout& o = status_.calibration;
+    if (pilot_) {
+        const PilotReading r = pilot_->reading();
+        o.pilot_valid  = r.valid;
+        o.pilot_present = r.present;
+        o.pilot_amplitude_dbfs_peak = r.present ? r.amplitude_dbfs_peak : -200.0;
+        o.pilot_hz     = r.present ? r.frequency_hz : 0.0;
+        o.pilot_snr_db = r.snr_db;
+    }
+    o.fs_per_percent = inj_ref_.ok ? inj_ref_.fs_per_percent : 0.0;
+    for (size_t i = 0; i < kMaxCarriers; ++i) o.injection_percent[i] = injection_pct_[i];
+    o.tone_active = cal_tone_ && cal_tone_->active();
+}
+
+// A calibration tone while no carrier is keyed and nothing paces the
+// playback: one block at the device rate on the engine's own clock.
+void AudioEngine::toneTick() {
+    if (!cal_tone_ || !cal_tone_->active() || !router_ || passPaced()) return;
+    const auto t = engineNow();
+    if (!tone_clock_started_) {
+        tone_clock_started_ = true;
+        tone_last_   = t;
+        tone_credit_ = 0.0;
+        return;
+    }
+    double dt = std::chrono::duration<double>(t - tone_last_).count();
+    tone_last_ = t;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.25) dt = 0.25;
+    tone_credit_ += dt * static_cast<double>(modem_p_.sample_rate);
+    size_t n = static_cast<size_t>(tone_credit_);
+    if (n == 0) return;
+    tone_credit_ -= static_cast<double>(n);
+    if (multi_channel_ && hw_audio_) n = std::min(n, mc_tx_ring_->space() / pb_ch_);
+    (void)playbackTick(n);
+}
+
+void AudioEngine::startCalibrationTone(size_t carrier) {
+    if (!running_.load()) return;
+    QMetaObject::invokeMethod(this, [this, carrier]() {
+        if (carrier >= kMaxCarriers || !carriers_[carrier].link) {
+            notify(QString("The calibration tone is refused: carrier %1 is not running.")
+                       .arg(carrier + 1));
+            return;
+        }
+        if (tx_enabled_) {
+            notify("The calibration tone is refused while the transmitter is keyed.");
+            return;
+        }
+        if (route_ != PassbandRoute::Summed || !router_) {
+            notify("The calibration tone needs the routing layer: set the capture "
+                   "and playback channel counts.");
+            return;
+        }
+        try {
+            CalibrationToneConfig tc;
+            tc.frequency_hz = carriers_[carrier].center_hz;
+            tc.level_dbfs_peak = cal_.tone_level_dbfs_peak;
+            tc.complex_output = (routes_tx_[carrier].kind == RouteKind::IQ);
+            cal_tone_ = std::make_unique<CalibrationTone>(modem_p_.sample_rate, tc);
+            cal_tone_->start();
+            cal_tone_carrier_ = carrier;
+            tone_clock_started_ = false;
+        } catch (const std::invalid_argument& ex) {
+            cal_tone_.reset();
+            notify(QString("The calibration tone is refused: %1")
+                       .arg(QString::fromUtf8(ex.what())));
+        }
+    }, Qt::QueuedConnection);
+}
+
+void AudioEngine::stopCalibrationTone() {
+    if (!running_.load()) return;
+    QMetaObject::invokeMethod(this, [this]() {
+        if (cal_tone_) cal_tone_->stop();
+    }, Qt::QueuedConnection);
+}
+
+void AudioEngine::setMonitorInjection(double percent) {
+    if (!running_.load()) return;
+    QMetaObject::invokeMethod(this, [this, percent]() {
+        if (!cal_tone_ || !cal_tone_->active()) {
+            notify("The monitor reading is refused: the calibration tone is not "
+                   "sounding.");
+            return;
+        }
+        const InjectionReference ref = injectionFromTone(
+            cal_tone_->peakFs(), percent, cal_.full_scale_volts_peak);
+        if (!ref.ok) {
+            notify(QString::fromStdString(ref.refusal));
+            return;
+        }
+        inj_ref_           = ref;
+        inj_ref_from_tone_ = true;
+        applyInjectionAll();
+    }, Qt::QueuedConnection);
 }
 
 void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
@@ -3667,6 +4122,25 @@ void AudioEngine::syncRxState(Carrier& c) {
         setAgcLock(c, now == CarrierRxState::Locked);
         // An I/Q balance does not adapt while a frame is being received.
         if (router_) router_->freezeIqBalance(c.index, now == CarrierRxState::Locked);
+        if (hasAcquisitionRange(c)) {
+            if (now == CarrierRxState::Locked) {
+                // The receiver's offset estimate moves into the oscillator and
+                // the filter narrows: while it is wide it removes only 12.9
+                // to 23.8 dB of a neighbor at the smallest gap the plan
+                // accepts. With AFC on (or a sample count that does not
+                // match) the handover is refused and the filter stays wide.
+                c.handover_due = true;
+            } else {
+                c.handover_due = false;
+                c.narrow_due = false;
+                // Back to the center and the wide filter to look again.
+                if (c.nco_offset_hz != 0.0) {
+                    handOverOffset(c, -c.nco_offset_hz);
+                    c.handbacks.fetch_add(1, std::memory_order_relaxed);
+                }
+                c.rx_chan->setWide(true);
+            }
+        }
         if (now == CarrierRxState::Searching) {
             std::fprintf(stderr, "[engine] carrier %zu lock lost (%s) — re-acquiring\n",
                          c.index + 1, lockLossName(rx.lastLockLoss()));
@@ -3674,6 +4148,124 @@ void AudioEngine::syncRxState(Carrier& c) {
         }
         c.rx_state_prev = now;
     }
+    if (hasAcquisitionRange(c) && now == CarrierRxState::Locked) {
+        // Two steps, so that no sample sees both a moved oscillator and a
+        // changed filter. First the oscillator moves with the wide filter
+        // still in place: the filter passes the carrier before and after, so
+        // the receiver sees the frequency step cleanly at the index it is
+        // told. The filter narrows once that step has left the converter.
+        if (c.handover_due) {
+            c.handover_due = false;
+            if (handOverOffset(c, rx.coarseOffsetHz())) {
+                c.narrow_due = true;
+                c.handovers.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (c.narrow_due && c.rx_chan->outputSamples() >= c.nco_settled_at) {
+            c.narrow_due = false;
+            c.rx_chan->setWide(false);
+        }
+    }
+    if (hasAcquisitionRange(c)) {
+        // Drift while locked: the receiver follows it by itself, and the
+        // oscillator takes over only when it has moved a quarter of a
+        // subcarrier, so a handover is rare (each one is a front-end retune
+        // the receiver has to account for) and never overlaps the last.
+        if (now == CarrierRxState::Locked && !c.rx_chan->isWide()) {
+            const double spacing = static_cast<double>(c.ofdm.sample_rate) /
+                                   static_cast<double>(c.ofdm.fft_size);
+            const double off = rx.coarseOffsetHz();
+            if (std::fabs(off) > 0.25 * spacing &&
+                c.rx_chan->outputSamples() >= c.nco_settled_at &&
+                handOverOffset(c, off))
+                c.drift_handovers.fetch_add(1, std::memory_order_relaxed);
+        }
+        c.wide_now.store(c.rx_chan->isWide(), std::memory_order_relaxed);
+        c.rx_drift_retunes.store(st.drift_retunes, std::memory_order_relaxed);
+    }
+}
+
+bool AudioEngine::hasAcquisitionRange(const Carrier& c) const {
+    // The link's own range decides: the converter's wide filter is also built
+    // for the fine estimator's pull-in (a few Hz) when the plan asks for no
+    // range, and a receiver that searches only that far has nothing to hand
+    // over; narrowing its filter would cut an offset it still carries.
+    return c.rx_chan && c.link && c.link_cfg.cfo_acquisition_range_hz > 0.0 &&
+           c.filter_plan.wide_pass_edge_hz > c.filter_plan.pass_edge_hz;
+}
+
+void AudioEngine::resetCarrierHandover(Carrier& c) {
+    c.nco_offset_hz  = 0.0;
+    c.nco_settled_at = 0;
+    c.handover_said  = false;
+    c.handover_due   = false;
+    c.narrow_due     = false;
+    c.nco_now.store(0.0, std::memory_order_relaxed);
+    c.handovers.store(0, std::memory_order_relaxed);
+    c.drift_handovers.store(0, std::memory_order_relaxed);
+    c.handbacks.store(0, std::memory_order_relaxed);
+    c.rx_drift_retunes.store(0, std::memory_order_relaxed);
+    c.wide_now.store(c.rx_chan && c.rx_chan->isWide(), std::memory_order_relaxed);
+}
+
+bool AudioEngine::handOverOffset(Carrier& c, double delta_hz) {
+    CarrierRx& rx = c.link->rx();
+    auto said = [&](const QString& why) {
+        if (c.handover_said) return;
+        c.handover_said = true;
+        notify(QString("Carrier %1: %2").arg(c.index + 1).arg(why));
+    };
+    if (c.link_cfg.afc) {
+        said("the receive filter stays wide because AFC is on: the offset "
+             "cannot be handed to the oscillator while the receiver tracks the "
+             "sample rate, so a neighboring carrier is rejected less than with "
+             "the filter narrowed after lock.");
+        return false;
+    }
+    // The receiver counts the samples the engine gives it; the sample the
+    // oscillator change starts at is counted by the channelizer. They are the
+    // same count only if every channelizer output went to the receiver.
+    const uint64_t in  = rx.stats().samples_in;
+    const uint64_t out = c.rx_chan->outputSamples();
+    const bool counted = (in == out);
+    const bool returning = (c.nco_offset_hz != 0.0 && delta_hz == -c.nco_offset_hz);
+    if (!counted && !returning) {
+        said(QString("the receive filter stays wide: the receiver has been "
+                     "given %1 samples and the converter has made %2, so the "
+                     "sample a retune starts at cannot be named.")
+                 .arg(static_cast<qulonglong>(in))
+                 .arg(static_cast<qulonglong>(out)));
+        return false;
+    }
+    const double target = returning ? 0.0 : c.nco_offset_hz + delta_hz;
+    const uint64_t at = c.rx_chan->retune(c.center_hz + target);
+    if (counted) {
+        // The receiver's own correction must change at the sample where the
+        // signal's frequency changes, which is the middle of the stretch the
+        // converter reports as a blend, not its end: the oscillator switched
+        // at the middle (the filter's group delay is half its span), and a
+        // receiver that goes on turning its input back by the old offset for
+        // the other half span leaves a constant phase error of
+        // 360 deg x offset x half span / rate (120 deg at 4.7 kHz, 8
+        // samples, 16 kHz) that the next frame has to track out.
+        const uint64_t half =
+            static_cast<uint64_t>(std::llround(0.5 * c.rx_chan->config().filters.rx_span));
+        const uint64_t from = (at >= in + half) ? at - half : in;
+        rx.frontEndRetuned(delta_hz, from);
+    } else {
+        // Returning to the center must happen; only the receiver's note of
+        // the front end's offset is left out.
+        said(QString("the receiver has been given %1 samples and the converter "
+                     "has made %2; the oscillator went back to the center but "
+                     "the receiver was not told, so its offset readout is off "
+                     "by %3 Hz.")
+                 .arg(static_cast<qulonglong>(in))
+                 .arg(static_cast<qulonglong>(out))
+                 .arg(-delta_hz, 0, 'f', 1));
+    }
+    c.nco_offset_hz  = target;
+    c.nco_settled_at = at;
+    c.nco_now.store(target, std::memory_order_relaxed);
+    return counted;
 }
 
 void AudioEngine::pushChannelResponse(Carrier& c) {

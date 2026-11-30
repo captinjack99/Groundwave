@@ -53,6 +53,7 @@
 #include "../include/multi_stream.hpp"
 #include "../include/iq_io.hpp"
 #include "../include/routing.hpp"
+#include "../include/calibration.hpp"
 #include "data_bridge.hpp"
 
 #include <QObject>
@@ -332,6 +333,33 @@ public:
         return codewords_ok_.load(std::memory_order_relaxed);
     }
 
+    /// The wide-offset handover of one carrier on the summed route (a carrier
+    /// whose filter plan has an acquisition range): whether its receive
+    /// filter is the wide one now, where its receive oscillator sits relative
+    /// to the carrier's center, and how many times the offset was handed from
+    /// the receiver to the oscillator at lock, moved again while locked, and
+    /// handed back after a lock loss. All counts restart at a rebuild.
+    struct RxHandoverInfo {
+        bool     wide            = false;
+        double   nco_offset_hz   = 0.0;
+        uint64_t handovers       = 0;
+        uint64_t drift_handovers = 0;
+        uint64_t handbacks       = 0;
+        uint64_t drift_retunes   = 0;   ///< the receiver's own drift retunes at periodic preambles
+    };
+    RxHandoverInfo rxHandover(size_t carrier) const {
+        RxHandoverInfo r;
+        if (carrier >= carriers_.size()) return r;
+        const Carrier& c = carriers_[carrier];
+        r.wide            = c.wide_now.load(std::memory_order_relaxed);
+        r.nco_offset_hz   = c.nco_now.load(std::memory_order_relaxed);
+        r.handovers       = c.handovers.load(std::memory_order_relaxed);
+        r.drift_handovers = c.drift_handovers.load(std::memory_order_relaxed);
+        r.handbacks       = c.handbacks.load(std::memory_order_relaxed);
+        r.drift_retunes   = c.rx_drift_retunes.load(std::memory_order_relaxed);
+        return r;
+    }
+
     struct StreamPacketCounts { uint64_t sent = 0, received = 0, dropped = 0; };
     /// Observation (tests): packets of stream `id` handed to carrier
     /// `carrier`'s transmitter and taken from its receiver since the last
@@ -367,6 +395,24 @@ public:
     /// called outside tests; normal operation is unchanged.
     void enableSimulatedTicks();
     bool runSimulatedTicks(int n);
+
+    // ---- Level calibration (direct mode) ----
+    /// Sound the calibration tone at carrier `carrier`'s center (0-based) on
+    /// that carrier's transmit route, at AppState::calibration.
+    /// tone_level_dbfs_peak, so the operator can read the station's
+    /// modulation monitor. The tone plays only while the transmitter is
+    /// keyed off and needs the routing layer (channel counts set); a request
+    /// that cannot be met is refused with one notice. Safe to call from any
+    /// thread: it runs on the engine thread, in order with the ticks.
+    void startCalibrationTone(size_t carrier);
+    /// End the tone (a short ramp, then silence).
+    void stopCalibrationTone();
+    /// Direct mode: the injection, in percent, the monitor reads while the
+    /// calibration tone plays. It becomes the reference every carrier with an
+    /// injection is set from (the tone's peak per percent), and it is kept
+    /// across rebuilds of the engine. A value outside (0, 100], or no tone
+    /// sounding, is refused with one notice.
+    void setMonitorInjection(double percent);
 
 public slots:
     /// Called when the user changes configuration in the GUI
@@ -455,6 +501,23 @@ private:
         DCBlocker          rx_dc;                 ///< modem_p_.enable_dc_blocker, real receive route
         bool               key_up_pending  = true;///< the next emitted frame starts a burst
         ComplexBuf         rx_out;                ///< RxChannelizer output of this tick
+        double             nco_offset_hz  = 0.0;  ///< the receive NCO's offset from center_hz (wide-offset handover)
+        uint64_t           nco_settled_at = 0;    ///< channelizer output sample from which that offset is fully applied
+        bool               handover_said  = false;///< the "no handover" fact was said for this build
+        bool               handover_due   = false;///< locked, the oscillator has not been moved yet
+        bool               narrow_due     = false;///< the oscillator moved, the filter narrows once that has settled
+        std::atomic<bool>     wide_now{false};          ///< rx_chan->isWide() as last read (rxHandover())
+        std::atomic<double>   nco_now{0.0};             ///< nco_offset_hz as last set
+        std::atomic<uint64_t> handovers{0};             ///< lock handovers since the rebuild
+        std::atomic<uint64_t> drift_handovers{0};       ///< drift handovers since the rebuild
+        std::atomic<uint64_t> handbacks{0};             ///< returns to the center after a lock loss
+        std::atomic<uint64_t> rx_drift_retunes{0};      ///< receiver stats().drift_retunes as last read
+        // ---- calibration ----
+        double             unit_peak = 0.0;       ///< peak at the device at unit gain (0 = not measured)
+        bool               inj_ready = false;     ///< level_db was set from the injection reference
+        bool               inj_reported = false;  ///< why it is not keyed was said
+        bool               inj_gain_said = false; ///< "TX gain does not apply" was said
+        std::string        inj_why;               ///< why the injection could not be applied
     };
     std::array<Carrier, kMaxCarriers> carriers_;
     Carrier&       c1()       { return carriers_[0]; }
@@ -541,6 +604,55 @@ private:
                (hw_audio_ != nullptr || !ecfg_.rx_passband_source_path.empty());
     }
     bool rx_iq(const Carrier& c) const { return routes_rx_[c.index].kind == RouteKind::IQ; }
+
+    // ---- Level calibration ----
+    CalibrationSettings cal_;                         ///< snapshot (syncConfig)
+    double              injection_pct_[kMaxCarriers] = {0.0, 0.0};
+    std::unique_ptr<PilotDetector>   pilot_;          ///< on the pass-through's capture channel
+    bool                pilot_seen_present_ = false;
+    std::string         pilot_refusal_;               ///< why the detector could not be built
+    InjectionReference  inj_ref_;                     ///< fs per percent; from the pilot or the tone
+    bool                inj_ref_from_tone_ = false;   ///< kept across rebuilds
+    enum class SpecState : uint8_t { Idle, Measuring, Clear, Refused };
+    SpecState           spec_state_ = SpecState::Idle;
+    std::unique_ptr<SpectrumCheck>   spec_check_;
+    std::vector<SpectrumBand>        spec_bands_;     ///< bands of the carriers on the checked channel
+    uint16_t            cal_cap_ch_ = 0;              ///< capture channel the pilot and the check read
+    std::unique_ptr<CalibrationTone> cal_tone_;
+    size_t              cal_tone_carrier_ = 0;
+    double              tone_credit_ = 0.0;
+    std::chrono::steady_clock::time_point tone_last_{};
+    bool                tone_clock_started_ = false;
+    std::vector<float>  cal_plane_, tone_buf_, tone_buf_q_;
+    std::vector<ComplexSample> tone_iq_;
+
+    /** Peak of carrier c at the device at unit level gain (the 99.99th
+     *  percentile of |x| of its own signal, padded frames of random payload,
+     *  through a scratch transmitter and converter of the same
+     *  configuration, with the peak reducer when one runs). 0 and `why`
+     *  when it cannot be measured. Cached in Carrier::unit_peak. */
+    double carrierPeakAtUnitGain(Carrier& c, std::string& why);
+    /** Set c.level_db from inj_ref_ and the carrier's injection; false and
+     *  Carrier::inj_why when it cannot be. */
+    bool   applyInjection(Carrier& c);
+    void   applyInjectionAll();
+    /** True while a carrier with an injection has no level to send at; says
+     *  why once. */
+    bool   injectionBlocked(Carrier& c);
+    /** Gain in dB of a carrier's frames: its injection level alone when it
+     *  has one, else the TX gain plus its level. */
+    float  carrierGainDb(const Carrier& c) const {
+        return (injection_pct_[c.index] > 0.0 && c.inj_ready)
+            ? c.level_db : tx_gain_db_ + c.level_db;
+    }
+    void   setupCalibration();                        ///< pilot detector and spectrum bands (initDSP)
+    void   calibrationCapture(const float* p, size_t frames);   ///< feed pilot and check (captureTick)
+    void   beginSpectrumCheck();                      ///< at the key-on edge
+    void   finishSpectrumCheck();
+    void   publishCalibration();
+    void   toneTick();                                ///< tone with nothing else playing
+    std::unique_ptr<PAPRReducer> makePaprFor(const Carrier& c, CarrierTx& tx) const;
+    TxChannelizerConfig txChannelizerConfigOf(const Carrier& c) const;
 
     /** routing_cfg_ from the snapshot; "" or the sentence that refuses it. */
     std::string buildRoutingConfig();
@@ -629,6 +741,17 @@ private:
      *  a new lock, lock the AGC on lock and release it on loss, refresh the
      *  channel-response trace. */
     void syncRxState(Carrier& c);
+    /** Wide-offset handover for a carrier whose filter plan has an
+     *  acquisition range (called from syncRxState on a state change and each
+     *  call while locked). Moves the receive oscillator by `delta_hz` and
+     *  tells the receiver the sample the change starts at. Returns false and
+     *  says why (once per build) when it cannot be done safely; the filter
+     *  then stays wide. */
+    bool handOverOffset(Carrier& c, double delta_hz);
+    void resetCarrierHandover(Carrier& c);
+    /// The carrier's receive filter plan has a wide passband beyond the
+    /// narrow one (cfo_acquisition_range_hz above 0) and the converter exists.
+    bool hasAcquisitionRange(const Carrier& c) const;
     /** Book one frame report: frame statistics, the frame-error windows, the
      *  sync FSM, EVM, concealment for the audio that was lost. */
     void handleRxFrame(Carrier& c, const CarrierRxFrame& f);
