@@ -167,6 +167,7 @@ add_library(gw_core STATIC
     src/orbgrand.cpp
     src/mmse_estimator.cpp
     src/hw_audio.cpp
+    src/wasapi_duplex.cpp
     src/routing.cpp
     src/papr_reducer.cpp
     src/hierarchical_mod.cpp
@@ -222,13 +223,11 @@ if(GW_ENABLE_AUDIO)
         target_link_libraries(gw_core PUBLIC
             ${COREAUDIO_LIB} ${AUDIOUNIT_LIB} ${COREFOUNDATION_LIB})
     elseif(WIN32)
-        # ole32 (COM) and winmm are the only import libraries WASAPI needs
-        # from us. miniaudio resolves mmdevapi.dll and avrt.dll itself at
-        # runtime through LoadLibrary/GetProcAddress (MA_NO_RUNTIME_LINKING
-        # is deliberately not defined), so adding mmdevapi.lib/avrt.lib here
-        # would be a no-op. If AvSetMmThreadCharacteristics is not resolving,
-        # look at miniaudio's dlopen path, not at this line.
-        target_link_libraries(gw_core PUBLIC ole32 winmm)
+        # The modem's own WASAPI layer (src/wasapi_duplex.cpp) needs ole32 (COM)
+        # and avrt (AvSetMmThreadCharacteristicsW, linked directly there). The
+        # audio library still loads avrt.dll and mmdevapi.dll itself at run
+        # time for the monitor, the microphone, and enumeration; winmm is its.
+        target_link_libraries(gw_core PUBLIC ole32 avrt winmm)
     endif()
 endif()
 

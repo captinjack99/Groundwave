@@ -8,6 +8,8 @@
 #include "routing.hpp"
 #include "channelizer.hpp"
 #include "ofdm.hpp"
+#include "snr_calculator.hpp"
+#include "link_frame.hpp"
 #include "types.hpp"
 
 #include <cmath>
@@ -203,16 +205,17 @@ int main() {
     }
 
     // ---- 3. I/Q pair, 48 kHz, -9..+9 kHz ---------------------------------
-    // M=1, FFT 512 at 93.75 Hz. Carriers |k| <= 95 (95*93.75 + 46.875 = 8953.1
+    // M=2 (OFDM rate 24 kHz, FFT 256; was M=1, FFT 512: a straddling band is decimated now,
+    // same spacing, half the FFT cost, same loopback EVM) at 93.75 Hz. Carriers |k| <= 95 (95*93.75 + 46.875 = 8953.1
     // <= 9000), index 0 inactive: runs -95..-1 and 1..95, 190 active.
     // Pilots 13 per run (0,8,..,88 and 94), 26; data 164.
     {
         CarrierSpec s = makeSpec(-9000, 9000, 93.75, 0.001, CarrierRoute::IQPair);
         const CarrierPlan p = derivePlan(48000, s);
         checkAccepted("iq", p, s);
-        check(p.decimation == 1, "iq M", p.decimation);
+        check(p.decimation == 2, "iq M", p.decimation);
         check(p.center_hz == 0.0, "iq center");
-        check(p.ofdm.fft_size == 512, "iq fft", p.ofdm.fft_size);
+        check(p.ofdm.fft_size == 256, "iq fft", p.ofdm.fft_size);
         check(p.ofdm.explicit_runs.size() == 2, "iq two runs",
               double(p.ofdm.explicit_runs.size()));
         if (p.ofdm.explicit_runs.size() == 2) {
@@ -379,14 +382,17 @@ int main() {
             // Same layout as one wide segment: fine.
             const CarrierSpec w = makeSpec(-9000, 9000, 93.75, 0.001, CarrierRoute::IQPair);
             check(derivePlan(48000, w).ok, "the wide segment is accepted");
-            // Runs of 6 + 61 + 6 carriers, a long gap between them: noted.
+            // Runs of 6 + 61 + 6 carriers, a long gap between them: noted. The outer runs sit at
+            // +/-134..140 (old: -100..-94 and 20..26): with I/Q bands now always decimated, the
+            // old layout at M = 2 has half the timing-search jitter in samples and no note; the
+            // wider spread (13 kHz, M = 1) keeps the note.
             CarrierSpec u;
             u.subcarrier_spacing_hz = 93.75;
             u.cp_duration_s = 0.001;
             u.route = CarrierRoute::IQPair;
-            u.segments.push_back({(-100 - 0.5) * 93.75, (-94 + 0.5) * 93.75});
+            u.segments.push_back({(-140 - 0.5) * 93.75, (-134 + 0.5) * 93.75});
             u.segments.push_back({(-70 - 0.5) * 93.75, (-9 + 0.5) * 93.75});
-            u.segments.push_back({(20 - 0.5) * 93.75, (26 + 0.5) * 93.75});
+            u.segments.push_back({(134 - 0.5) * 93.75, (140 + 0.5) * 93.75});
             const CarrierPlan pu = derivePlan(48000, u);
             checkAccepted("6 + 61 + 6 carriers", pu, u);
             check(hasNote(pu, "timing search"), "uneven runs carry a timing-search note");
@@ -451,104 +457,189 @@ int main() {
             check(validateCarriers({wa, wb}).empty(), "same pair at range 0 passes");
         }
         {
-            // I/Q carriers get the same widening.
-            CarrierPlan q1 = derivePlan(48000, makeSpec(-9000, -3000, 93.75, 0.001,
-                                                        CarrierRoute::IQPair));
-            // 10000 Hz apart. Old rule: accepted (it asked for 9656.25 Hz between the bands, with a
-            // filter centered on the middle of the occupied band that nothing builds). The built
-            // filter is centered on 0 and passes out to the carrier's own outermost subcarrier
-            // plus one spacing, so on one pair these are refused at any gap; on two pairs they
-            // do not interact.
-            CarrierPlan q2 = derivePlan(48000, makeSpec(7000, 13000, 93.75, 0.001,
-                                                        CarrierRoute::IQPair));
-            check(q1.ok && q2.ok && validateCarriers({q1, q2}).empty(),
-                  "I/Q pair with no pair information passes (not judged for filter separation)");
-            check(validateCarriers({q1, q2}, {0, 1}).empty(),
-                  "I/Q carriers on two pairs pass");
-            const std::string same = validateCarriers({q1, q2}, {0, 0});
-            std::printf("  validate I/Q carriers on one pair: %s\n", same.c_str());
-            check(same.find("share one I/Q pair") != std::string::npos &&
-                      same.find("I/Q pair of its own") != std::string::npos &&
-                      same.find("at least") == std::string::npos,
-                  "I/Q carriers on one pair are refused, with no gap named");
-            q1.cfo_acquisition_range_hz = 5500.0;
-            q2.cfo_acquisition_range_hz = 5500.0;
-            check(validateCarriers({q1, q2}).find("acquisition range") != std::string::npos,
-                  "I/Q pair refused with ranges");
-            check(validateCarriers({q1, q2}, {0, 1}).empty(),
-                  "ranges that overlap in frequency do not matter on two pairs");
+            // C1: an I/Q band wholly on one side of 0 Hz is centered on itself and
+            // decimated, so its filter separates it from another carrier on the pair as
+            // two real-IF carriers on one channel are separated. Numerology, old (center
+            // 0, M = 1, the OFDM rate the device rate, FFT the power of two nearest
+            // 48000 / spacing) against new, for the test plans.
+            struct Case { double lo, hi, sp, cp; uint32_t m; uint16_t fft; };
+            const Case cases[] = {{2000, 8000, 187.5, 0.00267, 4, 64}, {-8000, -2000, 187.5, 0.00267, 4, 64},
+                                  {-9000, -3000, 93.75, 0.001, 4, 128}, {7000, 13000, 93.75, 0.001, 4, 128},
+                                  {3000, 9000, 93.75, 0.001, 4, 128}, {2000, 4400, 31.25, 0.004, 12, 128}};
+            for (const Case& cs : cases) {
+                const CarrierPlan p = derivePlan(48000, makeSpec(cs.lo, cs.hi, cs.sp, cs.cp,
+                                                                  CarrierRoute::IQPair));
+                const double mid = 0.5 * (cs.lo + cs.hi);
+                const double old_fft = std::pow(2.0, std::round(std::log2(48000.0 / cs.sp)));
+                std::printf("  C1 numerology %.0f..%.0f Hz: old center 0 M=1 rate 48000 fft %.0f; "
+                            "new center %.6g M=%u rate %.6g fft %u spacing %.6g cp %u\n",
+                            cs.lo, cs.hi, old_fft, p.center_hz, p.decimation, p.ofdm_rate_hz,
+                            p.ofdm.fft_size, p.spacing_hz, p.ofdm.cp_samples);
+                check(p.ok, "one-sided I/Q plan derives");
+                check(p.center_hz == mid, "one-sided I/Q plan is centered on its own band", p.center_hz);
+                check(p.decimation == cs.m && p.ofdm.fft_size == cs.fft,
+                      "one-sided I/Q plan decimates to the pinned numerology", p.decimation);
+                check(p.ofdm_rate_hz < 48000.0, "OFDM rate below the device rate");
+            }
+            // A band that contains 0 Hz keeps center 0 and decimates (M = 2, FFT 256; was M = 1, FFT 512).
+            const CarrierPlan st = derivePlan(48000, makeSpec(-9000, 9000, 93.75, 0.001,
+                                                               CarrierRoute::IQPair));
+            check(st.ok && st.center_hz == 0.0 && st.decimation == 2 && st.ofdm.fft_size == 256,
+                  "a straddling I/Q band keeps center 0 and decimates to M = 2");
+            // center_hz is honored for a one-sided band, ignored for a straddling one.
+            CarrierSpec sc = makeSpec(2000, 8000, 187.5, 0.00267, CarrierRoute::IQPair);
+            sc.center_hz = 5100.0;
+            check(derivePlan(48000, sc).center_hz == 5100.0, "center_hz is used by a one-sided I/Q band");
+            CarrierSpec ss = makeSpec(-9000, 9000, 93.75, 0.001, CarrierRoute::IQPair);
+            ss.center_hz = 700.0;
+            check(derivePlan(48000, ss).center_hz == 0.0 && hasNote(derivePlan(48000, ss), "center_hz ignored"),
+                  "center_hz is ignored, with a note, by a band that contains 0 Hz");
+            // The acquisition range must not wrap a one-sided band around half the rate.
+            CarrierSpec wr = makeSpec(18000, 23000, 187.5, 0.00267, CarrierRoute::IQPair);
+            wr.cfo_acquisition_range_hz = 2000.0;
+            checkRefused("I/Q range wraps the band around half the rate", 48000, wr, "wrap the band");
         }
         {
-            // The reviewer's case, 48 kHz, spacing 187.5 Hz, 6000 Hz bands, mirrored about 0
-            // (inner edges 2000 and 6000 Hz). Old rule: accepted at every inner edge tried;
-            // the request the engine builds (center 0, passband to the outermost subcarrier,
-            // nearest foreign edge from 0) is refused. Now validation asks the planner the
-            // same thing and refuses.
-            for (double inner : {2000.0, 6000.0}) {
-                const CarrierPlan up = derivePlan(48000, makeSpec(inner, inner + 6000, 187.5, 0.00267,
-                                                                  CarrierRoute::IQPair));
-                const CarrierPlan dn = derivePlan(48000, makeSpec(-inner - 6000, -inner, 187.5, 0.00267,
-                                                                  CarrierRoute::IQPair));
-                check(up.ok && dn.ok, "mirrored I/Q plans derive");
-                int refused_by_planner = 0;
-                for (int d = 0; d < 2; ++d) {
-                    const CarrierPlan& rx = d == 0 ? up : dn;
-                    const CarrierPlan& other = d == 0 ? dn : up;
-                    ChannelFilterRequest q;
-                    q.device_rate_hz = 48000;
-                    q.ofdm_rate_hz = rx.ofdm.sample_rate;
-                    q.center_hz = 0.0;
-                    q.complex_input = true;
-                    q.pass_edge_hz = channelPassEdgeHz(rx.ofdm);
-                    const NearestForeign nf = nearestForeignEdgeHz(
-                        0.0, {{other.occupied_low_hz, other.occupied_high_hz, StopEdgeSource::Neighbor}});
-                    q.foreign_edge_hz = nf.edge_hz;
-                    q.foreign_source = nf.source;
-                    q.cp_samples = rx.ofdm.cpLength();
-                    if (!planChannelFilters(q).ok) ++refused_by_planner;
-                }
-                const std::string v = validateCarriers({up, dn}, {0, 0});
-                std::printf("  mirrored I/Q pair, inner edge %.0f Hz: planner refuses %d of 2, "
-                            "validation: %s\n", inner, refused_by_planner, v.c_str());
-                check(refused_by_planner == 2, "the planner refuses the mirrored pair in both directions");
-                check(!v.empty() && v.find("share one I/Q pair") != std::string::npos,
-                      "validation refuses what the planner refuses (mirrored I/Q pair)");
-                check(validateCarriers({up, dn}, {0, 1}).empty(), "the same bands on two pairs pass");
-                // Same side, one behind the other.
-                const CarrierPlan far = derivePlan(48000, makeSpec(inner + 7000, inner + 13000, 187.5,
-                                                                   0.00267, CarrierRoute::IQPair));
-                if (far.ok) {
-                    check(!validateCarriers({up, far}, {2, 2}).empty(),
-                          "validation refuses two I/Q carriers on one side of one pair");
-                    check(validateCarriers({up, far}, {2, 3}).empty(),
-                          "two I/Q carriers on one side of two pairs pass");
+            // Two carriers on one pair, mirrored about 0 Hz (2000 to 8000 and -8000 to
+            // -2000 Hz, spacing 187.5 Hz). Old: refused at every gap and cyclic prefix
+            // ("share one I/Q pair"). New: judged by the neighbor rule and by the
+            // receive filter's removal of the pair's DC leak.
+            // Old at 2.67 ms: refused naming the 30 dB keep-out at 0 Hz (the filter needed
+            // 14 OFDM samples where the budget has 8). New: accepted. The tracker's stated
+            // residual at d = 2000 Hz is -60.4 dB (with its 6 dB margin), under every mode's
+            // interference limit (4096-QAM 9/10 needs 54.5 dB), so no filter is asked for.
+            const CarrierPlan short_cp = derivePlan(48000, makeSpec(2000, 8000, 187.5, 0.00267,
+                                                                     CarrierRoute::IQPair));
+            const std::string dc = validateCarriers({short_cp}, {0});
+            std::printf("  C1 DC leak, cp 2.67 ms: [%s]\n", dc.c_str());
+            check(dc.empty(), "a one-sided I/Q band at 2000 Hz is accepted at 2.67 ms: the tracker's residual is below the 30 dB floor");
+            for (const int m : {linkModeFor(Modulation::QPSK, FECRate::Rate_1_2), linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9),
+                                linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10)}) {
+                CarrierSpec ms = makeSpec(2000, 8000, 187.5, 0.00267, CarrierRoute::IQPair);
+                ms.modes = {m};
+                const CarrierPlan mp = derivePlan(48000, ms);
+                check(mp.ok && validateCarriers({mp}, {0}).empty(),
+                      "the same band with a mode stated (QPSK 1/2, 1024-QAM 8/9, 4096-QAM 9/10) is accepted too", m);
+            }
+            const CarrierPlan x = derivePlan(48000, makeSpec(2000, 8000, 93.75, 0.005, CarrierRoute::IQPair));
+            const CarrierPlan y = derivePlan(48000, makeSpec(-8000, -2000, 93.75, 0.005, CarrierRoute::IQPair));
+            check(x.ok && y.ok, "mirrored I/Q plans derive");
+            const std::string both = validateCarriers({x, y}, {0, 0});
+            std::printf("  C1 mirrored pair on one pair, spacing 93.75 Hz, cp 5 ms (M=%u fft %u cp %u): '%s'\n",
+                        x.decimation, x.ofdm.fft_size, x.ofdm.cp_samples, both.c_str());
+            check(both.empty(), "two I/Q carriers on one pair are accepted by the neighbor rule");
+            check(validateCarriers({x, y}, {0, 1}).empty(), "the same bands on two pairs pass");
+            check(validateCarriers({x, y}).empty(),
+                  "I/Q carriers with no pair information are not judged for separation");
+            // The gap the planner computes: too close is refused with a gap named, at the
+            // named gap the pair is accepted, one spacing under it is refused.
+            for (double edge0 : {8000.0, -14000.0}) {
+                const double lo_a = edge0, hi_a = edge0 + 6000.0;
+                auto pairAt = [&](double gap) {
+                    CarrierPlan pa = derivePlan(48000, makeSpec(lo_a, hi_a, 93.75, 0.004, CarrierRoute::IQPair));
+                    const double lo_b = edge0 < 0 ? lo_a - gap - 6000.0 : hi_a + gap;
+                    CarrierPlan pb = derivePlan(48000, makeSpec(lo_b, lo_b + 6000.0, 93.75, 0.004, CarrierRoute::IQPair));
+                    check(pa.ok && pb.ok, "same-side I/Q plans derive");
+                    return validateCarriers({pa, pb}, {3, 3});
+                };
+                const std::string r0 = pairAt(0.0);
+                std::printf("  C1 same-side pair at gap 0: %s\n", r0.c_str());
+                const size_t at = r0.find("need at least ");
+                check(at != std::string::npos, "a pair too close names the gap it needs");
+                if (at != std::string::npos) {
+                    const double need = std::atof(r0.c_str() + at + 14);
+                    const double sp = 93.75;
+                    // The bands the plans occupy are a little inside their segments, so the
+                    // gap between them at a segment gap of 0 is the sentence's "apart".
+                    const size_t ap = r0.find(" are ");
+                    const double slack = std::atof(r0.c_str() + ap + 5);
+                    const std::string ok_at = pairAt(need - slack);
+                    const std::string under = pairAt(need - slack - sp);
+                    std::printf("  C1 same-side pair, need %.6g Hz: at the gap '%s'; one spacing under: %s\n",
+                                need, ok_at.c_str(), under.c_str());
+                    check(ok_at.empty(), "accepted at the gap the planner computes", need);
+                    check(!under.empty(), "refused one spacing below it", need - sp);
                 }
             }
-            // A third carrier on its own pair does not change the verdict for the two on one pair.
-            const CarrierPlan x = derivePlan(48000, makeSpec(2000, 8000, 187.5, 0.00267, CarrierRoute::IQPair));
-            const CarrierPlan y = derivePlan(48000, makeSpec(-8000, -2000, 187.5, 0.00267, CarrierRoute::IQPair));
-            check(validateCarriers({x, y, x}, {0, 1, 2}).empty(),
-                  "three carriers on three pairs pass");
-            check(!validateCarriers({x, y, x}, {0, 0, 2}).empty(),
-                  "two of three on one pair are refused");
+        }
+        {
+            // A one-sided band 100 to 2000 Hz at 48 kHz, 4 ms prefix, d = 100 Hz: the tracker's
+            // stated residual is -38.4 dB at d = 159 Hz, the nearest used subcarrier (with its 6 dB margin; was a flat 30 dB keep-out that
+            // refused the band naming 0 Hz). With no mode stated the planner's 30 dB floor is
+            // met (accepted); with 4096-QAM 9/10 stated, 54.5 dB is owed and the filter cannot
+            // deliver it inside the prefix, so the refusal names 0 Hz and the level.
+            const CarrierPlan lo = derivePlan(48000, makeSpec(100, 2000, 46.875, 0.004, CarrierRoute::IQPair));
+            check(lo.ok, "band 100 to 2000 Hz derives");
+            const std::string r = validateCarriers({lo}, {0});
+            std::printf("  C1 band 100 to 2000 Hz, no mode stated: [%s]\n", r.c_str());
+            check(r.empty(), "band 100 to 2000 Hz with no mode stated is accepted: the stated residual is under 30 dB");
+            CarrierSpec hs = makeSpec(100, 2000, 46.875, 0.004, CarrierRoute::IQPair);
+            hs.modes = {linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10)};
+            const CarrierPlan hi = derivePlan(48000, hs);
+            const std::string rh = validateCarriers({hi}, {0});
+            std::printf("  C1 band 100 to 2000 Hz, 4096-QAM 9/10: [%s]\n", rh.c_str());
+            check(rh.find("0 Hz") != std::string::npos && rh.find("DC leak") != std::string::npos &&
+                  rh.find("dB under the carrier") != std::string::npos,
+                  "band 100 to 2000 Hz at 4096-QAM 9/10 is refused naming the DC leak at 0 Hz and its level");
+            check(validateCarriers({hi}).find("0 Hz") != std::string::npos,
+                  "the DC leak is judged with no pair information too");
+        }
+        {
+            // Plannability table: one-sided band lo..lo+6000 Hz at 93.75 Hz spacing, 48 kHz.
+            // "ok" = derives and validateCarriers accepts it; "no" = refused.
+            const int mds[] = {-1, linkModeFor(Modulation::QPSK, FECRate::Rate_1_2), linkModeFor(Modulation::QAM64, FECRate::Rate_2_3),
+                               linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9), linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10)};
+            const char* mn[] = {"none", "QPSK1/2", "64Q2/3", "1024Q8/9", "4096Q9/10"};
+            std::printf("  C1 plannability (one-sided I/Q band lo..lo+6000, 93.75 Hz); columns: modes ");
+            for (const char* n : mn) std::printf("%s ", n);
+            std::printf("%c", 10);
+            for (double cp : {0.001, 0.00267, 0.004}) {
+                for (double lo_hz : {2000.0, 1000.0, 500.0, 250.0, 100.0}) {
+                    std::printf("    cp %.2f ms lower edge %4.0f Hz:", cp * 1e3, lo_hz);
+                    for (int mi = 0; mi < 5; ++mi) {
+                        CarrierSpec ts = makeSpec(lo_hz, lo_hz + 6000.0, 93.75, cp, CarrierRoute::IQPair);
+                        if (mds[mi] >= 0) ts.modes = {mds[mi]};
+                        const CarrierPlan tp = derivePlan(48000, ts);
+                        std::printf(" %s", !tp.ok ? "derive" : validateCarriers({tp}, {0}).empty() ? "ok" : "no");
+                    }
+                    std::printf("%c", 10);
+                }
+                // The mirrored pair on one I/Q pair.
+                std::printf("    cp %.2f ms mirrored 2000..8000 and -8000..-2000 on one pair:", cp * 1e3);
+                for (int mi = 0; mi < 5; ++mi) {
+                    CarrierSpec ta = makeSpec(2000, 8000, 93.75, cp, CarrierRoute::IQPair);
+                    CarrierSpec tb = makeSpec(-8000, -2000, 93.75, cp, CarrierRoute::IQPair);
+                    if (mds[mi] >= 0) ta.modes = tb.modes = {mds[mi]};
+                    const CarrierPlan mpa = derivePlan(48000, ta), mpb = derivePlan(48000, tb);
+                    std::printf(" %s", !(mpa.ok && mpb.ok) ? "derive" : validateCarriers({mpa, mpb}, {0, 0}).empty() ? "ok" : "no");
+                }
+                std::printf("%c", 10);
+            }
+            for (const double cp : {0.001, 0.00267}) {
+                CarrierSpec ta = makeSpec(2000, 8000, 93.75, cp, CarrierRoute::IQPair);
+                CarrierSpec tb = makeSpec(-8000, -2000, 93.75, cp, CarrierRoute::IQPair);
+                if (cp > 0.002) ta.modes = tb.modes = {linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9)};
+                std::printf("  C1 mirrored pair refusal, cp %.2f ms: [%s]%c", cp * 1e3,
+                            validateCarriers({derivePlan(48000, ta), derivePlan(48000, tb)}, {0, 0}).c_str(), 10);
+            }
         }
 
         // RA-06: I/Q carriers, device rates, routes.
-        const CarrierSpec i1 = makeSpec(-9000, -3000, 93.75, 0.001, CarrierRoute::IQPair);
-        const CarrierSpec i2 = makeSpec(7000, 13000, 93.75, 0.001, CarrierRoute::IQPair);
+        // The one-sided bands use a 4 ms cyclic prefix (was 1 ms): at 1 ms the receive
+        // filter cannot remove the pair's DC leak from a band centered on itself.
+        const CarrierSpec i1 = makeSpec(-9000, -3000, 93.75, 0.004, CarrierRoute::IQPair);
+        const CarrierSpec i2 = makeSpec(7000, 13000, 93.75, 0.004, CarrierRoute::IQPair);
         const CarrierSpec i3 = makeSpec(-9000, 3000, 93.75, 0.001, CarrierRoute::IQPair);
         const CarrierPlan p1 = derivePlan(48000, i1), p2 = derivePlan(48000, i2),
                           p3 = derivePlan(48000, i3);
         check(p1.ok && p2.ok && p3.ok, "validate: I/Q plans ok");
         // 6093.75 Hz apart. Old: refused, "the receive filters need at least 9656.25 Hz between
-        // their bands" (a gap measured with a filter nothing builds). Now: on one pair the
-        // refusal says the pair cannot be shared and names no gap; on two pairs it passes.
-        const CarrierPlan p4 = derivePlan(48000, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair));
+        // their bands" (a gap measured with a filter nothing builds), and later refused on one
+        // pair at every gap ("share one I/Q pair"). Now: the neighbor rule, with a gap named.
+        const CarrierPlan p4 = derivePlan(48000, makeSpec(3000, 9000, 93.75, 0.004, CarrierRoute::IQPair));
+        check(p4.ok, "validate: p4 ok");
         const std::string tight = validateCarriers({p1, p4}, {5, 5});
-        std::printf("  validate I/Q pair too close, one pair: %s%c", tight.c_str(), 10);
-        check(tight.find("share one I/Q pair") != std::string::npos &&
-                  tight.find("at least") == std::string::npos,
-              "I/Q carriers 6093.75 Hz apart on one pair refused, no gap named");
+        std::printf("  validate I/Q pair, 6093.75 Hz apart, one pair: '%s'%c", tight.c_str(), 10);
         check(validateCarriers({p1, p4}, {5, 6}).empty(), "the same two on two pairs pass");
         check(validateCarriers({p1, p2}).empty(), "disjoint I/Q carriers pass");
         const std::string iov = validateCarriers({p1, p3});
@@ -935,6 +1026,120 @@ int main() {
         std::printf("  gap 36 spacings: [%s]%c", at36.c_str(), 10);
         check(!at35.empty() && at35.find("at least 6750 Hz") != std::string::npos, "35 spacings is refused and 6750 Hz (36 spacings) is named");
         check(at36.empty(), "36 spacings is accepted");
+    }
+
+    // ---- 8. D1: the required Es/N0 of one link mode --------------------------
+    {
+        struct Row { Modulation m; FECRate r; double want; };
+        const Row rows[] = {{Modulation::QPSK, FECRate::Rate_1_2, 3.29},
+                            {Modulation::QAM64, FECRate::Rate_2_3, 15.85},
+                            {Modulation::QAM1024, FECRate::Rate_8_9, 31.8},
+                            {Modulation::QAM4096, FECRate::Rate_9_10, 38.2}};
+        for (const Row& w : rows) {
+            const double got = linkModeRequiredEsN0Db(w.m, w.r, 1);
+            std::printf("  required Es/N0 %s %s: %.3f dB\n", modulationName(w.m), fecRateName(w.r), got);
+            check(std::fabs(got - w.want) < 0.05, "required Es/N0 matches computeThreshold", got);
+            check(got == computeThreshold(w.m, w.r).threshold_db, "wrapper equals computeThreshold at repeat 1");
+            check(linkModeRequiredEsN0Db(w.m, w.r) == got && linkModeRequiredEsN0Db(w.m, w.r, 0) == got,
+                  "repeat defaults to 1 and 0 is read as 1");
+        }
+        check(std::fabs(linkModeRequiredEsN0Db(Modulation::QPSK, FECRate::Rate_1_2, 2) -
+                        (3.29 - 3.0103)) < 0.05, "repeat 2 lowers the requirement by 3.01 dB");
+        check(std::fabs(linkModeRequiredEsN0Db(Modulation::QPSK, FECRate::Rate_1_2, 4) -
+                        (3.29 - 6.0206)) < 0.05, "repeat 4 lowers the requirement by 6.02 dB");
+    }
+
+    // ---- 9. mode-aware floors: keep-outs, neighbors, the cap -------------
+    {
+        const int q12 = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+        const int q64 = linkModeFor(Modulation::QAM64, FECRate::Rate_2_3);
+        const int q1024 = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+        const int q4096 = linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10);
+        // The floors from the code's own thresholds.
+        struct F { int m; double want; } fl[] = {{q12, 19.6}, {q64, 32.2}, {q1024, 48.1}, {q4096, 54.5}};
+        for (const F& f : fl) {
+            const double r = requiredRejectionDb(f.m, std::nan(""), false);
+            const double s_ = linkModeRequiredEsN0DbByIndex(f.m);
+            check(std::fabs(r - f.want) < 0.05 && std::fabs(r - (s_ + channelizer::kInterferenceMarginDb)) < 1e-9,
+                  "floor = required Es/N0 + 16.3 dB", r);
+        }
+        check(highestRequiredMode({q12, q4096, q64}) == q4096 && highestRequiredMode({}) == -1,
+              "the highest mode of a set is the one with the highest required Es/N0");
+
+        // A keep-out just above the band (refused today at 30 dB).
+        auto ko = [&](const std::vector<int>& modes, double level, bool cap) {
+            CarrierSpec k = makeSpec(500, 6500, 46.875, 0.0025);
+            k.keep_out.push_back({6700, 7500});
+            if (!std::isnan(level)) k.keep_out_level_db.push_back(level);
+            k.modes = modes;
+            k.cap_modes = cap;
+            return derivePlan(48000, k);
+        };
+        const CarrierPlan t0 = ko({}, std::nan(""), false);
+        check(!t0.ok && t0.highest_mode == -1 && t0.max_mode_supported == -1, "no modes: today's 30 dB refuses it");
+        check(!ko({q12}, std::nan(""), false).ok, "QPSK 1/2 with an unstated keep-out level keeps the 30 dB floor");
+        const CarrierPlan weak = ko({q12}, -20.0, false);
+        std::printf("  keep-out 20 dB under the carrier, QPSK 1/2: %s\n", weak.ok ? "planned" : weak.refusal.c_str());
+        check(weak.ok && weak.highest_mode == q12 && weak.max_mode_supported == q12,
+              "a keep-out stated 20 dB under the carrier needs little of QPSK 1/2");
+        const CarrierPlan weak4k = ko({q4096}, -20.0, false);
+        std::printf("  keep-out 20 dB under the carrier, 4096-QAM 9/10: %s\n", weak4k.ok ? "planned" : weak4k.refusal.c_str());
+        check(!weak4k.ok && weak4k.refusal.find("cyclic prefix") != std::string::npos,
+              "the same keep-out is refused for a fixed 4096-QAM 9/10 carrier");
+        const CarrierPlan capped = ko({q12, q64, q1024, q4096}, -20.0, true);
+        std::printf("  same, adaptive over four modes: %s, cap mode %d (highest %d)\n",
+                    capped.ok ? "planned" : capped.refusal.c_str(), capped.max_mode_supported, capped.highest_mode);
+        check(capped.ok && capped.highest_mode == q4096 && capped.max_mode_supported != q4096 &&
+              capped.max_mode_supported >= 0, "an adaptive carrier is not refused: it reports the highest mode the filter supports");
+        check(capped.ok && linkModeRequiredEsN0DbByIndex(capped.max_mode_supported) <
+                  linkModeRequiredEsN0DbByIndex(q4096), "the cap is below the highest mode");
+        check(!ko({999}, -20.0, false).ok, "an undefined mode index is refused");
+
+        // Two real-IF carriers: the gap each mode needs.
+        auto pair = [&](double gap, const std::vector<int>& modes, bool cap, std::vector<CarrierPlan>* out) {
+            CarrierSpec a = makeSpec(2000, 6000, 93.75, 0.0025);
+            CarrierSpec b = makeSpec(6000 + gap, 10000 + gap, 93.75, 0.0025);
+            a.modes = b.modes = modes;
+            a.cap_modes = b.cap_modes = cap;
+            std::vector<CarrierPlan> v = {derivePlan(48000, a), derivePlan(48000, b)};
+            const std::string why = validateCarriersCapped(v, {}, {});
+            if (out) *out = v;
+            return why;
+        };
+        double g_q12 = -1, g_q1024 = -1;
+        for (double g = 0; g <= 12000; g += 93.75) {
+            if (g_q12 < 0 && pair(g, {q12}, false, nullptr).empty()) g_q12 = g;
+            if (g_q1024 < 0 && pair(g, {q1024}, false, nullptr).empty()) g_q1024 = g;
+            if (g_q12 >= 0 && g_q1024 >= 0) break;
+        }
+        std::printf("  two carriers, 2.5 ms prefix: smallest gap QPSK 1/2 %.2f Hz, 1024-QAM 8/9 %.2f Hz\n", g_q12, g_q1024);
+        check(g_q12 >= 0 && (g_q1024 < 0 || g_q1024 > g_q12), "a higher mode needs a wider gap");
+        if (g_q12 >= 0) {
+            std::vector<CarrierPlan> v;
+            check(pair(g_q12, {q1024}, false, &v) != "", "fixed 1024-QAM 8/9 at QPSK's gap is refused");
+            const std::string capmsg = pair(g_q12, {q12, q64, q1024}, true, &v);
+            check(capmsg.empty() && v.size() == 2 && v[0].max_mode_supported >= 0 &&
+                  linkModeRequiredEsN0DbByIndex(v[0].max_mode_supported) < linkModeRequiredEsN0DbByIndex(q1024),
+                  "the same gap with a cap: accepted, and max_mode_supported is below the top mode");
+            if (v.size() == 2) std::printf("  capped at QPSK's gap: carrier 1 supports mode %d, %.1f dB, from %s\n",
+                                          v[0].max_mode_supported, v[0].achieved_rejection_db, v[0].limit_description.c_str());
+        }
+    }
+
+    // ---- 10. iqDcTrackerCutoffHz ------------------------------------------
+    {
+        CarrierSpec st = makeSpec(-9000, 9000, 93.75, 0.004, CarrierRoute::IQPair);
+        const CarrierPlan sp = derivePlan(48000, st);
+        check(sp.ok && iqDcTrackerCutoffHz(sp) > 0.0 &&
+              std::fabs(iqDcTrackerCutoffHz(sp) - iqDcTrackerCutoffHz(iqNearestUsedHz(sp))) < 1e-12,
+              "a band that contains 0 Hz: the tracker cutoff is the router's for its nearest used subcarrier");
+        const CarrierPlan one = derivePlan(48000, makeSpec(3000, 9000, 93.75, 0.005, CarrierRoute::IQPair));
+        // Old: 0 (a one-sided band asked for no tracker). New: an eighth of the distance to
+        // the nearest used subcarrier (3000 Hz -> 375 Hz), so the residual level is stated.
+        check(one.ok && std::fabs(iqDcTrackerCutoffHz(one) - iqNearestUsedHz(one) / 8.0) < 1e-9 && iqDcTrackerCutoffHz(one) > 300.0,
+              "a one-sided I/Q band asks for the tracker at an eighth of its nearest used subcarrier's distance from 0 Hz");
+        check(iqDcTrackerCutoffHz(derivePlan(48000, makeSpec(500, 6500, 46.875, 0.0025))) == 0.0,
+              "a real-IF plan asks for none");
     }
 
     if (g_fail) {

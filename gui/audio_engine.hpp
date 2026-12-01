@@ -432,6 +432,11 @@ public:
     /// rebuild, and Opus frames the muxer discarded for the stream
     /// (MultiStreamCoordinator::droppedPackets; carrier-independent).
     StreamPacketCounts streamPacketCounts(size_t carrier, size_t id) const;
+    /** Long symbols in the preamble carrier `carrier` was built with (2 to 16;
+     *  0 while it has no link). Set from the carrier's most robust mode. */
+    uint8_t carrierPreambleLongSyms(size_t carrier) const {
+        return carrier < 2 ? preamble_syms_[carrier].load(std::memory_order_relaxed) : 0;
+    }
     /// Observation (tests): the largest CarrierTx::queuedBytes() left after a
     /// frame of carrier `carrier` since the last rebuild.
     size_t txQueuePeakBytes(size_t carrier) const;
@@ -653,8 +658,35 @@ private:
 
     /** Check the two carriers and the stream split; "" = may start. */
     std::string carriersStartProblem();
-    /** validateCarriers() input for one carrier from the engine's snapshot. */
+    /** validateCarriers() input for one carrier from the engine's snapshot,
+     *  with the modes the carrier can run (modeSetOf) in it. */
     CarrierPlan enginePlanOf(const Carrier& c) const;
+    /** The link modes carrier `c` can run and whether a rejection the filter
+     *  cannot give caps them (adaptive modulation: true; VCM and a fixed mode:
+     *  false, they are refused instead). Empty when the pair is no mode. */
+    void modeSetOf(const Carrier& c, std::vector<int>& modes, bool& cap) const;
+    /** Every table mode (of the (modulation, code rate) pairs) whose frame fits
+     *  carrier c's OFDM parameters, with no cap applied. */
+    std::vector<int> amcFeasibleModes(const Carrier& c) const;
+    /** The adaptive-modulation ladder's modes for carrier c: amcFeasibleModes()
+     *  cut at the highest mode the receive filter supports there
+     *  (CarrierPlan::max_mode_supported). */
+    std::vector<int> amcCandidateModes(const Carrier& c) const;
+    /** The most robust mode carrier c can transmit, which sets the preamble's
+     *  long-symbol count: its own mode, the lowest VCM slot, or the lowest rung
+     *  of the capped ladder. -1 when it has no mode. */
+    int carrierFloorMode(const Carrier& c) const;
+    /** The plans of the enabled carriers judged together (validateCarriersCapped),
+     *  by carrier index (ok = false for a carrier that is off); "" or the
+     *  planner's sentence. */
+    std::string judgePlans(std::vector<CarrierPlan>& by_index) const;
+    /** The plan from the last judgePlans() at start, or enginePlanOf(c). */
+    CarrierPlan judgedPlanOf(const Carrier& c) const;
+    std::vector<CarrierPlan> judged_plans_;
+    std::atomic<uint8_t> preamble_syms_[2] = {0, 0};   ///< per carrier, for carrierPreambleLongSyms()
+    /** The sentence that says an adaptive carrier's ladder was cut; "" when not. */
+    std::string capNoticeOf(const Carrier& c, const CarrierPlan& p) const;
+    mutable std::map<std::string, std::vector<int>> amc_feasible_cache_;
     /** The filter request for carrier c: its pass edge, acquisition range,
      *  keep-outs and the other running carrier as foreign bands, its CP, and
      *  carrier 1's forced lengths (modem_p_.lpf_taps / tx_lpf_taps). */
@@ -743,8 +775,13 @@ private:
      *  runs only without the carriers. Pure: used by deviceKeyNow and the build. */
     static RoutingConfig plannedRouting(const RoutingSettings& rs, const ChannelRoute tx[kMaxCarriers],
                                         const ChannelRoute rx[kMaxCarriers], const bool enabled[kMaxCarriers],
-                                        uint32_t rate, bool dc_blocker, float dc_cutoff_hz,
+                                        uint32_t rate, const std::vector<double>& iq_dc_cutoffs,
                                         std::string& refusal, std::string& carriers_off);
+    /** The DC tracker cutoff (Hz) a carrier asks of the router (the plan's
+     *  iqDcTrackerCutoffHz; a carrier with no plan on an I/Q route reads it from
+     *  its own subcarrier allocation); 0 for a real route or a band away from 0 Hz. */
+    static double iqDcCutoffOf(uint32_t rate, const std::optional<CarrierSpec>& plan,
+                               const OFDMParams& ofdm, bool rx_is_iq);
     /** A carrier route that does not match its band plan (a real-IF plan on an
      *  I/Q route, or the reverse); "" when none. Reads the carriers with a link. */
     std::string routingCarrierProblem() const;
@@ -800,7 +837,7 @@ private:
     int                 hw_open_tries_ = 0;
     bool                rate_was_automatic_ = false;  ///< the last full build resolved the rate automatically
     DeviceRateChoice    probeAutomaticRate(bool* no_device_layer = nullptr, uint32_t below = 0) const;   ///< the choice alone: no notice, no state; `below` > 0 takes only rates under it
-    std::string         dc_notice_said_;      ///< the I/Q DC blocker notice last said (said again only when it changes)
+    std::string         cap_notice_said_;     ///< the ladder-cap notice last said (said again only when it changes)
     uint32_t            rate_below_ = 0;      ///< the automatic rate that failed to open: the next resolve takes a lower one (0 = none failed)
     uint32_t            predicted_playback_ = 0, predicted_capture_ = 0;   ///< the automatic choice's announced resampling, for the read-back
     uint32_t            reroute_seen_ = 0;    ///< hw_audio_->rerouteCount() when the device was opened
@@ -897,7 +934,7 @@ private:
      *  transmits nor decodes with it. Nothing is substituted. */
     void buildCarrierLink(Carrier& c);
     /// Restricts amc_ to the modes carrier `c`'s link can run, ranked by net rate.
-    void configureAmcModes(const Carrier& c);
+    void configureAmcModes(const Carrier& c);   // uses amcCandidateModes(c)
     int  highestModulationBits(const Carrier& c) const;   ///< bits per symbol of the densest constellation the carrier can use
     /// An AMC step with two carriers running: queues a rebuild of carrier 1's
     /// link alone (carrier 2, the converters and the streams keep running).
@@ -908,6 +945,19 @@ private:
     /** Open the hardware duplex device, falling back to the default devices
      *  and then to loopback, each step reported to the user. */
     void startHardwareAudio();
+    /** Tell the user how the open radio directions run when any runs shared
+     *  (HWAudioDevice::streamNotice()), once per distinct text. */
+    void notifyStreamNotice();
+    /** True when `info` (a device of the radio's enumeration) is the endpoint
+     *  the open radio path holds in exclusive mode in that direction. */
+    bool radioHoldsExclusive(bool playback, const AudioDeviceInfo* info) const;
+    bool monitorConflictsWithRadio(const std::string& monitor_name) const;
+    bool micConflictsWithRadio(const std::string& name, int index) const;
+    /** After the radio opened: close the monitor and the microphones whose
+     *  endpoint it holds exclusively, and say so. */
+    void releaseAuxDevicesOfRadio();
+    /** Fill the selection's channel counts from the routing settings. */
+    void applyRoutingChannelCounts(HWAudioConfig& sel) const;
     /** Size the Opus encoders to the frame capacity and duration of every
      *  mode the transmitter will use (the VCM slots, or the one mode). */
     void allocateAudio(Carrier& c);
@@ -1170,6 +1220,13 @@ private:
     /// The automatic rate's resampling notice last given; the same sentence is
     /// not repeated by a rebuild, and a different one is (startup() clears it).
     std::string resample_notice_given_;
+    /// Same, for the shared-mode notice of the automatic choice and for the
+    /// stream notice read back from the open radio device (startup() clears both).
+    std::string shared_notice_given_;
+    std::string stream_notice_given_;
+    /// The whole automatic choice resolveDeviceRate() last made: the stream
+    /// policy the radio device is opened with.
+    DeviceRateChoice rate_choice_;
     /// True while the last automatic resolution predicted a resampled
     /// direction and said so: the open-time read-back then does not say it again.
     std::atomic<uint64_t> dsp_builds_{0};

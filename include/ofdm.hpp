@@ -245,10 +245,13 @@ public:
      *  output is a plain rectangular-CP symbol stream and no state is kept. */
     size_t modulateSymbols(const ComplexSample* syms, size_t n, ComplexBuf& out);
 
-    /** Generate complete preamble (time domain, ready for TX). With CP
+    /** Generate complete preamble (time domain, ready for TX): the short
+     *  block (10 repetitions of N/4), then `long_syms` identical long
+     *  symbols (2 to 16; 2 is the classic preamble), each with its own cyclic
+     *  prefix. Its length is 10 x N/4 + long_syms x symbolLength(). With CP
      *  windowing on, the preamble takes part in the same overlap-add as the
      *  data symbols (see modulateSymbols). */
-    ComplexBuf generatePreamble();
+    ComplexBuf generatePreamble(size_t long_syms = 2);
 
     const OFDMParams&         params()     const { return p_; }
     const SubcarrierAllocation& allocation() const { return alloc_; }
@@ -385,10 +388,19 @@ public:
     bool persistentDD() const { return persistent_dd_; }
 
     /** Take the channel estimate, noise level, carrier offset and window
-     *  delay from the two long preamble symbols.
-     *  @param long_sym_samples  Two long preamble symbols (each fft_size+cp
-     *                           samples), starting where the FFT window of
-     *                           the first one should open less its CP.
+     *  delay from the long preamble symbols.
+     *  @param long_sym_samples  The long preamble symbols (each fft_size+cp
+     *                           samples, `long_syms` of them), starting where
+     *                           the FFT window of the first one should open
+     *                           less its CP.
+     *  @param long_syms  How many identical long symbols the block holds
+     *                    (2 to 16; the sender's value, default 2). The
+     *                    carrier offset is the Moose estimate over the
+     *                    long_syms - 1 neighboring pairs, the channel
+     *                    estimate and the noise are taken from all of them,
+     *                    and the payload starts long_syms symbols in. Fewer
+     *                    than 2, or a buffer shorter than long_syms symbols,
+     *                    returns false.
      *  @param use  Acquire (default) for a new lock: every tracking loop
      *              restarts. Refresh for a periodic preamble inside a lock
      *              that was never lost: the estimates are re-measured, but
@@ -397,7 +409,8 @@ public:
      *              derotation it is relative to), the measured clock rate and
      *              the fine-timing loop's state. */
     bool processPreamble(const ComplexBuf& long_sym_samples,
-                         PreambleUse use = PreambleUse::Acquire);
+                         PreambleUse use = PreambleUse::Acquire,
+                         size_t long_syms = 2);
 
     float snrEstimate()    const { return snr_db_; }
     float noiseVariance()  const { return noise_var_; }
@@ -497,6 +510,11 @@ public:
      *  delayed). Valid over the whole cyclic prefix, not just the
      *  ±N/(2·pilot_spacing) a bare phase regression can unwrap. */
     float windowDelaySamples() const { return window_delay_; }
+
+    /** Tracking readings that stepped more than windowJumpLimit() from the
+     *  delay held, and how many of those were confirmed and followed. */
+    uint64_t windowJumpsSeen() const { return window_jumps_seen_; }
+    uint64_t windowJumpsAccepted() const { return window_jumps_accepted_; }
 
     /** The window position the timing loops hold: the middle of the cyclic
      *  prefix. That is the point with the most margin in both directions — a
@@ -651,6 +669,17 @@ private:
     float estimateWindowOffset(int lo, int hi) const;
     void  windowSearchRange(bool acquire, int& lo, int& hi) const;
 
+    /** The tracking measurement, accepted or held: runs estimateWindowOffset()
+     *  over the tracking range and returns it, except that a reading more than
+     *  windowJumpLimit() samples from the current delay is held back (the
+     *  current delay is returned) until the same reading has come on
+     *  kWindowJumpConfirm symbols in a row. A window moves a fraction of a
+     *  sample a symbol (a deliberate slip arrives through notifyWindowShift),
+     *  so a single-symbol step of that size is the pilot grid's aliases or
+     *  noise at a flat metric, not the channel. */
+    float trackWindowDelay();
+    int   windowJumpLimit() const;
+
     /** Acquisition-time window delay, from the preamble channel estimate in
      *  ch_est_. The long preamble is known on EVERY active carrier, so its
      *  impulse response (one IFFT of the phase-normalised estimate) is
@@ -768,6 +797,12 @@ private:
     FineTimingConfig ft_cfg_{};
     bool  fine_timing_    = false;
     float window_delay_   = 0.f;
+    float window_jump_cand_ = 0.f;   ///< the held reading under confirmation
+    mutable float window_peak_ = 0.f;  ///< the last tracking search's best match, 0 (none) to 1 (every pilot agrees)
+    mutable float window_peak_mean_ = 0.f;  ///< running mean of the matches the pilots supported since the lock
+    int   window_jump_run_  = 0;    ///< symbols in a row that reading has come
+    uint64_t window_jumps_seen_ = 0;     ///< readings beyond the limit
+    uint64_t window_jumps_accepted_ = 0; ///< of them, confirmed and followed
     float window_ref_     = 0.f;
     float window_track_   = 0.f;
     float timing_accum_   = 0.f;
@@ -966,5 +1001,98 @@ private:
     float      threshold_;
     float      accum_timing_;
 };
+
+
+// =========================================================================
+// Long-block detector: the K identical long symbols as one matched filter
+// =========================================================================
+
+/** The best position LongBlockDetector::search() found. */
+struct LongBlockStat {
+    double stat = 0;        ///< T(d) at the best position (mean 1 on noise)
+    double best_phase = 0;  ///< phase step between neighboring bodies at the
+                            ///< best grid point, rad, in (-pi, pi]: the
+                            ///< residual carrier offset times symbolLength()
+    int    offset = 0;      ///< best start d minus the `first` searched
+};
+
+/**
+ * Detects K identical long preamble symbols (the Zadoff-Chu body, each with
+ * its own cyclic prefix, symbolLength() apart) in a sample stream.
+ *
+ * At a start d (the first body's first sample, after its prefix) the statistic
+ *
+ *   T(d) = N x max over q < 4K of |sum_k c_k(d) e^(-j 2 pi q k / (4K))|^2
+ *              / (E' x sum_k e_k(d))
+ *   c_k(d) = sum_i x[d + k sym + i] conj(r'[i])
+ *   r'     = the long body with its PILOT bins zeroed (time domain)
+ *   E'     = sum_i |r'[i]|^2
+ *   e_k(d) = (1/n_data) sum over data bins b of |X_{d + k sym}[b]|^2
+ *            (X: the unnormalized N-point DFT of the window at d + k sym)
+ *
+ * The phase grid is the Doppler search: the K per-body correlations are
+ * summed coherently over 4K trial phase steps. The pilot bins are removed
+ * because payload carries the same pilot comb in every symbol, which would
+ * add coherently over the K bodies; the energy is taken on the data bins
+ * only so that band-limited payload, as well as white noise, has a mean
+ * statistic of 1 (in-band CFAR). A noiseless block gives K x n_data.
+ *
+ * Cost per position: N + n_data complex multiply-adds for the correlation
+ * and the sliding DFT (re-initialized by a direct DFT every N positions,
+ * double accumulators), plus 4K x K for the phase grid.
+ */
+class LongBlockDetector {
+public:
+    explicit LongBlockDetector(const OFDMParams& p);
+
+    /** Evaluate T(d) for every d in [first, last] with all `long_syms` bodies
+     *  inside x (last is lowered to fit; false when no position fits, or
+     *  long_syms is 0 or above 64) and return the largest in `out`. */
+    bool search(const ComplexBuf& x, size_t first, size_t last,
+                size_t long_syms, LongBlockStat& out) const;
+
+    /** The same search by a chosen method. Direct evaluates every position
+     *  (cost N + n_data multiply-adds a position). Fast takes the correlation
+     *  at every position from one FFT cross-correlation, ranks the positions
+     *  by the statistic with the energy of the whole window in place of the
+     *  data-bin energy (which changes by a fraction of a percent from one
+     *  position to the next), and evaluates the exact statistic, data-bin
+     *  energy included, at the best kFastCandidates. Auto is Direct when the
+     *  work is under kFastWork multiply-adds or N is not a power of two, Fast
+     *  otherwise; search() is Auto. */
+    enum class Method { Auto, Direct, Fast };
+    bool search(const ComplexBuf& x, size_t first, size_t last,
+                size_t long_syms, LongBlockStat& out, Method m) const;
+    static constexpr size_t kFastCandidates = 6;
+    static constexpr double kFastWork = 4e6;
+
+    /** One body: N |c|^2 / (E' e) at start d, c and e as above (a K = 1
+     *  statistic with no phase search; n_data for a noiseless body). Used
+     *  to compare the two edge bodies of a block. 0 if d + N exceeds x. */
+    double bodyStat(const ComplexBuf& x, size_t d) const;
+
+    size_t bodyLength()   const { return n_; }      ///< N
+    size_t symbolLength() const { return sym_; }    ///< N + cp
+    size_t dataBinCount() const { return data_bins_.size(); }
+    double referenceEnergy() const { return ref_energy_; }   ///< E'
+
+private:
+    void fill(const ComplexBuf& x, size_t lo, size_t hi, size_t base,
+              std::vector<std::complex<double>>& c,
+              std::vector<double>& e) const;
+
+    size_t n_ = 0, sym_ = 0;
+    std::vector<std::complex<double>> ref_;   // r' (conjugated at use)
+    double ref_energy_ = 0.0;                 // E'
+    std::vector<size_t> data_bins_;
+    std::vector<std::complex<double>> w_;     // e^{-j 2 pi m / N}
+    std::vector<std::complex<double>> rot_;   // e^{+j 2 pi b / N}, per data bin
+};
+
+/** Threshold on LongBlockDetector's statistic for a false-alarm probability
+ *  `pfa` over `positions` independent positions: ln(4 K positions / pfa).
+ *  (The statistic is a maximum over 4K phase cells of an exponential-tailed
+ *  variable, so this is a union bound.) */
+double longBlockThreshold(size_t long_syms, double positions, double pfa);
 
 } // namespace gw

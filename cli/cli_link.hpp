@@ -136,7 +136,7 @@ inline int requireCliLinkMode(Modulation mod, FECRate rate) {
 inline CarrierLinkConfig makeCliLinkConfig(const OFDMParams& ofdm, int mode,
                                            bool use_mmse) {
     CarrierLinkConfig cfg = makeCarrierLinkConfig(
-        ofdm, static_cast<uint8_t>(mode), kFrameTargetS, kPreambleIntervalS);
+        ofdm, static_cast<uint8_t>(mode), kFrameTargetS, kPreambleIntervalS, mode);
     cfg.tx_mode  = static_cast<uint8_t>(mode);
     cfg.use_mmse = use_mmse;
     return cfg;

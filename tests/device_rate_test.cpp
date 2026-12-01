@@ -220,6 +220,167 @@ int main() {
               "nativeRates on an uninitialised device is false and clears both lists");
     }
 
+    // ---- caps rule: exclusive branch, shared branch, notices ----
+    {
+        // This machine's lists from the driver probe (no stream opened).
+        const uint32_t s16s24 = gw::formatBit(gw::DeviceSampleFormat::S16) |
+                                gw::formatBit(gw::DeviceSampleFormat::S24);
+        const uint32_t cable_rates[] = {11025, 12000, 16000, 22050, 24000, 32000, 44100,
+                                        48000, 88200, 96000, 176400, 192000};
+        gw::DeviceDirectionCaps cable;
+        cable.queried = true; cable.exclusive_capable = true;
+        for (uint32_t r : cable_rates)
+            for (uint16_t ch : {uint16_t(1), uint16_t(2)})
+                cable.exclusive.push_back({r, ch, s16s24});
+        cable.mix_rate = 192000; cable.mix_channels = 2; cable.device_channels = 2;
+        cable.shared_rates = {192000};
+        gw::DeviceCaps pair;
+        pair.playback = cable; pair.capture = cable;
+
+        for (uint16_t pbc : {uint16_t(0), uint16_t(1), uint16_t(2)}) {
+            for (uint16_t cpc : {uint16_t(0), uint16_t(1), uint16_t(2)}) {
+                const gw::DeviceRateChoice c = gw::resolveAutomaticDeviceRate(pair, pbc, cpc);
+                check(c.rate == 192000 && c.policy == gw::DeviceStreamPolicy::ExclusiveThenShared &&
+                      c.message.empty() && c.shared_notice.empty() && c.resample_notice.empty() &&
+                      c.playback_resampled_from == 0 && c.capture_resampled_from == 0,
+                      "cable pair: 192000 exclusive for any channel count, no notice");
+            }
+        }
+        const gw::DeviceRateChoice b1 = gw::resolveAutomaticDeviceRate(pair, 2, 2, 192000);
+        check(b1.rate == 96000 && b1.policy == gw::DeviceStreamPolicy::ExclusiveThenShared,
+              "cable pair below 192000: 96000 exclusive");
+        const gw::DeviceRateChoice b2 = gw::resolveAutomaticDeviceRate(pair, 2, 2, 48000);
+        check(b2.rate == 0 && !b2.message.empty() &&
+              b2.message.find("no sample rate below 48000 Hz") != std::string::npos,
+              "cable pair below 48000: rate 0 and the usual sentence");
+        check(gw::exclusiveRatesFor(cable, 1).size() == 12 &&
+              gw::exclusiveRatesFor(cable, 0).size() == 12 &&
+              gw::exclusiveRatesFor(cable, 8).empty(),
+              "exclusiveRatesFor: sorted unique, channel count filters");
+
+        // Realtek speakers (2 ch only) and microphone (2 ch only), mix 48000.
+        gw::DeviceDirectionCaps spk, mic;
+        spk.queried = true; spk.exclusive_capable = true;
+        for (uint32_t r : {44100u, 48000u, 96000u, 192000u}) spk.exclusive.push_back({r, 2, s16s24});
+        spk.mix_rate = 48000; spk.mix_channels = 2; spk.device_channels = 2; spk.shared_rates = {48000};
+        mic.queried = true; mic.exclusive_capable = true;
+        for (uint32_t r : {44100u, 48000u})
+            mic.exclusive.push_back({r, 2, gw::formatBit(gw::DeviceSampleFormat::S16)});
+        mic.mix_rate = 48000; mic.mix_channels = 2; mic.device_channels = 2; mic.shared_rates = {48000};
+        gw::DeviceCaps rt;
+        rt.playback = spk; rt.capture = mic;
+        const gw::DeviceRateChoice r0 = gw::resolveAutomaticDeviceRate(rt, 0, 0);
+        check(r0.rate == 48000 && r0.policy == gw::DeviceStreamPolicy::ExclusiveThenShared &&
+              r0.shared_notice.empty() && r0.resample_notice.empty(),
+              "Realtek pair, mono path: 48000 exclusive (44100 is not a program rate)");
+        const gw::DeviceRateChoice r1 = gw::resolveAutomaticDeviceRate(rt, 1, 0);
+        check(r1.rate == 48000 && r1.policy == gw::DeviceStreamPolicy::SharedOnly &&
+              r1.shared_notice.rfind("No sample rate the program runs at", 0) == 0 &&
+              r1.shared_notice.find("at 48000 Hz") != std::string::npos &&
+              r1.shared_notice.find("not passed bit for bit") != std::string::npos,
+              "Realtek pair, one playback channel: shared branch, 48000, notice set");
+        const gw::DeviceRateChoice r2 = gw::resolveAutomaticDeviceRate(rt, 2, 2);
+        check(r2.rate == 48000 && r2.policy == gw::DeviceStreamPolicy::ExclusiveThenShared,
+              "Realtek pair, 2 and 2 channels: 48000 exclusive");
+
+        // 44.1 kHz family only, in both modes.
+        gw::DeviceDirectionCaps fam;
+        fam.queried = true; fam.exclusive_capable = true;
+        fam.exclusive.push_back({44100, 2, s16s24});
+        fam.exclusive.push_back({88200, 2, s16s24});
+        fam.mix_rate = 44100; fam.mix_channels = 2; fam.device_channels = 2; fam.shared_rates = {44100};
+        gw::DeviceCaps f44;
+        f44.playback = fam; f44.capture = fam;
+        const gw::DeviceRateChoice f = gw::resolveAutomaticDeviceRate(f44, 0, 0);
+        check(f.rate == 48000 && f.policy == gw::DeviceStreamPolicy::SharedOnly &&
+              f.playback_resampled_from == 44100 && f.capture_resampled_from == 44100 &&
+              !f.shared_notice.empty() && !f.resample_notice.empty() &&
+              f.shared_notice.find(f.resample_notice) != std::string::npos,
+              "44.1 kHz-only pair: 48000 shared, both resampled from 44100, both notices set");
+
+        // A direction that was not queried does not limit; neither queried: rate 0.
+        gw::DeviceCaps half;
+        half.playback = cable;
+        const gw::DeviceRateChoice h = gw::resolveAutomaticDeviceRate(half, 2, 2);
+        check(h.rate == 192000 && h.policy == gw::DeviceStreamPolicy::ExclusiveThenShared,
+              "an unqueried capture direction does not limit");
+        gw::DeviceCaps half2;
+        half2.capture = cable;
+        check(gw::resolveAutomaticDeviceRate(half2, 2, 2).rate == 192000,
+              "an unqueried playback direction does not limit");
+        const gw::DeviceRateChoice none = gw::resolveAutomaticDeviceRate(gw::DeviceCaps{}, 0, 0);
+        check(none.rate == 0 && none.message.find("pick a rate by hand") != std::string::npos &&
+              none.shared_notice.empty(), "neither direction queried: rate 0 and a sentence");
+
+        // Exclusive directions whose lists are empty fall to the shared branch.
+        gw::DeviceDirectionCaps nox = cable;
+        nox.exclusive.clear();
+        gw::DeviceCaps nopair;
+        nopair.playback = nox; nopair.capture = nox;
+        const gw::DeviceRateChoice nx = gw::resolveAutomaticDeviceRate(nopair, 2, 2);
+        check(nx.rate == 192000 && nx.policy == gw::DeviceStreamPolicy::SharedOnly &&
+              !nx.shared_notice.empty(),
+              "no exclusive rates at all: shared at the mix rate, notice set");
+    }
+    {
+        // exclusive_capable = false reproduces the shared rule on the lists, no notice.
+        const std::vector<Rates> lists = { {48000, 96000}, {44100}, {44100, 48000, 88200},
+                                           {192000}, {}, {8000}, {176400, 384000} };
+        bool same = true;
+        for (const Rates& a : lists) {
+            for (const Rates& b : lists) {
+                const gw::DeviceRateChoice x = gw::resolveAutomaticDeviceRate(
+                    gw::capsFromRateLists(a, b, false), 0, 0);
+                const gw::DeviceRateChoice y = gw::resolveSharedDeviceRate(a, b);
+                if (x.rate != y.rate || x.message != y.message ||
+                    x.playback_resampled_from != y.playback_resampled_from ||
+                    x.capture_resampled_from != y.capture_resampled_from ||
+                    x.resample_notice != y.resample_notice || !x.shared_notice.empty() ||
+                    x.policy != gw::DeviceStreamPolicy::SharedOnly) same = false;
+            }
+        }
+        check(same, "exclusive_capable false: today's results, empty shared_notice, SharedOnly");
+        const gw::DeviceRateChoice b = gw::resolveAutomaticDeviceRate(
+            gw::capsFromRateLists({48000, 96000}, {96000}, false), 0, 0, 96000);
+        check(b.rate == 48000 && b.policy == gw::DeviceStreamPolicy::SharedOnly,
+              "exclusive_capable false honors below");
+        // capsFromRateLists itself.
+        const gw::DeviceCaps c = gw::capsFromRateLists({96000, 48000, 48000}, {}, true);
+        check(c.playback.queried && !c.capture.queried && c.playback.exclusive_capable &&
+              c.playback.mix_rate == 96000 && c.playback.shared_rates == Rates{48000, 96000} &&
+              c.playback.exclusive.size() == 2 && c.playback.exclusive[0].rate == 48000 &&
+              c.playback.exclusive[0].channels == 0 &&
+              c.playback.exclusive[0].formats == gw::formatBit(gw::DeviceSampleFormat::S24),
+              "capsFromRateLists: sorted entries for any channel count, mix = highest");
+        // The wrapper equals the caps form.
+        const gw::DeviceRateChoice w = gw::resolveAutomaticDeviceRate({48000, 192000}, {48000, 96000});
+        const gw::DeviceRateChoice v = gw::resolveAutomaticDeviceRate(
+            gw::capsFromRateLists({48000, 192000}, {48000, 96000}, true), 0, 0);
+        check(w.rate == 48000 && w.rate == v.rate && w.policy == v.policy,
+              "the list wrapper is the caps rule on capsFromRateLists");
+    }
+    {
+        // The announced skip in checkDeviceRates.
+        gw::HWAudioRates r;
+        r.requested = 96000; r.playback = 192000; r.capture = 192000;
+        r.playback_announced = 192000; r.capture_announced = 192000;
+        check(gw::checkDeviceRates(r, 10000, 6000).verdict == gw::RateVerdict::Ok,
+              "announced device rates are quiet");
+        r.requested = 192000; r.playback = 96000; r.playback_announced = 192000;
+        r.capture = 192000;
+        const gw::RateCheck loud = gw::checkDeviceRates(r, 10000, 6000);
+        check(loud.verdict == gw::RateVerdict::Resampled &&
+              loud.message.find("playback") != std::string::npos,
+              "a direction at another rate than announced is still reported");
+        r.playback = 192000; r.capture = 96000; r.capture_announced = 0;
+        check(gw::checkDeviceRates(r, 10000, 6000).verdict == gw::RateVerdict::Resampled,
+              "an unannounced difference is reported");
+        r.playback = 8000;   // the band does not fit: refused whatever is announced
+        r.playback_announced = 8000;
+        check(gw::checkDeviceRates(r, 10000, 6000).verdict == gw::RateVerdict::Refuse,
+              "a refusal is not silenced by an announcement");
+    }
+
 #ifdef GW_ENABLE_AUDIO
     {
         // This machine's devices, no stream started. With System Default

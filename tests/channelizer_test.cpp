@@ -7,7 +7,7 @@
  *        CarrierRx at integer and rational rate ratios.
  *
  * Usage: channelizer_test [section ...]   (no argument runs every section)
- * Sections: rate plan foreign pass stop delay block agc wide retune tx
+ * Sections: rate capture exact plan foreign pass stop delay block agc wide retune tx
  *           refuse loop neighbor composite
  * `channelizer_test sweep` prints the neighbor loss table without gates.
  */
@@ -15,7 +15,9 @@
 
 #include "band_plan.hpp"
 #include "carrier_link.hpp"
+#include "fft_engine.hpp"
 #include "soundcard_modem.hpp"
+#include "snr_calculator.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -135,7 +137,26 @@ Case caseE() {
     return c;
 }
 
-std::vector<Case> allCases() { return {caseA(), caseB(), caseC(), caseD(), caseE()}; }
+// 44.1 kHz device, 8 kHz OFDM: the ratio 80/441 is outside the rational
+// resampler's range, so the exact-ratio stage converts it.
+Case caseF() {
+    Case c; c.name = "F 44.1k/8k (80/441)";
+    c.fd = 44100; c.fo = 8000; c.fc = 6000.0;
+    c.ofdm.fft_size = 64; c.ofdm.sample_rate = 8000; c.ofdm.target_bw_hz = 2400.f;
+    c.ofdm.cyclic_prefix = CyclicPrefix::CP_1_8;
+    return c;
+}
+
+// The same OFDM numerology with a whole-number factor (M = 6): the loopback floor of the
+// plan's own filters, without the exact stage.
+Case caseF0() {
+    Case c = caseF();
+    c.name = "F0 48k/8k (M=6)";
+    c.fd = 48000;
+    return c;
+}
+
+std::vector<Case> allCases() { return {caseA(), caseB(), caseC(), caseD(), caseE(), caseF()}; }
 
 ChannelFilterRequest requestOf(const Case& c, bool complex_input, double R = 0.0) {
     ChannelFilterRequest q;
@@ -247,6 +268,10 @@ uint8_t modeBpsk12x4() { return static_cast<uint8_t>(findMode(Modulation::BPSK, 
 CarrierLinkConfig linkCfg(const OFDMParams& o, uint8_t mode) {
     CarrierLinkConfig c = makeCarrierLinkConfig(o, modeBpsk12x4(), 0.100, 1.0);
     c.tx_mode = mode;
+    // A narrow carrier needs a longer preamble to be acquirable at all.
+    while (c.frame.preamble_long_syms < 16 &&
+           validateCarrierLinkConfig(c).compare(0, 33, "The preamble cannot be acquired: ") == 0)
+        ++c.frame.preamble_long_syms;
     const std::string why = validateCarrierLinkConfig(c);
     if (!why.empty()) {
         std::printf("link configuration refused: %s\n", why.c_str());
@@ -317,6 +342,10 @@ std::vector<float> txDevice(const Case& c, const CarrierLinkConfig& cfg, size_t 
     TxChannelizer tx(t);
     const ComplexBuf frames = makeFrames(cfg, nframes, seed);
     std::vector<float> out;
+    // One allocation: a burst of 80 frames of the narrow numerologies is 200 MB, and a vector that
+    // grows by doubling holds up to three times that while it copies.
+    out.reserve(static_cast<size_t>(1.02 * static_cast<double>(frames.size()) * static_cast<double>(c.fd) /
+                                    static_cast<double>(c.fo)) + 65536);
     tx.keyUp();
     // Feed frame by frame the way the engine will (first call carries the preamble).
     const size_t chunk = 3000;
@@ -328,21 +357,43 @@ std::vector<float> txDevice(const Case& c, const CarrierLinkConfig& cfg, size_t 
     return out;
 }
 
+// Everything `rx` makes of `dev` followed by `pad` samples of silence, fed in chunks of 4096
+// without copying the burst (the bursts of the long runs are hundreds of MB).
+ComplexBuf feedPadded(RxChannelizer& rx, const std::vector<float>& dev, size_t pad) {
+    const size_t total = dev.size() + pad, chunk = 4096;
+    std::vector<float> zeros(chunk, 0.f);
+    ComplexBuf bb, out;
+    for (size_t i = 0; i < total; i += chunk) {
+        const size_t n = std::min(chunk, total - i);
+        if (i + n <= dev.size()) {
+            rx.process(dev.data() + i, n, out);
+        } else {
+            std::vector<float> c(n, 0.f);
+            if (i < dev.size()) std::copy(dev.begin() + static_cast<std::ptrdiff_t>(i), dev.end(), c.begin());
+            rx.process(c.data(), n, out);
+        }
+        bb.insert(bb.end(), out.begin(), out.end());
+    }
+    return bb;
+}
+
+// `a` plus `b` delayed by 37 samples and scaled by `gain`, 2000 samples longer; `a` is consumed
+// (its storage is reused), so a burst of hundreds of MB exists once, not twice.
+std::vector<float> withNeighbor(std::vector<float>&& a, const std::vector<float>& b, float gain = 1.f) {
+    std::vector<float> sum(std::move(a));
+    sum.resize(sum.size() + 2000, 0.f);
+    for (size_t i = 37; i - 37 < b.size() && i < sum.size(); ++i) sum[i] += b[i - 37] * gain;
+    return sum;
+}
+
 LinkResult rxDecode(const Case& c, const CarrierLinkConfig& cfg, const std::vector<float>& dev,
                     const ChannelFilterPlan& rxplan, double center_hz) {
     RxChannelizerConfig rc = rxCfg(c, rxplan, false);
     rc.center_hz = center_hz;
     rc.agc = ChannelAgcConfig();
     RxChannelizer rx(rc);
-    std::vector<float> in = dev;
-    in.resize(dev.size() + static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
-                                               static_cast<double>(c.fd) / static_cast<double>(c.fo)), 0.f);
-    ComplexBuf bb, out;
-    const size_t chunk = 4096;
-    for (size_t i = 0; i < in.size(); i += chunk) {
-        rx.process(in.data() + i, std::min(chunk, in.size() - i), out);
-        bb.insert(bb.end(), out.begin(), out.end());
-    }
+    ComplexBuf bb = feedPadded(rx, dev, static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
+                                                            static_cast<double>(c.fd) / static_cast<double>(c.fo)));
     return decode(cfg, bb);
 }
 
@@ -365,28 +416,61 @@ void testRate() {
         check(r.decimation == w.dec && r.up == w.up && r.down == w.down, tag + " fields");
         check(r.device_rate_hz == w.fd && r.ofdm_rate_hz == w.fo, tag + " rates echoed");
     }
-    const std::string unsup =
-        "The device rate of %u Hz and the OFDM rate of %u Hz have the ratio %u/%u, which the "
-        "channelizer does not convert: the device rate must be a whole multiple of the OFDM "
-        "rate up to 64, or the reduced ratio must have a numerator above 1 and both terms at "
-        "most 160. Choose an OFDM rate that divides the device rate.";
-    auto expect = [&](uint32_t fd, uint32_t fo, uint32_t up, uint32_t down) {
-        char b[600];
-        std::snprintf(b, sizeof(b), unsup.c_str(), fd, fo, up, down);
-        return std::string(b);
-    };
-    const RateFactor a = planRateFactor(48000, 44101);
-    check(!a.ok && a.refusal == expect(48000, 44101, 44101, 48000), "48000/44101 refused, sentence");
-    const RateFactor b = planRateFactor(65000, 1000);
-    check(!b.ok && b.refusal == expect(65000, 1000, 1, 65), "M = 65 refused, sentence");
-    // Old sentence for a whole multiple above 64 said "the two terms of the reduced ratio must
-    // be at most 160", which 1 and 96 satisfy: it refused a pair the sentence allowed.
-    const RateFactor w = planRateFactor(384000, 4000);
-    check(!w.ok && w.up == 1 && w.down == 96 && w.refusal == expect(384000, 4000, 1, 96),
-          "384000/4000 (1/96) refused, sentence says a numerator above 1 is needed");
-    check(w.refusal.find("numerator above 1") != std::string::npos &&
-              w.refusal.find("two terms") == std::string::npos,
-          "the 1/96 sentence no longer claims the terms rule allows it");
+    // The pairs the converter accepted before the exact stage keep their fields and get no
+    // exact stage. The old rule, restated: whole-number decimation up to 64, or a reduced ratio
+    // with a numerator above 1 and both terms at most 160.
+    {
+        const uint32_t rates[] = {1000, 2400, 3000, 4000, 8000, 8820, 9600, 11025, 12000, 16000,
+                                  22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 176400,
+                                  192000, 352800, 384000};
+        size_t same = 0, now_exact = 0, refused = 0;
+        for (uint32_t fd : rates) {
+            for (uint32_t fo : rates) {
+                const RateFactor r = planRateFactor(fd, fo);
+                uint32_t a = fd, b = fo;
+                while (b) { const uint32_t t = a % b; a = b; b = t; }
+                const uint32_t up = fo / a, down = fd / a;
+                const bool old_dec = up == 1 && down <= 64;
+                const bool old_rat = up > 1 && up <= 160 && down <= 160;
+                const std::string tag = num("%.0f -> %.0f", fd, fo);
+                if (old_dec || old_rat) {
+                    check(r.ok && !r.exact_ratio_stage && r.up == up && r.down == down &&
+                              r.decimation == (old_dec ? down : 0u) && r.refusal.empty(),
+                          tag + ": accepted before, unchanged");
+                    ++same;
+                } else if (static_cast<uint64_t>(up) > 64ull * down) {
+                    check(!r.ok && !r.refusal.empty(), tag + ": not accepted before, more than 64 times up, refused");
+                    ++refused;
+                } else {
+                    check(r.ok && r.exact_ratio_stage && r.decimation == 0 && r.up == up &&
+                              r.down == down, tag + ": refused before, exact stage now");
+                    ++now_exact;
+                }
+            }
+        }
+        std::printf("  %zu pairs unchanged, %zu now converted by the exact stage, %zu refused\n",
+                    same, now_exact, refused);
+        check(same > 0 && now_exact > 0 && refused > 0, "rate sweep reaches all three classes");
+    }
+    // Refused before with "...which the channelizer does not convert...": 48000/44101,
+    // 65000/1000 (1/65), 384000/4000 (1/96), 44100/8000 (80/441). Now converted:
+    struct X { uint32_t fd, fo, up, down; };
+    const X exact[] = {{48000, 44101, 44101, 48000}, {65000, 1000, 1, 65}, {384000, 4000, 1, 96},
+                       {44100, 8000, 80, 441}, {88200, 8000, 40, 441}, {22050, 8000, 160, 441},
+                       {8000, 44100, 441, 80}, {176400, 8000, 20, 441}};
+    for (const X& x : exact) {
+        const RateFactor r = planRateFactor(x.fd, x.fo);
+        const std::string tag = num("%.0f -> %.0f", x.fd, x.fo);
+        check(r.ok && r.refusal.empty() && r.exact_ratio_stage && r.decimation == 0, tag + " exact stage");
+        check(r.up == x.up && r.down == x.down && r.device_rate_hz == x.fd && r.ofdm_rate_hz == x.fo,
+              tag + " reduced terms");
+    }
+    const RateFactor big = planRateFactor(1000, 64001);
+    check(!big.ok && big.refusal == "The OFDM rate of 64001 Hz is more than 64 times the device "
+                                    "rate of 1000 Hz, which the channelizer does not convert. "
+                                    "Choose an OFDM rate of at most 64 times the device rate.",
+          "OFDM rate above 64 times the device rate refused, sentence");
+    check(planRateFactor(1000, 64000).ok, "OFDM rate at 64 times the device rate accepted");
     const RateFactor z = planRateFactor(48000, 0);
     check(!z.ok && z.refusal == "The device rate and the OFDM rate must both be above 0 Hz "
                                 "(device 48000 Hz, OFDM 0 Hz).", "rate 0 refused, sentence");
@@ -646,6 +730,23 @@ void testDelay() {
         d = std::fmod(d + 3.0 * kPi, 2.0 * kPi) - kPi;
         const double tau_meas = -d * fo / (2.0 * kPi * df);
         const double tol = (p.rate.decimation == 0) ? 0.05 : 0.01;
+        if (p.rate.exact_ratio_stage) {
+            // The exact stage's delay is H input samples, exactly: the plan's group delay is the
+            // filter's plus H x up / down OFDM samples (rx), and plus H OFDM samples (tx, whose
+            // input is the OFDM rate).
+            const double lo = 0.5 * static_cast<double>(std::min(p.rate.device_rate_hz, p.rate.ofdm_rate_hz));
+            const ExactRatioResampler xr(p.rate.device_rate_hz, p.rate.ofdm_rate_hz, p.wide_pass_edge_hz, lo,
+                                         channelizer::kExactStageAttenDb);
+            const ExactRatioResampler xt(p.rate.ofdm_rate_hz, p.rate.device_rate_hz, p.wide_pass_edge_hz, lo,
+                                         channelizer::kExactStageAttenDb);
+            const double rx_fir = 0.5 * static_cast<double>(p.rx_narrow.taps.size() - 1) / (fd / fo);
+            const double tx_fir = 0.5 * static_cast<double>(p.tx.taps.size() - 1) / (fd / fo);
+            const double rx_stage = xr.delayInputSamples() * static_cast<double>(p.rate.up) / static_cast<double>(p.rate.down);
+            std::printf("  %-22s exact stage delay: rx %.4f OFDM samples (%.0f device samples), tx %.0f OFDM samples\n",
+                        c.name.c_str(), rx_stage, xr.delayInputSamples(), xt.delayInputSamples());
+            check(std::fabs(p.rx_group_delay - (rx_fir + rx_stage)) < 1e-9, c.name + ": rx group delay = filter + exact stage H");
+            check(std::fabs(p.tx_group_delay - (tx_fir + xt.delayInputSamples())) < 1e-9, c.name + ": tx group delay = filter + exact stage H");
+        }
         std::printf("  %-22s expected %.4f measured %.4f OFDM samples\n", c.name.c_str(), tau, tau_meas);
         check(std::fabs(tau_meas - tau) <= tol, c.name + num(": group delay off by %.4f", tau_meas - tau));
     }
@@ -1324,9 +1425,9 @@ void testRefuse() {
     // Plan refusals.
     {
         ChannelFilterRequest q = requestOf(c, false, 0.0);
-        q.device_rate_hz = 48000; q.ofdm_rate_hz = 44101;
+        q.device_rate_hz = 1000; q.ofdm_rate_hz = 64001;
         const ChannelFilterPlan pp = planChannelFilters(q);
-        check(!pp.ok && pp.refusal == planRateFactor(48000, 44101).refusal, "plan returns the rate refusal as is");
+        check(!pp.ok && pp.refusal == planRateFactor(1000, 64001).refusal, "plan returns the rate refusal as is");
         const Case b = caseB();
         ChannelFilterRequest q2 = requestOf(b, false, 0.0);
         const double P = q2.pass_edge_hz;
@@ -1389,7 +1490,9 @@ void testLoop() {
     std::printf("=== 8: loopback through the channelizers ===\n");
     const uint8_t modes[] = {modeQpsk12(), modeQam64_23()};
     const char* mnames[] = {"QPSK 1/2", "64-QAM 2/3"};
-    for (const Case& c : allCases()) {
+    std::vector<Case> cases = allCases();
+    cases.push_back(caseF0());
+    for (const Case& c : cases) {
         for (int mi = 0; mi < 2; ++mi) {
             const CarrierLinkConfig lc = linkCfg(c.ofdm, modes[mi]);
             ChannelFilterPlan p;
@@ -1413,6 +1516,13 @@ void testLoop() {
                     check(r.evmDb() <= -30.0, c.name + num(": EVM %.1f dB is at most -30 dB", r.evmDb()));
                 }
                 (void)legacy;
+            }
+            if (c.name[0] == 'F' && c.name[1] != '0') {
+                // Measured -42.6 dB (QPSK 1/2) and -39.7 dB (64-QAM 2/3); the same numerology
+                // at M = 6 without the exact stage is the reference row above. 64-QAM 2/3
+                // needs about -15 dB.
+                const double gate = mi == 0 ? -39.0 : -36.0;
+                check(r.evmDb() <= gate, c.name + " " + mnames[mi] + num(": EVM %.1f dB through the exact stage", r.evmDb()) + num(" is at most %.0f dB", gate));
             }
         }
     }
@@ -1497,7 +1607,7 @@ struct NeighborPoint {
 
 // Carrier A alone and with carrier B at gap `gap_hz` between the occupied band edges.
 NeighborPoint neighborPoint(const NeighborSetup& s, double gap_hz, uint8_t mode, size_t nframes,
-                            bool force_when_refused) {
+                            bool force_when_refused, double required_db = 0.0) {
     NeighborPoint np;
     Case ca;
     ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
@@ -1510,6 +1620,11 @@ NeighborPoint neighborPoint(const NeighborSetup& s, double gap_hz, uint8_t mode,
     ChannelFilterRequest q = requestOf(ca, false);
     q.foreign_edge_hz = (fcB - half_band) - s.fcA;
     q.foreign_source = StopEdgeSource::Neighbor;
+    if (required_db > 0.0) {
+        q.required_rejection_db = required_db;
+        q.wide_required_rejection_db = requiredWideRejectionDb(0.0);
+        q.image_required_rejection_db = required_db;
+    }
     ChannelFilterPlan prx = planChannelFilters(q);
     np.planned = prx.ok;
     if (fcB + half_band + 1.5 * (static_cast<double>(s.fo) / s.ofdm.fft_size) >= 0.5 * static_cast<double>(s.fd)) {
@@ -1530,17 +1645,11 @@ NeighborPoint neighborPoint(const NeighborSetup& s, double gap_hz, uint8_t mode,
     np.rej_db = prx.rx_foreign_rejection_db;
     const CarrierLinkConfig lc = linkCfg(s.ofdm, mode);
     // Both carriers use the plan without a foreign edge on the transmit side.
-    const std::vector<float> a = txDevice(ca, lc, nframes, 21, true, s.fcA);
-    std::vector<float> b = txDevice(cb, lc, nframes + 3, 22, true, fcB);
-    // B starts a little before A and at an unrelated sample offset.
-    std::vector<float> sum(a.size() + 2000, 0.f);
-    const size_t off_b = 37;
-    for (size_t k = 0; k < sum.size() && k + off_b < b.size() + off_b; ++k) {
-        float v = (k < a.size()) ? a[k] : 0.f;
-        if (k >= off_b && k - off_b < b.size()) v += b[k - off_b];
-        sum[k] = v;
-    }
+    std::vector<float> a = txDevice(ca, lc, nframes, 21, true, s.fcA);
+    const std::vector<float> b = txDevice(cb, lc, nframes + 3, 22, true, fcB);
     const LinkResult alone = rxDecode(ca, lc, a, prx, s.fcA);
+    // B starts a little before A and at an unrelated sample offset.
+    const std::vector<float> sum = withNeighbor(std::move(a), b);
     const LinkResult with = rxDecode(ca, lc, sum, prx, s.fcA);
     np.evm_alone_db = alone.evmDb();
     np.evm_with_db = with.evmDb();
@@ -1552,6 +1661,13 @@ NeighborPoint neighborPoint(const NeighborSetup& s, double gap_hz, uint8_t mode,
 }
 
 NeighborSetup withCp(NeighborSetup s, size_t cp) {
+    // The band plan never makes a prefix longer than half the FFT (derivePlan refuses it), and a
+    // receiver fed one loses whole frames: a numerology the product cannot plan is not measured.
+    if (cp > s.ofdm.fft_size / 2) {
+        std::printf("withCp: a prefix of %zu samples on FFT %u is longer than half the FFT; the planner refuses it\n",
+                    cp, static_cast<unsigned>(s.ofdm.fft_size));
+        std::exit(2);
+    }
     s.ofdm.cp_samples = static_cast<uint32_t>(cp);
     s.name += " CP " + std::to_string(cp);
     return s;
@@ -1559,7 +1675,7 @@ NeighborSetup withCp(NeighborSetup s, size_t cp) {
 
 std::vector<NeighborSetup> neighborConfigs() {
     const NeighborSetup a = nbA(), b = nbB();
-    return {withCp(a, 32), withCp(a, 64), withCp(a, 128), withCp(b, 8), withCp(b, 16), withCp(b, 32), withCp(b, 64)};
+    return {withCp(a, 32), withCp(a, 64), withCp(a, 128), withCp(b, 8), withCp(b, 16), withCp(b, 32)};
 }
 
 void printNeighbor(const NeighborSetup& s, uint8_t mode, size_t nframes, const std::vector<int>& ks) {
@@ -1593,15 +1709,8 @@ ComplexBuf rxBaseband(const Case& c, const CarrierLinkConfig& cfg, const std::ve
     rc.center_hz = center_hz;
     rc.agc = ChannelAgcConfig();
     RxChannelizer rx(rc);
-    std::vector<float> in = dev;
-    in.resize(dev.size() + static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
-                                               static_cast<double>(c.fd) / static_cast<double>(c.fo)), 0.f);
-    ComplexBuf bb, out;
-    const size_t chunk = 4096;
-    for (size_t i = 0; i < in.size(); i += chunk) {
-        rx.process(in.data() + i, std::min(chunk, in.size() - i), out);
-        bb.insert(bb.end(), out.begin(), out.end());
-    }
+    ComplexBuf bb = feedPadded(rx, dev, static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
+                                                            static_cast<double>(c.fd) / static_cast<double>(c.fo)));
     return bb;
 }
 
@@ -1631,29 +1740,36 @@ void ferCheck(const NeighborSetup& s, int k, size_t nframes) {
     const double fcB = s.fcA + 2.0 * half_band + k * sp;
     Case cb = ca; cb.fc = fcB;
     const CarrierLinkConfig lc = linkCfg(s.ofdm, modeQam64_23());
-    const std::vector<float> a = txDevice(ca, lc, nframes, 41, true, s.fcA);
-    const std::vector<float> b = txDevice(cb, lc, nframes + 3, 42, true, fcB);
-    std::vector<float> sum(a.size() + 2000, 0.f);
-    for (size_t i = 0; i < sum.size(); ++i) {
-        float v = (i < a.size()) ? a[i] : 0.f;
-        if (i >= 37 && i - 37 < b.size()) v += b[i - 37];
-        sum[i] = v;
+    // The frames go in bursts of at most 40: a burst of 200 frames of the narrow numerologies is
+    // hundreds of MB, several copies of it at once. Each burst has its own preamble, payload,
+    // and noise realization (the same one for the pair, so the comparison stays paired).
+    LinkResult alone, with;
+    for (size_t done = 0, j = 0; done < nframes; done += 40, ++j) {
+        const size_t nb = std::min<size_t>(40, nframes - done);
+        std::vector<float> a = txDevice(ca, lc, nb, 41 + static_cast<uint32_t>(100 * j), true, s.fcA);
+        const ComplexBuf bb_alone = rxBaseband(ca, lc, a, prx, s.fcA);
+        ComplexBuf bb_with;
+        {
+            const std::vector<float> b = txDevice(cb, lc, nb + 3, 42 + static_cast<uint32_t>(100 * j), true, fcB);
+            const std::vector<float> sum = withNeighbor(std::move(a), b);
+            bb_with = rxBaseband(ca, lc, sum, prx, s.fcA);
+        }
+        double pw = 0.0;
+        const size_t npw = bb_alone.size() * 9 / 10;
+        for (size_t i = 0; i < npw; ++i) pw += std::norm(bb_alone[i]);
+        pw /= static_cast<double>(npw);
+        auto noisy = [&](ComplexBuf x, double esn0, uint32_t seed) {
+            std::mt19937 rng(seed);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            const double sg = std::sqrt(noiseSigma2(lc, pw, esn0) / 2.0);
+            for (auto& v : x) v += ComplexSample(static_cast<float>(sg * nd(rng)), static_cast<float>(sg * nd(rng)));
+            return x;
+        };
+        const LinkResult ra = decode(lc, noisy(bb_alone, th, 77 + static_cast<uint32_t>(j)));
+        const LinkResult rw = decode(lc, noisy(bb_with, th + 0.2, 77 + static_cast<uint32_t>(j)));
+        alone.codewords += ra.codewords; alone.ok += ra.ok;
+        with.codewords += rw.codewords; with.ok += rw.ok;
     }
-    ComplexBuf bb_alone = rxBaseband(ca, lc, a, prx, s.fcA);
-    ComplexBuf bb_with = rxBaseband(ca, lc, sum, prx, s.fcA);
-    double pw = 0.0;
-    const size_t npw = bb_alone.size() * 9 / 10;
-    for (size_t i = 0; i < npw; ++i) pw += std::norm(bb_alone[i]);
-    pw /= static_cast<double>(npw);
-    auto noisy = [&](ComplexBuf x, double esn0, uint32_t seed) {
-        std::mt19937 rng(seed);
-        std::normal_distribution<double> nd(0.0, 1.0);
-        const double sg = std::sqrt(noiseSigma2(lc, pw, esn0) / 2.0);
-        for (auto& v : x) v += ComplexSample(static_cast<float>(sg * nd(rng)), static_cast<float>(sg * nd(rng)));
-        return x;
-    };
-    const LinkResult alone = decode(lc, noisy(bb_alone, th, 77));
-    const LinkResult with = decode(lc, noisy(bb_with, th + 0.2, 77));
     const double bad_a = static_cast<double>(alone.codewords - alone.ok), bad_w = static_cast<double>(with.codewords - with.ok);
     std::printf("  %s, gap %d spacings (%.1f Hz): 64-QAM 2/3, %zu frames: alone at %.2f dB lost %.0f of %llu codewords; "
                 "with the neighbor at %.2f dB lost %.0f of %llu%s",
@@ -1662,6 +1778,82 @@ void ferCheck(const NeighborSetup& s, int k, size_t nframes) {
     check(alone.codewords > 1000 && with.codewords > 1000, s.name + ": FER check decoded enough codewords");
     check(bad_w <= bad_a + 2.0 * std::sqrt(bad_a + 1.0),
           s.name + ": the neighbor costs under 0.2 dB at the 64-QAM 2/3 threshold (codeword loss)");
+}
+
+// Decode measurement of what a neighbor at gap k spacings costs a mode at its 1 % point:
+// codewords lost with the neighbor present at (1 % point + 0.1 dB) against alone at the
+// 1 % point, the same noise realization (paired), the receive filter planned for the mode's
+// floor. The neighbor costs at most 0.1 dB when it loses no more than alone (plus one).
+struct DecodeCost { size_t codewords = 0; double bad_alone = 0.0, bad_with = 0.0, th = 0.0; bool planned = false; bool measurable = false; };
+
+DecodeCost decodeCost(const NeighborSetup& s, Modulation m, FECRate r, int k, size_t nframes, double boost_db = 0.0) {
+    DecodeCost out;
+    const uint8_t idx = static_cast<uint8_t>(linkModeFor(m, r));
+    const double R = requiredRejectionDb(idx, std::nan(""), false);
+    const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
+    bool fits = true;
+    ChannelFilterRequest q = neighborRequest(s, k * sp, &fits);
+    q.required_rejection_db = R;
+    q.wide_required_rejection_db = requiredWideRejectionDb(0.0);
+    q.image_required_rejection_db = R;
+    const ChannelFilterPlan prx = planChannelFilters(q);
+    if (!fits || !prx.ok) return out;
+    out.planned = true;
+    Case ca;
+    ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
+    const double half_band = occupiedBandEdgesHz(s.ofdm).high_hz;
+    const double fcB = s.fcA + 2.0 * half_band + k * sp;
+    Case cb = ca; cb.fc = fcB;
+    const CarrierLinkConfig lc = linkCfg(s.ofdm, idx);
+    std::vector<float> a = txDevice(ca, lc, nframes, 41, true, s.fcA);
+    const ComplexBuf bb_alone = rxBaseband(ca, lc, a, prx, s.fcA);
+    ComplexBuf bb_with;
+    {
+        const std::vector<float> b = txDevice(cb, lc, nframes + 3, 42, true, fcB);
+        const std::vector<float> sum = withNeighbor(std::move(a), b, static_cast<float>(std::pow(10.0, boost_db / 20.0)));
+        bb_with = rxBaseband(ca, lc, sum, prx, s.fcA);
+    }
+    double pw = 0.0;
+    const size_t npw = bb_alone.size() * 9 / 10;
+    for (size_t i = 0; i < npw; ++i) pw += std::norm(bb_alone[i]);
+    pw /= static_cast<double>(npw);
+    out.th = static_cast<double>(linkModeLossPointDb(idx));
+    auto noisy = [&](ComplexBuf x, double esn0, uint32_t seed) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<double> nd(0.0, 1.0);
+        const double sg = std::sqrt(noiseSigma2(lc, pw, esn0) / 2.0);
+        for (auto& v : x) v += ComplexSample(static_cast<float>(sg * nd(rng)), static_cast<float>(sg * nd(rng)));
+        return x;
+    };
+    // The operating point is where the receiver alone loses at least 1 % of its codewords in this
+    // noise (the table's figure is the through-receiver convention and loses none here):
+    // stepped 0.5 dB from the table's figure to the 1 % crossing.
+    double pt = out.th;
+    LinkResult alone = decode(lc, noisy(bb_alone, pt, 77));
+    auto lossy = [](const LinkResult& x) { return 100 * (x.codewords - x.ok) >= x.codewords; };
+    if (lossy(alone)) {
+        // Already losing 1 % or more at the table's figure (a narrow carrier has more
+        // implementation loss): step up to the last point that still loses 1 %.
+        for (int i = 0; i < 40; ++i) {
+            const LinkResult up = decode(lc, noisy(bb_alone, pt + 0.5, 77));
+            if (up.codewords == 0 || !lossy(up)) break;
+            pt += 0.5;
+            alone = up;
+        }
+    } else {
+        for (int i = 0; i < 40 && alone.codewords > 0 && !lossy(alone); ++i) {
+            pt -= 0.5;
+            alone = decode(lc, noisy(bb_alone, pt, 77));
+        }
+    }
+    out.th = pt;
+    const LinkResult with = decode(lc, noisy(bb_with, pt + 0.1, 77));
+    out.codewords = alone.codewords;
+    out.bad_alone = static_cast<double>(alone.codewords - alone.ok);
+    out.bad_with = static_cast<double>(with.codewords - with.ok);
+    // A 1 % crossing was found only if the receiver alone loses between 1 and 20 % there.
+    out.measurable = alone.codewords > 0 && lossy(alone) && 5 * out.bad_alone <= static_cast<double>(alone.codewords);
+    return out;
 }
 
 void testNeighbor() {
@@ -1742,6 +1934,314 @@ void testNeighbor() {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// The rejection floor of a mode: figures, and the cost of a neighbor at its gap
+// ---------------------------------------------------------------------------
+
+int modeIndexOf(Modulation m, FECRate r) { return linkModeFor(m, r); }
+
+// Mean power of a baseband record inside +/- half_band Hz (Welch, 1024-point Hann
+// segments, half overlap, over samples [lo, hi)).
+double occupiedBandPower(const ComplexBuf& v, size_t lo, size_t hi, double fs, double half_band) {
+    const size_t nfft = 1024;
+    FFTEngine fft(nfft);
+    ComplexBuf in(nfft), out;
+    double acc = 0.0;
+    for (size_t p = lo; p + nfft <= hi; p += nfft / 2) {
+        for (size_t i = 0; i < nfft; ++i) {
+            const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(nfft));
+            in[i] = v[p + i] * static_cast<float>(w);
+        }
+        fft.forward(in, out);
+        for (size_t j = 0; j < nfft; ++j) {
+            double f = static_cast<double>(j) * fs / static_cast<double>(nfft);
+            if (f >= 0.5 * fs) f -= fs;
+            if (std::fabs(f) <= half_band) acc += static_cast<double>(std::norm(out[j]));
+        }
+    }
+    return acc;
+}
+
+// Interference of carrier B (gap_hz above A's band) in A's receive baseband, as a
+// power ratio to A's own signal inside A's occupied band, dB: the receive chain is
+// linear (no AGC, no squelch here), so the difference of the baseband with B and
+// without it is B's leakage alone, transmit image and skirt included. Only the
+// occupied band counts, because that is where A's subcarriers are read. -200 when
+// nothing leaks.
+double neighborLeakDb(const NeighborSetup& s, double gap_hz, uint8_t mode, size_t nframes,
+                      double required_db) {
+    Case ca;
+    ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
+    const double half_band = occupiedBandEdgesHz(s.ofdm).high_hz;
+    const double fcB = s.fcA + 2.0 * half_band + gap_hz;
+    Case cb = ca; cb.fc = fcB;
+    ChannelFilterRequest q = requestOf(ca, false);
+    q.foreign_edge_hz = (fcB - half_band) - s.fcA;
+    q.foreign_source = StopEdgeSource::Neighbor;
+    q.required_rejection_db = required_db;
+    q.wide_required_rejection_db = requiredWideRejectionDb(0.0);
+    q.image_required_rejection_db = required_db;
+    const ChannelFilterPlan prx = planChannelFilters(q);
+    if (!prx.ok) return 200.0;
+    if (std::getenv("GW_MODEFLOOR_SWEEP"))
+        std::printf("      plan: rx taps %zu, foreign rejection %.1f dB, tx image %.1f dB, edge %.1f Hz\n",
+                    prx.rx_narrow.taps.size(), prx.rx_foreign_rejection_db, prx.tx_image_rejection_db,
+                    q.foreign_edge_hz);
+    const CarrierLinkConfig lc = linkCfg(s.ofdm, mode);
+    std::vector<float> a = txDevice(ca, lc, nframes, 21, !std::getenv("GW_NORAMP"), s.fcA);
+    const std::vector<float> b = txDevice(cb, lc, nframes + 3, 22, !std::getenv("GW_NORAMP"), fcB);
+    const ComplexBuf x = rxBaseband(ca, lc, a, prx, s.fcA);
+    const std::vector<float> sum = withNeighbor(std::move(a), b);
+    const ComplexBuf y = rxBaseband(ca, lc, sum, prx, s.fcA);
+    const size_t n = std::min(x.size(), y.size());
+    // Skip the filters' start-up, stop before the tail where A has ended. Only the power
+    // inside A's occupied band counts: that is what A's subcarriers see. Whatever the
+    // receive filter lets through between the band edge and its stop band falls on bins
+    // the receiver discards.
+    ComplexBuf d(n);
+    for (size_t i = 0; i < n; ++i) d[i] = y[i] - x[i];
+    const size_t lo = n / 10, hi = n * 8 / 10;
+    const double ps = occupiedBandPower(x, lo, hi, static_cast<double>(s.fo), half_band);
+    const double pi = occupiedBandPower(d, lo, hi, static_cast<double>(s.fo), half_band);
+    return (pi > 0.0 && ps > 0.0) ? 10.0 * std::log10(pi / ps) : -200.0;
+}
+
+// Power spectrum of a transmitted burst at the device rate (Welch, Hann, 4096-point
+// segments, half overlap), linear power per bin.
+std::vector<double> welchPsd(const std::vector<float>& x, size_t nfft) {
+    FFTEngine fft(nfft);
+    std::vector<double> w(nfft), psd(nfft / 2 + 1, 0.0);
+    double wp = 0.0;
+    for (size_t i = 0; i < nfft; ++i) {
+        w[i] = 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(nfft));
+        wp += w[i] * w[i];
+    }
+    ComplexBuf in(nfft), out;
+    size_t segs = 0;
+    for (size_t o = 0; o + nfft <= x.size(); o += nfft / 2) {
+        for (size_t i = 0; i < nfft; ++i) in[i] = ComplexSample(static_cast<float>(w[i] * static_cast<double>(x[o + i])), 0.f);
+        fft.forward(in, out);
+        for (size_t k = 0; k <= nfft / 2; ++k) psd[k] += static_cast<double>(std::norm(out[k])) / wp;
+        ++segs;
+    }
+    for (double& v : psd) v /= static_cast<double>(std::max<size_t>(segs, 1));
+    return psd;
+}
+
+// Skirt of a transmitted carrier, dB: mean power density in a band of the carrier's own
+// width whose near edge lies `d_hz` outside the carrier's occupied band, over the mean
+// density inside the occupied band. Measured on the transmit channelizer's output
+// (below the carrier), so the transmit filter and the interpolation are in it.
+double measuredSkirtDb(const std::vector<double>& psd, size_t nfft, double fd, double fc,
+                       double half_band, double d_hz) {
+    auto meanOver = [&](double lo, double hi) {
+        double s = 0.0; size_t n = 0;
+        for (size_t k = 0; k <= nfft / 2; ++k) {
+            const double f = static_cast<double>(k) * fd / static_cast<double>(nfft);
+            if (f >= lo && f < hi) { s += psd[k]; ++n; }
+        }
+        return n ? s / static_cast<double>(n) : 0.0;
+    };
+    const double inband = meanOver(fc - half_band, fc + half_band);
+    const double lo = fc - half_band - d_hz - 2.0 * half_band;
+    const double skirt = meanOver(lo, lo + 2.0 * half_band);
+    return (inband > 0.0 && skirt > 0.0) ? 10.0 * std::log10(skirt / inband) : -200.0;
+}
+
+// Where B alone lands in A's receive baseband: power per 1/8-band slice, dB below A's own.
+void leakSpectrum(const NeighborSetup& s, int k, uint8_t mode, size_t nframes, double required_db) {
+    Case ca;
+    ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
+    const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
+    const double half_band = occupiedBandEdgesHz(s.ofdm).high_hz;
+    const double fcB = s.fcA + 2.0 * half_band + k * sp;
+    Case cb = ca; cb.fc = fcB;
+    ChannelFilterRequest q = requestOf(ca, false);
+    q.foreign_edge_hz = (fcB - half_band) - s.fcA;
+    q.foreign_source = StopEdgeSource::Neighbor;
+    q.required_rejection_db = required_db;
+    q.wide_required_rejection_db = requiredWideRejectionDb(0.0);
+    q.image_required_rejection_db = required_db;
+    const ChannelFilterPlan prx = planChannelFilters(q);
+    const CarrierLinkConfig lc = linkCfg(s.ofdm, mode);
+    std::vector<float> a = txDevice(ca, lc, nframes, 21, !std::getenv("GW_NORAMP"), s.fcA);
+    const std::vector<float> b = txDevice(cb, lc, nframes + 3, 22, !std::getenv("GW_NORAMP"), fcB);
+    const ComplexBuf x = rxBaseband(ca, lc, a, prx, s.fcA);
+    const std::vector<float> sum = withNeighbor(std::move(a), b);
+    ComplexBuf y = rxBaseband(ca, lc, sum, prx, s.fcA);
+    for (size_t i = 0; i < std::min(x.size(), y.size()); ++i) y[i] -= x[i];
+    const size_t nfft = 1024;
+    FFTEngine fft(nfft);
+    auto psd = [&](const ComplexBuf& v) {
+        std::vector<double> o(nfft, 0.0);
+        ComplexBuf in(nfft), out;
+        size_t segs = 0;
+        for (size_t p = v.size() / 10; p + nfft <= v.size() * 8 / 10; p += nfft / 2) {
+            for (size_t i = 0; i < nfft; ++i) {
+                const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(nfft));
+                in[i] = v[p + i] * static_cast<float>(w);
+            }
+            fft.forward(in, out);
+            for (size_t j = 0; j < nfft; ++j) o[j] += static_cast<double>(std::norm(out[j]));
+            ++segs;
+        }
+        for (double& d : o) d /= static_cast<double>(std::max<size_t>(segs, 1));
+        return o;
+    };
+    const std::vector<double> pa = psd(x), pb = psd(y);
+    double tot_a = 0.0, tot_b = 0.0;
+    for (size_t j = 0; j < nfft; ++j) { tot_a += pa[j]; tot_b += pb[j]; }
+    std::printf("  leak spectrum, gap %d spacings (rx plan: %zu taps, foreign rejection %.1f dB): total %.1f dB%c",
+                k, prx.rx_narrow.taps.size(), prx.rx_foreign_rejection_db, 10.0 * std::log10(tot_b / tot_a), 10);
+    const double bin = static_cast<double>(s.fo) / static_cast<double>(nfft);
+    for (int sl = -8; sl < 8; ++sl) {
+        double e = 0.0;
+        for (size_t j = 0; j < nfft; ++j) {
+            double f = static_cast<double>(j) * bin; if (f >= 0.5 * s.fo) f -= static_cast<double>(s.fo);
+            if (f >= sl * 1500.0 && f < (sl + 1) * 1500.0) e += pb[j];
+        }
+        std::printf("    %6d..%6d Hz: %.1f dB%c", sl * 1500, (sl + 1) * 1500, 10.0 * std::log10(e / tot_a + 1e-20), 10);
+    }
+}
+
+void testSkirt() {
+    std::printf("=== skirt of a transmitted carrier ===\n");
+    // Where a neighbor's leak lands in A's receive baseband: at 26 spacings the energy the
+    // receive filter lets through sits between the occupied band and its stop band, which the
+    // receiver does not read; inside the occupied band (+/- 2.7 kHz) it is 40 dB lower.
+    leakSpectrum(withCp(nbA(), 128), 26, static_cast<uint8_t>(modeIndexOf(Modulation::QAM1024, FECRate::Rate_8_9)), 4, 48.1);
+    for (size_t cp : {size_t(32), size_t(64), size_t(128)}) {
+        NeighborSetup s = withCp(nbA(), cp);
+        const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
+        const double hb = occupiedBandEdgesHz(s.ofdm).high_hz;
+        const CarrierLinkConfig lc = linkCfg(s.ofdm, modeQpsk12());
+        std::printf("  %s: spacing %.2f Hz\n    gap_spacings  tx_taps  skirt_dB (B's power in an A-sized band that far below B, over B's in-band)\n", s.name.c_str(), sp);
+        for (int k : {8, 20, 26, 30, 36}) {
+            Case cb; cb.fd = s.fd; cb.fo = s.fo; cb.ofdm = s.ofdm;
+            cb.fc = s.fcA + 2.0 * hb + k * sp;
+            ChannelFilterPlan ptx;
+            const std::vector<float> b = txDevice(cb, lc, 16, 22, true, cb.fc, &ptx);
+            const std::vector<double> psd = welchPsd(b, 8192);
+            bool fits = true;
+            const double rule = neighborSkirtDb(neighborRequest(s, k * sp, &fits), sp);
+            const double meas = measuredSkirtDb(psd, 8192, s.fd, cb.fc, hb, k * sp);
+            std::printf("    %5d  %6zu  measured %8.1f  rule %8.1f\n", k, ptx.tx.taps.size(), meas, rule);
+            if (meas > -85.0) check(rule >= meas && rule - meas <= 5.0, s.name + ": the rule's skirt is at or above the measured one, and within 5 dB of it, at " + std::to_string(k) + " spacings");
+        }
+    }
+}
+
+void testModeFloor() {
+    std::printf("=== 9b: rejection floor of a mode ===\n");
+    struct M { const char* name; Modulation m; FECRate r; double figure; };
+    const M ms[] = {{"QPSK 1/2", Modulation::QPSK, FECRate::Rate_1_2, 19.6},
+                    {"64-QAM 2/3", Modulation::QAM64, FECRate::Rate_2_3, 32.2},
+                    {"1024-QAM 8/9", Modulation::QAM1024, FECRate::Rate_8_9, 48.1},
+                    {"4096-QAM 9/10", Modulation::QAM4096, FECRate::Rate_9_10, 54.5}};
+    for (const M& x : ms) {
+        const int idx = modeIndexOf(x.m, x.r);
+        const double r = requiredRejectionDb(idx, std::nan(""), false);
+        std::printf("  %s: required %.3f dB + %.1f dB = %.2f dB\n", x.name,
+                    static_cast<double>(linkModeRequiredEsN0Db(x.m, x.r)),
+                    static_cast<double>(channelizer::kInterferenceMarginDb), r);
+        check(std::fabs(r - x.figure) < 0.05, std::string(x.name) + ": the floor is " + std::to_string(x.figure).substr(0, 4) + " dB");
+    }
+    // A stated level moves it; an unstated keep-out never goes under 30 dB; no mode gives 0.
+    const int q12 = modeIndexOf(Modulation::QPSK, FECRate::Rate_1_2);
+    check(std::fabs(requiredRejectionDb(q12, 10.0, false) - 29.6) < 0.05, "a neighbor 10 dB stronger: floor + 10 dB");
+    check(requiredRejectionDb(q12, std::nan(""), true) == 30.0, "a keep-out with no stated level is never under 30 dB");
+    check(requiredRejectionDb(-1, 0.0, false) == 0.0, "no mode stated: today's floors");
+    check(requiredWideRejectionDb(0.0) == 20.0 && std::fabs(requiredWideRejectionDb(20.0) - 30.0) < 1e-9,
+          "the wide floor follows the neighbor's level: max(20, 20 + L - 10)");
+
+    // Cost of a neighbor at the smallest gap the floor accepts: the interference
+    // measured through the whole link (EVM with the neighbor against alone), turned
+    // into the loss of the mode's 1 % point, 10 log10(1 + I/N) with I/N = I/S x S/N
+    // at that point (linkModeLossPointDb, the through-receiver figure).
+    struct Pick { NeighborSetup s; Modulation m; FECRate r; const char* name; };
+    std::vector<Pick> picks;
+    NeighborSetup a = withCp(nbA(), 128);
+    picks.push_back({a, Modulation::QPSK, FECRate::Rate_1_2, "QPSK 1/2"});
+    picks.push_back({a, Modulation::QAM1024, FECRate::Rate_8_9, "1024-QAM 8/9"});
+    // Short prefixes: the neighbor's transmit filter is short, its skirt reaches the band.
+    picks.push_back({withCp(nbA(), 64), Modulation::QAM1024, FECRate::Rate_8_9, "1024-QAM 8/9"});
+    picks.push_back({withCp(nbA(), 32), Modulation::QAM1024, FECRate::Rate_8_9, "1024-QAM 8/9"});
+    if (g_full) {
+        NeighborSetup b = withCp(nbB(), 32);
+        picks.push_back({b, Modulation::QPSK, FECRate::Rate_1_2, "QPSK 1/2"});
+        picks.push_back({b, Modulation::QAM1024, FECRate::Rate_8_9, "1024-QAM 8/9"});
+        picks.push_back({a, Modulation::QAM4096, FECRate::Rate_9_10, "4096-QAM 9/10"});
+    }
+    // GW_MODEFLOOR_ONLY=<text>: run only the picks whose "<setup name> <mode>" contains the text
+    // (for one point alone, e.g. "4096-QAM" or "FFT 64 at 12 kHz").
+    const char* only = std::getenv("GW_MODEFLOOR_ONLY");
+    for (const Pick& pk : picks) {
+        if (only && (pk.s.name + " " + pk.name).find(only) == std::string::npos) continue;
+        const int idx = modeIndexOf(pk.m, pk.r);
+        const double R = requiredRejectionDb(idx, std::nan(""), false);
+        const double sp = static_cast<double>(pk.s.fo) / pk.s.ofdm.fft_size;
+        int kmin = -1;
+        for (int k = 0; k < 2000; ++k) {
+            bool fits = true;
+            ChannelFilterRequest q = neighborRequest(pk.s, k * sp, &fits);
+            if (!fits) break;
+            q.required_rejection_db = R;
+            q.wide_required_rejection_db = requiredWideRejectionDb(0.0);
+            q.image_required_rejection_db = R;
+            if (checkNeighborGap(q, sp).ok) { kmin = k; break; }
+        }
+        if (kmin < 0) {
+            std::printf("  %s, %s: no gap below the device Nyquist frequency meets %.1f dB\n",
+                        pk.s.name.c_str(), pk.name, R);
+            continue;
+        }
+        NeighborPoint np;
+        np.planned = true;
+        np.i_over_s_db = neighborLeakDb(pk.s, kmin * sp, static_cast<uint8_t>(idx), g_full ? 12 : 4, R);
+        const double th = static_cast<double>(linkModeLossPointDb(static_cast<uint8_t>(idx)));
+        const double in = std::pow(10.0, (np.i_over_s_db + th) / 10.0);
+        const double cost = 10.0 * std::log10(1.0 + in);
+        std::printf("  %s, %s: floor %.1f dB met from %d spacings (%.1f Hz); measured I/S %.1f dB; at the "
+                    "1 %% point %.2f dB the neighbor costs %.3f dB\n", pk.s.name.c_str(), pk.name, R, kmin,
+                    kmin * sp, np.i_over_s_db, th, cost);
+        std::fflush(stdout);
+        if (g_full || std::getenv("GW_MODEFLOOR_SWEEP")) {
+            for (int k = kmin + 4; k <= kmin + 40; k += 6) {
+                bool fits = true;
+                (void)neighborRequest(pk.s, k * sp, &fits);
+                if (!fits) break;
+                std::printf("    gap %d spacings: leak %.1f dB\n", k,
+                            neighborLeakDb(pk.s, k * sp, static_cast<uint8_t>(idx), 4, R));
+            }
+        }
+        check(np.planned, std::string(pk.name) + ": the plan accepts the floor's gap");
+        // The gate stays 0.1 dB. The interference is what lands inside A's occupied band
+        // (the receiver's subcarriers), through A's receive filter, including the neighbor's own
+        // transmitted skirt, which the rule counts.
+        check(cost <= 0.1, pk.s.name + ", " + pk.name + ": the neighbor at the floor's minimum gap costs at most 0.1 dB");
+        {
+            // The same claim through the decoder (the figure above is computed from the leak).
+            const size_t nf = (pk.m == Modulation::QPSK ? 160 : 40) * (g_full ? 2 : 1);
+            const DecodeCost dc = decodeCost(pk.s, pk.m, pk.r, kmin, nf);
+            std::printf("    decode: %zu codewords; alone at %.2f dB (first 0.5 dB step at which it loses at least 1 %%) lost %.0f; with the neighbor at +0.1 dB lost %.0f%c",
+                        dc.codewords, dc.th, dc.bad_alone, dc.bad_with, 10);
+            check(dc.planned && dc.codewords >= 400, pk.s.name + ", " + pk.name + ": decode measurement ran enough codewords");
+            if (!dc.measurable)
+                std::printf("    NOT MEASURED: the receiver alone loses %.0f of %zu codewords at every level tried (no 1 %% crossing)%c",
+                            dc.bad_alone, dc.codewords, 10);
+            check(!dc.measurable || dc.bad_with <= dc.bad_alone + 1.0,
+                  pk.s.name + ", " + pk.name + ": decoded, the neighbor at the floor's minimum gap costs at most 0.1 dB at the 1 % point");
+            if (pk.m == Modulation::QAM1024 && pk.s.ofdm.cp_samples == 128) {
+                // Control: the same neighbor 50 dB stronger must show up in the decode.
+                const DecodeCost ct = decodeCost(pk.s, pk.m, pk.r, kmin, nf, 50.0);
+                std::printf("    control, neighbor 50 dB stronger: lost %.0f of %zu (alone %.0f)%c", ct.bad_with, ct.codewords, ct.bad_alone, 10);
+                check(ct.bad_with > ct.bad_alone + 3.0, "the decode measurement sees a neighbor 50 dB stronger (it can fail)");
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Acquisition next to a neighbor, through the wide filter
 // ---------------------------------------------------------------------------
@@ -1749,21 +2249,14 @@ void testNeighbor() {
 // Baseband of the receive channelizer started wide (the filter used while the
 // receiver searches), padded the way rxDecode pads.
 ComplexBuf rxBasebandWide(const Case& c, const CarrierLinkConfig& cfg, const std::vector<float>& dev,
-                          const ChannelFilterPlan& rxplan, double center_hz) {
+                          const ChannelFilterPlan& rxplan, double center_hz, bool agc_on = true) {
     RxChannelizerConfig rc = rxCfg(c, rxplan, false);
     rc.center_hz = center_hz;
-    rc.agc = ChannelAgcConfig();
+    if (agc_on) rc.agc = ChannelAgcConfig();   // else the gain stays pinned at 0 dB (rxCfg)
     rc.start_wide = true;
     RxChannelizer rx(rc);
-    std::vector<float> in = dev;
-    in.resize(dev.size() + static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
-                                               static_cast<double>(c.fd) / static_cast<double>(c.fo)), 0.f);
-    ComplexBuf bb, out;
-    const size_t chunk = 4096;
-    for (size_t i = 0; i < in.size(); i += chunk) {
-        rx.process(in.data() + i, std::min(chunk, in.size() - i), out);
-        bb.insert(bb.end(), out.begin(), out.end());
-    }
+    ComplexBuf bb = feedPadded(rx, dev, static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
+                                                            static_cast<double>(c.fd) / static_cast<double>(c.fo)));
     return bb;
 }
 
@@ -1856,9 +2349,23 @@ WideResult widePoint(const NeighborSetup& s, int k, double R, uint8_t mode, doub
         tally(res.alone, decode(lr, noisy(bb_alone, ns)));
         tally(res.with_eq, decode(lr, noisy(rxBasebandWide(ca, lr, mix(true, 1.0), prx, s.fcA), ns)));
         tally(res.with_hi, decode(lr, noisy(rxBasebandWide(ca, lr, mix(true, 3.1623), prx, s.fcA), ns)));
-        // A silent: anything the receiver acquires is the neighbor.
+        // A silent: anything the receiver acquires is the neighbor. The gain stays pinned at 0 dB
+        // here, with the noise level taken from the wanted carrier at the same gain: the noise is
+        // added after the filter, and an AGC working on the filter output alone would lift the
+        // neighbor's residual (60 dB of gain is allowed) to the level of a wanted carrier, which
+        // the noise ahead of the AGC in a real front end prevents.
+        const ComplexBuf bb_alone_pin = rxBasebandWide(ca, lr, mix(true, 0.0), prx, s.fcA, false);
+        double pwp = 0.0;
+        const size_t npp = bb_alone_pin.size() * 9 / 10;
+        for (size_t i = 0; i < npp; ++i) pwp += std::norm(bb_alone_pin[i]);
+        pwp /= static_cast<double>(npp);
+        const double sgp = std::sqrt(noiseSigma2(lc, pwp, esn0_db) / 2.0);
         auto bonly = [&](double gb, WideTally& tt) {
-            const LinkResult r = decode(lr, noisy(rxBasebandWide(ca, lr, mix(false, gb), prx, s.fcA), ns));
+            ComplexBuf x = rxBasebandWide(ca, lr, mix(false, gb), prx, s.fcA, false);
+            std::mt19937 rng(ns);
+            std::normal_distribution<double> nd(0.0, 1.0);
+            for (auto& v : x) v += ComplexSample(static_cast<float>(sgp * nd(rng)), static_cast<float>(sgp * nd(rng)));
+            const LinkResult r = decode(lr, x);
             ++tt.trials;
             if (r.locked) ++tt.locked;
             if (r.frames >= 1) ++tt.framed;
@@ -1880,6 +2387,86 @@ void printWide(const char* tag, int k, const WideResult& r) {
                 tag, k, r.narrow_rej_db, r.wide_rej_db, r.narrow_actual_db, r.wide_actual_db, f(r.alone).c_str(), f(r.with_eq).c_str(),
                 f(r.with_hi).c_str(), f(r.only_eq).c_str(), f(r.only_hi).c_str());
     std::fflush(stdout);
+}
+
+// Diagnostic (named only): what the receiver locks on when the wanted carrier is silent. One
+// point of the wide-acquisition grid (GW_WACQ_K spacings, default 54; GW_WACQ_CP, default 32;
+// GW_WACQ_TRIALS, default 20). Per trial: the neighbor 10 dB stronger alone, and the same noise
+// with no neighbor at all; the neighbor's power through the wide filter against the noise.
+void testWideLockDiag() {
+    std::printf("=== wacq: lock with the wanted carrier silent ===\n");
+    const int k = std::getenv("GW_WACQ_K") ? std::atoi(std::getenv("GW_WACQ_K")) : 54;
+    const size_t cp = std::getenv("GW_WACQ_CP") ? static_cast<size_t>(std::atoi(std::getenv("GW_WACQ_CP"))) : 32;
+    const int trials = std::getenv("GW_WACQ_TRIALS") ? std::atoi(std::getenv("GW_WACQ_TRIALS")) : 20;
+    const double R = 312.5, esn0 = 2.38 + 3.0;
+    NeighborSetup w;
+    w.name = "FFT 128 at 24 kHz, M=8";
+    w.fd = 192000; w.fo = 24000;
+    w.ofdm = symmetricOfdm(128, 24000, 32);
+    w.fcA = 60000.0;
+    const NeighborSetup s = withCp(w, cp);
+    const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
+    bool fits = true;
+    ChannelFilterRequest q = neighborRequest(s, k * sp, &fits);
+    q.acquisition_range_hz = R;
+    q.foreign_edge_hz -= R + sp;
+    const ChannelFilterPlan prx = planChannelFilters(q);
+    if (!fits || !prx.ok) { std::printf("  not planned: %s\n", prx.refusal.c_str()); return; }
+    Case ca;
+    ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
+    const double half_band = occupiedBandEdgesHz(s.ofdm).high_hz;
+    const double fcB = s.fcA + 2.0 * half_band + k * sp;
+    Case cb = ca; cb.fc = fcB;
+    CarrierLinkConfig lc = linkCfg(s.ofdm, modeQpsk12());
+    lc.cfo_acquisition_range_hz = R;
+    int lockB = 0, lockN = 0, lockP = 0, lockNP = 0;
+    std::printf("  preamble long symbols %u\n", static_cast<unsigned>(lc.frame.preamble_long_syms));
+    for (int t = 0; t < trials; ++t) {
+        const uint32_t sa = 500 + 2 * static_cast<uint32_t>(t), sb = 501 + 2 * static_cast<uint32_t>(t);
+        const std::vector<float> a = txDevice(ca, lc, 2, sa, true, s.fcA + 0.8 * R);
+        const std::vector<float> b = txDevice(cb, lc, 2, sb, true, fcB - 0.8 * R);
+        std::mt19937 orng(900 + static_cast<uint32_t>(t));
+        const size_t off_b = orng() % 4000;
+        std::vector<float> sumA(a.size() + 4000 + off_b, 0.f), sumB(sumA.size(), 0.f);
+        for (size_t i = 0; i < a.size(); ++i) sumA[i] = a[i];
+        for (size_t i = 0; i < b.size(); ++i) sumB[i + off_b] = 3.1623f * b[i];
+        // pinned: gain 0 dB, noise taken from the wanted carrier at the same gain; agc: the AGC works
+        // on the filter output, noise added after it (the neighbor's residual is lifted by up to 60 dB).
+        for (int pin = 0; pin < 2; ++pin) {
+            const ComplexBuf bbA = rxBasebandWide(ca, lc, sumA, prx, s.fcA, pin == 0);
+            const ComplexBuf bbB = rxBasebandWide(ca, lc, sumB, prx, s.fcA, pin == 0);
+            double pw = 0.0, pb = 0.0;
+            const size_t npw = bbA.size() * 9 / 10;
+            for (size_t i = 0; i < npw; ++i) pw += std::norm(bbA[i]);
+            pw /= static_cast<double>(npw);
+            size_t nb = 0;
+            for (size_t i = 0; i < bbB.size(); ++i) if (std::norm(bbB[i]) > 0.0) { pb += std::norm(bbB[i]); ++nb; }
+            pb /= static_cast<double>(std::max<size_t>(nb, 1));
+            const double sg = std::sqrt(noiseSigma2(lc, pw, esn0) / 2.0);
+            const uint32_t ns = 3000 + static_cast<uint32_t>(t);
+            auto run = [&](ComplexBuf x, bool with_b) {
+                std::mt19937 rng(ns);
+                std::normal_distribution<double> nd(0.0, 1.0);
+                for (size_t i = 0; i < x.size(); ++i) {
+                    const ComplexSample nz(static_cast<float>(sg * nd(rng)), static_cast<float>(sg * nd(rng)));
+                    x[i] = (with_b ? x[i] : ComplexSample(0.f, 0.f)) + nz;
+                }
+                CarrierRx rx(lc);
+                for (size_t i = 0; i < x.size(); i += 1000) rx.process(x.data() + i, std::min<size_t>(1000, x.size() - i));
+                return rx.stats();
+            };
+            const CarrierRxStats sB = run(bbB, true), sN = run(bbB, false);
+            (pin ? lockP : lockB) += sB.acquisitions > 0 ? 1 : 0;
+            (pin ? lockNP : lockN) += sN.acquisitions > 0 ? 1 : 0;
+            std::printf("  trial %2d %-6s: neighbor %.1f dB re A, %.1f dB re noise | with neighbor: acq %llu frames %llu | noise only: acq %llu\n",
+                        t, pin ? "pinned" : "agc", db10(pb / pw), db10(pb / (2.0 * sg * sg)), (unsigned long long)sB.acquisitions,
+                        (unsigned long long)sB.frames, (unsigned long long)sN.acquisitions);
+        }
+        std::fflush(stdout);
+    }
+    std::printf("  k=%d CP %zu: AGC on the filter output: locked with the neighbor %d of %d, on noise alone %d of %d; "
+                "gain pinned: with the neighbor %d of %d, noise alone %d of %d\n",
+                k, cp, lockB, trials, lockN, trials, lockP, trials, lockNP, trials);
 }
 
 void testWideAcquire() {
@@ -1941,7 +2528,7 @@ void testComposite() {
     std::printf("=== 10: composite 20 dB above the carrier ===\n");
     // Case B at its own cyclic prefix of 8 samples has no room for a filter that
     // keeps anything out (its transmit image filter alone fills the budget), so
-    // the plan is refused there; this section uses a cyclic prefix of 64 samples.
+    // the plan is refused there; this section uses a cyclic prefix of 32 samples (half the FFT, the longest the planner makes).
     Case c = caseB();
     {
         ChannelFilterRequest q8 = requestOf(c, false);
@@ -1951,7 +2538,7 @@ void testComposite() {
         check(!p8.ok && p8.refusal.find("cyclic prefix of 8 samples allows") != std::string::npos,
               "composite keep-out at cyclic prefix 8 is refused: " + p8.refusal);
     }
-    c.ofdm.cp_samples = 64;
+    c.ofdm.cp_samples = 32;   // half the FFT, the longest prefix the planner makes
     ChannelFilterRequest q = requestOf(c, false);
     // The nearest composite component is the RDS subcarrier whose upper edge
     // is 59.4 kHz and whose lower edge is 54.6 kHz; the carrier's lower band
@@ -1979,8 +2566,9 @@ void testComposite() {
     lcfg.composite.pilot_level = 0.02;
     lcfg.composite.stereo_level = 0.1;
     lcfg.composite.rds_level = 0.02;
-    std::vector<float> zeros(dev.size(), 0.f), comp;
+    std::vector<float> comp;
     {
+        const std::vector<float> zeros(dev.size(), 0.f);
         LoopbackChannel ch(lcfg);
         ch.process(zeros.data(), zeros.size(), comp);
     }
@@ -2031,8 +2619,8 @@ void testComposite() {
     // Squelch: carrier off, threshold 10 dB below the carrier's own level.
     const double carrier_level = meanTail(l0, true);
     bool opened = false;
-    std::vector<float> comp_only(comp.size());
-    for (size_t k = 0; k < comp.size(); ++k) comp_only[k] = static_cast<float>(scale) * comp[k];
+    std::vector<float> comp_only(std::move(comp));   // the composite is not needed unscaled any more
+    for (float& v : comp_only) v *= static_cast<float>(scale);
     runRx(comp_only, true, carrier_level - 10.0, carrier_level - 15.0, nullptr, nullptr, &opened);
     check(!opened, "the composite alone never opens a squelch set 10 dB below the carrier");
     bool opened_carrier = false;
@@ -2042,12 +2630,731 @@ void testComposite() {
 
 } // anonymous
 
+// ---------------------------------------------------------------------------
+// Every ratio accepted before the exact stage: the captured outputs
+// ---------------------------------------------------------------------------
+
+// ---- begin captured-output kit (uses only the interface that predates the exact stage)
+struct Capture {
+    uint64_t hash = 0;          // FNV-1a over the bits of every output sample
+    size_t   n = 0;             // output samples
+    double   energy = 0.0;      // sum of |z|^2
+    float    probe[4] = {};     // output samples at 1/8, 3/8, 5/8, 7/8 of the stream (real part)
+    double   delay = 0.0;       // totalDelaySamples (rx) or groupDelaySamples (tx)
+    double   rx_span = 0.0, tx_span = 0.0;
+    uint64_t retune_k = 0;      // RxChannelizer::retune result at a fixed point
+    uint64_t in_count = 0, out_count = 0;   // inputSamples / outputSamples (rx)
+};
+
+void capAdd(Capture& c, const float* v, size_t k, std::vector<float>& keep) {
+    for (size_t i = 0; i < k; ++i) {
+        uint32_t u; std::memcpy(&u, &v[i], 4);
+        for (int b = 0; b < 4; ++b) { c.hash ^= (u >> (8 * b)) & 0xFFu; c.hash *= 1099511628211ull; }
+        c.energy += static_cast<double>(v[i]) * v[i];
+        keep.push_back(v[i]);
+    }
+}
+
+void capFinish(Capture& c, const std::vector<float>& keep, size_t stride) {
+    c.n = keep.size() / stride;
+    for (int i = 0; i < 4; ++i)
+        c.probe[i] = c.n ? keep[((c.n * static_cast<size_t>(2 * i + 1)) / 8) * stride] : 0.f;
+}
+
+Capture captureRx(uint32_t fd, uint32_t fo, double fc, double pass_hz, size_t cp, bool complex_in) {
+    ChannelFilterRequest q;
+    q.device_rate_hz = fd; q.ofdm_rate_hz = fo;
+    q.center_hz = complex_in ? 0.0 : fc;
+    q.complex_input = complex_in;
+    q.pass_edge_hz = pass_hz;
+    q.acquisition_range_hz = 0.0;
+    q.cp_samples = cp;
+    const ChannelFilterPlan p = planChannelFilters(q);
+    Capture c; c.hash = 1469598103934665603ull;
+    if (!p.ok) return c;
+    RxChannelizerConfig r;
+    r.filters = p; r.center_hz = q.center_hz; r.complex_input = complex_in;
+    r.symbol_samples = 288; r.start_wide = false;
+    r.agc.min_gain_db = 0.f; r.agc.max_gain_db = 0.f; r.agc.initial_gain_db = 0.f;
+    RxChannelizer rx(r);
+    c.rx_span = p.rx_span; c.tx_span = p.tx_span;
+    uint32_t lcg = 12345u;
+    auto rnd = [&]() { lcg = lcg * 1664525u + 1013904223u; return static_cast<float>(lcg >> 8) / 16777216.f - 0.5f; };
+    const size_t total = 30000;
+    const size_t cuts[] = {1000, 777, 1, 4096, 333};
+    std::vector<float> keep, xr; ComplexBuf xc, out;
+    size_t done = 0, ci = 0;
+    while (done < total) {
+        const size_t n = std::min(cuts[ci++ % 5], total - done);
+        if (complex_in) {
+            xc.resize(n);
+            for (size_t i = 0; i < n; ++i) { const float a = rnd(), b = rnd(); xc[i] = ComplexSample(a, b); }
+            rx.process(xc.data(), n, out);
+        } else {
+            xr.resize(n);
+            for (size_t i = 0; i < n; ++i) xr[i] = rnd();
+            rx.process(xr.data(), n, out);
+        }
+        for (const ComplexSample& z : out) {
+            const float v[2] = {z.real(), z.imag()};
+            capAdd(c, v, 2, keep);
+        }
+        done += n;
+        if (done >= 6000 && c.retune_k == 0) c.retune_k = rx.retune(fc + 100.0);
+    }
+    capFinish(c, keep, 2);
+    c.delay = rx.totalDelaySamples();
+    c.in_count = rx.inputSamples(); c.out_count = rx.outputSamples();
+    return c;
+}
+
+Capture captureTx(uint32_t fd, uint32_t fo, double fc, double pass_hz, size_t cp, bool complex_out) {
+    ChannelFilterRequest q;
+    q.device_rate_hz = fd; q.ofdm_rate_hz = fo;
+    q.center_hz = complex_out ? 0.0 : fc;
+    q.complex_input = complex_out;
+    q.pass_edge_hz = pass_hz;
+    q.acquisition_range_hz = 0.0;
+    q.cp_samples = cp;
+    const ChannelFilterPlan p = planChannelFilters(q);
+    Capture c; c.hash = 1469598103934665603ull;
+    if (!p.ok) return c;
+    TxChannelizerConfig t;
+    t.filters = p; t.center_hz = q.center_hz; t.complex_output = complex_out;
+    t.ramp_s = 0.0;
+    TxChannelizer tx(t);
+    c.rx_span = p.rx_span; c.tx_span = p.tx_span;
+    uint32_t lcg = 777u;
+    auto rnd = [&]() { lcg = lcg * 1664525u + 1013904223u; return static_cast<float>(lcg >> 8) / 16777216.f - 0.5f; };
+    const size_t total = 9000;
+    const size_t cuts[] = {500, 123, 1, 2048, 61};
+    std::vector<float> keep, outr; ComplexBuf in, outc;
+    size_t done = 0, ci = 0;
+    tx.keyUp();
+    while (done < total) {
+        const size_t n = std::min(cuts[ci++ % 5], total - done);
+        in.resize(n);
+        for (size_t i = 0; i < n; ++i) { const float a = rnd(), b = rnd(); in[i] = ComplexSample(a, b); }
+        if (complex_out) {
+            outc.clear(); tx.process(in.data(), n, outc);
+            for (const ComplexSample& z : outc) { const float v[2] = {z.real(), z.imag()}; capAdd(c, v, 2, keep); }
+        } else {
+            outr.clear(); tx.process(in.data(), n, outr);
+            capAdd(c, outr.data(), outr.size(), keep);
+        }
+        done += n;
+    }
+    if (complex_out) {
+        outc.clear(); tx.keyDown(outc);
+        for (const ComplexSample& z : outc) { const float v[2] = {z.real(), z.imag()}; capAdd(c, v, 2, keep); }
+    } else {
+        outr.clear(); tx.keyDown(outr);
+        capAdd(c, outr.data(), outr.size(), keep);
+    }
+    capFinish(c, keep, complex_out ? 2 : 1);
+    c.delay = tx.groupDelaySamples();
+    return c;
+}
+
+void printCapture(const char* tag, const Capture& c) {
+    std::printf("CAP %-28s hash %016llx n %zu energy %.9g probe %.9g %.9g %.9g %.9g delay %.12g "
+                "rxspan %.12g txspan %.12g retune %llu in %llu out %llu\n",
+                tag, static_cast<unsigned long long>(c.hash), c.n, c.energy,
+                static_cast<double>(c.probe[0]), static_cast<double>(c.probe[1]),
+                static_cast<double>(c.probe[2]), static_cast<double>(c.probe[3]), c.delay,
+                c.rx_span, c.tx_span, static_cast<unsigned long long>(c.retune_k),
+                static_cast<unsigned long long>(c.in_count), static_cast<unsigned long long>(c.out_count));
+}
+
+struct CapCase { const char* name; uint32_t fd, fo; double fc, pass; size_t cp; };
+const CapCase kCapCases[] = {
+    {"48000>44100 (147/160)", 48000, 44100, 11000.0, 4500.0, 36},
+    {"44100>48000 (160/147)", 44100, 48000, 11000.0, 4500.0, 36},
+    {"88200>48000 (80/147)",  88200, 48000, 11000.0, 4500.0, 36},
+    {"48000>32000 (2/3)",     48000, 32000, 12000.0, 3600.0, 32},
+    {"32000>48000 (3/2)",     32000, 48000, 9000.0, 4000.0, 36},
+    {"192000>12000 (dec 16)", 192000, 12000, 67000.0, 3600.0, 8},
+    {"48000>48000 (dec 1)",   48000, 48000, 12000.0, 4500.0, 32},
+};
+// ---- end captured-output kit
+
+
+struct Expected {
+    const char* tag;
+    uint64_t hash; size_t n; double energy; float probe[4];
+    double delay, rx_span, tx_span; uint64_t retune, in_count, out_count;
+};
+// Captured from the converter before the exact stage existed (same inputs, same cuts).
+// The hash is exact on the compiler that captured it (MSVC, Release); the other figures
+// are compared closely on every compiler, because a different float contraction moves
+// the last bits but not a changed path.
+const Expected kExpected[] = {
+    {"48000>44100 (147/160) rx real", 0x9926da9c388f5592ull, 27563, 3679.17678, {0.100514673f, 0.123724505f, 0.255472332f, -0.348143816f}, 9.64375, 19.2875, 19.18125, 5722, 30000, 27563},
+    {"48000>44100 (147/160) tx real", 0x9176584db0ae3b22ull, 9820, 353.714401, {-0.0294959173f, -0.183931172f, 0.0511849076f, 0.0973827243f}, 9.590625, 19.2875, 19.18125, 0, 0, 0},
+    {"48000>44100 (147/160) rx iq", 0xbd31697f63985ec9ull, 27563, 2034.72287, {0.102516115f, 0.35039854f, -0.0146467602f, 0.119028822f}, 7.80625, 15.6125, 17.34375, 5718, 30000, 27563},
+    {"48000>44100 (147/160) tx iq", 0xa9b5a3f6ec7ae6d8ull, 9818, 714.859927, {0.0276520252f, 0.0983779728f, -0.165243924f, -0.129211098f}, 8.671875, 15.6125, 17.34375, 0, 0, 0},
+    {"44100>48000 (160/147) rx real", 0x3ee8a2fa2d6b8ab5ull, 32654, 4658.14431, {0.036397852f, 0.14520514f, 0.212730706f, 0.0977554396f}, 10.880952381, 21.7619047619, 21.8775510204, 6777, 30000, 32654},
+    {"44100>48000 (160/147) tx real", 0x9b91a1dba0deefa0ull, 8291, 269.039211, {-0.144882798f, -0.138685092f, -0.0866428092f, -0.323480427f}, 10.9387755102, 21.7619047619, 21.8775510204, 0, 0, 0},
+    {"44100>48000 (160/147) rx iq", 0x9192339927e699b7ull, 32654, 2828.94026, {-0.142517358f, -0.0108472966f, -0.267798871f, -0.259205669f}, 5.4387755102, 10.8775510204, 10.9931972789, 6766, 30000, 32654},
+    {"44100>48000 (160/147) tx iq", 0x056fffb968e56bd5ull, 8281, 650.005, {-0.210279629f, -0.104583569f, -0.292922229f, 0.0883281678f}, 5.49659863946, 10.8775510204, 10.9931972789, 0, 0, 0},
+    {"88200>48000 (80/147) rx real", 0x8b82e22c6dd86a32ull, 16327, 1176.4144, {-0.351678848f, -0.322270781f, -0.269676983f, 0.071840398f}, 10.3367346939, 20.6734693878, 20.8775510204, 3399, 30000, 16327},
+    {"88200>48000 (80/147) tx real", 0x5dc0b75f2d6f41fcull, 16580, 548.989278, {-0.198438004f, 0.0281227008f, -0.044267498f, -0.3698816f}, 10.4387755102, 20.6734693878, 20.8775510204, 0, 0, 0},
+    {"88200>48000 (80/147) rx iq", 0x6c022b089732d3afull, 16327, 726.031743, {0.0257994514f, 0.164501861f, -0.000542910071f, 0.0383385234f}, 7.07142857143, 14.1428571429, 15.4353741497, 3392, 30000, 16327},
+    {"88200>48000 (80/147) tx iq", 0xa3730d4bfcfb9701ull, 16571, 1297.5517, {-0.267987967f, -0.100667037f, -0.186814323f, -0.291786879f}, 7.71768707483, 14.1428571429, 15.4353741497, 0, 0, 0},
+    {"48000>32000 (2/3) rx real", 0xf06e649e349fa82aull, 20000, 2207.7291, {-0.0392625891f, -0.277685463f, -0.368923604f, 0.108592518f}, 7.83333333333, 15.6666666667, 16, 4154, 30000, 20000},
+    {"48000>32000 (2/3) tx real", 0x46c020a0198ab74bull, 13527, 557.656754, {-0.0253006723f, 0.0807691142f, 0.208365768f, -0.368761659f}, 8, 15.6666666667, 16, 0, 0, 0},
+    {"48000>32000 (2/3) rx iq", 0x66fdd9adefd6eecbull, 20000, 1148.29956, {0.175991252f, -0.0311456602f, -0.0188435651f, 0.251546353f}, 7.16666666667, 14.3333333333, 16, 4152, 30000, 20000},
+    {"48000>32000 (2/3) tx iq", 0x3bbfa6a57b190b13ull, 13527, 1115.36358, {0.0253006723f, 0.0807691142f, -0.208365768f, -0.368761659f}, 8, 14.3333333333, 16, 0, 0, 0},
+    {"32000>48000 (3/2) rx real", 0x9009c2ce0ca8127eull, 45000, 6158.06342, {0.114736669f, 0.344044507f, 0.487921834f, 0.435076922f}, 18.5, 37, 36.5, 9347, 30000, 45000},
+    {"32000>48000 (3/2) tx real", 0xf881af6309fec6b1ull, 6026, 136.094613, {0.113742776f, 0.0274986513f, -0.0594712235f, -0.272151828f}, 18.25, 37, 36.5, 0, 0, 0},
+    {"32000>48000 (3/2) rx iq", 0x72f75bcb6bead7e2ull, 45000, 4101.20028, {-0.0971351787f, -0.0224457309f, 0.210322708f, 0.233194485f}, 8, 16, 15.5, 9326, 30000, 45000},
+    {"32000>48000 (3/2) tx iq", 0xca95618e163b7134ull, 6012, 358.716807, {-0.0406980366f, 0.11157155f, -0.233688429f, -0.308126211f}, 7.75, 16, 15.5, 0, 0, 0},
+    {"192000>12000 (dec 16) rx real", 0x1b2b784b829c5424ull, 1875, 39.1268288, {-0.0567396507f, -0.0896070376f, 0.135825932f, -0.146692753f}, 3.125, 6.25, 6.25, 395, 30000, 1875},
+    {"192000>12000 (dec 16) tx real", 0x9d4155097c9c0daaull, 144144, 11937.0933, {0.00552463718f, 0.231198475f, 0.280361831f, 0.156263709f}, 3.125, 6.25, 6.25, 0, 0, 0},
+    {"192000>12000 (dec 16) rx iq", 0xb18995e2bc04d9e7ull, 1875, 19.5411181, {0.0671294257f, -0.109650306f, -0.0550378598f, 0.136102483f}, 3.125, 6.25, 6.25, 395, 30000, 1875},
+    {"192000>12000 (dec 16) tx iq", 0xa92e073949cdf610ull, 144144, 23874.1866, {-0.0265988335f, -0.257956684f, -0.328139991f, 0.322594374f}, 3.125, 6.25, 6.25, 0, 0, 0},
+    {"48000>48000 (dec 1) rx real", 0xf628495a706767ccull, 30000, 4541.35463, {0.467208385f, 0.0171424467f, -0.247527212f, -0.0377780572f}, 5, 10, 10, 6217, 30000, 30000},
+    {"48000>48000 (dec 1) tx real", 0xe06849b7d6cc4d88ull, 9012, 337.777258, {0.220912516f, -0.170938656f, -0.290766329f, -0.161324099f}, 5, 10, 10, 0, 0, 0},
+    {"48000>48000 (dec 1) rx iq", 0x27e028264c496aa2ull, 30000, 2393.29766, {0.263824433f, -0.030157499f, -0.16238679f, 0.177532002f}, 4, 8, 8, 6215, 30000, 30000},
+    {"48000>48000 (dec 1) tx iq", 0x9378af180360a702ull, 9010, 707.929024, {0.0271507241f, -0.09676186f, -0.302347869f, -0.0193064511f}, 4, 8, 8, 0, 0, 0},
+};
+
+void testCapture() {
+    std::printf("=== 1b: accepted ratios keep their outputs ===\n");
+    size_t idx = 0;
+    for (const CapCase& k : kCapCases) {
+        for (int cx = 0; cx < 2; ++cx) {
+            // The table is ordered per case: rx real, tx real, rx iq, tx iq.
+            for (int rxd = 1; rxd >= 0; --rxd) {
+                const Expected& e = kExpected[idx++];
+                const Capture c = rxd ? captureRx(k.fd, k.fo, k.fc, k.pass, k.cp, cx != 0)
+                                      : captureTx(k.fd, k.fo, k.fc, k.pass, k.cp, cx != 0);
+                const std::string tag = std::string(e.tag);
+                check(tag.find(k.name) == 0, tag + ": table order");
+                check(c.n == e.n && c.n > 0, tag + num(": %.0f samples out", static_cast<double>(c.n)));
+                check(std::fabs(c.delay - e.delay) < 1e-9 &&
+                          std::fabs(c.rx_span - e.rx_span) < 1e-9 &&
+                          std::fabs(c.tx_span - e.tx_span) < 1e-9, tag + ": delay and spans");
+                check(c.in_count == e.in_count && c.out_count == e.out_count, tag + ": input and output counts");
+                check(c.retune_k == e.retune, tag + ": retune index");
+                check(std::fabs(c.energy - e.energy) <= 1e-4 * e.energy, tag + ": energy");
+                bool pr = true;
+                for (int i = 0; i < 4; ++i) pr = pr && std::fabs(c.probe[i] - e.probe[i]) < 1e-4f;
+                check(pr, tag + ": probe samples");
+#if defined(_MSC_VER)
+                check(c.hash == e.hash, tag + ": output identical bit for bit");
+#endif
+            }
+        }
+    }
+    check(idx == sizeof(kExpected) / sizeof(kExpected[0]), "every captured row used");
+}
+
+// ---------------------------------------------------------------------------
+// The exact-ratio resampler
+// ---------------------------------------------------------------------------
+
+struct ExactMeasure { double worst_spur_db = -300, ripple_db = 0, alias_db = -300; };
+
+ComplexBuf toneIn(double f, double fin, size_t n) {
+    ComplexBuf x(n);
+    for (size_t i = 0; i < n; ++i) {
+        const double ph = 2.0 * kPi * std::fmod(f * static_cast<double>(i) / fin, 1.0);
+        x[i] = ComplexSample(static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph)));
+    }
+    return x;
+}
+
+// Single tones across the passband with one complex gain fitted, so the figure is
+// everything that is not the tone (as the design measurement did, here in float).
+ExactMeasure measureExact(uint32_t fin, uint32_t fout, double fp, double fs) {
+    using cd = std::complex<double>;
+    ExactRatioResampler rs(fin, fout, fp, fs, channelizer::kExactStageAttenDb);
+    const double up = rs.up(), down = rs.down(), H = rs.delayInputSamples();
+    const size_t n_in = 24000;
+    ExactMeasure m;
+    double gmin = 1e9, gmax = 0;
+    for (int i = 0; i < 17; ++i) {
+        const double f = -fp + 2.0 * fp * (i + 0.37) / 17.0;
+        const ComplexBuf x = toneIn(f, fin, n_in);
+        ComplexBuf y(rs.outputCount(n_in) + 2);
+        rs.reset();
+        const size_t k = rs.process(x.data(), n_in, y.data());
+        std::vector<double> t; std::vector<cd> v;
+        for (size_t j = 0; j < k; ++j) {
+            const double tj = static_cast<double>(j) * down / up - H;
+            if (tj < H + 2 || tj > static_cast<double>(n_in) - H - 2) continue;
+            t.push_back(tj); v.emplace_back(y[j].real(), y[j].imag());
+        }
+        cd acc(0, 0);
+        for (size_t j = 0; j < t.size(); ++j)
+            acc += v[j] * std::conj(std::polar(1.0, 2.0 * kPi * std::fmod(f * t[j] / fin, 1.0)));
+        const cd G = acc / static_cast<double>(t.size());
+        double res = 0, sig = 0;
+        for (size_t j = 0; j < t.size(); ++j) {
+            const cd e = G * std::polar(1.0, 2.0 * kPi * std::fmod(f * t[j] / fin, 1.0));
+            res += std::norm(v[j] - e); sig += std::norm(e);
+        }
+        gmin = std::min(gmin, std::abs(G)); gmax = std::max(gmax, std::abs(G));
+        m.worst_spur_db = std::max(m.worst_spur_db, 10.0 * std::log10(std::max(res / sig, 1e-30)));
+    }
+    m.ripple_db = 20.0 * std::log10(gmax / gmin);
+    // Alias: tones from the stop edge up to the input Nyquist frequency (decimation only).
+    for (int i = 0; i < 12 && fs < 0.5 * fin; ++i) {
+        const double f = fs + (0.5 * fin - fs) * (i + 0.5) / 12.0;
+        const ComplexBuf x = toneIn(f, fin, n_in);
+        ComplexBuf y(rs.outputCount(n_in) + 2);
+        rs.reset();
+        const size_t k = rs.process(x.data(), n_in, y.data());
+        double pw = 0; size_t c = 0;
+        for (size_t j = 400; j + 400 < k; ++j) { pw += std::norm(cd(y[j].real(), y[j].imag())); ++c; }
+        m.alias_db = std::max(m.alias_db, 10.0 * std::log10(std::max(pw / static_cast<double>(std::max<size_t>(c, 1)), 1e-30)));
+    }
+    return m;
+}
+
+struct ExactRow { const char* name; uint32_t in, out; double fp, fs; };
+const ExactRow kExactRows[] = {{"44100 -> 8000", 44100, 8000, 3300, 4000},
+                               {"8000 -> 44100", 8000, 44100, 3300, 4000},
+                               {"176400 -> 8000", 176400, 8000, 3300, 4000},
+                               {"48000 -> 44101", 48000, 44101, 17640, 22050}};
+
+void testExact() {
+    std::printf("=== 1c: exact-ratio resampler ===\n");
+    for (const ExactRow& r : kExactRows) {
+        const ExactMeasure m = measureExact(r.in, r.out, r.fp, r.fs);
+        ExactRatioResampler probe(r.in, r.out, r.fp, r.fs, channelizer::kExactStageAttenDb);
+        std::printf("  %-16s taps/out %zu: worst spur %.1f dB, ripple %.5f dB, alias %.1f dB\n", r.name,
+                    probe.tapsPerOutput(), m.worst_spur_db, m.ripple_db, m.alias_db);
+        check(m.worst_spur_db <= -85.0, std::string(r.name) + num(": spurious floor %.1f dB is at most -85 dB", m.worst_spur_db));
+        check(m.ripple_db <= 0.002, std::string(r.name) + num(": passband ripple %.5f dB is at most 0.002 dB", m.ripple_db));
+        check(m.alias_db <= -80.0, std::string(r.name) + num(": alias %.1f dB is at most -80 dB", m.alias_db));
+    }
+    // Impulse: output k is the prototype at (k down / up - H - m) exactly, which fixes the
+    // delay at H input samples and the output instants at k down / up with no drift.
+    for (const ExactRow& r : kExactRows) {
+        ExactRatioResampler s(r.in, r.out, r.fp, r.fs, channelizer::kExactStageAttenDb);
+        const size_t m0 = 777, n_in = 4000;
+        ComplexBuf x(n_in, ComplexSample(0.f, 0.f)), y(s.outputCount(n_in) + 2);
+        x[m0] = ComplexSample(1.f, 0.f);
+        const size_t k = s.process(x.data(), n_in, y.data());
+        const double H = s.delayInputSamples();
+        const double fc = 0.5 * (r.fp + r.fs) / r.in;
+        const double beta = 0.1102 * (channelizer::kExactStageAttenDb - 8.7);
+        auto i0 = [](double v) {
+            double sum = 1, term = 1;
+            for (int j = 1; j < 80; ++j) { term *= (v / (2.0 * j)) * (v / (2.0 * j)); sum += term; }
+            return sum;
+        };
+        auto h = [&](double t) {
+            const double a = t / H;
+            const double w = std::fabs(a) <= 1.0 ? i0(beta * std::sqrt(1.0 - a * a)) / i0(beta) : 0.0;
+            const double arg = 2.0 * kPi * fc * t;
+            return 2.0 * fc * (arg == 0.0 ? 1.0 : std::sin(arg) / arg) * w;
+        };
+        double worst = 0, peak = 0; size_t kpk = 0;
+        const double up = s.up(), down = s.down();
+        for (size_t j = 0; j < k; ++j) {
+            const double t = static_cast<double>(j) * down / up - H - static_cast<double>(m0);
+            worst = std::max(worst, std::fabs(static_cast<double>(y[j].real()) - h(t)));
+            if (std::fabs(y[j].real()) > peak) { peak = std::fabs(y[j].real()); kpk = j; }
+        }
+        const double t_pk = static_cast<double>(kpk) * down / up - H;
+        std::printf("  %-16s impulse at %zu: delay %.0f input samples, peak at input time %.4f, worst error vs the kernel %.2e\n",
+                    r.name, m0, H, t_pk, worst);
+        // Measured 1.4e-8 to 3.9e-6: the table interpolation, largest where the cutoff is near
+        // half the input rate (8000 -> 44100).
+        check(worst < 1e-5, std::string(r.name) + num(": impulse response equals the kernel at the exact instants (%.2e)", worst));
+        check(std::fabs(t_pk - static_cast<double>(m0)) <= 0.5 * std::max(down / up, 1.0) + 1e-9,
+              std::string(r.name) + ": the peak sits at the impulse's input time");
+        check(s.tapsPerOutput() == 2 * static_cast<size_t>(H), std::string(r.name) + ": taps are 2H");
+        // Output count: ceil(n up / down) for the whole stream.
+        const uint64_t want_n = (static_cast<uint64_t>(n_in) * s.up() + s.down() - 1) / s.down();
+        check(k == want_n, std::string(r.name) + num(": output count %.0f", static_cast<double>(k)));
+    }
+    // Block independence, bit for bit, complex and real, over random call sizes.
+    for (const ExactRow& r : kExactRows) {
+        std::mt19937 rng(99);
+        std::uniform_real_distribution<float> u(-1.f, 1.f);
+        const size_t n_in = 20000;
+        ComplexBuf x(n_in);
+        std::vector<float> xr(n_in);
+        for (size_t i = 0; i < n_in; ++i) { x[i] = ComplexSample(u(rng), u(rng)); xr[i] = x[i].real(); }
+        ExactRatioResampler a(r.in, r.out, r.fp, r.fs, channelizer::kExactStageAttenDb);
+        ExactRatioResampler b(r.in, r.out, r.fp, r.fs, channelizer::kExactStageAttenDb);
+        ExactRatioResampler cr(r.in, r.out, r.fp, r.fs, channelizer::kExactStageAttenDb);
+        ExactRatioResampler dr(r.in, r.out, r.fp, r.fs, channelizer::kExactStageAttenDb);
+        ComplexBuf ya(a.outputCount(n_in) + 2), yb;
+        std::vector<float> yc(cr.outputCount(n_in) + 2), yd;
+        const size_t na = a.process(x.data(), n_in, ya.data());
+        const size_t nc = cr.process(xr.data(), n_in, yc.data());
+        std::uniform_int_distribution<size_t> cut(1, 3000);
+        bool counts = true;
+        for (size_t i = 0; i < n_in;) {
+            const size_t n = std::min(cut(rng), n_in - i);
+            ComplexBuf tmp(b.outputCount(n) + 2);
+            const size_t want = b.outputCount(n);
+            const size_t got = b.process(x.data() + i, n, tmp.data());
+            counts = counts && got == want;
+            yb.insert(yb.end(), tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(got));
+            std::vector<float> tf(dr.outputCount(n) + 2);
+            const size_t gf = dr.process(xr.data() + i, n, tf.data());
+            yd.insert(yd.end(), tf.begin(), tf.begin() + static_cast<std::ptrdiff_t>(gf));
+            i += n;
+        }
+        check(counts, std::string(r.name) + ": each call writes exactly outputCount()");
+        check(yb.size() == na && std::memcmp(ya.data(), yb.data(), na * sizeof(ComplexSample)) == 0,
+              std::string(r.name) + ": complex output independent of the call sizes, bit for bit");
+        check(yd.size() == nc && std::memcmp(yc.data(), yd.data(), nc * sizeof(float)) == 0,
+              std::string(r.name) + ": real output independent of the call sizes, bit for bit");
+        // The real path is the complex path on a real signal.
+        ExactRatioResampler er(r.in, r.out, r.fp, r.fs, channelizer::kExactStageAttenDb);
+        ComplexBuf xz(n_in), yz(er.outputCount(n_in) + 2);
+        for (size_t i = 0; i < n_in; ++i) xz[i] = ComplexSample(xr[i], 0.f);
+        const size_t nz = er.process(xz.data(), n_in, yz.data());
+        bool eq = nz == nc;
+        for (size_t i = 0; i < nc && i < nz; ++i) eq = eq && yc[i] == yz[i].real() && yz[i].imag() == 0.f;
+        check(eq, std::string(r.name) + ": the real path equals the complex path on a real signal");
+    }
+    check(throwsWith<std::invalid_argument>([] { ExactRatioResampler r(44100, 8000, 3300, 4000, 30.0); },
+              "ExactRatioResampler: the rates must be above 0, the stop edge above the pass edge, and the attenuation at least 40 dB."),
+          "an attenuation below 40 dB is refused");
+}
+
+// Wall time of one carrier's channelizer per second of signal (named only: `channelizer_test cost`).
+// An I/Q band that contains 0 Hz, +/- 9 kHz at 93.75 Hz spacing on a 48 kHz device: kept at
+// the device rate (M = 1, FFT 512) against decimated by 2 (24 kHz, FFT 256), at three cyclic
+// prefixes. Filters from the planner; the FFT cost is the measured time of the transform the
+// receiver runs once per symbol, per second of signal.
+void testStraddle() {
+    std::printf("=== straddling I/Q band: M = 1 against M = 2 ===\n");
+    const double sp = 93.75;
+    struct V { uint32_t fo; size_t fft; };
+    const V vs[] = {{48000, 512}, {24000, 256}};
+    for (double cp_ms : {1.0, 2.67, 4.0}) {
+        for (const V& v : vs) {
+            ChannelFilterRequest q;
+            q.device_rate_hz = 48000; q.ofdm_rate_hz = v.fo; q.center_hz = 0.0; q.complex_input = true;
+            q.pass_edge_hz = 9000.0 + sp;
+            q.cp_samples = static_cast<size_t>(std::lround(cp_ms * 1e-3 * static_cast<double>(v.fo)));
+            const ChannelFilterPlan p = planChannelFilters(q);
+            FFTEngine fft(v.fft);
+            ComplexBuf in(v.fft, ComplexSample(0.3f, -0.1f)), out;
+            const size_t reps = 4000;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (size_t i = 0; i < reps; ++i) fft.forward(in, out);
+            const double per_fft = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / static_cast<double>(reps);
+            const double syms = static_cast<double>(v.fo) / static_cast<double>(v.fft + q.cp_samples);
+            std::printf("  cp %.2f ms, M=%u (OFDM rate %u, FFT %zu, cp %zu samples): %s; rx taps %zu, tx taps %zu, "
+                        "rx span %.1f samples, FFT %.1f us, %.2f ms of FFT per second of signal\n", cp_ms,
+                        48000 / v.fo, v.fo, v.fft, q.cp_samples, p.ok ? "plan ok" : p.refusal.c_str(),
+                        p.rx_narrow.taps.size(), p.tx.taps.size(), p.rx_span, 1e6 * per_fft, 1e3 * per_fft * syms);
+            if (!p.ok) { check(false, "straddle plan"); continue; }
+            // Loopback through the complex channelizers, both modes, 12 frames.
+            Case c;
+            c.name = "straddle"; c.fd = 48000; c.fo = v.fo; c.fc = 0.0; c.complex_route = true;
+            c.ofdm = symmetricOfdm(v.fft, v.fo, 96, static_cast<uint32_t>(q.cp_samples));
+            const uint8_t sm[] = {modeQpsk12(), modeQam64_23()};
+            for (int mi = 0; mi < 2; ++mi) {
+                const CarrierLinkConfig lc = linkCfg(c.ofdm, sm[mi]);
+                const ComplexBuf frames = makeFrames(lc, 12, 17);
+                TxChannelizerConfig tc;
+                tc.filters = p; tc.center_hz = 0.0; tc.complex_output = true;
+                tc.short_period_samples = c.ofdm.fft_size / 4; tc.fft_size = c.ofdm.fft_size;
+                tc.ramp_s = channelizer::kDefaultRampSeconds;
+                TxChannelizer tx(tc);
+                ComplexBuf dev;
+                tx.keyUp();
+                for (size_t i = 0; i < frames.size(); i += 3000)
+                    tx.process(frames.data() + i, std::min<size_t>(3000, frames.size() - i), dev);
+                tx.keyDown(dev);
+                dev.resize(dev.size() + static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(lc)) * 48000.0 / v.fo), ComplexSample(0.f, 0.f));
+                RxChannelizerConfig rc = rxCfg(c, p, true);
+                rc.center_hz = 0.0; rc.agc = ChannelAgcConfig();
+                RxChannelizer rx(rc);
+                ComplexBuf bb, rxo;
+                for (size_t i = 0; i < dev.size(); i += 4096) {
+                    rx.process(dev.data() + i, std::min<size_t>(4096, dev.size() - i), rxo);
+                    bb.insert(bb.end(), rxo.begin(), rxo.end());
+                }
+                const LinkResult r = decode(lc, bb);
+                std::printf("    loopback %s: frames %llu codewords %llu ok %llu EVM %.1f dB%c", mi == 0 ? "QPSK 1/2" : "64-QAM 2/3",
+                            static_cast<unsigned long long>(r.frames), static_cast<unsigned long long>(r.codewords),
+                            static_cast<unsigned long long>(r.ok), r.evmDb(), 10);
+                check(r.locked && r.frames >= 8 && r.codewords == r.ok && r.pls_failed == 0,
+                      num("straddle loopback, M=%u", 48000u / v.fo) + (mi == 0 ? " QPSK 1/2" : " 64-QAM 2/3") + num(" cp %.2f ms: decodes", cp_ms));
+            }
+        }
+    }
+}
+
+void testCost() {
+    std::printf("=== cost: channelizer wall time per second of signal ===\n");
+    struct K { uint32_t fd, fo; double fc, pass; size_t cp; };
+    const K ks[] = {{192000, 12000, 67000.0, 3600.0, 8}, {176400, 8000, 60000.0, 2400.0, 8},
+                    {44100, 8000, 6000.0, 1375.0, 8}, {48000, 44101, 11000.0, 4500.0, 36}};
+    for (const K& k : ks) {
+        ChannelFilterRequest q;
+        q.device_rate_hz = k.fd; q.ofdm_rate_hz = k.fo; q.center_hz = k.fc;
+        q.pass_edge_hz = k.pass; q.cp_samples = k.cp;
+        const ChannelFilterPlan p = planChannelFilters(q);
+        if (!p.ok) { std::printf("  %u -> %u: %s\n", k.fd, k.fo, p.refusal.c_str()); continue; }
+        RxChannelizerConfig r;
+        r.filters = p; r.center_hz = k.fc; r.symbol_samples = 288;
+        RxChannelizer rx(r);
+        TxChannelizerConfig t;
+        t.filters = p; t.center_hz = k.fc; t.ramp_s = 0.0;
+        TxChannelizer tx(t);
+        const size_t secs = 4;
+        std::vector<float> in(static_cast<size_t>(k.fd) * secs), dev;
+        for (size_t i = 0; i < in.size(); ++i) in[i] = 0.3f * std::sin(0.01f * static_cast<float>(i)) + 0.1f * std::sin(0.37f * static_cast<float>(i));
+        ComplexBuf out;
+        auto t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < in.size(); i += 4096) rx.process(in.data() + i, std::min<size_t>(4096, in.size() - i), out);
+        const double rx_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / secs;
+        ComplexBuf bb(static_cast<size_t>(k.fo) * secs, ComplexSample(0.1f, -0.2f));
+        t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < bb.size(); i += 1024) { dev.clear(); tx.process(bb.data() + i, std::min<size_t>(1024, bb.size() - i), dev); }
+        const double tx_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / secs;
+        std::printf("  %6u -> %5u (%s): rx %.4f s per s of signal, tx %.4f s per s, rx FIR %zu taps, tx FIR %zu taps\n",
+                    k.fd, k.fo, p.rate.exact_ratio_stage ? "exact stage" : (p.rate.decimation ? "whole decimation" : "rational"),
+                    rx_s, tx_s, p.rx_narrow.taps.size(), p.tx.taps.size());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The plan cache
+// ---------------------------------------------------------------------------
+
+bool sameDesign(const IQFilterDesign& a, const IQFilterDesign& b) {
+    return a.taps.size() == b.taps.size() &&
+           (a.taps.empty() || std::memcmp(a.taps.data(), b.taps.data(), a.taps.size() * sizeof(float)) == 0) &&
+           a.sample_rate == b.sample_rate && a.pass_edge_hz == b.pass_edge_hz && a.stop_edge_hz == b.stop_edge_hz &&
+           a.requested_stop_hz == b.requested_stop_hz && a.cutoff_hz == b.cutoff_hz &&
+           a.target_atten_db == b.target_atten_db && a.kaiser_beta == b.kaiser_beta &&
+           a.required_taps == b.required_taps && a.length_limited == b.length_limited &&
+           a.forced_length == b.forced_length;
+}
+
+// Every field of the plan, taps byte for byte.
+bool samePlan(const ChannelFilterPlan& a, const ChannelFilterPlan& b) {
+    return a.ok == b.ok && a.refusal == b.refusal && a.notes == b.notes &&
+           a.rate.ok == b.rate.ok && a.rate.up == b.rate.up && a.rate.down == b.rate.down &&
+           a.rate.decimation == b.rate.decimation && a.rate.exact_ratio_stage == b.rate.exact_ratio_stage &&
+           a.rate.device_rate_hz == b.rate.device_rate_hz && a.rate.ofdm_rate_hz == b.rate.ofdm_rate_hz &&
+           sameDesign(a.rx_narrow, b.rx_narrow) && sameDesign(a.rx_wide, b.rx_wide) && sameDesign(a.tx, b.tx) &&
+           a.pass_edge_hz == b.pass_edge_hz && a.wide_pass_edge_hz == b.wide_pass_edge_hz &&
+           a.rx_stop_edge_hz == b.rx_stop_edge_hz && a.rx_stop_source == b.rx_stop_source &&
+           a.tx_stop_edge_hz == b.tx_stop_edge_hz && a.tx_stop_source == b.tx_stop_source &&
+           a.rx_image_rejection_db == b.rx_image_rejection_db && a.rx_foreign_rejection_db == b.rx_foreign_rejection_db &&
+           a.rx_wide_foreign_rejection_db == b.rx_wide_foreign_rejection_db &&
+           a.tx_image_rejection_db == b.tx_image_rejection_db && a.cp_samples == b.cp_samples &&
+           a.span_budget == b.span_budget && a.rx_span == b.rx_span && a.tx_span == b.tx_span &&
+           a.over_budget == b.over_budget && a.floor_met == b.floor_met &&
+           a.rx_group_delay == b.rx_group_delay && a.tx_group_delay == b.tx_group_delay;
+}
+
+void testPlanCache() {
+    std::printf("=== plan cache ===\n");
+    using clock = std::chrono::steady_clock;
+    // A spread of requests: both neighbor setups at several gaps, with and without a stated floor
+    // and an acquisition range, a refused one, and a plain carrier.
+    std::vector<ChannelFilterRequest> reqs;
+    for (const NeighborSetup& s : {withCp(nbA(), 128), withCp(nbA(), 32), withCp(nbB(), 32), withCp(nbB(), 16)}) {
+        const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
+        for (int k : {0, 17, 33, 60, 100}) {
+            bool fits = true;
+            ChannelFilterRequest q = neighborRequest(s, k * sp, &fits);
+            if (!fits) continue;
+            reqs.push_back(q);
+            q.required_rejection_db = 48.1; q.wide_required_rejection_db = 20.0; q.image_required_rejection_db = 48.1;
+            reqs.push_back(q);
+            q.acquisition_range_hz = 300.0;
+            reqs.push_back(q);
+        }
+    }
+    reqs.push_back(requestOf(caseA(), false));
+    reqs.push_back(requestOf(caseB(), false));
+    reqs.push_back(requestOf(caseC(), false));
+    ChannelFilterRequest bad = requestOf(caseA(), false);
+    bad.center_hz = 0.0;
+    reqs.push_back(bad);
+    int refused = 0;
+    for (const auto& q : reqs) refused += planChannelFiltersUncached(q).ok ? 0 : 1;
+    check(refused >= 1, "the request set holds a refused plan");
+
+    clearChannelFilterPlanCache();
+    check(channelFilterPlanCacheStats().entries == 0, "a cleared cache is empty");
+    double t_design = 0.0, t_hit = 0.0;
+    int same = 0;
+    for (const auto& q : reqs) {
+        auto t0 = clock::now();
+        const ChannelFilterPlan u = planChannelFiltersUncached(q);
+        t_design += std::chrono::duration<double>(clock::now() - t0).count();
+        const ChannelFilterPlan first = planChannelFilters(q);
+        t0 = clock::now();
+        const ChannelFilterPlan again = planChannelFilters(q);
+        t_hit += std::chrono::duration<double>(clock::now() - t0).count();
+        if (samePlan(u, first) && samePlan(u, again)) ++same;
+    }
+    const ChannelFilterPlanCacheStats st = channelFilterPlanCacheStats();
+    std::printf("  %zu requests (%d refused): design %.2f ms a request, cache hit %.4f ms a request; hits %llu misses %llu entries %zu\n",
+                reqs.size(), refused, 1e3 * t_design / static_cast<double>(reqs.size()), 1e3 * t_hit / static_cast<double>(reqs.size()),
+                static_cast<unsigned long long>(st.hits), static_cast<unsigned long long>(st.misses), st.entries);
+    check(same == static_cast<int>(reqs.size()), "a cached plan is identical to the design, every field and every tap");
+    check(st.misses == reqs.size() && st.hits == reqs.size(), "each request was designed once and answered once from the cache");
+    check(st.entries == reqs.size(), "every distinct request is kept");
+
+    // One field changed anywhere is another request.
+    ChannelFilterRequest q0 = reqs[1];
+    const ChannelFilterPlan p0 = planChannelFilters(q0);
+    q0.foreign_edge_hz += 0.001;
+    const ChannelFilterPlanCacheStats before = channelFilterPlanCacheStats();
+    const ChannelFilterPlan p1 = planChannelFilters(q0);
+    check(channelFilterPlanCacheStats().misses == before.misses + 1, "a request one field different is designed, not answered from the cache");
+    check(samePlan(p1, planChannelFiltersUncached(q0)) && !samePlan(p0, p1), "and its plan is its own");
+
+    // The cache is bounded and drops the oldest first.
+    clearChannelFilterPlanCache();
+    ChannelFilterRequest qb = reqs[0];
+    const ChannelFilterPlan first_plan = planChannelFilters(qb);
+    for (size_t i = 1; i <= kPlanCacheEntries; ++i) {
+        ChannelFilterRequest q = qb;
+        q.pass_edge_hz += 0.5 * static_cast<double>(i);
+        (void)planChannelFilters(q);
+    }
+    check(channelFilterPlanCacheStats().entries == kPlanCacheEntries, "the cache holds at most kPlanCacheEntries requests");
+    const uint64_t m0 = channelFilterPlanCacheStats().misses;
+    const ChannelFilterPlan regen = planChannelFilters(qb);
+    check(channelFilterPlanCacheStats().misses == m0 + 1 && samePlan(first_plan, regen), "the oldest request was dropped and designs the same plan again");
+
+    // A carrier pair through the band plan: cold (cache cleared), then the same pair again, and the
+    // verdicts must be the same sentence either way.
+    {
+        const int q1024 = modeIndexOf(Modulation::QAM1024, FECRate::Rate_8_9);
+        auto spec = [&](double lo, double hi) {
+            CarrierSpec c;
+            c.segments.push_back({lo, hi});
+            c.subcarrier_spacing_hz = 93.75;
+            c.cp_duration_s = 0.0025;
+            c.modes = {q1024};
+            return c;
+        };
+        auto pairOnce = [&](double gap, std::string* why_out) {
+            const auto t0 = clock::now();
+            std::vector<CarrierPlan> v = {derivePlan(48000, spec(2000, 6000)), derivePlan(48000, spec(6000 + gap, 10000 + gap))};
+            *why_out = validateCarriersCapped(v, {}, {});
+            return std::chrono::duration<double>(clock::now() - t0).count();
+        };
+        for (double gap : {1500.0, 3000.0}) {
+            clearChannelFilterPlanCache();
+            std::string cold_why, warm_why;
+            const double t_cold = pairOnce(gap, &cold_why);
+            const ChannelFilterPlanCacheStats sc = channelFilterPlanCacheStats();
+            const double t_warm = pairOnce(gap, &warm_why);
+            const ChannelFilterPlanCacheStats sw = channelFilterPlanCacheStats();
+            std::printf("  pair, gap %.0f Hz: cold %.1f ms (%llu designs, %llu answered from the cache), again %.1f ms (%llu designs); verdict: %s\n",
+                        gap, 1e3 * t_cold, static_cast<unsigned long long>(sc.misses), static_cast<unsigned long long>(sc.hits),
+                        1e3 * t_warm, static_cast<unsigned long long>(sw.misses - sc.misses), cold_why.empty() ? "accepted" : "refused");
+            check(cold_why == warm_why, "the pair's verdict is the same with the plans cached");
+            check(sw.misses == sc.misses, "the same pair again designs nothing");
+        }
+    }
+    clearChannelFilterPlanCache();
+}
+
+// Diagnostic (named only): the lone carrier of nbB through the whole chain against the same
+// frames fed to the receiver directly, at stated levels. GW_NBB_CP sets the prefix (default 32),
+// GW_NBB_FRAMES the frame count (default 20).
+void testNbBAlone() {
+    std::printf("=== nbb: FFT 64 at 12 kHz alone ===\n");
+    const size_t cp = std::getenv("GW_NBB_CP") ? static_cast<size_t>(std::atoi(std::getenv("GW_NBB_CP"))) : 32;
+    const size_t nfr = std::getenv("GW_NBB_FRAMES") ? static_cast<size_t>(std::atoi(std::getenv("GW_NBB_FRAMES"))) : 20;
+    NeighborSetup s = withCp(nbB(), 32);
+    s.ofdm.cp_samples = static_cast<uint32_t>(cp);   // may exceed what the planner makes, to show what then happens
+    Case ca;
+    ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
+    const ChannelFilterPlan prx = planOf(ca, false);
+    std::printf("  %s: plan ok=%d rx taps %zu tx taps %zu cp %u symbol %zu\n", s.name.c_str(), prx.ok ? 1 : 0,
+                prx.rx_narrow.taps.size(), prx.tx.taps.size(), static_cast<unsigned>(s.ofdm.cpLength()),
+                static_cast<size_t>(s.ofdm.symbolLength()));
+    if (!prx.ok) return;
+    struct Md { Modulation m; FECRate r; const char* n; };
+    const Md mds[] = {{Modulation::QPSK, FECRate::Rate_1_2, "QPSK 1/2"}, {Modulation::QAM1024, FECRate::Rate_8_9, "1024-QAM 8/9"}};
+    std::vector<double> levels = {1000.0, 60.0, 40.0, 30.0, 22.0};
+    if (std::getenv("GW_NBB_LEVEL")) levels = {std::atof(std::getenv("GW_NBB_LEVEL"))};
+    for (const Md& md : mds) {
+        const uint8_t idx = static_cast<uint8_t>(linkModeFor(md.m, md.r));
+        const CarrierLinkConfig lc = linkCfg(s.ofdm, idx);
+        std::printf("  %s: preamble long syms %u, frame symbols %u, preamble %zu samples\n", md.n,
+                    static_cast<unsigned>(lc.frame.preamble_long_syms), static_cast<unsigned>(lc.frame.symbols_per_frame),
+                    static_cast<size_t>(carrierPreambleSamples(lc)));
+        const std::vector<float> dev = txDevice(ca, lc, nfr, 41, true, s.fcA);
+        const ComplexBuf chain = rxBaseband(ca, lc, dev, prx, s.fcA);
+        ComplexBuf direct = makeFrames(lc, nfr, 41);
+        direct.resize(direct.size() + 5 * carrierPreambleSamples(lc), ComplexSample(0.f, 0.f));
+        for (int which = 0; which < 2; ++which) {
+            const ComplexBuf& x = which ? direct : chain;
+            double pw = 0.0;
+            const size_t npw = x.size() * 9 / 10;
+            for (size_t i = 0; i < npw; ++i) pw += std::norm(x[i]);
+            pw /= static_cast<double>(npw);
+            for (double lv : levels) {
+                ComplexBuf y = x;
+                if (lv < 900.0) {
+                    std::mt19937 rng(77);
+                    std::normal_distribution<double> nd(0.0, 1.0);
+                    const double sg = std::sqrt(noiseSigma2(lc, pw, lv) / 2.0);
+                    for (auto& v : y) v += ComplexSample(static_cast<float>(sg * nd(rng)), static_cast<float>(sg * nd(rng)));
+                }
+                CarrierRx rx(lc);
+                for (size_t i = 0; i < y.size(); i += 1000) rx.process(y.data() + i, std::min<size_t>(1000, y.size() - i));
+                const CarrierRxStats st = rx.stats();
+                std::printf("    %s %-6s Es/N0 %6.1f: acq %llu lost %llu frames %llu pls_failed %llu cw %llu ok %llu retunes %llu realigned %llu\n",
+                            md.n, which ? "direct" : "chain", lv, (unsigned long long)st.acquisitions, (unsigned long long)st.locks_lost,
+                            (unsigned long long)st.frames, (unsigned long long)st.pls_failed, (unsigned long long)st.codewords,
+                            (unsigned long long)st.codewords_ok, (unsigned long long)st.drift_retunes, (unsigned long long)st.window_realigned);
+                if (std::getenv("GW_NBB_FRAMEDETAIL")) {
+                    for (const CarrierRxFrame& f : rx.takeFrames())
+                        std::printf("      frame: preamble %d pls_ok %d cw %zu ok %zu evm %.1f snr %.1f samples %zu\n",
+                                    f.had_preamble ? 1 : 0, f.link.pls_ok ? 1 : 0, f.link.codewords, f.link.codewords_ok,
+                                    static_cast<double>(f.evm_db), static_cast<double>(f.snr_db), f.samples);
+                }
+                std::fflush(stdout);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> want;
     bool full = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--full") == 0) full = true;
         else want.emplace_back(argv[i]);
+    }
+    // The whole --full run is about ten minutes on this machine and holds about 1.5 GB at its
+    // peak (the composite section). It also runs as four parts, each a named group of sections at
+    // the --full sizes, none over about four minutes; a group name implies --full:
+    //   full1: rate capture exact plan plancache foreign pass stop delay block agc wide widefloor retune
+    //          tx refuse loop composite skirt   (about 1 minute)
+    //   full2: neighbor                          (2 to 4 minutes)
+    //   full3: modefloor                         (about 4 minutes)
+    //   full4: wideacq sweep                     (3 to 4 minutes)
+    {
+        std::vector<std::string> expanded;
+        for (const std::string& w : want) {
+            if (w == "full1") {
+                for (const char* n : {"rate", "capture", "exact", "plan", "plancache", "foreign", "pass", "stop", "delay", "block",
+                                      "agc", "wide", "widefloor", "retune", "tx", "refuse", "loop", "composite", "skirt"})
+                    expanded.emplace_back(n);
+                full = true;
+            } else if (w == "full2") { expanded.emplace_back("neighbor"); full = true; }
+            else if (w == "full3") { expanded.emplace_back("modefloor"); full = true; }
+            else if (w == "full4") { expanded.emplace_back("wideacq"); expanded.emplace_back("sweep"); full = true; }
+            else expanded.push_back(w);
+        }
+        want = expanded;
     }
     g_full = full;
     auto on = [&](const char* name) {
@@ -2066,7 +3373,10 @@ int main(int argc, char** argv) {
     std::printf("channelizer_test: %s run\n", full ? "full" : "default");
     try {
         run("rate", testRate);
+        run("capture", testCapture);
+        run("exact", testExact);
         run("plan", testPlan);
+        run("plancache", testPlanCache);
         run("foreign", testForeign);
         run("pass", testPass);
         run("stop", testStop);
@@ -2081,7 +3391,13 @@ int main(int argc, char** argv) {
         run("loop", testLoop);
         run("composite", testComposite);
         run("neighbor", testNeighbor);
+        run("modefloor", testModeFloor);
+        run("skirt", testSkirt);
         run("wideacq", testWideAcquire);
+        if (!want.empty()) run("cost", testCost);
+        if (!want.empty()) run("straddle", testStraddle);
+        if (!want.empty() && on("nbb")) run("nbb", testNbBAlone);
+        if (!want.empty() && on("wacq")) run("wacq", testWideLockDiag);
         // The ungated neighbor-gap table over the whole grid (14 frames a point):
         // with --full, or when named.
         if (full || !want.empty()) run("sweep", [] {

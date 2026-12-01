@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <random>
@@ -53,7 +54,7 @@ struct Emitted {
     uint8_t mode = 0, counter = 0;
 };
 
-// Plain receiver at known timing: processPreamble on the two long symbols of
+// Plain receiver at known timing: processPreamble on the K long symbols of
 // every preamble, demodulate each frame symbol, decode with LinkFrameDecoder.
 struct Harness {
     CarrierLinkConfig cfg;
@@ -70,8 +71,8 @@ struct Harness {
         if (e.preamble) {
             const size_t shortn = kCarrierShortReps * (cfg.ofdm.fft_size / 4);
             const ComplexBuf longs(stream.begin() + static_cast<std::ptrdiff_t>(pos + shortn),
-                                   stream.begin() + static_cast<std::ptrdiff_t>(pos + shortn + 2 * sym));
-            if (!demod.processPreamble(longs)) return false;
+                                   stream.begin() + static_cast<std::ptrdiff_t>(pos + shortn + cfg.frame.preamble_long_syms * sym));
+            if (!demod.processPreamble(longs, PreambleUse::Acquire, cfg.frame.preamble_long_syms)) return false;
             have_pre = true;
             pos += carrierPreambleSamples(cfg);
         }
@@ -155,7 +156,8 @@ void testCounts() {
     for (auto& c : cases) {
         CarrierTx tx(c.cfg);
         const size_t pre = carrierPreambleSamples(c.cfg), fr = carrierFrameSamples(c.cfg);
-        check(pre == kCarrierShortReps * (c.cfg.ofdm.fft_size / 4) + 2 * c.cfg.ofdm.symbolLength(),
+        check(pre == kCarrierShortReps * (c.cfg.ofdm.fft_size / 4) +
+                        c.cfg.frame.preamble_long_syms * c.cfg.ofdm.symbolLength(),
               "preamble sample formula");
         ComplexBuf probe;
         {
@@ -511,6 +513,113 @@ void testQueueLimit() {
     check(tx.push(0, data.data(), data.size()), "push accepts again after the queue drained");
 }
 
+// FNV-1a over the bit patterns of every sample.
+uint64_t hashSamples(const ComplexBuf& x) {
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](float v) {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        for (int i = 0; i < 4; ++i) { h ^= (u >> (8 * i)) & 0xFFu; h *= 1099511628211ull; }
+    };
+    for (const auto& c : x) { mix(c.real()); mix(c.imag()); }
+    return h;
+}
+
+// ---------------------------------------------------------------------
+void testPreambleLength() {
+    std::printf("=== 8: preamble long symbols ===\n");
+    // K = 2 plans transmit what they always did. The pin was taken from the
+    // transmitter with the default two long symbols (the same generatePreamble
+    // call as before K existed; ofdm_chain_test pins that call itself).
+    {
+        CarrierLinkConfig cfg = makeCarrierLinkConfig(OFDMParams{}, 8);
+        check(cfg.frame.preamble_long_syms == 2, "default plan has two long symbols");
+        CarrierTx tx(cfg);
+        std::mt19937 rng(12345);
+        fillQueue(rng, tx, 3000);
+        ComplexBuf out;
+        for (int i = 0; i < 3; ++i) tx.emitFrame(out);
+        const uint64_t h = hashSamples(out);
+        std::printf("  default FFT 256 plan, 3 frames: %zu samples, hash %016llx\n", out.size(),
+                    static_cast<unsigned long long>(h));
+        constexpr uint64_t kPin = 0xac2bfe8e2454b45dull;
+        check(h == kPin, "default plan's three frames hash to the stored value");
+    }
+    // K from the rule through makeCarrierLinkConfig.
+    OFDMParams ssb;
+    ssb.fft_size = 256; ssb.sample_rate = 8000;
+    { CarrierRun r; r.first_freq = -38; r.count = 77; ssb.explicit_runs = {r}; }
+    const int qpsk = findMode(Modulation::QPSK, FECRate::Rate_1_2, 1);
+    {
+        const CarrierLinkConfig k2 = makeCarrierLinkConfig(ssb, static_cast<uint8_t>(qpsk));
+        const CarrierLinkConfig k2f = makeCarrierLinkConfig(ssb, static_cast<uint8_t>(qpsk), 0.1, 1.0, qpsk);
+        const CarrierLinkConfig k4 = makeCarrierLinkConfig(ssb, static_cast<uint8_t>(qpsk), 0.1, 1.0, kLinkModeLowRateFrom);
+        check(k2.frame.preamble_long_syms == 2, "no floor mode given: two long symbols");
+        check(k2f.frame.preamble_long_syms == 2, "QPSK 1/2 floor on the SSB plan: two long symbols");
+        check(k4.frame.preamble_long_syms == 4, "mode 48 floor on the SSB plan: four long symbols");
+        check(carrierPreambleSamples(k4) == 640 + 4 * 288, "K = 4 SSB preamble is 640 + 4 x 288 samples");
+        check(carrierPreambleSamples(k2) == 640 + 2 * 288, "K = 2 SSB preamble is 640 + 2 x 288 samples");
+        check(validateCarrierLinkConfig(k4).empty(), "K = 4 plan validates");
+        // The frame itself does not change with K.
+        check(k4.frame.symbols_per_frame == k2.frame.symbols_per_frame && k4.frame.pls_copies == k2.frame.pls_copies &&
+              k4.preamble_every_frames == k2.preamble_every_frames, "K does not change the frame or the cadence");
+        CarrierTx tx(k4);
+        ComplexBuf out;
+        check(tx.nextFrameHasPreamble() && tx.nextFrameSamples() == carrierPreambleSamples(k4) + carrierFrameSamples(k4),
+              "K = 4 first frame length");
+        tx.emitFrame(out);
+        check(out.size() == carrierPreambleSamples(k4) + carrierFrameSamples(k4), "K = 4 emitted length");
+        OFDMModulator m(k4.ofdm);
+        const ComplexBuf pre = m.generatePreamble(4);
+        check(pre.size() == carrierPreambleSamples(k4) && std::equal(pre.begin(), pre.end(), out.begin()),
+              "K = 4 frame starts with generatePreamble(4)");
+        // Net bit rate counts the longer preamble.
+        const double r4 = carrierNetBitrate(k4, static_cast<uint8_t>(qpsk));
+        const double r2 = carrierNetBitrate(k2, static_cast<uint8_t>(qpsk));
+        check(r4 > 0 && r4 < r2, "a longer preamble lowers the net bit rate");
+        std::printf("  SSB QPSK 1/2: K=2 %.1f bit/s, K=4 %.1f bit/s, interval %u frames\n", r2, r4, k4.preamble_every_frames);
+        // Round trip at K = 4 through the plain receiver at known timing.
+        std::mt19937 rng(777);
+        CarrierTx t2(k4);
+        const std::vector<LinkPacket> sent = fillQueue(rng, t2, 600);
+        Harness h(k4);
+        ComplexBuf stream;
+        std::vector<Emitted> es;
+        while (t2.queuedBytes() > 0) es.push_back(emit(t2, stream));
+        std::vector<LinkPacket> got;
+        bool ok = true;
+        for (const Emitted& e : es) {
+            LinkFrameResult res;
+            if (!h.feed(stream, e, res)) { ok = false; break; }
+            for (auto& p : drain(h.sink)) got.push_back(std::move(p));
+        }
+        check(ok && samePackets(sent, got), "K = 4 round trip at known timing");
+    }
+    // Forced counts and refusals.
+    {
+        const CarrierLinkConfig f = makeCarrierLinkConfig(OFDMParams{}, 8, 0.1, 1.0, -1, 7);
+        check(f.frame.preamble_long_syms == 7, "forced count of 7");
+        const CarrierLinkConfig g = makeCarrierLinkConfig(OFDMParams{}, 8, 0.1, 1.0, kLinkModeLowRateFrom, 3);
+        check(g.frame.preamble_long_syms == 3, "a forced count overrides the rule");
+        for (unsigned bad : {1u, 17u, 200u}) {
+            bool threw = false;
+            std::string what;
+            try { makeCarrierLinkConfig(OFDMParams{}, 8, 0.1, 1.0, -1, static_cast<uint8_t>(bad)); }
+            catch (const std::invalid_argument& e) { threw = true; what = e.what(); }
+            check(threw && what.find("between 2 and 16 long symbols") != std::string::npos,
+                  "a forced count outside 2 to 16 throws the sentence");
+        }
+        bool threw = false;
+        try { makeCarrierLinkConfig(OFDMParams{}, 8, 0.1, 1.0, 47); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "an undefined floor mode throws");
+        CarrierLinkConfig v = f;
+        v.frame.preamble_long_syms = 1;
+        check(validateCarrierLinkConfig(v).find("between 2 and 16 long symbols") != std::string::npos, "validate refuses K = 1");
+        v.frame.preamble_long_syms = 17;
+        check(validateCarrierLinkConfig(v).find("between 2 and 16 long symbols") != std::string::npos, "validate refuses K = 17");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -523,6 +632,7 @@ int main() {
         testValidate();
         testMake();
         testQueueLimit();
+        testPreambleLength();
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         return 2;

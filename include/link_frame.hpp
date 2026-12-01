@@ -146,7 +146,39 @@ struct LinkFrameConfig {
     size_t   symbols_per_frame     = 0;
     uint8_t  pls_copies            = 1;
     uint32_t interleaver_seed      = 0x47574C4Bu;
+    uint8_t  preamble_long_syms    = 2;   ///< identical long symbols in the preamble, 2 to 16
 };
+
+/** Preamble energy on the data carriers over N0, summed over the long symbols,
+ *  that the receiver's acquisition statistic needs to find 600 of 600
+ *  preambles at a false-alarm rate of 1e-9 a position (measured: every cell
+ *  at 82 or more found 600 of 600, cells at 63 to 70 missed 0.3 to 2 %). */
+inline constexpr float kLinkPreambleEnergyTarget = 80.f;
+
+/** Es/N0 (dB) at which mode `mode_index` loses 1 % of its codewords: the
+ *  through-receiver measurement where there is one (BPSK 1/2 x4, LowRate
+ *  BPSK 1/4, QPSK 1/2, 64-QAM 2/3), the codec point of linkPlsCopiesFor's
+ *  table for modes 1 to 7, 49, 50, and 51, and for every other defined mode the
+ *  modulation and code threshold less 10 log10(repeat). NaN for a mode that is
+ *  not defined. */
+float linkModeLossPointDb(uint8_t mode_index);
+
+/** The fewest identical long symbols (2 to 16) whose block the receiver can
+ *  acquire on `n_data` data carriers at all: the long-block statistic reads at
+ *  most K x n_data on a noiseless block (measured: 12.0 for K = 2 on 6 data
+ *  carriers) and about half of that at 0 dB Es/N0, and acquisition needs it
+ *  above longBlockThreshold(K, 1, 1e-9) = ln(4 K / 1e-9). So the smallest K
+ *  with K x n_data >= 2 ln(4 K / 1e-9). 0 when even 16 is not enough. */
+uint8_t linkPreambleMinLongSyms(size_t n_data);
+
+/** Identical long symbols (2 to 16) a preamble needs so that its energy on the
+ *  `n_data` data carriers reaches kLinkPreambleEnergyTarget at the loss point
+ *  of `floor_mode`, the most robust mode the carrier can transmit, and so that
+ *  it can be acquired at all (linkPreambleMinLongSyms): the larger of
+ *  clamp(ceil(E_t / (n_data x 10^(S/10))), 2, 16) and that minimum. 2 when
+ *  n_data is 0 or the mode is not defined. Returns 0 when 16 long symbols do
+ *  not make the preamble acquirable on `n_data` carriers. */
+uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, size_t n_data);
 
 struct LinkFrameGeometry {
     size_t symbols                    = 0;  ///< symbols_per_frame, kept for linkNetBitrate
@@ -178,8 +210,9 @@ double linkNetBitrate(const LinkFrameGeometry& g, double symbol_duration_s,
                       double sample_rate);
 
 /** 4-bit hash of (data_cells_per_symbol, symbols_per_frame, pls_copies,
- *  interleaver_seed, kLinkModeTableId). Carried in the PLS so the two ends
- *  find out that they do not share a plan. */
+ *  interleaver_seed, kLinkModeTableId, and preamble_long_syms when that is not
+ *  2, so every plan with the standard two long symbols keeps its value).
+ *  Carried in the PLS so the two ends find out that they do not share a plan. */
 uint8_t linkPlanCheck(const LinkFrameConfig& cfg);
 
 /** PLS copies (LinkFrameConfig::pls_copies) a plan needs when `mode_index` is

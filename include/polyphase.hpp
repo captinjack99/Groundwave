@@ -32,6 +32,9 @@
 #include <cmath>
 #include <cstdio>
 #include <algorithm>
+#include <cstdint>
+#include <numeric>
+#include <stdexcept>
 
 namespace gw {
 
@@ -471,6 +474,166 @@ private:
     size_t phase_   = 0;
     size_t phase_c_ = 0;
     float  stopband_db_ = 0.f;
+};
+
+// =========================================================================
+// Exact-position arbitrary-ratio resampler
+// =========================================================================
+/**
+ * Resampler for any pair of integer rates, with the output instants tracked
+ * exactly (no drift, no approximation of the ratio). A Kaiser-windowed sinc
+ * prototype is tabulated at `table_points` points per input sample; each
+ * output evaluates the prototype at its own fractional position, linearly
+ * interpolating the table, and sums 2H input samples.
+ *
+ * Contract:
+ *   - out/in = up/down after reduction by the greatest common divisor;
+ *   - output k represents the input signal at time k x down / up - H input
+ *     samples, exactly: the delay is the constant delayInputSamples() = H,
+ *     whatever the ratio. The position is advanced in integers (num += down;
+ *     n0 += num / up; num %= up), so it never drifts;
+ *   - the history before the first input is zeros;
+ *   - the output for an input stream does not depend on how it is cut into
+ *     calls, bit for bit;
+ *   - the DC gain is 1 (not scaled by the ratio);
+ *   - the real and the complex overloads keep separate state; use one kind
+ *     per object.
+ * Output k is emitted as soon as the input sample at index
+ * floor(k x down / up) has arrived, so a stream of n inputs yields
+ * ceil(n x up / down) outputs. Callers allocate outputCount(n_in) outputs.
+ */
+class ExactRatioResampler {
+public:
+    /** Half span in input samples of a design: the Kaiser estimate of the
+     *  transition from pass_hz to stop_hz at atten_db, relative to in_rate.
+     *  Static so a planner can size the stage without building the table. */
+    static size_t designHalfSpan(uint32_t in_rate, double pass_hz, double stop_hz,
+                                 double atten_db) {
+        if (in_rate == 0 || !(pass_hz > 0.0) || !(stop_hz > pass_hz) || !(atten_db >= 40.0))
+            throw std::invalid_argument("ExactRatioResampler: the rates must be above 0, the "
+                                        "stop edge above the pass edge, and the attenuation "
+                                        "at least 40 dB.");
+        const double df = (stop_hz - pass_hz) / static_cast<double>(in_rate);
+        const double n = (atten_db - 8.0) / (2.285 * 2.0 * M_PI * df);
+        return static_cast<size_t>(std::ceil(0.5 * n)) + 1;
+    }
+
+    ExactRatioResampler(uint32_t in_rate, uint32_t out_rate,
+                        double pass_hz, double stop_hz, double atten_db,
+                        uint32_t table_points = 256)
+        : P_(table_points ? table_points : 256)
+    {
+        if (out_rate == 0)
+            throw std::invalid_argument("ExactRatioResampler: the rates must be above 0.");
+        H_ = designHalfSpan(in_rate, pass_hz, stop_hz, atten_db);
+        const uint64_t g = std::gcd<uint64_t, uint64_t>(in_rate, out_rate);
+        up_ = out_rate / g;
+        down_ = in_rate / g;
+        const double fc = 0.5 * (pass_hz + stop_hz) / static_cast<double>(in_rate);
+        const double beta = polyphase_detail::kaiserBeta(atten_db);
+        const double i0b = polyphase_detail::besselI0(beta);
+        const long long HP = static_cast<long long>(H_) * static_cast<long long>(P_);
+        tab_.assign(static_cast<size_t>(2 * HP + 2), 0.f);
+        for (long long j = -HP; j <= HP + 1; ++j) {
+            const double t = static_cast<double>(j) / static_cast<double>(P_);
+            const double a = 2.0 * M_PI * fc * t;
+            const double s = (j == 0) ? 1.0 : std::sin(a) / a;
+            const double r = t / static_cast<double>(H_);
+            const double w = (std::fabs(r) <= 1.0)
+                ? polyphase_detail::besselI0(beta * std::sqrt(1.0 - r * r)) / i0b : 0.0;
+            tab_[static_cast<size_t>(j + HP)] = static_cast<float>(2.0 * fc * s * w);
+        }
+        coef_.assign(2 * H_, 0.f);
+        reset();
+    }
+
+    /** Outputs the next process(n_in) call will write (exact). */
+    size_t outputCount(size_t n_in) const {
+        const uint64_t t_c = c_.total, t_r = r_.total;
+        return t_r > t_c ? countFor(r_, n_in) : countFor(c_, n_in);
+    }
+
+    size_t process(const ComplexSample* in, size_t n_in, ComplexSample* out) {
+        return run(c_, in, n_in, out);
+    }
+    size_t process(const float* in, size_t n_in, float* out) {
+        return run(r_, in, n_in, out);
+    }
+
+    void reset() {
+        c_.hist.assign(2 * H_, ComplexSample(0.f, 0.f));
+        r_.hist.assign(2 * H_, 0.f);
+        c_.total = r_.total = 0;
+        c_.n0 = r_.n0 = 0;
+        c_.num = r_.num = 0;
+    }
+
+    double   delayInputSamples() const { return static_cast<double>(H_); }
+    size_t   tapsPerOutput() const { return 2 * H_; }
+    size_t   halfSpan() const { return H_; }
+    uint32_t up() const { return static_cast<uint32_t>(up_); }
+    uint32_t down() const { return static_cast<uint32_t>(down_); }
+
+private:
+    template <class T> struct State {
+        std::vector<T> hist;      ///< the last 2H inputs, oldest first
+        std::vector<T> work;
+        uint64_t total = 0;       ///< inputs received
+        uint64_t n0 = 0;          ///< index of the newest input the next output needs
+        uint64_t num = 0;         ///< fractional position, in 1/up of an input sample
+    };
+
+    template <class T> size_t countFor(const State<T>& s, size_t n_in) const {
+        const uint64_t t = s.total + n_in;
+        if (t <= s.n0) return 0;
+        const uint64_t r = (t - s.n0) * up_;
+        if (r <= s.num) return 0;
+        return static_cast<size_t>((r - s.num + down_ - 1) / down_);
+    }
+
+    void coefficients(uint64_t num) {
+        const double pos = static_cast<double>(num) * static_cast<double>(P_) /
+                           static_cast<double>(up_);
+        const size_t ip = static_cast<size_t>(pos);
+        const double f = pos - static_cast<double>(ip);
+        const float* t = tab_.data() + ip;
+        for (size_t d = 0; d < 2 * H_; ++d) {
+            const size_t j = d * P_;
+            coef_[d] = static_cast<float>(static_cast<double>(t[j]) * (1.0 - f) +
+                                          static_cast<double>(t[j + 1]) * f);
+        }
+    }
+
+    template <class T> size_t run(State<T>& s, const T* in, size_t n_in, T* out) {
+        const size_t W = 2 * H_;
+        s.work.resize(W + n_in);
+        std::copy(s.hist.begin(), s.hist.end(), s.work.begin());
+        std::copy(in, in + n_in, s.work.begin() + static_cast<std::ptrdiff_t>(W));
+        const uint64_t base = s.total;            // absolute index of work[W]
+        const uint64_t end = s.total + n_in;
+        size_t n_out = 0;
+        while (s.n0 < end) {
+            coefficients(s.num);
+            const T* newest = s.work.data() + (s.n0 - base) + W;
+            T acc{};
+            for (size_t d = 0; d < W; ++d) acc += coef_[d] * newest[-static_cast<std::ptrdiff_t>(d)];
+            out[n_out++] = acc;
+            s.num += down_;
+            s.n0 += s.num / up_;
+            s.num %= up_;
+        }
+        s.total = end;
+        s.hist.assign(s.work.end() - static_cast<std::ptrdiff_t>(W), s.work.end());
+        return n_out;
+    }
+
+    uint64_t up_ = 1, down_ = 1;
+    size_t   H_ = 1;
+    size_t   P_ = 256;
+    std::vector<float> tab_;     ///< prototype at j / P_, j from -H P_, index j + H P_
+    std::vector<float> coef_;
+    State<ComplexSample> c_;
+    State<float> r_;
 };
 
 } // namespace gw

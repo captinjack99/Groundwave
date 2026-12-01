@@ -144,8 +144,8 @@ OFDMParams notchedOfdm() {
 }
 
 CarrierLinkConfig makeCfg(const OFDMParams& o, uint8_t robust_mode, uint8_t tx_mode,
-                          double preamble_s = 1.0) {
-    CarrierLinkConfig c = makeCarrierLinkConfig(o, robust_mode, 0.100, preamble_s);
+                          double preamble_s = 1.0, int floor_mode = -1) {
+    CarrierLinkConfig c = makeCarrierLinkConfig(o, robust_mode, 0.100, preamble_s, floor_mode);
     c.tx_mode = tx_mode;
     const std::string why = validateCarrierLinkConfig(c);
     if (!why.empty()) {
@@ -677,19 +677,22 @@ void testSamplesDropped(const std::vector<ModeCase>& modes) {
             check(o.frames.size() >= 25 + 59, "re-acquired at the very next preamble");
         } else {
             // The frames after the hole are 37 samples early (more than half the cyclic
-            // prefix of 32), so the periodic preamble is not where the count says it is:
-            // the receiver drops the lock at the next expected preamble and finds the
-            // displaced one at once. Measured: 5 frames fail (25 to 29, the frames up
-            // to the preamble at 30), 1 lock lost as SamplesLost, 2 acquisitions. The
-            // gate is one preamble cadence; it was 20 frames (the no-frame limit
+            // prefix of 32, inside the two cyclic prefixes the periodic check reaches),
+            // so the periodic preamble is not where the count says it is: the receiver
+            // finds it there, moves the window to it, and keeps the lock. Measured: 5
+            // frames fail (25 to 29, the frames up to the preamble at 30), 0 locks
+            // lost, 1 window move, 1 acquisition. (Before the check reached two cyclic
+            // prefixes: 1 lock lost as SamplesLost, 2 acquisitions, the same 5 frames.)
+            // The gate is one preamble cadence; it was 20 frames (the no-frame limit
             // allowed 43) before the receiver checked the periodic preamble.
             size_t failed = 0;
             for (const auto& f : o.frames) if (f.link.codewords_ok == 0) ++failed;
-            std::printf("    lock %s; %zu frames failed\n", o.st.locks_lost ? "lost and re-acquired" : "kept", failed);
+            std::printf("    lock %s; %zu frames failed; window moved back %llu times\n",
+                        o.st.locks_lost ? "lost and re-acquired" : "kept", failed, (unsigned long long)o.st.window_realigned);
             check(o.state == CarrierRxState::Locked && failed <= cfg.preamble_every_frames,
                   "recovered at the next preamble: at most one cadence of frames fail");
-            check(o.st.locks_lost == 1 && o.loss == CarrierLockLoss::SamplesLost,
-                  "the displaced preamble is reported as SamplesLost, once");
+            check(o.st.locks_lost == 0 && o.st.window_realigned == 1,
+                  "the displaced preamble, inside the check's reach, moves the window once and keeps the lock");
         }
         check(o.d.corrupt == 0 && o.d.in_order, "no corrupt packet, order kept");
         // Frames after the recovery all decode: the last 20 frames.
@@ -905,7 +908,9 @@ void testBigConfigs() {
     for (const Case& c : cases) {
         CarrierLinkConfig cfg;
         try {
-            cfg = makeCarrierLinkConfig(c.o, c.floor_mode, 0.100, 1.0);
+            // The preamble's long symbols follow the floor mode (a block of 2
+            // on 6 or 10 data carriers cannot reach the acquisition threshold).
+            cfg = makeCarrierLinkConfig(c.o, c.floor_mode, 0.100, 1.0, c.floor_mode);
         } catch (const std::exception& e) {
             std::printf("  [FAIL] %s: refused: %s\n", c.name, e.what());
             check(false, std::string(c.name) + " builds");
@@ -958,16 +963,24 @@ void testBigConfigs() {
         bool threw; std::string what; size_t S;
         build(4, threw, what, S);
         std::printf("  4 carriers, floor mode 0: %s\n", threw ? what.c_str() : "built");
-        check(threw && what.find("no frame of up to") != std::string::npos &&
+        // The preamble rule now refuses first: 4 and 5 carriers (2 and 3 data
+        // carriers) cannot hold a preamble the receiver can acquire at 16 long
+        // symbols (was: no frame within the search limit at 4, a frame beyond
+        // 12 s at 5). 6 carriers pass the preamble rule and are refused for
+        // the frame time.
+        check(threw && what.find("too few for a preamble the receiver can acquire") != std::string::npos &&
               what.find("Widen the carrier") != std::string::npos,
-              "4 carriers: no frame within the search limit, refused with an actionable sentence");
-        for (int nc : {5, 6}) {
-            build(nc, threw, what, S);
-            std::printf("  %d carriers, floor mode 0: %s\n", nc, threw ? what.c_str() : "built");
-            check(threw && what.find("longer than the 12 s") != std::string::npos &&
-                  what.find("Widen the carrier") != std::string::npos,
-                  std::to_string(nc) + " carriers: a frame beyond kCarrierMaxFrameSeconds is refused with an actionable sentence");
-        }
+              "4 carriers: no preamble the receiver can acquire, refused with an actionable sentence");
+        build(5, threw, what, S);
+        std::printf("  5 carriers, floor mode 0: %s\n", threw ? what.c_str() : "built");
+        check(threw && what.find("too few for a preamble the receiver can acquire") != std::string::npos &&
+              what.find("Widen the carrier") != std::string::npos,
+              "5 carriers: no preamble the receiver can acquire, refused with an actionable sentence");
+        build(6, threw, what, S);
+        std::printf("  6 carriers, floor mode 0: %s\n", threw ? what.c_str() : "built");
+        check(threw && what.find("longer than the 12 s") != std::string::npos &&
+              what.find("Widen the carrier") != std::string::npos,
+              "6 carriers: a frame beyond kCarrierMaxFrameSeconds is refused with an actionable sentence");
         build(7, threw, what, S);
         check(!threw && S == 1882, "7 carriers: an 11.3 s frame (1882 symbols) is accepted");
         OFDMParams o2; o2.fft_size = 256; o2.sample_rate = 48000;
@@ -1361,6 +1374,9 @@ OFDMParams ssbOfdm() {
 }
 
 constexpr double kSsbSpacingHz = 8000.0 / 256.0;
+// The most robust mode a carrier here can transmit: LowRate BPSK 1/4. A plan
+// built with it as the floor mode gets the preamble length the rule sets.
+constexpr int kLowRateFloor = static_cast<int>(kLinkModeLowRateFrom);
 constexpr double kSsbRangeHz   = 10.0 * kSsbSpacingHz;   // +/-10 subcarriers
 
 struct WideTrial {
@@ -1371,11 +1387,14 @@ struct WideTrial {
     double cfo_err_hz = 1e9;    // |cfoHz() - applied offset| at the end
     double wide_hz = 0.0;
     double first_fail_s = -1.0; // time of the first frame with a failed codeword after lock; -1 = none
+    size_t cut_after_fail = 0, good_after_fail = 0;  // frames cut after the first failed one, and how many decoded in full
     double frame_s = 0.0;
     int    loss = 0;            // last lock loss
     size_t pls_failed = 0;
     size_t drift_retunes = 0;
     size_t drift_limit = 0;     // locks lost at the drift limit
+    size_t realigned = 0;       // times a periodic preamble moved the window back
+    size_t offset_refused = 0;  // preambles found with the carrier past driftLimitHz() and not locked on
 };
 
 // One trial: `frames` frames of the SSB carrier, fractional delay, carrier
@@ -1430,9 +1449,15 @@ WideTrial wideTrial(const CarrierLinkConfig& cfg, double off_hz, double delay, d
     r.pls_failed = o.st.pls_failed;
     r.drift_retunes = o.st.drift_retunes;
     r.drift_limit = o.st.drift_limit;
+    r.realigned = o.st.window_realigned;
+    r.offset_refused = o.st.offset_refused;
     for (size_t i = 0; i < o.frames.size(); ++i)
         if (o.frames[i].link.codewords_ok < o.frames[i].link.codewords || o.frames[i].link.codewords == 0) {
             r.first_fail_s = (static_cast<double>(i) + 1.0) * r.frame_s;
+            for (size_t j = i + 1; j < o.frames.size(); ++j) {
+                ++r.cut_after_fail;
+                if (o.frames[j].link.codewords > 0 && o.frames[j].link.codewords_ok == o.frames[j].link.codewords) ++r.good_after_fail;
+            }
             break;
         }
     return r;
@@ -1453,6 +1478,16 @@ void testWideValidation() {
     {
         CarrierLinkConfig c = ssbConfig(kSsbRangeHz);
         check(validateCarrierLinkConfig(c).empty(), "SSB plan (19 comb tones) accepts a range");
+        {
+            // A cyclic prefix over half the FFT is refused: the receiver loses whole frames with it
+            // (FFT 64 with CP 64 at 60 dB decoded 48 of 80 codewords).
+            CarrierLinkConfig p = c;
+            p.ofdm.cp_samples = p.ofdm.fft_size / 2 + 1;
+            const std::string why = validateCarrierLinkConfig(p);
+            check(why.find("longer than half the FFT size") != std::string::npos, "a cyclic prefix over half the FFT is refused (" + why + ")");
+            p.ofdm.cp_samples = p.ofdm.fft_size / 2;
+            check(validateCarrierLinkConfig(p).find("longer than half") == std::string::npos, "a cyclic prefix of exactly half the FFT is not refused for its length");
+        }
         c.cfo_acquisition_range_hz = 0.0;
         check(validateCarrierLinkConfig(c).empty(), "range 0 is accepted");
     }
@@ -1799,19 +1834,19 @@ void testDriftRate() {
     }
 }
 
-// The periodic-preamble check of CarrierRx (kMinPreambleCheckMetric) asked the
-// way the receiver asks it, at each position it can be asked: for a real
-// preamble (a miss is a metric under `thr` in either long body) and for a
-// stretch of payload starting `shift` samples off a preamble (a false alarm
-// is both bodies at or above `thr`). The search width is the receiver's
-// (cp/2 + 1 positions either side of the expected one, +1 for the window).
-struct PcheckResult { std::vector<float> pre, pay; };
+// The periodic-preamble check of CarrierRx asked the way the receiver asks it,
+// at each position it can be asked: the long-block statistic at the largest of
+// the positions around the expected one that the receiver computes it over (two
+// cyclic prefixes plus half an FFT either side), for a real preamble (a miss is
+// a statistic under the check threshold) and for a stretch of payload starting
+// `shift` samples off a preamble (a false alarm is a statistic at or above it).
+// The plan's preamble has the K its floor mode (the most robust mode, 48) sets.
+struct PcheckResult { std::vector<float> pre, pay; size_t k = 0; };
 
-PcheckResult preambleCheckMetrics(uint32_t fft, uint32_t rate, uint32_t cp_samples, double esn0_db,
-                                  size_t frames, uint32_t seed) {
-    OFDMParams o; o.fft_size = static_cast<uint16_t>(fft); o.sample_rate = rate; o.cp_samples = static_cast<uint16_t>(cp_samples);
+PcheckResult preambleCheckMetrics(const OFDMParams& o, double esn0_db, size_t frames, uint32_t seed,
+                                  int floor_mode = kLowRateFloor) {
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
-    CarrierLinkConfig cfg = makeCfg(o, q, q);
+    CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0, floor_mode);
     cfg.preamble_every_frames = 1;
     const std::string why = validateCarrierLinkConfig(cfg);
     if (!why.empty()) { std::printf("pcheck config refused: %s\n", why.c_str()); check(false, "pcheck config validates"); return PcheckResult(); }
@@ -1825,20 +1860,21 @@ PcheckResult preambleCheckMetrics(uint32_t fft, uint32_t rate, uint32_t cp_sampl
         tx.emitFrame(x);
     }
     addNoise(x, sigma2For(cfg, esn0_db), 0x9C100000u + seed);
-    OFDMSynchronizer sync(cfg.ofdm);
+    LongBlockDetector det(cfg.ofdm);
     const size_t sym = cfg.ofdm.symbolLength(), cp = cfg.ofdm.cpLength();
-    const size_t short_total = kCarrierShortReps * (fft / 4);
-    const size_t pre_len = short_total + 2 * sym;
-    const int centre = static_cast<int>(short_total + cp + cp / 2);
-    const size_t tol = std::max<size_t>(cp / 2, 1);
+    const size_t K = cfg.frame.preamble_long_syms;
+    const size_t short_total = kCarrierShortReps * (cfg.ofdm.fft_size / 4);
+    const size_t pre_len = carrierPreambleSamples(cfg);
+    const size_t d0 = short_total + cp + cp / 2;
+    const size_t tol = carrierPreambleCheckSearch(cfg.ofdm);
     PcheckResult r;
+    r.k = K;
     auto ask = [&](size_t start, float& out) {
         if (start + pre_len + sym > x.size()) return false;
         const ComplexBuf seg(x.begin() + static_cast<ptrdiff_t>(start), x.begin() + static_cast<ptrdiff_t>(start + pre_len + sym));
-        SyncResult b1, b2;
-        sync.fineSync(seg, centre, b1, tol + 1);
-        sync.fineSync(seg, centre + static_cast<int>(sym), b2, tol + 1);
-        out = std::min(b1.timing_metric, b2.timing_metric);
+        LongBlockStat bs;
+        if (!det.search(seg, d0 - tol, d0 + tol, K, bs)) return false;
+        out = static_cast<float>(bs.stat);
         return true;
     };
     for (size_t a : pre_at) {
@@ -1852,36 +1888,233 @@ PcheckResult preambleCheckMetrics(uint32_t fft, uint32_t rate, uint32_t cp_sampl
     return r;
 }
 
-// 14q: the receiver's preamble check across FFT sizes, at the lowest mode's 1 %
-// point (-6.30 dB). With one threshold (0.30) for every size, a real preamble
-// read as absent in 9.8 % of the checks at FFT 64 (CP 8), 9.2 % at FFT 64 (CP
-// 16), and 2.2 % at FFT 128 (1000 preambles a cell, measured through CarrierTx,
-// noise, and the receiver's own check). The gate asks the receiver for its
-// threshold and counts real preambles under it: at most 0.5 % at each size.
-// Payload read as a preamble is printed, not gated: it only delays the answer
-// to a slip until the next check, and at FFT 64 no threshold separates it
-// from a real preamble at this SNR (630 of 1800 positions over 0.20 at CP 8,
-// 1135 at CP 16).
+OFDMParams smallFftParams(uint32_t fft, uint32_t rate, uint32_t cp) {
+    OFDMParams o; o.fft_size = static_cast<uint16_t>(fft); o.sample_rate = rate;
+    o.cp_samples = static_cast<uint16_t>(cp);
+    return o;
+}
+
+float checkThresholdOf(const OFDMParams& o) {
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    return CarrierRx(makeCfg(o, q, q, 1.0, kLowRateFloor)).preambleCheckThreshold();
+}
+
+// 14q: the receiver's preamble check across FFT sizes, at the floor mode's 1 %
+// point (mode 48, -4.37 dB; K from the rule: 5 at FFT 64, 3 at FFT 128, 4 on
+// the SSB plan, 2 at FFT 256 and 48 kHz) and at 30 dB. The threshold is the
+// receiver's own (ln(4 K (cp + 3) / 1e-4)); it replaces the single-body
+// correlation metric whose threshold had to fall with the FFT size (0.30, 0.25
+// at 128, 0.20 at 64) and still read 9.8 % of real preambles as absent at FFT 64
+// (CP 8) and 2.2 % at FFT 128 at mode 0's point, with 630 of 1800 payload
+// positions over its FFT 64 threshold. Gates: at most 0.5 % of real preambles
+// under the threshold at -4.37 dB; at most 0.5 % of payload positions over it
+// at -4.37 dB and at 30 dB.
 void testPreambleCheckSmallFft() {
     std::printf("=== 14q: preamble check threshold by FFT size ===\n");
-    struct P { const char* name; uint32_t fft, rate, cp; };
-    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", 64, 12000, 8}, {"FFT 64 at 12 kHz, CP 16", 64, 12000, 16},
-                     {"FFT 128 at 24 kHz, CP 16", 128, 24000, 16}, {"FFT 256 at 48 kHz, CP 32", 256, 48000, 32} };
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"FFT 64 at 12 kHz, CP 16", smallFftParams(64, 12000, 16)},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm()},
+                     {"FFT 256 at 48 kHz, CP 32", smallFftParams(256, 48000, 32)} };
     for (const P& p : ps) {
-        OFDMParams o; o.fft_size = static_cast<uint16_t>(p.fft); o.sample_rate = p.rate;
-        o.cp_samples = static_cast<uint16_t>(p.cp);
-        const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
-        CarrierLinkConfig cfg = makeCfg(o, q, q);
-        const float thr = CarrierRx(cfg).preambleCheckThreshold();
-        const PcheckResult r = preambleCheckMetrics(p.fft, p.rate, p.cp, kLoss1.bpsk_half_x4, 600, 1);
-        size_t miss = 0, alarm = 0;
-        for (float m : r.pre) if (m < thr) ++miss;
-        for (float m : r.pay) if (m >= thr) ++alarm;
-        char msg[240];
-        std::snprintf(msg, sizeof msg, "%s at %.2f dB, threshold %.2f: %zu of %zu real preambles under it, %zu of %zu payload positions over it",
-                      p.name, kLoss1.bpsk_half_x4, static_cast<double>(thr), miss, r.pre.size(), alarm, r.pay.size());
+        for (double esn0 : {kLoss1.lowrate_bpsk_14, 30.0}) {
+            const float thr = checkThresholdOf(p.o);
+            const PcheckResult r = preambleCheckMetrics(p.o, esn0, 600, 1);
+            size_t miss = 0, alarm = 0;
+            for (float m : r.pre) if (m < thr) ++miss;
+            for (float m : r.pay) if (m >= thr) ++alarm;
+            char msg[260];
+            std::snprintf(msg, sizeof msg, "%s K=%zu at %.2f dB, threshold %.2f: %zu of %zu real preambles under it, %zu of %zu payload positions over it",
+                          p.name, r.k, esn0, static_cast<double>(thr), miss, r.pre.size(), alarm, r.pay.size());
+            std::printf("  %s\n", msg);
+            check(!r.pre.empty() && !r.pay.empty() && alarm * 200 <= r.pay.size(), msg);
+            if (esn0 < 0.0) check(miss * 200 <= r.pre.size(), msg);
+        }
+    }
+}
+
+// One burst through CarrierRx: random leading noise, F frames of mode 48 with
+// a periodic preamble every second frame (so the periodic check runs), noise
+// at `esn0_db`. Returns the receiver's counts.
+struct BurstResult { uint64_t acq = 0, lost = 0, frames = 0, checks_failed = 0, realigned = 0, jumps = 0, jumps_followed = 0; size_t sent_frames = 0; bool ok = false; };
+
+BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db, uint32_t seed, size_t frames) {
+    const uint8_t m48 = kLinkModeLowRateFrom;
+    CarrierLinkConfig cfg = makeCfg(o, m48, m48, 0.0, floor_mode);
+    cfg.preamble_every_frames = 2;
+    BurstResult r;
+    r.sent_frames = frames;
+    CarrierTx tx(cfg);
+    Packets pk(0x9D000000u + seed);
+    ComplexBuf x;
+    const size_t pad = 37 + (seed * 2654435761u) % (3 * cfg.ofdm.symbolLength());
+    x.assign(pad, ComplexSample(0.f, 0.f));
+    for (size_t f = 0; f < frames; ++f) {
+        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+        tx.emitFrame(x);
+    }
+    addNoise(x, sigma2For(cfg, esn0_db), 0x9D100000u + seed);
+    CarrierRx rx(cfg);
+    const size_t chunk = 2048;
+    for (size_t i = 0; i < x.size(); i += chunk) rx.process(x.data() + i, std::min(chunk, x.size() - i));
+    r.acq = rx.stats().acquisitions;
+    r.lost = rx.stats().locks_lost;
+    r.frames = rx.stats().frames;
+    r.realigned = rx.stats().window_realigned;
+    r.jumps = rx.demodulator().windowJumpsSeen();
+    r.jumps_followed = rx.demodulator().windowJumpsAccepted();
+    r.ok = true;
+    return r;
+}
+
+// 14r: acquisition at a small FFT, through the whole receiver. The plans'
+// preamble has the K the rule sets for floor mode 48 (5, 3, and 4 long symbols
+// here, against 2 before); mode 48 at its 1 % point, 40 bursts a plan, every
+// burst must lock on its first preamble (one acquisition, the frames of the
+// burst all cut) and no lock may be lost; at 30 dB, 40 bursts, one acquisition
+// and no lost lock, so nothing but a preamble was taken for one.
+void testSmallFftAcquisition() {
+    std::printf("=== 14r: acquisition at small FFT, floor mode 48 ===\n");
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
+    const size_t kBursts = 40, kFrames = 5;
+    for (const P& p : ps) {
+        for (double esn0 : {kLoss1.lowrate_bpsk_14, 30.0}) {
+            size_t first_ok = 0, lost_total = 0, extra = 0, realigned = 0, jumps = 0, followed = 0, failed_frames = 0;
+            for (size_t b = 0; b < kBursts; ++b) {
+                const BurstResult r = runSmallFftBurst(p.o, kLowRateFloor, esn0, static_cast<uint32_t>(b + 1), kFrames);
+                if (r.acq == 1 && r.frames + 1 >= r.sent_frames) ++first_ok;
+                if (r.acq > 1) ++extra;
+                lost_total += r.lost;
+                realigned += r.realigned;
+                jumps += r.jumps; followed += r.jumps_followed;
+                failed_frames += r.sent_frames > r.frames ? r.sent_frames - r.frames : 0;
+            }
+            char msg[300];
+            std::snprintf(msg, sizeof msg, "%s at %.2f dB: %zu of %zu bursts locked once on the first preamble, %zu with a second acquisition, %zu locks lost, window moved back %zu times, %zu frames not cut, timing readings beyond the jump limit %zu (followed %zu)",
+                          p.name, esn0, first_ok, kBursts, extra, lost_total, realigned, failed_frames, jumps, followed);
+            std::printf("  %s\n", msg);
+            check(first_ok == kBursts && lost_total == 0, msg);
+            // The pilot grid's timing estimate hops by whole alias periods at a
+            // low SNR; the hold on far readings (kWindowJumpConfirm in ofdm.cpp)
+            // keeps the window where it is. Old value (no hold) at -4.37 dB: 12
+            // realignments at FFT 64, 0 at FFT 128, 3 on the SSB plan; new value 0
+            // on all three, so none is allowed. At 30 dB none occurred either way.
+            std::snprintf(msg, sizeof msg, "%s at %.2f dB: no window realignment (%zu)", p.name, esn0, realigned);
+            check(realigned == 0, msg);
+        }
+        // The same bursts with two long symbols (floor mode not given), for
+        // comparison; printed, not gated.
+        size_t first_ok2 = 0, lost2 = 0;
+        for (size_t b = 0; b < kBursts; ++b) {
+            const BurstResult r = runSmallFftBurst(p.o, -1, kLoss1.lowrate_bpsk_14, static_cast<uint32_t>(b + 1), kFrames);
+            if (r.acq == 1 && r.frames + 1 >= r.sent_frames) ++first_ok2;
+            lost2 += r.lost;
+        }
+        std::printf("  (%s with K = 2 at %.2f dB: %zu of %zu locked once on the first preamble, %zu locks lost)\n",
+                    p.name, kLoss1.lowrate_bpsk_14, first_ok2, kBursts, lost2);
+    }
+}
+
+// 14s: the fast search of LongBlockDetector (one FFT cross-correlation, exact
+// statistic at the best candidates) against the direct one, on the check's own
+// range: on a real preamble and on payload, at -4.37 dB, 0 dB, and 30 dB, with
+// and without a strong tone beside the band. The statistic must agree to 0.1 %
+// and the position exactly. The direct search costs N + n_data multiply-adds a
+// position, 1.3 s for one check at FFT 8192 (see --pchecktime).
+void testLongBlockFast() {
+    std::printf("=== 14s: fast and direct long-block search agree ===\n");
+    struct P { const char* name; uint32_t fft, rate, cp; };
+    const P ps[] = { {"FFT 256 at 48 kHz, CP 32", 256, 48000, 32}, {"FFT 1024 at 48 kHz, CP 128", 1024, 48000, 128},
+                     {"FFT 2048 at 48 kHz, CP 256", 2048, 48000, 256} };
+    for (const P& p : ps) {
+        size_t n = 0, bad_stat = 0, bad_pos = 0;
+        double worst = 0.0;
+        for (int tone = 0; tone < 2; ++tone) {
+            for (double esn0 : {kLoss1.lowrate_bpsk_14, 0.0, 30.0}) {
+                const OFDMParams o = smallFftParams(p.fft, p.rate, p.cp);
+                const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+                CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0);
+                cfg.preamble_every_frames = 1;
+                CarrierTx tx(cfg);
+                Packets pk(0x9F000000u + static_cast<uint32_t>(p.fft));
+                ComplexBuf x;
+                for (int f = 0; f < 2; ++f) { pk.topUp(tx, 2 * tx.framePayloadBytes() + 64); tx.emitFrame(x); }
+                addNoise(x, sigma2For(cfg, esn0), 0x9F100000u + static_cast<uint32_t>(p.fft) + static_cast<uint32_t>(esn0 * 100.0 + 500.0));
+                if (tone) {
+                    double pw = 0.0;
+                    for (const ComplexSample& s : x) pw += std::norm(s);
+                    const double amp = 3.0 * std::sqrt(pw / static_cast<double>(x.size()));
+                    for (size_t i = 0; i < x.size(); ++i) {
+                        const double a = std::fmod(2.0 * kPi * 0.43 * static_cast<double>(i), 2.0 * kPi);
+                        x[i] += ComplexSample(static_cast<float>(amp * std::cos(a)), static_cast<float>(amp * std::sin(a)));
+                    }
+                }
+                LongBlockDetector det(cfg.ofdm);
+                const size_t sym = cfg.ofdm.symbolLength(), cp = cfg.ofdm.cpLength();
+                const size_t K = cfg.frame.preamble_long_syms;
+                const size_t pre_len = carrierPreambleSamples(cfg);
+                const size_t d0 = kCarrierShortReps * (cfg.ofdm.fft_size / 4) + cp + cp / 2;
+                const size_t tol = carrierPreambleCheckSearch(cfg.ofdm);
+                const size_t starts[] = { 0, pre_len + 2 * sym + sym / 3 + 1, pre_len + 2 * sym + 2 * (sym / 3 + 1) };
+                for (size_t start : starts) {
+                    if (start + pre_len + sym > x.size()) continue;
+                    const ComplexBuf seg(x.begin() + static_cast<ptrdiff_t>(start), x.begin() + static_cast<ptrdiff_t>(start + pre_len + sym));
+                    LongBlockStat a, b;
+                    const bool ra = det.search(seg, d0 - tol, d0 + tol, K, a, LongBlockDetector::Method::Direct);
+                    const bool rb = det.search(seg, d0 - tol, d0 + tol, K, b, LongBlockDetector::Method::Fast);
+                    ++n;
+                    if (ra != rb) { ++bad_stat; continue; }
+                    if (!ra) continue;
+                    const double rel = std::fabs(a.stat - b.stat) / std::max(a.stat, 1e-12);
+                    worst = std::max(worst, rel);
+                    if (rel > 1e-3) ++bad_stat;
+                    if (a.offset != b.offset) ++bad_pos;
+                }
+            }
+        }
+        char msg[260];
+        std::snprintf(msg, sizeof msg, "%s: %zu searches, %zu statistics differ by more than 0.1 %% (worst %.2e), %zu positions differ", p.name, n, bad_stat, worst, bad_pos);
         std::printf("  %s\n", msg);
-        check(!r.pre.empty() && miss * 200 <= r.pre.size(), msg);
+        check(n > 0 && bad_stat == 0 && bad_pos == 0, msg);
+    }
+}
+
+// The time one periodic-preamble check takes against the preamble's own
+// duration, at large FFT sizes: the check evaluates the statistic at every
+// position of a window two cyclic prefixes and half an FFT either side.
+void measurePreambleCheckTime() {
+    struct P { const char* name; uint32_t fft, rate, cp; };
+    const P ps[] = { {"FFT 256 at 48 kHz, CP 32", 256, 48000, 32}, {"FFT 2048 at 48 kHz, CP 256", 2048, 48000, 256},
+                     {"FFT 8192 at 192 kHz, CP 1024", 8192, 192000, 1024} };
+    for (const P& p : ps) {
+        const OFDMParams o = smallFftParams(p.fft, p.rate, p.cp);
+        const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+        CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0);
+        cfg.preamble_every_frames = 1;
+        CarrierTx tx(cfg);
+        Packets pk(0x9E000000u);
+        ComplexBuf x;
+        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+        tx.emitFrame(x);
+        const size_t sym = cfg.ofdm.symbolLength(), cp = cfg.ofdm.cpLength();
+        const size_t K = cfg.frame.preamble_long_syms;
+        const size_t pre_len = carrierPreambleSamples(cfg);
+        const size_t d0 = kCarrierShortReps * (cfg.ofdm.fft_size / 4) + cp + cp / 2;
+        const size_t tol = carrierPreambleCheckSearch(cfg.ofdm);
+        LongBlockDetector det(cfg.ofdm);
+        const ComplexBuf seg(x.begin(), x.begin() + static_cast<ptrdiff_t>(pre_len + sym));
+        LongBlockStat bs;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = det.search(seg, d0 - tol, d0 + tol, K, bs);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double pre_s = static_cast<double>(pre_len) / p.rate;
+        std::printf("%s, K=%zu: check %s, stat %.2f at offset %d of %zu, %.3f s for a preamble of %.3f s (%.1f %% of real time)\n",
+                    p.name, K, ok ? "ran" : "did not run", bs.stat, bs.offset, 2 * tol + 1, sec, pre_s, 100.0 * sec / pre_s);
+        std::fflush(stdout);
     }
 }
 
@@ -1892,15 +2125,14 @@ void measurePreambleCheck(size_t frames) {
                      {"FFT 1024 at 48 kHz, CP 128", 1024, 48000, 128} };
     for (double esn0 : {kLoss1.bpsk_half_x4, kLoss1.lowrate_bpsk_14, kLoss1.qpsk_half}) {
         for (const P& p : ps) {
-            const PcheckResult r = preambleCheckMetrics(p.fft, p.rate, p.cp, esn0, frames, 1);
-            std::printf("%-27s Es/N0 %6.2f dB (%zu preambles, %zu payload):", p.name, esn0, r.pre.size(), r.pay.size());
-            for (double thr : {0.15, 0.20, 0.25, 0.30}) {
-                size_t miss = 0, alarm = 0;
-                for (float m : r.pre) if (m < thr) ++miss;
-                for (float m : r.pay) if (m >= thr) ++alarm;
-                std::printf("  thr %.2f: miss %zu alarm %zu;", thr, miss, alarm);
-            }
-            std::printf("\n");
+            const OFDMParams o = smallFftParams(p.fft, p.rate, p.cp);
+            const PcheckResult r = preambleCheckMetrics(o, esn0, frames, 1);
+            const double thr = checkThresholdOf(o);
+            size_t miss = 0, alarm = 0;
+            for (float m : r.pre) if (m < thr) ++miss;
+            for (float m : r.pay) if (m >= thr) ++alarm;
+            std::printf("%-27s K=%zu Es/N0 %6.2f dB (%zu preambles, %zu payload): thr %.2f: miss %zu alarm %zu\n",
+                        p.name, r.k, esn0, r.pre.size(), r.pay.size(), thr, miss, alarm);
             std::fflush(stdout);
         }
     }
@@ -1934,22 +2166,56 @@ void testDriftLimit() {
                       "%s, 5 Hz/s over 200 frames (limit %.1f Hz): %zu acquisitions, %zu lost, %zu at the drift limit, last loss %d, %zu frames locked (%.0f s), %zu corrupt",
                       c.name, c.limit_hz, t.acq, t.lost, t.drift_limit, t.loss, t.frames, static_cast<double>(t.frames) * t.frame_s, t.corrupt);
         std::printf("  %s\n", msg);
+        std::printf("    preambles refused for a carrier past the limit: %zu; frames cut after the first failed one: %zu\n",
+                    t.offset_refused, t.cut_after_fail);
         if (c.range_hz == 0.0) {
-            // The limit is reached once (what locks afterwards on the far offset
-            // is not a lock on the carrier and ends as SamplesLost, no data).
+            // The limit is reached once.
             check(t.drift_limit == 1 && t.corrupt == 0, msg);
+            // Past the limit nothing is locked on any more: the receiver
+            // measures the carrier on the short block and refuses a preamble
+            // whose offset is beyond driftLimitHz() (the long symbols are
+            // Zadoff-Chu, so a whole-subcarrier offset reads as a shift in
+            // time and the block is found at a wrong place, statistic 29 to 48
+            // against 92 to 120 for the carrier, with no failure the fractional
+            // estimate can see). Measured, old / new: locks after the first
+            // 12 / 0, frames cut after the first failed frame 78 / 0, frames
+            // cut in all 199 / 120, preambles refused 0 / 80.
+            check(t.acq == 1 && t.lost == 1, std::string(c.name) + ": one lock on the carrier and none after the limit (acquisitions " + std::to_string(t.acq) + ", lost " + std::to_string(t.lost) + ")");
+            check(t.cut_after_fail == 0, std::string(c.name) + ": no frame is cut after the first failed one (" + std::to_string(t.cut_after_fail) + ")");
+            check(t.offset_refused > 0, std::string(c.name) + ": the preambles past the limit were refused (" + std::to_string(t.offset_refused) + ")");
             // The ramp from 5 Hz at 5 Hz/s reaches the limit after (limit - 5) / 5 s,
             // a frame with its share of the periodic preamble being this many
             // samples on air; the lock must have lasted until near then.
             const double per_frame = static_cast<double>(carrierFrameSamples(cfg)) +
                                      static_cast<double>(carrierPreambleSamples(cfg)) / static_cast<double>(cfg.preamble_every_frames);
             const double reach_frames = (c.limit_hz - 5.0) / 5.0 * 8000.0 / per_frame;
-            check(static_cast<double>(t.frames) > 0.8 * reach_frames && static_cast<double>(t.frames) < 1.2 * reach_frames,
+            // Frames decoded before the first failed one, and the frames cut
+            // after it counted apart: the lock on the carrier lasts until the
+            // correction nears the limit (measured 120 decoded before the first
+            // failed frame, reach 118), and nothing is cut after that because
+            // the preambles past the limit are refused (above). The window
+            // is unchanged.
+            const double good_frames = t.first_fail_s > 0.0 ? t.first_fail_s / t.frame_s - 1.0 : static_cast<double>(t.frames);
+            std::printf("    frames decoded before the first failed one: %.0f (reach %.0f); after it %zu more were cut, %zu of them decoded in full; window moved back %zu times\n",
+                        good_frames, reach_frames, t.cut_after_fail, t.good_after_fail, t.realigned);
+            check(good_frames > 0.8 * reach_frames && good_frames < 1.2 * reach_frames,
                   std::string(c.name) + ": the lock lasted until the correction neared the limit");
+            // Every frame that decodes in full, before the first failed one or
+            // after it, is inside the same bounds: past the limit nothing decodes.
+            const double good_all = good_frames + static_cast<double>(t.good_after_fail);
+            check(good_all > 0.8 * reach_frames && good_all < 1.2 * reach_frames,
+                  std::string(c.name) + ": the frames that decoded in full are those of the lock before the limit");
         } else {
             // With a range the receiver may lock again at the edge of it and be
             // dropped again at the next step: each drop is counted.
             check(t.drift_limit >= 1 && t.corrupt == 0, msg);
+            // Measured, old / new: acquisitions 39 / 1, locks lost 38 / 1 (22 at
+            // the limit / 1), frames cut after the first failed frame 61 / 0,
+            // frames cut in all 199 / 83, preambles refused 0 / 117.
+            check(t.acq == 1 && t.lost == 1 && t.cut_after_fail == 0,
+                  std::string(c.name) + ": one lock, dropped once at the limit, no frame cut after the first failed one (acquisitions " +
+                  std::to_string(t.acq) + ", lost " + std::to_string(t.lost) + ", cut after " + std::to_string(t.cut_after_fail) + ")");
+            check(t.offset_refused > 0, std::string(c.name) + ": the preambles past the limit were refused (" + std::to_string(t.offset_refused) + ")");
         }
     }
 }
@@ -2726,6 +2992,8 @@ void testWide() {
     testWideDrift();
     testDriftRate();
     testPreambleCheckSmallFft();
+    testSmallFftAcquisition();
+    testLongBlockFast();
     testFrontEndRetuned();
     testDriftWithFrontEnd();
     testRetuneWindow();
@@ -2749,7 +3017,25 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--wide") { testWide(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--retune") { testRetuneWindow(); testUndoLeavesHistory(); testWideEarliestPreamble(); testDriftLimit(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc >= 3 && std::string(argv[1]) == "--earliest") { testWideEarliestPreambleAt(std::atof(argv[2]), argc > 3 ? static_cast<size_t>(std::atoi(argv[3])) : 3u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
-        if (argc == 2 && std::string(argv[1]) == "--smallfft") { testPreambleCheckSmallFft();std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--smallfft") { testPreambleCheckSmallFft(); testSmallFftAcquisition(); testLongBlockFast();std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 5 && std::string(argv[1]) == "--slip") {
+            const std::vector<ModeCase> modes = modeCases();
+            const ModeCase& fm = modes[2];
+            const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), fm.mode, fm.mode);
+            const SlipRun r = slipRun(cfg, std::atol(argv[2]), std::atof(argv[3]), static_cast<uint32_t>(std::atoi(argv[4])), 4800);
+            std::printf("slip %s: %zu frames failed (cadence %zu), acq %zu, lost %zu, tail %zu/%zu, %zu corrupt\n", argv[2], r.failed,
+                        r.cadence, r.acq, r.lost, r.tail_ok, r.tail_n, r.corrupt);
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--slips") {
+            const std::vector<ModeCase> modes = modeCases();
+            testSamplesDropped(modes);
+            testSlipRecovery(modes);
+            std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
+            return g_failures == 0 ? 0 : 1;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--fastsearch") { testLongBlockFast(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--pchecktime") { measurePreambleCheckTime(); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--pcheck") { measurePreambleCheck(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 400); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--driftzero") {
             measureDriftZero(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 40,

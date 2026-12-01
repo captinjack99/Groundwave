@@ -14,8 +14,9 @@
  *
  *   [preamble] frame frame ... frame [preamble] frame ...
  *
- *   preamble  short_reps x N/4 samples of the short training block, then two
- *             long Zadoff-Chu symbols (OFDMModulator::generatePreamble()).
+ *   preamble  short_reps x N/4 samples of the short training block, then K
+ *             identical long Zadoff-Chu symbols, K = frame.preamble_long_syms,
+ *             2 to 16 (OFDMModulator::generatePreamble(K)).
  *   frame     symbols_per_frame OFDM symbols whose data cells are one
  *             link_frame.hpp frame (PLS, K codewords, filler).
  *
@@ -114,11 +115,24 @@ struct CarrierLinkConfig {
  *  kCarrierMaxFrameSeconds (the sentence names the bandwidth and the mode).
  *  `ofdm` is copied into the result unchanged. tx_mode keeps its default
  *  unless that mode does not fit the frame, in which case it is set to
- *  `most_robust_mode`. */
+ *  `most_robust_mode`.
+ *
+ *  Long symbols in the preamble (frame.preamble_long_syms): `preamble_long_syms`
+ *  2 to 16 forces that count. 0 sets it by linkPreambleLongSymsFor(floor mode,
+ *  data carriers), where `preamble_floor_mode` is the most robust mode the
+ *  carrier can transmit (a fixed-mode carrier's own mode, an AMC carrier's
+ *  ladder floor, the most robust slot of a VCM carrier). It is separate from
+ *  `most_robust_mode`, which keeps setting the frame and the PLS copies.
+ *  A negative `preamble_floor_mode` (the default) means no floor mode is
+ *  known: the count stays 2, as before this parameter existed. Throws
+ *  std::invalid_argument for a floor mode that is not defined or a forced
+ *  count outside 2 to 16. */
 CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
                                         uint8_t most_robust_mode,
                                         double frame_target_s = 0.100,
-                                        double preamble_interval_s = 1.0);
+                                        double preamble_interval_s = 1.0,
+                                        int preamble_floor_mode = -1,
+                                        uint8_t preamble_long_syms = 0);
 
 /** Longest frame, in seconds, a configuration may have. The receiver buffers
  *  two of them (and a preamble) and the lock logic waits a few frames to
@@ -132,8 +146,28 @@ inline constexpr double kCarrierMaxFrameSeconds = 12.0;
  *  kCarrierMaxFrameSeconds, an undefined mode). */
 std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg);
 
-/** Samples of one preamble for this configuration. */
+/** Samples of one preamble for this configuration: short_reps x N/4 plus
+ *  frame.preamble_long_syms symbols of symbolLength() each. */
 size_t carrierPreambleSamples(const CarrierLinkConfig& cfg);
+
+/** How far either side of the expected position a locked receiver's periodic
+ *  preamble check looks for the long block, in samples: two cyclic prefixes.
+ *  The demodulator's fine-timing loop moves the window by up to a cyclic
+ *  prefix in one step and can take several steps between two preambles, and a
+ *  block found inside this reach is used to put the window back where the lock
+ *  placed it; a block further off than this reads as a lost stream. */
+inline size_t carrierPreambleCheckReach(const OFDMParams& o) { return 2 * static_cast<size_t>(o.cpLength()); }
+
+/** How far either side of the expected position the periodic check computes
+ *  the long-block statistic: the reach plus half an FFT. The block's
+ *  correlation has side lobes (a quarter of the peak and more, measured at
+ *  half an FFT from the block) that a block displaced past the reach puts
+ *  inside it; the check accepts a peak only when it is the largest of this
+ *  wider range and lies within the reach, so a side lobe of a block that has
+ *  moved further reads as a lost stream, not as the preamble. */
+inline size_t carrierPreambleCheckSearch(const OFDMParams& o) {
+    return carrierPreambleCheckReach(o) + static_cast<size_t>(o.fft_size) / 2;
+}
 
 /** Samples of one frame without a preamble. */
 size_t carrierFrameSamples(const CarrierLinkConfig& cfg);
@@ -265,6 +299,8 @@ struct CarrierRxStats {
     uint64_t samples_in     = 0;   ///< samples passed to process(), every one counted once (reset() sets it to 0)
     uint64_t drift_retunes  = 0;   ///< times a periodic preamble moved the receiver's carrier correction
     uint64_t drift_limit    = 0;   ///< locks lost as DriftLimit (also counted in locks_lost)
+    uint64_t offset_refused = 0;   ///< preambles found whose carrier offset was past driftLimitHz(): not locked on
+    uint64_t window_realigned = 0; ///< times a periodic preamble found the block more than half a cyclic prefix from the lock's window and moved the window back
 };
 
 class CarrierRx {
@@ -364,11 +400,14 @@ public:
      *  distinguishable from zero. It is a carrier-frequency rate at the
      *  receiver's input, so a front end retune does not change it. */
     double driftRateHzPerS() const;
-    /** The correlation metric (0 to 1) both long symbols of a periodic
-     *  preamble must reach for the receiver to find it where the frame count
-     *  says it is, and for a lock to be accepted: 0.30 from FFT 256 up, lower
-     *  at smaller FFT sizes (0.25 at 128, 0.20 at 64 and below), where a real
-     *  preamble's metric at a low SNR spreads more. */
+    /** The long-block statistic (LongBlockDetector) a periodic preamble must
+     *  reach for the receiver to find it where the frame count says it is, and
+     *  for a lock to be accepted: ln(4 K (2 S + 3) / 1e-4), K the number of long
+     *  symbols, S the samples either side of the expected start a periodic check computes it over
+     *  (carrierPreambleCheckSearch). The statistic is 1 on noise and on payload and about
+     *  K x data carriers x Es/N0 on a real block, so the threshold depends on K
+     *  and the FFT, not on the FFT size as the single-body
+     *  correlation metric's did. */
     float preambleCheckThreshold() const;
     /** The same value as coarseOffsetHz(), as a float. Kept for callers
      *  written before the double existed. */

@@ -676,6 +676,86 @@ LongPreambleStats combineLongPreamble(const ComplexBuf& h1,
     return st;
 }
 
+LongPreambleStats combineLongPreambleK(const std::vector<ComplexBuf>& h,
+                                       const std::vector<size_t>& bins,
+                                       ComplexBuf& avg,
+                                       std::vector<float>* noise_bin) {
+    const size_t K = h.size();
+    if (K < 2) return LongPreambleStats();
+    if (K == 2) return combineLongPreamble(h[0], h[1], bins, avg, noise_bin);
+
+    LongPreambleStats st;
+    st.n_bins = bins.size();
+    if (bins.empty()) return st;
+
+    // Each body to the last body's gain: r_k = sqrt(E_k / E_last).
+    std::vector<double> e(K, 0.0);
+    for (size_t k = 0; k < K; ++k)
+        for (size_t i : bins) e[k] += static_cast<double>(std::norm(h[k][i]));
+    std::vector<float> inv_r(K, 1.f);
+    double r_first = 1.0;
+    for (size_t k = 0; k + 1 < K; ++k) {
+        double r = 1.0;
+        if (e[k] > 0.0 && e[K - 1] > 0.0) {
+            r = std::sqrt(e[k] / e[K - 1]);
+            if (!std::isfinite(r) || r <= 0.0) r = 1.0;
+        }
+        if (k == 0) r_first = r;
+        inv_r[k] = static_cast<float>(1.0 / r);
+    }
+    st.gain_ratio = static_cast<float>(r_first);
+
+    const float inv_k = 1.f / static_cast<float>(K);
+    const float inv_km1 = 1.f / static_cast<float>(K - 1);
+    double sig = 0.0, noise = 0.0;
+    for (size_t i : bins) {
+        ComplexSample m(0.f, 0.f);
+        for (size_t k = 0; k < K; ++k) m += h[k][i] * inv_r[k];
+        m *= inv_k;
+        avg[i] = m;
+        float nv = 0.f;
+        for (size_t k = 0; k < K; ++k) nv += std::norm(h[k][i] * inv_r[k] - m);
+        nv *= inv_km1;
+        if (noise_bin) (*noise_bin)[i] = nv;
+        sig   += static_cast<double>(std::norm(m));
+        noise += static_cast<double>(nv);
+    }
+
+    // As for two bodies: the fitted gains absorbed degrees of freedom of the
+    // 2*n*(K-1) in the deviations; the single-fit correction is kept.
+    const double n2 = 2.0 * static_cast<double>(bins.size());
+    const double dof = (n2 > 1.0) ? n2 / (n2 - 1.0) : 1.0;
+    if (noise_bin && dof != 1.0) {
+        for (size_t i : bins)
+            (*noise_bin)[i] = static_cast<float>((*noise_bin)[i] * dof);
+    }
+    noise *= dof;
+
+    const double floor_ratio = std::pow(10.0,
+        -static_cast<double>(kPreambleSnrCeilingDb) / 10.0);
+    const double noise_floor = sig * floor_ratio;
+    if (sig > 0.0 && noise < noise_floor) {
+        noise = noise_floor;
+        if (noise_bin) {
+            const float per_bin = static_cast<float>(
+                noise_floor / static_cast<double>(bins.size()));
+            for (size_t i : bins)
+                (*noise_bin)[i] = std::max((*noise_bin)[i], per_bin);
+        }
+    }
+
+    if (noise > 0.0) {
+        st.has_noise = true;
+        st.noise_var = static_cast<float>(noise / static_cast<double>(bins.size()));
+        // E|avg|^2 = |H|^2 + noise_var/K for K independent bodies averaged.
+        const double sig_c = std::max(sig - noise / static_cast<double>(K),
+                                      0.01 * noise);
+        st.snr_db = std::min(static_cast<float>(10.0 * std::log10(sig_c / noise)),
+                             kPreambleSnrCeilingDb);
+    }
+    return st;
+}
+
 void MMSEChannelEstimator::shiftDelay(int samples) {
     smooth_delay_ -= static_cast<float>(samples);
 }
@@ -683,9 +763,16 @@ void MMSEChannelEstimator::shiftDelay(int samples) {
 void MMSEChannelEstimator::initFromPreamble(const ComplexBuf& h1,
                                              const ComplexBuf& h2,
                                              float noise_scale) {
+    initFromPreambleK(std::vector<ComplexBuf>{h1, h2}, noise_scale);
+}
+
+void MMSEChannelEstimator::initFromPreambleK(const std::vector<ComplexBuf>& h,
+                                              float noise_scale) {
     if (!(noise_scale > 0.f) || !std::isfinite(noise_scale))
         throw std::invalid_argument("initFromPreamble: noise_scale must be positive and finite");
-    if (h1.size() < fft_size_ || h2.size() < fft_size_) return;
+    if (h.size() < 2) return;
+    for (const ComplexBuf& b : h)
+        if (b.size() < fft_size_) return;
 
     // Combine the two preamble estimates over the ACTIVE carriers, with the
     // AGC's gain step between them removed first. Guard and DC bins carry no
@@ -704,7 +791,7 @@ void MMSEChannelEstimator::initFromPreamble(const ComplexBuf& h1,
         bins = &all_bins;
     }
     const LongPreambleStats st =
-        combineLongPreamble(h1, h2, *bins, h_est_, nullptr);
+        combineLongPreambleK(h, *bins, h_est_, nullptr);
     for (size_t i : *bins) h_mag_[i] = std::abs(h_est_[i]);
 
     // Seed the pilot state from the preamble: the raw absolute estimate and

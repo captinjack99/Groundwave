@@ -7,6 +7,7 @@
  */
 #include "config_json.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -611,7 +612,10 @@ void testPlanRefusal() {
         check(contains(carriersProblem(iq), "overlap"), "overlapping I/Q bands are refused: " + carriersProblem(iq));
 
         // With the receive routes in the state, two I/Q carriers on one pair of
-        // channels are refused with validateCarriers' sentence, and saving them is refused.
+        // channels are judged by the neighbor rule the real-IF carriers meet
+        // (each receive filter is centered on its own band), so the pair may
+        // share channels when the bands are far enough apart. The expected
+        // sentence is the planner's own, asked here with the same pair key.
         const auto iqRoute = [](uint16_t i, uint16_t q) {
             ChannelRoute r;
             r.kind = RouteKind::IQ;
@@ -619,27 +623,54 @@ void testPlanRefusal() {
             r.ch_q = q;
             return r;
         };
-        setPlan2(iq, makeSpec(7000, 13000, 93.75, 0.001, CarrierRoute::IQPair));
+        const auto plannerSays = [](const AppState& st, int key1, int key2) {
+            std::vector<CarrierPlan> plans;
+            for (size_t i = 0; i < 2; ++i) {
+                const CarrierModeSet ms = fixedModeSetOf(st, i);
+                CarrierSpec sp = *((i == 0) ? st.plan1 : st.carrier2.plan);
+                sp.modes = ms.modes;
+                plans.push_back(withReceiverPullIn(derivePlan(st.modem.sample_rate, sp)));
+            }
+            return validateCarriersCapped(plans, {key1, key2});
+        };
+        setPlan1(iq, makeSpec(-9000, -3000, 93.75, 0.001, CarrierRoute::IQPair));
+        setPlan2(iq, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair));
         iq.carrier1_rx_route = iqRoute(0, 1);
         iq.carrier2.rx_route = iqRoute(0, 1);
         const std::string shared = carriersProblem(iq);
-        std::printf("  I/Q carriers on one pair: [%s]\n", shared.c_str());
-        check(contains(shared, "share one I/Q pair") && contains(shared, "I/Q pair of its own"),
-              "two I/Q carriers on one channel pair are refused with the share sentence: " + shared);
-        std::string shared_err;
-        iq.routing.capture_channels = 4;   // the routes need a multichannel device to be valid
-        iq.routing.playback_channels = 4;
-        iq.carrier1_tx_route = iqRoute(0, 1);
-        iq.carrier2.tx_route = iqRoute(2, 3);
-        check(!saveSessionState(iq, kTmp, shared_err), "saving two I/Q carriers on one pair is refused");
-        checkContains(shared_err, "share one I/Q pair", "save message, shared I/Q pair");
-        std::remove(kTmp);
+        std::printf("  I/Q carriers on one pair, 6093.75 Hz between the edges: [%s]\n", shared.c_str());
+        check(shared == plannerSays(iq, 1, 1),
+              "two I/Q carriers on one pair: the load check says what the planner says: " + shared);
+        check(!contains(shared, "share one I/Q pair"), "no shared-pair refusal remains");
+        double apart_iq = 0.0, needed_iq = 0.0;
+        if (!shared.empty()) {
+            check(gapFigures(shared, apart_iq, needed_iq) && needed_iq > apart_iq,
+                  "I/Q carriers on one pair too close: the sentence names the gap the filters need: " + shared);
+            std::string shared_err;
+            iq.routing.capture_channels = 4;   // the routes need a multichannel device to be valid
+            iq.routing.playback_channels = 4;
+            iq.carrier1_tx_route = iqRoute(0, 1);
+            iq.carrier2.tx_route = iqRoute(2, 3);
+            check(!saveSessionState(iq, kTmp, shared_err), "saving two close I/Q carriers on one pair is refused");
+            checkContains(shared_err, "the receive filters need at least", "save message, close I/Q pair");
+            std::remove(kTmp);
+            iq.routing.capture_channels = 0;
+            iq.routing.playback_channels = 0;
+            iq.carrier1_tx_route = ChannelRoute{};
+            iq.carrier2.tx_route = ChannelRoute{};
+            // Moving carrier 2 out by the shortfall plus 1 Hz is accepted.
+            const double move_iq = needed_iq - apart_iq + 1.0;
+            setPlan2(iq, makeSpec(3000 + move_iq, 9000 + move_iq, 93.75, 0.001, CarrierRoute::IQPair));
+            check(carriersProblem(iq) == plannerSays(iq, 1, 1) && carriersProblem(iq).empty(),
+                  "I/Q carriers on one pair moved by the named shortfall are accepted: " + carriersProblem(iq));
+        }
         // The same two channels in the other order are the same pair.
+        setPlan2(iq, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair));
         iq.carrier2.rx_route = iqRoute(1, 0);
-        check(contains(carriersProblem(iq), "share one I/Q pair"),
+        check(carriersProblem(iq) == shared,
               "the same two channels in the other order are one pair: " + carriersProblem(iq));
-        // On different pairs the same two carriers are not refused for that reason, and
-        // bands that overlap in frequency do not interact.
+        // On different pairs the same two carriers do not interact, and bands
+        // that overlap in frequency do not either.
         iq.carrier2.rx_route = iqRoute(2, 3);
         check(carriersProblem(iq).empty(), "the same two I/Q carriers on different pairs pass: " + carriersProblem(iq));
         iq.carrier2.rx_route = iqRoute(1, 2);
@@ -842,7 +873,11 @@ void testStrictParser() {
         }
         check(refused_n == total, "every truncated prefix is refused with a position (" +
               std::to_string(refused_n) + "/" + std::to_string(total) + ")");
-        const std::string half = full.substr(0, full.size() / 2);
+        // Cut just after a comma near the middle: a cut inside a literal such
+        // as "false" is reported as a bad value with its position (the
+        // literal case below), so the layout of the document must not decide
+        // which of the two messages this case sees.
+        const std::string half = full.substr(0, full.rfind(',', full.size() / 2) + 1);
         refused(half, "cut off", "a file cut off half way says so");
         refused(full.substr(0, full.size() - 1), "cut off", "a file missing its last brace");
         refused("{\"version\":4,\"carriers\":[{\"fft_size\":2", "cut off", "cut inside a number");
@@ -1593,6 +1628,277 @@ void testDeviceRateAutomatic() {
           "both forms can be saved");
 }
 
+// ---------------------------------------------------------------------------
+// The load and save check against the engine's start check. The engine's rule
+// is written here from the engine's own steps (the plan of each carrier made
+// with its mode stated, receiver pull-in, validateCarriersCapped), not by
+// calling carriersProblem(), so a difference between the two shows up.
+// ---------------------------------------------------------------------------
+
+std::string engineRuleSays(const AppState& st) {
+    std::vector<CarrierPlan> plans;
+    std::vector<int> pair;
+    const auto pairKey = [](const ChannelRoute& r) {
+        if (r.kind != RouteKind::IQ) return -1;
+        return std::min<int>(r.ch, r.ch_q) * 65536 + std::max<int>(r.ch, r.ch_q);
+    };
+    for (size_t i = 0; i < (st.carrier2.enabled ? 2u : 1u); ++i) {
+        const OFDMParams& o = (i == 0) ? st.ofdm : st.carrier2.ofdm;
+        const FrameParams& f = (i == 0) ? st.frame : st.carrier2.frame;
+        const int mode = linkModeFor(o.modulation, f.fec_rate);
+        const std::vector<int> modes = mode >= 0 ? std::vector<int>{mode} : std::vector<int>{};
+        const std::optional<CarrierSpec>& spec = (i == 0) ? st.plan1 : st.carrier2.plan;
+        CarrierPlan p;
+        if (spec.has_value()) {
+            CarrierSpec sp = *spec;
+            sp.modes = modes;
+            p = withReceiverPullIn(derivePlan(st.modem.sample_rate, sp));
+        } else {
+            p.route = CarrierRoute::RealIF;
+            p.center_hz = (i == 0) ? static_cast<double>(st.modem.center_freq) : st.carrier2.center_hz;
+            p.device_rate = st.modem.sample_rate;
+            p.ofdm = o;
+            p.ofdm_rate_hz = static_cast<double>(o.sample_rate);
+            p.modes = modes;
+            p.highest_mode = mode;
+            p.max_mode_supported = mode;
+            p.spacing_hz = o.subcarrierSpacing();
+            const BandEdges e = occupiedBandEdgesHz(o);
+            p.occupied_low_hz  = p.center_hz + e.low_hz;
+            p.occupied_high_hz = p.center_hz + e.high_hz;
+            p.ok = true;
+            p = withReceiverPullIn(std::move(p));
+        }
+        plans.push_back(p);
+        pair.push_back(pairKey(i == 0 ? st.carrier1_rx_route : st.carrier2.rx_route));
+    }
+    return validateCarriersCapped(plans, pair);
+}
+
+void testEngineAgreement() {
+    std::printf("\n=== load and save check against the engine's start check ===\n");
+    struct Combo { Modulation m1; FECRate r1; Modulation m2; FECRate r2; };
+    const Combo combos[] = {
+        {Modulation::QPSK,    FECRate::Rate_1_2,  Modulation::QPSK,    FECRate::Rate_1_2},
+        {Modulation::QAM64,   FECRate::Rate_3_4,  Modulation::QAM64,   FECRate::Rate_3_4},
+        {Modulation::QAM1024, FECRate::Rate_8_9,  Modulation::QPSK,    FECRate::Rate_1_2},
+        {Modulation::QPSK,    FECRate::Rate_1_2,  Modulation::QAM1024, FECRate::Rate_8_9},
+        {Modulation::QAM256,  FECRate::Rate_2_3,  Modulation::QAM64,   FECRate::Rate_3_4}};
+    std::vector<double> first_ok;
+    size_t cases = 0, accepted = 0, refused_n = 0, agree = 0, load_agree = 0;
+    for (const Combo& cb : combos) {
+        double first = -1.0;
+        for (double start = 7000.0; start <= 17500.0; start += 750.0) {
+            AppState st;
+            st.modem.sample_rate = 48000;
+            st.carrier2.enabled = true;
+            setPlan1(st, makeSpec(500, 6500, 46.875, 0.0025));
+            setPlan2(st, makeSpec(start, start + 6000.0, 46.875, 0.0025));
+            st.ofdm.modulation = cb.m1;
+            st.frame.fec_rate = cb.r1;
+            st.carrier2.ofdm.modulation = cb.m2;
+            st.carrier2.frame.fec_rate = cb.r2;
+            const std::string engine = engineRuleSays(st);
+            const std::string loader = carriersProblem(st);
+            ++cases;
+            if (engine == loader) ++agree;
+            else std::printf("  DISAGREE at %.0f Hz: engine [%s] config [%s]\n", start,
+                             engine.c_str(), loader.c_str());
+            // Save and load agree with it.
+            std::string err;
+            const bool saved = saveSessionState(st, kTmp, err);
+            std::remove(kTmp);
+            AppState back;
+            std::vector<std::string> notes;
+            std::string refusal;
+            const bool loaded = loadConfigDocument(serializeConfig(st), back, notes, refusal);
+            if (engine.empty()) {
+                ++accepted;
+                if (first < 0.0) first = start;
+                if (saved && loaded) ++load_agree;
+                else std::printf("  accepted by the engine rule at %.0f Hz but saved=%d loaded=%d: %s %s\n",
+                                 start, saved ? 1 : 0, loaded ? 1 : 0, err.c_str(), refusal.c_str());
+            } else {
+                ++refused_n;
+                if (!saved && !loaded && contains(err, engine) && contains(refusal, engine)) ++load_agree;
+                else std::printf("  refused by the engine rule at %.0f Hz but saved=%d loaded=%d: [%s] [%s]\n",
+                                 start, saved ? 1 : 0, loaded ? 1 : 0, err.c_str(), refusal.c_str());
+            }
+        }
+        first_ok.push_back(first);
+        std::printf("  modes %d/%d and %d/%d: first accepted start of carrier 2 %.0f Hz\n",
+                    static_cast<int>(cb.m1), static_cast<int>(cb.r1),
+                    static_cast<int>(cb.m2), static_cast<int>(cb.r2), first);
+    }
+    check(agree == cases, "the configuration check says what the engine rule says in every case (" +
+          std::to_string(agree) + "/" + std::to_string(cases) + ")");
+    check(load_agree == cases, "save and load follow the same verdict and sentence in every case (" +
+          std::to_string(load_agree) + "/" + std::to_string(cases) + ")");
+    check(accepted > 0 && refused_n > 0,
+          "the set has both accepted and refused plans (" + std::to_string(accepted) + " and " +
+          std::to_string(refused_n) + ")");
+    bool differ = false;
+    for (double f : first_ok) differ = differ || f != first_ok.front();
+    check(differ, "the nearest accepted position follows the modes (not one figure for all)");
+
+    // An adaptive carrier whose ladder the receive filter caps loads with a
+    // notice that names the limit; the same position with a fixed top mode is
+    // refused with the planner's sentence.
+    {
+        const int low = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+        const int mid = linkModeFor(Modulation::QAM64, FECRate::Rate_3_4);
+        const int top = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+        std::array<CarrierModeSet, 2> sets;
+        sets[0].modes = {low, mid, top};
+        sets[0].cap_modes = true;
+        sets[1].modes = {low};
+        // Carrier 1 is the upper band and runs the ladder; carrier 2 sits
+        // below it. Carrier 1 comes nearer step by step.
+        double found = -1.0;
+        std::string notice, fixed_says;
+        for (double start = 17000.0; start >= 7500.0 && found < 0.0; start -= 250.0) {
+            AppState st;
+            st.modem.sample_rate = 48000;
+            st.carrier2.enabled = true;
+            setPlan1(st, makeSpec(start, start + 5500.0, 46.875, 0.0025));
+            setPlan2(st, makeSpec(500, 6500, 46.875, 0.0025));
+            st.ofdm.modulation = Modulation::QAM1024;
+            st.frame.fec_rate = FECRate::Rate_8_9;
+            st.carrier2.ofdm.modulation = Modulation::QPSK;
+            st.carrier2.frame.fec_rate = FECRate::Rate_1_2;
+            std::vector<std::string> notices;
+            const std::string adaptive = carriersProblem(st, &sets, &notices);
+            const std::string fixed = carriersProblem(st);
+            if (adaptive.empty() && !notices.empty() && !fixed.empty()) {
+                found = start;
+                notice = notices.front();
+                fixed_says = fixed;
+            }
+        }
+        check(found >= 0.0, "a position exists where the adaptive ladder is capped and a fixed top mode is refused");
+        if (found >= 0.0) {
+            std::printf("  capped at carrier 1 start %.0f Hz: %s\n  fixed: %s\n", found,
+                        notice.c_str(), fixed_says.c_str());
+            checkContains(notice, "the ladder stops at", "the cap notice says where the ladder stops");
+            checkContains(notice, "Carrier 1", "the cap notice names the carrier");
+            check(contains(notice, "its neighbor") || contains(notice, "the keep-out") ||
+                  contains(notice, "DC leak"), "the cap notice names the limit: " + notice);
+            checkContains(fixed_says, "the receive filters need at least", "the fixed top mode is refused with the planner's sentence");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I/Q carriers: the center is the derived plan's, a stored center that the
+// plan does not use is said, and a plan that derives other numerology than the
+// file was saved with is said.
+// ---------------------------------------------------------------------------
+void testPlanChangeNotices() {
+    std::printf("\n=== derived numerology and I/Q centers ===\n");
+    auto roundTrips = [](const AppState& st, AppState& back, std::vector<std::string>& notes) {
+        std::string refusal;
+        const bool ok = loadConfigDocument(serializeConfig(st), back, notes, refusal);
+        if (!ok) std::printf("  load refused: %s\n", refusal.c_str());
+        return ok;
+    };
+    // A one-sided I/Q band is centered on its own band.
+    {
+        AppState st;
+        st.modem.sample_rate = 48000;
+        const CarrierSpec spec = makeSpec(3000, 9000, 93.75, 0.005, CarrierRoute::IQPair);
+        setPlan1(st, spec);
+        const CarrierPlan p = derivePlan(48000, spec);
+        check(p.ok && std::fabs(p.center_hz) > 1.0, "setup: a one-sided I/Q band has its own center");
+        std::string err;
+        check(saveSessionState(st, kTmp, err), "the one-sided I/Q plan is saved: " + err);
+        std::remove(kTmp);
+        AppState back;
+        std::vector<std::string> notes;
+        check(roundTrips(st, back, notes), "the one-sided I/Q plan loads");
+        check(std::fabs(back.modem.center_freq - static_cast<float>(p.center_hz)) < 1e-3f,
+              "the loaded center is the derived plan's");
+        check(!anyNote(notes, "derives different numerology"), "an unchanged plan loads with no change notice");
+        check(sameDocument(st, back), "the one-sided I/Q plan reads back unchanged");
+    }
+    // A band that holds 0 Hz ignores a stored center, and the loader says so.
+    {
+        AppState st;
+        st.modem.sample_rate = 48000;
+        CarrierSpec spec = makeSpec(-6000, 6000, 93.75, 0.005, CarrierRoute::IQPair);
+        spec.center_hz = 5000.0;
+        setPlan1(st, spec);
+        AppState back;
+        std::vector<std::string> notes;
+        check(roundTrips(st, back, notes), "an I/Q band holding 0 Hz with a stored center loads");
+        check(anyNote(notes, "the stored value is not used"),
+              "the stored center that is not used is said");
+        check(back.modem.center_freq == 0.f, "the loaded center is 0 Hz");
+    }
+    // A plan that now derives other numerology: edit the stamp the way an
+    // earlier build would have written it.
+    {
+        AppState st;
+        st.modem.sample_rate = 48000;
+        setPlan1(st, makeSpec(500, 6500, 46.875, 0.0025));
+        std::string doc = serializeConfig(st);
+        const std::string key = "\"derived\":{\"fft_size\":";
+        const size_t at = doc.find(key);
+        check(at != std::string::npos, "setup: the document carries the derived stamp");
+        if (at != std::string::npos) {
+            const size_t num = at + key.size();
+            const size_t end = doc.find_first_not_of("0123456789", num);
+            const long was = std::strtol(doc.substr(num, end - num).c_str(), nullptr, 10);
+            doc.replace(num, end - num, std::to_string(was * 2));
+            AppState back;
+            std::vector<std::string> notes;
+            std::string refusal;
+            check(loadConfigDocument(doc, back, notes, refusal), "a stamp that differs still loads: " + refusal);
+            check(anyNote(notes, "derives different numerology") && anyNote(notes, "FFT size " + std::to_string(was * 2)),
+                  "the change is said, with the old and new FFT size");
+            check(back.ofdm.fft_size == static_cast<size_t>(was), "the plan's own numerology is the one applied");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A carrier without a plan: its OFDM rate is held to the converter's rule at
+// load and at save, as at start; a rate the converter reaches is kept, not
+// moved to a rate of the Rate list.
+// ---------------------------------------------------------------------------
+void testUnplannedRate() {
+    std::printf("\n=== OFDM rate of a carrier without a plan ===\n");
+    const uint32_t bad = channelizer::kMaxUpsampling * 48000u + 1000u;
+    AppState st;
+    st.modem.sample_rate = 48000;
+    st.ofdm.fft_size = 32768;
+    st.ofdm.sample_rate = bad;
+    const std::string why = carriersProblem(st);
+    checkContains(why, "more than 64 times the device rate", "a single unplanned carrier past the converter's range is refused");
+    checkContains(why, "carrier 1", "the sentence names the carrier");
+    std::string err;
+    check(!saveSessionState(st, kTmp, err), "saving it is refused");
+    checkContains(err, "more than 64 times the device rate", "save message, rate");
+    std::remove(kTmp);
+    AppState back;
+    std::vector<std::string> notes;
+    std::string refusal;
+    check(!loadConfigDocument(serializeConfig(st), back, notes, refusal), "loading it is refused");
+    checkContains(refusal, "more than 64 times the device rate", "load message, rate");
+
+    // An odd rate the converter reaches is kept through a round trip.
+    AppState odd;
+    odd.modem.sample_rate = 48000;
+    odd.ofdm.sample_rate = 44100;
+    check(carriersProblem(odd).empty(), "44100 Hz at a 48000 Hz device is accepted: " + carriersProblem(odd));
+    check(saveSessionState(odd, kTmp, err), "44100 Hz is saved: " + err);
+    std::remove(kTmp);
+    AppState odd_back;
+    notes.clear();
+    check(loadConfigDocument(serializeConfig(odd), odd_back, notes, refusal), "44100 Hz loads: " + refusal);
+    check(odd_back.ofdm.sample_rate == 44100u, "44100 Hz reads back as 44100 Hz");
+    check(!anyNote(notes, "not a supported rate"), "no rate is moved to the Rate list");
+}
+
 } // namespace
 
 int main() {
@@ -1611,6 +1917,9 @@ int main() {
     testRoutingRefusals();
     testRoutingClamps();
     testDeviceRateAutomatic();
+    testEngineAgreement();
+    testPlanChangeNotices();
+    testUnplannedRate();
     std::printf("\n--- config_v4_test: %d passed, %d failed ---\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

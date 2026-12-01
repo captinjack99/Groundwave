@@ -45,7 +45,7 @@ std::string fmtHz(double hz) {
 
 size_t carrierPreambleSamples(const CarrierLinkConfig& cfg) {
     return kCarrierShortReps * (static_cast<size_t>(cfg.ofdm.fft_size) / 4) +
-           2 * cfg.ofdm.symbolLength();
+           static_cast<size_t>(cfg.frame.preamble_long_syms) * cfg.ofdm.symbolLength();
 }
 
 size_t carrierFrameSamples(const CarrierLinkConfig& cfg) {
@@ -55,10 +55,21 @@ size_t carrierFrameSamples(const CarrierLinkConfig& cfg) {
 CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
                                         uint8_t most_robust_mode,
                                         double frame_target_s,
-                                        double preamble_interval_s) {
+                                        double preamble_interval_s,
+                                        int preamble_floor_mode,
+                                        uint8_t preamble_long_syms) {
+    if (preamble_long_syms != 0 && (preamble_long_syms < 2 || preamble_long_syms > 16))
+        throw std::invalid_argument(
+            "The preamble must have between 2 and 16 long symbols (asked for " +
+            std::to_string(preamble_long_syms) + ").");
     if (!linkMode(most_robust_mode))
         throw std::invalid_argument("makeCarrierLinkConfig: mode " +
                                     std::to_string(most_robust_mode) +
+                                    " is not defined in the link mode table.");
+    if (preamble_floor_mode >= 0 &&
+        (preamble_floor_mode > 255 || !linkMode(static_cast<uint8_t>(preamble_floor_mode))))
+        throw std::invalid_argument("makeCarrierLinkConfig: the preamble floor mode " +
+                                    std::to_string(preamble_floor_mode) +
                                     " is not defined in the link mode table.");
     const SubcarrierAllocation alloc = computeAllocation(ofdm);  // throws on an invalid plan
     if (alloc.dataCount() == 0)
@@ -68,6 +79,22 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
     cfg.ofdm = ofdm;
     cfg.frame.data_cells_per_symbol = alloc.dataCount();
     cfg.frame.pls_copies = linkPlsCopiesFor(most_robust_mode);
+    if (preamble_long_syms != 0) {
+        cfg.frame.preamble_long_syms = preamble_long_syms;
+    } else {
+        // The floor mode's rule where one is given, and in every case at least
+        // the long symbols the receiver needs to acquire the block at all.
+        const uint8_t k = preamble_floor_mode >= 0
+            ? linkPreambleLongSymsFor(static_cast<uint8_t>(preamble_floor_mode), alloc.dataCount())
+            : linkPreambleMinLongSyms(alloc.dataCount());
+        if (k == 0)
+            throw std::invalid_argument(
+                "makeCarrierLinkConfig: the carrier has " + std::to_string(alloc.dataCount()) +
+                " data carriers, too few for a preamble the receiver can acquire (16 long symbols "
+                "give at most " + std::to_string(16 * alloc.dataCount()) +
+                "). Widen the carrier.");
+        cfg.frame.preamble_long_syms = std::max<uint8_t>(k, 2);
+    }
 
     const double sym_s = ofdm.symbolDuration();
     size_t s0 = 1;
@@ -123,6 +150,10 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         return "The allocation has no data carriers: widen the occupied band or reduce the pilot count.";
     if (cfg.ofdm.fft_size < 8 || (cfg.ofdm.fft_size % 4) != 0)
         return "The FFT size must be a multiple of 4 and at least 8 for the short training block.";
+    if (cfg.ofdm.cpLength() > cfg.ofdm.fft_size / 2)
+        return "The cyclic prefix of " + std::to_string(cfg.ofdm.cpLength()) +
+               " samples is longer than half the FFT size (" + std::to_string(cfg.ofdm.fft_size) +
+               "): the receiver cannot place its window with it. Shorten the cyclic prefix.";
     if (cfg.frame.data_cells_per_symbol != alloc.dataCount())
         return "The frame is set up for " + std::to_string(cfg.frame.data_cells_per_symbol) +
                " data cells per symbol but the allocation has " +
@@ -132,6 +163,30 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         return "The frame has no OFDM symbols: set at least one symbol per frame.";
     if (cfg.frame.pls_copies == 0)
         return "The frame has no PLS copies: at least one is needed.";
+    if (cfg.frame.preamble_long_syms < 2 || cfg.frame.preamble_long_syms > 16)
+        return "The preamble must have between 2 and 16 long symbols (asked for " +
+               std::to_string(cfg.frame.preamble_long_syms) + ").";
+    {
+        // The long-block statistic the receiver acquires on is at most K x data
+        // carriers (a noiseless block), and about half that at 0 dB Es/N0. A
+        // preamble whose best case is under twice the acquisition threshold
+        // can never be found, so the plan is refused rather than left to lock
+        // on nothing.
+        // (The threshold is longBlockThreshold(K, 1, 1e-9); linkPreambleMinLongSyms
+        // is the smallest K that passes this test.)
+        const double k = static_cast<double>(cfg.frame.preamble_long_syms);
+        const double best = k * static_cast<double>(alloc.dataCount());
+        const double need = 2.0 * longBlockThreshold(cfg.frame.preamble_long_syms, 1.0, 1e-9);
+        if (best < need)
+            return "The preamble cannot be acquired: " + std::to_string(cfg.frame.preamble_long_syms) +
+                   " long symbols on " + std::to_string(alloc.dataCount()) +
+                   " data carriers give at most " + std::to_string(static_cast<int>(best)) +
+                   ", and acquisition at 0 dB needs " + std::to_string(static_cast<int>(std::ceil(need))) +
+                   (linkPreambleMinLongSyms(alloc.dataCount()) != 0
+                        ? ": give the preamble at least " +
+                              std::to_string(linkPreambleMinLongSyms(alloc.dataCount())) + " long symbols."
+                        : ": widen the carrier, 16 long symbols are not enough on it.");
+    }
     {
         const std::string why = frameTooLong(cfg, alloc.dataCount());
         if (!why.empty()) return why;

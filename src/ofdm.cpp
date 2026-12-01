@@ -628,11 +628,11 @@ size_t OFDMModulator::modulateBits(const uint8_t* bits, size_t num_bits,
     return modulateSymbols(symbols.data(), symbols.size(), out);
 }
 
-ComplexBuf OFDMModulator::generatePreamble() {
+ComplexBuf OFDMModulator::generatePreamble(size_t long_syms) {
     // Reuse the modulator's own engine: this runs on the real-time TX tick
     // every preamble_interval_ frames, and under the FFTW backend constructing
     // engines here was a plan-building stall of tens to hundreds of ms.
-    ComplexBuf pre = generatePreambleTimeDomain(p_, 10, 2, *fft_);
+    ComplexBuf pre = generatePreambleTimeDomain(p_, 10, long_syms, *fft_);
     if (!w_rise_.empty() && pre.size() >= p_.fft_size + w_rise_.size()) {
         // Same overlap-add as a data symbol: the preamble rises out of the
         // previous symbol's postfix, and its last long symbol (one period of
@@ -710,29 +710,35 @@ OFDMDemodulator::OFDMDemodulator(const OFDMParams& params)
 OFDMDemodulator::~OFDMDemodulator() = default;
 
 bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
-                                      PreambleUse use) {
+                                      PreambleUse use, size_t long_syms) {
     const size_t sym_len = p_.symbolLength();
     const size_t cp      = p_.cpLength();
     const size_t N       = p_.fft_size;
     const bool   refresh = (use == PreambleUse::Refresh);
+    const size_t K       = long_syms;
 
-    if (long_sym_samples.size() < 2 * sym_len) return false;
+    if (K < 2 || long_sym_samples.size() < K * sym_len) return false;
 
     // ---- Fractional CFO estimate (Moose) ----------------------------------
-    // The two long preamble symbols are identical and sym_len samples apart.
-    // With a carrier offset f, corresponding samples differ only by the
-    // rotation e^{j·2π·f·sym_len/fs}, so the phase of their cross-correlation
-    // IS the offset. Unambiguous over |f| < fs/(2·sym_len) (~83 Hz at
+    // The K long preamble symbols are identical and sym_len samples apart.
+    // With a carrier offset f, corresponding samples of neighboring symbols
+    // differ only by the rotation e^{j·2π·f·sym_len/fs}, so the phase of
+    // their cross-correlation, summed over the K - 1 neighboring pairs, IS
+    // the offset. Unambiguous over |f| < fs/(2·sym_len) (~83 Hz at
     // 48 kHz / N=256). This is the offset the engine previously discarded.
     {
         std::complex<double> corr(0.0, 0.0);
         double ea = 0.0, eb = 0.0;
-        for (size_t i = 0; i < N; ++i) {
-            const std::complex<double> x(long_sym_samples[cp + i]);
-            const std::complex<double> y(long_sym_samples[sym_len + cp + i]);
-            corr += std::conj(x) * y;
-            ea   += std::norm(x);
-            eb   += std::norm(y);
+        for (size_t k = 0; k + 1 < K; ++k) {
+            const size_t xa = k * sym_len + cp;
+            const size_t xb = (k + 1) * sym_len + cp;
+            for (size_t i = 0; i < N; ++i) {
+                const std::complex<double> x(long_sym_samples[xa + i]);
+                const std::complex<double> y(long_sym_samples[xb + i]);
+                corr += std::conj(x) * y;
+                ea   += std::norm(x);
+                eb   += std::norm(y);
+            }
         }
         // arg(corr) = f·sym_len (rad) → per-sample offset = arg / sym_len.
         // The measurement is modulo 2π/sym_len rad/sample (N/sym_len
@@ -761,8 +767,8 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
             // followed instead of wrapped.
             cfo += period * std::round((ref - cfo) / period);
 
-            // Standard deviation of this measurement. Two copies of one
-            // signal in independent noise have coherence
+            // Standard deviation of this measurement. Neighboring copies of
+            // one signal in independent noise have coherence
             // |corr| / sqrt(ea·eb) = 1 / (1 + 1/snr) (insensitive to an AGC
             // step between the symbols), and the phase of corr then has
             // variance (1/snr + 1/(2·snr²)) / N. Streams with no noise at
@@ -770,7 +776,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
             const double coh = std::min(1.0, std::abs(corr) / std::sqrt(ea * eb));
             const double inv_snr = std::max(1.0 / coh - 1.0, 1e-9);
             const double sigma = std::sqrt((inv_snr + 0.5 * inv_snr * inv_snr) /
-                                           static_cast<double>(N)) /
+                                           static_cast<double>((K - 1) * N)) /
                                  static_cast<double>(sym_len);
 
             // A change smaller than three standard deviations of the
@@ -798,7 +804,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     }
 
     // Derotation referenced to long_sym_samples[0]. The payload stream
-    // continues the SAME NCO from sample index 2·sym_len (rx_sample_pos_,
+    // continues the SAME NCO from sample index K·sym_len (rx_sample_pos_,
     // set below), so the channel estimate and the data live in one CFO-free
     // frame and the pilot IIR no longer chases a spinning phase.
     auto derot = [&](size_t k) -> ComplexSample {
@@ -809,49 +815,40 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
                              static_cast<float>(std::sin(ph)));
     };
 
-    // Process two long preamble symbols for averaged channel estimate
-    ComplexBuf h1(N), h2(N);
+    // Process the K long preamble symbols for an averaged channel estimate:
+    // strip CP + derotate (one NCO across all of them), FFT, divide by the
+    // known frequency reference.
+    std::vector<ComplexBuf> hk(K, ComplexBuf(N));
+    for (size_t k = 0; k < K; ++k) {
+        const size_t base = k * sym_len + cp;
+        for (size_t i = 0; i < N; ++i)
+            fft_in_[i] = long_sym_samples[base + i] * derot(base + i);
 
-    // First long symbol: strip CP + derotate, FFT, divide by known freq ref
-    for (size_t i = 0; i < N; ++i)
-        fft_in_[i] = long_sym_samples[cp + i] * derot(cp + i);
+        // Integer-CFO diagnostic (off unless enableIntegerCFO()): the bin
+        // shift of the derotated first long symbol against the reference.
+        // Reported, never applied — see enableIntegerCFO() for why it cannot
+        // be trusted as a correction with this preamble.
+        if (k == 0 && int_cfo_) {
+            last_int_cfo_ = int_cfo_->estimate(fft_in_);
+        }
 
-    // Integer-CFO diagnostic (off unless enableIntegerCFO()): the bin shift
-    // of the derotated first long symbol against the reference. Reported,
-    // never applied — see enableIntegerCFO() for why it cannot be trusted as
-    // a correction with this preamble.
-    if (int_cfo_) {
-        last_int_cfo_ = int_cfo_->estimate(fft_in_);
-    }
+        fft_->forward(fft_in_, fft_out_);
 
-    fft_->forward(fft_in_, fft_out_);
-
-    for (size_t i = 0; i < N; ++i) {
-        if (std::abs(preamble_freq_ref_[i]) > 1e-6f) {
-            h1[i] = fft_out_[i] / preamble_freq_ref_[i];
-        } else {
-            h1[i] = ComplexSample(0.f, 0.f); // guard/DC — no estimate
+        for (size_t i = 0; i < N; ++i) {
+            if (std::abs(preamble_freq_ref_[i]) > 1e-6f) {
+                hk[k][i] = fft_out_[i] / preamble_freq_ref_[i];
+            } else {
+                hk[k][i] = ComplexSample(0.f, 0.f); // guard/DC — no estimate
+            }
         }
     }
 
-    // Second long symbol: strip CP + derotate (continuing the same NCO)
-    for (size_t i = 0; i < N; ++i)
-        fft_in_[i] = long_sym_samples[sym_len + cp + i] * derot(sym_len + cp + i);
-    fft_->forward(fft_in_, fft_out_);
-
-    for (size_t i = 0; i < N; ++i) {
-        if (std::abs(preamble_freq_ref_[i]) > 1e-6f) {
-            h2[i] = fft_out_[i] / preamble_freq_ref_[i];
-        } else {
-            h2[i] = ComplexSample(0.f, 0.f);
-        }
-    }
-
-    // Combine the two symbols over the bins that carry a preamble reference.
+    // Combine the K symbols over the bins that carry a preamble reference.
     // They are identical and |X|=1 on every active bin, so once the receive
-    // AGC's gain step between them is fitted out (combineLongPreamble), the
-    // aligned |h1/r - h2|²/2 is an unbiased per-bin estimate of the noise
-    // variance there and the aligned average is the channel estimate. Without
+    // AGC's gain steps between them are fitted out (combineLongPreambleK), the
+    // aligned deviation from the mean, summed over the symbols and divided by
+    // K - 1, is an unbiased per-bin estimate of the noise variance there and
+    // the aligned average is the channel estimate. Without
     // the alignment a 0.5 dB AGC step alone read as noise and capped the SNR
     // estimate near 28 dB on a clean channel.
     std::vector<size_t> active_bins;
@@ -861,7 +858,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     std::vector<float> nraw(N, 0.f);
     std::fill(ch_est_.begin(), ch_est_.end(), ComplexSample(0.f, 0.f));
     LongPreambleStats pst =
-        combineLongPreamble(h1, h2, active_bins, ch_est_, &nraw);
+        combineLongPreambleK(hk, active_bins, ch_est_, &nraw);
     if (level_ratio_ != 1.f) {
         // h = Y / (ref * ratio) carries the noise at 1/ratio^2 of its raw
         // power, while the channel estimate is H times the data scale. The
@@ -978,6 +975,8 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     window_ref_     = window_delay_;
     window_track_   = window_delay_;
     applied_timing_ = 0;
+    window_jump_run_ = 0;
+    window_peak_mean_ = 0.f;
 
     // Pilot interpolator for the linear (non-Wiener) path, chosen on this
     // preamble's own full-band estimate unless one is forced.
@@ -1027,7 +1026,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     // starts in the same frame the payload symbols will be measured in.
     if (mmse_) {
         mmse_->setCommonDelay(window_delay_);
-        mmse_->initFromPreamble(h1, h2, level_ratio_ * level_ratio_);
+        mmse_->initFromPreambleK(hk, level_ratio_ * level_ratio_);
         wiener_active_ = true;
         if (wiener_auto_ && alloc_.pilotCount() > 0) {
             // Score both estimators on this preamble: reconstruct the
@@ -1057,10 +1056,10 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
         }
     }
 
-    // The payload that follows starts right after the two long symbols. Keep
+    // The payload that follows starts right after the K long symbols. Keep
     // the derotation NCO continuous so the first data symbol picks up exactly
     // where the preamble left off.
-    rx_sample_pos_ = 2 * sym_len;
+    rx_sample_pos_ = K * sym_len;
 
     return true;
 }
@@ -1118,9 +1117,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         // interpolation and put back after. The same measurement drives the
         // timing loops below.
         updatePilotLS(fft_out_);
-        int lo = 0, hi = 0;
-        windowSearchRange(/*acquire=*/false, lo, hi);
-        window_delay_ = estimateWindowOffset(lo, hi);
+        window_delay_ = trackWindowDelay();
         mmse_->setCommonDelay(window_delay_);
         mmse_->update(fft_out_);
         // Copy MMSE results to member state
@@ -1629,6 +1626,65 @@ void OFDMDemodulator::windowSearchRange(bool acquire, int& lo, int& hi) const {
     hi = c + half;
 }
 
+// Consecutive symbols a reading beyond the jump limit must repeat before the
+// tracked delay follows it. 6 holds the window delay through the pilot grid's
+// low-SNR hops (carrier_link_test 14r at -4.37 dB: window moved back 12 times
+// to 0 at FFT 64, 3 to 0 on the SSB plan). The hold applies only while the
+// pilots carry signal (kWindowPeakFloor): kept through the noise after a burst
+// it left the next burst's first frame undecoded (frontend_test 7a at the 1 %
+// point + 3 dB: 58 of 60 to 56).
+static constexpr int kWindowJumpConfirm = 6;
+// Share of the running mean match below which the pilots carry no signal.
+// Measured (noise after a burst: matches 0.1 to 0.65, mean 0.24, against 0.97
+// in the burst). Window moved back at -4.37 dB in carrier_link_test 14r, FFT 64
+// / FFT 128 / SSB FFT 256, by floor: 1e9 (no hold) 12/0/3; 0.6 9/0/4; 0.5 9/0/1;
+// 0.4 5/0/0; 0.35 2/0/0; 0.30 and every floor down to 0.1 0/0/0. First frame
+// after key-up in frontend_test 7a (QPSK 1/2, 60 bursts): 58 of 60 from 0.30 up,
+// 57 at 0.28, 56 at 0.25 and below, which fails the gate there. The same bench
+// over 300 bursts gives 287 to 288 of 300 at every floor but 0.28 (283) and 0.25
+// (285), so the 60-burst count moves by a few bursts under any perturbation and
+// is not a property of the floor; 0.30 is the one value that satisfies both tests.
+static constexpr float kWindowPeakFloor = 0.30f;
+
+int OFDMDemodulator::windowJumpLimit() const {
+    const int spacing = static_cast<int>(std::max<size_t>(2, p_.pilot_spacing));
+    const int W = std::max(2, static_cast<int>(p_.fft_size) / spacing);
+    return std::max(1, std::min(W / 4, 24));
+}
+
+float OFDMDemodulator::trackWindowDelay() {
+    int lo = 0, hi = 0;
+    windowSearchRange(/*acquire=*/false, lo, hi);
+    const float raw = estimateWindowOffset(lo, hi);
+    const float lim = static_cast<float>(windowJumpLimit());
+    // The hold protects a reading the pilots support. A match well below the
+    // level this lock has seen (kWindowPeakFloor of its running mean) means the
+    // pilots carry no signal, the burst has ended: nothing to protect, and a
+    // delay held through that noise is stale for the next burst.
+    const bool signal = window_peak_mean_ <= 0.f ||
+                        window_peak_ >= kWindowPeakFloor * window_peak_mean_;
+    if (signal)
+        window_peak_mean_ = window_peak_mean_ <= 0.f
+            ? window_peak_
+            : window_peak_mean_ + (window_peak_ - window_peak_mean_) * (1.f / 16.f);
+    if (!signal || std::fabs(raw - window_delay_) <= lim) {
+        window_jump_run_ = 0;
+        return raw;
+    }
+    ++window_jumps_seen_;
+    if (window_jump_run_ > 0 && std::fabs(raw - window_jump_cand_) <= 1.5f)
+        ++window_jump_run_;
+    else
+        window_jump_run_ = 1;
+    window_jump_cand_ = raw;
+    if (window_jump_run_ >= kWindowJumpConfirm) {
+        window_jump_run_ = 0;
+        ++window_jumps_accepted_;
+        return raw;
+    }
+    return window_delay_;
+}
+
 float OFDMDemodulator::estimateWindowOffset(int lo, int hi) const {
     const size_t np = pf_bin_.size();
     if (np < 2 || pilot_ls_prev_.size() < alloc_.pilotCount()) return 0.f;
@@ -1701,6 +1757,7 @@ float OFDMDemodulator::estimateWindowOffset(int lo, int hi) const {
         for (size_t i = 0; i < nc; ++i) rot[i] *= step[i];
     }
 
+    window_peak_ = best / static_cast<float>(nc * nc);
     return refineWindowOffset(best_tau);
 }
 
@@ -1796,9 +1853,7 @@ float OFDMDemodulator::refineWindowOffset(int best_tau) const {
 
 void OFDMDemodulator::estimateChannelFromPilots(const ComplexBuf& freq) {
     updatePilotLS(freq);
-    int lo = 0, hi = 0;
-    windowSearchRange(/*acquire=*/false, lo, hi);
-    window_delay_ = estimateWindowOffset(lo, hi);
+    window_delay_ = trackWindowDelay();
     interpolateChannel(window_delay_);
 }
 
@@ -1949,6 +2004,9 @@ void OFDMDemodulator::reset() {
     snr_db_ = 0.f;
     noise_var_ = 0.1f;
     window_delay_   = 0.f;
+    window_jump_run_ = 0;
+    window_peak_mean_ = 0.f;
+    window_jump_cand_ = 0.f;
     window_ref_     = 0.f;
     window_track_   = 0.f;
     timing_accum_   = 0.f;
@@ -2418,6 +2476,319 @@ int OFDMSynchronizer::trackTiming(const ComplexBuf& samples) {
 
 void OFDMSynchronizer::reset() {
     accum_timing_ = 0.f;
+}
+
+
+// =========================================================================
+// LongBlockDetector
+// =========================================================================
+
+LongBlockDetector::LongBlockDetector(const OFDMParams& p)
+    : n_(p.fft_size), sym_(p.symbolLength())
+{
+    const SubcarrierAllocation alloc = computeAllocation(p);
+    for (size_t b : alloc.data_indices)
+        if (b < n_) data_bins_.push_back(b);
+
+    FFTEngine fft(n_);
+    const size_t cp = p.cpLength();
+    const ComplexBuf one = generatePreambleTimeDomain(p, 0, 1, fft);
+    ComplexBuf body(one.begin() + static_cast<ptrdiff_t>(cp),
+                    one.begin() + static_cast<ptrdiff_t>(cp + n_));
+    ComplexBuf z, rt;
+    fft.forward(body, z);
+    for (size_t b : alloc.pilot_indices)
+        if (b < n_) z[b] = ComplexSample(0.f, 0.f);
+    fft.inverse(z, rt);
+    ref_.resize(n_);
+    for (size_t i = 0; i < n_; ++i) {
+        ref_[i] = std::complex<double>(rt[i]);
+        ref_energy_ += std::norm(ref_[i]);
+    }
+
+    const double tw = 2.0 * M_PI / static_cast<double>(n_);
+    w_.resize(n_);
+    for (size_t m = 0; m < n_; ++m)
+        w_[m] = std::polar(1.0, -tw * static_cast<double>(m));
+    rot_.resize(data_bins_.size());
+    for (size_t j = 0; j < data_bins_.size(); ++j)
+        rot_[j] = std::polar(1.0, tw * static_cast<double>(data_bins_[j]));
+}
+
+// Correlation and data-bin energy at every start in [lo, hi], stored at
+// index (d - base).
+void LongBlockDetector::fill(const ComplexBuf& x, size_t lo, size_t hi,
+                             size_t base,
+                             std::vector<std::complex<double>>& c,
+                             std::vector<double>& e) const {
+    const size_t nd = data_bins_.size();
+    std::vector<std::complex<double>> acc(nd);
+    size_t since = n_;   // force a direct DFT at the first position
+    for (size_t d = lo; d <= hi; ++d) {
+        std::complex<double> s(0.0, 0.0);
+        for (size_t i = 0; i < n_; ++i)
+            s += std::complex<double>(x[d + i]) * std::conj(ref_[i]);
+        c[d - base] = s;
+
+        if (since >= n_) {
+            for (size_t j = 0; j < nd; ++j) {
+                const size_t b = data_bins_[j];
+                std::complex<double> a(0.0, 0.0);
+                size_t idx = 0;
+                for (size_t i = 0; i < n_; ++i) {
+                    a += std::complex<double>(x[d + i]) * w_[idx];
+                    idx += b; if (idx >= n_) idx -= n_;
+                }
+                acc[j] = a;
+            }
+            since = 0;
+        } else {
+            const std::complex<double> out(x[d - 1]), in(x[d - 1 + n_]);
+            for (size_t j = 0; j < nd; ++j)
+                acc[j] = (acc[j] - out + in) * rot_[j];
+        }
+        ++since;
+        double en = 0.0;
+        for (size_t j = 0; j < nd; ++j) en += std::norm(acc[j]);
+        e[d - base] = en / static_cast<double>(nd);
+    }
+}
+
+namespace {
+
+// In-place radix-2 FFT, double precision, of a power-of-two length; `tw` holds
+// e^{-j 2 pi m / size} for m < size / 2. The inverse is not scaled.
+void fftPow2(std::vector<std::complex<double>>& a,
+             const std::vector<std::complex<double>>& tw, bool inverse) {
+    const size_t n = a.size();
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        const size_t step = n / len;
+        for (size_t i = 0; i < n; i += len) {
+            for (size_t k = 0; k < len / 2; ++k) {
+                std::complex<double> w = tw[k * step];
+                if (inverse) w = std::conj(w);
+                const std::complex<double> u = a[i + k];
+                const std::complex<double> v = a[i + k + len / 2] * w;
+                a[i + k] = u + v;
+                a[i + k + len / 2] = u - v;
+            }
+        }
+    }
+}
+
+bool isPow2(size_t n) { return n != 0 && (n & (n - 1)) == 0; }
+
+} // namespace
+
+bool LongBlockDetector::search(const ComplexBuf& x, size_t first, size_t last,
+                               size_t long_syms, LongBlockStat& out) const {
+    return search(x, first, last, long_syms, out, Method::Auto);
+}
+
+bool LongBlockDetector::search(const ComplexBuf& x, size_t first, size_t last,
+                               size_t long_syms, LongBlockStat& out,
+                               Method method) const {
+    out = LongBlockStat();
+    const size_t K = long_syms;
+    if (K < 1 || K > 64 || data_bins_.empty() || !(ref_energy_ > 0.0))
+        return false;
+    const size_t span = (K - 1) * sym_ + n_;
+    if (x.size() < span) return false;
+    last = std::min(last, x.size() - span);
+    if (first > last) return false;
+
+    if (method == Method::Auto) {
+        const double work = static_cast<double>(last - first + 1) *
+                            static_cast<double>(n_) * static_cast<double>(K);
+        method = (work >= kFastWork && isPow2(n_)) ? Method::Fast : Method::Direct;
+    }
+    if (method == Method::Fast && !isPow2(n_)) method = Method::Direct;
+    if (method == Method::Fast) {
+        const size_t npos = last - first + 1;
+        const size_t ncorr = npos + (K - 1) * sym_;       // starts needing c
+        const size_t L = ncorr - 1 + n_;                  // samples read
+        size_t M = 1;
+        while (M < L) M <<= 1;
+        std::vector<std::complex<double>> tw(M / 2);
+        for (size_t m = 0; m < M / 2; ++m)
+            tw[m] = std::polar(1.0, -2.0 * M_PI * static_cast<double>(m) / static_cast<double>(M));
+        std::vector<std::complex<double>> a(M), r(M);
+        for (size_t i = 0; i < L; ++i) a[i] = std::complex<double>(x[first + i]);
+        for (size_t i = 0; i < n_; ++i) r[i] = ref_[i];
+        fftPow2(a, tw, false);
+        fftPow2(r, tw, false);
+        for (size_t i = 0; i < M; ++i) a[i] *= std::conj(r[i]);
+        fftPow2(a, tw, true);
+        const double inv = 1.0 / static_cast<double>(M);
+        // c at start first + j is a[j] * inv. Energy of the window at each
+        // start from a running sum.
+        std::vector<double> ew(ncorr);
+        {
+            double acc = 0.0;
+            for (size_t i = 0; i < n_; ++i) acc += std::norm(std::complex<double>(x[first + i]));
+            ew[0] = acc;
+            for (size_t j = 1; j < ncorr; ++j) {
+                acc += std::norm(std::complex<double>(x[first + j - 1 + n_])) -
+                       std::norm(std::complex<double>(x[first + j - 1]));
+                ew[j] = acc;
+            }
+        }
+        const size_t G = 4 * K;
+        std::vector<std::complex<double>> gw(G);
+        for (size_t m = 0; m < G; ++m)
+            gw[m] = std::polar(1.0, -2.0 * M_PI * static_cast<double>(m) / static_cast<double>(G));
+        const double scale = static_cast<double>(n_) / ref_energy_;
+        // The best |sum|^2 over the phase grid at start index j (from first),
+        // and its grid index.
+        auto phaseBest = [&](size_t j, size_t& bq) {
+            double best = 0.0;
+            bq = 0;
+            for (size_t q = 0; q < G; ++q) {
+                std::complex<double> s(0.0, 0.0);
+                for (size_t k = 0; k < K; ++k)
+                    s += a[j + k * sym_] * inv * gw[(q * k) % G];
+                const double v = std::norm(s);
+                if (v > best) { best = v; bq = q; }
+            }
+            return best;
+        };
+        std::vector<std::pair<double, size_t>> rank;
+        rank.reserve(npos);
+        for (size_t j = 0; j < npos; ++j) {
+            double es = 0.0;
+            for (size_t k = 0; k < K; ++k) es += ew[j + k * sym_];
+            if (!(es > 0.0)) continue;
+            size_t bq;
+            rank.emplace_back(phaseBest(j, bq) / es, j);
+        }
+        if (rank.empty()) return false;
+        const size_t nc = std::min(kFastCandidates, rank.size());
+        std::partial_sort(rank.begin(), rank.begin() + static_cast<ptrdiff_t>(nc), rank.end(),
+                          [](const std::pair<double, size_t>& l, const std::pair<double, size_t>& rr) {
+                              return l.first > rr.first || (l.first == rr.first && l.second < rr.second);
+                          });
+        // Exact data-bin energy of the windows the candidates use, one FFT each.
+        std::vector<std::complex<double>> twn(n_ / 2);
+        for (size_t m = 0; m < n_ / 2; ++m)
+            twn[m] = std::polar(1.0, -2.0 * M_PI * static_cast<double>(m) / static_cast<double>(n_));
+        std::vector<std::complex<double>> win(n_);
+        std::vector<std::pair<size_t, double>> done;   // start index, e
+        auto energyAt = [&](size_t j) {
+            for (const auto& dn : done) if (dn.first == j) return dn.second;
+            for (size_t i = 0; i < n_; ++i) win[i] = std::complex<double>(x[first + j + i]);
+            fftPow2(win, twn, false);
+            double en = 0.0;
+            for (size_t b : data_bins_) en += std::norm(win[b]);
+            en /= static_cast<double>(data_bins_.size());
+            done.emplace_back(j, en);
+            return en;
+        };
+        double best_t = -1.0, best_ph = 0.0;
+        size_t best_j = 0;
+        for (size_t ci = 0; ci < nc; ++ci) {
+            const size_t j = rank[ci].second;
+            double es = 0.0;
+            for (size_t k = 0; k < K; ++k) es += energyAt(j + k * sym_);
+            if (!(es > 0.0)) continue;
+            size_t bq;
+            const double t = phaseBest(j, bq) * scale / es;
+            if (t > best_t || (t == best_t && j < best_j)) {
+                best_t = t; best_j = j;
+                best_ph = 2.0 * M_PI * static_cast<double>(bq) / static_cast<double>(G);
+            }
+        }
+        if (best_t < 0.0) return false;
+        if (best_ph > M_PI) best_ph -= 2.0 * M_PI;
+        out.stat = best_t;
+        out.best_phase = best_ph;
+        out.offset = static_cast<int>(best_j);
+        return true;
+    }
+
+    out = LongBlockStat();
+
+    const size_t total = last + (K - 1) * sym_ - first + 1;
+    std::vector<std::complex<double>> c(total);
+    std::vector<double> e(total, 0.0);
+    // The starts needed are [first, last] shifted by k symbols; neighbors
+    // that overlap or touch are computed as one run.
+    for (size_t k = 0; k < K;) {
+        const size_t lo = first + k * sym_;
+        size_t hi = last + k * sym_;
+        size_t k2 = k + 1;
+        while (k2 < K && first + k2 * sym_ <= hi + 1) {
+            hi = last + k2 * sym_;
+            ++k2;
+        }
+        fill(x, lo, hi, first, c, e);
+        k = k2;
+    }
+
+    const size_t G = 4 * K;
+    std::vector<std::complex<double>> tw(G);
+    for (size_t m = 0; m < G; ++m)
+        tw[m] = std::polar(1.0, -2.0 * M_PI * static_cast<double>(m) /
+                                static_cast<double>(G));
+    const double scale = static_cast<double>(n_) / ref_energy_;
+    double best_t = -1.0, best_ph = 0.0;
+    size_t best_d = first;
+    for (size_t d = first; d <= last; ++d) {
+        double es = 0.0;
+        for (size_t k = 0; k < K; ++k) es += e[d + k * sym_ - first];
+        if (!(es > 0.0)) continue;
+        double best = 0.0;
+        size_t best_q = 0;
+        for (size_t q = 0; q < G; ++q) {
+            std::complex<double> s(0.0, 0.0);
+            for (size_t k = 0; k < K; ++k)
+                s += c[d + k * sym_ - first] * tw[(q * k) % G];
+            const double v = std::norm(s);
+            if (v > best) { best = v; best_q = q; }
+        }
+        const double t = best * scale / es;
+        if (t > best_t) {
+            best_t = t; best_d = d;
+            best_ph = 2.0 * M_PI * static_cast<double>(best_q) /
+                      static_cast<double>(G);
+        }
+    }
+    if (best_t < 0.0) return false;
+    if (best_ph > M_PI) best_ph -= 2.0 * M_PI;
+    out.stat = best_t;
+    out.best_phase = best_ph;
+    out.offset = static_cast<int>(best_d - first);
+    return true;
+}
+
+double LongBlockDetector::bodyStat(const ComplexBuf& x, size_t d) const {
+    if (d + n_ > x.size() || data_bins_.empty() || !(ref_energy_ > 0.0))
+        return 0.0;
+    std::complex<double> s(0.0, 0.0);
+    for (size_t i = 0; i < n_; ++i)
+        s += std::complex<double>(x[d + i]) * std::conj(ref_[i]);
+    double en = 0.0;
+    for (size_t b : data_bins_) {
+        std::complex<double> a(0.0, 0.0);
+        size_t idx = 0;
+        for (size_t i = 0; i < n_; ++i) {
+            a += std::complex<double>(x[d + i]) * w_[idx];
+            idx += b; if (idx >= n_) idx -= n_;
+        }
+        en += std::norm(a);
+    }
+    en /= static_cast<double>(data_bins_.size());
+    if (!(en > 0.0)) return 0.0;
+    return static_cast<double>(n_) * std::norm(s) / (ref_energy_ * en);
+}
+
+double longBlockThreshold(size_t long_syms, double positions, double pfa) {
+    return std::log(4.0 * static_cast<double>(long_syms) * positions / pfa);
 }
 
 } // namespace gw

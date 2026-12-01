@@ -203,6 +203,18 @@ inline ModCodThreshold computeThreshold(Modulation mod, FECRate fec) {
 }
 
 /**
+ * Required Es/N0 (dB) of one link mode: computeThreshold() of its modulation and
+ * code rate, less 10 log10(repeat) because a repeated codeword's cells add their
+ * LLRs (`repeat` copies gain that much). A repeat of 0 is read as 1. The rejection
+ * a receive filter owes a neighbor is this plus an interference margin, so the
+ * filter planner asks for it per mode instead of a single figure.
+ */
+inline float linkModeRequiredEsN0Db(Modulation mod, FECRate fec, uint8_t repeat = 1) {
+    const float rep = static_cast<float>(repeat > 0 ? repeat : 1);
+    return computeThreshold(mod, fec).threshold_db - 10.0f * std::log10(rep);
+}
+
+/**
  * Compute thresholds for ALL valid ModCod combinations.
  * Returns a sorted vector (ascending by threshold_db).
  */

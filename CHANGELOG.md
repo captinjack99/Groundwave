@@ -24,6 +24,65 @@ OFDM rate differs from the device rate, and routes them to device channels
 when the configuration gives channel counts, and sets their level by
 injection when a pilot or a calibration tone gives it a reference.
 
+### Device rates, preamble, and carrier planning
+
+Plans, captures, and configuration files written before this group of changes
+are not compatible where noted.
+
+- **Windows devices open in exclusive mode at the driver's own rates.** The
+  audio layer asks the driver which rates and sample formats it accepts
+  (`IAudioClient::IsFormatSupported`) and opens an event-driven exclusive
+  stream at the chosen rate, so a device offers every rate it supports and not
+  only the one set in Windows Sound. Automatic picks the highest rate both
+  directions support. A pair with no common exclusive rate falls back to
+  shared mode with a notice; a rate picked by hand opens in exclusive mode only
+  and is refused with a sentence if the device cannot run it. Exclusive mode
+  silences other programs on that device while the modem runs. A monitor or
+  microphone on an endpoint the radio holds is closed with a notice.
+  `gw_modem` lists each device's exclusive rates and its shared-mode format.
+- **Any OFDM rate converts to any device rate.** The channelizer gained an
+  exact-ratio converter (windowed sinc, 80 dB stopband) for ratios the integer
+  stages do not reach, so 44100 Hz against a 48000 Hz device now runs.
+- **The preamble length follows the carrier.** A preamble carries K long
+  symbols, from 2 to 16. K is the larger of what the carrier's most robust
+  mode needs and what its data-carrier count needs to be acquired at all; a
+  carrier 16 symbols cannot cover is refused. Acquisition and the periodic
+  preamble check use one statistic with thresholds set from a stated
+  false-alarm rate, replacing the thresholds by FFT size. Carriers with 23 or
+  more data carriers at QPSK 1/2 keep K = 2 and their old preamble. A carrier
+  with another K does not interoperate with an older build.
+- **The receiver refuses what it cannot decode.** A preamble whose measured
+  offset is past the correction limit is refused instead of locked on. The
+  timing estimate no longer jumps by a pilot-grid alias period at low signal
+  level, and a window found displaced at a periodic preamble is moved back
+  instead of dropping the lock. A cyclic prefix longer than half the FFT is
+  refused. The periodic check at FFT 8192 takes 8 ms where a direct search
+  took 1.3 s.
+- **I/Q routes track DC instead of blocking it.** A seeded second-order
+  tracker with its cutoff at one eighth of the distance to the nearest used
+  subcarrier replaces the fixed blocker and its start refusal on I/Q routes.
+  The DC blocker setting applies to real routes only.
+- **Several carriers may share an I/Q pair, each centered on its own band.**
+  A one-sided I/Q carrier is planned around its own band and decimated like
+  any other; a band that contains 0 Hz is decimated too. The refusal for
+  sharing a pair is gone; the neighbor rule decides. Numerology (FFT size,
+  OFDM rate, center) of I/Q plans differs from earlier builds, and captures
+  made with the old numerology do not decode.
+- **Neighbor gaps follow the mode.** The rejection a carrier needs from its
+  neighbor, its keep-outs, and 0 Hz is its highest mode's required SNR plus
+  16.3 dB plus the interferer's level, measured by decoding at the planned
+  minimum gap for QPSK 1/2, 1024-QAM 8/9, and 4096-QAM 9/10. An adaptive
+  carrier whose top modes cannot be met has its ladder capped with a notice;
+  a fixed or VCM carrier is refused with the planner's sentence. Some carrier
+  pairs that were accepted now need a wider gap (the FFT 512 pair in the
+  tests: 4143.75 Hz, was 3862.5 Hz).
+- **Configuration and engine judge a plan the same way.** Load, save, and
+  start give the same verdict and sentence. A saved plan records the
+  numerology it was derived with and loads with a notice when that has
+  changed. An unplanned carrier's OFDM rate is kept if the converter reaches
+  it and refused if not, at load and at save; it used to save as written and
+  load as 48000 Hz.
+
 ### OFDM physical layer
 
 - **Carrier allocation is a list of contiguous runs.** Pilots sit on the first

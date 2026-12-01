@@ -7,6 +7,7 @@
 #include "interleaver.hpp"    // BitInterleaver (LinkMode::bit_perm 1)
 #include "pls.hpp"            // plsCRC8
 #include "reed_solomon.hpp"
+#include "snr_calculator.hpp"  // linkModeRequiredEsN0Db
 #include "symbol_mapper.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -414,6 +416,7 @@ uint8_t linkPlanCheck(const LinkFrameConfig& cfg) {
                        static_cast<uint32_t>(cfg.pls_copies) |
                            (static_cast<uint32_t>(kLinkModeTableId) << 8));
     h = mix32(h, cfg.interleaver_seed, 0x504Cu);
+    if (cfg.preamble_long_syms != 2) h = mix32(h, cfg.preamble_long_syms, 0x4B4Cu);
     h ^= h >> 16;
     h ^= h >> 8;
     h ^= h >> 4;
@@ -461,6 +464,53 @@ uint8_t linkPlsCopiesFor(uint8_t mode_index) {
         case 48: return 4;
         default: return 1;
     }
+}
+
+float linkModeLossPointDb(uint8_t mode_index) {
+    const LinkMode* m = linkMode(mode_index);
+    if (!m) return std::numeric_limits<float>::quiet_NaN();
+    // Through CarrierTx, noise, and CarrierRx (carrier_link_test --losspoints).
+    if (mode_index == 0) return -6.30f;
+    if (mode_index == 48) return -4.37f;
+    const int qpsk_half = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+    const int qam64_23  = linkModeFor(Modulation::QAM64, FECRate::Rate_2_3);
+    if (qpsk_half >= 0 && mode_index == qpsk_half) return 2.38f;
+    if (qam64_23 >= 0 && mode_index == qam64_23) return 14.93f;
+    // Codec points (the table in linkPlsCopiesFor); they sit 0.4 to 1.2 dB
+    // below the through-receiver points, so a K from them is on the safe side.
+    switch (mode_index) {
+        case 1:  return -4.47f;
+        case 2:  return -4.38f;
+        case 3:  return -1.31f;
+        case 4:  return -1.46f;
+        case 5:  return -0.25f;
+        case 6:  return 0.45f;
+        case 7:  return 1.53f;
+        case 49: return -1.83f;
+        case 50: return -3.63f;
+        case 51: return -0.64f;
+        default: break;
+    }
+    return linkModeRequiredEsN0Db(m->mod, m->rate, m->repeat);
+}
+
+uint8_t linkPreambleMinLongSyms(size_t n_data) {
+    for (unsigned k = 2; k <= 16; ++k)
+        if (static_cast<double>(k) * static_cast<double>(n_data) >=
+            2.0 * std::log(4.0 * static_cast<double>(k) / 1e-9))
+            return static_cast<uint8_t>(k);
+    return 0;
+}
+
+uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, size_t n_data) {
+    const float s = linkModeLossPointDb(floor_mode);
+    if (n_data == 0 || std::isnan(s)) return 2;
+    const double energy = static_cast<double>(n_data) * std::pow(10.0, static_cast<double>(s) / 10.0);
+    const double k = std::ceil(static_cast<double>(kLinkPreambleEnergyTarget) / energy - 1e-9);
+    const uint8_t rule = static_cast<uint8_t>(std::clamp(k, 2.0, 16.0));
+    const uint8_t minimum = linkPreambleMinLongSyms(n_data);
+    if (minimum == 0) return 0;
+    return std::max(rule, minimum);
 }
 
 void linkTestOverrideBitPerm(uint8_t mode_index, int bit_perm) {

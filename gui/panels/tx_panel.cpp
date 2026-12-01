@@ -1008,12 +1008,14 @@ void TxPanel::onAutoBandwidth() {
     bw_spin_->setValue(hz);
 }
 
-void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& reported) {
+void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& reported, bool hardware) {
     // Only rates the edit check admits are offered, so every entry of the list
     // can be chosen: a rate such as 44100 that the devices list but the modem
     // does not run at stays out (Automatic then opens another rate and the
     // audio system resamples). A pair that lists nothing the modem runs at
-    // gets the standard list, as a pair that lists nothing does.
+    // gets the standard list in loopback; with hardware audio (Windows) the
+    // list is what the pair opens in exclusive mode, so an empty one offers
+    // Automatic only: no explicit rate can open.
     std::vector<uint32_t> rates;
     for (uint32_t r : reported)
         if (isSupportedSampleRate(r)) rates.push_back(r);
@@ -1042,9 +1044,11 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& reported) {
     sr_combo_->addItem(automaticLabel(auto_rate_hint_), QVariant::fromValue(0u));
     sr_combo_->setItemData(0, automaticTip(auto_rate_note_), Qt::ToolTipRole);
     if (rates.empty()) {
-        for (uint32_t r : {48000u, 96000u, 192000u, 384000u, 768000u}) {
-            sr_combo_->addItem(srLabel(r),
-                                QVariant::fromValue(r));
+        if (!hardware) {
+            for (uint32_t r : {48000u, 96000u, 192000u, 384000u, 768000u}) {
+                sr_combo_->addItem(srLabel(r),
+                                    QVariant::fromValue(r));
+            }
         }
     } else {
         for (uint32_t r : rates) {

@@ -94,7 +94,7 @@ size_t CarrierTx::emitFrame(ComplexBuf& out) {
     const size_t start = out.size();
     const bool pre = s.preambleDue();
     if (pre) {
-        const ComplexBuf p = s.mod.generatePreamble();
+        const ComplexBuf p = s.mod.generatePreamble(s.cfg.frame.preamble_long_syms);
         out.insert(out.end(), p.begin(), p.end());
         s.since_preamble = 0;
         s.need_preamble  = false;

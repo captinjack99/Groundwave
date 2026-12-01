@@ -32,8 +32,11 @@ public:
     /** Replace the sample-rate combo entries with `rates` (the rates the
      *  selected devices share). The first entry is always "Automatic"; its
      *  label names the highest of `rates` when there is one. Falls back to
-     *  the standard hardcoded list when `rates` is empty. */
-    void setAvailableSampleRates(const std::vector<uint32_t>& rates);
+     *  the standard hardcoded list when `rates` is empty, except with
+     *  `hardware` set: an empty list from hardware audio means no explicit
+     *  rate can open the devices in exclusive mode, so only Automatic is
+     *  offered. `hardware` is false for the software loopback. */
+    void setAvailableSampleRates(const std::vector<uint32_t>& rates, bool hardware = false);
 
     /** Tell the panel what Automatic resolves to: `rate` is the rate the
      *  engine's rule gives for the selected devices (0 when unknown, for

@@ -453,3 +453,20 @@ add_test(NAME routing_test COMMAND routing_test)
 add_executable(device_rate_test device_rate_test.cpp)
 target_link_libraries(device_rate_test gw_core)
 add_test(NAME device_rate_test COMMAND device_rate_test)
+
+# The exclusive-mode device layer on a real device. Opens streams ONLY on the
+# VB-Audio cable pair, found by exact name; returns 77 (Skipped) when either
+# end is missing, so machines without the cable skip it.
+if(WIN32 AND GW_ENABLE_AUDIO)
+    add_executable(wasapi_cable_test wasapi_cable_test.cpp)
+    target_link_libraries(wasapi_cable_test gw_core)
+    add_test(NAME wasapi_cable_test COMMAND wasapi_cable_test)
+    set_tests_properties(wasapi_cable_test PROPERTIES
+        SKIP_RETURN_CODE 77 LABELS hardware TIMEOUT 120
+        ENVIRONMENT "GW_MONITOR_DEVICE=none")
+endif()
+
+# Float to driver sample formats and back (pure; no device).
+add_executable(sample_convert_test sample_convert_test.cpp)
+target_link_libraries(sample_convert_test gw_core)
+add_test(NAME sample_convert_test COMMAND sample_convert_test)

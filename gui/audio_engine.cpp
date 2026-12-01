@@ -109,7 +109,19 @@ bool samePassbandPath(const std::string& a, const std::string& b) {
 }
 
 // The device pair a configuration selects, by identity (see HWAudioConfig).
-HWAudioConfig deviceSelectionOf(const AudioEngineConfig& c) {
+constexpr const char* kMonitorConflictNotice =
+    "The monitor output is the radio playback device, which the radio audio holds "
+    "in exclusive mode; choose another monitor device.";
+constexpr const char* kMicConflictNotice =
+    "The microphone input is the radio capture device, which the radio audio holds "
+    "in exclusive mode; choose another microphone device. Streams using it will "
+    "transmit silence.";
+
+// The channel counts are what the radio open will ask for: both from the
+// routing settings when both are set (the multi-channel path), else 0 and 0
+// (the mono start() path). The exclusive-mode device lists depend on them.
+HWAudioConfig deviceSelectionOf(const AudioEngineConfig& c, uint16_t playback_channels = 0,
+                                uint16_t capture_channels = 0) {
     HWAudioConfig sel;
     sel.playback_device = c.playback_device;
     sel.capture_device  = c.capture_device;
@@ -117,7 +129,37 @@ HWAudioConfig deviceSelectionOf(const AudioEngineConfig& c) {
     sel.playback_name   = c.playback_device_name;
     sel.capture_raw_id  = c.capture_device_id;
     sel.capture_name    = c.capture_device_name;
+    if (playback_channels > 0 && capture_channels > 0) {
+        sel.playback_channels = playback_channels;
+        sel.capture_channels  = capture_channels;
+    }
     return sel;
+}
+
+// The device a selection names in `list`: the raw id, then the name, then
+// the index; nothing selected (index -1) is the system default. Null when
+// nothing matches.
+const AudioDeviceInfo* endpointOf(const std::vector<AudioDeviceInfo>& list,
+                                  const std::vector<uint8_t>& raw_id, const std::string& name,
+                                  int index) {
+    if (!raw_id.empty()) {
+        for (const auto& d : list)
+            if (d.raw_id == raw_id) return &d;
+    }
+    if (!name.empty()) {
+        for (const auto& d : list)
+            if (d.name == name) return &d;
+        return nullptr;
+    }
+    if (!raw_id.empty()) return nullptr;
+    if (index < 0) {
+        for (const auto& d : list)
+            if (d.is_default) return &d;
+        return nullptr;
+    }
+    for (const auto& d : list)
+        if (d.id == static_cast<uint32_t>(index)) return &d;
+    return nullptr;
 }
 
 } // anonymous
@@ -188,6 +230,8 @@ void AudioEngine::startup() {
         stereo_mid_reported_   = 0;
         monitor_notice_reported_ = false;
         resample_notice_given_.clear();
+        shared_notice_given_.clear();
+        stream_notice_given_.clear();
         // A Stop ends the session a reference was measured in: the tone's
         // reading is not kept across a restart (it is not saved either).
         inj_ref_           = InjectionReference{};
@@ -533,7 +577,12 @@ void AudioEngine::initDSP(bool soft) {
                 std::vector<RingBuffer*> rings;
                 rings.reserve(PLAYBACK_RING_COUNT);
                 for (auto& r : playback_rings_) rings.push_back(r.get());
-                if (audio_monitor_->startMultiChannelPlayback(rings, pc)) {
+                if (monitorConflictsWithRadio(mon.name)) {
+                    // The radio audio still holds this device exclusively.
+                    status_.monitor_state = 2;
+                    notify(kMonitorConflictNotice);
+                    audio_monitor_.reset();
+                } else if (audio_monitor_->startMultiChannelPlayback(rings, pc)) {
                     monitor_channels_ = audio_monitor_->actualPlaybackChannels();
                     status_.monitor_state = 1;
                 } else {
@@ -748,9 +797,12 @@ bool AudioEngine::buildDeviceLayer() {
     // without the carriers runs without them.
     const bool enabled[kMaxCarriers] = {true, carriers_[1].enabled};
     std::string refusal, off;
+    std::vector<double> dc_cutoffs;
+    for (const Carrier& c : carriers_)
+        dc_cutoffs.push_back(
+            iqDcCutoffOf(modem_p_.sample_rate, c.plan, c.ofdm, rx_iq(c)));
     routing_cfg_ = plannedRouting(routing_snap_, routes_tx_, routes_rx_, enabled,
-                                  modem_p_.sample_rate, modem_p_.enable_dc_blocker,
-                                  modem_p_.dc_blocker_cutoff_hz, refusal, off);
+                                  modem_p_.sample_rate, dc_cutoffs, refusal, off);
     if (!refusal.empty()) {
         notify(QString::fromStdString(refusal) +
                " Nothing is transmitted, decoded, or passed through.");
@@ -812,33 +864,30 @@ void AudioEngine::buildCarriers(bool soft) {
         // Two carriers start together or not at all: a refusal of either
         // (the start check, or the link of either) leaves both without a
         // link.
-        std::string problem =
-            carriers_[1].enabled ? carriersStartProblem() : std::string();
-        // An I/Q carrier's lowest subcarriers must survive the router's DC
-        // blocker (the cutoff the router is built with). The blocker's tail
-        // only matters to the densest constellations: a carrier that can run
-        // 256-QAM or above is refused, any other gets a notice (said again
-        // only when its text changes).
-        std::string dc_notice;
-        if (problem.empty() && modem_p_.enable_dc_blocker) {
+        std::string problem = carriers_[1].enabled ? carriersStartProblem() : std::string();
+        if (!carriers_[1].enabled) {
+            // One carrier is judged too: a keep-out, or the pair's DC leak at
+            // 0 Hz, can ask its receive filter for more than the cyclic prefix
+            // gives. A carrier without a band plan has nothing to judge.
+            const std::string one = judgePlans(judged_plans_);
+            if (c1().plan.has_value()) problem = one;
+        }
+        // An adaptive carrier whose filter cannot give its highest mode's
+        // rejection runs a shorter ladder: say so once (again only when the
+        // sentence changes).
+        std::string cap_notice;
+        if (problem.empty()) {
             for (const Carrier& c : carriers_) {
                 if (c.index != 0 && !c.enabled) continue;
-                if (!multi_channel_ || !rx_iq(c)) continue;
-                const std::string w = iqDcBlockerProblem(
-                    enginePlanOf(c), static_cast<double>(modem_p_.dc_blocker_cutoff_hz));
-                if (w.empty()) continue;
-                const std::string text = "Carrier " + std::to_string(c.index + 1) + ": " + w;
-                if (highestModulationBits(c) >= bitsPerSymbol(Modulation::QAM256)) {
-                    problem = text;
-                    break;
-                }
-                if (!dc_notice.empty()) dc_notice += ' ';
-                dc_notice += text;
+                const std::string t = capNoticeOf(c, judged_plans_[c.index]);
+                if (t.empty()) continue;
+                if (!cap_notice.empty()) cap_notice += ' ';
+                cap_notice += t;
             }
         }
-        if (dc_notice != dc_notice_said_) {
-            dc_notice_said_ = dc_notice;
-            if (!dc_notice.empty()) notify(QString::fromStdString(dc_notice));
+        if (cap_notice != cap_notice_said_) {
+            cap_notice_said_ = cap_notice;
+            if (!cap_notice.empty()) notify(QString::fromStdString(cap_notice));
         }
         // A device rate the devices gave by themselves cannot be raised by
         // the carrier: an OFDM rate above it has no converter to run on.
@@ -1030,6 +1079,12 @@ void AudioEngine::startHardwareAudio() {
         hacfg.playback_name   = ecfg_.playback_device_name;
         hacfg.capture_raw_id  = ecfg_.capture_device_id;
         hacfg.capture_name    = ecfg_.capture_device_name;
+        // An explicit rate opens exclusive at exactly that rate or not at all;
+        // an automatic rate opens the way the rule chose it (exclusive with
+        // the shared fallback, or shared when no rate is common). 512 frames
+        // is a lower bound: the period is the device's default if larger.
+        hacfg.stream_policy = rate_was_automatic_ ? rate_choice_.policy
+                                                  : DeviceStreamPolicy::ExclusiveOnly;
         bool opened = false;
         if (multi_channel_) {
             // Whole interleaved frames, two seconds each way. The device is
@@ -1047,6 +1102,8 @@ void AudioEngine::startHardwareAudio() {
         } else {
             hw_cfg_ = hacfg;
             opened = hw_audio_->start(modem_->txRing(), modem_->rxRing(), hacfg);
+            if (!opened && !hw_audio_->lastError().empty())
+                notify(QString::fromStdString(hw_audio_->lastError()));
         }
         if (opened) {
             // A device that opened but runs at another rate, or cannot carry
@@ -1058,13 +1115,16 @@ void AudioEngine::startHardwareAudio() {
                 hw_open_tries_ = 0;
                 rate_below_    = 0;
                 reroute_seen_  = hw_audio_->rerouteCount();
+                notifyStreamNotice();
+                releaseAuxDevicesOfRadio();
             }
         } else if (rate_was_automatic_ &&
-                   hw_audio_->resolveDeviceRate(deviceSelectionOf(ecfg_), hacfg.sample_rate).rate != 0) {
+                   hw_audio_->resolveDeviceRate(deviceSelectionOf(ecfg_, hacfg.playback_channels,
+                                                                  hacfg.capture_channels),
+                                                hacfg.sample_rate).rate != 0) {
             // The devices list a lower rate than the one that failed: open
             // again at it. The next resolve takes only rates under this one.
-            if (!hw_audio_->lastError().empty())
-                notify(QString::fromStdString(hw_audio_->lastError()));
+            // (The failure sentence was reported when the open failed.)
             rate_below_ = hacfg.sample_rate;
             notify(QString("The audio devices did not open at %1 Hz; the audio is rebuilt at "
                            "the next lower rate they list.").arg(hacfg.sample_rate));
@@ -1116,9 +1176,19 @@ void AudioEngine::startHardwareAudio() {
 
 DeviceRateChoice AudioEngine::probeAutomaticRate(bool* no_device_layer, uint32_t below) const {
     if (no_device_layer) *no_device_layer = false;
+    // The channel counts the open will use come from the routing settings
+    // (the engine's snapshot of them is taken after this runs).
+    uint16_t pb_channels = 0, cap_channels = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        pb_channels  = state_.routing.playback_channels;
+        cap_channels = state_.routing.capture_channels;
+    }
+    if (!(pb_channels > 0 && cap_channels > 0)) pb_channels = cap_channels = 0;
     if (ecfg_.test_rate_lists) {
-        return resolveAutomaticDeviceRate(ecfg_.test_playback_rates,
-                                          ecfg_.test_capture_rates, below);
+        return resolveAutomaticDeviceRate(
+            capsFromRateLists(ecfg_.test_playback_rates, ecfg_.test_capture_rates, true),
+            pb_channels, cap_channels, below);
     }
     HWAudioDevice probe;
     if (!probe.init()) {
@@ -1128,7 +1198,7 @@ DeviceRateChoice AudioEngine::probeAutomaticRate(bool* no_device_layer, uint32_t
                     "sample rate can be chosen.";
         return c;
     }
-    return probe.resolveDeviceRate(deviceSelectionOf(ecfg_), below);
+    return probe.resolveDeviceRate(deviceSelectionOf(ecfg_, pb_channels, cap_channels), below);
 }
 
 bool AudioEngine::resolveDeviceRate() {
@@ -1156,6 +1226,7 @@ bool AudioEngine::resolveDeviceRate() {
     // which then runs in loopback; there is no rate to choose for it.
     if (no_device_layer) return true;
     rate_was_automatic_ = true;
+    rate_choice_        = choice;   // the policy startHardwareAudio() opens with
     rate_retry_         = (choice.rate == 0);
     if (choice.rate == 0) {
         notify(QString::fromStdString(choice.message) +
@@ -1175,15 +1246,97 @@ bool AudioEngine::resolveDeviceRate() {
     }
     predicted_playback_ = choice.playback_resampled_from;
     predicted_capture_  = choice.capture_resampled_from;
+    // The shared-mode notice (Windows) already ends with the resampling
+    // sentence, so that one is not said again on its own.
+    const bool resample_in_shared =
+        !choice.resample_notice.empty() &&
+        choice.shared_notice.find(choice.resample_notice) != std::string::npos;
     if (!choice.resample_notice.empty()) {
         if (choice.resample_notice != resample_notice_given_) {
             resample_notice_given_ = choice.resample_notice;
-            notify(QString::fromStdString(choice.resample_notice));
+            if (!resample_in_shared) notify(QString::fromStdString(choice.resample_notice));
         }
     } else {
         resample_notice_given_.clear();
     }
+    // Windows: the choice is shared mode and why (the cost is in the text).
+    // Said once per distinct text, so a rebuild with the same devices is quiet.
+    if (!choice.shared_notice.empty()) {
+        if (choice.shared_notice != shared_notice_given_) {
+            shared_notice_given_ = choice.shared_notice;
+            notify(QString::fromStdString(choice.shared_notice));
+        }
+    } else {
+        shared_notice_given_.clear();
+    }
     return true;
+}
+
+// After a successful radio open: say how the open directions run when any
+// runs shared (the notice is empty for an exclusive open). Said once per
+// distinct text; an open with nothing to say forgets the last one, so a
+// device that comes back worse than it was is announced again.
+void AudioEngine::notifyStreamNotice() {
+    if (!hw_audio_) return;
+    const std::string& n = hw_audio_->streamNotice();
+    if (n.empty()) {
+        stream_notice_given_.clear();
+        return;
+    }
+    if (n != stream_notice_given_) {
+        stream_notice_given_ = n;
+        notify(QString::fromStdString(n));
+    }
+}
+
+// True when `info` (a device of the radio's own enumeration) is the endpoint
+// the radio path holds in exclusive mode in that direction.
+bool AudioEngine::radioHoldsExclusive(bool playback, const AudioDeviceInfo* info) const {
+    if (!hw_audio_ || !info || !hw_audio_->isRunning()) return false;
+    const HWAudioRates r = hw_audio_->actualRates();
+    if ((playback ? r.playback_mode : r.capture_mode) != DeviceStreamMode::Exclusive)
+        return false;
+    const AudioDeviceInfo* radio =
+        playback ? endpointOf(hw_audio_->playbackDevices(), hw_cfg_.playback_raw_id,
+                              hw_cfg_.playback_name, hw_cfg_.playback_device)
+                 : endpointOf(hw_audio_->captureDevices(), hw_cfg_.capture_raw_id,
+                              hw_cfg_.capture_name, hw_cfg_.capture_device);
+    return radio && !radio->raw_id.empty() && radio->raw_id == info->raw_id;
+}
+
+bool AudioEngine::monitorConflictsWithRadio(const std::string& monitor_name) const {
+    if (!hw_audio_) return false;
+    return radioHoldsExclusive(
+        true, endpointOf(hw_audio_->playbackDevices(), {}, monitor_name, -1));
+}
+
+bool AudioEngine::micConflictsWithRadio(const std::string& name, int index) const {
+    if (!hw_audio_) return false;
+    return radioHoldsExclusive(false, endpointOf(hw_audio_->captureDevices(), {}, name, index));
+}
+
+// The monitor and the microphones are shared-mode streams. The radio audio
+// opens after them; when it holds their endpoint exclusively, Windows would
+// have cut them off, so they are closed here and the reason is said.
+void AudioEngine::releaseAuxDevicesOfRadio() {
+    if (!hw_audio_) return;
+    if (audio_monitor_ && monitorConflictsWithRadio(monitorRequest().name)) {
+        audio_monitor_->stop();
+        audio_monitor_.reset();
+        monitor_channels_     = 0;
+        status_.monitor_state = 2;
+        notify(kMonitorConflictNotice);
+    }
+    for (auto it = mic_captures_.begin(); it != mic_captures_.end();) {
+        if (it->second.dev &&
+            micConflictsWithRadio(it->second.cfg.capture_name, it->second.cfg.capture_device)) {
+            it->second.dev->stop();
+            it = mic_captures_.erase(it);
+            notify(kMicConflictNotice);
+        } else {
+            ++it;
+        }
+    }
 }
 
 // Read the rates the open radio device really runs at and decide whether the
@@ -1259,30 +1412,21 @@ int AudioEngine::highestModulationBits(const Carrier& c) const {
 }
 
 void AudioEngine::configureAmcModes(const Carrier& c) {
-    // A pair is a candidate when the mode table has it and a frame sized for
-    // it fits this carrier (the frame an AMC step would build). Its rate is
-    // the net rate of that frame, preamble share included. A pair whose
-    // frame cannot be built on this carrier's OFDM parameters is not a mode
-    // of this link and is left out.
+    // A pair is a candidate when the mode table has it, a frame sized for it
+    // fits this carrier, and the receive filter rejects what it must keep out
+    // by the pair's requirement (amcCandidateModes). Its rate is the net rate
+    // of that frame, preamble share included.
     std::vector<AMCLinkMode> modes;
-    for (const Modulation mod : {Modulation::BPSK, Modulation::QPSK, Modulation::QAM16,
-                                 Modulation::QAM64, Modulation::QAM256,
-                                 Modulation::QAM1024, Modulation::QAM4096}) {
-        for (const FECRate fec : {FECRate::Rate_1_4, FECRate::Rate_1_3, FECRate::Rate_2_5,
-                                  FECRate::Rate_1_2, FECRate::Rate_3_5, FECRate::Rate_2_3,
-                                  FECRate::Rate_3_4, FECRate::Rate_4_5, FECRate::Rate_5_6,
-                                  FECRate::Rate_8_9, FECRate::Rate_9_10}) {
-            const int idx = linkModeFor(mod, fec);
-            if (idx < 0) continue;
-            try {
-                CarrierLinkConfig lc = makeCarrierLinkConfig(
-                    c.ofdm, static_cast<uint8_t>(idx), 0.100, 1.0);
-                if (!validateCarrierLinkConfig(lc).empty()) continue;
-                if (!linkFrameGeometry(lc.frame, static_cast<uint8_t>(idx)).ok) continue;
-                modes.push_back({mod, fec, carrierNetBitrate(lc, static_cast<uint8_t>(idx))});
-            } catch (const std::invalid_argument&) {
-                continue;   // no frame for this pair on these OFDM parameters
-            }
+    const int floor_mode = carrierFloorMode(c);
+    for (const int idx : amcCandidateModes(c)) {
+        const LinkMode* lm = linkMode(static_cast<uint8_t>(idx));
+        if (!lm) continue;
+        try {
+            CarrierLinkConfig lc = makeCarrierLinkConfig(
+                c.ofdm, static_cast<uint8_t>(idx), 0.100, 1.0, floor_mode);
+            modes.push_back({lm->mod, lm->rate, carrierNetBitrate(lc, static_cast<uint8_t>(idx))});
+        } catch (const std::invalid_argument&) {
+            continue;   // no frame for this pair on these OFDM parameters
         }
     }
     amc_.restrictTo(modes);
@@ -1295,6 +1439,7 @@ void AudioEngine::configureAmcModes(const Carrier& c) {
 void AudioEngine::buildCarrierLink(Carrier& c) {
     c.plan_modes.clear();
     c.link_ready = false;
+    preamble_syms_[c.index].store(0, std::memory_order_relaxed);
     const bool first = (c.index == 0);   // decoder note, hierarchy, VCM and status are carrier 1's
     if (first) amc_restricted_ = false;  // the OFDM parameters may have changed
     if (first) {
@@ -1371,10 +1516,22 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
 
     // One frame shape serves every mode: the one the most demanding mode
     // (the one whose codeword needs the most cells) needs.
-    CarrierLinkConfig lc = makeCarrierLinkConfig(c.ofdm, static_cast<uint8_t>(base), 0.100, 1.0);
-    for (uint8_t m : modes) {
-        const CarrierLinkConfig alt = makeCarrierLinkConfig(c.ofdm, m, 0.100, 1.0);
-        if (alt.frame.symbols_per_frame > lc.frame.symbols_per_frame) lc = alt;
+    // The preamble's long-symbol count follows the most robust mode the carrier
+    // can transmit (its own mode, the lowest VCM slot, or the lowest rung of
+    // the adaptive ladder): its transmitter and its receiver are built from
+    // this one configuration, so they agree on it.
+    const int floor_mode = carrierFloorMode(c);
+    CarrierLinkConfig lc;
+    try {
+        lc = makeCarrierLinkConfig(c.ofdm, static_cast<uint8_t>(base), 0.100, 1.0, floor_mode);
+        for (uint8_t m : modes) {
+            const CarrierLinkConfig alt = makeCarrierLinkConfig(c.ofdm, m, 0.100, 1.0, floor_mode);
+            if (alt.frame.symbols_per_frame > lc.frame.symbols_per_frame) lc = alt;
+        }
+    } catch (const std::invalid_argument& e) {
+        notify(QString::fromStdString(e.what()) +
+               " Nothing is transmitted or decoded until it is corrected.");
+        return;
     }
     lc.tx_mode = static_cast<uint8_t>(base);
     // The preamble cadence is a time (1 s, from makeCarrierLinkConfig above),
@@ -1412,6 +1569,8 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         return;
     }
     c.link_cfg = lc;
+    preamble_syms_[c.index].store(static_cast<uint8_t>(lc.frame.preamble_long_syms),
+                                  std::memory_order_relaxed);
     c.plan_modes = vcm ? modes : std::vector<uint8_t>{static_cast<uint8_t>(base)};
     c.link_ready = true;
 
@@ -1445,15 +1604,27 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
 // bandwidth the engine applies in syncConfig). The acquisition range is the
 // receiver's real pull-in, the Moose range fs / (2 * symbol length).
 CarrierPlan AudioEngine::enginePlanOf(const Carrier& c) const {
+    std::vector<int> modes;
+    bool cap = false;
+    modeSetOf(c, modes, cap);
     CarrierPlan p;
     if (c.plan.has_value()) {
-        p = derivePlan(modem_p_.sample_rate, *c.plan);
+        // The planner is told the modes the carrier can run: it holds the
+        // receive filter to the rejection the highest of them needs.
+        CarrierSpec spec = *c.plan;
+        spec.modes = modes;
+        spec.cap_modes = cap;
+        p = derivePlan(modem_p_.sample_rate, spec);
     } else {
         p.route = CarrierRoute::RealIF;
         p.center_hz = c.center_hz;
         p.device_rate = modem_p_.sample_rate;
         p.ofdm = c.ofdm;
         p.ofdm_rate_hz = static_cast<double>(c.ofdm.sample_rate);
+        p.modes = modes;
+        p.cap_modes = cap;
+        p.highest_mode = highestRequiredMode(modes);
+        p.max_mode_supported = p.highest_mode;
         try {
             p.spacing_hz = c.ofdm.subcarrierSpacing();
             const BandEdges e = occupiedBandEdgesHz(c.ofdm);
@@ -1470,13 +1641,177 @@ CarrierPlan AudioEngine::enginePlanOf(const Carrier& c) const {
     return withReceiverPullIn(std::move(p));
 }
 
+void AudioEngine::modeSetOf(const Carrier& c, std::vector<int>& modes, bool& cap) const {
+    modes.clear();
+    cap = false;
+    // VCM and adaptive modulation are carrier 1's.
+    if (c.index == 0 && ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1) {
+        const size_t n = std::min<size_t>(ecfg_.vcm.num_slots, VCM_MAX_SLOTS);
+        for (size_t i = 0; i < n; ++i) {
+            const int mi = linkModeFor(ecfg_.vcm.entries[i].modulation,
+                                       ecfg_.vcm.entries[i].fec_rate);
+            if (mi >= 0) modes.push_back(mi);
+        }
+        return;
+    }
+    if (c.index == 0 && ecfg_.use_amc) {
+        modes = amcFeasibleModes(c);
+        if (!modes.empty()) {
+            cap = true;
+            return;
+        }
+    }
+    const int base = linkModeFor(c.ofdm.modulation, c.frame.fec_rate);
+    if (base >= 0) modes.push_back(base);
+}
+
+std::vector<int> AudioEngine::amcFeasibleModes(const Carrier& c) const {
+    // A pair is a candidate when the mode table has it and a frame sized for
+    // it fits this carrier (the frame an AMC step would build). A pair whose
+    // frame cannot be built on this carrier's OFDM parameters is not a mode
+    // of this link and is left out. The answer depends on the OFDM
+    // parameters alone, so it is kept for them.
+    char key[256];
+    std::snprintf(key, sizeof(key), "%u/%u/%u/%u/%g/%d/%u/%u/%g/%g/%u/%d/%d/%g",
+                  static_cast<unsigned>(c.ofdm.fft_size),
+                  static_cast<unsigned>(c.ofdm.cpLength()),
+                  static_cast<unsigned>(c.ofdm.sample_rate),
+                  static_cast<unsigned>(c.ofdm.pilot_spacing),
+                  static_cast<double>(c.ofdm.pilot_boost_db), c.ofdm.dc_null ? 1 : 0,
+                  static_cast<unsigned>(c.ofdm.guard_left),
+                  static_cast<unsigned>(c.ofdm.guard_right),
+                  static_cast<double>(c.ofdm.target_bw_hz),
+                  static_cast<double>(c.ofdm.papr_reserve_fraction),
+                  static_cast<unsigned>(c.ofdm.explicit_runs.size()),
+                  c.ofdm.normalize_level ? 1 : 0, static_cast<int>(c.ofdm.cyclic_prefix),
+                  static_cast<double>(c.ofdm.cp_window_taper_pct));
+    std::string k = key;
+    for (const CarrierRun& r : c.ofdm.explicit_runs)
+        k += "/" + std::to_string(r.first_freq) + ":" + std::to_string(r.count);
+    const auto hit = amc_feasible_cache_.find(k);
+    if (hit != amc_feasible_cache_.end()) return hit->second;
+    std::vector<int> out;
+    for (const Modulation mod : {Modulation::BPSK, Modulation::QPSK, Modulation::QAM16,
+                                 Modulation::QAM64, Modulation::QAM256,
+                                 Modulation::QAM1024, Modulation::QAM4096}) {
+        for (const FECRate fec : {FECRate::Rate_1_4, FECRate::Rate_1_3, FECRate::Rate_2_5,
+                                  FECRate::Rate_1_2, FECRate::Rate_3_5, FECRate::Rate_2_3,
+                                  FECRate::Rate_3_4, FECRate::Rate_4_5, FECRate::Rate_5_6,
+                                  FECRate::Rate_8_9, FECRate::Rate_9_10}) {
+            const int idx = linkModeFor(mod, fec);
+            if (idx < 0) continue;
+            try {
+                CarrierLinkConfig lc = makeCarrierLinkConfig(
+                    c.ofdm, static_cast<uint8_t>(idx), 0.100, 1.0);
+                if (!validateCarrierLinkConfig(lc).empty()) continue;
+                if (!linkFrameGeometry(lc.frame, static_cast<uint8_t>(idx)).ok) continue;
+                out.push_back(idx);
+            } catch (const std::exception&) {
+                continue;   // no frame for this pair on these OFDM parameters
+            }
+        }
+    }
+    if (amc_feasible_cache_.size() > 32) amc_feasible_cache_.clear();
+    amc_feasible_cache_[k] = out;
+    return out;
+}
+
+std::string AudioEngine::judgePlans(std::vector<CarrierPlan>& by_index) const {
+    std::vector<CarrierPlan> plans;
+    std::vector<int> keys;
+    std::vector<size_t> who;
+    for (const Carrier& c : carriers_) {
+        if (c.index != 0 && !c.enabled) continue;
+        plans.push_back(enginePlanOf(c));
+        keys.push_back(rxPairKey(c));
+        who.push_back(c.index);
+    }
+    const std::string why = validateCarriersCapped(plans, keys);
+    by_index.assign(kMaxCarriers, CarrierPlan{});
+    for (size_t i = 0; i < plans.size(); ++i) by_index[who[i]] = std::move(plans[i]);
+    return why;
+}
+
+CarrierPlan AudioEngine::judgedPlanOf(const Carrier& c) const {
+    if (c.index < judged_plans_.size() && judged_plans_[c.index].ok)
+        return judged_plans_[c.index];
+    return enginePlanOf(c);
+}
+
+std::vector<int> AudioEngine::amcCandidateModes(const Carrier& c) const {
+    const std::vector<int> all = amcFeasibleModes(c);
+    // The cap is judged now, not read from the start: adaptive modulation can
+    // be switched on while running.
+    std::vector<CarrierPlan> now;
+    judgePlans(now);
+    if (c.index >= now.size() || !now[c.index].ok || !now[c.index].cap_modes) return all;
+    const int top = now[c.index].max_mode_supported;
+    if (top < 0) return all;
+    const double limit = linkModeRequiredEsN0DbByIndex(top);
+    std::vector<int> out;
+    for (const int m : all)
+        if (linkModeRequiredEsN0DbByIndex(m) <= limit + 1e-9) out.push_back(m);
+    return out;
+}
+
+int AudioEngine::carrierFloorMode(const Carrier& c) const {
+    std::vector<int> modes;
+    bool cap = false;
+    modeSetOf(c, modes, cap);
+    if (cap) modes = amcCandidateModes(c);
+    int floor_mode = -1;
+    double lowest = 0.0;
+    for (const int m : modes) {
+        const double s = linkModeRequiredEsN0DbByIndex(m);
+        if (!std::isfinite(s)) continue;
+        if (floor_mode < 0 || s < lowest) {
+            floor_mode = m;
+            lowest = s;
+        }
+    }
+    return floor_mode;
+}
+
+std::string AudioEngine::capNoticeOf(const Carrier& c, const CarrierPlan& p) const {
+    if (!p.ok || !p.cap_modes || p.max_mode_supported < 0 || p.highest_mode < 0 ||
+        p.max_mode_supported == p.highest_mode)
+        return std::string();
+    const auto nameOf = [](int mode) {
+        const LinkMode* lm = linkMode(static_cast<uint8_t>(mode));
+        return lm ? std::string(modulationName(lm->mod)) + " " + fecRateName(lm->rate)
+                  : std::string("mode ") + std::to_string(mode);
+    };
+    // The next rung above the cap, in the carrier's own ladder.
+    const double top_s = linkModeRequiredEsN0DbByIndex(p.max_mode_supported);
+    int above = -1;
+    double above_s = 0.0;
+    for (const int m : p.modes) {
+        const double s = linkModeRequiredEsN0DbByIndex(m);
+        if (s > top_s + 1e-9 && (above < 0 || s < above_s)) {
+            above = m;
+            above_s = s;
+        }
+    }
+    if (above < 0) above = p.highest_mode;
+    char db[32];
+    std::snprintf(db, sizeof(db), "%.0f", p.achieved_rejection_db);
+    const std::string what = p.limit_description.empty() ? std::string("what it has to keep out")
+                                                          : p.limit_description;
+    const bool neighbor = (what == "its neighbor");
+    return "Carrier " + std::to_string(c.index + 1) + "'s receive filter rejects " + what +
+           " by " + db + " dB, enough for adaptive modulation up to " +
+           nameOf(p.max_mode_supported) + " but not for " + nameOf(above) +
+           "; the ladder stops at " + nameOf(p.max_mode_supported) + ". " +
+           (neighbor ? "Move the carriers further apart or lengthen the cyclic prefix to use "
+                       "the higher modes."
+                     : "Lengthen the cyclic prefix or move the band to use the higher modes.");
+}
+
 // The first sentence that stops two carriers from starting; "" = may start.
 std::string AudioEngine::carriersStartProblem() {
     const Carrier& c2 = carriers_[1];
     // Carrier 2 is enabled here (the caller asks only then).
-    const auto pairKey = [this](const Carrier& c) { return rxPairKey(c); };
-    std::string why = validateCarriers({enginePlanOf(c1()), enginePlanOf(c2)},
-                                       {pairKey(c1()), pairKey(c2)});
+    const std::string why = judgePlans(judged_plans_);
     if (!why.empty()) return why;
     if (linkModeFor(c2.ofdm.modulation, c2.frame.fec_rate) < 0) {
         return std::string("Carrier 2's modulation and code rate (") +
@@ -1781,6 +2116,14 @@ void AudioEngine::syncConfig() {
             ecfg_.hier = state_.hier;
         }
     }
+    // A planned I/Q carrier is mixed to the center its band plan derived (a
+    // one-sided band is centered on its own band, a band that contains 0 Hz
+    // on 0 Hz), not to the tuned frequency.
+    for (Carrier& c : carriers_) {
+        if (!c.plan.has_value() || c.plan->route != CarrierRoute::IQPair) continue;
+        const CarrierPlan dp = derivePlan(modem_p_.sample_rate, *c.plan);
+        if (dp.ok) c.center_hz = dp.center_hz;
+    }
     // Microphone capture runs at the audio rate and the engine reads it by
     // that clock; an encoder at any other rate would be fed audio at the
     // wrong speed. Run microphone streams at the capture rate.
@@ -1868,6 +2211,11 @@ void AudioEngine::syncConfig() {
         mc.cfg.capture_device = sc.input_device;
         mc.cfg.capture_name   = sc.input_device_name;
         bool ok = false;
+        if (micConflictsWithRadio(mc.cfg.capture_name, mc.cfg.capture_device)) {
+            // The radio audio still holds this device exclusively.
+            notify(kMicConflictNotice);
+            continue;
+        }
         if (mc.dev->init()) {
             ok = mc.dev->startCaptureOnly(*mc.ring, mc.cfg);
         }
@@ -2239,6 +2587,15 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
     // rebuild it onto the current default device with the same rings.
     if (audio_monitor_ && !audio_monitor_->isRunning()) {
         audio_monitor_->stop();  // ensure inner state is cleared
+        if (monitorConflictsWithRadio(monitorRequest().name)) {
+            // The radio audio holds this device exclusively now: the monitor
+            // does not come back until another monitor device is chosen.
+            audio_monitor_.reset();
+            monitor_channels_     = 0;
+            status_.monitor_state = 2;
+            notify(kMonitorConflictNotice);
+            return;
+        }
         HWAudioConfig pc;
         pc.sample_rate     = kAudioSampleRate;  // decoded-audio rate, not RF
         pc.buffer_frames   = 1024;
@@ -2270,7 +2627,13 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
         auto& mc = kv.second;
         if (mc.dev && !mc.dev->isRunning() && mc.ring) {
             mc.dev->stop();
-            if (!mc.dev->startCaptureOnly(*mc.ring, mc.cfg)) {
+            if (micConflictsWithRadio(mc.cfg.capture_name, mc.cfg.capture_device)) {
+                std::fprintf(stderr,
+                    "[engine] mic capture on device %s not restarted: the radio audio "
+                    "holds it exclusively\n", kv.first.c_str());
+                std::fflush(stderr);
+                notify(kMicConflictNotice);
+            } else if (!mc.dev->startCaptureOnly(*mc.ring, mc.cfg)) {
                 std::fprintf(stderr,
                     "[engine] mic capture restart failed on device %s\n",
                     kv.first.c_str());
@@ -2295,7 +2658,9 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
         } else {
             HWAudioDevice probe;
             std::vector<uint32_t> pb, cap;
-            if (probe.init() && probe.nativeRates(deviceSelectionOf(ecfg_), pb, cap) &&
+            if (probe.init() && probe.nativeRates(deviceSelectionOf(ecfg_, hw_cfg_.playback_channels,
+                                                              hw_cfg_.capture_channels),
+                                pb, cap) &&
                 !pb.empty() && !cap.empty()) {
                 ++hw_open_tries_;
                 hw_open_retry_ = false;
@@ -2366,6 +2731,10 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
                 radio_lost_reported_ = true;   // the refusal was the report
                 return;
             }
+            // A device that came back with exclusive control turned off runs
+            // shared now: say so when that differs from what was said.
+            notifyStreamNotice();
+            releaseAuxDevicesOfRadio();
             // A reopened device kept for the pass-through may run at a rate
             // the carriers' bands do not fit: a soft rebuild refuses them.
             if (multi_channel_ && !routing_snap_.pass_through.empty() &&
@@ -3683,8 +4052,9 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     ChannelFilterRequest r;
     r.device_rate_hz = modem_p_.sample_rate;
     r.ofdm_rate_hz   = c.ofdm.sample_rate;
-    // An I/Q carrier's filter is centered on 0 and symmetric: the request the
-    // planner and the band plan's validation both ask.
+    // An I/Q carrier's filter is centered on its own band's center (0 for a
+    // band that contains 0 Hz): the request the planner and the band plan's
+    // validation both ask.
     const ChannelGeometry geo = receiveGeometry(c.ofdm, c.center_hz, rx_iq(c));
     r.center_hz      = geo.center_hz;
     r.complex_input  = rx_iq(c);
@@ -3696,6 +4066,25 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
         for (const BandSegment& k : c.plan->keep_out)
             bands.push_back({k.f_low_hz, k.f_high_hz, StopEdgeSource::KeepOut});
     }
+    const CarrierPlan self = judgedPlanOf(c);
+    // An I/Q band wholly on one side of 0 Hz has the pair's DC leak at 0 Hz
+    // outside it: the filter keeps that point out like a keep-out band (the
+    // same point validateCarriers() judges).
+    const ForeignBand dc_point{0.0, 0.0, StopEdgeSource::KeepOut};
+    const int top = self.max_mode_supported >= 0 ? self.max_mode_supported : self.highest_mode;
+    bool dc_leak = self.ok && self.route == CarrierRoute::IQPair && rx_iq(c) &&
+                   !(self.occupied_low_hz <= 0.0 && self.occupied_high_hz >= 0.0);
+    // What the router's tracker leaves of that leak is a stated level; a band
+    // far enough from 0 Hz that it stays under the mode's limit needs no filter
+    // for it (the same test the band plan applies).
+    const double dc_level = dc_leak ? iqDcResidualRelDb(iqNearestUsedHz(self)) : std::nan("");
+    if (dc_leak && std::isfinite(dc_level)) {
+        const double limit = top >= 0 ? linkModeRequiredEsN0DbByIndex(top) +
+                                            static_cast<double>(channelizer::kInterferenceMarginDb)
+                                      : static_cast<double>(channelizer::kMinForeignRejectionDb);
+        if (limit + dc_level <= 0.0) dc_leak = false;
+    }
+    if (dc_leak) bands.push_back(dc_point);
     for (const Carrier& o : carriers_) {
         if (&o == &c || !o.link) continue;
         // Two I/Q carriers on different pairs each have a baseband of their
@@ -3713,6 +4102,19 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     r.foreign_edge_hz = nf.edge_hz;
     r.foreign_source  = nf.source;
     r.cp_samples      = c.ofdm.cpLength();
+    // The rejection the filter owes what it keeps out is the highest mode the
+    // carrier can run needs (for adaptive modulation, the highest the plan
+    // found the filter can give), the figures band_plan.cpp judged it by.
+    if (top >= 0) {
+        const double unstated = std::nan("");
+        double rel = unstated;
+        if (dc_leak && nf.source == StopEdgeSource::KeepOut &&
+            nf.edge_hz == nearestForeignEdgeHz(geo.center_hz, {dc_point}).edge_hz)
+            rel = dc_level;
+        r.required_rejection_db = requiredRejectionDb(top, rel, nf.source == StopEdgeSource::KeepOut);
+        r.wide_required_rejection_db = requiredWideRejectionDb(unstated);
+        r.image_required_rejection_db = requiredRejectionDb(top, 0.0, false);
+    }
     if (c.index == 0) {
         r.forced_rx_taps = modem_p_.lpf_taps;
         r.forced_tx_taps = modem_p_.tx_lpf_taps;
@@ -3730,9 +4132,38 @@ void AudioEngine::closePassbandFiles() {
 
 // ---- Routing layer ----
 
+double AudioEngine::iqDcCutoffOf(uint32_t rate, const std::optional<CarrierSpec>& plan,
+                                 const OFDMParams& ofdm, bool rx_is_iq) {
+    if (!rx_is_iq) return 0.0;
+    try {
+        CarrierPlan p;
+        if (plan.has_value()) {
+            if (plan->route != CarrierRoute::IQPair) return 0.0;
+            CarrierSpec spec = *plan;
+            spec.modes.clear();   // the cutoff is a matter of the band alone
+            p = derivePlan(rate, spec);
+        } else {
+            // No band plan: the band is the carrier's own allocation around 0 Hz.
+            p.ok = true;
+            p.route = CarrierRoute::IQPair;
+            p.center_hz = 0.0;
+            p.device_rate = rate;
+            p.ofdm = ofdm;
+            p.ofdm_rate_hz = static_cast<double>(ofdm.sample_rate);
+            p.spacing_hz = ofdm.subcarrierSpacing();
+            const BandEdges e = occupiedBandEdgesHz(ofdm);
+            p.occupied_low_hz = e.low_hz;
+            p.occupied_high_hz = e.high_hz;
+        }
+        return iqDcTrackerCutoffHz(p);
+    } catch (const std::exception&) {
+        return 0.0;
+    }
+}
+
 RoutingConfig AudioEngine::plannedRouting(const RoutingSettings& rs, const ChannelRoute tx[kMaxCarriers],
                                           const ChannelRoute rx[kMaxCarriers], const bool enabled[kMaxCarriers],
-                                          uint32_t rate, bool dc_blocker, float dc_cutoff_hz,
+                                          uint32_t rate, const std::vector<double>& iq_dc_cutoffs,
                                           std::string& refusal, std::string& carriers_off) {
     refusal.clear();
     carriers_off.clear();
@@ -3774,7 +4205,13 @@ RoutingConfig AudioEngine::plannedRouting(const RoutingSettings& rs, const Chann
     // The fixed gain is applied by the engine on the carriers' own copies (it
     // changes live and the pass-through must not see it), not by the router.
     cfg.capture_gain_db = 0.f;
-    cfg.iq_dc_cutoff_hz = dc_blocker ? static_cast<double>(dc_cutoff_hz) : 0.0;
+    // An I/Q pair removes its DC with the router's tracker, whose cutoff each
+    // carrier sets from its own band (the user's DC blocker setting is for
+    // real routes, on the carrier's own blocker).
+    cfg.iq_dc_cutoff_hz = kIqDcDefaultCutoffHz;
+    cfg.iq_dc_cutoff_by_carrier.assign(kMaxCarriers, 0.0);
+    for (size_t i = 0; i < kMaxCarriers && i < iq_dc_cutoffs.size(); ++i)
+        cfg.iq_dc_cutoff_by_carrier[i] = enabled[i] ? iq_dc_cutoffs[i] : 0.0;
     const std::string bad = validateRouting(cfg);
     if (bad.empty()) return cfg;
     // A routing that is invalid only because of the carriers (a route naming a
@@ -3836,9 +4273,11 @@ AudioEngine::DeviceKey AudioEngine::deviceKeyOfSnapshot() const {
     k.src_path  = ecfg_.rx_passband_source_path;
     k.loop      = ecfg_.loopback_channel;
     std::string refusal, off;
+    std::vector<double> dc_cutoffs;
+    for (const Carrier& c : carriers_)
+        dc_cutoffs.push_back(iqDcCutoffOf(k.rate, c.plan, c.ofdm, rx_iq(c)));
     k.routing = plannedRouting(routing_snap_, routes_tx_, routes_rx_, enabled, k.rate,
-                               modem_p_.enable_dc_blocker, modem_p_.dc_blocker_cutoff_hz,
-                               refusal, off);
+                               dc_cutoffs, refusal, off);
     return k;
 }
 
@@ -3847,8 +4286,8 @@ AudioEngine::DeviceKey AudioEngine::deviceKeyNow() const {
     ChannelRoute tx[kMaxCarriers], rx[kMaxCarriers];
     bool enabled[kMaxCarriers] = {true, false};
     DeviceKey k;
-    bool dc = false;
-    float dc_hz = 0.f;
+    std::optional<CarrierSpec> plans[kMaxCarriers];
+    OFDMParams ofdms[kMaxCarriers];
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         rs        = state_.routing;
@@ -3859,8 +4298,10 @@ AudioEngine::DeviceKey AudioEngine::deviceKeyNow() const {
         enabled[1] = state_.carrier2.enabled;
         k.rate      = state_.modem.sample_rate;
         k.automatic = state_.device_rate_automatic;
-        dc    = state_.modem.enable_dc_blocker;
-        dc_hz = state_.modem.dc_blocker_cutoff_hz;
+        plans[0]  = state_.plan1;
+        plans[1]  = state_.carrier2.plan;
+        ofdms[0]  = state_.ofdm;
+        ofdms[1]  = state_.carrier2.ofdm;
     }
     k.hw        = ecfg_.use_hw_audio;
     k.pb_index  = ecfg_.playback_device;
@@ -3875,7 +4316,10 @@ AudioEngine::DeviceKey AudioEngine::deviceKeyNow() const {
     k.src_path  = ecfg_.rx_passband_source_path;
     k.loop      = ecfg_.loopback_channel;
     std::string refusal, off;
-    k.routing = plannedRouting(rs, tx, rx, enabled, k.rate, dc, dc_hz, refusal, off);
+    std::vector<double> dc_cutoffs;
+    for (size_t i = 0; i < kMaxCarriers; ++i)
+        dc_cutoffs.push_back(iqDcCutoffOf(k.rate, plans[i], ofdms[i], rx[i].kind == RouteKind::IQ));
+    k.routing = plannedRouting(rs, tx, rx, enabled, k.rate, dc_cutoffs, refusal, off);
     return k;
 }
 
@@ -3931,7 +4375,8 @@ std::string AudioEngine::deviceKeyDifference(const DeviceKey& a, const DeviceKey
             !sameRoute(x.carriers[i].rx, y.carriers[i].rx))
             return "carrier routes";
     }
-    if (x.iq_dc_cutoff_hz != y.iq_dc_cutoff_hz) return "DC blocker setting";
+    if (x.iq_dc_cutoff_hz != y.iq_dc_cutoff_hz || x.iq_dc_cutoff_by_carrier != y.iq_dc_cutoff_by_carrier)
+        return "I/Q DC tracker cutoff";
     return "";
 }
 
@@ -5698,6 +6143,21 @@ bool AudioEngine::startIQPlayback(const std::string& path) {
     return true;
 }
 
+// The channel counts the radio open will ask for, from the routing settings
+// (both set = the multi-channel open, else the mono one: 0 and 0).
+void AudioEngine::applyRoutingChannelCounts(HWAudioConfig& sel) const {
+    uint16_t pb = 0, cap = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        pb  = state_.routing.playback_channels;
+        cap = state_.routing.capture_channels;
+    }
+    if (pb > 0 && cap > 0) {
+        sel.playback_channels = pb;
+        sel.capture_channels  = cap;
+    }
+}
+
 std::vector<uint32_t> AudioEngine::supportedSampleRates() const {
     // The device pair most recently REQUESTED, read under the lock: the GUI
     // calls this right after setEngineConfig(), whose write to the engine's
@@ -5709,6 +6169,7 @@ std::vector<uint32_t> AudioEngine::supportedSampleRates() const {
         std::lock_guard<std::mutex> lk(ecfg_mtx_);
         sel = deviceSelectionOf(ecfg_req_);
     }
+    applyRoutingChannelCounts(sel);
     // A fresh local HWAudioDevice, so this never races the engine thread's
     // `hw_audio_` lifecycle. Its enumeration is new, so the devices are
     // looked up by identity there, like start() does.
@@ -5723,6 +6184,7 @@ DeviceRateChoice AudioEngine::automaticDeviceRate() const {
         std::lock_guard<std::mutex> lk(ecfg_mtx_);
         sel = deviceSelectionOf(ecfg_req_);
     }
+    applyRoutingChannelCounts(sel);
     HWAudioDevice probe;
     if (!probe.init()) {
         DeviceRateChoice c;

@@ -110,7 +110,25 @@ constexpr float kMinWideForeignRejectionDb = 20.f;
 /// it (I/N = 0.047). Measured against the whole link in channelizer_test: the
 /// interference of two equal carriers is within 1 dB of the sum of the two
 /// figures at gaps of 36 spacings and more.
+/// Used when the caller states no mode (ChannelFilterRequest::required_rejection_db
+/// is 0). A caller that states its carrier's highest mode passes that mode's own
+/// figure instead (see kInterferenceMarginDb).
 constexpr float kMaxNeighborInterferenceDb = 28.2f;
+
+/// Margin over a mode's required Es/N0 that an interferer must stay below: the
+/// rejection a receive filter owes an interferer of equal power is the mode's
+/// required Es/N0 (linkModeRequiredEsN0Db) plus this. An interferer I/N =
+/// 10^((S - R)/10) with R = S + 16.3 dB is 0.0233 of the noise, which moves the
+/// mode's 1 % point by 10 log10(1 + 0.0233) = 0.1 dB, per interferer. The figures
+/// at the code's own thresholds: QPSK 1/2 19.6 dB, 64-QAM 2/3 32.2 dB, 1024-QAM
+/// 8/9 48.1 dB, 4096-QAM 9/10 54.5 dB.
+constexpr float kInterferenceMarginDb = 16.3f;
+
+/// Added to the modeled skirt of a neighbor's transmitted spectrum (neighborSkirtDb):
+/// measured against the model on FFT 256 bursts at 48 kHz with prefixes of 32, 64, and
+/// 128 samples, the model came out 2.4 dB too low at worst (and 1.5 dB too high at
+/// best); the margin makes the figure an upper bound.
+constexpr float kSkirtModelMarginDb = 2.5f;
 
 /// Longest receive or transmit filter, in device samples.
 constexpr size_t kMaxTaps = 1023;
@@ -118,10 +136,22 @@ constexpr size_t kMaxTaps = 1023;
 /// Largest whole-number device-to-OFDM rate factor (derivePlan's range).
 constexpr uint32_t kMaxDecimation = 64;
 
-/// Largest numerator or denominator of a reduced rational rate factor. 160
-/// covers the 44.1 kHz and 48 kHz families: 48000/44100 = 160/147, 48000/88200
-/// = 80/147, 48000/176400 = 40/147, 44100/48000 = 147/160.
+/// Largest numerator or denominator of a reduced rational rate factor that the
+/// RationalResampler converts. 160 covers the 44.1 kHz and 48 kHz families:
+/// 48000/44100 = 160/147, 48000/88200 = 80/147, 48000/176400 = 40/147,
+/// 44100/48000 = 147/160. A pair with a larger term goes through the
+/// ExactRatioResampler instead; every pair within this limit keeps the
+/// RationalResampler.
 constexpr uint32_t kMaxRationalTerm = 160;
+
+/// Largest ratio of the OFDM rate to the device rate the ExactRatioResampler
+/// converts (the RationalResampler's own range, terms to 160, is not narrowed).
+constexpr uint32_t kMaxUpsampling = 64;
+
+/// Stopband of the ExactRatioResampler, dB. It is a ratio-independent floor:
+/// 4096-QAM 9/10 needs 38.2 dB, and the stage's measured spurious floor is
+/// 90 dB or lower below the tone.
+constexpr double kExactStageAttenDb = 80.0;
 
 /// Default key-up and key-down ramp duration.
 constexpr double kDefaultRampSeconds = 0.005;
@@ -135,13 +165,19 @@ constexpr double kDefaultRampSeconds = 0.005;
 /**
  * How the device rate maps onto a carrier's OFDM rate.
  *
- * Supported, and nothing else:
+ * Three forms: whole-number decimation, the rational factor, and, for every
+ * other pair of positive rates whose OFDM rate is at most
+ * channelizer::kMaxUpsampling times the device rate, the exact stage:
  *   - whole-number decimation: device = M x OFDM, M from 1 to
  *     channelizer::kMaxDecimation (`decimation` = M, `up` = 1, `down` = M);
  *   - a rational factor: OFDM / device = up / down after reduction by the
- *     greatest common divisor, both terms at most channelizer::kMaxRationalTerm
- *     (`decimation` = 0).
- * There is no approximation of a ratio: a pair outside both forms is refused.
+ *     greatest common divisor, up above 1, both terms at most
+ *     channelizer::kMaxRationalTerm (`decimation` = 0, `exact_ratio_stage`
+ *     false): the RationalResampler;
+ *   - any other pair (a term above kMaxRationalTerm, or a whole-number
+ *     decimation above kMaxDecimation): the ExactRatioResampler
+ *     (`decimation` = 0, `exact_ratio_stage` true). The ratio is never
+ *     approximated: its output instants are exact.
  */
 struct RateFactor {
     bool        ok = false;
@@ -151,6 +187,11 @@ struct RateFactor {
     uint32_t    decimation = 0;     ///< M for whole-number decimation, 0 for rational
     uint32_t    up   = 1;           ///< L of OFDM / device = L / M after reduction
     uint32_t    down = 1;           ///< M of OFDM / device = L / M after reduction
+    /// True when the stage between the filter and the OFDM rate is the
+    /// ExactRatioResampler (a reduced term above kMaxRationalTerm, or a
+    /// whole-number decimation above kMaxDecimation); false for the
+    /// RationalResampler and for whole-number decimation.
+    bool        exact_ratio_stage = false;
 };
 
 /**
@@ -159,11 +200,11 @@ struct RateFactor {
  * Refusals (exact sentences, numbers filled in):
  *   - either rate 0: "The device rate and the OFDM rate must both be above
  *     0 Hz (device %u Hz, OFDM %u Hz)."
- *   - unsupported pair: "The device rate of %u Hz and the OFDM rate of %u Hz
- *     have the ratio %u/%u, which the channelizer does not convert: the
- *     device rate must be a whole multiple of the OFDM rate up to 64, or the
- *     reduced ratio must have a numerator above 1 and both terms at most
- *     160. Choose an OFDM rate that divides the device rate."
+ *   - a pair outside the first two forms with the OFDM rate above 64 times the
+ *     device rate: "The OFDM rate of %u Hz is
+ *     more than 64 times the device rate of %u Hz, which the channelizer
+ *     does not convert. Choose an OFDM rate of at most 64 times the device
+ *     rate."
  */
 RateFactor planRateFactor(uint32_t device_rate_hz, uint32_t ofdm_rate_hz);
 
@@ -208,6 +249,21 @@ struct ChannelFilterRequest {
     /// tx_lpf_taps here for carrier 1.
     size_t   forced_rx_taps = 0;
     size_t   forced_tx_taps = 0;
+    /// Rejection the receive filter owes the foreign edge (a keep-out or a
+    /// neighbor), dB, power average over the stop band. 0 = today's floor
+    /// (kMinForeignRejectionDb 30 dB; checkNeighborGap's kMaxNeighborInterferenceDb).
+    /// Above 0 it replaces both, and raises the design attenuation to at least
+    /// this plus 6 dB so the Kaiser design can reach it. band_plan.cpp fills it
+    /// from the carrier's highest mode.
+    double   required_rejection_db = 0.0;
+    /// The same for the wide filter (the one used while the receiver searches).
+    /// 0 = kMinWideForeignRejectionDb.
+    double   wide_required_rejection_db = 0.0;
+    /// The same for the mixing image of a real-IF carrier. 0 = required_rejection_db
+    /// when that is above 0, else kMinImageRejectionDb. The alias of the OFDM rate
+    /// always keeps kMinImageRejectionDb: what folds onto the band is whatever is
+    /// declared as a neighbor or a keep-out.
+    double   image_required_rejection_db = 0.0;
 };
 
 /**
@@ -246,6 +302,12 @@ struct ChannelFilterPlan {
     double rx_span         = 0.0;        ///< (rx taps - 1) / device-per-OFDM, plus the rational stage's span
     double tx_span         = 0.0;
     bool   over_budget     = false;      ///< rx_span + tx_span > span_budget (an image floor forced it)
+    /// The receive filter removes what the request asked of it: the foreign
+    /// edge's required rejection (narrow and wide) when that edge sets the stop
+    /// edge, or the image's when the image does. Always true for a plan the
+    /// planner accepted with a foreign stop edge and no forced taps; false when
+    /// an image floor hit the longest filter, or the taps were forced short.
+    bool   floor_met       = true;
 
     /// Group delays the channelizers add, OFDM samples (fractional when the
     /// filter's half span is not a whole number of OFDM samples). The
@@ -300,12 +362,41 @@ struct ChannelFilterPlan {
  *      P + range >= S the plan is refused: "The acquisition range of %.6g Hz
  *      reaches the %s %.6g Hz from the carrier center; reduce the range or
  *      move the band."
- *   7. The rational stage (when the rate is not a whole multiple) uses a
- *      RationalResampler whose transition is (0.5 - P / ofdm_rate) of the
- *      OFDM rate and whose stopband is kAttenDb, so it is flat to P; its span
- *      counts in rx_span and tx_span and its delay in the group delays.
+ *   7. The rate stage (when the rate is not a whole multiple up to 64) is a
+ *      RationalResampler (reduced terms at most kMaxRationalTerm) whose
+ *      transition is (0.5 - P / low_rate) of the lower of the two rates and
+ *      whose stopband is kAttenDb + 12 dB, or otherwise an ExactRatioResampler
+ *      (RateFactor::exact_ratio_stage) with its pass edge at the wide pass
+ *      edge, its stop edge at the lower rate's Nyquist frequency, and
+ *      kExactStageAttenDb of stopband. Both are flat to P; the stage's span
+ *      counts in rx_span and tx_span and its delay in the group delays. The
+ *      exact stage's span is 2H input samples and its delay exactly H input
+ *      samples, converted to OFDM samples.
+ *
+ *  The plan is a pure function of the request, and designing it costs 15 to
+ *  20 ms, while the band plan asks for the same request again and again (a
+ *  gap search, then the check of the placement it found, then every edit of
+ *  an unrelated carrier). The result of a request is kept for the next ask:
+ *  the last kPlanCacheEntries distinct requests (every field compared bit for
+ *  bit), oldest dropped first, safe to call from several threads. A cached
+ *  plan is the plan planChannelFiltersUncached() returns for the same request.
  */
 ChannelFilterPlan planChannelFilters(const ChannelFilterRequest& req);
+
+/** The design itself, never cached. */
+ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& req);
+
+/** Requests kept by planChannelFilters(). */
+constexpr size_t kPlanCacheEntries = 128;
+
+struct ChannelFilterPlanCacheStats {
+    uint64_t hits = 0;     ///< requests answered from the cache since the last clear
+    uint64_t misses = 0;   ///< requests designed since the last clear
+    size_t   entries = 0;  ///< requests held now
+};
+ChannelFilterPlanCacheStats channelFilterPlanCacheStats();
+/** Drop every kept plan and zero the counts. */
+void clearChannelFilterPlanCache();
 
 /** What checkNeighborGap() found. */
 struct NeighborGapCheck {
@@ -313,8 +404,12 @@ struct NeighborGapCheck {
     /// The receive filter alone is fine but the neighbor's transmit image
     /// pushes the sum over kMaxNeighborInterferenceDb.
     bool image_limited = false;
+    /// The receive filter and the image are fine but the neighbor's own transmitted
+    /// spectrum inside this carrier's band pushes the sum over the limit.
+    bool skirt_limited = false;
     std::string refusal;          ///< a sentence a user can act on when not ok
-    double combined_db = 0.0;     ///< receive leftover plus transmit image, power sum
+    double combined_db = 0.0;     ///< receive leftover, transmit image, and skirt, power sum
+    double skirt_db = -200.0;     ///< the neighbor's transmitted spectrum in this band alone
     ChannelFilterPlan plan;       ///< the plan at the real gap (when the nearer one was accepted)
     ChannelFilterPlan nearer;     ///< the plan one spacing nearer, the one the margin asks of the planner
 };
@@ -327,10 +422,27 @@ struct NeighborGapCheck {
  * power sum of the receive filter's rejection of the neighbor's band and the
  * transmit filter's rejection of its interpolation image (the neighbor is
  * taken to have this carrier's numerology; the image is only counted when the
- * OFDM rate is below the device rate) must be at most
- * -kMaxNeighborInterferenceDb. The planner alone counted only the first.
+ * OFDM rate is below the device rate), and the neighbor's own transmitted
+ * spectrum inside the band (neighborSkirtDb), must be at most
+ * -kMaxNeighborInterferenceDb (or -required_rejection_db when stated). The
+ * planner alone counted only the first.
  */
 NeighborGapCheck checkNeighborGap(const ChannelFilterRequest& req, double spacing_hz);
+
+/**
+ * The neighbor's own transmitted spectrum inside this carrier's occupied band, dB
+ * below this carrier's signal at equal power per subcarrier; -200 when none is
+ * counted. The neighbor (its near band edge `req.foreign_edge_hz` from this
+ * carrier's center) is taken to have this carrier's numerology and to send
+ * unwindowed OFDM symbols of N + CP samples: the sum over its subcarriers of
+ * (N + CP) / N x sinc^2((f - f_k) (N + CP) / ofdm_rate), through the transmit filter
+ * this planner would give it (the worse of the sides a real IF carrier could have
+ * its center on). Measured on transmitted bursts, the figure is never under the measured one and at most 5 dB over it
+ * where that is above -85 dB (channelizer_test, section skirt). A longer cyclic prefix lets the
+ * neighbor's transmit filter be longer and so lowers it. The receive filter is flat
+ * in the band and not part of this figure.
+ */
+double neighborSkirtDb(const ChannelFilterRequest& req, double spacing_hz);
 
 /**
  * Narrow passband edge for an allocation, baseband Hz: the largest |index| of
@@ -343,12 +455,12 @@ double channelPassEdgeHz(const OFDMParams& ofdm);
 /**
  * Where a carrier's receive filter is centered and how far its passband
  * reaches from there: the one answer both the engine and the band plan ask the
- * planner with. Real IF: at the carrier center, out to channelPassEdgeHz().
- * I/Q pair: the receiver mixes by 0 (the pair is already at baseband around the
- * tuned frequency), so the filter is centered on 0 and symmetric, out to
- * channelPassEdgeHz() on both sides. It is not centered on the middle of the
- * occupied band: nothing in the receive chain mixes an I/Q carrier to its own
- * band center.
+ * planner with. The filter is centered on the carrier's own mixing frequency
+ * (the plan's center), out to channelPassEdgeHz() on both sides, for real IF
+ * and for an I/Q pair alike: an I/Q carrier whose band lies on one side of 0 Hz
+ * is mixed by minus its center like a real-IF one, and one whose band contains
+ * 0 Hz has plan center 0 and is centered there. `iq` is kept for callers and
+ * does not change the answer.
  */
 struct ChannelGeometry {
     double center_hz    = 0.0;

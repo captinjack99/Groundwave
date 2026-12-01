@@ -9,7 +9,7 @@
  *   real(c)     one channel c carries the carrier's real IF signal; the
  *               carrier's channelizer mixes to and from it.
  *   iq(i, q)    channels i and q carry complex baseband (I on i, Q on q).
- *               Receive: complex DC blocker, then I/Q balance (adaptation
+ *               Receive: DC tracker, then I/Q balance (adaptation
  *               frozen while a frame is being received), then the
  *               channelizer without a mixing image.
  *
@@ -67,6 +67,33 @@ constexpr uint32_t kMaxPassThroughDelay = 1920000;
 constexpr float kCaptureClipLevel = 0.999f;
 } // namespace routing
 
+/**
+ * The I/Q DC tracker's cutoff per pair is kIqDcCutoffPerNearestHz times d, the
+ * distance from 0 Hz to the nearest used subcarrier of the carriers on that
+ * pair whose band contains 0 Hz; the same factor for every mode. Measured
+ * through CarrierTx, noise, a DC, the tracker, and CarrierRx (FFT 256 with
+ * subcarriers -38..-1 and 1..38 at 8 kHz, spacing 31.25 Hz, and at 16 kHz,
+ * spacing 62.5 Hz; carrier offset 0.3 subcarrier; DC at the signal's total
+ * power; 6 seeds of 50 frames, 1200 codewords per cell; 1024-QAM 8/9 at 45 dB
+ * and 4096-QAM 9/10 at 52 dB): at fc = d/8 no codeword is lost with a constant
+ * DC, a -6 dB step, or a 30 % drift at 0.2 Hz or at 0.02 Hz, except a -6 dB
+ * step at 62.5 Hz with 1024-QAM (13 of 1200, the same at d/16 and d/4, so it
+ * is the step itself). Losses start at d/4 (1 to 3 of 1200 with 4096-QAM) and
+ * everything is lost at d/2. Below d/8 a moving DC is lost: at d/32, a 30 %
+ * drift at 0.2 Hz loses 793 of 1200 (4096-QAM, 31.25 Hz), and at d/16 up to 48
+ * of 1200 to a step. A tracker held still while the receiver is locked loses
+ * 192 to 1113 of 1200 to a step or a drift, so the tracker always runs.
+ */
+constexpr double kIqDcCutoffPerNearestHz = 0.125;
+
+/// The cutoff (Hz) of a pair with no carrier whose band contains 0 Hz: low
+/// enough to leave a signal away from 0 Hz alone, high enough for the I/Q
+/// balance estimator to see no DC.
+constexpr double kIqDcDefaultCutoffHz = 2.0;
+
+/// kIqDcCutoffPerNearestHz times `nearest_used_hz`; 0 when it is 0 or less.
+double iqDcTrackerCutoffHz(double nearest_used_hz);
+
 enum class RouteKind : uint8_t { Real, IQ };
 
 /** One direction's route of one carrier. */
@@ -107,8 +134,16 @@ struct RoutingConfig {
     /// Fixed digital gain on the carriers' receive inputs (ModemConfig::
     /// rx_gain_db). Pass-through taps the capture before it.
     float    capture_gain_db = 0.f;
-    /// I/Q receive routes: complex DC blocker cutoff (Hz) and I/Q balance.
-    double   iq_dc_cutoff_hz = 5.0;
+    /// I/Q receive routes: the DC tracker's cutoff (Hz) for a pair none of
+    /// whose carriers asks for one in iq_dc_cutoff_by_carrier, and the I/Q
+    /// balance. 0 or less turns the tracker off for such a pair.
+    double   iq_dc_cutoff_hz = kIqDcDefaultCutoffHz;
+    /// Empty (every pair takes iq_dc_cutoff_hz) or one entry per carrier: the
+    /// DC tracker cutoff in Hz that carrier asks for, 0 when it asks nothing.
+    /// A pair uses the smallest positive entry among its carriers, else
+    /// iq_dc_cutoff_hz. Set each entry from iqDcTrackerCutoffHz(nearest used
+    /// subcarrier distance from 0 Hz).
+    std::vector<double> iq_dc_cutoff_by_carrier;
     bool     iq_balance      = true;
 };
 
@@ -134,6 +169,9 @@ struct RoutingConfig {
  *     capture channel feeds one playback channel."
  *   - "Pass-through %zu asks for a delay of %u samples; at most %u are
  *     allowed."
+ *   - "The I/Q DC tracker cutoffs name %zu carriers; the routing has %zu (give
+ *     one entry per carrier or none)." and "Carrier %zu's I/Q DC tracker
+ *     cutoff must be 0 or a positive number of Hz (asked for %g)."
  * Two carriers on different capture channels, a capture channel feeding a
  * carrier and a pass-through, and one capture channel feeding several
  * playback channels are allowed.
@@ -179,9 +217,15 @@ struct PassThroughStats {
  *     order they are made. The engine adds carriers in index order.
  *   - endPlayback() writes values beyond full scale unchanged and reports
  *     them; it never limits.
- *   - I/Q receive: DC removed with the cutoff given (one pole per component,
- *     the DCBlocker mapping); balance adapts unless frozen, and while frozen
- *     its correction is constant bit for bit.
+ *   - I/Q receive: DC removed by a seeded second-order DC tracker in double
+ *     precision: s1 += a (x - s1), s2 += a (s1 - s2), output x - s2, with
+ *     a = 1 - exp(-2 pi fc / fs), both states seeded with the mean of the
+ *     pair's first capture block, the same on I and Q. Then the balance, which
+ *     adapts unless frozen; while frozen its correction is constant bit for
+ *     bit. The tracker is not frozen with the balance: it is linear and acts
+ *     alike on I and Q, so it commutes with the balance's 2 x 2 correction, a
+ *     DC step is followed whether the balance is held or not, and the balance
+ *     estimator only ever sees the tracker's output.
  */
 class Router {
 public:
@@ -249,6 +293,10 @@ public:
     void   resetStats();
 
     const RoutingConfig& config() const;
+    /** The DC tracker cutoff (Hz) in force on the pair carrier `carrier`
+     *  receives on; 0 for a real route, an inactive carrier, or a pair whose
+     *  tracker is off. */
+    double iqDcCutoffHz(size_t carrier) const;
 
 private:
     struct Impl;
@@ -267,8 +315,13 @@ void softwareLoopback(const float* playback_interleaved, uint16_t playback_chann
                       float* capture_interleaved, uint16_t capture_channels,
                       size_t frames, const std::vector<int>& source);
 
+// The three declarations below belong to the one-pole blocker's cutoff rule,
+// which the DC tracker replaced and which the router no longer uses. They stay
+// only until band_plan's iqDcBlockerProblem(plan, cutoff) and the engine's
+// refusal (which calls it) are removed; then they go.
+
 /**
- * How far above the nearest used subcarrier the I/Q DC blocker's tail may be,
+ * [Obsolete, to be removed.] How far above the nearest used subcarrier the I/Q DC blocker's tail may be,
  * as a ratio of the tail's interference to the signal in that subcarrier: the
  * one-pole blocker removes DC and leaves behind, in each used subcarrier at
  * offset f from 0 Hz, previous-symbol energy at about (cutoff / f)^2 (its tail

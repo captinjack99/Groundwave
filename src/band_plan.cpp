@@ -3,6 +3,8 @@
 #include "ofdm.hpp"
 #include "channelizer.hpp"
 #include "routing.hpp"
+#include "link_frame.hpp"
+#include "snr_calculator.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +23,110 @@ void filterGeometry(const CarrierPlan& p, double* at, double* pass_edge) {
                                               p.route == CarrierRoute::IQPair);
     *at = g.center_hz;
     *pass_edge = g.pass_edge_hz;
+}
+
+// What a carrier's receive filter owes one interferer, in the three forms the
+// planner takes (narrow floor, wide floor, mixing image floor). All 0 = today's.
+struct Floors {
+    double fg = 0.0, wide = 0.0, img = 0.0;
+};
+
+} // anonymous
+
+namespace {
+// The scenario the residual is stated for. THIS IS AN ASSUMPTION, not a measurement of any
+// receiver: a DC offset with the carrier's own power, drifting by 30 % at 0.2 Hz (a slow
+// thermal or bias wander of the converter and local oscillator). The tracker's residual of
+// a drift at f_d is 2 f_d / fc of its amplitude (a second-order section pair:
+// 1 - 1/(1 + j f/fc)^2 = 2 j f/fc for f well under fc), which is the peak of the residual;
+// routing_test (iq_dc_residual) measures its mean power through the router, 3.01 dB under
+// it. The margin kIqDcMarginDb is added on top: 6 dB is a drift twice as fast or twice as
+// large as assumed. A real offset's drift is not known better than that, and a plan that
+// passes with the margin keeps the leak under the mode's interference limit through it.
+constexpr double kIqDcDriftFraction = 0.3;
+constexpr double kIqDcDriftHz       = 0.2;
+constexpr double kIqDcMarginDb      = 6.0;
+} // anonymous
+
+double iqDcResidualRelDb(double nearest_used_hz) {
+    const double fc = iqDcTrackerCutoffHz(nearest_used_hz);
+    if (!(fc > 0.0)) return std::nan("");
+    return 20.0 * std::log10(2.0 * kIqDcDriftFraction * kIqDcDriftHz / fc) + kIqDcMarginDb;
+}
+
+double linkModeRequiredEsN0DbByIndex(int mode) {
+    if (mode < 0 || mode > 255) return std::nan("");
+    const LinkMode* m = linkMode(static_cast<uint8_t>(mode));
+    if (!m) return std::nan("");
+    return static_cast<double>(linkModeRequiredEsN0Db(m->mod, m->rate, m->repeat));
+}
+
+int highestRequiredMode(const std::vector<int>& modes) {
+    int best = -1;
+    double best_s = 0.0;
+    for (int m : modes) {
+        const double s = linkModeRequiredEsN0DbByIndex(m);
+        if (!std::isfinite(s)) return -1;
+        if (best < 0 || s > best_s) { best = m; best_s = s; }
+    }
+    return best;
+}
+
+double requiredRejectionDb(int mode, double interferer_rel_db, bool keep_out) {
+    if (mode < 0) return 0.0;
+    const double s = linkModeRequiredEsN0DbByIndex(mode);
+    if (!std::isfinite(s)) return 0.0;
+    const double base = s + static_cast<double>(channelizer::kInterferenceMarginDb);
+    if (std::isnan(interferer_rel_db))
+        return keep_out ? std::max(base, static_cast<double>(channelizer::kMinForeignRejectionDb)) : base;
+    return std::max(base + interferer_rel_db, 1.0);
+}
+
+double requiredWideRejectionDb(double interferer_rel_db) {
+    const double l = std::isnan(interferer_rel_db) ? 0.0 : interferer_rel_db;
+    return std::max(static_cast<double>(channelizer::kMinWideForeignRejectionDb), 10.0 + l);
+}
+
+namespace {
+
+Floors floorsFor(int mode, double rel_db, bool keep_out) {
+    Floors f;
+    if (mode < 0) return f;
+    f.fg = requiredRejectionDb(mode, rel_db, keep_out);
+    f.wide = requiredWideRejectionDb(rel_db);
+    f.img = requiredRejectionDb(mode, 0.0, false);   // the own image is an equal copy
+    return f;
+}
+
+void applyFloors(ChannelFilterRequest& q, const Floors& f) {
+    q.required_rejection_db = f.fg;
+    q.wide_required_rejection_db = f.wide;
+    q.image_required_rejection_db = f.img;
+}
+
+// The distinct required rejections the carrier can be held to, highest first: one
+// mode per required Es/N0 (the first listed). Empty when no modes are stated.
+std::vector<int> candidateModes(const std::vector<int>& modes) {
+    std::vector<int> c;
+    for (int m : modes) {
+        if (!std::isfinite(linkModeRequiredEsN0DbByIndex(m))) continue;
+        bool seen = false;
+        for (int e : c)
+            if (std::fabs(linkModeRequiredEsN0DbByIndex(e) - linkModeRequiredEsN0DbByIndex(m)) < 1e-9)
+                seen = true;
+        if (!seen) c.push_back(m);
+    }
+    std::stable_sort(c.begin(), c.end(), [](int a, int b) {
+        return linkModeRequiredEsN0DbByIndex(a) > linkModeRequiredEsN0DbByIndex(b);
+    });
+    return c;
+}
+
+// The lower-required of two modes (-1 = none yet).
+int lowerMode(int a, int b) {
+    if (a < 0) return b;
+    if (b < 0) return a;
+    return linkModeRequiredEsN0DbByIndex(b) < linkModeRequiredEsN0DbByIndex(a) ? b : a;
 }
 
 } // anonymous
@@ -88,6 +194,16 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
     plan.device_rate = device_rate_hz;
     plan.requested_spacing_hz = spec.subcarrier_spacing_hz;
     const bool iq = (spec.route == CarrierRoute::IQPair);
+    plan.modes = spec.modes;
+    plan.cap_modes = spec.cap_modes;
+    for (int m : spec.modes) {
+        if (!std::isfinite(linkModeRequiredEsN0DbByIndex(m)))
+            return refused(plan, fmt("Link mode %.0f is not defined in the mode table.",
+                                     static_cast<double>(m)));
+    }
+    const std::vector<int> candidates = candidateModes(spec.modes);
+    plan.highest_mode = candidates.empty() ? -1 : candidates.front();
+    plan.max_mode_supported = plan.highest_mode;
 
     if (device_rate_hz == 0)
         return refused(plan, "The device sample rate is 0 Hz; open the audio device first.");
@@ -168,13 +284,27 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
     } else if (seg_lo < -0.5 * dev || seg_hi > 0.5 * dev) {
         return refused(plan, fmt("The segments reach %.6g to %.6g Hz, outside +/- half the "
                                  "device rate (%.6g Hz).", seg_lo, seg_hi, 0.5 * dev));
+    } else if (!(seg_lo < 0.0 && seg_hi > 0.0) &&
+               (seg_lo - spec.cfo_acquisition_range_hz < -0.5 * dev ||
+                seg_hi + spec.cfo_acquisition_range_hz > 0.5 * dev)) {
+        // A complex signal wraps at +/- half the device rate as a real one folds
+        // there; no search undoes the wrap.
+        return refused(plan, fmt("The segments reach %.6g to %.6g Hz; with the +/-%.6g Hz "
+                                 "acquisition range an offset would wrap the band around "
+                                 "half the device rate. Narrow the segments or reduce the "
+                                 "range.", seg_lo, seg_hi, spec.cfo_acquisition_range_hz));
     }
 
-    // Center.
-    if (iq) {
+    // Center. A real-IF carrier and an I/Q carrier whose band lies wholly on one
+    // side of 0 Hz are centered on their own band (the receive chain mixes an I/Q
+    // carrier by minus its center, then decimates, as it does for real IF). An
+    // I/Q band that contains 0 Hz keeps center 0 and the unused subcarrier at 0 Hz;
+    // it is decimated like every other carrier.
+    const bool iq_straddles = iq && seg_lo < 0.0 && seg_hi > 0.0;
+    if (iq_straddles) {
         plan.center_hz = 0.0;
         if (spec.center_hz && *spec.center_hz != 0.0)
-            plan.notes.push_back("center_hz ignored: an I/Q carrier is centered on the tuned frequency.");
+            plan.notes.push_back("center_hz ignored: an I/Q band that contains 0 Hz is centered on the tuned frequency.");
     } else if (spec.center_hz) {
         if (!std::isfinite(*spec.center_hz))
             return refused(plan, "The center frequency is not a finite number.");
@@ -199,7 +329,7 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
     };
     int bestM = 0;
     double bestErr = 0.0;
-    int maxM = iq ? 1 : kMaxDecimation;
+    const int maxM = kMaxDecimation;
     for (int M = 1; M <= maxM; ++M) {
         if (device_rate_hz % static_cast<uint32_t>(M) != 0) continue;
         const double rate = dev / M;
@@ -286,7 +416,10 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
     int prev = 0;
     for (int k = -half + 1; k < half; ++k) {
         bool active = false;
-        if (!(iq && k == 0)) {
+        // The subcarrier at 0 Hz (where the pair's local oscillator leak lands) is
+        // never used by an I/Q carrier; with the band centered on itself that
+        // can only be a band that contains 0 Hz.
+        if (!(iq && std::fabs(center + static_cast<double>(k) * plan.spacing_hz) < 1e-6)) {
             const double f = center + static_cast<double>(k) * plan.spacing_hz;
             const double lo = f - 0.5 * plan.spacing_hz;
             const double hi = f + 0.5 * plan.spacing_hz;
@@ -337,7 +470,7 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
                                   static_cast<double>(r.first_freq));
             // An I/Q carrier never uses index 0, so a segment edge within two
             // carriers of it leaves a short run beside the gap.
-            if (iq && (r.first_freq == 1 || r.first_freq + static_cast<int>(r.count) == 0))
+            if (iq_straddles && (r.first_freq == 1 || r.first_freq + static_cast<int>(r.count) == 0))
                 why += " That run is next to the unused carrier at 0 Hz offset: a segment "
                        "that starts or ends within two carriers of 0 Hz leaves a stub "
                        "there; move that edge to 0 Hz or at least 3 carriers from it.";
@@ -398,7 +531,9 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
     // handled by the filter rule below.
     if (!spec.keep_out.empty()) {
         std::vector<ForeignBand> bands;
-        for (const BandSegment& k : spec.keep_out) {
+        std::vector<double> band_level;   // dB relative to the carrier; NaN = not stated
+        for (size_t ki = 0; ki < spec.keep_out.size(); ++ki) {
+            const BandSegment& k = spec.keep_out[ki];
             const bool in_hull = k.f_low_hz >= plan.occupied_low_hz - kHzEps &&
                                  k.f_high_hz <= plan.occupied_high_hz + kHzEps;
             if (in_hull) {
@@ -424,6 +559,8 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
                 continue;
             }
             bands.push_back({k.f_low_hz, k.f_high_hz, StopEdgeSource::KeepOut});
+            band_level.push_back(ki < spec.keep_out_level_db.size() ? spec.keep_out_level_db[ki]
+                                                                    : std::nan(""));
         }
         double at = 0.0, pass_edge = 0.0;
         filterGeometry(plan, &at, &pass_edge);
@@ -436,11 +573,45 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
             q.complex_input = plan.route == CarrierRoute::IQPair;
             q.pass_edge_hz = pass_edge;
             q.acquisition_range_hz = plan.cfo_acquisition_range_hz;
-            q.foreign_edge_hz = nf.edge_hz;
-            q.foreign_source = nf.source;
             q.cp_samples = plan.ofdm.cpLength();
-            const ChannelFilterPlan fp = planChannelFilters(q);
-            if (!fp.ok) return refused(plan, fp.refusal);
+            if (candidates.empty()) {
+                // No mode stated: today's floors against the nearest keep-out.
+                q.foreign_edge_hz = nf.edge_hz;
+                q.foreign_source = nf.source;
+                const ChannelFilterPlan fp = planChannelFilters(q);
+                if (!fp.ok) return refused(plan, fp.refusal);
+            } else {
+                // Each keep-out is held to its own floor (its stated level moves it),
+                // so each is planned alone: a farther one with a stronger signal can
+                // need more than the nearest. The highest mode first; with cap_modes
+                // the next lower mode is tried when a floor is not met.
+                bool placed = false;
+                for (size_t ci = 0; ci < candidates.size() && !placed; ++ci) {
+                    const int mode = candidates[ci];
+                    std::string why;
+                    double worst_db = 0.0;
+                    for (size_t bi = 0; bi < bands.size() && why.empty(); ++bi) {
+                        const NearestForeign one = nearestForeignEdgeHz(at, {bands[bi]});
+                        ChannelFilterRequest qb = q;
+                        qb.foreign_edge_hz = one.edge_hz;
+                        qb.foreign_source = one.source;
+                        applyFloors(qb, floorsFor(mode, band_level[bi], true));
+                        const ChannelFilterPlan fp = planChannelFilters(qb);
+                        if (!fp.ok) why = fp.refusal;
+                        else worst_db = std::max(worst_db, -fp.rx_foreign_rejection_db);
+                    }
+                    if (why.empty()) {
+                        placed = true;
+                        plan.max_mode_supported = mode;
+                        if (mode != plan.highest_mode) {
+                            plan.achieved_rejection_db = worst_db;
+                            plan.limit_description = "the keep-out band";
+                        }
+                    }
+                    if (!placed && !spec.cap_modes) return refused(plan, why);
+                    if (!placed && ci + 1 == candidates.size()) return refused(plan, why);
+                }
+            }
         }
     }
 
@@ -479,11 +650,13 @@ struct NeighborNeed {
 // The gap search grows the gap while the pair can still be moved that far apart: the
 // gap grows when the neighbor moves away or when the receiving carrier moves away from
 // it. The search runs while either still fits between 0 Hz and half the device rate
-// (the receiving carrier's own band is taken as symmetric about its filter center).
+// (the receiving carrier's own band is taken as symmetric about its filter center);
+// for an I/Q carrier the lower bound is minus half the device rate, not 0 Hz.
 // The bound used to be the one for moving up, whichever side the neighbor was on, which
 // cut the search short for a high carrier with a lower neighbor.
 NeighborNeed neighborNeed(const CarrierPlan& rx, double edge_hz_at_gap0, double gap_hz,
-                          bool neighbor_above, double neighbor_width_hz) {
+                          bool neighbor_above, double neighbor_width_hz,
+                          const Floors& fl = Floors()) {
     NeighborNeed r;
     double at = 0.0, pass = 0.0;
     filterGeometry(rx, &at, &pass);
@@ -496,6 +669,7 @@ NeighborNeed neighborNeed(const CarrierPlan& rx, double edge_hz_at_gap0, double 
     q.acquisition_range_hz = rx.cfo_acquisition_range_hz;
     q.foreign_source = StopEdgeSource::Neighbor;
     q.cp_samples = rx.ofdm.cpLength();
+    applyFloors(q, fl);
     const double sp = rx.spacing_hz;
     auto planAt = [&](double gap) {
         q.foreign_edge_hz = edge_hz_at_gap0 + gap;
@@ -505,34 +679,46 @@ NeighborNeed neighborNeed(const CarrierPlan& rx, double edge_hz_at_gap0, double 
     if (now.ok) return r;
     r.ok = false;
     const double nyq = 0.5 * static_cast<double>(rx.device_rate);
-    double g = gap_hz;
     const double step = sp > 0.0 ? sp : 1.0;
     const std::string wide_prefix = "The wide receive filter";
     std::string last = now.refusal;
-    bool last_image_limited = now.image_limited;
+    bool last_image_limited = now.image_limited || now.skirt_limited;
+    // A real signal lives between 0 Hz and half the device rate; a complex one
+    // between minus and plus half the device rate.
+    const double floor_hz = rx.route == CarrierRoute::IQPair ? -nyq : 0.0;
     auto fitsAt = [&](double gap) {
         const double extra = gap - gap_hz;
         const double self_reach = edge_hz_at_gap0;   // from the filter center to its own edge on that side
         if (neighbor_above)   // neighbor moves up (its far edge stays under Nyquist), or this carrier moves down
-            return at + self_reach + gap + neighbor_width_hz < nyq || at - self_reach - extra > 0.0;
-        // neighbor moves down (its far edge stays above 0), or this carrier moves up
-        return at - self_reach - gap - neighbor_width_hz > 0.0 || at + self_reach + gap < nyq;
+            return at + self_reach + gap + neighbor_width_hz < nyq || at - self_reach - extra > floor_hz;
+        // neighbor moves down (its far edge stays above the floor), or this carrier moves up
+        return at - self_reach - gap - neighbor_width_hz > floor_hz || at + self_reach + gap < nyq;
     };
-    for (int n = 0; n < 4000; ++n) {
-        if (!fitsAt(g + step)) break;   // the gap to test must be one a placement can realize
-        g += step;
-        const NeighborGapCheck fp = planAt(g);
-        if (fp.ok) {
-            r.need_gap_hz = g;
-            r.limit_source = fp.nearer.rx_stop_source;
-            r.limit_edge_hz = fp.nearer.rx_stop_edge_hz;
+    // Acceptance grows with the gap (the filter's transition only gets easier), so the
+    // first accepting whole spacing is found by bisection over the spacings a placement
+    // can realize: every planAt() designs two filters, and a linear walk of up to 4000
+    // spacings made a planner call take seconds.
+    int n_max = 0;
+    while (n_max < 4000 && fitsAt(gap_hz + static_cast<double>(n_max + 1) * step)) ++n_max;
+    if (n_max > 0) {
+        NeighborGapCheck top = planAt(gap_hz + static_cast<double>(n_max) * step);
+        if (top.ok) {
+            int lo = 0, hi = n_max;           // lo refused (n = 0 is the gap asked about), hi accepted
+            NeighborGapCheck hi_check = top;
+            while (hi - lo > 1) {
+                const int mid = lo + (hi - lo) / 2;
+                const NeighborGapCheck mc = planAt(gap_hz + static_cast<double>(mid) * step);
+                if (mc.ok) { hi = mid; hi_check = mc; }
+                else { lo = mid; last = mc.refusal; last_image_limited = mc.image_limited || mc.skirt_limited; }
+            }
+            r.need_gap_hz = gap_hz + static_cast<double>(hi) * step;
+            r.limit_source = hi_check.nearer.rx_stop_source;
+            r.limit_edge_hz = hi_check.nearer.rx_stop_edge_hz;
             r.wide_limited = last.compare(0, wide_prefix.size(), wide_prefix) == 0;
             r.image_limited = last_image_limited;
             r.image_sentence = last_image_limited ? last : std::string();
             return r;
         }
-        last = fp.refusal;
-        last_image_limited = fp.image_limited;
     }
     r.reason = now.refusal;
     return r;
@@ -542,29 +728,20 @@ NeighborNeed neighborNeed(const CarrierPlan& rx, double edge_hz_at_gap0, double 
 
 namespace {
 
-// Two I/Q carriers that share one pair are received through filters centered on
-// 0, each passing everything out to its own outermost subcarrier (the filter the
-// engine builds, receiveGeometry()). Ask the planner exactly what the engine
-// asks it for carrier `i` against the others on its pair; "" = it accepts.
-std::string sharedPairProblem(const std::vector<CarrierPlan>& plans,
-                              const std::vector<size_t>& on_pair, size_t i) {
-    const CarrierPlan& a = plans[i];
+// An I/Q carrier whose band lies on one side of 0 Hz has the pair's DC leak
+// (the local oscillator and the converter offset, at 0 Hz of the pair) outside
+// its band, at the distance of its own center from the filter center. The
+// receive filter must remove that leak as it removes a keep-out point; ask the
+// planner exactly what the engine asks it. "" = it accepts or the question does
+// not apply (a band that contains 0 Hz, or a real-IF carrier).
+std::string dcLeakProblem(const CarrierPlan& a, size_t i, int* supported = nullptr,
+                          double* achieved_db = nullptr) {
+    if (a.route != CarrierRoute::IQPair) return std::string();
+    if (a.occupied_low_hz <= 0.0 && a.occupied_high_hz >= 0.0) return std::string();
     double at = 0.0, pass = 0.0;
     filterGeometry(a, &at, &pass);
-    std::vector<ForeignBand> bands;
-    size_t nearest = i;
-    double nearest_d = 0.0;
-    for (size_t j : on_pair) {
-        if (j == i) continue;
-        const CarrierPlan& b = plans[j];
-        const double lo = b.occupied_low_hz - b.cfo_acquisition_range_hz;
-        const double hi = b.occupied_high_hz + b.cfo_acquisition_range_hz;
-        bands.push_back({lo, hi, StopEdgeSource::Neighbor});
-        const double d = at < lo ? lo - at : (at > hi ? at - hi : 0.0);
-        if (nearest == i || d < nearest_d) { nearest = j; nearest_d = d; }
-    }
-    if (bands.empty()) return std::string();
-    const NearestForeign nf = nearestForeignEdgeHz(at, bands);
+    const NearestForeign nf = nearestForeignEdgeHz(
+        at, {{0.0, 0.0, StopEdgeSource::KeepOut}});
     ChannelFilterRequest q;
     q.device_rate_hz = a.device_rate;
     q.ofdm_rate_hz = a.ofdm.sample_rate;
@@ -575,25 +752,67 @@ std::string sharedPairProblem(const std::vector<CarrierPlan>& plans,
     q.foreign_edge_hz = nf.edge_hz;
     q.foreign_source = nf.source;
     q.cp_samples = a.ofdm.cpLength();
-    const ChannelFilterPlan fp = planChannelFilters(q);
+    const std::vector<int> cand = candidateModes(a.modes);
+    ChannelFilterPlan fp;
+    if (cand.empty()) {
+        // No mode stated: the planner's own 30 dB. The tracker's stated residual may already
+        // be under that (a band far from 0 Hz), in which case no filter is needed.
+        const double lv = iqDcResidualRelDb(iqNearestUsedHz(a));
+        if (std::isfinite(lv) && static_cast<double>(channelizer::kMinForeignRejectionDb) + lv <= 0.0) {
+            fp.ok = true;
+        } else {
+            fp = planChannelFilters(q);
+        }
+    } else {
+        // The leak is a stated level: what the router's tracker (cutoff an eighth of the
+        // distance to the nearest used subcarrier) leaves of it. A mode whose interference
+        // limit that level already stays under needs no filter at all.
+        const double level = iqDcResidualRelDb(iqNearestUsedHz(a));
+        for (size_t ci = 0; ci < cand.size(); ++ci) {
+            ChannelFilterRequest qm = q;
+            if (std::isfinite(level) &&
+                linkModeRequiredEsN0DbByIndex(cand[ci]) + static_cast<double>(channelizer::kInterferenceMarginDb) + level <= 0.0) {
+                fp = ChannelFilterPlan();
+                fp.ok = true;
+                break;
+            }
+            applyFloors(qm, floorsFor(cand[ci], level, true));
+            fp = planChannelFilters(qm);
+            if (fp.ok) {
+                if (supported && cand[ci] != cand.front()) {
+                    *supported = lowerMode(*supported, cand[ci]);
+                    if (achieved_db) *achieved_db = -fp.rx_foreign_rejection_db;
+                }
+                break;
+            }
+            if (!a.cap_modes) break;
+        }
+    }
     if (fp.ok) return std::string();
-    if (nf.edge_hz > pass + kHzEps) return "Carrier " + std::to_string(i + 1) + ": " + fp.refusal;
-    const size_t lo_n = std::min(i, nearest), hi_n = std::max(i, nearest);
-    std::string msg = "Carriers " + std::to_string(lo_n + 1) + " and " + std::to_string(hi_n + 1) +
-        " share one I/Q pair, and carrier " + std::to_string(i + 1) + "'s receive filter cannot "
-        "separate them: it is centered on the tuned frequency and passes everything out to " +
-        fmt("%.6g", pass) + " Hz, while carrier " + std::to_string(nearest + 1) + "'s band";
-    if (plans[nearest].cfo_acquisition_range_hz > 0.0)
-        msg += ", widened by its carrier-offset acquisition range,";
-    msg += nf.edge_hz > 0.0 ? " starts only " + fmt("%.6g", nf.edge_hz) + " Hz from that center."
-                            : " includes that center.";
-    return msg + " Give each carrier an I/Q pair of its own, or use one carrier on this pair.";
+    const double lv_now = iqDcResidualRelDb(iqNearestUsedHz(a));
+    return "Carrier " + std::to_string(i + 1) + "'s band lies on one side of 0 Hz, and its "
+           "receive filter has to keep the pair's DC leak at 0 Hz out of it" +
+           (std::isfinite(lv_now)
+                ? fmt(" (the DC tracker leaves the leak %.1f dB under the carrier, taking a drift "
+                      "of 30 %% at 0.2 Hz and %.0f dB of margin; the band's nearest subcarrier is "
+                      "%.0f Hz from 0 Hz)", -lv_now, kIqDcMarginDb, iqNearestUsedHz(a))
+                : std::string()) +
+           ". " + fp.refusal;
 }
 
 } // anonymous
 
-std::string validateCarriers(const std::vector<CarrierPlan>& plans,
-                             const std::vector<int>& iq_pair) {
+namespace {
+
+// What the neighbor and DC checks found for each carrier (filled when asked).
+struct CapOut {
+    std::vector<int> supported;           // lowest mode whose floor held; -1 = none limited yet
+    std::vector<double> achieved_db;
+    std::vector<std::string> limit;
+};
+
+std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
+                         const std::vector<double>& level_db, CapOut* cap) {
     // The receive I/Q pair of carrier i, or -1 when it is not known (a real IF
     // carrier, or the caller gave none).
     auto pairOf = [&](size_t i) {
@@ -646,25 +865,36 @@ std::string validateCarriers(const std::vector<CarrierPlan>& plans,
             }
         }
     }
-    // I/Q carriers: only carriers known to share one pair are received through
-    // the same filter, and the planner answers for them directly. Carriers whose
-    // pair is not given are not judged here: each pair carries its own carrier,
-    // and the filter of a carrier alone on its pair has no neighbor.
+    // An I/Q carrier whose band lies on one side of 0 Hz must keep the pair's DC
+    // leak out of its band.
     for (size_t i = 0; i < plans.size(); ++i) {
-        if (plans[i].route != CarrierRoute::IQPair || pairOf(i) < 0) continue;
-        std::vector<size_t> on_pair;
-        for (size_t j = 0; j < plans.size(); ++j)
-            if (pairOf(j) == pairOf(i)) on_pair.push_back(j);
-        const std::string why = sharedPairProblem(plans, on_pair, i);
+        int sup = -1;
+        double ach = 0.0;
+        const std::string why = dcLeakProblem(plans[i], i, &sup, &ach);
         if (!why.empty()) return why;
+        if (cap && sup >= 0 && plans[i].cap_modes) {
+            const int lower = lowerMode(cap->supported[i], sup);
+            if (lower != cap->supported[i]) {
+                cap->supported[i] = lower;
+                cap->achieved_db[i] = ach;
+                cap->limit[i] = "the pair's DC leak at 0 Hz";
+            }
+        }
     }
-    // The receive filter of each real IF carrier must keep its nearest neighbor
-    // out of the band. Both directions are checked: carrier i against j and j
-    // against i.
+    // The receive filter of each carrier must keep its nearest neighbor out of
+    // the band. Both directions are checked: carrier i against j and j against
+    // i. Real IF carriers are all one channel. I/Q carriers are received
+    // through one filter chain per pair, so only carriers known to be on one
+    // pair are compared (each is mixed to its own center, as real IF is);
+    // carriers on different pairs, or whose pair is not given, are not judged
+    // here and the filter of a carrier alone on its pair has no neighbor.
+    auto compared = [&](size_t i, size_t j) {
+        if (plans[i].route != CarrierRoute::IQPair) return true;
+        return pairOf(i) >= 0 && pairOf(i) == pairOf(j);
+    };
     for (size_t i = 0; i < plans.size(); ++i) {
-        if (plans[i].route == CarrierRoute::IQPair) continue;
         for (size_t j = 0; j < plans.size(); ++j) {
-            if (i == j) continue;
+            if (i == j || !compared(i, j)) continue;
             const CarrierPlan& a = plans[i];
             const CarrierPlan& b = plans[j];
             double at = 0.0, pass_unused = 0.0;
@@ -682,13 +912,59 @@ std::string validateCarriers(const std::vector<CarrierPlan>& plans,
             // Skip a neighbor that is not the nearest on its side.
             bool nearest = true;
             for (size_t m = 0; m < plans.size(); ++m) {
-                if (m == i || m == j) continue;
+                if (m == i || m == j || !compared(i, m)) continue;
                 const double lo_m = plans[m].occupied_low_hz - plans[m].cfo_acquisition_range_hz;
                 const double hi_m = plans[m].occupied_high_hz + plans[m].cfo_acquisition_range_hz;
                 if (above ? (lo_m >= hi_a && lo_m < lo_b) : (hi_m <= lo_a && hi_m > hi_b)) nearest = false;
             }
             if (!nearest) continue;
-            NeighborNeed need = neighborNeed(a, edge - gap, gap, above, hi_b - lo_b);
+            // The neighbor's level against this carrier's, when both are given.
+            auto relDb = [&](size_t from, size_t to) {
+                return (from < level_db.size() && to < level_db.size())
+                           ? level_db[from] - level_db[to] : 0.0;
+            };
+            // The highest mode first; for a carrier that may be capped, the next lower
+            // mode (one per distinct required Es/N0) until the gap is enough.
+            const std::vector<int> cand = candidateModes(a.modes);
+            NeighborNeed need;
+            bool met_top = true;
+            if (cand.empty()) {
+                need = neighborNeed(a, edge - gap, gap, above, hi_b - lo_b);
+            } else {
+                for (size_t ci = 0; ci < cand.size(); ++ci) {
+                    need = neighborNeed(a, edge - gap, gap, above, hi_b - lo_b,
+                                        floorsFor(cand[ci], relDb(j, i), false));
+                    if (need.ok) {
+                        if (ci > 0 && cap && a.cap_modes) {
+                            const int lower = lowerMode(cap->supported[i], cand[ci]);
+                            if (lower != cap->supported[i]) {
+                                cap->supported[i] = lower;
+                                cap->limit[i] = "its neighbor";
+                                // the rejection the filter reaches at this gap
+                                double at2 = 0.0, pass2 = 0.0;
+                                filterGeometry(a, &at2, &pass2);
+                                ChannelFilterRequest qa;
+                                qa.device_rate_hz = a.device_rate;
+                                qa.ofdm_rate_hz = a.ofdm.sample_rate;
+                                qa.center_hz = at2;
+                                qa.complex_input = a.route == CarrierRoute::IQPair;
+                                qa.pass_edge_hz = pass2;
+                                qa.acquisition_range_hz = a.cfo_acquisition_range_hz;
+                                qa.foreign_edge_hz = edge;
+                                qa.foreign_source = StopEdgeSource::Neighbor;
+                                qa.cp_samples = a.ofdm.cpLength();
+                                applyFloors(qa, floorsFor(cand[ci], relDb(j, i), false));
+                                const ChannelFilterPlan fa = planChannelFilters(qa);
+                                cap->achieved_db[i] = fa.ok ? -fa.rx_foreign_rejection_db : 0.0;
+                            }
+                        }
+                        break;
+                    }
+                    met_top = false;
+                    if (!a.cap_modes) break;
+                }
+            }
+            (void)met_top;
             if (need.ok) continue;
             size_t rx = i;
             // The neighbor's own receive filter has to bridge the same gap, and
@@ -697,7 +973,8 @@ std::string validateCarriers(const std::vector<CarrierPlan>& plans,
             double at_b = 0.0;
             filterGeometry(b, &at_b, &pass_unused);
             const double edge_b = above ? (at_b - hi_a) : (lo_a - at_b);
-            const NeighborNeed back = neighborNeed(b, edge_b - gap, gap, !above, hi_a - lo_a);
+            const NeighborNeed back = neighborNeed(b, edge_b - gap, gap, !above, hi_a - lo_a,
+                floorsFor(b.highest_mode, relDb(i, j), false));
             if (!back.ok && need.need_gap_hz > 0.0 &&
                 (back.need_gap_hz > need.need_gap_hz || back.need_gap_hz == 0.0)) {
                 need = back;
@@ -740,6 +1017,43 @@ std::string validateCarriers(const std::vector<CarrierPlan>& plans,
         }
     }
     return std::string();
+}
+
+} // anonymous
+
+std::string validateCarriers(const std::vector<CarrierPlan>& plans,
+                             const std::vector<int>& iq_pair,
+                             const std::vector<double>& level_db) {
+    return validateImpl(plans, iq_pair, level_db, nullptr);
+}
+
+std::string validateCarriersCapped(std::vector<CarrierPlan>& plans,
+                                   const std::vector<int>& iq_pair,
+                                   const std::vector<double>& level_db) {
+    CapOut cap;
+    cap.supported.assign(plans.size(), -1);
+    cap.achieved_db.assign(plans.size(), 0.0);
+    cap.limit.assign(plans.size(), std::string());
+    const std::string why = validateImpl(plans, iq_pair, level_db, &cap);
+    if (!why.empty()) return why;
+    for (size_t i = 0; i < plans.size(); ++i) {
+        CarrierPlan& p = plans[i];
+        if (p.highest_mode < 0) continue;
+        // The keep-out limit derivePlan set is kept when it is the lower one.
+        const int own = p.max_mode_supported;
+        const int low = lowerMode(own, cap.supported[i]);
+        if (cap.supported[i] >= 0 && low == cap.supported[i] && low != own) {
+            p.max_mode_supported = low;
+            p.achieved_rejection_db = cap.achieved_db[i];
+            p.limit_description = cap.limit[i];
+        }
+    }
+    return std::string();
+}
+
+double iqDcTrackerCutoffHz(const CarrierPlan& plan) {
+    if (!plan.ok || plan.route != CarrierRoute::IQPair) return 0.0;
+    return iqDcTrackerCutoffHz(iqNearestUsedHz(plan));
 }
 
 double iqNearestUsedHz(const CarrierPlan& plan) {

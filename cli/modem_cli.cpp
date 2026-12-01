@@ -149,17 +149,49 @@ void listDevices() {
         std::fprintf(stderr, "Failed to init audio context\n");
         return;
     }
+    // Per device and direction: the rates the device takes in exclusive mode
+    // at 1 and at 2 channels, and the mix format of the shared mode. Asking
+    // opens no stream.
+    auto ratesText = [](const std::vector<uint32_t>& v) {
+        if (v.empty()) return std::string("none");
+        std::string s;
+        for (uint32_t r : v) s += (s.empty() ? "" : " ") + std::to_string(r);
+        return s;
+    };
+    auto describe = [&](const AudioDeviceInfo& d, bool capture) {
+        HWAudioConfig sel;
+        sel.playback_channels = 2;
+        sel.capture_channels = 2;
+        if (capture) { sel.capture_device = static_cast<int>(d.id); sel.capture_name = d.name; sel.capture_raw_id = d.raw_id; }
+        else         { sel.playback_device = static_cast<int>(d.id); sel.playback_name = d.name; sel.playback_raw_id = d.raw_id; }
+        DeviceCaps caps;
+        dev.queryCaps(sel, caps);
+        const DeviceDirectionCaps& dc = capture ? caps.capture : caps.playback;
+        if (!dc.queried) {
+            std::printf("        not asked: %s\n", dc.error.empty() ? "the device was not found" : dc.error.c_str());
+            return;
+        }
+        if (dc.exclusive_capable) {
+            std::printf("        exclusive, 1 channel: %s\n", ratesText(exclusiveRatesFor(dc, 1)).c_str());
+            std::printf("        exclusive, 2 channels: %s\n", ratesText(exclusiveRatesFor(dc, 2)).c_str());
+            std::printf("        mix format (shared): %u Hz, %u channels\n", dc.mix_rate, dc.mix_channels);
+        } else {
+            std::printf("        native rates: %s\n", ratesText(dc.shared_rates).c_str());
+        }
+    };
     std::printf("\nPlayback devices (use with --pb):\n");
     for (size_t i = 0; i < dev.playbackDevices().size(); ++i) {
         const auto& d = dev.playbackDevices()[i];
         std::printf("  [%zu] %s%s\n", i, d.name.c_str(),
                     d.is_default ? " (default)" : "");
+        describe(d, false);
     }
     std::printf("\nCapture devices (use with --cap):\n");
     for (size_t i = 0; i < dev.captureDevices().size(); ++i) {
         const auto& d = dev.captureDevices()[i];
         std::printf("  [%zu] %s%s\n", i, d.name.c_str(),
                     d.is_default ? " (default)" : "");
+        describe(d, true);
     }
     std::printf("\nFor a virtual-cable test, install VB-CABLE (Windows) or\n"
                 "create a 'pcm.loopback' alsa-loopback device (Linux), then\n"

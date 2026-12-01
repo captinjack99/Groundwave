@@ -120,6 +120,28 @@ LongPreambleStats combineLongPreamble(const ComplexBuf& h1,
                                       ComplexBuf& avg,
                                       std::vector<float>* noise_bin);
 
+/**
+ * The same combination over K >= 2 identical long preamble symbols.
+ *
+ * With two bodies this is combineLongPreamble(h[0], h[1], ...) itself. With
+ * more, every body is brought to the LAST body's gain (the payload follows it
+ * directly) by the same symmetric fit, r_k = sqrt(E_k / E_last) over the
+ * listed bins, and then, for each listed bin i:
+ *   avg[i]           = mean over k of (h[k][i] / r_k)
+ *   (*noise_bin)[i]  = sum over k of |h[k][i] / r_k - avg[i]|^2 / (K - 1),
+ *                      the noise variance of ONE body, degree-of-freedom
+ *                      corrected as for two bodies
+ * (for K = 2 the sum is |h1/r - h2|^2 / 2). The mean of K bodies carries 1/K
+ * of that variance, so the SNR bias removal is sig - noise / K. Reported
+ * noise_var and snr_db stay in the units of one body, as with two bodies, so
+ * the receiver's noise and SNR figures mean the same thing for every K.
+ * `h` must hold at least two bodies; fewer returns the empty stats.
+ */
+LongPreambleStats combineLongPreambleK(const std::vector<ComplexBuf>& h,
+                                       const std::vector<size_t>& bins,
+                                       ComplexBuf& avg,
+                                       std::vector<float>* noise_bin);
+
 class MMSEChannelEstimator {
 public:
     /**
@@ -179,6 +201,11 @@ public:
      */
     void initFromPreamble(const ComplexBuf& h1, const ComplexBuf& h2,
                           float noise_scale = 1.f);
+
+    /** As initFromPreamble() for K >= 2 identical long symbols (combined by
+     *  combineLongPreambleK). With two symbols it is the same call. */
+    void initFromPreambleK(const std::vector<ComplexBuf>& h,
+                           float noise_scale = 1.f);
 
     /** Get the full channel estimate (fft_size entries) */
     const ComplexBuf& estimate() const { return h_est_; }

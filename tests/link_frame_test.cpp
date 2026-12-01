@@ -1210,6 +1210,102 @@ void testDepacketizerLimits() {
     }
 }
 
+// Preamble long symbols: the rule, the loss points it reads, and the plan
+// check that carries K.
+void testPreambleLongSyms() {
+    std::printf("=== preamble long symbols ===\n");
+    const int qpsk_half = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+    const int qam64_23  = linkModeFor(Modulation::QAM64, FECRate::Rate_2_3);
+    check(qpsk_half >= 0 && qam64_23 >= 0, "the modes the loss points name exist");
+    check(std::fabs(linkModeLossPointDb(0) - (-6.30f)) < 1e-6f, "loss point of mode 0 is -6.30");
+    check(std::fabs(linkModeLossPointDb(48) - (-4.37f)) < 1e-6f, "loss point of mode 48 is -4.37");
+    check(std::fabs(linkModeLossPointDb(static_cast<uint8_t>(qpsk_half)) - 2.38f) < 1e-6f, "loss point of QPSK 1/2 is 2.38");
+    check(std::fabs(linkModeLossPointDb(static_cast<uint8_t>(qam64_23)) - 14.93f) < 1e-6f, "loss point of 64-QAM 2/3 is 14.93");
+    check(std::isnan(linkModeLossPointDb(47)) && std::isnan(linkModeLossPointDb(60)), "an undefined mode has no loss point");
+    bool all_finite = true;
+    for (unsigned m = 0; m < kLinkModeCapacity; ++m)
+        if (linkMode(static_cast<uint8_t>(m)) && !std::isfinite(linkModeLossPointDb(static_cast<uint8_t>(m)))) all_finite = false;
+    check(all_finite, "every defined mode has a finite loss point");
+    // Less robust modes never get a longer preamble than the more robust ones
+    // of the same family.
+    check(linkModeLossPointDb(48) > linkModeLossPointDb(0), "mode 48 loss point above mode 0");
+
+    struct Row { uint8_t mode; size_t n; unsigned want; };
+    const Row rows[] = {
+        {48, 45, 5}, {48, 97, 3}, {48, 64, 4}, {48, 197, 2}, {0, 45, 8},
+        {static_cast<uint8_t>(qpsk_half), 45, 2}, {static_cast<uint8_t>(qpsk_half), 64, 2},
+        {0, 64, 6},       // the SSB plan at mode 0: 6 (design table)
+        {0, 1, 0},        // one data carrier: 16 long symbols cannot be acquired (was 16)
+        {static_cast<uint8_t>(qam64_23), 45, 2},
+        // The acquisition minimum (K x n >= 2 ln(4 K / 1e-9)) over the loss-point
+        // rule. Old values were the rule alone (2 for QPSK 1/2).
+        {static_cast<uint8_t>(qpsk_half), 19, 3},   // old 2
+        {static_cast<uint8_t>(qpsk_half), 10, 5},   // old 2
+        {static_cast<uint8_t>(qpsk_half), 6, 9},    // old 2
+        {48, 19, 12},                               // the rule is already above the minimum
+    };
+    for (const Row& r : rows) {
+        char b[96];
+        std::snprintf(b, sizeof b, "linkPreambleLongSymsFor(%u, %zu) = %u", static_cast<unsigned>(r.mode), r.n, r.want);
+        check(linkPreambleLongSymsFor(r.mode, r.n) == r.want, b);
+    }
+    {
+        // The minimum is the smallest K the acquisition check accepts, and the
+        // rule never returns less.
+        bool ok = true;
+        for (size_t n = 1; n <= 300; ++n) {
+            const unsigned m = linkPreambleMinLongSyms(n);
+            if (m != 0) {
+                ok = ok && m >= 2 && m * n >= 2.0 * std::log(4.0 * m / 1e-9) &&
+                     (m == 2 || (m - 1) * n < 2.0 * std::log(4.0 * (m - 1) / 1e-9));
+                ok = ok && linkPreambleLongSymsFor(48, n) >= m && linkPreambleLongSymsFor(48, n) <= 16;
+            } else {
+                ok = ok && linkPreambleLongSymsFor(48, n) == 0;
+            }
+        }
+        check(ok, "linkPreambleMinLongSyms is the smallest K passing the acquisition check, 1 to 300 carriers");
+        check(linkPreambleMinLongSyms(18) == 0 || linkPreambleMinLongSyms(18) > 2, "18 carriers need more than two");
+        check(linkPreambleMinLongSyms(23) == 2 && linkPreambleMinLongSyms(22) == 3, "two long symbols need 23 data carriers");
+    }
+    check(linkPreambleLongSymsFor(48, 0) == 2, "no data carriers gives 2");
+    check(linkPreambleLongSymsFor(47, 45) == 2, "an undefined floor mode gives 2");
+
+    // Plan check: K = 2 keeps its value bit for bit (pinned; the nibbles were
+    // printed from the plan-check code before K was added and K = 2 takes the
+    // same path), K other than 2 changes it.
+    struct Plan { size_t cells, syms; uint8_t copies; uint32_t seed; unsigned pin; };
+    const Plan plans[] = {
+        {45, 40, 1, 0x47574C4Bu, 0x1u}, {45, 40, 4, 0x47574C4Bu, 0xBu},
+        {97, 30, 2, 0x47574C4Bu, 0xBu}, {197, 12, 3, 0x47574C4Bu, 0x8u},
+        {64, 77, 6, 0x47574C4Bu, 0xFu}, {110, 25, 1, 0x12345678u, 0xAu},
+        {45, 41, 1, 0x47574C4Bu, 0xDu}, {1024, 9, 2, 0x47574C4Bu, 0xDu},
+    };
+    std::printf("  K = 2 plan checks:");
+    size_t changed = 0, total = 0;
+    for (const Plan& p : plans) {
+        LinkFrameConfig c;
+        c.data_cells_per_symbol = p.cells; c.symbols_per_frame = p.syms;
+        c.pls_copies = p.copies; c.interleaver_seed = p.seed;
+        const unsigned two = linkPlanCheck(c);
+        std::printf(" %X", two);
+        if (p.pin != 0xFFu) check(two == p.pin, "the K = 2 plan check keeps its pinned value");
+        for (unsigned k : {3u, 4u, 5u, 8u, 16u}) {
+            LinkFrameConfig d = c;
+            d.preamble_long_syms = static_cast<uint8_t>(k);
+            ++total;
+            if (linkPlanCheck(d) != two) ++changed;
+        }
+    }
+    std::printf("\n");
+    // 4 bits: 15 of 16 expected to change; allow the binomial spread.
+    check(changed * 16 >= total * 13, "a K other than 2 changes the plan check in at least 13 of 16 plans");
+    std::printf("  plan check changed by K != 2 in %zu of %zu cases\n", changed, total);
+    LinkFrameConfig a;
+    a.data_cells_per_symbol = 45; a.symbols_per_frame = 40;
+    LinkFrameConfig b2 = a; b2.preamble_long_syms = 2;
+    check(linkPlanCheck(a) == linkPlanCheck(b2), "an explicit K = 2 equals the default");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && std::string(argv[1]) == "--losspoints") {
         std::vector<unsigned> only;
@@ -1232,6 +1328,7 @@ int main(int argc, char** argv) {
     testPacketCrc();
     testBitPerm();
     testDepacketizerLimits();
+    testPreambleLongSyms();
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("link_frame_test: %s (%d failed checks, %.1f s)\n",
                 g_failures ? "FAILED" : "PASSED", g_failures, secs);

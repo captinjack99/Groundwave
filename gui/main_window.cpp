@@ -2012,18 +2012,29 @@ void MainWindow::showAboutDialog() {
 // Hardware Audio Device Selection
 // =========================================================================
 
+// What the Automatic entry's tooltip says besides the rate: why the choice
+// is shared mode (Windows) and which direction the audio system resamples.
+static QString automaticRateNote(const DeviceRateChoice& choice) {
+    QString note = QString::fromStdString(choice.shared_notice);
+    if (!choice.resample_notice.empty() &&
+        choice.shared_notice.find(choice.resample_notice) == std::string::npos) {
+        if (!note.isEmpty()) note += QLatin1Char(' ');
+        note += QString::fromStdString(choice.resample_notice);
+    }
+    return note;
+}
+
 void MainWindow::refreshDeviceRates() {
     if (!tx_panel_) return;
     if (!engine_.engineConfig().use_hw_audio) {
-        tx_panel_->setAvailableSampleRates({});
+        tx_panel_->setAvailableSampleRates({}, false);
         return;
     }
-    tx_panel_->setAvailableSampleRates(engine_.supportedSampleRates());
+    tx_panel_->setAvailableSampleRates(engine_.supportedSampleRates(), true);
     // The shared list is empty for devices that share no rate, and the
     // engine's rule still gives a rate then; ask the rule itself.
     const DeviceRateChoice choice = engine_.automaticDeviceRate();
-    tx_panel_->setAutomaticRate(choice.rate,
-                                QString::fromStdString(choice.resample_notice));
+    tx_panel_->setAutomaticRate(choice.rate, automaticRateNote(choice));
 }
 
 void MainWindow::refreshAutomaticRateLabel() {
@@ -2040,8 +2051,7 @@ void MainWindow::refreshAutomaticRateLabel() {
     // also keeps this from probing the devices on every notice.
     if (!automatic || stored == tx_panel_->automaticRate()) return;
     const DeviceRateChoice choice = engine_.automaticDeviceRate();
-    tx_panel_->setAutomaticRate(choice.rate,
-                                QString::fromStdString(choice.resample_notice));
+    tx_panel_->setAutomaticRate(choice.rate, automaticRateNote(choice));
 }
 
 void MainWindow::showDeviceDialog() {

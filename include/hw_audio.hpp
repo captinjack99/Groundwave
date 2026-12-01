@@ -1,9 +1,13 @@
 /**
  * @file hw_audio.hpp
- * @brief Hardware audio I/O using miniaudio
+ * @brief Hardware audio I/O: miniaudio, and WASAPI directly on Windows
  *
- * Wraps miniaudio device API to connect real soundcard I/O to
- * SoundcardModem's ring buffers. Provides:
+ * Connects real soundcard I/O to SoundcardModem's ring buffers. The radio
+ * path (start(), startDuplexChannels()) is driven directly on WASAPI on
+ * Windows: exclusive mode at the highest rate both devices accept, in the
+ * driver's native format, with shared mode as a stated fallback. Every other
+ * platform, the null backend, the monitor, and the microphone go through the
+ * vendored miniaudio device API. Provides:
  *   - Playback device: reads from TX ring buffer → soundcard output
  *   - Capture device: soundcard input → writes to RX ring buffer
  *   - Device enumeration for GUI device selection
@@ -20,6 +24,7 @@
 #include "types.hpp"
 #include "soundcard_modem.hpp"
 #include "config_json.hpp"
+#include "sample_convert.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +43,72 @@ struct AudioDeviceInfo {
     /// identify a device later; this is what a selection is matched on.
     std::vector<uint8_t> raw_id;
 };
+
+/// How one direction of the radio path reaches its device.
+enum class DeviceStreamMode : uint8_t {
+    Shared,     ///< through the system mixer at its format (every platform but WASAPI exclusive)
+    Exclusive,  ///< WASAPI exclusive: the driver gets the samples unchanged in a native format
+};
+
+/// What the radio-path open (start(), startDuplexChannels()) may do on
+/// Windows. Ignored by the library path (other platforms, null backend).
+enum class DeviceStreamPolicy : uint8_t {
+    ExclusiveOnly,        ///< explicit rate: exclusive at exactly sample_rate in both directions, or fail
+    ExclusiveThenShared,  ///< automatic rate from the exclusive lists: a direction whose exclusive
+                          ///< open is refused as in use or not allowed opens shared instead
+    SharedOnly,           ///< automatic rate with no common exclusive rate: shared in both directions
+};
+
+/// One rate and channel count a driver accepts in exclusive mode.
+struct DeviceRateCaps {
+    uint32_t rate     = 0;
+    uint16_t channels = 0;   ///< 0 = any channel count (test lists, capsFromRateLists)
+    uint32_t formats  = 0;   ///< formatBit() of every accepted format
+};
+
+/// What one direction's device takes. Filled by HWAudioDevice::queryCaps().
+struct DeviceDirectionCaps {
+    bool     queried           = false;  ///< the device was found and asked
+    bool     exclusive_capable = false;  ///< the platform has an exclusive mode (WASAPI)
+    std::vector<DeviceRateCaps> exclusive;  ///< sorted by rate, then channels; no duplicates
+    uint32_t mix_rate          = 0;      ///< shared-mode rate (WASAPI mix format)
+    uint16_t mix_channels      = 0;
+    uint16_t device_channels   = 0;      ///< channels of the Windows Sound setting format, 0 unknown
+    std::vector<uint32_t> shared_rates;  ///< rates a shared open runs at natively:
+                                         ///< WASAPI {mix_rate}; library platforms its native list
+    std::string error;                   ///< a sentence when queried is false or the lists are empty
+};
+
+struct DeviceCaps {
+    DeviceDirectionCaps playback;
+    DeviceDirectionCaps capture;
+    /// User-provided on purpose: with it DeviceCaps is not an aggregate, so a
+    /// call such as resolveAutomaticDeviceRate({44100}, {44100}, 48000) cannot
+    /// bind its braced lists to the DeviceCaps overload and always means the
+    /// list wrapper.
+    DeviceCaps() {}
+};
+
+/// Rates `d` accepts in exclusive mode for a stream of `channels` channels.
+/// channels 0 = the mono start() path: a rate counts when the device takes it
+/// with 1 channel, 2 channels, or its device_channels. An entry whose channels
+/// is 0 takes any count. Sorted, unique.
+inline std::vector<uint32_t> exclusiveRatesFor(const DeviceDirectionCaps& d,
+                                               uint16_t channels) {
+    std::vector<uint32_t> out;
+    for (const DeviceRateCaps& e : d.exclusive) {
+        if (e.rate == 0) continue;
+        bool ok = (e.channels == 0) || (channels != 0 && e.channels == channels);
+        if (!ok && channels == 0) {
+            ok = e.channels == 1 || e.channels == 2 ||
+                 (d.device_channels != 0 && e.channels == d.device_channels);
+        }
+        if (ok) out.push_back(e.rate);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
 
 struct HWAudioConfig {
     uint32_t sample_rate     = 48000;
@@ -70,6 +141,12 @@ struct HWAudioConfig {
     /// these counts and no channel conversion, or fails.
     uint16_t capture_channels  = 0;
     uint16_t playback_channels = 0;
+
+    /// Windows radio path only (start(), startDuplexChannels()); see
+    /// DeviceStreamPolicy. The library path ignores it. buffer_frames is a
+    /// lower bound on the WASAPI path: the period is the larger of it and the
+    /// device's default period.
+    DeviceStreamPolicy stream_policy = DeviceStreamPolicy::ExclusiveThenShared;
 };
 
 /// Most channels startDuplexChannels() opens in either direction.
@@ -116,6 +193,14 @@ struct HWAudioRates {
     uint32_t requested = 0;
     uint32_t playback  = 0;
     uint32_t capture   = 0;
+    DeviceStreamMode   playback_mode   = DeviceStreamMode::Shared;
+    DeviceStreamMode   capture_mode    = DeviceStreamMode::Shared;
+    DeviceSampleFormat playback_format = DeviceSampleFormat::None;  ///< what the driver gets
+    DeviceSampleFormat capture_format  = DeviceSampleFormat::None;
+    /// Non-zero: HWAudioDevice::streamNotice() already told the user this
+    /// direction runs at this device rate (shared mode with conversion).
+    uint32_t playback_announced = 0;
+    uint32_t capture_announced  = 0;
 };
 
 enum class RateVerdict {
@@ -139,7 +224,9 @@ struct RateCheck {
  *  or `predicted_capture` is the rate that direction was announced to run at
  *  (DeviceRateChoice::playback_resampled_from / capture_resampled_from): a
  *  direction that runs at exactly that rate gives no Resampled sentence, any
- *  other resampled direction still does. */
+ *  other resampled direction still does. A direction whose actual rate equals
+ *  its HWAudioRates::*_announced value is quiet too: the stream notice already
+ *  said that direction runs at that device rate. A refusal is never quiet. */
 inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
                                   double occupied_bw_hz,
                                   uint32_t predicted_playback = 0,
@@ -174,6 +261,11 @@ inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
     for (int di = 0; di < 2; ++di) {
         const Dir& d = dirs[di];
         if (d.actual == 0 || d.actual == rates.requested) continue;
+        // A direction whose device rate was already announced (shared mode
+        // with conversion, told in the stream notice) is not news either.
+        const uint32_t announced = di == 0 ? rates.playback_announced
+                                           : rates.capture_announced;
+        if (announced != 0 && d.actual == announced) continue;
         // A direction the automatic rate said would be resampled, and that
         // runs at exactly the rate it was said to run at, is not news.
         if (predicted[di] != 0 && d.actual == predicted[di]) continue;
@@ -204,6 +296,11 @@ struct DeviceRateChoice {
     /// One sentence naming the device direction that is resampled, from which
     /// rate to which; empty when nothing is resampled.
     std::string resample_notice;
+    DeviceStreamPolicy policy = DeviceStreamPolicy::SharedOnly;  ///< what to open with
+    /// Windows only: one or two sentences when the choice is shared mode,
+    /// saying why (no common exclusive rate) and what it costs; empty when
+    /// the choice is exclusive or the platform has no exclusive mode.
+    std::string shared_notice;
 };
 
 /** The same check with the prediction taken from the automatic rate's choice,
@@ -216,9 +313,10 @@ inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
                             predicted.capture_resampled_from);
 }
 
-/** The automatic device rate. The one place that decides it. It is chosen
- *  among the rates the program supports (supportedSampleRates(): 48000 Hz and
- *  up), from the two lists of rates the devices report:
+/** The rule for lists of rates a shared open runs at natively (the shared
+ *  branch of resolveAutomaticDeviceRate()). It is chosen among the rates the
+ *  program supports (supportedSampleRates(): 48000 Hz and up), from the two
+ *  lists of rates the devices report:
  *    1. the highest supported rate that both the playback and the capture
  *       device list; nothing is resampled;
  *    2. otherwise the higher of the two directions' highest rates, the other
@@ -234,17 +332,16 @@ inline RateCheck checkDeviceRates(const HWAudioRates& rates, double center_hz,
  *       to do.
  *  playback_resampled_from / capture_resampled_from carry the highest rate the
  *  resampled direction's device lists, and resample_notice says it in one
- *  sentence with both figures.
+ *  sentence with both figures. policy is SharedOnly.
  *  `below`, when not 0, takes only rates under it into account: the choice
  *  after a rate that would not open. A pure function of the lists (order,
- *  duplicates, and zero entries do not matter), so it runs without a device.
- *  The rate the device then really runs at is read back after it opens
- *  (HWAudioDevice::actualRates(), checkDeviceRates()). */
-inline DeviceRateChoice resolveAutomaticDeviceRate(
+ *  duplicates, and zero entries do not matter), so it runs without a device. */
+inline DeviceRateChoice resolveSharedDeviceRate(
         const std::vector<uint32_t>& playback_rates,
         const std::vector<uint32_t>& capture_rates,
         uint32_t below = 0) {
     DeviceRateChoice out;
+    out.policy = DeviceStreamPolicy::SharedOnly;
     auto usable = [below](const std::vector<uint32_t>& v) {
         std::vector<uint32_t> r;
         for (uint32_t x : v)
@@ -365,6 +462,127 @@ inline DeviceRateChoice resolveAutomaticDeviceRate(
     return out;
 }
 
+/** Caps for tests and for the engine's test lists: every listed rate is
+ *  accepted in exclusive mode for any channel count (entry channels 0, formats
+ *  = formatBit(S24)), mix_rate = the highest listed rate; queried =
+ *  !list.empty(); exclusive_capable as given. shared_rates is the whole list
+ *  (sorted, unique, no zero), not just the mix rate: the shared branch of the
+ *  rule then sees the same lists the exclusive branch does, which is what keeps
+ *  every list-based result of the old rule (resolveSharedDeviceRate) intact
+ *  when no exclusive rate is common. */
+inline DeviceCaps capsFromRateLists(const std::vector<uint32_t>& playback_rates,
+                                    const std::vector<uint32_t>& capture_rates,
+                                    bool exclusive_capable = true) {
+    auto fill = [exclusive_capable](const std::vector<uint32_t>& rates) {
+        DeviceDirectionCaps d;
+        std::vector<uint32_t> r;
+        for (uint32_t x : rates) if (x != 0) r.push_back(x);
+        std::sort(r.begin(), r.end());
+        r.erase(std::unique(r.begin(), r.end()), r.end());
+        d.queried = !rates.empty();
+        d.exclusive_capable = exclusive_capable;
+        if (!r.empty()) d.mix_rate = r.back();
+        if (exclusive_capable) {
+            for (uint32_t x : r) {
+                DeviceRateCaps e;
+                e.rate = x;
+                e.channels = 0;
+                e.formats = formatBit(DeviceSampleFormat::S24);
+                d.exclusive.push_back(e);
+            }
+        }
+        d.shared_rates = r;
+        return d;
+    };
+    DeviceCaps c;
+    c.playback = fill(playback_rates);
+    c.capture  = fill(capture_rates);
+    return c;
+}
+
+/** THE automatic device rate. The one place that decides it. pb_channels /
+ *  cap_channels are the channel counts the open will ask for; 0 is the mono
+ *  start() path. A direction with queried == false does not limit the choice;
+ *  when neither is queried the rate is 0 and message says what to do.
+ *    1. Exclusive branch, taken when at least one queried direction is
+ *       exclusive_capable (WASAPI): the choice is the highest rate in
+ *       supportedSampleRates() (under `below` when that is not 0) that every
+ *       queried exclusive-capable direction lists in exclusiveRatesFor() for
+ *       its channel count. Nothing is resampled, policy is
+ *       ExclusiveThenShared, every notice is empty. A queried direction that is
+ *       not exclusive-capable beside one that is cannot happen on one platform;
+ *       it does not limit this branch.
+ *    2. Otherwise the shared branch: resolveSharedDeviceRate() on the two
+ *       directions' shared_rates, policy SharedOnly (today's rule on today's
+ *       lists, which is all Linux and macOS ever use).
+ *    3. A shared branch with an exclusive-capable direction sets shared_notice:
+ *       no program rate is exclusive in both directions, so the audio goes
+ *       through the Windows engine in shared mode, what that costs, followed by
+ *       resample_notice when a direction is converted.
+ *  A pure function of the caps, so it runs without a device. The rate the
+ *  device then really runs at is read back after it opens
+ *  (HWAudioDevice::actualRates(), checkDeviceRates()). */
+inline DeviceRateChoice resolveAutomaticDeviceRate(const DeviceCaps& caps,
+                                                   uint16_t pb_channels,
+                                                   uint16_t cap_channels,
+                                                   uint32_t below = 0) {
+    const DeviceDirectionCaps* dirs[2] = { &caps.playback, &caps.capture };
+    const uint16_t chans[2] = { pb_channels, cap_channels };
+    bool any_exclusive = false;
+    for (const DeviceDirectionCaps* d : dirs)
+        if (d->queried && d->exclusive_capable) any_exclusive = true;
+
+    if (any_exclusive) {
+        DeviceRateChoice out;
+        for (uint32_t r : supportedSampleRates()) {
+            if (below != 0 && r >= below) continue;
+            bool all = true;
+            for (int i = 0; i < 2; ++i) {
+                if (!dirs[i]->queried || !dirs[i]->exclusive_capable) continue;
+                const std::vector<uint32_t> list = exclusiveRatesFor(*dirs[i], chans[i]);
+                if (std::find(list.begin(), list.end(), r) == list.end()) { all = false; break; }
+            }
+            if (all) out.rate = std::max(out.rate, r);
+        }
+        if (out.rate != 0) {
+            out.policy = DeviceStreamPolicy::ExclusiveThenShared;
+            return out;
+        }
+    }
+
+    auto sharedList = [](const DeviceDirectionCaps& d) {
+        return d.queried ? d.shared_rates : std::vector<uint32_t>{};
+    };
+    DeviceRateChoice out = resolveSharedDeviceRate(sharedList(caps.playback),
+                                                   sharedList(caps.capture), below);
+    out.policy = DeviceStreamPolicy::SharedOnly;
+    if (any_exclusive && out.rate != 0) {
+        char buf[640];
+        std::snprintf(buf, sizeof(buf),
+            "No sample rate the program runs at (%u Hz and up) is accepted in "
+            "exclusive mode by both the playback device and the capture device, "
+            "so the radio audio goes through the Windows audio engine in shared "
+            "mode at %u Hz. The engine mixes and converts the signal: it is not "
+            "passed bit for bit, other programs' sounds can be mixed into the "
+            "transmit audio, and the device runs at its shared-mode rate.",
+            static_cast<unsigned>(supportedSampleRates()[0]),
+            static_cast<unsigned>(out.rate));
+        out.shared_notice = buf;
+        if (!out.resample_notice.empty()) out.shared_notice += " " + out.resample_notice;
+    }
+    return out;
+}
+
+/** Kept so existing callers compile: the same rule on plain lists of rates,
+ *  as resolveAutomaticDeviceRate(capsFromRateLists(pb, cap, true), 0, 0, below). */
+inline DeviceRateChoice resolveAutomaticDeviceRate(
+        const std::vector<uint32_t>& playback_rates,
+        const std::vector<uint32_t>& capture_rates,
+        uint32_t below = 0) {
+    return resolveAutomaticDeviceRate(capsFromRateLists(playback_rates, capture_rates, true),
+                                      0, 0, below);
+}
+
 #ifdef GW_ENABLE_AUDIO
 
 // Note: miniaudio's ma_device/ma_context are global-scope C structs. We
@@ -385,7 +603,14 @@ public:
     /** Initialize audio context and enumerate devices */
     bool init();
 
-    /** Start playback + capture connected to the modem's ring buffers.
+    /** Start playback + capture connected to the modem's ring buffers (the
+     *  radio path: one capture channel mixed down, mono duplicated on
+     *  playback). On Windows (WASAPI) both directions are opened by the
+     *  modem itself, per cfg.stream_policy: exclusive at the rate asked for in
+     *  the driver's native format, or shared at the system mix format with
+     *  the conversion stated in streamNotice(). Other platforms and the null
+     *  backend use the library: the device is opened at cfg.sample_rate and
+     *  the library converts when the hardware runs at another rate.
      *  @param tx_ring  Ring buffer to read TX samples from (modem writes, soundcard reads)
      *  @param rx_ring  Ring buffer to write RX samples to (soundcard writes, modem reads)
      */
@@ -421,13 +646,13 @@ public:
      *
      *  Fails (false, a sentence in lastError()) when a channel count is 0 or
      *  above kMaxDeviceChannels, when the device cannot be opened with exactly
-     *  those counts, or when miniaudio would convert between the counts asked
-     *  for and the device's own (device.<dir>.converter.hasChannelConverter, or
-     *  internalChannels different from channels). There is no fallback to
-     *  another count. On Windows shared mode the device runs at the channel
-     *  count of its system format, so a card shown with 2 channels there
-     *  cannot be opened with 8 until its format is changed in the system's
-     *  sound settings. */
+     *  those counts, or when the backend would convert between the counts asked
+     *  for and the device's own. There is no fallback to another count. On
+     *  Windows both directions are opened by the modem itself per
+     *  cfg.stream_policy (see start()); in shared mode the device runs at the
+     *  channel count of its system format, so a card shown with 2 channels
+     *  there cannot be opened with 8 until its format is changed in the
+     *  system's sound settings. */
     bool startDuplexChannels(RingBuffer& playback_ring, RingBuffer& capture_ring,
                              const HWAudioConfig& cfg);
 
@@ -450,11 +675,11 @@ public:
     uint32_t actualPlaybackChannels() const;
 
     /** The rate that was asked for and the rates the open device actually
-     *  runs at (see HWAudioRates). Read back from miniaudio after the device
-     *  opened; all zero when no device is open. start() asks WASAPI not to
-     *  convert the rate itself (wasapi.noAutoConvertSRC), so that a device
-     *  whose native rate differs shows that rate here instead of the
-     *  requested one; miniaudio then resamples between the two. */
+     *  runs at (see HWAudioRates), with the stream mode and sample format of
+     *  each direction. Read back from the open device; all zero when no device
+     *  is open. A shared-mode direction on Windows reports the device's own
+     *  rate even when Windows converts to the requested one, and its
+     *  *_announced value is that rate when streamNotice() already said so. */
     HWAudioRates actualRates() const;
 
     /** Start a CAPTURE-ONLY device that writes mic samples into `capture_ring`.
@@ -478,25 +703,31 @@ public:
     /** Get available capture devices */
     const std::vector<AudioDeviceInfo>& captureDevices() const { return cap_devices_; }
 
-    /** Query the supported sample rates of a device. Returns common SRs
-     *  the device's native data formats can serve. Empty on error. */
+    /** The sample rates an explicit rate can open: on Windows the rates both
+     *  directions accept in exclusive mode at the selection's channel counts;
+     *  on other platforms the rates the devices serve natively. Only rates the
+     *  program supports (48000 Hz and up). Empty on error. */
     std::vector<uint32_t> supportedSampleRates(int playback_device,
                                                 int capture_device) const;
     /** The same for a selection carrying device identities (see
      *  HWAudioConfig), resolved against a fresh enumeration. */
     std::vector<uint32_t> supportedSampleRates(const HWAudioConfig& sel) const;
 
-    /** The native rates of the selected playback device and of the selected
-     *  capture device, each as miniaudio reports them (sorted, no
-     *  duplicates; a direction whose device is not found or reports none
-     *  gets an empty list). The selection is resolved against a fresh
-     *  enumeration like start*(). False when init() has not succeeded or the
-     *  device list cannot be read. supportedSampleRates() is built on this. */
+    /** The rates each selected device can be opened at: per direction
+     *  exclusiveRatesFor() at the selection's channel counts when the platform
+     *  has an exclusive mode (WASAPI), else the library's native list, with the
+     *  shared-mode (mix) rate added (a shared open runs there). Sorted, no
+     *  duplicates; a direction whose device is not found or reports none gets
+     *  an empty list. The selection is resolved against a fresh enumeration
+     *  like start*(). False when init() has not succeeded or the device list
+     *  cannot be read. */
     bool nativeRates(const HWAudioConfig& sel, std::vector<uint32_t>& playback,
                      std::vector<uint32_t>& capture) const;
 
-    /** The automatic device rate for a selection: nativeRates() followed by
-     *  resolveAutomaticDeviceRate(). rate 0 and a sentence in message when
+    /** The automatic device rate for a selection: queryCaps() followed by
+     *  resolveAutomaticDeviceRate(caps, sel.playback_channels,
+     *  sel.capture_channels, below) (0 = the mono start() path). policy and
+     *  shared_notice say how to open. rate 0 and a sentence in message when
      *  the lists cannot be read or neither device lists a rate. */
     DeviceRateChoice resolveDeviceRate(const HWAudioConfig& sel,
                                        uint32_t below = 0) const;
@@ -513,6 +744,32 @@ public:
      *  device were not checked; a caller that sees this move should rebuild
      *  the audio (a full open runs those checks). */
     uint32_t rerouteCount() const;
+
+    /** Ask the selected devices what they take, without opening a stream.
+     *  Channel counts probed per direction: 1, 2, the device format's count,
+     *  and sel.playback_channels / sel.capture_channels when non-zero. WASAPI:
+     *  the driver's exclusive list and the mix format; other backends:
+     *  exclusive_capable false and shared_rates = the library's native rates.
+     *  False when init() has not succeeded or the device list cannot be read. */
+    bool queryCaps(const HWAudioConfig& sel, DeviceCaps& out) const;
+
+    /** After a successful radio open: empty when every open direction runs
+     *  exclusive (or the platform has no exclusive mode); otherwise the
+     *  sentences that say which direction runs shared, why (the exclusive
+     *  refusal or the automatic choice), at which device rate, the cost (not
+     *  bit for bit, mixed with other programs, the mix-format rate), and any
+     *  resampling between which rates; plus a sentence that Windows did not
+     *  raise the audio threads' priority when that failed. Cleared by every
+     *  start*(). */
+    const std::string& streamNotice() const;
+
+    /** Frames handed to the playback device since the last start. */
+    uint64_t playbackFramesMoved() const;
+    /** Frames taken from the capture device since the last start, gaps
+     *  included. */
+    uint64_t captureFramesMoved() const;
+    /** Samples clamped on float-to-device conversion since the last start. */
+    uint64_t playbackClippedSamples() const;
 
     /** Capture frames dropped because the RX ring was full, since the last
      *  resetIoCounters(). A non-zero value means the engine stalled long
@@ -597,6 +854,17 @@ public:
         c.message = "Hardware audio is not compiled into this build.";
         return c;
     }
+    bool queryCaps(const HWAudioConfig&, DeviceCaps& out) const {
+        out = DeviceCaps{};
+        return false;
+    }
+    const std::string& streamNotice() const {
+        static const std::string empty;
+        return empty;
+    }
+    uint64_t playbackFramesMoved() const { return 0; }
+    uint64_t captureFramesMoved() const { return 0; }
+    uint64_t playbackClippedSamples() const { return 0; }
     uint32_t lastRequestedRate() const { return 0; }
     uint32_t rerouteCount() const { return 0; }
     uint64_t captureOverrunFrames() const { return 0; }

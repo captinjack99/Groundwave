@@ -45,6 +45,9 @@
 #pragma once
 
 #include "app_state.hpp"
+#include "channelizer.hpp"
+#include "link_frame.hpp"
+#include "snr_calculator.hpp"
 #include <algorithm>
 #include <array>
 #include <string>
@@ -848,16 +851,21 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
         o.fft_size = 256;
     }
 
-    // ---- Sample rates: the set the front end offers ----
-    if (!plan_numerology && !isSupportedSampleRate(o.sample_rate)) {
+    // ---- Sample rates ----
+    // The device rate is one of the set the front end offers. A carrier's
+    // OFDM rate is not held to that set: the converter reaches any OFDM rate
+    // up to 64 times the device rate, and carriersProblem() asks the
+    // converter's own rule (planRateFactor) of every carrier at load and at
+    // save, which is the rule the engine applies at start. Only 0 is not a rate.
+    if (!plan_numerology && o.sample_rate == 0) {
         const uint32_t snapped = nearestSupportedSampleRate(o.sample_rate);
         note("ofdm sample_rate " + std::to_string(o.sample_rate) +
-             " Hz is not a supported rate — using " +
+             " Hz is not a rate — using " +
              std::to_string(snapped) + " Hz");
         o.sample_rate = snapped;
     }
     if (m.sample_rate == 0) {
-        m.sample_rate = o.sample_rate;
+        m.sample_rate = nearestSupportedSampleRate(o.sample_rate);
     } else if (!isSupportedSampleRate(m.sample_rate)) {
         const uint32_t snapped = nearestSupportedSampleRate(m.sample_rate);
         note("modem sample_rate " + std::to_string(m.sample_rate) +
@@ -1376,7 +1384,12 @@ inline void readOFDMNumerologyFields(const JsonValue& v, OFDMParams& o,
     readInt  (v, "pilot_spacing", 0, 255,      o.pilot_spacing,        ctx, errors);
     readFloat(v, "pilot_boost",  -60.0, 60.0,  o.pilot_boost_db,       ctx, errors);
     readBool (v, "dc_null",                    o.dc_null,              ctx, errors);
-    readInt  (v, "sample_rate",   0, 1000000,  o.sample_rate,          ctx, errors);
+    // Up to what the converter reaches from the fastest device rate; the
+    // converter's own rule judges the pair (carriersProblem()).
+    readInt  (v, "sample_rate",   0,
+              static_cast<double>(channelizer::kMaxUpsampling) *
+                  static_cast<double>(supportedSampleRates().back()),
+              o.sample_rate, ctx, errors);
     readInt  (v, "guard_left",    0, 65535,    o.guard_left,           ctx, errors);
     readInt  (v, "guard_right",   0, 65535,    o.guard_right,          ctx, errors);
 }
@@ -1468,7 +1481,12 @@ inline void writeSegments(JsonWriter& w, const char* key,
     w.endArray();
 }
 
-inline void writePlanSpec(JsonWriter& w, const CarrierSpec& s) {
+/** `derived`, when given and ok, is written as the "derived" object: the
+ *  numerology and center this build derives from the plan. A loader compares
+ *  it with what it derives, so a plan whose numerology a later build derives
+ *  differently loads with a notice instead of silently. */
+inline void writePlanSpec(JsonWriter& w, const CarrierSpec& s,
+                          const CarrierPlan* derived = nullptr) {
     w.beginObject();
     writeSegments(w, "segments", s.segments);
     writeSegments(w, "keep_out", s.keep_out);
@@ -1479,6 +1497,15 @@ inline void writePlanSpec(JsonWriter& w, const CarrierSpec& s) {
     w.key("cfo_acquisition_range_hz"); w.valueDouble(s.cfo_acquisition_range_hz);
     w.key("pilot_spacing");         w.valueInt(s.pilot_spacing);
     w.key("pilot_boost_db");        w.valueFloat(s.pilot_boost_db);
+    if (derived && derived->ok) {
+        w.key("derived");
+        w.beginObject();
+        w.key("fft_size");      w.valueInt(static_cast<int64_t>(derived->ofdm.fft_size));
+        w.key("cp_samples");    w.valueInt(static_cast<int64_t>(derived->ofdm.cpLength()));
+        w.key("ofdm_rate_hz");  w.valueDouble(derived->ofdm_rate_hz);
+        w.key("center_hz");     w.valueDouble(derived->center_hz);
+        w.endObject();
+    }
     w.endObject();
 }
 
@@ -1491,7 +1518,7 @@ inline void writeCarrier(JsonWriter& w, const OFDMParams& o, const FrameParams& 
                          double center_hz, const std::optional<CarrierSpec>& plan,
                          const uint32_t* stream_mask, bool write_target_bw,
                          const ChannelRoute& tx_route, const ChannelRoute& rx_route,
-                         double injection_percent) {
+                         double injection_percent, uint32_t device_rate) {
     w.beginObject();
     writeOFDMUserFields(w, o);
     w.key("normalize_level"); w.valueBool(o.normalize_level);
@@ -1503,7 +1530,8 @@ inline void writeCarrier(JsonWriter& w, const OFDMParams& o, const FrameParams& 
     w.key("injection_percent"); w.valueDouble(injection_percent);
     if (plan.has_value()) {
         w.key("plan");
-        writePlanSpec(w, *plan);
+        const CarrierPlan derived = derivePlan(device_rate, *plan);
+        writePlanSpec(w, *plan, &derived);
     } else {
         w.key("center_hz"); w.valueDouble(center_hz);
         writeOFDMNumerologyFields(w, o);
@@ -1583,17 +1611,52 @@ inline CarrierPlan withReceiverPullIn(CarrierPlan p) {
     return p;
 }
 
+/** The link modes one carrier can run, stated the way the engine states them
+ *  to the planner: a fixed mode is the one table mode its modulation and code
+ *  rate mean; VCM slots are the slots' modes; an adaptive carrier lists its
+ *  ladder with `cap_modes` set, so a filter that cannot give the top mode's
+ *  rejection shortens the ladder instead of refusing the carrier. */
+struct CarrierModeSet {
+    std::vector<int> modes;
+    bool cap_modes = false;
+};
+
+/** The mode set of a carrier that runs one fixed mode, which is all a
+ *  configuration file can hold (adaptive modulation and VCM are engine
+ *  settings, not saved). Empty when the table has no mode for the pair. */
+inline CarrierModeSet fixedModeSetOf(const AppState& state, size_t index) {
+    const bool first = (index == 0);
+    const OFDMParams& o = first ? state.ofdm : state.carrier2.ofdm;
+    const FrameParams& f = first ? state.frame : state.carrier2.frame;
+    CarrierModeSet s;
+    const int m = linkModeFor(o.modulation, f.fec_rate);
+    if (m >= 0) s.modes.push_back(m);
+    return s;
+}
+
 /** The plan of carrier `index` (0 = carrier 1, 1 = carrier 2) as
  *  validateCarriers() wants it: derived from the spec at the device rate
  *  when the carrier has a plan (otherwise built from its guard-based
  *  numerology, a real-IF carrier with edges from the run list), with the
- *  receiver's pull-in range in both cases. Never throws; a carrier that cannot be described comes back with
- *  ok == false and a sentence in `refusal`. */
-inline CarrierPlan carrierPlanOf(const AppState& state, size_t index) {
+ *  receiver's pull-in range in both cases. `modes` states what the carrier can
+ *  run (null = its fixed mode, fixedModeSetOf()), so the receive filter is
+ *  planned for the highest of them exactly as the engine plans it. A carrier
+ *  without a plan whose OFDM rate the converter cannot reach from the device
+ *  rate comes back refused with the converter's sentence. Never throws; a
+ *  carrier that cannot be described comes back with ok == false and a
+ *  sentence in `refusal`. */
+inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
+                                 const CarrierModeSet* modes = nullptr) {
     const bool first = (index == 0);
     const std::optional<CarrierSpec>& spec = first ? state.plan1 : state.carrier2.plan;
     const uint32_t device_rate = state.modem.sample_rate;
-    if (spec.has_value()) return withReceiverPullIn(derivePlan(device_rate, *spec));
+    const CarrierModeSet set = modes ? *modes : fixedModeSetOf(state, index);
+    if (spec.has_value()) {
+        CarrierSpec sp = *spec;
+        sp.modes = set.modes;
+        sp.cap_modes = set.cap_modes;
+        return withReceiverPullIn(derivePlan(device_rate, sp));
+    }
 
     const OFDMParams& o = first ? state.ofdm : state.carrier2.ofdm;
     const double center = first ? static_cast<double>(state.modem.center_freq)
@@ -1604,8 +1667,12 @@ inline CarrierPlan carrierPlanOf(const AppState& state, size_t index) {
     p.device_rate = device_rate;
     p.ofdm = o;
     p.ofdm_rate_hz = static_cast<double>(o.sample_rate);
-    p.spacing_hz = o.subcarrierSpacing();
+    p.modes = set.modes;
+    p.cap_modes = set.cap_modes;
+    p.highest_mode = highestRequiredMode(set.modes);
+    p.max_mode_supported = p.highest_mode;
     try {
+        p.spacing_hz = o.subcarrierSpacing();
         const BandEdges e = occupiedBandEdgesHz(o);
         p.occupied_low_hz  = center + e.low_hz;
         p.occupied_high_hz = center + e.high_hz;
@@ -1613,16 +1680,75 @@ inline CarrierPlan carrierPlanOf(const AppState& state, size_t index) {
     } catch (const std::exception& ex) {
         p.refusal = ex.what();
     }
+    if (p.ok) {
+        const RateFactor rf = planRateFactor(device_rate, o.sample_rate);
+        if (!rf.ok) {
+            p.ok = false;
+            p.refusal = "The converter of carrier " + std::to_string(index + 1) +
+                        " could not be built: " + rf.refusal;
+        }
+    }
     return withReceiverPullIn(std::move(p));
+}
+
+/** The notice for an adaptive carrier whose ladder the receive filter caps
+ *  (empty for any other plan). Names the limit and the highest mode the filter
+ *  supports. */
+inline std::string capNoticeOfPlan(size_t index, const CarrierPlan& p) {
+    if (!p.ok || !p.cap_modes || p.max_mode_supported < 0 || p.highest_mode < 0 ||
+        p.max_mode_supported == p.highest_mode)
+        return std::string();
+    const auto nameOf = [](int mode) {
+        const LinkMode* lm = linkMode(static_cast<uint8_t>(mode));
+        return lm ? std::string(modulationName(lm->mod)) + " " + fecRateName(lm->rate)
+                  : std::string("mode ") + std::to_string(mode);
+    };
+    const double top_s = linkModeRequiredEsN0DbByIndex(p.max_mode_supported);
+    int above = -1;
+    double above_s = 0.0;
+    for (const int m : p.modes) {
+        const double s = linkModeRequiredEsN0DbByIndex(m);
+        if (s > top_s + 1e-9 && (above < 0 || s < above_s)) {
+            above = m;
+            above_s = s;
+        }
+    }
+    if (above < 0) above = p.highest_mode;
+    char db[32];
+    std::snprintf(db, sizeof(db), "%.0f", p.achieved_rejection_db);
+    const std::string what = p.limit_description.empty() ? std::string("what it has to keep out")
+                                                          : p.limit_description;
+    const bool neighbor = (what == "its neighbor");
+    return "Carrier " + std::to_string(index + 1) + "'s receive filter rejects " + what +
+           " by " + db + " dB, enough for adaptive modulation up to " +
+           nameOf(p.max_mode_supported) + " but not for " + nameOf(above) +
+           "; the ladder stops at " + nameOf(p.max_mode_supported) + ". " +
+           (neighbor ? "Move the carriers further apart or lengthen the cyclic prefix to use "
+                       "the higher modes."
+                     : "Lengthen the cyclic prefix or move the band to use the higher modes.");
 }
 
 /** Empty when the enabled carriers can share the device; otherwise one
  *  sentence (a plan that does not derive, different rates or routes,
- *  overlapping bands). A single carrier with a plan is checked too. */
-inline std::string carriersProblem(const AppState& state) {
+ *  overlapping bands, a receive filter that cannot keep a neighbor or a
+ *  keep-out out of a fixed or VCM carrier's highest mode). This is the
+ *  engine's start rule: each carrier's modes are stated as the engine states
+ *  them (`sets`, one per carrier; null = each carrier's fixed mode) and the
+ *  plans go through validateCarriersCapped(), so gaps and floors follow each
+ *  carrier's highest mode. A single carrier without a plan has nothing to
+ *  judge but its converter (as in the engine).
+ *
+ *  `notices`, when given, receives one sentence for each adaptive carrier
+ *  whose ladder the plan caps (only when the result is empty). */
+inline std::string carriersProblem(const AppState& state,
+                                   const std::array<CarrierModeSet, 2>* sets = nullptr,
+                                   std::vector<std::string>* notices = nullptr) {
+    const size_t n = state.carrier2.enabled ? 2u : 1u;
     std::vector<CarrierPlan> plans;
-    plans.push_back(carrierPlanOf(state, 0));
-    if (state.carrier2.enabled) plans.push_back(carrierPlanOf(state, 1));
+    for (size_t i = 0; i < n; ++i)
+        plans.push_back(carrierPlanOf(state, i, sets ? &(*sets)[i] : nullptr));
+    if (n == 1 && !state.plan1.has_value())
+        return plans[0].ok ? std::string() : plans[0].refusal;
     // The receive pair of each carrier, as validateCarriers() takes it: -1 for
     // a real route, otherwise one non-negative key for the two channels of an
     // I/Q route, so routes on the same two channels (in either order) are one
@@ -1636,7 +1762,13 @@ inline std::string carriersProblem(const AppState& state) {
     std::vector<int> pair;
     pair.push_back(pairKey(state.carrier1_rx_route));
     if (state.carrier2.enabled) pair.push_back(pairKey(state.carrier2.rx_route));
-    return validateCarriers(plans, pair);
+    const std::string why = validateCarriersCapped(plans, pair);
+    if (why.empty() && notices)
+        for (size_t i = 0; i < n; ++i) {
+            const std::string t = capNoticeOfPlan(i, plans[i]);
+            if (!t.empty()) notices->push_back(t);
+        }
+    return why;
 }
 
 /** Empty when the routes, channel counts, and pass-through of `state` can run;
@@ -1816,13 +1948,13 @@ inline std::string serializeConfig(const AppState& state) {
                          static_cast<double>(state.modem.center_freq), state.plan1,
                          nullptr, /*write_target_bw=*/false,
                          state.carrier1_tx_route, state.carrier1_rx_route,
-                         state.carrier1_injection_percent);
+                         state.carrier1_injection_percent, state.modem.sample_rate);
     if (state.carrier2.enabled) {
         detail::writeCarrier(w, state.carrier2.ofdm, state.carrier2.frame,
                              state.carrier2.center_hz, state.carrier2.plan,
                              &state.carrier2.stream_mask, /*write_target_bw=*/true,
                              state.carrier2.tx_route, state.carrier2.rx_route,
-                             state.carrier2.injection_percent);
+                             state.carrier2.injection_percent, state.modem.sample_rate);
     }
     w.endArray();
 
@@ -2098,6 +2230,46 @@ inline bool readCarrier(const JsonValue& cv, size_t index, uint32_t device_rate,
                     "device rate of " + std::to_string(device_rate) + " Hz: " + p.refusal;
             return false;
         }
+        // What the plan derives now, against what it derived when the file was
+        // written (the "derived" stamp). The file holds the plan, not its
+        // numerology, so a build that derives it differently changes the
+        // carrier's FFT size, rate, or center; say so, because frames
+        // captured under the old numerology do not decode with the new.
+        if (pv.has("derived")) {
+            const JsonValue& dv = pv.at("derived");
+            if (dv.type == JsonValue::Object) {
+                const std::string dctx = ctx + "plan derived ";
+                double fft = 0.0, cp = 0.0, rate = 0.0, ctr = 0.0;
+                const bool has_fft  = readNumber(dv, "fft_size", 1.0, 1e9, fft, dctx.c_str(), errors);
+                const bool has_cp   = readNumber(dv, "cp_samples", 0.0, 1e9, cp, dctx.c_str(), errors);
+                const bool has_rate = readNumber(dv, "ofdm_rate_hz", 1.0, 1e12, rate, dctx.c_str(), errors);
+                const bool has_ctr  = readNumber(dv, "center_hz", -1e12, 1e12, ctr, dctx.c_str(), errors);
+                std::string diff;
+                const auto add = [&diff](const std::string& s) {
+                    diff += (diff.empty() ? "" : ", ") + s;
+                };
+                if (has_fft && static_cast<size_t>(std::llround(fft)) != p.ofdm.fft_size)
+                    add("FFT size " + numToStr(fft) + " is now " + std::to_string(p.ofdm.fft_size));
+                if (has_cp && static_cast<size_t>(std::llround(cp)) != p.ofdm.cpLength())
+                    add("cyclic prefix " + numToStr(cp) + " samples is now " +
+                        std::to_string(p.ofdm.cpLength()));
+                if (has_rate && std::fabs(rate - p.ofdm_rate_hz) > 1e-6 * std::max(1.0, rate))
+                    add("OFDM rate " + numToStr(rate) + " Hz is now " + numToStr(p.ofdm_rate_hz) + " Hz");
+                if (has_ctr && std::fabs(ctr - p.center_hz) > 1e-6 * std::max(1.0, std::fabs(ctr)))
+                    add("center " + numToStr(ctr) + " Hz is now " + numToStr(p.center_hz) + " Hz");
+                if (!diff.empty())
+                    cfgErr(errors, "Carrier " + std::to_string(index + 1) + "'s plan derives "
+                           "different numerology than when the file was saved (" + diff +
+                           "); captures made with the old numerology do not decode with the new");
+            }
+        }
+        // A band that holds 0 Hz is centered on the tuned frequency whatever
+        // center_hz says; the stored value is not used.
+        if (spec.route == CarrierRoute::IQPair && spec.center_hz.has_value() &&
+            p.center_hz != *spec.center_hz && p.ofdm_rate_hz > 0.0)
+            cfgErr(errors, "Carrier " + std::to_string(index + 1) + "'s plan stores center_hz " +
+                   numToStr(*spec.center_hz) + " Hz, but its I/Q band is centered at " +
+                   numToStr(p.center_hz) + " Hz; the stored value is not used");
         applyPlanNumerology(o, p.ofdm);
         center = p.center_hz;
         plan = spec;
@@ -2644,12 +2816,17 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             }
         }
 
-        if (st.carrier2.enabled) {
-            const std::string why = carriersProblem(st);
+        {
+            // The engine's start rule, with each carrier's fixed mode stated:
+            // a file holds no adaptive or VCM settings. Any carrier the
+            // engine would refuse is refused here with the same sentence.
+            std::vector<std::string> cap_notes;
+            const std::string why = carriersProblem(st, nullptr, &cap_notes);
             if (!why.empty()) {
                 refusal = "Not loaded: " + why;
                 return false;
             }
+            for (const std::string& t : cap_notes) cfgErr(errs, t);
         }
         {
             const std::string why = routingProblem(st);

@@ -11,17 +11,17 @@
  *     multiply. At exactly 0 dB the gain is 1 and the samples are copied.
  *   - A pass-through channel is filled by copying out of its FIFO; carriers
  *     are then added with float addition in call order.
- *   - I/Q receive per pair: capture gain, complex DC blocker (DCBlocker with
- *     setCutoff), then IQBalance. A cutoff of 0 Hz or less leaves the DC
- *     blocker out.
+ *   - I/Q receive per pair: capture gain, seeded second-order DC tracker in
+ *     double precision, then IQBalance. A cutoff of 0 Hz or less leaves the
+ *     tracker out.
  */
 #include "routing.hpp"
 
-#include "dc_blocker.hpp"
 #include "iq_balance.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -281,6 +281,19 @@ std::string validateRouting(const RoutingConfig& cfg) {
                        static_cast<unsigned>(routing::kMaxPassThroughDelay));
         }
     }
+    if (!cfg.iq_dc_cutoff_by_carrier.empty() &&
+        cfg.iq_dc_cutoff_by_carrier.size() != cfg.carriers.size()) {
+        return fmt("The I/Q DC tracker cutoffs name %zu carriers; the routing has %zu "
+                   "(give one entry per carrier or none).",
+                   cfg.iq_dc_cutoff_by_carrier.size(), cfg.carriers.size());
+    }
+    for (size_t i = 0; i < cfg.iq_dc_cutoff_by_carrier.size(); ++i) {
+        const double e = cfg.iq_dc_cutoff_by_carrier[i];
+        if (!std::isfinite(e) || e < 0.0) {
+            return fmt("Carrier %zu's I/Q DC tracker cutoff must be 0 or a positive number "
+                       "of Hz (asked for %g).", i, e);
+        }
+    }
     return std::string();
 }
 
@@ -327,10 +340,23 @@ struct Fifo {
     }
 };
 
+// Seeded second-order DC tracker, double precision: two cascaded one-pole
+// lowpass sections estimate the DC and the output is the input minus the
+// second section's state. Both states start at the mean of the first block.
+// The tracker is linear and acts alike on I and Q, so it commutes with the
+// balance correction (a real 2 x 2 matrix) that follows it.
+struct DcTracker {
+    std::complex<double> s1{0.0, 0.0};
+    std::complex<double> s2{0.0, 0.0};
+    double a = 0.0;
+    bool seeded = false;
+    double cutoff_hz = 0.0;
+};
+
 struct IqPairRx {
     uint16_t i = 0;
     uint16_t q = 1;
-    DCBlocker dc;
+    DcTracker dc;
     IQBalance balance;
     bool dc_on = false;
     bool balance_on = false;
@@ -395,16 +421,30 @@ struct Router::Impl {
                 IqPairRx& pr = pairs.back();
                 pr.i = cr.rx.ch;
                 pr.q = cr.rx.ch_q;
-                if (cfg.iq_dc_cutoff_hz > 0.0) {
-                    pr.dc.setCutoff(static_cast<float>(cfg.iq_dc_cutoff_hz),
-                                    static_cast<float>(cfg.device_rate_hz));
-                    pr.dc_on = true;
-                }
                 pr.balance_on = cfg.iq_balance;
                 found = static_cast<int>(pairs.size()) - 1;
             }
             pairs[static_cast<size_t>(found)].users.push_back(c);
             rx_pair[c] = found;
+        }
+
+        // The tracker's cutoff per pair: the smallest positive entry of its
+        // carriers, else the pair default; 0 leaves the tracker off.
+        for (IqPairRx& pr : pairs) {
+            double fc = 0.0;
+            for (size_t c : pr.users) {
+                if (c < cfg.iq_dc_cutoff_by_carrier.size()) {
+                    const double e = cfg.iq_dc_cutoff_by_carrier[c];
+                    if (e > 0.0 && (fc <= 0.0 || e < fc)) fc = e;
+                }
+            }
+            if (!(fc > 0.0)) fc = cfg.iq_dc_cutoff_hz;
+            if (fc > 0.0) {
+                pr.dc.cutoff_hz = fc;
+                pr.dc.a = 1.0 - std::exp(-2.0 * 3.14159265358979323846 * fc /
+                                         static_cast<double>(cfg.device_rate_hz));
+                pr.dc_on = true;
+            }
         }
 
         fifo.resize(cfg.pass_through.size());
@@ -492,17 +532,36 @@ void Router::capture(const float* interleaved, size_t frames) {
         }
     }
 
-    // I/Q pairs: gain, DC blocker, balance.
+    // I/Q pairs: gain, DC tracker, balance.
     for (size_t p = 0; p < s.pairs.size(); ++p) {
         IqPairRx& pr = s.pairs[p];
         s.applyFreeze(p);
         pr.out.resize(frames);
         const std::vector<float>& ci = s.cap[pr.i];
         const std::vector<float>& cq = s.cap[pr.q];
-        for (size_t k = 0; k < frames; ++k) {
+        auto sample = [&](size_t k) {
             ComplexSample z(ci[k], cq[k]);
             if (s.gain != 1.f) z = ComplexSample(z.real() * s.gain, z.imag() * s.gain);
-            if (pr.dc_on) z = pr.dc.processComplex(z);
+            return z;
+        };
+        if (pr.dc_on && !pr.dc.seeded && frames > 0) {
+            std::complex<double> m(0.0, 0.0);
+            for (size_t k = 0; k < frames; ++k) {
+                const ComplexSample z = sample(k);
+                m += std::complex<double>(z.real(), z.imag());
+            }
+            pr.dc.s1 = pr.dc.s2 = m / static_cast<double>(frames);
+            pr.dc.seeded = true;
+        }
+        for (size_t k = 0; k < frames; ++k) {
+            ComplexSample z = sample(k);
+            if (pr.dc_on) {
+                const std::complex<double> x(z.real(), z.imag());
+                pr.dc.s1 += pr.dc.a * (x - pr.dc.s1);
+                pr.dc.s2 += pr.dc.a * (pr.dc.s1 - pr.dc.s2);
+                const std::complex<double> y = x - pr.dc.s2;
+                z = ComplexSample(static_cast<float>(y.real()), static_cast<float>(y.imag()));
+            }
             if (pr.balance_on) z = pr.balance.process(z);
             pr.out[k] = z;
         }
@@ -681,6 +740,15 @@ void Router::resetStats() {
 
 const RoutingConfig& Router::config() const { return impl_->cfg; }
 
+double Router::iqDcCutoffHz(size_t carrier) const {
+    const Impl& s = *impl_;
+    if (carrier >= s.cfg.carriers.size()) return 0.0;
+    const int p = s.rx_pair[carrier];
+    if (p < 0) return 0.0;
+    const IqPairRx& pr = s.pairs[static_cast<size_t>(p)];
+    return pr.dc_on ? pr.dc.cutoff_hz : 0.0;
+}
+
 // ---------------------------------------------------------------------------
 // softwareLoopback
 // ---------------------------------------------------------------------------
@@ -715,6 +783,12 @@ void softwareLoopback(const float* playback_interleaved, uint16_t playback_chann
     }
 }
 
+double iqDcTrackerCutoffHz(double nearest_used_hz) {
+    if (!(nearest_used_hz > 0.0)) return 0.0;
+    return kIqDcCutoffPerNearestHz * nearest_used_hz;
+}
+
+// Obsolete (the one-pole blocker's rule); removed with its remaining callers.
 double iqDcBlockerMaxCutoffHz(double nearest_used_hz) {
     if (!(nearest_used_hz > 0.0)) return 0.0;
     return nearest_used_hz * std::pow(10.0, kIqDcTailMaxDb / 20.0);
