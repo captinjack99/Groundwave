@@ -165,13 +165,16 @@ void listDevices() {
         if (capture) { sel.capture_device = static_cast<int>(d.id); sel.capture_name = d.name; sel.capture_raw_id = d.raw_id; }
         else         { sel.playback_device = static_cast<int>(d.id); sel.playback_name = d.name; sel.playback_raw_id = d.raw_id; }
         DeviceCaps caps;
-        dev.queryCaps(sel, caps);
+        dev.queryCaps(sel, caps, capture ? CapsAsk::CaptureOnly : CapsAsk::PlaybackOnly);
         const DeviceDirectionCaps& dc = capture ? caps.capture : caps.playback;
         if (!dc.queried) {
             std::printf("        not asked: %s\n", dc.error.empty() ? "the device was not found" : dc.error.c_str());
             return;
         }
-        if (dc.exclusive_capable) {
+        if (dc.exclusive_capable && dc.exclusive_refused) {
+            std::printf("        exclusive mode: %s\n", dc.error.c_str());
+            std::printf("        mix format (shared): %u Hz, %u channels\n", dc.mix_rate, dc.mix_channels);
+        } else if (dc.exclusive_capable) {
             std::printf("        exclusive, 1 channel: %s\n", ratesText(exclusiveRatesFor(dc, 1)).c_str());
             std::printf("        exclusive, 2 channels: %s\n", ratesText(exclusiveRatesFor(dc, 2)).c_str());
             std::printf("        mix format (shared): %u Hz, %u channels\n", dc.mix_rate, dc.mix_channels);

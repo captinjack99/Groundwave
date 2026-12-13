@@ -944,8 +944,15 @@ enum class DcScn { None, Constant, Step, Drift02, Drift002 };
 // total power; the step is -6 dB of the DC amplitude (half of it, added at the middle of
 // the run); a drift swings the DC by 30 % at 0.2 Hz or 0.02 Hz. `fc_hz` is the tracker's
 // cutoff, 0 for none.
+//
+// `off_sc` is the carrier offset in subcarriers. `null_index` is the carrier index that
+// sits at the pair's 0 Hz: 0 for the carrier centered on the pair (the layout above);
+// another value moves both runs and the null with it (runs null_index-38..null_index-1
+// and null_index+1..null_index+38), and the signal is rotated by -null_index spacings
+// on the way in and back on the way out, as a carrier mixed down from a center
+// frequency would be.
 DcLink dcLink(double fc_hz, Modulation m, FECRate r, double esn0_db, DcScn scn,
-              uint32_t rate, size_t nframes, uint32_t seeds) {
+              uint32_t rate, size_t nframes, uint32_t seeds, double off_sc = 0.3, int null_index = 0) {
     DcLink res;
     const int qm = linkMode(m, r);
     const int q = linkMode(Modulation::QPSK, FECRate::Rate_1_2);
@@ -953,8 +960,8 @@ DcLink dcLink(double fc_hz, Modulation m, FECRate r, double esn0_db, DcScn scn,
     for (uint32_t sd = 1; sd <= seeds; ++sd) {
         OFDMParams o;
         o.fft_size = 256; o.sample_rate = rate; o.cp_samples = 32;
-        CarrierRun a; a.first_freq = -38; a.count = 38;
-        CarrierRun b; b.first_freq = 1; b.count = 38;
+        CarrierRun a; a.first_freq = null_index - 38; a.count = 38;
+        CarrierRun b; b.first_freq = null_index + 1; b.count = 38;
         o.explicit_runs = {a, b};
         CarrierLinkConfig cfg = makeCarrierLinkConfig(o, static_cast<uint8_t>(q), 0.100, 1.0);
         cfg.tx_mode = static_cast<uint8_t>(qm);
@@ -986,7 +993,8 @@ DcLink dcLink(double fc_hz, Modulation m, FECRate r, double esn0_db, DcScn scn,
         const std::complex<double> step = std::polar(0.5 * dc_amp, 2.1);
         std::mt19937 nr(0x5EED8000u + sd);
         std::normal_distribution<double> nd(0.0, std::sqrt(sigma2 / 2.0));
-        const double w = 2.0 * M_PI * 0.3 / 256.0;
+        const double w = 2.0 * M_PI * (off_sc - static_cast<double>(null_index)) / 256.0;
+        const double w_back = 2.0 * M_PI * static_cast<double>(null_index) / 256.0;
         std::vector<std::complex<double>> z(x.size());
         double peak = 0.0;
         for (size_t i = 0; i < x.size(); ++i) {
@@ -1019,7 +1027,11 @@ DcLink dcLink(double fc_hz, Modulation m, FECRate r, double esn0_db, DcScn scn,
             }
             router.capture(in.data(), F);
             const ComplexSample* y = router.rxIQ(0);
-            for (size_t k = 0; k < F; ++k) out[k] = ComplexSample(y[k].real() / sc, y[k].imag() / sc);
+            for (size_t k = 0; k < F; ++k) {
+                std::complex<double> v(y[k].real() / sc, y[k].imag() / sc);
+                if (null_index != 0) v *= std::polar(1.0, w_back * static_cast<double>(i + k));
+                out[k] = ComplexSample(static_cast<float>(v.real()), static_cast<float>(v.imag()));
+            }
             rx.process(out.data(), F);
         }
         res.cw += rx.stats().codewords;
@@ -1033,6 +1045,151 @@ DcLink dcLink(double fc_hz, Modulation m, FECRate r, double esn0_db, DcScn scn,
 // alone (the signal passes through unchanged and only adds the seed's start-up error, which
 // the last case measures with a band-limited signal). The DC has the signal's power
 // (amplitude 1 against a signal of unit power).
+// Random OFDM-like data through a frequency-dependent I/Q imbalance, for the
+// balance depth measurement: tones k x 93.75 Hz, k = 12..40, both sides (the
+// mirrored pair, or a carrier straddling 0 Hz), a fresh random QPSK point per
+// tone every 512 samples. Tone i's quadrature rail has gain 1 + e0 + e1 f/4k
+// and phase p0 + p1 f/4k. Returns the 2 x 2 matrix correction of the router's
+// balance (probed with the correction frozen) and from it the image
+// rejection, power weighted over the tones, in dB.
+struct BalanceDepthRun {
+    double e0, p0, e1, p1;
+    std::vector<double> f;
+    std::vector<std::vector<std::complex<double>>> basis;   // 512 samples per tone
+    explicit BalanceDepthRun(double e0_, double p0_, double e1_, double p1_, int kmin = 12, int kmax = 40)
+        : e0(e0_), p0(p0_), e1(e1_), p1(p1_) {
+        for (int k = kmin; k <= kmax; ++k)
+            for (int sgn = -1; sgn <= 1; sgn += 2) f.push_back(sgn * k * 93.75);
+        for (double fi : f) {
+            std::vector<std::complex<double>> b(512);
+            for (size_t n = 0; n < 512; ++n) b[n] = std::polar(1.0, 2.0 * M_PI * fi * static_cast<double>(n) / 48000.0);
+            basis.push_back(std::move(b));
+        }
+    }
+    double ee(double fi) const { return e0 + e1 * fi / 4000.0; }
+    double pp(double fi) const { return p0 + p1 * fi / 4000.0; }
+    // Image rejection (dB) of correction C = [[a,0],[b,g]] applied after the imbalance.
+    double irrDb(double a, double b, double g) const {
+        double s1 = 0.0, s2 = 0.0;
+        for (double fi : f) {
+            const double e = ee(fi), p = pp(fi);
+            const double t11 = a, t12 = 0.0;
+            const double t21 = b + g * (1.0 + e) * std::sin(p), t22 = g * (1.0 + e) * std::cos(p);
+            const std::complex<double> u(t11, t21), v(t12, t22);
+            const std::complex<double> vj = v * std::complex<double>(0.0, -0.5);   // v / (2j)
+            const std::complex<double> k1 = u * 0.5 + vj;
+            const std::complex<double> k2 = u * 0.5 - vj;
+            s1 += std::norm(k1); s2 += std::norm(k2);
+        }
+        return 10.0 * std::log10(s1 / std::max(s2, 1e-300));
+    }
+    // Runs `secs` seconds through a Router (balance on, DC tracker off); returns image rejection at each whole second in `at`.
+    std::vector<double> run(unsigned seed, const std::vector<size_t>& at) {
+        IqRun r(iqCfg(true, 0.0));
+        std::mt19937 gen(seed);
+        std::uniform_int_distribution<int> u4(0, 3);
+        std::vector<std::complex<double>> sym(f.size());
+        const double amp = 0.3 / std::sqrt(static_cast<double>(f.size()) / 2.0) * 0.7;
+        std::vector<double> out;
+        size_t done = 0;
+        for (size_t t : at) {
+            const size_t count = (t - done) * 48000;
+            r.feed(count, [&](size_t n) {
+                if (n % 512 == 0)
+                    for (auto& c : sym) c = std::polar(1.0, M_PI / 4.0 + u4(gen) * M_PI / 2.0);
+                std::complex<double> zi(0, 0);
+                double q = 0.0;
+                const size_t m = n % 512;
+                for (size_t i = 0; i < f.size(); ++i) {
+                    const std::complex<double> v = amp * sym[i] * basis[i][m];
+                    zi += v;
+                    q += (1.0 + ee(f[i])) * (v * std::polar(1.0, pp(f[i]))).imag();
+                }
+                return std::make_pair(static_cast<float>(zi.real()), static_cast<float>(q));
+            });
+            done = t;
+            // Probe the correction without disturbing it: freeze, two unit samples, release.
+            r.r.freezeIqBalance(0, true);
+            auto o1 = r.feed(1, [](size_t) { return std::make_pair(1.f, 0.f); });
+            auto o2 = r.feed(1, [](size_t) { return std::make_pair(0.f, 1.f); });
+            r.r.freezeIqBalance(0, false);
+            out.push_back(irrDb(o1[0].real(), o1[0].imag(), o2[0].imag()));
+        }
+        return out;
+    }
+};
+
+void test_iq_balance_depth(bool table, bool long_run = false) {
+    std::printf("[iq_balance_depth]\n");
+    const double deg = M_PI / 180.0;
+    struct Case { const char* name; double e0, p0, e1, p1; };
+    const std::vector<Case> cases = (table && !long_run)
+        ? std::vector<Case>{{"0.5 dB, 3 deg flat", 0.0593, 3 * deg, 0, 0},
+                            {"5 %, 3 deg flat", 0.05, 3 * deg, 0, 0},
+                            {"1 dB, 10 deg flat", 0.122, 10 * deg, 0, 0},
+                            {"0.5 dB, 3 deg + 0.5 %, 0.5 deg per 4 kHz", 0.0593, 3 * deg, 0.005, 0.5 * deg},
+                            {"0.5 dB, 3 deg + 1 %, 1 deg per 4 kHz", 0.0593, 3 * deg, 0.01, 1 * deg},
+                            {"0.5 dB, 3 deg + 2 %, 2 deg per 4 kHz", 0.0593, 3 * deg, 0.02, 2 * deg}}
+        : std::vector<Case>{{"0.5 dB, 3 deg flat", 0.0593, 3 * deg, 0, 0}};
+    const std::vector<size_t> at = long_run ? std::vector<size_t>{10, 30, 60, 120, 240}
+                                            : table ? std::vector<size_t>{2, 5, 10, 20, 30, 60} : std::vector<size_t>{10, 60};
+    const unsigned nseeds = table ? 3 : 2;
+    for (const Case& c : cases) {
+        BalanceDepthRun bd(c.e0, c.p0, c.e1, c.p1);
+        std::vector<std::vector<double>> res;
+        for (unsigned sd = 1; sd <= nseeds; ++sd) res.push_back(bd.run(sd, at));
+        std::printf("    %s: image rejection (dB), seeds worst..best\n", c.name);
+        for (size_t k = 0; k < at.size(); ++k) {
+            double lo = 1e9, hi = -1e9;
+            for (auto& r : res) { lo = std::min(lo, r[k]); hi = std::max(hi, r[k]); }
+            std::printf("      after %2zu s: %.1f .. %.1f\n", at[k], lo, hi);
+            if (!table) {
+                // Measured through the router on this data (2 seeds, mirrored pair, a flat
+                // imbalance of any size: the open-loop estimate is the same whatever the
+                // imbalance): 50.2 dB worst at 10 s, 55.3 dB worst at 60 s. The estimator this
+                // replaced (closed loop, rate 1e-4) stayed near 45 dB on the same kind of data,
+                // so a mirrored 1024-QAM 8/9 pair (48.1 dB) never had its image under the limit.
+                // The gates sit 5 dB under the measurement at 10 s and 3 dB at 60 s.
+                const bool late = at[k] >= 60;
+                CHECK(lo >= (late ? 52.0 : 45.0),
+                      late ? "mirrored carriers: image rejection >= 52 dB after 60 s of random data (0.5 dB, 3 degrees)"
+                           : "mirrored carriers: image rejection >= 45 dB after 10 s of random data (0.5 dB, 3 degrees)");
+            }
+        }
+    }
+}
+
+// One carrier straddling 0 Hz (tones 1..32 x 93.75 Hz on both sides, a 1024-QAM
+// grade carrier) through the router with the balance on. With no imbalance the
+// estimate's own scatter must not put an image on it: a 2 percent matrix error
+// from the first fraction of a second of signal was -34 dB and failed
+// 1024-QAM 8/9. With a real imbalance the estimator must still improve it.
+void test_iq_balance_straddle() {
+    std::printf("[iq_balance_straddle]\n");
+    const double deg = M_PI / 180.0;
+    const std::vector<size_t> at = {1, 2, 5, 60};
+    double worst_clean_early = 1e9, worst_clean_late = 1e9;
+    for (unsigned sd = 1; sd <= 3; ++sd) {
+        BalanceDepthRun bd(0.0, 0.0, 0.0, 0.0, 1, 32);
+        const std::vector<double> r = bd.run(sd, at);
+        for (size_t k = 0; k < at.size(); ++k) std::printf("    no imbalance, seed %u, after %zu s: image rejection %.1f dB\n", sd, at[k], r[k]);
+        worst_clean_early = std::min({worst_clean_early, r[0], r[1], r[2]});
+        worst_clean_late = std::min(worst_clean_late, r[3]);
+    }
+    CHECK(worst_clean_early >= 55.0, "straddling carrier, no imbalance: image rejection >= 55 dB from the first second on");
+    CHECK(worst_clean_late >= 55.0, "straddling carrier, no imbalance: image rejection >= 55 dB after 60 s");
+    double worst_bad = 1e9;
+    for (unsigned sd = 1; sd <= 3; ++sd) {
+        BalanceDepthRun bd(0.0593, 3 * deg, 0.0, 0.0, 1, 32);
+        const double before = bd.irrDb(1.0, 0.0, 1.0);
+        const std::vector<double> r = bd.run(sd, {10, 60});
+        for (size_t k = 0; k < 2; ++k) std::printf("    0.5 dB, 3 deg, seed %u: %.1f dB uncorrected, %.1f dB after %s\n", sd, before, r[k], k ? "60 s" : "10 s");
+        worst_bad = std::min(worst_bad, std::min(r[0], r[1]));
+        CHECK(r[0] > before + 10.0, "straddling carrier, 0.5 dB and 3 degrees: improved by at least 10 dB after 10 s");
+    }
+    CHECK(worst_bad >= 45.0, "straddling carrier, 0.5 dB and 3 degrees: image rejection >= 45 dB from 10 s on");
+}
+
 void test_iq_dc_residual() {
     std::printf("[iq_dc_residual]\n");
     const double fs = 48000.0;
@@ -1111,11 +1268,6 @@ void test_iq_dc_carrier() {
     CHECK(std::fabs(iqDcTrackerCutoffHz(31.25) - 3.90625) < 1e-12, "the tracker cutoff for a nearest subcarrier at 31.25 Hz is 3.90625 Hz");
     CHECK(std::fabs(iqDcTrackerCutoffHz(62.5) - 7.8125) < 1e-12, "the tracker cutoff for a nearest subcarrier at 62.5 Hz is 7.8125 Hz");
     CHECK(iqDcTrackerCutoffHz(0.0) == 0.0 && iqDcTrackerCutoffHz(-5.0) == 0.0, "no used subcarrier distance: no cutoff");
-    // The one-pole rule's helpers stay declared until their callers outside this file go; their
-    // behavior is unchanged.
-    CHECK(std::fabs(iqDcBlockerMaxCutoffHz(31.25) - 3.125) < 1e-9 && iqDcBlockerMaxCutoffHz(0.0) == 0.0, "obsolete one-pole limit unchanged");
-    CHECK(iqDcBlockerProblem(0.0, 31.25).empty() && iqDcBlockerProblem(3.0, 31.25).empty() &&
-          !iqDcBlockerProblem(5.0, 31.25).empty(), "obsolete one-pole refusal unchanged");
 
     // Old gate (one-pole blocker, 3 seeds of 20 frames, 1024-QAM 8/9 at 45 dB, no DC but the
     // blocker's own tail): cutoff at most 0.1 x the nearest subcarrier's distance (3.125 Hz at
@@ -1124,7 +1276,8 @@ void test_iq_dc_carrier() {
     // absorbs; what limits the cutoff from below is following a DC that moves.
     // New gate: the second-order seeded tracker at fc = d/8, each cell against the same link with
     // no DC and no tracker. Measured (6 seeds x 50 frames, 1200 codewords per cell): 0 lost in
-    // every cell but the -6 dB step at 62.5 Hz with 1024-QAM (13 of 1200).
+    // every cell but the -6 dB step at 62.5 Hz with 1024-QAM (13 of 1200); with the pilot signs
+    // the step cells of 4096-QAM carry a cost too (see the gate below).
     struct Mode { const char* name; Modulation m; FECRate r; double esn0; };
     const Mode modes[] = {{"1024-QAM 8/9 at 45 dB", Modulation::QAM1024, FECRate::Rate_8_9, 45.0},
                           {"4096-QAM 9/10 at 52 dB", Modulation::QAM4096, FECRate::Rate_9_10, 52.0}};
@@ -1133,29 +1286,52 @@ void test_iq_dc_carrier() {
                         {"30 % drift at 0.2 Hz", DcScn::Drift02}, {"30 % drift at 0.02 Hz", DcScn::Drift002}};
     const uint32_t seeds = 6;
     const size_t frames = 20;
+    for (double off_sc : {0.3, 0.5})
     for (uint32_t rate : {8000u, 16000u}) {
         const double spacing = static_cast<double>(rate) / 256.0;
         const double fc = iqDcTrackerCutoffHz(spacing);   // the nearest used subcarrier is one spacing away
         for (const Mode& md : modes) {
-            const DcLink ref = dcLink(0.0, md.m, md.r, md.esn0, DcScn::None, rate, frames, seeds);
-            std::printf("    spacing %.2f Hz, %s, fc = %.5f Hz: reference (no DC, no tracker) lost %zu of %zu\n",
-                        spacing, md.name, fc, ref.lost(), ref.cw);
+            const DcLink ref = dcLink(0.0, md.m, md.r, md.esn0, DcScn::None, rate, frames, seeds, off_sc);
+            std::printf("    offset %.1f subcarrier, spacing %.2f Hz, %s, fc = %.5f Hz: reference (no DC, no tracker) lost %zu of %zu\n",
+                        off_sc, spacing, md.name, fc, ref.lost(), ref.cw);
             CHECK(ref.cw >= 400 && ref.lost() == 0, "the link with no DC and no tracker loses no codeword");
             for (const Scn& sc : scns) {
-                const DcLink l = dcLink(fc, md.m, md.r, md.esn0, sc.s, rate, frames, seeds);
+                const DcLink l = dcLink(fc, md.m, md.r, md.esn0, sc.s, rate, frames, seeds, off_sc);
                 std::printf("      %-22s lost %3zu of %zu (%.1f %%)\n", sc.name, l.lost(), l.cw,
                             100.0 * static_cast<double>(l.lost()) / static_cast<double>(std::max<size_t>(l.cw, 1)));
                 char msg[240];
-                // The one cell with a cost of its own: the step at 62.5 Hz with 1024-QAM, 13 of 1200
+                // The cells with a cost of their own. The step at 62.5 Hz with 1024-QAM: 13 of 1200
                 // in the 6 x 50 measurement (the same at d/16 and d/4), about three frames around
                 // the step. At this size (6 x 20 frames, 480 codewords) the step is a larger
-                // share of the run: 12 of 480, 2.5 %. Gated at 4 % of the codewords.
-                const bool step_cost = rate == 16000u && md.m == Modulation::QAM1024 && sc.s == DcScn::Step;
-                if (step_cost) {
-                    std::snprintf(msg, sizeof msg, "%s at %.2f Hz, %s, fc = d/8: at most 4 %% of the codewords lost (the step's own cost)", md.name, spacing, sc.name);
-                    CHECK(l.cw >= 400 && l.lost() * 25 <= l.cw, msg);
+                // share of the run: 12 of 480 at offset 0.3 and 17 at 0.5 (shipped sign seed;
+                // 15 and 18 at most over 14 sign seeds), so the gate stays at 4 % (19 of 480).
+                // The 1024-QAM step at 31.25 Hz stays exact (0).
+                // The 4096-QAM step: the pilots within one subcarrier of the carrier's index 0
+                // keep their sign, so the cells that the changing signs made lose up to 102 of
+                // 480 under other sign seeds (constant DC, both drifts, the step at 62.5 Hz)
+                // now lose none at offset 0.3 under 14 seeds, and none at 0.5 except the step
+                // at 31.25 Hz (up to 6 of 480, shipped 3) and the 0.2 Hz drift at 31.25 Hz. Step
+                // gate, 4096-QAM: old at most 6 % (28 of 480; before the steady pilots the
+                // shipped seed lost 0 at 31.25 Hz and 7 at 62.5 Hz at offset 0.3, other seeds up
+                // to 36), new at most 2 % (9 of 480) at 31.25 Hz and none lost at 62.5 Hz
+                // (14 sign seeds, both offsets: 6 and 0 at most).
+                // The 0.2 Hz drift at 31.25 Hz with 4096-QAM at offset 0.5 loses 11 of 480 (shipped
+                // seed; 5 to 14 over 14 seeds, 8 with no pilot signs at all): the carrier offset
+                // brings the nearest subcarrier half a spacing closer than the nominal distance
+                // the cutoff d/8 is computed from, and the tracker then follows less of the
+                // drift. A lower cutoff (0.75 and 0.5 of d/8, which is the cutoff for the worst
+                // distance, measured over 4 sign seeds) makes it worse (22 and 139 of 480), so it
+                // is gated at 4 % (19 of 480) at offset 0.5 and stays exact at 0.3 (old gate: none
+                // lost; that cell was not measured at 0.5).
+                // A real loss is far above these: the cutoff checks below lose 90 % and 10 %.
+                const bool step_cost = sc.s == DcScn::Step && (rate == 16000u || md.m == Modulation::QAM4096);
+                const bool drift_edge = sc.s == DcScn::Drift02 && md.m == Modulation::QAM4096 && rate == 8000u && off_sc > 0.4;
+                if (step_cost || drift_edge) {
+                    const size_t pct = drift_edge ? 4 : md.m == Modulation::QAM4096 ? (rate == 8000u ? 2 : 0) : 4;
+                    std::snprintf(msg, sizeof msg, "%s at %.2f Hz, offset %.1f, %s, fc = d/8: at most %zu %% of the codewords lost (its own cost)", md.name, spacing, off_sc, sc.name, pct);
+                    CHECK(l.cw >= 400 && l.lost() * 100 <= l.cw * pct, msg);
                 } else {
-                    std::snprintf(msg, sizeof msg, "%s at %.2f Hz, %s, fc = d/8: no codeword lost against the no-DC reference", md.name, spacing, sc.name);
+                    std::snprintf(msg, sizeof msg, "%s at %.2f Hz, offset %.1f, %s, fc = d/8: no codeword lost against the no-DC reference", md.name, spacing, off_sc, sc.name);
                     CHECK(l.cw >= 400 && l.lost() <= ref.lost(), msg);
                 }
             }
@@ -1173,6 +1349,24 @@ void test_iq_dc_carrier() {
         const DcLink low = dcLink(d / 32.0, md.m, md.r, md.esn0, DcScn::Drift02, 8000, frames, seeds);
         std::printf("    4096-QAM, 0.2 Hz drift, fc = d/32: lost %zu of %zu\n", low.lost(), low.cw);
         CHECK(low.cw >= 400 && low.lost() * 10 >= low.cw, "fc = d/32 against a 0.2 Hz drift: at least 10 % of the codewords lost");
+    }
+    // The steady pilots can fail too. The rule uses only the carrier's own layout, so a carrier
+    // whose null sits at index -60 (runs -98..-61 and -59..-22, mixed so that index -60 is at the
+    // pair's 0 Hz) has the same geometry against the tracker, but its flanking pilots are not
+    // within one subcarrier of its index 0 and keep the changing sign. At offset 0.5 with the
+    // 0.2 Hz drift (4096-QAM, 31.25 Hz, fc = d/8) the shipped sign seed loses 201 of 480, and
+    // the other 12 signed seeds measured lose 141 to 474; the centered layout loses 11. A plan
+    // that places a band near 0 Hz this way needs the steady list from the plan.
+    {
+        const Mode& md = modes[1];
+        const double d = 8000.0 / 256.0;
+        const DcLink shifted = dcLink(iqDcTrackerCutoffHz(d), md.m, md.r, md.esn0, DcScn::Drift02, 8000, frames, seeds, 0.5, -60);
+        std::printf("    4096-QAM, 0.2 Hz drift, offset 0.5, null at index -60 (pilots not steady): lost %zu of %zu\n",
+                    shifted.lost(), shifted.cw);
+        CHECK(shifted.cw >= 400 && shifted.lost() * 5 >= shifted.cw, "pilots beside the pair's 0 Hz that are not steady: at least 20 % of the codewords lost at offset 0.5");
+        const DcLink sref = dcLink(0.0, md.m, md.r, md.esn0, DcScn::None, 8000, frames, seeds, 0.5, -60);
+        std::printf("    the same layout with no DC and no tracker: lost %zu of %zu\n", sref.lost(), sref.cw);
+        CHECK(sref.cw >= 400 && sref.lost() == 0, "the shifted layout with no DC and no tracker loses no codeword");
     }
 }
 
@@ -1385,7 +1579,11 @@ void test_hw_frames() {
 
 } // anonymous
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "balance") == 0) {
+        test_iq_balance_depth(true, argc > 2);
+        return 0;
+    }
     test_route_text();
     test_validate();
     test_deinterleave();
@@ -1395,6 +1593,8 @@ int main() {
     test_summing();
     test_full_scale();
     test_iq_receive();
+    test_iq_balance_depth(false);
+    test_iq_balance_straddle();
     test_iq_dc_residual();
     test_iq_dc_carrier();
     test_loopback();

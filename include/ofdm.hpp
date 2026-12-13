@@ -189,7 +189,93 @@ std::vector<ShortCombTone> shortCombTones(const OFDMParams& p);
 // Preamble — frequency-domain BPSK known symbols
 // =========================================================================
 
-/** Generate frequency-domain preamble reference (known BPSK on all active bins).
+/** Seed of the long-body cover (see preambleCover). */
+constexpr uint32_t kPreambleCoverSeed = 0x4C424F44u;
+
+/** The fixed +-1 cover of the long preamble body on active carrier k (ascending
+ *  frequency, pilots included): bit 0 of the lowbias32 hash of k. The same
+ *  cover is on all K long bodies. A bare Zadoff-Chu body is a chirp, so a
+ *  carrier offset of m subcarriers moves its correlation peak by about m N / u
+ *  samples; the cover breaks the chirp (the ambiguity function is close to a
+ *  thumbtack) and keeps |X| = 1 on every carrier. */
+inline int preambleCover(uint32_t k) {
+    uint32_t x = k + 0x9E3779B9u;
+    x ^= kPreambleCoverSeed;
+    x ^= x >> 16; x *= 0x7FEB352Du;
+    x ^= x >> 15; x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return (x & 1u) ? -1 : 1;
+}
+
+/** Seed of the pilot polarity sequence (see pilotPolarity). */
+constexpr uint32_t kPilotPolaritySeed = 0x504C5459u;
+
+/** The sign that multiplies pilot k of the payload symbol with index s: bit 0
+ *  of a two-round lowbias32 hash of (s, k), +1 or -1. k is the pilot's
+ *  position in SubcarrierAllocation::pilot_indices (ascending bin), s counts the
+ *  OFDM symbols sent since the last frame start (OFDMModulator::beginFrame,
+ *  OFDMDemodulator::beginFrame) or preamble, from 0 on the first symbol after
+ *  it; the PLS symbols are symbols like any other and carry it too. The
+ *  transmitted pilot is pilot_values[k] * pilotPolarity(s, k). Without it the
+ *  pilots are the same comb in every symbol, which adds up coherently across
+ *  the bodies a preamble search correlates and makes payload look like a
+ *  preamble. One sign for all pilots of a symbol is not enough: the search
+ *  sums its bodies over a grid of phase steps between them, so any sign
+ *  pattern across symbols that is close to a tone of that grid (plus-plus-plus,
+ *  or alternating) still adds up, and with few bodies that is a large share of
+ *  the patterns. A sign per pilot and symbol makes the pilot term of the
+ *  correlation a random sum over the pilots in every body. The receiver divides
+ *  every pilot by its own reference, so the channel estimates, the phase and
+ *  timing readings and the pooled estimate see the channel itself whatever
+ *  the signs. The sequence of one pilot has no period inside the 2^32 indices
+ *  the counter holds (a frame restarts it at 0 and the longest frame today has
+ *  111 symbols); a stream that never restarts it wraps the 32-bit index after
+ *  2^32 symbols, which both ends do alike. */
+inline int pilotPolarity(uint32_t s, uint32_t k) {
+    auto mix = [](uint32_t x) {
+        x ^= x >> 16; x *= 0x7FEB352Du;
+        x ^= x >> 15; x *= 0x846CA68Bu;
+        x ^= x >> 16;
+        return x;
+    };
+    const uint32_t h = mix((s + 0x9E3779B9u) ^ kPilotPolaritySeed);
+    return (mix(h ^ (k * 0x85EBCA6Bu + 0xC2B2AE35u)) & 1u) ? -1 : 1;
+}
+
+/** Pilots with a signed subcarrier index of at most this magnitude carry +1 in
+ *  every symbol (see pilotPolarities): 1, that is within 1.5 subcarrier
+ *  spacings of the carrier's own center. */
+constexpr int kSteadyPilotMaxIndex = 1;
+
+/** The polarities of all pilots of symbol s of allocation `a`, in the order of
+ *  pilot_indices: pilotPolarity(s, k) for k = 0 .. pilotCount() - 1. The
+ *  transmitter writes and the receiver divides by exactly these. (Holding the
+ *  first and last pilot of every run at +1, which keeps the band-edge skirt of
+ *  a rectangular-prefix symbol as low as it was, leaves too few pilots
+ *  changing on a small plan: FFT 64 at 12 kHz then showed stage A on 3.5 % of
+ *  payload windows and one confirmation in 40000.)
+ *
+ *  The pilots within kSteadyPilotMaxIndex subcarriers of the carrier's own
+ *  index 0 are the exception: they carry +1 in every symbol. On an I/Q route
+ *  the router's DC tracker (a notch at 0 Hz with a memory of about two
+ *  symbols) removes part of the signal on the subcarriers nearest 0 Hz. With
+ *  a constant pilot that is a fixed gain the channel estimate absorbs; with a
+ *  sign that changes every symbol it is a new error every symbol, -21 to
+ *  -30 dB on those pilots against -48 to -56 dB on the others, which the
+ *  channel estimators and the phase tracker spread over the band. At a
+ *  carrier offset of 0.3 subcarrier some sign sequences then lost up to 102
+ *  of 480 codewords (4096-QAM 9/10, 52 dB, FFT 256), and at 0.5 every one
+ *  did, the shipped one with 130 of 480 and no DC present. The rule uses only
+ *  the carrier's own layout, so it holds on every route and both ends agree
+ *  without knowing where the receiver's 0 Hz is: it covers a carrier centered
+ *  on the pair's 0 Hz (the pilots at -1 and +1 beside the DC null) and a
+ *  one-sided band that starts at index 1 or ends at -1. A carrier whose
+ *  center is elsewhere but whose band lands near the pair's 0 Hz is not
+ *  covered. */
+void pilotPolarities(const SubcarrierAllocation& a, uint32_t s, std::vector<float>& out);
+
+/** Generate frequency-domain preamble reference: the Zadoff-Chu body times
+ *  preambleCover on all active bins, |X| = 1.
  *  Used directly by the demodulator for channel estimation. */
 ComplexBuf generatePreambleFreqDomain(const OFDMParams& p);
 
@@ -261,6 +347,14 @@ public:
 
     void reset();
 
+    /** Start a frame: the next symbol is symbol 0 of the pilot polarity
+     *  sequence (pilotPolarity). generatePreamble() and reset() do the same;
+     *  a receiver calls OFDMDemodulator::beginFrame() at the same place. */
+    void beginFrame() { sym_counter_ = 0; }
+    /** Index the next symbol will carry in the pilot polarity sequence. */
+    uint32_t symbolIndex() const { return sym_counter_; }
+    void setSymbolIndex(uint32_t s) { sym_counter_ = s; }
+
     /** Set an optional PAPR reducer (applied after data+pilot placement, before IFFT).
      *  Caller retains ownership — must outlive this modulator. */
     void setPAPRReducer(PAPRReducer* reducer) { papr_ = reducer; }
@@ -273,6 +367,7 @@ private:
     std::unique_ptr<SymbolMapper> mapper_;
     ComplexBuf freq_buf_;
     ComplexBuf time_buf_;
+    std::vector<float> pol_buf_;   // pilot polarities of the symbol being written
     uint32_t   sym_counter_;
     float      data_scale_ = 1.f;   // levelScales().data; 1 unless normalize_level
     PAPRReducer* papr_ = nullptr;  ///< Optional, not owned
@@ -322,6 +417,50 @@ enum class PilotInterpolation {
     Auto,     ///< chosen per preamble (OFDMDemodulator::chooseInterpolator)
     Linear,   ///< chord between the bracketing pilots
     Cubic,    ///< 4-point Lagrange on the pilots' offsets
+};
+
+/** Preamble SNR (dB, as snrEstimate() reads it) below which a frame is
+ *  equalized from the pooled estimate, unless the caller passes another value
+ *  to OFDMDemodulator::pooledFrameWanted(). A threshold of kPooledEstimateOffDb
+ *  or lower turns the pooled estimate off. */
+inline constexpr float kPooledEstimateDefaultThresholdDb = 8.0f;
+inline constexpr float kPooledEstimateOffDb = -1000.0f;
+
+/** Once the pooled estimate is on it stays on until the preamble SNR is this
+ *  far (dB) above the threshold. */
+inline constexpr float kPooledEstimateHysteresisDb = 1.0f;
+
+/** poolFrame() gives the frame back to the per-symbol estimate when the
+ *  pilots' residual power against the pooled model exceeds this multiple of
+ *  the preamble's noise power. A stationary frame at -4.37 dB (mode 48, 1200
+ *  frames a plan) exceeded it in 0.42 % of the FFT 64 frames and in none of
+ *  the other three plans' (1.3 refused 2.55 %, 1.43 %, 0.50 % of them). */
+inline constexpr float kPooledMisfitLimit = 1.5f;
+
+/** poolFrame() also gives the frame back when the delay it finds differs from
+ *  the delay of the preamble alone, or the delay of the frame's first half
+ *  differs from that of its second half, by more than this many samples
+ *  (or 4 standard deviations of the delays' own measurement noise, when that
+ *  is larger): the timing moved (a step the window has not followed yet, or
+ *  one inside the frame) and one estimate no longer describes the frame,
+ *  while the pilots' residual can stay under the misfit limit. At -4.37 dB the
+ *  preamble difference stays under 0.7 and the half gap under 0.8 of these
+ *  limits on a stationary channel, and a 2 or 4 sample step at the start of a
+ *  frame exceeds the preamble limit 2.5 to 16 times (every frame refused, on
+ *  FFT 64, FFT 128, and the SSB plan). */
+inline constexpr float kPooledDelayStepLimit = 0.25f;
+inline constexpr float kPooledHalfGapLimit   = 0.12f;
+
+/** What OFDMDemodulator::poolFrame() reports. */
+struct PooledFrameInfo {
+    float delay_samples = 0.f;   ///< delay ramp divided out of the frame (samples)
+    float delay_step    = 0.f;   ///< that delay minus the preamble's own delay (samples)
+    float half_gap      = 0.f;   ///< delay of the second half minus the first (samples, absolute)
+    float misfit        = 0.f;   ///< pilot residual power / preamble noise power
+    float step_limit    = 0.f;   ///< limit applied to delay_step (samples)
+    float gap_limit     = 0.f;   ///< limit applied to half_gap (samples)
+    unsigned refused    = 0;     ///< refusal causes: 1 misfit, 2 delay step, 4 half gap (0 = accepted)
+    size_t symbols      = 0;     ///< symbols pooled
 };
 
 /** What OFDMDemodulator::processPreamble() is given a preamble for. */
@@ -563,6 +702,55 @@ public:
      *  instead of waiting it out. */
     void notifyWindowShift(int samples);
 
+    /** The caller has moved the window by an amount the demodulator was not
+     *  told (a realignment onto a periodic preamble): the next refresh
+     *  searches the acquisition range for the window delay, not the span
+     *  around where tracking had the window. */
+    void widenNextRefresh() { refresh_wide_ = true; }
+
+    // ---- Pooled per-frame channel estimate (low SNR) -----------------------
+
+    /** Whether the next frame should be equalized with poolFrame(): true while
+     *  the measured SNR of the last preamble is below `threshold_db` (once on,
+     *  it stays on until the SNR is kPooledEstimateHysteresisDb above it) and
+     *  a preamble has been taken, and poolFrame() has not refused a frame as
+     *  moving since that preamble. A threshold of kPooledEstimateOffDb or lower
+     *  never pools. Call once per frame. */
+    bool pooledFrameWanted(float threshold_db = kPooledEstimateDefaultThresholdDb);
+
+    /** Keep the spectrum of the next `symbols` demodulate() calls (and what
+     *  poolFrame() needs besides) so the frame can be equalized again from one
+     *  estimate. Demodulation itself is unchanged. */
+    void beginFrameCapture(size_t symbols);
+
+    /** Drop the captured symbols and stop capturing. */
+    void endFrameCapture();
+
+    /** Equalize the captured frame from one channel estimate. The estimate
+     *  pools the last preamble's K bodies and every pilot of the frame, each
+     *  symbol turned back by its own common phase (the loops' reading, then
+     *  re-measured against the pooled estimate twice and smoothed over +-3
+     *  symbols by a line fit); the delay ramp is found by maximum likelihood
+     *  over the pooled observations and removed, and the remaining gain is a
+     *  weighted line in frequency over +-1 pilot spacing. A wider window or a
+     *  constant gain leaves the ripple of an echo in the estimate (a 0.3 echo
+     *  at 3 samples, 64-QAM 2/3, 14 dB: 38 % of codewords lost with a +-2
+     *  spacing line, 11 % with +-1, 23 % per symbol). A single frame-wide
+     *  estimate is only right while the channel holds still, so the fit is
+     *  checked: info->misfit is the pilots' residual power against the
+     *  preamble's noise power (about 1 when the pooled model explains the
+     *  pilots), and the call returns false, leaving `cells` alone, when it
+     *  exceeds kPooledMisfitLimit or when nothing was captured. The window
+     *  must not move between the captured symbols and the preamble except
+     *  through notifyWindowShift().
+     *  cells and cell_nv receive symbols x dataCount() entries, in the order
+     *  demodulate() returns them; cell_nv is the noise variance of each cell
+     *  after equalization. The loops inside demodulate() (phase, timing, clock
+     *  rate) have already run on the same symbols; poolFrame() does not touch
+     *  them. */
+    bool poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
+                   PooledFrameInfo* info = nullptr);
+
     /** Last-detected integer CFO in subcarrier bins (signed). */
     int  lastIntegerCFO() const { return last_int_cfo_; }
 
@@ -614,6 +802,33 @@ public:
     bool cubicInterpolationActive() const { return cubic_interp_; }
 
     void reset();
+
+    /** Start a frame: the next symbol demodulate() is given is symbol 0 of the
+     *  pilot polarity sequence (pilotPolarity), as the transmitter's
+     *  OFDMModulator::beginFrame() makes it. processPreamble() and reset() do
+     *  the same. A receiver that drops or skips a symbol of a frame without
+     *  calling demodulate() on it has to move the index with setSymbolIndex(). */
+    void beginFrame() { sym_index_ = 0; }
+    /** The symbol the next demodulate() call is given holds a discontinuity the
+     *  caller knows about (a step of the carrier correction, made while the
+     *  symbol was on the air, with the front end's filter smearing it): its
+     *  pilots are not the channel. That symbol is equalized with the estimate
+     *  the previous symbol left (no pilot smoothing, Wiener, phase loop,
+     *  timing loop, or pooled estimate takes anything from it; the phase loop
+     *  coasts), and discontinuityNoiseVariance() reports how far its pilots
+     *  are from that estimate, which is the noise the symbol's data cells
+     *  carry. The symbols after it are demodulated as usual, from the state
+     *  the symbols before it left. Consumed by the next demodulate() call. */
+    void markDiscontinuity() { disc_pending_ = true; }
+    /** Noise variance, in the units of noiseVariancePerBin(), that the symbol
+     *  the last demodulate() call took holds because it was marked with
+     *  markDiscontinuity(): the mean squared distance of its pilots from the
+     *  held estimate. 0 for a symbol that was not marked. A caller takes the
+     *  larger of this and the per-bin noise for that symbol's cells. */
+    float discontinuityNoiseVariance() const { return disc_nv_; }
+    /** Index the next demodulate() call is taken to have in the sequence. */
+    uint32_t symbolIndex() const { return sym_index_; }
+    void setSymbolIndex(uint32_t s) { sym_index_ = s; }
 
 private:
     /** LS at the pilot bins plus the time-direction IIR into pilot_ls_prev_. */
@@ -673,7 +888,11 @@ private:
      *  over the tracking range and returns it, except that a reading more than
      *  windowJumpLimit() samples from the current delay is held back (the
      *  current delay is returned) until the same reading has come on
-     *  kWindowJumpConfirm symbols in a row. A window moves a fraction of a
+     *  kWindowJumpConfirm symbols in a row, or on kWindowEvidenceReadings
+     *  symbols in a row when the match at the held delay has also fallen
+     *  below kWindowDeadFraction of the running mean match and the new
+     *  reading's match is at least kWindowAliveFraction of it (a real step,
+     *  not a hop of the pilot grid). A window moves a fraction of a
      *  sample a symbol (a deliberate slip arrives through notifyWindowShift),
      *  so a single-symbol step of that size is the pilot grid's aliases or
      *  noise at a flat metric, not the channel. */
@@ -767,6 +986,34 @@ private:
     bool               persistent_dd_ = false;
     bool               dd_seeded_     = false;
 
+    // Pooled per-frame estimate. pre_h_ is the last preamble's channel
+    // estimate (the K-body average, data units) and pre_shift_ the window
+    // moves since, so it can be put back in the frame's timing; cap_* hold the
+    // captured symbols of the frame in progress.
+    ComplexBuf              pre_h_;
+    size_t                  pre_k_      = 0;
+    int                     pre_shift_  = 0;
+    bool                    pool_on_    = false;
+    bool                    pool_blocked_ = false;  ///< poolFrame() refused a frame since the last preamble
+    bool                    capturing_  = false;
+    std::vector<ComplexBuf> cap_y_;     ///< FFT output of each captured symbol
+    std::vector<ComplexBuf> cap_hp_;    ///< per-symbol channel estimate at the pilots
+    std::vector<float>      cap_trk_;   ///< phase tracker's correction at each symbol
+    std::vector<float>      cap_sign_;  ///< pilot polarities of the captured symbols, pilotCount() per symbol
+    std::vector<char>       cap_disc_;  ///< 1 for a captured symbol that was marked (markDiscontinuity)
+    std::vector<float>      cap_disc_nv_; ///< its discontinuityNoiseVariance(), 0 for the others
+
+    bool                    disc_pending_ = false;  ///< the next symbol is marked
+    bool                    disc_restart_ = false;  ///< a marked symbol went by: the next unmarked one starts the pilot smoothing over
+    bool                    restart_now_  = false;  ///< the symbol being demodulated does (updatePilotLS reads it)
+    float                   disc_nv_      = 0.f;    ///< discontinuityNoiseVariance() of the last symbol
+
+    // Pilot polarity (pilotPolarity): index of the next symbol in the
+    // sequence, and the signs of the pilots of the symbol demodulate() is
+    // working on (cur_sign_[k] for pilot k of the allocation).
+    uint32_t                sym_index_  = 0;
+    std::vector<float>      cur_sign_;
+
     // Work buffers
     ComplexBuf fft_in_;
     ComplexBuf fft_out_;
@@ -800,7 +1047,10 @@ private:
     float window_jump_cand_ = 0.f;   ///< the held reading under confirmation
     mutable float window_peak_ = 0.f;  ///< the last tracking search's best match, 0 (none) to 1 (every pilot agrees)
     mutable float window_peak_mean_ = 0.f;  ///< running mean of the matches the pilots supported since the lock
+    bool  refresh_wide_     = false; ///< the next refresh searches the acquisition range
     int   window_jump_run_  = 0;    ///< symbols in a row that reading has come
+    int   window_dead_run_  = 0;    ///< of them, in a row with the held delay's match dead and the new one alive
+    mutable float window_old_match_ = 0.f;  ///< the last tracking search's match at the held delay, same scale as window_peak_
     uint64_t window_jumps_seen_ = 0;     ///< readings beyond the limit
     uint64_t window_jumps_accepted_ = 0; ///< of them, confirmed and followed
     float window_ref_     = 0.f;
@@ -1004,95 +1254,91 @@ private:
 
 
 // =========================================================================
-// Long-block detector: the K identical long symbols as one matched filter
+// Joint preamble search: start position x half-subcarrier offset x phases
 // =========================================================================
 
-/** The best position LongBlockDetector::search() found. */
-struct LongBlockStat {
-    double stat = 0;        ///< T(d) at the best position (mean 1 on noise)
-    double best_phase = 0;  ///< phase step between neighboring bodies at the
-                            ///< best grid point, rad, in (-pi, pi]: the
-                            ///< residual carrier offset times symbolLength()
-    int    offset = 0;      ///< best start d minus the `first` searched
+/** Guard added to the accept range on each side of the search, subcarriers. */
+constexpr double kSearchGuardSubcarriers = 6.0;
+/** Offset grid step, subcarriers. */
+constexpr double kSearchStep = 0.5;
+/** Candidates of the correlation scan that get the exact statistic. */
+constexpr size_t kSearchTop = 24;
+/** Side-lobe check half-width, subcarriers (two guards, three periods of the
+ *  short block's four-subcarrier ambiguity). */
+constexpr double kSideLobeSubcarriers = 12.0;
+/** False-alarm probabilities: the search statistic a start position, and the
+ *  short-block confirmation. */
+constexpr double kAcquirePfaA = 1e-6;
+constexpr double kAcquirePfaS = 1e-5;
+
+/** Number of offset hypotheses of a search of +-r subcarriers on the
+ *  half-subcarrier grid (always includes 0). */
+size_t preambleSearchHypotheses(double search_half_subcarriers);
+
+/** Search threshold ln(4 K H / pfa): K long bodies, H offset hypotheses. A
+ *  union bound over the 4K phase cells and H offsets of an exponential-tailed
+ *  statistic (a noiseless block reads K x data carriers). */
+double preambleSearchThresholdA(size_t long_syms, size_t hypotheses, double pfa);
+
+struct PreambleHit {
+    bool   found = false;       ///< the search statistic cleared its threshold
+    bool   confirmed = false;   ///< found, side lobes clear, short block present
+    bool   side_lobe = false;   ///< a larger statistic at another offset: not the main lobe
+    long   body_start = -1;     ///< first long body's first sample (after its prefix), in x
+    double offset_sc = 0.0;     ///< carrier offset, subcarriers (positive: signal higher in frequency)
+    double stat_a = 0.0;        ///< exact search statistic at the winner
+    double stat_s = 0.0;        ///< short-block confirmation statistic (-1: not evaluated)
 };
 
 /**
- * Detects K identical long preamble symbols (the Zadoff-Chu body, each with
- * its own cyclic prefix, symbolLength() apart) in a sample stream.
+ * Finds a covered long block (K identical bodies) and its carrier offset in
+ * one search, and checks the short block ahead of it.
  *
- * At a start d (the first body's first sample, after its prefix) the statistic
- *
- *   T(d) = N x max over q < 4K of |sum_k c_k(d) e^(-j 2 pi q k / (4K))|^2
- *              / (E' x sum_k e_k(d))
- *   c_k(d) = sum_i x[d + k sym + i] conj(r'[i])
- *   r'     = the long body with its PILOT bins zeroed (time domain)
- *   E'     = sum_i |r'[i]|^2
- *   e_k(d) = (1/n_data) sum over data bins b of |X_{d + k sym}[b]|^2
- *            (X: the unnormalized N-point DFT of the window at d + k sym)
- *
- * The phase grid is the Doppler search: the K per-body correlations are
- * summed coherently over 4K trial phase steps. The pilot bins are removed
- * because payload carries the same pilot comb in every symbol, which would
- * add coherently over the K bodies; the energy is taken on the data bins
- * only so that band-limited payload, as well as white noise, has a mean
- * statistic of 1 (in-band CFAR). A noiseless block gives K x n_data.
- *
- * Cost per position: N + n_data complex multiply-adds for the correlation
- * and the sliding DFT (re-initialized by a direct DFT every N positions,
- * double accumulators), plus 4K x K for the phase grid.
+ * Search: one FFT cross-correlation of the window gives, for every start and
+ * every offset hypothesis (half-subcarrier grid, an index shift of the
+ * reference spectrum), the correlation of each body; the K bodies are summed
+ * coherently over 4K phase cells; the best kSearchTop (start, offset) pairs
+ * get the exact statistic (data-bin energy, so noise and
+ * band-limited payload read 1). The winner is aligned on its edge bodies,
+ * checked against side lobes over +-kSideLobeSubcarriers, its fine offset is
+ * measured on the bodies (Moose), and the short block at the place and offset
+ * the long block implies is correlated (in-band power normalization).
  */
-class LongBlockDetector {
+class PreambleSearch {
 public:
-    explicit LongBlockDetector(const OFDMParams& p);
+    PreambleSearch(const OFDMParams& p, size_t long_syms, double search_half_subcarriers);
+    ~PreambleSearch();
+    PreambleSearch(const PreambleSearch&) = delete;
+    PreambleSearch& operator=(const PreambleSearch&) = delete;
 
-    /** Evaluate T(d) for every d in [first, last] with all `long_syms` bodies
-     *  inside x (last is lowered to fit; false when no position fits, or
-     *  long_syms is 0 or above 64) and return the largest in `out`. */
-    bool search(const ComplexBuf& x, size_t first, size_t last,
-                size_t long_syms, LongBlockStat& out) const;
+    /** The search over x[0, n): every start whose short block (with its
+     *  +-tolerance) and K bodies lie inside. */
+    PreambleHit search(const ComplexSample* x, size_t n,
+                       double pfa_a = kAcquirePfaA, double pfa_s = kAcquirePfaS) const;
 
-    /** The same search by a chosen method. Direct evaluates every position
-     *  (cost N + n_data multiply-adds a position). Fast takes the correlation
-     *  at every position from one FFT cross-correlation, ranks the positions
-     *  by the statistic with the energy of the whole window in place of the
-     *  data-bin energy (which changes by a fraction of a percent from one
-     *  position to the next), and evaluates the exact statistic, data-bin
-     *  energy included, at the best kFastCandidates. Auto is Direct when the
-     *  work is under kFastWork multiply-adds or N is not a power of two, Fast
-     *  otherwise; search() is Auto. */
-    enum class Method { Auto, Direct, Fast };
-    bool search(const ComplexBuf& x, size_t first, size_t last,
-                size_t long_syms, LongBlockStat& out, Method m) const;
-    static constexpr size_t kFastCandidates = 6;
-    static constexpr double kFastWork = 4e6;
+    /** The periodic check: offset 0 only, starts within expected_start +-
+     *  span (first body's first sample, in x). found = the best exact
+     *  statistic reached thresholdCheck(pfa, 2 span + 1); body_start is its
+     *  position, stat_a its value. */
+    PreambleHit check(const ComplexSample* x, size_t n, long expected_start, long span,
+                      double pfa = 1e-4) const;
 
-    /** One body: N |c|^2 / (E' e) at start d, c and e as above (a K = 1
-     *  statistic with no phase search; n_data for a noiseless body). Used
-     *  to compare the two edge bodies of a block. 0 if d + N exceeds x. */
-    double bodyStat(const ComplexBuf& x, size_t d) const;
+    /** K = 1 statistic at start d with offset m (subcarriers) removed:
+     *  N |c|^2 / (E' e), n_data for a noiseless body. 0 outside x. */
+    double bodyStat(const ComplexSample* x, size_t n, long d, double m = 0.0) const;
 
-    size_t bodyLength()   const { return n_; }      ///< N
-    size_t symbolLength() const { return sym_; }    ///< N + cp
-    size_t dataBinCount() const { return data_bins_.size(); }
-    double referenceEnergy() const { return ref_energy_; }   ///< E'
+    double thresholdA(double pfa) const;
+    double thresholdS(double pfa) const;
+    double thresholdCheck(double pfa, double positions) const;
+    size_t windowSamples() const;   ///< 3 x preamble length
+    size_t windowOverlap() const;   ///< preamble length + 2 T
+    size_t hypotheses() const;      ///< H
+    size_t tolerance() const;       ///< T = max(cp / 2, 1)
+    size_t longSyms() const;        ///< K
 
 private:
-    void fill(const ComplexBuf& x, size_t lo, size_t hi, size_t base,
-              std::vector<std::complex<double>>& c,
-              std::vector<double>& e) const;
-
-    size_t n_ = 0, sym_ = 0;
-    std::vector<std::complex<double>> ref_;   // r' (conjugated at use)
-    double ref_energy_ = 0.0;                 // E'
-    std::vector<size_t> data_bins_;
-    std::vector<std::complex<double>> w_;     // e^{-j 2 pi m / N}
-    std::vector<std::complex<double>> rot_;   // e^{+j 2 pi b / N}, per data bin
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
-
-/** Threshold on LongBlockDetector's statistic for a false-alarm probability
- *  `pfa` over `positions` independent positions: ln(4 K positions / pfa).
- *  (The statistic is a maximum over 4K phase cells of an exponential-tailed
- *  variable, so this is a union bound.) */
-double longBlockThreshold(size_t long_syms, double positions, double pfa);
 
 } // namespace gw

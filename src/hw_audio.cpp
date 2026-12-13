@@ -89,7 +89,11 @@ struct HWAudioDevice::Impl {
     //     the new default device (or, on Windows, the default changed while
     //     the stream stays on the old endpoint). Monotonic over the object's
     //     life; the engine compares it with the value it saw.
-    wasapi::IoCounters counters;
+    // Held by shared ownership: a WASAPI stream thread that the audio layer
+    // had to abandon (a driver that never answered) may still write it after
+    // this object is gone.
+    std::shared_ptr<wasapi::IoCounters> counters_owner = std::make_shared<wasapi::IoCounters>();
+    wasapi::IoCounters& counters = *counters_owner;
 
 #if defined(_WIN32)
     // The radio path on Windows (start(), startDuplexChannels() when the
@@ -518,6 +522,19 @@ std::string buildStreamNotice(const wasapi::OpenResult& pb, bool has_pb,
             "programs' sounds and converts it, so it is not passed bit for bit.",
             dir, static_cast<unsigned>(r.device_rate));
         add(buf);
+        if (!r.raw_processing) {
+            std::snprintf(buf, sizeof(buf),
+                "Windows' sound effects for the %s device stay on (the device "
+                "did not accept raw mode), so noise suppression, gain control, "
+                "or an equalizer may alter the signal.", dir);
+            add(buf);
+        }
+        if (!r.ducking_opt_out) {
+            std::snprintf(buf, sizeof(buf),
+                "Windows can lower the %s volume while another program holds a "
+                "call.", dir);
+            add(buf);
+        }
         if (r.converted) {
             std::snprintf(buf, sizeof(buf),
                 "Windows converts the %s audio between %u Hz and %u Hz.",
@@ -558,7 +575,7 @@ bool openWasapiRadio(HWAudioDevice::Impl& impl, RingBuffer& tx_ring,
     cap.layout           = whole_frames ? wasapi::RingLayout::WholeFrames
                                         : wasapi::RingLayout::MonoAverage;
 
-    if (!impl.duplex) impl.duplex = std::make_unique<wasapi::Duplex>(impl.counters);
+    if (!impl.duplex) impl.duplex = std::make_unique<wasapi::Duplex>(impl.counters_owner);
     impl.counters.device_lost.store(false, std::memory_order_relaxed);
     if (!impl.duplex->start(&pb, &tx_ring, &cap, &rx_ring, error)) {
         if (error.empty()) error = "The audio device could not be opened.";
@@ -1330,7 +1347,7 @@ uint32_t HWAudioDevice::rerouteCount() const {
     return impl_ ? impl_->counters.reroute_count.load(std::memory_order_relaxed) : 0;
 }
 
-bool HWAudioDevice::queryCaps(const HWAudioConfig& sel, DeviceCaps& out) const
+bool HWAudioDevice::queryCaps(const HWAudioConfig& sel, DeviceCaps& out, CapsAsk which) const
 {
     out = DeviceCaps();
     if (!impl_ || !impl_->context_inited) return false;
@@ -1396,10 +1413,12 @@ bool HWAudioDevice::queryCaps(const HWAudioConfig& sel, DeviceCaps& out) const
         dir.shared_rates = rates;
         if (!rates.empty()) dir.mix_rate = rates.back();
     };
-    ask(pb_infos, pb_count, pb_devices_, playbackSelection(sel), false,
-        sel.playback_channels, out.playback);
-    ask(cap_infos, cap_count, cap_devices_, captureSelection(sel), true,
-        sel.capture_channels, out.capture);
+    if (which != CapsAsk::CaptureOnly)
+        ask(pb_infos, pb_count, pb_devices_, playbackSelection(sel), false,
+            sel.playback_channels, out.playback);
+    if (which != CapsAsk::PlaybackOnly)
+        ask(cap_infos, cap_count, cap_devices_, captureSelection(sel), true,
+            sel.capture_channels, out.capture);
     return true;
 }
 

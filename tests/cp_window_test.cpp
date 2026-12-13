@@ -29,7 +29,7 @@
  *
  *   4. **OOB suppression**, as a taper sweep at 0/6/12/18/25 %, gated on
  *      absolute out-of-band-to-in-band levels as well as on the taper's
- *      benefit: rectangular <= -20 dB, 25 % taper <= -22 dB and at least
+ *      benefit: rectangular <= -19 dB, 25 % taper <= -22 dB and at least
  *      1.8 dB better than rectangular, no taper worse than none and the
  *      benefit monotone from 12 % up (see testOOBSuppression for the old
  *      gates, the new ones and the measured values). The old header's 6 dB
@@ -168,7 +168,7 @@ ComplexBuf buildPayload(const OFDMParams& p, size_t target_samples,
 // at symbol boundaries, and the RECTANGULAR ratio itself improved from about
 // -18.3 dB to -20.5 dB. The taper's incremental benefit shrank accordingly.
 // NEW gates:
-//   (a) rectangular CP ratio <= -20.0 dB   (pins the allocation's gain;
+//   (a) rectangular CP ratio <= -19.0 dB   (pins the allocation's gain;
 //       the old waveform measured about -18.3 dB and would fail)
 //   (b) 25 % taper ratio <= -22.0 dB      (an absolute level stricter than
 //       the about -21.1 dB the old test accepted)
@@ -187,6 +187,14 @@ ComplexBuf buildPayload(const OFDMParams& p, size_t target_samples,
 // of 1.3-1.8 dB from seed to seed in this narrow zone (13 guard carriers,
 // 5-13 subcarrier spacings from the band edge), larger than the effects
 // being compared. (a)-(c) keep the single seed they were calibrated on.
+// GATE (a) MOVED from -20.0 to -19.0 dB when the pilots took a polarity that
+// changes from symbol to symbol (pilotPolarity): the pilot at each run end is
+// no longer the same value in every symbol, so it steps at symbol boundaries
+// like a data carrier, and the rectangular ratio on this seed went from -20.51
+// to -19.48 dB (about 1 dB of the 2.2 dB the constant pilots had gained; the
+// tapered rows and gates (b) to (d) are unchanged and pass). Holding only the
+// run-end pilots constant keeps the skirt but leaves too few changing pilots
+// for the preamble search on small plans, so the skirt was given up.
 // MEASURED (WOLA): single seed rectangular -20.51, 25 % -23.58 dB (gain
 // 3.07); 64-seed means rectangular -20.02, 6 % -20.02, 12 % -20.27,
 // 18 % -21.05, 25 % -22.71 dB.
@@ -220,8 +228,8 @@ void testOOBSuppression() {
     }
     char buf[128];
 
-    TEST("(a) rectangular CP: OOB-to-in-band ratio <= -20.0 dB");
-    if (ratio[0] <= -20.0) PASS();
+    TEST("(a) rectangular CP: OOB-to-in-band ratio <= -19.0 dB");
+    if (ratio[0] <= -19.0) PASS();
     else { std::snprintf(buf, sizeof(buf), "measured %.2f dB", ratio[0]); FAIL(buf); }
 
     TEST("(b) 25 % CP taper: OOB-to-in-band ratio <= -22.0 dB");

@@ -579,6 +579,11 @@ inline CarrierCounts carrierCounts(const OFDMParams& p) {
 struct FrameParams {
     FECRate  fec_rate = FECRate::Rate_1_2;
     uint32_t preamble_interval = 50; // frames between preambles
+    // Frame shape override. 0 means derive the value from the plan's declared
+    // mode set (the default). A nonzero value pins it. Both ends of a link
+    // must carry the same values, or they will not frame the same way.
+    uint8_t  profile_long_syms = 0;  // long preamble bodies (K)
+    uint32_t profile_symbols   = 0;  // frame length in OFDM symbols
 };
 
 // =========================================================================

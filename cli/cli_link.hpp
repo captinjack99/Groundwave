@@ -8,9 +8,9 @@
  * other with the same -m, -f, -F, -s, -c and --bw. The configuration is built
  * in one place, here, so the three cannot drift apart.
  *
- * -m and -f name the link mode the carrier is planned for (it sets the frame
- * length, as makeCarrierLinkConfig's most robust mode) and the mode the
- * transmitter sends in. The receiver reads the mode of each frame from the
+ * -m and -f name the link mode the carrier is planned for (the one mode its
+ * frame length, preamble, and PLS copies are built for; linkFrameProfileFor)
+ * and the mode the transmitter sends in. The receiver reads the mode of each frame from the
  * frame's PLS.
  */
 #pragma once
@@ -19,12 +19,14 @@
 #include "ldpc.hpp"
 #include "link_frame.hpp"
 #include "carrier_link.hpp"
+#include "config_json.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace gw {
 namespace cli {
@@ -130,13 +132,22 @@ inline int requireCliLinkMode(Modulation mod, FECRate rate) {
 }
 
 /** The carrier every tool runs: frames of about kFrameTargetS, a preamble
- *  every kPreambleIntervalS, transmitting `mode`. Throws
- *  std::invalid_argument (a sentence a user can act on) when `ofdm` and
- *  `mode` cannot make a carrier. */
+ *  every kPreambleIntervalS, transmitting `mode`. The frame shape comes from
+ *  the modes the carrier declares: `declared_modes` when a plan names them,
+ *  else `mode` alone, which is what -m and -f state. Throws
+ *  std::invalid_argument (a sentence a user can act on) when `ofdm` and the
+ *  modes cannot make a carrier. `frame` carries a pinned frame shape
+ *  (profile_long_syms, profile_symbols) the way a plan's carrier does: 0 derives
+ *  it, a nonzero value is held against what the modes need and refused when
+ *  below it (frameProfileOfPlan). Both ends of a link must carry the same. */
 inline CarrierLinkConfig makeCliLinkConfig(const OFDMParams& ofdm, int mode,
-                                           bool use_mmse) {
+                                           bool use_mmse,
+                                           const std::vector<uint8_t>& declared_modes = {},
+                                           const FrameParams& frame = FrameParams{}) {
+    std::vector<uint8_t> declared = declared_modes;
+    declared.push_back(static_cast<uint8_t>(mode));
     CarrierLinkConfig cfg = makeCarrierLinkConfig(
-        ofdm, static_cast<uint8_t>(mode), kFrameTargetS, kPreambleIntervalS, mode);
+        ofdm, frameProfileOfPlan(ofdm, declared, frame, kFrameTargetS), kPreambleIntervalS);
     cfg.tx_mode  = static_cast<uint8_t>(mode);
     cfg.use_mmse = use_mmse;
     return cfg;

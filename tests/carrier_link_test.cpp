@@ -58,6 +58,13 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 using namespace gw;
 
@@ -963,19 +970,20 @@ void testBigConfigs() {
         bool threw; std::string what; size_t S;
         build(4, threw, what, S);
         std::printf("  4 carriers, floor mode 0: %s\n", threw ? what.c_str() : "built");
-        // The preamble rule now refuses first: 4 and 5 carriers (2 and 3 data
-        // carriers) cannot hold a preamble the receiver can acquire at 16 long
-        // symbols (was: no frame within the search limit at 4, a frame beyond
-        // 12 s at 5). 6 carriers pass the preamble rule and are refused for
-        // the frame time.
+        // The preamble rule refuses first at 4 carriers (2 data carriers): 16
+        // long symbols read at most 32 against the 2 x ln(4 K H / 1e-6) = 44.9
+        // the search threshold needs. 5 carriers (3 data carriers, 48) pass it
+        // at 16 long symbols and are refused for the frame time, like 6 (the
+        // threshold followed the search's 1e-6 and 89 hypotheses; it was
+        // ln(4 K / 1e-9), which refused 5 carriers as unacquirable).
         check(threw && what.find("too few for a preamble the receiver can acquire") != std::string::npos &&
               what.find("Widen the carrier") != std::string::npos,
               "4 carriers: no preamble the receiver can acquire, refused with an actionable sentence");
         build(5, threw, what, S);
         std::printf("  5 carriers, floor mode 0: %s\n", threw ? what.c_str() : "built");
-        check(threw && what.find("too few for a preamble the receiver can acquire") != std::string::npos &&
+        check(threw && what.find("longer than the 12 s") != std::string::npos &&
               what.find("Widen the carrier") != std::string::npos,
-              "5 carriers: no preamble the receiver can acquire, refused with an actionable sentence");
+              "5 carriers: a frame beyond kCarrierMaxFrameSeconds is refused with an actionable sentence");
         build(6, threw, what, S);
         std::printf("  6 carriers, floor mode 0: %s\n", threw ? what.c_str() : "built");
         check(threw && what.find("longer than the 12 s") != std::string::npos &&
@@ -1492,27 +1500,29 @@ void testWideValidation() {
         check(validateCarrierLinkConfig(c).empty(), "range 0 is accepted");
     }
     {
-        // 49 carriers: 13 comb tones.
+        // 49 carriers: 13 comb tones. Old rule: a range needed at least 16 comb
+        // tones in the short block (the offset estimate ran on them) and this
+        // plan was refused. New: the joint search runs on the long body, whose
+        // carriers number 49, so the plan is accepted; measured below: a burst
+        // at +4 subcarriers and 10 dB locks and decodes all codewords.
         OFDMParams p = ssbOfdm();
         p.explicit_runs = {run(-24, 49)};
         CarrierLinkConfig c = makeCfg(p, q, q);
         check(validateCarrierLinkConfig(c).empty(), "13-tone plan is fine with range 0");
-        c.cfo_acquisition_range_hz = 100.0;
-        const std::string why = validateCarrierLinkConfig(c);
-        std::printf("  13 comb tones, range 100 Hz: \"%s\"\n", why.c_str());
-        check(why.find("16 comb tones") != std::string::npos && why.find("13") != std::string::npos &&
-              why.find("range to 0") != std::string::npos, "fewer than 16 comb tones refused with a sentence");
-        bool threw = false;
-        try { CarrierRx rx(c); } catch (const std::invalid_argument&) { threw = true; }
-        check(threw, "CarrierRx refuses it as well");
+        c.cfo_acquisition_range_hz = 200.0;
+        check(validateCarrierLinkConfig(c).empty(), "13-tone plan accepts a range (the 16 comb tone minimum is gone)");
+        const WideTrial t = wideTrial(c, 4.0 * kSsbSpacingHz, 0.0, 10.0, 21, 12);
+        std::printf("  13 comb tones, range 200 Hz, +4 subcarriers at 10 dB: %zu acq, %zu of %zu codewords\n", t.acq, t.cw_ok, t.cw);
+        check(t.acq == 1 && t.cw > 0 && t.cw_ok == t.cw, "13-tone plan with a range locks and decodes at +4 subcarriers");
     }
     {
         CarrierLinkConfig c = ssbConfig(0.0);
-        c.cfo_acquisition_range_hz = 4000.0 - 2.0 * kSsbSpacingHz + 1.0;
+        const double reach_hz = 4000.0 - (kSearchGuardSubcarriers + 1.0) * kSsbSpacingHz;
+        c.cfo_acquisition_range_hz = reach_hz + 1.0;
         const std::string why = validateCarrierLinkConfig(c);
-        std::printf("  range beyond the estimate: \"%s\"\n", why.c_str());
-        check(why.find("tell apart") != std::string::npos, "a range the estimate cannot tell apart is refused");
-        c.cfo_acquisition_range_hz = 4000.0 - 2.0 * kSsbSpacingHz;
+        std::printf("  range beyond the search: \"%s\"\n", why.c_str());
+        check(why.find("tell apart") != std::string::npos, "a range the search cannot tell apart is refused");
+        c.cfo_acquisition_range_hz = reach_hz;
         check(validateCarrierLinkConfig(c).empty(), "the widest range it can tell apart is accepted");
         c.cfo_acquisition_range_hz = -5.0;
         check(!validateCarrierLinkConfig(c).empty(), "negative range refused");
@@ -1860,9 +1870,9 @@ PcheckResult preambleCheckMetrics(const OFDMParams& o, double esn0_db, size_t fr
         tx.emitFrame(x);
     }
     addNoise(x, sigma2For(cfg, esn0_db), 0x9C100000u + seed);
-    LongBlockDetector det(cfg.ofdm);
     const size_t sym = cfg.ofdm.symbolLength(), cp = cfg.ofdm.cpLength();
     const size_t K = cfg.frame.preamble_long_syms;
+    const PreambleSearch det(cfg.ofdm, K, 0.0);
     const size_t short_total = kCarrierShortReps * (cfg.ofdm.fft_size / 4);
     const size_t pre_len = carrierPreambleSamples(cfg);
     const size_t d0 = short_total + cp + cp / 2;
@@ -1871,10 +1881,9 @@ PcheckResult preambleCheckMetrics(const OFDMParams& o, double esn0_db, size_t fr
     r.k = K;
     auto ask = [&](size_t start, float& out) {
         if (start + pre_len + sym > x.size()) return false;
-        const ComplexBuf seg(x.begin() + static_cast<ptrdiff_t>(start), x.begin() + static_cast<ptrdiff_t>(start + pre_len + sym));
-        LongBlockStat bs;
-        if (!det.search(seg, d0 - tol, d0 + tol, K, bs)) return false;
-        out = static_cast<float>(bs.stat);
+        const PreambleHit h = det.check(x.data() + start, pre_len + sym, static_cast<long>(d0), static_cast<long>(tol));
+        if (h.body_start < 0) return false;
+        out = static_cast<float>(h.stat_a);
         return true;
     };
     for (size_t a : pre_at) {
@@ -1937,7 +1946,7 @@ void testPreambleCheckSmallFft() {
 // One burst through CarrierRx: random leading noise, F frames of mode 48 with
 // a periodic preamble every second frame (so the periodic check runs), noise
 // at `esn0_db`. Returns the receiver's counts.
-struct BurstResult { uint64_t acq = 0, lost = 0, frames = 0, checks_failed = 0, realigned = 0, jumps = 0, jumps_followed = 0; size_t sent_frames = 0; bool ok = false; };
+struct BurstResult { uint64_t acq = 0, lost = 0, frames = 0, checks_failed = 0, realigned = 0, jumps = 0, jumps_followed = 0, unconfirmed = 0, pls_failed = 0; size_t sent_frames = 0; bool ok = false; };
 
 BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db, uint32_t seed, size_t frames) {
     const uint8_t m48 = kLinkModeLowRateFrom;
@@ -1962,6 +1971,8 @@ BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db
     r.lost = rx.stats().locks_lost;
     r.frames = rx.stats().frames;
     r.realigned = rx.stats().window_realigned;
+    r.unconfirmed = rx.stats().acq_unconfirmed;
+    r.pls_failed = rx.stats().pls_failed;
     r.jumps = rx.demodulator().windowJumpsSeen();
     r.jumps_followed = rx.demodulator().windowJumpsAccepted();
     r.ok = true;
@@ -1970,21 +1981,23 @@ BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db
 
 // 14r: acquisition at a small FFT, through the whole receiver. The plans'
 // preamble has the K the rule sets for floor mode 48 (5, 3, and 4 long symbols
-// here, against 2 before); mode 48 at its 1 % point, 40 bursts a plan, every
-// burst must lock on its first preamble (one acquisition, the frames of the
-// burst all cut) and no lock may be lost; at 30 dB, 40 bursts, one acquisition
-// and no lost lock, so nothing but a preamble was taken for one.
+// here, against 2 before); mode 48 at its 1 % point, 400 bursts a plan, every
+// burst must lock on its first preamble (one acquisition), every frame of the
+// burst must be cut, and no lock may be lost; at 30 dB, 40 bursts, one
+// acquisition and no lost lock, so nothing but a preamble was taken for one.
 void testSmallFftAcquisition() {
     std::printf("=== 14r: acquisition at small FFT, floor mode 48 ===\n");
     struct P { const char* name; OFDMParams o; };
     const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
                      {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
                      {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
-    const size_t kBursts = 40, kFrames = 5;
+    const size_t kBursts = 40, kBurstsLow = 400, kFrames = 5;
     for (const P& p : ps) {
         for (double esn0 : {kLoss1.lowrate_bpsk_14, 30.0}) {
+            const bool low = esn0 < 0.0;
+            const size_t bursts = low ? kBurstsLow : kBursts;
             size_t first_ok = 0, lost_total = 0, extra = 0, realigned = 0, jumps = 0, followed = 0, failed_frames = 0;
-            for (size_t b = 0; b < kBursts; ++b) {
+            for (size_t b = 0; b < bursts; ++b) {
                 const BurstResult r = runSmallFftBurst(p.o, kLowRateFloor, esn0, static_cast<uint32_t>(b + 1), kFrames);
                 if (r.acq == 1 && r.frames + 1 >= r.sent_frames) ++first_ok;
                 if (r.acq > 1) ++extra;
@@ -1995,16 +2008,24 @@ void testSmallFftAcquisition() {
             }
             char msg[300];
             std::snprintf(msg, sizeof msg, "%s at %.2f dB: %zu of %zu bursts locked once on the first preamble, %zu with a second acquisition, %zu locks lost, window moved back %zu times, %zu frames not cut, timing readings beyond the jump limit %zu (followed %zu)",
-                          p.name, esn0, first_ok, kBursts, extra, lost_total, realigned, failed_frames, jumps, followed);
+                          p.name, esn0, first_ok, bursts, extra, lost_total, realigned, failed_frames, jumps, followed);
             std::printf("  %s\n", msg);
-            check(first_ok == kBursts && lost_total == 0, msg);
+            check(first_ok == bursts && lost_total == 0 && failed_frames == 0, msg);
             // The pilot grid's timing estimate hops by whole alias periods at a
             // low SNR; the hold on far readings (kWindowJumpConfirm in ofdm.cpp)
-            // keeps the window where it is. Old value (no hold) at -4.37 dB: 12
-            // realignments at FFT 64, 0 at FFT 128, 3 on the SSB plan; new value 0
-            // on all three, so none is allowed. At 30 dB none occurred either way.
-            std::snprintf(msg, sizeof msg, "%s at %.2f dB: no window realignment (%zu)", p.name, esn0, realigned);
-            check(realigned == 0, msg);
+            // keeps the window where it is. At -4.37 dB the periodic check still
+            // moves the window back once in a while after the hold has let a
+            // pilot-grid hop through; no frame is lost to it. Old gate: none in
+            // 40 bursts, which passed by chance (about 2 % of the bursts at FFT
+            // 64). New gate: at most 5 % of 400 bursts (20), with every burst
+            // locked once and no frame lost. Measured over 400 bursts: 5 to 11
+            // realignments at FFT 64 (5 with these seeds, 7 to 11 with other
+            // pilot signs and seeds), 0 at FFT 128, 0 to 2 on the SSB plan; with
+            // no hold 103 at FFT 64 (25.8 %). At 30 dB none occurred, so none
+            // is allowed there.
+            std::snprintf(msg, sizeof msg, "%s at %.2f dB: window realigned %zu of %zu bursts (at most %zu)",
+                          p.name, esn0, realigned, bursts, low ? bursts / 20 : size_t{0});
+            check(low ? realigned * 20 <= bursts : realigned == 0, msg);
         }
         // The same bursts with two long symbols (floor mode not given), for
         // comparison; printed, not gated.
@@ -2019,14 +2040,640 @@ void testSmallFftAcquisition() {
     }
 }
 
-// 14s: the fast search of LongBlockDetector (one FFT cross-correlation, exact
-// statistic at the best candidates) against the direct one, on the check's own
-// range: on a real preamble and on payload, at -4.37 dB, 0 dB, and 30 dB, with
-// and without a strong tone beside the band. The statistic must agree to 0.1 %
-// and the position exactly. The direct search costs N + n_data multiply-adds a
-// position, 1.3 s for one check at FFT 8192 (see --pchecktime).
-void testLongBlockFast() {
-    std::printf("=== 14s: fast and direct long-block search agree ===\n");
+// 14r2: the first frame after a lock, on bursts whose first preamble the
+// first estimate of the carrier offset put far off. A narrow plan's offset
+// estimate over every sample of the bodies had a long noise tail (SSB plan, 77
+// of 256 bins: 7 of 4000 bursts at -4.37 dB were 0.07 to 0.27 subcarrier off,
+// 0.02 is typical), and the fit on the active bins that followed could not
+// repair so large a residual. Locked on that offset the bodies carry a phase
+// ramp, the channel estimate and the noise estimate collapse (the preamble SNR
+// reads its floor), the first frame's PLS fails, and the provisional lock is
+// dropped: two frames lost until the next preamble. The search now scans the
+// coherent metric on the active bins, and a lock measures the residual again
+// before it commits (the receiver's check, which is cheap and independent).
+// Each burst below (floor mode 48, three frames, a preamble every second
+// frame, as the --burst option runs them) failed that way when the search took
+// its offset from the full-band estimate and the receiver did not check it
+// (the check off: 4 of this test's checks fail, the three bursts and the SSB
+// run of 14r). The lock must stand on the first preamble, the PLS of the
+// first frame must pass, and every frame must be cut.
+void testFirstFramePls() {
+    std::printf("=== 14r2: first frame after a lock whose search offset was far off ===\n");
+    struct B { const char* name; OFDMParams o; double esn0; uint32_t seed; };
+    const B bs[] = { {"SSB FFT 256 at 8 kHz", ssbOfdm(), -4.37, 296},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm(), -5.37, 816},
+                     {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8), -5.37, 1865} };
+    for (const B& b : bs) {
+        const BurstResult r = runSmallFftBurst(b.o, kLowRateFloor, b.esn0, b.seed, 3);
+        char msg[260];
+        std::snprintf(msg, sizeof msg, "%s at %.2f dB, burst %u: %llu acquisitions, %llu provisional locks dropped, %llu of %zu frames cut",
+                      b.name, b.esn0, static_cast<unsigned>(b.seed), static_cast<unsigned long long>(r.acq),
+                      static_cast<unsigned long long>(r.unconfirmed), static_cast<unsigned long long>(r.frames), r.sent_frames);
+        std::printf("  %s\n", msg);
+        check(r.acq == 1 && r.unconfirmed == 0 && r.frames == r.sent_frames, msg);
+    }
+}
+// ---------------------------------------------------------------------------
+// 14x: the window delay through real timing steps and through a two-ray
+// channel. One burst: 6 frames, a preamble before the first only, `drop`
+// samples removed from the stream half way through the second frame (a real
+// timing step: everything after it arrives `drop` samples early), an optional
+// second ray (gain 0.7, delay cp/2, a fixed phase), noise at `esn0_db`, 16
+// symbols of noise after the signal.
+// ---------------------------------------------------------------------------
+struct TrackBurst { uint64_t sent = 0, ok = 0, decoded = 0, realigned = 0, jumps = 0, followed = 0; };
+
+TrackBurst runTrackBurst(const OFDMParams& o, double esn0_db, uint32_t seed, int drop, double ray_gain, bool qpsk) {
+    const uint8_t m48 = kLinkModeLowRateFrom;
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    CarrierLinkConfig cfg = makeCfg(o, m48, qpsk ? q : m48, 0.0, kLowRateFloor);
+    cfg.preamble_every_frames = 6;
+    CarrierTx tx(cfg);
+    Packets pk(0x9E000000u + seed);
+    const size_t sym = cfg.ofdm.symbolLength(), cp = cfg.ofdm.cpLength();
+    const size_t pad = 37 + (seed * 2654435761u) % (3 * sym);
+    ComplexBuf x(pad, ComplexSample(0.f, 0.f));
+    for (size_t f = 0; f < 6; ++f) {
+        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+        tx.emitFrame(x);
+    }
+    if (drop > 0) {
+        const size_t at = pad + carrierPreambleSamples(cfg) + carrierFrameSamples(cfg) * 3 / 2;
+        x.erase(x.begin() + static_cast<std::ptrdiff_t>(at), x.begin() + static_cast<std::ptrdiff_t>(at) + drop);
+    }
+    if (ray_gain > 0.0) {
+        const size_t d2 = cp / 2;
+        const ComplexSample g(static_cast<float>(ray_gain * std::cos(1.1)), static_cast<float>(ray_gain * std::sin(1.1)));
+        ComplexBuf y = x;
+        for (size_t i = d2; i < x.size(); ++i) y[i] += g * x[i - d2];
+        x.swap(y);
+    }
+    x.resize(x.size() + 16 * sym, ComplexSample(0.f, 0.f));
+    addNoise(x, sigma2For(cfg, esn0_db), 0x9E100000u + seed);
+    CarrierRx rx(cfg);
+    for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
+    TrackBurst r;
+    r.sent = tx.stats().codewords;
+    r.ok = rx.stats().codewords_ok;
+    r.decoded = rx.stats().codewords;
+    r.realigned = rx.stats().window_realigned;
+    r.jumps = rx.demodulator().windowJumpsSeen();
+    r.followed = rx.demodulator().windowJumpsAccepted();
+    return r;
+}
+
+struct TrackCase { const char* name; double esn0; int drop; double ray; bool qpsk; };
+
+TrackBurst trackCell(const OFDMParams& o, const TrackCase& c, size_t bursts, size_t& bursts_realigned) {
+    TrackBurst t;
+    bursts_realigned = 0;
+    for (size_t b = 0; b < bursts; ++b) {
+        const TrackBurst r = runTrackBurst(o, c.esn0, static_cast<uint32_t>(b + 1), c.drop, c.ray, c.qpsk);
+        t.sent += r.sent; t.ok += r.ok; t.decoded += r.decoded; t.realigned += r.realigned;
+        t.jumps += r.jumps; t.followed += r.followed;
+        if (r.realigned > 0) ++bursts_realigned;
+    }
+    return t;
+}
+
+// Gates, 200 bursts a cell. "Committed" is the count with the hold alone (the
+// evidence readings turned off, every jump waits for kWindowJumpConfirm
+// readings), measured on the same seeds; the evidence rule is gated against it.
+//   steps of 2 to 4 samples at 15 dB: codewords ok at least 98 %. Measured with
+//   the evidence rule / committed: FFT 64 1178, 1198, 1200 / 1031, 1015, 1010 of
+//   1200; FFT 128 step 4 2400 / 2224 of 2400 (steps 2 and 3 at FFT 128 and all
+//   SSB steps stay within the jump limit, 100 % either way).
+//   floor (kLoss1 + 1 dB, mode 48), no step, step 2, step 4: no worse than the
+//   committed count minus 1 % of the codewords sent (measured above it in all
+//   nine cells).
+//   two-ray 0.7 at cp/2: the window is never moved back at 10 dB (0 bursts);
+//   at the floor codewords ok are at least 97 % of the committed count
+//   (measured 1002 / 1196 / 1179 against 936 / 1199 / 1187).
+struct TrackCommitted { size_t v[8]; };
+
+void testWindowTracking(size_t bursts) {
+    std::printf("=== 14x: window delay through timing steps and a two-ray channel, %zu bursts a cell ===\n", bursts);
+    struct P { const char* name; OFDMParams o; TrackCommitted committed; };
+    // Committed-hold counts of codewords ok in 200 bursts, in the order of `cases`.
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8), {{1031, 1015, 1010, 1180, 1090, 1003, 1200, 936}}},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16), {{2400, 2400, 2224, 1199, 1121, 1115, 2400, 1199}}},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm(), {{1200, 1200, 1200, 1191, 1186, 1181, 1200, 1187}}} };
+    const double low = kLoss1.lowrate_bpsk_14 + 1.0;
+    const TrackCase cases[] = {
+        {"step 2, 15 dB",        15.0, 2, 0.0, true},
+        {"step 3, 15 dB",        15.0, 3, 0.0, true},
+        {"step 4, 15 dB",        15.0, 4, 0.0, true},
+        {"no step, floor",       low,  0, 0.0, false},
+        {"step 2, floor",        low,  2, 0.0, false},
+        {"step 4, floor",        low,  4, 0.0, false},
+        {"two-ray 0.7, 10 dB",   10.0, 0, 0.7, true},
+        {"two-ray 0.7, floor",   low,  0, 0.7, false},
+    };
+    for (const P& p : ps) {
+        for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ++ci) {
+            const TrackCase& c = cases[ci];
+            size_t br = 0;
+            const TrackBurst t = trackCell(p.o, c, bursts, br);
+            const double pct = t.sent ? 100.0 * static_cast<double>(t.ok) / static_cast<double>(t.sent) : 0.0;
+            // The pinned committed counts are for 200 bursts; scale for another count.
+            const double committed = static_cast<double>(p.committed.v[ci]) * static_cast<double>(bursts) / 200.0;
+            char msg[400];
+            std::snprintf(msg, sizeof msg, "%s, %s (%.2f dB): codewords ok %llu of %llu (%.1f %%; committed hold %.0f), window moved back in %zu bursts (%llu times), jumps seen %llu followed %llu",
+                          p.name, c.name, c.esn0, static_cast<unsigned long long>(t.ok), static_cast<unsigned long long>(t.sent),
+                          pct, committed, br, static_cast<unsigned long long>(t.realigned),
+                          static_cast<unsigned long long>(t.jumps), static_cast<unsigned long long>(t.followed));
+            std::printf("  %s\n", msg);
+            const double ok = static_cast<double>(t.ok), sent = static_cast<double>(t.sent);
+            if (ci < 3) check(t.sent > 0 && ok >= 0.98 * sent, msg);
+            else if (ci < 6) check(ok + 0.01 * sent >= committed, msg);
+            else if (ci == 6) check(br == 0 && t.sent > 0, msg);
+            else check(ok >= 0.97 * committed, msg);
+        }
+    }
+}
+
+// 14u: lock latency. The level control ahead of the receiver holds its gain
+// only once the lock is reported, so a preamble must be found soon after it
+// ends: a burst's first frame decodes through a gain that is still moving
+// otherwise (engine burst test, 64-QAM 2/3 at 30 dB: 3 of 29 first frames
+// undecoded with a search window of three preambles, none with a window of one
+// and a half). Bursts after noise of every phase against the search windows,
+// the receiver fed 256 samples at a time: the lock must stand within half a
+// preamble, a cyclic prefix, and one chunk of the preamble's end, and the
+// burst's frames must all be cut.
+struct LatencyRun { bool locked = false; long latency = 0; size_t frames = 0, sent = 0; };
+
+LatencyRun runLockLatency(const OFDMParams& o, double esn0_db, uint32_t seed, size_t frames) {
+    const uint8_t m48 = kLinkModeLowRateFrom;
+    CarrierLinkConfig cfg = makeCfg(o, m48, m48, 0.0, kLowRateFloor);
+    cfg.preamble_every_frames = 2;
+    const size_t pre = carrierPreambleSamples(cfg);
+    LatencyRun r;
+    r.sent = frames;
+    CarrierTx tx(cfg);
+    Packets pk(0x9E000000u + seed);
+    ComplexBuf x;
+    const size_t pad = 37 + (seed * 2654435761u) % (3 * pre);
+    x.assign(pad, ComplexSample(0.f, 0.f));
+    for (size_t f = 0; f < frames; ++f) {
+        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+        tx.emitFrame(x);
+    }
+    x.resize(x.size() + 3 * pre, ComplexSample(0.f, 0.f));
+    addNoise(x, sigma2For(cfg, esn0_db), 0x9E100000u + seed);
+    CarrierRx rx(cfg);
+    const size_t chunk = 256;
+    for (size_t i = 0; i < x.size(); i += chunk) {
+        const size_t n = std::min(chunk, x.size() - i);
+        rx.process(x.data() + i, n);
+        if (!r.locked && rx.state() != CarrierRxState::Searching) {
+            r.locked = true;
+            r.latency = static_cast<long>(i + n) - static_cast<long>(pad + pre);
+        }
+    }
+    r.frames = rx.stats().frames;
+    return r;
+}
+
+void testLockLatency() {
+    std::printf("=== 14u: lock latency after the preamble ===\n");
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm()},
+                     {"default plan", defaultOfdm()} };
+    const size_t kBursts = 24, kFrames = 4;
+    for (const P& p : ps) {
+        for (double esn0 : {kLoss1.lowrate_bpsk_14 + 3.0, 30.0}) {
+            const CarrierLinkConfig cfg = makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, 0.0, kLowRateFloor);
+            const long pre = static_cast<long>(carrierPreambleSamples(cfg));
+            const long limit = pre / 2 + static_cast<long>(p.o.cpLength()) + 256;
+            size_t locked = 0, within = 0, cut = 0;
+            long worst = -1000000;
+            for (size_t b = 0; b < kBursts; ++b) {
+                const LatencyRun r = runLockLatency(p.o, esn0, static_cast<uint32_t>(b + 1), kFrames);
+                if (r.locked) { ++locked; worst = std::max(worst, r.latency); }
+                if (r.locked && r.latency <= limit) ++within;
+                if (r.frames + 1 >= r.sent) ++cut;
+            }
+            char msg[300];
+            std::snprintf(msg, sizeof msg, "%s at %.2f dB: %zu of %zu bursts locked, %zu within %ld samples of the preamble's end (worst %ld), %zu with every frame cut",
+                          p.name, esn0, locked, kBursts, within, limit, worst, cut);
+            std::printf("  %s\n", msg);
+            check(locked == kBursts && within == kBursts && cut == kBursts, msg);
+        }
+    }
+}
+
+// 14v: the acquisition grid. A burst of floor mode 48 (preamble with the K the
+// plan's rule gives) at a carrier offset of `off_sc` subcarriers (sign by seed
+// parity), noise at Es/N0, through the whole receiver with the acquisition
+// range `range_sc` (0: none, the receiver's default of 16 subcarriers; the
+// search reaches 6 subcarriers past the range, the accept range is the range
+// plus half a subcarrier). Offsets by class, with R the range:
+//   in range      |off| <= R: must lock on the first preamble, decode, and
+//                 report the offset to 0.1 subcarrier;
+//   past the limit R + 1 and R + 4: the preamble is found and refused, nothing
+//                 locks, no frame is delivered;
+//   beyond the search R + 8, R + 12, 40: nothing may lock or deliver (a
+//                 provisional lock dropped unconfirmed is allowed).
+struct GridBurst { uint64_t acq = 0, frames = 0, refused = 0, unconfirmed = 0; size_t sent = 0, delivered = 0, corrupt = 0; uint64_t cw = 0, cw_ok = 0; double cfo_err_sc = 1e9; };
+
+GridBurst runGridBurst(const OFDMParams& o, double range_sc, double off_sc, double esn0_db, uint32_t seed, size_t frames) {
+    const uint8_t m48 = kLinkModeLowRateFrom;
+    CarrierLinkConfig cfg = makeCfg(o, m48, m48, 0.0, kLowRateFloor);
+    cfg.preamble_every_frames = 2;
+    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
+    const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
+    if (range_sc > 0.0) {
+        cfg.cfo_acquisition_range_hz = range_sc * spacing;
+        const std::string why = validateCarrierLinkConfig(cfg);
+        if (!why.empty()) { std::printf("grid config refused: %s\n", why.c_str()); std::exit(2); }
+    }
+    GridBurst r;
+    r.sent = frames;
+    CarrierTx tx(cfg);
+    Packets pk(0x9F000000u + seed);
+    ComplexBuf x;
+    const size_t pad = 37 + (seed * 2654435761u) % (3 * cfg.ofdm.symbolLength());
+    x.assign(pad, ComplexSample(0.f, 0.f));
+    for (size_t f = 0; f < frames; ++f) {
+        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+        tx.emitFrame(x);
+    }
+    const double off_hz = ((seed & 1u) ? -1.0 : 1.0) * off_sc * spacing;
+    rotateCarrier(x, off_hz, fs);
+    addNoise(x, sigma2For(cfg, esn0_db), 0x9F100000u + seed);
+    CarrierRx rx(cfg);
+    feedChunks(rx, x, 2048);
+    const RxOut o2 = finish(rx, pk.sent);
+    r.acq = o2.st.acquisitions; r.frames = o2.st.frames; r.refused = o2.st.offset_refused;
+    r.unconfirmed = o2.st.acq_unconfirmed;
+    r.cw = o2.st.codewords; r.cw_ok = o2.st.codewords_ok;
+    r.delivered = o2.d.ids.size(); r.corrupt = o2.d.corrupt;
+    r.cfo_err_sc = std::fabs(static_cast<double>(o2.cfo_hz) - off_hz) / spacing;
+    return r;
+}
+
+struct GridCell { size_t n = 0, locked = 0, decoded = 0, refused = 0, falsel = 0, unconfirmed = 0, freq_ok = 0, delivered = 0; uint64_t cw = 0, cw_ok = 0; };
+
+void testAcquisitionGrid(size_t bursts, bool full, int only_plan = -1, double low_shift_db = 0.0, bool beyond_only = false) {
+    std::printf("=== 14v: acquisition grid (%zu bursts a cell%s) ===\n", bursts, full ? ", full grid" : "");
+    struct P { const char* name; OFDMParams o; };
+    std::vector<P> ps = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                          {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+                          {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
+    if (full) ps.push_back({"FFT 256 at 48 kHz, CP 32", smallFftParams(256, 48000, 32)});
+    enum Kind { In, Past, Beyond };
+    struct Off { double sc, range; Kind kind; };
+    std::vector<Off> offs;
+    if (full) {
+        for (double s : {0.45, 1.0, 5.0}) offs.push_back({s, 0.0, In});
+        offs.push_back({20.0, 24.0, In});
+        for (double s : {17.0, 20.0}) offs.push_back({s, 0.0, Past});
+        for (double s : {25.0, 28.0}) offs.push_back({s, 24.0, Past});
+        for (double s : {23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 40.0}) offs.push_back({s, 0.0, Beyond});
+        for (double s : {32.0, 36.0, 40.0}) offs.push_back({s, 24.0, Beyond});
+    } else {
+        for (double s : {0.45, 5.0}) offs.push_back({s, 0.0, In});
+        offs.push_back({20.0, 24.0, In});
+        offs.push_back({17.0, 0.0, Past});
+        offs.push_back({28.0, 24.0, Past});
+        offs.push_back({24.0, 0.0, Beyond});
+        offs.push_back({36.0, 24.0, Beyond});
+    }
+    if (beyond_only) offs.erase(std::remove_if(offs.begin(), offs.end(), [](const Off& o) { return o.kind != Beyond; }), offs.end());
+    const size_t kFrames = 4;
+    int plan_i = -1;
+    for (const P& p : ps) {
+        if (only_plan >= 0 && ++plan_i != only_plan) continue;
+        const double half = static_cast<double>(p.o.fft_size) / 2.0;
+        const SubcarrierAllocation al = computeAllocation(p.o);
+        const bool narrow = 2 * (al.dataCount() + al.pilotCount()) < p.o.fft_size;   // the active band under half the FFT
+        // The most robust mode's 1 % point through CarrierTx, noise and
+        // CarrierRx on the small plans is 1 dB above kLoss1 (measured with 30
+        // bursts a cell, codewords ok at -4.37 dB / -3.37 dB / -2.37 dB: FFT
+        // 64 84 to 89 % / 99 to 100 % / 100 %; FFT 128 92 to 100 % / 100 % /
+        // 100 %; SSB 72 to 76 % / 99.2 to 100 % / 100 %), so the low level is
+        // kLoss1 + 1 dB; the lock itself is gated at -4.37 dB by 14r.
+        const double low = kLoss1.lowrate_bpsk_14 + 1.0 + low_shift_db;
+        const double levels[] = {low, 10.0, 30.0};
+        std::printf("  %s\n    offset(sc) range  level(dB)  locked decoded refused false unconfirmed delivered  codewords ok\n", p.name);
+        for (const Off& of : offs) {
+            // An offset at or past half the sample rate wraps onto the other
+            // side of the band and means nothing; the range must also fit the
+            // plan (validation refuses ranges past rate/2 - 7 spacings).
+            if (of.sc >= half - 0.5) continue;
+            if (of.range > 0.0 && of.range > half - 7.0) continue;
+            for (double esn0 : levels) {
+                GridCell c;
+                for (size_t b = 0; b < bursts; ++b) {
+                    const GridBurst r = runGridBurst(p.o, of.range, of.sc, esn0, static_cast<uint32_t>(b + 1), kFrames);
+                    ++c.n;
+                    const bool first = r.acq == 1 && r.frames + 1 >= r.sent;
+                    const bool dec = first && r.corrupt == 0 && r.cw > 0 && r.cw_ok == r.cw;
+                    if (of.kind == In) {
+                        if (first) { ++c.locked; c.cw += r.cw; c.cw_ok += r.cw_ok; }
+                        if (dec) ++c.decoded;
+                        if (first && r.cfo_err_sc < 0.1) ++c.freq_ok;
+                    } else {
+                        if (r.refused > 0 && r.acq == 0) ++c.refused;
+                        if (r.acq > 0 || r.frames > 0 || r.delivered > 0) ++c.falsel;
+                    }
+                    c.unconfirmed += r.unconfirmed;
+                    c.delivered += r.delivered;
+                }
+                std::printf("    %9.2f %5.0f %9.2f  %6zu %7zu %7zu %5zu %11zu %9zu  %5.1f %%\n", of.sc, of.range, esn0, c.locked, c.decoded, c.refused, c.falsel, c.unconfirmed, c.delivered,
+                            c.cw ? 100.0 * static_cast<double>(c.cw_ok) / static_cast<double>(c.cw) : 0.0);
+                char msg[260];
+                const bool lowlvl = esn0 < 0.0;
+                const size_t need_pct = lowlvl ? 95 : 100;
+                if (of.kind == In) {
+                    std::snprintf(msg, sizeof msg, "%s, offset %.2f sc (range %.0f) at %.2f dB: %zu of %zu locked on the first preamble, %zu with every codeword ok, codewords ok %llu of %llu, %zu with the offset within 0.1 sc (need locked and codewords ok at least %zu %%)",
+                                  p.name, of.sc, of.range, esn0, c.locked, c.n, c.decoded, static_cast<unsigned long long>(c.cw_ok), static_cast<unsigned long long>(c.cw), c.freq_ok, need_pct);
+                    check(c.locked * 100 >= c.n * need_pct && c.cw_ok * 100 >= c.cw * need_pct && c.cw > 0 && c.freq_ok * 100 >= c.locked * 99, msg);
+                } else if (of.kind == Past) {
+                    std::snprintf(msg, sizeof msg, "%s, offset %.2f sc past the limit (range %.0f) at %.2f dB: %zu of %zu refused, %zu with a lock or a frame (need refused >= %zu %%, none locked)",
+                                  p.name, of.sc, of.range, esn0, c.refused, c.n, c.falsel, need_pct);
+                    check(c.falsel == 0 && c.refused * 100 >= c.n * need_pct, msg);
+                } else {
+                    std::snprintf(msg, sizeof msg, "%s, offset %.2f sc beyond the search (range %.0f) at %.2f dB: %zu of %zu bursts with a lock or a frame that survived (need 0), %zu dropped unconfirmed",
+                                  p.name, of.sc, of.range, esn0, c.falsel, c.n, c.unconfirmed);
+                    check(c.falsel == 0, msg);
+                    // A narrow plan (the SSB plan, 77 of 256 bins) searches 12
+                    // subcarriers past its range, so a preamble past the range
+                    // is found at its own offset and refused instead of
+                    // aliasing into the range and being dropped after a
+                    // provisional lock. Measured on the SSB plan with 100 bursts
+                    // a cell, 24 cells at 23 to 40 subcarriers at 10 and 30 dB:
+                    // unconfirmed 7 to 18 a cell before, 0 in every cell after.
+                    // The wider plans stay at 0 to 4 in 300, so no gate there.
+                    if (narrow) {
+                        std::snprintf(msg, sizeof msg, "%s, offset %.2f sc (range %.0f) at %.2f dB: %zu of %zu bursts dropped unconfirmed (need 0)",
+                                      p.name, of.sc, of.range, esn0, c.unconfirmed, c.n);
+                        check(c.unconfirmed == 0, msg);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 14z: what a provisional lock that is dropped unconfirmed costs. A burst of
+// `a_frames` frames at a carrier offset past the search (the receiver takes it
+// for a preamble at an aliased offset, locks provisionally, and drops the lock
+// when the first frame's PLS fails), directly followed by an in-range burst of
+// 4 frames at 0.45 subcarrier, so the second preamble arrives one preamble
+// spacing (a_frames = 2) or one frame (a_frames = 1) after the first. The
+// control is the same stream with silence in place of the first burst.
+struct ProvTrial {
+    uint64_t acq = 0, unconfirmed = 0;
+    size_t delivered = 0, sent = 0;
+    long lock_at = -1, drop_at = -1;   // sample index (64-sample chunks) of the provisional lock and of its drop
+    long b_start = 0;
+};
+
+ProvTrial runProvTrial(const OFDMParams& o, double off_a_sc, double esn0_db, uint32_t seed, size_t a_frames, bool with_a) {
+    const uint8_t m48 = kLinkModeLowRateFrom;
+    CarrierLinkConfig cfg = makeCfg(o, m48, m48, 0.0, kLowRateFloor);
+    cfg.preamble_every_frames = 2;
+    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
+    const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
+    const size_t pad = 37 + (seed * 2654435761u) % (3 * cfg.ofdm.symbolLength());
+    ComplexBuf xa(pad, ComplexSample(0.f, 0.f));
+    {
+        CarrierTx tx(cfg);
+        Packets pk(0x9E000000u + seed);
+        for (size_t f = 0; f < a_frames; ++f) {
+            pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+            tx.emitFrame(xa);
+        }
+    }
+    ComplexBuf xb;
+    CarrierTx txb(cfg);
+    Packets pkb(0x9E100000u + seed);
+    for (size_t f = 0; f < 4; ++f) {
+        pkb.topUp(txb, 2 * txb.framePayloadBytes() + 64);
+        txb.emitFrame(xb);
+    }
+    rotateCarrier(xb, 0.45 * spacing, fs);
+    if (with_a) rotateCarrier(xa, ((seed & 1u) ? -1.0 : 1.0) * off_a_sc * spacing, fs);
+    else std::fill(xa.begin(), xa.end(), ComplexSample(0.f, 0.f));
+    ProvTrial r;
+    r.b_start = static_cast<long>(xa.size());
+    ComplexBuf x = xa;
+    x.insert(x.end(), xb.begin(), xb.end());
+    x.insert(x.end(), 2 * cfg.ofdm.symbolLength(), ComplexSample(0.f, 0.f));
+    addNoise(x, sigma2For(cfg, esn0_db), 0x9E200000u + seed);
+    CarrierRx rx(cfg);
+    const size_t chunk = 64;
+    for (size_t i = 0; i < x.size(); i += chunk) {
+        rx.process(x.data() + i, std::min(chunk, x.size() - i));
+        const long at = static_cast<long>(std::min(x.size(), i + chunk));
+        if (r.lock_at < 0 && rx.state() == CarrierRxState::Locked) r.lock_at = at;
+        if (r.lock_at >= 0 && r.drop_at < 0 && rx.stats().acq_unconfirmed > 0) r.drop_at = at;
+    }
+    const RxOut out = finish(rx, pkb.sent);
+    r.acq = out.st.acquisitions;
+    r.unconfirmed = out.st.acq_unconfirmed;
+    r.delivered = out.d.ids.size();
+    r.sent = pkb.sent.size();
+    return r;
+}
+
+void measureProvisionalCost(size_t bursts, int only_plan, double off_sc, double esn0_db) {
+    std::printf("=== 14z: cost of a dropped provisional lock (offset %.1f sc, %.2f dB, %zu bursts a cell) ===\n", off_sc, esn0_db, bursts);
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
+    std::printf("  plan                       first burst  dropped locks  mean s locked  second burst in those: packets delivered, control, bursts with fewer than control, first burst ends (s) after its preamble\n");
+    int pi = -1;
+    for (const P& p : ps) {
+        if (only_plan >= 0 && ++pi != only_plan) continue;
+        const CarrierLinkConfig cfg = makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, 0.0, kLowRateFloor);
+        const double frame_s = static_cast<double>(cfg.frame.symbols_per_frame * cfg.ofdm.symbolLength()) / static_cast<double>(p.o.sample_rate);
+        for (size_t a_frames : {static_cast<size_t>(2), static_cast<size_t>(1)}) {
+            size_t dropped = 0, deliv = 0, ctrl = 0, worse = 0;
+            double sec = 0.0;
+            for (size_t b = 0; b < bursts; ++b) {
+                const uint32_t seed = static_cast<uint32_t>(b + 1);
+                const ProvTrial t = runProvTrial(p.o, off_sc, esn0_db, seed, a_frames, true);
+                if (t.unconfirmed == 0 || t.lock_at < 0 || t.drop_at < 0) continue;
+                const ProvTrial c = runProvTrial(p.o, off_sc, esn0_db, seed, a_frames, false);
+                ++dropped;
+                sec += static_cast<double>(t.drop_at - t.lock_at) / static_cast<double>(p.o.sample_rate);
+                deliv += t.delivered;
+                ctrl += c.delivered;
+                if (t.delivered < c.delivered) ++worse;
+            }
+            std::printf("  %-26s %2zu frames    %9zu       %9.2f      %zu, %zu, %zu   (frame %.2f s)\n", p.name, a_frames, dropped,
+                        dropped ? sec / static_cast<double>(dropped) : 0.0, deliv, ctrl, worse, frame_s);
+        }
+    }
+}
+
+// 14y: far-end diagnosis. The transmitter of one plan, the receiver of another.
+// `far` differs from `near` in the number of long preamble symbols (K), in the
+// frame length (so the plan check), or in the PLS copy count. The burst is 8
+// frames with a preamble every 2 frames; the receiver must report what the far
+// end sends (CarrierRxStats::far_long_syms, far_plan_check, far_pls_copies)
+// within the first 3 preamble periods, and a matching far end, noise alone,
+// and payload alone must report nothing.
+struct FarCase { const char* name; int dk; int dsym; int copies_far; };
+
+CarrierLinkConfig farConfig(const OFDMParams& o, size_t K, int dsym, int copies) {
+    const uint8_t m48 = kLinkModeLowRateFrom;
+    CarrierLinkConfig c = makeCfg(o, m48, m48, 0.0, kLowRateFloor);
+    c.preamble_every_frames = 2;
+    c.frame.preamble_long_syms = static_cast<uint8_t>(K);
+    c.frame.symbols_per_frame = static_cast<size_t>(static_cast<int>(c.frame.symbols_per_frame) + dsym);
+    if (copies > 0) c.frame.pls_copies = static_cast<uint8_t>(copies);
+    const std::string why = validateCarrierLinkConfig(c);
+    if (!why.empty()) { std::printf("far config refused: %s\n", why.c_str()); std::exit(2); }
+    return c;
+}
+
+struct FarRun {
+    bool long_seen = false, plan_seen = false;   // reported within the limit
+    size_t long_at = 0, plan_at = 0, limit = 0;
+    int far_long = 0, far_plan = -1, far_copies = 0;
+    uint64_t long_events = 0, plan_events = 0, acq = 0;
+};
+
+FarRun runFarEnd(const CarrierLinkConfig& tx_cfg, const CarrierLinkConfig& rx_cfg, double esn0_db, uint32_t seed) {
+    FarRun r;
+    CarrierTx tx(tx_cfg);
+    Packets pk(0xFA700000u + seed);
+    ComplexBuf x;
+    const size_t pad = 37 + (seed * 2654435761u) % (3 * tx_cfg.ofdm.symbolLength());
+    x.assign(pad, ComplexSample(0.f, 0.f));
+    for (size_t f = 0; f < 8; ++f) {
+        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+        tx.emitFrame(x);
+    }
+    addNoise(x, sigma2For(tx_cfg, esn0_db), 0xFA800000u + seed);
+    r.limit = pad + 3 * (carrierPreambleSamples(tx_cfg) + 2 * carrierFrameSamples(tx_cfg));
+    CarrierRx rx(rx_cfg);
+    size_t fed = 0;
+    for (size_t i = 0; i < x.size(); i += 2048) {
+        const size_t n = std::min<size_t>(2048, x.size() - i);
+        rx.process(x.data() + i, n);
+        fed = i + n;
+        const CarrierRxStats& s = rx.stats();
+        if (!r.long_seen && s.far_long_events > 0) { r.long_seen = fed <= r.limit; r.long_at = fed; r.far_long = s.far_long_syms; }
+        if (!r.plan_seen && s.far_plan_events > 0) { r.plan_seen = fed <= r.limit; r.plan_at = fed; r.far_plan = s.far_plan_check; r.far_copies = s.far_pls_copies; }
+    }
+    const CarrierRxStats& s = rx.stats();
+    r.long_events = s.far_long_events; r.plan_events = s.far_plan_events; r.acq = s.acquisitions;
+    if (!r.long_seen) r.far_long = s.far_long_syms;
+    if (!r.plan_seen) { r.far_plan = s.far_plan_check; r.far_copies = s.far_pls_copies; }
+    return r;
+}
+
+void testFarEnd(size_t seeds) {
+    std::printf("=== 14y: far-end diagnosis (%zu seeds a cell) ===\n", seeds);
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
+    for (const P& p : ps) {
+        const CarrierLinkConfig base = farConfig(p.o, makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, 0.0, kLowRateFloor).frame.preamble_long_syms, 0, 0);
+        const size_t K0 = base.frame.preamble_long_syms;
+        for (double esn0 : {10.0, 30.0}) {
+            struct Cell { const char* what; size_t far_k, near_k; };
+            const Cell cells[] = { {"far end K+2, this end K", K0 + 2, K0}, {"far end K, this end K+2", K0, K0 + 2} };
+            for (const Cell& c : cells) {
+                const CarrierLinkConfig tx_cfg = farConfig(p.o, c.far_k, 0, 0), rx_cfg = farConfig(p.o, c.near_k, 0, 0);
+                size_t ok = 0, wrong = 0;
+                for (size_t s = 0; s < seeds; ++s) {
+                    const FarRun r = runFarEnd(tx_cfg, rx_cfg, esn0, static_cast<uint32_t>(s + 1));
+                    if (r.long_seen && r.far_long == static_cast<int>(c.far_k)) ++ok;
+                    if (r.long_events > 0 && r.far_long != static_cast<int>(c.far_k)) ++wrong;
+                }
+                char msg[300];
+                std::snprintf(msg, sizeof msg, "%s, %s (K %zu), %.0f dB: %zu of %zu bursts reported K = %zu within 3 preamble periods, %zu reported another count",
+                              p.name, c.what, c.far_k, esn0, ok, seeds, c.far_k, wrong);
+                std::printf("  %s\n", msg);
+                check(ok * 10 >= seeds * 9 && wrong == 0, msg);
+            }
+            // Another frame length, and another PLS copy count: the plan check.
+            struct PCell { const char* what; int dsym; int copies; };
+            const PCell pcells[] = { {"far end 3 symbols longer frame", 3, 0}, {"far end 2 PLS copies", 0, 2} };
+            for (const PCell& c : pcells) {
+                if (c.copies > 0 && c.copies == base.frame.pls_copies) continue;
+                const CarrierLinkConfig tx_cfg = farConfig(p.o, K0, c.dsym, c.copies), rx_cfg = farConfig(p.o, K0, 0, 0);
+                const int want = static_cast<int>(linkPlanCheck(tx_cfg.frame));
+                if (want == static_cast<int>(linkPlanCheck(rx_cfg.frame))) { std::printf("  note: %s has the same plan check\n", c.what); continue; }
+                size_t ok = 0, wrong = 0, long_wrong = 0;
+                for (size_t s = 0; s < seeds; ++s) {
+                    const FarRun r = runFarEnd(tx_cfg, rx_cfg, esn0, static_cast<uint32_t>(s + 1));
+                    if (r.plan_seen && r.far_plan == want) ++ok;
+                    if (r.plan_events > 0 && r.far_plan != want) ++wrong;
+                    long_wrong += r.long_events;
+                }
+                char msg[300];
+                std::snprintf(msg, sizeof msg, "%s, %s, %.0f dB: %zu of %zu bursts reported plan check %d within 3 preamble periods, %zu another one, %zu body counts",
+                              p.name, c.what, esn0, ok, seeds, want, wrong, long_wrong);
+                std::printf("  %s\n", msg);
+                check(ok * 10 >= seeds * 9 && wrong == 0 && long_wrong == 0, msg);
+            }
+            // A matching far end reports nothing, and decodes.
+            {
+                size_t quiet = 0, locked = 0;
+                for (size_t s = 0; s < seeds; ++s) {
+                    const FarRun r = runFarEnd(base, base, esn0, static_cast<uint32_t>(s + 1));
+                    if (r.long_events == 0 && r.plan_events == 0 && r.far_long == 0 && r.far_plan == -1) ++quiet;
+                    if (r.acq == 1) ++locked;
+                }
+                char msg[300];
+                std::snprintf(msg, sizeof msg, "%s, matching far end (K %zu), %.0f dB: %zu of %zu bursts reported nothing, %zu locked once",
+                              p.name, K0, esn0, quiet, seeds, locked);
+                std::printf("  %s\n", msg);
+                check(quiet == seeds && locked == seeds, msg);
+            }
+        }
+        // Noise alone and payload alone (30 dB, turned by up to 12 subcarriers), whole receiver.
+        {
+            const double fs = static_cast<double>(base.ofdm.sample_rate);
+            const double spacing = fs / static_cast<double>(base.ofdm.fft_size);
+            const size_t advance = std::max<size_t>(carrierPreambleSamples(base) / 2, 1);
+            struct Src { const char* name; bool payload; double esn0; };
+            const Src srcs[] = { {"noise alone", false, 0.0}, {"payload alone at 30 dB", true, 30.0} };
+            for (const Src& s : srcs) {
+                uint64_t events = 0;
+                size_t windows = 0;
+                for (size_t t = 0; t < 2; ++t) {
+                    CarrierTx tx(base);
+                    Packets pk(0xFA900000u + static_cast<uint32_t>(t));
+                    ComplexBuf x;
+                    for (int f = 0; f < 61; ++f) { pk.topUp(tx, 2 * tx.framePayloadBytes() + 64); tx.emitFrame(x); }
+                    x.erase(x.begin(), x.begin() + static_cast<ptrdiff_t>(carrierPreambleSamples(base) + carrierFrameSamples(base)));
+                    if (!s.payload) std::fill(x.begin(), x.end(), ComplexSample(0.f, 0.f));
+                    else rotateCarrier(x, (static_cast<double>(t) - 0.5) * 20.0 * spacing, fs);
+                    addNoise(x, sigma2For(base, s.payload ? s.esn0 : 0.0), 0xFAA00000u + static_cast<uint32_t>(t));
+                    CarrierRx rx(base);
+                    for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
+                    events += rx.stats().far_long_events + rx.stats().far_plan_events;
+                    windows += x.size() / advance;
+                }
+                char msg[300];
+                std::snprintf(msg, sizeof msg, "%s, %s: %llu reports over about %zu search windows (need none, at least 200 windows)",
+                              p.name, s.name, static_cast<unsigned long long>(events), windows);
+                std::printf("  %s\n", msg);
+                check(events == 0 && windows >= 200, msg);
+            }
+        }
+    }
+}
+
+// 14s: the periodic check scans with an FFT cross-correlation and evaluates the
+// exact statistic only at the best candidates. Against the exact statistic at
+// every start of its range (the same check asked for one start at a time) on
+// the check's own range: on a real preamble and on payload, at -4.37 dB, 0 dB,
+// and 30 dB, with and without a strong tone beside the band. The statistic
+// must agree to 0.1 % and the position exactly.
+void testCheckScanExact() {
+    std::printf("=== 14s: the check's pruned scan and the exact statistic at every start agree ===\n");
     struct P { const char* name; uint32_t fft, rate, cp; };
     const P ps[] = { {"FFT 256 at 48 kHz, CP 32", 256, 48000, 32}, {"FFT 1024 at 48 kHz, CP 128", 1024, 48000, 128},
                      {"FFT 2048 at 48 kHz, CP 256", 2048, 48000, 256} };
@@ -2053,31 +2700,35 @@ void testLongBlockFast() {
                         x[i] += ComplexSample(static_cast<float>(amp * std::cos(a)), static_cast<float>(amp * std::sin(a)));
                     }
                 }
-                LongBlockDetector det(cfg.ofdm);
                 const size_t sym = cfg.ofdm.symbolLength(), cp = cfg.ofdm.cpLength();
                 const size_t K = cfg.frame.preamble_long_syms;
+                const PreambleSearch det(cfg.ofdm, K, 0.0);
                 const size_t pre_len = carrierPreambleSamples(cfg);
-                const size_t d0 = kCarrierShortReps * (cfg.ofdm.fft_size / 4) + cp + cp / 2;
-                const size_t tol = carrierPreambleCheckSearch(cfg.ofdm);
+                const long d0 = static_cast<long>(kCarrierShortReps * (cfg.ofdm.fft_size / 4) + cp + cp / 2);
+                const long tol = static_cast<long>(carrierPreambleCheckSearch(cfg.ofdm));
                 const size_t starts[] = { 0, pre_len + 2 * sym + sym / 3 + 1, pre_len + 2 * sym + 2 * (sym / 3 + 1) };
                 for (size_t start : starts) {
                     if (start + pre_len + sym > x.size()) continue;
-                    const ComplexBuf seg(x.begin() + static_cast<ptrdiff_t>(start), x.begin() + static_cast<ptrdiff_t>(start + pre_len + sym));
-                    LongBlockStat a, b;
-                    const bool ra = det.search(seg, d0 - tol, d0 + tol, K, a, LongBlockDetector::Method::Direct);
-                    const bool rb = det.search(seg, d0 - tol, d0 + tol, K, b, LongBlockDetector::Method::Fast);
+                    const ComplexSample* seg = x.data() + start;
+                    const size_t len = pre_len + sym;
+                    const PreambleHit fast = det.check(seg, len, d0, tol);
+                    double best = -1.0; long best_pos = -1;
+                    for (long d = d0 - tol; d <= d0 + tol; ++d) {
+                        const PreambleHit one = det.check(seg, len, d, 0);
+                        if (one.body_start == d && one.stat_a > best) { best = one.stat_a; best_pos = d; }
+                    }
                     ++n;
-                    if (ra != rb) { ++bad_stat; continue; }
-                    if (!ra) continue;
-                    const double rel = std::fabs(a.stat - b.stat) / std::max(a.stat, 1e-12);
+                    if ((fast.body_start < 0) != (best_pos < 0)) { ++bad_stat; continue; }
+                    if (best_pos < 0) continue;
+                    const double rel = std::fabs(best - fast.stat_a) / std::max(best, 1e-12);
                     worst = std::max(worst, rel);
                     if (rel > 1e-3) ++bad_stat;
-                    if (a.offset != b.offset) ++bad_pos;
+                    if (best_pos != fast.body_start) ++bad_pos;
                 }
             }
         }
         char msg[260];
-        std::snprintf(msg, sizeof msg, "%s: %zu searches, %zu statistics differ by more than 0.1 %% (worst %.2e), %zu positions differ", p.name, n, bad_stat, worst, bad_pos);
+        std::snprintf(msg, sizeof msg, "%s: %zu checks, %zu statistics differ by more than 0.1 %% (worst %.2e), %zu positions differ", p.name, n, bad_stat, worst, bad_pos);
         std::printf("  %s\n", msg);
         check(n > 0 && bad_stat == 0 && bad_pos == 0, msg);
     }
@@ -2105,15 +2756,14 @@ void measurePreambleCheckTime() {
         const size_t pre_len = carrierPreambleSamples(cfg);
         const size_t d0 = kCarrierShortReps * (cfg.ofdm.fft_size / 4) + cp + cp / 2;
         const size_t tol = carrierPreambleCheckSearch(cfg.ofdm);
-        LongBlockDetector det(cfg.ofdm);
-        const ComplexBuf seg(x.begin(), x.begin() + static_cast<ptrdiff_t>(pre_len + sym));
-        LongBlockStat bs;
+        const PreambleSearch det(cfg.ofdm, K, 0.0);
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = det.search(seg, d0 - tol, d0 + tol, K, bs);
+        const PreambleHit bs = det.check(x.data(), pre_len + sym, static_cast<long>(d0), static_cast<long>(tol));
+        const bool ok = bs.body_start >= 0;
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const double pre_s = static_cast<double>(pre_len) / p.rate;
         std::printf("%s, K=%zu: check %s, stat %.2f at offset %d of %zu, %.3f s for a preamble of %.3f s (%.1f %% of real time)\n",
-                    p.name, K, ok ? "ran" : "did not run", bs.stat, bs.offset, 2 * tol + 1, sec, pre_s, 100.0 * sec / pre_s);
+                    p.name, K, ok ? "ran" : "did not run", bs.stat_a, static_cast<int>(bs.body_start), 2 * tol + 1, sec, pre_s, 100.0 * sec / pre_s);
         std::fflush(stdout);
     }
 }
@@ -2346,6 +2996,30 @@ void testRetuneWindow() {
     for (size_t i = 0; i < feed; i += 800) rx.process(x.data() + i, std::min<size_t>(800, feed - i));
     check(rx.state() == CarrierRxState::Locked && rx.stats().frames >= 15, "locked after 25 of 40 frames");
     const size_t keep = std::max<size_t>(64, 2 * cfg.ofdm.cpLength());
+    // The boundary at many feed points, with a zero shift (an accepted report
+    // changes nothing): the read position moves from call to call and the
+    // buffer is compacted from time to time, and the receiver holds `keep`
+    // samples before its read position whatever the last compaction or timing
+    // correction did. samples_in - buffered() is the read position.
+    {
+        static const size_t chunk[] = {1, 5, 63, 64, 65, 129, 1000, 7777, 9000, 33, 2048, 17};
+        size_t bad = 0, points = 0, at = feed;
+        for (int round = 0; round < 6 && at < x.size(); ++round) {
+            for (const size_t c0 : chunk) {
+                const size_t c = std::min(c0, x.size() - at);
+                if (c == 0) break;
+                rx.process(x.data() + at, c);
+                at += c;
+                const uint64_t pos = rx.stats().samples_in - rx.buffered();
+                bool refused = false, accepted = true;
+                try { rx.frontEndRetuned(0.0, pos - keep - 1); } catch (const std::invalid_argument&) { refused = true; }
+                try { rx.frontEndRetuned(0.0, pos - keep); } catch (const std::invalid_argument&) { accepted = false; }
+                ++points;
+                if (!refused || !accepted) ++bad;
+            }
+        }
+        check(points >= 50 && bad == 0, "the oldest sample is accepted and one older refused at every feed point");
+    }
     // No afc, no pending drop: the receiver holds samples_in - buffered() - keep and up.
     const uint64_t oldest = rx.stats().samples_in - rx.buffered() - keep;
     const float cfo0 = rx.cfoHz();
@@ -2503,6 +3177,7 @@ void testWideEarliestPreamble() { testWideEarliestPreambleAt(30.0, 3); testWideE
 // sample either side costs 5 to 9 dB, a whole sample 20.
 struct HandoverRun {
     size_t frames = 0, bad_frames = 0, cw = 0, cw_ok = 0, acq = 0, lost = 0;
+    size_t later_bad = 0;   ///< failed frames after the first one reported
     bool   handed = false;
     double coarse_after = 1e9;
 };
@@ -2632,8 +3307,7 @@ HandoverRun handoverRun(size_t fft, uint32_t rate, double range_hz, double off_h
             }
             settled_at = at;
             narrow_due = true;
-            r.handed = true;
-        } else if (narrow_due && chan.outputSamples() >= settled_at) {
+            r.handed = true;        } else if (narrow_due && chan.outputSamples() >= settled_at) {
             narrow_due = false;
             chan.setWide(false);
         }
@@ -2642,8 +3316,14 @@ HandoverRun handoverRun(size_t fft, uint32_t rate, double range_hz, double off_h
     r.frames = o.st.frames; r.cw = o.st.codewords; r.cw_ok = o.st.codewords_ok;
     r.acq = o.st.acquisitions; r.lost = o.st.locks_lost;
     r.coarse_after = rx.coarseOffsetHz();
-    for (const CarrierRxFrame& f : o.frames)
-        if (f.link.codewords == 0 || f.link.codewords_ok != f.link.codewords) ++r.bad_frames;
+    size_t fi = 0;
+    for (const CarrierRxFrame& f : o.frames) {
+        if (f.link.codewords == 0 || f.link.codewords_ok != f.link.codewords) {
+            ++r.bad_frames;
+            if (fi > 0) ++r.later_bad;
+        }
+        ++fi;
+    }
     return r;
 }
 
@@ -2703,6 +3383,48 @@ void testHandover() {
         }
         std::printf("  for the record, 1024-QAM 8/9 with the step on a whole sample: %zu of %zu runs lose a frame\n", failed, total);
     }
+}
+
+// The frame that holds the oscillator's step at 1024-QAM 8/9 at 45 dB. The
+// step and the channel filter's switch to its narrow setting land inside the
+// first frame, at one symbol index that the input chunk size decides. That
+// symbol's pilots are not the channel, and the channel after it differs from
+// the one before: the receiver holds its estimate over the symbol and restarts
+// the pilot smoothing after it, so the damage stays in the symbol. Measured
+// before that: the equalized EVM of the symbols after the step decayed from
+// -28 dB to -49 dB over twelve symbols (the Wiener smoothing's memory is 0.8
+// per symbol), too high for 1024-QAM 8/9 on the first three of four codewords,
+// in 5 of 80 runs with the shipped pilot signs and in 0 to 1 of 80 with other
+// sign seeds. The gates hold for any sign seed: no frame after the first fails
+// (the damage does not travel), and the first one decodes completely.
+void testSteppedFrame() {
+    std::printf("=== 14t: the frame that holds the step, 1024-QAM 8/9 at 45 dB ===\n");
+    struct Plan { const char* name; size_t fft; uint32_t rate; double range; };
+    const Plan plans[] = {
+        {"FFT 256 at 8 kHz, range 312.5 Hz", 256, 8000, kSsbRangeHz},
+        {"FFT 512 at 16 kHz, range 5187.5 Hz", 512, 16000, 5187.5},
+    };
+    size_t runs = 0, first_bad = 0, later_bad = 0;
+    for (const Plan& pl : plans) {
+        for (int route : {0, 1}) {
+            for (size_t chunk : {480u, 1000u, 2048u, 4800u}) {
+                for (double sign : {1.0, -1.0}) {
+                    const HandoverRun r = handoverRun(pl.fft, pl.rate, pl.range, sign * 0.9 * pl.range, 45.0,
+                                                      21 + static_cast<uint32_t>(chunk), 12, Modulation::QAM1024,
+                                                      FECRate::Rate_8_9, route, chunk, true);
+                    ++runs;
+                    later_bad += r.later_bad;
+                    if (r.bad_frames > r.later_bad) ++first_bad;
+                    if (!r.handed || r.later_bad > 0 || r.bad_frames > r.later_bad)
+                        std::printf("    [FAIL] %s, route %d, chunk %zu, offset %+.1f Hz: handed %d, %zu bad of %zu frames (%zu after the first)\n",
+                                    pl.name, route, chunk, sign * 0.9 * pl.range, r.handed ? 1 : 0, r.bad_frames, r.frames, r.later_bad);
+                }
+            }
+        }
+    }
+    std::printf("  %zu runs, %zu with the first frame failed, %zu failed frames after it\n", runs, first_bad, later_bad);
+    check(later_bad == 0, "no frame after the one holding the step fails, in any of " + std::to_string(runs) + " runs");
+    check(first_bad == 0, "the frame holding the step decodes completely, in any of " + std::to_string(runs) + " runs");
 }
 
 // Range 0 against range nonzero on a signal with no offset: same frames out.
@@ -2993,7 +3715,11 @@ void testWide() {
     testDriftRate();
     testPreambleCheckSmallFft();
     testSmallFftAcquisition();
-    testLongBlockFast();
+    testFirstFramePls();
+    testLockLatency();
+    testWindowTracking(200);
+    testAcquisitionGrid(20, false);
+    testCheckScanExact();
     testFrontEndRetuned();
     testDriftWithFrontEnd();
     testRetuneWindow();
@@ -3001,14 +3727,471 @@ void testWide() {
     testWideEarliestPreamble();
     testDriftLimit();
     testHandover();
+    testSteppedFrame();
     testWideZeroOffsetSame();
     testWideNoise();
+    testFarEnd(8);
+}
+
+struct FaSource { const char* name; double esn0; double shift_sc; bool payload; };
+
+// `--lockrate [bursts]`: bursts of floor mode 48 locked once on their first
+// preamble (the 14r count), at the mode's 1 % point and below it, with the
+// preamble the plan's K rule gives; prints K, the acquisition threshold, and
+// the rate. The sensitivity cost of a change to the acquisition threshold or
+// to the K rule shows here, 40 bursts being too few to see a 2 % loss.
+void measureLockRate(size_t bursts) {
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm()},
+                     {"FFT 256 at 48 kHz, CP 32", smallFftParams(256, 48000, 32)} };
+    for (const P& p : ps) {
+        const uint8_t m48 = kLinkModeLowRateFrom;
+        const CarrierLinkConfig cfg = makeCfg(p.o, m48, m48, 0.0, kLowRateFloor);
+        for (double esn0 : {kLoss1.lowrate_bpsk_14, kLoss1.lowrate_bpsk_14 - 1.0, kLoss1.lowrate_bpsk_14 - 2.0}) {
+            size_t first_ok = 0, lost = 0, cut = 0;
+            for (size_t b = 0; b < bursts; ++b) {
+                const BurstResult r = runSmallFftBurst(p.o, kLowRateFloor, esn0, static_cast<uint32_t>(b + 1), 5);
+                if (r.acq == 1 && r.frames + 1 >= r.sent_frames) ++first_ok;
+                lost += r.lost;
+                cut += r.frames;
+            }
+            std::printf("  %s K=%u thr %.2f at %.2f dB: %zu of %zu bursts locked once on the first preamble, %zu locks lost, %zu frames cut\n",
+                        p.name, static_cast<unsigned>(cfg.frame.preamble_long_syms),
+                        PreambleSearch(cfg.ofdm, cfg.frame.preamble_long_syms, 22.0).thresholdA(kAcquirePfaA), esn0, first_ok, bursts, lost, cut);
+        }
+    }
+}
+
+// `--falselock [streams]`: through the whole receiver, streams of 100 frames
+// that hold no preamble (noise alone, or payload turned by a random offset to
+// 12 subcarriers plus noise) and how many of them make it acquire. The SSB
+// plan has its +-10 subcarrier offset range on, the others have none.
+struct FalseLockRun { size_t acquisitions = 0, streams_locked = 0, delivered = 0, unconfirmed = 0; double seconds = 0.0; };
+
+FalseLockRun falseLockRun(const OFDMParams& o, double range_hz, const FaSource& s, size_t streams) {
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0, kLowRateFloor);
+    cfg.preamble_every_frames = 100000;
+    cfg.cfo_acquisition_range_hz = range_hz;
+    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
+    const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
+    FalseLockRun r;
+    size_t samples = 0;
+    for (size_t t = 0; t < streams; ++t) {
+        CarrierTx tx(cfg);
+        Packets pk(0x9E100000u + static_cast<uint32_t>(t));
+        ComplexBuf x;
+        for (int f = 0; f < 101; ++f) { pk.topUp(tx, 2 * tx.framePayloadBytes() + 64); tx.emitFrame(x); }
+        x.erase(x.begin(), x.begin() + static_cast<ptrdiff_t>(carrierPreambleSamples(cfg) + carrierFrameSamples(cfg)));
+        if (!s.payload) std::fill(x.begin(), x.end(), ComplexSample(0.f, 0.f));
+        else {
+            const double u = (static_cast<double>((t * 2654435761u) % 100001u) / 100000.0 * 2.0 - 1.0) * s.shift_sc;
+            rotateCarrier(x, u * spacing, fs);
+        }
+        addNoise(x, sigma2For(cfg, s.payload ? s.esn0 : 0.0), 0xFA200000u + static_cast<uint32_t>(t));
+        CarrierRx rx(cfg);
+        for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
+        r.acquisitions += rx.stats().acquisitions;
+        r.unconfirmed += rx.stats().acq_unconfirmed;
+        { LinkPacket lp; while (rx.pop(lp)) ++r.delivered; }
+        if (rx.stats().acquisitions) ++r.streams_locked;
+        samples += x.size();
+    }
+    r.seconds = static_cast<double>(samples) / fs;
+    return r;
+}
+
+// 14w: false locks. Streams of 100 frames that hold no preamble (noise alone, or
+// payload turned by a random offset of up to 12 subcarriers plus noise), through
+// the whole receiver: no lock may survive the provisional state and no frame
+// may be delivered. A provisional lock that the first frame's PLS does not
+// confirm is dropped and counts as refused (acq_unconfirmed), which is allowed.
+void testFalseLockGate(size_t streams) {
+    std::printf("=== 14w: false locks on input with no preamble (%zu streams a cell) ===\n", streams);
+    struct P { const char* name; OFDMParams o; double range_hz; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8), 0.0},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16), 0.0},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm(), kSsbRangeHz} };
+    const FaSource srcs[] = { {"noise", 0.0, 0.0, false},
+                              {"payload at -4.37 dB, offset to 12 sc", kLoss1.lowrate_bpsk_14, 12.0, true},
+                              {"payload at 30 dB, offset to 12 sc", 30.0, 12.0, true} };
+    for (const P& p : ps) {
+        for (const FaSource& s : srcs) {
+            const FalseLockRun r = falseLockRun(p.o, p.range_hz, s, streams);
+            char msg[300];
+            std::snprintf(msg, sizeof msg, "%s, %s: %zu of %zu streams (%.0f s) acquired, %zu frames delivered, %zu locks dropped unconfirmed (allowed; need none acquired and none delivered)",
+                          p.name, s.name, r.streams_locked, streams, r.seconds, r.delivered, r.unconfirmed);
+            std::printf("  %s\n", msg);
+            check(r.streams_locked == 0 && r.acquisitions == 0 && r.delivered == 0, msg);
+        }
+    }
+}
+
+void measureFalseLock(size_t streams) {
+    struct P { const char* name; OFDMParams o; double range_hz; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8), 0.0},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16), 0.0},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm(), kSsbRangeHz},
+                     {"FFT 256 at 48 kHz, CP 32", smallFftParams(256, 48000, 32), 0.0} };
+    const FaSource srcs[] = { {"noise", 0.0, 0.0, false}, {"payload +3.7 dB, offset to 12 sc", 3.7, 12.0, true},
+                              {"payload +20 dB, offset to 12 sc", 20.0, 12.0, true} };
+    for (const P& p : ps) {
+        for (const FaSource& s : srcs) {
+            const FalseLockRun r = falseLockRun(p.o, p.range_hz, s, streams);
+            std::printf("  %s, %s: %zu of %zu streams (%.0f s of signal) locked, %zu acquisitions\n", p.name, s.name,
+                        r.streams_locked, streams, r.seconds, r.acquisitions);
+        }
+    }
 }
 
 } // namespace
 
+// `--searchcpu`: CPU of one PreambleSearch::search per window against the real
+// time the window advances (windowSamples() - windowOverlap()), one thread,
+// with a preamble in the window and on noise alone, at 10 dB.
+static double threadCpuSeconds() {
+#ifdef _WIN32
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return 0.0;
+    const auto v = [](const FILETIME& f) { return static_cast<double>((static_cast<unsigned long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime) * 1e-7; };
+    return v(k) + v(u);
+#else
+    return static_cast<double>(std::clock()) / CLOCKS_PER_SEC;
+#endif
+}
+
+void measureSearchCpu() {
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"FFT 256 at 48 kHz, CP 32", smallFftParams(256, 48000, 32)},
+                     {"FFT 2048 at 48 kHz, CP 256", smallFftParams(2048, 48000, 256)},
+                     {"FFT 8192 at 48 kHz, CP 1024", smallFftParams(8192, 48000, 1024)} };
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    for (const P& p : ps) {
+        const CarrierLinkConfig cfg = makeCfg(p.o, q, q, 1.0, kLowRateFloor);
+        const size_t K = cfg.frame.preamble_long_syms;
+        PreambleSearch search(cfg.ofdm, K, kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
+        CarrierTx tx(cfg);
+        Packets pk(0xC0DE0000u);
+        ComplexBuf x(300, ComplexSample(0.f, 0.f));
+        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+        tx.emitFrame(x);
+        // The receiver's own window: the overlap plus half a preamble, advancing by half a preamble.
+        const size_t pre_len = carrierPreambleSamples(cfg);
+        const ComplexBuf whole(x.begin() + 300, x.end());   // from the preamble's first sample, for the periodic check
+        const size_t W = search.windowOverlap() + std::max<size_t>(pre_len / 2, 1);
+        x.resize(W, ComplexSample(0.f, 0.f));
+        ComplexBuf noise(W, ComplexSample(0.f, 0.f));
+        addNoise(x, sigma2For(cfg, 10.0), 7);
+        addNoise(noise, sigma2For(cfg, 10.0), 8);
+        const double real_s = static_cast<double>(W - search.windowOverlap()) / cfg.ofdm.sample_rate;
+        for (int what = 0; what < 2; ++what) {
+            const ComplexBuf& w = what == 0 ? x : noise;
+            PreambleHit h = search.search(w.data(), w.size());   // first call builds the tables
+            const auto tp = std::chrono::steady_clock::now();
+            h = search.search(w.data(), w.size());
+            const double one = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count();
+            const int reps = std::max(3, std::min(200, static_cast<int>(2.0 / std::max(one, 1e-4))));   // about 2 s of CPU: the timer ticks at 15 ms
+            const double c0 = threadCpuSeconds();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps; ++r) h = search.search(w.data(), w.size());
+            const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / reps;
+            const double cpu = (threadCpuSeconds() - c0) / reps;
+            const double s = cpu > 0.0 ? cpu : wall;   // CPU time of this thread, so other load on the machine does not count
+            (void)wall;
+            std::printf("%s K=%zu H=%zu: %s: %.2f ms a window of %zu samples advancing %.1f ms = %.1f %% of real time (found %d confirmed %d at %ld, %.2f subcarriers)\n",
+                        p.name, K, search.hypotheses(), what == 0 ? "preamble" : "noise", s * 1e3, W, real_s * 1e3,
+                        100.0 * s / real_s, h.found, h.confirmed, h.body_start, h.offset_sc);
+        }
+        {
+            // The periodic check while locked: one check per preamble interval.
+            const long span = static_cast<long>(carrierPreambleCheckSearch(cfg.ofdm));
+            const long d0 = static_cast<long>(kCarrierShortReps * (cfg.ofdm.fft_size / 4) + cfg.ofdm.cpLength() + cfg.ofdm.cpLength() / 2);
+            const size_t seg = std::min(pre_len + cfg.ofdm.symbolLength(), whole.size());
+            PreambleHit h = search.check(whole.data(), seg, d0, span);
+            const int reps = 5;
+            const double c0 = threadCpuSeconds();
+            for (int r = 0; r < reps; ++r) h = search.check(whole.data(), seg, d0, span);
+            const double cpu = (threadCpuSeconds() - c0) / reps;
+            const double interval_s = (static_cast<double>(carrierFrameSamples(cfg)) * static_cast<double>(cfg.preamble_every_frames) + static_cast<double>(pre_len)) / cfg.ofdm.sample_rate;
+            std::printf("%s: periodic check while locked: %.2f ms once an interval of %.2f s = %.2f %% of real time\n", p.name, cpu * 1e3, interval_s, 100.0 * cpu / interval_s);
+        }
+    }
+}
+
+// `--searchwin`: one line per recorded window (plan, seed, offset, level): the
+// search result. Run before and after a change to the search and diff the two
+// outputs: the winner must not change and the statistic only within float
+// rounding.
+void printSearchWindows() {
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT64", smallFftParams(64, 12000, 8)},
+                     {"FFT128", smallFftParams(128, 24000, 16)},
+                     {"FFT256", smallFftParams(256, 48000, 32)},
+                     {"SSB", ssbOfdm()} };
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    const double offs[] = {0.0, 0.45, 1.5, 5.0, -9.5, 15.5};
+    const double levels[] = {-4.37, 10.0, 30.0};
+    for (const P& p : ps) {
+        const CarrierLinkConfig cfg = makeCfg(p.o, q, q, 1.0, kLowRateFloor);
+        const size_t K = cfg.frame.preamble_long_syms;
+        PreambleSearch search(cfg.ofdm, K, kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
+        const double spacing = cfg.ofdm.sample_rate / static_cast<double>(cfg.ofdm.fft_size);
+        for (uint32_t seed = 0; seed < 8; ++seed) {
+            for (double off : offs) {
+                for (double lvl : levels) {
+                    CarrierTx tx(cfg);
+                    Packets pk(0xC0DE0000u + seed);
+                    ComplexBuf x(100 + 37 * seed, ComplexSample(0.f, 0.f));
+                    pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+                    tx.emitFrame(x);
+                    x.resize(search.windowSamples(), ComplexSample(0.f, 0.f));
+                    rotateCarrier(x, off * spacing, cfg.ofdm.sample_rate);
+                    addNoise(x, sigma2For(cfg, lvl), 0x5EED0000u + seed * 7919u + static_cast<uint32_t>(lvl + 10.0));
+                    const PreambleHit h = search.search(x.data(), x.size());
+                    std::printf("%s seed %u off %.2f lvl %.2f: found %d conf %d lobe %d start %ld off_sc %.4f a %.4f s %.4f\n",
+                                p.name, seed, off, lvl, h.found, h.confirmed, h.side_lobe, h.body_start, h.offset_sc,
+                                h.stat_a, h.stat_s);
+                }
+            }
+        }
+    }
+}
+
+// Per symbol of x (L samples each, starting at 0): keeps the pilot bins (mask 1),
+// the data bins (mask 2), or both (3); removes the others. A diagnostic of which
+// carriers of a payload the search statistics react to.
+void keepBins(ComplexBuf& x, const OFDMParams& o, int mask) {
+    if (mask == 3) return;
+    const SubcarrierAllocation a = computeAllocation(o);
+    const size_t N = o.fft_size, cp = o.cpLength(), L = o.symbolLength();
+    std::vector<char> keep(N, 0);
+    if (mask & 1) for (size_t b : a.pilot_indices) keep[b] = 1;
+    if (mask & 2) for (size_t b : a.data_indices) keep[b] = 1;
+    FFTEngine fft(N);
+    ComplexBuf in(N), spec, out;
+    for (size_t s = 0; s + L <= x.size(); s += L) {
+        for (size_t i = 0; i < N; ++i) in[i] = x[s + cp + i];
+        fft.forward(in, spec);
+        for (size_t b = 0; b < N; ++b) if (!keep[b]) spec[b] = ComplexSample(0.f, 0.f);
+        fft.inverse(spec, out);
+        for (size_t i = 0; i < L; ++i) x[s + i] = out[(i + N - cp) % N];
+    }
+}
+
+// The payload-only stream st of the payload false-alarm runs: 40 frames of
+// QPSK 1/2 packets with the first frame removed, kept to the bins keepBins() says.
+ComplexBuf payloadStream(const CarrierLinkConfig& cfg, uint32_t st, int mask) {
+    CarrierTx tx(cfg);
+    Packets pk(0xB10C0000u + st);
+    ComplexBuf x;
+    for (int f = 0; f < 40; ++f) { pk.topUp(tx, 2 * tx.framePayloadBytes() + 64); tx.emitFrame(x); }
+    x.erase(x.begin(), x.begin() + static_cast<ptrdiff_t>(carrierPreambleSamples(cfg) + carrierFrameSamples(cfg)));
+    keepBins(x, cfg.ofdm, mask);
+    return x;
+}
+
+CarrierLinkConfig payloadFaConfig(const OFDMParams& o) {
+    const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0, kLowRateFloor);
+    cfg.preamble_every_frames = 100000;   // payload only: the first preamble is cut off
+    return cfg;
+}
+
+// Stage-A hits and confirmations over `windows` windows of the plan's search:
+// payload-only windows (as in measurePayloadFalseAlarm, the payload as sent) or,
+// with `noise_only`, windows of noise alone at the same noise level.
+struct FaCounts { size_t n = 0, found = 0, confirmed = 0; };
+
+FaCounts payloadFaCounts(const OFDMParams& o, size_t windows, double level_db, double max_off_sc, bool noise_only,
+                         uint32_t first_stream = 0) {
+    const CarrierLinkConfig cfg = payloadFaConfig(o);
+    const PreambleSearch search(cfg.ofdm, cfg.frame.preamble_long_syms, kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
+    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
+    const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
+    const size_t W = search.windowSamples();
+    const size_t per_stream = 100;
+    FaCounts c;
+    ComplexBuf x;
+    for (uint32_t st = first_stream; c.n < windows; ++st) {
+        if (!noise_only) x = payloadStream(cfg, st, 3);
+        std::mt19937 rng(0xB10C1000u + st);
+        for (size_t w = 0; w < per_stream && c.n < windows; ++w, ++c.n) {
+            ComplexBuf win;
+            if (noise_only) {
+                win.assign(W, ComplexSample(0.f, 0.f));
+            } else {
+                const size_t start = rng() % (x.size() - W);
+                const double u = (static_cast<double>(rng() % 100001u) / 100000.0 * 2.0 - 1.0) * max_off_sc;
+                win.assign(x.begin() + static_cast<ptrdiff_t>(start), x.begin() + static_cast<ptrdiff_t>(start + W));
+                rotateCarrier(win, u * spacing, fs);
+            }
+            addNoise(win, sigma2For(cfg, level_db), 0xB10C2000u + st * 1000u + static_cast<uint32_t>(w));
+            const PreambleHit h = search.search(win.data(), win.size());
+            if (h.found) ++c.found;
+            if (h.confirmed) ++c.confirmed;
+        }
+    }
+    return c;
+}
+
+// Payload windows that an earlier search confirmed when the pilots were the
+// same comb in every symbol (30 dB, found by the payload false-alarm run):
+// their comb matched the long block and the short block at a wrong offset. The
+// pilots now carry a sign per pilot and symbol (pilotPolarity), and the search
+// finds nothing on any of them.
+void testPayloadKnownFalse() {
+    std::printf("\n=== payload windows that once confirmed ===\n");
+    struct W { const char* name; OFDMParams o; uint32_t st; size_t start; double u; uint32_t ns; };
+    const W ws[] = {
+        {"FFT 64", smallFftParams(64, 12000, 8), 109, 31494, 1.3214, 2970470894u},
+        {"FFT 64", smallFftParams(64, 12000, 8), 176, 60072, 4.4374, 2970537951u},
+        {"SSB", ssbOfdm(), 71, 183558, 6.5340, 2970432870u},
+    };
+    for (const W& w : ws) {
+        const CarrierLinkConfig cfg = payloadFaConfig(w.o);
+        const PreambleSearch search(cfg.ofdm, cfg.frame.preamble_long_syms, kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
+        const double fs = static_cast<double>(cfg.ofdm.sample_rate);
+        const ComplexBuf x = payloadStream(cfg, w.st, 3);
+        const size_t W3 = search.windowSamples();
+        ComplexBuf win(x.begin() + static_cast<ptrdiff_t>(w.start), x.begin() + static_cast<ptrdiff_t>(w.start + W3));
+        rotateCarrier(win, w.u * fs / static_cast<double>(cfg.ofdm.fft_size), fs);
+        addNoise(win, sigma2For(cfg, 30.0), w.ns);
+        const PreambleHit h = search.search(win.data(), win.size());
+        check(!h.found && !h.confirmed, std::string(w.name) + " stream " + std::to_string(w.st) + ": nothing is found and nothing confirms (found " +
+              std::to_string(h.found) + ", confirmed " + std::to_string(h.confirmed) + ")");
+    }
+
+    // Over payload-only streams (30 dB, offsets to +-12 subcarriers) stage A
+    // fires about as often as on noise at the same level. Measured at 10000
+    // windows, payload against noise: FFT 64 5 and 4, FFT 128 6 and 15, SSB 11
+    // and 10, no confirmation. The gate runs 4000 windows (32 s for the three
+    // plans; payload against noise there: FFT 64 0 and 2, FFT 128 2 and 4, SSB
+    // 0 and 3) and allows twice the noise count plus 8. With the pilots as a
+    // constant comb stage A fires on 3320, 190, and 1590 of the 4000 windows
+    // and the FFT 64 plan confirms one, so the gate fails there.
+    // The two pilots beside a carrier's center now carry a constant sign (see
+    // pilotPolarities), and on the FFT 64 plan, whose eight pilots include
+    // them, stage A fires more on payload than on noise: 22 of 4000 windows
+    // against 2 with the bound above (old bound 2 x 2 + 8 = 12, so it failed).
+    // Measured over five sets of window seeds (streams 0, 40, 80, 120, and 160
+    // on, 4000 windows each): payload 22, 10, 21, 16, and 19, noise 2, 0, 3, 1,
+    // and 3, none confirmed. The FFT 64 bound is the worst count, 22, plus 6:
+    // 28 of 4000 (0.7 %); the other plans keep 2 x noise + 8. The count with
+    // every pilot sign off was 3320, so the bound still fails on the defect.
+    const struct { const char* name; OFDMParams o; } plans[] = {
+        {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+        {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+        {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
+    for (const auto& p : plans) {
+        const FaCounts pay = payloadFaCounts(p.o, 4000, 30.0, 12.0, false);
+        const FaCounts noi = payloadFaCounts(p.o, 4000, 30.0, 12.0, true);
+        const size_t bound = p.o.fft_size == 64 ? 28 : 2 * noi.found + 8;
+        char msg[300];
+        std::snprintf(msg, sizeof msg, "%s: stage A on %zu of %zu payload windows against %zu on noise (at most %zu), %zu confirmed", p.name,
+                      pay.found, pay.n, noi.found, bound, pay.confirmed);
+        std::printf("  %s\n", msg);
+        check(pay.found <= bound && pay.confirmed == 0, msg);
+    }
+}
+
+// `--payloadratio [windows] [plan 0..2, -1 for all] [first stream]`: stage-A
+// hits on payload windows and on noise windows of the same level, per plan,
+// with the time each takes. The first stream picks the window seeds (100
+// windows a stream).
+void measurePayloadRatio(size_t windows, int only = -1, uint32_t first_stream = 0) {
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
+    for (int i = 0; i < 3; ++i) {
+        if (only >= 0 && i != only) continue;
+        const P& p = ps[i];
+        const auto t0 = std::chrono::steady_clock::now();
+        const FaCounts pay = payloadFaCounts(p.o, windows, 30.0, 12.0, false, first_stream);
+        const auto t1 = std::chrono::steady_clock::now();
+        const FaCounts noi = payloadFaCounts(p.o, windows, 30.0, 12.0, true, first_stream);
+        const auto t2 = std::chrono::steady_clock::now();
+        std::printf("%s: streams from %u, %zu windows, payload stage A %zu confirmed %zu (%.1f s), noise stage A %zu confirmed %zu (%.1f s)\n", p.name,
+                    static_cast<unsigned>(first_stream), windows,
+                    pay.found, pay.confirmed, std::chrono::duration<double>(t1 - t0).count(),
+                    noi.found, noi.confirmed, std::chrono::duration<double>(t2 - t1).count());
+    }
+}
+
+// `--payloadfa [windows] [plan] [level_db] [max_offset_sc] [keep]`: payload-only
+// windows (floor-mode plan, QPSK 1/2 frames cut at random starts of random
+// streams, turned by a random offset within +-max_offset_sc subcarriers, noise at
+// level_db) through PreambleSearch::search with the receiver's guard; keep 3
+// (default) is the payload as sent, 1 keeps only its pilot bins, 2 only its
+// data bins. Prints
+// the windows, stage-A hits, side-lobe flags, confirmations, the largest
+// short-block statistic of the stage-A hits against its threshold, and one
+// line per confirmation (stream, window start, offset, noise seed) so the window
+// can be rebuilt.
+void measurePayloadFalseAlarm(size_t windows, int plan, double level_db, double max_off_sc, int mask) {
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm()},
+                     {"FFT 256 at 48 kHz, CP 32", smallFftParams(256, 48000, 32)} };
+    const P& p = ps[plan];
+    const CarrierLinkConfig cfg = payloadFaConfig(p.o);
+    const size_t K = cfg.frame.preamble_long_syms;
+    const PreambleSearch search(cfg.ofdm, K, kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
+    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
+    const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
+    const size_t W = search.windowSamples();
+    const size_t per_stream = 100;
+    size_t n = 0, found = 0, lobe = 0, conf = 0;
+    double max_s_found = 0.0, max_a_found = 0.0;
+    std::vector<double> s_hits;
+    for (uint32_t st = 0; n < windows; ++st) {
+        const ComplexBuf x = payloadStream(cfg, st, mask);
+        std::mt19937 rng(0xB10C1000u + st);
+        for (size_t w = 0; w < per_stream && n < windows; ++w, ++n) {
+            const size_t start = rng() % (x.size() - W);
+            const double u = (static_cast<double>(rng() % 100001u) / 100000.0 * 2.0 - 1.0) * max_off_sc;
+            ComplexBuf win(x.begin() + static_cast<ptrdiff_t>(start), x.begin() + static_cast<ptrdiff_t>(start + W));
+            rotateCarrier(win, u * spacing, fs);
+            const uint32_t ns = 0xB10C2000u + st * 1000u + static_cast<uint32_t>(w);
+            addNoise(win, sigma2For(cfg, level_db), ns);
+            const PreambleHit h = search.search(win.data(), win.size());
+            if (h.found) { ++found; max_a_found = std::max(max_a_found, h.stat_a); if (!h.side_lobe) { max_s_found = std::max(max_s_found, h.stat_s); s_hits.push_back(h.stat_s); } }
+            if (h.found && h.side_lobe) ++lobe;
+            if (h.confirmed) {
+                ++conf;
+                std::printf("  CONFIRMED stream %u start %zu offset_applied %.4f sc noise_seed %u: body_start %ld offset_sc %.4f a %.3f s %.3f\n",
+                            st, start, u, ns, h.body_start, h.offset_sc, h.stat_a, h.stat_s);
+            }
+        }
+    }
+    std::printf("%s K=%zu, payload at %.1f dB, offsets to +-%.1f sc: %zu windows, stage A %zu (thr %.2f, max %.2f), side lobe %zu, confirmed %zu (thr S %.2f, max S of unflagged hits %.2f)\n",
+                p.name, K, level_db, max_off_sc, n, found, search.thresholdA(kAcquirePfaA), max_a_found, lobe, conf,
+                search.thresholdS(kAcquirePfaS), max_s_found);
+    if (!s_hits.empty()) {
+        std::sort(s_hits.begin(), s_hits.end());
+        auto pct = [&](double q) { return s_hits[std::min(s_hits.size() - 1, static_cast<size_t>(q * static_cast<double>(s_hits.size())))]; };
+        std::printf("  short-block statistic of the %zu unflagged stage-A hits: median %.2f, 90 %% %.2f, 99 %% %.2f, 99.9 %% %.2f, max %.2f (a noise-only statistic exceeds x with probability about (2T+1) exp(-x): median %.2f, 99.9 %% %.2f)\n",
+                    s_hits.size(), pct(0.5), pct(0.9), pct(0.99), pct(0.999), s_hits.back(),
+                    std::log(static_cast<double>(2 * search.tolerance() + 1) / 0.5), std::log(static_cast<double>(2 * search.tolerance() + 1) / 0.001));
+    }
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--searchwin") { printSearchWindows(); return 0; }
+        if (argc >= 2 && std::string(argv[1]) == "--payloadratio") { measurePayloadRatio(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 10000u, argc > 3 ? std::atoi(argv[3]) : -1, argc > 4 ? static_cast<uint32_t>(std::atoi(argv[4])) : 0u); return 0; }
+        if (argc >= 2 && std::string(argv[1]) == "--grid") { testAcquisitionGrid(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200u, true, argc > 3 ? std::atoi(argv[3]) : -1, argc > 4 ? std::atof(argv[4]) : 0.0, argc > 5 && std::string(argv[5]) == "beyond"); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc >= 2 && std::string(argv[1]) == "--provlock") { measureProvisionalCost(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 40u, argc > 3 ? std::atoi(argv[3]) : -1, argc > 4 ? std::atof(argv[4]) : 24.0, argc > 5 ? std::atof(argv[5]) : 10.0); return 0; }
+        if (argc >= 2 && std::string(argv[1]) == "--payloadfa") { measurePayloadFalseAlarm(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 10000u, argc > 3 ? std::atoi(argv[3]) : 2, argc > 4 ? std::atof(argv[4]) : 30.0, argc > 5 ? std::atof(argv[5]) : 12.0, argc > 6 ? std::atoi(argv[6]) : 3); return 0; }
+        if (argc >= 2 && std::string(argv[1]) == "--far") { testFarEnd(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 8u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc >= 2 && std::string(argv[1]) == "--falsegate") { testFalseLockGate(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 20u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc >= 2 && std::string(argv[1]) == "--falselock") { measureFalseLock(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 20u); return 0; }
+        if (argc >= 2 && std::string(argv[1]) == "--lockrate") { measureLockRate(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200u); return 0; }
+        if (argc == 2 && std::string(argv[1]) == "--searchcpu") { measureSearchCpu(); return 0; }
         if (argc == 2 && std::string(argv[1]) == "--losspoints") return measureLossPoints();
         if (argc == 2 && std::string(argv[1]) == "--ofdmloss") return measureOfdmLoss();
         if (argc >= 4 && std::string(argv[1]) == "--probe")
@@ -3017,7 +4200,26 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--wide") { testWide(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--retune") { testRetuneWindow(); testUndoLeavesHistory(); testWideEarliestPreamble(); testDriftLimit(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc >= 3 && std::string(argv[1]) == "--earliest") { testWideEarliestPreambleAt(std::atof(argv[2]), argc > 3 ? static_cast<size_t>(std::atoi(argv[3])) : 3u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
-        if (argc == 2 && std::string(argv[1]) == "--smallfft") { testPreambleCheckSmallFft(); testSmallFftAcquisition(); testLongBlockFast();std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc >= 2 && std::string(argv[1]) == "--track") { testWindowTracking(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc >= 4 && std::string(argv[1]) == "--burst") {
+            // --burst <plan 0 FFT 64, 1 FFT 128, 2 SSB> <first burst> [count [Es/N0 dB [frames]]]: the 14r burst, one number a line.
+            const OFDMParams plans[3] = { smallFftParams(64, 12000, 8), smallFftParams(128, 24000, 16), ssbOfdm() };
+            const int pi = std::atoi(argv[2]);
+            if (pi < 0 || pi > 2) { std::printf("plan must be 0, 1 or 2\n"); return 2; }
+            const uint32_t first = static_cast<uint32_t>(std::atoi(argv[3]));
+            const uint32_t count = argc > 4 ? static_cast<uint32_t>(std::atoi(argv[4])) : 1u;
+            const double esn0 = argc > 5 ? std::atof(argv[5]) : kLoss1.lowrate_bpsk_14;
+            const size_t frames = argc > 6 ? static_cast<size_t>(std::atoi(argv[6])) : 5u;
+            for (uint32_t s = first; s < first + count; ++s) {
+                const BurstResult r = runSmallFftBurst(plans[pi], kLowRateFloor, esn0, s, frames);
+                std::printf("burst %u at %.2f dB: %llu acquisitions, %llu locks lost, %llu provisional locks dropped, %llu of %zu frames cut, %llu frames without a PLS\n",
+                            static_cast<unsigned>(s), esn0, static_cast<unsigned long long>(r.acq), static_cast<unsigned long long>(r.lost),
+                            static_cast<unsigned long long>(r.unconfirmed), static_cast<unsigned long long>(r.frames), r.sent_frames,
+                            static_cast<unsigned long long>(r.pls_failed));
+            }
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--smallfft") { testPreambleCheckSmallFft(); testSmallFftAcquisition(); testFirstFramePls(); testLockLatency(); testCheckScanExact();std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 5 && std::string(argv[1]) == "--slip") {
             const std::vector<ModeCase> modes = modeCases();
             const ModeCase& fm = modes[2];
@@ -3034,7 +4236,7 @@ int main(int argc, char** argv) {
             std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
             return g_failures == 0 ? 0 : 1;
         }
-        if (argc == 2 && std::string(argv[1]) == "--fastsearch") { testLongBlockFast(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--fastsearch") { testCheckScanExact(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--pchecktime") { measurePreambleCheckTime(); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--pcheck") { measurePreambleCheck(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 400); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--driftzero") {
@@ -3047,8 +4249,9 @@ int main(int argc, char** argv) {
                              argc > 3 ? static_cast<uint32_t>(std::atoi(argv[3])) : 3u);
             return 0;
         }
-        if (argc == 2 && std::string(argv[1]) == "--handover") { testHandover(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--handover") { testHandover(); testSteppedFrame(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 3 && std::string(argv[1]) == "--widemeasure") { measureWide(std::atoi(argv[2])); return 0; }
+        if (argc == 2 && std::string(argv[1]) == "--payloadknown") { testPayloadKnownFalse(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--big") { testBigConfigs(); return g_failures == 0 ? 0 : 1; }
         if (argc != 1) { std::fprintf(stderr, "usage: carrier_link_test [--losspoints|--big|--wide]\n"); return 2; }
         const auto t0 = std::chrono::steady_clock::now();
@@ -3064,12 +4267,14 @@ int main(int argc, char** argv) {
         testSamplesDropped(modes);
         testSlipRecovery(modes);
         testBigConfigs();
+        testPayloadKnownFalse();
         testTxRestart(modes);
         testModeChange();
         testControls(modes);
         testNoise();
         testManyPackets(modes);
         testWide();
+        testFalseLockGate(6);
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("\ncarrier_link_test: %d checks, %d failed, %.1f s\n", g_checks, g_failures, secs);
         return g_failures == 0 ? 0 : 1;

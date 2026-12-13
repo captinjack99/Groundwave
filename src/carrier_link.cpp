@@ -15,9 +15,6 @@ namespace gw {
 
 namespace {
 
-// Longest frame makeCarrierLinkConfig will search for, in OFDM symbols.
-constexpr size_t kMaxSearchSymbols = 4096;
-
 // Empty when the frame fits kCarrierMaxFrameSeconds; otherwise the sentence.
 std::string frameTooLong(const CarrierLinkConfig& cfg, size_t data_carriers) {
     const double frame_s = static_cast<double>(carrierFrameSamples(cfg)) /
@@ -31,9 +28,6 @@ std::string frameTooLong(const CarrierLinkConfig& cfg, size_t data_carriers) {
            " data carriers, too few for a frame of that mode. Widen the carrier, "
            "or choose a less robust most-robust mode.";
 }
-
-// Fewest short-block comb tones a carrier-offset search can run on.
-constexpr size_t kCarrierMinCombTonesForRange = 16;
 
 std::string fmtHz(double hz) {
     char b[48];
@@ -50,6 +44,73 @@ size_t carrierPreambleSamples(const CarrierLinkConfig& cfg) {
 
 size_t carrierFrameSamples(const CarrierLinkConfig& cfg) {
     return cfg.frame.symbols_per_frame * cfg.ofdm.symbolLength();
+}
+
+namespace {
+
+// The configuration for an already chosen frame shape. `who` names what the
+// frame was sized for in a refusal ("mode 8", "the declared modes");
+// `fallback_tx_mode` is the mode the transmitter starts in when the default
+// does not fit the frame.
+CarrierLinkConfig configFromShape(const OFDMParams& ofdm, size_t n_data, uint8_t K, size_t symbols,
+                                  uint8_t pls_copies, double preamble_interval_s,
+                                  int fallback_tx_mode, const std::string& who) {
+    CarrierLinkConfig cfg;
+    cfg.ofdm = ofdm;
+    cfg.frame.data_cells_per_symbol = n_data;
+    cfg.frame.pls_copies = pls_copies;
+    cfg.frame.preamble_long_syms = K;
+    cfg.frame.symbols_per_frame = symbols;
+    {
+        const std::string why = frameTooLong(cfg, n_data);
+        if (!why.empty())
+            throw std::invalid_argument("makeCarrierLinkConfig: " + who + " needs a frame of " +
+                                        std::to_string(symbols) + " OFDM symbols. " + why);
+    }
+    cfg.preamble_every_frames = 0;
+    if (preamble_interval_s > 0.0) {
+        const double frame_s = static_cast<double>(symbols) * ofdm.symbolDuration();
+        const double n = std::round(preamble_interval_s / frame_s);
+        cfg.preamble_every_frames = static_cast<uint32_t>(std::max(1.0, n));
+    }
+    if (fallback_tx_mode >= 0 && !linkFrameGeometry(cfg.frame, cfg.tx_mode).ok)
+        cfg.tx_mode = static_cast<uint8_t>(fallback_tx_mode);
+    return cfg;
+}
+
+}  // namespace
+
+CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
+                                        const LinkFrameProfile& profile,
+                                        double preamble_interval_s) {
+    if (profile.K < 2 || profile.K > 16)
+        throw std::invalid_argument(
+            "The preamble must have between 2 and 16 long symbols (asked for " +
+            std::to_string(profile.K) + ").");
+    if (profile.symbols == 0)
+        throw std::invalid_argument("makeCarrierLinkConfig: the frame profile has no OFDM symbols.");
+    if (profile.pls_copies == 0)
+        throw std::invalid_argument("makeCarrierLinkConfig: the frame profile has no PLS copies.");
+    if (profile.floor_mode >= 0 &&
+        (profile.floor_mode > 255 || !linkMode(static_cast<uint8_t>(profile.floor_mode))))
+        throw std::invalid_argument("makeCarrierLinkConfig: the floor mode " +
+                                    std::to_string(profile.floor_mode) +
+                                    " is not defined in the link mode table.");
+    const SubcarrierAllocation alloc = computeAllocation(ofdm);  // throws on an invalid plan
+    if (alloc.dataCount() == 0)
+        throw std::invalid_argument("makeCarrierLinkConfig: the allocation has no data carriers.");
+    CarrierLinkConfig cfg = configFromShape(ofdm, alloc.dataCount(), profile.K, profile.symbols,
+                                            profile.pls_copies, preamble_interval_s,
+                                            profile.floor_mode, "the declared modes");
+    if (profile.floor_mode >= 0) {
+        const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, static_cast<uint8_t>(profile.floor_mode));
+        if (!g.ok || g.codewords < 1)
+            throw std::invalid_argument("makeCarrierLinkConfig: a frame of " +
+                                        std::to_string(profile.symbols) + " OFDM symbols holds no codeword of "
+                                        "the floor mode " + std::to_string(profile.floor_mode) + " (" +
+                                        g.reason + ").");
+    }
+    return cfg;
 }
 
 CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
@@ -75,12 +136,11 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
     if (alloc.dataCount() == 0)
         throw std::invalid_argument("makeCarrierLinkConfig: the allocation has no data carriers.");
 
-    CarrierLinkConfig cfg;
-    cfg.ofdm = ofdm;
-    cfg.frame.data_cells_per_symbol = alloc.dataCount();
-    cfg.frame.pls_copies = linkPlsCopiesFor(most_robust_mode);
+    LinkFrameProfile prof;
+    prof.floor_mode = preamble_floor_mode;
+    prof.pls_copies = linkPlsCopiesFor(most_robust_mode);
     if (preamble_long_syms != 0) {
-        cfg.frame.preamble_long_syms = preamble_long_syms;
+        prof.K = preamble_long_syms;
     } else {
         // The floor mode's rule where one is given, and in every case at least
         // the long symbols the receiver needs to acquire the block at all.
@@ -93,49 +153,27 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
                 " data carriers, too few for a preamble the receiver can acquire (16 long symbols "
                 "give at most " + std::to_string(16 * alloc.dataCount()) +
                 "). Widen the carrier.");
-        cfg.frame.preamble_long_syms = std::max<uint8_t>(k, 2);
+        prof.K = std::max<uint8_t>(k, 2);
     }
 
-    const double sym_s = ofdm.symbolDuration();
     size_t s0 = 1;
     if (frame_target_s > 0.0)
-        s0 = std::max<size_t>(1, static_cast<size_t>(std::ceil(frame_target_s / sym_s - 1e-9)));
-
+        s0 = std::max<size_t>(1, static_cast<size_t>(std::ceil(frame_target_s / ofdm.symbolDuration() - 1e-9)));
+    LinkFrameConfig fc;
+    fc.data_cells_per_symbol = alloc.dataCount();
+    fc.pls_copies = prof.pls_copies;
+    fc.preamble_long_syms = prof.K;
     std::string last_reason;
-    bool found = false;
-    for (size_t s = s0; s <= kMaxSearchSymbols; ++s) {
-        cfg.frame.symbols_per_frame = s;
-        const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, most_robust_mode);
-        if (g.ok && g.codewords >= 1) { found = true; break; }
-        last_reason = g.reason;
-    }
-    if (!found)
-        throw std::invalid_argument("makeCarrierLinkConfig: no frame of up to " +
-                                    std::to_string(kMaxSearchSymbols) +
-                                    " OFDM symbols holds a codeword of mode " +
+    prof.symbols = linkMinFrameSymbols(fc, most_robust_mode, s0, &last_reason);
+    if (prof.symbols == 0)
+        throw std::invalid_argument("makeCarrierLinkConfig: no frame of up to 4096 OFDM symbols holds a codeword of mode " +
                                     std::to_string(most_robust_mode) + " (" + last_reason +
                                     "). The carrier has " + std::to_string(alloc.dataCount()) +
                                     " data carriers, too few for that mode. Widen the carrier, "
                                     "or choose a less robust most-robust mode.");
-    {
-        const std::string why = frameTooLong(cfg, alloc.dataCount());
-        if (!why.empty())
-            throw std::invalid_argument("makeCarrierLinkConfig: mode " +
-                                        std::to_string(most_robust_mode) + " needs a frame of " +
-                                        std::to_string(cfg.frame.symbols_per_frame) +
-                                        " OFDM symbols. " + why);
-    }
-
-    cfg.preamble_every_frames = 0;
-    if (preamble_interval_s > 0.0) {
-        const double frame_s = static_cast<double>(cfg.frame.symbols_per_frame) * sym_s;
-        const double n = std::round(preamble_interval_s / frame_s);
-        cfg.preamble_every_frames = static_cast<uint32_t>(std::max(1.0, n));
-    }
-    // Start in the most robust mode when it is the plan's floor and the default
-    // start mode does not fit this frame.
-    if (!linkFrameGeometry(cfg.frame, cfg.tx_mode).ok) cfg.tx_mode = most_robust_mode;
-    return cfg;
+    return configFromShape(ofdm, alloc.dataCount(), prof.K, prof.symbols, prof.pls_copies,
+                           preamble_interval_s, most_robust_mode,
+                           "mode " + std::to_string(most_robust_mode));
 }
 
 std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
@@ -167,24 +205,28 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         return "The preamble must have between 2 and 16 long symbols (asked for " +
                std::to_string(cfg.frame.preamble_long_syms) + ").";
     {
-        // The long-block statistic the receiver acquires on is at most K x data
+        // The search statistic the receiver acquires on is at most K x data
         // carriers (a noiseless block), and about half that at 0 dB Es/N0. A
         // preamble whose best case is under twice the acquisition threshold
-        // can never be found, so the plan is refused rather than left to lock
-        // on nothing.
-        // (The threshold is longBlockThreshold(K, 1, 1e-9); linkPreambleMinLongSyms
-        // is the smallest K that passes this test.)
+        // (preambleSearchThresholdA for this K and the offset hypotheses of
+        // the plan's search range) can never be found, so the plan is refused
+        // rather than left to lock on nothing.
         const double k = static_cast<double>(cfg.frame.preamble_long_syms);
         const double best = k * static_cast<double>(alloc.dataCount());
-        const double need = 2.0 * longBlockThreshold(cfg.frame.preamble_long_syms, 1.0, 1e-9);
+        const double spacing_hz = static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u) /
+                                  static_cast<double>(cfg.ofdm.fft_size);
+        const double r_acc = cfg.cfo_acquisition_range_hz > 0.0 ? cfg.cfo_acquisition_range_hz / spacing_hz
+                                                                : kCarrierDriftLimitSubcarriers;
+        const double need = 2.0 * preambleSearchThresholdA(
+            cfg.frame.preamble_long_syms, preambleSearchHypotheses(r_acc + kSearchGuardSubcarriers), kAcquirePfaA);
         if (best < need)
             return "The preamble cannot be acquired: " + std::to_string(cfg.frame.preamble_long_syms) +
                    " long symbols on " + std::to_string(alloc.dataCount()) +
                    " data carriers give at most " + std::to_string(static_cast<int>(best)) +
                    ", and acquisition at 0 dB needs " + std::to_string(static_cast<int>(std::ceil(need))) +
-                   (linkPreambleMinLongSyms(alloc.dataCount()) != 0
+                   (linkPreambleMinLongSyms(alloc.dataCount(), r_acc) != 0
                         ? ": give the preamble at least " +
-                              std::to_string(linkPreambleMinLongSyms(alloc.dataCount())) + " long symbols."
+                              std::to_string(linkPreambleMinLongSyms(alloc.dataCount(), r_acc)) + " long symbols."
                         : ": widen the carrier, 16 long symbols are not enough on it.");
     }
     {
@@ -199,6 +241,10 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         return "The frame is too short or too long for transmit mode " +
                std::to_string(cfg.tx_mode) + " (" + g.reason +
                "): lengthen the frame, use fewer PLS copies, or choose a more compact mode.";
+    if (!std::isfinite(cfg.pooled_estimate_threshold_db))
+        return "The pooled-estimate threshold must be a number of dB: set it to " +
+               std::to_string(static_cast<int>(kPooledEstimateOffDb)) +
+               " to turn the pooled estimate off.";
     if (cfg.cfo_acquisition_range_hz != 0.0) {
         const double range = cfg.cfo_acquisition_range_hz;
         if (!std::isfinite(range) || range < 0.0)
@@ -208,23 +254,16 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         if (!(rate > 0.0))
             return "The carrier-offset acquisition range needs the carrier's OFDM sample rate: "
                    "set the sample rate, or set the range to 0.";
-        size_t comb = 0;
-        try {
-            comb = shortCombTones(cfg.ofdm).size();
-        } catch (const std::exception& e) {
-            return std::string("The short training block cannot be built (") + e.what() +
-                   "): change the carrier runs, or set the acquisition range to 0.";
-        }
-        if (comb < kCarrierMinCombTonesForRange)
-            return "Acquiring a carrier offset of +/-" + fmtHz(range) + " needs at least 16 "
-                   "comb tones in the short training block and this carrier has " +
-                   std::to_string(comb) + ": widen the carrier or use a finer subcarrier "
-                   "spacing, or set the acquisition range to 0.";
-        const double reach = rate / 2.0 - 2.0 * rate / static_cast<double>(cfg.ofdm.fft_size);
+        // The search covers +-(range + kSearchGuardSubcarriers) subcarriers
+        // on a half-subcarrier grid; an offset of N / 2 subcarriers is the
+        // same signal as -N / 2, so the search must stay inside half the
+        // sample rate.
+        const double spacing = rate / static_cast<double>(cfg.ofdm.fft_size);
+        const double reach = rate / 2.0 - (kSearchGuardSubcarriers + 1.0) * spacing;
         if (range > reach)
             return "The acquisition range of +/-" + fmtHz(range) + " is more than the offset "
-                   "estimate can tell apart at this sample rate and FFT size (shifts of "
-                   "four subcarriers repeat every half sample rate): the most it covers is +/-" +
+                   "search can tell apart at this sample rate and FFT size (an offset of half "
+                   "the sample rate is the same signal as its negative): the most it covers is +/-" +
                    fmtHz(reach) + ". Lower the range, or raise the OFDM sample rate.";
     }
     return {};

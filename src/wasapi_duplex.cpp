@@ -15,6 +15,7 @@
 #include <initguid.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <ksmedia.h>
 #include <avrt.h>
@@ -38,6 +39,8 @@ namespace {
 
 // The Windows Sound setting format of an endpoint (PKEY_AudioEngine_DeviceFormat).
 DEFINE_PROPERTYKEY(PKEY_GwDeviceFormat, 0xf19f064d, 0x082c, 0x4e27, 0xbc, 0x73, 0x68, 0x82, 0xa1, 0xbb, 0x8e, 0x4c, 0);
+// System.Devices.AudioDevice.RawProcessingSupported (the endpoint takes the RAW stream option).
+DEFINE_PROPERTYKEY(PKEY_GwRawSupported, 0x8943B373, 0x388C, 0x4395, 0xB5, 0x57, 0xBC, 0x6D, 0xBA, 0xFF, 0xAF, 0xDB, 2);
 
 /// Releases a COM interface in the destructor. No copy.
 template <typename T>
@@ -87,6 +90,28 @@ std::string hrText(HRESULT hr) {
     char b[32];
     std::snprintf(b, sizeof b, "0x%08lX", static_cast<unsigned long>(hr));
     return b;
+}
+
+/// A short reason for an HRESULT of Initialize or IsFormatSupported.
+std::string reasonFor(HRESULT hr) {
+    switch (hr) {
+        case AUDCLNT_E_UNSUPPORTED_FORMAT:
+            return "the driver does not accept that rate, channel count, and format";
+        case AUDCLNT_E_DEVICE_IN_USE:
+            return "another program is using it";
+        case AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED:
+            return "exclusive control is turned off in the device's Advanced properties";
+        case E_ACCESSDENIED:
+            return "Windows denied this program exclusive access";
+        case AUDCLNT_E_BUFFER_SIZE_ERROR:
+            return "the buffer size was refused";
+        case AUDCLNT_E_INVALID_DEVICE_PERIOD:
+            return "the driver refused the buffer period";
+        case AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED:
+            return "the driver refused the buffer size alignment";
+        default:
+            return std::string("Windows error ") + hrText(hr);
+    }
 }
 
 const char* dirWord(Direction d) { return d == Direction::Playback ? "playback" : "capture"; }
@@ -140,6 +165,28 @@ void deviceFormatOf(IMMDevice* dev, uint16_t& channels, DWORD& mask) {
             mask = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf)->dwChannelMask;
     }
     PropVariantClear(&pv);
+}
+
+/// The endpoint reports that it takes the RAW stream option (no Windows effects).
+bool rawSupported(IMMDevice* dev) {
+    ComPtr<IPropertyStore> ps;
+    if (FAILED(dev->OpenPropertyStore(STGM_READ, ps.put()))) return false;
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    bool yes = false;
+    if (SUCCEEDED(ps->GetValue(PKEY_GwRawSupported, &pv))) {
+        if (pv.vt == VT_BOOL) yes = pv.boolVal != VARIANT_FALSE;
+        else if (pv.vt == VT_UI4) yes = pv.ulVal != 0;
+    }
+    PropVariantClear(&pv);
+    return yes;
+}
+
+/// HRESULTs that mean the exclusive mode is turned off for the device or
+/// refused to this program, as against a rate or format the driver rejects.
+bool isExclusiveRefusal(HRESULT hr) {
+    return hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED || hr == AUDCLNT_E_DEVICE_IN_USE ||
+           hr == E_ACCESSDENIED;
 }
 
 /// Channel mask for `channels`: the device format's mask when its count
@@ -240,14 +287,16 @@ bool queryNow(const std::wstring& id, Direction dir, const std::vector<uint16_t>
     std::sort(chans.begin(), chans.end());
     chans.erase(std::unique(chans.begin(), chans.end()), chans.end());
 
+    HRESULT refusal = S_OK;   // the first answer that is a refusal, not a verdict on a format
     for (uint32_t rate : kProbeRates) {
         for (uint16_t ch : chans) {
             uint32_t bits = 0;
             const DWORD mask = channelMaskFor(ch, out.device_channels, dmask);
             for (DeviceSampleFormat f : kFormats) {
                 WAVEFORMATEXTENSIBLE wf = makeFormat(rate, ch, f, mask);
-                if (client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wf.Format, nullptr) == S_OK)
-                    bits |= formatBit(f);
+                const HRESULT fh = client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &wf.Format, nullptr);
+                if (fh == S_OK) bits |= formatBit(f);
+                else if (refusal == S_OK && isExclusiveRefusal(fh)) refusal = fh;
             }
             if (bits != 0) {
                 DeviceRateCaps rc;
@@ -261,7 +310,11 @@ bool queryNow(const std::wstring& id, Direction dir, const std::vector<uint16_t>
     // Rates ascend in kProbeRates and channels ascend inside each, so the list
     // is already sorted by rate then channels with no duplicates.
     out.queried = true;
-    if (out.exclusive.empty())
+    if (out.exclusive.empty() && refusal != S_OK) {
+        out.exclusive_refused = true;
+        out.error = what + " refused the question about exclusive mode (" + reasonFor(refusal) +
+                    "); only the Windows shared-mode format (" + std::to_string(out.mix_rate) + " Hz) is available.";
+    } else if (out.exclusive.empty())
         out.error = what + " accepts no sample rate the program uses in exclusive mode; only the Windows shared-mode format (" +
                     std::to_string(out.mix_rate) + " Hz) is available.";
     return true;
@@ -270,13 +323,92 @@ bool queryNow(const std::wstring& id, Direction dir, const std::vector<uint16_t>
 struct CacheEntry {
     std::string key;
     std::chrono::steady_clock::time_point when;
-    bool ok = false;
+    uint64_t epoch = 0;
     DeviceDirectionCaps caps;
 };
 
-std::mutex g_cache_mutex;
-std::vector<CacheEntry> g_cache;
+// The cache lives on the heap and is never destroyed: the notification thread
+// below may outlive the static destructors at process exit.
+struct CacheState {
+    std::mutex mutex;
+    std::vector<CacheEntry> entries;
+};
+CacheState& cacheState() {
+    static CacheState* s = new CacheState;
+    return *s;
+}
 constexpr std::chrono::seconds kCacheLife{2};
+
+/// Counts the endpoint notifications seen since the process started. A cache
+/// entry is good only for the count it was made under.
+std::atomic<uint64_t> g_endpoint_epoch{0};
+
+/// Bumps g_endpoint_epoch on every endpoint notification. Touches nothing else.
+class EpochNotifier final : public IMMNotificationClient {
+public:
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = static_cast<ULONG>(--refs_);
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return bump(); }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return bump(); }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return bump(); }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override { return bump(); }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return bump(); }
+private:
+    static HRESULT bump() { g_endpoint_epoch.fetch_add(1, std::memory_order_acq_rel); return S_OK; }
+    std::atomic<long> refs_{1};
+};
+
+/// Starts, once per process, a parked thread in the multithreaded apartment
+/// that holds the registration of an EpochNotifier. The thread and the
+/// registration last until the process ends.
+void ensureEpochNotifier() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread([] {
+            if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return;
+            ComPtr<IMMDeviceEnumerator> en;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                           __uuidof(IMMDeviceEnumerator), en.putVoid()))) {
+                EpochNotifier* n = new EpochNotifier;
+                if (SUCCEEDED(en->RegisterEndpointNotificationCallback(n))) {
+                    for (;;) Sleep(INFINITE);
+                }
+                n->Release();
+            }
+        }).detach();
+    });
+}
+
+/// The real endpoint id of the default device of `dir` (eConsole); empty on failure.
+std::wstring defaultEndpointId(Direction dir) {
+    std::wstring result;
+    runOnMtaThread([&] {
+        ComPtr<IMMDeviceEnumerator> en;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                    __uuidof(IMMDeviceEnumerator), en.putVoid())))
+            return;
+        ComPtr<IMMDevice> dev;
+        if (FAILED(openEndpoint(en.get(), std::wstring(), dir, dev))) return;
+        LPWSTR p = nullptr;
+        if (SUCCEEDED(dev->GetId(&p)) && p) result = p;
+        if (p) CoTaskMemFree(p);
+    });
+    return result;
+}
 
 } // namespace
 
@@ -285,37 +417,51 @@ bool queryDirection(const std::wstring& endpoint_id, Direction dir,
     std::vector<uint16_t> chans = channel_counts;
     std::sort(chans.begin(), chans.end());
     chans.erase(std::unique(chans.begin(), chans.end()), chans.end());
-    std::string key = narrow(endpoint_id.c_str());
+
+    ensureEpochNotifier();
+    // The key is the real endpoint: the system default is resolved to its id,
+    // so a change of default can never be answered with the old device's lists.
+    // A default that cannot be resolved is asked for uncached.
+    std::wstring real_id = endpoint_id;
+    if (real_id.empty()) real_id = defaultEndpointId(dir);
+    const bool cacheable = !real_id.empty();
+    std::string key = narrow(real_id.c_str());
     key += dir == Direction::Playback ? "|p|" : "|c|";
     for (uint16_t c : chans) { key += std::to_string(c); key += ','; }
 
-    const auto now = std::chrono::steady_clock::now();
-    {
-        std::lock_guard<std::mutex> lk(g_cache_mutex);
-        g_cache.erase(std::remove_if(g_cache.begin(), g_cache.end(),
-                                     [&](const CacheEntry& e) { return now - e.when > kCacheLife; }),
-                      g_cache.end());
-        for (const CacheEntry& e : g_cache)
-            if (e.key == key) { out = e.caps; return e.ok; }
+    const uint64_t epoch = g_endpoint_epoch.load(std::memory_order_acquire);
+    if (cacheable) {
+        CacheState& cs = cacheState();
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(cs.mutex);
+        cs.entries.erase(std::remove_if(cs.entries.begin(), cs.entries.end(),
+                                        [&](const CacheEntry& e) {
+                                            return now - e.when > kCacheLife || e.epoch != epoch;
+                                        }),
+                         cs.entries.end());
+        for (const CacheEntry& e : cs.entries)
+            if (e.key == key) { out = e.caps; return true; }
     }
 
     DeviceDirectionCaps result;
     bool ok = false;
-    const bool ran = runOnMtaThread([&] { ok = queryNow(endpoint_id, dir, chans, result); });
+    const bool ran = runOnMtaThread([&] { ok = queryNow(cacheable ? real_id : endpoint_id, dir, chans, result); });
     if (!ran) {
         result = DeviceDirectionCaps{};
         result.exclusive_capable = true;
         result.error = std::string("Asking the ") + dirWord(dir) + " device for its formats failed unexpectedly.";
         ok = false;
     }
-    {
-        std::lock_guard<std::mutex> lk(g_cache_mutex);
+    // Only an answer is kept; a failure is asked again at the next call.
+    if (ok && cacheable) {
+        CacheState& cs = cacheState();
+        std::lock_guard<std::mutex> lk(cs.mutex);
         CacheEntry e;
         e.key = key;
         e.when = std::chrono::steady_clock::now();
-        e.ok = ok;
+        e.epoch = epoch;
         e.caps = result;
-        g_cache.push_back(std::move(e));
+        cs.entries.push_back(std::move(e));
     }
     out = result;
     return ok;
@@ -329,9 +475,12 @@ namespace {
 /// two opened endpoints away from active marks the device lost.
 class Notifications final : public IMMNotificationClient {
 public:
-    Notifications(IoCounters& counters, std::wstring playback_id, std::wstring capture_id,
+    // Holds the counters by shared ownership: a callback already running on an
+    // endpoint-service thread when the registration is removed still has
+    // something to write to, whatever the Duplex's owner has destroyed.
+    Notifications(std::shared_ptr<IoCounters> counters, std::wstring playback_id, std::wstring capture_id,
                   bool playback_was_default, bool capture_was_default)
-        : counters_(counters), playback_id_(std::move(playback_id)), capture_id_(std::move(capture_id)),
+        : counters_(std::move(counters)), playback_id_(std::move(playback_id)), capture_id_(std::move(capture_id)),
           playback_default_(playback_was_default), capture_default_(capture_was_default) {}
 
     ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++refs_); }
@@ -354,13 +503,13 @@ public:
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR id, DWORD state) override {
         if (state != DEVICE_STATE_ACTIVE && id &&
             ((!playback_id_.empty() && playback_id_ == id) || (!capture_id_.empty() && capture_id_ == id)))
-            counters_.device_lost.store(true, std::memory_order_release);
+            counters_->device_lost.store(true, std::memory_order_release);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
         if (role != eConsole) return S_OK;
         if ((flow == eRender && playback_default_) || (flow == eCapture && capture_default_))
-            counters_.reroute_count.fetch_add(1, std::memory_order_acq_rel);
+            counters_->reroute_count.fetch_add(1, std::memory_order_acq_rel);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
@@ -369,7 +518,7 @@ public:
 
 private:
     std::atomic<long> refs_{1};
-    IoCounters& counters_;
+    std::shared_ptr<IoCounters> counters_;
     std::wstring playback_id_, capture_id_;
     bool playback_default_, capture_default_;
 };
@@ -383,26 +532,6 @@ namespace {
 
 REFERENCE_TIME framesToHns(uint32_t frames, uint32_t rate) {
     return static_cast<REFERENCE_TIME>(10000.0 * 1000.0 / static_cast<double>(rate) * static_cast<double>(frames) + 0.5);
-}
-
-/// A short reason for an HRESULT of Initialize or IsFormatSupported.
-std::string reasonFor(HRESULT hr) {
-    switch (hr) {
-        case AUDCLNT_E_UNSUPPORTED_FORMAT:
-            return "the driver does not accept that rate, channel count, and format";
-        case AUDCLNT_E_DEVICE_IN_USE:
-            return "another program is using it";
-        case AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED:
-            return "exclusive control is turned off in the device's Advanced properties";
-        case AUDCLNT_E_BUFFER_SIZE_ERROR:
-            return "the buffer size was refused";
-        case AUDCLNT_E_INVALID_DEVICE_PERIOD:
-            return "the driver refused the buffer period";
-        case AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED:
-            return "the driver refused the buffer size alignment";
-        default:
-            return std::string("Windows error ") + hrText(hr);
-    }
 }
 
 HRESULT activateClient(IMMDevice* dev, ComPtr<IAudioClient>& c) {
@@ -432,6 +561,7 @@ struct Stream {
     DeviceSampleFormat fmt = DeviceSampleFormat::None;
     std::vector<float> fbuf;   ///< buf_frames * channels, allocated at open
     std::vector<float> mono;   ///< buf_frames, for the mono layouts
+    double period_ms = 10.0;   ///< length of one device buffer
     std::thread th;
     std::promise<bool> opened;
     std::promise<bool> started;
@@ -452,12 +582,30 @@ HRESULT finishOpen(Stream& s) {
     if (FAILED(hr)) return hr;
     s.fbuf.assign(static_cast<size_t>(s.buf_frames) * s.channels, 0.f);
     s.mono.assign(s.buf_frames, 0.f);
+    s.period_ms = s.req.rate != 0 ? 1000.0 * s.buf_frames / s.req.rate : 10.0;
     return S_OK;
 }
 
-/// Exclusive, event driven. `why` gets a reason fragment on failure.
-HRESULT openExclusive(Stream& s, DWORD dmask, uint16_t dch, std::string& why) {
-    const OpenRequest& r = s.req;
+/// How long a stream thread waits for the next buffer event before the device
+/// counts as lost. Steady state: twenty device periods, never under 2 s. The
+/// first event after Start: forty periods, never under 5 s (a Bluetooth or
+/// USB endpoint can take seconds to deliver its first buffer).
+DWORD eventTimeoutMs(const Stream& s, bool first) {
+    const double periods = first ? 40.0 : 20.0;
+    const double floor_ms = first ? 5000.0 : 2000.0;
+    const double ms = std::max(floor_ms, periods * s.period_ms);
+    return static_cast<DWORD>(std::min(ms, 60000.0));
+}
+
+/// The first exclusive format (channel count, sample format) the driver accepts
+/// at the requested rate. S_OK with ch, fmt, and wf filled. Otherwise the
+/// first answer that is a refusal (exclusive control off, device in use), or
+/// AUDCLNT_E_UNSUPPORTED_FORMAT when the driver only rejected the formats;
+/// `why` is a reason fragment. The HRESULT of a refusal is never turned into
+/// "does not accept this rate".
+HRESULT pickExclusiveFormat(IAudioClient* probe, const OpenRequest& r, DWORD dmask, uint16_t dch,
+                            uint16_t& ch, DeviceSampleFormat& fmt, WAVEFORMATEXTENSIBLE& wf,
+                            std::string& why) {
     std::vector<uint16_t> cands;
     if (r.channels != 0) {
         cands.push_back(r.channels);
@@ -465,33 +613,38 @@ HRESULT openExclusive(Stream& s, DWORD dmask, uint16_t dch, std::string& why) {
         cands = {1, 2};
         if (dch > 2) cands.push_back(dch);
     }
+    static const DeviceSampleFormat pref[] = {DeviceSampleFormat::F32, DeviceSampleFormat::S32,
+                                              DeviceSampleFormat::S24in32, DeviceSampleFormat::S24,
+                                              DeviceSampleFormat::S16};
+    HRESULT refusal = S_OK;
+    for (size_t ci = 0; ci < cands.size(); ++ci) {
+        const DWORD mask = channelMaskFor(cands[ci], dch, dmask);
+        for (DeviceSampleFormat f : pref) {
+            WAVEFORMATEXTENSIBLE t = makeFormat(r.rate, cands[ci], f, mask);
+            const HRESULT fh = probe->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &t.Format, nullptr);
+            if (fh == S_OK) { ch = cands[ci]; fmt = f; wf = t; return S_OK; }
+            if (refusal == S_OK && isExclusiveRefusal(fh)) refusal = fh;
+        }
+    }
+    if (refusal != S_OK) { why = reasonFor(refusal); return refusal; }
+    why = "it does not accept " + std::to_string(r.rate) + " Hz in exclusive mode with " +
+          (r.channels != 0 ? std::to_string(r.channels) : std::string("1, 2, or its own number of")) +
+          " channel(s) in any sample format";
+    return AUDCLNT_E_UNSUPPORTED_FORMAT;
+}
+
+/// Exclusive, event driven. `why` gets a reason fragment on failure.
+HRESULT openExclusive(Stream& s, DWORD dmask, uint16_t dch, std::string& why) {
+    const OpenRequest& r = s.req;
     ComPtr<IAudioClient> probe;
     HRESULT hr = activateClient(s.dev.get(), probe);
     if (FAILED(hr)) { why = "it could not be opened (" + hrText(hr) + ")"; return hr; }
 
-    static const DeviceSampleFormat pref[] = {DeviceSampleFormat::F32, DeviceSampleFormat::S32,
-                                              DeviceSampleFormat::S24in32, DeviceSampleFormat::S24,
-                                              DeviceSampleFormat::S16};
-    bool found = false;
     uint16_t ch = 0;
     DeviceSampleFormat fmt = DeviceSampleFormat::None;
     WAVEFORMATEXTENSIBLE wf{};
-    for (size_t ci = 0; ci < cands.size() && !found; ++ci) {
-        const DWORD mask = channelMaskFor(cands[ci], dch, dmask);
-        for (DeviceSampleFormat f : pref) {
-            WAVEFORMATEXTENSIBLE t = makeFormat(r.rate, cands[ci], f, mask);
-            if (probe->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &t.Format, nullptr) == S_OK) {
-                found = true; ch = cands[ci]; fmt = f; wf = t;
-                break;
-            }
-        }
-    }
-    if (!found) {
-        why = "it does not accept " + std::to_string(r.rate) + " Hz in exclusive mode with " +
-              (r.channels != 0 ? std::to_string(r.channels) : std::string("1, 2, or its own number of")) +
-              " channel(s) in any sample format";
-        return AUDCLNT_E_UNSUPPORTED_FORMAT;
-    }
+    hr = pickExclusiveFormat(probe.get(), r, dmask, dch, ch, fmt, wf, why);
+    if (FAILED(hr)) return hr;
     REFERENCE_TIME def = 0, mn = 0;
     probe->GetDevicePeriod(&def, &mn);
     probe.reset();
@@ -571,8 +724,39 @@ HRESULT openShared(Stream& s, std::string& why) {
     DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
     const bool converted = mix_rate != r.rate;
     if (converted) flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+    // The RAW stream option switches off the endpoint's effects (noise
+    // suppression, gain control, loudness equalization, virtual surround), which
+    // would reshape the modem signal. Asked for only where the endpoint says it
+    // takes it; the category is Other, the one for a data signal.
+    bool raw = false;
+    if (rawSupported(s.dev.get())) {
+        ComPtr<IAudioClient2> c2;
+        if (SUCCEEDED(s.client->QueryInterface(__uuidof(IAudioClient2), c2.putVoid()))) {
+            AudioClientProperties props{};
+            props.cbSize = sizeof(props);
+            props.bIsOffload = FALSE;
+            props.eCategory = AudioCategory_Other;
+            props.Options = AUDCLNT_STREAMOPTIONS_RAW;
+            raw = SUCCEEDED(c2->SetClientProperties(&props));
+        }
+    }
     hr = s.client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wf.Format, nullptr);
     if (FAILED(hr)) { why = reasonFor(hr); return hr; }
+    // Windows lowers other sounds (by default 80 percent) while a call is in
+    // progress; a modem stream opts out.
+    // Ducking lowers render sessions only; a capture stream has nothing to opt out of.
+    bool ducking_out = s.dir == Direction::Capture;
+    if (s.dir == Direction::Playback) {
+        ComPtr<IAudioSessionControl> sc;
+        if (SUCCEEDED(s.client->GetService(__uuidof(IAudioSessionControl), sc.putVoid()))) {
+            ComPtr<IAudioSessionControl2> sc2;
+            if (SUCCEEDED(sc->QueryInterface(__uuidof(IAudioSessionControl2), sc2.putVoid())))
+                ducking_out = SUCCEEDED(sc2->SetDuckingPreference(TRUE));
+        }
+    }
+    s.result.raw_processing = raw;
+    s.result.ducking_opt_out = ducking_out;
     hr = finishOpen(s);
     if (FAILED(hr)) { why = "its stream could not be set up (" + hrText(hr) + ")"; return hr; }
     REFERENCE_TIME def = 0, mn = 0;
@@ -613,12 +797,16 @@ bool openStream(Stream& s, IMMDeviceEnumerator* en) {
     if (r.policy != DeviceStreamPolicy::SharedOnly) {
         xhr = openExclusive(s, dmask, dch, why);
         if (SUCCEEDED(xhr)) return true;
-        const bool refused = xhr == AUDCLNT_E_DEVICE_IN_USE || xhr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
+        const bool refused = isExclusiveRefusal(xhr);
         if (refused) {
             const std::string refusal = std::string("Windows refused exclusive use of the ") + dirWord(s.dir) +
                                         " device '" + s.name + "': " + why + ".";
+            s.result.exclusive_refused = true;
             if (r.policy == DeviceStreamPolicy::ExclusiveOnly) {
-                s.error = refusal + " Choose Automatic to allow shared mode, or allow exclusive control in the device's Advanced properties.";
+                s.result.exclusive_refusal = refusal;
+                s.error = refusal + (xhr == AUDCLNT_E_DEVICE_IN_USE
+                              ? " Close the program that is using it, or choose Automatic to allow shared mode."
+                              : " Choose Automatic to allow shared mode, or allow exclusive control in the device's Advanced properties.");
                 return false;
             }
             s.result.exclusive_refusal = refusal;
@@ -639,6 +827,71 @@ bool openStream(Stream& s, IMMDeviceEnumerator* en) {
         return false;
     }
     s.result.exclusive_refusal = refusal;
+    return true;
+}
+
+/// Everything an open can find out without Initialize, which is the call that
+/// makes Windows cut other programs off the endpoint in exclusive mode: the
+/// endpoint exists, the driver accepts the rate with some channel count and
+/// format, and a shared open would have the channel count asked for. A request
+/// that cannot open is refused here, before any direction has been opened, so
+/// no program is interrupted for an open that was going to fail. On false
+/// s.error is the sentence; s.name is the endpoint's friendly name.
+bool preflightStream(Stream& s, IMMDeviceEnumerator* en) {
+    s.result = OpenResult{};
+    const OpenRequest& r = s.req;
+    HRESULT hr = openEndpoint(en, r.endpoint_id, s.dir, s.dev);
+    if (FAILED(hr)) {
+        s.error = std::string("The ") + dirWord(s.dir) + " device " +
+                  (r.endpoint_id.empty() ? std::string("(system default)") : "'" + narrow(r.endpoint_id.c_str()) + "'") +
+                  " could not be found (HRESULT " + hrText(hr) + ").";
+        return false;
+    }
+    s.name = friendlyName(s.dev.get());
+    uint16_t dch = 0;
+    DWORD dmask = 0;
+    deviceFormatOf(s.dev.get(), dch, dmask);
+
+    bool shared_next = r.policy == DeviceStreamPolicy::SharedOnly;
+    if (!shared_next) {
+        ComPtr<IAudioClient> probe;
+        hr = activateClient(s.dev.get(), probe);
+        if (FAILED(hr)) return true;   // the real open reports it
+        uint16_t ch = 0;
+        DeviceSampleFormat fmt = DeviceSampleFormat::None;
+        WAVEFORMATEXTENSIBLE wf{};
+        std::string why;
+        hr = pickExclusiveFormat(probe.get(), r, dmask, dch, ch, fmt, wf, why);
+        if (SUCCEEDED(hr)) return true;
+        if (!isExclusiveRefusal(hr)) {
+            s.error = whoIs(s) + " cannot be opened in exclusive mode at " + std::to_string(r.rate) + " Hz: " + why + ".";
+            return false;
+        }
+        if (r.policy == DeviceStreamPolicy::ExclusiveOnly) {
+            const std::string refusal = std::string("Windows refused exclusive use of the ") + dirWord(s.dir) +
+                                        " device '" + s.name + "': " + why + ".";
+            s.result.exclusive_refused = true;
+            s.result.exclusive_refusal = refusal;
+            s.error = refusal + (hr == AUDCLNT_E_DEVICE_IN_USE
+                          ? " Close the program that is using it, or choose Automatic to allow shared mode."
+                          : " Choose Automatic to allow shared mode, or allow exclusive control in the device's Advanced properties.");
+            return false;
+        }
+        shared_next = true;   // refused: the open will fall back to shared mode
+    }
+    if (shared_next && r.layout == RingLayout::WholeFrames) {
+        ComPtr<IAudioClient> c;
+        CoTaskMem<WAVEFORMATEX> mix;
+        if (SUCCEEDED(activateClient(s.dev.get(), c)) && SUCCEEDED(c->GetMixFormat(mix.put())) && mix.get() &&
+            mix->nChannels != r.channels) {
+            s.error = whoIs(s) + " cannot be opened in shared mode at " + std::to_string(r.rate) +
+                      " Hz: it runs with " + std::to_string(mix->nChannels) +
+                      " channels in the Windows shared mode and the audio system would convert between them and the " +
+                      std::to_string(r.channels) + " requested. Set the device's format to " + std::to_string(r.channels) +
+                      " channels in the system's sound settings, or choose another device.";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -673,13 +926,15 @@ bool fillPlayback(Stream& s, IoCounters& c, UINT32 frames) {
 
 void playbackLoop(Stream& s, IoCounters& c, HANDLE stop) {
     HANDLE h[2] = {s.buffer_event, stop};
+    bool first = true;
     for (;;) {
-        const DWORD w = WaitForMultipleObjects(2, h, FALSE, 2000);
+        const DWORD w = WaitForMultipleObjects(2, h, FALSE, eventTimeoutMs(s, first));
         if (w == WAIT_OBJECT_0 + 1) return;
         if (w != WAIT_OBJECT_0) {  // timeout or a wait failure: the driver stopped delivering events
             c.device_lost.store(true, std::memory_order_release);
             return;
         }
+        first = false;
         UINT32 frames = s.buf_frames;
         if (!s.exclusive) {
             UINT32 pad = 0;
@@ -767,22 +1022,39 @@ void captureLoop(Stream& s, IoCounters& c, HANDLE stop) {
     bool have_expected = false, first = true;
     uint64_t expected = 0;
     int buf_errors = 0;
+    bool first_event = true;
     for (;;) {
-        const DWORD w = WaitForMultipleObjects(2, h, FALSE, 2000);
+        const DWORD w = WaitForMultipleObjects(2, h, FALSE, eventTimeoutMs(s, first_event));
         if (w == WAIT_OBJECT_0 + 1) return;
         if (w != WAIT_OBJECT_0) {
             c.device_lost.store(true, std::memory_order_release);
             return;
         }
+        first_event = false;
         if (!drainCapture(s, c, have_expected, expected, first, buf_errors)) return;
     }
 }
 
+/// An event handle closed by the destructor.
+struct EventHandle {
+    HANDLE h = nullptr;
+    EventHandle() = default;
+    EventHandle(const EventHandle&) = delete;
+    EventHandle& operator=(const EventHandle&) = delete;
+    ~EventHandle() { if (h) CloseHandle(h); }
+    bool create(bool manual) { h = CreateEventW(nullptr, manual ? TRUE : FALSE, FALSE, nullptr); return h != nullptr; }
+};
+
+/// Everything the two stream threads share. Held by shared ownership: a
+/// thread whose driver never answers is abandoned, and it keeps this alive
+/// (events, counters, its stream) until it ends.
 struct Ctx {
-    IoCounters* counters = nullptr;
-    HANDLE stop = nullptr;
-    HANDLE go_play = nullptr;
-    HANDLE go_cap = nullptr;
+    std::shared_ptr<IoCounters> counters;
+    EventHandle stop;       ///< manual reset: ends both threads
+    EventHandle go_play;
+    EventHandle go_cap;
+    EventHandle done_play;  ///< set by a thread as its last act
+    EventHandle done_cap;
     Stream play;
     Stream cap;
 };
@@ -817,11 +1089,11 @@ void runStream(Ctx* ctx, Stream* sp, HANDLE go, bool notifier_owner) {
         s.opened.set_value(ok);
         opened_set = true;
         if (ok) {
-            HANDLE gs[2] = {go, ctx->stop};
+            HANDLE gs[2] = {go, ctx->stop.h};
             if (WaitForMultipleObjects(2, gs, FALSE, INFINITE) == WAIT_OBJECT_0) {
                 if (notifier_owner) {
                     IMMNotificationClient* nc = new Notifications(
-                        c, ctx->play.active ? ctx->play.id : std::wstring(),
+                        ctx->counters, ctx->play.active ? ctx->play.id : std::wstring(),
                         ctx->cap.active ? ctx->cap.id : std::wstring(),
                         ctx->play.active && ctx->play.is_default, ctx->cap.active && ctx->cap.is_default);
                     if (SUCCEEDED(en->RegisterEndpointNotificationCallback(nc))) {
@@ -851,8 +1123,8 @@ void runStream(Ctx* ctx, Stream* sp, HANDLE go, bool notifier_owner) {
                     client_started = true;
                     s.started.set_value(true);
                     started_set = true;
-                    if (s.dir == Direction::Playback) playbackLoop(s, c, ctx->stop);
-                    else captureLoop(s, c, ctx->stop);
+                    if (s.dir == Direction::Playback) playbackLoop(s, c, ctx->stop.h);
+                    else captureLoop(s, c, ctx->stop.h);
                 }
             }
         }
@@ -877,35 +1149,66 @@ void runStream(Ctx* ctx, Stream* sp, HANDLE go, bool notifier_owner) {
 
 } // namespace
 
+namespace {
+
+/// Longest a driver may take to answer Activate/Initialize (open), to answer
+/// Start, and to let a stream thread finish after stop is signaled.
+constexpr DWORD kOpenWaitMs  = 8000;
+constexpr DWORD kStartWaitMs = 8000;
+constexpr DWORD kReapWaitMs  = 5000;
+
+/// True with `value` set when the future is ready within `ms`.
+bool answered(std::future<bool>& f, DWORD ms, bool& value) {
+    if (f.wait_for(std::chrono::milliseconds(ms)) != std::future_status::ready) return false;
+    value = f.get();
+    return true;
+}
+
+/// Joins a stream thread that has set `done`; a thread that has not finished
+/// in kReapWaitMs is detached (it keeps the shared state alive and ends when
+/// its driver call returns).
+void reapThread(std::thread& t, HANDLE done) {
+    if (!t.joinable()) return;
+    if (WaitForSingleObject(done, kReapWaitMs) == WAIT_OBJECT_0) t.join();
+    else t.detach();
+}
+
+} // namespace
+
 struct Duplex::Impl {
-    Ctx ctx;
+    std::shared_ptr<IoCounters> counters;
+    std::shared_ptr<Ctx> ctx;
     bool active = false;
 };
 
-Duplex::Duplex(IoCounters& counters) : impl_(new Impl) { impl_->ctx.counters = &counters; }
+Duplex::Duplex(std::shared_ptr<IoCounters> counters) : impl_(new Impl) {
+    impl_->counters = std::move(counters);
+    impl_->ctx = std::make_shared<Ctx>();
+    impl_->ctx->counters = impl_->counters;
+}
 
 Duplex::~Duplex() { stop(); }
 
-const OpenResult& Duplex::playback() const { return impl_->ctx.play.result; }
-const OpenResult& Duplex::capture() const { return impl_->ctx.cap.result; }
+const OpenResult& Duplex::playback() const { return impl_->ctx->play.result; }
+const OpenResult& Duplex::capture() const { return impl_->ctx->cap.result; }
 
 void Duplex::stop() {
-    Ctx& x = impl_->ctx;
-    if (x.stop) SetEvent(x.stop);
-    if (x.play.th.joinable()) x.play.th.join();
-    if (x.cap.th.joinable()) x.cap.th.join();
-    if (x.stop) { CloseHandle(x.stop); x.stop = nullptr; }
-    if (x.go_play) { CloseHandle(x.go_play); x.go_play = nullptr; }
-    if (x.go_cap) { CloseHandle(x.go_cap); x.go_cap = nullptr; }
+    Ctx& x = *impl_->ctx;
+    if (x.stop.h) SetEvent(x.stop.h);
+    reapThread(x.play.th, x.done_play.h);
+    reapThread(x.cap.th, x.done_cap.h);
     impl_->active = false;
 }
 
 bool Duplex::start(const OpenRequest* playback, RingBuffer* tx_ring,
                    const OpenRequest* capture, RingBuffer* rx_ring, std::string& error) {
     stop();
-    Ctx& x = impl_->ctx;
-    x.play.error.clear(); x.cap.error.clear();
-    x.play.result = OpenResult{}; x.cap.result = OpenResult{};
+    // A new shared state for every start: a thread abandoned by an earlier
+    // start keeps the old one.
+    std::shared_ptr<Ctx> cx = std::make_shared<Ctx>();
+    cx->counters = impl_->counters;
+    impl_->ctx = cx;
+    Ctx& x = *cx;
     x.play.active = playback != nullptr;
     x.cap.active = capture != nullptr;
     if (!x.play.active && !x.cap.active) { error = "No audio direction was requested."; return false; }
@@ -913,40 +1216,93 @@ bool Duplex::start(const OpenRequest* playback, RingBuffer* tx_ring,
     if (x.cap.active && (!rx_ring || capture->rate == 0)) { error = "The capture stream needs a ring and a sample rate."; return false; }
     if (x.play.active) { x.play.req = *playback; x.play.ring = tx_ring; x.play.dir = Direction::Playback; }
     if (x.cap.active)  { x.cap.req = *capture;   x.cap.ring = rx_ring;   x.cap.dir = Direction::Capture; }
-    x.play.opened = std::promise<bool>(); x.play.started = std::promise<bool>();
-    x.cap.opened = std::promise<bool>();  x.cap.started = std::promise<bool>();
-    x.stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    x.go_play = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    x.go_cap = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!x.stop || !x.go_play || !x.go_cap) { stop(); error = "Windows could not create the audio thread events."; return false; }
+    if (!x.stop.create(true) || !x.go_play.create(true) || !x.go_cap.create(true) ||
+        !x.done_play.create(true) || !x.done_cap.create(true)) {
+        error = "Windows could not create the audio thread events.";
+        return false;
+    }
+
+    // Before any stream is opened: everything that can be known without
+    // Initialize. Initialize is what cuts other programs off an endpoint in
+    // exclusive mode, so a request that cannot open is refused here.
+    {
+        std::string pre_error;
+        OpenResult pre_result[2];
+        std::string names[2];
+        const bool ran = runOnMtaThread([&] {
+            ComPtr<IMMDeviceEnumerator> en;
+            if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                        __uuidof(IMMDeviceEnumerator), en.putVoid()))) {
+                pre_error = "The Windows audio device enumerator could not be created.";
+                return;
+            }
+            for (int i = 0; i < 2 && pre_error.empty(); ++i) {
+                const Stream& src = i == 0 ? x.play : x.cap;
+                if (!src.active) continue;
+                Stream t;
+                t.dir = src.dir;
+                t.req = src.req;
+                const bool ok = preflightStream(t, en.get());
+                names[i] = t.name;
+                pre_result[i] = t.result;
+                if (!ok) pre_error = t.error;
+            }
+        });
+        if (!ran && pre_error.empty()) pre_error = "Windows audio could not be checked before opening the devices.";
+        x.play.result = pre_result[0];
+        x.cap.result = pre_result[1];
+        x.play.name = names[0];
+        x.cap.name = names[1];
+        if (!pre_error.empty()) { error = pre_error; return false; }
+        x.play.result = OpenResult{};
+        x.cap.result = OpenResult{};
+    }
 
     std::future<bool> po = x.play.opened.get_future(), ps = x.play.started.get_future();
     std::future<bool> co = x.cap.opened.get_future(), cs = x.cap.started.get_future();
-    Ctx* cx = &x;
-    if (x.play.active) x.play.th = std::thread([cx] { runStream(cx, &cx->play, cx->go_play, true); });
-    if (x.cap.active)  x.cap.th  = std::thread([cx] { runStream(cx, &cx->cap, cx->go_cap, !cx->play.active); });
-
-    const bool pok = !x.play.active || po.get();
-    const bool cok = !x.cap.active || co.get();
-    if (!pok || !cok) {
-        error = !pok ? x.play.error : x.cap.error;
+    // The names found above, kept for a sentence about a thread that never
+    // answers (its own stream state must not be read).
+    const std::string play_name = x.play.name.empty() ? "?" : x.play.name;
+    const std::string cap_name  = x.cap.name.empty() ? "?" : x.cap.name;
+    auto launch = [&](Stream& s, EventHandle& go, EventHandle& done, bool owner) {
+        s.th = std::thread([cx, sp = &s, g = go.h, d = done.h, owner] {
+            runStream(cx.get(), sp, g, owner);
+            SetEvent(d);
+        });
+    };
+    auto hung = [&](Stream& s, const std::string& name, const char* what) {
+        error = std::string("The ") + dirWord(s.dir) + " device '" + name + "' did not answer while it was being " +
+                what + "; its driver may be stuck. Unplug the device or restart the Windows audio service, then try again.";
+        s.th.detach();   // it ends when the driver call returns; the shared state stays alive for it
         stop();
         return false;
+    };
+
+    // The direction that cuts other programs off is opened last: capture
+    // first, so a refusal of the playback device does not follow an
+    // interruption of the user's music. (Whatever the first one interrupted
+    // before a later one failed is gone; it is released at once.)
+    bool ok = false;
+    if (x.cap.active) {
+        launch(x.cap, x.go_cap, x.done_cap, !x.play.active);
+        if (!answered(co, kOpenWaitMs, ok)) return hung(x.cap, cap_name, "opened");
+        if (!ok) { error = x.cap.error; stop(); return false; }
+    }
+    if (x.play.active) {
+        launch(x.play, x.go_play, x.done_play, true);
+        if (!answered(po, kOpenWaitMs, ok)) return hung(x.play, play_name, "opened");
+        if (!ok) { error = x.play.error; stop(); return false; }
     }
     // Playback first, its first buffer prefilled; then capture.
-    bool started_ok = true;
     if (x.play.active) {
-        SetEvent(x.go_play);
-        started_ok = ps.get();
+        SetEvent(x.go_play.h);
+        if (!answered(ps, kStartWaitMs, ok)) return hung(x.play, play_name, "started");
+        if (!ok) { error = x.play.error; stop(); return false; }
     }
-    if (started_ok && x.cap.active) {
-        SetEvent(x.go_cap);
-        started_ok = cs.get();
-    }
-    if (!started_ok) {
-        error = (x.play.active && !x.play.error.empty()) ? x.play.error : x.cap.error;
-        stop();
-        return false;
+    if (x.cap.active) {
+        SetEvent(x.go_cap.h);
+        if (!answered(cs, kStartWaitMs, ok)) return hung(x.cap, cap_name, "started");
+        if (!ok) { error = x.cap.error; stop(); return false; }
     }
     impl_->active = true;
     return true;

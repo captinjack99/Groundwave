@@ -4,7 +4,9 @@
  */
 #include "link_frame.hpp"
 
+#include "carrier_link.hpp"   // kCarrierDriftLimitSubcarriers
 #include "interleaver.hpp"    // BitInterleaver (LinkMode::bit_perm 1)
+#include "ofdm.hpp"           // computeAllocation, preambleSearchHypotheses
 #include "pls.hpp"            // plsCRC8
 #include "reed_solomon.hpp"
 #include "snr_calculator.hpp"  // linkModeRequiredEsN0Db
@@ -19,6 +21,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <utility>
 
 namespace gw {
@@ -494,10 +497,16 @@ float linkModeLossPointDb(uint8_t mode_index) {
     return linkModeRequiredEsN0Db(m->mod, m->rate, m->repeat);
 }
 
-uint8_t linkPreambleMinLongSyms(size_t n_data) {
+static_assert(kLinkDefaultAcceptRangeSubcarriers == kCarrierDriftLimitSubcarriers,
+              "the default accept range of linkPreambleMinLongSyms is the carrier's drift limit");
+
+uint8_t linkPreambleMinLongSyms(size_t n_data, double accept_range_subcarriers) {
+    // The threshold the receiver's search applies (preambleSearchThresholdA with
+    // kAcquirePfaA), for the offset hypotheses of the accept range plus the guard.
+    const size_t h = preambleSearchHypotheses(accept_range_subcarriers + kSearchGuardSubcarriers);
     for (unsigned k = 2; k <= 16; ++k)
         if (static_cast<double>(k) * static_cast<double>(n_data) >=
-            2.0 * std::log(4.0 * static_cast<double>(k) / 1e-9))
+            2.0 * preambleSearchThresholdA(k, h, kAcquirePfaA))
             return static_cast<uint8_t>(k);
     return 0;
 }
@@ -511,6 +520,98 @@ uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, size_t n_data) {
     const uint8_t minimum = linkPreambleMinLongSyms(n_data);
     if (minimum == 0) return 0;
     return std::max(rule, minimum);
+}
+
+size_t linkMinFrameSymbols(const LinkFrameConfig& cfg, uint8_t mode_index,
+                           size_t first_symbols, std::string* reason) {
+    constexpr size_t kMaxSymbols = 4096;
+    LinkFrameConfig c = cfg;
+    std::string last;
+    for (size_t sy = std::max<size_t>(1, first_symbols); sy <= kMaxSymbols; ++sy) {
+        c.symbols_per_frame = sy;
+        const LinkFrameGeometry g = linkFrameGeometry(c, mode_index);
+        if (g.ok && g.codewords >= 1) return sy;
+        last = g.reason;
+    }
+    if (reason) *reason = last;
+    return 0;
+}
+
+LinkFrameProfile linkFrameProfileFor(const OFDMParams& ofdm,
+                                     const std::vector<uint8_t>& declared_modes,
+                                     double frame_target_s,
+                                     uint8_t override_K, size_t override_symbols) {
+    if (declared_modes.empty())
+        throw std::invalid_argument("linkFrameProfileFor: the carrier declares no mode.");
+    if (override_K != 0 && (override_K < 2 || override_K > 16))
+        throw std::invalid_argument("The preamble must have between 2 and 16 long symbols (asked for " +
+                                    std::to_string(override_K) + ").");
+    std::vector<uint8_t> modes = declared_modes;
+    std::sort(modes.begin(), modes.end());
+    modes.erase(std::unique(modes.begin(), modes.end()), modes.end());
+    for (const uint8_t m : modes)
+        if (!linkMode(m))
+            throw std::invalid_argument("linkFrameProfileFor: mode " + std::to_string(m) +
+                                        " is not defined in the link mode table.");
+    const SubcarrierAllocation alloc = computeAllocation(ofdm);  // throws on an invalid plan
+    const size_t n_data = alloc.dataCount();
+    if (n_data == 0)
+        throw std::invalid_argument("linkFrameProfileFor: the allocation has no data carriers.");
+
+    // The modes are sorted, so the first of equals is the lowest index.
+    LinkFrameProfile prof;
+    double lowest = 0.0;
+    for (const uint8_t m : modes) {
+        const LinkMode* lm = linkMode(m);
+        const double s = static_cast<double>(linkModeRequiredEsN0Db(lm->mod, lm->rate, lm->repeat));
+        if (prof.floor_mode < 0 || s < lowest) { prof.floor_mode = m; lowest = s; }
+    }
+    const uint8_t floor_mode = static_cast<uint8_t>(prof.floor_mode);
+    prof.pls_copies = linkPlsCopiesFor(floor_mode);
+
+    if (override_K != 0) {
+        prof.K = override_K;
+    } else {
+        const uint8_t k = linkPreambleLongSymsFor(floor_mode, n_data);
+        if (k == 0)
+            throw std::invalid_argument(
+                "The carrier has " + std::to_string(n_data) + " data carriers, too few for a preamble "
+                "the receiver can acquire (16 long symbols give at most " + std::to_string(16 * n_data) +
+                "). Widen the carrier.");
+        prof.K = std::max<uint8_t>(k, 2);
+    }
+
+    LinkFrameConfig fc;
+    fc.data_cells_per_symbol = n_data;
+    fc.pls_copies = prof.pls_copies;
+    fc.preamble_long_syms = prof.K;
+    const double sym_s = ofdm.symbolDuration();
+    size_t s0 = 1;
+    if (frame_target_s > 0.0 && sym_s > 0.0)
+        s0 = std::max<size_t>(1, static_cast<size_t>(std::ceil(frame_target_s / sym_s - 1e-9)));
+    if (override_symbols != 0) {
+        prof.symbols = override_symbols;
+        fc.symbols_per_frame = override_symbols;
+        for (const uint8_t m : modes) {
+            const LinkFrameGeometry g = linkFrameGeometry(fc, m);
+            if (!g.ok || g.codewords < 1)
+                throw std::invalid_argument("A frame of " + std::to_string(override_symbols) +
+                                            " OFDM symbols holds no codeword of mode " + std::to_string(m) +
+                                            " (" + g.reason + "). Lengthen the frame, or clear the override.");
+        }
+        return prof;
+    }
+    for (const uint8_t m : modes) {
+        std::string why;
+        const size_t sy = linkMinFrameSymbols(fc, m, s0, &why);
+        if (sy == 0)
+            throw std::invalid_argument("No frame of up to 4096 OFDM symbols holds a codeword of mode " +
+                                        std::to_string(m) + " (" + why + "). The carrier has " +
+                                        std::to_string(n_data) + " data carriers, too few for that mode. "
+                                        "Widen the carrier, or drop that mode from the plan.");
+        prof.symbols = std::max(prof.symbols, sy);
+    }
+    return prof;
 }
 
 void linkTestOverrideBitPerm(uint8_t mode_index, int bit_perm) {
@@ -585,8 +686,10 @@ void linkPlsEncode(const LinkPls& pls, uint8_t pls_copies, ComplexSample* out) {
         out[i] = ComplexSample(one[perm[i] % kLinkPlsCellsPerCopy], 0.f);
 }
 
-bool linkPlsDecodeLlr(const float* cell_llr, uint8_t pls_copies,
-                      uint8_t expected_plan_check, LinkPls& out) {
+namespace {
+
+// The PLS word of the cells: CRC-8 valid and mode defined; any plan check.
+bool plsDecodeWord(const float* cell_llr, uint8_t pls_copies, LinkPls& out) {
     if (pls_copies == 0) return false;
     const size_t n = kLinkPlsCellsPerCopy * pls_copies;
     const auto& perm = plsPerm(n);
@@ -618,9 +721,26 @@ bool linkPlsDecodeLlr(const float* cell_llr, uint8_t pls_copies,
     p.counter    = static_cast<uint8_t>((v16 >> 4) & 0x3Fu);
     p.plan_check = static_cast<uint8_t>(v16 & 0xFu);
     if (!linkMode(p.mode)) return false;
+    out = p;
+    return true;
+}
+
+}  // namespace
+
+bool linkPlsDecodeLlr(const float* cell_llr, uint8_t pls_copies,
+                      uint8_t expected_plan_check, LinkPls& out) {
+    LinkPls p;
+    if (!plsDecodeWord(cell_llr, pls_copies, p)) return false;
     if (p.plan_check != (expected_plan_check & 0xFu)) return false;
     out = p;
     return true;
+}
+
+int linkPlsFindPlanCheck(const float* cell_llr, uint8_t pls_copies, LinkPls& out) {
+    LinkPls p;
+    if (!plsDecodeWord(cell_llr, pls_copies, p)) return -1;
+    out = p;
+    return static_cast<int>(p.plan_check);
 }
 
 bool linkPlsDecode(const ComplexSample* cells, const float* cell_noise_var,

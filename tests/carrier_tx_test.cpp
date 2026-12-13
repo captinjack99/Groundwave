@@ -82,6 +82,7 @@ struct Harness {
         const ComplexBuf& ch = demod.channelEstimate();
         ComplexBuf cells;
         std::vector<float> nv;
+        demod.beginFrame();   // the frame's first symbol is symbol 0 of the pilot polarity
         for (size_t s = 0; s < cfg.frame.symbols_per_frame; ++s) {
             const ComplexBuf one(stream.begin() + static_cast<std::ptrdiff_t>(pos + s * sym),
                                  stream.begin() + static_cast<std::ptrdiff_t>(pos + (s + 1) * sym));
@@ -542,7 +543,14 @@ void testPreambleLength() {
         const uint64_t h = hashSamples(out);
         std::printf("  default FFT 256 plan, 3 frames: %zu samples, hash %016llx\n", out.size(),
                     static_cast<unsigned long long>(h));
-        constexpr uint64_t kPin = 0xac2bfe8e2454b45dull;
+        // Old values 0xac2bfe8e2454b45d (before the preamble cover) and
+        // 0xa0805c61d7513e29 (before the pilot polarity); new value measured
+        // with the polarity on the pilots of every frame symbol, same 15904
+        // samples (only the pilots changed on the air). Then 0xffe4f51b82ba7f6d
+        // until the two pilots within one subcarrier of the carrier's center
+        // were given a constant sign; the new value has those two pilots
+        // changed and nothing else, same 15904 samples.
+        constexpr uint64_t kPin = 0x00efc0f5de16ec58ull;
         check(h == kPin, "default plan's three frames hash to the stored value");
     }
     // K from the rule through makeCarrierLinkConfig.
@@ -620,6 +628,83 @@ void testPreambleLength() {
     }
 }
 
+// ---------------------------------------------------------------------
+// The frame follows the profile built from the declared modes; the mode the
+// transmitter starts in changes neither the frame length, nor K, nor the PLS
+// copy count.
+void testProfile() {
+    std::printf("=== 9: configuration from a frame profile ===\n");
+    const uint8_t q12 = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
+    const uint8_t q64 = static_cast<uint8_t>(findMode(Modulation::QAM64, FECRate::Rate_2_3, 1));
+    const uint8_t m48 = kLinkModeLowRateFrom;
+    OFDMParams fft64; fft64.fft_size = 64; fft64.sample_rate = 12000; fft64.cp_samples = 8;
+    OFDMParams ssb; ssb.fft_size = 256; ssb.sample_rate = 8000;
+    { CarrierRun r; r.first_freq = -38; r.count = 77; ssb.explicit_runs = {r}; }
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz", fft64}, {"SSB FFT 256 at 8 kHz", ssb}, {"default 256 at 48 kHz", OFDMParams{}} };
+    for (const P& p : ps) {
+        const LinkFrameProfile prof = linkFrameProfileFor(p.o, {q12, m48, q64}, 0.100);
+        CarrierLinkConfig base = makeCarrierLinkConfig(p.o, prof, 1.0);
+        char msg[200];
+        std::snprintf(msg, sizeof msg, "%s: K %u, %zu symbols, %u PLS copies", p.name,
+                      static_cast<unsigned>(base.frame.preamble_long_syms), base.frame.symbols_per_frame,
+                      static_cast<unsigned>(base.frame.pls_copies));
+        std::printf("  %s\n", msg);
+        check(base.frame.preamble_long_syms == prof.K && base.frame.symbols_per_frame == prof.symbols &&
+              base.frame.pls_copies == prof.pls_copies, msg);
+        check(validateCarrierLinkConfig(base).empty(), "a configuration from a profile validates");
+        const double frame_s = static_cast<double>(prof.symbols) * p.o.symbolDuration();
+        check(base.preamble_every_frames == static_cast<uint32_t>(std::max(1.0, std::round(1.0 / frame_s))),
+              "preamble cadence rounds the interval over the profile's frame");
+        // Whatever mode the transmitter starts in, the frame is the profile's.
+        for (const uint8_t start : {q12, q64, m48}) {
+            CarrierLinkConfig c = base;
+            c.tx_mode = start;
+            check(validateCarrierLinkConfig(c).empty(), "every declared mode validates on the profile's frame");
+            CarrierTx tx(c);
+            ComplexBuf out;
+            tx.emitFrame(out);
+            check(out.size() == carrierPreambleSamples(c) + carrierFrameSamples(c) &&
+                  c.frame.preamble_long_syms == prof.K && c.frame.symbols_per_frame == prof.symbols &&
+                  carrierFrameSamples(c) == prof.symbols * p.o.symbolLength(),
+                  "the emitted frame and preamble follow the profile, not tx_mode");
+            check(linkPlanCheck(c.frame) == linkPlanCheck(base.frame), "the plan check does not depend on tx_mode");
+        }
+        // A profile of one fast mode gives another frame and preamble.
+        const LinkFrameProfile fast = linkFrameProfileFor(p.o, {q64}, 0.100);
+        const CarrierLinkConfig fc = makeCarrierLinkConfig(p.o, fast, 1.0);
+        check(fc.frame.symbols_per_frame <= base.frame.symbols_per_frame && fc.frame.preamble_long_syms <= base.frame.preamble_long_syms,
+              "a set without the floor mode gets a frame and a preamble no longer than with it");
+        // The overload with a most robust mode builds the same configuration as
+        // the profile it stands for.
+        const CarrierLinkConfig old = makeCarrierLinkConfig(p.o, q12, 0.100, 1.0, m48);
+        LinkFrameProfile same;
+        same.K = old.frame.preamble_long_syms; same.symbols = old.frame.symbols_per_frame;
+        same.pls_copies = linkPlsCopiesFor(q12); same.floor_mode = q12;   // the frame is sized for it
+        const CarrierLinkConfig viaProf = makeCarrierLinkConfig(p.o, same, 1.0);
+        check(viaProf.frame.symbols_per_frame == old.frame.symbols_per_frame &&
+              viaProf.frame.preamble_long_syms == old.frame.preamble_long_syms &&
+              viaProf.frame.pls_copies == old.frame.pls_copies &&
+              viaProf.preamble_every_frames == old.preamble_every_frames && viaProf.tx_mode == old.tx_mode,
+              "the mode-and-floor overload gives the configuration of the profile it stands for");
+    }
+    // Refusals.
+    LinkFrameProfile bad = linkFrameProfileFor(OFDMParams{}, {q12}, 0.100);
+    auto throws = [&](const LinkFrameProfile& q) {
+        try { (void)makeCarrierLinkConfig(OFDMParams{}, q, 1.0); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    LinkFrameProfile b1 = bad; b1.K = 1;
+    LinkFrameProfile b2 = bad; b2.K = 17;
+    LinkFrameProfile b3 = bad; b3.symbols = 0;
+    LinkFrameProfile b4 = bad; b4.pls_copies = 0;
+    LinkFrameProfile b5 = bad; b5.floor_mode = 47;
+    LinkFrameProfile b6 = bad; b6.symbols = 1;           // holds no codeword of the floor mode
+    check(throws(b1) && throws(b2) && throws(b3) && throws(b4) && throws(b5) && throws(b6),
+          "a profile with K outside 2 to 16, no symbols, no PLS copies, an undefined floor mode, or a frame too short is refused");
+    check(!throws(bad), "the unmodified profile is accepted");
+}
+
 } // namespace
 
 int main() {
@@ -633,6 +718,7 @@ int main() {
         testMake();
         testQueueLimit();
         testPreambleLength();
+        testProfile();
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         return 2;

@@ -17,7 +17,7 @@
  */
 #include "routing.hpp"
 
-#include "iq_balance.hpp"
+#include "types.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -353,11 +353,126 @@ struct DcTracker {
     double cutoff_hz = 0.0;
 };
 
+// I/Q balance, open loop. The second-order statistics of the raw input
+// (E[I^2], E[Q^2], E[IQ]) are averaged with the weight max(1/n, kWeightFloor),
+// n the number of samples above the power gate: a running mean at first, an
+// exponential window of about 5e6 samples (100 s at 48 kHz) once settled. The
+// correction is the inverse Cholesky factor of that covariance, a lower
+// triangular real matrix [[a, 0], [b, g]] scaled to keep the mean power, so
+// it makes I and Q equal in power and uncorrelated for any proper input.
+// The estimate is shrunk toward no imbalance by its own measured scatter (the
+// spread of the same statistic between blocks of 4096 gated samples), and not
+// applied before four blocks: a balanced carrier that straddles 0 Hz must not
+// get an image from the estimate's scatter, which in the first fraction of a
+// second is 2 percent per matrix term (-34 dB). A large imbalance is corrected
+// in full less a small share.
+// No feedback is involved: the estimate does not depend on the correction,
+// so the averaging window can be as long as the error needs. The image left
+// behind is the estimate's own scatter, which falls as 1/sqrt(bandwidth x
+// time): about 1/sqrt(B T) per matrix term, image rejection 4 / (e^2 + p^2).
+class IqBalanceFilter {
+public:
+    static constexpr double kWeightFloor = 2.0e-7;   ///< window about 5e6 samples
+    static constexpr double kPowerGate = 1.0e-6;     ///< raw I^2 + Q^2 below this is not signal
+    static constexpr uint32_t kUpdateInterval = 2048;
+
+    ComplexSample process(ComplexSample x) {
+        const double i = x.real();
+        const double q = x.imag();
+        if (adapt_ && i * i + q * q > kPowerGate) {
+            ++n_;
+            const double w = std::max(1.0 / static_cast<double>(n_), kWeightFloor);
+            sii_ += w * (i * i - sii_);
+            sqq_ += w * (q * q - sqq_);
+            siq_ += w * (i * q - siq_);
+            blk_d_ += i * i - q * q;
+            blk_x_ += 2.0 * i * q;
+            blk_p_ += i * i + q * q;
+            if (++blk_n_ >= kBlock) closeBlock();
+            if (++since_ >= kUpdateInterval) {
+                since_ = 0;
+                recompute();
+            }
+        }
+        return ComplexSample(a_ * x.real(), b_ * x.real() + g_ * x.imag());
+    }
+
+    void freezeAdaptation(bool freeze) { adapt_ = !freeze; }
+
+private:
+    // One block of kBlock gated samples: its normalized imbalance (I^2 - Q^2 and
+    // 2 I Q over I^2 + Q^2). The spread of these between blocks, on whatever
+    // signal is passing, is the scatter the running estimate carries.
+    void closeBlock() {
+        if (blk_p_ > 0.0) {
+            const double y1 = blk_d_ / blk_p_;
+            const double y2 = blk_x_ / blk_p_;
+            ++nb_;
+            const double k = 1.0 / static_cast<double>(std::min<uint64_t>(nb_, kBlockMemory));
+            const double e1 = y1 - m1_, e2 = y2 - m2_;
+            m1_ += k * e1;
+            m2_ += k * e2;
+            v_ += k * (e1 * e1 + e2 * e2 - v_);
+        }
+        blk_n_ = 0; blk_d_ = blk_x_ = blk_p_ = 0.0;
+    }
+
+    void recompute() {
+        if (!(sii_ > 0.0) || !(sqq_ > 0.0)) return;
+        // Shrink the estimated imbalance toward none by its own scatter: the
+        // variance of the running estimate is the between-block variance over
+        // the effective number of blocks. A signal whose estimate is no more
+        // than that far from balanced is taken as balanced (a few blocks of a
+        // balanced carrier give a matrix error of 2 percent, an image of
+        // -34 dB, which is more than the receiver can take); one clearly off
+        // is corrected in full less a small share.
+        if (nb_ < kMinBlocks) return;
+        const double tot = sii_ + sqq_;
+        const double d1 = (sii_ - sqq_) / tot;
+        const double d2 = 2.0 * siq_ / tot;
+        const double d_sq = d1 * d1 + d2 * d2;
+        const double eff = std::max(1.0 / static_cast<double>(nb_),
+                                    0.5 * kWeightFloor * static_cast<double>(kBlock));
+        const double var = v_ * eff;
+        const double shrink = d_sq > 0.0 ? std::max(0.0, 1.0 - kShrinkSigmaSq * var / d_sq) : 0.0;
+        const double sii = 0.5 * tot * (1.0 + shrink * d1);
+        const double sqq = 0.5 * tot * (1.0 - shrink * d1);
+        const double siq = shrink * siq_;
+        const double l11 = std::sqrt(sii);
+        const double l21 = siq / l11;
+        const double d = sqq - l21 * l21;
+        if (!(d > 1.0e-6 * sqq)) return;     // I and Q (nearly) the same signal: not an I/Q pair
+        const double l22 = std::sqrt(d);
+        const double s = std::sqrt(0.5 * (sii + sqq));
+        const double a = s / l11;
+        const double g = s / l22;
+        const double b = -s * l21 / (l11 * l22);
+        // The same limits the old estimator kept: a correction beyond them is
+        // a signal that is not a balanced I/Q pair, and is left alone.
+        if (a < 0.5 || a > 2.0 || g < 0.5 || g > 2.0 || std::fabs(b) > 0.5) return;
+        a_ = static_cast<float>(a); b_ = static_cast<float>(b); g_ = static_cast<float>(g);
+    }
+
+    static constexpr uint32_t kBlock = 4096;           ///< gated samples per scatter block
+    static constexpr uint64_t kBlockMemory = 1024;     ///< blocks the scatter average remembers
+    static constexpr uint64_t kMinBlocks = 4;         ///< no correction before this many blocks
+    static constexpr double kShrinkSigmaSq = 2.0;     ///< shrink threshold, in variances of the estimate
+    double blk_d_ = 0.0, blk_x_ = 0.0, blk_p_ = 0.0;
+    uint32_t blk_n_ = 0;
+    uint64_t nb_ = 0;
+    double m1_ = 0.0, m2_ = 0.0, v_ = 0.0;
+    double sii_ = 0.0, sqq_ = 0.0, siq_ = 0.0;
+    float a_ = 1.f, b_ = 0.f, g_ = 1.f;   // float, as the correction is applied: held bit for bit when frozen
+    uint64_t n_ = 0;
+    uint32_t since_ = 0;
+    bool adapt_ = true;
+};
+
 struct IqPairRx {
     uint16_t i = 0;
     uint16_t q = 1;
     DcTracker dc;
-    IQBalance balance;
+    IqBalanceFilter balance;
     bool dc_on = false;
     bool balance_on = false;
     std::vector<ComplexSample> out;
@@ -431,14 +546,10 @@ struct Router::Impl {
         // The tracker's cutoff per pair: the smallest positive entry of its
         // carriers, else the pair default; 0 leaves the tracker off.
         for (IqPairRx& pr : pairs) {
-            double fc = 0.0;
-            for (size_t c : pr.users) {
-                if (c < cfg.iq_dc_cutoff_by_carrier.size()) {
-                    const double e = cfg.iq_dc_cutoff_by_carrier[c];
-                    if (e > 0.0 && (fc <= 0.0 || e < fc)) fc = e;
-                }
-            }
-            if (!(fc > 0.0)) fc = cfg.iq_dc_cutoff_hz;
+            std::vector<double> asked;
+            for (size_t c : pr.users)
+                if (c < cfg.iq_dc_cutoff_by_carrier.size()) asked.push_back(cfg.iq_dc_cutoff_by_carrier[c]);
+            const double fc = iqPairDcCutoffHz(asked, cfg.iq_dc_cutoff_hz);
             if (fc > 0.0) {
                 pr.dc.cutoff_hz = fc;
                 pr.dc.a = 1.0 - std::exp(-2.0 * 3.14159265358979323846 * fc /
@@ -783,34 +894,16 @@ void softwareLoopback(const float* playback_interleaved, uint16_t playback_chann
     }
 }
 
+double iqPairDcCutoffHz(const std::vector<double>& asked, double fallback_hz) {
+    double fc = 0.0;
+    for (double e : asked)
+        if (e > 0.0 && (fc <= 0.0 || e < fc)) fc = e;
+    return fc > 0.0 ? fc : fallback_hz;
+}
+
 double iqDcTrackerCutoffHz(double nearest_used_hz) {
     if (!(nearest_used_hz > 0.0)) return 0.0;
     return kIqDcCutoffPerNearestHz * nearest_used_hz;
-}
-
-// Obsolete (the one-pole blocker's rule); removed with its remaining callers.
-double iqDcBlockerMaxCutoffHz(double nearest_used_hz) {
-    if (!(nearest_used_hz > 0.0)) return 0.0;
-    return nearest_used_hz * std::pow(10.0, kIqDcTailMaxDb / 20.0);
-}
-
-std::string iqDcBlockerProblem(double cutoff_hz, double nearest_used_hz) {
-    if (!(cutoff_hz > 0.0)) return std::string();
-    const double limit = iqDcBlockerMaxCutoffHz(nearest_used_hz);
-    if (cutoff_hz <= limit * (1.0 + 1e-9)) return std::string();
-    const double tail_ms = 1000.0 / (2.0 * 3.14159265358979323846 * cutoff_hz);
-    if (!(nearest_used_hz > 0.0)) {
-        return fmt("The I/Q DC blocker (cutoff %.3g Hz) removes the subcarrier at 0 Hz that this "
-                   "carrier uses; turn the DC blocker off or move the carrier's lowest subcarrier "
-                   "away from 0 Hz.", cutoff_hz);
-    }
-    return fmt("The I/Q DC blocker's cutoff of %.3g Hz leaves a tail of about %.0f ms that puts "
-               "interference about %.0f dB down on this carrier's subcarrier nearest 0 Hz (%.4g Hz "
-               "away); the highest orders (1024-QAM 8/9) need it %.0f dB down or better. Lower the "
-               "cutoff to %.3g Hz or less, turn the DC blocker off, or move the carrier's band "
-               "away from 0 Hz.", cutoff_hz, tail_ms,
-               -20.0 * std::log10(cutoff_hz / nearest_used_hz), nearest_used_hz,
-               -kIqDcTailMaxDb, limit);
 }
 
 } // namespace gw

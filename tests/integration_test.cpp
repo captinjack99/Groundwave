@@ -1650,12 +1650,20 @@ void test_persistent_dd_tracking() {
     const size_t NCW = 16;
     const Modulation mod = Modulation::QAM16;
     const FECRate    fec = FECRate::Rate_3_4;
-    constexpr int N_SEEDS = 10;
+    constexpr int N_SEEDS = 40;
     auto seed_at = [](int s) { return 0xD0D0u + static_cast<uint32_t>(s) * 0x9E37u; };
 
     // Aggregate {off, on} codeword + bit errors over N_SEEDS realizations.
     struct AB { int off_cw = 0, on_cw = 0; long off_bits = 0, on_bits = 0;
-                bool built = true; };
+                bool built = true;
+                // Per-seed OFF - ON codeword errors: their sum, sum of squares, and count.
+                double d_sum = 0.0, d_sq = 0.0; int d_n = 0;
+                double dMean() const { return d_n ? d_sum / d_n : 0.0; }
+                double dSe() const {
+                    if (d_n < 2) return 0.0;
+                    const double m = dMean();
+                    return std::sqrt(std::max(0.0, (d_sq / d_n - m * m) * d_n / (d_n - 1)) / d_n);
+                } };
     auto sweep = [&](float snr, float amp, float drift, float ps) {
         AB ab{};
         for (int s = 0; s < N_SEEDS; ++s) {
@@ -1664,6 +1672,10 @@ void test_persistent_dd_tracking() {
             auto on  = runPersistentDD(mod, fec, NCW, snr, amp, drift, ps,
                                        /*persistent*/ true,  seed_at(s));
             ab.off_cw += off.cw_errors; ab.on_cw += on.cw_errors;
+            {
+                const double d = static_cast<double>(off.cw_errors - on.cw_errors);
+                ab.d_sum += d; ab.d_sq += d * d; ++ab.d_n;
+            }
             ab.off_bits += off.bit_errors; ab.on_bits += on.bit_errors;
             ab.built = ab.built && off.built && on.built;
         }
@@ -1716,6 +1728,15 @@ void test_persistent_dd_tracking() {
     // is 14 dB now; at 15 dB both arms decoded everything and the strict
     // ON<OFF gate had nothing to measure.
     //
+    // Seeds 10 -> 40: with the covered preamble the 10-seed sums were OFF 115 /
+    // ON 104 codewords (-9.6 %, under the 10 % gate by one draw) and bits 9394 /
+    // 8135; at 40 seeds OFF 451 / ON 376 (-16.6 %), bits 35954 / 30584 (-14.9 %).
+    // The gate (10 %) is unchanged. Paired per seed over the 40 seeds the mean
+    // OFF - ON difference is 1.875 failed codewords with a standard error of
+    // 0.241 (z 7.8; 95 % interval 1.40 to 2.35 a seed, 12 to 21 % of OFF's 451),
+    // against 2.20 with 0.19 on the tree before the cover: 1.1 combined standard
+    // errors apart, so the cover has not measurably cost the benefit. The paired
+    // mean must stay at least 4 standard errors above zero.
     // Stress point moved from 14 dB to 13 dB. Old point: SNR 14 dB, 10 seeds,
     // OFF 16 / ON 16 failed codewords, bits 827 / 908 (the gate failed after the
     // estimator gained delay smoothing and per-bin noise shrink: both arms
@@ -1743,6 +1764,10 @@ void test_persistent_dd_tracking() {
             "time-varying selective: persistent ON beats OFF "
             "(cw %d->%d, bits %ld->%ld)",
             ab.off_cw, ab.on_cw, ab.off_bits, ab.on_bits);
+        std::printf("    paired OFF - ON codeword errors per seed: mean %.3f, standard error %.3f (%d seeds)\n",
+                    ab.dMean(), ab.dSe(), ab.d_n);
+        CHECK(ab.built && ab.d_n >= 2 && ab.dMean() >= 4.0 * ab.dSe(),
+              "time-varying selective: paired per-seed benefit of persistent ON is at least 4 standard errors");
         // Headline: ON at least 10 % fewer codeword errors AND info-bit errors.
         CHECK(ab.built && ab.off_cw > 0 &&
               ab.on_cw * 10 <= ab.off_cw * 9 &&

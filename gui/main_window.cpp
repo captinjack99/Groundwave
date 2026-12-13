@@ -2047,10 +2047,14 @@ void MainWindow::refreshAutomaticRateLabel() {
         automatic = state_.device_rate_automatic;
     }
     // The engine writes the resolved rate to modem.sample_rate before it
-    // says so. Nothing to do while the panel already names that rate, which
-    // also keeps this from probing the devices on every notice.
+    // says so. Nothing to do while the panel already names that rate. The
+    // choice is the one the engine's own build resolved and published: this
+    // runs on the GUI thread for every notice, so it asks no device (a device
+    // query takes a COM round trip and a context start). The query of
+    // refreshDeviceRates() runs only when the device selection changes.
     if (!automatic || stored == tx_panel_->automaticRate()) return;
-    const DeviceRateChoice choice = engine_.automaticDeviceRate();
+    DeviceRateChoice choice;
+    if (!engine_.resolvedAutomaticChoice(choice)) return;
     tx_panel_->setAutomaticRate(choice.rate, automaticRateNote(choice));
 }
 

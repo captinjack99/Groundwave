@@ -1078,6 +1078,12 @@ constexpr size_t kBurstTrailing = 6500;   // noise after the burst (> squelch ho
 constexpr double kBurstTxRms    = 0.031622777;   // real passband RMS: -30 dBFS
 constexpr double kBurstSqMinDb  = 10.0;   // least burst-over-floor the gate follows reliably
 constexpr size_t kBurstCount    = 60;
+// Bursts of case 7a. 60 bursts hid a loss of 4 % of the bursts (a lock on a
+// peak of the short block's tail when the key-up lead-in made the plateau's
+// start early: 287 of 300 first frames with the lead-in against 300 of 300 without
+// it, 261 of 300 for 64-QAM 2/3, while 60 bursts read 56 to 58 of 60 and the gates
+// passed). 300 bursts show a 4 % loss at 12 bursts; the case takes about 30 s.
+constexpr size_t kBurstCountFirst = 300;
 
 struct BurstArm {
     bool ramp      = false;   // key-up ramp on the transmitting modem
@@ -1296,9 +1302,9 @@ void testBurstFirstFrame() {
         BurstArm held;  held.agc_fixed = true;              // the same, the AGC never moves
         BurstArm rig;   rig.ramp = true; rig.squelch = true;  // lead-in, squelch delay, AGC seed and hold
         bool sq = false; double bdb = 0.0;
-        const BurstStats a = burstSeries(m, before, kBurstMarginDb, kBurstCount, 0xFE05u);
-        const BurstStats h = burstSeries(m, held,   kBurstMarginDb, kBurstCount, 0xFE05u);
-        const BurstStats r = burstSeries(m, rig,    kBurstMarginDb, kBurstCount, 0xFE05u, &sq, &bdb);
+        const BurstStats a = burstSeries(m, before, kBurstMarginDb, kBurstCountFirst, 0xFE05u);
+        const BurstStats h = burstSeries(m, held,   kBurstMarginDb, kBurstCountFirst, 0xFE05u);
+        const BurstStats r = burstSeries(m, rig,    kBurstMarginDb, kBurstCountFirst, 0xFE05u, &sq, &bdb);
         std::printf("  %s at its 1 %% point + %.0f dB, %zu bursts (frames after the first decode in %.0f %%; "
                     "burst %.1f dB over the idle noise, squelch %s):\n"
                     "    first frame after key-up: engine AGC, no ramp, no squelch %zu/%zu | AGC held %zu/%zu | "
@@ -1311,6 +1317,17 @@ void testBurstFirstFrame() {
                       "7a %s: with the lead-in and AGC seed and hold the first frame after key-up decodes as often as the later frames (%zu of %zu against %.0f %%)",
                       m.name, r.first_ok, r.bursts, 100.0 * r.laterShare());
         CHECK(firstAsGoodAsLater(r), msg);
+        // The share check compares the first frame with the later ones of the
+        // same run, and a burst that is lost whole (a lock in the wrong place)
+        // takes the later frames with it, so a 4 % loss of bursts passed it
+        // (287 of 300 first frames, later frames 96 %). At 3 dB over the 1 %
+        // point every arm decodes every first frame, 300 of 300 for both orders
+        // (measured), so the gate is a floor: at most 1 % of the bursts lose
+        // their first frame, and the later frames decode in at least 99 %.
+        std::snprintf(msg, sizeof(msg),
+                      "7a %s: at the 1 %% point + 3 dB the lead-in arm decodes the first frame in at least 99 %% of the bursts (%zu of %zu) and the later frames in at least 99 %% (%.1f %%)",
+                      m.name, r.first_ok, r.bursts, 100.0 * r.laterShare());
+        CHECK(r.first_ok * 100 >= r.bursts * 99 && r.laterShare() >= 0.99, msg);
         // The QPSK arms all decode 60 of 60 at the 1 % point + 3 dB, and at every
         // margin from + 1 dB to - 1 dB (60/60/60 at +1 and 0 dB; 45, 46, and 47 of 60 at
         // - 1 dB, the same share as the later frames; none at - 2 dB, measured with
@@ -1325,10 +1342,25 @@ void testBurstFirstFrame() {
                       m.name, r.first_ok, a.first_ok, a.bursts);
         CHECK(r.first_ok + 2 >= a.first_ok, msg);
         if (m.mod == Modulation::QAM64) {
+            // The bench must be able to tell the arms apart. At the 1 % point
+            // + 3 dB the arms were 37 of 60 against 60 of 60 while the search
+            // window was three preambles (the lock came late, the first frame
+            // passed through a moving gain); with the window of one and a half
+            // preambles every arm decodes 300 of 300, so the comparison is
+            // made at a lower margin where the first frame is at risk.
+            // At -0.5 dB the later frames decode at 86.3 % without the key-up measures
+            // and 84.2 % with them (300 bursts each), so the arms are equal away from
+            // the first frame and the first-frame gap (24 against 230 of 300) is the
+            // measures', not the level.
+            constexpr double kDiscMarginDb = -0.5;
+            const BurstStats a0 = burstSeries(m, before, kDiscMarginDb, kBurstCountFirst, 0xFE05u);
+            const BurstStats r0 = burstSeries(m, rig,    kDiscMarginDb, kBurstCountFirst, 0xFE05u);
+            std::printf("    at %.1f dB: first frame engine AGC, no ramp %zu/%zu (later frames %.1f %%) | lead-in, squelch, AGC seed and hold %zu/%zu (later frames %.1f %%)\n",
+                        kDiscMarginDb, a0.first_ok, a0.bursts, 100.0 * a0.laterShare(), r0.first_ok, r0.bursts, 100.0 * r0.laterShare());
             std::snprintf(msg, sizeof(msg),
-                          "7a %s: the bench tells the arms apart (first frame %zu of %zu with no key-up measures, %zu with them)",
-                          m.name, a.first_ok, a.bursts, r.first_ok);
-            CHECK(r.first_ok >= a.first_ok + 10, msg);
+                          "7a %s: the bench tells the arms apart (first frame %zu of %zu with no key-up measures, %zu with them, at %.1f dB)",
+                          m.name, a0.first_ok, a0.bursts, r0.first_ok, kDiscMarginDb);
+            CHECK(r0.first_ok >= a0.first_ok + 10, msg);
         }
         std::snprintf(msg, sizeof(msg),
                       "7b %s: with the AGC held fixed the first frame decodes as often as the later frames with no key-up measures at all (%zu of %zu against %.0f %%)",

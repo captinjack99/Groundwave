@@ -78,12 +78,18 @@ struct OpenResult {
     uint32_t           period_frames = 0;
     bool               converted = false; ///< shared with AUTOCONVERTPCM
     bool               mmcss = false;     ///< AvSetMmThreadCharacteristics succeeded
-    std::string        exclusive_refusal; ///< non-empty: why exclusive was refused before shared opened
+    bool               raw_processing = false;  ///< shared: opened with the RAW stream option (no Windows effects)
+    bool               ducking_opt_out = false; ///< shared: Windows will not lower this stream for calls (always true for capture, which is not ducked)
+    bool               exclusive_refused = false; ///< exclusive control is turned off for the device or refused (shared may still work)
+    std::string        exclusive_refusal; ///< non-empty: why exclusive was refused (also set when the open fails)
 };
 
 class Duplex {
 public:
-    explicit Duplex(IoCounters& counters);
+    /// The counters are held by shared ownership: a stream thread that does
+    /// not answer in time is abandoned and may write them after the owner of
+    /// the Duplex is gone.
+    explicit Duplex(std::shared_ptr<IoCounters> counters);
     ~Duplex();                                  ///< stop()
     Duplex(const Duplex&) = delete;
     Duplex& operator=(const Duplex&) = delete;

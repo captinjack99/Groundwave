@@ -124,11 +124,30 @@ constexpr float kMaxNeighborInterferenceDb = 28.2f;
 /// 8/9 48.1 dB, 4096-QAM 9/10 54.5 dB.
 constexpr float kInterferenceMarginDb = 16.3f;
 
+/// Margin a carrier's transmit filter keeps over the rejection of its interpolation
+/// image that the strictest receiver beside it needs: the image gets half of that
+/// receiver's interference budget (3 dB), the receive leftover and the skirt the rest.
+constexpr float kTxImageHeadroomDb = 3.f;
+
 /// Added to the modeled skirt of a neighbor's transmitted spectrum (neighborSkirtDb):
 /// measured against the model on FFT 256 bursts at 48 kHz with prefixes of 32, 64, and
 /// 128 samples, the model came out 2.4 dB too low at worst (and 1.5 dB too high at
 /// best); the margin makes the figure an upper bound.
 constexpr float kSkirtModelMarginDb = 2.5f;
+
+/// Margin over the worst-offset leakage sum of rxLeakageReliefDb() and rxLeftoverLin(): the sum
+/// takes the worst offset of every neighbor tone against the receiver's bins and samples the
+/// neighbor's band and the bins on a grid. Measured on the interference in the carrier's band
+/// (neighborLeakDb) at the smallest gaps the rule accepts for 1024-QAM 8/9, FFT 128 and 256,
+/// prefixes N/8, N/4, N/2, and OFDM rates of 48, 24, and 12 kHz on a 48 kHz device, the leftover
+/// term came out up to 2.3 dB above the sum with the earlier 3 dB margin (the receive part of
+/// the measured figure with the neighbor's own skirt taken out: -48.9 dB against the sum's
+/// -51.2 dB, FFT 256, prefix 32, 80 spacings); 5.5 dB keeps the sum at or above the measurement
+/// at every such point.
+constexpr float kRxLeakageMarginDb = 5.5f;
+
+/// Most relief rxLeakageReliefDb() gives, dB.
+constexpr float kMaxRxLeakageReliefDb = 40.f;
 
 /// Longest receive or transmit filter, in device samples.
 constexpr size_t kMaxTaps = 1023;
@@ -264,7 +283,72 @@ struct ChannelFilterRequest {
     /// always keeps kMinImageRejectionDb: what folds onto the band is whatever is
     /// declared as a neighbor or a keep-out.
     double   image_required_rejection_db = 0.0;
+    /// The rejection the transmit filter owes the interpolation image of the OFDM
+    /// rate (the copies of the band at multiples of the OFDM rate), dB, power average
+    /// over the image band. 0 = kMinImageRejectionDb (the standard floor, for a
+    /// carrier whose image no planned receiver sees: it lands in spectrum nobody
+    /// planned). A stated figure never lowers it: the floor is the larger of the
+    /// standard one and the stated one, because the image of a real-IF carrier lands in
+    /// spectrum nobody planned, and a lenient neighbor (a QPSK carrier asks 22.6 dB)
+    /// must not lower what is radiated there. Above the standard floor the filter is
+    /// lengthened to meet it, but not past the whole cyclic prefix budget (a longer
+    /// transmit filter delays the carrier's own symbols); the plan reports what it
+    /// reached in tx_image_rejection_db. band_plan.cpp sets it to the most any
+    /// receiver beside the carrier needs of it (CarrierPlan::tx_image_floor_db).
+    double   tx_image_required_rejection_db = 0.0;
+    /// Subcarrier spacing of this carrier (OFDM rate / FFT size), Hz; 0 = unstated.
+    /// Stated with a neighbor as the foreign edge, it lets the plan count the
+    /// neighbor's receive leftover the way it reaches the demodulated bins: only
+    /// through the leakage of the receiver's FFT window (and, where the OFDM rate
+    /// folds the neighbor's band onto the carrier's, in full), see
+    /// rxLeakageReliefDb(). The foreign rejection the filter owes then falls by
+    /// that relief (never below kMinWideForeignRejectionDb). 0 keeps the full
+    /// figure. Every caller that plans a carrier's real filter must state the
+    /// same spacing the band plan judged it with, or its filter is longer than
+    /// the plan assumed.
+    double   subcarrier_spacing_hz = 0.0;
+    /// Duration of the neighbor's OFDM symbol (FFT plus prefix), seconds; 0 = the same
+    /// as this carrier's. A neighbor whose symbols are shorter than this carrier's puts
+    /// more of its energy into the receiver's FFT window through its symbol boundaries
+    /// (each subcarrier is a tone cut into pieces of one symbol, its random phase jumping
+    /// at every boundary), so rxLeakageReliefDb() gives that much less relief.
+    double   foreign_symbol_s = 0.0;
 };
+
+/// The duration of one symbol of a numerology, seconds, for foreign_symbol_s:
+/// (OFDM rate / spacing + prefix) / OFDM rate; 0 when a figure is missing.
+double symbolSecondsOf(uint32_t ofdm_rate_hz, double subcarrier_spacing_hz, size_t cp_samples);
+
+/**
+ * How far below the neighbor's receive leftover the part that reaches this
+ * carrier's demodulated bins lies, dB (>= 0), for a request that states
+ * subcarrier_spacing_hz, a Neighbor foreign edge and a required rejection; 0
+ * otherwise. The neighbor's subcarriers sit at foreign_edge_hz + j x spacing
+ * (j = 0 .. 2 kmax) at the receiver; an FFT over N = OFDM rate / spacing
+ * samples passes a tone d bins away into a bin with power
+ * sin^2(pi d) / (N sin(pi d / N))^2 (periodic in N, so a fold of the band at the
+ * OFDM rate is counted at its true distance, and a tone landing on a bin counts
+ * in full); the worst offset (sin^2 = 1) is taken, the sum is averaged over the
+ * carrier's occupied bins, plus kRxLeakageMarginDb. A neighbor with shorter
+ * symbols than this carrier (foreign_symbol_s) takes 20 log10(own symbol / its
+ * symbol) dB off the relief: measured against the decoded band, a neighbor with
+ * half the symbol length leaked 7 dB more than the tone sum.
+ */
+double rxLeakageReliefDb(const ChannelFilterRequest& q);
+
+/**
+ * What reaches this carrier's demodulated bins of a neighbor's band through the receive filter
+ * `rx`, as a power ratio to the carrier's signal at the same density (<= 1). The same tone sum as
+ * rxLeakageReliefDb(), but each neighbor tone is weighed by the filter's own gain at its frequency
+ * instead of the band's mean: the tones nearest the carrier (where the filter lets the most
+ * through) are the ones a fold of the band at the OFDM rate lands in the carrier's bins, so the
+ * mean understates them (measured: 1 dB at a 12 kHz OFDM rate on a 48 kHz device, 12.7 kHz
+ * between the carriers' centers). Includes kRxLeakageMarginDb and the shorter-symbol term of
+ * rxLeakageReliefDb(); never above the filter's gain at the tone nearest the carrier, never more
+ * than kMaxRxLeakageReliefDb below the band's mean. A request without the figures
+ * rxLeakageReliefDb() needs gets the filter's mean gain over the band (no relief).
+ */
+double rxLeftoverLin(const ChannelFilterRequest& q, const IQFilterDesign& rx);
 
 /**
  * The filters a carrier's channelizers get, with the numbers they were
@@ -308,6 +392,13 @@ struct ChannelFilterPlan {
     /// planner accepted with a foreign stop edge and no forced taps; false when
     /// an image floor hit the longest filter, or the taps were forced short.
     bool   floor_met       = true;
+    /// The transmit filter reaches the image floor the request stated above the standard one
+    /// (tx_image_required_rejection_db) at both the interpolation image and the mixing image.
+    /// False when the span budget stopped its lengthening short; the plan then carries a note
+    /// that names the figure it reaches. The image a neighbor really receives is judged by
+    /// checkNeighborGap() at the real gap, whatever this says. True when nothing above the
+    /// standard floor was asked, or the taps were forced.
+    bool   tx_floor_met    = true;
 
     /// Group delays the channelizers add, OFDM samples (fractional when the
     /// filter's half span is not a whole number of OFDM samples). The
@@ -398,6 +489,21 @@ ChannelFilterPlanCacheStats channelFilterPlanCacheStats();
 /** Drop every kept plan and zero the counts. */
 void clearChannelFilterPlanCache();
 
+/**
+ * The neighbor beside a receiver as its own transmitter sends it: its numerology,
+ * its center (same frequency frame as the receiver's), and the request its
+ * transmit filter is planned from (its own pass edge, cyclic prefix, rates, and
+ * tx_image_required_rejection_db). Its foreign edge and receive floors are not
+ * used: only the transmit filter and the spectrum it shapes matter here.
+ */
+struct NeighborTx {
+    ChannelFilterRequest request;
+    double spacing_hz = 0.0;       ///< the neighbor's subcarrier spacing
+    /// Plan only its transmit filter, as if it had no neighbor of its own (no foreign edge,
+    /// no receive floors): the shortest transmit filter its numerology and image floor allow.
+    bool tx_only = false;
+};
+
 /** What checkNeighborGap() found. */
 struct NeighborGapCheck {
     bool ok = false;
@@ -409,7 +515,10 @@ struct NeighborGapCheck {
     bool skirt_limited = false;
     std::string refusal;          ///< a sentence a user can act on when not ok
     double combined_db = 0.0;     ///< receive leftover, transmit image, and skirt, power sum
-    double skirt_db = -200.0;     ///< the neighbor's transmitted spectrum in this band alone
+    double skirt_db = -200.0;     ///< the neighbor's transmitted spectrum in this band alone (images included)
+    double rx_db = -200.0;        ///< the receive filter's leftover of the neighbor's band, as it reaches the bins (relief applied)
+    double relief_db = 0.0;       ///< rxLeakageReliefDb() of the request: what rx_db gained over the filter's own figure
+    double image_db = -200.0;     ///< the interpolation and mixing images of the neighbor's transmitter alone
     ChannelFilterPlan plan;       ///< the plan at the real gap (when the nearer one was accepted)
     ChannelFilterPlan nearer;     ///< the plan one spacing nearer, the one the margin asks of the planner
 };
@@ -425,9 +534,38 @@ struct NeighborGapCheck {
  * OFDM rate is below the device rate), and the neighbor's own transmitted
  * spectrum inside the band (neighborSkirtDb), must be at most
  * -kMaxNeighborInterferenceDb (or -required_rejection_db when stated). The
- * planner alone counted only the first.
+ * planner alone counted only the first. `margin_hz` is how much nearer the neighbor
+ * must also be accepted (default: one spacing; 0 judges the gap alone).
+ *
+ * With `neighbor` null the neighbor is taken to have this carrier's numerology and to be
+ * planned the way this carrier is (the same foreign edge and floors, on either side that
+ * could hold it, the worse side counting); its transmit image floor is this carrier's
+ * required rejection plus kTxImageHeadroomDb. With `neighbor` given, that neighbor is judged
+ * with its own numerology, center, and transmit filter, and the figures are for that pair.
  */
-NeighborGapCheck checkNeighborGap(const ChannelFilterRequest& req, double spacing_hz);
+NeighborGapCheck checkNeighborGap(const ChannelFilterRequest& req, double spacing_hz,
+                                  const NeighborTx* neighbor = nullptr, double margin_hz = -1.0);
+
+/** What one neighbor puts into a receiver's occupied bins, as power ratios to the receiver's signal. */
+struct NeighborLeakage {
+    bool ok = false;
+    std::string refusal;       ///< the neighbor's transmit filter could not be planned
+    double rx_lin = 0.0;       ///< the receive filter's leftover of the neighbor's band at `edge_hz`
+    double image_lin = 0.0;    ///< the neighbor's interpolation and mixing images
+    double direct_lin = 0.0;   ///< the neighbor's own transmitted spectrum (skirt), with kSkirtModelMarginDb
+    ChannelFilterPlan nb_plan; ///< the neighbor's transmit filter as planned for the check
+};
+
+/**
+ * The leakage of one neighbor through a receive plan already made (`rx_plan`, planned for
+ * the nearest foreign edge, which may be another neighbor): the receive filter's mean gain
+ * over the 2 x pass edge beyond `edge_hz` (this neighbor's near edge), plus what the
+ * neighbor's own transmit filter and numerology put into the occupied bins
+ * (the neighbor's request carries its numerology, center, and image floor). Used to power-sum
+ * every neighbor of a carrier.
+ */
+NeighborLeakage neighborLeakage(const ChannelFilterRequest& req, const ChannelFilterPlan& rx_plan,
+                                double edge_hz, double spacing_hz, const NeighborTx& nb);
 
 /**
  * The neighbor's own transmitted spectrum inside this carrier's occupied band, dB
@@ -588,6 +726,11 @@ struct RxChannelizerConfig {
     ChannelSquelchConfig squelch;
     ChannelAgcConfig     agc;
     bool     start_wide    = true;      ///< begin with rx_wide when the plan has an acquisition range
+    /** Largest block, in device-rate input samples, one process() call will
+     *  carry. The working buffers and the exact stage are sized for it at
+     *  construction so a call up to this size never allocates; a larger block
+     *  still works (the buffers grow). */
+    size_t   max_block_samples = 16384;
 };
 
 /**

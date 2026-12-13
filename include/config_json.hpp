@@ -39,12 +39,20 @@
  * whole number, or a wiring routingProblem() refuses is a refusal. The loader
  * can compare routes with the channel counts written in the file; the real
  * device's channel count is known only to the engine when it opens the device.
+ * Frame shape (optional): a carrier's "frame_profile" object, {"long_syms": K,
+ * "symbols": N}, pins the number of long preamble bodies (0 or 2 to 16) and the
+ * frame length in OFDM symbols (0 or 1 to 4096). 0 means derive it from the
+ * modes the plan declares; both ends of a link must carry the same values. It
+ * is written only when one of the two is not 0, so a file without it loads and
+ * saves unchanged, and it is not part of a preset. A value out of range or not
+ * a whole number refuses the file.
  * Session persistence for the application is loadSessionState() and
  * saveSessionState() at the end of this file.
  */
 #pragma once
 
 #include "app_state.hpp"
+#include "carrier_link.hpp"
 #include "channelizer.hpp"
 #include "link_frame.hpp"
 #include "snr_calculator.hpp"
@@ -114,6 +122,7 @@ public:
 
     void valueInt(int64_t v)    { comma(); ss_ << v; }
     void valueBool(bool v)      { comma(); ss_ << (v ? "true" : "false"); }
+    void valueNull()            { comma(); ss_ << "null"; }
     void valueFloat(double v)   {
         comma();
         // JSON has no nan/inf literal; "%.8g" would emit "nan"/"inf" which
@@ -1407,6 +1416,46 @@ inline void readFrameFields(const JsonValue& v, FrameParams& f,
     readInt(v, "preamble_interval", 0, 1000000, f.preamble_interval, ctx, errors);
 }
 
+/** One count of a carrier's "frame_profile": 0 (derive it from the plan) or a
+ *  whole number from `lo` to `hi`. Anything else is refused with the path. */
+inline bool readProfileCount(const JsonValue& obj, const char* key, unsigned lo, unsigned hi,
+                             const std::string& path, uint32_t& out,
+                             std::vector<std::string>& errors) {
+    if (!obj.has(key)) return true;
+    const JsonValue& v = obj.at(key);
+    if (!v.isFiniteNumber()) {
+        cfgErr(errors, path + key + ": not a finite number");
+        return false;
+    }
+    const bool whole = (v.n == std::floor(v.n));
+    if (!whole || !(v.n == 0.0 || (v.n >= lo && v.n <= hi))) {
+        cfgErr(errors, path + key + ": not allowed (it is " + numToStr(v.n) +
+                       "); use 0 for 'from the plan' or a whole number from " +
+                       std::to_string(lo) + " to " + std::to_string(hi));
+        return false;
+    }
+    out = static_cast<uint32_t>(v.n);
+    return true;
+}
+
+/** A carrier's optional "frame_profile" object into the frame fields. A file
+ *  without it leaves both at 0. */
+inline void readFrameProfile(const JsonValue& cv, FrameParams& f, const std::string& ctx,
+                             std::vector<std::string>& errors) {
+    if (!cv.has("frame_profile")) return;
+    const JsonValue& pv = cv.at("frame_profile");
+    const std::string path = ctx + "frame_profile ";
+    if (pv.type != JsonValue::Object) {
+        cfgErr(errors, ctx + "frame_profile: not an object");
+        return;
+    }
+    uint32_t k = f.profile_long_syms, n = f.profile_symbols;
+    const bool ok_k = readProfileCount(pv, "long_syms", 2, 16, path, k, errors);
+    const bool ok_n = readProfileCount(pv, "symbols", 1, 4096, path, n, errors);
+    if (ok_k) f.profile_long_syms = static_cast<uint8_t>(k);
+    if (ok_n) f.profile_symbols = n;
+}
+
 inline void readModemResamplerFields(const JsonValue& v, ModemConfig& m,
                                      const char* ctx, std::vector<std::string>& errors) {
     readBool (v, "enable_resampler", m.enable_resampler, ctx, errors);
@@ -1490,6 +1539,23 @@ inline void writePlanSpec(JsonWriter& w, const CarrierSpec& s,
     w.beginObject();
     writeSegments(w, "segments", s.segments);
     writeSegments(w, "keep_out", s.keep_out);
+    // One level per keep-out (dB relative to the carrier at the receiver); null
+    // = not stated. Written only when some keep-out has a stated level.
+    bool any_level = false;
+    for (const double v : s.keep_out_level_db) any_level = any_level || std::isfinite(v);
+    if (any_level) {
+        w.key("keep_out_level_db"); w.beginArray();
+        for (size_t i = 0; i < s.keep_out.size(); ++i) {
+            if (i < s.keep_out_level_db.size() && std::isfinite(s.keep_out_level_db[i]))
+                w.valueDouble(s.keep_out_level_db[i]);
+            else
+                w.valueNull();
+        }
+        w.endArray();
+    }
+    if (s.route == CarrierRoute::IQPair) {
+        w.key("iq_image_rejection_db"); w.valueDouble(s.iq_image_rejection_db);
+    }
     w.key("subcarrier_spacing_hz"); w.valueDouble(s.subcarrier_spacing_hz);
     w.key("cp_duration_s");         w.valueDouble(s.cp_duration_s);
     w.key("route");                 w.valueStr(routeToStr(s.route));
@@ -1504,6 +1570,20 @@ inline void writePlanSpec(JsonWriter& w, const CarrierSpec& s,
         w.key("cp_samples");    w.valueInt(static_cast<int64_t>(derived->ofdm.cpLength()));
         w.key("ofdm_rate_hz");  w.valueDouble(derived->ofdm_rate_hz);
         w.key("center_hz");     w.valueDouble(derived->center_hz);
+        // What a receiver needs to place the subcarriers: the pilots and the
+        // run list. A build that derives either differently loads with a notice.
+        w.key("pilot_spacing"); w.valueInt(static_cast<int64_t>(derived->ofdm.pilot_spacing));
+        w.key("pilot_boost_db"); w.valueDouble(static_cast<double>(derived->ofdm.pilot_boost_db));
+        w.key("dc_null");       w.valueBool(derived->ofdm.dc_null);
+        w.key("runs");
+        w.beginArray();
+        for (const CarrierRun& r : derived->ofdm.explicit_runs) {
+            w.beginObject();
+            w.key("first_freq"); w.valueInt(static_cast<int64_t>(r.first_freq));
+            w.key("count");      w.valueInt(static_cast<int64_t>(r.count));
+            w.endObject();
+        }
+        w.endArray();
         w.endObject();
     }
     w.endObject();
@@ -1523,6 +1603,13 @@ inline void writeCarrier(JsonWriter& w, const OFDMParams& o, const FrameParams& 
     writeOFDMUserFields(w, o);
     w.key("normalize_level"); w.valueBool(o.normalize_level);
     writeFrameFields(w, f);
+    if (f.profile_long_syms != 0 || f.profile_symbols != 0) {
+        w.key("frame_profile");
+        w.beginObject();
+        w.key("long_syms"); w.valueInt(f.profile_long_syms);
+        w.key("symbols");   w.valueInt(f.profile_symbols);
+        w.endObject();
+    }
     const std::string tx_text = formatRoute(tx_route);
     const std::string rx_text = formatRoute(rx_route);
     w.key("tx_route");          w.valueStr(tx_text.c_str());
@@ -1555,6 +1642,7 @@ inline bool isFiniteSpec(const CarrierSpec& s) {
     return segOk(s.segments) && segOk(s.keep_out) &&
            std::isfinite(s.subcarrier_spacing_hz) && std::isfinite(s.cp_duration_s) &&
            std::isfinite(s.cfo_acquisition_range_hz) && std::isfinite(s.pilot_boost_db) &&
+           (s.route != CarrierRoute::IQPair || std::isfinite(s.iq_image_rejection_db)) &&
            (!s.center_hz.has_value() || std::isfinite(*s.center_hz));
 }
 
@@ -1634,33 +1722,46 @@ inline CarrierModeSet fixedModeSetOf(const AppState& state, size_t index) {
     return s;
 }
 
-/** The plan of carrier `index` (0 = carrier 1, 1 = carrier 2) as
- *  validateCarriers() wants it: derived from the spec at the device rate
- *  when the carrier has a plan (otherwise built from its guard-based
- *  numerology, a real-IF carrier with edges from the run list), with the
- *  receiver's pull-in range in both cases. `modes` states what the carrier can
- *  run (null = its fixed mode, fixedModeSetOf()), so the receive filter is
- *  planned for the highest of them exactly as the engine plans it. A carrier
- *  without a plan whose OFDM rate the converter cannot reach from the device
- *  rate comes back refused with the converter's sentence. Never throws; a
- *  carrier that cannot be described comes back with ok == false and a
- *  sentence in `refusal`. */
-inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
-                                 const CarrierModeSet* modes = nullptr) {
-    const bool first = (index == 0);
-    const std::optional<CarrierSpec>& spec = first ? state.plan1 : state.carrier2.plan;
-    const uint32_t device_rate = state.modem.sample_rate;
-    const CarrierModeSet set = modes ? *modes : fixedModeSetOf(state, index);
-    if (spec.has_value()) {
-        CarrierSpec sp = *spec;
-        sp.modes = set.modes;
-        sp.cap_modes = set.cap_modes;
-        return withReceiverPullIn(derivePlan(device_rate, sp));
-    }
+/** The highest OFDM rate a carrier can run at in real time. The exact-ratio
+ *  stage was measured at 0.06 times real time converting 768000 Hz to
+ *  49152000 Hz (4.4e4 inputs per second against 768000 needed), which is about
+ *  2.9e6 output samples per second before the OFDM demodulation is counted,
+ *  and the receive channelizer holds a ring of one float per OFDM-rate sample
+ *  (196 MB per carrier at 49.152 MHz). 1,000,000 Hz is the bound the other
+ *  rate fields use; it keeps the converter about three times under its
+ *  measured throughput and the ring at 4 MB. */
+constexpr double kMaxOfdmRateHz = 1000000.0;
 
-    const OFDMParams& o = first ? state.ofdm : state.carrier2.ofdm;
-    const double center = first ? static_cast<double>(state.modem.center_freq)
-                                : state.carrier2.center_hz;
+/** Empty when an OFDM rate of `rate_hz` is one the engine can run; otherwise
+ *  the sentence that names the limit. `index` (0 = carrier 1) names the carrier. */
+inline std::string ofdmRateLimitProblem(double rate_hz, size_t index) {
+    if (!(rate_hz > kMaxOfdmRateHz)) return std::string();
+    return "Carrier " + std::to_string(index + 1) + "'s OFDM rate of " + numToStr(rate_hz) +
+           " Hz is above the 1000000 Hz the converter and the receiver can run in real "
+           "time; choose a lower OFDM rate or a narrower band.";
+}
+
+/** Refuse `p` (in place) when its OFDM rate is above kMaxOfdmRateHz. */
+inline CarrierPlan limitOfdmRate(CarrierPlan p, size_t index) {
+    if (!p.ok) return p;
+    const std::string why = ofdmRateLimitProblem(p.ofdm_rate_hz, index);
+    if (!why.empty()) {
+        p.ok = false;
+        p.refusal = why;
+    }
+    return p;
+}
+
+/** The plan of a carrier that has no band plan: a real-IF carrier built from
+ *  its numerology `o` at `center` Hz with the receiver's pull-in range, for
+ *  the modes in `set`. A numerology that cannot be described, or an OFDM rate
+ *  the converter cannot reach from `device_rate` (the converter's own rule,
+ *  planRateFactor), comes back with ok == false and the sentence in `refusal`.
+ *  `index` (0 = carrier 1) only names the carrier in that sentence. The engine
+ *  and the configuration checks both call this. Never throws. */
+inline CarrierPlan unplannedCarrierPlan(uint32_t device_rate, double center,
+                                        const OFDMParams& o, const CarrierModeSet& set,
+                                        size_t index) {
     CarrierPlan p;
     p.route = CarrierRoute::RealIF;
     p.center_hz = center;
@@ -1688,7 +1789,154 @@ inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
                         " could not be built: " + rf.refusal;
         }
     }
-    return withReceiverPullIn(std::move(p));
+    return withReceiverPullIn(limitOfdmRate(std::move(p), index));
+}
+
+/** Empty when the link layer can be built on numerology `o`; otherwise the
+ *  sentence the engine gives at start for it: a cyclic prefix longer than half
+ *  the FFT, or too few data carriers for a preamble the receiver can acquire
+ *  even with 16 long symbols (the sentence linkFrameProfileFor throws).
+ *  Anything else the link build can refuse is left to the engine. Neither
+ *  refusal depends on the carrier's modes. */
+inline std::string carrierLinkProblem(const OFDMParams& o) {
+    SubcarrierAllocation alloc;
+    try {
+        alloc = computeAllocation(o);
+    } catch (const std::exception&) {
+        return std::string();   // the plan's own refusal names it
+    }
+    if (alloc.dataCount() == 0) return std::string();
+    if (o.cpLength() > o.fft_size / 2) {
+        CarrierLinkConfig cfg;
+        cfg.ofdm = o;
+        cfg.frame.data_cells_per_symbol = alloc.dataCount();
+        cfg.frame.symbols_per_frame = 1;
+        cfg.frame.pls_copies = 1;
+        cfg.frame.preamble_long_syms = 16;
+        return validateCarrierLinkConfig(cfg);
+    }
+    if (linkPreambleMinLongSyms(alloc.dataCount()) == 0) {
+        // The builder states the refusal; any table mode serves to ask it.
+        for (unsigned m = 0; m < 256; ++m) {
+            if (!linkMode(static_cast<uint8_t>(m))) continue;
+            try {
+                (void)makeCarrierLinkConfig(
+                    o, linkFrameProfileFor(o, {static_cast<uint8_t>(m)}, 0.100), 1.0);
+            } catch (const std::invalid_argument& e) {
+                return e.what();
+            }
+            break;
+        }
+    }
+    return std::string();
+}
+
+/** The most OFDM symbols a frame of numerology `o` may hold: what
+ *  kCarrierMaxFrameSeconds allows, and at most 4096. */
+inline size_t maxFrameSymbolsOf(const OFDMParams& o) {
+    const size_t len = o.symbolLength();
+    if (len == 0) return 0;
+    const double rate = static_cast<double>(o.sample_rate ? o.sample_rate : 48000u);
+    const double n = std::floor(kCarrierMaxFrameSeconds * rate / static_cast<double>(len));
+    return n >= 4096.0 ? size_t{4096} : static_cast<size_t>(n);
+}
+
+/** The frame profile of a carrier from the modes it declares and the frame
+ *  shape pinned in `frame` (FrameParams::profile_long_syms and
+ *  profile_symbols). A field at 0 is derived from the plan
+ *  (linkFrameProfileFor); a nonzero field is used as it is, after it has been
+ *  held against what the plan needs: long_syms at least what a receiver needs
+ *  to acquire a preamble on the carrier's data carriers
+ *  (linkPreambleMinLongSyms) and at most 16; symbols at least the smallest
+ *  frame that holds a codeword of each declared mode (linkMinFrameSymbols) and
+ *  at most what kCarrierMaxFrameSeconds allows. A value outside that is refused,
+ *  never raised or lowered: throws std::invalid_argument with a sentence that
+ *  names the field, its value, and the limit. The PLS copy count is always
+ *  derived. Both ends of a link must carry the same values. */
+inline LinkFrameProfile frameProfileOfPlan(const OFDMParams& o,
+                                           const std::vector<uint8_t>& declared,
+                                           const FrameParams& frame,
+                                           double frame_target_s = 0.100) {
+    const LinkFrameProfile derived = linkFrameProfileFor(o, declared, frame_target_s);
+    if (frame.profile_long_syms == 0 && frame.profile_symbols == 0) return derived;
+    const size_t n_data = computeAllocation(o).dataCount();
+    const std::string fix = " Set it to 0 for automatic.";
+    unsigned k = derived.K;
+    if (frame.profile_long_syms != 0) {
+        k = frame.profile_long_syms;
+        const unsigned lo = std::max<unsigned>(2u, linkPreambleMinLongSyms(n_data));
+        if (k > 16u)
+            throw std::invalid_argument(
+                "Frame profile long_syms is " + std::to_string(k) +
+                ", above the 16 a preamble can hold. Lower it." + fix);
+        if (k < lo)
+            throw std::invalid_argument(
+                "Frame profile long_syms is " + std::to_string(k) + ", below the " +
+                std::to_string(lo) + " this carrier needs to acquire its preamble on " +
+                std::to_string(n_data) + " data carriers. Raise it." + fix);
+    }
+    if (frame.profile_symbols != 0) {
+        LinkFrameConfig fc;
+        fc.data_cells_per_symbol = n_data;
+        fc.pls_copies = derived.pls_copies;
+        fc.preamble_long_syms = static_cast<uint8_t>(k);
+        std::vector<uint8_t> modes = declared;
+        std::sort(modes.begin(), modes.end());
+        modes.erase(std::unique(modes.begin(), modes.end()), modes.end());
+        size_t need = 0;
+        for (const uint8_t m : modes) {
+            std::string why;
+            const size_t sy = linkMinFrameSymbols(fc, m, 1, &why);
+            if (sy == 0)
+                throw std::invalid_argument("No frame of up to 4096 OFDM symbols holds a codeword of mode " +
+                                            std::to_string(m) + " (" + why + ").");
+            need = std::max(need, sy);
+        }
+        const size_t hi = maxFrameSymbolsOf(o);
+        if (frame.profile_symbols < need)
+            throw std::invalid_argument(
+                "Frame profile symbols is " + std::to_string(frame.profile_symbols) +
+                ", below the " + std::to_string(need) +
+                " OFDM symbols the plan's longest mode needs. Raise it." + fix);
+        if (frame.profile_symbols > hi)
+            throw std::invalid_argument(
+                "Frame profile symbols is " + std::to_string(frame.profile_symbols) +
+                ", above the " + std::to_string(hi) + " that a " +
+                std::to_string(static_cast<int>(kCarrierMaxFrameSeconds)) +
+                " s frame holds on this carrier. Lower it." + fix);
+    }
+    return linkFrameProfileFor(o, declared, frame_target_s,
+                               frame.profile_long_syms, frame.profile_symbols);
+}
+
+/** The plan of carrier `index` (0 = carrier 1, 1 = carrier 2) as
+ *  validateCarriers() wants it: derived from the spec at the device rate
+ *  when the carrier has a plan (otherwise built from its guard-based
+ *  numerology, a real-IF carrier with edges from the run list), with the
+ *  receiver's pull-in range in both cases. `modes` states what the carrier can
+ *  run (null = its fixed mode, fixedModeSetOf()), so the receive filter is
+ *  planned for the highest of them exactly as the engine plans it. A carrier
+ *  without a plan whose OFDM rate the converter cannot reach from the device
+ *  rate comes back refused with the converter's sentence. Never throws; a
+ *  carrier that cannot be described comes back with ok == false and a
+ *  sentence in `refusal`. */
+inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
+                                 const CarrierModeSet* modes = nullptr) {
+    const bool first = (index == 0);
+    const std::optional<CarrierSpec>& spec = first ? state.plan1 : state.carrier2.plan;
+    const uint32_t device_rate = state.modem.sample_rate;
+    const CarrierModeSet set = modes ? *modes : fixedModeSetOf(state, index);
+    if (spec.has_value()) {
+        CarrierSpec sp = *spec;
+        sp.modes = set.modes;
+        sp.cap_modes = set.cap_modes;
+        return withReceiverPullIn(limitOfdmRate(derivePlan(device_rate, sp), index));
+    }
+
+    return unplannedCarrierPlan(device_rate,
+                                first ? static_cast<double>(state.modem.center_freq)
+                                      : state.carrier2.center_hz,
+                                first ? state.ofdm : state.carrier2.ofdm, set, index);
 }
 
 /** The notice for an adaptive carrier whose ladder the receive filter caps
@@ -1728,10 +1976,30 @@ inline std::string capNoticeOfPlan(size_t index, const CarrierPlan& p) {
                      : "Lengthen the cyclic prefix or move the band to use the higher modes.");
 }
 
+/** Each carrier's transmit level, dB, as validateCarriersCapped() takes it.
+ *  The one configured output level of a carrier is its injection in percent
+ *  (the carrier's peak as a share of the reference peak), so when every
+ *  carrier given has an injection, the level is 20 log10(percent) and the
+ *  difference of two levels is the ratio of their peaks. A carrier with no
+ *  injection sends at the transmit gain, which this setting does not tie to the
+ *  injection reference, so as soon as one carrier lacks an injection the
+ *  levels are not stated and the empty vector (all equal) is returned. The
+ *  engine's start check and the configuration check both use this function. */
+inline std::vector<double> carrierTxLevelsDb(const std::vector<double>& injection_percent) {
+    std::vector<double> out;
+    if (injection_percent.size() < 2) return out;
+    for (const double p : injection_percent) {
+        if (!(p > 0.0) || !std::isfinite(p)) return {};
+        out.push_back(20.0 * std::log10(p));
+    }
+    return out;
+}
+
 /** Empty when the enabled carriers can share the device; otherwise one
  *  sentence (a plan that does not derive, different rates or routes,
  *  overlapping bands, a receive filter that cannot keep a neighbor or a
- *  keep-out out of a fixed or VCM carrier's highest mode). This is the
+ *  keep-out out of a fixed or VCM carrier's highest mode, a cyclic prefix over
+ *  half the FFT, too few data carriers to acquire; see carrierLinkProblem). This is the
  *  engine's start rule: each carrier's modes are stated as the engine states
  *  them (`sets`, one per carrier; null = each carrier's fixed mode) and the
  *  plans go through validateCarriersCapped(), so gaps and floors follow each
@@ -1747,22 +2015,46 @@ inline std::string carriersProblem(const AppState& state,
     std::vector<CarrierPlan> plans;
     for (size_t i = 0; i < n; ++i)
         plans.push_back(carrierPlanOf(state, i, sets ? &(*sets)[i] : nullptr));
+    // A numerology the link layer cannot be built on is refused here too, with
+    // the sentence the engine gives at start.
+    for (const CarrierPlan& p : plans) {
+        if (!p.ok) continue;
+        const std::string why = carrierLinkProblem(p.ofdm);
+        if (!why.empty()) return why;
+    }
+    // A frame shape pinned in the plan is held against what the carrier's
+    // modes need, with the sentence the engine gives at start.
+    for (size_t i = 0; i < n; ++i) {
+        const FrameParams& fr = (i == 0) ? state.frame : state.carrier2.frame;
+        if (!plans[i].ok || (fr.profile_long_syms == 0 && fr.profile_symbols == 0)) continue;
+        const CarrierModeSet set = sets ? (*sets)[i] : fixedModeSetOf(state, i);
+        std::vector<uint8_t> declared;
+        for (const int m : set.modes) declared.push_back(static_cast<uint8_t>(m));
+        if (declared.empty()) continue;   // the mode's own refusal comes first
+        try {
+            (void)frameProfileOfPlan(plans[i].ofdm, declared, fr);
+        } catch (const std::invalid_argument& e) {
+            return "Carrier " + std::to_string(i + 1) + ": " + e.what();
+        }
+    }
     if (n == 1 && !state.plan1.has_value())
         return plans[0].ok ? std::string() : plans[0].refusal;
     // The receive pair of each carrier, as validateCarriers() takes it: -1 for
     // a real route, otherwise one non-negative key for the two channels of an
-    // I/Q route, so routes on the same two channels (in either order) are one
-    // pair.
+    // I/Q route, ordered (in-phase channel, quadrature channel) as the router
+    // groups them. The same two channels the other way round are a different,
+    // mirrored route: the router runs a tracker and a balance estimate of its
+    // own on it, and the two carriers share no baseband.
     const auto pairKey = [](const ChannelRoute& r) {
         if (r.kind != RouteKind::IQ) return -1;
-        const int lo = std::min<int>(r.ch, r.ch_q);
-        const int hi = std::max<int>(r.ch, r.ch_q);
-        return lo * 65536 + hi;
+        return static_cast<int>(r.ch) * 65536 + static_cast<int>(r.ch_q);
     };
     std::vector<int> pair;
     pair.push_back(pairKey(state.carrier1_rx_route));
     if (state.carrier2.enabled) pair.push_back(pairKey(state.carrier2.rx_route));
-    const std::string why = validateCarriersCapped(plans, pair);
+    std::vector<double> inj{state.carrier1_injection_percent};
+    if (state.carrier2.enabled) inj.push_back(state.carrier2.injection_percent);
+    const std::string why = validateCarriersCapped(plans, pair, carrierTxLevelsDb(inj));
     if (why.empty() && notices)
         for (size_t i = 0; i < n; ++i) {
             const std::string t = capNoticeOfPlan(i, plans[i]);
@@ -1876,7 +2168,7 @@ inline std::string configSaveProblem(const AppState& state) {
         }
         if (!detail::isFiniteSpec(*spec))
             return who + "'s plan holds a value that is not a number.";
-        const CarrierPlan p = derivePlan(state.modem.sample_rate, *spec);
+        const CarrierPlan p = limitOfdmRate(derivePlan(state.modem.sample_rate, *spec), i);
         if (!p.ok)
             return who + "'s plan is refused at the device rate of " +
                    std::to_string(state.modem.sample_rate) + " Hz: " + p.refusal;
@@ -2089,7 +2381,8 @@ inline std::string serializeConfig(const AppState& state) {
 inline bool isRefusal(const std::string& msg) {
     static const char* const marks[] = {
         ": not a finite number", ": not a boolean", ": not a string",
-        ": unknown value '", ": not an object", ": not an array", ": missing"
+        ": unknown value '", ": not an object", ": not an array", ": missing",
+        ": not a positive number", ": not allowed"
     };
     for (const char* m : marks)
         if (msg.find(m) != std::string::npos) return true;
@@ -2154,6 +2447,51 @@ inline void readSegments(const JsonValue& obj, const char* key,
     }
 }
 
+/** The largest image rejection a file may state, dB (a receive chain does not reach
+ *  more; a larger number is a typing error). */
+constexpr double kIqImageRejectionMaxDb = 200.0;
+/** The largest level of a keep-out relative to the carrier a file may state, dB. */
+constexpr double kKeepOutLevelMaxDb = 200.0;
+
+/** Read "keep_out_level_db": one number (dB relative to the carrier) or null per
+ *  keep_out entry; absent = none stated. A wrong type, a wrong length, or a
+ *  number out of range is a refusal. The result is padded to `count` with NaN. */
+inline void readKeepOutLevels(const JsonValue& pv, size_t count, std::vector<double>& out,
+                              const std::string& ctx, std::vector<std::string>& errors) {
+    out.clear();
+    if (!pv.has("keep_out_level_db")) return;
+    const JsonValue& a = pv.at("keep_out_level_db");
+    if (a.type != JsonValue::Array) {
+        cfgErr(errors, ctx + "keep_out_level_db: not an array; expected one level in dB or "
+                             "null per keep_out entry");
+        return;
+    }
+    if (a.arr.size() != count) {
+        cfgErr(errors, ctx + "keep_out_level_db: not an array of one level per keep_out entry (" +
+                           std::to_string(a.arr.size()) + " levels for " + std::to_string(count) +
+                           " keep-out bands)");
+        return;
+    }
+    std::vector<double> v(count, std::nan(""));
+    bool ok = true;
+    for (size_t i = 0; i < a.arr.size(); ++i) {
+        const JsonValue& e = a.arr[i];
+        if (e.type == JsonValue::Null) continue;
+        const std::string name = ctx + "keep_out_level_db[" + std::to_string(i) + "]";
+        if (!e.isFiniteNumber()) {
+            cfgErr(errors, name + ": not a finite number; use a level in dB or null");
+            ok = false;
+        } else if (std::fabs(e.n) > kKeepOutLevelMaxDb) {
+            cfgErr(errors, name + ": not a finite number within " + numToStr(kKeepOutLevelMaxDb) +
+                               " dB either way (it is " + numToStr(e.n) + ")");
+            ok = false;
+        } else {
+            v[i] = e.n;
+        }
+    }
+    if (ok) out = std::move(v);
+}
+
 inline void readPlanSpec(const JsonValue& pv, CarrierSpec& spec, const std::string& ctx,
                          std::vector<std::string>& errors) {
     spec = CarrierSpec{};
@@ -2161,9 +2499,24 @@ inline void readPlanSpec(const JsonValue& pv, CarrierSpec& spec, const std::stri
         if (!pv.has(k)) cfgErr(errors, ctx + k + ": missing");
     readSegments(pv, "segments", spec.segments, ctx, errors);
     readSegments(pv, "keep_out", spec.keep_out, ctx, errors);
+    readKeepOutLevels(pv, spec.keep_out.size(), spec.keep_out_level_db, ctx, errors);
     readFloat(pv, "subcarrier_spacing_hz", 0.0, 1e12, spec.subcarrier_spacing_hz, ctx.c_str(), errors);
     readFloat(pv, "cp_duration_s",         0.0, 1e6,  spec.cp_duration_s,         ctx.c_str(), errors);
     readEnum (pv, "route", spec.route, strToRouteChecked, ctx.c_str(), errors);
+    if (pv.has("iq_image_rejection_db")) {
+        const JsonValue& iv = pv.at("iq_image_rejection_db");
+        if (spec.route != CarrierRoute::IQPair) {
+            cfgErr(errors, ctx + "iq_image_rejection_db: not allowed on a real-IF plan, where "
+                           "there is no I/Q image; remove it or set the route to an I/Q pair");
+        } else if (!iv.isFiniteNumber()) {
+            cfgErr(errors, ctx + "iq_image_rejection_db: not a finite number of dB");
+        } else if (!(iv.n > 0.0 && iv.n <= kIqImageRejectionMaxDb)) {
+            cfgErr(errors, ctx + "iq_image_rejection_db: not a positive number of dB up to " +
+                           numToStr(kIqImageRejectionMaxDb) + " (it is " + numToStr(iv.n) + ")");
+        } else {
+            spec.iq_image_rejection_db = iv.n;
+        }
+    }
     if (pv.has("center_hz")) {
         double c = 0.0;
         if (readNumber(pv, "center_hz", -1e12, 1e12, c, ctx.c_str(), errors))
@@ -2198,6 +2551,7 @@ inline bool readCarrier(const JsonValue& cv, size_t index, uint32_t device_rate,
     readOFDMUserFields(cv, o, ctx.c_str(), errors);
     readBool(cv, "normalize_level", o.normalize_level, ctx.c_str(), errors);
     readFrameFields(cv, f, ctx.c_str(), errors);
+    readFrameProfile(cv, f, ctx, errors);
 
     if (cv.has("plan")) {
         for (const char* k : {"center_hz", "fft_size", "pilot_spacing", "pilot_boost",
@@ -2224,7 +2578,7 @@ inline bool readCarrier(const JsonValue& cv, size_t index, uint32_t device_rate,
             cfgErr(errors, e);
         }
         if (!fatal.empty()) return false;
-        const CarrierPlan p = derivePlan(device_rate, spec);
+        const CarrierPlan p = limitOfdmRate(derivePlan(device_rate, spec), index);
         if (!p.ok) {
             fatal = "Carrier " + std::to_string(index + 1) + "'s plan is refused at the "
                     "device rate of " + std::to_string(device_rate) + " Hz: " + p.refusal;
@@ -2257,6 +2611,33 @@ inline bool readCarrier(const JsonValue& cv, size_t index, uint32_t device_rate,
                     add("OFDM rate " + numToStr(rate) + " Hz is now " + numToStr(p.ofdm_rate_hz) + " Hz");
                 if (has_ctr && std::fabs(ctr - p.center_hz) > 1e-6 * std::max(1.0, std::fabs(ctr)))
                     add("center " + numToStr(ctr) + " Hz is now " + numToStr(p.center_hz) + " Hz");
+                double pspace = 0.0, pboost = 0.0;
+                if (readNumber(dv, "pilot_spacing", 0.0, 1e9, pspace, dctx.c_str(), errors) &&
+                    static_cast<size_t>(std::llround(pspace)) != static_cast<size_t>(p.ofdm.pilot_spacing))
+                    add("pilot spacing " + numToStr(pspace) + " is now " +
+                        std::to_string(p.ofdm.pilot_spacing));
+                if (readNumber(dv, "pilot_boost_db", -1e3, 1e3, pboost, dctx.c_str(), errors) &&
+                    std::fabs(pboost - static_cast<double>(p.ofdm.pilot_boost_db)) > 1e-4)
+                    add("pilot boost " + numToStr(pboost) + " dB is now " +
+                        numToStr(static_cast<double>(p.ofdm.pilot_boost_db)) + " dB");
+                if (dv.has("dc_null") && dv.at("dc_null").type == JsonValue::Bool &&
+                    dv.at("dc_null").b != p.ofdm.dc_null)
+                    add(std::string("DC null ") + (p.ofdm.dc_null ? "was off and is now on"
+                                                                   : "was on and is now off"));
+                if (dv.has("runs") && dv.at("runs").type == JsonValue::Array) {
+                    const auto& ra = dv.at("runs").arr;
+                    bool same = ra.size() == p.ofdm.explicit_runs.size();
+                    for (size_t k = 0; same && k < ra.size(); ++k) {
+                        double ff = 0.0, cnt = 0.0;
+                        if (ra[k].type != JsonValue::Object ||
+                            !readNumber(ra[k], "first_freq", -1e9, 1e9, ff, dctx.c_str(), errors) ||
+                            !readNumber(ra[k], "count", 0.0, 1e9, cnt, dctx.c_str(), errors) ||
+                            std::llround(ff) != static_cast<long long>(p.ofdm.explicit_runs[k].first_freq) ||
+                            static_cast<size_t>(std::llround(cnt)) != p.ofdm.explicit_runs[k].count)
+                            same = false;
+                    }
+                    if (!same) add("the run list of active subcarriers is not the one it was saved with");
+                }
                 if (!diff.empty())
                     cfgErr(errors, "Carrier " + std::to_string(index + 1) + "'s plan derives "
                            "different numerology than when the file was saved (" + diff +

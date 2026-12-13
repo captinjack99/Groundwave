@@ -151,8 +151,9 @@ struct LinkFrameConfig {
 
 /** Preamble energy on the data carriers over N0, summed over the long symbols,
  *  that the receiver's acquisition statistic needs to find 600 of 600
- *  preambles at a false-alarm rate of 1e-9 a position (measured: every cell
- *  at 82 or more found 600 of 600, cells at 63 to 70 missed 0.3 to 2 %). */
+ *  preambles (measured with the preamble detector of the time, at a false-alarm
+ *  rate of 1e-9 a position: every cell at 82 or more found 600 of 600, cells at
+ *  63 to 70 missed 0.3 to 2 %). */
 inline constexpr float kLinkPreambleEnergyTarget = 80.f;
 
 /** Es/N0 (dB) at which mode `mode_index` loses 1 % of its codewords: the
@@ -163,13 +164,23 @@ inline constexpr float kLinkPreambleEnergyTarget = 80.f;
  *  not defined. */
 float linkModeLossPointDb(uint8_t mode_index);
 
+/** Offset search range, in subcarriers either side of the nominal position,
+ *  that linkPreambleMinLongSyms assumes when none is given: the drift limit of
+ *  a carrier with no acquisition range (kCarrierDriftLimitSubcarriers). */
+inline constexpr double kLinkDefaultAcceptRangeSubcarriers = 16.0;
+
 /** The fewest identical long symbols (2 to 16) whose block the receiver can
- *  acquire on `n_data` data carriers at all: the long-block statistic reads at
- *  most K x n_data on a noiseless block (measured: 12.0 for K = 2 on 6 data
+ *  acquire on `n_data` data carriers at all. The search statistic reads at most
+ *  K x n_data on a noiseless block (measured: 12.0 for K = 2 on 6 data
  *  carriers) and about half of that at 0 dB Es/N0, and acquisition needs it
- *  above longBlockThreshold(K, 1, 1e-9) = ln(4 K / 1e-9). So the smallest K
- *  with K x n_data >= 2 ln(4 K / 1e-9). 0 when even 16 is not enough. */
-uint8_t linkPreambleMinLongSyms(size_t n_data);
+ *  above the search threshold ln(4 K H / 1e-6): K long bodies, H offset
+ *  hypotheses (preambleSearchHypotheses of the accept range plus the search
+ *  guard), 1e-6 the false-alarm probability a start position
+ *  (kAcquirePfaA). So the smallest K with K x n_data >= 2 ln(4 K H / 1e-6).
+ *  `accept_range_subcarriers` is the plan's accept range (its acquisition range,
+ *  or the drift limit when it has none). 0 when even 16 is not enough. */
+uint8_t linkPreambleMinLongSyms(size_t n_data,
+                                double accept_range_subcarriers = kLinkDefaultAcceptRangeSubcarriers);
 
 /** Identical long symbols (2 to 16) a preamble needs so that its energy on the
  *  `n_data` data carriers reaches kLinkPreambleEnergyTarget at the loss point
@@ -179,6 +190,48 @@ uint8_t linkPreambleMinLongSyms(size_t n_data);
  *  n_data is 0 or the mode is not defined. Returns 0 when 16 long symbols do
  *  not make the preamble acquirable on `n_data` carriers. */
 uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, size_t n_data);
+
+/** What both ends of a carrier derive from the plan alone: the frame shape and
+ *  the preamble length. Nothing in it is judged at run time (an adaptive cap,
+ *  the local noise), so two ends that share the declared mode set, the
+ *  numerology, and the overrides build the same preamble and the same frames. */
+struct LinkFrameProfile {
+    uint8_t K          = 2;   ///< identical long symbols in the preamble, 2 to 16
+    size_t  symbols    = 0;   ///< OFDM symbols a frame holds
+    uint8_t pls_copies = 1;   ///< PLS copies at the head of the frame
+    int     floor_mode = -1;  ///< most robust declared mode; -1 when the profile was not derived from a set
+};
+
+/** Smallest symbols_per_frame, at least `first_symbols` and at most 4096, for
+ *  which a frame of `cfg` (data cells, PLS copies, preamble_long_syms and
+ *  interleaver as given; symbols_per_frame is ignored) holds at least one
+ *  codeword of `mode_index`. 0 when no such frame exists; then `reason`, when
+ *  given, holds the geometry's last refusal. */
+size_t linkMinFrameSymbols(const LinkFrameConfig& cfg, uint8_t mode_index,
+                           size_t first_symbols, std::string* reason = nullptr);
+
+/** The frame profile of a carrier from the modes its plan declares (its base
+ *  mode, its VCM slots, its whole adaptive ladder from bottom to top), with
+ *  nothing judged locally. The result does not depend on the order of
+ *  `declared_modes`, on duplicates, or on which of the modes are sent.
+ *    floor_mode  the declared mode with the lowest required Es/N0 (the lowest
+ *                index among equals);
+ *    K           linkPreambleLongSymsFor(floor_mode, data carriers);
+ *    pls_copies  linkPlsCopiesFor(floor_mode);
+ *    symbols     the largest, over the declared modes, of the smallest frame
+ *                that lasts at least `frame_target_s` and holds the PLS and
+ *                one codeword of that mode.
+ *  `override_K` (2 to 16) and `override_symbols` replace the derived K and
+ *  frame length when not 0; an overridden frame must still hold one codeword
+ *  of every declared mode. Throws std::invalid_argument, with a sentence a user
+ *  can act on, for an empty or undefined mode, an override out of range, a
+ *  carrier too narrow for an acquirable preamble, or a mode that fits no
+ *  frame of up to 4096 symbols. */
+LinkFrameProfile linkFrameProfileFor(const OFDMParams& ofdm,
+                                     const std::vector<uint8_t>& declared_modes,
+                                     double frame_target_s,
+                                     uint8_t override_K = 0,
+                                     size_t override_symbols = 0);
 
 struct LinkFrameGeometry {
     size_t symbols                    = 0;  ///< symbols_per_frame, kept for linkNetBitrate
@@ -267,6 +320,14 @@ void linkPlsEncode(const LinkPls& pls, uint8_t pls_copies, ComplexSample* out);
  *  plan check equals `expected_plan_check`. */
 bool linkPlsDecodeLlr(const float* cell_llr, uint8_t pls_copies,
                       uint8_t expected_plan_check, LinkPls& out);
+
+/** The plan check a received PLS carries, whatever it is: the same decode as
+ *  linkPlsDecodeLlr with every one of the 16 plan-check values accepted. Returns
+ *  the value that passes (0 to 15, the CRC-8 and the mode are valid) with the
+ *  word in `out`, or -1. A value other than the receiver's own means the far end
+ *  runs another frame length, PLS copy count, interleaver, or preamble length;
+ *  `pls_copies` is the count the cells were read with. */
+int linkPlsFindPlanCheck(const float* cell_llr, uint8_t pls_copies, LinkPls& out);
 
 /** Decode from equalized cells and their noise variances. The per-cell LLR is
  *  4 Re(y) / variance with the complex noise variance, clamped to

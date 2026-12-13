@@ -76,8 +76,13 @@ struct DeviceDirectionCaps {
     uint16_t device_channels   = 0;      ///< channels of the Windows Sound setting format, 0 unknown
     std::vector<uint32_t> shared_rates;  ///< rates a shared open runs at natively:
                                          ///< WASAPI {mix_rate}; library platforms its native list
+    bool     exclusive_refused = false;  ///< WASAPI: exclusive control is turned off for this device or
+                                         ///< refused (not a rate problem); only shared mode can open it
     std::string error;                   ///< a sentence when queried is false or the lists are empty
 };
+
+/// Which directions HWAudioDevice::queryCaps asks.
+enum class CapsAsk : uint8_t { Both, PlaybackOnly, CaptureOnly };
 
 struct DeviceCaps {
     DeviceDirectionCaps playback;
@@ -528,9 +533,13 @@ inline DeviceRateChoice resolveAutomaticDeviceRate(const DeviceCaps& caps,
                                                    uint32_t below = 0) {
     const DeviceDirectionCaps* dirs[2] = { &caps.playback, &caps.capture };
     const uint16_t chans[2] = { pb_channels, cap_channels };
-    bool any_exclusive = false;
-    for (const DeviceDirectionCaps* d : dirs)
-        if (d->queried && d->exclusive_capable) any_exclusive = true;
+    // A direction whose exclusive control is turned off or refused takes no
+    // part in the exclusive branch: it can only open shared.
+    bool any_exclusive = false, any_refused = false;
+    for (const DeviceDirectionCaps* d : dirs) {
+        if (d->queried && d->exclusive_capable && d->exclusive_refused) any_refused = true;
+        else if (d->queried && d->exclusive_capable) any_exclusive = true;
+    }
 
     if (any_exclusive) {
         DeviceRateChoice out;
@@ -538,7 +547,7 @@ inline DeviceRateChoice resolveAutomaticDeviceRate(const DeviceCaps& caps,
             if (below != 0 && r >= below) continue;
             bool all = true;
             for (int i = 0; i < 2; ++i) {
-                if (!dirs[i]->queried || !dirs[i]->exclusive_capable) continue;
+                if (!dirs[i]->queried || !dirs[i]->exclusive_capable || dirs[i]->exclusive_refused) continue;
                 const std::vector<uint32_t> list = exclusiveRatesFor(*dirs[i], chans[i]);
                 if (std::find(list.begin(), list.end(), r) == list.end()) { all = false; break; }
             }
@@ -556,17 +565,54 @@ inline DeviceRateChoice resolveAutomaticDeviceRate(const DeviceCaps& caps,
     DeviceRateChoice out = resolveSharedDeviceRate(sharedList(caps.playback),
                                                    sharedList(caps.capture), below);
     out.policy = DeviceStreamPolicy::SharedOnly;
-    if (any_exclusive && out.rate != 0) {
-        char buf[640];
-        std::snprintf(buf, sizeof(buf),
-            "No sample rate the program runs at (%u Hz and up) is accepted in "
-            "exclusive mode by both the playback device and the capture device, "
-            "so the radio audio goes through the Windows audio engine in shared "
-            "mode at %u Hz. The engine mixes and converts the signal: it is not "
-            "passed bit for bit, other programs' sounds can be mixed into the "
-            "transmit audio, and the device runs at its shared-mode rate.",
-            static_cast<unsigned>(supportedSampleRates()[0]),
-            static_cast<unsigned>(out.rate));
+    // A shared open takes the device's mix channel count and no other: a
+    // whole-frame request for another count would be refused at the open, so
+    // the rule refuses it here, with the same cause.
+    if (out.rate != 0) {
+        for (int i = 0; i < 2; ++i) {
+            const DeviceDirectionCaps& d = *dirs[i];
+            if (!d.queried || !d.exclusive_capable || chans[i] == 0 || d.mix_channels == 0 ||
+                chans[i] == d.mix_channels)
+                continue;
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                "The %s device runs with %u channels in the Windows shared mode, "
+                "and the audio system would convert between them and the %u "
+                "requested. Set the device's format to %u channels in the "
+                "system's sound settings, or choose another device.",
+                i == 0 ? "playback" : "capture",
+                static_cast<unsigned>(d.mix_channels), static_cast<unsigned>(chans[i]),
+                static_cast<unsigned>(chans[i]));
+            DeviceRateChoice none;
+            none.policy = DeviceStreamPolicy::SharedOnly;
+            none.message = buf;
+            return none;
+        }
+    }
+    if ((any_exclusive || any_refused) && out.rate != 0) {
+        char buf[768];
+        if (any_refused) {
+            std::snprintf(buf, sizeof(buf),
+                "Windows does not allow exclusive control of the %s device, so "
+                "the radio audio goes through the Windows audio engine in shared "
+                "mode at %u Hz. To use exclusive mode, allow exclusive control "
+                "in the device's Advanced properties. The engine mixes and "
+                "converts the signal: it is not passed bit for bit, other "
+                "programs' sounds can be mixed into the transmit audio, and the "
+                "device runs at its shared-mode rate.",
+                (caps.playback.queried && caps.playback.exclusive_refused) ? "playback" : "capture",
+                static_cast<unsigned>(out.rate));
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                "No sample rate the program runs at (%u Hz and up) is accepted in "
+                "exclusive mode by both the playback device and the capture device, "
+                "so the radio audio goes through the Windows audio engine in shared "
+                "mode at %u Hz. The engine mixes and converts the signal: it is not "
+                "passed bit for bit, other programs' sounds can be mixed into the "
+                "transmit audio, and the device runs at its shared-mode rate.",
+                static_cast<unsigned>(supportedSampleRates()[0]),
+                static_cast<unsigned>(out.rate));
+        }
         out.shared_notice = buf;
         if (!out.resample_notice.empty()) out.shared_notice += " " + out.resample_notice;
     }
@@ -750,8 +796,10 @@ public:
      *  and sel.playback_channels / sel.capture_channels when non-zero. WASAPI:
      *  the driver's exclusive list and the mix format; other backends:
      *  exclusive_capable false and shared_rates = the library's native rates.
-     *  False when init() has not succeeded or the device list cannot be read. */
-    bool queryCaps(const HWAudioConfig& sel, DeviceCaps& out) const;
+     *  False when init() has not succeeded or the device list cannot be read.
+     *  `which` limits the question to one direction (a listing that describes
+     *  each device once); the other direction is left unqueried. */
+    bool queryCaps(const HWAudioConfig& sel, DeviceCaps& out, CapsAsk which = CapsAsk::Both) const;
 
     /** After a successful radio open: empty when every open direction runs
      *  exclusive (or the platform has no exclusive mode); otherwise the
@@ -854,7 +902,7 @@ public:
         c.message = "Hardware audio is not compiled into this build.";
         return c;
     }
-    bool queryCaps(const HWAudioConfig&, DeviceCaps& out) const {
+    bool queryCaps(const HWAudioConfig&, DeviceCaps& out, CapsAsk = CapsAsk::Both) const {
         out = DeviceCaps{};
         return false;
     }

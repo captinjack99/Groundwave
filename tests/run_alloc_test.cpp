@@ -326,7 +326,8 @@ void testValidation() {
 
 // The construction generatePreambleFreqDomain() had before it read the run
 // table: a walk over the logical band [guardLeft, N - guardRight), DC nulled
-// when asked, one Zadoff-Chu sequence over what it visits.
+// when asked, one Zadoff-Chu sequence over what it visits, each element times
+// the fixed +-1 cover of its position (preambleCover).
 ComplexBuf oldLongPreamble(const OFDMParams& p) {
     ComplexBuf freq(p.fft_size, ComplexSample(0.f, 0.f));
     const size_t N = p.fft_size;
@@ -344,7 +345,8 @@ ComplexBuf oldLongPreamble(const OFDMParams& p) {
     for (size_t i = start; i < end; ++i) {
         const size_t phys = physBin(i);
         if (p.dc_null && phys == 0) continue;
-        freq[phys] = zc[k++];
+        freq[phys] = zc[k] * static_cast<float>(preambleCover(static_cast<uint32_t>(k)));
+        ++k;
     }
     return freq;
 }
@@ -386,7 +388,7 @@ void testLongPreamble() {
       cfgs.push_back({"FFT 64 / 8 kHz / 2.4 kHz", p}); }
     for (const Cfg& c : cfgs) {
         const std::string m1 = std::string(c.name) +
-            ": long preamble bit-identical to the guard walk it replaced";
+            ": long preamble bit-identical to the covered guard walk";
         CHECK(sameBits(generatePreambleFreqDomain(c.p), oldLongPreamble(c.p)), m1);
 
         OFDMParams e = c.p;
@@ -403,8 +405,9 @@ void testLongPreamble() {
               sameBits(a0.pilot_values, a1.pilot_values), m3);
     }
 
-    // Zadoff-Chu over a notched list: element k of the sequence sits on the
-    // k-th active carrier in ascending frequency, across the gap.
+    // Zadoff-Chu over a notched list: element k of the sequence, times the
+    // cover of position k, sits on the k-th active carrier in ascending
+    // frequency, across the gap.
     {
         const OFDMParams p = notchedPlan();
         const ComplexBuf f = generatePreambleFreqDomain(p);
@@ -420,11 +423,14 @@ void testLongPreamble() {
                 const int idx = r.first_freq + static_cast<int>(j);
                 const size_t bin = static_cast<size_t>((idx + static_cast<int>(N)) % static_cast<int>(N));
                 act[bin] = true;
-                if (std::abs(f[bin] - zc[k++]) > 0.f) ok = false;
+                const ComplexSample want =
+                    zc[k] * static_cast<float>(preambleCover(static_cast<uint32_t>(k)));
+                ++k;
+                if (std::abs(f[bin] - want) > 0.f) ok = false;
             }
         for (size_t b = 0; b < N; ++b)
             if (!act[b] && std::abs(f[b]) != 0.f) quiet = false;
-        const std::string m1 = "notched plan: ZC element k on the k-th active carrier, ascending frequency";
+        const std::string m1 = "notched plan: covered ZC element k on the k-th active carrier, ascending frequency";
         const std::string m2 = "notched plan: nothing in the notch, the guards, or at DC";
         CHECK(ok, m1);
         CHECK(quiet, m2);
@@ -1098,6 +1104,93 @@ void testWindowSearch() {
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// 9. Pilot polarity
+// ---------------------------------------------------------------------------
+
+constexpr uint64_t kDefaultPilotHash = 0x414548982f575525ull;
+
+uint64_t fnv64(const void* data, size_t bytes) {
+    const uint8_t* b = static_cast<const uint8_t*>(data);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < bytes; ++i) { h ^= b[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
+// The allocation's pilot values are the base values and do not move with the
+// polarity; the transmitted pilot of symbol s is that value times
+// pilotPolarity(s, k), read here from the spectrum of each transmitted body.
+void testPilotPolarity() {
+    std::printf("\n=== 9. Pilot polarity ===\n");
+    struct Cfg { const char* name; OFDMParams p; };
+    std::vector<Cfg> cfgs;
+    { OFDMParams p; cfgs.push_back({"FFT 256 default", p}); }
+    { OFDMParams p; p.fft_size = 64; p.sample_rate = 12000; p.cp_samples = 8;
+      cfgs.push_back({"FFT 64 / 12 kHz", p}); }
+    { OFDMParams p; p.fft_size = 1024; p.guard_left = 12; p.guard_right = 30;
+      cfgs.push_back({"FFT 1024 guards 12 / 30", p}); }
+    cfgs.push_back({"notched list [-200,-88] [88,200], FFT 512", notchedPlan()});
+
+    // The default plan's pilot values, bit for bit (they are what they were
+    // before the polarity existed: the polarity is applied on the way out).
+    {
+        const SubcarrierAllocation a = computeAllocation(OFDMParams{});
+        const uint64_t h = fnv64(a.pilot_values.data(), a.pilot_values.size() * sizeof(ComplexSample));
+        char hb[24];
+        std::snprintf(hb, sizeof hb, "%016llx", static_cast<unsigned long long>(h));
+        const std::string m = std::string("FFT 256 default: pilot values unchanged, hash ") + hb +
+                              " (" + std::to_string(a.pilotCount()) + " pilots)";
+        CHECK(h == kDefaultPilotHash, m);
+    }
+
+    for (const Cfg& c : cfgs) {
+        const SubcarrierAllocation a = computeAllocation(c.p);
+        const double amp = std::pow(10.0, static_cast<double>(c.p.pilot_boost_db) / 20.0);
+        bool base_ok = a.pilotCount() > 0;
+        for (const ComplexSample& v : a.pilot_values)
+            base_ok = base_ok && v.imag() == 0.f && std::fabs(std::fabs(static_cast<double>(v.real())) - amp) < 1e-5;
+        const std::string m0 = std::string(c.name) + ": pilot values are real +-" + std::to_string(amp);
+        CHECK(base_ok, m0);
+
+        OFDMModulator mod(c.p);
+        const size_t nd = mod.dataSubcarriers(), N = c.p.fft_size, cp = c.p.cpLength(), sl = c.p.symbolLength();
+        constexpr size_t S = 40;
+        ComplexBuf pts(S * nd);
+        std::mt19937 rng(0x504C);
+        for (ComplexSample& v : pts)
+            v = ComplexSample((rng() & 1u) ? 0.5f : -0.5f, (rng() & 1u) ? 0.5f : -0.5f);
+        ComplexBuf out;
+        mod.modulateSymbols(pts.data(), pts.size(), out);
+        FFTEngine fft(N);
+        double pil_err = 0.0, data_err = 0.0;
+        size_t same_as_prev = 0, pairs = 0;
+        std::vector<float> sg, prev;
+        for (size_t s = 0; s < S; ++s) {
+            const ComplexBuf body(out.begin() + static_cast<ptrdiff_t>(s * sl + cp),
+                                  out.begin() + static_cast<ptrdiff_t>(s * sl + cp + N));
+            ComplexBuf spec;
+            fft.forward(body, spec);
+            pilotPolarities(a, static_cast<uint32_t>(s), sg);
+            for (size_t k = 0; k < a.pilotCount(); ++k) {
+                const double pol = static_cast<double>(sg[k]);
+                if (s > 0) { ++pairs; same_as_prev += sg[k] == prev[k]; }
+                const std::complex<double> want = std::complex<double>(a.pilot_values[k]) * pol;
+                pil_err = std::max(pil_err, std::abs(std::complex<double>(spec[a.pilot_indices[k]]) - want) / std::abs(want));
+            }
+            for (size_t i = 0; i < nd; ++i)
+                data_err = std::max(data_err, static_cast<double>(std::abs(spec[a.data_indices[i]] - pts[s * nd + i])));
+            prev = sg;
+        }
+        const std::string m1 = std::string(c.name) + ": transmitted pilots are the base values times the sequence (largest relative error " +
+                               fmt("%.1e", pil_err) + "), data cells untouched (" + fmt("%.1e", data_err) + ")";
+        CHECK(pil_err < 1e-4 && data_err < 1e-4, m1);
+        const double frac = pairs ? static_cast<double>(same_as_prev) / static_cast<double>(pairs) : 1.0;
+        const std::string m2 = std::string(c.name) + ": " + fmt("%.3f", frac) +
+                               " of the pilots keep their sign from one symbol to the next (nothing repeats)";
+        CHECK(pairs > 0 && frac > 0.40 && frac < 0.60, m2);
+    }
+}
+
 int main() {
     testValidation();
     testLongPreamble();
@@ -1107,6 +1200,7 @@ int main() {
     testRoundTrips();
     testNotchedAcquisition();
     testWindowSearch();
+    testPilotPolarity();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

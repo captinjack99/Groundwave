@@ -84,6 +84,18 @@ bool eqSegs(const std::vector<BandSegment>& a, const std::vector<BandSegment>& b
     return true;
 }
 
+// The stated keep-out levels, one per keep-out entry; a missing entry and NaN are the same.
+bool eqLevels(const CarrierSpec& a, const CarrierSpec& b) {
+    const auto at = [](const CarrierSpec& s, size_t i) {
+        return i < s.keep_out_level_db.size() ? s.keep_out_level_db[i] : std::nan("");
+    };
+    for (size_t i = 0; i < a.keep_out.size(); ++i) {
+        const double x = at(a, i), y = at(b, i);
+        if (std::isnan(x) != std::isnan(y) || (!std::isnan(x) && x != y)) return false;
+    }
+    return true;
+}
+
 bool eqSpec(const std::optional<CarrierSpec>& a, const std::optional<CarrierSpec>& b) {
     if (a.has_value() != b.has_value()) return false;
     if (!a.has_value()) return true;
@@ -92,7 +104,8 @@ bool eqSpec(const std::optional<CarrierSpec>& a, const std::optional<CarrierSpec
            a->cp_duration_s == b->cp_duration_s && a->route == b->route &&
            a->center_hz == b->center_hz &&
            a->cfo_acquisition_range_hz == b->cfo_acquisition_range_hz &&
-           a->pilot_spacing == b->pilot_spacing && a->pilot_boost_db == b->pilot_boost_db;
+           a->pilot_spacing == b->pilot_spacing && a->pilot_boost_db == b->pilot_boost_db &&
+           a->iq_image_rejection_db == b->iq_image_rejection_db && eqLevels(*a, *b);
 }
 
 bool eqFrame(const FrameParams& a, const FrameParams& b) {
@@ -664,11 +677,16 @@ void testPlanRefusal() {
             check(carriersProblem(iq) == plannerSays(iq, 1, 1) && carriersProblem(iq).empty(),
                   "I/Q carriers on one pair moved by the named shortfall are accepted: " + carriersProblem(iq));
         }
-        // The same two channels in the other order are the same pair.
+        // The same two channels in the other order are a mirrored route and a pair of
+        // their own, as the router groups them (it runs a tracker and a balance
+        // estimate on each ordered pair): the two carriers do not interact.
         setPlan2(iq, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair));
         iq.carrier2.rx_route = iqRoute(1, 0);
+        check(carriersProblem(iq).empty(),
+              "the same two channels in the other order are a pair of their own: " + carriersProblem(iq));
+        iq.carrier2.rx_route = iqRoute(0, 1);
         check(carriersProblem(iq) == shared,
-              "the same two channels in the other order are one pair: " + carriersProblem(iq));
+              "the same two channels in the same order are one pair: " + carriersProblem(iq));
         // On different pairs the same two carriers do not interact, and bands
         // that overlap in frequency do not either.
         iq.carrier2.rx_route = iqRoute(2, 3);
@@ -686,6 +704,59 @@ void testPlanRefusal() {
               "real routes: overlapping I/Q bands are refused as before: " + carriersProblem(iq));
         setPlan2(iq, makeSpec(7000, 13000, 93.75, 0.001, CarrierRoute::IQPair));
         check(carriersProblem(iq).empty(), "real routes: the I/Q pair 10000 Hz apart is accepted: " + carriersProblem(iq));
+    }
+    // Transmit levels: the injections' ratio is the carriers' level difference, read the same way
+    // here as in the engine's start check. Carrier 1 at 1024-QAM 8/9 and carrier 2 at QPSK 1/2
+    // (OFDM 12 kHz, FFT 128, prefix 16, 48 kHz device) at the planner's smallest equal-level gap are
+    // accepted; with carrier 2 12 dB louder the same pair is refused with the planner's sentence.
+    {
+        const int hi_mode = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+        const int lo_mode = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+        const auto specOf = [](double lo, double hi) { return makeSpec(lo, hi, 93.75, 0.0013333); };
+        const auto plannerLevels = [&](const AppState& st, const std::vector<double>& lv) {
+            std::vector<CarrierPlan> plans;
+            for (size_t i = 0; i < 2; ++i) {
+                const CarrierModeSet ms = fixedModeSetOf(st, i);
+                CarrierSpec sp = *((i == 0) ? st.plan1 : st.carrier2.plan);
+                sp.modes = ms.modes;
+                plans.push_back(withReceiverPullIn(derivePlan(st.modem.sample_rate, sp)));
+            }
+            return validateCarriersCapped(plans, {-1, -1}, lv);
+        };
+        int first_ok = -1;
+        std::unique_ptr<AppState> mixed;
+        for (int g = 0; g <= 160 && first_ok < 0; ++g) {
+            auto st = std::make_unique<AppState>();
+            st->modem.sample_rate = 48000;
+            st->carrier2.enabled = true;
+            setPlan1(*st, specOf(2400.0, 9600.0));
+            const double lo_b = 9600.0 + g * 93.75;
+            setPlan2(*st, specOf(lo_b, lo_b + 7000.0));
+            st->ofdm.modulation = Modulation::QAM1024;
+            st->frame.fec_rate = FECRate::Rate_8_9;
+            st->carrier2.ofdm.modulation = Modulation::QPSK;
+            st->carrier2.frame.fec_rate = FECRate::Rate_1_2;
+            if (plannerLevels(*st, {}).empty()) { first_ok = g; mixed = std::move(st); }
+        }
+        check(first_ok > 0 && mixed, "mixed pair: the planner accepts some gap");
+        if (mixed) {
+            (void)lo_mode; (void)hi_mode;
+            std::printf("  mixed pair 1024-QAM 8/9 beside QPSK 1/2: smallest gap %d spacings\n", first_ok);
+            check(carriersProblem(*mixed).empty(), "mixed pair at that gap, equal levels: accepted: " + carriersProblem(*mixed));
+            mixed->carrier1_injection_percent = 10.0;
+            mixed->carrier2.injection_percent = 10.0;
+            check(carriersProblem(*mixed).empty(), "equal injections are equal levels: accepted");
+            mixed->carrier2.injection_percent = 40.0;
+            const std::vector<double> lv = carrierTxLevelsDb({10.0, 40.0});
+            const std::string planner = plannerLevels(*mixed, lv);
+            std::printf("  carrier 2 at +12 dB: %s\n", planner.c_str());
+            check(!planner.empty(), "the louder neighbor is refused by the planner at that gap");
+            check(carriersProblem(*mixed) == planner,
+                  "the configuration check reads the injections as levels and says what the planner says: " +
+                      carriersProblem(*mixed));
+            mixed->carrier2.injection_percent = 0.0;
+            check(carriersProblem(*mixed).empty(), "without an injection on one carrier the levels are not stated: accepted");
+        }
     }
     // Guard-based carriers: the receiver's carrier-offset pull-in (the OFDM
     // rate over twice the symbol length) widens each band in the check, as it
@@ -1672,7 +1743,11 @@ std::string engineRuleSays(const AppState& st) {
         plans.push_back(p);
         pair.push_back(pairKey(i == 0 ? st.carrier1_rx_route : st.carrier2.rx_route));
     }
-    return validateCarriersCapped(plans, pair);
+    // The engine's levels: each carrier's injection, as carrierTxLevelsDb() reads them.
+    std::vector<double> inj;
+    inj.push_back(st.carrier1_injection_percent);
+    if (st.carrier2.enabled) inj.push_back(st.carrier2.injection_percent);
+    return validateCarriersCapped(plans, pair, carrierTxLevelsDb(inj));
 }
 
 void testEngineAgreement() {
@@ -1858,6 +1933,42 @@ void testPlanChangeNotices() {
             check(back.ofdm.fft_size == static_cast<size_t>(was), "the plan's own numerology is the one applied");
         }
     }
+    // The stamp also holds the pilots and the run list, so a build that derives
+    // either differently is noticed: edit each the way an earlier build would
+    // have written it.
+    {
+        AppState st;
+        st.modem.sample_rate = 48000;
+        setPlan1(st, makeSpec(500, 6500, 46.875, 0.0025));
+        const std::string doc = serializeConfig(st);
+        check(doc.find("\"derived\":{") != std::string::npos &&
+                  doc.find("\"runs\":[{\"first_freq\":") != std::string::npos &&
+                  doc.find("\"pilot_spacing\":", doc.find("\"derived\":{")) != std::string::npos,
+              "the derived stamp carries the pilot spacing and the run list");
+        auto edited = [&](const std::string& key, const std::string& value,
+                          std::vector<std::string>& notes) {
+            std::string d = doc;
+            const size_t at = d.find(key, d.find("\"derived\":{"));
+            if (at == std::string::npos) return false;
+            const size_t num = at + key.size();
+            const size_t end = d.find_first_not_of("0123456789", num);
+            d.replace(num, end - num, value);
+            AppState back;
+            std::string refusal;
+            return loadConfigDocument(d, back, notes, refusal);
+        };
+        std::vector<std::string> notes;
+        check(edited("\"pilot_spacing\":", "99", notes) && anyNote(notes, "pilot spacing 99 is now"),
+              "a changed pilot spacing in the stamp is said");
+        notes.clear();
+        check(edited("\"count\":", "1", notes) && anyNote(notes, "run list of active subcarriers"),
+              "a changed run list in the stamp is said");
+        notes.clear();
+        AppState back;
+        std::string refusal;
+        check(loadConfigDocument(doc, back, notes, refusal) && !anyNote(notes, "derives different numerology"),
+              "an unedited stamp loads with no numerology notice");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1885,6 +1996,30 @@ void testUnplannedRate() {
     check(!loadConfigDocument(serializeConfig(st), back, notes, refusal), "loading it is refused");
     checkContains(refusal, "more than 64 times the device rate", "load message, rate");
 
+    // The converter reaches 64 times the device rate, but it runs at about 0.06
+    // times real time at 49 MHz: an OFDM rate above 1 MHz is refused at start
+    // check, save, and load with a sentence that names the limit.
+    {
+        AppState fast;
+        fast.modem.sample_rate = 768000;
+        fast.ofdm.sample_rate = 1536000;
+        const std::string lim = carriersProblem(fast);
+        checkContains(lim, "1000000 Hz", "an OFDM rate of 1.536 MHz is refused with the limit named");
+        checkContains(lim, "Carrier 1", "the limit sentence names the carrier");
+        check(!saveSessionState(fast, kTmp, err), "saving an OFDM rate above the limit is refused");
+        checkContains(err, "1000000 Hz", "save message, limit");
+        std::remove(kTmp);
+        AppState fast_back;
+        notes.clear();
+        check(!loadConfigDocument(serializeConfig(fast), fast_back, notes, refusal),
+              "loading an OFDM rate above the limit is refused");
+        checkContains(refusal, "1000000 Hz", "load message, limit");
+        AppState edge;
+        edge.modem.sample_rate = 768000;
+        edge.ofdm.sample_rate = 1000000;
+        check(carriersProblem(edge).empty(), "an OFDM rate of exactly 1 MHz is accepted: " + carriersProblem(edge));
+    }
+
     // An odd rate the converter reaches is kept through a round trip.
     AppState odd;
     odd.modem.sample_rate = 48000;
@@ -1897,6 +2032,517 @@ void testUnplannedRate() {
     check(loadConfigDocument(serializeConfig(odd), odd_back, notes, refusal), "44100 Hz loads: " + refusal);
     check(odd_back.ofdm.sample_rate == 44100u, "44100 Hz reads back as 44100 Hz");
     check(!anyNote(notes, "not a supported rate"), "no rate is moved to the Rate list");
+}
+
+// ---------------------------------------------------------------------------
+// A carrier the link layer cannot be built on is refused at load and at save,
+// as at start: too few data carriers for a preamble the receiver can acquire
+// (even with 16 long symbols), and a cyclic prefix over half the FFT.
+// ---------------------------------------------------------------------------
+void testLinkRefusals() {
+    std::printf("\n=== A carrier the link layer cannot be built on ===\n");
+    const char* const acquire = "too few for a preamble the receiver can acquire";
+
+    // Unplanned carrier 1 on four subcarriers; the builder's own sentence.
+    AppState st;
+    st.modem.sample_rate = 48000;
+    st.ofdm.fft_size = 256;
+    st.ofdm.sample_rate = 48000;
+    st.ofdm.explicit_runs = {CarrierRun{0, 4, 8, 0, 0}};
+    const std::string why = carriersProblem(st);
+    checkContains(why, acquire, "four subcarriers: refused as not acquirable");
+    checkContains(why, "Widen the carrier", "the sentence says what to do");
+    std::string built;
+    try {
+        (void)makeCarrierLinkConfig(st.ofdm, linkFrameProfileFor(st.ofdm, {0}, 0.100), 1.0);
+    } catch (const std::invalid_argument& e) { built = e.what(); }
+    check(!built.empty() && why == built, "the sentence is the link builder's: " + why);
+    st.ofdm.explicit_runs = {CarrierRun{0, 40, 8, 0, 0}};
+    check(carriersProblem(st).empty(), "forty subcarriers are accepted: " + carriersProblem(st));
+
+    // The same on carrier 2.
+    AppState two;
+    two.modem.sample_rate = 48000;
+    two.carrier2.enabled = true;
+    two.carrier2.center_hz = 18000.0;
+    two.carrier2.ofdm.fft_size = 256;
+    two.carrier2.ofdm.sample_rate = 48000;
+    two.carrier2.ofdm.explicit_runs = {CarrierRun{0, 4, 8, 0, 0}};
+    checkContains(carriersProblem(two), acquire, "carrier 2 on four subcarriers: refused as not acquirable");
+
+    // A cyclic prefix over half the FFT.
+    AppState cp;
+    cp.modem.sample_rate = 48000;
+    cp.ofdm.fft_size = 256;
+    cp.ofdm.sample_rate = 48000;
+    cp.ofdm.cp_samples = 129;
+    checkContains(carriersProblem(cp), "longer than half the FFT size", "a prefix of 129 on FFT 256 is refused");
+    cp.ofdm.cp_samples = 128;
+    check(!contains(carriersProblem(cp), "longer than half"), "a prefix of exactly half is not refused for its length");
+
+    // A planned carrier never gets this far: derivePlan holds a plan to at least
+    // 24 data carriers, so a narrow plan is refused at load and save by the
+    // planner's own sentence.
+    const CarrierPlan dp = derivePlan(48000, makeSpec(1000, 1330, 46.875, 0.0025));
+    check(!dp.ok && contains(dp.refusal, "data carriers"), "a narrow plan is refused by the planner: " + dp.refusal);
+}
+
+// ---------------------------------------------------------------------------
+// A carrier's pinned frame shape ("frame_profile"): written only when pinned,
+// read back, refused when malformed, and held against what the plan needs.
+// ---------------------------------------------------------------------------
+
+void testFrameProfile() {
+    std::printf("\n=== frame_profile: pinned frame shape ===\n");
+    std::vector<std::string> notes;
+    std::string refusal;
+
+    // Nothing pinned: nothing written, and a file without the key loads at 0.
+    {
+        AppState d;
+        check(!contains(serializeConfig(d), "frame_profile"), "both at 0: no frame_profile key is written");
+        check(!contains(serializeConfig(*twoCarriersNoPlans()), "frame_profile"),
+              "a state with two carriers and no pins writes no frame_profile");
+        AppState b;
+        check(loadC(serializeConfig(d), b, notes, refusal), "the plain document loads: " + refusal);
+        check(b.frame.profile_long_syms == 0 && b.frame.profile_symbols == 0 &&
+              b.carrier2.frame.profile_long_syms == 0 && b.carrier2.frame.profile_symbols == 0,
+              "a file without the key loads both fields at 0");
+    }
+
+    // The shape the plan gives for a default carrier, to pin values around it.
+    AppState base;
+    check(loadC(serializeConfig(base), base, notes, refusal), "default state loads: " + refusal);
+    const int mode = linkModeFor(base.ofdm.modulation, base.frame.fec_rate);
+    check(mode >= 0, "the default carrier's modulation and code rate are a link mode");
+    const LinkFrameProfile der = linkFrameProfileFor(base.ofdm, {static_cast<uint8_t>(mode)}, 0.100);
+    const size_t hi_syms = maxFrameSymbolsOf(base.ofdm);
+    check(hi_syms > der.symbols + 8 && der.K < 14, "the default shape leaves room above it to pin");
+
+    // Round trip: pinned on both carriers, different values.
+    {
+        auto a = twoCarriersNoPlans();
+        const int m1 = linkModeFor(a->ofdm.modulation, a->frame.fec_rate);
+        const int m2 = linkModeFor(a->carrier2.ofdm.modulation, a->carrier2.frame.fec_rate);
+        check(m1 >= 0 && m2 >= 0, "both test carriers run link modes");
+        const LinkFrameProfile d1 = linkFrameProfileFor(a->ofdm, {static_cast<uint8_t>(m1)}, 0.100);
+        const LinkFrameProfile d2 = linkFrameProfileFor(a->carrier2.ofdm, {static_cast<uint8_t>(m2)}, 0.100);
+        const size_t top2 = maxFrameSymbolsOf(a->carrier2.ofdm);
+        check(d1.K < 16 && d1.symbols + 5 <= maxFrameSymbolsOf(a->ofdm) && d2.symbols + 9 <= top2 && top2 < 4096,
+              "the test carriers leave room to pin above the derived shape");
+        a->frame.profile_long_syms = static_cast<uint8_t>(d1.K + 1);
+        a->frame.profile_symbols = static_cast<uint32_t>(d1.symbols + 5);
+        a->carrier2.frame.profile_long_syms = 0;
+        a->carrier2.frame.profile_symbols = static_cast<uint32_t>(top2 + 1);
+        const std::string json = serializeConfig(*a);
+        checkContains(json, "\"frame_profile\":{\"long_syms\":" + std::to_string(d1.K + 1) +
+                            ",\"symbols\":" + std::to_string(d1.symbols + 5) + "}",
+                      "carrier 1 writes both pinned values");
+        checkContains(json, "\"frame_profile\":{\"long_syms\":0,\"symbols\":" + std::to_string(top2 + 1) + "}",
+                      "carrier 2 writes its own pin, a 0 meaning automatic");
+        const JsonValue root = JsonReader::parse(json);
+        check(root.at("carriers").arr.at(0).has("frame_profile") &&
+              !root.at("presets").arr.at(0).has("frame_profile"),
+              "the pin is in the carrier entry, not in a preset");
+        AppState b;
+        const bool two_ok = loadC(json, b, notes, refusal);
+        // Carrier 2's 4000 symbols is a frame over 12 s on this numerology, so the
+        // pair is refused whole, with the sentence.
+        check(!two_ok && contains(refusal, "Carrier 2:") &&
+              contains(refusal, "Frame profile symbols is " + std::to_string(top2 + 1)),
+              "a pinned length past 12 s is refused at load: " + refusal);
+        a->carrier2.frame.profile_symbols = static_cast<uint32_t>(d2.symbols + 9);
+        const std::string json2 = serializeConfig(*a);
+        AppState c;
+        check(loadC(json2, c, notes, refusal), "the pinned pair loads: " + refusal);
+        check(c.frame.profile_long_syms == d1.K + 1 && c.frame.profile_symbols == d1.symbols + 5 &&
+              c.carrier2.frame.profile_long_syms == 0 && c.carrier2.frame.profile_symbols == d2.symbols + 9,
+              "both pins and the zero come back");
+        check(serializeConfig(c) == json2, "re-saved document equals the first");
+    }
+
+    // Each rejection names the carrier, the key, and what is allowed.
+    {
+        const auto fp = [](const std::string& body) { return v4("{\"frame_profile\":{" + body + "}}"); };
+        const std::string lo = "carrier 1 frame_profile long_syms: not allowed (it is ";
+        const std::string hi = "carrier 1 frame_profile symbols: not allowed (it is ";
+        refused(fp("\"long_syms\":40"), lo + "40); use 0 for 'from the plan' or a whole number from 2 to 16",
+                "long_syms past 16");
+        refused(fp("\"long_syms\":17"), lo + "17)", "long_syms 17");
+        refused(fp("\"long_syms\":1"), lo + "1)", "long_syms 1");
+        refused(fp("\"long_syms\":-3"), lo + "-3)", "long_syms negative");
+        refused(fp("\"long_syms\":2.5"), lo + "2.5)", "long_syms not whole");
+        refused(fp("\"long_syms\":\"6\""), "carrier 1 frame_profile long_syms: not a finite number", "long_syms as text");
+        refused(fp("\"long_syms\":null"), "carrier 1 frame_profile long_syms: not a finite number", "long_syms null");
+        refused(fp("\"symbols\":4097"), hi + "4097); use 0 for 'from the plan' or a whole number from 1 to 4096",
+                "symbols past 4096");
+        refused(fp("\"symbols\":-1"), hi + "-1)", "symbols negative");
+        refused(fp("\"symbols\":10.5"), hi + "10.5)", "symbols not whole");
+        refused(fp("\"symbols\":1e30"), hi + "1e+30)", "symbols huge");
+        refused(fp("\"symbols\":true"), "carrier 1 frame_profile symbols: not a finite number", "symbols boolean");
+        refused(v4("{\"frame_profile\":[2,3]}"), "carrier 1 frame_profile: not an object", "frame_profile as array");
+        refused("{\"version\":4,\"device\":{\"sample_rate\":48000},\"carriers\":[{},{\"frame_profile\":{\"long_syms\":99}}]}",
+                "carrier 2 frame_profile long_syms: not allowed (it is 99)", "the path names carrier 2");
+        // A pinned value in range loads, and 0 is accepted for each field.
+        AppState s;
+        check(loadC(fp("\"long_syms\":0,\"symbols\":0"), s, notes, refusal) &&
+              s.frame.profile_long_syms == 0 && s.frame.profile_symbols == 0,
+              "zeros load as automatic: " + refusal);
+        check(loadC(fp("\"symbols\":" + std::to_string(der.symbols + 3)), s, notes, refusal) &&
+              s.frame.profile_long_syms == 0 && s.frame.profile_symbols == der.symbols + 3,
+              "one field pinned, the other left automatic: " + refusal);
+    }
+
+    // A value in range but below what the plan needs: refused with the sentence.
+    {
+        AppState st;
+        check(loadC(serializeConfig(st), st, notes, refusal), "setup loads: " + refusal);
+        st.frame.profile_symbols = 1;
+        const std::string why = carriersProblem(st);
+        checkContains(why, "Carrier 1: Frame profile symbols is 1, below the ", "one symbol is below the need");
+        checkContains(why, " OFDM symbols the plan's longest mode needs. Raise it. Set it to 0 for automatic.",
+                      "the sentence names the need and the way out");
+        refused(v4("{\"frame_profile\":{\"symbols\":1}}"), "Frame profile symbols is 1, below the ",
+                "a file with one symbol is not loaded");
+    }
+
+    // The helper itself, on a narrow carrier whose preamble needs more than 2.
+    {
+        OFDMParams o;
+        o.fft_size = 256;
+        o.sample_rate = 48000;
+        size_t n_pick = 0;
+        unsigned min_k = 0;
+        for (size_t n = 8; n <= 60 && n_pick == 0; ++n) {
+            o.explicit_runs = {CarrierRun{0, static_cast<uint32_t>(n), 8, 0, 0}};
+            const unsigned k = linkPreambleMinLongSyms(computeAllocation(o).dataCount());
+            if (k >= 3) { n_pick = n; min_k = k; }
+        }
+        check(n_pick != 0, "a carrier exists whose preamble needs at least 3 long symbols");
+        if (n_pick == 0) return;
+        o.explicit_runs = {CarrierRun{0, static_cast<uint32_t>(n_pick), 8, 0, 0}};
+        const std::vector<uint8_t> modes{static_cast<uint8_t>(linkModeFor(Modulation::QPSK, FECRate::Rate_1_2))};
+        const auto sentence = [&](uint8_t k, uint32_t sy) {
+            FrameParams f;
+            f.profile_long_syms = k;
+            f.profile_symbols = sy;
+            try { (void)frameProfileOfPlan(o, modes, f); } catch (const std::invalid_argument& e) { return std::string(e.what()); }
+            return std::string();
+        };
+        const std::string low_k = sentence(static_cast<uint8_t>(min_k - 1), 0);
+        checkContains(low_k, "Frame profile long_syms is " + std::to_string(min_k - 1) + ", below the " +
+                             std::to_string(min_k) + " this carrier needs to acquire its preamble",
+                      "K below the acquisition minimum is refused, naming value and minimum");
+        checkContains(low_k, "Set it to 0 for automatic.", "the K sentence names the way out");
+        check(sentence(static_cast<uint8_t>(min_k), 0).empty(), "K at the minimum is accepted");
+        checkContains(sentence(17, 0), "above the 16", "K 17 is refused");
+        FrameParams f;
+        f.profile_long_syms = static_cast<uint8_t>(min_k);
+        const LinkFrameProfile p = frameProfileOfPlan(o, modes, f);
+        check(p.K == min_k && p.symbols == linkFrameProfileFor(o, modes, 0.100, static_cast<uint8_t>(min_k)).symbols,
+              "a pinned K is used as given, the frame length stays derived");
+        check(p.pls_copies == linkFrameProfileFor(o, modes, 0.100).pls_copies, "the PLS copies stay derived");
+        // The smallest frame the mode fits is the lower bound, and the 12 s frame the upper.
+        LinkFrameConfig fc;
+        fc.data_cells_per_symbol = computeAllocation(o).dataCount();
+        fc.pls_copies = p.pls_copies;
+        fc.preamble_long_syms = static_cast<uint8_t>(min_k);
+        const size_t need = linkMinFrameSymbols(fc, modes[0], 1);
+        check(need > 1, "the mode needs more than one symbol on this carrier");
+        const std::string low_n = sentence(static_cast<uint8_t>(min_k), static_cast<uint32_t>(need - 1));
+        checkContains(low_n, "Frame profile symbols is " + std::to_string(need - 1) + ", below the " +
+                             std::to_string(need) + " OFDM symbols", "symbols below the need are refused");
+        check(sentence(static_cast<uint8_t>(min_k), static_cast<uint32_t>(need)).empty(), "symbols at the need are accepted");
+        const size_t top = maxFrameSymbolsOf(o);
+        check(top >= need && static_cast<double>(top * o.symbolLength()) / 48000.0 <= kCarrierMaxFrameSeconds &&
+              static_cast<double>((top + 1) * o.symbolLength()) / 48000.0 > kCarrierMaxFrameSeconds,
+              "maxFrameSymbolsOf is the longest frame within 12 s");
+        check(sentence(static_cast<uint8_t>(min_k), static_cast<uint32_t>(top)).empty(), "the longest frame is accepted");
+        checkContains(sentence(static_cast<uint8_t>(min_k), static_cast<uint32_t>(top + 1)),
+                      "Frame profile symbols is " + std::to_string(top + 1) + ", above the " + std::to_string(top) +
+                      " that a 12 s frame holds", "one symbol past 12 s is refused");
+        FrameParams both;
+        both.profile_long_syms = static_cast<uint8_t>(min_k + 1);
+        both.profile_symbols = static_cast<uint32_t>(need + 4);
+        const LinkFrameProfile q = frameProfileOfPlan(o, modes, both);
+        check(q.K == min_k + 1 && q.symbols == need + 4, "both pinned: both used");
+        const CarrierLinkConfig cfg = makeCarrierLinkConfig(o, q, 1.0);
+        check(cfg.frame.preamble_long_syms == min_k + 1 && cfg.frame.symbols_per_frame == need + 4,
+              "the link configuration carries the pinned shape");
+        check(linkPlanCheck(cfg.frame) != linkPlanCheck(makeCarrierLinkConfig(o, linkFrameProfileFor(o, modes, 0.100), 1.0).frame),
+              "a pinned shape changes the plan check");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The I/Q image rejection, the pair's DC cutoff, and the keep-out levels: saved,
+// loaded, refused when malformed, and judged by the check the way the engine's
+// start check judges them.
+// ---------------------------------------------------------------------------
+
+void testImageDcAndKeepOutLevels() {
+    std::printf("\n=== I/Q image rejection, pair DC cutoff, keep-out levels ===\n");
+    const auto iqRoute = [](uint16_t i, uint16_t q) {
+        ChannelRoute r;
+        r.kind = RouteKind::IQ;
+        r.ch = i;
+        r.ch_q = q;
+        return r;
+    };
+    const auto mirrored = [&](double irr1, double irr2, Modulation m, FECRate f) {
+        auto st = std::make_unique<AppState>();
+        st->modem.sample_rate = 48000;
+        st->carrier2.enabled = true;
+        CarrierSpec a = makeSpec(-8000, -2000, 93.75, 0.004, CarrierRoute::IQPair);
+        CarrierSpec b = makeSpec(2000, 8000, 93.75, 0.004, CarrierRoute::IQPair);
+        if (irr1 > 0.0) a.iq_image_rejection_db = irr1;
+        if (irr2 > 0.0) b.iq_image_rejection_db = irr2;
+        setPlan1(*st, a);
+        setPlan2(*st, b);
+        st->ofdm.modulation = m;
+        st->frame.fec_rate = f;
+        st->carrier2.ofdm.modulation = m;
+        st->carrier2.frame.fec_rate = f;
+        st->routing.capture_channels = 2;
+        st->routing.playback_channels = 4;
+        st->carrier1_tx_route = iqRoute(0, 1);
+        st->carrier2.tx_route = iqRoute(2, 3);
+        st->carrier1_rx_route = iqRoute(0, 1);
+        st->carrier2.rx_route = iqRoute(0, 1);
+        return st;
+    };
+
+    // ---- the image: refused at the default, accepted when 58 dB is stated; check = engine ----
+    {
+        auto st = mirrored(0.0, 0.0, Modulation::QAM4096, FECRate::Rate_9_10);
+        const std::string at_default = carriersProblem(*st);
+        std::printf("  mirrored 4096-QAM 9/10, default image rejection: [%s]\n", at_default.c_str());
+        checkContains(at_default, "I/Q image", "mirrored 4096-QAM 9/10 at the default image rejection is refused with the image sentence");
+        check(at_default == engineRuleSays(*st), "the check says what the engine's steps say (default image rejection)");
+        // The same state in a file: the load refuses with that sentence.
+        AppState back;
+        std::vector<std::string> notes;
+        std::string refusal;
+        const std::string json = serializeConfig(*st);
+        const bool pair_loaded = loadConfigDocument(json, back, notes, refusal);
+        check(!pair_loaded && contains(refusal, "I/Q image"),
+              "the saved file of that pair is refused at load with the image sentence: " + refusal);
+
+        auto good = mirrored(58.0, 58.0, Modulation::QAM4096, FECRate::Rate_9_10);
+        check(carriersProblem(*good).empty() && engineRuleSays(*good).empty(),
+              "58 dB stated on both: accepted by the check and the engine's steps: " + carriersProblem(*good));
+        // The pair is judged by the lowest figure stated on it.
+        auto mixed = mirrored(58.0, 45.0, Modulation::QAM4096, FECRate::Rate_9_10);
+        check(!carriersProblem(*mixed).empty() && carriersProblem(*mixed) == engineRuleSays(*mixed),
+              "58 dB on one carrier and 45 dB on the other: judged at the lower, same sentence in both");
+        // 1024-QAM 8/9 is accepted at the default.
+        auto m1024 = mirrored(0.0, 0.0, Modulation::QAM1024, FECRate::Rate_8_9);
+        check(carriersProblem(*m1024).empty() && engineRuleSays(*m1024).empty(),
+              "mirrored 1024-QAM 8/9 at the default image rejection: accepted: " + carriersProblem(*m1024));
+
+        // Round trip of the stated figure; the key is written for I/Q plans only.
+        AppState good_back;
+        const std::string gj = serializeConfig(*good);
+        checkContains(gj, "\"iq_image_rejection_db\":58", "the stated image rejection is written");
+        const bool good_loaded = loadC(gj, good_back, notes, refusal);
+        check(good_loaded, "the pair with 58 dB loads: " + refusal);
+        check(good_back.plan1.has_value() && good_back.plan1->iq_image_rejection_db == 58.0 &&
+              good_back.carrier2.plan.has_value() && good_back.carrier2.plan->iq_image_rejection_db == 58.0,
+              "the stated image rejection round trips on both carriers");
+        check(serializeConfig(good_back) == gj, "re-saved document equals the first");
+        AppState def;
+        setPlan1(def, makeSpec(-8000, -2000, 93.75, 0.004, CarrierRoute::IQPair));
+        const std::string dj = serializeConfig(def);
+        AppState def_back;
+        const bool def_loaded = loadConfigDocument(dj, def_back, notes, refusal);
+        check(def_loaded && def_back.plan1.has_value() &&
+              def_back.plan1->iq_image_rejection_db == kIqImageRejectionDefaultDb,
+              "an unstated figure comes back as the default: " + refusal);
+        AppState real;
+        setPlan1(real, makeSpec(500, 6500, 46.875, 0.0025));
+        check(!contains(serializeConfig(real), "iq_image_rejection_db"), "a real-IF plan writes no image rejection");
+
+        // An adaptive pair is capped with a notice that names the image.
+        const int m64 = linkModeFor(Modulation::QAM64, FECRate::Rate_2_3);
+        const int m4096 = linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10);
+        std::array<CarrierModeSet, 2> sets;
+        sets[0].modes = {m64, m4096};
+        sets[0].cap_modes = true;
+        sets[1].modes = {m64, m4096};
+        sets[1].cap_modes = true;
+        std::vector<std::string> cap_notices;
+        const std::string adaptive = carriersProblem(*st, &sets, &cap_notices);
+        std::string joined;
+        for (const std::string& n : cap_notices) joined += n + " ";
+        check(adaptive.empty() && !cap_notices.empty(), "an adaptive mirrored pair at the default is capped, not refused: " + adaptive);
+        checkContains(joined, "image", "the cap notice names the I/Q image");
+    }
+
+    // ---- hostile values: refused with a sentence, nothing applied ----
+    {
+        const std::string seg = "\"segments\":[{\"low_hz\":-9000,\"high_hz\":-1000}],"
+                                "\"subcarrier_spacing_hz\":46.875,\"cp_duration_s\":0.0105,";
+        const auto iqp = [&](const std::string& extra) {
+            return "{\"plan\":{" + seg + "\"route\":\"iq_pair\"" + (extra.empty() ? "" : "," + extra) + "}}";
+        };
+        const auto realp = [&](const std::string& extra) {
+            return "{\"plan\":{\"segments\":[{\"low_hz\":500,\"high_hz\":6500}],"
+                   "\"subcarrier_spacing_hz\":46.875,\"cp_duration_s\":0.0025,\"route\":\"real_if\"" +
+                   (extra.empty() ? "" : "," + extra) + "}}";
+        };
+        AppState probe;
+        std::vector<std::string> n;
+        std::string r;
+        const bool l55 = loadC(v4(iqp("\"iq_image_rejection_db\":55")), probe, n, r);
+        check(l55 && probe.plan1.has_value() && probe.plan1->iq_image_rejection_db == 55.0,
+              "a stated 55 dB loads: " + r);
+        refused(v4(iqp("\"iq_image_rejection_db\":0")), "iq_image_rejection_db: not a positive number", "image rejection 0");
+        refused(v4(iqp("\"iq_image_rejection_db\":-20")), "iq_image_rejection_db: not a positive number", "image rejection negative");
+        refused(v4(iqp("\"iq_image_rejection_db\":1e300")), "iq_image_rejection_db: not a positive number", "image rejection huge");
+        refused(v4(iqp("\"iq_image_rejection_db\":200.5")), "iq_image_rejection_db: not a positive number", "image rejection past the limit");
+        refused(v4(iqp("\"iq_image_rejection_db\":\"58\"")), "iq_image_rejection_db: not a finite number", "image rejection as text");
+        refused(v4(iqp("\"iq_image_rejection_db\":null")), "iq_image_rejection_db: not a finite number", "image rejection null");
+        refused(v4(iqp("\"iq_image_rejection_db\":[58]")), "iq_image_rejection_db: not a finite number", "image rejection as array");
+        refused(v4(iqp("\"iq_image_rejection_db\":true")), "iq_image_rejection_db: not a finite number", "image rejection boolean");
+        refused(v4(iqp("\"iq_image_rejection_db\":NaN")), "", "image rejection NaN literal");
+        refused(v4(realp("\"iq_image_rejection_db\":52")), "iq_image_rejection_db: not allowed on a real-IF plan", "image rejection on a real-IF plan");
+
+        // keep_out_level_db: one level or null per keep-out.
+        const std::string ko = "\"keep_out\":[{\"low_hz\":2000,\"high_hz\":2500},{\"low_hz\":3000,\"high_hz\":3500}]";
+        const bool l20 = loadC(v4(iqp(ko + ",\"keep_out_level_db\":[20,null]")), probe, n, r);
+        check(l20 && probe.plan1.has_value() && probe.plan1->keep_out_level_db.size() == 2 &&
+              probe.plan1->keep_out_level_db[0] == 20.0 && std::isnan(probe.plan1->keep_out_level_db[1]),
+              "keep_out_level_db [20, null] loads: " + r);
+        const bool lnone = loadC(v4(iqp(ko)), probe, n, r);
+        check(lnone && probe.plan1.has_value() && probe.plan1->keep_out_level_db.empty(),
+              "a missing keep_out_level_db leaves every level unstated: " + r);
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":5")), "keep_out_level_db: not an array", "levels as a number");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":\"20\"")), "keep_out_level_db: not an array", "levels as text");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":{}")), "keep_out_level_db: not an array", "levels as an object");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":null")), "keep_out_level_db: not an array", "levels as null");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":[20]")), "keep_out_level_db: not an array of one level per keep_out entry", "one level for two keep-outs");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":[1,2,3]")), "keep_out_level_db: not an array of one level per keep_out entry", "three levels for two keep-outs");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":[]")), "keep_out_level_db: not an array of one level per keep_out entry", "no levels for two keep-outs");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":[\"x\",null]")), "keep_out_level_db[0]: not a finite number", "a text level");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":[true,null]")), "keep_out_level_db[0]: not a finite number", "a boolean level");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":[[1],null]")), "keep_out_level_db[0]: not a finite number", "an array level");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":[null,1e300]")), "keep_out_level_db[1]: not a finite number within", "a huge level");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":[-1e300,null]")), "keep_out_level_db[0]: not a finite number within", "a hugely negative level");
+        refused(v4(iqp(ko + ",\"keep_out_level_db\":[NaN,null]")), "", "a NaN level literal");
+        refused(v4(iqp("\"keep_out_level_db\":[1]")), "keep_out_level_db: not an array of one level per keep_out entry", "a level with no keep-out at all");
+    }
+
+    // ---- the keep-out levels round trip, and the check judges a stated level ----
+    {
+        CarrierSpec sp = makeSpec(5000, 11000, 46.875, 0.0105);
+        sp.keep_out.push_back({500, 1000});
+        sp.keep_out.push_back({16000, 16500});
+        sp.keep_out_level_db = {std::nan(""), 25.0};
+        AppState st;
+        st.modem.sample_rate = 48000;
+        setPlan1(st, sp);
+        const std::string js = serializeConfig(st);
+        checkContains(js, "\"keep_out_level_db\":[null,25]", "the levels are written next to the keep-outs, null for unstated");
+        AppState back;
+        std::vector<std::string> notes;
+        std::string refusal;
+        const bool lvl_loaded = loadConfigDocument(js, back, notes, refusal);
+        check(lvl_loaded, "levels load: " + refusal);
+        std::string why;
+        check(eqCarriers(st, back, why) && serializeConfig(back) == js, "keep-out levels round trip (" + why + ")");
+        AppState none;
+        CarrierSpec s2 = sp;
+        s2.keep_out_level_db.clear();
+        setPlan1(none, s2);
+        check(!contains(serializeConfig(none), "keep_out_level_db"), "no stated level writes no key");
+
+        // Scan the keep-out distance at 1024-QAM 8/9: where the unstated keep-out is accepted and a
+        // stated +40 dB keep-out is refused, the load check says what the engine's steps say.
+        size_t found = 0, agree = 0, total = 0;
+        for (double gap = 300.0; gap <= 9000.0; gap += 300.0) {
+            AppState s;
+            s.modem.sample_rate = 48000;
+            CarrierSpec c = makeSpec(3000, 9000, 46.875, 0.0105);
+            c.keep_out.push_back({9000 + gap, 9000 + gap + 600});
+            if (!derivePlan(48000, c).ok) continue;   // the filter cannot be built that close
+            setPlan1(s, c);
+            s.ofdm.modulation = Modulation::QAM1024;
+            s.frame.fec_rate = FECRate::Rate_8_9;
+            const std::string unstated = carriersProblem(s);
+            c.keep_out_level_db = {40.0};
+            setPlan1(s, c);
+            s.ofdm.modulation = Modulation::QAM1024;
+            s.frame.fec_rate = FECRate::Rate_8_9;
+            const std::string stated = carriersProblem(s);
+            ++total;
+            if (stated != engineRuleSays(s))
+                std::printf("  DISAGREE at gap %.0f: check [%s] engine [%s]\n", gap, stated.c_str(), engineRuleSays(s).c_str());
+            else
+                ++agree;
+            std::string err;
+            const bool saved = saveSessionState(s, kTmp, err);
+            std::remove(kTmp);
+            AppState b2;
+            const bool loaded = loadConfigDocument(serializeConfig(s), b2, notes, refusal);
+            if (!stated.empty()) {
+                check(!saved && !loaded && contains(refusal, stated),
+                      "a refused stated level is refused on save and load with the planner's sentence (gap " +
+                          std::to_string(static_cast<int>(gap)) + ")");
+                if (unstated.empty()) ++found;
+            } else {
+                check(saved && loaded, "an accepted stated level saves and loads (gap " + std::to_string(static_cast<int>(gap)) + ")");
+            }
+        }
+        std::printf("  keep-out scan: %zu of %zu gaps agree, %zu gaps where only the stated level refuses\n", agree, total, found);
+        check(agree == total, "the check and the engine's steps agree at every keep-out distance");
+        check(found > 0, "a distance exists where an unstated keep-out passes and a stated +40 dB one is refused");
+    }
+
+    // ---- the pair's DC cutoff: a one-sided carrier far from 0 Hz on a pair with a carrier that sits
+    // just under 0 Hz. The router runs the smaller cutoff on the pair, so the far carrier's DC leak is judged
+    // at that cutoff (and, with a stated level, at the strongest carrier's level), not at its own. ----
+    {
+        size_t cases = 0, agree = 0, only_shared = 0;
+        for (double hi1 = -100.0; hi1 >= -700.0; hi1 -= 100.0)
+        for (double lo = 3000.0; lo <= 7000.0; lo += 1000.0) {
+            AppState st;
+            st.modem.sample_rate = 48000;
+            st.carrier2.enabled = true;
+            setPlan1(st, makeSpec(hi1 - 6000.0, hi1, 93.75, 0.004, CarrierRoute::IQPair));
+            setPlan2(st, makeSpec(lo, lo + 6000.0, 93.75, 0.004, CarrierRoute::IQPair));
+            // Carrier 2 is 26 dB under carrier 1, so on a shared pair it sees the same offset 26 dB higher.
+            st.carrier1_injection_percent = 100.0;
+            st.carrier2.injection_percent = 5.0;
+            for (const Modulation m : {Modulation::QAM256, Modulation::QAM1024, Modulation::QAM4096}) {
+                st.ofdm.modulation = st.carrier2.ofdm.modulation = m;
+                st.frame.fec_rate = st.carrier2.frame.fec_rate =
+                    m == Modulation::QAM4096 ? FECRate::Rate_9_10 : FECRate::Rate_8_9;
+                st.carrier1_rx_route = iqRoute(0, 1);
+                st.carrier2.rx_route = iqRoute(0, 1);
+                const std::string shared = carriersProblem(st);
+                st.carrier2.rx_route = iqRoute(2, 3);
+                const std::string apart = carriersProblem(st);
+                st.carrier2.rx_route = iqRoute(0, 1);
+                ++cases;
+                if (shared == engineRuleSays(st))
+                    ++agree;
+                else
+                    std::printf("  DISAGREE at %.0f: check [%s] engine [%s]\n", lo, shared.c_str(), engineRuleSays(st).c_str());
+                if (contains(shared, "DC leak") && !contains(apart, "DC leak")) {
+                    if (only_shared == 0)
+                        std::printf("  first case refused only on the shared pair, carrier 2 at %.0f Hz, carrier 1 ends at %.0f Hz: [%s]\n", lo, hi1, shared.c_str());
+                    ++only_shared;
+                    checkContains(shared, "cutoff", "the DC leak sentence names the pair cutoff");
+                }
+            }
+        }
+        std::printf("  pair DC cutoff scan: %zu of %zu cases agree, %zu refused only on the shared pair\n", agree, cases, only_shared);
+        check(agree == cases, "the check says what the engine's steps say for a one-sided carrier beside a straddling one");
+        // Sharing the pair changes the verdict somewhere (the mirrored image of the louder carrier), so the pair
+        // key reaches the judgment; no geometry tried makes the DC leak itself decide (the filter removes a point
+        // 0 Hz away from a band thousands of Hz off at the figures the pair cutoff gives).
+        check(only_shared == 0, "the DC leak never decides where the filter can remove a point this far from the band");
+    }
 }
 
 } // namespace
@@ -1920,6 +2566,9 @@ int main() {
     testEngineAgreement();
     testPlanChangeNotices();
     testUnplannedRate();
+    testLinkRefusals();
+    testFrameProfile();
+    testImageDcAndKeepOutLevels();
     std::printf("\n--- config_v4_test: %d passed, %d failed ---\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

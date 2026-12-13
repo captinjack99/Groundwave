@@ -101,6 +101,7 @@ size_t CarrierTx::emitFrame(ComplexBuf& out) {
         ++s.stats.preambles;
     }
     ComplexBuf body;   // modulateSymbols() replaces its output buffer
+    s.mod.beginFrame();   // the frame's first symbol (the PLS) is symbol 0 of the pilot polarity
     s.mod.modulateSymbols(cells.data(), cells.size(), body);
     out.insert(out.end(), body.begin(), body.end());
     const size_t added = out.size() - start;

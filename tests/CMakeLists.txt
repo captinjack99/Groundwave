@@ -433,6 +433,16 @@ add_executable(carrier_tx_test carrier_tx_test.cpp)
 target_link_libraries(carrier_tx_test gw_core)
 add_test(NAME carrier_tx_test COMMAND carrier_tx_test)
 
+# PreambleSearch against a direct double-precision reference.
+add_executable(preamble_search_test preamble_search_test.cpp)
+target_link_libraries(preamble_search_test gw_core)
+add_test(NAME preamble_search_test COMMAND preamble_search_test)
+
+# The pooled per-frame channel estimate at low SNR, through CarrierTx and CarrierRx.
+add_executable(low_snr_estimate_test low_snr_estimate_test.cpp)
+target_link_libraries(low_snr_estimate_test gw_core)
+add_test(NAME low_snr_estimate_test COMMAND low_snr_estimate_test)
+
 # CarrierRx behind CarrierTx: loopback, impairments, chunking, lock loss and
 # recovery, noise, mode changes.
 add_executable(carrier_link_test carrier_link_test.cpp)

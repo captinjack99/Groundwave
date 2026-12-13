@@ -211,6 +211,34 @@ void TxPanel::buildUi() {
     connect(fec_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &TxPanel::onFecChanged);
 
+    // Frame shape. Automatic (0) derives it from the plan; a pinned value must
+    // be the same at both ends of a link.
+    long_syms_spin_ = new QSpinBox;
+    long_syms_spin_->setRange(0, 16);
+    long_syms_spin_->setSpecialValueText("automatic");
+    long_syms_spin_->setKeyboardTracking(false);
+    long_syms_spin_->setToolTip(
+        "Long preamble symbols (2 to 16). Automatic derives the count from the "
+        "plan's modes; a pinned count must be the same at both ends of a link, "
+        "and not below what the carrier needs to acquire its preamble.");
+    addRow("Pre", long_syms_spin_);
+    symbols_spin_ = new QSpinBox;
+    symbols_spin_->setRange(0, 4096);
+    symbols_spin_->setSpecialValueText("automatic");
+    symbols_spin_->setKeyboardTracking(false);
+    symbols_spin_->setToolTip(
+        "Frame length in OFDM symbols. Automatic derives it from the plan's "
+        "modes; a pinned length must be the same at both ends of a link, enough "
+        "for one codeword of the longest mode, and no longer than a 12 s frame.");
+    addRow("Syms", symbols_spin_);
+    profile_label_ = makeValueLabel("");
+    profile_label_->setWordWrap(true);
+    root->addWidget(profile_label_);
+    connect(long_syms_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, [this](int) { onFrameProfileChanged(); });
+    connect(symbols_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, [this](int) { onFrameProfileChanged(); });
+
     // --- OFDM ---
     addSep();
     root->addWidget(makeSectionLabel("OFDM Parameters"));
@@ -508,6 +536,7 @@ void TxPanel::refreshFromState() {
     // refreshRanges()/refreshBandLabel() lock state_.mtx internally, so we
     // must release the lock before calling them (non-recursive mutex).
     OFDMParams         s_ofdm;
+    FrameParams        s_frame;
     Modulation         s_mod;
     FECRate            s_fec;
     CyclicPrefix       s_cp;
@@ -523,6 +552,7 @@ void TxPanel::refreshFromState() {
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         s_ofdm        = state_.ofdm;
+        s_frame       = state_.frame;
         s_mod         = state_.ofdm.modulation;
         s_fec         = state_.frame.fec_rate;
         s_cp          = state_.ofdm.cyclic_prefix;
@@ -545,6 +575,8 @@ void TxPanel::refreshFromState() {
     const bool blocked = true;
     mod_combo_->blockSignals(blocked);
     fec_combo_->blockSignals(blocked);
+    long_syms_spin_->blockSignals(blocked);
+    symbols_spin_->blockSignals(blocked);
     cp_combo_->blockSignals(blocked);
     fft_combo_->blockSignals(blocked);
     sr_combo_->blockSignals(blocked);
@@ -558,6 +590,24 @@ void TxPanel::refreshFromState() {
     fec_combo_->setCurrentIndex(static_cast<int>(s_fec) > 10
                                 ? 10 : static_cast<int>(s_fec));
     cp_combo_->setCurrentIndex(static_cast<int>(s_cp));
+
+    long_syms_spin_->setValue(static_cast<int>(s_frame.profile_long_syms));
+    symbols_spin_->setValue(static_cast<int>(s_frame.profile_symbols));
+    {
+        // The derived shape beside the fields (for the configured mode alone;
+        // VCM slots and adaptive modulation can lengthen it), or the sentence
+        // that refuses a pinned value.
+        const FrameProfileNote note = frameProfileNote(s_ofdm, s_frame);
+        if (!note.problem.empty()) {
+            profile_label_->setText(QString::fromStdString(note.problem));
+            profile_label_->setStyleSheet("color:#FF453A;");
+        } else {
+            profile_label_->setText(note.derived.empty()
+                ? QString()
+                : QString("From the plan: %1.").arg(QString::fromStdString(note.derived)));
+            profile_label_->setStyleSheet("");
+        }
+    }
 
     static const int fft_vals[] = {64,128,256,512,1024,2048,4096,8192,16384};
     int fft_idx = 2;
@@ -609,6 +659,8 @@ void TxPanel::refreshFromState() {
 
     mod_combo_->blockSignals(false);
     fec_combo_->blockSignals(false);
+    long_syms_spin_->blockSignals(false);
+    symbols_spin_->blockSignals(false);
     cp_combo_->blockSignals(false);
     fft_combo_->blockSignals(false);
     sr_combo_->blockSignals(false);
@@ -752,6 +804,20 @@ void TxPanel::onFecChanged(int idx) {
     FECRate r = static_cast<FECRate>(idx);
     const bool ok = applyEdit("Code rate", [r](AppState& s) {
         s.frame.fec_rate  = r;
+        s.preset_modified = true;
+    });
+    refreshFromState();
+    if (!ok) return;
+    emit configChanged();
+}
+
+void TxPanel::onFrameProfileChanged() {
+    if (updating_) return;
+    const int k = long_syms_spin_->value();
+    const int n = symbols_spin_->value();
+    const bool ok = applyEdit("Frame shape", [k, n](AppState& s) {
+        s.frame.profile_long_syms = static_cast<uint8_t>(k);
+        s.frame.profile_symbols   = static_cast<uint32_t>(n);
         s.preset_modified = true;
     });
     refreshFromState();

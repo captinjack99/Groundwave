@@ -22,6 +22,7 @@
 #include <exception>
 #include <memory>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1237,11 +1238,13 @@ void testPreambleLongSyms() {
         {0, 64, 6},       // the SSB plan at mode 0: 6 (design table)
         {0, 1, 0},        // one data carrier: 16 long symbols cannot be acquired (was 16)
         {static_cast<uint8_t>(qam64_23), 45, 2},
-        // The acquisition minimum (K x n >= 2 ln(4 K / 1e-9)) over the loss-point
-        // rule. Old values were the rule alone (2 for QPSK 1/2).
+        // The acquisition minimum (K x n >= 2 ln(4 K H / 1e-6), H = 89 offset
+        // hypotheses of the default accept range) over the loss-point rule.
+        // Old values were the rule alone (2 for QPSK 1/2); the minimum used
+        // ln(4 K / 1e-9) before it followed the search (9 on 6 carriers).
         {static_cast<uint8_t>(qpsk_half), 19, 3},   // old 2
         {static_cast<uint8_t>(qpsk_half), 10, 5},   // old 2
-        {static_cast<uint8_t>(qpsk_half), 6, 9},    // old 2
+        {static_cast<uint8_t>(qpsk_half), 6, 8},    // old 2, then 9
         {48, 19, 12},                               // the rule is already above the minimum
     };
     for (const Row& r : rows) {
@@ -1251,13 +1254,19 @@ void testPreambleLongSyms() {
     }
     {
         // The minimum is the smallest K the acquisition check accepts, and the
-        // rule never returns less.
+        // rule never returns less. The check is the search's own threshold:
+        // ln(4 K H / 1e-6) with H = 89 (accept range 16 plus the guard 6, half
+        // subcarrier steps), twice over for the half of the statistic that is
+        // left at 0 dB.
+        check(preambleSearchHypotheses(kLinkDefaultAcceptRangeSubcarriers + kSearchGuardSubcarriers) == 89 &&
+                  kAcquirePfaA == 1e-6,
+              "the minimum's hypotheses and false-alarm probability are the search's");
         bool ok = true;
         for (size_t n = 1; n <= 300; ++n) {
             const unsigned m = linkPreambleMinLongSyms(n);
             if (m != 0) {
-                ok = ok && m >= 2 && m * n >= 2.0 * std::log(4.0 * m / 1e-9) &&
-                     (m == 2 || (m - 1) * n < 2.0 * std::log(4.0 * (m - 1) / 1e-9));
+                ok = ok && m >= 2 && m * n >= 2.0 * std::log(4.0 * m * 89.0 / 1e-6) &&
+                     (m == 2 || (m - 1) * n < 2.0 * std::log(4.0 * (m - 1) * 89.0 / 1e-6));
                 ok = ok && linkPreambleLongSymsFor(48, n) >= m && linkPreambleLongSymsFor(48, n) <= 16;
             } else {
                 ok = ok && linkPreambleLongSymsFor(48, n) == 0;
@@ -1265,7 +1274,9 @@ void testPreambleLongSyms() {
         }
         check(ok, "linkPreambleMinLongSyms is the smallest K passing the acquisition check, 1 to 300 carriers");
         check(linkPreambleMinLongSyms(18) == 0 || linkPreambleMinLongSyms(18) > 2, "18 carriers need more than two");
-        check(linkPreambleMinLongSyms(23) == 2 && linkPreambleMinLongSyms(22) == 3, "two long symbols need 23 data carriers");
+        check(linkPreambleMinLongSyms(21) == 2 && linkPreambleMinLongSyms(20) == 3, "two long symbols need 21 data carriers (23 under the old 1e-9 threshold)");
+        // A wider accept range has more hypotheses and needs a longer block.
+        check(linkPreambleMinLongSyms(21, 100.0) > 2 && linkPreambleMinLongSyms(21, 0.0) == 2, "the minimum grows with the accept range");
     }
     check(linkPreambleLongSymsFor(48, 0) == 2, "no data carriers gives 2");
     check(linkPreambleLongSymsFor(47, 45) == 2, "an undefined floor mode gives 2");
@@ -1306,6 +1317,125 @@ void testPreambleLongSyms() {
     check(linkPlanCheck(a) == linkPlanCheck(b2), "an explicit K = 2 equals the default");
 }
 
+// The frame profile: what both ends derive from the declared modes alone.
+void testFrameProfile() {
+    std::printf("=== frame profile ===\n");
+    const uint8_t m48 = 48;
+    const uint8_t q12 = static_cast<uint8_t>(linkModeFor(Modulation::QPSK, FECRate::Rate_1_2));
+    const uint8_t q64 = static_cast<uint8_t>(linkModeFor(Modulation::QAM64, FECRate::Rate_2_3));
+    const uint8_t m0 = 0;
+    OFDMParams fft64; fft64.fft_size = 64; fft64.sample_rate = 12000; fft64.cp_samples = 8;
+    OFDMParams ssb; ssb.fft_size = 256; ssb.sample_rate = 8000;
+    CarrierRun ssb_run; ssb_run.first_freq = -38; ssb_run.count = 77;
+    ssb.explicit_runs = {ssb_run};
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz", fft64}, {"SSB FFT 256 at 8 kHz", ssb}, {"default 256 at 48 kHz", OFDMParams{}} };
+    for (const P& p : ps) {
+        const std::vector<uint8_t> set = {q12, m48, q64};
+        const LinkFrameProfile a = linkFrameProfileFor(p.o, set, 0.100);
+        char msg[200];
+        std::snprintf(msg, sizeof msg, "%s: floor mode %d, K %u, %zu symbols, %u PLS copies", p.name, a.floor_mode,
+                      static_cast<unsigned>(a.K), a.symbols, static_cast<unsigned>(a.pls_copies));
+        std::printf("  %s\n", msg);
+        check(a.floor_mode == m48 && a.pls_copies == linkPlsCopiesFor(m48), msg);
+        const size_t nd = computeAllocation(p.o).dataCount();
+        check(a.K == linkPreambleLongSymsFor(m48, nd) && a.K >= 2, "K is the floor mode's rule");
+        // Order, duplicates, and the set sent never change the profile.
+        const LinkFrameProfile b = linkFrameProfileFor(p.o, {q64, q12, m48, q12, m48}, 0.100);
+        const LinkFrameProfile c = linkFrameProfileFor(p.o, {m48, q64, q12}, 0.100);
+        check(a.K == b.K && a.symbols == b.symbols && a.pls_copies == b.pls_copies && a.floor_mode == b.floor_mode &&
+              a.K == c.K && a.symbols == c.symbols && a.pls_copies == c.pls_copies && a.floor_mode == c.floor_mode,
+              "the profile does not depend on the order or repetition of the declared set");
+        // The frame holds the PLS and a codeword of every declared mode, and
+        // is the longest of the per-mode frames.
+        LinkFrameConfig fc; fc.data_cells_per_symbol = nd; fc.pls_copies = a.pls_copies;
+        fc.preamble_long_syms = a.K; fc.symbols_per_frame = a.symbols;
+        bool holds = true;
+        size_t longest = 0;
+        const double sym_s = p.o.symbolDuration();
+        const size_t s0 = std::max<size_t>(1, static_cast<size_t>(std::ceil(0.100 / sym_s - 1e-9)));
+        for (const uint8_t m : set) {
+            const LinkFrameGeometry g = linkFrameGeometry(fc, m);
+            holds = holds && g.ok && g.codewords >= 1;
+            longest = std::max(longest, linkMinFrameSymbols(fc, m, s0));
+        }
+        check(holds && a.symbols == longest && static_cast<double>(a.symbols) * sym_s >= 0.100 - 1e-9,
+              "the frame holds a codeword of every declared mode and is the longest of the per-mode frames");
+        // A single declared mode is its own floor.
+        const LinkFrameProfile one = linkFrameProfileFor(p.o, {q12}, 0.100);
+        check(one.floor_mode == q12 && one.pls_copies == linkPlsCopiesFor(q12) && one.K == linkPreambleLongSymsFor(q12, nd),
+              "a set of one mode takes that mode's floor, K, and PLS copies");
+        // A more robust mode in the set lengthens or keeps the frame and never
+        // shortens it.
+        const LinkFrameProfile deep = linkFrameProfileFor(p.o, {q12, m0}, 0.100);
+        check(deep.floor_mode == m0 && deep.symbols >= one.symbols && deep.pls_copies == linkPlsCopiesFor(m0),
+              "adding the most robust mode moves the floor to it and does not shorten the frame");
+        // Same plan, two ends: equal profile, equal plan check. The adaptive
+        // cap of either end is not an input.
+        LinkFrameConfig ea = fc, eb;
+        const LinkFrameProfile far_end = linkFrameProfileFor(p.o, {q64, m48, q12}, 0.100);
+        eb.data_cells_per_symbol = nd; eb.symbols_per_frame = far_end.symbols;
+        eb.pls_copies = far_end.pls_copies; eb.preamble_long_syms = far_end.K;
+        check(linkPlanCheck(ea) == linkPlanCheck(eb), "two ends with the same plan get the same plan check");
+        // Overrides win; an override that holds no codeword of a declared mode is refused.
+        const LinkFrameProfile ov = linkFrameProfileFor(p.o, set, 0.100, 7, a.symbols + 3);
+        check(ov.K == 7 && ov.symbols == a.symbols + 3 && ov.floor_mode == a.floor_mode && ov.pls_copies == a.pls_copies,
+              "the K and frame-length overrides win");
+        const LinkFrameProfile ovk = linkFrameProfileFor(p.o, set, 0.100, 3, 0);
+        check(ovk.K == 3 && ovk.symbols == a.symbols, "an override of K alone leaves the frame length");
+        bool threw = false;
+        try { (void)linkFrameProfileFor(p.o, set, 0.100, 0, 1); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "a frame length that holds no codeword of a declared mode is refused");
+    }
+    bool t1 = false, t2 = false, t3 = false, t4 = false;
+    try { (void)linkFrameProfileFor(OFDMParams{}, {}, 0.100); } catch (const std::invalid_argument&) { t1 = true; }
+    try { (void)linkFrameProfileFor(OFDMParams{}, {47}, 0.100); } catch (const std::invalid_argument&) { t2 = true; }
+    try { (void)linkFrameProfileFor(OFDMParams{}, {8}, 0.100, 17, 0); } catch (const std::invalid_argument&) { t3 = true; }
+    try { (void)linkFrameProfileFor(OFDMParams{}, {8}, 0.100, 1, 0); } catch (const std::invalid_argument&) { t4 = true; }
+    check(t1 && t2 && t3 && t4, "an empty set, an undefined mode, and a K outside 2 to 16 are refused");
+}
+
+// The PLS search over plan checks: a PLS cut for another plan is found with the
+// far end's check, a damaged one is not.
+void testPlsFindPlanCheck() {
+    std::printf("=== PLS plan-check search ===\n");
+    std::mt19937 rng(0x504C53u);
+    size_t found_all = 0, trials = 0, wrong_own = 0, bad_found = 0, bad_trials = 0;
+    for (unsigned copies : {1u, 2u, 4u, 6u}) {
+        for (unsigned check_v = 0; check_v < 16; ++check_v) {
+            LinkPls pls;
+            pls.mode = static_cast<uint8_t>(rng() % 8);
+            pls.counter = static_cast<uint8_t>(rng() % 64);
+            pls.plan_check = static_cast<uint8_t>(check_v);
+            std::vector<ComplexSample> cells(kLinkPlsCellsPerCopy * copies);
+            linkPlsEncode(pls, static_cast<uint8_t>(copies), cells.data());
+            std::vector<float> llr(cells.size());
+            for (size_t i = 0; i < cells.size(); ++i) llr[i] = 8.f * cells[i].real();
+            LinkPls out;
+            ++trials;
+            const int v = linkPlsFindPlanCheck(llr.data(), static_cast<uint8_t>(copies), out);
+            if (v == static_cast<int>(check_v) && out.mode == pls.mode && out.counter == pls.counter) ++found_all;
+            // The receiver's own decode agrees with the search for the value found, and refuses another.
+            LinkPls own;
+            if (!linkPlsDecodeLlr(llr.data(), static_cast<uint8_t>(copies), static_cast<uint8_t>(check_v), own)) ++wrong_own;
+            if (linkPlsDecodeLlr(llr.data(), static_cast<uint8_t>(copies), static_cast<uint8_t>((check_v + 1) & 15), own)) ++wrong_own;
+            // Noise only: no word, in nearly every trial.
+            std::vector<float> noise(cells.size());
+            std::normal_distribution<float> nd(0.f, 8.f);
+            for (float& x : noise) x = nd(rng);
+            ++bad_trials;
+            if (linkPlsFindPlanCheck(noise.data(), static_cast<uint8_t>(copies), out) >= 0) ++bad_found;
+        }
+    }
+    std::printf("  found the plan check in %zu of %zu, own decode disagreed %zu times, noise passed %zu of %zu\n",
+                found_all, trials, wrong_own, bad_found, bad_trials);
+    check(found_all == trials, "the 16-value search finds every plan check of a clean PLS, every copy count");
+    check(wrong_own == 0, "the receiver's own decode accepts its plan check and refuses another");
+    check(bad_found * 100 <= bad_trials, "noise cells give no PLS word in at least 99 % of trials");
+    LinkPls none;
+    check(linkPlsFindPlanCheck(nullptr, 0, none) == -1, "zero copies give no word");
+}
+
 int main(int argc, char** argv) {
     if (argc >= 3 && std::string(argv[1]) == "--losspoints") {
         std::vector<unsigned> only;
@@ -1329,6 +1459,8 @@ int main(int argc, char** argv) {
     testBitPerm();
     testDepacketizerLimits();
     testPreambleLongSyms();
+    testFrameProfile();
+    testPlsFindPlanCheck();
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("link_frame_test: %s (%d failed checks, %.1f s)\n",
                 g_failures ? "FAILED" : "PASSED", g_failures, secs);

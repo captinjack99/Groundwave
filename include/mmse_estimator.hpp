@@ -183,6 +183,30 @@ public:
     void setCommonDelay(float samples) { common_delay_ = samples; }
     float commonDelay() const { return common_delay_; }
 
+    /** Polarities (+1 or -1, see pilotPolarity in ofdm.hpp), one per pilot in
+     *  the order of the constructor's pilot_indices, that the pilots carried in
+     *  the symbol the next update() is given: every pilot reference is the
+     *  constructor's value times its polarity. The least-squares estimates are
+     *  then the channel itself whatever the signs, so the time smoothing, the
+     *  common phase step and the noise estimate compare a symbol with the
+     *  previous one on the same footing. Stays set until it is changed; empty
+     *  (the default) means all +1. A size other than 0 or the pilot count is a
+     *  caller error: update() throws std::logic_error. */
+    void setPilotSigns(const std::vector<float>& signs) { pilot_sign_ = signs; }
+
+    /** The channel moved at a known instant (a step of the carrier correction,
+     *  a change in the front end's filter) and the estimate held so far is
+     *  stale: the next update() takes that symbol's pilots as they are, with
+     *  no blend with the smoothed state (which would take about ten symbols,
+     *  at the smoothing memory, to forget the old channel), and starts the
+     *  noise estimate's symbol-to-symbol difference chain again. Smoothing
+     *  resumes from that symbol. */
+    void restartSmoothing() { restart_ = true; }
+    /** Forget the steady rotation of the pilots from symbol to symbol (a new
+     *  acquisition: the carrier offset it came from is measured again). A
+     *  preamble refresh inside a lock keeps it. */
+    void forgetRotation() { rot_acc_ = std::complex<double>(0.0, 0.0); rot_w_ = 0.0; rot_w2_ = 0.0; rot_skip_ = false; }
+
     /** The caller moved its FFT window by `samples` (positive = later): move
      *  the smoothed delay the estimator keeps into the new window's frame
      *  (OFDMDemodulator::notifyWindowShift calls this). */
@@ -281,6 +305,17 @@ private:
     bool       res_prev_valid_ = false;
     ComplexBuf h_res_pilot_;    // delay-removed, temporally smoothed residual
     bool       res_seeded_ = false;
+    std::vector<float> pilot_sign_;   // polarities of the pilots of the symbol being estimated
+    bool       restart_ = false;      // restartSmoothing(): the next update() starts the smoothing over
+    // Steady common rotation of the pilots (lsEstimateAtPilots): decaying sums
+    // of the normalized correlation between consecutive symbols, their weight
+    // and squared weight.
+    std::complex<double> rot_acc_{0.0, 0.0};
+    double     rot_w_  = 0.0;
+    double     rot_w2_ = 0.0;
+    bool       rot_skip_ = false;     // the next step is measured against a preamble: leave it out
+    static constexpr double kRotMemory     = 0.98;   // about 100 symbols
+    static constexpr double kRotMinSymbols = 10.0;   // effective symbols before the sums are used
     float      common_delay_ = 0.f;
     float      smooth_delay_ = 0.f;   // smoothed copy of common_delay_ in use
     float      delay_rate_   = 0.f;   // drift of the delay per symbol

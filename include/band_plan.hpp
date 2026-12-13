@@ -46,6 +46,20 @@ struct BandSegment {
 
 enum class CarrierRoute { RealIF, IQPair };
 
+/** The default of CarrierSpec::iq_image_rejection_db, dB. Measured through the
+ *  router's balance (routing_test, section iq_balance_depth): a mirrored pair of
+ *  random 28-tone carriers with a flat imbalance (the open-loop estimate gives the
+ *  same figure for 0.5 dB and 3 degrees as for 5 % and 3 degrees, or 1 dB and 10
+ *  degrees) reached at least 38.0 dB after 2 s, 49.8 after 10 s, 55.2 after 60 s,
+ *  and 58.7 after 120 s (three imbalance cases, three seeds each, the worst of the
+ *  nine runs at that second; the worst seed dips between those points, to 48.8 dB
+ *  at 30 s). The
+ *  default is the 60 s figure less 3 dB of scatter. A mirrored 4096-QAM 9/10 pair
+ *  (54.5 dB) needs a stated figure of about 58 dB, which the router reaches after
+ *  two minutes of signal, and a link that must work before that has to state the
+ *  lower figure. */
+constexpr double kIqImageRejectionDefaultDb = 52.0;
+
 /** What the user states for one carrier. */
 struct CarrierSpec {
     /** One or more intervals the carrier may occupy. RealIF: frequencies at
@@ -94,7 +108,24 @@ struct CarrierSpec {
      *  floor by it; a keep-out with no level never goes below 30 dB. Used only
      *  when `modes` is not empty. */
     std::vector<double> keep_out_level_db;
+
+    /** I/Q route only: the image rejection (dB) the receive and transmit chains of
+     *  this carrier's I/Q pair achieve with the router's balance correction on, as
+     *  a power ratio of a subcarrier to its image at the mirrored frequency. The
+     *  plan counts the image like any other interferer, against the carrier's
+     *  highest mode: a carrier that straddles 0 Hz puts its own image on itself,
+     *  and mirrored carriers on one pair put each other's on one another, at this
+     *  level below the carrier (plus the level difference between the two). The
+     *  figure is per pair; the pair's carriers are judged with the lowest of their
+     *  values. The default is what the router's estimator reaches on a frequency
+     *  flat imbalance of any size after a minute of signal (see
+     *  kIqImageRejectionDefaultDb); a receive chain whose imbalance changes across
+     *  the carrier's band reaches less (a gain slope of 1 % and a phase slope of 1
+     *  degree per 4 kHz left 43.6 dB however long it ran), and its figure belongs
+     *  here. Must be above 0 and finite. */
+    double iq_image_rejection_db = kIqImageRejectionDefaultDb;
 };
+
 
 /** Everything derived for one carrier, or the reason it was refused. */
 struct CarrierPlan {
@@ -153,6 +184,17 @@ struct CarrierPlan {
      *  with max_mode_supported when it is below highest_mode; empty otherwise. */
     double achieved_rejection_db = 0.0;
     std::string limit_description;
+    /** What this carrier's transmit filter must remove of its interpolation image
+     *  (dB, positive, power average over the image band): the most any receiver
+     *  beside it needs of it (that receiver's required rejection at its highest
+     *  mode and this carrier's relative level, plus channelizer::kTxImageHeadroomDb),
+     *  for the receivers whose band the image reaches. 0 = none asked (the
+     *  planner's own 30 dB). Set by validateCarriersCapped(); the engine passes it
+     *  as ChannelFilterRequest::tx_image_required_rejection_db when it plans this
+     *  carrier's filters, so the transmit filter the plan judged is the one built. */
+    double tx_image_floor_db = 0.0;
+    /** CarrierSpec::iq_image_rejection_db as planned (I/Q route; 0 for real IF). */
+    double iq_image_rejection_db = 0.0;
 };
 
 /** Required Es/N0 (dB) of link mode `mode` (table index), or NaN when the table
@@ -189,6 +231,9 @@ double requiredWideRejectionDb(double interferer_rel_db);
  *  time constants of the tracker (1 / (2 pi cutoff)) after a step; the figures are in
  *  routing_test, section iq_dc_residual. NaN when the distance is not above 0. */
 double iqDcResidualRelDb(double nearest_used_hz);
+
+/** The same residual for a tracker cutoff given directly (Hz); NaN when it is not above 0. */
+double iqDcResidualAtCutoffRelDb(double cutoff_hz);
 
 /** Derive the plan for one carrier at a given device rate. Never throws. */
 CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec);
@@ -237,11 +282,48 @@ double iqNearestUsedHz(const CarrierPlan& plan);
  *  plan. */
 double iqDcTrackerCutoffHz(const CarrierPlan& plan);
 
-/** OBSOLETE, to be removed once the engine stops calling it: the DC tracker
- *  replaced the blocker. The sentence routing.hpp's iqDcBlockerProblem() gives for this plan's
- *  nearest used subcarrier and the router's I/Q DC blocker cutoff; empty when
- *  the cutoff is safe, the blocker is off (cutoff 0 or less), or the plan is
- *  not an I/Q plan. The engine asks it once per I/Q carrier at start. */
-std::string iqDcBlockerProblem(const CarrierPlan& plan, double cutoff_hz);
+/** The cutoff (Hz) the router really runs on carrier `i`'s I/Q pair: the smallest of
+ *  iqDcTrackerCutoffHz() over the carriers on that pair (all carriers with an equal
+ *  non-negative `iq_pair` key; carrier i alone when none is given), through the same
+ *  iqPairDcCutoffHz() the router calls. 0 when no carrier on the pair asks for one. */
+double iqPairTrackerCutoffHz(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
+                             size_t i);
+
+/** The I/Q image rejection of carrier `i`'s pair, dB: the lowest stated by any carrier on
+ *  the pair (carriers with an equal non-negative `iq_pair` key; carrier i alone when none is
+ *  given). 0 when none states one or carrier i is not on the I/Q route. */
+double iqPairImageRejectionDb(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
+                              size_t i);
+
+/** The I/Q imbalance image against carrier `i`, as validateCarriers() counts it (this is the
+ *  one definition; the validator calls it): a subcarrier at f has an image at -f. The
+ *  sources are carrier i's own band when it contains 0 Hz (power 1 against itself), and each
+ *  other carrier on the same I/Q pair whose band, mirrored about 0 Hz, falls inside carrier
+ *  i's band widened by its acquisition range on both sides (power
+ *  10^((level_db[j] - level_db[i]) / 10), 1 when levels are not stated). Returns the sum, as
+ *  linear power relative to carrier i, BEFORE the pair's image rejection: the power that
+ *  lands in the band is the return value times 10^(-iqPairImageRejectionDb() / 10), and the
+ *  rejection the pair needs for a mode with required rejection R dB is
+ *  R + 10 log10(return value). 0 when carrier i is not on the I/Q route or nothing lands on
+ *  it. `sources`, when not null, receives the names the validator's messages use ("its own
+ *  band across 0 Hz", "the mirror of carrier 2", joined by " and "; empty for none). Carriers
+ *  not known to be on carrier i's pair (negative or missing `iq_pair` key) are not counted. */
+double iqImageSourcePowerRel(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
+                             const std::vector<double>& level_db, size_t i, std::string* sources);
+
+/** What the plan judges carrier `i`'s DC leak at, dB relative to the carrier (NaN when its
+ *  pair runs no tracker): iqDcResidualAtCutoffRelDb(iqPairTrackerCutoffHz()) plus how far
+ *  above carrier i the strongest carrier on its pair is when `level_db` states levels. The
+ *  DC offset is taken as the power of the strongest carrier on the pair; with no levels
+ *  stated, as the carrier's own. A weak carrier beside a strong one sees more of the same
+ *  offset, and the plan says so. The engine plans the receive filter's DC keep-out with this
+ *  figure. */
+double iqDcLeakRelDb(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
+                     const std::vector<double>& level_db, size_t i);
+
+/** Duration of one OFDM symbol of a planned carrier (FFT plus prefix), seconds: what a
+ *  receiver beside it states as ChannelFilterRequest::foreign_symbol_s so its filter is
+ *  planned the way the plan judged it. */
+double carrierSymbolSeconds(const CarrierPlan& c);
 
 } // namespace gw

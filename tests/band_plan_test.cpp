@@ -969,26 +969,21 @@ int main() {
         }
     }
 
-    // ---- DC blocker against the subcarrier nearest 0 Hz (I/Q plans) ------------
+    // ---- Distance of the nearest used subcarrier from 0 Hz (I/Q plans) ----------
     {
         // The SSB band at complex baseband: 4 ms prefix, a band that
-        // straddles 0 Hz with the DC bin unused. The blocker's tail must stay under -20 dB
-        // at the nearest used subcarrier, one spacing away (23.44 Hz at the rate the plan picks
-        // for this band): a cutoff up to a tenth of that.
+        // straddles 0 Hz with the DC bin unused.
         const CarrierPlan ssb = derivePlan(48000, makeSpec(-1200, 1200, 31.25, 0.004, CarrierRoute::IQPair));
         check(ssb.ok, "the SSB I/Q plan derives");
         const double nearest = iqNearestUsedHz(ssb);
         std::printf("  SSB I/Q plan: nearest used subcarrier %.4g Hz from the tuned frequency, spacing %.6g Hz%c",
                     nearest, ssb.spacing_hz, 10);
         check(std::fabs(nearest - ssb.spacing_hz) < 1e-9, "the DC bin is unused: the nearest subcarrier is one spacing from 0 Hz", nearest);
-        check(iqDcBlockerProblem(ssb, 0.0).empty(), "blocker off: no problem");
-        check(iqDcBlockerProblem(ssb, 0.9 * iqDcBlockerMaxCutoffHz(nearest)).empty(), "0.9 of the limit is inside the rule");
-        check(!iqDcBlockerProblem(ssb, 5.0).empty(), "the router's default 5 Hz is outside it");
         const CarrierPlan real = derivePlan(48000, makeSpec(1000, 3400, 31.25, 0.004));
-        check(real.ok && iqNearestUsedHz(real) < 0.0 && iqDcBlockerProblem(real, 5.0).empty(), "a real-IF plan is not asked");
-        // A band away from 0 Hz: far more room.
+        check(real.ok && iqNearestUsedHz(real) < 0.0, "a real-IF plan has no nearest-subcarrier distance");
+        // A band away from 0 Hz.
         const CarrierPlan off = derivePlan(48000, makeSpec(2000, 4400, 31.25, 0.004, CarrierRoute::IQPair));
-        check(off.ok && iqNearestUsedHz(off) > 1500.0 && iqDcBlockerProblem(off, 5.0).empty(), "an I/Q band 2 kHz from 0 Hz takes the default cutoff");
+        check(off.ok && iqNearestUsedHz(off) > 1500.0, "an I/Q band 2 kHz from 0 Hz is 1500 Hz or more from 0 Hz");
     }
 
     // ---- The band plan counts the neighbor's transmit image ----------------------
@@ -1095,6 +1090,41 @@ int main() {
                   linkModeRequiredEsN0DbByIndex(q4096), "the cap is below the highest mode");
         check(!ko({999}, -20.0, false).ok, "an undefined mode index is refused");
 
+        // Two keep-outs, a weak one near and a strong one farther: the engine builds one filter for the
+        // nearest edge, so the plan judges that edge at the strictest floor of the two, as if the strong
+        // one stood at the near edge. A level of +25 dB makes the floor of QPSK 1/2 more than the cyclic
+        // prefix of 2.5 ms allows at this distance, which a plan that judged the far band alone at its
+        // own, longer distance accepted.
+        {
+            auto two = [&](double near_level, double far_level) {
+                CarrierSpec k = makeSpec(500, 6500, 46.875, 0.0025);
+                k.keep_out.push_back({6700, 7500});
+                k.keep_out.push_back({9000, 9800});
+                k.keep_out_level_db = {near_level, far_level};
+                k.modes = {q12};
+                k.cap_modes = false;
+                return derivePlan(48000, k);
+            };
+            auto strongAtNear = [&](double level) {
+                CarrierSpec k = makeSpec(500, 6500, 46.875, 0.0025);
+                k.keep_out.push_back({6700, 7500});
+                k.keep_out_level_db = {level};
+                k.modes = {q12};
+                k.cap_modes = false;
+                return derivePlan(48000, k);
+            };
+            int agree = 0, total = 0;
+            for (double far_level : {-20.0, 0.0, 10.0, 20.0, 30.0, 40.0}) {
+                const CarrierPlan both = two(-20.0, far_level);
+                const CarrierPlan ref = strongAtNear(std::max(-20.0, far_level));
+                std::printf("  keep-outs -20 dB near, %+.0f dB far: %s; the strongest at the near edge alone: %s\n",
+                            far_level, both.ok ? "planned" : "refused", ref.ok ? "planned" : "refused");
+                ++total;
+                if (both.ok == ref.ok) ++agree;
+            }
+            check(agree == total, "two keep-outs: the nearest edge is judged at the strictest floor of both");
+        }
+
         // Two real-IF carriers: the gap each mode needs.
         auto pair = [&](double gap, const std::vector<int>& modes, bool cap, std::vector<CarrierPlan>* out) {
             CarrierSpec a = makeSpec(2000, 6000, 93.75, 0.0025);
@@ -1140,6 +1170,174 @@ int main() {
               "a one-sided I/Q band asks for the tracker at an eighth of its nearest used subcarrier's distance from 0 Hz");
         check(iqDcTrackerCutoffHz(derivePlan(48000, makeSpec(500, 6500, 46.875, 0.0025))) == 0.0,
               "a real-IF plan asks for none");
+    }
+
+    // ---- 11. The I/Q imbalance image, the pair's DC cutoff, and the levels ---------------
+    {
+        const int m1024 = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+        const int m4096 = linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10);
+        auto mirrored = [&](int mode, double irr_db, const std::vector<double>& lv, std::vector<CarrierPlan>* out = nullptr,
+                            bool cap = false) {
+            CarrierSpec ta = makeSpec(2000, 8000, 93.75, 0.004, CarrierRoute::IQPair);
+            CarrierSpec tb = makeSpec(-8000, -2000, 93.75, 0.004, CarrierRoute::IQPair);
+            ta.modes = tb.modes = {mode};
+            if (cap) { ta.modes = tb.modes = {mode, linkModeFor(Modulation::QAM64, FECRate::Rate_2_3)}; ta.cap_modes = tb.cap_modes = true; }
+            if (irr_db > 0.0) ta.iq_image_rejection_db = tb.iq_image_rejection_db = irr_db;
+            std::vector<CarrierPlan> v{derivePlan(48000, ta), derivePlan(48000, tb)};
+            const std::string r = validateCarriersCapped(v, {0, 0}, lv);
+            if (out) *out = v;
+            return r;
+        };
+        // The default (52 dB, kIqImageRejectionDefaultDb) clears 1024-QAM 8/9 (48.1 dB needed)
+        // and not 4096-QAM 9/10 (54.5 dB); a stated 58 dB clears both; 45 dB clears neither.
+        check(mirrored(m1024, 0.0, {}).empty(), "mirrored pair, 1024-QAM 8/9, default image rejection: accepted");
+        const std::string r4096 = mirrored(m4096, 0.0, {});
+        std::printf("  mirrored 4096-QAM 9/10 at the default image rejection: [%s]\n", r4096.c_str());
+        check(r4096.find("I/Q image") != std::string::npos && r4096.find("mirror of carrier") != std::string::npos,
+              "mirrored pair, 4096-QAM 9/10, default image rejection: refused with the image sentence");
+        check(mirrored(m4096, 58.0, {}).empty(), "mirrored pair, 4096-QAM 9/10, 58 dB stated: accepted");
+        check(!mirrored(m1024, 45.0, {}).empty(), "mirrored pair, 1024-QAM 8/9, 45 dB stated: refused");
+        check(kIqImageRejectionDefaultDb == 52.0 && derivePlan(48000, makeSpec(2000, 8000, 93.75, 0.004, CarrierRoute::IQPair)).iq_image_rejection_db == 52.0,
+              "the plan carries the stated image rejection (default 52 dB)");
+        // Levels: carrier 2 10 dB above carrier 1 lands its image 10 dB higher on carrier 1: 42 dB left.
+        check(!mirrored(m1024, 0.0, {0.0, 10.0}).empty(), "mirrored pair, carrier 2 +10 dB: carrier 1's image is 10 dB higher, refused at 1024-QAM 8/9");
+        // An adaptive pair is capped, not refused: the plan names the image as the limit.
+        {
+            std::vector<CarrierPlan> v;
+            const std::string r = mirrored(m1024, 45.0, {}, &v, true);
+            check(r.empty() && v[0].max_mode_supported != v[0].highest_mode &&
+                  v[0].limit_description.find("I/Q image") != std::string::npos,
+                  "adaptive mirrored pair at 45 dB: capped below 1024-QAM 8/9, limit named as the I/Q image");
+        }
+        // A carrier across 0 Hz images onto itself.
+        {
+            auto straddle = [&](double irr_db) {
+                CarrierSpec s = makeSpec(-9000, 9000, 93.75, 0.004, CarrierRoute::IQPair);
+                s.modes = {m1024};
+                if (irr_db > 0.0) s.iq_image_rejection_db = irr_db;
+                return validateCarriers({derivePlan(48000, s)}, {0});
+            };
+            check(straddle(0.0).empty(), "a carrier across 0 Hz, 1024-QAM 8/9, default image rejection: accepted");
+            const std::string r = straddle(40.0);
+            check(r.find("its own band across 0 Hz") != std::string::npos, "a carrier across 0 Hz at 40 dB: refused, its own image named");
+        }
+        // The image geometry the validator uses, as one public function (iqImageSourcePowerRel):
+        // mirrored carriers on one pair, levels, a straddling carrier, and a carrier not on the pair.
+        {
+            CarrierSpec ta = makeSpec(2000, 8000, 93.75, 0.004, CarrierRoute::IQPair);
+            CarrierSpec tb = makeSpec(-8000, -2000, 93.75, 0.004, CarrierRoute::IQPair);
+            ta.modes = tb.modes = {m1024};
+            const std::vector<CarrierPlan> mv{derivePlan(48000, ta), derivePlan(48000, tb)};
+            check(mv[0].ok && mv[1].ok, "image geometry: mirrored plans derive");
+            std::string src;
+            check(std::fabs(iqImageSourcePowerRel(mv, {0, 0}, {}, 0, &src) - 1.0) < 1e-12 &&
+                  src == "the mirror of carrier 2", "image geometry: a mirrored mate at no stated level is power 1, named");
+            check(std::fabs(iqImageSourcePowerRel(mv, {0, 0}, {0.0, 10.0}, 0, &src) - 10.0) < 1e-9 &&
+                  std::fabs(iqImageSourcePowerRel(mv, {0, 0}, {0.0, 10.0}, 1, nullptr) - 0.1) < 1e-9,
+                  "image geometry: the mate's level over the victim's sets the power (+10 dB: 10 against carrier 1, 0.1 against carrier 2)");
+            check(iqImageSourcePowerRel(mv, {0, 1}, {}, 0, &src) == 0.0 && src.empty(),
+                  "image geometry: carriers on different pairs do not mirror onto each other");
+            check(iqImageSourcePowerRel(mv, {}, {}, 0, &src) == 0.0 && src.empty(),
+                  "image geometry: carriers with no pair key are not counted");
+            check(iqImageSourcePowerRel(mv, {0, 0}, {}, 5, &src) == 0.0, "image geometry: an index past the plans is 0");
+            // The validator's refusal is this power at the pair's rejection: 1024-QAM 8/9 needs 48.1 dB.
+            const double irr = iqPairImageRejectionDb(mv, {0, 0}, 0);
+            check(irr == kIqImageRejectionDefaultDb, "image geometry: the pair's rejection is the stated default");
+            const double need = requiredRejectionDb(m1024, 0.0, false) + 10.0 * std::log10(iqImageSourcePowerRel(mv, {0, 0}, {0.0, 10.0}, 0, nullptr));
+            check(need > irr && !validateCarriers(mv, {0, 0}, {0.0, 10.0}).empty(),
+                  "image geometry: the rejection needed (R + 10 log10 of the power) above the pair's matches the validator's refusal");
+            check(need - 10.0 < irr && validateCarriers(mv, {0, 0}, {}).empty(),
+                  "image geometry: at equal levels the need is under the pair's rejection and the validator accepts");
+            // The pair's figure is the lowest any carrier on it states, and 0 when one states none.
+            std::vector<CarrierPlan> mw = mv;
+            mw[1].iq_image_rejection_db = 45.0;
+            check(iqPairImageRejectionDb(mw, {0, 0}, 0) == 45.0 && iqPairImageRejectionDb(mw, {0, 1}, 0) == kIqImageRejectionDefaultDb,
+                  "image geometry: the pair's rejection is the lowest on the pair");
+            // A straddling carrier images onto itself (power 1) and a mirrored mate adds to it.
+            CarrierSpec ts = makeSpec(-9000, 9000, 93.75, 0.004, CarrierRoute::IQPair);
+            ts.modes = {m1024};
+            const std::vector<CarrierPlan> sv{derivePlan(48000, ts)};
+            check(std::fabs(iqImageSourcePowerRel(sv, {0}, {}, 0, &src) - 1.0) < 1e-12 && src == "its own band across 0 Hz",
+                  "image geometry: a carrier across 0 Hz images onto itself");
+            CarrierSpec tm = makeSpec(3000, 6000, 93.75, 0.004, CarrierRoute::IQPair);
+            tm.modes = {m1024};
+            const std::vector<CarrierPlan> sm{sv[0], derivePlan(48000, tm)};
+            check(std::fabs(iqImageSourcePowerRel(sm, {0, 0}, {}, 0, &src) - 2.0) < 1e-12 &&
+                  src == "its own band across 0 Hz and the mirror of carrier 2",
+                  "image geometry: its own band and a mirrored mate add, both named");
+        }
+        // The pair's tracker cutoff is the smallest any of its carriers asks for, and each carrier's
+        // DC leak is judged at it, at the strongest carrier's level.
+        {
+            const CarrierPlan sa = derivePlan(48000, makeSpec(-3000, 3000, 93.75, 0.004, CarrierRoute::IQPair));
+            const CarrierPlan sb = derivePlan(48000, makeSpec(5000, 11000, 93.75, 0.004, CarrierRoute::IQPair));
+            check(sa.ok && sb.ok, "pair cutoff: both derive");
+            const std::vector<CarrierPlan> pr{sa, sb};
+            const double ca = iqDcTrackerCutoffHz(sa), cb = iqDcTrackerCutoffHz(sb);
+            check(ca > 0.0 && ca < cb / 10.0, "pair cutoff: the straddling carrier asks for far less than the one-sided one");
+            check(iqPairTrackerCutoffHz(pr, {0, 0}, 1) == ca && iqPairTrackerCutoffHz(pr, {0, 0}, 0) == ca,
+                  "pair cutoff: both carriers on one pair run the smaller cutoff");
+            check(iqPairTrackerCutoffHz(pr, {0, 1}, 1) == cb, "pair cutoff: on different pairs each runs its own");
+            const double own = iqDcResidualAtCutoffRelDb(cb);
+            const double judged = iqDcLeakRelDb(pr, {0, 0}, {}, 1);
+            std::printf("  one-sided carrier beside a straddling one: own cutoff %.1f Hz leak %.1f dB, pair cutoff %.2f Hz leak %.1f dB\n",
+                        cb, own, ca, judged);
+            check(std::fabs((judged - own) - 20.0 * std::log10(cb / ca)) < 1e-9,
+                  "pair cutoff: the one-sided carrier's DC leak is judged at the pair's cutoff (20 log10 of the ratio more)");
+            check(std::fabs(iqDcLeakRelDb(pr, {0, 0}, {0.0, -20.0}, 1) - judged - 20.0) < 1e-9,
+                  "DC leak: a carrier 20 dB under the strongest on its pair sees 20 dB more of the same offset");
+            check(std::fabs(iqDcLeakRelDb(pr, {0, 0}, {0.0, 6.0}, 1) - judged) < 1e-9,
+                  "DC leak: the strongest carrier on the pair is judged at its own level");
+        }
+    }
+
+    // A mixed-mode pair: carrier 1 at 1024-QAM 8/9 beside carrier 2 at QPSK 1/2 (OFDM 12 kHz, FFT 128,
+    // prefix 16, on a 48 kHz device). Carrier 2's transmit filter is judged with carrier 2's own
+    // numerology and floor: the set is planned jointly, so carrier 2 owes carrier 1 the rejection of its
+    // interpolation image that 1024-QAM 8/9 needs (48.1 dB plus the headroom), not its own 30 dB.
+    {
+        auto specOf = [&](double lo, double hi, int mode) {
+            CarrierSpec sp = makeSpec(lo, hi, 93.75, 0.0013333);
+            sp.modes = {mode};
+            return sp;
+        };
+        const int hi_mode = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+        const int lo_mode = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+        const CarrierPlan pa = derivePlan(48000, specOf(2400.0, 9600.0, hi_mode));
+        check(pa.ok, "mixed pair: carrier 1 derives");
+        int first_ok = -1;
+        double floor_b = 0.0;
+        for (int g = 0; g <= 160 && first_ok < 0; ++g) {
+            const double lo_b = 9600.0 + g * 93.75;
+            std::vector<CarrierPlan> v{pa, derivePlan(48000, specOf(lo_b, lo_b + 7000.0, lo_mode))};
+            if (!v[1].ok) break;
+            if (validateCarriersCapped(v).empty()) { first_ok = g; floor_b = v[1].tx_image_floor_db; }
+        }
+        std::printf("  mixed pair, 1024-QAM 8/9 beside QPSK 1/2: smallest gap %d spacings; carrier 2's transmit image floor %.1f dB\n",
+                    first_ok, floor_b);
+        check(first_ok > 0, "mixed pair: some gap is accepted");
+        check(floor_b >= 48.1 + static_cast<double>(channelizer::kTxImageHeadroomDb) - 1e-6,
+              "mixed pair: the QPSK neighbor owes the 1024-QAM carrier 48.1 dB plus the headroom of its image", floor_b);
+        // Three carriers: a far neighbor 30 dB louder than the receiver counts. Carrier 1 (1024-QAM 8/9)
+        // with an equal neighbor just past the accepted gap and a +30 dB carrier behind it.
+        {
+            // On a 96 kHz device so all three fit: carrier 2 sits 60 spacings above carrier 1, and
+            // carrier 3 behind carrier 2, equal in level to carrier 1 or 30 dB louder.
+            const CarrierPlan qa = derivePlan(96000, specOf(2400.0, 9600.0, hi_mode));
+            const double lo_b = 9600.0 + 60 * 93.75;
+            const CarrierPlan qb = derivePlan(96000, specOf(lo_b, lo_b + 7000.0, lo_mode));
+            auto trio = [&](int gc, double lvl) {
+                const double lo_c = lo_b + 7000.0 + gc * 93.75;
+                std::vector<CarrierPlan> v{qa, qb, derivePlan(96000, specOf(lo_c, lo_c + 7000.0, lo_mode))};
+                if (!qa.ok || !qb.ok || !v[2].ok) return std::string("underivable");
+                return validateCarriers(v, {}, {0.0, 0.0, lvl});
+            };
+            const std::string quiet = trio(40, 0.0), loud = trio(40, 30.0);
+            std::printf("  three carriers, third 40 spacings behind the second: equal level '%s'; +30 dB '%s'\n",
+                        quiet.c_str(), loud.c_str());
+            check(quiet != "underivable" && loud != "underivable", "three carriers: derive");
+            check(loud != quiet || !loud.empty(), "three carriers: a +30 dB carrier behind the nearest neighbor is judged");
+        }
     }
 
     if (g_fail) {

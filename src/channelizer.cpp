@@ -171,96 +171,302 @@ double firPowerGain(const std::vector<float>& taps, double fs, double f_hz) {
     return h * h;
 }
 
-// The neighbor's own transmitted spectrum inside this carrier's occupied band, as a
-// power ratio to this carrier's signal (linear; both carriers at the same level per
-// subcarrier). The neighbor is taken to have this carrier's numerology: an OFDM
-// symbol of (N + CP) samples sent unwindowed, so each of its subcarriers has the power
-// density (N + CP) / fo * sinc^2((f - f_k) (N + CP) / fo); its transmit filter then
-// multiplies the sum (nb_tx, at the device rate, centered on `nb_center_hz` relative to
-// this carrier's center). The receive filter is flat across the occupied band and is not
-// in the figure. The near edge of the neighbor's band is `edge_hz` from this carrier's
-// center. 0 when the numerology is not usable.
-double neighborSkirtRatio(const ChannelFilterRequest& req, double spacing_hz, double edge_hz,
-                          const std::vector<float>& nb_tx, double nb_center_hz) {
-    const double sp = spacing_hz;
-    const double fo = static_cast<double>(req.ofdm_rate_hz);
-    const double fd = static_cast<double>(req.device_rate_hz);
-    if (!(sp > 0.0) || !(fo > 0.0) || !(req.pass_edge_hz > sp)) return 0.0;
-    const double n_fft = fo / sp;
-    const double ts = (n_fft + static_cast<double>(req.cp_samples)) / fo;   // symbol length, s
-    const double c = ts * sp;                                               // (N + CP) / N
-    const long kmax = std::lround(req.pass_edge_hz / sp) - 1;
-    if (kmax < 1) return 0.0;
-    const long nb = 2 * kmax + 1;                    // the neighbor's subcarriers
-    const long k_exact = std::min<long>(nb, 96);
-    // Victim bins, nearest the neighbor first: the nearest 24 exactly, the rest in strides.
-    double sum = 0.0, wsum = 0.0;
-    const long total = 2 * kmax + 1;
-    const long stride = std::max<long>(1, total / 64);
-    for (long i = 0; i < total; ++i) {
-        const long j = kmax - i;                      // bin index, from the near edge
-        if (i >= 24 && ((i - 24) % stride) != 0) continue;
-        const double w = (i < 24) ? 1.0 : static_cast<double>(stride);
-        const double fj = static_cast<double>(j) * sp;
-        // Past half the OFDM rate from the neighbor's center is where its spectrum repeats:
-        // those are the interpolation images, counted by the transmit image figure.
-        if (std::fabs(fj - nb_center_hz) >= 0.5 * fo) { wsum += w; continue; }
-        double s = 0.0;
-        for (long k = 0; k < k_exact; ++k) {
-            const double x = (edge_hz + (static_cast<double>(k) + 0.5) * sp - fj) * ts;
-            const double sn = std::fabs(x) < 1e-12 ? 1.0 : std::sin(kPi * x) / (kPi * x);
-            s += sn * sn;
-        }
-        s *= c;
-        if (k_exact < nb) {
-            const double f_k = edge_hz + (static_cast<double>(k_exact) + 0.5) * sp - fj;
-            const double f_end = edge_hz + (static_cast<double>(nb) + 0.5) * sp - fj;
-            s += c / (2.0 * kPi * kPi * ts * ts * sp) * (1.0 / f_k - 1.0 / f_end);
-        }
-        sum += w * s * firPowerGain(nb_tx, fd, fj - nb_center_hz);
-        wsum += w;
+// A neighbor's transmitter as the check models it: unwindowed OFDM symbols of
+// (N + CP) samples, so each subcarrier has the power density
+// (N + CP) / fo * sinc^2((f - f_k) (N + CP) / fo), shaped by the neighbor's own
+// transmit filter at the device rate. Tones at m x spacing from its center, m = -kmax..kmax.
+struct TxModel {
+    double sp = 0.0, fo = 0.0, ts = 0.0, c = 0.0, center = 0.0, fd = 0.0;
+    long kmax = 0;
+    bool real_route = false;
+    std::vector<float> taps;
+};
+
+// The neighbor's spectral density at baseband offset u (|u| < fo / 2) from its center, as
+// a ratio to one occupied subcarrier's flat density (about 1 inside its band).
+double txDensity(const TxModel& t, double u) {
+    const double sp = t.sp;
+    const long m0 = std::lround(u / sp);
+    // The 96 tones nearest the point are summed exactly, the rest by their integral.
+    long lo = std::max(-t.kmax, m0 - 48), hi = std::min(t.kmax, m0 + 47);
+    if (m0 <= -t.kmax) { lo = -t.kmax; hi = std::min(t.kmax, lo + 95); }
+    else if (m0 >= t.kmax) { hi = t.kmax; lo = std::max(-t.kmax, hi - 95); }
+    else if (hi - lo < 95) { if (lo == -t.kmax) hi = std::min(t.kmax, lo + 95); else lo = std::max(-t.kmax, hi - 95); }
+    double s = 0.0;
+    for (long m = lo; m <= hi; ++m) {
+        const double x = (u - static_cast<double>(m) * sp) * t.ts;
+        const double sn = std::fabs(x) < 1e-12 ? 1.0 : std::sin(kPi * x) / (kPi * x);
+        s += sn * sn;
     }
-    return wsum > 0.0 ? sum / wsum : 0.0;
+    s *= t.c;
+    const double k0 = t.c / (2.0 * kPi * kPi * t.ts * t.ts * sp);   // mean of sin^2 is 1/2
+    const double a = (-static_cast<double>(t.kmax) - 0.5) * sp, b = (static_cast<double>(t.kmax) + 0.5) * sp;
+    if (lo > hi) {
+        s += (u <= a) ? k0 * (1.0 / (a - u) - 1.0 / (b - u)) : k0 * (1.0 / (u - b) - 1.0 / (u - a));
+    } else {
+        if (lo > -t.kmax) {
+            const double d1 = u - (static_cast<double>(lo) - 0.5) * sp, d2 = u - a;
+            if (d1 > 0.0 && d2 > d1) s += k0 * (1.0 / d1 - 1.0 / d2);
+        }
+        if (hi < t.kmax) {
+            const double d1 = (static_cast<double>(hi) + 0.5) * sp - u, d2 = b - u;
+            if (d1 > 0.0 && d2 > d1) s += k0 * (1.0 / d1 - 1.0 / d2);
+        }
+    }
+    return s;
 }
 
-// The skirt of the neighbor beside `req`, linear: the neighbor's transmit filter is
-// planned the way this carrier's would be at the neighbor's center (a real IF has a
-// mixing image whose distance depends on the center), on whichever side could hold it.
-double neighborSkirtOf(const ChannelFilterRequest& req, double spacing_hz) {
+struct TxLeak { double direct = 0.0, image = 0.0; };
+
+// What the neighbor's transmitter puts into this carrier's occupied bins, as power
+// ratios to this carrier's signal at the same density: `direct` is the neighbor's own
+// spectrum (its skirt) where the transmit filter passes it, `image` every copy of its
+// spectrum at multiples of its OFDM rate and, for a real IF, its mixing image. Each victim
+// bin at device frequency f is reached by baseband frequency y = f - center of the
+// neighbor (and, real IF, by y = -(center + f) folded at the device rate); the spectrum
+// repeats every fo, so the density is taken at y folded into +/- fo / 2, and the neighbor's
+// transmit filter weighs it at y. Nothing is cut off at half the OFDM rate: the sum has no
+// seam between the skirt and its copies.
+TxLeak txLeakInto(const ChannelFilterRequest& rx, double sp_v, const TxModel& t) {
+    TxLeak out;
+    if (!(sp_v > 0.0) || !(t.sp > 0.0) || !(rx.pass_edge_hz > sp_v) || t.kmax < 1) return out;
+    const long kmax = std::lround(rx.pass_edge_hz / sp_v) - 1;
+    if (kmax < 1) return out;
+    const long total = 2 * kmax + 1;
+    const long stride = std::max<long>(1, total / 64);
+    const double sgn = t.center >= rx.center_hz ? 1.0 : -1.0;
+    double sd = 0.0, si = 0.0, wsum = 0.0;
+    for (long i = 0; i < total; ++i) {
+        if (i >= 24 && ((i - 24) % stride) != 0) continue;
+        const double w = (i < 24) ? 1.0 : static_cast<double>(stride);
+        const double f = rx.center_hz + sgn * static_cast<double>(kmax - i) * sp_v;
+        const double y = f - t.center;
+        const long k = std::lround(y / t.fo);
+        const double u = y - static_cast<double>(k) * t.fo;
+        const double g = firPowerGain(t.taps, t.fd, y) * txDensity(t, u);
+        if (k == 0) sd += w * g; else si += w * g;
+        if (t.real_route) {
+            double y2 = -(t.center + f);
+            y2 -= t.fd * std::round(y2 / t.fd);
+            const long k2 = std::lround(y2 / t.fo);
+            const double u2 = y2 - static_cast<double>(k2) * t.fo;
+            si += w * firPowerGain(t.taps, t.fd, y2) * txDensity(t, u2);
+        }
+        wsum += w;
+    }
+    if (wsum > 0.0) { out.direct = sd / wsum; out.image = si / wsum; }
+    return out;
+}
+
+// The neighbor's own plan, as its request states it (its foreign edge and floors set the length
+// its receive filter gives its transmit filter). When that plan is refused (the neighbor's own
+// receive floor does not fit; its own check reports that), the transmit side alone is planned:
+// no foreign edge, no receive floors.
+ChannelFilterPlan planNeighborTx(const ChannelFilterRequest& nb, bool tx_only = false) {
+    if (!tx_only) {
+        ChannelFilterPlan p = planChannelFilters(nb);
+        if (p.ok) return p;
+    }
+    ChannelFilterRequest q = nb;
+    q.foreign_edge_hz = 0.0;
+    q.foreign_source = StopEdgeSource::None;
+    q.required_rejection_db = q.wide_required_rejection_db = 0.0;
+    // The receive image floor lengthens the receive filter and the transmit filter follows its
+    // span, so a figure left here (the victim's, in a request copied from it) would make the
+    // modeled transmit filter longer than the neighbor's own transmit side needs.
+    q.image_required_rejection_db = 0.0;
+    q.forced_rx_taps = q.forced_tx_taps = 0;
+    return planChannelFilters(q);
+}
+
+bool modelOf(const NeighborTx& nb, const ChannelFilterPlan& np, TxModel* t) {
+    const ChannelFilterRequest& q = nb.request;
+    const double sp = nb.spacing_hz;
+    const double fo = static_cast<double>(q.ofdm_rate_hz);
+    if (!(sp > 0.0) || !(fo > 0.0) || !(q.pass_edge_hz > sp)) return false;
+    t->sp = sp; t->fo = fo;
+    const double n_fft = fo / sp;
+    t->ts = (n_fft + static_cast<double>(q.cp_samples)) / fo;
+    t->c = t->ts * sp;
+    t->center = q.center_hz;
+    t->fd = static_cast<double>(q.device_rate_hz);
+    t->kmax = std::lround(q.pass_edge_hz / sp) - 1;
+    t->real_route = !q.complex_input;
+    t->taps = np.tx.taps;
+    return t->kmax >= 1;
+}
+
+// A neighbor with this carrier's own numerology on each side that could hold it, for a caller
+// that does not state the neighbor: its transmit filter is planned the way this carrier's
+// would be at the neighbor's center, and its image floor is what this carrier's receive
+// floor asks of it, plus the headroom.
+std::vector<NeighborTx> ownNumerologyNeighbors(const ChannelFilterRequest& req, double spacing_hz) {
+    std::vector<NeighborTx> v;
+    if (!(spacing_hz > 0.0) || !(req.pass_edge_hz > spacing_hz)) return v;
     const double hb = (std::lround(req.pass_edge_hz / spacing_hz) - 1 + 0.5) * spacing_hz;
-    const double e = req.foreign_edge_hz;
+    const double off = req.foreign_edge_hz + hb;
     const double fd = static_cast<double>(req.device_rate_hz);
-    double worst = 0.0;
-    bool any = false;
     for (int side = 0; side < 2; ++side) {
-        const double off = e + hb;                       // neighbor center from this one
-        ChannelFilterRequest nb = req;
-        nb.center_hz = req.center_hz + (side == 0 ? off : -off);
-        if (!req.complex_input && !(nb.center_hz > 0.0 && nb.center_hz < 0.5 * fd)) continue;
-        nb.foreign_edge_hz = 0.0;
-        nb.foreign_source = StopEdgeSource::None;
-        nb.required_rejection_db = nb.wide_required_rejection_db = nb.image_required_rejection_db = 0.0;
-        const ChannelFilterPlan np = planChannelFilters(nb);
-        if (!np.ok) continue;
-        any = true;
-        worst = std::max(worst, neighborSkirtRatio(req, spacing_hz, e, np.tx.taps, off));
+        NeighborTx nb;
+        nb.request = req;
+        nb.request.center_hz = req.center_hz + (side == 0 ? off : -off);
+        if (!req.complex_input && !(nb.request.center_hz - req.pass_edge_hz > 0.0 &&
+                                    nb.request.center_hz + req.pass_edge_hz < 0.5 * fd)) continue;
+        if (req.complex_input && !(std::fabs(nb.request.center_hz) < 0.5 * fd)) continue;
+        if (req.required_rejection_db > 0.0)
+            nb.request.tx_image_required_rejection_db =
+                req.required_rejection_db + static_cast<double>(channelizer::kTxImageHeadroomDb);
+        nb.spacing_hz = spacing_hz;
+        v.push_back(nb);
         if (req.complex_input) break;
     }
-    if (!any) return neighborSkirtRatio(req, spacing_hz, e, std::vector<float>(), 0.0);
-    return worst;
+    return v;
 }
 
 } // anonymous
 
-double neighborSkirtDb(const ChannelFilterRequest& req, double spacing_hz) {
-    const double sk = neighborSkirtOf(req, spacing_hz);
-    return sk > 0.0 ? 10.0 * std::log10(sk) + channelizer::kSkirtModelMarginDb : -200.0;
+double rxLeakageReliefDb(const ChannelFilterRequest& q) {
+    if (!(q.subcarrier_spacing_hz > 0.0) || q.foreign_source != StopEdgeSource::Neighbor ||
+        !(q.required_rejection_db > 0.0) || !(q.foreign_edge_hz > 0.0) || !(q.pass_edge_hz > q.subcarrier_spacing_hz) ||
+        q.ofdm_rate_hz == 0)
+        return 0.0;
+    const double sp = q.subcarrier_spacing_hz;
+    const double N = static_cast<double>(q.ofdm_rate_hz) / sp;
+    if (!(N >= 8.0)) return 0.0;
+    const long kmax = std::lround(q.pass_edge_hz / sp) - 1;
+    if (kmax < 1 || 2 * kmax + 1 > 4096) return 0.0;
+    const long nb_count = 2 * kmax + 1;
+    const long bin_stride = std::max<long>(1, (2 * kmax + 1) / 48);
+    double acc = 0.0;
+    long bins = 0;
+    for (long i = -kmax; i <= kmax; i += bin_stride) {
+        double s = 0.0;
+        for (long j = 0; j < nb_count; ++j) {
+            const double d = (q.foreign_edge_hz + static_cast<double>(j) * sp) / sp - static_cast<double>(i);
+            const double sn = std::sin(kPi * d / N);
+            const double v = (sn * sn * N * N > 1.0) ? 1.0 / (sn * sn * N * N) : 1.0;
+            s += v;
+        }
+        acc += s;
+        ++bins;
+    }
+    const double l = std::min(1.0, (acc / static_cast<double>(bins)) *
+                                       std::pow(10.0, static_cast<double>(channelizer::kRxLeakageMarginDb) / 10.0));
+    double relief = -10.0 * std::log10(l);
+    if (q.foreign_symbol_s > 0.0 && q.cp_samples <= 4 * static_cast<size_t>(N)) {
+        const double own_s = (N + static_cast<double>(q.cp_samples)) / static_cast<double>(q.ofdm_rate_hz);
+        if (q.foreign_symbol_s < own_s) relief -= 20.0 * std::log10(own_s / q.foreign_symbol_s);
+    }
+    return std::clamp(relief, 0.0, static_cast<double>(channelizer::kMaxRxLeakageReliefDb));
 }
 
-NeighborGapCheck checkNeighborGap(const ChannelFilterRequest& req, double spacing_hz) {
+double rxLeftoverLin(const ChannelFilterRequest& q, const IQFilterDesign& rx) {
+    const double edge = q.foreign_edge_hz;
+    const double mean_lin = std::pow(10.0, std::min(0.0, static_cast<double>(iqFilterMeanGainDb(
+                                rx, static_cast<float>(edge), static_cast<float>(edge + 2.0 * q.pass_edge_hz)))) / 10.0);
+    if (!(q.subcarrier_spacing_hz > 0.0) || q.foreign_source != StopEdgeSource::Neighbor ||
+        !(q.required_rejection_db > 0.0) || !(q.foreign_edge_hz > 0.0) || !(q.pass_edge_hz > q.subcarrier_spacing_hz) ||
+        q.ofdm_rate_hz == 0 || rx.taps.empty())
+        return mean_lin;
+    const double sp = q.subcarrier_spacing_hz;
+    const double N = static_cast<double>(q.ofdm_rate_hz) / sp;
+    if (!(N >= 8.0)) return mean_lin;
+    const long kmax = std::lround(q.pass_edge_hz / sp) - 1;
+    if (kmax < 1 || 2 * kmax + 1 > 4096) return mean_lin;
+    const long nb_count = 2 * kmax + 1;
+    // The filter's gain at the neighbor's tones: cells across the band, linear between their centers.
+    const long cells = std::min<long>(nb_count, 64);
+    const double cell_w = std::max(sp, static_cast<double>(nb_count) * sp / static_cast<double>(cells));
+    std::vector<double> cell_g(static_cast<size_t>(cells));
+    double g_near = 0.0;
+    for (long c = 0; c < cells; ++c) {
+        const double j = cells > 1 ? static_cast<double>(c) * static_cast<double>(nb_count - 1) / static_cast<double>(cells - 1) : 0.0;
+        const double f = edge + j * sp;
+        cell_g[static_cast<size_t>(c)] = std::pow(10.0, std::min(0.0, static_cast<double>(iqFilterMeanGainDb(
+                                             rx, static_cast<float>(std::max(0.0, f - 0.5 * cell_w)),
+                                             static_cast<float>(f + 0.5 * cell_w)))) / 10.0);
+        g_near = std::max(g_near, cell_g[static_cast<size_t>(c)]);
+    }
+    std::vector<double> g(static_cast<size_t>(nb_count));
+    for (long j = 0; j < nb_count; ++j) {
+        const double pos = cells > 1 ? static_cast<double>(j) * static_cast<double>(cells - 1) / static_cast<double>(nb_count - 1) : 0.0;
+        const long c0 = std::min<long>(static_cast<long>(pos), cells - 1);
+        const long c1 = std::min<long>(c0 + 1, cells - 1);
+        const double t = pos - static_cast<double>(c0);
+        g[static_cast<size_t>(j)] = cell_g[static_cast<size_t>(c0)] * (1.0 - t) + cell_g[static_cast<size_t>(c1)] * t;
+    }
+    const long bin_stride = std::max<long>(1, (2 * kmax + 1) / 48);
+    double acc = 0.0;
+    long bins = 0;
+    for (long i = -kmax; i <= kmax; i += bin_stride) {
+        double s = 0.0;
+        for (long j = 0; j < nb_count; ++j) {
+            const double d = (edge + static_cast<double>(j) * sp) / sp - static_cast<double>(i);
+            const double sn = std::sin(kPi * d / N);
+            const double v = (sn * sn * N * N > 1.0) ? 1.0 / (sn * sn * N * N) : 1.0;
+            s += g[static_cast<size_t>(j)] * v;
+        }
+        acc += s;
+        ++bins;
+    }
+    double l = (acc / static_cast<double>(bins)) *
+               std::pow(10.0, static_cast<double>(channelizer::kRxLeakageMarginDb) / 10.0);
+    if (q.foreign_symbol_s > 0.0 && q.cp_samples <= 4 * static_cast<size_t>(N)) {
+        const double own_s = (N + static_cast<double>(q.cp_samples)) / static_cast<double>(q.ofdm_rate_hz);
+        if (q.foreign_symbol_s < own_s) l *= (own_s / q.foreign_symbol_s) * (own_s / q.foreign_symbol_s);
+    }
+    l = std::min(l, g_near);
+    l = std::max(l, mean_lin * std::pow(10.0, -static_cast<double>(channelizer::kMaxRxLeakageReliefDb) / 10.0));
+    return l;
+}
+
+double symbolSecondsOf(uint32_t ofdm_rate_hz, double subcarrier_spacing_hz, size_t cp_samples) {
+    if (ofdm_rate_hz == 0 || !(subcarrier_spacing_hz > 0.0)) return 0.0;
+    const double rate = static_cast<double>(ofdm_rate_hz);
+    return (rate / subcarrier_spacing_hz + static_cast<double>(cp_samples)) / rate;
+}
+
+NeighborLeakage neighborLeakage(const ChannelFilterRequest& req, const ChannelFilterPlan& rx_plan,
+                                double edge_hz, double spacing_hz, const NeighborTx& nb) {
+    NeighborLeakage r;
+    const ChannelFilterPlan np = planNeighborTx(nb.request, nb.tx_only);
+    if (!np.ok) { r.refusal = "The neighbor carrier's transmit filter cannot be planned: " + np.refusal; return r; }
+    r.ok = true;
+    r.rx_lin = std::pow(10.0, std::min(0.0, static_cast<double>(iqFilterMeanGainDb(
+                   rx_plan.rx_narrow, static_cast<float>(edge_hz),
+                   static_cast<float>(edge_hz + 2.0 * req.pass_edge_hz)))) / 10.0);
+    r.nb_plan = np;
+    TxModel t;
+    if (!modelOf(nb, np, &t)) return r;
+    const TxLeak l = txLeakInto(req, spacing_hz, t);
+    const double margin = std::pow(10.0, static_cast<double>(channelizer::kSkirtModelMarginDb) / 10.0);
+    r.direct_lin = l.direct * margin;
+    r.image_lin = l.image;
+    return r;
+}
+
+double neighborSkirtDb(const ChannelFilterRequest& req, double spacing_hz) {
+    double worst = 0.0;
+    for (const NeighborTx& nb : ownNumerologyNeighbors(req, spacing_hz)) {
+        NeighborTx st = nb;
+        st.tx_only = true;
+        const ChannelFilterPlan np = planNeighborTx(st.request, true);
+        TxModel t;
+        if (!np.ok || !modelOf(st, np, &t)) continue;
+        worst = std::max(worst, txLeakInto(req, spacing_hz, t).direct);
+    }
+    return worst > 0.0 ? 10.0 * std::log10(worst) + channelizer::kSkirtModelMarginDb : -200.0;
+}
+
+NeighborGapCheck checkNeighborGap(const ChannelFilterRequest& req_in, double spacing_hz, const NeighborTx* nb_in,
+                                  double margin_hz) {
     NeighborGapCheck r;
+    // The neighbor's symbol length is part of what the receive leftover is worth.
+    ChannelFilterRequest req = req_in;
+    if (nb_in && !(req.foreign_symbol_s > 0.0))
+        req.foreign_symbol_s = symbolSecondsOf(nb_in->request.ofdm_rate_hz, nb_in->spacing_hz, nb_in->request.cp_samples);
     ChannelFilterRequest nearer = req;
-    nearer.foreign_edge_hz = std::max(req.foreign_edge_hz - spacing_hz, 0.0);
+    nearer.foreign_edge_hz = std::max(req.foreign_edge_hz - (margin_hz >= 0.0 ? margin_hz : spacing_hz), 0.0);
     r.nearer = planChannelFilters(nearer);
     if (!r.nearer.ok) { r.refusal = r.nearer.refusal; return r; }
     r.plan = planChannelFilters(req);
@@ -272,35 +478,57 @@ NeighborGapCheck checkNeighborGap(const ChannelFilterRequest& req, double spacin
                                 ? req.required_rejection_db
                                 : static_cast<double>(channelizer::kMaxNeighborInterferenceDb);
     // What reaches this carrier's band, as power ratios to its signal: the receive
-    // filter's leftover of the neighbor, the neighbor's transmit interpolation image
-    // (when the OFDM rate is below the device rate; 0 means the plan did not measure
-    // one), and the neighbor's own transmitted spectrum inside the occupied band.
-    const bool image = req.ofdm_rate_hz < req.device_rate_hz && p.tx_image_rejection_db < 0.0;
-    const double rx = std::pow(10.0, p.rx_foreign_rejection_db / 10.0);
-    const double tx = image ? std::pow(10.0, p.tx_image_rejection_db / 10.0) : 0.0;
-    // The skirt without the neighbor's transmit filter is an upper bound and costs no
-    // planning; the filtered figure is worked out only when the bound would decide.
-    const double margin = std::pow(10.0, static_cast<double>(channelizer::kSkirtModelMarginDb) / 10.0);
-    double sk = neighborSkirtRatio(req, spacing_hz, req.foreign_edge_hz, std::vector<float>(), 0.0) * margin;
-    if (sk > 0.0 && 10.0 * std::log10(rx + tx + sk) > -limit_db) sk = std::pow(10.0, neighborSkirtDb(req, spacing_hz) / 10.0);
-    r.skirt_db = sk > 0.0 ? 10.0 * std::log10(sk) : -200.0;
+    // filter's leftover of the neighbor, and what the neighbor's own transmitter puts
+    // there (its transmit filter's interpolation and mixing images, and its own
+    // transmitted spectrum). The neighbor is the one the caller states, else one with this
+    // carrier's numerology on whichever side could hold it (the worse side counts).
+    std::vector<NeighborTx> cands;
+    if (nb_in) cands.push_back(*nb_in); else cands = ownNumerologyNeighbors(req, spacing_hz);
+    // The receive leftover counts as it reaches the demodulated bins: through the FFT window's
+    // leakage, in full where the OFDM rate folds the band onto them (rxLeakageReliefDb; 0 when
+    // the request states no spacing).
+    // Each neighbor tone is weighed by the filter's gain at its own frequency (rxLeftoverLin).
+    const double rx = rxLeftoverLin(req, p.rx_narrow);
+    const double rx_eff_db = rx > 0.0 ? std::min(0.0, 10.0 * std::log10(rx)) : -200.0;
+    r.relief_db = p.rx_foreign_rejection_db - rx_eff_db;
+    double tx = 0.0, sk = 0.0;
+    bool any = false;
+    for (const NeighborTx& c : cands) {
+        NeighborLeakage l = neighborLeakage(req, p, req.foreign_edge_hz, spacing_hz, c);
+        if (!nb_in && l.ok) {
+            // An unstated neighbor: its skirt is the upper bound of a transmit filter that has no
+            // receive filter lengthening it; its images are those of the plan it would really get.
+            NeighborTx st = c;
+            st.tx_only = true;
+            const NeighborLeakage ls = neighborLeakage(req, p, req.foreign_edge_hz, spacing_hz, st);
+            if (ls.ok) l.direct_lin = ls.direct_lin;
+        }
+        // A neighbor whose own transmit filter cannot be planned there (its center would put its mixing
+        // image inside its band, or past the device Nyquist frequency) cannot sit there: nothing to count.
+        if (!l.ok) continue;
+        if (!any || l.direct_lin + l.image_lin > sk + tx) { tx = l.image_lin; sk = l.direct_lin; }
+        any = true;
+    }
+    r.rx_db = rx > 0.0 ? 10.0 * std::log10(rx) : -200.0;    r.image_db = tx > 0.0 ? 10.0 * std::log10(tx) : -200.0;
+    const bool image = tx > 0.0;
+    r.skirt_db = (sk + tx) > 0.0 ? 10.0 * std::log10(sk + tx) : -200.0;
     // Without a stated figure the planner's own floor (30 dB) already stood for the
     // receive filter's share, and the image was the only extra.
     const bool counted_rx = req.required_rejection_db > 0.0;
     r.combined_db = 10.0 * std::log10(rx + tx + sk);
     if (r.combined_db > -limit_db && (counted_rx || image || sk > 0.0)) {
-        const bool rx_alone_ok = !counted_rx || p.rx_foreign_rejection_db <= -limit_db;
+        const bool rx_alone_ok = !counted_rx || rx_eff_db <= -limit_db;
         if (!rx_alone_ok) {
             r.ok = false;
             r.refusal = fmtStr("The receive filter removes %.1f dB of the neighbor carrier, and "
-                               "at least %.1f dB is needed.", -p.rx_foreign_rejection_db, limit_db);
+                               "at least %.1f dB is needed.", -rx_eff_db, limit_db);
         } else if (image && 10.0 * std::log10(rx + sk) <= -limit_db) {
             r.ok = false;
             r.image_limited = true;
             r.refusal = fmtStr("The receive filter leaves %.1f dB of the neighbor carrier and the "
                                "neighbor's own transmit filter leaves its interpolation image %.1f dB "
                                "down in this carrier's band; together %.1f dB, and at least %.1f dB is "
-                               "needed.", -p.rx_foreign_rejection_db, -p.tx_image_rejection_db,
+                               "needed.", -rx_eff_db, -r.image_db,
                                -r.combined_db, limit_db);
         } else {
             r.ok = false;
@@ -308,7 +536,7 @@ NeighborGapCheck checkNeighborGap(const ChannelFilterRequest& req, double spacin
             r.refusal = fmtStr("The neighbor carrier's own transmitted spectrum puts %.1f dB of it in "
                                "this carrier's band (the receive filter leaves %.1f dB); together "
                                "%.1f dB, and at least %.1f dB is needed. Move the carriers farther "
-                               "apart.", -r.skirt_db, -p.rx_foreign_rejection_db, -r.combined_db, limit_db);
+                               "apart.", -r.skirt_db, -rx_eff_db, -r.combined_db, limit_db);
         }
     }
     return r;
@@ -369,7 +597,7 @@ std::vector<float> deltaTaps(size_t n) {
 
 namespace {
 
-using PlanKey = std::array<uint64_t, 14>;
+using PlanKey = std::array<uint64_t, 17>;
 
 uint64_t bitsOf(double v) {
     uint64_t b;
@@ -382,7 +610,8 @@ PlanKey planKeyOf(const ChannelFilterRequest& q) {
             bitsOf(q.pass_edge_hz), bitsOf(q.acquisition_range_hz), bitsOf(q.foreign_edge_hz),
             static_cast<uint64_t>(q.foreign_source), q.cp_samples, q.forced_rx_taps, q.forced_tx_taps,
             bitsOf(q.required_rejection_db), bitsOf(q.wide_required_rejection_db),
-            bitsOf(q.image_required_rejection_db)};
+            bitsOf(q.image_required_rejection_db), bitsOf(q.tx_image_required_rejection_db),
+            bitsOf(q.subcarrier_spacing_hz), bitsOf(q.foreign_symbol_s)};
 }
 
 struct PlanCache {
@@ -450,8 +679,17 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     // Floors this request holds the filters to. Stated figures (a caller that
     // knows its carrier's highest mode) replace today's constants; the design
     // attenuation follows the highest of them so the Kaiser design can reach it.
-    const double req_fg = q.required_rejection_db > 0.0 ? q.required_rejection_db
-                                                        : static_cast<double>(kMinForeignRejectionDb);
+    // A neighbor's leftover reaches the demodulated bins only through the receiver's FFT window
+    // (rxLeakageReliefDb), so the filter owes it that much less; never under the wide floor.
+    // The leftover keeps half of the interference budget (kTxImageHeadroomDb, 3 dB, under the
+    // whole figure); the neighbor's transmitted skirt and images take the other half.
+    const double relief_fg = rxLeakageReliefDb(q);
+    const double req_fg = q.required_rejection_db > 0.0
+        ? (relief_fg > 0.0
+               ? std::max(q.required_rejection_db + static_cast<double>(kTxImageHeadroomDb) - relief_fg,
+                          std::min(q.required_rejection_db, static_cast<double>(kMinWideForeignRejectionDb)))
+               : q.required_rejection_db)
+        : static_cast<double>(kMinForeignRejectionDb);
     const double req_wide = q.wide_required_rejection_db > 0.0 ? q.wide_required_rejection_db
                                                                : static_cast<double>(kMinWideForeignRejectionDb);
     const double req_img = q.image_required_rejection_db > 0.0 ? q.image_required_rejection_db
@@ -551,15 +789,26 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     // fixed first; the design attenuation is raised in 1 dB steps (a slightly
     // wider transition for the same length) until the measured passband
     // deviation is at most 0.028 dB, inside the +/-0.03 dB the class promises.
-    auto design = [&](double pass, double stop, size_t n) {
+    // The transmit filter's design attenuation follows its own image floor when that is the
+    // highest requested of it (the receive designs keep the attenuation the receive floors set).
+    // The radiated image's floor is the larger of the standard 30 dB and the caller's figure:
+    // the joint plan states what the strictest receiver its image reaches needs, plus the
+    // headroom, and a lenient neighbor (a QPSK carrier asks 22.6 dB) must not lower it, because
+    // the image of a real-IF carrier lands in spectrum nobody planned and 30 dB is the
+    // out-of-band default there.
+    const double tx_stated = q.tx_image_required_rejection_db;
+    const double tx_alias_floor = std::max(tx_stated, static_cast<double>(kMinImageRejectionDb));
+    const double atten_tx = std::max(atten0, tx_stated > 0.0 ? tx_alias_floor + 6.0 : 0.0);
+    auto designA = [&](double pass, double stop, size_t n, double a0) {
         IQFilterDesign d;
         for (int step = 0; step <= 30; ++step) {
             d = designIQLowpass(fd, static_cast<float>(pass), static_cast<float>(stop),
-                                static_cast<float>(atten0) + static_cast<float>(step), 0, n);
+                                static_cast<float>(a0) + static_cast<float>(step), 0, n);
             if (d.taps.empty() || d.passband_dev_db <= 0.028f) break;
         }
         return d;
     };
+    auto design = [&](double pass, double stop, size_t n) { return designA(pass, stop, n, atten0); };
     auto meanDb = [&](const IQFilterDesign& d, double S) {
         return static_cast<double>(iqFilterMeanGainDb(d, static_cast<float>(S),
                                                       static_cast<float>(S + 2.0 * P)));
@@ -662,11 +911,35 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
         tx_n = std::min<size_t>(oddTapsForSpan(std::max(share, 0.0) * r), kMaxTaps);
         if (tx_edge.src != StopEdgeSource::None && tx_edge.hz > P) {
             IQFilterDesign d = design(P, tx_edge.hz, tx_n);
-            const double tx_image_floor = tx_edge.src == StopEdgeSource::Image
+            const double tx_image_floor = tx_stated > 0.0 ? tx_alias_floor
+                                          : tx_edge.src == StopEdgeSource::Image
                                               ? req_img : static_cast<double>(kMinImageRejectionDb);
             if (meanDb(d, tx_edge.hz) > -tx_image_floor && tx_n < kMaxTaps) {
                 tx_n = smallestMeeting(tx_n, cappedNeed(tx_edge.hz, tx_n), tx_edge.hz,
                                        tx_image_floor, P);
+            }
+            // The floor the receivers beside this carrier ask of its interpolation image and
+            // its mixing image, when it is above the standard one: lengthened to meet it, but
+            // only inside the whole span budget (a longer transmit filter delays this
+            // carrier's own symbols).
+            if (tx_alias_floor > static_cast<double>(kMinImageRejectionDb)) {
+                const size_t cap_n = std::min<size_t>(oddTapsForSpan(std::max(budget - tx_rat_span, 0.0) * r), kMaxTaps);
+                for (const Edge& e : {alias_edge, img_edge}) {
+                    if (e.src == StopEdgeSource::None || !(e.hz > P)) continue;
+                    auto okAt = [&](size_t n) {
+                        return meanDb(designA(P, e.hz, n, atten_tx), e.hz) <= -tx_alias_floor;
+                    };
+                    if (okAt(tx_n) || cap_n <= tx_n) continue;
+                    size_t lo = tx_n, hi = cap_n;
+                    if (!okAt(hi)) { tx_n = hi; continue; }
+                    while (hi - lo > 2) {
+                        size_t mid = lo + (hi - lo) / 2;
+                        if (mid % 2 == 0) ++mid;
+                        if (mid >= hi) break;
+                        if (okAt(mid)) hi = mid; else lo = mid;
+                    }
+                    tx_n = hi;
+                }
             }
         } else if (tx_edge.src != StopEdgeSource::None) {
             notes.push_back(std::string("The transmit ") +
@@ -750,7 +1023,7 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     }
     if (R <= 0.0) p.rx_wide = p.rx_narrow;
     p.rx_wide.pass_edge_hz = static_cast<float>(P + R);
-    p.tx = design(P, tx_S_design, tx_n);
+    p.tx = designA(P, tx_S_design, tx_n, atten_tx);
     // A design whose cutoff reaches Nyquist is a pass-through with no taps and
     // no delay: the spans and delays below are those of what is really built.
     if (p.rx_narrow.taps.empty()) { rx_n = 1; p.rx_wide = p.rx_narrow; p.rx_wide.pass_edge_hz = static_cast<float>(P + R); }
@@ -785,6 +1058,25 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     } else if (rx_edge.src == StopEdgeSource::Image && !forced_rx && rx_edge.hz > P &&
                -p.rx_image_rejection_db < req_img - 1e-6) {
         p.floor_met = false;
+    }
+
+    // The transmit floor above the standard one, against what the final taps measure at each of
+    // the two images (the lengthening above stops at the span budget).
+    p.tx_floor_met = true;
+    if (!forced_tx && tx_alias_floor > static_cast<double>(kMinImageRejectionDb)) {
+        for (const Edge& e : {alias_edge, img_edge}) {
+            if (e.src == StopEdgeSource::None || !(e.hz > P)) continue;
+            const double got = -std::min(0.0, meanDb(p.tx, e.hz));
+            if (got < tx_alias_floor - 1e-6) {
+                p.tx_floor_met = false;
+                notes.push_back(std::string("The transmit filter removes ") + fmtStr("%.1f dB", got) +
+                                (e.src == StopEdgeSource::Image ? " of the mixing image" : " of the interpolation image") +
+                                fmtStr(" from %.6g Hz, less than the %.1f dB the receivers beside it ask: the span "
+                                       "budget of %.3g OFDM samples stops the filter at %.0f taps. What reaches a "
+                                       "neighbor's band is judged at the real gap.",
+                                       e.hz, tx_alias_floor, p.span_budget, static_cast<double>(tx_n)));
+            }
+        }
     }
 
     // ---- spans and delays --------------------------------------------------
@@ -1059,6 +1351,16 @@ struct RxChannelizer::Impl {
         } else if (rational) {
             rs = std::make_unique<RationalResampler>(f.rate.up, f.rate.down,
                                                      rationalConfig(f.rate, f.wide_pass_edge_hz));
+        }
+        // Nothing below allocates while running a block of up to
+        // max_block_samples device samples.
+        const size_t filt_max = cfg.max_block_samples / std::max<size_t>(M, 1) + 2;
+        filt.reserve(filt_max);
+        if (xs) {
+            xs->reserveBlock(filt_max);
+            rsout.reserve(xs->outputCount(filt_max) + 2);
+        } else if (rs) {
+            rsout.reserve(rs->outputCount(filt_max) + rs->L() + 16);
         }
         resetState();
     }

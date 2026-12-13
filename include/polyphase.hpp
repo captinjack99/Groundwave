@@ -544,7 +544,19 @@ public:
             tab_[static_cast<size_t>(j + HP)] = static_cast<float>(2.0 * fc * s * w);
         }
         coef_.assign(2 * H_, 0.f);
+        // The working buffers hold the history and one input sample from the
+        // start, so a stage fed one sample at a time never allocates in
+        // process(); a stage fed blocks calls reserveBlock() with the largest.
+        c_.work.reserve(2 * H_ + 1);
+        r_.work.reserve(2 * H_ + 1);
         reset();
+    }
+
+    /** Make process() calls of up to `max_block` inputs allocation free. Call
+     *  it where the stage is built; a larger block still works (it grows). */
+    void reserveBlock(size_t max_block) {
+        c_.work.reserve(2 * H_ + max_block);
+        r_.work.reserve(2 * H_ + max_block);
     }
 
     /** Outputs the next process(n_in) call will write (exact). */

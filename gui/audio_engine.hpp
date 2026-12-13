@@ -70,7 +70,9 @@
 #include <optional>
 #include <random>
 #include <cstdio>
+#include <functional>
 #include <future>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -155,6 +157,13 @@ struct AudioEngineConfig {
     bool   test_rate_lists = false;
     std::vector<uint32_t> test_playback_rates;
     std::vector<uint32_t> test_capture_rates;
+    /// TEST SEAM. Set: the radio open is not made on a device; this function
+    /// stands for it. It gets the rate and the stream policy the engine would
+    /// open with and returns "" for an open that works, or the sentence the
+    /// device layer would have given for one that fails. Needs
+    /// test_rate_lists (the same lists say whether the devices are listed).
+    /// A success leaves the engine in software loopback. Never set by the GUI.
+    std::function<std::string(uint32_t rate, DeviceStreamPolicy policy)> test_open;
     /// TEST SEAM. Non-empty: the receiver's real passband comes from this
     /// file (headerless float32 at the device rate) instead of the device or
     /// the loopback, at the device rate on the engine's clock (simulated time
@@ -311,6 +320,37 @@ public:
     /// never occurs. Like supportedSampleRates(), a fresh probe, any thread.
     DeviceRateChoice automaticDeviceRate() const;
 
+    /// The automatic choice the engine's last full build resolved, with no
+    /// device query: false before any build resolved one. Any thread; this is
+    /// what the GUI reads on every notice instead of probing the devices.
+    bool resolvedAutomaticChoice(DeviceRateChoice& out) const;
+
+    /// Why an open of the radio device failed, as far as it decides what the
+    /// engine does next: only Format (the rate, channel count or format is not
+    /// accepted) is a reason to try a lower automatic rate.
+    enum class OpenFailure { Format, Busy, NotAllowed, Gone, DriverHung, Other };
+    /// Classify the sentence the device layer gave for a failed open.
+    static OpenFailure classifyOpenFailure(const std::string& sentence);
+    /// The stream notice with the sentences the rule's own shared-mode notice
+    /// already said left out (the generic cost of shared mode and the
+    /// conversion between rates); the sentences about effects, ducking, and
+    /// thread priority stay. `shared_by_rule`: the policy was SharedOnly, so
+    /// no direction fell back from a refusal.
+    static std::string streamNoticeAfterRule(const std::string& stream_notice,
+                                             bool shared_by_rule);
+
+    /// A set of conditions, each reported once while it holds: say(key) is
+    /// true the first time, release(key) lets the next occurrence be said.
+    class OnceNotices {
+    public:
+        bool say(const std::string& key) { return said_.insert(key).second; }
+        void release(const std::string& key) { said_.erase(key); }
+        void clear() { said_.clear(); }
+        bool has(const std::string& key) const { return said_.count(key) != 0; }
+    private:
+        std::set<std::string> said_;
+    };
+
     /// Number of times the DSP chain has been built since the engine was
     /// constructed (startup and every rebuild). Diagnostics and tests.
     uint64_t dspBuildCount() const { return dsp_builds_.load(std::memory_order_relaxed); }
@@ -437,6 +477,68 @@ public:
     uint8_t carrierPreambleLongSyms(size_t carrier) const {
         return carrier < 2 ? preamble_syms_[carrier].load(std::memory_order_relaxed) : 0;
     }
+    /// Observation (tests): the interpolation image rejection, dB, the carrier's
+    /// transmit filter was asked for (0 = the planner's own floor) and the
+    /// rejection the planned filter gives, at the last filter plan.
+    double txImageAskedDb(size_t carrier) const {
+        return carrier < 2 ? tx_image_asked_db_[carrier].load(std::memory_order_relaxed) : 0.0;
+    }
+    double filterSpacingHz(size_t carrier) const {
+        return carrier < 2 ? filter_spacing_hz_[carrier].load(std::memory_order_relaxed) : 0.0;
+    }
+    size_t rxMaxBlock(size_t carrier) const {
+        return carrier < 2 ? rx_max_block_[carrier].load(std::memory_order_relaxed) : 0;
+    }
+    /// Observation (tests): what the receive filter of `carrier` was asked at the last
+    /// filter plan: the rejection owed what it keeps out (dB), the distance from the
+    /// filter's center to that nearest foreign edge (Hz), and whether it is a keep-out
+    /// (including the DC point) rather than a neighbor.
+    double rxRequiredRejectionDb(size_t carrier) const {
+        return carrier < 2 ? rx_required_db_[carrier].load(std::memory_order_relaxed) : 0.0;
+    }
+    double rxForeignEdgeHz(size_t carrier) const {
+        return carrier < 2 ? rx_foreign_edge_hz_[carrier].load(std::memory_order_relaxed) : 0.0;
+    }
+    bool rxForeignIsKeepOut(size_t carrier) const {
+        return carrier < 2 && rx_foreign_keep_out_[carrier].load(std::memory_order_relaxed);
+    }
+    /// The router's I/Q balance estimate, as measured through it (band_plan.hpp,
+    /// kIqImageRejectionDefaultDb): the image rejection, worst case, after `seconds`
+    /// of signal. 0 under two seconds (not measured); grows with the log of time up
+    /// to two minutes and stays at the two-minute figure after.
+    static double iqBalanceReachedDb(double seconds);
+    /// The seconds of signal the estimate needs to reach `required_db`: 0 when it
+    /// has it at once (the figure after the first two seconds), -1 when it is beyond
+    /// what the estimate reaches in two minutes.
+    static double iqBalanceSettleSeconds(double required_db);
+    /// The start notice for each carrier (indexed by carrier; "" for none) whose I/Q
+    /// image, from its own band across 0 Hz or from a mirrored carrier on the same
+    /// receive pair, has to be held down further than the router's balance estimate
+    /// reaches at once. Adaptive carriers start at a low mode and need none. `plans`,
+    /// `pair` (the receive pair key, -1 off an I/Q route), and `level_db` are indexed
+    /// by carrier, as judgePlans() builds them for the start check.
+    static std::vector<std::string> iqBalanceStartNotices(const std::vector<CarrierPlan>& plans,
+                                                          const std::vector<int>& pair,
+                                                          const std::vector<double>& level_db);
+    double txImageBuiltDb(size_t carrier) const {
+        return carrier < 2 ? tx_image_built_db_[carrier].load(std::memory_order_relaxed) : 0.0;
+    }
+    /// Observation (tests): false when the span budget stopped the planned transmit filter
+    /// short of the image floor asked of it (ChannelFilterPlan::tx_floor_met).
+    bool txFloorMet(size_t carrier) const {
+        return carrier < 2 ? tx_floor_met_[carrier].load(std::memory_order_relaxed) : true;
+    }
+    /// Observation (tests): the link configuration carrier `carrier` was built with (frame
+    /// shape, preamble length, plan check source); a default configuration while the carrier
+    /// has no link. Read on the engine thread, behind every rebuild already queued to it: a
+    /// rebuild asked for by the driving call (or by the adaptive loop in its last tick) runs
+    /// after that call returns, so a plain read from the calling thread could find the carrier
+    /// with no link or the old one. Safe from any thread.
+    CarrierLinkConfig linkConfigSnapshot(size_t carrier) const;
+    /// Observation (tests): the request carrier `carrier`'s channel filters are planned from
+    /// now, read on the engine thread like linkConfigSnapshot. A default request for an index
+    /// past the carriers.
+    ChannelFilterRequest filterRequestSnapshot(size_t carrier) const;
     /// Observation (tests): the largest CarrierTx::queuedBytes() left after a
     /// frame of carrier `carrier` since the last rebuild.
     size_t txQueuePeakBytes(size_t carrier) const;
@@ -573,6 +675,17 @@ private:
         CarrierRxState   rx_state_prev = CarrierRxState::Searching;
         uint64_t         rx_acq_seen  = 0;
         uint64_t         rx_gone_seen = 0;
+        // What the receiver has said about a far end with another plan (see
+        // reportFarEnd): the event counts already looked at, the value last
+        // put in a notice, and when. The said values go back to 0 and -1 when
+        // a far end that matches is heard.
+        uint64_t         far_long_events_seen = 0;
+        uint64_t         far_plan_events_seen = 0;
+        int              far_long_said        = 0;    ///< long symbols named in the last notice; 0 = none said
+        int              far_plan_said        = -1;   ///< plan check named in the last notice; -1 = none said
+        int              far_copies_said      = 0;    ///< PLS copies named in the last plan notice
+        std::chrono::steady_clock::time_point far_long_at{};
+        std::chrono::steady_clock::time_point far_plan_at{};
         bool             agc_lock_state = false;
         FrameErrorWindow fer_display{FER_DISPLAY_WINDOW};
         FrameErrorWindow fer_sync{FER_SYNC_WINDOW};
@@ -672,10 +785,17 @@ private:
      *  cut at the highest mode the receive filter supports there
      *  (CarrierPlan::max_mode_supported). */
     std::vector<int> amcCandidateModes(const Carrier& c) const;
-    /** The most robust mode carrier c can transmit, which sets the preamble's
-     *  long-symbol count: its own mode, the lowest VCM slot, or the lowest rung
-     *  of the capped ladder. -1 when it has no mode. */
-    int carrierFloorMode(const Carrier& c) const;
+    /** The modes carrier c's plan declares: its configured mode, its VCM slots,
+     *  and, with adaptive modulation on carrier 1, the whole ladder of modes
+     *  whose frame fits (amcFeasibleModes, never the ladder cut by the receive
+     *  filter or by the modes sent now). Sorted and without duplicates. Empty
+     *  when the configured pair is no mode of the table. */
+    std::vector<uint8_t> declaredModesOf(const Carrier& c) const;
+    /** The frame profile of carrier c from declaredModesOf(c): the same for two
+     *  ends that declare the same modes, whatever their adaptive caps or
+     *  current modes. Throws std::invalid_argument with a sentence a user can
+     *  act on. */
+    LinkFrameProfile frameProfileOf(const Carrier& c) const;
     /** The plans of the enabled carriers judged together (validateCarriersCapped),
      *  by carrier index (ok = false for a carrier that is off); "" or the
      *  planner's sentence. */
@@ -683,6 +803,14 @@ private:
     /** The plan from the last judgePlans() at start, or enginePlanOf(c). */
     CarrierPlan judgedPlanOf(const Carrier& c) const;
     std::vector<CarrierPlan> judged_plans_;
+    std::atomic<double> tx_image_asked_db_[2] = {0.0, 0.0};   ///< transmit filter image rejection asked of the planner (0 = its default)
+    std::atomic<double> rx_required_db_[2] = {0.0, 0.0};       ///< receive filter rejection asked for what it keeps out
+    std::atomic<double> rx_foreign_edge_hz_[2] = {0.0, 0.0};   ///< distance to that nearest foreign edge
+    std::atomic<bool>   rx_foreign_keep_out_[2] = {false, false};
+    std::atomic<double> filter_spacing_hz_[2] = {0.0, 0.0};   ///< subcarrier spacing the filter plan was asked with
+    std::atomic<size_t> rx_max_block_[2] = {0, 0};            ///< largest capture block the receive channelizer was sized for
+    std::atomic<double> tx_image_built_db_[2] = {0.0, 0.0};   ///< what the planned transmit filter gives
+    std::atomic<bool>   tx_floor_met_[2] = {true, true};      ///< the transmit filter reached the floor asked of it
     std::atomic<uint8_t> preamble_syms_[2] = {0, 0};   ///< per carrier, for carrierPreambleLongSyms()
     /** The sentence that says an adaptive carrier's ladder was cut; "" when not. */
     std::string capNoticeOf(const Carrier& c, const CarrierPlan& p) const;
@@ -733,14 +861,13 @@ private:
     }
     bool rx_iq(const Carrier& c) const { return routes_rx_[c.index].kind == RouteKind::IQ; }
     /** The receive pair of a carrier: -1 for a real route, otherwise one key
-     *  for the two channels of an I/Q route, equal for the same two channels
-     *  in either order. */
+     *  for the ordered (in-phase, quadrature) channels of an I/Q route, as the
+     *  router groups them. The same two channels the other way round are a
+     *  mirrored route with a tracker and a balance estimate of its own. */
     int rxPairKey(const Carrier& c) const {
         const ChannelRoute& r = routes_rx_[c.index];
         if (r.kind != RouteKind::IQ) return -1;
-        const int lo = std::min<int>(r.ch, r.ch_q);
-        const int hi = std::max<int>(r.ch, r.ch_q);
-        return lo * 65536 + hi;
+        return static_cast<int>(r.ch) * 65536 + static_cast<int>(r.ch_q);
     }
 
     // ---- Rebuild kinds (onConfigChanged) ----
@@ -839,6 +966,16 @@ private:
     DeviceRateChoice    probeAutomaticRate(bool* no_device_layer = nullptr, uint32_t below = 0) const;   ///< the choice alone: no notice, no state; `below` > 0 takes only rates under it
     std::string         cap_notice_said_;     ///< the ladder-cap notice last said (said again only when it changes)
     uint32_t            rate_below_ = 0;      ///< the automatic rate that failed to open: the next resolve takes a lower one (0 = none failed)
+    std::string         rate_below_key_;      ///< the device selection and rate policy rate_below_ was set for
+    OpenFailure         last_open_failure_ = OpenFailure::Other;
+    std::string         open_failure_said_;   ///< the failure sentence last reported (a retry says nothing new)
+    int                 open_retry_wait_ = 0; ///< recovery periods to skip before the next retry of a busy device
+    OnceNotices         once_;                ///< conflict notices said once per condition
+    mutable std::mutex  choice_mtx_;
+    DeviceRateChoice    published_choice_;
+    bool                published_choice_set_ = false;
+    std::string         selectionKey() const;  ///< the device selection and the rate policy, as one string
+    bool                selectedDevicesListed() const;   ///< both selected devices list rates (the test lists stand in for devices)
     uint32_t            predicted_playback_ = 0, predicted_capture_ = 0;   ///< the automatic choice's announced resampling, for the read-back
     uint32_t            reroute_seen_ = 0;    ///< hw_audio_->rerouteCount() when the device was opened
     enum class SpecState : uint8_t { Idle, Measuring, Clear, Refused };
@@ -948,6 +1085,9 @@ private:
     /** Tell the user how the open radio directions run when any runs shared
      *  (HWAudioDevice::streamNotice()), once per distinct text. */
     void notifyStreamNotice();
+    /** The radio device did not open: classify the sentence, lower the automatic
+     *  rate only when the rate was the cause, say it once, and set up the retry. */
+    void handleOpenFailure(const std::string& error, uint32_t rate);
     /** True when `info` (a device of the radio's enumeration) is the endpoint
      *  the open radio path holds in exclusive mode in that direction. */
     bool radioHoldsExclusive(bool playback, const AudioDeviceInfo* info) const;
@@ -1009,6 +1149,12 @@ private:
      *  a new lock, lock the AGC on lock and release it on loss, refresh the
      *  channel-response trace. */
     void syncRxState(Carrier& c);
+    /** Tell the user, once per change, what a far end with another plan is
+     *  doing: a long-preamble count that is not this end's K, or a PLS that
+     *  decodes with another plan check. A value is said when the receiver's
+     *  event count rises and it is new, or it was last said FAR_END_NOTICE_INTERVAL_S
+     *  ago; a far end that matches clears what was said. */
+    void reportFarEnd(Carrier& c);
     /** Wide-offset handover for a carrier whose filter plan has an
      *  acquisition range (called from syncRxState on a state change and each
      *  call while locked). Moves the receive oscillator by `delta_hz` and
@@ -1289,6 +1435,8 @@ private:
     bool         overrun_noticed_ = false;
     std::chrono::steady_clock::time_point last_overrun_notice_{};
     static constexpr double OVERRUN_NOTICE_INTERVAL_S = 5.0;
+    /// The same far-end finding is said again no sooner than this (seconds).
+    static constexpr double FAR_END_NOTICE_INTERVAL_S = 60.0;
 
     // ---- Audio playback ----
     // Two rings, one per physical output channel: ring 0 = LEFT, ring 1 =

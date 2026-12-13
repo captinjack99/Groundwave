@@ -274,11 +274,56 @@ int main() {
               r0.shared_notice.empty() && r0.resample_notice.empty(),
               "Realtek pair, mono path: 48000 exclusive (44100 is not a program rate)");
         const gw::DeviceRateChoice r1 = gw::resolveAutomaticDeviceRate(rt, 1, 0);
-        check(r1.rate == 48000 && r1.policy == gw::DeviceStreamPolicy::SharedOnly &&
-              r1.shared_notice.rfind("No sample rate the program runs at", 0) == 0 &&
-              r1.shared_notice.find("at 48000 Hz") != std::string::npos &&
-              r1.shared_notice.find("not passed bit for bit") != std::string::npos,
-              "Realtek pair, one playback channel: shared branch, 48000, notice set");
+        // Old value: rate 48000 with a shared notice. A shared open takes the
+        // device's mix channel count only (2 here), so a one-channel
+        // whole-frame request cannot open shared; the rule now says so
+        // instead of choosing a rate the open then refuses.
+        check(r1.rate == 0 && r1.policy == gw::DeviceStreamPolicy::SharedOnly &&
+              r1.message.find("playback device runs with 2 channels") != std::string::npos &&
+              r1.message.find("1 requested") != std::string::npos,
+              "Realtek pair, one playback channel: shared branch refused (mix has 2 channels), sentence says why");
+        // The same pair with a channel count equal to the mix count that no exclusive rate
+        // is common to: shared branch with a rate and the notice.
+        gw::DeviceDirectionCaps spk4 = spk;
+        spk4.exclusive.clear();
+        for (uint32_t r : {96000u}) spk4.exclusive.push_back({r, 2, s16s24});
+        gw::DeviceDirectionCaps mic4 = mic;
+        mic4.exclusive.clear();
+        mic4.exclusive.push_back({44100, 2, gw::formatBit(gw::DeviceSampleFormat::S16)});
+        gw::DeviceCaps nocommon;
+        nocommon.playback = spk4; nocommon.capture = mic4;
+        const gw::DeviceRateChoice n1 = gw::resolveAutomaticDeviceRate(nocommon, 2, 2);
+        check(n1.rate == 48000 && n1.policy == gw::DeviceStreamPolicy::SharedOnly &&
+              n1.shared_notice.rfind("No sample rate the program runs at", 0) == 0 &&
+              n1.shared_notice.find("at 48000 Hz") != std::string::npos &&
+              n1.shared_notice.find("not passed bit for bit") != std::string::npos,
+              "no common exclusive rate, channels equal the mix: shared branch, 48000, notice set");
+        const gw::DeviceRateChoice n2 = gw::resolveAutomaticDeviceRate(nocommon, 2, 4);
+        check(n2.rate == 0 && n2.message.find("capture device runs with 2 channels") != std::string::npos &&
+              n2.message.find("4 requested") != std::string::npos,
+              "no common exclusive rate, 4 capture channels on a 2 channel mix: rate 0, capture named");
+        const gw::DeviceRateChoice n3 = gw::resolveAutomaticDeviceRate(nocommon, 0, 0);
+        check(n3.rate == 48000 && n3.policy == gw::DeviceStreamPolicy::SharedOnly,
+              "the mono start() path (0 channels) is not refused by the mix channel count");
+
+        // Exclusive control turned off or refused: not a rate problem.
+        gw::DeviceDirectionCaps spk_off = spk;
+        spk_off.exclusive.clear();
+        spk_off.exclusive_refused = true;
+        spk_off.error = "refused";
+        gw::DeviceCaps off_both;
+        off_both.playback = spk_off; off_both.capture = spk_off;
+        const gw::DeviceRateChoice o1 = gw::resolveAutomaticDeviceRate(off_both, 2, 2);
+        check(o1.rate == 48000 && o1.policy == gw::DeviceStreamPolicy::SharedOnly &&
+              o1.shared_notice.find("does not allow exclusive control") != std::string::npos &&
+              o1.shared_notice.find("rates") == std::string::npos &&
+              o1.shared_notice.find("No sample rate") == std::string::npos,
+              "exclusive control off on both: shared at the mix rate, the notice says control is off, not that rates differ");
+        gw::DeviceCaps off_pb;
+        off_pb.playback = spk_off; off_pb.capture = spk;
+        const gw::DeviceRateChoice o2 = gw::resolveAutomaticDeviceRate(off_pb, 2, 2);
+        check(o2.rate == 192000 && o2.policy == gw::DeviceStreamPolicy::ExclusiveThenShared,
+              "playback refused, capture exclusive: the exclusive branch runs on capture alone, playback falls back at open");
         const gw::DeviceRateChoice r2 = gw::resolveAutomaticDeviceRate(rt, 2, 2);
         check(r2.rate == 48000 && r2.policy == gw::DeviceStreamPolicy::ExclusiveThenShared,
               "Realtek pair, 2 and 2 channels: 48000 exclusive");

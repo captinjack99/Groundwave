@@ -12,6 +12,7 @@
  */
 
 #include "carrier_link.hpp"
+#include "fft_engine.hpp"
 
 #include "sfo_resampler.hpp"
 #include "symbol_mapper.hpp"
@@ -31,27 +32,29 @@ namespace gw {
 
 namespace {
 
-/// Acquisition evidence thresholds. Ordinary DATA symbols are not white
-/// noise to the preamble detectors: their pilots are constant values on a
-/// comb of every 8th carrier, which is periodic in time, so the short-block
-/// delay-and-correlate reads about the pilot power fraction on continuous
-/// data (measured 0.26-0.27 over a virtual cable, against the detector's own
-/// 0.25 threshold) and the Zadoff-Chu cross-correlation 0.26-0.36. Real
-/// preambles measured 0.93-1.00 (plateau and ZC) at high SNR and ZC >= 0.47
-/// at the low-SNR limit of the robust presets. Locking on a data symbol
-/// cost a full failure interval every time, so both are required clear of
-/// the data level. (Engine values, unchanged.)
-constexpr float kMinShortPlateau = 0.5f;
-
-/// The long block (K identical Zadoff-Chu symbols) is found, aligned, and
-/// checked with one statistic, LongBlockDetector's: the coherent sum of the K
-/// body correlations over a phase grid, normalized by the energy on the data
+/// The long block (K identical covered Zadoff-Chu symbols) is found, aligned,
+/// and checked with PreambleSearch's statistic: the coherent sum of the K body
+/// correlations over a phase grid, normalized by the energy on the data
 /// carriers, so noise and band-limited payload both read 1 and a real block
-/// reads about K x n_data x Es/N0. Its thresholds are set from a false-alarm
-/// probability, not from the FFT size: acquisition at 1e-9 a position, the
-/// periodic check at 1e-4 over the 2 S + 3 positions (S = carrierPreambleCheckSearch) it searches.
-constexpr double kAcquirePfa = 1e-9;
+/// reads about K x n_data x Es/N0. Acquisition thresholds come from the
+/// search's own false-alarm probabilities (kAcquirePfaA, kAcquirePfaS); the
+/// periodic check is at 1e-4 over the 2 S + 3 positions
+/// (S = carrierPreambleCheckSearch) it searches.
 constexpr double kCheckPfa   = 1e-4;
+
+/// Far-end body count (diagnoseFarBodies): a body of the run must reach the
+/// single-body statistic ln(4 K / kFarBodyPfa). A body of noise or payload
+/// reads an exponential of mean about 1 (a payload's constant pilots, a few),
+/// so 1e-4 over the 4 K phase cells the joint search sums keeps the count
+/// from growing on anything but bodies. A run longer than kFarMaxBodies is not
+/// a preamble (the largest K a plan can have is 16) and is not reported.
+constexpr double kFarBodyPfa   = 1e-4;
+constexpr long   kFarMaxBodies = 32;
+
+/// PLS cells to LLRs, as linkPlsDecode forms them (same scale and clamp).
+constexpr float kPlsNoiseVarMin = 1e-6f;
+constexpr float kPlsNoiseVarMax = 1e6f;
+constexpr float kPlsLlrClamp    = 50.f;
 
 /// Signal gone: SIGNAL_GONE_FRAMES consecutive frames that failed AND whose
 /// samples carry less than SIGNAL_GONE_DB of the power the last accepted
@@ -79,12 +82,20 @@ constexpr size_t kSfoBlock = 256;
 
 constexpr double kPi = 3.14159265358979323846;
 
-/// An estimated offset below this many subcarriers is left to the ordinary
-/// receiver (its own fractional estimate) when the preamble was found without
-/// the offset search. Measured: at 1 dB below a mode's 1 % loss point, acting
-/// on every estimate locked a zero-offset signal 14 times in 20 against 19 for
-/// the receiver with no range.
-constexpr float kWideActMinSubcarriers = 0.25f;
+/// Carrier-offset check at a lock (bodyResidualSc). The search's offset comes
+/// from a Moose estimate over every sample of the bodies and a fit on the
+/// active bins; on a narrow plan the first stage has a long tail (SSB plan, 77
+/// of 256 bins, -4.37 dB: 7 of 4000 locks 0.07 to 0.27 subcarrier off, against
+/// a spread of 0.02 typically), and the fit cannot repair a residual of more
+/// than about half a radian a body. The check scans the residual on the active
+/// bins in steps of kResidualStepSc and moves the lock's offset to the peak
+/// when the coherent metric there is at least kResidualGainMin times the
+/// metric at the offset the search gave. Where the search was right that ratio
+/// is 1.00 in most locks and 1.08 or less in 99 % of them (4000 locks, SSB
+/// plan, mode 48's 1 % point); the 7 locks that were 0.07 subcarrier or more
+/// off read 1.21 to 2.02.
+constexpr double kResidualStepSc  = 0.02;
+constexpr double kResidualGainMin = 1.1;
 
 /// Drift retune at a periodic preamble (retuneForDrift): the residual offset is
 /// measured on the two long symbols (the phase between them, range +-0.44
@@ -161,19 +172,36 @@ struct CarrierRx::Impl {
         short_total = kCarrierShortReps * (N / 4);
         K           = cfg.frame.preamble_long_syms;
         pre_len     = short_total + K * sym;
-        det         = std::make_unique<LongBlockDetector>(cfg.ofdm);
-        acq_thr     = longBlockThreshold(K, 1.0, kAcquirePfa);
+        {
+            const double spacing = static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u) /
+                                   static_cast<double>(N);
+            // Accept range R_acc: the acquisition range when there is one, else
+            // the drift limit. The search reaches kSearchGuardSubcarriers past it.
+            acc_range_sc = cfg.cfo_acquisition_range_hz > 0.0 ? cfg.cfo_acquisition_range_hz / spacing
+                                                              : kCarrierDriftLimitSubcarriers;
+            // A lock may not start beyond what the receiver's own correction can
+            // hold: the accept range plus half a subcarrier, and never more than
+            // driftLimitHz() (without a range the two are 16 and 16.5; a lock at
+            // 16.2 would be dropped by the first drift retune).
+            accept_sc = std::min(acc_range_sc + 0.5, driftLimitHz() / spacing);
+            psearch = std::make_unique<PreambleSearch>(cfg.ofdm, K, acc_range_sc + kSearchGuardSubcarriers);
+        }
         check_reach  = carrierPreambleCheckReach(cfg.ofdm);
         check_search = carrierPreambleCheckSearch(cfg.ofdm);
-        pcheck_thr   = static_cast<float>(longBlockThreshold(K, static_cast<double>(2 * check_search + 3), kCheckPfa));
+        pcheck_thr   = static_cast<float>(psearch->thresholdCheck(kCheckPfa, static_cast<double>(2 * check_search + 3)));
         S           = cfg.frame.symbols_per_frame;
         frame_len   = S * sym;
         hist_keep   = std::max<size_t>(64, 2 * cp);
         // Acquisition looks at a fixed window, so what it finds does not
-        // depend on how the caller chunks its input. Three preambles: after a
-        // miss the window advances by two and keeps one preamble of overlap,
-        // as the engine kept one preamble-length of tail.
-        acq_window  = 3 * pre_len;
+        // depend on how the caller chunks its input. After a miss the window
+        // advances by half a preamble and keeps the overlap that holds one
+        // whole preamble. A preamble is therefore found at most half a
+        // preamble after its end: the level control ahead of the receiver
+        // holds its gain only once the lock is reported, and with a window
+        // of three preambles (advance of two) the first frame of a burst
+        // passed through its still moving gain, 3 of 29 first frames of
+        // 64-QAM 2/3 undecoded at 30 dB in the engine's burst test.
+        acq_window  = psearch->windowOverlap() + std::max<size_t>(pre_len / 2, 1);
         // The buffer must be able to hold what the receiver waits for: the
         // acquisition window while searching, a frame and its preamble while
         // locked. A producer that outpaces the decode is cut at the cap, so
@@ -191,11 +219,12 @@ struct CarrierRx::Impl {
     size_t S = 0, frame_len = 0, hist_keep = 0, cap = 0, acq_window = 0;
     size_t Nd = 0;
     size_t K = 2;                ///< long symbols in the preamble
-    double acq_thr = 0.0;        ///< long-block statistic that acquires, a position
+    double acc_range_sc = 0.0;   ///< accept range R_acc, subcarriers
+    double accept_sc = 0.0;      ///< largest |offset| a confirmed preamble is locked on at, subcarriers
     size_t check_reach = 0;   ///< samples either side of the expected block start a periodic check accepts the peak at
     size_t check_search = 0;  ///< samples either side of it the check computes the statistic over
     float  pcheck_thr = 0.f;    ///< long-block statistic that a periodic preamble must reach
-    std::unique_ptr<LongBlockDetector> det;
+    std::unique_ptr<PreambleSearch> psearch;
     size_t no_frame_limit = 0;
     bool   sfo_active = false;
 
@@ -260,6 +289,15 @@ struct CarrierRx::Impl {
     /// Front-end retunes whose first sample has not been pushed yet, oldest first.
     struct FrontEvent { uint64_t from; double delta_hz; double early; };
     std::vector<FrontEvent> fe_pending;
+
+    /// Absolute stream index (as buf_abs0 + index) of every front-end step
+    /// applied since the symbols were last demodulated past it: a symbol whose
+    /// body holds one is marked to the demodulator (markDiscontinuity).
+    std::vector<uint64_t> disc_marks;
+    /// A step is taken to hold the symbols whose body is within half a cyclic
+    /// prefix of it: the front end's filter smears a step over some tens of
+    /// samples either side, and a step in a prefix reaches the next body.
+    uint64_t discGuard() const { return static_cast<uint64_t>(cp / 2); }
 
     // ---- drift rate (cfg.follow_drift_rate) ----
     // The quadratic phase of the rate since the last measured preamble is
@@ -378,14 +416,17 @@ struct CarrierRx::Impl {
         build();
         buf.clear(); rd = 0; raw.clear(); raw_rd = 0;
         pending_advance = 0; acq_scan_from = 0; searched = 0;
-        wsegs.clear(); buf_abs0 = 0; fe_pending.clear();
+        wsegs.clear(); buf_abs0 = 0; fe_pending.clear(); disc_marks.clear();
         wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
         resetDriftRate(0.0);
         state = CarrierRxState::Searching;
+        provisional = false;
         last_loss = CarrierLockLoss::None;
         frame_count = 0; ref_power = 0.f; silent_fails = 0; consec_fail = 0;
         ever_locked = false;
         last_mode = LastMode();
+        acq_hold = 0;
+        far_seen_check = -1; far_seen_copies = 0;
         st = CarrierRxStats();
         frames.clear();
         last_cells.clear();
@@ -408,32 +449,6 @@ struct CarrierRx::Impl {
         const double spacing = sampleRate() / static_cast<double>(N);
         return wideRangeOn() ? cfg.cfo_acquisition_range_hz + spacing
                              : kCarrierDriftLimitSubcarriers * spacing;
-    }
-
-    /// Largest multiple-of-4 shift the estimate searches, in subcarriers: the
-    /// offset is (fraction in (-2, 2]) + 4 g, and g runs to floor((r + 2) / 4)
-    /// for a range of r subcarriers, which reaches r with a margin of at
-    /// least half a step of 4 (an offset exactly on a fraction boundary of
-    /// +-2 can be read as either neighbor).
-    int wideMaxSubcarriers() const {
-        const double r = cfg.cfo_acquisition_range_hz * static_cast<double>(N) / sampleRate();
-        return 4 * static_cast<int>(std::floor((r + 2.0) / 4.0));
-    }
-
-    /// True when the short block ahead of the long block at `guess` measures a
-    /// carrier offset beyond driftLimitHz(), with the confidence the wide
-    /// estimate needs anywhere else. The estimate searches four times the
-    /// limit. When it fails (too little of the short block in the window, or
-    /// too little confidence) there is no answer and the preamble is not
-    /// refused.
-    bool offsetPastLimit(long guess) {
-        if (guess < 0) return false;
-        const double spacing = sampleRate() / static_cast<double>(N);
-        const int reach = 4 * static_cast<int>(std::ceil(4.0 * driftLimitHz() / spacing / 4.0));
-        const long s0 = std::max(0L, guess - static_cast<long>(cp + short_total));
-        float f_sub = 0.f;
-        if (!sync->estimateWideCFO(win, static_cast<size_t>(s0) + N / 4, reach, f_sub)) return false;
-        return std::fabs(static_cast<double>(f_sub)) * spacing > driftLimitHz();
     }
 
     /// p[i] *= exp(-j (theta0 + step i)).
@@ -462,6 +477,7 @@ struct CarrierRx::Impl {
         wide_step = 2.0 * kPi * f_hz / sampleRate();
         const size_t back  = std::min(rd, hist_keep);
         const size_t start = rd - back;
+        prov_rot_start = start;
         rotateBlock(buf.data() + start, buf.size() - start,
                     wide_step * (static_cast<double>(used) - static_cast<double>(back)),
                     wide_step);
@@ -554,7 +570,12 @@ struct CarrierRx::Impl {
     size_t rawAvail() const { return raw.size() - raw_rd; }
 
     void compact() {
-        const size_t keep = std::min(rd, hist_keep);
+        // A provisional lock may be rejected: the buffer before it stays.
+        if (provisional) return;
+        // Twice hist_keep stays: a timing retard that follows a compaction puts
+        // up to hist_keep samples back and the history before the read position
+        // must still be hist_keep long (frontEndRetuned reaches that far).
+        const size_t keep = std::min(rd, 2 * hist_keep);
         const size_t drop = rd - keep;
         // Only when the dropped part is at least half the buffer: each sample
         // is then moved a constant number of times, so the cost stays linear.
@@ -642,6 +663,7 @@ struct CarrierRx::Impl {
     void applyFrontEvent(size_t idx, double delta_hz, double early) {
         if (state != CarrierRxState::Locked) return;
         retuneFrom(idx, -delta_hz, early);
+        if (delta_hz != 0.0) disc_marks.push_back(buf_abs0 + idx);
     }
 
     // ------------------------------------------------------------------
@@ -687,6 +709,7 @@ struct CarrierRx::Impl {
     void loseLock(CarrierLockLoss why) {
         if (state != CarrierRxState::Locked) return;
         state = CarrierRxState::Searching;
+        provisional = false;
         last_loss = why;
         ++st.locks_lost;
         if (why == CarrierLockLoss::SignalGone) ++st.signal_gone;
@@ -706,248 +729,215 @@ struct CarrierRx::Impl {
         dep.onStreamBreak();
     }
 
-    /// Stage 1, 1b and 2 of the engine's acquire() on a fixed window. True
-    /// when something was consumed or locked (the caller may call again).
+    /// Far-end diagnosis, bodies. The preamble the search found carries K
+    /// bodies by this end's plan; another end may send more or fewer. From the
+    /// strongest of the K bodies at h.body_start the run of bodies is
+    /// extended both ways, one symbol length at a time, while the single-body
+    /// statistic (at the hit's offset) reaches ln(4 K / kFarBodyPfa). A run of
+    /// 2 or more that ends on a position that is wholly inside the buffer and
+    /// fails, on both sides, is counted: far_long_syms is its length when that
+    /// differs from K, 0 when it equals K. A run that reaches the start of the
+    /// window is not counted (the samples before it are gone); one that
+    /// reaches the end of the buffered samples returns true, with acq_hold
+    /// set to the samples that settle it, and acquire() waits for them.
+    bool diagnoseFarBodies(const PreambleHit& h) {
+        const ComplexSample* x = buf.data() + rd;
+        const size_t n = avail();
+        const long L = static_cast<long>(sym);
+        const long d = h.body_start;
+        const double m = h.offset_sc;
+        const double thr = std::log(4.0 * static_cast<double>(K) / kFarBodyPfa);
+        long kb = -1;
+        double sb = 0.0;
+        for (size_t k = 0; k < K; ++k) {
+            const double s = psearch->bodyStat(x, n, d + static_cast<long>(k) * L, m);
+            if (s > sb) { sb = s; kb = static_cast<long>(k); }
+        }
+        if (kb < 0 || sb < thr) return false;
+        long lo = kb, hi = kb;
+        for (;;) {
+            const long pos = d + (lo - 1) * L;
+            if (pos < 0) return false;
+            if (psearch->bodyStat(x, n, pos, m) < thr) break;
+            --lo;
+            if (hi - lo + 1 > kFarMaxBodies) return false;
+        }
+        for (;;) {
+            const long pos = d + (hi + 1) * L;
+            if (static_cast<size_t>(pos) + N > n) {
+                const size_t need = static_cast<size_t>(pos) + N;
+                if (need > cap / 2) return false;
+                acq_hold = need;
+                return true;
+            }
+            if (psearch->bodyStat(x, n, pos, m) < thr) break;
+            ++hi;
+            if (hi - lo + 1 > kFarMaxBodies) return false;
+        }
+        const long cnt = hi - lo + 1;
+        if (cnt < 2) return false;
+        if (cnt != static_cast<long>(K)) {
+            st.far_long_syms = static_cast<int>(cnt);
+            ++st.far_long_events;
+        } else {
+            st.far_long_syms = 0;
+        }
+        return false;
+    }
+
+    /// Far-end diagnosis, plan. A frame whose PLS did not decode (CRC or mode)
+    /// or decoded with another plan check: read the first cells again with
+    /// every plan check accepted (linkPlsFindPlanCheck), with this end's PLS
+    /// copy count and then fewer (a far end with fewer copies has data in the
+    /// cells after its PLS). A PLS found with a plan check other than this
+    /// end's is only reported when the next failed frame finds the same one
+    /// (same plan check and copy count): a noise word passes the CRC-8 about
+    /// once in 256 tries, and two in a row agree about once in 4096 x 16.
+    void diagnosePls() {
+        const uint8_t own_copies = cfg.frame.pls_copies;
+        if (own_copies == 0 || cells.size() < kLinkPlsCellsPerCopy * own_copies) return;
+        const int own_check = static_cast<int>(linkPlanCheck(cfg.frame));
+        pls_llr.resize(kLinkPlsCellsPerCopy * own_copies);
+        for (size_t i = 0; i < pls_llr.size(); ++i) {
+            float v = nv[i];
+            const float re = cells[i].real();
+            if (!std::isfinite(v) || !(v > 0.f) || !std::isfinite(re)) { pls_llr[i] = 0.f; continue; }
+            v = std::min(std::max(v, kPlsNoiseVarMin), kPlsNoiseVarMax);
+            pls_llr[i] = std::min(std::max(4.f * re / v, -kPlsLlrClamp), kPlsLlrClamp);
+        }
+        LinkPls p;
+        for (int c = own_copies; c >= 1; --c) {
+            const int v = linkPlsFindPlanCheck(pls_llr.data(), static_cast<uint8_t>(c), p);
+            if (v < 0) continue;
+            if (v == own_check) return;
+            if (far_seen_check == v && far_seen_copies == c) {
+                st.far_plan_check = v;
+                st.far_pls_copies = c;
+                ++st.far_plan_events;
+            } else {
+                far_seen_check = v;
+                far_seen_copies = c;
+            }
+            return;
+        }
+    }
+    int far_seen_check = -1;       ///< plan check found on the last failed frame that had one (-1 none)
+    int far_seen_copies = 0;
+    std::vector<float> pls_llr;
+    size_t acq_hold = 0;           ///< samples (from rd) the search waits for before it looks again, 0 = the window
+
+    /// One acquisition step on a fixed window: one PreambleSearch::search over
+    /// the whole window. A confirmed hit is locked on (or refused when its
+    /// carrier offset is past the accept range); anything else advances the
+    /// window by the window size less windowOverlap(), which leaves every
+    /// preamble whole inside some window and never decides on a block whose
+    /// bodies have not all arrived. True when something was consumed or locked.
     bool acquire() {
+        acq_hold = 0;
         win.assign(buf.begin() + static_cast<ptrdiff_t>(rd),
                    buf.begin() + static_cast<ptrdiff_t>(rd + acq_window));
         const size_t W = win.size();
+        const size_t overlap = std::min(W - 1, psearch->windowOverlap());
+        const size_t advance = W - overlap;
 
-        auto miss = [&]() {
-            // Keep one preamble-length of tail: a real preamble can straddle
-            // the window boundary.
-            consume(W - pre_len);
-        };
-
-        // Stage 1: the cheap delay-and-correlate on the short training
-        // block decides whether a burst is here at all and where its long
-        // preamble begins. One complex MAC per sample, and only a periodic
-        // signal of exactly the short block's period produces its plateau, so
-        // idle noise, data tails and a receiver keyed up before its
-        // transmitter never latch a fake lock.
-        SyncResult sr;
-        long body_guess = -1;
-        long wide_guess = -1;   // short-block based position for the wide-offset search
-        // The plateau metric is the correlation coefficient |P|/sqrt(Ra*Rb),
-        // bounded to [0, 1] for any input (so near-silence can no longer read
-        // above 1, as the old |P|/R form did). kMinShortPlateau sits above the
-        // 0.26-0.27 that the constant pilot comb of ordinary data reaches.
-        if (sync->detectShortPreamble(win, sr, kCarrierShortReps) && sr.valid &&
-            sr.timing_metric >= kMinShortPlateau) {
-            body_guess = sr.timing_offset;
-            wide_guess = body_guess;
-        } else {
-            // A plateau under kMinShortPlateau is not enough to lock on as
-            // received, but with an offset range the short block it marks is
-            // what the offset is measured on: at an SSB carrier's 1 % loss
-            // point the plateau reads 0.37 on average (0.31 lowest of 40 noise
-            // seeds, QPSK 1/2, measured) against kMinShortPlateau's 0.5, and the
-            // matched filter below
-            // cannot work through a whole-subcarrier offset. The wide search
-            // stands on its own checks (estimate confidence, then both long
-            // bodies correlating once the offset is removed).
-            // (Without a range the same position serves offsetPastLimit().)
-            if (sr.valid) wide_guess = sr.timing_offset;
-            // Stage 1b: the long-block statistic over the positions not
-            // scanned yet (every start whose K bodies lie inside the window).
-            // The delay-and-correlate plateau is S/(S+N), so its 0.5
-            // threshold needs a per-sample SNR near 0 dB; the matched filter
-            // gathers the preamble's whole energy on the data carriers and
-            // reaches much lower. Its false-alarm probability is 1e-9 a
-            // position at every FFT size, and a payload symbol, which is
-            // band-limited and carries a constant pilot comb, reads 1 like noise.
-            const size_t span = (K - 1) * sym + N;
-            if (W >= span) {
-                const size_t last = W - span;
-                const size_t first_new = std::min(acq_scan_from, last);
-                LongBlockStat bs;
-                const bool dg = det->search(win, first_new, last, K, bs);
-                if (dg && bs.stat >= acq_thr)
-                    body_guess = static_cast<long>(first_new) + bs.offset;
-                acq_scan_from = last + 1;
-            }
+        PreambleHit h = psearch->search(win.data(), W);
+        // A window can hold two preambles (a long preamble and a short cadence
+        // at a large FFT). The search reports the strongest; the earliest is
+        // the one to take, or the frames between them are never decoded. Look
+        // for a confirmed block wholly before the one found, and repeat.
+        while (h.confirmed) {
+            const long start = h.body_start - static_cast<long>(cp + short_total);
+            if (start < static_cast<long>(overlap)) break;
+            const PreambleHit e = psearch->search(win.data(), static_cast<size_t>(start));
+            if (!e.confirmed) break;
+            h = e;
         }
-        // The detector reports the strongest plateau in the window. A window
-        // that holds two preambles (a long preamble and a short cadence at a
-        // large FFT: FFT 16384 at 96 kHz fits two in the three-preamble
-        // window) therefore goes to whichever of the two the noise made
-        // slightly higher, and when that is the later one the frames between
-        // them are never decoded (measured: 5 of 6 frames, one noise seed in
-        // two). The earliest preamble is the one to take: look for another
-        // plateau before the one found, and repeat.
-        while (body_guess >= 0 && sr.valid) {
-            const long later_start = body_guess - static_cast<long>(cp + short_total);
-            if (later_start < static_cast<long>(short_total)) break;
-            early_win.assign(win.begin(), win.begin() + later_start);
-            SyncResult er;
-            if (sync->detectShortPreamble(early_win, er, kCarrierShortReps) && er.valid &&
-                er.timing_metric >= kMinShortPlateau) {
-                body_guess = er.timing_offset;
-                // The wide path measures the offset on the short block at
-                // wide_guess and locks there: it must follow the earliest
-                // preamble too, or it locks on the later of the two.
-                if (wide_guess > er.timing_offset) wide_guess = er.timing_offset;
-                sr = er;
-            } else {
-                break;
-            }
-        }
-        if (body_guess < 0 && wide_guess < 0) { miss(); return true; }
-        // A preamble found by the matched filter alone, with no usable plateau
-        // before it, may sit at a position the offset has shifted (the
-        // Zadoff-Chu body reads a whole-subcarrier offset as a timing shift),
-        // but it still says where the short block is to within a fraction of
-        // its length, which is all the offset estimate needs.
-        if (wide_guess < 0 && body_guess >= 0 && wideRangeOn()) wide_guess = body_guess;
-        const long guess = body_guess >= 0 ? body_guess : wide_guess;
+        // A stage-A hit, confirmed or not, may be another end's preamble with
+        // another number of long symbols: count the bodies really there. When
+        // the run of bodies reaches the end of what is buffered, nothing is
+        // decided yet: wait for the samples that settle it.
+        if (h.found && !h.side_lobe && h.body_start >= 0 && diagnoseFarBodies(h)) return false;
+        if (!h.confirmed) { consume(advance); return true; }
 
-        // The whole preamble (plus the refine window) must be inside the
-        // window before it can be used; until then drop only what lies before
-        // it.
-        const long margin = static_cast<long>(N / 8);
-        if (guess - static_cast<long>(cp) + static_cast<long>(K * sym) + margin >
-            static_cast<long>(W)) {
-            const long pre_start = guess - static_cast<long>(cp + short_total) - margin;
-            if (pre_start <= 0) { miss(); return true; }
-            consume(static_cast<size_t>(pre_start));
-            acq_scan_from = 0;   // the matched filter must see this preamble again
-            return true;
-        }
-
-        // A preamble whose carrier is further out than the receiver's own
-        // correction can ever reach is not locked on: the long symbols are
-        // Zadoff-Chu, so a whole-subcarrier offset reads as a shift in time and
-        // the block is found at a wrong position (statistic 29 to 48 against 92
-        // to 120 for the true block, measured), the fractional estimate sees
-        // nothing wrong, and every frame then fails until the lock is lost again
-        // (12 such locks cut 78 frames in a 5 Hz/s ramp past the limit). The
-        // short block says how far out the carrier is.
-        if (offsetPastLimit(wide_guess >= 0 ? wide_guess : body_guess)) {
+        const double spacing = sampleRate() / static_cast<double>(N);
+        if (std::fabs(h.offset_sc) > accept_sc) {
+            // A confirmed preamble past the accept range is refused, not
+            // locked on, and the whole block is dropped.
             ++st.offset_refused;
-            // Drop the whole preamble, not the part the usual miss keeps: its
-            // tail would be found again at the next look, with the short block
-            // gone from the window, and then nothing could say how far out the
-            // carrier is. The block can sit up to an FFT from where the shifted
-            // peak was placed.
-            const size_t end = static_cast<size_t>(std::max(0L, guess)) + K * sym + N;
-            consume(std::max(W - pre_len, std::min(W, end)));
+            st.refused_hz_last = h.offset_sc * spacing;
+            const size_t end = static_cast<size_t>(std::max(0L, h.body_start)) + (K - 1) * sym + N;
+            consume(std::max(advance, std::min(W, end)));
             return true;
         }
-
-        // Wide carrier offset: measured on the short block the trigger found,
-        // then the preamble is tried with the input turned back by it. When that
-        // finds nothing the preamble is tried as received, so a zero offset
-        // that the estimate got wrong (noise) costs a second attempt, not a
-        // missed preamble.
-        if (wide_guess >= 0 && wideRangeOn()) {
-            // One period into the block the guess marks. The guess can be off
-            // by tens of samples (a plateau placed by noise, or a matched-filter
-            // peak the offset shifted, which can put the block start before the
-            // window); the estimate takes any N + N/4 samples inside the 2.5 N
-            // block, so a start that is clamped to the window still lies in it.
-            const long s0 = std::max(0L, wide_guess - static_cast<long>(cp + short_total));
-            float f_sub = 0.f;
-            if (sync->estimateWideCFO(win, static_cast<size_t>(s0) + N / 4, wideMaxSubcarriers(), f_sub)) {
-                const double hz = static_cast<double>(f_sub) * sampleRate() / static_cast<double>(N);
-                // An offset under a quarter of a subcarrier is the ordinary
-                // receiver's own range: when the matched filter has already
-                // found the preamble, the signal is tried as received, exactly
-                // as with no range, and the estimate is not acted on.
-                const bool small = body_guess >= 0 && std::fabs(f_sub) < kWideActMinSubcarriers;
-                if (hz != 0.0 && !small && lockFrom(wide_guess, hz)) return true;
-            }
-        }
-        if (body_guess >= 0 && lockFrom(body_guess, 0.0)) return true;
-        miss();
+        if (lockFrom(h.body_start, h.offset_sc * spacing)) return true;
+        consume(advance);
         return true;
     }
 
-    /// Stage 2 onward on the window in `win`, for a preamble whose short block
-    /// the stage-1 trigger placed at `body_guess`. With wide_hz != 0 the window
-    /// is turned back by that offset first (a copy; `win` is left as received),
-    /// and a lock commits the same turn to the buffer and to the input that
-    /// follows. True when the preamble was used or consumed (the caller may
-    /// call again); false when no preamble was found, nothing consumed.
-    bool lockFrom(long body_guess, double wide_hz) {
-        const size_t W = win.size();
-        if (wide_hz != 0.0) {
-            wk = win;
-            rotateBlock(wk.data(), wk.size(), 0.0, 2.0 * kPi * wide_hz / sampleRate());
+    std::unique_ptr<FFTEngine> res_fft;
+
+    /// Carrier offset left in the K long bodies of `w` (their first starts at
+    /// `long_start`), subcarriers, positive when the signal is higher; zero when
+    /// it cannot be measured. The bodies are identical, so on the active bins
+    /// the coherent sum over the bodies of each bin's value, with the phase
+    /// ramp 2 pi f k sym / N of an offset f taken out of body k, is largest at
+    /// the true offset. The scan covers +-0.9 of the range the ramp can show
+    /// without wrapping. `gain` returns the metric at the peak over the metric
+    /// at zero offset (1 when there is no peak above zero).
+    double bodyResidualSc(const ComplexBuf& w, size_t long_start, double& gain) {
+        gain = 1.0;
+        if (K < 2 || !demod) return 0.0;
+        const auto& al = demod->allocation();
+        std::vector<size_t> bins(al.data_indices.begin(), al.data_indices.end());
+        bins.insert(bins.end(), al.pilot_indices.begin(), al.pilot_indices.end());
+        if (bins.empty() || long_start + K * sym > w.size()) return 0.0;
+        if (!res_fft) res_fft = std::make_unique<FFTEngine>(N);
+        std::vector<ComplexBuf> Y(K, ComplexBuf(bins.size()));
+        ComplexBuf in(N), out(N);
+        for (size_t k = 0; k < K; ++k) {
+            const size_t b0 = long_start + k * sym + cp;
+            for (size_t i = 0; i < N; ++i) in[i] = w[b0 + i];
+            res_fft->forward(in, out);
+            for (size_t j = 0; j < bins.size(); ++j) Y[k][j] = out[bins[j]];
         }
-        const ComplexBuf& w = (wide_hz != 0.0) ? wk : win;
-        // Stage 2: pin the first body with the long-block statistic in the
-        // narrow window around the stage-1 estimate (N/8 each way); the whole
-        // window only when that finds nothing (an estimate off by more, e.g.
-        // when the window opened inside the short block, so the plateau start
-        // is late by what was cut off).
-        const size_t span = (K - 1) * sym + N;
-        if (W < span) return false;
-        const size_t last_ok = W - span;
-        auto at = [&](long v) {
-            return static_cast<size_t>(std::max(0L, std::min(v, static_cast<long>(last_ok))));
-        };
-        const long eighth = static_cast<long>(N / 8);
-        LongBlockStat st1;
-        size_t d = 0;
-        bool found = det->search(w, at(body_guess - eighth), at(body_guess + eighth), K, st1) &&
-                     st1.stat >= acq_thr;
-        if (found) {
-            d = at(body_guess - eighth) + static_cast<size_t>(st1.offset);
-            // The block's correlation has side lobes of a quarter of its peak
-            // and more at half an FFT from it; a stage-1 estimate that is late
-            // by what a window opened inside the short block cut off (up to
-            // the whole short block) can put such a side lobe, which clears
-            // the threshold at a high SNR, in the narrow search and the block
-            // itself outside it. One FFT either side holds both: the largest
-            // peak there is the block.
-            LongBlockStat st1b;
-            if (det->search(w, at(static_cast<long>(d) - static_cast<long>(N)),
-                            at(static_cast<long>(d) + static_cast<long>(N)), K, st1b) &&
-                st1b.stat > st1.stat)
-                d = at(static_cast<long>(d) - static_cast<long>(N)) + static_cast<size_t>(st1b.offset);
-        } else {
-            LongBlockStat wide;
-            if (det->search(w, 0, last_ok, K, wide) && wide.stat >= acq_thr) {
-                found = true;
-                d = static_cast<size_t>(wide.offset);
+        const double per_body = 2.0 * kPi * static_cast<double>(sym) / static_cast<double>(N);
+        const int steps = static_cast<int>(0.9 * kPi / per_body / kResidualStepSc);
+        if (steps < 1) return 0.0;
+        std::vector<double> m(static_cast<size_t>(2 * steps + 1), 0.0);
+        for (int g = -steps; g <= steps; ++g) {
+            const double f = g * kResidualStepSc;
+            double acc = 0.0;
+            for (size_t j = 0; j < bins.size(); ++j) {
+                std::complex<double> s(0.0, 0.0);
+                for (size_t k = 0; k < K; ++k) {
+                    const double ph = -per_body * f * static_cast<double>(k);
+                    s += std::complex<double>(Y[k][j]) * std::complex<double>(std::cos(ph), std::sin(ph));
+                }
+                acc += std::norm(s);
             }
+            m[static_cast<size_t>(g + steps)] = acc;
         }
-        if (!found) { return false; }
-        // Stage 2b: which K bodies are they? The block's K bodies are
-        // identical, so a window one body early or late holds K - 1 of them
-        // and reads almost as high, and noise can hand the maximum to it. The
-        // two bodies at its edges decide: the one before the window against
-        // the window's last, and the one after the window against its first
-        // (a body before the real first one is the short block's end, a body
-        // after the last is payload, both near 1 against the n_data x Es/N0 of
-        // a real body). The window moves by one body while an outer body is
-        // the stronger.
-        for (size_t it = 0; it <= K + 1; ++it) {
-            const double before = d >= sym ? det->bodyStat(w, d - sym) : 0.0;
-            const double last_b = det->bodyStat(w, d + (K - 1) * sym);
-            const double after  = det->bodyStat(w, d + K * sym);
-            const double first_b = det->bodyStat(w, d);
-            if (before > last_b) d -= sym;
-            else if (after > first_b) d += sym;
-            else break;
+        size_t best = 0;
+        for (size_t i = 1; i < m.size(); ++i)
+            if (m[i] > m[best]) best = i;
+        double f = (static_cast<double>(best) - steps) * kResidualStepSc;
+        if (best > 0 && best + 1 < m.size()) {
+            const double d = m[best - 1] - 2.0 * m[best] + m[best + 1];
+            if (d < 0.0) f += kResidualStepSc * 0.5 * (m[best - 1] - m[best + 1]) / d;
         }
-        // Stage 2c: the whole block must be there at the chosen start, to
-        // within half a cyclic prefix: its peak must reach the periodic-check
-        // threshold (1e-4 over the positions the periodic check searches). A peak that cleared the
-        // acquisition threshold by chance, or the tail of a preamble whose
-        // first bodies were already consumed, fails here and the search goes on.
-        // The peak of this search, the center of what the channel smeared the
-        // block over, is where the window is placed.
-        LongBlockStat s2;
-        const size_t tol = std::max<size_t>(cp / 2, 1);
-        if (!det->search(w, at(static_cast<long>(d) - static_cast<long>(tol)),
-                         at(static_cast<long>(d) + static_cast<long>(tol)), K, s2) ||
-            s2.stat < static_cast<double>(pcheck_thr))
-            return false;
-        SyncResult fr;
-        fr.valid = true;
-        fr.timing_offset = static_cast<int>(at(static_cast<long>(d) - static_cast<long>(tol)) +
-                                            static_cast<size_t>(s2.offset));
+        const double m0 = m[static_cast<size_t>(steps)];
+        gain = m0 > 0.0 ? m[best] / m0 : 1.0;
+        return f;
+    }
+    /// Lock on the preamble whose first body starts at `body_start` in `win`,
+    /// carrier offset `offset_hz`. With offset_hz != 0 the window is turned
+    /// back by it first (a copy; `win` is left as received), and a lock
+    /// commits the same turn to the buffer and to the input that follows. The
+    /// lock is provisional until the first frame's PLS passes. True when the
+    /// preamble was used or consumed; false when it cannot be used, nothing
+    /// consumed.
+    bool lockFrom(long body_start, double offset_hz) {
+        const size_t W = win.size();
         // Open the FFT window half a cyclic prefix BEFORE the correlation
         // peak. The peak is the centre of whatever the channel and the
         // converter filters smeared the symbol over, so a window there puts
@@ -958,13 +948,36 @@ struct CarrierRx::Impl {
         // point, so the loop starts at zero error. The preamble is taken at
         // the same offset, so the channel estimate carries the matching phase
         // ramp.
-        const long peak_long = static_cast<long>(fr.timing_offset) - static_cast<long>(cp);
+        const long peak_long = body_start - static_cast<long>(cp);
         const long backoff = std::min(static_cast<long>(cp / 2), std::max(0L, peak_long));
         const long long_start = peak_long - backoff;
-        if (long_start < 0 || static_cast<size_t>(long_start) + K * sym > W) {
-            return false;
+        if (long_start < 0 || static_cast<size_t>(long_start) + K * sym > W) return false;
+        // The samples that follow the block must be in the window too: a lock
+        // on a preamble at the very end of the window would start the frame
+        // loop with nothing behind it. Move the window to the preamble and
+        // search again from there.
+        const long pre_start = body_start - static_cast<long>(cp + short_total);
+        if (pre_start > 0 && static_cast<size_t>(long_start) + 2 * K * sym > W) {
+            consume(static_cast<size_t>(pre_start));
+            return true;
         }
 
+        if (offset_hz != 0.0) {
+            wk = win;
+            rotateBlock(wk.data(), wk.size(), 0.0, 2.0 * kPi * offset_hz / sampleRate());
+        }
+        {
+            // The offset the search gave, checked on the bodies it turned back.
+            double gain = 1.0;
+            const double f_res = bodyResidualSc((offset_hz != 0.0) ? wk : win, static_cast<size_t>(long_start), gain);
+            const double fixed_hz = offset_hz + f_res * sampleRate() / static_cast<double>(N);
+            if (gain >= kResidualGainMin && std::fabs(fixed_hz) <= accept_sc * sampleRate() / static_cast<double>(N)) {
+                offset_hz = fixed_hz;
+                wk = win;
+                rotateBlock(wk.data(), wk.size(), 0.0, 2.0 * kPi * offset_hz / sampleRate());
+            }
+        }
+        const ComplexBuf& w = (offset_hz != 0.0) ? wk : win;
         ComplexBuf long_syms(w.begin() + long_start,
                              w.begin() + long_start + static_cast<ptrdiff_t>(K * sym));
         const bool ok = demod->processPreamble(long_syms, PreambleUse::Acquire, K);
@@ -972,6 +985,13 @@ struct CarrierRx::Impl {
         // that follows is front-aligned for the frame loop.
         const size_t used = static_cast<size_t>(long_start) + K * sym;
         if (ok) {
+            // Where the search resumes if the lock is not confirmed: one
+            // sample after the first body.
+            const size_t rd_win = rd;
+            prov_rd = rd_win + static_cast<size_t>(std::max(0L, body_start)) + 1;
+            prov_searched = searched + (prov_rd - rd_win);
+            prov_ever_locked = ever_locked;
+            prov_skipped = 0;
             // Frames that passed while the lock was gone, whatever the reason:
             // counted from the samples consumed since (an estimate; a hole's
             // own length is unknown). The counter position is unknown after
@@ -987,12 +1007,13 @@ struct CarrierRx::Impl {
                 if (n > 0) {
                     dec->onFramesSkipped(static_cast<unsigned>(std::min<size_t>(n, 0x7FFFFFFFu)), dep);
                     st.frames_skipped += n;
+                    prov_skipped = n;
                 }
             }
             dec->reset();
             ever_locked = true;
             state = CarrierRxState::Locked;
-            ++st.acquisitions;
+            provisional = true;
             // This preamble marks frame 0 of the (re)acquired stream; the
             // frame loop counts from here to meet the next periodic preamble
             // at the right cadence.
@@ -1005,9 +1026,41 @@ struct CarrierRx::Impl {
             resetDriftRate(0.5 * static_cast<double>(K * sym));
         }
         consume(used);
-        if (ok && wide_hz != 0.0) commitWide(wide_hz, used);
+        if (ok && offset_hz != 0.0) commitWide(offset_hz, used);
         return true;
     }
+
+    /// The provisional lock's first PLS did not pass: the lock was false (or a
+    /// true one lost to a PLS error, one frame). The turn-back is undone, the
+    /// buffer is put back to one sample after the rejected first body, and
+    /// the search resumes there.
+    void rejectProvisional() {
+        ++st.acq_unconfirmed;
+        provisional = false;
+        if (wide_on) {
+            rampBlock(prov_rot_start, true);
+            wsegs.clear();
+            wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
+        }
+        state = CarrierRxState::Searching;
+        ever_locked = prov_ever_locked;
+        st.frames_skipped -= std::min<uint64_t>(st.frames_skipped, prov_skipped);
+        dec->reset();
+        dep.onStreamBreak();
+        resetDriftRate(0.0);
+        frame_count = 0; ref_power = 0.f; silent_fails = 0; consec_fail = 0;
+        pre_pending_frame0 = false;
+        pending_advance = 0;
+        rd = prov_rd;
+        searched = prov_searched;
+        acq_scan_from = 0;
+    }
+    bool   provisional = false;       ///< the lock is waiting for its first PLS
+    size_t prov_rd = 0;               ///< buf index the search resumes at if the lock is rejected
+    size_t prov_searched = 0;
+    size_t prov_rot_start = 0;        ///< first buf index the turn-back was applied to
+    size_t prov_skipped = 0;
+    bool   prov_ever_locked = false;
     bool pre_pending_frame0 = false;   ///< the next frame is frame 0 of a lock (its preamble was consumed by acquire)
 
     // ------------------------------------------------------------------
@@ -1068,13 +1121,13 @@ struct CarrierRx::Impl {
         if (inforce != 0.0)
             rotateBlock(pre_seg.data(), pre_seg.size(), 0.0, 2.0 * kPi * inforce / sampleRate());
         const size_t d0  = short_total + cp + cp / 2;
-        const size_t tol = check_search;
-        LongBlockStat bs;
-        const bool have = det->search(pre_seg, d0 - tol, d0 + tol, K, bs);
-        ep.metric = have ? static_cast<float>(bs.stat) : 0.f;
+        const long   tol = static_cast<long>(check_search);
+        const PreambleHit hit = psearch->check(pre_seg.data(), pre_seg.size(), static_cast<long>(d0), tol, kCheckPfa);
+        const bool have = hit.body_start >= 0;
+        ep.metric = have ? static_cast<float>(hit.stat_a) : 0.f;
         if (have) {
-            const size_t d = d0 - tol + static_cast<size_t>(bs.offset);
-            ep.deviation = bs.offset - static_cast<int>(tol);
+            const size_t d = static_cast<size_t>(hit.body_start);
+            ep.deviation = static_cast<int>(hit.body_start - static_cast<long>(d0));
             // The largest peak of the wider range must be inside the reach: a
             // peak further out is a block displaced beyond what the loop moves
             // (or a side lobe of one), not this stream's preamble.
@@ -1083,10 +1136,12 @@ struct CarrierRx::Impl {
                             e < static_cast<double>(ref_power) * std::pow(10.0, SIGNAL_GONE_DB / 10.0);
                 return ep;
             }
-            const double before = d >= sym ? det->bodyStat(pre_seg, d - sym) : 0.0;
-            const double last_b = det->bodyStat(pre_seg, d + (K - 1) * sym);
-            const double after  = det->bodyStat(pre_seg, d + K * sym);
-            const double first_b = det->bodyStat(pre_seg, d);
+            const ComplexSample* ps = pre_seg.data();
+            const size_t pn = pre_seg.size();
+            const double before = d >= sym ? psearch->bodyStat(ps, pn, static_cast<long>(d - sym)) : 0.0;
+            const double last_b = psearch->bodyStat(ps, pn, static_cast<long>(d + (K - 1) * sym));
+            const double after  = psearch->bodyStat(ps, pn, static_cast<long>(d + K * sym));
+            const double first_b = psearch->bodyStat(ps, pn, static_cast<long>(d));
             ep.present = ep.metric >= pcheck_thr && !(before > last_b) && !(after > first_b);
         }
         ep.silent = !ep.present && ref_power > 0.f &&
@@ -1162,7 +1217,6 @@ struct CarrierRx::Impl {
     }
 
     ComplexBuf pre_seg;
-    ComplexBuf early_win;   // acquire(): the window up to a found plateau
 
     /// Cut, demodulate and decode one frame. False when the buffer does not
     /// hold it yet.
@@ -1206,6 +1260,7 @@ struct CarrierRx::Impl {
                         return true;
                     }
                     ++st.window_realigned;
+                    demod->widenNextRefresh();
                     return true;   // the caller comes back: the check runs again on the moved window
                 }
             }
@@ -1232,30 +1287,78 @@ struct CarrierRx::Impl {
         nv.assign(S * Nd, 0.f);   // 0 = erasure for the decoder
         const auto& alloc = demod->allocation();
         double power = 0.0;
+        // At low SNR the frame is equalized again from one estimate pooled
+        // over the preamble and all of its pilots (OFDMDemodulator::poolFrame);
+        // the per-symbol pass below still runs, for its loops and as the
+        // fallback.
+        const bool pooled = demod->pooledFrameWanted(cfg.pooled_estimate_threshold_db);
+        if (pooled) demod->beginFrameCapture(S);
+        demod->beginFrame();   // the frame's first symbol (the PLS) is symbol 0 of the pilot polarity
         for (size_t s = 0; s < S; ++s) {
             one_sym.assign(buf.begin() + static_cast<ptrdiff_t>(rd + s * sym),
                            buf.begin() + static_cast<ptrdiff_t>(rd + (s + 1) * sym));
             for (const auto& v : one_sym) power += std::norm(v);
             if (dr_applied != 0.0) removeDriftChirp(one_sym, dr_n + static_cast<double>(s * sym));
             eq.clear();
+            // A front-end step inside the symbol's body: its pilots are not
+            // the channel (the demodulator holds its estimate over it).
+            const uint64_t w0 = buf_abs0 + rd + s * sym;
+            bool disc = false;
+            for (const uint64_t mk : disc_marks)
+                if (mk + discGuard() >= w0 + cp && mk < w0 + sym + discGuard()) disc = true;
+            if (disc) demod->markDiscontinuity();
             if (!demod->demodulate(one_sym, eq) || eq.size() != Nd) continue;
             const ComplexBuf& H = demod->channelEstimate();
             const SampleBuf& nb = demod->noiseVariancePerBin();
             for (size_t i = 0; i < Nd; ++i) {
                 const size_t bin = alloc.data_indices[i];
                 const float h2 = std::max(std::norm(H[bin]), 1e-12f);
-                const float v = nb.empty() ? demod->noiseVariance() : nb[bin];
+                float v = nb.empty() ? demod->noiseVariance() : nb[bin];
+                if (disc) v = std::max(v, demod->discontinuityNoiseVariance());
                 cells[s * Nd + i] = eq[i];
                 nv[s * Nd + i] = v / h2;
             }
         }
+        if (pooled) {
+            ComplexBuf pc;
+            std::vector<float> pn;
+            if (demod->poolFrame(pc, pn) && pc.size() == cells.size()) {
+                cells.swap(pc);
+                nv.swap(pn);
+            }
+            demod->endFrameCapture();
+        }
         power /= static_cast<double>(frame_len);
+        {
+            const uint64_t frame_end = buf_abs0 + rd + frame_len;
+            disc_marks.erase(std::remove_if(disc_marks.begin(), disc_marks.end(),
+                                            [&](uint64_t mk) { return mk + discGuard() < frame_end; }),
+                             disc_marks.end());
+        }
         consume(frame_len);
         dr_n += static_cast<double>(frame_len);
 
         const uint8_t* fb = last_mode.valid ? &last_mode.mode : nullptr;
         const LinkFrameResult r = dec->decodeFrame(cells.data(), nv.data(), cells.size(), fb, dep);
         const bool ok = r.codewords_ok > 0;
+
+        if (r.pls_ok) {
+            st.far_plan_check = -1;
+            st.far_pls_copies = 0;
+            far_seen_check = -1;
+        } else if (!r.pls_rejected && !r.bad_input) {
+            diagnosePls();
+        }
+
+        // A provisional lock stands on its first PLS: CRC and plan check
+        // passed (the counter rule is not applied to the first one). Without
+        // it the lock was false or the PLS was lost; the frame is not
+        // reported and the search resumes after the first body.
+        if (provisional) {
+            if (!r.pls_ok) { rejectProvisional(); return true; }
+            provisional = false;
+            ++st.acquisitions;
+        }
 
         ++st.frames;
         st.codewords    += r.codewords;
@@ -1348,7 +1451,7 @@ struct CarrierRx::Impl {
         size_t done = 0;
         for (;;) {
             if (state == CarrierRxState::Searching) {
-                if (!fill(acq_window)) break;
+                if (!fill(std::max(acq_window, acq_hold))) break;
                 acquire();
             } else {
                 if (max_frames != 0 && done >= max_frames) break;
@@ -1449,13 +1552,16 @@ void CarrierRx::frontEndRetuned(double delta_hz, uint64_t from_sample, double ea
         if (from_sample < oldest)
             throw std::invalid_argument(
                 "frontEndRetuned: from_sample is before the oldest input the receiver still holds");
-        if (m.state == CarrierRxState::Locked)
+        if (m.state == CarrierRxState::Locked) {
             m.retuneFrom(static_cast<size_t>(from_sample - m.buf_abs0), -delta_hz, early_samples);
+            if (delta_hz != 0.0) m.disc_marks.push_back(from_sample);
+        }
     }
     m.fe_hz += delta_hz;
 }
 double CarrierRx::driftLimitHz() const { return impl_->driftLimitHz(); }
 double CarrierRx::driftRateHzPerS() const { return impl_->dr_applied; }
+bool CarrierRx::provisional() const { return impl_->provisional; }
 float CarrierRx::preambleCheckThreshold() const { return impl_->pcheck_thr; }
 double CarrierRx::searchRangeHz() const {
     return impl_->state == CarrierRxState::Searching ? impl_->cfg.cfo_acquisition_range_hz : 0.0;

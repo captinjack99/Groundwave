@@ -16,6 +16,15 @@
 // exactness of the exclusive path needs a hardware loop (a device whose
 // output is wired to its input digitally) and is not gated here.
 //
+// Also covered: the engine's default start() path (mono rings), a stop and
+// restart of one object under load, and the open that fails against a held
+// pair (the refusal is named as a refusal, and the holder keeps running).
+// Still not provable on the cable: the shared fallback after a refusal (Windows
+// blocks a shared open while another program holds the endpoint exclusively,
+// and the exclusive-control setting of the cable is not changed from a test),
+// recovery from a lost or removed device (the cable cannot be removed), and a
+// stuck driver call.
+//
 // Not gated on purpose: playbackUnderrunFrames() (it counts the silence the
 // layer plays when the ring is empty), and the played-against-captured frame
 // difference in shared mode (it exceeds 4 periods there; it is printed). The
@@ -385,19 +394,151 @@ void caseRefusal() {
     cb.stream_policy = DeviceStreamPolicy::ExclusiveThenShared;
     const bool b1 = b.startDuplexChannels(tx2, rx2, cb);
     std::printf("  B ExclusiveThenShared: %d [%s]\n", b1 ? 1 : 0, b.lastError().c_str());
+    // A held pair is not a rate problem: the refusal is classified as such and
+    // the shared fallback is tried. Windows also blocks a shared open while an
+    // exclusive holder exists, so the fallback itself cannot succeed on the
+    // cable; what is checked is that the sentence is the refusal's, not "does
+    // not accept this rate". The capture end is opened first (the open order is
+    // capture, then playback), so it is the one named.
     check(!b1, "B (ExclusiveThenShared) is refused");
-    check(b.lastError().find(kPb) != std::string::npos &&
-          b.lastError().find("another program holds it in exclusive mode") != std::string::npos,
-          "the sentence names the playback device and says another program holds it in exclusive mode");
+    check((b.lastError().find(kCap) != std::string::npos || b.lastError().find(kPb) != std::string::npos) &&
+          b.lastError().find("another program holds it in exclusive mode") != std::string::npos &&
+          b.lastError().find("does not accept") == std::string::npos,
+          "the sentence names a cable device and says another program holds it in exclusive mode");
     cb.stream_policy = DeviceStreamPolicy::ExclusiveOnly;
     const bool b2 = b.startDuplexChannels(tx2, rx2, cb);
     std::printf("  B ExclusiveOnly: %d [%s]\n", b2 ? 1 : 0, b.lastError().c_str());
     check(!b2, "B (ExclusiveOnly) is refused");
-    check(b.lastError().find("Choose Automatic") != std::string::npos, "the sentence ends with the Automatic advice");
+    check(b.lastError().find("choose Automatic") != std::string::npos ||
+          b.lastError().find("Choose Automatic") != std::string::npos, "the sentence ends with the Automatic advice");
+    check(b.lastError().find("does not accept") == std::string::npos, "the refusal is not reported as an unsupported rate");
+
+    // A is exclusive, so B's refused opens cannot have cut it off; A keeps moving frames.
+    const uint64_t a_pb0 = a.playbackFramesMoved(), a_cp0 = a.captureFramesMoved();
     std::vector<float> sink;
     collect(rx, 0.5, sink);
     check(a.isRunning(), "A still runs");
+    check(a.playbackFramesMoved() > a_pb0 && a.captureFramesMoved() > a_cp0, "A still moves frames both ways after B's refusals");
     a.stop();
+}
+
+/// A shared stream A on the pair, then an exclusive open B at the same pair.
+/// Windows cuts A off at B's Initialize whether or not B then goes on to fail,
+/// so this is printed, not gated: which of A's directions survived and what B
+/// reported. B opens capture first and refuses everything it can know before
+/// Initialize, so a request that cannot open (an unsupported rate) never gets
+/// as far as cutting A off; that part is gated.
+void caseEviction() {
+    std::printf("\n[a shared stream, then an exclusive open on the same pair]\n");
+    HWAudioDevice a;
+    if (!a.init()) { check(false, "init"); return; }
+    HWAudioConfig cfg = cableConfig(a, 192000, DeviceStreamPolicy::SharedOnly);
+    std::vector<float> silence(2 * 4800, 0.f);
+    RingBuffer tx(1u << 20), rx(1u << 20);
+    tx.write(silence.data(), silence.size());
+    const bool oka = a.startDuplexChannels(tx, rx, cfg);
+    check(oka, "A opens the pair shared");
+    if (!oka) return;
+    std::vector<float> sink;
+    collect(rx, 0.3, sink);
+
+    HWAudioDevice b;
+    if (!b.init()) { check(false, "init B"); a.stop(); return; }
+    RingBuffer tx2(1u << 16), rx2(1u << 16);
+    HWAudioConfig cb = cableConfig(b, 384000, DeviceStreamPolicy::ExclusiveOnly);   // the cable does not take it
+    const uint64_t pb0 = a.playbackFramesMoved(), cp0 = a.captureFramesMoved();
+    const bool b1 = b.startDuplexChannels(tx2, rx2, cb);
+    collect(rx, 0.5, sink);
+    check(!b1, "B at an unsupported rate is refused");
+    check(a.isRunning() && a.playbackFramesMoved() > pb0 && a.captureFramesMoved() > cp0,
+          "the refused open did not cut A off in either direction");
+
+    cb = cableConfig(b, 192000, DeviceStreamPolicy::ExclusiveOnly);
+    const uint64_t pb1 = a.playbackFramesMoved(), cp1 = a.captureFramesMoved();
+    const bool b2 = b.startDuplexChannels(tx2, rx2, cb);
+    std::printf("  B exclusive at 192000 Hz: %d [%s]\n", b2 ? 1 : 0, b.lastError().c_str());
+    collect(rx, 0.5, sink);
+    std::printf("  A after B: running %d, playback frames +%llu, capture frames +%llu (printed, not gated)\n",
+                a.isRunning() ? 1 : 0, static_cast<unsigned long long>(a.playbackFramesMoved() - pb1),
+                static_cast<unsigned long long>(a.captureFramesMoved() - cp1));
+    if (b2) b.stop();
+    a.stop();
+}
+
+/// The engine's default path: start() with mono rings, the device picks the
+/// channel count. Cable only, silence on the transmit side.
+void caseMonoStart(uint32_t rate) {
+    std::printf("\n[start() (mono rings, device picks the channels) at %u Hz, exclusive, 1.5 s]\n", rate);
+    HWAudioDevice dev;
+    if (!dev.init()) { check(false, "init"); return; }
+    HWAudioConfig cfg = cableConfig(dev, rate, DeviceStreamPolicy::ExclusiveOnly);
+    cfg.playback_channels = 0;
+    cfg.capture_channels = 0;
+    RingBuffer tx(1u << 20), rx(1u << 20);
+    std::vector<float> silence(4800, 0.f);
+    tx.write(silence.data(), silence.size());
+    const bool ok = dev.start(tx, rx, cfg);
+    std::printf("  start %d [%s]\n", ok ? 1 : 0, dev.lastError().c_str());
+    check(ok, "start() opens the cable exclusive");
+    if (!ok) return;
+    printRates(dev);
+    const HWAudioRates r = dev.actualRates();
+    check(r.playback == rate && r.capture == rate, "both directions run at the requested rate");
+    check(r.playback_mode == DeviceStreamMode::Exclusive && r.capture_mode == DeviceStreamMode::Exclusive,
+          "both directions exclusive");
+    check(dev.actualPlaybackChannels() >= 1 && dev.actualCaptureChannels() >= 1, "the device picked a channel count both ways");
+    std::vector<float> got;
+    collect(rx, 1.5, got);
+    const bool running = dev.isRunning();
+    dev.stop();
+    collect(rx, 0.0, got);   // whatever the stop left in the ring
+    std::printf("  playback frames %llu, capture frames %llu, mono samples read %zu\n",
+                static_cast<unsigned long long>(dev.playbackFramesMoved()),
+                static_cast<unsigned long long>(dev.captureFramesMoved()), got.size());
+    check(running, "still running");
+    check(dev.captureOverrunEvents() == 0, "no capture overrun events");
+    check(got.size() > rate / 2, "the mono capture ring received about the captured frames (one sample per frame)");
+    check(static_cast<long long>(got.size()) == static_cast<long long>(dev.captureFramesMoved()),
+          "one mono sample per captured frame");
+}
+
+/// stop() and start() again on one object, three times, with the transmit ring
+/// kept full and the receive ring drained the whole time. Printed: the
+/// restart time. What this cannot show: a restart after a device was lost or
+/// removed (the cable cannot be removed from here).
+void caseRestartUnderLoad(uint32_t rate) {
+    std::printf("\n[stop and restart under load at %u Hz, exclusive, 3 rounds]\n", rate);
+    HWAudioDevice dev;
+    if (!dev.init()) { check(false, "init"); return; }
+    HWAudioConfig cfg = cableConfig(dev, rate, DeviceStreamPolicy::ExclusiveOnly);
+    RingBuffer tx(1u << 20), rx(1u << 20);
+    std::vector<float> chunk(2 * 2400, 0.f);   // 2400 frames of silence per pass
+    for (int round = 0; round < 3; ++round) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = dev.startDuplexChannels(tx, rx, cfg);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("  round %d: start %d in %.1f ms [%s]\n", round, ok ? 1 : 0, ms, dev.lastError().c_str());
+        check(ok, "round " + std::to_string(round) + " opens");
+        if (!ok) return;
+        std::vector<float> sink;
+        const auto t1 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() < 0.6) {
+            while (tx.available() < chunk.size() * 8) tx.write(chunk.data(), chunk.size());
+            collect(rx, 0.02, sink);
+        }
+        check(dev.isRunning(), "round " + std::to_string(round) + " runs under load");
+        check(dev.playbackFramesMoved() > rate / 4 && dev.captureFramesMoved() > rate / 4,
+              "round " + std::to_string(round) + " moved frames both ways");
+        check(dev.captureOverrunEvents() == 0, "round " + std::to_string(round) + " has no capture overrun events");
+        const auto t2 = std::chrono::steady_clock::now();
+        dev.stop();
+        std::printf("  round %d: stop in %.1f ms\n", round,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count());
+        // Leave nothing queued for the next round.
+        std::vector<float> drop(1 << 15);
+        while (tx.read(drop.data(), drop.size()) > 0) {}
+        while (rx.read(drop.data(), drop.size()) > 0) {}
+    }
 }
 
 void caseUnsupportedRate() {
@@ -437,7 +578,11 @@ int main() {
     caseExclusiveLoop(96000);
     caseShared(192000);
     caseShared(96000);
+    caseMonoStart(192000);
+    caseMonoStart(96000);
+    caseRestartUnderLoad(96000);
     caseRefusal();
+    caseEviction();
     caseUnsupportedRate();
     std::printf("\nwasapi_cable_test: %s (%d failed checks)\n", g_fail ? "FAILED" : "passed", g_fail);
     return g_fail ? 1 : 0;

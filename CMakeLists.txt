@@ -155,6 +155,7 @@ add_library(gw_core STATIC
     src/fft_engine.cpp
     src/symbol_mapper.cpp
     src/ofdm.cpp
+    src/preamble_search.cpp
     src/band_plan.cpp
     src/channelizer.cpp
     src/frame.cpp

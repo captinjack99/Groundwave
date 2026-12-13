@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <utility>
 #include <algorithm>
 #include <set>
 #include <limits>
@@ -232,6 +233,11 @@ void AudioEngine::startup() {
         resample_notice_given_.clear();
         shared_notice_given_.clear();
         stream_notice_given_.clear();
+        open_failure_said_.clear();
+        open_retry_wait_ = 0;
+        rate_below_      = 0;
+        rate_below_key_.clear();
+        once_.clear();
         // A Stop ends the session a reference was measured in: the tone's
         // reading is not kept across a restart (it is not saved either).
         inj_ref_           = InjectionReference{};
@@ -250,6 +256,9 @@ void AudioEngine::startup() {
         if (sim_ticks_) sim_now_ = std::chrono::steady_clock::now();
         else timer_->start(static_cast<int>(ecfg_.process_interval_ms));
         running_.store(true);
+        // A full rebuild asked for during the first build (a rate that did not
+        // open) was not queued while the engine was not yet running.
+        if (force_full_rebuild_) onConfigChanged();
         emit engineStarted();
     });
 
@@ -344,6 +353,13 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.alloc_modes.clear();
     c.rx_acq_seen  = 0;   // a new link counts from zero
     c.rx_gone_seen = 0;
+    c.far_long_events_seen = 0;
+    c.far_plan_events_seen = 0;
+    c.far_long_said   = 0;
+    c.far_plan_said   = -1;
+    c.far_copies_said = 0;
+    c.far_long_at = std::chrono::steady_clock::time_point{};
+    c.far_plan_at = std::chrono::steady_clock::time_point{};
     c.rx_state_prev = CarrierRxState::Searching;
     c.frame_number = 0;
     c.tx_mode_refusal_reported = false;
@@ -564,6 +580,7 @@ void AudioEngine::initDSP(bool soft) {
                 // GW_MONITOR_DEVICE=none: no device is opened; the rings and the
                 // decoded-audio path run as usual.
                 status_.monitor_state = 0;
+                once_.release("monitor");
                 if (!monitor_notice_reported_) {
                     monitor_notice_reported_ = true;
                     notify("The audio monitor is off (GW_MONITOR_DEVICE=none).");
@@ -580,11 +597,12 @@ void AudioEngine::initDSP(bool soft) {
                 if (monitorConflictsWithRadio(mon.name)) {
                     // The radio audio still holds this device exclusively.
                     status_.monitor_state = 2;
-                    notify(kMonitorConflictNotice);
+                    if (once_.say("monitor")) notify(kMonitorConflictNotice);
                     audio_monitor_.reset();
                 } else if (audio_monitor_->startMultiChannelPlayback(rings, pc)) {
                     monitor_channels_ = audio_monitor_->actualPlaybackChannels();
                     status_.monitor_state = 1;
+                    once_.release("monitor");
                 } else {
                     status_.monitor_state = 2;
                     if (!monitor_notice_reported_) {
@@ -871,6 +889,8 @@ void AudioEngine::buildCarriers(bool soft) {
             // gives. A carrier without a band plan has nothing to judge.
             const std::string one = judgePlans(judged_plans_);
             if (c1().plan.has_value()) problem = one;
+            else if (!judged_plans_[0].ok) problem = judged_plans_[0].refusal;
+            else problem = carrierLinkProblem(judged_plans_[0].ofdm);
         }
         // An adaptive carrier whose filter cannot give its highest mode's
         // rejection runs a shorter ladder: say so once (again only when the
@@ -888,6 +908,29 @@ void AudioEngine::buildCarriers(bool soft) {
         if (cap_notice != cap_notice_said_) {
             cap_notice_said_ = cap_notice;
             if (!cap_notice.empty()) notify(QString::fromStdString(cap_notice));
+        }
+        // A fixed or VCM carrier whose I/Q image has to be held further down than the
+        // router's balance estimate reaches at once loses frames until it settles:
+        // say so, once per start. Nothing is held back.
+        if (problem.empty()) {
+            std::vector<CarrierPlan> pl(kMaxCarriers);
+            std::vector<int> keys(kMaxCarriers, -1);
+            std::vector<size_t> active;
+            std::vector<double> inj;
+            for (const Carrier& c : carriers_) {
+                if (c.index != 0 && !c.enabled) continue;
+                if (c.index >= kMaxCarriers) continue;
+                pl[c.index] = judgedPlanOf(c);
+                keys[c.index] = rxPairKey(c);
+                active.push_back(c.index);
+                inj.push_back(injection_pct_[c.index]);
+            }
+            const std::vector<double> lv = carrierTxLevelsDb(inj);
+            std::vector<double> level(kMaxCarriers, 0.0);
+            for (size_t k = 0; k < active.size() && k < lv.size(); ++k) level[active[k]] = lv[k];
+            const std::vector<std::string> bn = iqBalanceStartNotices(pl, keys, level);
+            for (size_t i = 0; i < bn.size(); ++i)
+                if (!bn[i].empty() && once_.say("iq-balance:" + bn[i])) notify(QString::fromStdString(bn[i]));
         }
         // A device rate the devices gave by themselves cannot be raised by
         // the carrier: an OFDM rate above it has no converter to run on.
@@ -1059,7 +1102,24 @@ void AudioEngine::startHardwareAudio() {
     tx_seen_underruns_   = 0;
     status_.radio_audio_state = 0;
     hw_open_retry_ = false;
-    if (!ecfg_.use_hw_audio) return;
+    if (!ecfg_.use_hw_audio && !ecfg_.test_open) return;
+    if (ecfg_.test_open) {
+        // Test seam: the function stands for the device open (nothing is
+        // opened, the engine stays in software loopback).
+        const uint32_t rate = multi_channel_ ? modem_p_.sample_rate : modem_->txRate();
+        hw_cfg_.sample_rate = rate;
+        const DeviceStreamPolicy policy = rate_was_automatic_ ? rate_choice_.policy
+                                                              : DeviceStreamPolicy::ExclusiveOnly;
+        const std::string err = ecfg_.test_open(rate, policy);
+        if (err.empty()) {
+            hw_open_tries_ = 0;
+            rate_below_    = 0;
+            open_failure_said_.clear();
+        } else {
+            handleOpenFailure(err, rate);
+        }
+        return;
+    }
 
     hw_audio_ = std::make_unique<HWAudioDevice>();
     bool hw_ok = false;
@@ -1097,15 +1157,16 @@ void AudioEngine::startHardwareAudio() {
                 static_cast<size_t>(hacfg.sample_rate) * 2u * cap_ch_);
             hw_cfg_ = hacfg;
             opened = hw_audio_->startDuplexChannels(*mc_tx_ring_, *mc_rx_ring_, hacfg);
-            if (!opened && !hw_audio_->lastError().empty())
-                notify(QString::fromStdString(hw_audio_->lastError()));
         } else {
             hw_cfg_ = hacfg;
             opened = hw_audio_->start(modem_->txRing(), modem_->rxRing(), hacfg);
-            if (!opened && !hw_audio_->lastError().empty())
-                notify(QString::fromStdString(hw_audio_->lastError()));
         }
         if (opened) {
+            // How the open directions run is said first: a device that fell
+            // back to shared mode (exclusive control refused) and is then
+            // refused for its rate has to be said to run shared before the
+            // refusal, which is about the rate it runs at.
+            notifyStreamNotice();
             // A device that opened but runs at another rate, or cannot carry
             // the band at the rate it runs at, is refused here and falls into
             // the same fallback as a device that would not open (the refusal
@@ -1114,47 +1175,12 @@ void AudioEngine::startHardwareAudio() {
             if (hw_ok) {
                 hw_open_tries_ = 0;
                 rate_below_    = 0;
+                open_failure_said_.clear();
                 reroute_seen_  = hw_audio_->rerouteCount();
-                notifyStreamNotice();
                 releaseAuxDevicesOfRadio();
             }
-        } else if (rate_was_automatic_ &&
-                   hw_audio_->resolveDeviceRate(deviceSelectionOf(ecfg_, hacfg.playback_channels,
-                                                                  hacfg.capture_channels),
-                                                hacfg.sample_rate).rate != 0) {
-            // The devices list a lower rate than the one that failed: open
-            // again at it. The next resolve takes only rates under this one.
-            // (The failure sentence was reported when the open failed.)
-            rate_below_ = hacfg.sample_rate;
-            notify(QString("The audio devices did not open at %1 Hz; the audio is rebuilt at "
-                           "the next lower rate they list.").arg(hacfg.sample_rate));
-            requestFullRebuild();
-        } else if (ecfg_.playback_device >= 0 || ecfg_.capture_device >= 0 ||
-                   !ecfg_.playback_device_name.empty() ||
-                   !ecfg_.capture_device_name.empty()) {
-            // The selected device is gone (unplugged since it was chosen),
-            // cannot be told from another of the same name, or refuses this
-            // rate. start() does not open whichever card now holds the
-            // index, and the engine does not substitute the system default
-            // either: this is the TRANSMIT path, and the default output is
-            // usually the speakers, not the radio. Say which selection failed
-            // and stay in loopback until the user reconnects the device or
-            // picks another one. The recovery tick lists the devices and
-            // rebuilds when both are listed again (at most 3 times).
-            hw_open_retry_ = true;
-            auto label = [](int idx, const std::string& name) {
-                if (!name.empty()) return QString("'%1'").arg(QString::fromStdString(name));
-                return (idx < 0) ? QString("system default") : QString("#%1").arg(idx);
-            };
-            notify(QString("The selected audio device (playback %1, capture %2) "
-                           "could not be opened at %3 Hz — running in loopback. "
-                           "Reconnect it or choose another device.")
-                       .arg(label(ecfg_.playback_device, ecfg_.playback_device_name),
-                            label(ecfg_.capture_device, ecfg_.capture_device_name),
-                            QString::number(hacfg.sample_rate)));
         } else {
-            notify("The system default audio devices could not be opened — "
-                   "running in loopback.");
+            handleOpenFailure(hw_audio_->lastError(), hacfg.sample_rate);
         }
     } else {
         notify("Hardware audio could not be initialised — running in loopback.");
@@ -1172,6 +1198,126 @@ void AudioEngine::startHardwareAudio() {
         pass_primed_      = false;
         pass_margin_said_ = false;
     }
+}
+
+// What a failed open of the radio device came from, read from the sentence the
+// device layer gave. Only a rate or format the driver does not accept is a
+// reason to try a lower rate.
+AudioEngine::OpenFailure AudioEngine::classifyOpenFailure(const std::string& sentence) {
+    const auto has = [&](const char* t) { return sentence.find(t) != std::string::npos; };
+    if (has("did not answer")) return OpenFailure::DriverHung;
+    if (has("not found") || has("could not be found")) return OpenFailure::Gone;
+    if (has("another program")) return OpenFailure::Busy;
+    if (has("refused exclusive use") || has("exclusive control is turned off") ||
+        has("denied this program exclusive") || has("Advanced properties"))
+        return OpenFailure::NotAllowed;
+    if (has("does not accept") || has("accepts no sample rate")) return OpenFailure::Format;
+    return OpenFailure::Other;
+}
+
+std::string AudioEngine::streamNoticeAfterRule(const std::string& notice, bool shared_by_rule) {
+    if (!shared_by_rule) return notice;
+    // The sentences are whole, each ending in a period and a space.
+    std::string out;
+    size_t pos = 0;
+    while (pos < notice.size()) {
+        size_t end = notice.find(". ", pos);
+        const size_t next = (end == std::string::npos) ? notice.size() : end + 2;
+        std::string sentence = notice.substr(pos, next - pos);
+        while (!sentence.empty() && sentence.back() == ' ') sentence.pop_back();
+        const bool generic =
+            sentence.find(" device runs in shared mode at ") != std::string::npos ||
+            sentence.rfind("The engine mixes the signal", 0) == 0 ||
+            sentence.rfind("Windows converts the ", 0) == 0;
+        if (!generic && !sentence.empty()) {
+            if (!out.empty()) out += ' ';
+            out += sentence;
+        }
+        pos = next;
+    }
+    return out;
+}
+
+bool AudioEngine::resolvedAutomaticChoice(DeviceRateChoice& out) const {
+    std::lock_guard<std::mutex> lk(choice_mtx_);
+    if (!published_choice_set_) return false;
+    out = published_choice_;
+    return true;
+}
+
+// The device selection and the rate policy, as one string: what rate_below_
+// and the failure sentence last said belong to.
+std::string AudioEngine::selectionKey() const {
+    bool automatic = false;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        automatic = state_.device_rate_automatic;
+    }
+    std::string k = automatic ? "A|" : "E|";
+    k += std::to_string(ecfg_.playback_device) + "|" + ecfg_.playback_device_name + "|";
+    k.append(ecfg_.playback_device_id.begin(), ecfg_.playback_device_id.end());
+    k += "|" + std::to_string(ecfg_.capture_device) + "|" + ecfg_.capture_device_name + "|";
+    k.append(ecfg_.capture_device_id.begin(), ecfg_.capture_device_id.end());
+    return k;
+}
+
+bool AudioEngine::selectedDevicesListed() const {
+    if (ecfg_.test_rate_lists)
+        return !ecfg_.test_playback_rates.empty() && !ecfg_.test_capture_rates.empty();
+    HWAudioDevice probe;
+    std::vector<uint32_t> pb, cap;
+    return probe.init() &&
+           probe.nativeRates(deviceSelectionOf(ecfg_, hw_cfg_.playback_channels,
+                                               hw_cfg_.capture_channels), pb, cap) &&
+           !pb.empty() && !cap.empty();
+}
+
+// The radio device did not open. Say why once, say what happens next, and
+// lower the automatic rate only when the rate was the reason.
+void AudioEngine::handleOpenFailure(const std::string& error_in, uint32_t rate) {
+    const std::string error = error_in.empty()
+        ? ("The audio device could not be opened at " + std::to_string(rate) + " Hz.")
+        : error_in;
+    const OpenFailure why = classifyOpenFailure(error);
+    last_open_failure_ = why;
+    const bool news = (error != open_failure_said_);
+    open_failure_said_ = error;
+    if (why == OpenFailure::Format && rate_was_automatic_ &&
+        probeAutomaticRate(nullptr, rate).rate != 0) {
+        // The devices list a lower rate than the one that failed: open again at
+        // it. The next resolve takes only rates under this one.
+        rate_below_     = rate;
+        rate_below_key_ = selectionKey();
+        notify(QString::fromStdString(error) +
+               " The audio is rebuilt at the next lower rate the devices list.");
+        requestFullRebuild();
+        return;
+    }
+    // A device that is busy, refuses exclusive control, is gone, or does not
+    // answer says nothing about the rate: the rate is not lowered, and a
+    // lowered one from an earlier failure is forgotten.
+    if (why != OpenFailure::Format) rate_below_ = 0;
+    hw_open_retry_  = (why != OpenFailure::Format);
+    // A driver that did not answer blocked the engine thread for seconds: it is
+    // asked again only after about a minute.
+    if (why == OpenFailure::DriverHung) open_retry_wait_ = 19;
+    if (!news) return;
+    const char* tail = " Running in loopback.";
+    switch (why) {
+        case OpenFailure::Gone:
+            tail = " Running in loopback; the audio is rebuilt when the device is listed "
+                   "again. You can also choose another device.";
+            break;
+        case OpenFailure::Busy:
+            tail = " Running in loopback; the radio audio opens when that program lets go.";
+            break;
+        case OpenFailure::Format:
+            tail = " Running in loopback; choose another device or rate.";
+            break;
+        default:
+            break;
+    }
+    notify(QString::fromStdString(error) + tail);
 }
 
 DeviceRateChoice AudioEngine::probeAutomaticRate(bool* no_device_layer, uint32_t below) const {
@@ -1213,10 +1359,23 @@ bool AudioEngine::resolveDeviceRate() {
         automatic = state_.device_rate_automatic;
         stored    = state_.modem.sample_rate;
     }
+    // A lowered rate and a failure sentence belong to the devices and the
+    // policy they were found with; another selection starts clean.
+    {
+        const std::string key = selectionKey();
+        if (key != rate_below_key_) {
+            rate_below_      = 0;
+            open_failure_said_.clear();
+            open_retry_wait_ = 0;
+            rate_below_key_  = key;
+        }
+    }
     // An explicit rate, or the software loopback (no device to ask): the
     // stored rate is the rate.
     if (!automatic || !(ecfg_.use_hw_audio || ecfg_.test_rate_lists)) {
         rate_below_ = 0;
+        std::lock_guard<std::mutex> lk(choice_mtx_);
+        published_choice_set_ = false;
         return true;
     }
 
@@ -1227,6 +1386,11 @@ bool AudioEngine::resolveDeviceRate() {
     if (no_device_layer) return true;
     rate_was_automatic_ = true;
     rate_choice_        = choice;   // the policy startHardwareAudio() opens with
+    {
+        std::lock_guard<std::mutex> lk(choice_mtx_);
+        published_choice_     = choice;
+        published_choice_set_ = true;
+    }
     rate_retry_         = (choice.rate == 0);
     if (choice.rate == 0) {
         notify(QString::fromStdString(choice.message) +
@@ -1278,7 +1442,12 @@ bool AudioEngine::resolveDeviceRate() {
 // device that comes back worse than it was is announced again.
 void AudioEngine::notifyStreamNotice() {
     if (!hw_audio_) return;
-    const std::string& n = hw_audio_->streamNotice();
+    // Under the rule's own shared choice the rule's notice already said what
+    // shared mode costs; the stream notice then adds only what is new.
+    const bool shared_by_rule = rate_was_automatic_ &&
+                                rate_choice_.policy == DeviceStreamPolicy::SharedOnly &&
+                                !shared_notice_given_.empty();
+    const std::string n = streamNoticeAfterRule(hw_audio_->streamNotice(), shared_by_rule);
     if (n.empty()) {
         stream_notice_given_.clear();
         return;
@@ -1325,14 +1494,14 @@ void AudioEngine::releaseAuxDevicesOfRadio() {
         audio_monitor_.reset();
         monitor_channels_     = 0;
         status_.monitor_state = 2;
-        notify(kMonitorConflictNotice);
+        if (once_.say("monitor")) notify(kMonitorConflictNotice);
     }
     for (auto it = mic_captures_.begin(); it != mic_captures_.end();) {
         if (it->second.dev &&
             micConflictsWithRadio(it->second.cfg.capture_name, it->second.cfg.capture_device)) {
             it->second.dev->stop();
+            if (once_.say("mic:" + it->first)) notify(kMicConflictNotice);
             it = mic_captures_.erase(it);
-            notify(kMicConflictNotice);
         } else {
             ++it;
         }
@@ -1417,17 +1586,24 @@ void AudioEngine::configureAmcModes(const Carrier& c) {
     // by the pair's requirement (amcCandidateModes). Its rate is the net rate
     // of that frame, preamble share included.
     std::vector<AMCLinkMode> modes;
-    const int floor_mode = carrierFloorMode(c);
+    // Every candidate runs in the carrier's one frame, so its rate is the net
+    // rate of that frame in the candidate's mode.
+    CarrierLinkConfig lc;
+    try {
+        lc = makeCarrierLinkConfig(c.ofdm, frameProfileOf(c), 1.0);
+    } catch (const std::invalid_argument&) {
+        amc_.restrictTo(modes);
+        amc_restricted_ = true;
+        notify("Adaptive modulation has no mode this carrier can run; it "
+               "stays at the configured mode.");
+        return;
+    }
     for (const int idx : amcCandidateModes(c)) {
         const LinkMode* lm = linkMode(static_cast<uint8_t>(idx));
         if (!lm) continue;
-        try {
-            CarrierLinkConfig lc = makeCarrierLinkConfig(
-                c.ofdm, static_cast<uint8_t>(idx), 0.100, 1.0, floor_mode);
-            modes.push_back({lm->mod, lm->rate, carrierNetBitrate(lc, static_cast<uint8_t>(idx))});
-        } catch (const std::invalid_argument&) {
-            continue;   // no frame for this pair on these OFDM parameters
-        }
+        const double rate = carrierNetBitrate(lc, static_cast<uint8_t>(idx));
+        if (rate <= 0.0) continue;   // the frame holds no codeword of this pair
+        modes.push_back({lm->mod, lm->rate, rate});
     }
     amc_.restrictTo(modes);
     amc_restricted_ = true;
@@ -1514,20 +1690,13 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         }
     }
 
-    // One frame shape serves every mode: the one the most demanding mode
-    // (the one whose codeword needs the most cells) needs.
-    // The preamble's long-symbol count follows the most robust mode the carrier
-    // can transmit (its own mode, the lowest VCM slot, or the lowest rung of
-    // the adaptive ladder): its transmitter and its receiver are built from
-    // this one configuration, so they agree on it.
-    const int floor_mode = carrierFloorMode(c);
+    // One frame shape serves every mode, and it comes from the modes the
+    // carrier declares (its configured mode, its VCM slots, the whole adaptive
+    // ladder), never from the cap judged now or the mode sent now: two ends
+    // that declare the same modes build the same preamble and frames.
     CarrierLinkConfig lc;
     try {
-        lc = makeCarrierLinkConfig(c.ofdm, static_cast<uint8_t>(base), 0.100, 1.0, floor_mode);
-        for (uint8_t m : modes) {
-            const CarrierLinkConfig alt = makeCarrierLinkConfig(c.ofdm, m, 0.100, 1.0, floor_mode);
-            if (alt.frame.symbols_per_frame > lc.frame.symbols_per_frame) lc = alt;
-        }
+        lc = makeCarrierLinkConfig(c.ofdm, frameProfileOf(c), 1.0);
     } catch (const std::invalid_argument& e) {
         notify(QString::fromStdString(e.what()) +
                " Nothing is transmitted or decoded until it is corrected.");
@@ -1607,38 +1776,24 @@ CarrierPlan AudioEngine::enginePlanOf(const Carrier& c) const {
     std::vector<int> modes;
     bool cap = false;
     modeSetOf(c, modes, cap);
-    CarrierPlan p;
-    if (c.plan.has_value()) {
-        // The planner is told the modes the carrier can run: it holds the
-        // receive filter to the rejection the highest of them needs.
-        CarrierSpec spec = *c.plan;
-        spec.modes = modes;
-        spec.cap_modes = cap;
-        p = derivePlan(modem_p_.sample_rate, spec);
-    } else {
-        p.route = CarrierRoute::RealIF;
-        p.center_hz = c.center_hz;
-        p.device_rate = modem_p_.sample_rate;
-        p.ofdm = c.ofdm;
-        p.ofdm_rate_hz = static_cast<double>(c.ofdm.sample_rate);
-        p.modes = modes;
-        p.cap_modes = cap;
-        p.highest_mode = highestRequiredMode(modes);
-        p.max_mode_supported = p.highest_mode;
-        try {
-            p.spacing_hz = c.ofdm.subcarrierSpacing();
-            const BandEdges e = occupiedBandEdgesHz(c.ofdm);
-            p.occupied_low_hz  = c.center_hz + e.low_hz;
-            p.occupied_high_hz = c.center_hz + e.high_hz;
-            p.ok = true;
-        } catch (const std::exception& ex) {
-            p.refusal = ex.what();
-        }
+    if (!c.plan.has_value()) {
+        // The same function the configuration checks use, so a rate the
+        // converter cannot reach is refused at the start check with the same
+        // sentence, not at converter build.
+        CarrierModeSet set;
+        set.modes = modes;
+        set.cap_modes = cap;
+        return unplannedCarrierPlan(modem_p_.sample_rate, c.center_hz, c.ofdm, set, c.index);
     }
+    // The planner is told the modes the carrier can run: it holds the
+    // receive filter to the rejection the highest of them needs.
+    CarrierSpec spec = *c.plan;
+    spec.modes = modes;
+    spec.cap_modes = cap;
     // The receiver's real pull-in, read from the plan's own numerology
     // (which is the carrier's: the loader and the GUI set the carrier's
     // numerology from its plan).
-    return withReceiverPullIn(std::move(p));
+    return withReceiverPullIn(limitOfdmRate(derivePlan(modem_p_.sample_rate, spec), c.index));
 }
 
 void AudioEngine::modeSetOf(const Carrier& c, std::vector<int>& modes, bool& cap) const {
@@ -1702,7 +1857,7 @@ std::vector<int> AudioEngine::amcFeasibleModes(const Carrier& c) const {
             if (idx < 0) continue;
             try {
                 CarrierLinkConfig lc = makeCarrierLinkConfig(
-                    c.ofdm, static_cast<uint8_t>(idx), 0.100, 1.0);
+                    c.ofdm, linkFrameProfileFor(c.ofdm, {static_cast<uint8_t>(idx)}, 0.100), 1.0);
                 if (!validateCarrierLinkConfig(lc).empty()) continue;
                 if (!linkFrameGeometry(lc.frame, static_cast<uint8_t>(idx)).ok) continue;
                 out.push_back(idx);
@@ -1720,16 +1875,100 @@ std::string AudioEngine::judgePlans(std::vector<CarrierPlan>& by_index) const {
     std::vector<CarrierPlan> plans;
     std::vector<int> keys;
     std::vector<size_t> who;
+    std::vector<double> inj;
     for (const Carrier& c : carriers_) {
         if (c.index != 0 && !c.enabled) continue;
         plans.push_back(enginePlanOf(c));
         keys.push_back(rxPairKey(c));
         who.push_back(c.index);
+        inj.push_back(injection_pct_[c.index]);
     }
-    const std::string why = validateCarriersCapped(plans, keys);
+    // A numerology the link layer cannot be built on is refused first, as the
+    // configuration check (carriersProblem) refuses it.
+    std::string why;
+    for (const CarrierPlan& p : plans) {
+        if (!p.ok) continue;
+        why = carrierLinkProblem(p.ofdm);
+        if (!why.empty()) break;
+    }
+    if (why.empty()) why = validateCarriersCapped(plans, keys, carrierTxLevelsDb(inj));
     by_index.assign(kMaxCarriers, CarrierPlan{});
     for (size_t i = 0; i < plans.size(); ++i) by_index[who[i]] = std::move(plans[i]);
     return why;
+}
+
+namespace {
+// The router's balance estimate, worst of the measured scatter: seconds of signal, image
+// rejection in dB. Measured through the router with the shrinking estimator (no correction in
+// the first 16384 gated samples, then shrunk by its own scatter), flat imbalances of 0.5 dB and
+// 3 degrees, 5 percent and 3 degrees, and 1 dB and 10 degrees, 3 seeds each, worst of the nine:
+//   after 2 s 38.0 (was 40.8), 5 s 43.8 (was 44.0), 10 s 49.8 (was 50.2),
+//   60 s 55.2 (was 55.3; 55.3 in the long run), 120 s 58.7 (was 58.8; the 0.5 dB case alone).
+// Between the points the worst seed also dips (48.8 dB at 30 s, 55.2 dB at 240 s), so a figure is
+// what the worst seed had at that second, not a floor from then on.
+struct BalancePoint { double s, db; };
+constexpr BalancePoint kBalanceReach[] = {
+    {2.0, 38.0}, {5.0, 43.8}, {10.0, 49.8}, {60.0, 55.2}, {120.0, 58.7}};
+constexpr size_t kBalanceReachN = sizeof(kBalanceReach) / sizeof(kBalanceReach[0]);
+}  // namespace
+
+double AudioEngine::iqBalanceReachedDb(double seconds) {
+    if (!(seconds >= kBalanceReach[0].s)) return 0.0;
+    if (seconds >= kBalanceReach[kBalanceReachN - 1].s) return kBalanceReach[kBalanceReachN - 1].db;
+    for (size_t i = 1; i < kBalanceReachN; ++i) {
+        if (seconds > kBalanceReach[i].s) continue;
+        const BalancePoint a = kBalanceReach[i - 1], b = kBalanceReach[i];
+        const double u = std::log(seconds / a.s) / std::log(b.s / a.s);
+        return a.db + u * (b.db - a.db);
+    }
+    return kBalanceReach[kBalanceReachN - 1].db;
+}
+
+double AudioEngine::iqBalanceSettleSeconds(double required_db) {
+    if (!(required_db > kBalanceReach[0].db)) return 0.0;
+    if (required_db > kBalanceReach[kBalanceReachN - 1].db) return -1.0;
+    for (size_t i = 1; i < kBalanceReachN; ++i) {
+        if (required_db > kBalanceReach[i].db) continue;
+        const BalancePoint a = kBalanceReach[i - 1], b = kBalanceReach[i];
+        const double u = (required_db - a.db) / (b.db - a.db);
+        return a.s * std::exp(u * std::log(b.s / a.s));
+    }
+    return -1.0;
+}
+
+std::vector<std::string> AudioEngine::iqBalanceStartNotices(const std::vector<CarrierPlan>& plans,
+                                                            const std::vector<int>& pair,
+                                                            const std::vector<double>& level_db) {
+    std::vector<std::string> out(plans.size());
+    const auto pairOf = [&](size_t i) { return i < pair.size() ? pair[i] : -1; };
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const CarrierPlan& p = plans[i];
+        if (!p.ok || p.route != CarrierRoute::IQPair || pairOf(i) < 0) continue;
+        if (p.cap_modes || p.highest_mode < 0) continue;   // adaptive: starts low
+        // The image sources and their power against this carrier, as the plan counts
+        // them (validateCarriers calls the same function): the carrier's own band
+        // across 0 Hz, and the mirror of each carrier on the same pair.
+        std::string src;
+        const double geom = iqImageSourcePowerRel(plans, pair, level_db, i, &src);
+        if (!(geom > 0.0)) continue;
+        const double need = requiredRejectionDb(p.highest_mode, 0.0, false) + 10.0 * std::log10(geom);
+        const double secs = iqBalanceSettleSeconds(need);
+        if (secs == 0.0) continue;
+        char nb[32];
+        std::snprintf(nb, sizeof(nb), "%.1f", need);
+        std::string t = "Carrier " + std::to_string(i + 1) + "'s I/Q image from " + src + " has to be " +
+                        nb + " dB down for its highest mode, and the router's balance estimate reaches that ";
+        if (secs < 0.0) {
+            t += "only after more than two minutes of signal";
+        } else {
+            char sb[32];
+            std::snprintf(sb, sizeof(sb), "%.0f", std::ceil(secs));
+            t += std::string("only after about ") + sb + " seconds of signal";
+        }
+        t += "; frames sent before then can be lost.";
+        out[i] = t;
+    }
+    return out;
 }
 
 CarrierPlan AudioEngine::judgedPlanOf(const Carrier& c) const {
@@ -1754,22 +1993,37 @@ std::vector<int> AudioEngine::amcCandidateModes(const Carrier& c) const {
     return out;
 }
 
-int AudioEngine::carrierFloorMode(const Carrier& c) const {
-    std::vector<int> modes;
-    bool cap = false;
-    modeSetOf(c, modes, cap);
-    if (cap) modes = amcCandidateModes(c);
-    int floor_mode = -1;
-    double lowest = 0.0;
-    for (const int m : modes) {
-        const double s = linkModeRequiredEsN0DbByIndex(m);
-        if (!std::isfinite(s)) continue;
-        if (floor_mode < 0 || s < lowest) {
-            floor_mode = m;
-            lowest = s;
+std::vector<uint8_t> AudioEngine::declaredModesOf(const Carrier& c) const {
+    std::vector<uint8_t> out;
+    const int base = linkModeFor(c.ofdm.modulation, c.frame.fec_rate);
+    if (base < 0) return out;
+    out.push_back(static_cast<uint8_t>(base));
+    // VCM and adaptive modulation are carrier 1's.
+    if (c.index == 0 && ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1) {
+        const size_t n = std::min<size_t>(ecfg_.vcm.num_slots, VCM_MAX_SLOTS);
+        for (size_t i = 0; i < n; ++i) {
+            const int mi = linkModeFor(ecfg_.vcm.entries[i].modulation,
+                                       ecfg_.vcm.entries[i].fec_rate);
+            if (mi >= 0) out.push_back(static_cast<uint8_t>(mi));
         }
     }
-    return floor_mode;
+    if (c.index == 0 && ecfg_.use_amc)
+        for (const int m : amcFeasibleModes(c)) out.push_back(static_cast<uint8_t>(m));
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+LinkFrameProfile AudioEngine::frameProfileOf(const Carrier& c) const {
+    const std::vector<uint8_t> declared = declaredModesOf(c);
+    if (declared.empty())
+        throw std::invalid_argument(
+            "The configured modulation and code rate are not a mode of this air "
+            "interface; choose another pair (for example QPSK 1/2).");
+    // A frame shape pinned in the plan (FrameParams::profile_long_syms and
+    // profile_symbols) is held against what the declared modes need; a pin
+    // below it is refused with a sentence, never raised.
+    return frameProfileOfPlan(c.ofdm, declared, c.frame, 0.100);
 }
 
 std::string AudioEngine::capNoticeOf(const Carrier& c, const CarrierPlan& p) const {
@@ -2213,13 +2467,14 @@ void AudioEngine::syncConfig() {
         bool ok = false;
         if (micConflictsWithRadio(mc.cfg.capture_name, mc.cfg.capture_device)) {
             // The radio audio still holds this device exclusively.
-            notify(kMicConflictNotice);
+            if (once_.say("mic:" + need.first)) notify(kMicConflictNotice);
             continue;
         }
         if (mc.dev->init()) {
             ok = mc.dev->startCaptureOnly(*mc.ring, mc.cfg);
         }
         if (ok) {
+            once_.release("mic:" + need.first);
             mic_captures_.emplace(need.first, std::move(mc));
         } else {
             notify(QString("Microphone input %1 could not be opened (not "
@@ -2232,6 +2487,7 @@ void AudioEngine::syncConfig() {
     for (auto it = mic_captures_.begin(); it != mic_captures_.end(); ) {
         if (needed_devices.count(it->first) == 0) {
             if (it->second.dev) it->second.dev->stop();
+            once_.release("mic:" + it->first);
             it = mic_captures_.erase(it);
         } else {
             ++it;
@@ -2556,6 +2812,38 @@ bool AudioEngine::runSimulatedTicks(int n) {
     return ran;
 }
 
+namespace {
+/// Runs `fn` on the engine's thread, after everything queued to it. Directly when the caller
+/// is that thread or the engine is not running (no thread to wait for).
+template <typename Fn>
+void onEngineThread(const QObject* eng, bool running, Fn&& fn) {
+    if (!running || QThread::currentThread() == eng->thread()) {
+        fn();
+        return;
+    }
+    QMetaObject::invokeMethod(const_cast<QObject*>(eng), std::forward<Fn>(fn),
+                              Qt::BlockingQueuedConnection);
+}
+}  // namespace
+
+CarrierLinkConfig AudioEngine::linkConfigSnapshot(size_t carrier) const {
+    CarrierLinkConfig out;
+    onEngineThread(this, running_.load(), [this, carrier, &out]() {
+        for (const Carrier& c : carriers_)
+            if (c.index == carrier && c.link_ready) { out = c.link_cfg; return; }
+    });
+    return out;
+}
+
+ChannelFilterRequest AudioEngine::filterRequestSnapshot(size_t carrier) const {
+    ChannelFilterRequest out;
+    onEngineThread(this, running_.load(), [this, carrier, &out]() {
+        for (const Carrier& c : carriers_)
+            if (c.index == carrier) { out = filterRequestOf(c); return; }
+    });
+    return out;
+}
+
 std::vector<AudioEngine::TxFrameRecord> AudioEngine::txFrameLog() const {
     std::lock_guard<std::mutex> lk(tx_log_mtx_);
     return tx_log_;
@@ -2593,9 +2881,8 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
             audio_monitor_.reset();
             monitor_channels_     = 0;
             status_.monitor_state = 2;
-            notify(kMonitorConflictNotice);
-            return;
-        }
+            if (once_.say("monitor")) notify(kMonitorConflictNotice);
+        } else {
         HWAudioConfig pc;
         pc.sample_rate     = kAudioSampleRate;  // decoded-audio rate, not RF
         pc.buffer_frames   = 1024;
@@ -2616,6 +2903,8 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
             std::fprintf(stderr, "[engine] audio_monitor recovered\n");
             std::fflush(stderr);
             status_.monitor_state = 1;
+            once_.release("monitor");
+        }
         }
     }
 
@@ -2632,7 +2921,7 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
                     "[engine] mic capture on device %s not restarted: the radio audio "
                     "holds it exclusively\n", kv.first.c_str());
                 std::fflush(stderr);
-                notify(kMicConflictNotice);
+                if (once_.say("mic:" + kv.first)) notify(kMicConflictNotice);
             } else if (!mc.dev->startCaptureOnly(*mc.ring, mc.cfg)) {
                 std::fprintf(stderr,
                     "[engine] mic capture restart failed on device %s\n",
@@ -2650,25 +2939,34 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
     // The selected radio device did not open at the build and the engine runs
     // in loopback: when both selected devices are listed again, rebuild to
     // open them. After 3 rebuilds that still do not open, say so and stop.
-    if (hw_open_retry_ && ecfg_.use_hw_audio && !hw_audio_) {
-        if (hw_open_tries_ >= 3) {
-            hw_open_retry_ = false;
-            notify("The selected radio audio device is listed but did not open in 3 "
-                   "tries; choose it again in the device settings.");
-        } else {
-            HWAudioDevice probe;
-            std::vector<uint32_t> pb, cap;
-            if (probe.init() && probe.nativeRates(deviceSelectionOf(ecfg_, hw_cfg_.playback_channels,
-                                                              hw_cfg_.capture_channels),
-                                pb, cap) &&
-                !pb.empty() && !cap.empty()) {
+    if (hw_open_retry_ && (ecfg_.use_hw_audio || ecfg_.test_open) && !hw_audio_) {
+        if (last_open_failure_ != OpenFailure::Gone) {
+            // The device is listed but would not open (another program holds
+            // it, exclusive control is refused, the driver did not answer): it
+            // was never unlisted, so nothing is said about it being listed
+            // again. Retry quietly, at once for the first three tries, then
+            // about every thirty seconds; a retry that fails the same way says
+            // nothing new.
+            if (open_retry_wait_ > 0) {
+                --open_retry_wait_;
+            } else {
                 ++hw_open_tries_;
-                hw_open_retry_ = false;
-                notify("The selected radio audio device is listed again; the audio is "
-                       "rebuilt to open it.");
+                open_retry_wait_ = (hw_open_tries_ >= 3) ? 9 : 0;
+                hw_open_retry_   = false;
                 requestFullRebuild();
                 return;
             }
+        } else if (hw_open_tries_ >= 3) {
+            hw_open_retry_ = false;
+            notify("The selected radio audio device is listed but did not open in 3 "
+                   "tries; choose it again in the device settings.");
+        } else if (selectedDevicesListed()) {
+            ++hw_open_tries_;
+            hw_open_retry_ = false;
+            notify("The selected radio audio device is listed again; the audio is "
+                   "rebuilt to open it.");
+            requestFullRebuild();
+            return;
         }
     }
 
@@ -2726,14 +3024,15 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
             status_.radio_audio_state = 1;
             reroute_seen_ = hw_audio_->rerouteCount();
             // The reopened device may run at another rate than before.
+            // A device that came back with exclusive control turned off runs
+            // shared now: say so when that differs from what was said, and
+            // before the rate check, whose refusal is about the rate it runs at.
+            notifyStreamNotice();
             if (!verifyDeviceRates()) {
                 status_.radio_audio_state = 2;
                 radio_lost_reported_ = true;   // the refusal was the report
                 return;
             }
-            // A device that came back with exclusive control turned off runs
-            // shared now: say so when that differs from what was said.
-            notifyStreamNotice();
             releaseAuxDevicesOfRadio();
             // A reopened device kept for the pass-through may run at a rate
             // the carriers' bands do not fit: a soft rebuild refuses them.
@@ -3993,7 +4292,27 @@ bool AudioEngine::buildChannelizers() {
     for (Carrier& c : carriers_) {
         if (!c.link) continue;
         try {
-            c.filter_plan = planChannelFilters(filterRequestOf(c));
+            const ChannelFilterRequest freq = filterRequestOf(c);
+            c.filter_plan = planChannelFilters(freq);
+            filter_spacing_hz_[c.index].store(freq.subcarrier_spacing_hz, std::memory_order_relaxed);
+            rx_required_db_[c.index].store(freq.required_rejection_db, std::memory_order_relaxed);
+            rx_foreign_edge_hz_[c.index].store(freq.foreign_edge_hz, std::memory_order_relaxed);
+            rx_foreign_keep_out_[c.index].store(freq.foreign_source == StopEdgeSource::KeepOut,
+                                                std::memory_order_relaxed);
+            tx_image_asked_db_[c.index].store(freq.tx_image_required_rejection_db,
+                                              std::memory_order_relaxed);
+            tx_image_built_db_[c.index].store(-c.filter_plan.tx_image_rejection_db,
+                                              std::memory_order_relaxed);
+            tx_floor_met_[c.index].store(c.filter_plan.tx_floor_met, std::memory_order_relaxed);
+            if (c.filter_plan.ok && !c.filter_plan.tx_floor_met) {
+                // The span budget stopped the transmit filter short of the floor the receivers
+                // beside it ask; the plan's note says by how much. The neighbor is still judged
+                // against the image the built filter really lands in its band.
+                for (const std::string& n : c.filter_plan.notes) {
+                    if (n.rfind("The transmit filter removes", 0) == 0)
+                        notify(QString("Carrier %1: %2").arg(c.index + 1).arg(QString::fromStdString(n)));
+                }
+            }
             if (!c.filter_plan.ok) {
                 notify(QString("Carrier %1: %2 Neither carrier transmits or "
                                "decodes.")
@@ -4007,6 +4326,8 @@ bool AudioEngine::buildChannelizers() {
             rc.filters        = c.filter_plan;
             rc.center_hz      = c.center_hz;
             rc.complex_input  = rx_iq(c);
+            // The most a capture tick feeds one channelizer (100 ms of the device rate).
+            rc.max_block_samples = std::max<size_t>(1, modem_p_.sample_rate / 10);
             rc.symbol_samples = c.ofdm.symbolLength();
             rc.squelch = modem_p_.enable_rx_squelch
                 ? squelchFromLegacy(true, sq.open_threshold_db, sq.close_threshold_db,
@@ -4023,6 +4344,7 @@ bool AudioEngine::buildChannelizers() {
                 0.5, 3.0 * static_cast<double>(carrierPreambleSamples(c.link_cfg) +
                                                carrierFrameSamples(c.link_cfg)) /
                          static_cast<double>(c.ofdm.sample_rate));
+            rx_max_block_[c.index].store(rc.max_block_samples, std::memory_order_relaxed);
             c.rx_chan = std::make_unique<RxChannelizer>(rc);
             resetCarrierHandover(c);
             c.tx_chan = std::make_unique<TxChannelizer>(txChannelizerConfigOf(c));
@@ -4052,6 +4374,8 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     ChannelFilterRequest r;
     r.device_rate_hz = modem_p_.sample_rate;
     r.ofdm_rate_hz   = c.ofdm.sample_rate;
+    r.subcarrier_spacing_hz = static_cast<double>(c.ofdm.sample_rate) /
+                              static_cast<double>(c.ofdm.fft_size);
     // An I/Q carrier's filter is centered on its own band's center (0 for a
     // band that contains 0 Hz): the request the planner and the band plan's
     // validation both ask.
@@ -4062,11 +4386,27 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     // The same pull-in range validateCarriers() checked the pair with.
     r.acquisition_range_hz = enginePlanOf(c).cfo_acquisition_range_hz;
     std::vector<ForeignBand> bands;
-    if (c.plan.has_value()) {
-        for (const BandSegment& k : c.plan->keep_out)
-            bands.push_back({k.f_low_hz, k.f_high_hz, StopEdgeSource::KeepOut});
-    }
+    // The stated level of each keep-out band in `bands` (dB relative to the
+    // carrier; NaN = not stated), in step with it.
+    std::vector<double> band_level;
+    // The symbol duration of each neighbor band (0 for a keep-out), in step too.
+    std::vector<double> band_symbol_s;
     const CarrierPlan self = judgedPlanOf(c);
+    if (c.plan.has_value()) {
+        for (size_t ki = 0; ki < c.plan->keep_out.size(); ++ki) {
+            const BandSegment& k = c.plan->keep_out[ki];
+            // A keep-out inside the carrier's own hull lies in a gap between its
+            // segments: the filter does not stop it (the band plan notes the
+            // receiver relies on those subcarriers being unused).
+            if (self.ok && k.f_low_hz >= self.occupied_low_hz - 1e-6 &&
+                k.f_high_hz <= self.occupied_high_hz + 1e-6)
+                continue;
+            bands.push_back({k.f_low_hz, k.f_high_hz, StopEdgeSource::KeepOut});
+            band_level.push_back(ki < c.plan->keep_out_level_db.size()
+                                     ? c.plan->keep_out_level_db[ki] : std::nan(""));
+            band_symbol_s.push_back(0.0);
+        }
+    }
     // An I/Q band wholly on one side of 0 Hz has the pair's DC leak at 0 Hz
     // outside it: the filter keeps that point out like a keep-out band (the
     // same point validateCarriers() judges).
@@ -4077,14 +4417,35 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     // What the router's tracker leaves of that leak is a stated level; a band
     // far enough from 0 Hz that it stays under the mode's limit needs no filter
     // for it (the same test the band plan applies).
-    const double dc_level = dc_leak ? iqDcResidualRelDb(iqNearestUsedHz(self)) : std::nan("");
+    // The point is judged at the cutoff the router runs on the carrier's pair (the
+    // smallest any carrier on it asks) and at the strongest carrier's level: the
+    // plans, pair keys, and levels are the ones judgePlans() gives the start check.
+    double dc_level = std::nan("");
+    if (dc_leak) {
+        std::vector<CarrierPlan> pl;
+        std::vector<int> keys;
+        std::vector<double> inj;
+        size_t me = 0;
+        for (const Carrier& o : carriers_) {
+            if (o.index != 0 && !o.enabled) continue;
+            if (&o == &c) me = pl.size();
+            pl.push_back(enginePlanOf(o));
+            keys.push_back(rxPairKey(o));
+            inj.push_back(injection_pct_[o.index]);
+        }
+        dc_level = iqDcLeakRelDb(pl, keys, carrierTxLevelsDb(inj), me);
+    }
     if (dc_leak && std::isfinite(dc_level)) {
         const double limit = top >= 0 ? linkModeRequiredEsN0DbByIndex(top) +
                                             static_cast<double>(channelizer::kInterferenceMarginDb)
                                       : static_cast<double>(channelizer::kMinForeignRejectionDb);
         if (limit + dc_level <= 0.0) dc_leak = false;
     }
-    if (dc_leak) bands.push_back(dc_point);
+    if (dc_leak) {
+        bands.push_back(dc_point);
+        band_level.push_back(dc_level);
+        band_symbol_s.push_back(0.0);
+    }
     for (const Carrier& o : carriers_) {
         if (&o == &c || !o.link) continue;
         // Two I/Q carriers on different pairs each have a baseband of their
@@ -4097,8 +4458,27 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
         bands.push_back({p.occupied_low_hz - p.cfo_acquisition_range_hz,
                          p.occupied_high_hz + p.cfo_acquisition_range_hz,
                          StopEdgeSource::Neighbor});
+        band_level.push_back(std::nan(""));
+        band_symbol_s.push_back(carrierSymbolSeconds(p));
     }
     const NearestForeign nf = nearestForeignEdgeHz(geo.center_hz, bands);
+    // Which band set that edge: the first, in list order, at the nearest distance
+    // (the rule nearestForeignEdgeHz applies). A keep-out band's stated level and
+    // the DC point's residual then say what the filter owes it.
+    double nearest_level = std::nan("");
+    double strictest_db = 0.0;   // the strictest floor over every keep-out, each at its own level
+    for (size_t bi = 0; bi < bands.size(); ++bi) {
+        const NearestForeign one = nearestForeignEdgeHz(geo.center_hz, {bands[bi]});
+        if (nf.source == StopEdgeSource::KeepOut && bands[bi].source == StopEdgeSource::KeepOut) {
+            if (std::isnan(nearest_level) && one.edge_hz == nf.edge_hz) nearest_level = band_level[bi];
+            if (top >= 0) strictest_db = std::max(strictest_db, requiredRejectionDb(top, band_level[bi], true));
+        }
+        // The neighbor that owns the nearest edge states its symbol length: a
+        // shorter symbol takes relief off, as the plan judged it.
+        if (nf.source == StopEdgeSource::Neighbor && bands[bi].source == StopEdgeSource::Neighbor &&
+            r.foreign_symbol_s == 0.0 && one.edge_hz == nf.edge_hz)
+            r.foreign_symbol_s = band_symbol_s[bi];
+    }
     r.foreign_edge_hz = nf.edge_hz;
     r.foreign_source  = nf.source;
     r.cp_samples      = c.ofdm.cpLength();
@@ -4107,14 +4487,17 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     // found the filter can give), the figures band_plan.cpp judged it by.
     if (top >= 0) {
         const double unstated = std::nan("");
-        double rel = unstated;
-        if (dc_leak && nf.source == StopEdgeSource::KeepOut &&
-            nf.edge_hz == nearestForeignEdgeHz(geo.center_hz, {dc_point}).edge_hz)
-            rel = dc_level;
+        const double rel = nearest_level;
         r.required_rejection_db = requiredRejectionDb(top, rel, nf.source == StopEdgeSource::KeepOut);
+        if (nf.source == StopEdgeSource::KeepOut)
+            r.required_rejection_db = std::max(r.required_rejection_db, strictest_db);
         r.wide_required_rejection_db = requiredWideRejectionDb(unstated);
         r.image_required_rejection_db = requiredRejectionDb(top, 0.0, false);
     }
+    // The transmit filter owes the strictest receiver beside it what the
+    // joint plan found (the plan's own floor for this carrier's image).
+    if (self.ok && self.tx_image_floor_db > 0.0)
+        r.tx_image_required_rejection_db = self.tx_image_floor_db;
     if (c.index == 0) {
         r.forced_rx_taps = modem_p_.lpf_taps;
         r.forced_tx_taps = modem_p_.tx_lpf_taps;
@@ -4207,8 +4590,10 @@ RoutingConfig AudioEngine::plannedRouting(const RoutingSettings& rs, const Chann
     cfg.capture_gain_db = 0.f;
     // An I/Q pair removes its DC with the router's tracker, whose cutoff each
     // carrier sets from its own band (the user's DC blocker setting is for
-    // real routes, on the carrier's own blocker).
-    cfg.iq_dc_cutoff_hz = kIqDcDefaultCutoffHz;
+    // real routes, on the carrier's own blocker). A pair none of whose carriers
+    // asks for a cutoff (a subcarrier at 0 Hz carries data there) runs no
+    // tracker, which is what the band plan assumes: no fallback cutoff.
+    cfg.iq_dc_cutoff_hz = 0.0;
     cfg.iq_dc_cutoff_by_carrier.assign(kMaxCarriers, 0.0);
     for (size_t i = 0; i < kMaxCarriers && i < iq_dc_cutoffs.size(); ++i)
         cfg.iq_dc_cutoff_by_carrier[i] = enabled[i] ? iq_dc_cutoffs[i] : 0.0;
@@ -5710,6 +6095,76 @@ void AudioEngine::syncRxState(Carrier& c) {
         c.wide_now.store(c.rx_chan->isWide(), std::memory_order_relaxed);
         c.rx_drift_retunes.store(st.drift_retunes, std::memory_order_relaxed);
         c.rx_drift_limit.store(st.drift_limit, std::memory_order_relaxed);
+    }
+    reportFarEnd(c);
+}
+
+void AudioEngine::reportFarEnd(Carrier& c) {
+    const CarrierRxStats& st = c.link->rx().stats();
+    const auto now = engineNow();
+    const auto again = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(FAR_END_NOTICE_INTERVAL_S));
+    const auto due = [&](std::chrono::steady_clock::time_point said_at) {
+        return said_at == std::chrono::steady_clock::time_point{} || now - said_at >= again;
+    };
+    const LinkFrameConfig& own = c.link_cfg.frame;
+    // On automatic, the override is a way out when the plans cannot be made to
+    // match; with a shape pinned here, the far end has to carry the same one.
+    const bool automatic = (c.frame.profile_long_syms == 0 && c.frame.profile_symbols == 0);
+    const QString remedy = automatic
+        ? QString(" If the plans cannot match, pin the same long_syms and symbols in "
+                  "frame_profile at both ends.")
+        : QString(" This end's frame shape is pinned (long_syms %1, symbols %2); pin the "
+                  "same at the far end.")
+              .arg(static_cast<int>(own.preamble_long_syms))
+              .arg(static_cast<qulonglong>(own.symbols_per_frame));
+
+    // A receiver built after the link (an adaptive rebuild) counts from zero.
+    if (st.far_long_events < c.far_long_events_seen) c.far_long_events_seen = st.far_long_events;
+    if (st.far_plan_events < c.far_plan_events_seen) c.far_plan_events_seen = st.far_plan_events;
+    const bool long_rose = st.far_long_events > c.far_long_events_seen;
+    const bool plan_rose = st.far_plan_events > c.far_plan_events_seen;
+    c.far_long_events_seen = st.far_long_events;
+    c.far_plan_events_seen = st.far_plan_events;
+
+    // A preamble with this end's count, or a PLS of this end's plan, clears
+    // the receiver's figure; the next difference is then said at once.
+    if (st.far_long_syms == 0) c.far_long_said = 0;
+    if (st.far_plan_check < 0) { c.far_plan_said = -1; c.far_copies_said = 0; }
+
+    if (long_rose && st.far_long_syms != 0 &&
+        (st.far_long_syms != c.far_long_said || due(c.far_long_at))) {
+        c.far_long_said = st.far_long_syms;
+        c.far_long_at   = now;
+        notify(QString("Carrier %1: the far end sends %2 long preamble symbols and this end "
+                       "expects %3, so the two ends do not share a plan. Both ends need the "
+                       "same carrier plan and the same set of modes: the modulation and code "
+                       "rate, the VCM slots, and adaptive modulation. Make them match.%4")
+                   .arg(c.index + 1)
+                   .arg(st.far_long_syms)
+                   .arg(static_cast<int>(own.preamble_long_syms))
+                   .arg(remedy));
+    }
+    if (plan_rose && st.far_plan_check >= 0 &&
+        (st.far_plan_check != c.far_plan_said || st.far_pls_copies != c.far_copies_said ||
+         due(c.far_plan_at))) {
+        c.far_plan_said   = st.far_plan_check;
+        c.far_copies_said = st.far_pls_copies;
+        c.far_plan_at     = now;
+        const QString copies = (st.far_pls_copies != static_cast<int>(own.pls_copies))
+            ? QString(" Its PLS copy count is %1 and this end's is %2.")
+                  .arg(st.far_pls_copies).arg(static_cast<int>(own.pls_copies))
+            : QString();
+        notify(QString("Carrier %1: frames from the far end are heard but not decoded, because "
+                       "its plan differs: its plan check is %2 and this end's is %3.%4 The "
+                       "frame length, the PLS copies, or the interleaver differ. Both ends "
+                       "need the same carrier plan and the same set of modes: the modulation "
+                       "and code rate, the VCM slots, and adaptive modulation. Make them match.%5")
+                   .arg(c.index + 1)
+                   .arg(st.far_plan_check)
+                   .arg(static_cast<int>(linkPlanCheck(own)))
+                   .arg(copies)
+                   .arg(remedy));
     }
 }
 

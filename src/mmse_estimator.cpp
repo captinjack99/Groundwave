@@ -50,8 +50,14 @@ namespace gw {
 namespace {
 // The SNR range the Wiener weights are built for. Outside it a spike or a
 // crash in the estimate would give degenerate weights; inside it the prior
-// tracks the measured channel.
-float clampWienerSnrDb(float snr_db) { return std::clamp(snr_db, 3.f, 35.f); }
+// tracks the measured channel. The floor was 3 dB, above the pilots' SNR at
+// the lowest-rate modes (about -1 dB at an Es/N0 of -4.4 dB), so the filter
+// there was tuned for a cleaner channel than it had. Measured through
+// CarrierRx, mode 48, Es/N0 -4.37 dB, 200 bursts of 12 frames, per-symbol
+// estimate only: codeword loss 12.2 % to 8.8 % (FFT 64), 23.7 % to 15.7 %
+// (SSB, FFT 256 at 8 kHz), 5.5 % to 2.3 % (FFT 256 at 48 kHz) with the floor at
+// -10 dB.
+float clampWienerSnrDb(float snr_db) { return std::clamp(snr_db, -10.f, 35.f); }
 } // namespace
 
 
@@ -357,12 +363,15 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
         res_raw_valid_ = false;
     }
 
+    if (!pilot_sign_.empty() && pilot_sign_.size() != np)
+        throw std::logic_error("MMSEChannelEstimator: pilot polarities do not match the pilots");
+
     // Pass 1: this symbol's raw LS estimates, with the delay ramp divided out.
     ComplexBuf cur(np, ComplexSample(0.f, 0.f));
     for (size_t k = 0; k < pf_pos_.size(); ++k) {
         const size_t i   = pf_pos_[k];
         const size_t bin = pilot_idx_[i];
-        const ComplexSample ref = pilot_ref_[i];
+        const ComplexSample ref = pilot_sign_.empty() ? pilot_ref_[i] : pilot_ref_[i] * pilot_sign_[i];
         if (std::abs(ref) <= 1e-6f) continue;
 
         const ComplexSample h_ls = freq_data[bin] / ref;
@@ -382,13 +391,34 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
     // and an amplitude error on every data carrier (measured at FFT 256,
     // 48 kHz: 1 Hz of carrier offset = 8.5 degrees and -17 dB EVM, 3 Hz of
     // drift = -0.9 dB). So the old state is rotated into this symbol's frame
-    // before the blend. The step is the phase of the coherent sum over the
-    // pilots of cur * conj(prev), and it is used only when it exceeds three
-    // standard deviations of its own noise (from the coherence of the two
-    // symbols, the same expression the CFO estimate uses), so a static
-    // channel in noise is smoothed exactly as before.
+    // before the blend. Two readings of the step are used.
+    //  - This symbol pair's: the phase of the coherent sum over the pilots of
+    //    cur * conj(prev), taken when it exceeds three standard deviations of
+    //    its own noise (from the coherence of the two symbols, the same
+    //    expression the CFO estimate uses), so a static channel in noise is
+    //    smoothed exactly as before.
+    //  - The steady one: the same correlation summed over many symbols with a
+    //    memory of kRotMemory. A rotation of a few thousandths of a radian per
+    //    symbol (0.03 Hz at FFT 256 and 12 kHz) is far inside one pair's noise
+    //    and is never taken by the first reading, but it leaves the estimate a
+    //    constant 4 w behind (0.02 rad, -34 dB EVM, whole acquisitions at 256-QAM
+    //    30 dB); summed over about a hundred symbols it is many standard
+    //    deviations out. It is used when the pair's reading is not, shrunk by
+    //    the positive-part factor 1 - (3 sigma / phase)^2 so a value that is
+    //    only noise (low SNR) comes out near zero and a real one nearly whole.
+    //    The sums survive a preamble refresh (the rotation belongs to the link)
+    //    and start again with a new acquisition or a marked discontinuity.
+    //    Symbol pairs with a reading of their own are left out, and one above
+    //    six sigma (a real offset or a drift ramp) clears the sums: carried
+    //    over a retune they would apply the old rotation (measured: three
+    //    drift-follower rows of the link test lost 5 to 8 percent of their
+    //    codewords).
     ComplexSample rot(1.f, 0.f);
-    const bool smooth = res_seeded_ && cfg_.smoothing > 0.f && cfg_.smoothing < 1.f;
+    const bool smooth = res_seeded_ && !restart_ && cfg_.smoothing > 0.f && cfg_.smoothing < 1.f;
+    if (restart_) {
+        res_prev_valid_ = false;
+        forgetRotation();
+    }
     if (smooth && res_raw_valid_) {
         std::complex<double> c(0.0, 0.0);
         double e_cur = 0.0, e_prev = 0.0;
@@ -408,9 +438,39 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
             const double sigma = std::sqrt((inv_snr + 0.5 * inv_snr * inv_snr) /
                                            static_cast<double>(used));
             const double phi = std::arg(c);
-            if (std::fabs(phi) > 3.0 * sigma)
+            const bool pair_reading = std::fabs(phi) > 3.0 * sigma;
+            if (pair_reading)
                 rot = ComplexSample(static_cast<float>(std::cos(phi)),
                                     static_cast<float>(std::sin(phi)));
+            // The first symbol after a preamble is measured against the
+            // preamble, several symbols back: not one step.
+            // A pair reading far above its noise is a real offset or drift, not
+            // the steady sub-threshold rotation: the sums are dropped (they
+            // would carry that rotation into the symbols after a retune) and
+            // start again once the pair readings are quiet.
+            if (pair_reading && std::fabs(phi) > 6.0 * sigma)
+                forgetRotation();
+            if (rot_skip_) {
+                rot_skip_ = false;
+            } else if (!pair_reading) {
+                rot_acc_ = kRotMemory * rot_acc_ + c / std::sqrt(e_cur * e_prev);
+                rot_w_   = kRotMemory * rot_w_ + 1.0;
+                rot_w2_  = kRotMemory * kRotMemory * rot_w2_ + 1.0;
+            }
+            const double n_eff = rot_w_ * rot_w_ / std::max(rot_w2_, 1e-12);
+            if (!pair_reading && n_eff >= kRotMinSymbols && std::norm(rot_acc_) > 0.0) {
+                const double cohs = std::min(1.0, std::abs(rot_acc_) / rot_w_);
+                const double invs = std::max(1.0 / cohs - 1.0, 1e-9);
+                const double sigs = std::sqrt((invs + 0.5 * invs * invs) /
+                                              (static_cast<double>(used) * n_eff));
+                const double phis = std::arg(rot_acc_);
+                const double ratio = 3.0 * sigs / std::fabs(phis);
+                if (ratio < 1.0) {
+                    const double w = phis * (1.0 - ratio * ratio);
+                    rot = ComplexSample(static_cast<float>(std::cos(w)),
+                                        static_cast<float>(std::sin(w)));
+                }
+            }
         }
     }
 
@@ -428,6 +488,7 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
     }
     res_raw_valid_ = true;
     res_seeded_ = true;
+    restart_ = false;
 }
 
 // =========================================================================
@@ -811,6 +872,7 @@ void MMSEChannelEstimator::initFromPreambleK(const std::vector<ComplexBuf>& h,
     smooth_delay_ = common_delay_;
     res_seeded_ = true;
     res_prev_valid_ = false;   // the next data symbol starts a new difference chain
+    rot_skip_ = true;          // and its phase step is measured against the preamble, not the symbol before
     // The preamble's delay-removed estimate is also the reference the first
     // data symbol's common-phase step is measured against.
     if (res_raw_.size() != pilot_idx_.size())
@@ -850,6 +912,8 @@ void MMSEChannelEstimator::reset() {
     res_seeded_ = false;
     res_prev_valid_ = false;
     res_raw_valid_ = false;
+    restart_ = false;
+    forgetRotation();
     common_delay_ = 0.f;
     smooth_delay_ = 0.f;
     delay_rate_ = 0.f;

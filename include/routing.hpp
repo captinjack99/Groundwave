@@ -94,6 +94,14 @@ constexpr double kIqDcDefaultCutoffHz = 2.0;
 /// kIqDcCutoffPerNearestHz times `nearest_used_hz`; 0 when it is 0 or less.
 double iqDcTrackerCutoffHz(double nearest_used_hz);
 
+/// The cutoff (Hz) the router runs on one I/Q pair: the smallest positive entry
+/// of `asked` (the cutoff each carrier on the pair asks for, from
+/// iqDcTrackerCutoffHz), else `fallback_hz` (RoutingConfig::iq_dc_cutoff_hz).
+/// One tracker serves the whole pair, so a carrier nearer 0 Hz sets the cutoff
+/// of every carrier beside it. The router and the band plan both call this
+/// function: a carrier is judged at the cutoff its pair really runs.
+double iqPairDcCutoffHz(const std::vector<double>& asked, double fallback_hz);
+
 enum class RouteKind : uint8_t { Real, IQ };
 
 /** One direction's route of one carrier. */
@@ -314,49 +322,5 @@ private:
 void softwareLoopback(const float* playback_interleaved, uint16_t playback_channels,
                       float* capture_interleaved, uint16_t capture_channels,
                       size_t frames, const std::vector<int>& source);
-
-// The three declarations below belong to the one-pole blocker's cutoff rule,
-// which the DC tracker replaced and which the router no longer uses. They stay
-// only until band_plan's iqDcBlockerProblem(plan, cutoff) and the engine's
-// refusal (which calls it) are removed; then they go.
-
-/**
- * [Obsolete, to be removed.] How far above the nearest used subcarrier the I/Q DC blocker's tail may be,
- * as a ratio of the tail's interference to the signal in that subcarrier: the
- * one-pole blocker removes DC and leaves behind, in each used subcarrier at
- * offset f from 0 Hz, previous-symbol energy at about (cutoff / f)^2 (its tail
- * lasts 1 / (2 pi cutoff), 32 ms at 5 Hz, several symbols). 1024-QAM 8/9 at
- * 45 dB Es/N0 on a carrier straddling 0 Hz loses no codeword with the tail
- * 20 dB down or better at the nearest used subcarrier, and loses some at
- * -18 dB and worse (measured through CarrierTx, the router, and CarrierRx;
- * routing_test, section iq_dc_carrier). Lower orders carry more error
- * correction and tolerate far more (256-QAM 3/4 at 35 dB loses nothing at a
- * 20 Hz cutoff with the nearest subcarrier 31.25 Hz away).
- */
-constexpr double kIqDcTailMaxDb = -20.0;
-
-/**
- * The largest I/Q DC blocker cutoff (Hz) that keeps the tail at the nearest
- * used subcarrier under kIqDcTailMaxDb: 0.1 times that subcarrier's distance
- * from 0 Hz. 0 when a used subcarrier sits at 0 Hz (any blocker cuts it). The
- * cyclic prefix does not enter: the tail is far longer than any prefix (32 ms
- * against 4 ms) and a longer prefix did not help in the measurement (FFT 256 at
- * 8 kHz, 1024-QAM 8/9, 5 Hz: 226 of 240 codewords at a 2 ms prefix, 211 at
- * 4 ms, 160 at 8 ms). `nearest_used_hz` is the distance from the tuned
- * frequency to the closest used subcarrier (the subcarrier spacing times the
- * smallest |index|, plus any offset of the carrier center).
- */
-double iqDcBlockerMaxCutoffHz(double nearest_used_hz);
-
-/**
- * Empty when `cutoff_hz` is safe for an I/Q carrier whose nearest used
- * subcarrier is `nearest_used_hz` from the tuned frequency (a cutoff of 0 or
- * below means the blocker is off: always safe); otherwise a sentence a user can
- * act on, naming the cutoff to use instead. The router does not know the
- * carrier's numerology, so the caller (the engine at start, or the band plan
- * through iqDcBlockerProblem(plan, cutoff)) asks this once per I/Q carrier
- * with the blocker on.
- */
-std::string iqDcBlockerProblem(double cutoff_hz, double nearest_used_hz);
 
 } // namespace gw

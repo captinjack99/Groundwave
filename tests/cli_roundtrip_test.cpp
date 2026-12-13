@@ -581,6 +581,45 @@ int main(int argc, char** argv) {
         std::remove(theirs.c_str());
     }
 
+    // ---------------------------------------------------------------- pinned shape
+    std::printf("\n=== A pinned frame shape through cli::makeCliLinkConfig ===\n");
+    {
+        const CarrierLinkConfig plain = toolConfig(kQpskHalf);
+        const OFDMParams& ofdm = plain.ofdm;
+        FrameParams pin;
+        pin.profile_long_syms = static_cast<uint8_t>(plain.frame.preamble_long_syms + 1);
+        pin.profile_symbols = static_cast<uint32_t>(plain.frame.symbols_per_frame + 3);
+        CHECK(pin.profile_long_syms <= 16 && pin.profile_symbols <= maxFrameSymbolsOf(ofdm),
+              "the pinned shape is within the limits");
+        const CarrierLinkConfig pinned = cli::makeCliLinkConfig(ofdm, kQpskHalf, true, {}, pin);
+        CHECK(pinned.frame.preamble_long_syms == pin.profile_long_syms &&
+              pinned.frame.symbols_per_frame == pin.profile_symbols &&
+              pinned.frame.pls_copies == plain.frame.pls_copies,
+              "a pinned shape is the carrier's shape, the PLS copies stay derived");
+        const CarrierLinkConfig same = cli::makeCliLinkConfig(ofdm, kQpskHalf, true, {}, FrameParams{});
+        CHECK(same.frame.preamble_long_syms == plain.frame.preamble_long_syms &&
+              same.frame.symbols_per_frame == plain.frame.symbols_per_frame &&
+              linkPlanCheck(same.frame) == linkPlanCheck(plain.frame),
+              "both fields at 0 give the shape the tools always built");
+        FrameParams len_only;
+        len_only.profile_symbols = pin.profile_symbols;
+        const CarrierLinkConfig by_len = cli::makeCliLinkConfig(ofdm, kQpskHalf, true, {}, len_only);
+        CHECK(by_len.frame.preamble_long_syms == plain.frame.preamble_long_syms &&
+              by_len.frame.symbols_per_frame == pin.profile_symbols,
+              "one field pinned leaves the other derived");
+        FrameParams low;
+        low.profile_symbols = 1;
+        std::string said;
+        try {
+            (void)cli::makeCliLinkConfig(ofdm, kQpskHalf, true, {}, low);
+        } catch (const std::invalid_argument& e) {
+            said = e.what();
+        }
+        CHECK(contains(said, "Frame profile symbols is 1, below the ") &&
+              contains(said, "Set it to 0 for automatic."),
+              "a length below the need is refused with the sentence");
+    }
+
     for (const auto& f : {wav, wav2, raw, good, out, elog, dlog})
         std::remove(f.c_str());
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);

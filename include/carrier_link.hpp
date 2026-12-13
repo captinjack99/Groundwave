@@ -102,6 +102,17 @@ struct CarrierLinkConfig {
      *  deviations of zero, so a carrier that does not drift is received
      *  exactly as with this off. Off only for measuring what it buys. */
     bool follow_drift_rate = true;
+
+    /** Preamble SNR in dB (as the receiver's SNR reading takes it) below which
+     *  a frame is equalized from one channel estimate pooled over the preamble
+     *  and all the frame's pilots instead of symbol by symbol. At a low SNR
+     *  the per-symbol estimate is the largest loss in the receiver (the
+     *  mode 48 point, FFT 64 CP 8 at 12 kHz: 87.8 % of codewords at -4.37 dB,
+     *  99.8 % pooled). Once pooling is on it stays on until the SNR is 1 dB
+     *  above this value, and a frame the pooled model does not explain (a
+     *  channel that moves within the frame) keeps its per-symbol estimate.
+     *  kPooledEstimateOffDb (-1000) or lower turns pooling off. */
+    float pooled_estimate_threshold_db = kPooledEstimateDefaultThresholdDb;
 };
 
 /** Fill `frame` and `preamble_every_frames` for a plan.
@@ -126,13 +137,33 @@ struct CarrierLinkConfig {
  *  A negative `preamble_floor_mode` (the default) means no floor mode is
  *  known: the count stays 2, as before this parameter existed. Throws
  *  std::invalid_argument for a floor mode that is not defined or a forced
- *  count outside 2 to 16. */
+ *  count outside 2 to 16.
+ *
+ *  Kept for callers that have no declared mode set: it builds a
+ *  LinkFrameProfile from its arguments (frame and PLS copies from
+ *  `most_robust_mode`, K from the floor mode) and takes the same path as the
+ *  overload above. A caller with a plan builds its profile with
+ *  linkFrameProfileFor and uses that overload. */
 CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
                                         uint8_t most_robust_mode,
                                         double frame_target_s = 0.100,
                                         double preamble_interval_s = 1.0,
                                         int preamble_floor_mode = -1,
                                         uint8_t preamble_long_syms = 0);
+
+/** Fill `frame` and `preamble_every_frames` for a plan from its frame profile
+ *  (linkFrameProfileFor): K, the frame length in symbols, and the PLS copy
+ *  count are the profile's, never judged here. The preamble cadence is
+ *  preamble_interval_s over the frame duration, rounded to the nearest whole
+ *  frame and at least 1; an interval of 0 or less gives 0. tx_mode keeps its
+ *  default unless that mode does not fit the frame, in which case it is set to
+ *  the profile's floor mode (or stays when the profile names none). Throws
+ *  std::invalid_argument for a profile out of range (K outside 2 to 16, no
+ *  symbols, no PLS copies), a floor mode that does not fit the frame, and a
+ *  frame longer than kCarrierMaxFrameSeconds. `ofdm` is copied unchanged. */
+CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
+                                        const LinkFrameProfile& profile,
+                                        double preamble_interval_s = 1.0);
 
 /** Longest frame, in seconds, a configuration may have. The receiver buffers
  *  two of them (and a preamble) and the lock logic waits a few frames to
@@ -299,8 +330,19 @@ struct CarrierRxStats {
     uint64_t samples_in     = 0;   ///< samples passed to process(), every one counted once (reset() sets it to 0)
     uint64_t drift_retunes  = 0;   ///< times a periodic preamble moved the receiver's carrier correction
     uint64_t drift_limit    = 0;   ///< locks lost as DriftLimit (also counted in locks_lost)
-    uint64_t offset_refused = 0;   ///< preambles found whose carrier offset was past driftLimitHz(): not locked on
+    uint64_t offset_refused = 0;   ///< preambles confirmed whose carrier offset was past the accept range (cfo_acquisition_range_hz, else driftLimitHz(), plus half a subcarrier): not locked on
+    uint64_t acq_unconfirmed = 0;  ///< provisional locks dropped because the first frame's PLS did not pass (a false lock, or a true one lost to a PLS error)
+    double   refused_hz_last = 0.0;///< carrier offset of the last refused preamble, Hz (0 before the first)
     uint64_t window_realigned = 0; ///< times a periodic preamble found the block more than half a cyclic prefix from the lock's window and moved the window back
+
+    // Far-end diagnosis. These say what the transmitter heard from is doing
+    // when it does not match this end's plan; they are never needed for
+    // decoding. 0 / -1 mean "nothing seen".
+    int      far_long_syms  = 0;   ///< long symbols (bodies) in the last preamble counted whose count was not this end's K, 2 or more; 0 = none seen, or the last count equalled K (a counted preamble that matches clears it)
+    uint64_t far_long_events = 0;  ///< counts that differed from K (the engine reports on a rise)
+    int      far_plan_check = -1;  ///< plan check (0 to 15) of a PLS that decoded with another plan check than this end's, seen on two failed frames in a row; -1 = none seen, or a PLS of this plan passed since (0 is a real value)
+    int      far_pls_copies = 0;   ///< PLS copies (1 up to this end's count) that PLS decoded with; 0 while far_plan_check is -1
+    uint64_t far_plan_events = 0;  ///< reports of far_plan_check (the engine reports on a rise)
 };
 
 class CarrierRx {
@@ -316,8 +358,8 @@ public:
      *  frames. At most `max_frames` frames are decoded per call (0 = no
      *  limit); the rest stay buffered. Returns the frames decoded.
      *
-     *  Limits. While searching, the receiver examines a window of three
-     *  preambles (3 x carrierPreambleSamples) and does nothing until that many
+     *  Limits. While searching, the receiver examines a window of one and
+     *  a half preambles (1.5 x carrierPreambleSamples) and does nothing until that many
      *  samples are buffered, so a burst that is shorter than the window ends
      *  unexamined unless trailing samples follow it: a caller decoding a file
      *  or a capture of one burst appends that many samples of silence. On air
@@ -348,6 +390,11 @@ public:
     void reset();
 
     CarrierRxState  state() const;
+    /** True while the lock is provisional: made by the acquisition search but
+     *  the first frame's PLS has not passed yet (state() is Locked). A
+     *  provisional lock is dropped, and counted in CarrierRxStats::
+     *  acq_unconfirmed, when that PLS fails; its frame is not reported. */
+    bool provisional() const;
     CarrierLockLoss lastLockLoss() const;
 
     /** Mode of the last frame that decoded at least one codeword; the mode a
@@ -400,9 +447,9 @@ public:
      *  distinguishable from zero. It is a carrier-frequency rate at the
      *  receiver's input, so a front end retune does not change it. */
     double driftRateHzPerS() const;
-    /** The long-block statistic (LongBlockDetector) a periodic preamble must
-     *  reach for the receiver to find it where the frame count says it is, and
-     *  for a lock to be accepted: ln(4 K (2 S + 3) / 1e-4), K the number of long
+    /** The long-block statistic (PreambleSearch::check) a periodic preamble must
+     *  reach for the receiver to find it where the frame count says it is:
+     *  ln(4 K (2 S + 3) / 1e-4), K the number of long
      *  symbols, S the samples either side of the expected start a periodic check computes it over
      *  (carrierPreambleCheckSearch). The statistic is 1 on noise and on payload and about
      *  K x data carriers x Es/N0 on a real block, so the threshold depends on K
