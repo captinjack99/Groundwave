@@ -76,6 +76,7 @@ private:
     QLabel*  c2_note_     = nullptr;
     QLabel*  c2_mode_     = nullptr;
     QLabel*  c2_streams_  = nullptr;
+    QLabel*  c2_shape_    = nullptr;
     QLabel*  c2_sync_     = nullptr;
     QLabel*  c2_snr_      = nullptr;
     QLabel*  c2_fer_      = nullptr;

@@ -13,6 +13,7 @@
 #include "panels/stream_panel.hpp"
 #include "panels/link_budget_panel.hpp"
 #include "panels/tuning_panel.hpp"
+#include "panels/param_edit.hpp"
 #include "widgets/scope_widget.hpp"
 #include "widgets/channel_response_widget.hpp"
 #include "widgets/eye_diagram_widget.hpp"
@@ -1653,9 +1654,18 @@ bool MainWindow::presetUsable(int slot, QString& why) const {
     std::vector<std::string> errors;
     OFDMParams o = pc.ofdm; FrameParams f = pc.frame; ModemConfig m = pc.modem;
     validateParams(o, f, m, "", errors, false);
-    if (errors.empty()) return true;
-    why = QString::fromStdString(errors.front());
-    return false;
+    if (!errors.empty()) {
+        why = QString::fromStdString(errors.front());
+        return false;
+    }
+    // The carrier keeps its pinned frame shape across a preset; a preset whose
+    // modes need more than the pin allows is not applied.
+    const std::string pin = presetPinProblem(state_, slot);
+    if (!pin.empty()) {
+        why = QString::fromStdString(pin);
+        return false;
+    }
+    return true;
 }
 
 // =========================================================================

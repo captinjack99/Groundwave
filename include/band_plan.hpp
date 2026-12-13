@@ -53,11 +53,13 @@ enum class CarrierRoute { RealIF, IQPair };
  *  degrees) reached at least 38.0 dB after 2 s, 49.8 after 10 s, 55.2 after 60 s,
  *  and 58.7 after 120 s (three imbalance cases, three seeds each, the worst of the
  *  nine runs at that second; the worst seed dips between those points, to 48.8 dB
- *  at 30 s). The
- *  default is the 60 s figure less 3 dB of scatter. A mirrored 4096-QAM 9/10 pair
- *  (54.5 dB) needs a stated figure of about 58 dB, which the router reaches after
- *  two minutes of signal, and a link that must work before that has to state the
- *  lower figure. */
+ *  at 30 s and to 55.2 dB at 240 s). The planner holds a link to the lowest
+ *  figure measured from a second on (iqBalanceReachedDb): 38.0 dB from 2 s,
+ *  43.8 dB from 5 s, 48.8 dB from 10 s, 55.2 dB from 60 s, and no higher however
+ *  long it runs. The default is the 60 s figure less 3 dB of scatter. A mirrored
+ *  4096-QAM 9/10 pair (54.5 dB) needs a stated figure of about 58 dB, above the
+ *  highest figure the planner counts on (55.2 dB), so it has to state a lower
+ *  one. */
 constexpr double kIqImageRejectionDefaultDb = 52.0;
 
 /** What the user states for one carrier. */
@@ -195,6 +197,11 @@ struct CarrierPlan {
     double tx_image_floor_db = 0.0;
     /** CarrierSpec::iq_image_rejection_db as planned (I/Q route; 0 for real IF). */
     double iq_image_rejection_db = 0.0;
+    /** The length (taps) the user forced for this carrier's transmit filter, 0 = sized by the
+     *  plan. The engine passes the same figure as ChannelFilterRequest::forced_tx_taps, so the
+     *  caller of validateCarriers() states it here: the neighbor's image is then judged from the
+     *  filter that will be built, not from the one the plan would have sized. */
+    size_t forced_tx_taps = 0;
 };
 
 /** Required Es/N0 (dB) of link mode `mode` (table index), or NaN when the table
@@ -235,6 +242,14 @@ double iqDcResidualRelDb(double nearest_used_hz);
 /** The same residual for a tracker cutoff given directly (Hz); NaN when it is not above 0. */
 double iqDcResidualAtCutoffRelDb(double cutoff_hz);
 
+/** The pair key of an I/Q receive route: `in_phase * 65536 + quadrature` (both channel
+ *  numbers below 65536), the form the router groups routes by. The planner reads it back as the
+ *  two physical channels: a key and the same two channels the other way round are ONE pair of
+ *  converter channels, and a route in the swapped order sees every frequency negated. */
+inline int iqPairKey(unsigned in_phase, unsigned quadrature) {
+    return static_cast<int>(in_phase * 65536u + quadrature);
+}
+
 /** Derive the plan for one carrier at a given device rate. Never throws. */
 CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec);
 
@@ -245,7 +260,12 @@ CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec);
  *  that cannot keep its neighbor out of the band.
  *
  *  `iq_pair` gives, for I/Q carriers, the receive pair each one is on (any
- *  non-negative key; equal keys are one pair; indexed like `plans`). Carriers
+ *  non-negative key; equal keys are one pair; indexed like `plans`; iqPairKey() makes the
+ *  router's). A key of the form in_phase * 65536 + quadrature with in_phase above quadrature
+ *  names the same two channels as its swap, read the other way round, so the two keys are one
+ *  physical pair whose routes see each other's frequencies negated: carriers on them are
+ *  compared in one frame (the swapped carrier's bands negated) for overlap, gap, image, and DC
+ *  level. Other keys are opaque. Carriers
  *  on one pair share one device channel and are judged by the same neighbor
  *  rule as real-IF carriers (each filter is centered on its own carrier);
  *  carriers on different pairs do not interact at all. Without `iq_pair` (the
@@ -282,24 +302,26 @@ double iqNearestUsedHz(const CarrierPlan& plan);
  *  plan. */
 double iqDcTrackerCutoffHz(const CarrierPlan& plan);
 
-/** The cutoff (Hz) the router really runs on carrier `i`'s I/Q pair: the smallest of
- *  iqDcTrackerCutoffHz() over the carriers on that pair (all carriers with an equal
- *  non-negative `iq_pair` key; carrier i alone when none is given), through the same
+/** The cutoff (Hz) the router really runs on carrier `i`'s I/Q route: the smallest of
+ *  iqDcTrackerCutoffHz() over the carriers on that route (all carriers with an equal
+ *  non-negative `iq_pair` key: the router runs one tracker per ordered route, so the swapped
+ *  order of the same channels is another tracker; carrier i alone when none is given), through the same
  *  iqPairDcCutoffHz() the router calls. 0 when no carrier on the pair asks for one. */
 double iqPairTrackerCutoffHz(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
                              size_t i);
 
 /** The I/Q image rejection of carrier `i`'s pair, dB: the lowest stated by any carrier on
- *  the pair (carriers with an equal non-negative `iq_pair` key; carrier i alone when none is
- *  given). 0 when none states one or carrier i is not on the I/Q route. */
+ *  the pair (carriers on the same two physical channels, in either order; carrier i alone when
+ *  none is given). 0 when none states one or carrier i is not on the I/Q route. */
 double iqPairImageRejectionDb(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
                               size_t i);
 
 /** The I/Q imbalance image against carrier `i`, as validateCarriers() counts it (this is the
  *  one definition; the validator calls it): a subcarrier at f has an image at -f. The
  *  sources are carrier i's own band when it contains 0 Hz (power 1 against itself), and each
- *  other carrier on the same I/Q pair whose band, mirrored about 0 Hz, falls inside carrier
- *  i's band widened by its acquisition range on both sides (power
+ *  other carrier on the same I/Q pair (a carrier on the swapped order of the channels is first
+ *  taken in carrier i's frame, its band negated) whose band, mirrored about 0 Hz, falls inside
+ *  carrier i's band widened by its acquisition range on both sides (power
  *  10^((level_db[j] - level_db[i]) / 10), 1 when levels are not stated). Returns the sum, as
  *  linear power relative to carrier i, BEFORE the pair's image rejection: the power that
  *  lands in the band is the return value times 10^(-iqPairImageRejectionDb() / 10), and the
@@ -320,6 +342,44 @@ double iqImageSourcePowerRel(const std::vector<CarrierPlan>& plans, const std::v
  *  figure. */
 double iqDcLeakRelDb(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
                      const std::vector<double>& level_db, size_t i);
+
+/** What the router's I/Q balance estimate is known to reach, as a floor.
+ *
+ *  Measured through the router (routing_test balance, shrinking estimator, no correction in
+ *  the first 16384 gated samples): flat imbalances of 0.5 dB and 3 degrees, 5 percent and 3
+ *  degrees, and 1 dB and 10 degrees, three seeds each, the worst of the nine runs at 2, 5, 10,
+ *  20, 30, and 60 s, and (the 0.5 dB case alone) at 120 and 240 s. The worst seed does not rise
+ *  steadily: it was 50.0 dB at 20 s and 48.8 dB at 30 s. A figure here is therefore what the
+ *  estimate has at that second AND at every measured second after it (the least of the later
+ *  measured worst values), and it holds from that second to the next measured one (a step, not
+ *  an interpolation). The figures are for an imbalance that is the same across the band. An
+ *  imbalance that changes across the band left the estimate at 37.9 to 49.6 dB however long it
+ *  ran (a gain and phase slope of 0.5 percent and 0.5 degrees, 1 and 1, 2 and 2 per 4 kHz gave
+ *  49.6, 43.8, and 37.9 dB), so no time is promised for such a chain. */
+struct IqBalancePoint {
+    double seconds = 0.0;
+    double db = 0.0;
+};
+/** The floor at each measured second, in order (seconds rising, dB not falling). */
+std::vector<IqBalancePoint> iqBalanceReachTable();
+/** The image rejection (dB) the estimate has after `seconds` of signal and keeps from then on:
+ *  the floor of the last measured second at or before it; 0 under the first (2 s, not
+ *  measured); the last figure (240 s) for any later time, which is not a measurement of it. */
+double iqBalanceReachedDb(double seconds);
+/** The seconds of signal after which the estimate has `required_db` and keeps it: the first
+ *  measured second whose floor reaches it; 0 when it has it at once (at the first figure); -1
+ *  when the measured four minutes never reach it. */
+double iqBalanceSettleSeconds(double required_db);
+/** The start notice for each carrier (indexed like `plans`; "" for none) whose I/Q image, from
+ *  its own band across 0 Hz or from a mirrored carrier on the same receive pair, has to be held
+ *  down further than the estimate has at once. Adaptive carriers start at a low mode and need
+ *  none. The settling time is for an imbalance that is the same across the band; the notice
+ *  says that, and that a band-varying imbalance may stop the estimate short (the engine has no
+ *  measure of the imbalance's slope). `pair` is the receive pair key per carrier as for
+ *  validateCarriers(), `level_db` the transmit level per carrier. */
+std::vector<std::string> iqBalanceStartNotices(const std::vector<CarrierPlan>& plans,
+                                               const std::vector<int>& pair,
+                                               const std::vector<double>& level_db);
 
 /** Duration of one OFDM symbol of a planned carrier (FFT plus prefix), seconds: what a
  *  receiver beside it states as ChannelFilterRequest::foreign_symbol_s so its filter is

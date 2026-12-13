@@ -699,6 +699,7 @@ NeighborTx makeNeighborTx(const NbInfo& n, double rx_center_hz, bool above, doub
     q.foreign_source = StopEdgeSource::Neighbor;
     applyFloors(q, n.fb);
     q.tx_image_required_rejection_db = n.tx_floor;
+    q.forced_tx_taps = b.forced_tx_taps;   // the filter the engine builds, not the one the plan would size
     t.spacing_hz = b.spacing_hz;
     return t;
 }
@@ -894,16 +895,64 @@ std::string dcLeakProblem(const CarrierPlan& a, size_t i, double leak_rel_db, do
 
 namespace {
 
+// A receive pair key read as the two physical channels it names: `id` is the same for a key and
+// its swap (the two channels in either order), `mirrored` is set for the order with the larger
+// channel first. A route read in the swapped order sees every frequency negated (y = Q + jI is
+// the conjugate of I + jQ, times j), so two carriers on swapped routes of one physical pair
+// share one spectrum, each at the other's mirror. A key that does not name two different
+// channels (a small test key, or equal channels) is its own pair, never mirrored.
+struct PairView {
+    int id = -1;
+    bool mirrored = false;
+};
+
+PairView pairView(int key) {
+    PairView v;
+    if (key < 0) return v;
+    v.id = key;
+    const int ch = key / 65536, chq = key % 65536;
+    if (ch > chq) {
+        v.id = chq * 65536 + ch;
+        v.mirrored = true;
+    }
+    return v;
+}
+
+// The physical I/Q pair of carrier i (-1 when it is not an I/Q carrier or has no key).
+int physicalPairOf(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair, size_t i) {
+    if (i >= plans.size() || i >= iq_pair.size() || plans[i].route != CarrierRoute::IQPair) return -1;
+    return pairView(iq_pair[i]).id;
+}
+
+// Carrier j's plan seen in the frequency frame of carrier i: unchanged when the two read the
+// pair in the same order, mirrored about 0 Hz (bands and center negated) when in opposite
+// order. Only the position fields a neighbor check reads are mapped; the allocation is not.
+CarrierPlan mirroredPlan(const CarrierPlan& p) {
+    CarrierPlan m = p;
+    m.center_hz = -p.center_hz;
+    m.occupied_low_hz = -p.occupied_high_hz;
+    m.occupied_high_hz = -p.occupied_low_hz;
+    return m;
+}
+
+bool relativeMirror(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
+                    size_t i, size_t j) {
+    const int pi = physicalPairOf(plans, iq_pair, i);
+    if (pi < 0 || pi != physicalPairOf(plans, iq_pair, j)) return false;
+    return pairView(iq_pair[i]).mirrored != pairView(iq_pair[j]).mirrored;
+}
+
 // How far above carrier i the strongest carrier on its I/Q pair is, dB (0 when the levels
 // are not stated or i is the strongest): the DC offset is a fixed amount at the converter,
-// and the plan takes it at the level of the strongest carrier on the pair.
+// and the plan takes it at the level of the strongest carrier on the pair. The converter's
+// two channels are one pair whichever order a route reads them in.
 double dcLevelShiftDb(const std::vector<CarrierPlan>& plans, const std::vector<int>& iq_pair,
                       const std::vector<double>& level_db, size_t i) {
     if (i >= level_db.size() || !std::isfinite(level_db[i])) return 0.0;
     double top = level_db[i];
+    const int pi = physicalPairOf(plans, iq_pair, i);
     for (size_t j = 0; j < plans.size() && j < level_db.size(); ++j) {
-        const bool mate = j == i || (i < iq_pair.size() && j < iq_pair.size() && iq_pair[i] >= 0 &&
-                                     iq_pair[j] == iq_pair[i] && plans[j].route == CarrierRoute::IQPair);
+        const bool mate = j == i || (pi >= 0 && physicalPairOf(plans, iq_pair, j) == pi);
         if (mate && std::isfinite(level_db[j])) top = std::max(top, level_db[j]);
     }
     return top - level_db[i];
@@ -921,13 +970,21 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
                          const std::vector<double>& level_db, CapOut* cap) {
     // The receive I/Q pair of carrier i, or -1 when it is not known (a real IF
     // carrier, or the caller gave none).
-    auto pairOf = [&](size_t i) {
-        return (i < iq_pair.size() && plans[i].route == CarrierRoute::IQPair) ? iq_pair[i] : -1;
-    };
+    // The receive pair is the two physical channels, in whichever order a route reads them.
+    auto pairOf = [&](size_t i) { return physicalPairOf(plans, iq_pair, i); };
     // Carriers on two different known I/Q pairs share no filter and no frequency
     // frame: each pair is a baseband of its own around the tuned frequency.
     auto separatePairs = [&](size_t i, size_t j) {
         return pairOf(i) >= 0 && pairOf(j) >= 0 && pairOf(i) != pairOf(j);
+    };
+    // Two routes on one pair in opposite order see the same spectrum negated. Every comparison
+    // between two carriers is made in the frame of the first of them: the other is taken as is
+    // when both read the pair in one order, and mirrored about 0 Hz when not.
+    std::vector<CarrierPlan> mirrored_plans;
+    mirrored_plans.reserve(plans.size());
+    for (const CarrierPlan& p : plans) mirrored_plans.push_back(mirroredPlan(p));
+    auto seenFrom = [&](size_t frame, size_t x) -> const CarrierPlan& {
+        return relativeMirror(plans, iq_pair, frame, x) ? mirrored_plans[x] : plans[x];
     };
     for (size_t i = 0; i < plans.size(); ++i) {
         if (!plans[i].ok)
@@ -956,9 +1013,10 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
         const double hi_i = plans[i].occupied_high_hz + ri;
         for (size_t j = i + 1; j < plans.size(); ++j) {
             if (separatePairs(i, j)) continue;
-            const double rj = plans[j].cfo_acquisition_range_hz;
-            const double lo_j = plans[j].occupied_low_hz - rj;
-            const double hi_j = plans[j].occupied_high_hz + rj;
+            const CarrierPlan& pj = seenFrom(i, j);
+            const double rj = pj.cfo_acquisition_range_hz;
+            const double lo_j = pj.occupied_low_hz - rj;
+            const double hi_j = pj.occupied_high_hz + rj;
             if (lo_i < hi_j && lo_j < hi_i) {
                 std::string msg = "Carriers " + std::to_string(i + 1) + " and " +
                        std::to_string(j + 1) + " overlap in frequency (" +
@@ -967,6 +1025,10 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
                 if (ri > 0.0 || rj > 0.0)
                     msg += ", each band widened by its carrier-offset acquisition range of " +
                            fmt("%.6g", ri) + " and " + fmt("%.6g", rj) + " Hz";
+                if (relativeMirror(plans, iq_pair, i, j))
+                    msg += ", carrier " + std::to_string(j + 1) + " read in carrier " +
+                           std::to_string(i + 1) + "'s frame: the two receive the same two channels "
+                           "in opposite order, so one's frequencies are the other's negated";
                 return msg + "); move one of them or reduce the range.";
             }
         }
@@ -1062,7 +1124,7 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
     for (size_t j = 0; j < plans.size(); ++j) {
         for (size_t i = 0; i < plans.size(); ++i) {
             if (i == j || !compared(i, j) || plans[i].highest_mode < 0) continue;
-            if (!txImageReaches(plans[j], plans[i])) continue;
+            if (!txImageReaches(seenFrom(i, j), plans[i])) continue;
             tx_floor[j] = std::max(tx_floor[j], requiredRejectionDb(plans[i].highest_mode, relDb(j, i), false) +
                                                     static_cast<double>(channelizer::kTxImageHeadroomDb));
         }
@@ -1070,9 +1132,11 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
     if (cap) cap->tx_floor = tx_floor;
     // What carrier j is to a receiver i: its numerology and own filter floors, with the nearest
     // foreign band it has apart from i.
-    auto nbInfoOf = [&](size_t i, size_t j, bool above) {
+    // Everything is taken in the frame of carrier `fr` (a carrier read in the opposite order is
+    // mirrored into it); `i` is the receiver and `j` the neighbor, either of them `fr` itself.
+    auto nbInfoOf = [&](size_t fr, size_t i, size_t j, bool above) {
         NbInfo n;
-        const CarrierPlan& b = plans[j];
+        const CarrierPlan& b = seenFrom(fr, j);
         double at_b = 0.0, pass_b = 0.0;
         filterGeometry(b, &at_b, &pass_b);
         const double lo_b = b.occupied_low_hz - b.cfo_acquisition_range_hz;
@@ -1082,8 +1146,9 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
         std::vector<ForeignBand> bands;
         for (size_t m = 0; m < plans.size(); ++m) {
             if (m == i || m == j || !compared(j, m)) continue;
-            bands.push_back({plans[m].occupied_low_hz - plans[m].cfo_acquisition_range_hz,
-                             plans[m].occupied_high_hz + plans[m].cfo_acquisition_range_hz,
+            const CarrierPlan& pm = seenFrom(fr, m);
+            bands.push_back({pm.occupied_low_hz - pm.cfo_acquisition_range_hz,
+                             pm.occupied_high_hz + pm.cfo_acquisition_range_hz,
                              StopEdgeSource::Neighbor});
         }
         const NearestForeign nf = nearestForeignEdgeHz(at_b, bands);
@@ -1098,7 +1163,7 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
             if (i == j || !compared(i, j)) continue;
             nbrs.push_back(j);
             const CarrierPlan& a = plans[i];
-            const CarrierPlan& b = plans[j];
+            const CarrierPlan& b = seenFrom(i, j);
             double at = 0.0, pass_unused = 0.0;
             filterGeometry(a, &at, &pass_unused);
             const double lo_b = b.occupied_low_hz - b.cfo_acquisition_range_hz;
@@ -1112,7 +1177,7 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
             const double edge = above ? (lo_b - at) : (at - hi_b);
             const double gap = above ? (lo_b - hi_a) : (lo_a - hi_b);
             // The widened bands do not overlap (checked above), so gap >= 0.
-            const NbInfo nbi = nbInfoOf(i, j, above);
+            const NbInfo nbi = nbInfoOf(i, i, j, above);
             // The highest mode first; for a carrier that may be capped, the next lower
             // mode (one per distinct required Es/N0) until the gap is enough.
             const std::vector<int> cand = candidateModes(a.modes);
@@ -1144,7 +1209,7 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
                                 qa.foreign_source = StopEdgeSource::Neighbor;
                                 qa.cp_samples = a.ofdm.cpLength();
                                 qa.subcarrier_spacing_hz = a.spacing_hz;
-                                qa.foreign_symbol_s = carrierSymbolSeconds(plans[j]);
+                                qa.foreign_symbol_s = carrierSymbolSeconds(b);
                                 applyFloors(qa, floorsFor(cand[ci], relDb(j, i), false));
                                 const ChannelFilterPlan fa = planChannelFilters(qa);
                                 cap->achieved_db[i] = fa.ok ? -fa.rx_foreign_rejection_db : 0.0;
@@ -1165,7 +1230,7 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
             double at_b = 0.0;
             filterGeometry(b, &at_b, &pass_unused);
             const double edge_b = above ? (at_b - hi_a) : (lo_a - at_b);
-            const NbInfo nbi_back = nbInfoOf(j, i, !above);
+            const NbInfo nbi_back = nbInfoOf(i, j, i, !above);
             const NeighborNeed back = neighborNeed(b, edge_b - gap, gap, !above, hi_a - lo_a,
                 floorsFor(b.highest_mode, relDb(i, j), false), &nbi_back);
             if (!back.ok && need.need_gap_hz > 0.0 &&
@@ -1178,6 +1243,17 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
                 need = back;
                 rx = j;
             }
+            // A transmit filter whose length was set by hand is judged as built: when its image
+            // is what the neighbor's receiver refuses, the length is the cause to name.
+            const size_t tx_owner = rx == i ? j : i;
+            const std::string forced_note =
+                (plans[tx_owner].forced_tx_taps > 0 &&
+                 (need.image_limited || need.reason.find("interpolation image") != std::string::npos))
+                    ? " Carrier " + std::to_string(tx_owner + 1) + "'s transmit filter length is set by hand to " +
+                          std::to_string(plans[tx_owner].forced_tx_taps) + " taps, which leaves too much of its "
+                          "image in the neighbor's band; set the length to automatic, make it longer, or "
+                          "move the carriers apart."
+                    : std::string();
             if (need.need_gap_hz > 0.0) {
                 std::string msg = "Carriers " + std::to_string(i + 1) + " and " + std::to_string(j + 1) +
                        " are " + fmt("%.6g", gap) + " Hz apart; the receive filters need at least " +
@@ -1204,9 +1280,9 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
                            " lies " + fmt("%.6g", need.limit_edge_hz) + " Hz from its center, and a "
                            "neighbor nearer than that cannot be removed inside the cyclic prefix; "
                            "a longer cyclic prefix lowers the figure.";
-                return msg;
+                return msg + forced_note;
             }
-            return "Carrier " + std::to_string(rx + 1) + ": " + need.reason;
+            return "Carrier " + std::to_string(rx + 1) + ": " + need.reason + forced_note;
         }
         // Every neighbor passed on its own; what they leave in the band adds up. The budget
         // (0.1 dB of the mode's 1 % point) is for all of them together, at their stated levels.
@@ -1220,8 +1296,9 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
             std::vector<Nb> v;
             size_t nearest = 0;
             for (size_t j : nbrs) {
-                const double lo_b = plans[j].occupied_low_hz - plans[j].cfo_acquisition_range_hz;
-                const double hi_b = plans[j].occupied_high_hz + plans[j].cfo_acquisition_range_hz;
+                const CarrierPlan& pj = seenFrom(i, j);
+                const double lo_b = pj.occupied_low_hz - pj.cfo_acquisition_range_hz;
+                const double hi_b = pj.occupied_high_hz + pj.cfo_acquisition_range_hz;
                 const bool above = lo_b >= hi_a;
                 Nb n{j, above, above ? (lo_b - at) : (at - hi_b), relDb(j, i)};
                 if (!v.empty() && n.edge < v[nearest].edge) nearest = v.size();
@@ -1246,7 +1323,7 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
                 q.acquisition_range_hz = a.cfo_acquisition_range_hz;
                 q.cp_samples = a.ofdm.cpLength();
                 q.subcarrier_spacing_hz = a.spacing_hz;
-                q.foreign_symbol_s = carrierSymbolSeconds(plans[v[nearest].j]);
+                q.foreign_symbol_s = carrierSymbolSeconds(seenFrom(i, v[nearest].j));
                 q.foreign_edge_hz = v[nearest].edge;
                 q.foreign_source = StopEdgeSource::Neighbor;
                 applyFloors(q, floorsFor(mode, v[nearest].rel, false));
@@ -1254,14 +1331,15 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
                 if (!fp.ok) break;                       // the pair rule already spoke for this filter
                 double sum = 0.0;
                 for (const Nb& n : v) {
-                    const NeighborTx t = makeNeighborTx(nbInfoOf(i, n.j, n.above), at, n.above, n.edge,
-                                                        n.above ? (plans[n.j].occupied_low_hz - plans[n.j].cfo_acquisition_range_hz - hi_a)
-                                                                : (lo_a - (plans[n.j].occupied_high_hz + plans[n.j].cfo_acquisition_range_hz)));
+                    const CarrierPlan& pn = seenFrom(i, n.j);
+                    const NeighborTx t = makeNeighborTx(nbInfoOf(i, i, n.j, n.above), at, n.above, n.edge,
+                                                        n.above ? (pn.occupied_low_hz - pn.cfo_acquisition_range_hz - hi_a)
+                                                                : (lo_a - (pn.occupied_high_hz + pn.cfo_acquisition_range_hz)));
                     const NeighborLeakage l = neighborLeakage(q, fp, n.edge, a.spacing_hz, t);
                     if (!l.ok) continue;
                     ChannelFilterRequest qn = q;
                     qn.foreign_edge_hz = n.edge;
-                    qn.foreign_symbol_s = carrierSymbolSeconds(plans[n.j]);
+                    qn.foreign_symbol_s = carrierSymbolSeconds(pn);
                     sum += std::pow(10.0, n.rel / 10.0) * (rxLeftoverLin(qn, fp.rx_narrow) + l.image_lin + l.direct_lin);
                 }
                 sum += img_lin[i];
@@ -1334,9 +1412,9 @@ double iqPairImageRejectionDb(const std::vector<CarrierPlan>& plans, const std::
                                size_t i) {
     if (i >= plans.size() || plans[i].route != CarrierRoute::IQPair) return 0.0;
     double irr = plans[i].iq_image_rejection_db;
-    const int pi = i < iq_pair.size() ? iq_pair[i] : -1;
+    const int pi = physicalPairOf(plans, iq_pair, i);
     for (size_t j = 0; j < plans.size(); ++j)
-        if (j != i && pi >= 0 && j < iq_pair.size() && iq_pair[j] == pi)
+        if (j != i && pi >= 0 && physicalPairOf(plans, iq_pair, j) == pi)
             irr = std::min(irr, plans[j].iq_image_rejection_db);
     return irr > 0.0 ? irr : 0.0;
 }
@@ -1346,7 +1424,7 @@ double iqImageSourcePowerRel(const std::vector<CarrierPlan>& plans, const std::v
     if (sources) sources->clear();
     if (i >= plans.size() || plans[i].route != CarrierRoute::IQPair) return 0.0;
     const CarrierPlan& p = plans[i];
-    const int pi = i < iq_pair.size() ? iq_pair[i] : -1;
+    const int pi = physicalPairOf(plans, iq_pair, i);
     double lin = 0.0;
     std::string src;
     if (p.occupied_low_hz < 0.0 && p.occupied_high_hz > 0.0) {
@@ -1356,9 +1434,14 @@ double iqImageSourcePowerRel(const std::vector<CarrierPlan>& plans, const std::v
     const double lo = p.occupied_low_hz - p.cfo_acquisition_range_hz;
     const double hi = p.occupied_high_hz + p.cfo_acquisition_range_hz;
     for (size_t j = 0; j < plans.size(); ++j) {
-        if (j == i || pi < 0 || j >= iq_pair.size() || iq_pair[j] != pi) continue;
-        if (plans[j].route != CarrierRoute::IQPair || !plans[j].ok) continue;
-        if (-plans[j].occupied_high_hz < hi && -plans[j].occupied_low_hz > lo) {
+        if (j == i || pi < 0 || physicalPairOf(plans, iq_pair, j) != pi || !plans[j].ok) continue;
+        // Carrier j's band in carrier i's frame, then its mirror: a subcarrier at f has its
+        // image at -f in the frame of whichever route reads the pair, so the geometry is the
+        // same in every frame once the bands are in one.
+        const bool flip = relativeMirror(plans, iq_pair, i, j);
+        const double jlo = flip ? -plans[j].occupied_high_hz : plans[j].occupied_low_hz;
+        const double jhi = flip ? -plans[j].occupied_low_hz : plans[j].occupied_high_hz;
+        if (-jhi < hi && -jlo > lo) {
             const double rel = (i < level_db.size() && j < level_db.size()) ? level_db[j] - level_db[i] : 0.0;
             lin += std::pow(10.0, rel / 10.0);
             src += std::string(src.empty() ? "" : " and ") + "the mirror of carrier " + std::to_string(j + 1);
@@ -1385,6 +1468,72 @@ double iqDcLeakRelDb(const std::vector<CarrierPlan>& plans, const std::vector<in
     const double fc = iqPairTrackerCutoffHz(plans, iq_pair, i);
     if (!(fc > 0.0)) return std::nan("");
     return iqDcResidualAtCutoffRelDb(fc) + dcLevelShiftDb(plans, iq_pair, level_db, i);
+}
+
+namespace {
+// The worst of the measured runs at each second (see iqBalanceReachTable()).
+constexpr IqBalancePoint kBalanceMeasuredWorst[] = {
+    {2.0, 38.0}, {5.0, 43.8}, {10.0, 49.8}, {20.0, 50.0}, {30.0, 48.8},
+    {60.0, 55.2}, {120.0, 58.7}, {240.0, 55.2}};
+constexpr size_t kBalanceMeasuredN = sizeof(kBalanceMeasuredWorst) / sizeof(kBalanceMeasuredWorst[0]);
+// The range of what a band-varying imbalance left the estimate at, however long it ran.
+constexpr double kBalanceVaryingLowDb  = 37.9;
+constexpr double kBalanceVaryingHighDb = 49.6;
+} // anonymous
+
+std::vector<IqBalancePoint> iqBalanceReachTable() {
+    std::vector<IqBalancePoint> t(kBalanceMeasuredN);
+    double later = kBalanceMeasuredWorst[kBalanceMeasuredN - 1].db;
+    for (size_t k = kBalanceMeasuredN; k-- > 0;) {
+        later = std::min(later, kBalanceMeasuredWorst[k].db);
+        t[k] = {kBalanceMeasuredWorst[k].seconds, later};
+    }
+    return t;
+}
+
+double iqBalanceReachedDb(double seconds) {
+    const std::vector<IqBalancePoint> t = iqBalanceReachTable();
+    double db = 0.0;
+    for (const IqBalancePoint& p : t)
+        if (seconds >= p.seconds) db = p.db;
+    return db;
+}
+
+double iqBalanceSettleSeconds(double required_db) {
+    const std::vector<IqBalancePoint> t = iqBalanceReachTable();
+    if (!(required_db > t.front().db)) return 0.0;
+    for (const IqBalancePoint& p : t)
+        if (p.db >= required_db) return p.seconds;
+    return -1.0;
+}
+
+std::vector<std::string> iqBalanceStartNotices(const std::vector<CarrierPlan>& plans,
+                                               const std::vector<int>& pair,
+                                               const std::vector<double>& level_db) {
+    std::vector<std::string> out(plans.size());
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const CarrierPlan& p = plans[i];
+        if (!p.ok || p.route != CarrierRoute::IQPair || physicalPairOf(plans, pair, i) < 0) continue;
+        if (p.cap_modes || p.highest_mode < 0) continue;   // adaptive: starts low
+        std::string src;
+        const double geom = iqImageSourcePowerRel(plans, pair, level_db, i, &src);
+        if (!(geom > 0.0)) continue;
+        const double need = requiredRejectionDb(p.highest_mode, 0.0, false) + 10.0 * std::log10(geom);
+        const double secs = iqBalanceSettleSeconds(need);
+        if (secs == 0.0) continue;
+        std::string t = "Carrier " + std::to_string(i + 1) + "'s I/Q image from " + src + " has to be " +
+                        fmt("%.1f", need) + " dB down for its highest mode. If the imbalance is the same "
+                        "across the band, the router's balance estimate reaches that ";
+        if (secs < 0.0)
+            t += "only after more than four minutes of signal, if at all";
+        else
+            t += fmt("only after about %.0f", secs) + " seconds of signal";
+        t += ", and frames sent before then can be lost. If the imbalance changes across the band, the "
+             "estimate may never reach it: in the cases measured it stopped at " +
+             fmt("%.1f", kBalanceVaryingLowDb) + " to " + fmt("%.1f", kBalanceVaryingHighDb) + " dB.";
+        out[i] = t;
+    }
+    return out;
 }
 
 double iqNearestUsedHz(const CarrierPlan& plan) {

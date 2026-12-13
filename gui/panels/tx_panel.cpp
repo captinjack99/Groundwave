@@ -220,7 +220,8 @@ void TxPanel::buildUi() {
     long_syms_spin_->setToolTip(
         "Long preamble symbols (2 to 16). Automatic derives the count from the "
         "plan's modes; a pinned count must be the same at both ends of a link, "
-        "and not below what the carrier needs to acquire its preamble.");
+        "and not below the count its most robust mode needs to acquire its "
+        "preamble (shown below).");
     addRow("Pre", long_syms_spin_);
     symbols_spin_ = new QSpinBox;
     symbols_spin_->setRange(0, 4096);
@@ -813,8 +814,21 @@ void TxPanel::onFecChanged(int idx) {
 
 void TxPanel::onFrameProfileChanged() {
     if (updating_) return;
-    const int k = long_syms_spin_->value();
+    int k = long_syms_spin_->value();
     const int n = symbols_spin_->value();
+    if (k == 1) {
+        // One step up from automatic lands on the lowest count the plan accepts,
+        // not on a value below it.
+        OFDMParams o;
+        FrameParams f;
+        {
+            std::lock_guard<std::mutex> lock(state_.mtx);
+            o = state_.ofdm;
+            f = state_.frame;
+        }
+        const unsigned lo = derivedLongSyms(o, f);
+        if (f.profile_long_syms == 0 && lo >= 2) k = static_cast<int>(lo);
+    }
     const bool ok = applyEdit("Frame shape", [k, n](AppState& s) {
         s.frame.profile_long_syms = static_cast<uint8_t>(k);
         s.frame.profile_symbols   = static_cast<uint32_t>(n);

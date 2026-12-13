@@ -2616,6 +2616,22 @@ void testMixImage() {
                 f.forced_tx_taps = n;
                 const ChannelFilterPlan pf = planChannelFilters(f);
                 if (pf.ok) std::printf("      forced %2zu taps: image %.1f dB, span %.1f\n", n, pf.tx_image_rejection_db, pf.tx_span);
+                // A forced length is judged against the floor like a planned one: it is never
+                // lengthened, so a floor above what it measures is not met, and the plan says
+                // the length was set by hand. Under the standard 30 dB nothing is asked.
+                if (pf.ok && floor_db >= 30.0) {
+                    bool hand_note = false;
+                    for (const std::string& note : pf.notes)
+                        if (note.find("set by hand") != std::string::npos) hand_note = true;
+                    const std::string tag = "CP " + std::to_string(cp) + ", floor " + std::to_string(floor_db) +
+                                            " dB, forced " + std::to_string(n) + " taps";
+                    check(hand_note == !pf.tx_floor_met, tag + ": the plan names a forced length that missed the floor, and only then");
+                    if (pf.tx_image_rejection_db > -floor_db + 1e-6)
+                        check(!pf.tx_floor_met, tag + ": a forced filter that measures under the floor reports it unmet (" +
+                                                    std::to_string(pf.tx_image_rejection_db) + " dB)");
+                    if (n == p.tx.taps.size() && p.tx_floor_met)
+                        check(pf.tx_floor_met, tag + ": the length the plan chose, forced, meets the floor it met unforced");
+                }
             }
         }
     }

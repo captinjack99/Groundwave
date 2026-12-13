@@ -734,7 +734,7 @@ OFDMDemodulator::OFDMDemodulator(const OFDMParams& params)
 OFDMDemodulator::~OFDMDemodulator() = default;
 
 bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
-                                      PreambleUse use, size_t long_syms) {
+                                      PreambleUse use, size_t long_syms, bool offset_known) {
     const size_t sym_len = p_.symbolLength();
     const size_t cp      = p_.cpLength();
     const size_t N       = p_.fft_size;
@@ -781,7 +781,10 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
         // MMSEChannelEstimator::lsEstimateAtPilots) instead of turning it
         // into a rotation and an amplitude error.
         const bool keep_derotation = refresh && phase_tracker_;
-        if (!keep_derotation && have_meas) {
+        // An acquisition whose caller already turned the block back by the
+        // offset it measured has none left to estimate (see the parameter).
+        const bool caller_removed = offset_known && !refresh;
+        if (!keep_derotation && have_meas && !caller_removed) {
             double cfo = std::arg(corr) / static_cast<double>(sym_len);
 
             // What the offset already is, before this measurement: zero on a
@@ -892,11 +895,14 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     transformBodies(nullptr);
 
     // A gain that moves from one body to the next means it moves inside the
-    // bodies too. The gain of body k against the last body is the real part of
-    // the correlation of their estimates over the active bins (the bodies are
-    // identical); it is used only when some body differs from the last by
-    // more than 1 % and by more than four standard errors of that
-    // correlation, so noise alone never reshapes a preamble.
+    // bodies too. The gain of body k against the last body is the magnitude of
+    // the correlation of their estimates over the active bins, divided by the
+    // last body's energy (the bodies are identical, so a rotation between them,
+    // a residual carrier offset or phase noise, is a common phase and not a
+    // gain: the real part of the correlation would read it as one). It is used
+    // only when some body differs from the last by more than 1 % and by more
+    // than four standard errors of that correlation, so noise alone never
+    // reshapes a preamble.
     if (K >= 2) {
         std::vector<double> gain(K, 1.0);
         double ee = 0.0;
@@ -905,15 +911,16 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
             if (std::abs(preamble_freq_ref_[i]) > 1e-6f) { ee += static_cast<double>(std::norm(hk[K - 1][i])); ++nb; }
         bool moved = false;
         for (size_t k = 0; k + 1 < K && ee > 0.0; ++k) {
-            double cr = 0.0;
+            std::complex<double> cr(0.0, 0.0);
             for (size_t i = 0; i < N; ++i)
                 if (std::abs(preamble_freq_ref_[i]) > 1e-6f)
-                    cr += static_cast<double>(std::real(hk[k][i] * std::conj(hk[K - 1][i])));
-            const double a = cr / ee;
+                    cr += std::complex<double>(hk[k][i]) * std::conj(std::complex<double>(hk[K - 1][i]));
+            const double a = std::abs(cr) / ee;
+            const std::complex<double> ph = std::abs(cr) > 0.0 ? cr / std::abs(cr) : std::complex<double>(1.0, 0.0);
             double res = 0.0;
             for (size_t i = 0; i < N; ++i)
                 if (std::abs(preamble_freq_ref_[i]) > 1e-6f)
-                    res += static_cast<double>(std::norm(hk[k][i] - static_cast<float>(a) * hk[K - 1][i]));
+                    res += std::norm(std::complex<double>(hk[k][i]) - a * ph * std::complex<double>(hk[K - 1][i]));
             const double stderr_a = std::sqrt(res / (2.0 * ee));
             gain[k] = a;
             if (std::fabs(a - 1.0) > 0.01 && std::fabs(a - 1.0) > 4.0 * stderr_a) moved = true;
@@ -1347,10 +1354,8 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     }
 
     if (capturing_) {
-        cap_y_.push_back(fft_out_);
-        ComplexBuf hp(alloc_.pilotCount());
-        for (size_t i = 0; i < hp.size(); ++i) hp[i] = ch_est_[alloc_.pilot_indices[i]];
-        cap_hp_.push_back(std::move(hp));
+        cap_y_.insert(cap_y_.end(), fft_out_.begin(), fft_out_.end());
+        for (size_t i = 0; i < alloc_.pilot_indices.size(); ++i) cap_hp_.push_back(ch_est_[alloc_.pilot_indices[i]]);
         cap_trk_.push_back(phase_tracker_ ? phase_tracker_->phaseRad() : 0.f);
         cap_sign_.insert(cap_sign_.end(), cur_sign_.begin(), cur_sign_.end());
         cap_disc_.push_back(disc ? 1 : 0);
@@ -1358,6 +1363,10 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     }
 
     return true;
+}
+
+void OFDMDemodulator::notifyRetune(double delta_hz) {
+    if (mmse_ && delta_hz != 0.0) mmse_->forgetRotation();
 }
 
 void OFDMDemodulator::notifyWindowShift(int samples) {
@@ -2169,7 +2178,10 @@ bool OFDMDemodulator::pooledFrameWanted(float thr) {
 void OFDMDemodulator::beginFrameCapture(size_t symbols) {
     cap_y_.clear(); cap_hp_.clear(); cap_trk_.clear(); cap_sign_.clear();
     cap_disc_.clear(); cap_disc_nv_.clear();
-    cap_y_.reserve(symbols); cap_hp_.reserve(symbols); cap_trk_.reserve(symbols);
+    // Reserved for the whole frame here; clear() keeps the capacity, so the
+    // frames after the first allocate nothing per symbol.
+    cap_y_.reserve(symbols * p_.fft_size); cap_hp_.reserve(symbols * alloc_.pilotCount());
+    cap_trk_.reserve(symbols);
     cap_sign_.reserve(symbols); cap_disc_.reserve(symbols); cap_disc_nv_.reserve(symbols);
     capturing_ = true;
 }
@@ -2183,12 +2195,13 @@ void OFDMDemodulator::endFrameCapture() {
 bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
                                 PooledFrameInfo* info) {
     using cd = std::complex<double>;
-    const size_t S    = cap_y_.size();
+    const size_t S    = cap_trk_.size();
     const size_t N    = p_.fft_size;
     const size_t npil = alloc_.pilotCount();
     const size_t Nd   = alloc_.dataCount();
     if (info) *info = PooledFrameInfo();
     if (S == 0 || npil == 0 || Nd == 0 || pre_k_ == 0 || pre_h_.size() != N ||
+        cap_y_.size() != S * N || cap_hp_.size() != S * npil ||
         cap_sign_.size() != S * npil || cap_disc_.size() != S || cap_disc_nv_.size() != S) return false;
     // A marked symbol (markDiscontinuity) gives the pooled estimate nothing: its
     // pilots are left out of every sum below, its phase is read off its
@@ -2201,14 +2214,16 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     };
 
     // Active bins in ascending frequency.
-    std::vector<size_t> act(alloc_.data_indices.begin(), alloc_.data_indices.end());
+    std::vector<size_t>& act = pw_act_;
+    act.assign(alloc_.data_indices.begin(), alloc_.data_indices.end());
     act.insert(act.end(), alloc_.pilot_indices.begin(), alloc_.pilot_indices.end());
     std::sort(act.begin(), act.end(), [&](size_t a, size_t b) { return sfreq(a) < sfreq(b); });
     const size_t na = act.size();
 
     // The preamble's estimate in this frame's timing: window moves since the
     // preamble multiply it by e^{+j 2 pi f n / N}, as for the pilot memory.
-    std::vector<cd> hpre(N, cd(0.0, 0.0));
+    std::vector<cd>& hpre = pw_hpre_;
+    hpre.assign(N, cd(0.0, 0.0));
     for (size_t bin : act)
         hpre[bin] = cd(pre_h_[bin]) * std::polar(1.0, step * static_cast<double>(sfreq(bin)) *
                                                           static_cast<double>(pre_shift_));
@@ -2217,53 +2232,96 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     // the pilot as sent in that symbol, the allocation's value times its
     // polarity there, so the polarity is turned back out of every observation
     // and the pooled sums see one reference for the whole frame.
-    std::vector<cd> yx(S * npil);
-    std::vector<double> xx(npil);
+    std::vector<cd>& yx = pw_yx_;
+    yx.resize(S * npil);
+    std::vector<double>& xx = pw_xx_;
+    xx.resize(npil);
     for (size_t p = 0; p < npil; ++p) xx[p] = static_cast<double>(std::norm(alloc_.pilot_values[p]));
     for (size_t s = 0; s < S; ++s) {
         for (size_t p = 0; p < npil; ++p)
-            yx[s * npil + p] = cd(cap_y_[s][alloc_.pilot_indices[p]]) *
+            yx[s * npil + p] = cd(cap_y_[s * N + alloc_.pilot_indices[p]]) *
                                std::conj(cd(alloc_.pilot_values[p])) *
                                static_cast<double>(cap_sign_[s * npil + p]);
     }
 
     // Each symbol's rotation against the preamble: what the per-symbol
     // estimate absorbed plus what the phase tracker removed afterwards.
-    std::vector<double> psi(S, 0.0);
+    std::vector<double>& psi = pw_psi_;
+    psi.assign(S, 0.0);
     for (size_t s = 0; s < S; ++s) {
         cd acc(0.0, 0.0);
         for (size_t p = 0; p < npil; ++p)
-            acc += cd(cap_hp_[s][p]) * std::conj(hpre[alloc_.pilot_indices[p]]);
+            acc += cd(cap_hp_[s * npil + p]) * std::conj(hpre[alloc_.pilot_indices[p]]);
         psi[s] = (std::abs(acc) > 0.0 ? std::arg(acc) : 0.0) + static_cast<double>(cap_trk_[s]);
     }
 
-    std::vector<cd> tN(N), hp(N);
-    std::vector<double> tD(N);
+    std::vector<cd>& tN = pw_tn_;
+    std::vector<cd>& hp = pw_hp_;
+    std::vector<double>& tD = pw_td_;
+    tN.resize(N); hp.resize(N); tD.resize(N);
     double tau = 0.0;
     const long win = static_cast<long>(std::max<size_t>(p_.pilot_spacing, 1));
 
     // Delay of a numerator/denominator pair over the active bins: the delay
-    // that maximizes the coherent sum, searched +-8 samples around `center`
-    // (0.1 sample steps, then 0.01).
-    auto mlDelay = [&](const std::vector<cd>& num, const std::vector<double>& den, double center) {
-        auto metric = [&](double t) {
-            cd sacc(0.0, 0.0);
-            for (size_t bin : act)
-                if (den[bin] > 0.0)
-                    sacc += num[bin] * std::polar(1.0, step * static_cast<double>(sfreq(bin)) * t);
-            return std::norm(sacc);
-        };
+    // that maximizes the coherent sum |sum_f num_f e^{j 2 pi f t / N}|^2,
+    // searched +-`half` samples around `center`. The sum at the integer delays
+    // is one inverse transform of the numerators; the three quarter-sample
+    // offsets are the same transform of the numerators turned by
+    // e^{j 2 pi f q / (4 N)}, so four transforms of the demodulator's own size
+    // give the grid at a quarter sample, wider than the main lobe of the sum
+    // (about N / active bins samples). Newton steps on the sum's own
+    // derivatives then place the peak, a few passes over the active bins.
+    auto mlDelay = [&](const std::vector<cd>& num, const std::vector<double>& den, double center,
+                       double half) {
+        pw_fin_.resize(N); pw_fout_.resize(N);
+        const double lo = center - half, hi = center + half;
         double best = -1.0, bt = center;
-        for (int q = -80; q <= 80; ++q) {
-            const double m = metric(center + 0.1 * q);
-            if (m > best) { best = m; bt = center + 0.1 * q; }
+        for (int q = 0; q < 4; ++q) {
+            std::fill(pw_fin_.begin(), pw_fin_.end(), ComplexSample(0.f, 0.f));
+            const double off = 0.25 * q;
+            for (size_t bin : act) {
+                if (!(den[bin] > 0.0)) continue;
+                const cd v = num[bin] * std::polar(1.0, step * static_cast<double>(sfreq(bin)) * off);
+                pw_fin_[bin] = ComplexSample(static_cast<float>(v.real()), static_cast<float>(v.imag()));
+            }
+            fft_->inverse(pw_fin_, pw_fout_);
+            const long n0 = static_cast<long>(std::ceil(lo - off)), n1 = static_cast<long>(std::floor(hi - off));
+            const long Ni = static_cast<long>(N);
+            for (long n = n0; n <= n1; ++n) {
+                const double m = static_cast<double>(std::norm(pw_fout_[static_cast<size_t>(((n % Ni) + Ni) % Ni)]));
+                if (m > best) { best = m; bt = static_cast<double>(n) + off; }
+            }
         }
-        const double c = bt;
-        for (int q = -10; q <= 10; ++q) {
-            const double m = metric(c + 0.01 * q);
-            if (m > best) { best = m; bt = c + 0.01 * q; }
+        // Newton on d/dt |S(t)|^2 from the grid's best point, kept within the
+        // grid cell it came from; a step that does not climb is not taken.
+        auto sums = [&](double t, cd& s0, cd& s1, cd& s2) {
+            s0 = s1 = s2 = cd(0.0, 0.0);
+            for (size_t bin : act) {
+                if (!(den[bin] > 0.0)) continue;
+                const double f = static_cast<double>(sfreq(bin));
+                const cd v = num[bin] * std::polar(1.0, step * f * t);
+                s0 += v; s1 += v * f; s2 += v * (f * f);
+            }
+        };
+        const double t0 = bt;
+        double t = t0;
+        for (int it = 0; it < 8; ++it) {
+            cd s0, s1, s2;
+            sums(t, s0, s1, s2);
+            const cd d1 = cd(0.0, step) * s1;
+            const cd d2 = -step * step * s2;
+            const double g = 2.0 * std::real(std::conj(s0) * d1);
+            const double h = 2.0 * (std::norm(d1) + std::real(std::conj(s0) * d2));
+            if (!(h < 0.0)) break;
+            double dt = -g / h;
+            if (!(std::abs(dt) <= 0.25)) dt = dt < 0.0 ? -0.25 : 0.25;
+            t = std::clamp(t + dt, t0 - 0.25, t0 + 0.25);
+            if (std::abs(dt) < 1e-4) break;
         }
-        return bt;
+        cd a0, a1, a2, b0, b1, b2;
+        sums(t0, a0, a1, a2);
+        sums(t, b0, b1, b2);
+        return std::norm(b0) >= std::norm(a0) ? t : t0;
     };
     // Standard deviation (samples) of the delay mlDelay() finds from
     // observations of weight `den` per bin: the Cramer-Rao bound of a linear
@@ -2295,25 +2353,15 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     // searches over the frame are centered on it; it also tells a preamble
     // that no longer matches the frame's timing (a timing step the window has
     // not followed yet).
-    std::vector<cd> pre_num(N, cd(0.0, 0.0));
-    std::vector<double> pre_den(N, 0.0);
+    std::vector<cd>& pre_num = pw_pre_num_;
+    std::vector<double>& pre_den = pw_pre_den_;
+    pre_num.assign(N, cd(0.0, 0.0));
+    pre_den.assign(N, 0.0);
     {
         const double K0 = static_cast<double>(pre_k_);
         for (size_t bin : act) { pre_num[bin] = K0 * hpre[bin]; pre_den[bin] = K0; }
     }
-    const double tau_pre = [&]() {
-        const double range = static_cast<double>(N) / 4.0;
-        const double dt = std::clamp(static_cast<double>(N) / (4.0 * static_cast<double>(na)), 0.05, 0.25);
-        double best = -1.0, bt = 0.0;
-        for (double t = -range; t <= range; t += dt) {
-            cd sacc(0.0, 0.0);
-            for (size_t bin : act)
-                sacc += pre_num[bin] * std::polar(1.0, step * static_cast<double>(sfreq(bin)) * t);
-            const double m = std::norm(sacc);
-            if (m > best) { best = m; bt = t; }
-        }
-        return mlDelay(pre_num, pre_den, bt);
-    }();
+    const double tau_pre = mlDelay(pre_num, pre_den, 0.0, static_cast<double>(N) / 4.0);
 
     auto build = [&]() {
         std::fill(tN.begin(), tN.end(), cd(0.0, 0.0));
@@ -2329,13 +2377,18 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
                 tD[bin] += xx[p];
             }
         }
-        tau = mlDelay(tN, tD, tau_pre);
+        tau = mlDelay(tN, tD, tau_pre, 8.0);
         // Gain: a weighted line in frequency through the delay-turned
         // observations within +-win bins (a constant is too stiff for the
         // ripple of an echo once the noise no longer hides it). Prefix sums of
         // D, D f, D f^2, N, N f.
-        std::vector<cd> pn(na + 1, cd(0.0, 0.0)), pnf(na + 1, cd(0.0, 0.0));
-        std::vector<double> pd(na + 1, 0.0), pdf(na + 1, 0.0), pdff(na + 1, 0.0);
+        std::vector<cd>& pn = pw_pn_;
+        std::vector<cd>& pnf = pw_pnf_;
+        std::vector<double>& pd = pw_pd_;
+        std::vector<double>& pdf = pw_pdf_;
+        std::vector<double>& pdff = pw_pdff_;
+        pn.assign(na + 1, cd(0.0, 0.0)); pnf.assign(na + 1, cd(0.0, 0.0));
+        pd.assign(na + 1, 0.0); pdf.assign(na + 1, 0.0); pdff.assign(na + 1, 0.0);
         for (size_t k = 0; k < na; ++k) {
             const size_t bin = act[k];
             const double f = static_cast<double>(sfreq(bin));
@@ -2376,7 +2429,9 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
         // line over the neighboring symbols.
         constexpr long W = 3;
         if (S > 2) {
-            std::vector<double> u(S), out(S);
+            std::vector<double>& u = pw_u_;
+            std::vector<double>& out = pw_out_;
+            u.resize(S); out.resize(S);
             u[0] = psi[0];
             for (size_t s = 1; s < S; ++s) {
                 double d = psi[s] - psi[s - 1];
@@ -2396,7 +2451,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
                 out[static_cast<size_t>(s)] = den > 0.0 ? (sy * sxx - sx * sxy) / den
                                                         : (n > 0 ? sy / n : u[static_cast<size_t>(s)]);
             }
-            psi = out;
+            psi.swap(out);
         }
     };
     // Estimate, re-measure each symbol's phase against it, twice, then the
@@ -2440,7 +2495,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
                     tD[bin] += xx[p];
                 }
             }
-            th[h] = mlDelay(tN, tD, tau_pre);
+            th[h] = mlDelay(tN, tD, tau_pre, 8.0);
             sh[h] = delaySigma(tD);
         }
         half_gap = std::abs(th[1] - th[0]);
@@ -2479,7 +2534,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
         for (size_t i = 0; i < Nd; ++i) {
             const size_t bin = alloc_.data_indices[i];
             const double h2 = std::max(std::norm(hp[bin]), 1e-12);
-            const cd y = cd(cap_y_[s][bin]) * rot / hp[bin];
+            const cd y = cd(cap_y_[s * N + bin]) * rot / hp[bin];
             cells[s * Nd + i] = ComplexSample(static_cast<float>(y.real()), static_cast<float>(y.imag()));
             float v = noise_bin_.size() == N ? noise_bin_[bin] : noise_var_;
             if (marked(s)) v = std::max(v, cap_disc_nv_[s]);

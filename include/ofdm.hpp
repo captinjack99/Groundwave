@@ -546,10 +546,19 @@ public:
      *              what the loops have learned is kept — the phase PLL's
      *              frequency (and, with the PLL running, the carrier-offset
      *              derotation it is relative to), the measured clock rate and
-     *              the fine-timing loop's state. */
+     *              the fine-timing loop's state.
+     *  @param offset_known  The caller has already measured the carrier offset
+     *                       and turned the block back by it (an acquisition
+     *                       that began with a search): the demodulator takes
+     *                       the offset as zero and does not estimate it again,
+     *                       since a second estimate from the same samples only
+     *                       adds its own noise to a value that is already
+     *                       right. Only an Acquire reads it; leave it false
+     *                       when nothing has searched for the offset. */
     bool processPreamble(const ComplexBuf& long_sym_samples,
                          PreambleUse use = PreambleUse::Acquire,
-                         size_t long_syms = 2);
+                         size_t long_syms = 2,
+                         bool offset_known = false);
 
     float snrEstimate()    const { return snr_db_; }
     float noiseVariance()  const { return noise_var_; }
@@ -820,6 +829,14 @@ public:
      *  carry. The symbols after it are demodulated as usual, from the state
      *  the symbols before it left. Consumed by the next demodulate() call. */
     void markDiscontinuity() { disc_pending_ = true; }
+    /** The caller has turned every sample from the next symbol on by
+     *  e^{j 2 pi delta_hz n / fs} (a drift retune that removed a residual
+     *  carrier offset). The pilots' steady rotation, which the Wiener
+     *  estimator sums over about a hundred symbols, belonged to the offset the
+     *  retune removed: left in, it keeps rotating the pilot state the wrong
+     *  way for tens of symbols, so the sums are dropped and start again. A
+     *  step of zero changes nothing. */
+    void notifyRetune(double delta_hz);
     /** Noise variance, in the units of noiseVariancePerBin(), that the symbol
      *  the last demodulate() call took holds because it was marked with
      *  markDiscontinuity(): the mean squared distance of its pilots from the
@@ -996,12 +1013,21 @@ private:
     bool                    pool_on_    = false;
     bool                    pool_blocked_ = false;  ///< poolFrame() refused a frame since the last preamble
     bool                    capturing_  = false;
-    std::vector<ComplexBuf> cap_y_;     ///< FFT output of each captured symbol
-    std::vector<ComplexBuf> cap_hp_;    ///< per-symbol channel estimate at the pilots
+    ComplexBuf              cap_y_;     ///< FFT output of each captured symbol, fft_size entries per symbol
+    ComplexBuf              cap_hp_;    ///< per-symbol channel estimate at the pilots, pilotCount() per symbol
     std::vector<float>      cap_trk_;   ///< phase tracker's correction at each symbol
     std::vector<float>      cap_sign_;  ///< pilot polarities of the captured symbols, pilotCount() per symbol
     std::vector<char>       cap_disc_;  ///< 1 for a captured symbol that was marked (markDiscontinuity)
     std::vector<float>      cap_disc_nv_; ///< its discontinuityNoiseVariance(), 0 for the others
+
+    // poolFrame()'s work buffers, kept between calls so a frame allocates
+    // nothing once the first one has run (sizes follow the plan and the frame).
+    std::vector<size_t>                 pw_act_;      ///< active bins, ascending frequency
+    std::vector<std::complex<double>>   pw_hpre_, pw_yx_, pw_tn_, pw_hp_, pw_pre_num_;
+    std::vector<std::complex<double>>   pw_pn_, pw_pnf_;
+    std::vector<double>                 pw_xx_, pw_psi_, pw_td_, pw_pre_den_;
+    std::vector<double>                 pw_pd_, pw_pdf_, pw_pdff_, pw_u_, pw_out_;
+    ComplexBuf                          pw_fin_, pw_fout_;  ///< the delay search's transform
 
     bool                    disc_pending_ = false;  ///< the next symbol is marked
     bool                    disc_restart_ = false;  ///< a marked symbol went by: the next unmarked one starts the pilot smoothing over
@@ -1270,10 +1296,28 @@ constexpr double kSideLobeSubcarriers = 12.0;
  *  short-block confirmation. */
 constexpr double kAcquirePfaA = 1e-6;
 constexpr double kAcquirePfaS = 1e-5;
+/** A block is moved one symbol, at acquisition and in the periodic check, only
+ *  when the body outside it beats the matching edge body inside by more than
+ *  this (statistic units). A noise body reads 1 on average and a real one
+ *  about 15 at mode 48's loss point on FFT 64, so with no margin a noise body
+ *  outranks a real one now and then: two of 4000 bursts at -4.37 dB on FFT 64
+ *  lost their lock at the periodic check (statistic 49 against its threshold
+ *  of 16.8) for that reason alone. The chance falls by a factor e for each unit
+ *  of margin; 4.6 is a factor 100. A real displacement shows a whole body in
+ *  place of noise, 15 or more at the floor. */
+constexpr double kPreambleEdgeMargin = 4.6;
 
 /** Number of offset hypotheses of a search of +-r subcarriers on the
  *  half-subcarrier grid (always includes 0). */
 size_t preambleSearchHypotheses(double search_half_subcarriers);
+
+/** Number of offset hypotheses a PreambleSearch of plan `p` built with
+ *  `search_half_subcarriers` tests: preambleSearchHypotheses of that range, which
+ *  a plan whose active band is under half the FFT widens by 12 subcarriers on
+ *  each side. This is the H of the search's own threshold, of the preamble
+ *  length rule (linkPreambleMinLongSyms), and of the plan validation.
+ *  Throws what computeAllocation throws for a plan with an invalid allocation. */
+size_t preambleSearchHypothesesFor(const OFDMParams& p, double search_half_subcarriers);
 
 /** Search threshold ln(4 K H / pfa): K long bodies, H offset hypotheses. A
  *  union bound over the 4K phase cells and H offsets of an exponential-tailed
@@ -1300,9 +1344,17 @@ struct PreambleHit {
  * coherently over 4K phase cells; the best kSearchTop (start, offset) pairs
  * get the exact statistic (data-bin energy, so noise and
  * band-limited payload read 1). The winner is aligned on its edge bodies,
- * checked against side lobes over +-kSideLobeSubcarriers, its fine offset is
- * measured on the bodies (Moose), and the short block at the place and offset
- * the long block implies is correlated (in-band power normalization).
+ * checked against side lobes over +-kSideLobeSubcarriers, and its fine offset
+ * is measured on the active bins only: the coherent sum of the K bodies, with
+ * the phase ramp a residual offset adds per body taken out, is scanned over the
+ * offset in steps of 0.02 subcarrier out to 0.9 of the half-range the ramp
+ * shows without wrapping, the peak is placed by a parabola, and a least-squares
+ * fit of the bodies' phases against their sum removes what is left. The short
+ * block at the place and offset the long block implies is then correlated
+ * (in-band power normalization), and the block is refused when the bodies that
+ * follow it keep correlating (a payload that carries the preamble's pattern).
+ * A plan whose active band is under half the FFT searches 12 subcarriers
+ * beyond the range it was given (preambleSearchHypothesesFor counts the grid).
  */
 class PreambleSearch {
 public:

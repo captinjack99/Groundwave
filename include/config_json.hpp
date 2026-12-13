@@ -39,6 +39,12 @@
  * whole number, or a wiring routingProblem() refuses is a refusal. The loader
  * can compare routes with the channel counts written in the file; the real
  * device's channel count is known only to the engine when it opens the device.
+ * Carrier entries (all keys optional, none required except a plan's own): a key
+ * an entry lacks takes the default of its field, never the value the session
+ * held, for carrier 1 as for carrier 2. The defaults are those of OFDMParams and
+ * FrameParams (16-QAM, cyclic prefix 1/8, no CP window, no PAPR reserve, FEC rate
+ * 1/2, a preamble every 50 frames, and without a plan FFT 256 at 48 kHz with
+ * automatic guards) and a version 4 file carries no other state of the carrier.
  * Frame shape (optional): a carrier's "frame_profile" object, {"long_syms": K,
  * "symbols": N}, pins the number of long preamble bodies (0 or 2 to 16) and the
  * frame length in OFDM symbols (0 or 1 to 4096). 0 means derive it from the
@@ -1438,10 +1444,13 @@ inline bool readProfileCount(const JsonValue& obj, const char* key, unsigned lo,
     return true;
 }
 
-/** A carrier's optional "frame_profile" object into the frame fields. A file
- *  without it leaves both at 0. */
+/** A carrier's optional "frame_profile" object into the frame fields. Both
+ *  fields start at 0 (automatic) whatever they held, so a file without the
+ *  object, or with one key of it, never keeps a shape the session had pinned. */
 inline void readFrameProfile(const JsonValue& cv, FrameParams& f, const std::string& ctx,
                              std::vector<std::string>& errors) {
+    f.profile_long_syms = 0;
+    f.profile_symbols = 0;
     if (!cv.has("frame_profile")) return;
     const JsonValue& pv = cv.at("frame_profile");
     const std::string path = ctx + "frame_profile ";
@@ -1449,7 +1458,7 @@ inline void readFrameProfile(const JsonValue& cv, FrameParams& f, const std::str
         cfgErr(errors, ctx + "frame_profile: not an object");
         return;
     }
-    uint32_t k = f.profile_long_syms, n = f.profile_symbols;
+    uint32_t k = 0, n = 0;
     const bool ok_k = readProfileCount(pv, "long_syms", 2, 16, path, k, errors);
     const bool ok_n = readProfileCount(pv, "symbols", 1, 4096, path, n, errors);
     if (ok_k) f.profile_long_syms = static_cast<uint8_t>(k);
@@ -1815,7 +1824,7 @@ inline std::string carrierLinkProblem(const OFDMParams& o) {
         cfg.frame.preamble_long_syms = 16;
         return validateCarrierLinkConfig(cfg);
     }
-    if (linkPreambleMinLongSyms(alloc.dataCount()) == 0) {
+    if (linkPreambleMinLongSyms(o) == 0) {
         // The builder states the refusal; any table mode serves to ask it.
         for (unsigned m = 0; m < 256; ++m) {
             if (!linkMode(static_cast<uint8_t>(m))) continue;
@@ -1845,9 +1854,10 @@ inline size_t maxFrameSymbolsOf(const OFDMParams& o) {
  *  shape pinned in `frame` (FrameParams::profile_long_syms and
  *  profile_symbols). A field at 0 is derived from the plan
  *  (linkFrameProfileFor); a nonzero field is used as it is, after it has been
- *  held against what the plan needs: long_syms at least what a receiver needs
- *  to acquire a preamble on the carrier's data carriers
- *  (linkPreambleMinLongSyms) and at most 16; symbols at least the smallest
+ *  held against what the plan needs: long_syms at least the count automatic
+ *  would pick for the declared modes (the one that gives the most robust mode
+ *  its preamble energy; never below linkPreambleMinLongSyms) and at most 16;
+ *  symbols at least the smallest
  *  frame that holds a codeword of each declared mode (linkMinFrameSymbols) and
  *  at most what kCarrierMaxFrameSeconds allows. A value outside that is refused,
  *  never raised or lowered: throws std::invalid_argument with a sentence that
@@ -1864,7 +1874,9 @@ inline LinkFrameProfile frameProfileOfPlan(const OFDMParams& o,
     unsigned k = derived.K;
     if (frame.profile_long_syms != 0) {
         k = frame.profile_long_syms;
-        const unsigned lo = std::max<unsigned>(2u, linkPreambleMinLongSyms(n_data));
+        const unsigned lo = std::max<unsigned>(
+            {2u, static_cast<unsigned>(linkPreambleMinLongSyms(o)),
+             static_cast<unsigned>(derived.K)});
         if (k > 16u)
             throw std::invalid_argument(
                 "Frame profile long_syms is " + std::to_string(k) +
@@ -1872,7 +1884,7 @@ inline LinkFrameProfile frameProfileOfPlan(const OFDMParams& o,
         if (k < lo)
             throw std::invalid_argument(
                 "Frame profile long_syms is " + std::to_string(k) + ", below the " +
-                std::to_string(lo) + " this carrier needs to acquire its preamble on " +
+                std::to_string(lo) + " this plan's most robust mode needs to acquire its preamble on " +
                 std::to_string(n_data) + " data carriers. Raise it." + fix);
     }
     if (frame.profile_symbols != 0) {
@@ -2012,9 +2024,41 @@ inline std::string carriersProblem(const AppState& state,
                                    const std::array<CarrierModeSet, 2>* sets = nullptr,
                                    std::vector<std::string>* notices = nullptr) {
     const size_t n = state.carrier2.enabled ? 2u : 1u;
+    {
+        // Two I/Q carriers must read the same pair of channels or disjoint
+        // pairs; the same two channels in the opposite order are refused, with
+        // the router's own sentence, whatever the bands. Only the receive
+        // routes of the I/Q carriers are put to the router here (the device's
+        // channel counts are not known to this check), each carrier's
+        // transmit route standing on a pair of its own.
+        RoutingConfig rc;
+        rc.device_rate_hz = state.modem.sample_rate;
+        rc.capture_channels = routing::kMaxChannels;
+        rc.playback_channels = routing::kMaxChannels;
+        const ChannelRoute* rx_of[2] = {&state.carrier1_rx_route, &state.carrier2.rx_route};
+        bool any_iq = false;
+        for (size_t i = 0; i < n; ++i) {
+            CarrierRouting cr;
+            cr.active = rx_of[i]->kind == RouteKind::IQ;
+            any_iq = any_iq || cr.active;
+            cr.rx = *rx_of[i];
+            cr.tx.kind = RouteKind::IQ;
+            cr.tx.ch = static_cast<uint16_t>(2 * i);
+            cr.tx.ch_q = static_cast<uint16_t>(2 * i + 1);
+            if (!cr.active) cr.tx = cr.rx;
+            rc.carriers.push_back(cr);
+        }
+        if (any_iq) {
+            const std::string bad = validateRouting(rc);
+            if (!bad.empty()) return bad;
+        }
+    }
     std::vector<CarrierPlan> plans;
     for (size_t i = 0; i < n; ++i)
         plans.push_back(carrierPlanOf(state, i, sets ? &(*sets)[i] : nullptr));
+    // Carrier 1's transmit filter length set by hand is judged as the engine
+    // builds it, as in the engine's own plan.
+    if (!plans.empty()) plans[0].forced_tx_taps = state.modem.tx_lpf_taps;
     // A numerology the link layer cannot be built on is refused here too, with
     // the sentence the engine gives at start.
     for (const CarrierPlan& p : plans) {
@@ -2042,9 +2086,9 @@ inline std::string carriersProblem(const AppState& state,
     // The receive pair of each carrier, as validateCarriers() takes it: -1 for
     // a real route, otherwise one non-negative key for the two channels of an
     // I/Q route, ordered (in-phase channel, quadrature channel) as the router
-    // groups them. The same two channels the other way round are a different,
-    // mirrored route: the router runs a tracker and a balance estimate of its
-    // own on it, and the two carriers share no baseband.
+    // groups them. The same two channels the other way round are refused by the
+    // router's pair rule above, so two carriers here are on the same pair or
+    // on disjoint ones.
     const auto pairKey = [](const ChannelRoute& r) {
         if (r.kind != RouteKind::IQ) return -1;
         return static_cast<int>(r.ch) * 65536 + static_cast<int>(r.ch_q);
@@ -2833,6 +2877,8 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             st.device_rate_automatic = false;
             if (const JsonValue* o = section("ofdm"))
                 detail::readOFDMFields(*o, st.ofdm, "", errs);
+            st.frame.profile_long_syms = 0;
+            st.frame.profile_symbols = 0;
             if (const JsonValue* f = section("frame"))
                 detail::readFrameFields(*f, st.frame, "", errs);
             if (const JsonValue* m = section("modem"))
@@ -2927,8 +2973,18 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                 return false;
             }
             {
-                OFDMParams o = st.ofdm;
-                FrameParams f = st.frame;
+                // Every key of a carrier entry is optional, and one the entry lacks
+                // takes the default of its field, never the session's value: the
+                // same start a listed carrier 2 has. Only the target bandwidth is
+                // kept, because it is not a key of the entry (the modem section's
+                // signal_bw sets it).
+                OFDMParams o;
+                o.target_bw_hz = st.ofdm.target_bw_hz;
+                FrameParams f;
+                // Wiring a file does not state is the default, not the session's.
+                st.carrier1_tx_route = ChannelRoute{};
+                st.carrier1_rx_route = ChannelRoute{};
+                st.carrier1_injection_percent = 0.0;
                 double center = static_cast<double>(st.modem.center_freq);
                 std::optional<CarrierSpec> plan;
                 if (!detail::readCarrier(ca.arr[0], 0, st.modem.sample_rate, o, f, center,
@@ -2944,7 +3000,10 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                 st.plan1 = plan;
             }
             if (ca.arr.size() == 2) {
-                CarrierState c2 = st.carrier2;
+                // A listed carrier 2 starts from the defaults: a key its entry
+                // lacks (streams, routes, injection, frame shape) is not
+                // whatever an earlier session left there.
+                CarrierState c2;
                 c2.enabled = true;
                 if (!detail::readCarrier(ca.arr[1], 1, st.modem.sample_rate, c2.ofdm,
                                          c2.frame, c2.center_hz, c2.plan, &c2.stream_mask,

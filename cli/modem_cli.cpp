@@ -106,7 +106,7 @@ void usage() {
         "or no accepted codeword); 5 too few codewords accepted; 6 too many lock\n"
         "losses; 7 too few of the transmitted frames received; 1 usage, configuration, or encoder error; 130 interrupted. A tx\n"
         "run has no receiver and exits 0 when it completes.\n"
-        "Ctrl-C stops the run cleanly and still prints the summary.\n");
+        "Ctrl-C stops the run cleanly and still prints the summary.\n%s", cli::frameOptionUsage());
 }
 
 using cli::parseMod;
@@ -242,6 +242,7 @@ static int run(int argc, char** argv) {
     float min_received_pct = 0.f;     // --min-received: exit 7 below this share of TX frames
     bool list_only = false;
     bool use_mmse = true;       // Wiener channel estimation, as the GUI engine
+    cli::FrameOptions fo;
 
     // Every token must be recognised and every value-taking option must have
     // its value: a silently-dropped flag configures a different link than the
@@ -258,7 +259,7 @@ static int run(int argc, char** argv) {
              a == "--tone" || a == "--snr" || a == "--slip" || a == "-d" || a == "-c" ||
              a == "-s" || a == "-F" || a == "-m" || a == "-f" ||
              a == "--min-accepted" || a == "--max-lock-losses" ||
-             a == "--min-received");
+             a == "--min-received" || cli::isFrameOption(a));
         if (!takes_value) {
             std::fprintf(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
@@ -270,6 +271,14 @@ static int run(int argc, char** argv) {
             return 1;
         }
         const std::string v = argv[++i];
+        if (cli::isFrameOption(a)) {
+            std::string e;
+            if (!cli::parseFrameOption(a, v, fo, e)) {
+                std::fprintf(stderr, "Error: %s\n", e.c_str());
+                return 1;
+            }
+            continue;
+        }
         bool ok = true;
         if      (a == "--mode") mode = v;
         else if (a == "--pb")   ok = parseInt(v, pb_dev);
@@ -311,6 +320,13 @@ static int run(int argc, char** argv) {
         }
     }
 
+    {
+        std::string e;
+        if (!cli::resolveFrameOptions(fo, e)) {
+            std::fprintf(stderr, "Error: %s\n", e.c_str());
+            return 1;
+        }
+    }
     if (list_only) {
         listDevices();
         return 0;
@@ -398,7 +414,7 @@ static int run(int argc, char** argv) {
 
     // The carrier: the same frames gw_encode writes, gw_decode reads, and the
     // GUI engine sends. Throws (and main() reports) when the mode does not fit.
-    const CarrierLinkConfig ccfg = cli::makeCliLinkConfig(ofdm, link_mode, use_mmse);
+    const CarrierLinkConfig ccfg = cli::makeCliLinkConfig(ofdm, link_mode, use_mmse, fo.declared, fo.frame);
     CarrierTx ctx(ccfg);
     CarrierRx crx(ccfg);
     const size_t   frame_len = carrierFrameSamples(ccfg);

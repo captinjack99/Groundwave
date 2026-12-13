@@ -33,8 +33,13 @@ namespace {
 using cplx = std::complex<double>;
 /** Bodies after the long block that continues() needs at least. */
 constexpr size_t kPersistMinBodies = 2;
-/** False-rejection probability of continues() on a true preamble. */
-constexpr double kPersistPfa = 1e-3;
+/** False-rejection probability of continues() on a true preamble, a look. A
+ *  refusal is final (the window moves past the block), so at 1e-3 about 1 first
+ *  preamble in 500 was lost (SSB seed 2406 at every level below 0 dB). Raised
+ *  threshold, same decision: a block followed by more long symbols at half
+ *  amplitude is still refused in every window at -4.37 dB (289 of 289 on
+ *  FFT 64, 294 of 294 on SSB) and first escapes at 1e-8 (3 of 289 on FFT 64). */
+constexpr double kPersistPfa = 1e-5;
 // A candidate of the coarse pass is refined only when its coarse statistic is
 // at least this fraction of the best exact one so far (the coarse pass loses
 // at most sinc^2(0.5) = 0.405 of the statistic at a half-subcarrier error).
@@ -54,6 +59,15 @@ constexpr double kTwoPi = 6.28318530717958647692;
 // Step of the fine offset scan, subcarriers (the parabola through the peak
 // places it to a small fraction of this).
 constexpr double kFineScanStep = 0.02;
+
+/** The search range (subcarriers either side) a search of `r` subcarriers
+ *  covers on a plan with `nactive` of `N` bins carrying signal: `r`, widened
+ *  by kNarrowBandExtraReach when the plan is narrow. */
+double searchRangeOf(size_t nactive, size_t N, double r) {
+    if (static_cast<double>(nactive) < kNarrowBandShare * static_cast<double>(N))
+        r = std::min(r + kNarrowBandExtraReach, std::max(r, 0.5 * static_cast<double>(N) - 1.0));
+    return r;
+}
 
 size_t nextPow2(size_t v) {
     size_t m = 1;
@@ -162,6 +176,11 @@ size_t preambleSearchHypotheses(double r) {
     return static_cast<size_t>(2 * half + 1);
 }
 
+size_t preambleSearchHypothesesFor(const OFDMParams& p, double r) {
+    const SubcarrierAllocation a = computeAllocation(p);   // throws on an invalid plan
+    return preambleSearchHypotheses(searchRangeOf(a.data_indices.size() + a.pilot_indices.size(), p.fft_size, r));
+}
+
 double preambleSearchThresholdA(size_t long_syms, size_t hypotheses, double pfa) {
     return std::log(4.0 * static_cast<double>(long_syms) * static_cast<double>(hypotheses) / pfa);
 }
@@ -223,8 +242,7 @@ struct PreambleSearch::Impl {
             const double ang = -kTwoPi * static_cast<double>(n) / static_cast<double>(2 * N);
             tw2[n] = ComplexSample(static_cast<float>(std::cos(ang)), static_cast<float>(std::sin(ang)));
         }
-        if (static_cast<double>(nactive) < kNarrowBandShare * static_cast<double>(N))
-            r_search = std::min(r_search + kNarrowBandExtraReach, std::max(r_search, 0.5 * static_cast<double>(N) - 1.0));
+        r_search = searchRangeOf(nactive, N, r_search);
         const long half = static_cast<long>(preambleSearchHypotheses(r_search) / 2);
         for (long k = -half; k <= half; ++k) grid.push_back(static_cast<double>(k) * kSearchStep);
         gw.resize(G);
@@ -811,8 +829,8 @@ PreambleHit PreambleSearch::search(const ComplexSample* x, size_t n, double pfa_
         const double lastb  = I.bodyStatImpl(x, n, d + static_cast<long>(I.K - 1) * Ls, m);
         const double after  = I.bodyStatImpl(x, n, d + static_cast<long>(I.K) * Ls, m);
         const double firstb = I.bodyStatImpl(x, n, d, m);
-        if (before > lastb) d -= Ls;
-        else if (after > firstb) d += Ls;
+        if (before > lastb + kPreambleEdgeMargin) d -= Ls;
+        else if (after > firstb + kPreambleEdgeMargin) d += Ls;
         else break;
     }
     hit.body_start = d;
@@ -828,21 +846,18 @@ PreambleHit PreambleSearch::search(const ComplexSample* x, size_t n, double pfa_
         if (at_d_ok && I.statAt(at_d, mm) > s0) { hit.side_lobe = true; break; }
     }
 
-    // Fine offset, on the active bins only. The full-band Moose estimate over
-    // every sample of the bodies was the first stage of this; on a narrow plan
-    // (SSB: 77 of 256 bins carry signal) it takes in mostly noise and has a
-    // long tail (7 of 4000 first estimates 0.07 to 0.27 subcarrier off at
-    // -4.37 dB), and the phase fit that followed cannot repair more than about
-    // half a radian a body. Now the offset is found in two steps.
+    // Fine offset, from the active bins only (the bins outside them carry
+    // noise alone), in two steps.
     // Scan: the K bodies are identical, so with the grid offset m removed each
     // body's spectrum at the active bins is the same for every body up to the
     // phase 2 pi f L / N a residual f adds per body. The coherent sum over the
     // bodies of the active bins, with that ramp taken out, is largest at the
-    // true f; it is scanned over 0.9 of the half-range the ramp shows without
-    // wrapping (the range the Moose estimate had) and the peak is placed by a
-    // parabola. Fit: with the scan's offset removed, the phase of each body
-    // against the sum of the bodies, fitted by least squares over the K bodies,
-    // gives what the step of the scan left.
+    // true f; the sum's power is scanned over f in steps of kFineScanStep out to
+    // 0.9 of the half-range the ramp shows without wrapping, and the peak is
+    // placed by a parabola through it and its two neighbors.
+    // Fit: with the scan's offset removed, the phase of each body against the
+    // sum of the bodies, fitted by least squares over the K bodies, gives what
+    // the step of the scan left.
     hit.offset_sc = m;
     if (I.K >= 2) {
         std::vector<cplx> z(I.N);

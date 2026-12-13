@@ -830,10 +830,11 @@ version.**
 
 - **The preamble is covered.** Each long body is the Zadoff-Chu sequence on
   the active carriers times a fixed ±1 cover, so a body moved by whole
-  subcarriers correlates 8.5 to 28.2 dB below the peak where a bare chirp's
-  peak only moves. K long bodies follow the short block, with K set by the
-  plan's declared mode set. The body's peak is 6.92 to 9.86 dB over its mean
-  (4x oversampling), against 2.75 to 3.77 dB bare.
+  subcarriers correlates 8.49 to 28.20 dB below the peak (FFT 64 to FFT
+  8192) where a bare chirp's peak only moves. K long bodies follow the short
+  block, with K set by the plan's declared mode set. The body's peak is 6.92
+  to 9.86 dB over its mean (4x oversampling, FFT 64 to FFT 8192), against
+  2.75 to 3.77 dB bare.
 - **The pilots change sign.** Each pilot of each OFDM symbol is sent times +1
   or −1 from a fixed pseudo-random sequence, set by the pilot's position and
   the count of symbols since the last frame start or preamble. The receiver
@@ -847,7 +848,8 @@ version.**
   subcarriers, and a changing sign made that a fresh error every symbol: up
   to 102 of 480 codewords of 4096-QAM 9/10 at 52 dB lost at a carrier offset
   of 0.3 subcarrier, up to 396 at 0.5. Now none are lost at 0.3, and at 0.5
-  the worst cell loses 14.
+  a 0.2 Hz DC drift at 31.25 Hz spacing still loses 11 (see the known
+  limits).
 - **The preamble search has stages.** Stage A correlates the stream with the
   long-body reference over a grid of whole-subcarrier offsets, with a
   threshold that counts the K bodies and the grid at a false-alarm
@@ -857,46 +859,55 @@ version.**
   keep correlating is not confirmed. Noise, and payload at −4.37 and 30 dB,
   acquire in 0 of 60 streams on each of three plans. At FFT 8192 the search
   takes 5.8 to 6.3 % of real time with a preamble in the window and 7.0 to
-  8.5 % on noise (17.5 to 21.7 % and 8.1 to 9.9 % before the cut); the
-  active-bin offset scan below adds about 8 % to a window that holds a
-  preamble (22.48 to 24.29 ms) and nothing on noise.
+  8.5 % on noise, on a loaded machine over three repeats (17.5 to 21.7 %
+  and 8.1 to 9.9 % before the cut), and 4.0 and 4.9 % at the least-loaded
+  timing. The active-bin offset scan below adds 8 % to a window that holds
+  a preamble (22.48 to 24.29 ms at FFT 8192) and nothing on noise.
 - **The fine offset comes from a scan over the active bins,** in steps of
   0.02 subcarrier and then a fit of the residual, where a full-band estimate
   was mostly noise on a narrow plan. rms error at −4.37 dB, in subcarriers:
-  FFT 64 0.0083 to 0.0092, FFT 128 0.0165 to 0.0172, SSB plan 0.0113 to
-  0.0125, default 0.0245 to 0.0258. A lock also measures the offset left on
+  FFT 64 0.0083 to 0.0092, FFT 128 0.0165 to 0.0172, SSB plan 0.0112 to
+  0.0125, default 0.0245 to 0.0258 (carrier offsets of 0, 0.45, and 5
+  subcarriers). A lock also measures the offset left on
   the active bins and corrects it when the metric gains 10 %; this has not
   fired in 35,985 locks.
 - **Narrow plans search past their range.** A plan whose active band is under
   half the FFT searches 12 subcarriers beyond its acquisition range, so a
   preamble just outside is refused where it used to alias into the range and
-  be dropped after a provisional lock (SSB plan, 23 to 40 subcarriers out: 7
-  to 18 of 100 bursts, none now).
+  be dropped after a provisional lock (SSB plan, 100 bursts a cell at 10 and
+  30 dB, 23 to 30, 32, and 36 subcarriers out: 7 to 18 of 100 bursts, none
+  now).
 - **The receiver diagnoses a far end with another plan.** It counts the long
   preamble symbols the far end sends and the plan check of its PLS. The
   engine says so once per change, again after 60 s if it persists, naming
-  both figures and asking that both ends use the same plan and mode set.
+  both figures and asking that both ends use the same plan and mode set and,
+  if the plans cannot match, that both ends pin the same frame shape. A
+  receiver that pins its own says so and gives its pin.
 - **Window tracking has a third rule.** The window delay follows a timing
   step of 2 to 4 samples after two readings when the pilots at the old delay
   have gone dead and the new delay's are alive; otherwise the six-reading
-  hold stays. At FFT 64 and 15 dB such steps go from 84 to 86 % of codewords
-  to 98 to 100 %.
+  hold stays. At FFT 64 and 15 dB such steps go from 1010 to 1031 of 1200
+  codewords (84 to 86 %) to 1178 to 1200 (98 to 100 %).
 - **The frame follows the plan's declared modes.** Frame length, preamble
   length, and PLS copies come from the configured mode, the VCM slots, and
   the whole adaptive ladder (`linkFrameProfileFor`), not from the mode being
-  sent, so two ends with the same plan build the same frames. FFT 64 at 12
-  kHz gets K 5 and 59 symbols, the SSB plan K 4 and 41, the default plan K 2
-  and 17. Two long symbols need 21 data carriers (was 23). An adaptive
-  carrier is framed for its ladder's longest mode, so a test plan that fit
-  before is refused with "streams do not fit" (961.5 ms frame). The
-  command-line tools build their carrier from `-m` and `-f` the same way.
+  sent, so two ends with the same plan build the same frames. With BPSK 1/4
+  declared, FFT 64 at 12 kHz gets K 5 and 59 symbols, the SSB plan K 4 and
+  41, the default plan K 2 and 17. Two long symbols need 21 data carriers on
+  a plan that is not narrow (was 23). An adaptive carrier is framed for its
+  ladder's longest mode, so a test plan that fit before is refused with
+  "streams do not fit" (961.5 ms frame). The command-line tools build their
+  carrier from `-m` and `-f` the same way when one mode is declared and
+  nothing is pinned, and take the declaration and the pin as options
+  (below).
 - **A plan can pin its frame shape.** `"frame_profile": {"long_syms": 6,
   "symbols": 120}` in a carrier entry, `long_syms` 2 to 16 and `symbols` 1 to
   4096, either 0 for automatic; both ends must carry the same values. A pin
-  below what the preamble or the plan's longest mode needs, or past a 12 s
-  frame, is refused at load and at start with a sentence naming the field,
-  the value, and the limit; it is never raised. The TX panel has two fields
-  for it, "Pre" and "Syms".
+  below the K that automatic would pick for the plan's declared modes, or
+  below what the plan's longest mode needs in symbols, or past a 12 s frame,
+  is refused at load and at start with a sentence naming the field, the
+  value, and the limit; it is never raised. The TX panel has two fields for
+  carrier 1's pin, "Pre" and "Syms".
 - **Below 8 dB the receiver pools the channel estimate per frame.** One
   estimate from the preamble bodies and all the frame's pilots equalizes the
   frame when the preamble SNR is under 8 dB (`pooled_estimate_threshold_db`).
@@ -921,22 +932,26 @@ version.**
 - **The transmit image floor is at least 30 dB.** When the span budget stops
   the transmit filter short of the floor its neighbors ask (CP 16: 33 taps,
   42.75 dB, where 41 would give 68.6), `ChannelFilterPlan::tx_floor_met` is
-  false and the engine says so once with the figure reached.
+  false and the engine says so once, naming the figure reached, and again
+  only if the figure changes.
   `iqImageSourcePowerRel` and `iqPairImageRejectionDb` count the I/Q image
   geometry for the band plan and the I/Q balance start notices alike. The
-  balance settle table was re-measured (dB after 2, 5, 10, 60, and 120 s:
-  40.8, 44.0, 50.2, 55.3, 58.8 to 38.0, 43.8, 49.8, 55.2, 58.7).
+  balance settle table was re-measured (worst of nine runs, dB after 2, 5,
+  10, 60, and 120 s: 40.8, 44.0, 50.2, 55.3, 58.8 to 38.0, 43.8, 49.8, 55.2,
+  58.7). The start notice quotes the lowest figure from each second on, not
+  these readings (next section).
 - **Gaps beside a neighbor of another numerology grew.** A neighbor whose own
   receive plan cannot be met is taken from its transmit-only plan; the
   fallback had left the victim's 48.1 dB image rejection on it, a skirt 4 to
   6 dB short. 1024-QAM 8/9 beside FFT 128 now needs 35 spacings (was 33 to
   34); 4096-QAM 9/10 needs 37 to 38 (was 36 to 37). Beside QPSK 1/2 both pin
-  at 56 spacings (was 53 for 1024-QAM). The engine reads a carrier's link
-  configuration on its own thread (1 of 200 reads saw an unbuilt carrier).
+  at 56 spacings (was 53 for 1024-QAM). A carrier's link configuration is
+  read on the engine's own thread, so a read made while a rebuild is queued
+  sees the rebuilt carrier.
 
-New test executables: `preamble_search_test` (266 checks, the search against
+New test executables: `preamble_search_test` (309 checks, the search against
 a direct reference at FFT 64, 256, 2048, and 8192) and `low_snr_estimate_test`
-(32 checks, 17 of which fail with pooling off). Moved gates: the
+(42 checks, 17 of the first 32 of which fail with pooling off). Moved gates: the
 window-realignment check at −4.37 dB runs 400 bursts (was 40) and allows 5 %
 realigned (was none; measured 5 of 400 on FFT 64); stage A on payload is
 gated at 2 x the noise count + 8, and 28 of 4000 on FFT 64; the routing DC
@@ -953,12 +968,242 @@ Known limits of this round:
   steady pilots there; with its null at index −60 and a 0.5 subcarrier
   offset, 4096-QAM 9/10 loses 201 of 480 codewords.
 - At a 0.5 subcarrier offset, 0.2 Hz of DC drift at 31.25 Hz spacing still
-  loses 11 of 480 codewords at 4096-QAM: the DC tracker's own limit.
+  loses 11 of 480 codewords at 4096-QAM with the pilot sign sequence the
+  code ships (5 to 14 over 14 sequences): the DC tracker's own limit.
 - First-frame header failures at and below the loss point of BPSK on the
   rate-1/4 code, of 4000 locks at −3.37, −4.37, and −5.37 dB: 0, 1, and 2
-  on FFT 64; 0, 0, and 1 on the SSB plan; none on FFT 128.
+  on FFT 64; none on the SSB plan or FFT 128.
 - 4096-QAM 9/10 at FFT 256 with CP 128 loses 1.6 % of codewords at every
   level from 38 to 58 dB.
+
+### Review fixes to the second pass
+
+- **Two I/Q carriers must read the same pair of channels or disjoint
+  pairs.** The same two channels in the opposite order, or pairs that share
+  one channel, are refused when a configuration is loaded, saved, or edited,
+  with the sentence the engine gives at start ("Carriers 1 and 2 share
+  channel 0 but not the same I/Q pair."), whatever the carriers' bands. The
+  band planner also compares two carriers that read the same two channels in
+  opposite order in one frame, with one carrier's center and band negated,
+  so an overlap, a gap that is too small, or an image collision between
+  them is judged as it is on one route. The engine never starts such a
+  pair, so that comparison matters to a caller of the planner alone.
+  `band_plan_test` covers the planner side ("swapped routes"), `engine_test`
+  and `config_v4_test` the refusal at load, save, and start.
+- **The pooled estimate costs under 2 % of its frame.** Its delay search ran
+  on a fixed grid and took longer than the frame lasted on large FFT sizes.
+  It now runs on four inverse transforms of the demodulator's own FFT engine
+  and a few Newton steps, with its work buffers kept between calls. One
+  call on a 12-symbol frame at 0 dB, before and after: FFT 4096 at 48 kHz
+  556 to 3.7 ms (frame 1152 ms), FFT 8192 at 96 kHz 1966 to 7.2 ms (1152
+  ms), FFT 16384 at 96 kHz 8264 to 14.9 ms (2304 ms), FFT 32768 at 192 kHz
+  28,483 to 33.7 ms (2304 ms). At every size from FFT 64 to FFT 32768 the
+  call is now 0.3 to 1.5 % of the frame. The 32 original checks of
+  `low_snr_estimate_test` pass unchanged. Two plans were added (FFT 2048
+  with CP 256 at 48 kHz, FFT 8192 with CP 1024 at 96 kHz): pooling lifts the
+  decoded share of 20 bursts from 87.08 to 100.00 % and from 75.67 to
+  99.92 %, and a timing gate at FFT 8192 and 16384 at 96 kHz needs the call
+  under 25 % of the frame (0.6 to 1.0 % measured, 171 and 359 % before).
+- **Capture buffers are reserved once per frame.** The pooled estimate's
+  capture of symbols and pilots no longer allocates per symbol. A test that
+  replaces the global allocator counts none in a second frame at FFT 1024 (12
+  symbols, with capture, without it, and in the pooled estimate).
+- **The search's persistence guard refuses a true preamble once in 100,000
+  looks, not once in 1000.** The guard rejects a block whose following
+  bodies still correlate with the long body, which is how a payload mistaken
+  for a preamble is stopped. At its old setting, a true preamble was refused
+  by chance in about one look in a thousand and the window then moved past
+  it, so the first preamble of a burst was lost until the next periodic one.
+  On the SSB plan one noise sequence lost its first preamble at −3.37,
+  −4.37, and −5.37 dB and not at 30 dB. Sweeping the burst's start over 1500
+  sample positions with that noise, 3 positions were missed at each of the
+  three low levels and none are now. A block followed by more long symbols
+  is still refused in 289 of 289 windows on FFT 64 and 294 of 294 on the SSB
+  plan at −4.37 dB, and in 300 of 300 at 10 and 30 dB, and real preambles
+  are refused in none. The case first fails when the probability is lowered
+  to 1e-8 (3 of 289 FFT 64 windows not refused), so three decades of margin
+  remain. The new `carrier_link_test` group 14r3 (`testStartSweep`) sweeps
+  257 start positions at −4.37 dB and at 30 dB and fails with the old
+  setting (3 missed).
+- **The one-symbol displacement test has an edge margin of 4.6.** At
+  acquisition and in the periodic preamble check, a body one symbol outside
+  the block must now beat the real edge body by 4.6 units of the body
+  statistic before the block is moved or the lock is dropped. A noise body
+  used to outrank a real one by chance (about 4.6e-4 a side at the FFT 64
+  floor), which cost two of 4000 FFT 64 bursts at −4.37 dB their lock at the
+  periodic check. Failed bursts, before and after both changes, of 4000
+  bursts of three frames a cell (a burst fails with other than one
+  acquisition, a dropped provisional lock, or a frame not cut), at −3.37,
+  −4.37, and −5.37 dB: SSB plan 1, 1, 3 and 0, 0, 0. FFT 64 1, 5, 19 and 0,
+  2, 7. FFT 128 none before or after. Of the two left on FFT 64 at −4.37 dB,
+  one is a third frame still incomplete when the stream ends and one is a
+  first header word error at the floor.
+- **The accept limit of the carrier offset is tested at its edge.** In
+  `carrier_link_test` group 14v2 (`testAcceptEdge`) a preamble 0.1
+  subcarrier inside the limit locks and one 0.1 outside is refused, with
+  the refusal counted and nothing locked, on FFT 64 and the SSB plan, with
+  and without an acquisition range of 24, at 30 and −1.37 dB. A lock whose
+  checked offset lies outside the accepted range is refused and counted. The
+  residual-gain limit of 1.1 was measured again against the current search
+  (4000 locks a plan at −4.37 dB): the largest ratio on a right lock is
+  1.007 on the SSB plan and 1.014 on FFT 64, 0 of 8001 locks are wrong, and
+  the earlier search's wrong locks read 1.21 to 2.02.
+- **A lock that began with the search does not estimate the offset again.**
+  The demodulator took the carrier offset at such a lock a second time, and
+  its own estimate was not zero in 25 of 11,996 SSB locks and 5 of 11,993
+  FFT 64 locks over the three low levels (none of 12,000 on FFT 128). On the
+  SSB plan at −5.37 dB it applied 5.93 Hz to a preamble the search had read
+  at −0.023 subcarrier, and the first header failed. That burst now
+  acquires and cuts its frame. Callers that do not come from a search keep
+  the estimate.
+- **A drift retune clears the channel estimator's rotation sums.** They had
+  kept turning the pilots by the offset the retune removed. At 30 dB with a
+  rotation of 0.008 rad per symbol, the 20 symbols after the retune read
+  0.78 to 1.6 dB better in EVM than when the sums are left, on three plans.
+  Turning the sums by the step's phase instead was measured and cost one
+  plan (FFT 256 at 48 kHz) up to 3 dB, so they are cleared. While they build
+  up again the EVM stays up to 2.1 dB above the no-rotation case.
+  `ofdm_chain_test` section P covers it.
+- **The preamble gain correction reads the magnitude of the correlation
+  between bodies.** A small residual rotation was read as a gain step and
+  corrected. The residual is now measured against the phase-aligned last
+  body.
+- **The frame profile is sized for the largest need of any declared mode.**
+  K and the PLS copy count are the largest that any declared mode needs, and
+  the floor mode is the declared mode with the lowest loss point (ties go to
+  the lowest index). Five pairs of defined modes rank differently by
+  required Es/N0 and by loss point, so neither ordering alone sizes a set.
+  One plan and mode set changes on the air: FFT 64 at 12 kHz with modes 5
+  and 51 declared goes from K 2 to K 3 (PLS copies 2, frame 56 symbols
+  before and after). A set that held mode 5 and mode 51 had been sized for
+  mode 5, 0.39 dB short for mode 51. FFT 128 at 24 kHz, the SSB plan, and the
+  default plan move for no set, and any set with mode 0 is unchanged.
+  `link_frame_test` `testFloorOrdering` runs every pair of the 12-mode
+  ladder and the triples, 160 sets in all, on FFT 64 and the SSB plan.
+- **One hypothesis count serves the K rule, the validation, and the
+  search.** `preambleSearchHypothesesFor` counts the offsets the receiver's
+  search tests, including the extra reach of a narrow plan. The rule and the
+  validation used 89 on the SSB plan where the search used 137, so the
+  threshold in the K rule is now 21.51 where it was 21.08. K and frame length
+  stay the same on FFT 64 at 12 kHz (K 5), FFT 128 at 24 kHz (K 3), the SSB
+  plan (K 4, minimum 2), and the default plan (K 2). On synthetic narrow
+  plans (FFT 256 with 14 to 60 carriers) the minimum K differs on 3 of 47.
+  `testSearchHypothesesAgree` checks the grid, the threshold, and the
+  refusal of one K fewer than the minimum on five plans.
+- **A transmit filter length set by hand is judged as built.** With carrier
+  1's filter forced to 5, 9, or 17 taps beside 1024-QAM 8/9 at the smallest
+  accepted gap (53 spacings at 48 kHz, FFT 128, CP 16), the image left in
+  carrier 2's band is down by −2.9, 3.7, and 14.2 dB against the 48.1 dB
+  asked, and the planner accepted all three. The pair is now refused, at load
+  and at start, with a sentence that names the length ("Carrier 1's transmit
+  filter length is set by hand to 9 taps, which leaves too much of its image
+  in the neighbor's band ...") and offers automatic, a longer filter, or
+  more gap. Forced lengths of 33, 65, and 129 taps pass at that gap.
+  `ChannelFilterPlan::tx_floor_met` is now measured for a forced filter, and
+  the notice says when the length was set by hand. `engine_test` 17i covers
+  a QPSK carrier forced to 9 taps beside 1024-QAM 8/9.
+- **The balance start notice quotes the lowest figure reached from each
+  second on.** The worst of nine runs dips between its table points (48.8 dB
+  at 30 s, against 53.1 dB read by interpolation, and 55.2 dB at 240 s), so
+  a time read off the old table could be shorter than the router needs. The
+  planner now holds the figure from a second until the next measured one
+  (38.0 dB from 2 s, 43.8 dB from 5 s, 48.8 dB from 10 s, 55.2 dB from 60
+  s). The engine's figures are the planner's. Seconds to settle, before and
+  after: a
+  carrier needing 38.5 dB 2.2 to 5 s, 48.1 dB 8.2 to 10 s, 49 dB 9.1 to 60
+  s, 50 dB 10.7 to 60 s, 55 dB 56.1 to 60 s, and above 55.2 dB "more than
+  four minutes of signal, if at all" where interpolation had allowed up to
+  58.7 dB. The notice says the time holds for an imbalance that is the same
+  across the band, and that if the imbalance changes across the band the
+  estimate may stop at 37.9 to 49.6 dB, as it did in the cases measured.
+  The router keeps no running figure of the imbalance's slope or of the
+  rejection reached, so the notice states both cases.
+- **A load never keeps what the session held.** A configuration file always
+  sets a carrier's pinned frame shape from the file: a missing
+  `frame_profile`, or a missing key in it, means automatic. A carrier entry
+  is optional in every key, for carrier 1 as for carrier 2: a key it lacks
+  takes the default of its field (16-QAM, CP 1/8, no window, no reserve,
+  FEC 1/2, preamble every 50, FFT 256, 48 kHz, automatic guards, and the
+  default streams, routes, and injection), never the value the session
+  held. Files of version 2 and 3 stay an edit of the session except for the
+  pins, which they reset. `config_v4_test` covers it ("A load never keeps a
+  pin the session held", "Every key of a carrier entry is optional").
+- **Pins stay with the carrier, not the preset.** A preset never stores a
+  pinned frame shape, applying one keeps the carrier's pins, and a preset
+  whose modes need more than a kept pin allows is not applied, with the
+  reason ("Preset N not applied: ..." in the status bar, a red line in the
+  preset dialog). This holds in every caller of `AppState::applyPreset` and
+  `saveToPreset`, and New Config gives automatic pins. The information
+  panel shows carrier 2's frame shape in a read-only "Frame shape" row
+  ("automatic", or "pinned: long_syms K, symbols N"), set in the
+  configuration file. `gui_test` `test_pins_stay_with_the_carrier` has 9
+  checks.
+- **A pinned K cannot sit below what automatic would pick.** The floor of a
+  pinned `long_syms` is the K derived for the declared modes (never below 2),
+  so with BPSK 1/4 declared a pin of 2 is refused on FFT 64 at 12 kHz, where
+  automatic picks 5, and the sentence names the 5. In the TX panel one step
+  up from automatic (0 to 1) lands on the derived K. A pinned `symbols`
+  keeps the longest declared mode's need.
+- **`gw_encode`, `gw_decode`, and `gw_modem` take the frame shape.**
+  `--long-syms N`, `--frame-symbols N`, `--declare m:r,m:r`, and `--plan
+  file` with `--carrier N` build and decode the frame of a GUI carrier that
+  pins its shape, runs VCM slots, or adapts its modulation. `--plan` reads
+  carrier N's pinned shape and mode from a configuration file, and the
+  numerology still comes from `-F`, `-s`, `-c`, and `--bw`. A file holds no
+  VCM slots or adaptive ladder, so `--declare` names them, and options on
+  the line win over the plan. `cli_roundtrip_test` section 6 (15 checks,
+  87 passed in all) encodes a frame built for QPSK 1/2 with BPSK 1/4
+  declared and a pinned K and length, decodes every frame, and decodes none
+  when the declaration or the pin is left out.
+- **A radio audio device that will not open is tried three times and
+  reported once.** A listed device that is busy, refuses exclusive control,
+  or fails with a driver error or no answer is tried at once and then
+  retried 3 times (a hung driver about a minute apart). The engine then names the
+  device and the reason ("The radio audio device 'Cable' and 'Mic' did not
+  open in 3 tries: Windows refused exclusive use of it. Running in loopback
+  ...") and stops rebuilding for it until the device selection changes or
+  the engine restarts. A busy device no longer recovers by itself once the
+  other program lets go, and the busy sentence says so. A device that has
+  gone keeps its own rule. `engine_test` 12g: a refusing device is opened 4
+  times in 30 s (the first open and 3 tries) with one notice, and with a
+  device change at 15.5 s 8 times with 2 notices.
+- **Link configuration snapshots read the right state at every stage.** A
+  read from the engine's own thread is direct. While the engine thread runs
+  and no shutdown is requested, the read is queued and waited for, so it
+  sees the first build and any queued rebuild. During a shutdown, or when
+  the queue fails, the read waits up to 20 s for the thread to finish and
+  then reads the torn-down state, and with no thread it is direct. A read
+  before startup gives the default link, and one right after `startup()`
+  sees the built carrier. `engine_test` 12h (`testSnapshotStates`) covers
+  each stage, including a reader through `shutdown()` (about 3000 built
+  reads, none odd).
+- **The transmit-floor notice is said once.** It was repeated at every
+  rebuild. It is now said when its sentence differs from the last one said
+  for that carrier, and cleared when the shortfall goes away or the engine
+  restarts. `engine_test` 17c counts one notice across two forced rebuilds
+  (3 without the comparison).
+- **The neighbor gate in `engine_test` 11c runs over five noise seeds.** A
+  carrier's EVM beside a neighbor is compared with the power mean of five
+  runs of the carrier alone under the same seeds, and the 0.5 dB bound is
+  unchanged. Readings: carrier 1 −32.52 dB with the neighbor against −32.54
+  dB alone (+0.02 dB), carrier 2 −32.44 against −32.38 (−0.06 dB). A lone
+  reference 0.7 dB better than the pair's fails the gate (+0.72 dB on
+  carrier 1 and +0.64 dB on carrier 2), and a separate check reads +0.63 to
+  +0.64 dB for 0.7 dB less SNR against its limit of at least 0.5.
+- **The far end's preamble length is counted over the whole run of bodies.**
+  A real body at the design floor reads 12.8 on average against a per-body
+  threshold of 12.2, so judging each body alone cut the run short about half
+  the time. The receiver now scores the run of bodies together against noise
+  and reports a count different from its own only after two looks in a row
+  agree, which can delay the far-end notice by one preamble period. A matching
+  far end at −4.37 dB is reported as another length in none of 1800 bursts
+  over FFT 64, FFT 128, and the SSB plan at −4.37, 10, and 30 dB (it was 216
+  reports over 200 acquisitions on FFT 64 and 68 on the SSB plan). A far end
+  two long symbols longer or shorter is reported with the right count in 190
+  to 200 of 200 bursts at −4.37 dB, against 3 to 8 of 200 on FFT 64. On FFT 64
+  at that level 6 to 8 of 200 reports are off by one. `carrier_link_test`
+  `--far` gates the matching pair and both mismatches at −4.37 dB on the three
+  plans.
 
 ### Modulation and mapping
 
@@ -993,7 +1238,7 @@ Known limits of this round:
   marks it with `automatic` in its device section; a file without the mark
   keeps the rate it carries.
 - Presets round-trip every modem field and carry a real bandwidth that fits
-  their centre frequency.
+  their center frequency.
 - Frame header version is checked; streams are scheduled fairly when a frame
   is oversubscribed, with deferral instead of starvation.
 - AMC seeds its SNR average from the first measurement and, when the channel

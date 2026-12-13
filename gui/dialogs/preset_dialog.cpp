@@ -2,6 +2,7 @@
  * @file preset_dialog.cpp
  */
 #include "preset_dialog.hpp"
+#include "../panels/param_edit.hpp"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -80,6 +81,13 @@ void PresetDialog::buildUi() {
         "  border:none; border-bottom:1px solid #1C1C24; padding:5px 8px; }"
     );
     root->addWidget(table_);
+
+    // Why a preset was not loaded (a kept pin the preset's modes would break).
+    note_ = new QLabel;
+    note_->setWordWrap(true);
+    note_->setStyleSheet("color:#FF453A;");
+    note_->hide();
+    root->addWidget(note_);
 
     connect(table_, &QTableWidget::cellDoubleClicked,
             this,   &PresetDialog::onRowDoubleClicked);
@@ -180,14 +188,27 @@ void PresetDialog::refreshTable() {
 
 void PresetDialog::onRowDoubleClicked(int row, int /*col*/) {
     if (!state_.presets[static_cast<size_t>(row)].valid) return;
+    std::string pin;
     {
         // applyPreset mutates ofdm/frame/modem, which the engine thread
         // reads under state_.mtx every tick — hold the lock for the write.
         std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.applyPreset(row);
+        pin = presetPinProblem(state_, row);
+        if (pin.empty()) state_.applyPreset(row);
     }
+    if (!showRefusal(row, pin)) return;
     refreshTable();
     emit presetLoaded();   // emitted OUTSIDE the lock (handler re-locks)
+}
+
+bool PresetDialog::showRefusal(int row, const std::string& why) {
+    if (why.empty()) {
+        note_->hide();
+        return true;
+    }
+    note_->setText(QString("Preset %1 not loaded: %2").arg(row + 1).arg(QString::fromStdString(why)));
+    note_->show();
+    return false;
 }
 
 void PresetDialog::onSelectionChanged() {
@@ -204,10 +225,13 @@ void PresetDialog::onLoad() {
     if (rows.isEmpty()) return;
     int row = rows.first().row();
     if (!state_.presets[static_cast<size_t>(row)].valid) return;
+    std::string pin;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.applyPreset(row);
+        pin = presetPinProblem(state_, row);
+        if (pin.empty()) state_.applyPreset(row);
     }
+    if (!showRefusal(row, pin)) return;
     refreshTable();
     emit presetLoaded();   // emitted OUTSIDE the lock (handler re-locks)
 }

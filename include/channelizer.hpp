@@ -397,7 +397,8 @@ struct ChannelFilterPlan {
     /// False when the span budget stopped its lengthening short; the plan then carries a note
     /// that names the figure it reaches. The image a neighbor really receives is judged by
     /// checkNeighborGap() at the real gap, whatever this says. True when nothing above the
-    /// standard floor was asked, or the taps were forced.
+    /// standard floor was asked. A forced length is measured like any other: false when the
+    /// forced filter removes less than the floor, and the note says the length was set by hand.
     bool   tx_floor_met    = true;
 
     /// Group delays the channelizers add, OFDM samples (fractional when the

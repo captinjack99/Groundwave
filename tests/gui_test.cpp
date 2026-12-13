@@ -2071,6 +2071,7 @@ int main() {
 #include "main_window.hpp"
 #include "data_bridge.hpp"
 #include "widgets/spectrum_widget.hpp"
+#include "panels/info_panel.hpp"
 #include "panels/param_edit.hpp"
 #include "panels/tx_panel.hpp"
 
@@ -2087,6 +2088,7 @@ int main() {
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
+#include <QLabel>
 #include <QFile>
 #include <QFileInfo>
 #include <QMouseEvent>
@@ -2895,6 +2897,72 @@ void test_refused_copies_are_numbered() {
     }
 }
 
+// A frame shape pinned in the plan belongs to the carrier: a preset never
+// stores it (AppState::saveToPreset), applying a preset keeps it (AppState::applyPreset), and a preset whose modes need more
+// than the kept pin allows is refused with the validator's sentence. Carrier 2
+// shows its pins, read only, in the information panel.
+void test_pins_stay_with_the_carrier() {
+    gw::AppState st;
+    unsigned top = 0;
+    int top_slot = -1;
+    for (size_t i = 0; i < gw::NUM_PRESETS; ++i) {
+        if (!st.presets[i].valid) continue;
+        const unsigned k = gw::derivedLongSyms(st.presets[i].ofdm, st.presets[i].frame);
+        if (k > top) { top = k; top_slot = static_cast<int>(i); }
+    }
+    REQUIRE("pins_preset_with_a_long_preamble_exists", top > 2 && top_slot >= 0);
+
+    // A preset saved from a pinned carrier carries no pin, and applying it
+    // leaves the pin where it was.
+    st.frame.profile_long_syms = 16;
+    st.frame.profile_symbols = 700;
+    st.saveToPreset(7);   // AppState itself drops the pins
+    REQUIRE("pins_saved_preset_holds_none",
+            st.presets[7].valid && st.presets[7].frame.profile_long_syms == 0 &&
+            st.presets[7].frame.profile_symbols == 0);
+    REQUIRE("pins_save_keeps_the_carriers_pins",
+            st.frame.profile_long_syms == 16 && st.frame.profile_symbols == 700);
+    st.frame.profile_long_syms = 9;
+    st.frame.profile_symbols = 0;
+    REQUIRE("pins_nothing_refuses_a_roomy_pin", gw::presetPinProblem(st, 7).empty());
+    st.applyPreset(7);   // AppState itself keeps the carrier's pins
+    REQUIRE("pins_apply_keeps_the_carriers_pins",
+            st.frame.profile_long_syms == 9 && st.frame.profile_symbols == 0);
+
+    // A pin below what the preset's modes need: refused, with the sentence.
+    st.frame.profile_long_syms = 2;
+    const std::string why = gw::presetPinProblem(st, top_slot);
+    REQUIRE("pins_preset_below_the_pin_is_refused",
+            why.find("Frame profile long_syms is 2, below the " + std::to_string(top)) != std::string::npos);
+    st.frame.profile_long_syms = 0;
+    REQUIRE("pins_automatic_never_refuses", gw::presetPinProblem(st, top_slot).empty());
+
+    // Carrier 2's pins are shown, and are read only.
+    gw::AppState two;
+    {
+        std::lock_guard<std::mutex> lock(two.mtx);
+        two.carrier2.enabled = true;
+        two.engine_status.carrier2.enabled = true;
+        two.carrier2.frame.profile_long_syms = 5;
+        two.carrier2.frame.profile_symbols = 0;
+    }
+    gw::InfoPanel info(two);
+    info.refreshLive();
+    const auto shown = [&](const QString& text) {
+        for (const QLabel* l : info.findChildren<QLabel*>())
+            if (l->text() == text) return true;
+        return false;
+    };
+    REQUIRE("pins_carrier2_pin_is_shown", shown(QStringLiteral("pinned: long_syms 5, symbols automatic")));
+    {
+        std::lock_guard<std::mutex> lock(two.mtx);
+        two.carrier2.frame.profile_long_syms = 0;
+    }
+    info.refreshLive();
+    REQUIRE("pins_carrier2_cleared_pin_is_not_shown",
+            !shown(QStringLiteral("pinned: long_syms 5, symbols automatic")));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2935,6 +3003,7 @@ int main(int argc, char** argv) {
         test_rate_list_walk();
         test_unsaveable_session_is_reported();
         test_refused_copies_are_numbered();
+        test_pins_stay_with_the_carrier();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
         return 1;

@@ -502,14 +502,15 @@ public:
     bool rxForeignIsKeepOut(size_t carrier) const {
         return carrier < 2 && rx_foreign_keep_out_[carrier].load(std::memory_order_relaxed);
     }
-    /// The router's I/Q balance estimate, as measured through it (band_plan.hpp,
-    /// kIqImageRejectionDefaultDb): the image rejection, worst case, after `seconds`
-    /// of signal. 0 under two seconds (not measured); grows with the log of time up
-    /// to two minutes and stays at the two-minute figure after.
+    /// The router's I/Q balance estimate, as measured through it: the planner's
+    /// gw::iqBalanceReachedDb(). A step function of the measured seconds: 0 under two
+    /// seconds (not measured), then the worst figure the estimate had from that second
+    /// on, which it holds until the next measured second.
     static double iqBalanceReachedDb(double seconds);
-    /// The seconds of signal the estimate needs to reach `required_db`: 0 when it
-    /// has it at once (the figure after the first two seconds), -1 when it is beyond
-    /// what the estimate reaches in two minutes.
+    /// The seconds of signal the estimate needs to reach `required_db` (the planner's
+    /// gw::iqBalanceSettleSeconds()): 0 when the figure after the first two seconds
+    /// already has it, the first measured second whose figure does otherwise, and -1
+    /// when it is above the highest figure measured (55.2 dB).
     static double iqBalanceSettleSeconds(double required_db);
     /// The start notice for each carrier (indexed by carrier; "" for none) whose I/Q
     /// image, from its own band across 0 Hz or from a mirrored carrier on the same
@@ -533,11 +534,18 @@ public:
     /// has no link. Read on the engine thread, behind every rebuild already queued to it: a
     /// rebuild asked for by the driving call (or by the adaptive loop in its last tick) runs
     /// after that call returns, so a plain read from the calling thread could find the carrier
-    /// with no link or the old one. Safe from any thread.
+    /// with no link or the old one. In every state: not started or stopped, the carriers are
+    /// torn down (or never built) and the answer is a default configuration; starting, the
+    /// call is queued behind the first build, so it sees the built carrier; running, it is
+    /// queued behind every rebuild already asked for; a shutdown under way, it waits up to 20 s
+    /// for the engine thread to finish and then reads the torn-down state (a default
+    /// configuration); from the engine thread itself it reads directly and cannot deadlock.
     CarrierLinkConfig linkConfigSnapshot(size_t carrier) const;
     /// Observation (tests): the request carrier `carrier`'s channel filters are planned from
-    /// now, read on the engine thread like linkConfigSnapshot. A default request for an index
-    /// past the carriers.
+    /// now, read on the engine thread like linkConfigSnapshot, with the same waiting rules in
+    /// every state of the engine. A carrier that is not built (not started, or torn down) gives
+    /// the request its configuration implies (its rates, spacing, and center, no neighbor); a
+    /// default request for an index past the carriers.
     ChannelFilterRequest filterRequestSnapshot(size_t carrier) const;
     /// Observation (tests): the largest CarrierTx::queuedBytes() left after a
     /// frame of carrier `carrier` since the last rebuild.
@@ -774,6 +782,8 @@ private:
     /** validateCarriers() input for one carrier from the engine's snapshot,
      *  with the modes the carrier can run (modeSetOf) in it. */
     CarrierPlan enginePlanOf(const Carrier& c) const;
+    /** enginePlanOf() before carrier 1's hand-set transmit filter length is stated in it. */
+    CarrierPlan enginePlanBase(const Carrier& c) const;
     /** The link modes carrier `c` can run and whether a rejection the filter
      *  cannot give caps them (adaptive modulation: true; VCM and a fixed mode:
      *  false, they are refused instead). Empty when the pair is no mode. */
@@ -862,8 +872,9 @@ private:
     bool rx_iq(const Carrier& c) const { return routes_rx_[c.index].kind == RouteKind::IQ; }
     /** The receive pair of a carrier: -1 for a real route, otherwise one key
      *  for the ordered (in-phase, quadrature) channels of an I/Q route, as the
-     *  router groups them. The same two channels the other way round are a
-     *  mirrored route with a tracker and a balance estimate of its own. */
+     *  router groups them. The same two channels the other way round are
+     *  refused by the routing rule, so two carriers are on the same pair or on
+     *  disjoint ones. */
     int rxPairKey(const Carrier& c) const {
         const ChannelRoute& r = routes_rx_[c.index];
         if (r.kind != RouteKind::IQ) return -1;
@@ -969,7 +980,10 @@ private:
     std::string         rate_below_key_;      ///< the device selection and rate policy rate_below_ was set for
     OpenFailure         last_open_failure_ = OpenFailure::Other;
     std::string         open_failure_said_;   ///< the failure sentence last reported (a retry says nothing new)
+    QString             openGiveUpNotice() const;
+    void                onEngineThread(const std::function<void()>& fn) const;
     int                 open_retry_wait_ = 0; ///< recovery periods to skip before the next retry of a busy device
+    std::string         tx_floor_said_[2];     ///< the transmit-floor shortfall sentence last said, per carrier
     OnceNotices         once_;                ///< conflict notices said once per condition
     mutable std::mutex  choice_mtx_;
     DeviceRateChoice    published_choice_;

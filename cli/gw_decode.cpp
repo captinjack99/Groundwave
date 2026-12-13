@@ -58,7 +58,7 @@ void usage() {
         "  frame, no accepted codeword, or no packet); 1 usage or configuration\n"
         "  error; 2 unreadable input; 4 WAV not written.\n"
         "A file written by an older build (one codeword per frame, a single\n"
-        "preamble) is refused.\n");
+        "preamble) is refused.\n%s", cli::frameOptionUsage());
 }
 
 using cli::parseMod;
@@ -117,6 +117,7 @@ static int run(int argc, char** argv) {
     // its value. A silently-ignored "-M qam16" decoded at the default QPSK
     // and failed every frame, with nothing to say which side was wrong --
     // the worst outcome for a tool whose parameters must match the encoder.
+    cli::FrameOptions fo;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -124,7 +125,8 @@ static int run(int argc, char** argv) {
 
         const bool takes_value =
             (a == "-i" || a == "-o" || a == "-m" || a == "-f" ||
-             a == "-F" || a == "-s" || a == "-c");
+             a == "-F" || a == "-s" || a == "-c" ||
+             cli::isFrameOption(a));
         if (!takes_value) {
             std::fprintf(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
@@ -136,6 +138,14 @@ static int run(int argc, char** argv) {
             return 1;
         }
         const std::string v = argv[++i];
+        if (cli::isFrameOption(a)) {
+            std::string e;
+            if (!cli::parseFrameOption(a, v, fo, e)) {
+                std::fprintf(stderr, "Error: %s\n", e.c_str());
+                return 1;
+            }
+            continue;
+        }
         bool ok = true;
         if      (a == "-i") in_path = v;
         else if (a == "-o") out_path = v;
@@ -157,6 +167,13 @@ static int run(int argc, char** argv) {
         }
     }
     if (in_path.empty() || out_path.empty()) { usage(); return 1; }
+    {
+        std::string e;
+        if (!cli::resolveFrameOptions(fo, e)) {
+            std::fprintf(stderr, "Error: %s\n", e.c_str());
+            return 1;
+        }
+    }
 
     if (!isPow2InRange(fft_size)) {
         std::fprintf(stderr, "Error: FFT size %u must be a power of two in [64, 16384].\n",
@@ -216,7 +233,7 @@ static int run(int argc, char** argv) {
     // on both ends.
     const float signal_bw = autoSignalBandwidthHz(sample_rate, center_hz);
     ofdm.target_bw_hz = signal_bw;
-    const CarrierLinkConfig cfg = cli::makeCliLinkConfig(ofdm, mode, use_mmse);
+    const CarrierLinkConfig cfg = cli::makeCliLinkConfig(ofdm, mode, use_mmse, fo.declared, fo.frame);
 
     // Which layout is the file in? Whole frames with the preambles the
     // carrier places: the current one. Otherwise, one preamble and then whole

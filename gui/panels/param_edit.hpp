@@ -49,6 +49,36 @@ inline FrameProfileNote frameProfileNote(const OFDMParams& o, const FrameParams&
     return n;
 }
 
+/** The long-symbol count automatic gives the configured mode on this carrier,
+ *  the lowest a pin accepts; 0 when the carrier cannot be framed. */
+inline unsigned derivedLongSyms(const OFDMParams& o, const FrameParams& f) {
+    const int base = linkModeFor(o.modulation, f.fec_rate);
+    if (base < 0) return 0;
+    try {
+        return linkFrameProfileFor(o, {static_cast<uint8_t>(base)}, 0.100).K;
+    } catch (const std::invalid_argument&) {
+        return 0;
+    }
+}
+
+/**
+ * Pinned frame shapes belong to the carrier, not to a modem preset. A preset
+ * never stores them, and applying one leaves the carrier's pins as they are.
+ * A preset whose modes need more than a kept pin allows is refused instead:
+ * the sentence is the one the TX panel shows for the same pin. Empty when the
+ * preset can be applied. The caller holds the state lock.
+ */
+inline std::string presetPinProblem(const AppState& s, int slot) {
+    if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return {};
+    const PresetConfig& pc = s.presets[static_cast<size_t>(slot)];
+    if (!pc.valid) return {};
+    if (s.frame.profile_long_syms == 0 && s.frame.profile_symbols == 0) return {};
+    FrameParams f = pc.frame;
+    f.profile_long_syms = s.frame.profile_long_syms;
+    f.profile_symbols = s.frame.profile_symbols;
+    return frameProfileNote(pc.ofdm, f).problem;
+}
+
 /**
  * The first problem validateParams() finds in the parameter set a GUI edit
  * produced that it did not already find in the set before the edit; empty

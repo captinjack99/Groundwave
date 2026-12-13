@@ -8,10 +8,12 @@
  * Es/N0 is per cell, signal power 1, complex noise variance 10^(-EsN0/10).
  */
 #include "link_frame.hpp"
+#include "carrier_link.hpp"
 
 #include "ldpc.hpp"
 #include "ofdm.hpp"
 #include "reed_solomon.hpp"
+#include "snr_calculator.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1395,6 +1397,219 @@ void testFrameProfile() {
     check(t1 && t2 && t3 && t4, "an empty set, an undefined mode, and a K outside 2 to 16 are refused");
 }
 
+// The preamble length and the PLS copies of a profile cover every declared
+// mode, whichever table ranks the modes: the required Es/N0 and the loss point
+// disagree on some pairs, and the floor must not depend on that.
+void testFloorOrdering() {
+    std::printf("=== frame profile covers every declared mode ===\n");
+    // Pairs of defined modes whose two rankings disagree (a pair counts when the
+    // mode with the lower required Es/N0 has the higher loss point).
+    size_t inverted = 0, pairs = 0;
+    for (unsigned a = 0; a < kLinkModeCapacity; ++a) {
+        const LinkMode* la = linkMode(static_cast<uint8_t>(a));
+        if (!la) continue;
+        for (unsigned b = a + 1; b < kLinkModeCapacity; ++b) {
+            const LinkMode* lb = linkMode(static_cast<uint8_t>(b));
+            if (!lb) continue;
+            ++pairs;
+            const double ra = linkModeRequiredEsN0Db(la->mod, la->rate, la->repeat);
+            const double rb = linkModeRequiredEsN0Db(lb->mod, lb->rate, lb->repeat);
+            const double pa = linkModeLossPointDb(static_cast<uint8_t>(a));
+            const double pb = linkModeLossPointDb(static_cast<uint8_t>(b));
+            if ((ra < rb && pa > pb) || (rb < ra && pb > pa)) {
+                ++inverted;
+                std::printf("    modes %u (required %.2f dB, loss point %.2f dB) and %u (%.2f dB, %.2f dB)\n", a, ra, pa, b, rb, pb);
+            }
+        }
+    }
+    std::printf("  %zu of %zu pairs of defined modes rank differently by required Es/N0 and by loss point\n",
+                inverted, pairs);
+    check(inverted > 0, "the two tables still disagree somewhere (this test is about that)");
+
+    OFDMParams fft64; fft64.fft_size = 64; fft64.sample_rate = 12000; fft64.cp_samples = 8;
+    OFDMParams ssb; ssb.fft_size = 256; ssb.sample_rate = 8000;
+    CarrierRun ssb_run; ssb_run.first_freq = -38; ssb_run.count = 77;
+    ssb.explicit_runs = {ssb_run};
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz", fft64}, {"SSB FFT 256 at 8 kHz", ssb} };
+    const uint8_t ladder[] = {0, 1, 2, 3, 4, 5, 6, 7, 48, 49, 50, 51};
+    const size_t nl = sizeof ladder / sizeof ladder[0];
+    for (const P& p : ps) {
+        const size_t nd = computeAllocation(p.o).dataCount();
+        size_t bad = 0, cases = 0, floor_bad = 0;
+        std::string first_bad;
+        auto probe = [&](const std::vector<uint8_t>& set) {
+            ++cases;
+            LinkFrameProfile prof;
+            try { prof = linkFrameProfileFor(p.o, set, 0.100); } catch (const std::invalid_argument&) { return; }
+            bool ok = true;
+            float lowest = 1e9f;
+            for (const uint8_t m : set) {
+                if (prof.K < linkPreambleLongSymsFor(m, nd) || prof.pls_copies < linkPlsCopiesFor(m)) ok = false;
+                lowest = std::min(lowest, linkModeLossPointDb(m));
+            }
+            // The reported floor is the declared mode with the lowest loss point.
+            if (prof.floor_mode < 0 || linkModeLossPointDb(static_cast<uint8_t>(prof.floor_mode)) > lowest + 1e-6f)
+                ++floor_bad;
+            if (!ok) {
+                ++bad;
+                if (first_bad.empty()) {
+                    first_bad = "{";
+                    for (const uint8_t m : set) first_bad += std::to_string(m) + " ";
+                    first_bad += "} K " + std::to_string(prof.K) + " copies " + std::to_string(prof.pls_copies);
+                }
+            }
+        };
+        for (size_t i = 0; i < nl; ++i)
+            for (size_t j = i + 1; j < nl; ++j) {
+                probe({ladder[i], ladder[j]});
+                for (size_t k = j + 1; k < nl; k += 3) probe({ladder[i], ladder[j], ladder[k]});
+            }
+        std::printf("  %s: %zu declared sets, %zu with a K or PLS copy count below what one of its modes needs, "
+                    "%zu with a floor that is not the lowest loss point%s%s\n",
+                    p.name, cases, bad, floor_bad, first_bad.empty() ? "" : "; first: ", first_bad.c_str());
+        check(bad == 0, "K and the PLS copies of every declared pair and triple are at least what each mode alone needs");
+        check(floor_bad == 0, "the floor mode of a profile is the declared mode with the lowest loss point");
+    }
+    // What the correction moved: the profile the previous rule gave (floor by
+    // required Es/N0, K and copies from that one mode) against the current one,
+    // for every pair of modes that rank differently, on each plan, and for the
+    // whole of the pairs and triples above.
+    {
+        OFDMParams fft128; fft128.fft_size = 128; fft128.sample_rate = 24000;
+        struct Q { const char* name; OFDMParams o; };
+        const Q qs[] = { {"FFT 64 at 12 kHz", fft64}, {"FFT 128 at 24 kHz", fft128}, {"SSB FFT 256 at 8 kHz", ssb},
+                         {"default FFT 256 at 48 kHz", OFDMParams{}} };
+        for (const Q& q : qs) {
+            const size_t nd = computeAllocation(q.o).dataCount();
+            const size_t s0 = std::max<size_t>(1, static_cast<size_t>(std::ceil(0.100 / q.o.symbolDuration() - 1e-9)));
+            size_t moved = 0, total = 0;
+            auto old_of = [&](const std::vector<uint8_t>& set, unsigned& K, unsigned& copies, size_t& symbols) {
+                int fl = -1;
+                double low = 0.0;
+                for (const uint8_t m : set) {
+                    const LinkMode* lm = linkMode(m);
+                    const double s = linkModeRequiredEsN0Db(lm->mod, lm->rate, lm->repeat);
+                    if (fl < 0 || s < low) { fl = m; low = s; }
+                }
+                K = linkPreambleLongSymsFor(static_cast<uint8_t>(fl), nd);
+                copies = linkPlsCopiesFor(static_cast<uint8_t>(fl));
+                LinkFrameConfig fc; fc.data_cells_per_symbol = nd; fc.pls_copies = static_cast<uint8_t>(copies);
+                fc.preamble_long_syms = static_cast<uint8_t>(K);
+                symbols = 0;
+                for (const uint8_t m : set) symbols = std::max(symbols, linkMinFrameSymbols(fc, m, s0));
+            };
+            auto cmp = [&](const std::vector<uint8_t>& set, bool print) {
+                unsigned oK = 0, oc = 0; size_t os = 0;
+                LinkFrameProfile np;
+                try { np = linkFrameProfileFor(q.o, set, 0.100); } catch (const std::invalid_argument&) { return; }
+                old_of(set, oK, oc, os);
+                ++total;
+                const bool mv = oK != np.K || oc != np.pls_copies || os != np.symbols;
+                if (mv) ++moved;
+                if (print && mv)
+                    std::printf("    %s {%u %u}: K %u -> %u, copies %u -> %u, symbols %zu -> %zu\n", q.name,
+                                static_cast<unsigned>(set[0]), static_cast<unsigned>(set[1]), oK, static_cast<unsigned>(np.K), oc,
+                                static_cast<unsigned>(np.pls_copies), os, np.symbols);
+            };
+            for (unsigned a = 0; a < kLinkModeCapacity; ++a)
+                for (unsigned b = a + 1; b < kLinkModeCapacity; ++b) {
+                    const LinkMode* la = linkMode(static_cast<uint8_t>(a));
+                    const LinkMode* lb = linkMode(static_cast<uint8_t>(b));
+                    if (!la || !lb) continue;
+                    const double ra = linkModeRequiredEsN0Db(la->mod, la->rate, la->repeat);
+                    const double rb = linkModeRequiredEsN0Db(lb->mod, lb->rate, lb->repeat);
+                    const double pa = linkModeLossPointDb(static_cast<uint8_t>(a));
+                    const double pb = linkModeLossPointDb(static_cast<uint8_t>(b));
+                    if ((ra < rb && pa > pb) || (rb < ra && pb > pa))
+                        cmp({static_cast<uint8_t>(a), static_cast<uint8_t>(b)}, true);
+                }
+            for (size_t i = 0; i < nl; ++i)
+                for (size_t j = i + 1; j < nl; ++j) cmp({ladder[i], ladder[j]}, false);
+            std::printf("  %s: %zu of %zu of the sets above (inverted pairs, then pairs of the 12-mode ladder) change K, "
+                        "copies, or frame length\n", q.name, moved, total);
+        }
+    }
+    // The case the ranking inversion broke: 5 (loss -0.25 dB) and 51 (-0.64 dB).
+    const LinkFrameProfile both = linkFrameProfileFor(fft64, {5, 51}, 0.100);
+    const LinkFrameProfile only51 = linkFrameProfileFor(fft64, {51}, 0.100);
+    check(both.floor_mode == 51 && both.K >= only51.K && both.pls_copies >= only51.pls_copies,
+          "modes 5 and 51 declared: the preamble is sized for mode 51");
+}
+
+// The offset hypotheses of the acquisition threshold: the search, the preamble
+// length rule, and the plan validation count the same grid.
+void testSearchHypothesesAgree() {
+    std::printf("=== search hypotheses: one count for the search, the K rule, and the validation ===\n");
+    OFDMParams fft64; fft64.fft_size = 64; fft64.sample_rate = 12000; fft64.cp_samples = 8;
+    OFDMParams fft128; fft128.fft_size = 128; fft128.sample_rate = 24000;
+    OFDMParams ssb; ssb.fft_size = 256; ssb.sample_rate = 8000;
+    CarrierRun ssb_run; ssb_run.first_freq = -38; ssb_run.count = 77;
+    ssb.explicit_runs = {ssb_run};
+    OFDMParams big; big.fft_size = 4096; big.sample_rate = 192000;
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz", fft64}, {"FFT 128 at 24 kHz", fft128}, {"SSB FFT 256 at 8 kHz", ssb},
+                     {"default FFT 256 at 48 kHz", OFDMParams{}}, {"FFT 4096 at 192 kHz", big} };
+    const double range = kLinkDefaultAcceptRangeSubcarriers + kSearchGuardSubcarriers;
+    for (const P& p : ps) {
+        const SubcarrierAllocation al = computeAllocation(p.o);
+        const size_t nd = al.dataCount();
+        const size_t h_old = preambleSearchHypotheses(range);
+        const size_t h_new = preambleSearchHypothesesFor(p.o, range);
+        const unsigned k_old = linkPreambleMinLongSyms(nd);
+        const unsigned k_new = linkPreambleMinLongSyms(p.o);
+        const unsigned kp_old = linkPreambleLongSymsFor(48, nd);
+        const unsigned kp_new = linkPreambleLongSymsFor(48, p.o);
+        const unsigned kk = std::max(2u, k_new);
+        const double thr_old = preambleSearchThresholdA(kp_old, h_old, kAcquirePfaA);
+        const double thr_new = preambleSearchThresholdA(kp_new, h_new, kAcquirePfaA);
+        std::printf("  %s: %zu data carriers, H %zu -> %zu, minimum K %u -> %u, K at mode 48 %u -> %u, "
+                    "threshold of the K used %.2f -> %.2f, half the noiseless statistic %.1f -> %.1f\n",
+                    p.name, nd, h_old, h_new, k_old, k_new, kp_old, kp_new, thr_old, thr_new,
+                    0.5 * kp_old * static_cast<double>(nd), 0.5 * kp_new * static_cast<double>(nd));
+        PreambleSearch search(p.o, kk, range);
+        check(search.hypotheses() == h_new, "the search's grid is preambleSearchHypothesesFor");
+        check(search.thresholdA(kAcquirePfaA) == preambleSearchThresholdA(kk, h_new, kAcquirePfaA),
+              "the search's threshold uses that count");
+        if (k_new != 0) {
+            // The rule's K clears the threshold the search applies, and one fewer does not.
+            check(static_cast<double>(k_new) * static_cast<double>(nd) >= 2.0 * search.thresholdA(kAcquirePfaA),
+                  "the minimum K clears twice the search's own threshold");
+            if (k_new > 2) {
+                PreambleSearch fewer(p.o, k_new - 1u, range);
+                check(static_cast<double>(k_new - 1u) * static_cast<double>(nd) < 2.0 * fewer.thresholdA(kAcquirePfaA),
+                      "one long symbol fewer than the minimum does not");
+            }
+            // The validation of a plan agrees: the minimum is accepted, one fewer is refused.
+            CarrierLinkConfig cfg = makeCarrierLinkConfig(p.o, 48, 0.100, 1.0, 48);
+            cfg.frame.preamble_long_syms = static_cast<uint8_t>(std::max(2u, k_new));
+            cfg.frame.symbols_per_frame = std::max<size_t>(cfg.frame.symbols_per_frame, 1);
+            check(validateCarrierLinkConfig(cfg).find("cannot be acquired") == std::string::npos,
+                  "the validation accepts the preamble the rule gives as the minimum");
+            if (k_new > 2) {
+                cfg.frame.preamble_long_syms = static_cast<uint8_t>(k_new - 1u);
+                check(validateCarrierLinkConfig(cfg).find("cannot be acquired") != std::string::npos,
+                      "the validation refuses one long symbol fewer than the minimum");
+            }
+        }
+    }
+    // A narrow plan whose data carriers put the minimum K between the two counts.
+    size_t differ = 0, tried = 0;
+    unsigned example_count = 0;
+    for (int count = 14; count <= 60; ++count) {
+        OFDMParams o; o.fft_size = 256; o.sample_rate = 8000;
+        CarrierRun run; run.first_freq = -count / 2; run.count = static_cast<size_t>(count);
+        o.explicit_runs = {run};
+        size_t nd = 0;
+        try { nd = computeAllocation(o).dataCount(); } catch (const std::exception&) { continue; }
+        ++tried;
+        if (linkPreambleMinLongSyms(nd) != linkPreambleMinLongSyms(o)) { ++differ; if (!example_count) example_count = static_cast<unsigned>(count); }
+    }
+    std::printf("  narrow plans (FFT 256, 14 to 60 carriers): the minimum K differs between the n_data count and the plan count on %zu of %zu\n",
+                differ, tried);
+    check(differ > 0, "on some narrow plan the plain count and the plan's count give different minimum K");
+}
+
 // The PLS search over plan checks: a PLS cut for another plan is found with the
 // far end's check, a damaged one is not.
 void testPlsFindPlanCheck() {
@@ -1460,6 +1675,8 @@ int main(int argc, char** argv) {
     testDepacketizerLimits();
     testPreambleLongSyms();
     testFrameProfile();
+    testFloorOrdering();
+    testSearchHypothesesAgree();
     testPlsFindPlanCheck();
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("link_frame_test: %s (%d failed checks, %.1f s)\n",

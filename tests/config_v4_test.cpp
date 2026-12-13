@@ -677,13 +677,42 @@ void testPlanRefusal() {
             check(carriersProblem(iq) == plannerSays(iq, 1, 1) && carriersProblem(iq).empty(),
                   "I/Q carriers on one pair moved by the named shortfall are accepted: " + carriersProblem(iq));
         }
-        // The same two channels in the other order are a mirrored route and a pair of
-        // their own, as the router groups them (it runs a tracker and a balance
-        // estimate on each ordered pair): the two carriers do not interact.
-        setPlan2(iq, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair));
+        // The same two channels in the opposite order are refused by the routing rule
+        // (two I/Q carriers share a pair or use disjoint pairs), with the router's
+        // sentence, whether the bands overlap or sit far apart.
+        const char* kSwapped = "Carriers 1 and 2 share channel 0 but not the same I/Q pair.";
+        setPlan1(iq, makeSpec(-8000, -2000, 93.75, 0.001, CarrierRoute::IQPair));
+        setPlan2(iq, makeSpec(2000, 8000, 93.75, 0.001, CarrierRoute::IQPair));
         iq.carrier2.rx_route = iqRoute(1, 0);
-        check(carriersProblem(iq).empty(),
-              "the same two channels in the other order are a pair of their own: " + carriersProblem(iq));
+        check(carriersProblem(iq) == kSwapped,
+              "the same two channels in the opposite order are refused, bands overlapping: " + carriersProblem(iq));
+        setPlan2(iq, makeSpec(14500, 20500, 93.75, 0.001, CarrierRoute::IQPair));
+        check(carriersProblem(iq) == kSwapped,
+              "the same two channels in the opposite order are refused, bands far apart: " + carriersProblem(iq));
+        {
+            // The loader refuses it too: a file with such a pair does not load.
+            AppState& sw = iq;
+            sw.routing.capture_channels = 4;
+            sw.routing.playback_channels = 4;
+            sw.carrier1_tx_route = iqRoute(0, 1);
+            sw.carrier2.tx_route = iqRoute(2, 3);
+            std::string save_err;
+            check(!saveSessionState(sw, kTmp, save_err) && contains(save_err, kSwapped),
+                  "saving the swapped pair is refused with the router's sentence: " + save_err);
+            std::remove(kTmp);
+            writeFile(kTmp, serializeConfig(sw));
+            AppState loaded;
+            const LoadResult lr = loadSessionState(loaded, kTmp);
+            check(lr.status != LoadResult::Status::Loaded && contains(lr.message, kSwapped),
+                  "loading a file with the swapped pair is refused with the router's sentence: " + lr.message);
+            std::remove(kTmp);
+            sw.routing.capture_channels = 0;
+            sw.routing.playback_channels = 0;
+            sw.carrier1_tx_route = ChannelRoute{};
+            sw.carrier2.tx_route = ChannelRoute{};
+        }
+        setPlan1(iq, makeSpec(-9000, -3000, 93.75, 0.001, CarrierRoute::IQPair));
+        setPlan2(iq, makeSpec(3000, 9000, 93.75, 0.001, CarrierRoute::IQPair));
         iq.carrier2.rx_route = iqRoute(0, 1);
         check(carriersProblem(iq) == shared,
               "the same two channels in the same order are one pair: " + carriersProblem(iq));
@@ -692,7 +721,8 @@ void testPlanRefusal() {
         iq.carrier2.rx_route = iqRoute(2, 3);
         check(carriersProblem(iq).empty(), "the same two I/Q carriers on different pairs pass: " + carriersProblem(iq));
         iq.carrier2.rx_route = iqRoute(1, 2);
-        check(carriersProblem(iq).empty(), "one channel in common is not one pair: " + carriersProblem(iq));
+        check(contains(carriersProblem(iq), "share channel 1 but not the same I/Q pair"),
+              "one channel in common is refused by the routing rule: " + carriersProblem(iq));
         iq.carrier2.rx_route = iqRoute(2, 3);
         setPlan2(iq, makeSpec(-8000, -2000, 93.75, 0.001, CarrierRoute::IQPair));
         check(carriersProblem(iq).empty(),
@@ -923,6 +953,24 @@ void testPersistence() {
         auto a = twoCarriersWithPlans();
         a->applyPreset(2);
         check(!a->plan1.has_value(), "applyPreset clears carrier 1's plan");
+    }
+    // A pinned frame shape belongs to the carrier: applying a preset keeps it, and
+    // saving a preset stores none.
+    {
+        AppState s;
+        s.frame.profile_long_syms = 9;
+        s.frame.profile_symbols = 321;
+        s.applyPreset(2);
+        check(s.frame.profile_long_syms == 9 && s.frame.profile_symbols == 321,
+              "applyPreset keeps the carrier's pinned frame shape");
+        check(s.frame.fec_rate == s.presets[2].frame.fec_rate,
+              "applyPreset still takes the preset's FEC rate");
+        s.saveToPreset(6);
+        check(s.presets[6].valid && s.presets[6].frame.profile_long_syms == 0 &&
+                  s.presets[6].frame.profile_symbols == 0,
+              "saveToPreset stores the preset with no pinned frame shape");
+        check(s.frame.profile_long_syms == 9 && s.frame.profile_symbols == 321,
+              "and leaves the carrier's pins as they were");
     }
 }
 
@@ -1711,7 +1759,7 @@ std::string engineRuleSays(const AppState& st) {
     std::vector<int> pair;
     const auto pairKey = [](const ChannelRoute& r) {
         if (r.kind != RouteKind::IQ) return -1;
-        return std::min<int>(r.ch, r.ch_q) * 65536 + std::max<int>(r.ch, r.ch_q);
+        return static_cast<int>(r.ch) * 65536 + static_cast<int>(r.ch_q);   // ordered, as the engine's key
     };
     for (size_t i = 0; i < (st.carrier2.enabled ? 2u : 1u); ++i) {
         const OFDMParams& o = (i == 0) ? st.ofdm : st.carrier2.ofdm;
@@ -1740,6 +1788,7 @@ std::string engineRuleSays(const AppState& st) {
             p.ok = true;
             p = withReceiverPullIn(std::move(p));
         }
+        if (i == 0) p.forced_tx_taps = st.modem.tx_lpf_taps;   // the length the engine's filter request carries
         plans.push_back(p);
         pair.push_back(pairKey(i == 0 ? st.carrier1_rx_route : st.carrier2.rx_route));
     }
@@ -2161,6 +2210,125 @@ void testFrameProfile() {
         check(serializeConfig(c) == json2, "re-saved document equals the first");
     }
 
+    // A load never keeps a pin the session held: an absent key is 0, for both
+    // fields and for both carriers, in a version 4 file and in an older one.
+    {
+        const auto pinned = [&]() {
+            auto a = twoCarriersNoPlans();
+            a->frame.profile_long_syms = 6;
+            a->frame.profile_symbols = 150;
+            a->carrier2.frame.profile_long_syms = 5;
+            a->carrier2.frame.profile_symbols = 200;
+            std::string why;
+            check(carriersProblem(*a).empty(), "the pinned test pair is valid: " + carriersProblem(*a));
+            return a;
+        };
+        const auto c2entry = [](const std::string& extra) {
+            return std::string("{\"center_hz\":18000,\"fft_size\":512,\"sample_rate\":48000,"
+                               "\"signal_bw\":8000") + (extra.empty() ? "" : "," + extra) + "}";
+        };
+        const auto zero = [](const AppState& s) {
+            return s.frame.profile_long_syms == 0 && s.frame.profile_symbols == 0 &&
+                   s.carrier2.frame.profile_long_syms == 0 && s.carrier2.frame.profile_symbols == 0;
+        };
+        {
+            auto s = pinned();
+            check(!zero(*s), "setup: the session holds pins");
+            check(loadC(serializeConfig(AppState{}), *s, notes, refusal), "plain file over pins: " + refusal);
+            check(zero(*s), "a file without frame_profile loads both pins of both carriers at 0");
+        }
+        {
+            auto s = pinned();
+            check(loadC(v4("{\"frame_profile\":{\"symbols\":120}}"), *s, notes, refusal),
+                  "symbols-only file over pins: " + refusal);
+            check(s->frame.profile_symbols == 120 && s->frame.profile_long_syms == 0,
+                  "a file with only symbols leaves long_syms at 0, not the session's 6");
+            check(s->carrier2.frame.profile_long_syms == 0 && s->carrier2.frame.profile_symbols == 0,
+                  "a one-carrier file leaves carrier 2 with no pins");
+        }
+        {
+            auto s = pinned();
+            check(loadC(v4("{\"frame_profile\":{\"long_syms\":4}}"), *s, notes, refusal),
+                  "long_syms-only file over pins: " + refusal);
+            check(s->frame.profile_long_syms == 4 && s->frame.profile_symbols == 0,
+                  "a file with only long_syms leaves symbols at 0, not the session's 150");
+        }
+        {
+            auto s = pinned();
+            check(loadC(v4("{}," + c2entry("\"frame_profile\":{\"long_syms\":4}")), *s, notes, refusal),
+                  "two-carrier file over pins: " + refusal);
+            check(s->frame.profile_long_syms == 0 && s->frame.profile_symbols == 0 &&
+                  s->carrier2.frame.profile_long_syms == 4 && s->carrier2.frame.profile_symbols == 0,
+                  "each carrier takes only its own entry's keys");
+        }
+        for (int ver = 2; ver <= 3; ++ver) {
+            auto s = pinned();
+            const std::string old = "{\"version\":" + std::to_string(ver) +
+                                    ",\"device\":{\"sample_rate\":48000}}";
+            check(loadC(old, *s, notes, refusal), "version " + std::to_string(ver) + " file over pins: " + refusal);
+            check(zero(*s), "a version " + std::to_string(ver) + " file loads every pin at 0");
+        }
+        // The wiring a carrier entry does not state is the default too.
+        {
+            auto s = pinned();
+            s->carrier2.injection_percent = 40.0;
+            s->carrier2.stream_mask = 6;
+            s->carrier1_injection_percent = 25.0;
+            check(loadC(v4("{}," + c2entry("")), *s, notes, refusal), "bare two-carrier file: " + refusal);
+            check(s->carrier2.injection_percent == 0.0 && s->carrier2.stream_mask == 0 &&
+                  s->carrier1_injection_percent == 0.0,
+                  "injection and streams a file does not state are the defaults");
+        }
+    }
+
+    // Every key of a carrier entry is optional and takes its field's default when absent, never the
+    // session's value: carrier 1 as carrier 2.
+    {
+        const auto held = []() {
+            auto a = std::make_unique<AppState>();
+            a->ofdm.modulation = Modulation::QAM64;
+            a->ofdm.cyclic_prefix = CyclicPrefix::CP_1_32;
+            a->ofdm.cp_window_taper_pct = 10.f;
+            a->ofdm.papr_reserve_fraction = 0.1f;
+            a->ofdm.normalize_level = true;
+            a->ofdm.fft_size = 512;
+            a->ofdm.pilot_spacing = 6;
+            a->ofdm.pilot_boost_db = 5.f;
+            a->ofdm.dc_null = false;
+            a->ofdm.guard_left = 7;
+            a->ofdm.guard_right = 9;
+            a->frame.fec_rate = FECRate::Rate_4_5;
+            a->frame.preamble_interval = 7;
+            return a;
+        };
+        const OFDMParams d;
+        const FrameParams fd;
+        const auto isDefault = [&](const AppState& s) {
+            return s.ofdm.modulation == d.modulation && s.ofdm.cyclic_prefix == d.cyclic_prefix &&
+                   s.ofdm.cp_window_taper_pct == d.cp_window_taper_pct &&
+                   s.ofdm.papr_reserve_fraction == d.papr_reserve_fraction &&
+                   s.ofdm.normalize_level == d.normalize_level && s.ofdm.fft_size == d.fft_size &&
+                   s.ofdm.pilot_spacing == d.pilot_spacing && s.ofdm.pilot_boost_db == d.pilot_boost_db &&
+                   s.ofdm.dc_null == d.dc_null && s.ofdm.guard_left == d.guard_left &&
+                   s.ofdm.guard_right == d.guard_right && s.frame.fec_rate == fd.fec_rate &&
+                   s.frame.preamble_interval == fd.preamble_interval;
+        };
+        {
+            auto s = held();
+            check(!isDefault(*s), "setup: the session holds non-default carrier 1 settings");
+            check(loadC(v4("{}"), *s, notes, refusal), "a bare carrier 1 entry over held settings: " + refusal);
+            check(isDefault(*s), "carrier 1's modulation, cyclic prefix, window, PAPR reserve, FEC rate, preamble "
+                                 "interval, and guard-based numerology take their defaults, not the session's");
+        }
+        {
+            auto s = held();
+            check(loadC(v4("{\"modulation\":\"QPSK\"}"), *s, notes, refusal), "one key over held settings: " + refusal);
+            check(s->ofdm.modulation == Modulation::QPSK && s->ofdm.cyclic_prefix == d.cyclic_prefix &&
+                      s->frame.fec_rate == fd.fec_rate && s->ofdm.fft_size == d.fft_size,
+                  "a key the entry states is read; the others are the defaults");
+        }
+    }
+
     // Each rejection names the carrier, the key, and what is allowed.
     {
         const auto fp = [](const std::string& body) { return v4("{\"frame_profile\":{" + body + "}}"); };
@@ -2206,6 +2374,37 @@ void testFrameProfile() {
                 "a file with one symbol is not loaded");
     }
 
+    // A pin between the acquisition minimum and the derived K costs the robust
+    // modes preamble energy, so it is refused: default numerology with BPSK 1/4
+    // declared derives K 4 against a minimum of 2, and FFT 64 at 12 kHz derives 5.
+    {
+        const std::vector<uint8_t> robust{static_cast<uint8_t>(linkModeFor(Modulation::BPSK, FECRate::Rate_1_4))};
+        const auto refusedK = [&](const OFDMParams& o, unsigned k) {
+            FrameParams f;
+            f.profile_long_syms = static_cast<uint8_t>(k);
+            try { (void)frameProfileOfPlan(o, robust, f); } catch (const std::invalid_argument& e) { return std::string(e.what()); }
+            return std::string();
+        };
+        OFDMParams d = base.ofdm;
+        const unsigned dk = linkFrameProfileFor(d, robust, 0.100).K;
+        const unsigned dmin = std::max<unsigned>(2u, linkPreambleMinLongSyms(d));
+        check(dk > dmin, "default numerology: the derived K (" + std::to_string(dk) +
+                         ") is above the acquisition minimum (" + std::to_string(dmin) + ")");
+        checkContains(refusedK(d, dmin), "below the " + std::to_string(dk) + " this plan's most robust mode needs",
+                      "default numerology: a pin at the acquisition minimum is refused");
+        check(refusedK(d, dk).empty(), "default numerology: a pin at the derived K is accepted");
+        OFDMParams n;
+        n.fft_size = 64;
+        n.sample_rate = 12000;
+        const unsigned nk = linkFrameProfileFor(n, robust, 0.100).K;
+        const unsigned nmin = std::max<unsigned>(2u, linkPreambleMinLongSyms(n));
+        check(nk > nmin, "FFT 64 at 12 kHz: the derived K (" + std::to_string(nk) +
+                         ") is above the acquisition minimum (" + std::to_string(nmin) + ")");
+        checkContains(refusedK(n, nmin), "below the " + std::to_string(nk) + " this plan's most robust mode needs",
+                      "FFT 64 at 12 kHz: a pin at the acquisition minimum is refused");
+        check(refusedK(n, nk).empty(), "FFT 64 at 12 kHz: a pin at the derived K is accepted");
+    }
+
     // The helper itself, on a narrow carrier whose preamble needs more than 2.
     {
         OFDMParams o;
@@ -2215,7 +2414,7 @@ void testFrameProfile() {
         unsigned min_k = 0;
         for (size_t n = 8; n <= 60 && n_pick == 0; ++n) {
             o.explicit_runs = {CarrierRun{0, static_cast<uint32_t>(n), 8, 0, 0}};
-            const unsigned k = linkPreambleMinLongSyms(computeAllocation(o).dataCount());
+            const unsigned k = linkPreambleMinLongSyms(o);
             if (k >= 3) { n_pick = n; min_k = k; }
         }
         check(n_pick != 0, "a carrier exists whose preamble needs at least 3 long symbols");
@@ -2229,10 +2428,15 @@ void testFrameProfile() {
             try { (void)frameProfileOfPlan(o, modes, f); } catch (const std::invalid_argument& e) { return std::string(e.what()); }
             return std::string();
         };
+        // The floor is the K automatic derives for the declared modes, which is
+        // at least what the receiver needs to acquire at all.
+        const unsigned acq_min = min_k;
+        min_k = linkFrameProfileFor(o, modes, 0.100).K;
+        check(min_k >= acq_min, "the derived K is not below the acquisition minimum");
         const std::string low_k = sentence(static_cast<uint8_t>(min_k - 1), 0);
         checkContains(low_k, "Frame profile long_syms is " + std::to_string(min_k - 1) + ", below the " +
-                             std::to_string(min_k) + " this carrier needs to acquire its preamble",
-                      "K below the acquisition minimum is refused, naming value and minimum");
+                             std::to_string(min_k) + " this plan's most robust mode needs to acquire its preamble",
+                      "K below the derived K is refused, naming value and the derived K");
         checkContains(low_k, "Set it to 0 for automatic.", "the K sentence names the way out");
         check(sentence(static_cast<uint8_t>(min_k), 0).empty(), "K at the minimum is accepted");
         checkContains(sentence(17, 0), "above the 16", "K 17 is refused");

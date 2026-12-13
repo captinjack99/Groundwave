@@ -620,6 +620,96 @@ int main(int argc, char** argv) {
               "a length below the need is refused with the sentence");
     }
 
+    // ---------------------------------------------------------------- 6
+    std::printf("\n=== 6. a declared mode set and a pinned frame shape through the tools ===\n");
+    {
+        // A GUI carrier that runs QPSK 1/2 and can fall back to BPSK 1/4 builds
+        // one frame for both, longer than QPSK 1/2 alone gives, and may pin
+        // the shape on top. The tools state the same with --declare,
+        // --long-syms, --frame-symbols, or --plan.
+        const int bpsk14 = linkModeFor(Modulation::BPSK, FECRate::Rate_1_4);
+        CHECK(bpsk14 >= 0, "BPSK 1/4 is in the mode table");
+        OFDMParams o;
+        o.fft_size = 256;
+        o.modulation = Modulation::QPSK;
+        o.sample_rate = kRate;
+        o.target_bw_hz = 2.f * 0.8f * std::min(kCenter, static_cast<float>(kRate) / 2.f - kCenter);
+        const std::vector<uint8_t> two{static_cast<uint8_t>(kQpskHalf), static_cast<uint8_t>(bpsk14)};
+        const LinkFrameProfile one_mode = linkFrameProfileFor(o, {static_cast<uint8_t>(kQpskHalf)}, cli::kFrameTargetS);
+        const LinkFrameProfile both = linkFrameProfileFor(o, two, cli::kFrameTargetS);
+        CHECK(both.symbols > one_mode.symbols || both.K != one_mode.K,
+              "the declared pair gives another frame than QPSK 1/2 alone");
+        const unsigned pin_k = both.K + 1;
+        const unsigned pin_n = static_cast<unsigned>(both.symbols) + 4;
+        const std::string flags = " --declare bpsk:1/4 --long-syms " + std::to_string(pin_k) +
+                                  " --frame-symbols " + std::to_string(pin_n);
+        const std::string wav3 = dir + "/cli_rt_tone3.wav";
+        const std::string raw3 = dir + "/cli_rt_declared.raw";
+        const std::string out3 = dir + "/cli_rt_declared.wav";
+        const std::string plan = dir + "/cli_rt_plan.json";
+        CHECK(writeToneWav(wav3, 60), "wrote a 60-frame tone WAV");
+        const auto decodes = [&](const std::string& dec_flags) {
+            std::remove(out3.c_str());
+            const int rc = run(quote(dec) + " -i " + quote(raw3) + " -o " + quote(out3) +
+                               " -m qpsk -f 1/2" + dec_flags + " 2> " + quote(dlog));
+            std::vector<float> pcm;
+            wav::WavInfo info{};
+            std::string err;
+            return rc == 0 && wav::readFloat(out3, pcm, info, &err) && pcm.size() == 60 * kFrameSamps;
+        };
+        std::remove(raw3.c_str());
+        const int rc_e = run(quote(enc) + " -i " + quote(wav3) + " -o " + quote(raw3) +
+                             " -m qpsk -f 1/2" + flags + " --headless 2> " + quote(elog));
+        if (rc_e != 0) std::printf("    encoder said: %s", slurp(elog).c_str());
+        CHECK(rc_e == 0 && fileExists(raw3), "gw_encode builds the declared, pinned carrier");
+        CHECK(decodes(flags), "gw_decode with the same declared modes and pins decodes every frame");
+        CHECK(!decodes(""), "gw_decode with no declaration builds another frame and decodes nothing");
+        CHECK(!decodes(" --declare bpsk:1/4"), "declared modes without the pin do not decode a pinned sender");
+        CHECK(!decodes(" --long-syms " + std::to_string(pin_k) + " --frame-symbols " + std::to_string(pin_n)),
+              "the pin without the declared mode does not decode");
+
+        // The same carrier from a configuration file: the pins are read by the
+        // configuration reader, the declared mode is stated.
+        AppState st;
+        st.ofdm.modulation = Modulation::QPSK;
+        st.frame.fec_rate = FECRate::Rate_1_2;
+        st.frame.profile_long_syms = static_cast<uint8_t>(pin_k);
+        st.frame.profile_symbols = pin_n;
+        std::string why;
+        {
+            std::ofstream f(plan, std::ios::binary);
+            f << serializeConfig(st);
+        }
+        std::remove(raw3.c_str());
+        const int rc_p = run(quote(enc) + " -i " + quote(wav3) + " -o " + quote(raw3) +
+                             " -m qpsk -f 1/2 --declare bpsk:1/4 --plan " + quote(plan) +
+                             " --headless 2> " + quote(elog));
+        if (rc_p != 0) std::printf("    encoder said: %s", slurp(elog).c_str());
+        CHECK(rc_p == 0 && decodes(flags),
+              "a frame built from --plan carries the pins the explicit options carry");
+        CHECK(decodes(" --declare bpsk:1/4 --plan " + quote(plan)),
+              "gw_decode with --plan decodes it too");
+        // A flag on the line wins over the file.
+        CHECK(!decodes(" --declare bpsk:1/4 --plan " + quote(plan) + " --long-syms " + std::to_string(pin_k + 1)),
+              "--long-syms on the line wins over the plan's");
+
+        // Refusals.
+        const int r1 = run(quote(enc) + " -i " + quote(wav3) + " -o " + quote(raw3) +
+                           " --long-syms 1 --headless 2> " + quote(elog));
+        CHECK(r1 != 0 && contains(slurp(elog), "--long-syms"), "--long-syms 1 is refused naming the option");
+        const int r2 = run(quote(enc) + " -i " + quote(wav3) + " -o " + quote(raw3) +
+                           " --declare qam64:1/4 --headless 2> " + quote(elog));
+        CHECK(r2 != 0 && contains(slurp(elog), "qam64:1/4"), "a mode the table lacks is refused, named");
+        const int r3 = run(quote(enc) + " -i " + quote(wav3) + " -o " + quote(raw3) +
+                           " --plan " + quote(dir + "/no_such_plan.json") + " --headless 2> " + quote(elog));
+        CHECK(r3 != 0 && contains(slurp(elog), "cannot read the plan file"), "a missing plan file is refused");
+        const int r4 = run(quote(enc) + " -i " + quote(wav3) + " -o " + quote(raw3) +
+                           " -m qpsk -f 1/2 --frame-symbols 2 --headless 2> " + quote(elog));
+        CHECK(r4 != 0 && contains(slurp(elog), "Frame profile symbols is 2, below the "),
+              "a length below the need is refused with the validator's sentence");
+        for (const auto& f : {wav3, raw3, out3, plan}) std::remove(f.c_str());
+    }
+
     for (const auto& f : {wav, wav2, raw, good, out, elog, dlog})
         std::remove(f.c_str());
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);

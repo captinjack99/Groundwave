@@ -500,10 +500,11 @@ float linkModeLossPointDb(uint8_t mode_index) {
 static_assert(kLinkDefaultAcceptRangeSubcarriers == kCarrierDriftLimitSubcarriers,
               "the default accept range of linkPreambleMinLongSyms is the carrier's drift limit");
 
-uint8_t linkPreambleMinLongSyms(size_t n_data, double accept_range_subcarriers) {
-    // The threshold the receiver's search applies (preambleSearchThresholdA with
-    // kAcquirePfaA), for the offset hypotheses of the accept range plus the guard.
-    const size_t h = preambleSearchHypotheses(accept_range_subcarriers + kSearchGuardSubcarriers);
+namespace {
+/** The smallest K (2 to 16) with K x n_data >= 2 ln(4 K H / pfa), the
+ *  threshold the receiver's search applies (preambleSearchThresholdA with
+ *  kAcquirePfaA) for `h` offset hypotheses; 0 when none is. */
+uint8_t minLongSymsFor(size_t n_data, size_t h) {
     for (unsigned k = 2; k <= 16; ++k)
         if (static_cast<double>(k) * static_cast<double>(n_data) >=
             2.0 * preambleSearchThresholdA(k, h, kAcquirePfaA))
@@ -511,15 +512,32 @@ uint8_t linkPreambleMinLongSyms(size_t n_data, double accept_range_subcarriers) 
     return 0;
 }
 
-uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, size_t n_data) {
+uint8_t longSymsRule(uint8_t floor_mode, size_t n_data, uint8_t minimum) {
     const float s = linkModeLossPointDb(floor_mode);
     if (n_data == 0 || std::isnan(s)) return 2;
     const double energy = static_cast<double>(n_data) * std::pow(10.0, static_cast<double>(s) / 10.0);
     const double k = std::ceil(static_cast<double>(kLinkPreambleEnergyTarget) / energy - 1e-9);
     const uint8_t rule = static_cast<uint8_t>(std::clamp(k, 2.0, 16.0));
-    const uint8_t minimum = linkPreambleMinLongSyms(n_data);
     if (minimum == 0) return 0;
     return std::max(rule, minimum);
+}
+} // namespace
+
+uint8_t linkPreambleMinLongSyms(size_t n_data, double accept_range_subcarriers) {
+    return minLongSymsFor(n_data, preambleSearchHypotheses(accept_range_subcarriers + kSearchGuardSubcarriers));
+}
+
+uint8_t linkPreambleMinLongSyms(const OFDMParams& ofdm, double accept_range_subcarriers) {
+    return minLongSymsFor(computeAllocation(ofdm).dataCount(),
+                          preambleSearchHypothesesFor(ofdm, accept_range_subcarriers + kSearchGuardSubcarriers));
+}
+
+uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, size_t n_data) {
+    return longSymsRule(floor_mode, n_data, linkPreambleMinLongSyms(n_data));
+}
+
+uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, const OFDMParams& ofdm) {
+    return longSymsRule(floor_mode, computeAllocation(ofdm).dataCount(), linkPreambleMinLongSyms(ofdm));
 }
 
 size_t linkMinFrameSymbols(const LinkFrameConfig& cfg, uint8_t mode_index,
@@ -558,27 +576,32 @@ LinkFrameProfile linkFrameProfileFor(const OFDMParams& ofdm,
     if (n_data == 0)
         throw std::invalid_argument("linkFrameProfileFor: the allocation has no data carriers.");
 
-    // The modes are sorted, so the first of equals is the lowest index.
+    // The floor is the declared mode with the lowest loss point (the modes are
+    // sorted, so the first of equals is the lowest index). K and the PLS copies
+    // are the largest any declared mode needs: the loss points and the PLS
+    // table are measured separately, so the mode with the lowest loss point is
+    // not always the one that needs the most copies, and no ordering of the
+    // modes is relied on for either.
     LinkFrameProfile prof;
-    double lowest = 0.0;
+    float lowest = 0.f;
+    uint8_t copies = 1, k_need = 2;
     for (const uint8_t m : modes) {
-        const LinkMode* lm = linkMode(m);
-        const double s = static_cast<double>(linkModeRequiredEsN0Db(lm->mod, lm->rate, lm->repeat));
+        const float s = linkModeLossPointDb(m);
         if (prof.floor_mode < 0 || s < lowest) { prof.floor_mode = m; lowest = s; }
+        copies = std::max(copies, linkPlsCopiesFor(m));
+        k_need = std::max(k_need, linkPreambleLongSymsFor(m, ofdm));
     }
-    const uint8_t floor_mode = static_cast<uint8_t>(prof.floor_mode);
-    prof.pls_copies = linkPlsCopiesFor(floor_mode);
+    prof.pls_copies = copies;
 
     if (override_K != 0) {
         prof.K = override_K;
     } else {
-        const uint8_t k = linkPreambleLongSymsFor(floor_mode, n_data);
-        if (k == 0)
+        if (linkPreambleLongSymsFor(static_cast<uint8_t>(prof.floor_mode), ofdm) == 0)
             throw std::invalid_argument(
                 "The carrier has " + std::to_string(n_data) + " data carriers, too few for a preamble "
                 "the receiver can acquire (16 long symbols give at most " + std::to_string(16 * n_data) +
                 "). Widen the carrier.");
-        prof.K = std::max<uint8_t>(k, 2);
+        prof.K = std::max<uint8_t>(k_need, 2);
     }
 
     LinkFrameConfig fc;

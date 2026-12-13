@@ -61,12 +61,13 @@ void usage() {
         "      when that is less; at least 6000)\n"
         "  -c: center frequency Hz for IQ upconvert (default: 12000)\n"
         "  --headless: suppress progress output on stderr (errors still print)\n"
+        "%s"
         "The output is the carrier's frames (a preamble first, frames of about\n"
         "100 ms, a preamble every second) as real float32 passband. Decode it\n"
         "with gw_decode or any receiver built on CarrierRx, using the same\n"
         "-m/-f/-F/-s/-c.\n"
         "Input WAV: PCM 16/24/32-bit or IEEE float 32-bit, plain or\n"
-        "WAVE_FORMAT_EXTENSIBLE, at an Opus rate (8/12/16/24/48 kHz), 1-2 ch.\n");
+        "WAVE_FORMAT_EXTENSIBLE, at an Opus rate (8/12/16/24/48 kHz), 1-2 ch.\n", cli::frameOptionUsage());
 }
 
 using cli::parseMod;
@@ -112,6 +113,8 @@ static int run(int argc, char** argv) {
     float      center_hz = 12000.f;
     bool       headless = false;
 
+    cli::FrameOptions fo;
+
     // Every token must be recognised and every value-taking option must have
     // its value: silently ignoring "-M qam16" encoded at the default QPSK and
     // exited 0, and the matching gw_decode then failed every frame with no
@@ -123,7 +126,8 @@ static int run(int argc, char** argv) {
 
         const bool takes_value =
             (a == "-i" || a == "-o" || a == "-m" || a == "-f" ||
-             a == "-F" || a == "-s" || a == "-b" || a == "-c");
+             a == "-F" || a == "-s" || a == "-b" || a == "-c" ||
+             cli::isFrameOption(a));
         if (!takes_value) {
             std::fprintf(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
@@ -135,6 +139,14 @@ static int run(int argc, char** argv) {
             return 1;
         }
         const std::string v = argv[++i];
+        if (cli::isFrameOption(a)) {
+            std::string e;
+            if (!cli::parseFrameOption(a, v, fo, e)) {
+                std::fprintf(stderr, "Error: %s\n", e.c_str());
+                return 1;
+            }
+            continue;
+        }
         bool ok = true;
         if      (a == "-i") in_path = v;
         else if (a == "-o") out_path = v;
@@ -157,6 +169,13 @@ static int run(int argc, char** argv) {
         }
     }
     if (in_path.empty() || out_path.empty()) { usage(); return 1; }
+    {
+        std::string e;
+        if (!cli::resolveFrameOptions(fo, e)) {
+            std::fprintf(stderr, "Error: %s\n", e.c_str());
+            return 1;
+        }
+    }
 
     // Validate numeric args BEFORE constructing the DSP objects, which
     // throw on invalid input. Fail cleanly.
@@ -227,7 +246,7 @@ static int run(int argc, char** argv) {
     ofdm.modulation  = mod;
     ofdm.sample_rate = sample_rate;
     ofdm.target_bw_hz = autoSignalBandwidthHz(sample_rate, center_hz);
-    const CarrierLinkConfig cfg = cli::makeCliLinkConfig(ofdm, mode, true);
+    const CarrierLinkConfig cfg = cli::makeCliLinkConfig(ofdm, mode, true, fo.declared, fo.frame);
     CarrierTx tx(cfg);
 
     // Net payload rate of the mode, preamble cost included.

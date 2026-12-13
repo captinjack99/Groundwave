@@ -91,6 +91,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <atomic>
 #include <thread>
 #include <vector>
 
@@ -2020,17 +2021,21 @@ void testChannelizerNeighbor(QCoreApplication& app) {
         const double snr = (pass == 0) ? -200.0 : 30.0;
         const double snr_solo = (pass == 0) ? -200.0 : 30.0 - 3.01;
         std::printf("  -- %s\n", pass == 0 ? "no channel noise" : "channel SNR 30 dB (26.99 dB alone)");
-        // With channel noise the pair runs under several noise seeds and the lone carriers under
-        // one (below), so the first noise seed is also the lone runs'.
+        // With channel noise the pair and each lone carrier run under the same noise seeds, so the
+        // reference is a mean over as many seeds as the reading it is compared with.
         const uint32_t seed0 = kNeighborSeeds[0];
         const bool noisy = pass == 1;
         const Run both  = neighborRun(app, c2, 0, snr, seed0, noisy);
         const Run solo1 = neighborRun(app, c2, 1, snr_solo, seed0, noisy);
         const Run solo2 = neighborRun(app, c2, 2, snr_solo, seed0, noisy);
-        std::vector<Run> more;   // the pair under the other noise seeds (noisy pass only)
+        std::vector<Run> more;    // the pair under the other noise seeds (noisy pass only)
+        std::vector<Run> more1, more2;   // carrier 1 and carrier 2 alone under the other seeds
         if (noisy)
-            for (size_t k = 1; k < kNeighborSeeds.size(); ++k)
+            for (size_t k = 1; k < kNeighborSeeds.size(); ++k) {
                 more.push_back(neighborRun(app, c2, 0, snr, kNeighborSeeds[k], true));
+                more1.push_back(neighborRun(app, c2, 1, snr_solo, kNeighborSeeds[k], true));
+                more2.push_back(neighborRun(app, c2, 2, snr_solo, kNeighborSeeds[k], true));
+            }
         for (const auto& n : both.notices) std::printf("    notice (both): %s\n", n.c_str());
         for (const auto& n : solo1.notices) std::printf("    notice (carrier 1 alone): %s\n", n.c_str());
         for (const auto& n : solo2.notices) std::printf("    notice (carrier 2 alone): %s\n", n.c_str());
@@ -2092,21 +2097,31 @@ void testChannelizerNeighbor(QCoreApplication& app) {
                 addRun(both);
                 for (const Run& r : more) addRun(r);
                 const double with_db = 10.0 * std::log10(pw / static_cast<double>(nrun));
-                const double alone_db = meanEvmDb(c == 0 ? solo1 : solo2, 0);
+                // The lone carrier's reference is the same mean over the same seeds.
+                double apw = std::pow(10.0, meanEvmDb(c == 0 ? solo1 : solo2, 0) / 10.0);
+                for (const Run& r : (c == 0 ? more1 : more2))
+                    apw += std::pow(10.0, meanEvmDb(r, 0) / 10.0);
+                const double alone_db = 10.0 * std::log10(apw / static_cast<double>(nrun));
                 std::snprintf(m, sizeof(m), "carrier %zu mean EVM with the neighbor is within 0.5 dB of "
-                              "alone (%+.2f dB: %.2f against %.2f, %zu noise seeds)", c + 1,
+                              "alone (%+.2f dB: %.2f against %.2f, %zu noise seeds each)", c + 1,
                               with_db - alone_db, with_db, alone_db, nrun);
                 check(with_db - alone_db <= 0.5, m);
             }
         }
         if (noisy) {
             // The gate must be able to fail: a lone carrier given 0.7 dB less SNR (a real 0.7 dB
-            // loss, as a neighbor that cost that much would be) reads as at least 0.5 dB worse
-            // than the reference lone run under the same noise seed.
-            const Run weak = neighborRun(app, c2, 2, snr_solo - 0.7, seed0, true);
-            const double loss = meanEvmDb(weak, 0) - meanEvmDb(solo2, 0);
+            // loss, as a neighbor that cost that much would be) reads as at least 0.5 dB worse,
+            // measured as the gate measures: a mean over five noise seeds against the reference's
+            // mean over five. The loss runs use other seeds (1000 added) than the reference, so
+            // the reading does not lean on a seed pairing.
+            double wpw = 0.0, rpw = std::pow(10.0, meanEvmDb(solo2, 0) / 10.0);
+            for (const Run& r : more2) rpw += std::pow(10.0, meanEvmDb(r, 0) / 10.0);
+            for (const uint32_t sd : kNeighborSeeds)
+                wpw += std::pow(10.0, meanEvmDb(neighborRun(app, c2, 2, snr_solo - 0.7, sd + 1000u, true), 0) / 10.0);
+            const double nseed = static_cast<double>(kNeighborSeeds.size());
+            const double loss = 10.0 * std::log10(wpw / nseed) - 10.0 * std::log10(rpw / nseed);
             std::snprintf(m, sizeof(m), "the EVM gate sees a real loss: 0.7 dB less SNR reads as %+.2f dB "
-                          "(at least 0.5)", loss);
+                          "over %zu seeds (at least 0.5)", loss, kNeighborSeeds.size());
             check(loss >= 0.5, m);
         }
     }
@@ -2452,6 +2467,48 @@ void testOpenFailures(QCoreApplication& app) {
                   countNotices(r, "listed again") == 0 && countNotices(r, "Reconnect it") == 0,
               "12g: the busy device is said once, with no step-down, no 'listed again', and no reconnect advice (" +
                   std::to_string(r.notices.size()) + " notices)");
+    }
+    // A device that refuses for a reason other than its rate is tried three
+    // times after the first open, then said once with its name and the reason,
+    // and rebuilt no more: not for the rest of the run, and again after the
+    // device settings change.
+    for (const bool refuse_again : {false, true}) {
+        std::mutex mtx;
+        std::vector<uint32_t> rates;
+        std::vector<Step> steps = ticks;
+        for (double t = 15.0; t < 30.0; t += 1.0)
+            steps.push_back({t, [](AudioEngine&, AppState&) {}});
+        if (refuse_again) {
+            // Another device is chosen at 15.5 s, after the first selection gave up.
+            steps.push_back({15.5, [](AudioEngine& e, AppState&) {
+                AudioEngineConfig c = e.engineConfig();
+                c.playback_device_name = "Other";
+                e.setEngineConfig(c);
+                e.onConfigChanged();
+            }});
+        }
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            st.device_rate_automatic = true;
+            st.modem.sample_rate = 48000;
+            lists(ec);
+            ec.playback_device_name = "Cable";
+            ec.capture_device_name = "Mic";
+            ec.test_open = [&](uint32_t rate, DeviceStreamPolicy) {
+                std::lock_guard<std::mutex> lk(mtx);
+                rates.push_back(rate);
+                return refused;
+            };
+        }, 30.0, steps);
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        const size_t want = refuse_again ? 8u : 4u;
+        check(rates.size() == want,
+              std::string("12g: a refusing device is opened ") + std::to_string(want) +
+                  " times in all" + (refuse_again ? " (4 for each device selection)" : " (the first open and 3 tries)") +
+                  ", not for the whole run (" + std::to_string(rates.size()) + " opens)");
+        check(countNotices(r, "did not open in 3 tries") == (refuse_again ? 2 : 1) &&
+                  countNotices(r, "'Mic'") >= 1 && countNotices(r, "Windows refused exclusive use of it") >= 1,
+              "12g: the give-up notice names the device and the reason, once per selection (" +
+                  std::to_string(countNotices(r, "did not open in 3 tries")) + " seen)");
     }
     // Format: the rate steps down, each step said once, and stops at the rate that opens.
     {
@@ -5234,8 +5291,8 @@ void testPreambleFloorMode(QCoreApplication& app) {
     } catch (const std::exception& e) {
         check(false, std::string("the allocation: ") + e.what());
     }
-    const unsigned k_low = linkPreambleLongSymsFor(static_cast<uint8_t>(bpsk14), n_data);
-    const unsigned k_q = linkPreambleLongSymsFor(static_cast<uint8_t>(qpsk12), n_data);
+    const unsigned k_low = linkPreambleLongSymsFor(static_cast<uint8_t>(bpsk14), p.ofdm);
+    const unsigned k_q = linkPreambleLongSymsFor(static_cast<uint8_t>(qpsk12), p.ofdm);
     std::printf("  %zu data carriers: BPSK 1/4 floor gives %u long symbols, QPSK 1/2 gives %u\n",
                 n_data, k_low, k_q);
     check(k_low > 2, "a low floor mode has more than 2 long symbols (" + std::to_string(k_low) + ")");
@@ -5278,7 +5335,14 @@ void testPreambleFloorMode(QCoreApplication& app) {
                 ec.vcm.entries[1].modulation = Modulation::BPSK;
                 ec.vcm.entries[1].fec_rate = FECRate::Rate_1_4;
             }
-        }, 14.0, {}, [&](AudioEngine& e) { got = e.carrierPreambleLongSyms(0); });
+        }, 14.0, {}, [&](AudioEngine& e) {
+            // The count reads 0 for the moment a rebuild has the carrier without a link; wait it out.
+            got = e.carrierPreambleLongSyms(0);
+            for (int i = 0; i < 500 && got == 0; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                got = e.carrierPreambleLongSyms(0);
+            }
+        });
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         std::printf("  %s: %u long symbols; %s\n", c.name, got, counts(r.end.stats).c_str());
         check(got == c.want, std::string(c.name) + ": the carrier was built with " +
@@ -5421,11 +5485,11 @@ void testFrameProfilePins(QCoreApplication& app) {
     // A pin below what the plan needs is refused at start, with the sentence, and
     // nothing is built.
     {
-        const size_t min_k = std::max<size_t>(2, linkPreambleMinLongSyms(n_data));
+        const size_t min_k = probe.frame.preamble_long_syms;   // what automatic derives
         const Run rk = runEngine(app, endOf(1, 0, "", ""), 2.0, {});
         for (const auto& n : rk.notices) std::printf("    notice: %s\n", n.c_str());
         const std::string want_k = "Frame profile long_syms is 1, below the " + std::to_string(min_k) +
-                                   " this carrier needs to acquire its preamble on " + std::to_string(n_data) +
+                                   " this plan's most robust mode needs to acquire its preamble on " + std::to_string(n_data) +
                                    " data carriers. Raise it. Set it to 0 for automatic.";
         check(countNotices(rk, want_k.c_str()) == 1 &&
                   countNotices(rk, "Nothing is transmitted or decoded until it is corrected.") == 1,
@@ -5999,6 +6063,21 @@ void testMixedModePair(QCoreApplication& app) {
     check(shortfall == (txMet1 ? 0u : 1u),
           "a transmit filter stopped by the budget says so once where the engine shows plan notes (" +
               std::to_string(shortfall) + " notices, floor met " + (txMet1 ? "yes" : "no") + ")");
+    // Rebuilds do not say it again: two more rebuilds of the same pair leave one notice.
+    if (!txMet1) {
+        const Run again = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            plannedPairSetup(st, mp.s1, mp.s2);
+            setModcod(st, Modulation::QAM1024, FECRate::Rate_8_9);
+            ec.loopback_channel.snr_db = 55.0;
+        }, 14.0, {{4.0, [](AudioEngine& e, AppState&) { e.onConfigChanged(); }},
+                  {8.0, [](AudioEngine& e, AppState&) { e.onConfigChanged(); }}});
+        check(countNotices(again, "The transmit filter removes") == 1,
+              "the transmit-floor shortfall is said once across rebuilds (" +
+                  std::to_string(countNotices(again, "The transmit filter removes")) + " notices)");
+    } else {
+        check(false, "this pair's transmit floor is expected to fall short (cyclic prefix 16 stops the filter at 33 taps), "
+                     "so the said-once repeat case can run");
+    }
     // What matters: the image carrier 2's built filter lands in carrier 1's band stays under what the
     // victim's highest mode needs (R = 48.1 dB for 1024-QAM 8/9), at the accepted gap.
     NeighborTx nb;
@@ -6175,20 +6254,25 @@ void testImageDcAndKeepOutLevels(QCoreApplication& app) {
 
     // ---- the balance estimate's settling time and the start notices that follow from it ----
     {
-        // Old figures 40.0 and 40.8 dB (the table's 2 s point was 40.8); the re-measured 2 s point is
-        // 38.0 dB (worst of 9 runs, routing_test balance), so 37.0 and 38.0 are met at once.
+        // The planner's table is a step function (the worst figure the estimate had from that second
+        // on): 38.0 dB at 2 s, so 37.0 and 38.0 are met at once. The highest figure measured is 55.2 dB.
         check(AudioEngine::iqBalanceSettleSeconds(37.0) == 0.0 && AudioEngine::iqBalanceSettleSeconds(38.0) == 0.0 &&
                   AudioEngine::iqBalanceSettleSeconds(38.5) > 0.0,
               "a requirement at the estimate's figure after two seconds is met at once, and one above it is not");
-        check(AudioEngine::iqBalanceSettleSeconds(59.0) < 0.0, "beyond the two-minute figure: no settling time");
+        check(AudioEngine::iqBalanceSettleSeconds(55.2) > 0.0 && AudioEngine::iqBalanceSettleSeconds(55.3) < 0.0 &&
+                  AudioEngine::iqBalanceSettleSeconds(59.0) < 0.0,
+              "beyond starts above 55.2 dB, the highest figure measured: no settling time");
         double prev = 0.0;
         bool rising = true;
-        for (double db = 39.0; db <= 58.5; db += 0.5) {
+        for (double db = 39.0; db <= 55.2 + 1e-9; db += 0.5) {
             const double t = AudioEngine::iqBalanceSettleSeconds(db);
-            rising = rising && t >= prev && std::fabs(AudioEngine::iqBalanceReachedDb(t) - db) < 0.05;
+            rising = rising && t >= prev && AudioEngine::iqBalanceReachedDb(t) >= db;
             prev = t;
         }
-        check(rising, "the settling time rises with the requirement and inverts the reached figure");
+        check(rising, "the settling time rises with the requirement and the figure reached at it is at least the requirement");
+        check(AudioEngine::iqBalanceReachedDb(AudioEngine::iqBalanceSettleSeconds(55.2)) >= 55.2 &&
+                  AudioEngine::iqBalanceSettleSeconds(55.2) == gw::iqBalanceSettleSeconds(55.2),
+              "the engine's balance figures are the planner's");
         const int hi = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
         const int lo = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
         const auto planOf = [&](double a, double b, int mode, bool adaptive) {
@@ -6242,19 +6326,27 @@ void testImageDcAndKeepOutLevels(QCoreApplication& app) {
         check(n_ad[0].empty(), "an adaptive carrier needs none");
     }
 
-    // ---- the same two channels in the other order are a pair of their own, as the router groups them ----
+    // ---- the same two channels in the opposite order are refused by the routing rule, whatever the bands ----
     {
+        const char* kSwapped = "Carriers 1 and 2 share channel 0 but not the same I/Q pair.";
         AppState st;
         iqPairStatedSetup(st, iqBandStated(-8000, -2000, 40.0), iqBandStated(2000, 8000, 40.0), Modulation::QAM1024,
                           FECRate::Rate_8_9, true);
         st.carrier2.rx_route = iqRoute(1, 0);
         st.carrier2.tx_route = iqRoute(2, 3);
         const std::string swapped = carriersProblem(st);
-        st.carrier2.rx_route = iqRoute(0, 1);
-        const std::string same = carriersProblem(st);
-        std::printf("  swapped: '%s'\n  same order: '%s'\n", swapped.c_str(), same.c_str());
-        check(swapped.empty() && !same.empty(),
-              "the same two channels swapped are a pair of their own (no mirror between the carriers); in the same order they are one pair");
+        std::printf("  swapped, overlapping bands: '%s'\n", swapped.c_str());
+        check(swapped == kSwapped, "the same two channels swapped are refused with the router's sentence (bands overlapping)");
+        AppState st2;
+        iqPairStatedSetup(st2, iqBandStated(-8000, -2000, 40.0), iqBandStated(12000, 18000, 40.0), Modulation::QAM1024,
+                          FECRate::Rate_8_9, true);
+        st2.carrier2.rx_route = iqRoute(1, 0);
+        st2.carrier2.tx_route = iqRoute(2, 3);
+        const std::string far = carriersProblem(st2);
+        std::printf("  swapped, bands far apart: '%s'\n", far.c_str());
+        check(far == kSwapped, "swapped, with the bands far apart: refused the same way");
+        st2.carrier2.rx_route = iqRoute(0, 1);
+        check(carriersProblem(st2) != kSwapped, "the same two channels in the same order are not refused for their order");
     }
 
     // ---- an adaptive mirrored pair is capped, with the same notice in the check and the engine ----
@@ -6394,6 +6486,71 @@ void testImageDcAndKeepOutLevels(QCoreApplication& app) {
     }
 }
 
+// 17i. The same two channels read in the opposite order are refused by the routing rule (two I/Q
+// carriers share a pair or use disjoint pairs), and a transmit filter length set by hand reaches the
+// plan. Carrier 1 on (0,1) at -8 to -2 kHz, carrier 2 receiving on (1,0) at 12 to 18 kHz: the
+// configuration check refuses the pair with the router's sentence, and the engine, started on it,
+// says the same once and transmits nothing.
+void testMirroredPairAndForcedTaps(QCoreApplication& app) {
+    std::printf("\n=== 17i. Mirrored pair, and a transmit filter length set by hand ===\n");
+    {
+        const auto setup = [](AppState& st, AudioEngineConfig& ec) {
+            iqPairStatedSetup(st, iqBandStated(-8000, -2000), iqBandStated(12000, 18000), Modulation::QPSK,
+                              FECRate::Rate_1_2, true);
+            st.carrier2.rx_route = iqRoute(1, 0);
+            ec.loopback_channel.snr_db = 40.0;
+        };
+        AppState st;
+        AudioEngineConfig ec0;
+        setup(st, ec0);
+        check(carriersProblem(st) == "Carriers 1 and 2 share channel 0 but not the same I/Q pair.",
+              "the configuration check refuses the swapped pair: " + carriersProblem(st));
+        const Run r = runEngine(app, setup, 3.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(countNotices(r, "share channel 0 but not the same I/Q pair") == 1 && r.end.stats.frames_tx == 0,
+              "the engine refuses the swapped pair at start, once, and nothing is transmitted (" +
+                  counts(r.end.stats) + ")");
+    }
+    // ---- a transmit filter length set by hand: carrier 1 (QPSK) beside a 1024-QAM 8/9 carrier 2 ----
+    {
+        const int hi = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+        const int lo = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+        int gap = -1;
+        for (int g = 0; g <= 160 && gap < 0; ++g) {
+            const double lo_b = 9600.0 + g * 93.75;
+            std::vector<CarrierPlan> plans = {withReceiverPullIn(derivePlan(48000, mixedSpec(2400.0, 9600.0, lo))),
+                                              withReceiverPullIn(derivePlan(48000, mixedSpec(lo_b, lo_b + 7000.0, hi)))};
+            if (plans[0].ok && plans[1].ok && validateCarriersCapped(plans, {}, {}).empty()) gap = g;
+        }
+        check(gap >= 0, "the planner accepts QPSK 1/2 beside 1024-QAM 8/9 at some gap");
+        if (gap < 0) return;
+        const double lo_b = 9600.0 + gap * 93.75;
+        const auto setupTaps = [&](size_t taps) {
+            return [=](AppState& st, AudioEngineConfig& ec) {
+                plannedPairSetup(st, mixedSpec(2400.0, 9600.0, lo), mixedSpec(lo_b, lo_b + 7000.0, hi));
+                setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+                st.carrier2.ofdm.modulation = Modulation::QAM1024;
+                st.carrier2.frame.fec_rate = FECRate::Rate_8_9;
+                st.modem.tx_lpf_taps = taps;
+                ec.loopback_channel.snr_db = 55.0;
+            };
+        };
+        AppState st0, st9;
+        AudioEngineConfig ec;
+        setupTaps(0)(st0, ec);
+        setupTaps(9)(st9, ec);
+        const std::string auto_says = carriersProblem(st0), hand_says = carriersProblem(st9);
+        std::printf("  automatic: '%s'\n  9 taps by hand: '%s'\n", auto_says.c_str(), hand_says.c_str());
+        check(auto_says.empty(), "at the smallest gap the automatic filter is accepted");
+        check(hand_says.find("set by hand to 9 taps") != std::string::npos,
+              "the same pair with carrier 1's transmit filter set to 9 taps is refused at load, naming the length");
+        const Run refused = runEngine(app, setupTaps(9), 3.0, {});
+        for (const auto& n : refused.notices) std::printf("    notice: %s\n", n.c_str());
+        check(countNotices(refused, "set by hand to 9 taps") >= 1 && refused.end.stats.frames_tx == 0,
+              "and at start, with the same sentence, and nothing is transmitted (" + counts(refused.end.stats) + ")");
+    }
+}
+
 void testPlannerInputs(QCoreApplication& app) {
     testPreambleFloorMode(app);
     testFrameProfileFromPlan(app);
@@ -6402,6 +6559,7 @@ void testPlannerInputs(QCoreApplication& app) {
     testMixedModePair(app);
     testUnequalLevels(app);
     testImageDcAndKeepOutLevels(app);
+    testMirroredPairAndForcedTaps(app);
 }
 
 void testFixB2(QCoreApplication& app) {
@@ -6438,6 +6596,108 @@ void testRouting(QCoreApplication& app) {
     testPassThroughWithCarrier(app);
 }
 
+
+// 12h. linkConfigSnapshot and filterRequestSnapshot in every state of the engine:
+// not started, starting (no wait for engineStarted), running, called from the engine
+// thread itself, and while a shutdown is under way and after it.
+void testSnapshotStates(QCoreApplication& app) {
+    std::printf("\n=== 12h. The snapshots in every state of the engine ===\n");
+    AppState st;
+    for (auto& sc : st.stream_configs) sc.tone_amplitude = 0.f;
+    AudioEngineConfig ec;
+    ec.tone_amplitude = 0.f;
+    ec.loopback_channel.snr_db = 30.0;
+    DataBridge bridge(st);
+    AudioEngine eng(st, bridge);
+    eng.setEngineConfig(ec);
+    (void)app;
+    // An index past the carriers gives the default request (a request is not zero by default, so it
+    // is compared field by field); an unbuilt or torn-down carrier gives the request its configuration
+    // implies, with no neighbor.
+    const ChannelFilterRequest dflt;
+    const auto sameRequest = [](const ChannelFilterRequest& a, const ChannelFilterRequest& b) {
+        return a.device_rate_hz == b.device_rate_hz && a.ofdm_rate_hz == b.ofdm_rate_hz &&
+               a.subcarrier_spacing_hz == b.subcarrier_spacing_hz && a.center_hz == b.center_hz &&
+               a.pass_edge_hz == b.pass_edge_hz && a.complex_input == b.complex_input &&
+               a.acquisition_range_hz == b.acquisition_range_hz &&
+               a.forced_rx_taps == b.forced_rx_taps && a.forced_tx_taps == b.forced_tx_taps;
+    };
+    const auto isDefault = [&](const ChannelFilterRequest& f) { return sameRequest(f, dflt); };
+    const auto impliedByConfig = [&](const ChannelFilterRequest& f) {
+        return f.ofdm_rate_hz == st.ofdm.sample_rate && st.ofdm.fft_size > 0 &&
+               f.subcarrier_spacing_hz == static_cast<double>(st.ofdm.sample_rate) /
+                                              static_cast<double>(st.ofdm.fft_size) &&
+               !isDefault(f);
+    };
+
+    // Not started: no carrier is built, so the answer is the default.
+    {
+        const CarrierLinkConfig c = eng.linkConfigSnapshot(0);
+        const ChannelFilterRequest f = eng.filterRequestSnapshot(0);
+        check(c.frame.symbols_per_frame == 0 && impliedByConfig(f),
+              "12h: before startup the link snapshot is the default and the filter request is the configuration's (" +
+                  std::to_string(f.subcarrier_spacing_hz) + " Hz spacing)");
+    }
+    // Starting: asked at once after startup(), with no wait for engineStarted. The call is
+    // queued behind the first build, so it sees the built carrier, not a half-built one.
+    eng.enableSimulatedTicks();
+    eng.startup();
+    const CarrierLinkConfig early = eng.linkConfigSnapshot(0);
+    const ChannelFilterRequest early_f = eng.filterRequestSnapshot(0);
+    check(early.frame.symbols_per_frame > 0 && early_f.subcarrier_spacing_hz > 0.0 && !isDefault(early_f),
+          "12h: asked right after startup() the snapshots wait for the first build (" +
+              std::to_string(early.frame.symbols_per_frame) + " symbols per frame)");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!eng.isRunning() && std::chrono::steady_clock::now() < deadline) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    check(eng.isRunning(), "12h: the engine thread started");
+    // Running.
+    const CarrierLinkConfig run = eng.linkConfigSnapshot(0);
+    check(run.frame.symbols_per_frame == early.frame.symbols_per_frame &&
+              linkPlanCheck(run.frame) == linkPlanCheck(early.frame) &&
+              eng.filterRequestSnapshot(0).subcarrier_spacing_hz == early_f.subcarrier_spacing_hz,
+          "12h: running, the same carrier as the early read");
+    check(isDefault(eng.filterRequestSnapshot(7)), "12h: running, an index past the carriers gives the default request");
+    // From the engine thread itself: no deadlock, the same answer.
+    {
+        CarrierLinkConfig on_thread;
+        QMetaObject::invokeMethod(&eng, [&]() { on_thread = eng.linkConfigSnapshot(0); },
+                                  Qt::BlockingQueuedConnection);
+        check(on_thread.frame.symbols_per_frame == run.frame.symbols_per_frame,
+              "12h: called on the engine thread it reads directly and returns the carrier");
+    }
+    // A shutdown under way: a reader on another thread runs through it and every answer is
+    // either the built carrier or the default, never a crash or a hang.
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<int> built{0}, empty{0}, odd{0};
+        std::thread reader([&]() {
+            while (!stop.load()) {
+                const CarrierLinkConfig c = eng.linkConfigSnapshot(0);
+                if (c.frame.symbols_per_frame == run.frame.symbols_per_frame) ++built;
+                else if (c.frame.symbols_per_frame == 0) ++empty;
+                else ++odd;
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        eng.shutdown();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        stop.store(true);
+        reader.join();
+        check(odd.load() == 0 && built.load() > 0,
+              "12h: a reader running through shutdown sees the carrier or the default only (" +
+                  std::to_string(built.load()) + " built, " + std::to_string(empty.load()) +
+                  " default, " + std::to_string(odd.load()) + " other)");
+    }
+    // Stopped: the carriers are torn down, a default answer.
+    {
+        const CarrierLinkConfig c = eng.linkConfigSnapshot(0);
+        check(c.frame.symbols_per_frame == 0 && impliedByConfig(eng.filterRequestSnapshot(0)),
+              "12h: after shutdown the link snapshot is the default and the filter request is again the configuration's (the carrier is torn down, not gone)");
+    }
+}
 
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
@@ -6526,6 +6786,7 @@ int main(int argc, char** argv) {
         testAutomaticRate(app);
         testAutomaticRateExclusive(app);
         testOpenFailures(app);
+        testSnapshotStates(app);
         testHighDeviceRate(app);
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
@@ -6612,6 +6873,7 @@ int main(int argc, char** argv) {
     testAutomaticRate(app);
     testAutomaticRateExclusive(app);
     testOpenFailures(app);
+    testSnapshotStates(app);
     testHighDeviceRate(app);
     testRouting(app);
     testCalibration(app);

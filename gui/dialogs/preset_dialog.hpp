@@ -6,7 +6,9 @@
 #include "../style.hpp"
 #include <QDialog>
 #include <QTableWidget>
+#include <QLabel>
 #include <QLineEdit>
+#include <string>
 #include <QSpinBox>
 
 namespace gw {
@@ -29,12 +31,14 @@ private slots:
 private:
     void buildUi();
     void refreshTable();
+    bool showRefusal(int row, const std::string& why);
     QString describePreset(const PresetConfig& p) const;
 
     AppState&     state_;
     QTableWidget* table_;
     QSpinBox*     slot_spin_;
     QLineEdit*    name_edit_;
+    QLabel*       note_ = nullptr;
 };
 
 } // namespace gw

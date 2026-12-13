@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -42,14 +43,44 @@ namespace {
 /// (S = carrierPreambleCheckSearch) it searches.
 constexpr double kCheckPfa   = 1e-4;
 
-/// Far-end body count (diagnoseFarBodies): a body of the run must reach the
-/// single-body statistic ln(4 K / kFarBodyPfa). A body of noise or payload
-/// reads an exponential of mean about 1 (a payload's constant pilots, a few),
-/// so 1e-4 over the 4 K phase cells the joint search sums keeps the count
-/// from growing on anything but bodies. A run longer than kFarMaxBodies is not
-/// a preamble (the largest K a plan can have is 16) and is not reported.
+/// Far-end body count (diagnoseFarBodies): the hit must hold a body that
+/// reaches the single-body statistic ln(4 K / kFarBodyPfa) (a body of noise or
+/// payload reads an exponential of mean about 1, a payload's constant pilots a
+/// few), then the run is counted jointly (kFarMarginLlr). A run longer than
+/// kFarMaxBodies is not a preamble (the largest K a plan can have is 16) and is
+/// not reported.
 constexpr double kFarBodyPfa   = 1e-4;
 constexpr long   kFarMaxBodies = 32;
+
+/// Log-likelihood ratio of one body statistic: a body of the run (a noncentral
+/// chi-square on 2 degrees of freedom, excess level lam over the noise mean of
+/// 1) against a body of noise or payload (exponential, mean 1).
+inline double farBodyLlr(double s, double lam) {
+    const double x = 2.0 * std::sqrt(lam * s);
+    double lni0;
+    if (x < 20.0) {
+        double t = 1.0, sum = 1.0;
+        for (int k = 1; t > 1e-17 * sum; ++k) { t *= 0.25 * x * x / (static_cast<double>(k) * k); sum += t; }
+        lni0 = std::log(sum);
+    } else {
+        lni0 = x - 0.5 * std::log(2.0 * 3.14159265358979323846 * x) + std::log(1.0 + 1.0 / (8.0 * x) + 9.0 / (128.0 * x * x));
+    }
+    return lni0 - lam;
+}
+
+/// A run of bodies other than the K the search found is counted when its
+/// summed log-likelihood ratio beats the K-body run's by kFarMarginLlr. At the
+/// design floor (-4.37 dB) a real body on FFT 64 reads 12.8 on average (spread
+/// 3.0, lowest 3.2 in 600) and a body of noise, PLS, or payload about 1 (highest
+/// 7), so no single-body threshold separates them but the sum over the run
+/// does: a matching far end was reported in 0 of 1800 bursts (3 plans, 3 levels,
+/// 200 each), and a K mismatch at the floor in 178 to 200 of 200 on FFT 64 and
+/// 198 to 200 on the other plans. A side is scanned outward until the running
+/// sum falls kFarStopLlr under its best (one body that reads like noise at the
+/// level of the run: about -6 at the floor), so the scan needs no more samples
+/// past the run than the first body after it.
+constexpr double kFarMarginLlr = 6.0;
+constexpr double kFarStopLlr   = 5.0;
 
 /// PLS cells to LLRs, as linkPlsDecode forms them (same scale and clamp).
 constexpr float kPlsNoiseVarMin = 1e-6f;
@@ -82,18 +113,19 @@ constexpr size_t kSfoBlock = 256;
 
 constexpr double kPi = 3.14159265358979323846;
 
-/// Carrier-offset check at a lock (bodyResidualSc). The search's offset comes
-/// from a Moose estimate over every sample of the bodies and a fit on the
-/// active bins; on a narrow plan the first stage has a long tail (SSB plan, 77
-/// of 256 bins, -4.37 dB: 7 of 4000 locks 0.07 to 0.27 subcarrier off, against
-/// a spread of 0.02 typically), and the fit cannot repair a residual of more
-/// than about half a radian a body. The check scans the residual on the active
-/// bins in steps of kResidualStepSc and moves the lock's offset to the peak
-/// when the coherent metric there is at least kResidualGainMin times the
-/// metric at the offset the search gave. Where the search was right that ratio
-/// is 1.00 in most locks and 1.08 or less in 99 % of them (4000 locks, SSB
-/// plan, mode 48's 1 % point); the 7 locks that were 0.07 subcarrier or more
-/// off read 1.21 to 2.02.
+/// Carrier-offset check at a lock (bodyResidualSc). The search's offset is the
+/// peak of its scan of the coherent metric on the active bins, and the check
+/// scans the same bins in steps of kResidualStepSc on the samples as the lock
+/// turned them back: it moves the lock's offset to the peak when the coherent
+/// metric there is at least kResidualGainMin times the metric at the offset the
+/// search gave. Measured against the search as it is (4000 locks a plan at mode
+/// 48's loss point, -4.37 dB, true offset 0): the largest ratio on a lock the
+/// search got right is 1.007 on the SSB plan and 1.014 on FFT 64, and none of
+/// the 8001 locks was wrong. The earlier search, whose first stage was a
+/// full-band estimate, put 7 of 4000 SSB locks 0.07 subcarrier or more off,
+/// at ratios 1.21 to 2.02; 1.1 lies between the two, a factor 1.08 over the
+/// largest right lock and 1.1 under the smallest wrong one that was seen. A
+/// corrected offset outside the accept range refuses the lock.
 constexpr double kResidualStepSc  = 0.02;
 constexpr double kResidualGainMin = 1.1;
 
@@ -730,16 +762,18 @@ struct CarrierRx::Impl {
     }
 
     /// Far-end diagnosis, bodies. The preamble the search found carries K
-    /// bodies by this end's plan; another end may send more or fewer. From the
-    /// strongest of the K bodies at h.body_start the run of bodies is
-    /// extended both ways, one symbol length at a time, while the single-body
-    /// statistic (at the hit's offset) reaches ln(4 K / kFarBodyPfa). A run of
-    /// 2 or more that ends on a position that is wholly inside the buffer and
-    /// fails, on both sides, is counted: far_long_syms is its length when that
-    /// differs from K, 0 when it equals K. A run that reaches the start of the
-    /// window is not counted (the samples before it are gone); one that
-    /// reaches the end of the buffered samples returns true, with acq_hold
-    /// set to the samples that settle it, and acquire() waits for them.
+    /// bodies by this end's plan; another end may send more or fewer. The
+    /// single-body statistic (at the hit's offset) is read for the K bodies and
+    /// outward on both sides, and the best run of 2 or more bodies is chosen by
+    /// its summed log-likelihood ratio (farBodyLlr) at the level its own bodies
+    /// show. A run whose length is not K is taken only when it beats the K
+    /// bodies by kFarMarginLlr, and is reported when the next look finds the same
+    /// length: far_long_syms is the length, far_long_events counts the reports,
+    /// and a look that finds K clears the pending length and far_long_syms. A
+    /// side that reaches the start of the window is not counted (the samples
+    /// before it are gone); one that reaches the end of the buffered samples
+    /// returns true, with acq_hold set to the samples that settle it, and
+    /// acquire() waits for them.
     bool diagnoseFarBodies(const PreambleHit& h) {
         const ComplexSample* x = buf.data() + rd;
         const size_t n = avail();
@@ -747,43 +781,85 @@ struct CarrierRx::Impl {
         const long d = h.body_start;
         const double m = h.offset_sc;
         const double thr = std::log(4.0 * static_cast<double>(K) / kFarBodyPfa);
-        long kb = -1;
+        // Body statistics from before the first body to past the last, as far
+        // as they read like bodies: each side is scanned outward until the
+        // running log-likelihood ratio falls kFarStopLlr under its best.
+        std::vector<double> sv;
+        long first = 0;                        // position of sv[0], in bodies from body_start
         double sb = 0.0;
         for (size_t k = 0; k < K; ++k) {
-            const double s = psearch->bodyStat(x, n, d + static_cast<long>(k) * L, m);
-            if (s > sb) { sb = s; kb = static_cast<long>(k); }
+            sv.push_back(psearch->bodyStat(x, n, d + static_cast<long>(k) * L, m));
+            sb = std::max(sb, sv.back());
         }
-        if (kb < 0 || sb < thr) return false;
-        long lo = kb, hi = kb;
-        for (;;) {
-            const long pos = d + (lo - 1) * L;
-            if (pos < 0) return false;
-            if (psearch->bodyStat(x, n, pos, m) < thr) break;
-            --lo;
-            if (hi - lo + 1 > kFarMaxBodies) return false;
-        }
-        for (;;) {
-            const long pos = d + (hi + 1) * L;
-            if (static_cast<size_t>(pos) + N > n) {
-                const size_t need = static_cast<size_t>(pos) + N;
-                if (need > cap / 2) return false;
-                acq_hold = need;
-                return true;
+        if (sb < thr) return false;
+        const long Kl = static_cast<long>(K);
+        const double lam0 = std::max(std::accumulate(sv.begin(), sv.end(), 0.0) / static_cast<double>(K) - 1.0, 1.0);
+        {
+            double cum = 0.0, best = 0.0;
+            for (long j = -1;; --j) {
+                const long pos = d + j * L;
+                if (pos < 0 || -j > kFarMaxBodies) return false;
+                const double s = psearch->bodyStat(x, n, pos, m);
+                sv.insert(sv.begin(), s);
+                first = j;
+                cum += farBodyLlr(s, lam0);
+                best = std::max(best, cum);
+                if (cum < best - kFarStopLlr) break;
             }
-            if (psearch->bodyStat(x, n, pos, m) < thr) break;
-            ++hi;
-            if (hi - lo + 1 > kFarMaxBodies) return false;
+            cum = 0.0; best = 0.0;
+            for (long j = Kl;; ++j) {
+                const long pos = d + j * L;
+                if (static_cast<size_t>(pos) + N > n) {
+                    const size_t need = static_cast<size_t>(pos) + N;
+                    if (need > cap / 2) return false;
+                    acq_hold = need;
+                    return true;
+                }
+                if (j - Kl > kFarMaxBodies) return false;
+                const double s = psearch->bodyStat(x, n, pos, m);
+                sv.push_back(s);
+                cum += farBodyLlr(s, lam0);
+                best = std::max(best, cum);
+                if (cum < best - kFarStopLlr) break;
+            }
         }
-        const long cnt = hi - lo + 1;
-        if (cnt < 2) return false;
-        if (cnt != static_cast<long>(K)) {
+        // The best run of two or more bodies at the level its own bodies show
+        // (the level is read once from the first choice), against the run the
+        // search found: the count differs only when the likelihood gains kFarMarginLlr.
+        const long nb = static_cast<long>(sv.size());
+        auto bestRun = [&](double lam, long& blo, long& bhi) {
+            double bsum = -1e300;
+            for (long lo = 0; lo + 1 < nb; ++lo) {
+                double t = farBodyLlr(sv[static_cast<size_t>(lo)], lam);
+                for (long hi = lo + 1; hi < nb; ++hi) {
+                    t += farBodyLlr(sv[static_cast<size_t>(hi)], lam);
+                    if (t > bsum) { bsum = t; blo = lo; bhi = hi; }
+                }
+            }
+            return bsum;
+        };
+        long blo = 0, bhi = 0;
+        bestRun(lam0, blo, bhi);
+        double msum = 0.0;
+        for (long i = blo; i <= bhi; ++i) msum += sv[static_cast<size_t>(i)];
+        const double lam = std::max(msum / static_cast<double>(bhi - blo + 1) - 1.0, 1.0);
+        const double best = bestRun(lam, blo, bhi);
+        double core = 0.0;
+        for (long i = -first; i < -first + Kl; ++i) core += farBodyLlr(sv[static_cast<size_t>(i)], lam);
+        long cnt = bhi - blo + 1;
+        if (best - core < kFarMarginLlr) cnt = Kl;
+        if (cnt == Kl) {
+            far_len_seen = 0;
+            st.far_long_syms = 0;
+        } else if (cnt == far_len_seen) {
             st.far_long_syms = static_cast<int>(cnt);
             ++st.far_long_events;
         } else {
-            st.far_long_syms = 0;
+            far_len_seen = cnt;
         }
         return false;
     }
+    long far_len_seen = 0;         ///< run length the last look found when it was not K (0 none): reported when the next look finds the same
 
     /// Far-end diagnosis, plan. A frame whose PLS did not decode (CRC or mode)
     /// or decoded with another plan check: read the first cells again with
@@ -971,7 +1047,16 @@ struct CarrierRx::Impl {
             double gain = 1.0;
             const double f_res = bodyResidualSc((offset_hz != 0.0) ? wk : win, static_cast<size_t>(long_start), gain);
             const double fixed_hz = offset_hz + f_res * sampleRate() / static_cast<double>(N);
-            if (gain >= kResidualGainMin && std::fabs(fixed_hz) <= accept_sc * sampleRate() / static_cast<double>(N)) {
+            if (gain >= kResidualGainMin) {
+                if (std::fabs(fixed_hz) > accept_sc * sampleRate() / static_cast<double>(N)) {
+                    // The true offset is outside what the plan accepts: refused
+                    // like a search offset past the range, not locked on at the
+                    // offset the check has just shown to be wrong.
+                    ++st.offset_refused;
+                    st.refused_hz_last = fixed_hz;
+                    consume(std::min(W, static_cast<size_t>(long_start) + K * sym));
+                    return true;
+                }
                 offset_hz = fixed_hz;
                 wk = win;
                 rotateBlock(wk.data(), wk.size(), 0.0, 2.0 * kPi * offset_hz / sampleRate());
@@ -980,7 +1065,7 @@ struct CarrierRx::Impl {
         const ComplexBuf& w = (offset_hz != 0.0) ? wk : win;
         ComplexBuf long_syms(w.begin() + long_start,
                              w.begin() + long_start + static_cast<ptrdiff_t>(K * sym));
-        const bool ok = demod->processPreamble(long_syms, PreambleUse::Acquire, K);
+        const bool ok = demod->processPreamble(long_syms, PreambleUse::Acquire, K, true);
         // Consume everything up to AND including the preamble, so the payload
         // that follows is front-aligned for the frame loop.
         const size_t used = static_cast<size_t>(long_start) + K * sym;
@@ -1142,7 +1227,8 @@ struct CarrierRx::Impl {
             const double last_b = psearch->bodyStat(ps, pn, static_cast<long>(d + (K - 1) * sym));
             const double after  = psearch->bodyStat(ps, pn, static_cast<long>(d + K * sym));
             const double first_b = psearch->bodyStat(ps, pn, static_cast<long>(d));
-            ep.present = ep.metric >= pcheck_thr && !(before > last_b) && !(after > first_b);
+            ep.present = ep.metric >= pcheck_thr && !(before > last_b + kPreambleEdgeMargin) &&
+                         !(after > first_b + kPreambleEdgeMargin);
         }
         ep.silent = !ep.present && ref_power > 0.f &&
                     e < static_cast<double>(ref_power) * std::pow(10.0, SIGNAL_GONE_DB / 10.0);
@@ -1211,6 +1297,7 @@ struct CarrierRx::Impl {
             return true;
         }
         retuneFrom(rd, step);
+        demod->notifyRetune(step);   // the pilots' steady rotation changed by the step
         ++st.drift_retunes;   // cannot be refused: a step composes with the pieces after rd
         updateDriftRate(r, sigma, step, cap);
         return false;

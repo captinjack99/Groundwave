@@ -219,13 +219,13 @@ ComplexBuf noiseWindow(size_t W, uint32_t seed) {
     return x;
 }
 
-/** Random symbols on the data and pilot carriers with their prefixes, 30 dB
- *  above a noise floor. With `signed_pilots` false every symbol carries the
+/** `nsym` payload symbols with their prefixes, no noise: random symbols on the
+ *  data and pilot carriers. With `signed_pilots` false every symbol carries the
  *  same pilot comb, as a transmitter without the pilot signs would send it:
  *  the harder case for the search, because the comb adds up coherently over
  *  the bodies. With it true each symbol's pilots carry pilotPolarities(), as
  *  the transmitter sends them. */
-ComplexBuf payloadWindow(const OFDMParams& p, size_t W, uint32_t seed, bool signed_pilots) {
+ComplexBuf payloadSymbols(const OFDMParams& p, size_t nsym, uint32_t seed, bool signed_pilots) {
     const size_t N = p.fft_size, cp = p.cpLength();
     const SubcarrierAllocation a = computeAllocation(p);
     FFTEngine fft(N);
@@ -233,7 +233,7 @@ ComplexBuf payloadWindow(const OFDMParams& p, size_t W, uint32_t seed, bool sign
     ComplexBuf x;
     std::vector<float> sgn;
     uint32_t sym = 0;
-    while (x.size() < W) {
+    while (x.size() < nsym * (N + cp)) {
         ComplexBuf X(N, ComplexSample(0.f, 0.f)), t;
         for (size_t b : a.data_indices)
             X[b] = ComplexSample((rng() & 1u) ? 0.7071f : -0.7071f, (rng() & 1u) ? 0.7071f : -0.7071f);
@@ -244,6 +244,12 @@ ComplexBuf payloadWindow(const OFDMParams& p, size_t W, uint32_t seed, bool sign
         for (size_t i = 0; i < cp; ++i) x.push_back(t[N - cp + i]);
         for (size_t i = 0; i < N; ++i) x.push_back(t[i]);
     }
+    return x;
+}
+
+/** `W` samples of payload (payloadSymbols), 30 dB above a noise floor. */
+ComplexBuf payloadWindow(const OFDMParams& p, size_t W, uint32_t seed, bool signed_pilots) {
+    ComplexBuf x = payloadSymbols(p, W / (p.fft_size + p.cpLength()) + 1, seed, signed_pilots);
     x.resize(W);
     addNoise(x, meanPower(x, 0, x.size()) * 1e-3, seed + 1);
     return x;
@@ -282,8 +288,12 @@ void runPlan(const Plan& pl) {
 
     // Preambles: not clipped by the stream start, clipped by it, near the edge
     // of the search range.
-    struct PCase { size_t lead; double off; double snr; };
-    const PCase pcases[] = { {3 * T + 7, 0.3, 10.0}, {T / 2 + 1, -9.5, 0.0}, {3 * T + 1, 15.5, 10.0}, {2 * T + 3, 0.0, 10.0} };
+    // tol: the largest offset error accepted, subcarriers. It was 0.1 in every
+    // case, five to ten times the error the scan on the active bins reaches. Worst
+    // error measured over the four plans below: 0.0068 at 10 dB (the 15.5
+    // subcarrier case), 0.0111 at 0 dB; the limits are about three times those.
+    struct PCase { size_t lead; double off; double snr; double tol; };
+    const PCase pcases[] = { {3 * T + 7, 0.3, 10.0, 0.02}, {T / 2 + 1, -9.5, 0.0, 0.035}, {3 * T + 1, 15.5, 10.0, 0.02}, {2 * T + 3, 0.0, 10.0, 0.02} };
     for (const PCase& c : pcases) {
         const ComplexBuf x = preambleWindow(p, K, c.lead, W, c.off, c.snr, 0x51u + static_cast<uint32_t>(c.lead));
         const long d_true = static_cast<long>(c.lead + short_total + cp);
@@ -294,7 +304,7 @@ void runPlan(const Plan& pl) {
         expect(sameHit(h, h2), tag + "a second call on the same window gives the same hit");
         expect(h.found && h.confirmed && !h.side_lobe, tag + "found, confirmed, no side lobe");
         expect(h.body_start == d_true, tag + "body start " + std::to_string(h.body_start) + " is " + std::to_string(d_true));
-        expect(std::fabs(h.offset_sc - c.off) < 0.1, tag + fmt("offset %.3f is %.3f", h.offset_sc, c.off));
+        expect(std::fabs(h.offset_sc - c.off) < c.tol, tag + fmt("offset %.4f is %.4f", h.offset_sc, c.off));
         // The search's statistic against the reference around the true start and offset.
         double rmax = 0.0;
         for (long dd = d_true - 2; dd <= d_true + 2; ++dd)
@@ -350,10 +360,11 @@ void runPlan(const Plan& pl) {
     }
 }
 
-/** The search's first-stage fine estimate, from its definition: the full-band
- *  Moose over the K bodies from `d` (all N samples of each body), with the
- *  offset `m` removed. The result does not depend on `m` while the residual
- *  stays inside half a subcarrier. */
+/** A reference estimator the search does not use: the full-band Moose estimate
+ *  over the K bodies from `d` (all N samples of each body, noise bins included),
+ *  with the offset `m` removed. testOffsetRefinement compares the search's
+ *  offset, from the scan on the active bins, against it. The result does not
+ *  depend on `m` while the residual stays inside half a subcarrier. */
 double fullBandOffset(const ComplexBuf& x, long d, double m, size_t N, size_t L, size_t K) {
     cplx P(0.0, 0.0);
     for (size_t k = 0; k + 1 < K; ++k) {
@@ -370,8 +381,9 @@ double fullBandOffset(const ComplexBuf& x, long d, double m, size_t N, size_t L,
 /** One cell of the offset-error table: `windows` preambles at `off_sc`
  *  subcarriers and an Es/N0 of `esn0_db` per cell of the preamble's active
  *  band (the preamble's mean power spread over the active bins), the search's
- *  fine offset against the truth, and the first-stage estimate alone against
- *  it. Only windows the search finds at the true start count. */
+ *  fine offset against the truth, and the full-band reference estimate
+ *  (fullBandOffset) against it. Only windows the search finds at the true start
+ *  count. */
 struct OffsetCell { size_t used = 0, tail = 0; double rms_before = 0.0, rms_after = 0.0; };
 
 /** A found hit whose offset error is above this many subcarriers is in the
@@ -414,13 +426,13 @@ OffsetCell offsetCell(const OFDMParams& p, size_t K, const PreambleSearch& searc
     return c;
 }
 
-/** The fine offset on the active bins against the full-band estimate, on four
+/** The fine offset on the active bins against the full-band reference, on four
  *  plans, at -4.37, 10, and 30 dB and offsets of 0, 0.45, and 5 subcarriers. */
 constexpr size_t kTailWindows = 4000;
 constexpr size_t kTailMax = 2;
 
 void testOffsetRefinement() {
-    std::printf("fine offset error (rms, subcarriers), search against its first stage, 400 windows a cell\n");
+    std::printf("fine offset error (rms, subcarriers), search against the full-band reference, 400 windows a cell\n");
     std::printf("  %-26s %7s %6s %6s %9s %9s\n", "plan", "Es/N0", "offset", "used", "before", "after");
     // gain: the largest after / before ratio allowed at -4.37 dB. Measured over the
     // three offsets: FFT 64 0.33 to 0.40, FFT 128 0.66 to 0.70, SSB 0.29 to 0.34,
@@ -521,6 +533,9 @@ void testNarrowReach() {
            "a plan that fills its FFT keeps the plain range: " + std::to_string(wide.hypotheses()) + " hypotheses");
     expect(narrow.hypotheses() > preambleSearchHypotheses(range),
            "the SSB plan searches past the plain range: " + std::to_string(narrow.hypotheses()) + " hypotheses");
+    expect(narrow.hypotheses() == preambleSearchHypothesesFor(ssb, range) &&
+               wide.hypotheses() == preambleSearchHypothesesFor(makeParams({"", 256, 48000, 32, 2, false}), range),
+           "preambleSearchHypothesesFor counts the grid each search tests");
     for (double off : {24.0, 28.0, 34.0}) {
         size_t right = 0, alias_in = 0;
         const OFDMParams& p = ssb;
@@ -541,6 +556,113 @@ void testNarrowReach() {
     }
 }
 
+/** What the block that follows a found preamble does to it. continues() refuses
+ *  a block whose following symbols keep correlating with the long body at the
+ *  block's offset: a payload that carries the same pilot comb in every symbol
+ *  can add up coherently as a long block. It is reached only for a hit whose
+ *  short block is present, so each window here has one. Three cases on each plan
+ *  and level:
+ *   - a real preamble followed by signed-pilot payload: never refused;
+ *   - the same preamble followed by more copies of its long symbol (at half
+ *     amplitude, so the first K bodies stay the best start): refused;
+ *   - a real preamble followed by payload that carries the same pilot comb in
+ *     every symbol (a transmitter without the pilot signs): not refused, since
+ *     the comb sits on the pilot bins, which the reference leaves out, so its
+ *     bodies add as noise;
+ *   - a short block followed at once by that payload, with no long symbols: the
+ *     comb alone is found at a wrong start and offset, and the short-block
+ *     confirmation rejects it before continues() is asked (the statistic reads
+ *     1 to 4 against a threshold of 13.7 on FFT 64), so nothing is confirmed
+ *     and nothing reaches the guard. */
+struct ContinuesCount { size_t windows = 0, reached = 0, refused = 0, confirmed = 0; };
+
+ContinuesCount continuesCase(const OFDMParams& p, size_t K, int kind, double esn0_db, size_t windows, uint32_t seed0) {
+    const size_t N = p.fft_size, cp = p.cpLength(), L = p.symbolLength();
+    const size_t short_total = kCarrierShortReps * (N / 4);
+    const SubcarrierAllocation a = computeAllocation(p);
+    const double nact = static_cast<double>(a.data_indices.size() + a.pilot_indices.size());
+    const ComplexBuf pre = generatePreambleTimeDomain(p, kCarrierShortReps, K);
+    const double pw = meanPower(pre, 0, pre.size());
+    const double sigma2 = pw * static_cast<double>(N) / (nact * std::pow(10.0, esn0_db / 10.0));
+    const ComplexBuf shortOnly = generatePreambleTimeDomain(p, kCarrierShortReps, 0);
+    const size_t lead = 24;
+    const long d_true = static_cast<long>(lead + short_total + cp);
+    const PreambleSearch search(p, K, kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
+    ContinuesCount c;
+    for (size_t w = 0; w < windows; ++w) {
+        ComplexBuf body;   // what follows the lead
+        if (kind == 1) {
+            body = generatePreambleTimeDomain(p, kCarrierShortReps, 3 * K);
+            for (size_t i = short_total + K * L; i < body.size(); ++i) body[i] *= 0.5f;
+        } else {
+            // 0: preamble, signed-pilot payload; 2: preamble, constant-comb
+            // payload; 3: short block alone, constant-comb payload.
+            body = kind == 3 ? shortOnly : pre;
+            ComplexBuf pay = payloadSymbols(p, 2 * K + 2, seed0 + static_cast<uint32_t>(w), kind == 0);
+            const double g = std::sqrt(pw / meanPower(pay, 0, pay.size()));
+            for (ComplexSample& v : pay) v *= static_cast<float>(g);
+            body.insert(body.end(), pay.begin(), pay.end());
+        }
+        ComplexBuf x(lead + body.size(), ComplexSample(0.f, 0.f));
+        std::copy(body.begin(), body.end(), x.begin() + static_cast<std::ptrdiff_t>(lead));
+        addNoise(x, sigma2, seed0 * 31u + static_cast<uint32_t>(w) * 7919u + 5u);
+        ++c.windows;
+        const PreambleHit h = search.search(x.data(), x.size());
+        if (kind != 3 && h.body_start != d_true) continue;
+        if (!h.found || h.side_lobe || h.stat_s < search.thresholdS(kAcquirePfaS)) continue;
+        ++c.reached;   // the short block is there: continues() decides
+        if (h.confirmed) ++c.confirmed; else ++c.refused;
+    }
+    return c;
+}
+
+void testContinues() {
+    std::printf("continues(): the block that follows a found preamble\n");
+    OFDMParams ssb;
+    ssb.fft_size = 256;
+    ssb.sample_rate = 8000;
+    CarrierRun r;
+    r.first_freq = -38;
+    r.count = 77;
+    ssb.explicit_runs = { r };
+    struct CPlan { const char* name; OFDMParams p; size_t K; };
+    const CPlan plans[] = {
+        {"FFT 64 CP 8 at 12 kHz", makeParams({"", 64, 12000, 8, 5, false}), 5},
+        {"SSB FFT 256 at 8 kHz", ssb, 4},
+    };
+    const char* kinds[] = { "preamble, then payload", "preamble, then more long symbols",
+                            "preamble, then constant-comb payload", "short block, then constant-comb payload" };
+    // Es/N0 a cell of -4.37 dB is mode 48's loss point. Measured over 300 windows a
+    // cell on FFT 64 and the SSB plan: the preamble is found at its true start in
+    // 289 to 300 of 300 windows at -4.37 dB (the lowest is the case with more long
+    // symbols on FFT 64), 300 at 10 and 30 dB; with payload or constant-comb
+    // payload after it 1 window is refused (constant comb, FFT 64, -4.37 dB) and
+    // none otherwise; the limit is set by the false-refusal probability of 1e-3
+    // a window the guard is designed for (0.3 expected in 300; more than 3 has a
+    // probability near 3e-4). With more long symbols after it every one found is
+    // refused. The short block with the comb alone never gets a short-block
+    // statistic over its threshold. The floor of 280 sits under the lowest count.
+    const size_t windows = 300, floor_found = 280, kRefusedMax = 3;
+    for (const CPlan& cp : plans)
+        for (double lv : {-4.37, 10.0, 30.0})
+            for (int kind = 0; kind < 4; ++kind) {
+                const ContinuesCount c = continuesCase(cp.p, cp.K, kind, lv, windows, 0xC0000u + static_cast<uint32_t>(kind) * 977u);
+                std::printf("  %-24s %6.2f dB  %-40s: %zu windows, short block present in %zu, refused %zu, confirmed %zu\n",
+                            cp.name, lv, kinds[kind], c.windows, c.reached, c.refused, c.confirmed);
+                const std::string tag = std::string(cp.name) + fmt(" at %.2f dB, ", lv, 0.0) + kinds[kind] + ": ";
+                const std::string cnt = " (" + std::to_string(c.reached) + " reached, " + std::to_string(c.refused) + " refused)";
+                if (kind == 0 || kind == 2) {
+                    expect(c.reached >= floor_found, tag + "the preamble is found at its true start" + cnt);
+                    expect(c.refused <= kRefusedMax, tag + "a real preamble is not refused" + cnt);
+                } else if (kind == 1) {
+                    expect(c.reached >= floor_found, tag + "the block is found at its true start" + cnt);
+                    expect(c.confirmed == 0 && c.refused == c.reached, tag + "a block followed by more long symbols is refused" + cnt);
+                } else {
+                    expect(c.confirmed == 0, tag + "no block is confirmed" + cnt);
+                }
+            }
+}
+
 } // namespace
 
 int main() {
@@ -548,6 +670,7 @@ int main() {
         testOffsetRefinement();
         testOffsetTail();
         testNarrowReach();
+        testContinues();
         const Plan plans[] = {
             {"FFT 64 at 12 kHz, CP 8", 64, 12000, 8, 5, true},
             {"FFT 256 at 48 kHz, CP 32", 256, 48000, 32, 2, true},

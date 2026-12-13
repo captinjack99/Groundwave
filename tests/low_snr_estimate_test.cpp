@@ -20,13 +20,16 @@
 //   low_snr_estimate_test genie <plan> <esn0> <bursts> <threshold_db> [mode] [batch] [frames] [every]
 //
 // plans: 0 FFT 64 CP 8 at 12 kHz, 1 FFT 128 CP 16 at 24 kHz, 2 SSB FFT 256 at
-// 8 kHz, 3 FFT 256 at 48 kHz (default numerology). threshold_db -1000 = no
+// 8 kHz, 3 FFT 256 at 48 kHz (default numerology), 4 FFT 2048 CP 256 at 48 kHz,
+// 5 FFT 8192 CP 1024 at 96 kHz. threshold_db -1000 = no
 // pooling.
 #include "carrier_link.hpp"
 #include "link_frame.hpp"
 #include "ofdm.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -34,11 +37,25 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
 
 using namespace gw;
+
+// Allocation counter for the capture-path check: counts calls to the global
+// allocation function while armed.
+static std::atomic<bool> g_count_allocs{false};
+static std::atomic<long> g_allocs{0};
+void* operator new(std::size_t n) {
+    if (g_count_allocs.load(std::memory_order_relaxed)) g_allocs.fetch_add(1, std::memory_order_relaxed);
+    void* p = std::malloc(n ? n : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -63,13 +80,16 @@ OFDMParams planParams(int plan) {
         OFDMParams p; p.fft_size = 256; p.sample_rate = 8000; p.explicit_runs = {run(-38, 77)};
         return p;
     }
+    case 4: return smallFft(2048, 48000, 256);
+    case 5: return smallFft(8192, 96000, 1024);
     default: return smallFft(256, 48000, 0);
     }
 }
 
 const char* planName(int plan) {
-    static const char* n[] = {"FFT 64 CP 8 12k", "FFT 128 CP 16 24k", "SSB FFT 256 8k", "FFT 256 48k"};
-    return n[std::clamp(plan, 0, 3)];
+    static const char* n[] = {"FFT 64 CP 8 12k", "FFT 128 CP 16 24k", "SSB FFT 256 8k", "FFT 256 48k",
+                                  "FFT 2048 CP 256 48k", "FFT 8192 CP 1024 96k"};
+    return n[std::clamp(plan, 0, 5)];
 }
 
 CarrierLinkConfig makeCfg(const OFDMParams& o, uint8_t mode, uint8_t floor_mode, uint32_t every) {
@@ -464,6 +484,82 @@ int cli(int argc, char** argv) {
     return 0;
 }
 
+// One frame through the demodulator at a plan's profile (BPSK, 2 long
+// symbols, 12 payload symbols at 0 dB), then poolFrame() timed. `ms` is the
+// best of three calls, `air_ms` the frame's duration. The allocation counts
+// are those of a second frame through the same demodulator, after the first
+// one has sized the buffers: the 12 symbols with the capture on, the same
+// symbols with it off, and poolFrame().
+struct PoolTiming { double ms = 0.0, air_ms = 0.0; long sym_cap = -1, sym_plain = -1, pool = -1; bool ok = false; };
+
+PoolTiming timePool(int fft, unsigned sr, bool count_allocs) {
+    PoolTiming r;
+    OFDMParams p; p.fft_size = static_cast<uint16_t>(fft); p.sample_rate = sr; p.modulation = Modulation::BPSK;
+    OFDMModulator mod(p);
+    OFDMDemodulator dem(p);
+    dem.enableMMSE();
+    const size_t K = 2, S = 12;
+    ComplexBuf pre = mod.generatePreamble(K);
+    const SubcarrierAllocation al = computeAllocation(p);
+    std::mt19937 rng(1);
+    ComplexBuf cells(al.dataCount() * S);
+    for (auto& c : cells) c = ComplexSample((rng() & 1u) ? 1.f : -1.f, 0.f);
+    mod.beginFrame();
+    ComplexBuf body;
+    mod.modulateSymbols(cells.data(), cells.size(), body);
+    double ps = 0.0;
+    for (auto& v : body) ps += std::norm(v);
+    ps /= static_cast<double>(body.size());
+    std::normal_distribution<float> g(0.f, static_cast<float>(std::sqrt(ps / 2.0)));   // 0 dB
+    for (auto& v : pre) v += ComplexSample(g(rng), g(rng));
+    for (auto& v : body) v += ComplexSample(g(rng), g(rng));
+    const size_t sym = p.symbolLength();
+    const size_t st = 10 * (p.fft_size / 4);
+    ComplexBuf ls(pre.begin() + static_cast<std::ptrdiff_t>(st), pre.begin() + static_cast<std::ptrdiff_t>(st + K * sym));
+    if (!dem.processPreamble(ls, PreambleUse::Acquire, static_cast<uint32_t>(K))) return r;
+    std::vector<ComplexBuf> syms(S);
+    for (size_t s = 0; s < S; ++s)
+        syms[s].assign(body.begin() + static_cast<std::ptrdiff_t>(s * sym),
+                       body.begin() + static_cast<std::ptrdiff_t>((s + 1) * sym));
+    ComplexBuf eq, pc;
+    std::vector<float> pn;
+    auto arm = [&](bool on) { g_allocs = 0; g_count_allocs = on; };
+    for (int pass = 0; pass < (count_allocs ? 2 : 1); ++pass) {
+        const bool counted = count_allocs && pass == 1;
+        dem.beginFrameCapture(S);
+        dem.beginFrame();
+        arm(counted);
+        for (size_t s = 0; s < S; ++s) dem.demodulate(syms[s], eq);
+        arm(false);
+        if (counted) r.sym_cap = g_allocs.load();
+        arm(counted);
+        r.ok = dem.poolFrame(pc, pn);
+        arm(false);
+        if (counted) r.pool = g_allocs.load();
+        if (pass == 0 && count_allocs) dem.endFrameCapture();
+    }
+    if (count_allocs) {
+        dem.endFrameCapture();
+        dem.beginFrame();
+        arm(true);
+        for (size_t s = 0; s < S; ++s) dem.demodulate(syms[s], eq);
+        arm(false);
+        r.sym_plain = g_allocs.load();
+        dem.beginFrameCapture(S);   // leave it as the timing loop below expects
+        dem.beginFrame();
+        for (size_t s = 0; s < S; ++s) dem.demodulate(syms[s], eq);
+    }
+    r.ms = 1e30;
+    for (int k = 0; k < 3; ++k) {
+        const auto t0 = std::chrono::steady_clock::now();
+        dem.poolFrame(pc, pn);
+        const auto t1 = std::chrono::steady_clock::now();
+        r.ms = std::min(r.ms, std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    r.air_ms = 1000.0 * static_cast<double>(S * sym) / static_cast<double>(sr);
+    return r;
+}
+
 int g_checks = 0, g_failures = 0;
 
 void check(bool ok, const std::string& what) {
@@ -520,6 +616,35 @@ void runChecks(float on_thr) {
             check(st.tried >= 40, n + fmt(": %.0f step frames offered, at least 40", static_cast<double>(st.tried)));
             check(sr >= 95.0, n + fmt(": %.2f %% of frames after a 4 sample step refused, at least 95", sr));
         }
+    }
+    // Large plans: the pooled estimate has to decode, and has to be quick. A
+    // frame's pooled estimate costs a few transforms of the FFT size and a few
+    // passes over the active bins; at FFT 8192 and 16384 (96 kHz) the delay
+    // grid it replaced took 1.7 and 3.6 times the frame's duration (1966 and
+    // 8264 ms on the development machine), so a receiver on the receive
+    // thread fell behind. Now 7 and 15 ms (0.6 % of the frame) here; the gate
+    // is a quarter of the frame, which the old code missed by 6.8 and 14 times.
+    for (int plan = 4; plan <= 5; ++plan) {
+        const Tally off = realCell(plan, 48, esn0, 20, 0, 12, 2, kOff);
+        const Tally on = realCell(plan, 48, esn0, 20, 0, 12, 2, on_thr);
+        const std::string n = planName(plan);
+        std::printf("  %s: ok %.2f -> %.2f %%\n", n.c_str(), okPct(off), okPct(on));
+        check(okPct(on) >= 99.0, n + fmt(": pooled ok %.2f %% is at least 99", okPct(on)));
+        // measured 87.08 -> 100.00 (FFT 2048) and 75.67 -> 99.92 (FFT 8192), 20 bursts
+        check(okPct(on) - okPct(off) >= 8.0, n + fmt(": gain %.2f points is at least 8", okPct(on) - okPct(off)));
+    }
+    {
+        const int sizes[2] = {8192, 16384};
+        for (int i = 0; i < 2; ++i) {
+            const PoolTiming t = timePool(sizes[i], 96000u, false);
+            std::printf("  FFT %d at 96 kHz: poolFrame %.1f ms for a %.0f ms frame (%.2f %%)\n", sizes[i], t.ms, t.air_ms, 100.0 * t.ms / t.air_ms);
+            check(t.ok, fmt("FFT %.0f: poolFrame accepts a clean frame", sizes[i]));
+            check(t.ms < 0.25 * t.air_ms, fmt("FFT %.0f: poolFrame takes %.1f ms, under a quarter of the frame", sizes[i], t.ms) + fmt(" (%.0f ms)", t.air_ms));
+        }
+        const PoolTiming a = timePool(1024, 48000u, true);
+        std::printf("  FFT 1024, second frame: allocations of 12 symbols %ld with the capture, %ld without; poolFrame %ld\n", a.sym_cap, a.sym_plain, a.pool);
+        check(a.pool == 0, fmt("poolFrame of a second frame makes %.0f allocations, none expected", static_cast<double>(a.pool)));
+        check(a.sym_cap == a.sym_plain, fmt("the capture adds %.0f allocations over 12 symbols, none expected", static_cast<double>(a.sym_cap - a.sym_plain)));
     }
     {
         Chan walk; walk.delay = 3; walk.amp = 0.9f; walk.drift = 0.05f; walk.phase = 0.02f;

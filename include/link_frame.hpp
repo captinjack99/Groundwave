@@ -182,6 +182,14 @@ inline constexpr double kLinkDefaultAcceptRangeSubcarriers = 16.0;
 uint8_t linkPreambleMinLongSyms(size_t n_data,
                                 double accept_range_subcarriers = kLinkDefaultAcceptRangeSubcarriers);
 
+/** The same for plan `ofdm`, with the hypotheses its search really tests
+ *  (preambleSearchHypothesesFor: a plan whose active band is under half the FFT
+ *  searches 12 subcarriers further on each side). The `n_data` form above counts
+ *  the plain range, which is right for a plan that is not narrow only; use this
+ *  one wherever the plan is known. */
+uint8_t linkPreambleMinLongSyms(const OFDMParams& ofdm,
+                                double accept_range_subcarriers = kLinkDefaultAcceptRangeSubcarriers);
+
 /** Identical long symbols (2 to 16) a preamble needs so that its energy on the
  *  `n_data` data carriers reaches kLinkPreambleEnergyTarget at the loss point
  *  of `floor_mode`, the most robust mode the carrier can transmit, and so that
@@ -190,6 +198,10 @@ uint8_t linkPreambleMinLongSyms(size_t n_data,
  *  n_data is 0 or the mode is not defined. Returns 0 when 16 long symbols do
  *  not make the preamble acquirable on `n_data` carriers. */
 uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, size_t n_data);
+
+/** The same for plan `ofdm` (its data carriers, and the minimum of
+ *  linkPreambleMinLongSyms(ofdm)). */
+uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, const OFDMParams& ofdm);
 
 /** What both ends of a carrier derive from the plan alone: the frame shape and
  *  the preamble length. Nothing in it is judged at run time (an adaptive cap,
@@ -214,10 +226,13 @@ size_t linkMinFrameSymbols(const LinkFrameConfig& cfg, uint8_t mode_index,
  *  mode, its VCM slots, its whole adaptive ladder from bottom to top), with
  *  nothing judged locally. The result does not depend on the order of
  *  `declared_modes`, on duplicates, or on which of the modes are sent.
- *    floor_mode  the declared mode with the lowest required Es/N0 (the lowest
- *                index among equals);
- *    K           linkPreambleLongSymsFor(floor_mode, data carriers);
- *    pls_copies  linkPlsCopiesFor(floor_mode);
+ *    floor_mode  the declared mode with the lowest loss point
+ *                (linkModeLossPointDb; the lowest index among equals);
+ *    K           the largest linkPreambleLongSymsFor(mode, data carriers) over
+ *                the declared modes;
+ *    pls_copies  the largest linkPlsCopiesFor(mode) over the declared modes
+ *                (the loss points and the PLS table are measured separately,
+ *                so no one mode is assumed to need the most of both);
  *    symbols     the largest, over the declared modes, of the smallest frame
  *                that lasts at least `frame_target_s` and holds the PLS and
  *                one codeword of that mode.

@@ -1454,6 +1454,110 @@ int testSteadyRotation() {
     return bad;
 }
 
+// ---- A steady rotation, a drift retune, and the preamble refresh after it ----
+// The stream of the test above, as a receiver with a drift follower sees it:
+// 160 symbols behind a preamble, a second preamble, 60 more symbols. The
+// carrier turns by a steady `rad_per_symbol` throughout. At the second preamble
+// the receiver removes the offset it measures there from every sample that
+// follows (a retune of CarrierRx::retuneForDrift, here exact), tells the
+// demodulator when `tell` is set, and refreshes the estimate. EVM in dB over the
+// first `scored` symbols after the refresh.
+double retuneEvmDb(int which, double rad_per_symbol, bool tell, double snr_db, size_t scored,
+                   uint32_t seed) {
+    const OFDMParams p = plainParams(which);
+    const size_t N = p.fft_size, sym = p.symbolLength(), short_total = 10 * (N / 4);
+    const size_t F1 = 160, F2 = 60;
+    OFDMModulator txm(p);
+    const size_t Nd = txm.dataSubcarriers();
+    std::mt19937 rng(0x2081000u + seed);
+    auto makeCells = [&](size_t syms) {
+        ComplexBuf c(syms * Nd);
+        for (auto& v : c)
+            v = ComplexSample((rng() & 1u) ? 0.70710678f : -0.70710678f,
+                              (rng() & 2u) ? 0.70710678f : -0.70710678f);
+        return c;
+    };
+    const ComplexBuf c1 = makeCells(F1), c2 = makeCells(F2);
+    const ComplexBuf pre = txm.generatePreamble(2);
+    ComplexBuf x = pre, pay;
+    txm.beginFrame();
+    txm.modulateSymbols(c1.data(), c1.size(), pay);
+    x.insert(x.end(), pay.begin(), pay.end());
+    const size_t at2 = x.size();
+    x.insert(x.end(), pre.begin(), pre.end());
+    pay.clear();
+    txm.beginFrame();
+    txm.modulateSymbols(c2.data(), c2.size(), pay);
+    x.insert(x.end(), pay.begin(), pay.end());
+
+    const double per_sample = rad_per_symbol / static_cast<double>(sym);
+    std::vector<std::complex<double>> y(x.size());
+    double pw = 0.0;
+    for (size_t i = 0; i < x.size(); ++i) {
+        y[i] = std::complex<double>(x[i]) * std::polar(1.0, per_sample * static_cast<double>(i));
+        pw += std::norm(y[i]);
+    }
+    pw /= static_cast<double>(y.size());
+    const double sg = std::sqrt(pw / std::pow(10.0, snr_db / 10.0) / 2.0);
+    std::mt19937 nrng(0x2082000u + seed);
+    for (auto& v : y) v += std::complex<double>(sg * gauss01(nrng), sg * gauss01(nrng));
+    // The retune: from the second preamble on the carrier is turned back.
+    for (size_t i = at2; i < y.size(); ++i)
+        y[i] *= std::polar(1.0, -per_sample * static_cast<double>(i - at2));
+    auto cut = [&](size_t from, size_t n) {
+        ComplexBuf b;
+        for (size_t i = from; i < from + n; ++i)
+            b.emplace_back(ComplexSample(static_cast<float>(y[i].real()), static_cast<float>(y[i].imag())));
+        return b;
+    };
+
+    OFDMDemodulator rxm(p);
+    rxm.enableMMSE();
+    rxm.setWienerAutoSelect(false);
+    if (!rxm.processPreamble(cut(short_total, 2 * sym), PreambleUse::Acquire, 2)) return 1000.0;
+    rxm.beginFrame();
+    ComplexBuf eq;
+    for (size_t s = 0; s < F1; ++s)
+        if (!rxm.demodulate(cut(pre.size() + s * sym, sym), eq) || eq.size() != Nd) return 1000.0;
+    if (tell) rxm.notifyRetune(-per_sample * static_cast<double>(p.sample_rate) / 6.283185307179586);
+    if (!rxm.processPreamble(cut(at2 + short_total, 2 * sym), PreambleUse::Refresh, 2)) return 1000.0;
+    rxm.beginFrame();
+    double err = 0.0, ref = 0.0;
+    for (size_t s = 0; s < scored; ++s) {
+        if (!rxm.demodulate(cut(at2 + pre.size() + s * sym, sym), eq) || eq.size() != Nd) return 1000.0;
+        for (size_t i = 0; i < Nd; ++i) {
+            err += static_cast<double>(std::norm(eq[i] - c2[s * Nd + i]));
+            ref += static_cast<double>(std::norm(c2[s * Nd + i]));
+        }
+    }
+    return 10.0 * std::log10(std::max(err / ref, 1e-12));
+}
+
+// Gates: at 30 dB with a steady rotation of 0.003, 0.005, and 0.008 rad per
+// symbol removed by a retune at the second preamble, the first 20 symbols after
+// the refresh. Told of the retune the demodulator must score no worse than
+// when it is not (at most 0.1 dB above it), and at 0.008 rad per symbol at
+// least 0.5 dB better. Measured (told / not told, dB; the same stream without
+// rotation in the last column): plan 0 -29.33 / -27.74 / -27.94, plan 2 -32.17
+// / -31.39 / -34.25, plan 4 -29.50 / -28.38 / -29.54 at 0.008; at 0.003 the
+// difference is 0 to 1.6 dB. The sums are cleared, not turned by the step:
+// turning them brought plans 2 and 4 to their no-rotation EVM at once but cost
+// plan 0 3 dB against not telling it (its sum does not follow the step).
+int testRetuneAfterRotation() {
+    int bad = 0;
+    auto gate = [&bad](bool ok) -> const char* { if (!ok) ++bad; return ok ? "OK" : "FAIL"; };
+    for (int w : {0, 2, 4}) {
+        for (double rot : {0.003, 0.005, 0.008}) {
+            const double e0 = retuneEvmDb(w, 0.0, false, 30.0, 20, 1);
+            const double e_told = retuneEvmDb(w, rot, true, 30.0, 20, 1);
+            const double e_not = retuneEvmDb(w, rot, false, 30.0, 20, 1);
+            std::printf("  plan %d: rotation %.3f rad per symbol retuned away: EVM %.2f dB told, %.2f dB not told, %.2f dB without rotation  %s\n",
+                        w, rot, e_told, e_not, e0, gate(e_told <= e_not + 0.1 && (rot < 0.008 || e_not - e_told >= 0.5)));
+        }
+    }
+    return bad;
+}
+
 } // anonymous
 
 // =========================================================================
@@ -1650,6 +1754,8 @@ int main() {
     failures += testDiscontinuity();
     std::printf("\n=== O: a slow steady rotation of the carrier ===\n");
     failures += testSteadyRotation();
+    std::printf("\n=== P: a drift retune after a steady rotation ===\n");
+    failures += testRetuneAfterRotation();
 
     std::printf("\n=== ofdm_chain_test: %d failing checks ===\n", failures);
     return failures == 0 ? 0 : 1;

@@ -1948,7 +1948,9 @@ void testPreambleCheckSmallFft() {
 // at `esn0_db`. Returns the receiver's counts.
 struct BurstResult { uint64_t acq = 0, lost = 0, frames = 0, checks_failed = 0, realigned = 0, jumps = 0, jumps_followed = 0, unconfirmed = 0, pls_failed = 0; size_t sent_frames = 0; bool ok = false; };
 
-BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db, uint32_t seed, size_t frames) {
+// `pad_fixed` >= 0 replaces the seed's random lead-in (samples before the
+// burst); the noise stays the seed's, sample for sample.
+BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db, uint32_t seed, size_t frames, long pad_fixed = -1) {
     const uint8_t m48 = kLinkModeLowRateFrom;
     CarrierLinkConfig cfg = makeCfg(o, m48, m48, 0.0, floor_mode);
     cfg.preamble_every_frames = 2;
@@ -1957,7 +1959,8 @@ BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db
     CarrierTx tx(cfg);
     Packets pk(0x9D000000u + seed);
     ComplexBuf x;
-    const size_t pad = 37 + (seed * 2654435761u) % (3 * cfg.ofdm.symbolLength());
+    const size_t pad = pad_fixed >= 0 ? static_cast<size_t>(pad_fixed)
+                                      : 37 + (seed * 2654435761u) % (3 * cfg.ofdm.symbolLength());
     x.assign(pad, ComplexSample(0.f, 0.f));
     for (size_t f = 0; f < frames; ++f) {
         pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
@@ -2055,13 +2058,21 @@ void testSmallFftAcquisition() {
 // frame, as the --burst option runs them) failed that way when the search took
 // its offset from the full-band estimate and the receiver did not check it
 // (the check off: 4 of this test's checks fail, the three bursts and the SSB
-// run of 14r). The lock must stand on the first preamble, the PLS of the
+// run of 14r). Burst 997 at -5.37 dB lost its first PLS to a second,
+// full-band estimate of the offset that the demodulator made after the search
+// had already removed it (+5.9 Hz from noise); the demodulator is now told the
+// offset is known and keeps none of its own. The lock must stand on the first preamble, the PLS of the
 // first frame must pass, and every frame must be cut.
 void testFirstFramePls() {
     std::printf("=== 14r2: first frame after a lock whose search offset was far off ===\n");
     struct B { const char* name; OFDMParams o; double esn0; uint32_t seed; };
-    const B bs[] = { {"SSB FFT 256 at 8 kHz", ssbOfdm(), -4.37, 296},
+    // Seed 2406 (lead-in 171 samples) lost its first preamble at every level: the
+    // search found it and continues() refused it by chance (see testStartSweep).
+    const B bs[] = { {"SSB FFT 256 at 8 kHz", ssbOfdm(), -4.37, 2406},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm(), -3.37, 2406},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm(), -4.37, 296},
                      {"SSB FFT 256 at 8 kHz", ssbOfdm(), -5.37, 816},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm(), -5.37, 997},
                      {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8), -5.37, 1865} };
     for (const B& b : bs) {
         const BurstResult r = runSmallFftBurst(b.o, kLowRateFloor, b.esn0, b.seed, 3);
@@ -2071,6 +2082,49 @@ void testFirstFramePls() {
                       static_cast<unsigned long long>(r.unconfirmed), static_cast<unsigned long long>(r.frames), r.sent_frames);
         std::printf("  %s\n", msg);
         check(r.acq == 1 && r.unconfirmed == 0 && r.frames == r.sent_frames, msg);
+    }
+}
+
+// 14r3: the burst's start against the search windows. The same noise (seed
+// 2406) with the burst slid one sample at a time: a first preamble missed for
+// one lead-in length and found for its neighbors cannot be a window boundary
+// (the window steps 896 samples here, so every boundary case recurs inside a
+// 896-sample span) and is not the search's detection (the same lead-in is
+// found at 30 dB). It is continues() refusing a true preamble because the
+// first symbols behind it happened to correlate with the long body: at the old
+// false-refusal probability of 1e-3 each look, and a preamble gets two (the
+// window that finds it, and the window the lock re-searches from the preamble's
+// start), so lead-ins 171, 914, and 915 of 1500 were lost at -3.37, -4.37, and
+// -5.37 dB alike (one noise realization scales with the level) and none at 30
+// dB. The probability is now 1e-5; the sweep covers the three lead-ins with
+// their neighbors and every seventh length across 1500 samples (more than a
+// window step of 896), at the floor and at 30 dB. Every burst must be found on
+// its first preamble: one acquisition, no provisional lock dropped, every frame
+// cut. 257 bursts a level, about 6 s each.
+void testStartSweep() {
+    std::printf("=== 14r3: burst start slid against the search windows (SSB, noise seed 2406) ===\n");
+    std::vector<long> pads;
+    for (long p = 0; p < 1500; p += 7) pads.push_back(p);
+    for (long p = 160; p <= 180; ++p) pads.push_back(p);
+    for (long p = 905; p <= 925; ++p) pads.push_back(p);
+    std::sort(pads.begin(), pads.end());
+    pads.erase(std::unique(pads.begin(), pads.end()), pads.end());
+    const OFDMParams o = ssbOfdm();
+    for (double esn0 : {kLoss1.lowrate_bpsk_14, 30.0}) {
+        size_t missed = 0;
+        std::string which;
+        for (long pad : pads) {
+            const BurstResult r = runSmallFftBurst(o, kLowRateFloor, esn0, 2406, 3, pad);
+            if (!(r.acq == 1 && r.unconfirmed == 0 && r.frames == r.sent_frames)) {
+                ++missed;
+                if (which.size() < 60) which += (which.empty() ? "" : ",") + std::to_string(pad);
+            }
+        }
+        char msg[300];
+        std::snprintf(msg, sizeof msg, "SSB FFT 256 at 8 kHz, %.2f dB: %zu of %zu lead-in lengths missed the first preamble%s%s (need 0)",
+                      esn0, missed, pads.size(), which.empty() ? "" : ": ", which.c_str());
+        std::printf("  %s\n", msg);
+        check(missed == 0, msg);
     }
 }
 // ---------------------------------------------------------------------------
@@ -2418,6 +2472,42 @@ void testAcquisitionGrid(size_t bursts, bool full, int only_plan = -1, double lo
     }
 }
 
+// 14v2: the accept limit at its edge. The limit is the acquisition range plus
+// half a subcarrier (16 subcarriers when there is no range): a preamble 0.1
+// subcarrier inside must lock on the first preamble and decode, one 0.1 outside
+// must be refused, counted, and never locked on, at 30 dB and at the floor.
+// Both refusals of CarrierRx::acquire (the search's offset past the limit, and
+// the offset the lock's own check moves it to) count in offset_refused; this
+// pair holds the decision to the limit within 0.1 subcarrier, which the search
+// meets (rms error 0.001 at 10 dB). The second refusal alone cannot be made to
+// happen by a signal: it needs the search to read inside the limit and the check
+// to move it outside, and the search's error beyond 0.1 subcarrier is 0 of 4000
+// hits at -4.37 dB.
+void testAcceptEdge() {
+    std::printf("=== 14v2: the accept limit at its edge ===\n");
+    struct P { const char* name; OFDMParams o; double range_sc; double limit_sc; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8, no range", smallFftParams(64, 12000, 8), 0.0, kCarrierDriftLimitSubcarriers},
+                     {"SSB FFT 256 at 8 kHz, no range", ssbOfdm(), 0.0, kCarrierDriftLimitSubcarriers},
+                     {"SSB FFT 256 at 8 kHz, range 24", ssbOfdm(), 24.0, 24.5} };
+    for (const P& p : ps) {
+        for (double esn0 : {30.0, kLoss1.lowrate_bpsk_14 + 3.0}) {
+            size_t in_ok = 0, out_ok = 0;
+            const size_t n = 4;
+            for (uint32_t s = 1; s <= n; ++s) {   // odd seeds turn the carrier down, even seeds up
+                const GridBurst a = runGridBurst(p.o, p.range_sc, p.limit_sc - 0.1, esn0, 7000 + s, 3);
+                if (a.acq == 1 && a.refused == 0 && a.frames >= a.sent - 1) ++in_ok;
+                const GridBurst b = runGridBurst(p.o, p.range_sc, p.limit_sc + 0.1, esn0, 7100 + s, 3);
+                if (b.acq == 0 && b.refused > 0 && b.frames == 0) ++out_ok;
+            }
+            char msg[300];
+            std::snprintf(msg, sizeof msg, "%s at %.2f dB: %zu of %zu bursts 0.1 subcarrier inside the limit (%.1f) locked, %zu of %zu 0.1 outside refused and not locked",
+                          p.name, esn0, in_ok, n, p.limit_sc, out_ok, n);
+            std::printf("  %s\n", msg);
+            check(in_ok == n && out_ok == n, msg);
+        }
+    }
+}
+
 // 14z: what a provisional lock that is dropped unconfirmed costs. A burst of
 // `a_frames` frames at a carrier offset past the search (the receiver takes it
 // for a preamble at an aliased offset, locks provisionally, and drops the lock
@@ -2579,7 +2669,52 @@ void testFarEnd(size_t seeds) {
     for (const P& p : ps) {
         const CarrierLinkConfig base = farConfig(p.o, makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, 0.0, kLowRateFloor).frame.preamble_long_syms, 0, 0);
         const size_t K0 = base.frame.preamble_long_syms;
-        for (double esn0 : {10.0, 30.0}) {
+        // At mode 48's loss point a real body reads about 13 on FFT 64 (mean of
+        // 5 bodies, spread 3, lowest 3) against about 1 on noise or payload, so a
+        // body count that tests each body alone calls a matching far end another
+        // K (216 reports over 200 acquisitions on FFT 64, 68 on SSB before the
+        // count was decided jointly over the run). The floor cells below gate
+        // the matching pair on every plan; `--farfloor` measures the rest.
+        for (double esn0 : {kLoss1.lowrate_bpsk_14, 10.0, 30.0}) {
+            if (esn0 < 0.0) {
+                // 60 bursts each, one acquisition a burst: none may report.
+                uint64_t events = 0, acq = 0;
+                size_t locked = 0;
+                const size_t floor_seeds = std::max<size_t>(seeds, 60);
+                for (size_t s = 0; s < floor_seeds; ++s) {
+                    const FarRun r = runFarEnd(base, base, esn0, static_cast<uint32_t>(s + 1));
+                    events += r.long_events + r.plan_events; acq += r.acq;
+                    if (r.acq >= 1) ++locked;
+                }
+                char msg[300];
+                std::snprintf(msg, sizeof msg, "%s, matching far end (K %zu), %.2f dB: %llu far-end reports over %llu acquisitions in %zu bursts (need none), %zu bursts locked",
+                              p.name, K0, esn0, static_cast<unsigned long long>(events), static_cast<unsigned long long>(acq), floor_seeds, locked);
+                std::printf("  %s\n", msg);
+                check(events == 0 && locked * 10 >= floor_seeds * 9, msg);
+                // A K mismatch at the floor: reported within 3 periods in at
+                // least 80 % of the bursts (`--farfloor 200` measured FFT 64
+                // 196 and 178 of 200, FFT 128 200 and 200, SSB 199 and 198;
+                // 3 and 8 of 200 on FFT 64 with the per-body count), and
+                // another count in at most 10 % (measured 3 and 7, 0, 1 and 1).
+                struct FCell { const char* what; size_t far_k, near_k; };
+                const FCell fcells[] = { {"far end K+2, this end K", K0 + 2, K0}, {"far end K, this end K+2", K0, K0 + 2} };
+                for (const FCell& c : fcells) {
+                    const CarrierLinkConfig tx_cfg = farConfig(p.o, c.far_k, 0, 0), rx_cfg = farConfig(p.o, c.near_k, 0, 0);
+                    size_t ok = 0, wrong = 0;
+                    for (size_t s = 0; s < floor_seeds; ++s) {
+                        const FarRun r = runFarEnd(tx_cfg, rx_cfg, esn0, static_cast<uint32_t>(s + 1));
+                        if (r.long_seen && r.far_long == static_cast<int>(c.far_k)) ++ok;
+                        if (r.long_events > 0 && r.far_long != static_cast<int>(c.far_k)) ++wrong;
+                    }
+                    char fmsg[300];
+                    std::snprintf(fmsg, sizeof fmsg, "%s, %s (K %zu), %.2f dB: %zu of %zu bursts reported K = %zu within 3 preamble periods, %zu reported another count",
+                                  p.name, c.what, c.far_k, esn0, ok, floor_seeds, c.far_k, wrong);
+                    std::printf("  %s\n", fmsg);
+                    check(ok * 10 >= floor_seeds * 8 && wrong * 10 <= floor_seeds, fmsg);
+                }
+                continue;
+            }
+            const size_t n_seeds = seeds;
             struct Cell { const char* what; size_t far_k, near_k; };
             const Cell cells[] = { {"far end K+2, this end K", K0 + 2, K0}, {"far end K, this end K+2", K0, K0 + 2} };
             for (const Cell& c : cells) {
@@ -2620,16 +2755,16 @@ void testFarEnd(size_t seeds) {
             // A matching far end reports nothing, and decodes.
             {
                 size_t quiet = 0, locked = 0;
-                for (size_t s = 0; s < seeds; ++s) {
+                for (size_t s = 0; s < n_seeds; ++s) {
                     const FarRun r = runFarEnd(base, base, esn0, static_cast<uint32_t>(s + 1));
                     if (r.long_events == 0 && r.plan_events == 0 && r.far_long == 0 && r.far_plan == -1) ++quiet;
                     if (r.acq == 1) ++locked;
                 }
                 char msg[300];
-                std::snprintf(msg, sizeof msg, "%s, matching far end (K %zu), %.0f dB: %zu of %zu bursts reported nothing, %zu locked once",
-                              p.name, K0, esn0, quiet, seeds, locked);
+                std::snprintf(msg, sizeof msg, "%s, matching far end (K %zu), %.2f dB: %zu of %zu bursts reported nothing, %zu locked once",
+                              p.name, K0, esn0, quiet, n_seeds, locked);
                 std::printf("  %s\n", msg);
-                check(quiet == seeds && locked == seeds, msg);
+                check(quiet == n_seeds && locked == n_seeds, msg);
             }
         }
         // Noise alone and payload alone (30 dB, turned by up to 12 subcarriers), whole receiver.
@@ -2661,6 +2796,44 @@ void testFarEnd(size_t seeds) {
                               p.name, s.name, static_cast<unsigned long long>(events), windows);
                 std::printf("  %s\n", msg);
                 check(events == 0 && windows >= 200, msg);
+            }
+        }
+    }
+}
+
+// `--farfloor [seeds]`: far-end body counts at the floor, a matching pair and the
+// two K mismatches at -4.37, 10, and 30 dB, one line a cell.
+void measureFarFloor(size_t seeds, int only_plan = -1) {
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
+                     {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
+    int plan_i = -1;
+    for (const P& p : ps) {
+        if (only_plan >= 0 && ++plan_i != only_plan) continue;
+        const CarrierLinkConfig base = farConfig(p.o, makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, 0.0, kLowRateFloor).frame.preamble_long_syms, 0, 0);
+        const size_t K0 = base.frame.preamble_long_syms;
+        for (double esn0 : {kLoss1.lowrate_bpsk_14, 10.0, 30.0}) {
+            uint64_t events = 0, acq = 0;
+            size_t quiet = 0;
+            for (size_t s = 0; s < seeds; ++s) {
+                const FarRun r = runFarEnd(base, base, esn0, static_cast<uint32_t>(s + 1));
+                events += r.long_events; acq += r.acq;
+                if (r.long_events == 0) ++quiet;
+            }
+            std::printf("%-26s %6.2f dB matching K %zu: far_long_events %llu over %llu acquisitions, %zu of %zu bursts quiet\n",
+                        p.name, esn0, K0, static_cast<unsigned long long>(events), static_cast<unsigned long long>(acq), quiet, seeds);
+            const size_t far_ks[2] = { K0 + 2, K0 };
+            const size_t near_ks[2] = { K0, K0 + 2 };
+            for (int c = 0; c < 2; ++c) {
+                size_t ok = 0, wrong = 0;
+                for (size_t s = 0; s < seeds; ++s) {
+                    const FarRun r = runFarEnd(farConfig(p.o, far_ks[c], 0, 0), farConfig(p.o, near_ks[c], 0, 0), esn0, static_cast<uint32_t>(s + 1));
+                    if (r.long_seen && r.far_long == static_cast<int>(far_ks[c])) ++ok;
+                    if (r.long_events > 0 && r.far_long != static_cast<int>(far_ks[c])) ++wrong;
+                }
+                std::printf("%-26s %6.2f dB far K %zu, this end K %zu: reported K within 3 periods %zu of %zu, another count %zu\n",
+                            p.name, esn0, far_ks[c], near_ks[c], ok, seeds, wrong);
             }
         }
     }
@@ -3716,9 +3889,11 @@ void testWide() {
     testPreambleCheckSmallFft();
     testSmallFftAcquisition();
     testFirstFramePls();
+    testStartSweep();
     testLockLatency();
     testWindowTracking(200);
     testAcquisitionGrid(20, false);
+    testAcceptEdge();
     testCheckScanExact();
     testFrontEndRetuned();
     testDriftWithFrontEnd();
@@ -4201,6 +4376,26 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--retune") { testRetuneWindow(); testUndoLeavesHistory(); testWideEarliestPreamble(); testDriftLimit(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc >= 3 && std::string(argv[1]) == "--earliest") { testWideEarliestPreambleAt(std::atof(argv[2]), argc > 3 ? static_cast<size_t>(std::atoi(argv[3])) : 3u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc >= 2 && std::string(argv[1]) == "--track") { testWindowTracking(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--acceptedge") { testAcceptEdge(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc >= 2 && std::string(argv[1]) == "--farfloor") { measureFarFloor(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200u, argc > 3 ? std::atoi(argv[3]) : -1); return 0; }
+        if (argc >= 7 && std::string(argv[1]) == "--startsweep") {
+            // --startsweep <plan> <seed> <Es/N0 dB> <first pad> <count> [step]: one line a lead-in length.
+            const OFDMParams plans[3] = { smallFftParams(64, 12000, 8), smallFftParams(128, 24000, 16), ssbOfdm() };
+            const int pi = std::atoi(argv[2]);
+            if (pi < 0 || pi > 2) { std::printf("plan must be 0, 1 or 2\n"); return 2; }
+            const uint32_t seed = static_cast<uint32_t>(std::atoi(argv[3]));
+            const double esn0 = std::atof(argv[4]);
+            const long first = std::atol(argv[5]);
+            const long count = std::atol(argv[6]);
+            const long step = argc > 7 ? std::atol(argv[7]) : 1;
+            for (long k = 0; k < count; ++k) {
+                const long pad = first + k * step;
+                const BurstResult r = runSmallFftBurst(plans[pi], kLowRateFloor, esn0, seed, 3, pad);
+                std::printf("pad %ld: %s acq %llu dropped %llu cut %llu\n", pad, (r.acq == 1 && r.unconfirmed == 0 && r.frames == r.sent_frames) ? "found" : "MISSED",
+                            static_cast<unsigned long long>(r.acq), static_cast<unsigned long long>(r.unconfirmed), static_cast<unsigned long long>(r.frames));
+            }
+            return 0;
+        }
         if (argc >= 4 && std::string(argv[1]) == "--burst") {
             // --burst <plan 0 FFT 64, 1 FFT 128, 2 SSB> <first burst> [count [Es/N0 dB [frames]]]: the 14r burst, one number a line.
             const OFDMParams plans[3] = { smallFftParams(64, 12000, 8), smallFftParams(128, 24000, 16), ssbOfdm() };
@@ -4219,7 +4414,7 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        if (argc == 2 && std::string(argv[1]) == "--smallfft") { testPreambleCheckSmallFft(); testSmallFftAcquisition(); testFirstFramePls(); testLockLatency(); testCheckScanExact();std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--smallfft") { testPreambleCheckSmallFft(); testSmallFftAcquisition(); testFirstFramePls(); testStartSweep(); testLockLatency(); testCheckScanExact(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 5 && std::string(argv[1]) == "--slip") {
             const std::vector<ModeCase> modes = modeCases();
             const ModeCase& fm = modes[2];

@@ -145,8 +145,8 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
         // The floor mode's rule where one is given, and in every case at least
         // the long symbols the receiver needs to acquire the block at all.
         const uint8_t k = preamble_floor_mode >= 0
-            ? linkPreambleLongSymsFor(static_cast<uint8_t>(preamble_floor_mode), alloc.dataCount())
-            : linkPreambleMinLongSyms(alloc.dataCount());
+            ? linkPreambleLongSymsFor(static_cast<uint8_t>(preamble_floor_mode), ofdm)
+            : linkPreambleMinLongSyms(ofdm);
         if (k == 0)
             throw std::invalid_argument(
                 "makeCarrierLinkConfig: the carrier has " + std::to_string(alloc.dataCount()) +
@@ -218,15 +218,15 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         const double r_acc = cfg.cfo_acquisition_range_hz > 0.0 ? cfg.cfo_acquisition_range_hz / spacing_hz
                                                                 : kCarrierDriftLimitSubcarriers;
         const double need = 2.0 * preambleSearchThresholdA(
-            cfg.frame.preamble_long_syms, preambleSearchHypotheses(r_acc + kSearchGuardSubcarriers), kAcquirePfaA);
+            cfg.frame.preamble_long_syms, preambleSearchHypothesesFor(cfg.ofdm, r_acc + kSearchGuardSubcarriers), kAcquirePfaA);
         if (best < need)
             return "The preamble cannot be acquired: " + std::to_string(cfg.frame.preamble_long_syms) +
                    " long symbols on " + std::to_string(alloc.dataCount()) +
                    " data carriers give at most " + std::to_string(static_cast<int>(best)) +
                    ", and acquisition at 0 dB needs " + std::to_string(static_cast<int>(std::ceil(need))) +
-                   (linkPreambleMinLongSyms(alloc.dataCount(), r_acc) != 0
+                   (linkPreambleMinLongSyms(cfg.ofdm, r_acc) != 0
                         ? ": give the preamble at least " +
-                              std::to_string(linkPreambleMinLongSyms(alloc.dataCount(), r_acc)) + " long symbols."
+                              std::to_string(linkPreambleMinLongSyms(cfg.ofdm, r_acc)) + " long symbols."
                         : ": widen the carrier, 16 long symbols are not enough on it.");
     }
     {

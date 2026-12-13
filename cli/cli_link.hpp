@@ -25,6 +25,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -151,6 +154,134 @@ inline CarrierLinkConfig makeCliLinkConfig(const OFDMParams& ofdm, int mode,
     cfg.tx_mode  = static_cast<uint8_t>(mode);
     cfg.use_mmse = use_mmse;
     return cfg;
+}
+
+/** What a tool is told about the frame its carrier is built for, beyond -m and
+ *  -f: a pinned frame shape and the other modes the far end declares. A GUI
+ *  carrier that pins its shape, runs VCM slots, or adapts its modulation builds
+ *  a different frame than one mode alone gives, and a tool end decodes it only
+ *  when it states the same. */
+struct FrameOptions {
+    FrameParams frame;                 ///< profile_long_syms, profile_symbols
+    std::vector<uint8_t> declared;     ///< modes declared besides -m/-f
+    std::string plan_path;             ///< --plan
+    unsigned plan_carrier = 1;         ///< --carrier
+    bool long_syms_given = false;
+    bool symbols_given = false;
+};
+
+inline bool isFrameOption(const std::string& a) {
+    return a == "--long-syms" || a == "--frame-symbols" || a == "--declare" ||
+           a == "--plan" || a == "--carrier";
+}
+
+/** One "mod:rate" token ("qpsk:1/2") into a mode index; false with `err` set. */
+inline bool parseDeclaredMode(const std::string& tok, uint8_t& out, std::string& err) {
+    const size_t c = tok.find(':');
+    bool ok_m = false, ok_f = false;
+    Modulation m = Modulation::QPSK;
+    FECRate f = FECRate::Rate_1_2;
+    if (c != std::string::npos) {
+        m = parseMod(tok.substr(0, c), ok_m);
+        f = parseFec(tok.substr(c + 1), ok_f);
+    }
+    const int idx = (ok_m && ok_f) ? cliLinkMode(m, f) : -1;
+    if (idx < 0) {
+        err = "'" + tok + "' is not a mode written as modulation:rate (for example "
+              "qpsk:1/2) that the link mode table has; the table: " + cliLinkModeList();
+        return false;
+    }
+    out = static_cast<uint8_t>(idx);
+    return true;
+}
+
+/** Take the option `a` with value `v` into `fo`. False with `err` set when the
+ *  value is not valid. */
+inline bool parseFrameOption(const std::string& a, const std::string& v, FrameOptions& fo,
+                             std::string& err) {
+    const auto whole = [&](unsigned long lo, unsigned long hi, unsigned long& out) {
+        char* end = nullptr;
+        const unsigned long x = v.empty() ? 0ul : std::strtoul(v.c_str(), &end, 10);
+        if (v.empty() || end == v.c_str() || *end != '\0' || x < lo || x > hi) {
+            err = "'" + v + "' is not a valid value for " + a + " (a whole number from " +
+                  std::to_string(lo) + " to " + std::to_string(hi) + ").";
+            return false;
+        }
+        out = x;
+        return true;
+    };
+    unsigned long x = 0;
+    if (a == "--long-syms") {
+        if (!whole(2, 16, x)) return false;
+        fo.frame.profile_long_syms = static_cast<uint8_t>(x);
+        fo.long_syms_given = true;
+    } else if (a == "--frame-symbols") {
+        if (!whole(1, 4096, x)) return false;
+        fo.frame.profile_symbols = static_cast<uint32_t>(x);
+        fo.symbols_given = true;
+    } else if (a == "--carrier") {
+        if (!whole(1, 2, x)) return false;
+        fo.plan_carrier = static_cast<unsigned>(x);
+    } else if (a == "--plan") {
+        fo.plan_path = v;
+    } else if (a == "--declare") {
+        std::stringstream ss(v);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            uint8_t m = 0;
+            if (!parseDeclaredMode(tok, m, err)) return false;
+            fo.declared.push_back(m);
+        }
+    }
+    return true;
+}
+
+/** After every option is read: with --plan, take the frame shape pinned in that
+ *  file's carrier entry (--long-syms and --frame-symbols given on the line win)
+ *  and add the carrier's own mode to the declared modes. The file is read with
+ *  the configuration reader, so a pin means what it means in the GUI. VCM and
+ *  adaptive modulation are not saved in a file: state those modes with
+ *  --declare. False with `err` set when the file or its carrier cannot be used. */
+inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
+    if (fo.plan_path.empty()) return true;
+    std::ifstream in(fo.plan_path, std::ios::binary);
+    if (!in) {
+        err = "cannot read the plan file '" + fo.plan_path + "'.";
+        return false;
+    }
+    std::stringstream buf;
+    buf << in.rdbuf();
+    AppState st;
+    std::vector<std::string> notes;
+    std::string refusal;
+    if (!loadConfigDocument(buf.str(), st, notes, refusal)) {
+        err = refusal;
+        return false;
+    }
+    if (fo.plan_carrier == 2 && !st.carrier2.enabled) {
+        err = "the plan file lists no carrier 2.";
+        return false;
+    }
+    const OFDMParams& o = fo.plan_carrier == 2 ? st.carrier2.ofdm : st.ofdm;
+    const FrameParams& f = fo.plan_carrier == 2 ? st.carrier2.frame : st.frame;
+    if (!fo.long_syms_given) fo.frame.profile_long_syms = f.profile_long_syms;
+    if (!fo.symbols_given) fo.frame.profile_symbols = f.profile_symbols;
+    const int m = cliLinkMode(o.modulation, f.fec_rate);
+    if (m >= 0) fo.declared.push_back(static_cast<uint8_t>(m));
+    return true;
+}
+
+/** The option lines the three tools add to their usage text. */
+inline const char* frameOptionUsage() {
+    return
+        "  --long-syms N: pin the preamble's long symbols (2 to 16); absent derives them\n"
+        "  --frame-symbols N: pin the frame length in OFDM symbols (1 to 4096)\n"
+        "  --declare m:r,m:r: modes the far end declares besides -m/-f (VCM slots or an\n"
+        "      adaptive ladder), each as modulation:rate, for example qpsk:1/2,bpsk:1/4\n"
+        "  --plan file [--carrier N]: take carrier N's (default 1) pinned frame shape and mode\n"
+        "      from a configuration file; --long-syms and --frame-symbols win over it\n"
+        "  The frame follows every declared mode, so both ends must state the same\n"
+        "  modes and pins as the GUI carrier they talk to.\n";
 }
 
 /** Opus bitrate for a link that carries `net_bps`: one 20 ms CBR packet plus

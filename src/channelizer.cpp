@@ -1063,18 +1063,28 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     // The transmit floor above the standard one, against what the final taps measure at each of
     // the two images (the lengthening above stops at the span budget).
     p.tx_floor_met = true;
-    if (!forced_tx && tx_alias_floor > static_cast<double>(kMinImageRejectionDb)) {
+    // A forced length is judged the same way: it is never lengthened, so what it measures is what
+    // the neighbors receive.
+    if (tx_alias_floor > static_cast<double>(kMinImageRejectionDb)) {
         for (const Edge& e : {alias_edge, img_edge}) {
             if (e.src == StopEdgeSource::None || !(e.hz > P)) continue;
             const double got = -std::min(0.0, meanDb(p.tx, e.hz));
             if (got < tx_alias_floor - 1e-6) {
                 p.tx_floor_met = false;
-                notes.push_back(std::string("The transmit filter removes ") + fmtStr("%.1f dB", got) +
-                                (e.src == StopEdgeSource::Image ? " of the mixing image" : " of the interpolation image") +
-                                fmtStr(" from %.6g Hz, less than the %.1f dB the receivers beside it ask: the span "
-                                       "budget of %.3g OFDM samples stops the filter at %.0f taps. What reaches a "
-                                       "neighbor's band is judged at the real gap.",
-                                       e.hz, tx_alias_floor, p.span_budget, static_cast<double>(tx_n)));
+                const std::string what = e.src == StopEdgeSource::Image ? " of the mixing image"
+                                                                        : " of the interpolation image";
+                if (forced_tx)
+                    notes.push_back(std::string("The transmit filter removes ") + fmtStr("%.1f dB", got) + what +
+                                    fmtStr(" from %.6g Hz, less than the %.1f dB the receivers beside it ask: its "
+                                           "length is set by hand to %.0f taps. What reaches a neighbor's band is "
+                                           "judged at the real gap.",
+                                           e.hz, tx_alias_floor, static_cast<double>(tx_n)));
+                else
+                    notes.push_back(std::string("The transmit filter removes ") + fmtStr("%.1f dB", got) + what +
+                                    fmtStr(" from %.6g Hz, less than the %.1f dB the receivers beside it ask: the span "
+                                           "budget of %.3g OFDM samples stops the filter at %.0f taps. What reaches a "
+                                           "neighbor's band is judged at the real gap.",
+                                           e.hz, tx_alias_floor, p.span_budget, static_cast<double>(tx_n)));
             }
         }
     }

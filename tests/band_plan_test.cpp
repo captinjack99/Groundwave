@@ -27,6 +27,12 @@ namespace {
 
 int g_fail = 0;
 
+std::string fmtOne(double v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "%.1f", v);
+    return b;
+}
+
 void check(bool ok, const char* what, double v = 0.0) {
     if (!ok) {
         std::printf("  [FAIL] %s  (value=%.6g)\n", what, v);
@@ -1337,6 +1343,214 @@ int main() {
                         quiet.c_str(), loud.c_str());
             check(quiet != "underivable" && loud != "underivable", "three carriers: derive");
             check(loud != quiet || !loud.empty(), "three carriers: a +30 dB carrier behind the nearest neighbor is judged");
+        }
+    }
+
+    // Two I/Q routes on the same two channels in swapped order: (0,1) and (1,0) are ONE physical
+    // pair, and the swapped route sees every frequency negated. The carriers are compared in one
+    // frame for overlap, gap, image, and the DC level.
+    {
+        const int m1024 = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+        const int k01 = iqPairKey(0, 1), k10 = iqPairKey(1, 0);
+        auto iq = [&](double lo, double hi) {
+            CarrierSpec s = makeSpec(lo, hi, 93.75, 0.004, CarrierRoute::IQPair);
+            s.modes = {m1024};
+            return derivePlan(48000, s);
+        };
+        const CarrierPlan a = iq(2000, 8000), b_mirror = iq(-8000, -2000), b_same = iq(2000, 8000);
+        check(a.ok && b_mirror.ok && b_same.ok, "swapped routes: the plans derive");
+        // The same physical spectrum: carrier 2 at -8 to -2 kHz on (1,0) is at +2 to +8 kHz.
+        const std::string phys = validateCarriers({a, b_mirror}, {k01, k10});
+        check(phys.find("overlap in frequency") != std::string::npos &&
+              phys.find("opposite order") != std::string::npos,
+              "swapped routes: the same physical spectrum is refused as an overlap, saying why");
+        check(!validateCarriers({a, b_same}, {k01, k01}).empty(),
+              "swapped routes: the same band on one ordered route is still an overlap");
+        // A partial overlap and a gap of zero, in the physical frame.
+        const std::string part = validateCarriers({a, iq(-10000, -4000)}, {k01, k10});
+        check(part.find("overlap in frequency") != std::string::npos,
+              "swapped routes: a partial overlap in the physical frame is refused");
+        const std::string zero = validateCarriers({a, iq(-12000, -8000)}, {k01, k10});
+        check(zero.find("apart") != std::string::npos,
+              "swapped routes: carriers touching in the physical frame fail the gap rule");
+        // The image: the same baseband band on the two routes is the mirror of each other
+        // physically (2 to 8 kHz and -8 to -2 kHz), so each carrier's image lands on the other.
+        std::string src;
+        check(std::fabs(iqImageSourcePowerRel({a, b_same}, {k01, k10}, {}, 0, &src) - 1.0) < 1e-12 &&
+              src == "the mirror of carrier 2",
+              "swapped routes: the same baseband band on the two routes puts each image on the other");
+        check(iqImageSourcePowerRel({a, b_same}, {k01, k01}, {}, 0, &src) == 0.0,
+              "swapped routes: the same band on one ordered route is no image source (it overlaps)");
+        check(iqImageSourcePowerRel({a, b_mirror}, {k01, k10}, {}, 0, &src) == 0.0,
+              "swapped routes: the mirrored baseband bands are not mirrors physically (they coincide)");
+        check(iqPairImageRejectionDb({a, b_same}, {k01, k10}, 0) == kIqImageRejectionDefaultDb,
+              "swapped routes: the pair's image rejection is one figure");
+        check(validateCarriers({a, b_same}, {k01, k10}, {}).empty(),
+              "swapped routes: equal levels, the image 52 dB down is under what 1024-QAM 8/9 needs");
+        const std::string loud = validateCarriers({a, b_same}, {k01, k10}, {0.0, 10.0});
+        check(loud.find("I/Q image") != std::string::npos &&
+              validateCarriers({a, b_same}, {k01, k01}, {0.0, 10.0}).find("overlap") != std::string::npos,
+              "swapped routes: a mate 10 dB louder pushes the image over the limit, as on one route");
+        // A legitimate pair: carrier 2 at 10 to 16 kHz on (1,0) is at -16 to -10 kHz.
+        const CarrierPlan far_b = iq(10000, 16000);
+        check(far_b.ok && validateCarriers({a, far_b}, {k01, k10}).empty(),
+              "swapped routes: carriers that do not collide after negation are accepted");
+        const std::string far_why = validateCarriers({a, far_b}, {k01, k10});
+        if (!far_why.empty()) std::printf("  legit swapped pair refused: %s\n", far_why.c_str());
+        // Mirrored carriers on one ordered route behave as before.
+        check(validateCarriers({a, b_mirror}, {k01, k01}, {}).empty() &&
+              !validateCarriers({a, b_mirror}, {k01, k01}, {0.0, 10.0}).empty(),
+              "swapped routes: mirrored bands on one ordered route: accepted at equal levels, refused at +10 dB");
+        // The DC offset is at the converter: the level shift counts the strongest carrier on the
+        // physical pair, while each ordered route runs its own tracker.
+        const CarrierPlan sa = derivePlan(48000, makeSpec(-3000, 3000, 93.75, 0.004, CarrierRoute::IQPair));
+        const CarrierPlan sb = derivePlan(48000, makeSpec(5000, 11000, 93.75, 0.004, CarrierRoute::IQPair));
+        check(sa.ok && sb.ok, "swapped routes: the DC plans derive");
+        const std::vector<CarrierPlan> dc{sa, sb};
+        const double cb = iqDcTrackerCutoffHz(sb);
+        check(iqPairTrackerCutoffHz(dc, {k01, k10}, 1) == cb,
+              "swapped routes: each ordered route runs its own DC tracker");
+        check(std::fabs(iqDcLeakRelDb(dc, {k01, k10}, {0.0, -20.0}, 1) - iqDcResidualAtCutoffRelDb(cb) - 20.0) < 1e-9,
+              "swapped routes: a carrier 20 dB under the strongest on the physical pair sees 20 dB more DC");
+    }
+
+    // The balance estimate's settle table is a floor over the interval, and the start notice says what
+    // is known and what is not.
+    {
+        // The worst of the measured runs (routing_test balance; flat imbalances, worst of nine, and the
+        // 0.5 dB case alone at 120 and 240 s): the worst seed dips between points, 50.0 dB at 20 s and
+        // 48.8 dB at 30 s.
+        const struct { double s, db; } measured[] = {{2, 38.0}, {5, 43.8}, {10, 49.8}, {20, 50.0},
+                                                      {30, 48.8}, {60, 55.2}, {120, 58.7}, {240, 55.2}};
+        const std::vector<IqBalancePoint> table = iqBalanceReachTable();
+        check(table.size() == 8, "balance table: one floor per measured second");
+        bool rising = true, floor_ok = true;
+        for (size_t k = 0; k < table.size(); ++k) {
+            if (k > 0) rising = rising && table[k].seconds > table[k - 1].seconds && table[k].db >= table[k - 1].db;
+            // The floor at a second is at most every measured worst figure from that second on.
+            for (const auto& m : measured)
+                if (m.s >= table[k].seconds) floor_ok = floor_ok && table[k].db <= m.db + 1e-9;
+        }
+        check(rising, "balance table: seconds rise and the floor never falls");
+        check(floor_ok, "balance table: each figure is at most every measured worst figure from its second on");
+        // Between measured seconds the floor holds the earlier figure (a step), so it is a floor over the
+        // whole interval too: at every second the figure is at most the measured worst at every later
+        // measured second.
+        bool whole = true;
+        for (double t = 2.0; t <= 240.0; t += 0.25)
+            for (const auto& m : measured)
+                if (m.s >= t) whole = whole && iqBalanceReachedDb(t) <= m.db + 1e-9;
+        check(whole, "balance table: at every second from 2 to 240 the figure is at most every later measured worst figure");
+        check(iqBalanceReachedDb(1.9) == 0.0 && iqBalanceReachedDb(2.0) == 38.0,
+              "balance table: nothing is claimed under the first measured second");
+        check(iqBalanceReachedDb(30.0) <= 48.8 && iqBalanceReachedDb(10.0) <= 48.8 && iqBalanceReachedDb(59.9) <= 48.8,
+              "balance table: the 30 s dip (48.8 dB) pulls the 10 s and 20 s figures down and holds to 60 s",
+              iqBalanceReachedDb(30.0));
+        check(iqBalanceReachedDb(60.0) == 55.2 && iqBalanceReachedDb(1000.0) == 55.2,
+              "balance table: 55.2 dB from 60 s, and the 240 s figure is held after");
+        check(iqBalanceSettleSeconds(38.0) == 0.0 && iqBalanceSettleSeconds(38.5) == 5.0 &&
+                  iqBalanceSettleSeconds(48.1) == 10.0 && iqBalanceSettleSeconds(49.0) == 60.0 &&
+                  iqBalanceSettleSeconds(55.2) == 60.0 && iqBalanceSettleSeconds(55.3) < 0.0,
+              "balance table: the settling second is the first whose floor reaches the requirement (49 dB: 60 s, not 11 s)");
+        bool inverts = true;
+        for (double db = 38.5; db <= 55.2; db += 0.1)
+            inverts = inverts && iqBalanceReachedDb(iqBalanceSettleSeconds(db)) >= db - 1e-9;
+        check(inverts, "balance table: at the settling second the floor has the requirement");
+
+        const int m1024 = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+        const int m4096 = linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10);
+        const int qpsk = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+        auto iq = [&](double lo, double hi, int mode, bool adaptive) {
+            CarrierSpec sp = makeSpec(lo, hi, 93.75, 0.004, CarrierRoute::IQPair);
+            sp.modes = {mode};
+            sp.cap_modes = adaptive;
+            return derivePlan(48000, sp);
+        };
+        const CarrierPlan a = iq(-8000, -2000, m1024, false), b = iq(2000, 8000, m1024, false);
+        check(a.ok && b.ok, "balance notice: the plans derive");
+        const std::vector<std::string> n = iqBalanceStartNotices({a, b}, {0, 0}, {0.0, 0.0});
+        std::printf("  notice, mirrored 1024-QAM 8/9 pair: %s\n", n.empty() ? "" : n[0].c_str());
+        const double need = requiredRejectionDb(m1024, 0.0, false);
+        check(n.size() == 2 && n[0].find("Carrier 1's I/Q image from the mirror of carrier 2 has to be " + fmtOne(need) + " dB down") == 0 &&
+                  n[0].find("only after about 10 seconds of signal") != std::string::npos &&
+                  n[0].find("If the imbalance is the same across the band") != std::string::npos &&
+                  n[0].find("may never reach it") != std::string::npos && n[0].find("37.9 to 49.6 dB") != std::string::npos,
+              "balance notice: the requirement, the time for a flat imbalance (10 s for 48.1 dB), and what is not known for a varying one");
+        // A requirement past the measured four minutes does not get a time. 4096-QAM 9/10 needs 54.5 dB of
+        // a mirror at its own level (60 s), and 57.5 dB of one 3 dB louder.
+        const CarrierPlan c = iq(-8000, -2000, m4096, false), d = iq(2000, 8000, m4096, false);
+        const double need4096 = requiredRejectionDb(m4096, 0.0, false);
+        std::printf("  4096-QAM 9/10 needs %.1f dB of image rejection\n", need4096);
+        check(c.ok && d.ok && need4096 < 55.2 && need4096 + 3.0 > 55.2, "balance notice: 4096-QAM 9/10 sits just under the table's end", need4096);
+        const std::vector<std::string> n1 = iqBalanceStartNotices({c, d}, {0, 0}, {0.0, 0.0});
+        check(n1.size() == 2 && n1[0].find("only after about 60 seconds of signal") != std::string::npos,
+              "balance notice: 4096-QAM 9/10 at equal levels is told about a minute");
+        const std::vector<std::string> n2 = iqBalanceStartNotices({c, d}, {0, 0}, {0.0, 3.0});
+        check(n2.size() == 2 && n2[0].find("only after more than four minutes of signal, if at all") != std::string::npos,
+              "balance notice: a requirement above 55.2 dB says more than four minutes, if at all");
+        // The mirror 10 dB louder needs 10 dB more of the victim.
+        const std::vector<std::string> n3 = iqBalanceStartNotices({a, b}, {0, 0}, {0.0, 10.0});
+        check(n3[0].find("has to be " + fmtOne(need + 10.0) + " dB down") != std::string::npos,
+              "balance notice: a mirror 10 dB louder adds 10 dB to the requirement");
+        const std::vector<std::string> sep = iqBalanceStartNotices({a, b}, {0, 1}, {0.0, 0.0});
+        check(sep[0].empty() && sep[1].empty(), "balance notice: carriers on different pairs mirror nothing");
+        const std::vector<std::string> lo = iqBalanceStartNotices({iq(-8000, -2000, qpsk, false), iq(2000, 8000, qpsk, false)}, {0, 0}, {});
+        check(lo[0].empty() && lo[1].empty(), "balance notice: QPSK 1/2 needs less than the estimate has at once");
+        const std::vector<std::string> ad = iqBalanceStartNotices({iq(-8000, -2000, m1024, true), b}, {0, 0}, {});
+        check(ad[0].empty() && !ad[1].empty(), "balance notice: an adaptive carrier needs none, its fixed mirror does");
+        // Swapped routes of one pair: the same baseband band on (0,1) and (1,0) are mirrors physically.
+        const std::vector<std::string> sw = iqBalanceStartNotices({b, b}, {iqPairKey(0, 1), iqPairKey(1, 0)}, {});
+        check(sw[0].find("the mirror of carrier 2") != std::string::npos, "balance notice: swapped routes of one pair mirror each other");
+    }
+
+    // A transmit filter whose length is forced is judged as built. Carrier 1 at 1024-QAM 8/9 beside
+    // carrier 2 at 1024-QAM 8/9, at the smallest gap the plan accepts: a short forced filter on
+    // carrier 1 leaves more of its image in carrier 2's band than the one the plan would size, and
+    // the pair is refused with the forced length named; a long one is accepted as the plan's is.
+    {
+        const int hi_mode = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+        auto specOf = [&](double lo, double hi) {
+            CarrierSpec sp = makeSpec(lo, hi, 93.75, 0.0013333);
+            sp.modes = {hi_mode};
+            return sp;
+        };
+        const CarrierPlan pa = derivePlan(48000, specOf(2400.0, 9600.0));
+        check(pa.ok, "forced taps: carrier 1 derives");
+        int first_ok = -1;
+        for (int g = 0; g <= 200 && first_ok < 0; ++g) {
+            const double lo_b = 9600.0 + g * 93.75;
+            std::vector<CarrierPlan> v{pa, derivePlan(48000, specOf(lo_b, lo_b + 7000.0))};
+            if (!v[1].ok) break;
+            if (validateCarriersCapped(v).empty()) first_ok = g;
+        }
+        check(first_ok > 0, "forced taps: some gap is accepted");
+        if (first_ok > 0) {
+            const double lo_b = 9600.0 + first_ok * 93.75;
+            const CarrierPlan pb = derivePlan(48000, specOf(lo_b, lo_b + 7000.0));
+            std::vector<CarrierPlan> base{pa, pb};
+            check(validateCarriersCapped(base).empty(), "forced taps: the unforced pair is accepted at its smallest gap");
+            const size_t planned = base[0].forced_tx_taps;   // 0: nothing forced
+            check(planned == 0, "forced taps: nothing is forced unless the caller says so");
+            size_t refused_at = 0;
+            std::string sentence;
+            for (size_t taps : {5u, 9u, 17u, 33u, 65u, 129u}) {
+                std::vector<CarrierPlan> v{pa, pb};
+                v[0].forced_tx_taps = taps;
+                const std::string why = validateCarriersCapped(v);
+                std::printf("  forced %3zu taps on carrier 1 at gap %d spacings: %s\n", taps, first_ok,
+                            why.empty() ? "accepted" : why.substr(0, 150).c_str());
+                if (!why.empty() && refused_at == 0) { refused_at = taps; sentence = why; }
+                if (refused_at) check(!why.empty() || taps > refused_at, "forced taps: sorted by length (info)");
+            }
+            check(refused_at > 0, "forced taps: a short forced transmit filter on carrier 1 is refused at the gap the plan accepted");
+            check(sentence.find("set by hand to " + std::to_string(refused_at) + " taps") != std::string::npos &&
+                  sentence.find("Carrier 1's transmit filter length") != std::string::npos,
+                  "forced taps: the refusal names carrier 1's forced length as the cause");
+            // The forced length is only a cause when it is carrier 1's: forced on the same carrier at a
+            // length that is long enough is accepted like the unforced pair.
+            std::vector<CarrierPlan> longer{pa, pb};
+            longer[0].forced_tx_taps = 255;
+            check(validateCarriersCapped(longer).empty(), "forced taps: a long forced filter is accepted at that gap");
         }
     }
 
