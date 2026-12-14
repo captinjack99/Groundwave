@@ -163,7 +163,13 @@ struct FFTEngine::Impl {
         twiddles_inv.resize(N / 2);
         for (size_t k = 0; k < N / 2; ++k) {
             float angle = -2.0f * static_cast<float>(M_PI) * static_cast<float>(k) / static_cast<float>(N);
-            twiddles[k] = ComplexSample(std::cos(angle), std::sin(angle));
+            // The cosine and sine are taken in double and rounded once to float:
+            // the float versions differ by one unit in the last place between C
+            // runtimes on a few entries, which made the transmit samples differ
+            // between platforms. The angle stays the float it always was, so
+            // the table is unchanged wherever the two runtimes already agreed.
+            const double angle_d = static_cast<double>(angle);
+            twiddles[k] = ComplexSample(static_cast<float>(std::cos(angle_d)), static_cast<float>(std::sin(angle_d)));
             twiddles_inv[k] = std::conj(twiddles[k]);
         }
 

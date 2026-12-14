@@ -1270,6 +1270,17 @@ Known limits of this round:
   `carrier_tx_test` pins a fingerprint of the transmit samples with a
   tolerance of 1e-6 of their norm in place of a bit hash (the Windows and
   Linux math libraries differ by one float step on a few FFT twiddles).
+- **Transmit samples are the same bit for bit on Windows and Linux.** The FFT
+  twiddle factors are computed in double precision and rounded once to float,
+  and the filter coefficients of the side-channel reconstructor are built the
+  same way. `carrier_tx_test` prints the same sample hash on both platforms.
+  On Windows the default plan's samples did not change; at FFT 1024 and
+  above a few samples may move by one float step.
+- **A timing correction that is huge or not a number can no longer overflow
+  an integer.** The fine-timing loop converts and adds its steps with
+  saturation, the synchronizer's timing step ignores a reading that is not a
+  number, and the PAPR reserve fraction is bounded before it becomes a tone
+  count.
 
 ### Modulation and mapping
 

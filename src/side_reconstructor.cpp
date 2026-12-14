@@ -114,8 +114,10 @@ void SideReconstructor::designAllPass(Biquad& bq, float f0_hz, float q) const {
     const float fs = designRate(sample_rate_);
     const float f0 = clampDesignFreq(f0_hz, fs);
     float w0 = 2.0f * static_cast<float>(M_PI) * f0 / fs;
-    float cw = std::cos(w0);
-    float sw = std::sin(w0);
+    // Rounded once from double so the coefficients do not depend on the
+    // single-precision functions of the C runtime.
+    float cw = static_cast<float>(std::cos(static_cast<double>(w0)));
+    float sw = static_cast<float>(std::sin(static_cast<double>(w0)));
     float alpha = sw / (2.0f * q);
     float a0 = 1.0f + alpha;
     bq.b0 = (1.0f - alpha) / a0;
@@ -130,8 +132,10 @@ void SideReconstructor::designHighpass(Biquad& bq, float f0_hz) const {
     const float fs = designRate(sample_rate_);
     const float f0 = clampDesignFreq(f0_hz, fs);
     float w0 = 2.0f * static_cast<float>(M_PI) * f0 / fs;
-    float cw = std::cos(w0);
-    float sw = std::sin(w0);
+    // Rounded once from double so the coefficients do not depend on the
+    // single-precision functions of the C runtime.
+    float cw = static_cast<float>(std::cos(static_cast<double>(w0)));
+    float sw = static_cast<float>(std::sin(static_cast<double>(w0)));
     float q = 0.707f;          // Butterworth = sqrt(2)/2
     float alpha = sw / (2.0f * q);
     float a0 = 1.0f + alpha;
@@ -147,8 +151,10 @@ void SideReconstructor::designLowpass(Biquad& bq, float f0_hz) const {
     const float fs = designRate(sample_rate_);
     const float f0 = clampDesignFreq(f0_hz, fs);
     float w0 = 2.0f * static_cast<float>(M_PI) * f0 / fs;
-    float cw = std::cos(w0);
-    float sw = std::sin(w0);
+    // Rounded once from double so the coefficients do not depend on the
+    // single-precision functions of the C runtime.
+    float cw = static_cast<float>(std::cos(static_cast<double>(w0)));
+    float sw = static_cast<float>(std::sin(static_cast<double>(w0)));
     float q = 0.707f;
     float alpha = sw / (2.0f * q);
     float a0 = 1.0f + alpha;

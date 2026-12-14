@@ -50,6 +50,33 @@ namespace {
 std::atomic<bool> g_timing_guard{true};
 inline bool timingGuardOn() { return g_timing_guard.load(std::memory_order_relaxed); }
 
+/// Largest timing correction, in samples, that a loop will queue. Far beyond
+/// any real move (a symbol is a few thousand samples at most) and small
+/// enough that two of them add, and one of them negates, without overflow.
+constexpr int kMaxTimingStep = 1 << 29;
+
+/// Whole-sample part of `x` (truncated toward zero) as an int, saturated to
+/// +-kMaxTimingStep. The conversion of a float outside the range of int, or of
+/// a NaN, is undefined; this one is checked in floating point first. A NaN
+/// has no direction and gives +kMaxTimingStep, a correction that discards
+/// samples: with the loop guard switched off (a test seam) the failure then
+/// stays the stall that the stall watchdog exists to catch.
+inline int saturatingTruncate(float x) {
+    constexpr float lim = static_cast<float>(kMaxTimingStep);
+    if (std::isnan(x)) return kMaxTimingStep;
+    if (x <= -lim) return -kMaxTimingStep;
+    if (x >= lim) return kMaxTimingStep;
+    return static_cast<int>(x);
+}
+
+/// a + b held inside +-kMaxTimingStep (both operands already are).
+inline int saturatingAddStep(int a, int b) {
+    const long long s = static_cast<long long>(a) + static_cast<long long>(b);
+    if (s >  kMaxTimingStep) return  kMaxTimingStep;
+    if (s < -kMaxTimingStep) return -kMaxTimingStep;
+    return static_cast<int>(s);
+}
+
 constexpr uint32_t PILOT_SEED    = 0xABCDEF01u;
 // PREAMBLE_SEED retired: the long preamble's active-bin values are now a
 // Zadoff-Chu (CAZAC) sequence (see generatePreambleFreqDomain), not LCG-BPSK.
@@ -209,8 +236,10 @@ SubcarrierAllocation computeAllocation(const OFDMParams& p) {
     // is 0, so the default allocation is byte-identical to before.
     if (p.papr_reserve_fraction > 0.f && a.data_indices.size() >= 2) {
         size_t total_active = a.data_indices.size() + a.pilot_indices.size();
+        // A fraction above 1 reserves no more than 1 does (the count is
+        // capped below); the clamp keeps the float-to-integer conversion in range.
         size_t n_reserve = static_cast<size_t>(std::ceil(
-            p.papr_reserve_fraction * static_cast<float>(total_active)));
+            std::min(p.papr_reserve_fraction, 1.f) * static_cast<float>(total_active)));
         n_reserve = std::min(n_reserve, a.data_indices.size() / 2);
         if (n_reserve == 0) n_reserve = 1;
 
@@ -1355,15 +1384,18 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
             // and 24 samples on a drift-free stream.
             const float residual = meas - static_cast<float>(timing_pending_);
             timing_accum_ += ft_cfg_.gain * residual;
-            const int step = static_cast<int>(timing_accum_);   // truncates to zero
+            // Checked in floating point before the conversion: an accumulator
+            // that is huge or not a number would make the cast undefined, and
+            // the sum below wrap.
+            const int step = saturatingTruncate(timing_accum_);   // truncates to zero
             if (step != 0) {
                 timing_accum_ -= static_cast<float>(step);
-                timing_pending_ += step;
+                timing_pending_ = saturatingAddStep(timing_pending_, step);
             }
             if (timingGuardOn()) {
                 // The error that drives the loop is clamped to +-bound, so
                 // the queue never needs to hold more than that.
-                const int lim = static_cast<int>(bound) + 1;
+                const int lim = saturatingTruncate(bound) + 1;
                 if (timing_pending_ >  lim) timing_pending_ =  lim;
                 if (timing_pending_ < -lim) timing_pending_ = -lim;
             }
@@ -1425,7 +1457,8 @@ int OFDMDemodulator::takeTimingCorrection() {
 
 void OFDMDemodulator::enableFineTiming(const FineTimingConfig& cfg) {
     ft_cfg_ = cfg;
-    if (ft_cfg_.gain <= 0.f) ft_cfg_.gain = 0.5f;
+    if (!(ft_cfg_.gain > 0.f)) ft_cfg_.gain = 0.5f;           // zero, negative, or NaN
+    if (!(ft_cfg_.max_error >= 0.f)) ft_cfg_.max_error = 0.f;  // negative or NaN: the CP
     if (!(ft_cfg_.deadband >= 0.f)) ft_cfg_.deadband = 0.f;   // negative or NaN
     fine_timing_    = true;
     timing_accum_   = 0.f;
@@ -3041,6 +3074,10 @@ int OFDMSynchronizer::trackTiming(const ComplexBuf& samples) {
     // Valid to about +/-2 samples (see above); beyond that it only says
     // "at least two".
     err = std::clamp(err, -2.0, 2.0);
+    // std::clamp passes a NaN through, and samples that overflow in the gates
+    // above give one: such a reading is no reading, and the accumulator is
+    // left as it is (adding it would make the conversion below undefined).
+    if (!std::isfinite(err)) return 0;
 
     // First-order position loop, gain 0.5. |accum_timing_| < 1 on entry and a
     // call adds at most 0.5 * 2 = 1, so the integer part taken out below is
