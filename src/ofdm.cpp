@@ -45,6 +45,10 @@ namespace gw {
 // =========================================================================
 
 namespace {
+/// Switch for the non-finite guards of the fine-timing loop (on in every build
+/// but the one test that forces a stall).
+std::atomic<bool> g_timing_guard{true};
+inline bool timingGuardOn() { return g_timing_guard.load(std::memory_order_relaxed); }
 
 constexpr uint32_t PILOT_SEED    = 0xABCDEF01u;
 // PREAMBLE_SEED retired: the long preamble's active-bin values are now a
@@ -1331,7 +1335,13 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         float meas = windowOffsetSamples();
         if (meas >  bound) meas =  bound;
         if (meas < -bound) meas = -bound;
-        if (ft_cfg_.deadband > 0.f && std::fabs(meas) <= ft_cfg_.deadband) {
+        if (timingGuardOn() && !std::isfinite(meas)) {
+            // A NaN reading passes both clamps above, and a NaN in the
+            // accumulator becomes INT_MIN in the integer cast below: the
+            // queued correction would then be about two billion samples.
+            // Nothing is measured; the loop holds what it has queued.
+            timing_accum_ = 0.f;
+        } else if (ft_cfg_.deadband > 0.f && std::fabs(meas) <= ft_cfg_.deadband) {
             // Inside the deadband another loop owns the error: drop the
             // partial accumulation so it cannot creep into a slip later, and
             // leave anything already queued as it is.
@@ -1349,6 +1359,13 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
             if (step != 0) {
                 timing_accum_ -= static_cast<float>(step);
                 timing_pending_ += step;
+            }
+            if (timingGuardOn()) {
+                // The error that drives the loop is clamped to +-bound, so
+                // the queue never needs to hold more than that.
+                const int lim = static_cast<int>(bound) + 1;
+                if (timing_pending_ >  lim) timing_pending_ =  lim;
+                if (timing_pending_ < -lim) timing_pending_ = -lim;
             }
         }
     }
@@ -1396,6 +1413,8 @@ void OFDMDemodulator::notifyWindowShift(int samples) {
     // The smoothed position (the SFO loop's input) is in the same frame.
     if (sro_) sro_->shiftWindow(static_cast<float>(samples), N);
 }
+
+void OFDMDemodulator::setTimingGuardForTest(bool on) { g_timing_guard.store(on); }
 
 int OFDMDemodulator::takeTimingCorrection() {
     const int n = timing_pending_;
@@ -1814,6 +1833,9 @@ float OFDMDemodulator::trackWindowDelay() {
     int lo = 0, hi = 0;
     windowSearchRange(/*acquire=*/false, lo, hi);
     const float raw = estimateWindowOffset(lo, hi);
+    // A reading that is not a number (pilots that overflowed) is no reading:
+    // the delay held stays, so the loops that follow it never see a NaN.
+    if (timingGuardOn() && !std::isfinite(raw) && std::isfinite(window_delay_)) return window_delay_;
     const float lim = static_cast<float>(windowJumpLimit());
     // The hold protects a reading the pilots support. A match well below the
     // level this lock has seen (kWindowPeakFloor of its running mean) means the

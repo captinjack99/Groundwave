@@ -51,6 +51,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <exception>
 #include <memory>
 #include <random>
@@ -72,6 +73,9 @@ namespace {
 
 int g_failures = 0;
 int g_checks   = 0;
+// Stall drops and estimator resets over every healthy link the tests run
+// (finish() and the small-FFT bursts add to it): none may happen.
+uint64_t g_guard_events = 0;
 void check(bool ok, const std::string& what) {
     ++g_checks;
     if (!ok) { ++g_failures; std::printf("  FAIL: %s\n", what.c_str()); }
@@ -374,6 +378,7 @@ void feedChunks(CarrierRx& rx, const ComplexBuf& x, size_t chunk) {
 
 RxOut finish(CarrierRx& rx, const std::vector<LinkPacket>& sent) {
     RxOut o;
+    g_guard_events += rx.stats().stall_drops + rx.stats().state_resets;
     o.d = collect(rx, sent);
     o.st = rx.stats();
     o.state = rx.state();
@@ -1946,7 +1951,7 @@ void testPreambleCheckSmallFft() {
 // One burst through CarrierRx: random leading noise, F frames of mode 48 with
 // a periodic preamble every second frame (so the periodic check runs), noise
 // at `esn0_db`. Returns the receiver's counts.
-struct BurstResult { uint64_t acq = 0, lost = 0, frames = 0, checks_failed = 0, realigned = 0, jumps = 0, jumps_followed = 0, unconfirmed = 0, pls_failed = 0; size_t sent_frames = 0; bool ok = false; };
+struct BurstResult { uint64_t acq = 0, lost = 0, frames = 0, checks_failed = 0, realigned = 0, jumps = 0, jumps_followed = 0, unconfirmed = 0, pls_failed = 0, stall = 0, resets = 0, lookback = 0; size_t sent_frames = 0; bool ok = false; };
 
 // `pad_fixed` >= 0 replaces the seed's random lead-in (samples before the
 // burst); the noise stays the seed's, sample for sample.
@@ -1976,10 +1981,132 @@ BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db
     r.realigned = rx.stats().window_realigned;
     r.unconfirmed = rx.stats().acq_unconfirmed;
     r.pls_failed = rx.stats().pls_failed;
+    r.stall = rx.stats().stall_drops;
+    r.resets = rx.stats().state_resets;
+    r.lookback = rx.stats().lookback_relocks;
+    g_guard_events += r.stall + r.resets;
     r.jumps = rx.demodulator().windowJumpsSeen();
     r.jumps_followed = rx.demodulator().windowJumpsAccepted();
     r.ok = true;
     return r;
+}
+
+// A new transmission with new timing after a pause. The first transmission
+// is a frame or three, a pause that is not a whole number of frames follows (it
+// carries noise like the rest of the stream, 20 dB above the floor mode's
+// loss point, so the pause is only some 16 dB under the signal and the
+// signal-gone rule never counts it), then a transmitter that restarts
+// (markDiscontinuity) sends ten frames behind a new preamble. A locked receiver
+// used to cut the frames after the first transmission blind on the old cadence,
+// take the new preamble for payload, and drop the lock only at its next
+// periodic check, with the new transmission mostly gone: on the default plan all
+// of it, on FFT 64 a third. Every packet of the second transmission must come
+// back, as on the same stream without noise, and the look-back must have acted.
+struct NewTimingRun { size_t expected = 0, missing = 0, corrupt = 0; uint64_t relocks = 0, acq = 0, lost = 0; };
+
+NewTimingRun newTimingRun(const OFDMParams& o, size_t first_frames, long gap_samples, double esn0_db, uint32_t seed) {
+    const uint8_t m48 = kLinkModeLowRateFrom;
+    const CarrierLinkConfig cfg = makeCfg(o, m48, m48, 1.0, kLowRateFloor);
+    CarrierTx tx(cfg);
+    Packets pk1(0x4E540000u + seed);
+    ComplexBuf x(1000, ComplexSample(0.f, 0.f));
+    const Sig a = transmit(tx, pk1, first_frames);
+    x.insert(x.end(), a.x.begin(), a.x.end());
+    x.insert(x.end(), static_cast<size_t>(gap_samples), ComplexSample(0.f, 0.f));
+    CarrierTx tx2(cfg);
+    tx2.markDiscontinuity();
+    Packets pk2(0x4E550000u + seed);
+    const Sig b = transmit(tx2, pk2, 10);
+    x.insert(x.end(), b.x.begin(), b.x.end());
+    // The packets of the second transmission that a fresh receiver takes from
+    // it alone, without noise.
+    ComplexBuf alone(1000, ComplexSample(0.f, 0.f));
+    alone.insert(alone.end(), b.x.begin(), b.x.end());
+    alone.insert(alone.end(), 3 * carrierPreambleSamples(cfg), ComplexSample(0.f, 0.f));
+    CarrierRx ref(cfg);
+    feedChunks(ref, alone, 480);
+    std::vector<bool> want(pk2.sent.size(), false);
+    {
+        LinkPacket p;
+        while (ref.pop(p)) { const uint32_t id = idOf(p); if (id < pk2.sent.size() && pk2.sent[id].data == p.data) want[id] = true; }
+    }
+    addNoise(x, sigma2For(cfg, esn0_db), 0x4E560000u + seed);
+    CarrierRx rx(cfg);
+    feedChunks(rx, x, 480);
+    NewTimingRun r;
+    std::vector<bool> got(pk2.sent.size(), false);
+    LinkPacket p;
+    while (rx.pop(p)) {
+        const uint32_t id = idOf(p);
+        if (id < pk2.sent.size() && pk2.sent[id].data == p.data && pk2.sent[id].stream == p.stream) got[id] = true;
+        else if (id >= pk1.sent.size() || pk1.sent[id].data != p.data) ++r.corrupt;
+    }
+    for (size_t i = 0; i < want.size(); ++i) if (want[i]) { ++r.expected; if (!got[i]) ++r.missing; }
+    r.relocks = rx.stats().lookback_relocks;
+    r.acq = rx.stats().acquisitions;
+    r.lost = rx.stats().locks_lost;
+    g_guard_events += rx.stats().stall_drops + rx.stats().state_resets;
+    return r;
+}
+
+void testNewTimingAfterPause() {
+    std::printf("=== new transmission with new timing after a pause ===\n");
+    struct C { const char* name; OFDMParams o; size_t first; double gap_frames; };
+    const C cs[] = { {"default FFT 256, 1 frame, pause 5 frames", defaultOfdm(), 1, 5.0},
+                     {"default FFT 256, 3 frames, pause 1.5 frames", defaultOfdm(), 3, 1.5},
+                     {"FFT 64 at 12 kHz, 1 frame, pause 1 frame", smallFftParams(64, 12000, 8), 1, 1.0},
+                     {"FFT 64 at 12 kHz, 1 frame, no pause", smallFftParams(64, 12000, 8), 1, 0.0} };
+    for (const C& c : cs) {
+        const CarrierLinkConfig cfg = makeCfg(c.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, 1.0, kLowRateFloor);
+        const long gap = static_cast<long>(c.gap_frames * static_cast<double>(carrierFrameSamples(cfg))) + 37;
+        const NewTimingRun r = newTimingRun(c.o, c.first, gap, kLoss1.lowrate_bpsk_14 + 20.0, 7);
+        char msg[300];
+        std::snprintf(msg, sizeof msg, "%s: %zu packets of the second transmission expected, %zu missing, %zu corrupt, look-back relocks %llu, acquisitions %llu, locks lost %llu",
+                      c.name, r.expected, r.missing, r.corrupt, static_cast<unsigned long long>(r.relocks),
+                      static_cast<unsigned long long>(r.acq), static_cast<unsigned long long>(r.lost));
+        std::printf("  %s\n", msg);
+        check(r.expected >= 8 && r.missing == 0 && r.corrupt == 0, msg);
+    }
+}
+
+// --failcost <plan> [repeats]: wall time per frame that fails while locked.
+// Two frames of signal lock the receiver, then noise 5 dB under the signal's
+// level fills six frame lengths: every one of those frames fails its header
+// with the lock kept, and each is followed by the look-back search.
+void measureFailedFrameCost(int plan, int repeats) {
+    OFDMParams o;
+    int fm = kLowRateFloor;
+    bool plain = true;
+    switch (plan) {
+        case 0: o = defaultOfdm(); break;
+        case 1: o = notchedOfdm(); break;
+        case 2: o.fft_size = 8192; o.sample_rate = 48000; fm = static_cast<int>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1)); plain = false; break;
+        default: o.fft_size = 16384; o.sample_rate = 96000; fm = static_cast<int>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1)); plain = false; break;
+    }
+    const CarrierLinkConfig cfg = plain ? makeCfg(o, static_cast<uint8_t>(fm), static_cast<uint8_t>(fm), 1.0, fm)
+                                        : makeCarrierLinkConfig(o, static_cast<uint8_t>(fm), 0.100, 1.0, fm);
+    CarrierTx tx(cfg);
+    Packets pk(0xFC050000u);
+    Sig s = transmit(tx, pk, 2);
+    addNoise(s.x, sigma2For(cfg, 30.0), 5u);
+    ComplexBuf tail(6 * carrierFrameSamples(cfg), ComplexSample(0.f, 0.f));
+    addNoise(tail, sigma2For(cfg, 5.0), 6u);
+    double total = 0.0;
+    uint64_t failed = 0, relocks = 0, frames = 0;
+    for (int r = 0; r < repeats; ++r) {
+        CarrierRx rx(cfg);
+        feedChunks(rx, s.x, 4800);
+        const uint64_t f0 = rx.stats().pls_failed;
+        const auto t0 = std::chrono::steady_clock::now();
+        feedChunks(rx, tail, 4800);
+        total += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        failed += rx.stats().pls_failed - f0;
+        relocks += rx.stats().lookback_relocks;
+        frames += rx.stats().frames;
+    }
+    std::printf("plan %d: frame %zu samples, %llu frames cut, %llu failed while locked, %llu look-back relocks, %.3f ms per failed frame\n",
+                plan, carrierFrameSamples(cfg), static_cast<unsigned long long>(frames), static_cast<unsigned long long>(failed),
+                static_cast<unsigned long long>(relocks), failed ? 1e3 * total / static_cast<double>(failed) : 0.0);
 }
 
 // 14r: acquisition at a small FFT, through the whole receiver. The plans'
@@ -1999,9 +2126,11 @@ void testSmallFftAcquisition() {
         for (double esn0 : {kLoss1.lowrate_bpsk_14, 30.0}) {
             const bool low = esn0 < 0.0;
             const size_t bursts = low ? kBurstsLow : kBursts;
-            size_t first_ok = 0, lost_total = 0, extra = 0, realigned = 0, jumps = 0, followed = 0, failed_frames = 0;
+            size_t first_ok = 0, lost_total = 0, extra = 0, realigned = 0, jumps = 0, followed = 0, failed_frames = 0, guard_drops = 0, relocks = 0;
             for (size_t b = 0; b < bursts; ++b) {
                 const BurstResult r = runSmallFftBurst(p.o, kLowRateFloor, esn0, static_cast<uint32_t>(b + 1), kFrames);
+                guard_drops += r.stall + r.resets;
+                relocks += r.lookback;
                 if (r.acq == 1 && r.frames + 1 >= r.sent_frames) ++first_ok;
                 if (r.acq > 1) ++extra;
                 lost_total += r.lost;
@@ -2014,6 +2143,16 @@ void testSmallFftAcquisition() {
                           p.name, esn0, first_ok, bursts, extra, lost_total, realigned, failed_frames, jumps, followed);
             std::printf("  %s\n", msg);
             check(first_ok == bursts && lost_total == 0 && failed_frames == 0, msg);
+            // The stall watchdog and the estimator check never act on a link
+            // whose frames arrive, at the floor level included.
+            std::snprintf(msg, sizeof msg, "%s at %.2f dB: stall drops and estimator resets over %zu bursts: %zu (none allowed)",
+                          p.name, esn0, bursts, guard_drops);
+            check(guard_drops == 0, msg);
+            // A weak but healthy link fails headers by chance; the look-back
+            // for a preamble among them never drops its lock.
+            std::snprintf(msg, sizeof msg, "%s at %.2f dB: look-back relocks over %zu bursts: %zu (none allowed)",
+                          p.name, esn0, bursts, relocks);
+            check(relocks == 0, msg);
             // The pilot grid's timing estimate hops by whole alias periods at a
             // low SNR; the hold on far readings (kWindowJumpConfirm in ofdm.cpp)
             // keeps the window where it is. At -4.37 dB the periodic check still
@@ -2798,6 +2937,46 @@ void testFarEnd(size_t seeds) {
                 check(events == 0 && windows >= 200, msg);
             }
         }
+    }
+    // A look at another body count waits for the next look to agree. After
+    // reset() the receiver is as new, so a look before it must not pair with
+    // one after it. One burst of a single frame holds one preamble.
+    {
+        const OFDMParams o = smallFftParams(64, 12000, 8);
+        const size_t K0 = farConfig(o, makeCfg(o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, 0.0, kLowRateFloor).frame.preamble_long_syms, 0, 0).frame.preamble_long_syms;
+        const CarrierLinkConfig tx_cfg = farConfig(o, K0 + 2, 0, 0), rx_cfg = farConfig(o, K0, 0, 0);
+        auto burst = [&](uint32_t seed) {
+            CarrierTx tx(tx_cfg);
+            Packets pk(0xFB100000u + seed);
+            ComplexBuf x(61 + seed * 7, ComplexSample(0.f, 0.f));
+            pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+            tx.emitFrame(x);
+            addNoise(x, sigma2For(tx_cfg, 30.0), 0xFB200000u + seed);
+            x.insert(x.end(), 4 * carrierFrameSamples(tx_cfg), ComplexSample(0.f, 0.f));
+            return x;
+        };
+        auto feed = [](CarrierRx& rx, const ComplexBuf& x) {
+            for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
+        };
+        CarrierRx rx(rx_cfg);
+        feed(rx, burst(1));
+        const uint64_t after_one = rx.stats().far_long_events;
+        feed(rx, burst(2));
+        const uint64_t paired = rx.stats().far_long_events;
+        char msg[300];
+        std::snprintf(msg, sizeof msg, "far end K+2: one look reports nothing (%llu), a second look at the same length without a reset reports (%llu, need at least 1)",
+                      static_cast<unsigned long long>(after_one), static_cast<unsigned long long>(paired));
+        std::printf("  %s\n", msg);
+        check(after_one == 0 && paired >= 1, msg);
+
+        CarrierRx rr(rx_cfg);
+        feed(rr, burst(1));
+        rr.reset();
+        feed(rr, burst(2));
+        const uint64_t across = rr.stats().far_long_events;
+        std::snprintf(msg, sizeof msg, "far end K+2: a look, reset(), one more look: %llu reports (need none)", static_cast<unsigned long long>(across));
+        std::printf("  %s\n", msg);
+        check(across == 0, msg);
     }
 }
 
@@ -4355,6 +4534,317 @@ void measurePayloadFalseAlarm(size_t windows, int plan, double level_db, double 
     }
 }
 
+// ---------------------------------------------------------------------------
+// 14k: samples that are not numbers, or are absurdly large. Three bad samples
+// in a valid burst (one finite and large, two past the float range once
+// squared) used to leave the receiver locked and silent for good: the fine
+// timing loop turned a NaN window reading into a queued correction of two
+// billion samples, which swallowed every sample that followed. Each of the four
+// layers is shown on its own: the input screen, the fine-timing loop, the
+// estimator check, and the stall watchdog.
+// ---------------------------------------------------------------------------
+
+// The default plan, or (small) FFT 64 at 12 kHz with a 8-sample prefix, which
+// has a quarter of the samples a frame and is what the property test runs on.
+static CarrierLinkConfig guardCfg(bool small = false) {
+    const std::vector<ModeCase> m = modeCases();   // [0] QPSK 1/2, [2] BPSK 1/2 x4
+    return makeCfg(small ? smallFftParams(64, 12000, 8) : defaultOfdm(), m[2].mode, m[0].mode);
+}
+
+struct GuardBurst { ComplexBuf x; std::vector<LinkPacket> sent; };
+
+static GuardBurst guardBurst(const CarrierLinkConfig& cfg, uint32_t seed, size_t frames) {
+    CarrierTx tx(cfg);
+    Packets pk(seed);
+    GuardBurst b;
+    b.x = transmit(tx, pk, frames).x;
+    addNoise(b.x, sigma2For(cfg, 30.0), seed + 1u);
+    b.sent = std::move(pk.sent);
+    return b;
+}
+
+// Silence between bursts: 100000 samples is 2.1 s at 48 kHz, 7 frames of the
+// default plan, more than the 3 failed frames that end a lock on a signal that
+// has gone.
+constexpr size_t kGuardGap = 100000;
+constexpr size_t kGuardGapShort = 12500;   // the property test's gap (FFT 64 at 12 kHz): about 3.6 frames
+
+static void guardFeedSilence(CarrierRx& rx, size_t n) {
+    const ComplexBuf z(n);
+    feedChunks(rx, z, 4096);
+}
+
+// A clean burst after a gap: how many of its packets come back (the stale
+// packets of whatever came before are dropped first), and how many are wrong.
+static size_t guardRecover(CarrierRx& rx, const CarrierLinkConfig& cfg, const GuardBurst& b, size_t gap, size_t& corrupt) {
+    LinkPacket stale;
+    while (rx.pop(stale)) {}
+    guardFeedSilence(rx, gap);
+    feedChunks(rx, b.x, 4096);
+    guardFeedSilence(rx, 2 * carrierPreambleSamples(cfg) + 4000);
+    const Delivered d = collect(rx, b.sent);
+    corrupt += d.corrupt;
+    return d.ids.size();
+}
+
+static bool guardReadoutsFinite(CarrierRx& rx) {
+    bool ok = std::isfinite(rx.snrDb()) && std::isfinite(rx.cfoHz()) && std::isfinite(rx.wideCfoHz()) &&
+              std::isfinite(rx.coarseOffsetHz()) && std::isfinite(rx.driftRateHzPerS()) &&
+              std::isfinite(rx.clockPpm()) && std::isfinite(rx.stats().refused_hz_last);
+    for (const CarrierRxFrame& f : rx.takeFrames())
+        ok = ok && std::isfinite(f.power) && std::isfinite(f.snr_db);
+    return ok;
+}
+
+// The three samples of the failure, written into a clean 40-frame burst.
+static void guardPoison(GuardBurst& b) {
+    b.x[394970] = ComplexSample(-1543.05f, 22.01f);
+    b.x[395738] = ComplexSample(1.131e38f, 3.148e38f);
+    b.x[395741] = ComplexSample(-2.403e37f, -1.378e37f);
+}
+
+struct GuardCase { const char* name; bool input, state, timing; };
+
+static void testGuards() {
+    std::printf("=== 14k: samples that are not numbers or are absurdly large ===\n");
+    const CarrierLinkConfig cfg = guardCfg();
+    const GuardBurst clean = guardBurst(cfg, 4242, 40);
+    const GuardBurst clean2 = guardBurst(cfg, 777, 40);
+    check(clean.x.size() > 395741, "the test burst is long enough to hold the three samples");
+    size_t corrupt0 = 0;
+    CarrierRx rx0(cfg);
+    const size_t base1 = guardRecover(rx0, cfg, clean, 0, corrupt0);
+    const size_t base2 = guardRecover(rx0, cfg, clean2, kGuardGap, corrupt0);
+    std::printf("  clean bursts: %zu and %zu packets back of %zu and %zu sent\n", base1, base2, clean.sent.size(), clean2.sent.size());
+    // The packets still queued in the transmitter when the burst ends are never sent.
+    check(base1 + 16 >= clean.sent.size() && base2 + 16 >= clean2.sent.size() && corrupt0 == 0,
+          "a clean receiver returns the packets of both clean bursts (all but those of the last frame)");
+
+    GuardBurst poisoned = clean;
+    guardPoison(poisoned);
+
+    // Each case switches off the layers that are not its own. After the
+    // poisoned burst, two clean bursts must come back in full.
+    const GuardCase cases[] = {
+        {"all layers on",                            true,  true,  true },
+        {"input screen alone (state check, loop guard off)", true,  false, false},
+        {"fine-timing loop guard alone",             false, false, true },
+        {"estimator check alone",                    false, true,  false},
+        {"stall watchdog alone (the other three off)", false, false, false},
+    };
+    for (const GuardCase& gc : cases) {
+        OFDMDemodulator::setTimingGuardForTest(gc.timing);
+        CarrierRx rx(cfg);
+        rx.setGuardsForTest(gc.input, gc.state);
+        // Chunks of 1024: the first sample count at which the stall watchdog
+        // fired is read between them.
+        uint64_t stall_at = 0;
+        for (size_t i = 0; i < poisoned.x.size(); i += 1024) {
+            rx.process(poisoned.x.data() + i, std::min<size_t>(1024, poisoned.x.size() - i));
+            if (stall_at == 0 && rx.stats().stall_drops > 0) stall_at = rx.stats().samples_in;
+        }
+        const bool finite_dmg = guardReadoutsFinite(rx);
+        size_t corrupt = 0;
+        const size_t a = guardRecover(rx, cfg, clean, kGuardGap, corrupt);
+        const size_t b = guardRecover(rx, cfg, clean2, kGuardGap, corrupt);
+        const CarrierRxStats& s = rx.stats();
+        char msg[320];
+        std::snprintf(msg, sizeof msg,
+                      "%s: after the poisoned burst two clean bursts return %zu and %zu of %zu and %zu (rejected %llu, state resets %llu, stall drops %llu%s)",
+                      gc.name, a, b, base1, base2, static_cast<unsigned long long>(s.samples_rejected),
+                      static_cast<unsigned long long>(s.state_resets), static_cast<unsigned long long>(s.stall_drops),
+                      stall_at ? ", stall seen in the poisoned burst" : "");
+        std::printf("  %s\n", msg);
+        check(a == base1 && b == base2 && corrupt == 0, msg);
+        check(finite_dmg && guardReadoutsFinite(rx), std::string(gc.name) + ": every readout and frame report is finite");
+        if (gc.input) check(s.samples_rejected == 2, std::string(gc.name) + ": the two samples past the bound are counted");
+        else          check(s.samples_rejected == 0, std::string(gc.name) + ": nothing is rejected with the input screen off");
+        if (!gc.input && !gc.state && !gc.timing) {
+            // The watchdog alone: it must have fired, and within a few frames
+            // of the bad samples (the frame that holds them is cut up to one
+            // frame later, then kCarrierRxStallFrames frames are consumed).
+            const uint64_t unit_len = 15040;   // a frame and its preamble at this plan (13824 + 1216)
+            check(s.stall_drops >= 1 && stall_at != 0, std::string(gc.name) + ": the watchdog fired");
+            check(stall_at != 0 && stall_at <= 395741u + (kCarrierRxStallFrames + 3) * unit_len + 1024u,
+                  std::string(gc.name) + ": the watchdog fired within " + std::to_string(kCarrierRxStallFrames + 3) +
+                  " frame lengths of the bad samples");
+        } else {
+            check(s.stall_drops == 0, std::string(gc.name) + ": the watchdog did not need to fire");
+        }
+    }
+    OFDMDemodulator::setTimingGuardForTest(true);
+
+    // Zero in place of the bad samples, or a lost stretch: which recovers more
+    // of the poisoned burst itself. Lost: the samples are left out and the
+    // receiver told, as a capture overrun would.
+    {
+        GuardBurst zeroed = poisoned;
+        zeroed.x[395738] = zeroed.x[395741] = ComplexSample(0.f, 0.f);
+        CarrierRx rz(cfg);
+        feedChunks(rz, zeroed.x, 4096);
+        guardFeedSilence(rz, 2 * carrierPreambleSamples(cfg) + 4000);
+        const size_t kept_zero = collect(rz, clean.sent).ids.size();
+        CarrierRx rl(cfg);
+        rl.setGuardsForTest(false, true);
+        size_t from = 0;
+        for (const size_t bad : {size_t(395738), size_t(395741)}) {
+            feedChunks(rl, ComplexBuf(poisoned.x.begin() + static_cast<ptrdiff_t>(from), poisoned.x.begin() + static_cast<ptrdiff_t>(bad)), 4096);
+            rl.notifySamplesLost();
+            from = bad + 1;
+        }
+        feedChunks(rl, ComplexBuf(poisoned.x.begin() + static_cast<ptrdiff_t>(from), poisoned.x.end()), 4096);
+        guardFeedSilence(rl, 2 * carrierPreambleSamples(cfg) + 4000);
+        const size_t kept_lost = collect(rl, clean.sent).ids.size();
+        std::printf("  poisoned burst itself, packets back of %zu: zero in place %zu, lost stretch %zu\n", base1, kept_zero, kept_lost);
+        check(kept_zero >= kept_lost, "zero in place of a bad sample returns at least as many packets as treating it as lost samples");
+    }
+}
+
+// Short bursts damaged at random places with NaN, infinity, 1e30, the largest
+// float, and huge finite values, 200 times on one receiver. After every one, a
+// clean burst comes back in full and every readout is a number.
+static void testGuardsGarbage(size_t iters) {
+    std::printf("=== 14k2: garbage property, %zu iterations ===\n", iters);
+    const CarrierLinkConfig cfg = guardCfg(true);
+    const GuardBurst sb = guardBurst(cfg, 91, 2);
+    size_t corrupt0 = 0;
+    CarrierRx rx0(cfg);
+    const size_t base = guardRecover(rx0, cfg, sb, 0, corrupt0);
+    check(base > 0 && corrupt0 == 0, "the short clean burst returns packets on a fresh receiver");
+    CarrierRx rx(cfg);
+    std::mt19937 rng(0x6A2BA6Eu);
+    size_t bad_recover = 0, bad_finite = 0, corrupt = 0;
+    const double cpu0 = threadCpuSeconds();
+    for (size_t it = 0; it < iters; ++it) {
+        ComplexBuf x = sb.x;
+        const size_t nstretch = 1 + rng() % 3;
+        for (size_t k = 0; k < nstretch; ++k) {
+            const size_t pos = rng() % x.size();
+            const size_t len = (rng() % 2) ? 1 + rng() % 3 : 1 + rng() % 600;
+            const unsigned kind = rng() % 6;
+            for (size_t i = pos; i < pos + len && i < x.size(); ++i) {
+                float re, im;
+                switch (kind) {
+                case 0:  re = im = std::numeric_limits<float>::quiet_NaN(); break;
+                case 1:  re = im = std::numeric_limits<float>::infinity(); break;
+                case 2:  re = im = 1e30f; break;
+                case 3:  re = im = std::numeric_limits<float>::max(); break;
+                case 4:  re = (rng() % 2 ? 1.f : -1.f) * std::pow(10.f, 5.f + static_cast<float>(rng() % 34));
+                         im = (rng() % 2 ? 1.f : -1.f) * std::pow(10.f, 5.f + static_cast<float>(rng() % 34)); break;
+                default: re = std::numeric_limits<float>::quiet_NaN(); im = 0.f; break;
+                }
+                x[i] = ComplexSample(re, im);
+            }
+        }
+        feedChunks(rx, x, 4096);
+        if (!guardReadoutsFinite(rx)) ++bad_finite;
+        // Let the receiver settle first. After a stretch of values at 1e5 to 1e11
+        // (finite, so kept, and 100 to 220 dB over the burst) it can hold the end
+        // of the damaged burst for a frame: in 2 of 200 iterations the burst's own
+        // last 7 packets came out during the gap, which is not what is measured
+        // here. They carry the same ids as the clean burst, so they are drained
+        // before the clean burst is sent.
+        guardFeedSilence(rx, kGuardGapShort);
+        const size_t got = guardRecover(rx, cfg, sb, kGuardGapShort, corrupt);
+        if (got != base) ++bad_recover;
+        if (!guardReadoutsFinite(rx)) ++bad_finite;
+    }
+    const double secs = threadCpuSeconds() - cpu0;   // processor time: another job on the machine does not count
+    const CarrierRxStats& s = rx.stats();
+    char msg[300];
+    std::snprintf(msg, sizeof msg,
+                  "%zu iterations in %.1f s of processor time: %zu clean bursts not in full (of %zu packets), %zu readouts not finite, %zu corrupt packets; rejected %llu, state resets %llu, stall drops %llu",
+                  iters, secs, bad_recover, base, bad_finite, corrupt, static_cast<unsigned long long>(s.samples_rejected),
+                  static_cast<unsigned long long>(s.state_resets), static_cast<unsigned long long>(s.stall_drops));
+    std::printf("  %s\n", msg);
+    check(bad_recover == 0 && corrupt == 0, "every clean burst after damage comes back in full: " + std::string(msg));
+    check(bad_finite == 0, "every readout is finite after every iteration");
+    check(secs < 20.0, "the property runs in under 20 s of processor time");
+}
+
+// ---------------------------------------------------------------------------
+// 14k3: the receiver does not depend on the scale of its input, up to the
+// limit. kCarrierRxMaxSample is only honest if a burst delivers the same
+// packets at every scale below it, with nothing rejected, no estimator reset,
+// no stall drop, and every readout a number. The scales are the ones real
+// sources use: the burst's own level, a gain of 1000, a peak at 16-bit full
+// scale (32767), 24-bit (8388607), 32-bit (2.1e9), and 1e11 (a factor of 10
+// below the limit). The noise is scaled with the signal.
+// ---------------------------------------------------------------------------
+
+static float guardPeak(const ComplexBuf& x) {
+    float m = 0.f;
+    for (const ComplexSample& v : x) m = std::max(m, std::max(std::fabs(v.real()), std::fabs(v.imag())));
+    return m;
+}
+
+struct GuardScaleRun { std::vector<uint32_t> ids; size_t corrupt = 0; bool finite = true; CarrierRxStats st; };
+
+static GuardScaleRun guardScaleRun(const CarrierLinkConfig& cfg, const GuardBurst& b, double scale) {
+    GuardBurst s = b;
+    for (ComplexSample& v : s.x) v = ComplexSample(static_cast<float>(v.real() * scale), static_cast<float>(v.imag() * scale));
+    CarrierRx rx(cfg);
+    feedChunks(rx, s.x, 4096);
+    guardFeedSilence(rx, 2 * carrierPreambleSamples(cfg) + 4000);
+    GuardScaleRun r;
+    r.finite = guardReadoutsFinite(rx);
+    const Delivered d = collect(rx, b.sent);
+    r.ids = d.ids;
+    r.corrupt = d.corrupt;
+    r.st = rx.stats();
+    return r;
+}
+
+static void testGuardsScale() {
+    std::printf("=== 14k3: input scale up to the limit ===\n");
+    for (const bool small : {false, true}) {
+        const char* plan = small ? "FFT 64 at 12 kHz" : "default plan";
+        const CarrierLinkConfig cfg = guardCfg(small);
+        const GuardBurst b = guardBurst(cfg, small ? 91u : 4242u, small ? 2 : 6);
+        const float peak = guardPeak(b.x);
+        check(peak > 0.f && peak < 100.f, std::string(plan) + ": the burst's own peak is a normal level");
+        const GuardScaleRun base = guardScaleRun(cfg, b, 1.0);
+        check(base.ids.size() > 0 && base.corrupt == 0 && base.st.samples_rejected == 0,
+              std::string(plan) + ": scale 1 delivers packets and rejects nothing");
+        struct Sc { const char* name; double peak_target; };   // 0: a plain gain of 1000
+        const Sc scs[] = {
+            {"gain 1000", 0.0}, {"peak 32767", 32767.0}, {"peak 8388607", 8388607.0},
+            {"peak 2.1e9", 2.1e9}, {"peak 1e11", 1.0e11},
+        };
+        std::printf("  %s, peak %.3f, scale 1: %zu packets\n", plan, static_cast<double>(peak), base.ids.size());
+        for (const Sc& sc : scs) {
+            const double scale = sc.peak_target > 0.0 ? sc.peak_target / static_cast<double>(peak) : 1000.0;
+            const GuardScaleRun r = guardScaleRun(cfg, b, scale);
+            char msg[360];
+            std::snprintf(msg, sizeof msg,
+                          "%s, %s (x%.4g): %zu packets of scale 1's %zu, corrupt %zu, rejected %llu, state resets %llu, stall drops %llu, locks lost %llu, readouts %s",
+                          plan, sc.name, scale, r.ids.size(), base.ids.size(), r.corrupt,
+                          static_cast<unsigned long long>(r.st.samples_rejected), static_cast<unsigned long long>(r.st.state_resets),
+                          static_cast<unsigned long long>(r.st.stall_drops), static_cast<unsigned long long>(r.st.locks_lost),
+                          r.finite ? "finite" : "NOT finite");
+            std::printf("  %s\n", msg);
+            check(r.ids == base.ids && r.corrupt == 0, std::string(msg));
+            check(r.st.samples_rejected == 0 && r.st.state_resets == 0 && r.st.stall_drops == 0,
+                  std::string(plan) + ", " + sc.name + ": nothing rejected, no state reset, no stall drop");
+            check(r.finite, std::string(plan) + ", " + sc.name + ": every readout and frame report is finite");
+        }
+        // A sample past the limit inside a clean burst is rejected and counted, and the burst recovers.
+        GuardBurst hit = b;
+        hit.x[hit.x.size() / 2] = ComplexSample(1.0e13f, 0.f);
+        CarrierRx rx(cfg);
+        feedChunks(rx, hit.x, 4096);
+        guardFeedSilence(rx, 2 * carrierPreambleSamples(cfg) + 4000);
+        const size_t kept = collect(rx, b.sent).ids.size();
+        size_t corrupt = 0;
+        const size_t again = guardRecover(rx, cfg, b, small ? kGuardGapShort : kGuardGap, corrupt);
+        std::printf("  %s, one sample at 1e13: rejected %llu, the damaged burst returns %zu of %zu, the next clean one %zu\n",
+                    plan, static_cast<unsigned long long>(rx.stats().samples_rejected), kept, base.ids.size(), again);
+        check(rx.stats().samples_rejected == 1, std::string(plan) + ": a sample at 1e13 is rejected and counted once");
+        check(again == base.ids.size() && corrupt == 0 && guardReadoutsFinite(rx),
+              std::string(plan) + ": the burst after a sample at 1e13 comes back in full");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--searchwin") { printSearchWindows(); return 0; }
@@ -4407,10 +4897,11 @@ int main(int argc, char** argv) {
             const size_t frames = argc > 6 ? static_cast<size_t>(std::atoi(argv[6])) : 5u;
             for (uint32_t s = first; s < first + count; ++s) {
                 const BurstResult r = runSmallFftBurst(plans[pi], kLowRateFloor, esn0, s, frames);
-                std::printf("burst %u at %.2f dB: %llu acquisitions, %llu locks lost, %llu provisional locks dropped, %llu of %zu frames cut, %llu frames without a PLS\n",
+                std::printf("burst %u at %.2f dB: %llu acquisitions, %llu locks lost, %llu provisional locks dropped, %llu of %zu frames cut, %llu frames without a PLS, %llu stall drops, %llu estimator resets, %llu look-back relocks\n",
                             static_cast<unsigned>(s), esn0, static_cast<unsigned long long>(r.acq), static_cast<unsigned long long>(r.lost),
                             static_cast<unsigned long long>(r.unconfirmed), static_cast<unsigned long long>(r.frames), r.sent_frames,
-                            static_cast<unsigned long long>(r.pls_failed));
+                            static_cast<unsigned long long>(r.pls_failed), static_cast<unsigned long long>(r.stall),
+                            static_cast<unsigned long long>(r.resets), static_cast<unsigned long long>(r.lookback));
             }
             return 0;
         }
@@ -4431,6 +4922,8 @@ int main(int argc, char** argv) {
             std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
             return g_failures == 0 ? 0 : 1;
         }
+        if (argc >= 3 && std::string(argv[1]) == "--failcost") { measureFailedFrameCost(std::atoi(argv[2]), argc > 3 ? std::atoi(argv[3]) : 20); return 0; }
+        if (argc == 2 && std::string(argv[1]) == "--newtiming") { testNewTimingAfterPause(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--fastsearch") { testCheckScanExact(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--pchecktime") { measurePreambleCheckTime(); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--pcheck") { measurePreambleCheck(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 400); return 0; }
@@ -4446,6 +4939,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string(argv[1]) == "--handover") { testHandover(); testSteppedFrame(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 3 && std::string(argv[1]) == "--widemeasure") { measureWide(std::atoi(argv[2])); return 0; }
+        if (argc >= 2 && std::string(argv[1]) == "--guards") { testGuards(); testGuardsGarbage(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200u); testGuardsScale(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--payloadknown") { testPayloadKnownFalse(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--big") { testBigConfigs(); return g_failures == 0 ? 0 : 1; }
         if (argc != 1) { std::fprintf(stderr, "usage: carrier_link_test [--losspoints|--big|--wide]\n"); return 2; }
@@ -4464,12 +4958,18 @@ int main(int argc, char** argv) {
         testBigConfigs();
         testPayloadKnownFalse();
         testTxRestart(modes);
+        testNewTimingAfterPause();
         testModeChange();
         testControls(modes);
         testNoise();
         testManyPackets(modes);
         testWide();
         testFalseLockGate(6);
+        testGuards();
+        testGuardsGarbage(200);
+        testGuardsScale();
+        std::printf("stall drops and estimator resets over the healthy links above: %llu\n", static_cast<unsigned long long>(g_guard_events));
+        check(g_guard_events == 0, "the stall watchdog and the estimator check never acted on a healthy link in this run");
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::printf("\ncarrier_link_test: %d checks, %d failed, %.1f s\n", g_checks, g_failures, secs);
         return g_failures == 0 ? 0 : 1;

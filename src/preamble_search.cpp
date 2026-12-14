@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -171,7 +172,27 @@ private:
 };
 } // namespace
 
+namespace {
+/** The widest search range, subcarriers either side, that means anything: an
+ *  offset of half the sample rate is the same signal as its negative, so no
+ *  FFT tells offsets apart beyond half its size. */
+constexpr double kMaxSearchRangeSubcarriers = 0.5 * static_cast<double>(constants::MAX_FFT_SIZE);
+
+/** True for a range the search can hold: a finite number no wider than
+ *  kMaxSearchRangeSubcarriers (a negative range counts as none, as before). */
+bool searchRangeInBounds(double r) {
+    return std::isfinite(r) && r <= kMaxSearchRangeSubcarriers;
+}
+} // namespace
+
 size_t preambleSearchHypotheses(double r) {
+    // Decide in floating point before any conversion to an integer: a NaN, an
+    // infinity, or a range past the widest the search can tell apart would make
+    // the cast to long undefined. Such a range gets the count of the widest
+    // range, so a caller that sizes a threshold from it sees the largest H and
+    // a validator can refuse the range by its own test; the PreambleSearch
+    // constructor throws for these ranges instead of building a grid.
+    if (!searchRangeInBounds(r)) r = kMaxSearchRangeSubcarriers;
     const long half = static_cast<long>(std::floor(std::max(0.0, r) / kSearchStep + 1e-9));
     return static_cast<size_t>(2 * half + 1);
 }
@@ -242,6 +263,9 @@ struct PreambleSearch::Impl {
             const double ang = -kTwoPi * static_cast<double>(n) / static_cast<double>(2 * N);
             tw2[n] = ComplexSample(static_cast<float>(std::cos(ang)), static_cast<float>(std::sin(ang)));
         }
+        if (!searchRangeInBounds(r_search))
+            throw std::invalid_argument("PreambleSearch: search range must be a number of subcarriers no wider than " +
+                                        std::to_string(static_cast<long>(kMaxSearchRangeSubcarriers)));
         r_search = searchRangeOf(nactive, N, r_search);
         const long half = static_cast<long>(preambleSearchHypotheses(r_search) / 2);
         for (long k = -half; k <= half; ++k) grid.push_back(static_cast<double>(k) * kSearchStep);

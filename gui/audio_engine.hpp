@@ -547,6 +547,9 @@ public:
     /// the request its configuration implies (its rates, spacing, and center, no neighbor); a
     /// default request for an index past the carriers.
     ChannelFilterRequest filterRequestSnapshot(size_t carrier) const;
+    /// Observation (tests): carrier `carrier`'s receiver statistics, read on the engine thread
+    /// like linkConfigSnapshot; default (all zero) while the carrier has no link.
+    CarrierRxStats carrierRxStatsSnapshot(size_t carrier) const;
     /// Observation (tests): the largest CarrierTx::queuedBytes() left after a
     /// frame of carrier `carrier` since the last rebuild.
     size_t txQueuePeakBytes(size_t carrier) const;
@@ -694,6 +697,10 @@ private:
         int              far_copies_said      = 0;    ///< PLS copies named in the last plan notice
         std::chrono::steady_clock::time_point far_long_at{};
         std::chrono::steady_clock::time_point far_plan_at{};
+        // Input samples the receiver removed (not a finite number, or past kCarrierRxMaxSample):
+        // how many of them the last notice counted, and when it was said (see reportRejectedInput).
+        uint64_t         rejected_said    = 0;
+        std::chrono::steady_clock::time_point rejected_at{};
         bool             agc_lock_state = false;
         FrameErrorWindow fer_display{FER_DISPLAY_WINDOW};
         FrameErrorWindow fer_sync{FER_SYNC_WINDOW};
@@ -973,6 +980,8 @@ private:
     bool                rate_retry_ = false;          ///< the automatic rate resolved to 0 at the last full build
     bool                hw_open_retry_ = false;       ///< the selected device did not open
     int                 hw_open_tries_ = 0;
+    std::atomic<uint64_t> select_serial_{0};          ///< counts the selections handed to setEngineConfig(): a device chosen again leaves selectionKey() unchanged
+    uint64_t            select_serial_seen_ = 0;      ///< select_serial_ as the last full build read it (engine thread)
     bool                rate_was_automatic_ = false;  ///< the last full build resolved the rate automatically
     DeviceRateChoice    probeAutomaticRate(bool* no_device_layer = nullptr, uint32_t below = 0) const;   ///< the choice alone: no notice, no state; `below` > 0 takes only rates under it
     std::string         cap_notice_said_;     ///< the ladder-cap notice last said (said again only when it changes)
@@ -1169,6 +1178,11 @@ private:
      *  event count rises and it is new, or it was last said FAR_END_NOTICE_INTERVAL_S
      *  ago; a far end that matches clears what was said. */
     void reportFarEnd(Carrier& c);
+    /** Tell the user when the carrier receiver removed input samples that were not valid
+     *  numbers (or were impossibly large): one notice with the carrier and the count since the
+     *  last notice, and again no sooner than REJECTED_INPUT_NOTICE_INTERVAL_S later if more
+     *  were removed. Called from syncRxState, on the engine thread like every other notice. */
+    void reportRejectedInput(Carrier& c);
     /** Wide-offset handover for a carrier whose filter plan has an
      *  acquisition range (called from syncRxState on a state change and each
      *  call while locked). Moves the receive oscillator by `delta_hz` and
@@ -1451,6 +1465,8 @@ private:
     static constexpr double OVERRUN_NOTICE_INTERVAL_S = 5.0;
     /// The same far-end finding is said again no sooner than this (seconds).
     static constexpr double FAR_END_NOTICE_INTERVAL_S = 60.0;
+    /// Removed input samples are said again no sooner than this (seconds).
+    static constexpr double REJECTED_INPUT_NOTICE_INTERVAL_S = 60.0;
 
     // ---- Audio playback ----
     // Two rings, one per physical output channel: ring 0 = LEFT, ring 1 =

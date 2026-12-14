@@ -106,6 +106,11 @@ constexpr float SIGNAL_GONE_DB     = -20.f;
 constexpr double kNoFrameSeconds   = 4.32;
 constexpr size_t kMinNoFrameFrames = 8;
 
+/// Frame attempts in a row that return without cutting a frame (window
+/// realignments and carrier retunes each take one) before the lock is judged
+/// stalled. A healthy periodic-preamble check takes only a few.
+constexpr size_t kStallSteps = 64;
+
 /// Samples taken from the raw queue per SFO-resampler call. A fixed size, so
 /// the instants at which the resampler ratio is read do not depend on how the
 /// caller chunks its input.
@@ -277,8 +282,20 @@ struct CarrierRx::Impl {
     ComplexBuf raw;
     size_t     raw_rd = 0;
     size_t     pending_advance = 0;   ///< timing advance the buffer could not yet satisfy
+    size_t     stall_consumed = 0;    ///< samples consumed while locked since the last frame cut or lock
+    size_t     stall_steps = 0;       ///< frame attempts that returned without cutting a frame since the last cut or lock
+    bool       guard_input = true;    ///< screen input samples (test seam turns it off)
+    bool       guard_state = true;    ///< check estimators for non-finite values (test seam turns it off)
+    ComplexBuf screened;              ///< input copy with rejected samples replaced
     size_t     acq_scan_from = 0;     ///< matched-filter positions before this are scanned
     size_t     searched = 0;          ///< samples consumed since the lock was lost
+    // Look-back after failed headers (see lookBack()).
+    bool       lb_hold_on = false;    ///< compact() keeps the samples from lb_hold_abs on
+    uint64_t   lb_hold_abs = 0;       ///< absolute index of the oldest sample the look-back may still need
+    size_t     lb_run = 0;            ///< consecutive frames in which no header and no codeword was accepted
+    uint64_t   lb_from_abs = 0;       ///< start of the first frame of the run
+    uint64_t   lb_done_abs = 0;       ///< samples before this have been searched
+    std::vector<uint64_t> lb_pre;     ///< starts of the frames of the run that carried a periodic preamble
 
     // ---- receive state ----
     CarrierRxState  state = CarrierRxState::Searching;
@@ -448,6 +465,8 @@ struct CarrierRx::Impl {
         build();
         buf.clear(); rd = 0; raw.clear(); raw_rd = 0;
         pending_advance = 0; acq_scan_from = 0; searched = 0;
+        stall_consumed = 0; stall_steps = 0;
+        lb_hold_on = false; lb_run = 0; lb_pre.clear();
         wsegs.clear(); buf_abs0 = 0; fe_pending.clear(); disc_marks.clear();
         wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
         resetDriftRate(0.0);
@@ -459,6 +478,7 @@ struct CarrierRx::Impl {
         last_mode = LastMode();
         acq_hold = 0;
         far_seen_check = -1; far_seen_copies = 0;
+        far_len_seen = 0;
         st = CarrierRxStats();
         frames.clear();
         last_cells.clear();
@@ -607,7 +627,11 @@ struct CarrierRx::Impl {
         // Twice hist_keep stays: a timing retard that follows a compaction puts
         // up to hist_keep samples back and the history before the read position
         // must still be hist_keep long (frontEndRetuned reaches that far).
-        const size_t keep = std::min(rd, 2 * hist_keep);
+        size_t keep = std::min(rd, 2 * hist_keep);
+        // The frames of a failing run are searched for a preamble: what the
+        // search may still need is not dropped.
+        if (lb_hold_on && lb_hold_abs >= buf_abs0 && buf_abs0 + rd > lb_hold_abs)
+            keep = std::max(keep, static_cast<size_t>(buf_abs0 + rd - lb_hold_abs));
         const size_t drop = rd - keep;
         // Only when the dropped part is at least half the buffer: each sample
         // is then moved a constant number of times, so the cost stays linear.
@@ -628,6 +652,7 @@ struct CarrierRx::Impl {
         acq_scan_from = (acq_scan_from > n) ? acq_scan_from - n : 0;
         rd += n;
         if (state == CarrierRxState::Searching) searched += n;
+        else stall_consumed += n;
         compact();
     }
 
@@ -699,15 +724,99 @@ struct CarrierRx::Impl {
     }
 
     // ------------------------------------------------------------------
+    // Guards: what the receiver does with input and estimator values that
+    // cannot be right
+    // ------------------------------------------------------------------
+
+    /// The input as the receiver sees it: a sample that is not a finite
+    /// number, or has a part past kCarrierRxMaxSample, is replaced by zero (the
+    /// stretch keeps its length, so the symbol grid stays where it is and
+    /// only the symbols that held the bad samples are lost) and counted.
+    const ComplexSample* screenInput(const ComplexSample* s, size_t n) {
+        if (!guard_input) return s;
+        auto bad = [](const ComplexSample& v) {
+            return !(std::fabs(v.real()) <= kCarrierRxMaxSample &&
+                     std::fabs(v.imag()) <= kCarrierRxMaxSample);   // false for NaN too
+        };
+        size_t first = n;
+        for (size_t i = 0; i < n; ++i) if (bad(s[i])) { first = i; break; }
+        if (first == n) return s;
+        screened.assign(s, s + n);
+        for (size_t i = first; i < n; ++i) {
+            if (bad(screened[i])) {
+                screened[i] = ComplexSample(0.f, 0.f);
+                ++st.samples_rejected;
+            }
+        }
+        return screened.data();
+    }
+
+    /// True when every long-lived estimator holds a number. A NaN in any of
+    /// them does not heal: it feeds the next update of the same estimator.
+    bool estimatorsFinite() const {
+        if (!std::isfinite(ref_power) || !std::isfinite(wide_hz) || !std::isfinite(dr_applied)) return false;
+        if (!std::isfinite(demod->windowDelaySamples()) || !std::isfinite(demod->smoothedWindowOffsetSamples())) return false;
+        if (!std::isfinite(demod->snrEstimate()) || !std::isfinite(demod->noiseVariance())) return false;
+        if (!std::isfinite(demod->fractionalCFOHz()) || !std::isfinite(demod->trackedFreqHz())) return false;
+        if (!std::isfinite(demod->clockRatePpm())) return false;
+        if (!std::isfinite(sfo.step()) || !std::isfinite(sfo.correctionPpm())) return false;
+        for (const ComplexSample& h : demod->channelEstimate())
+            if (!std::isfinite(h.real()) || !std::isfinite(h.imag())) return false;
+        return true;
+    }
+
+    /// Start the estimators from nothing again, keeping the samples and the
+    /// packets already decoded.
+    void resetEstimators() {
+        demod->reset();
+        sfo.reset();
+        ref_power = 0.f; silent_fails = 0; consec_fail = 0;
+        pre_pending_frame0 = false;
+        pending_advance = 0;
+        clearWide();
+        resetDriftRate(0.0);
+    }
+
+    /// A value that cannot be right was found: count it, reset what holds
+    /// state, and search again from the samples held.
+    void dropForBadState() {
+        ++st.state_resets;
+        resetEstimators();
+        loseLock(CarrierLockLoss::SamplesLost);
+    }
+
+    /// Samples have gone by while locked and no frame has been cut: whatever
+    /// the cause, the lock is no use. Counted apart from every other loss.
+    bool stalled() const {
+        return state == CarrierRxState::Locked &&
+               (stall_consumed > kCarrierRxStallFrames * (frame_len + pre_len) ||
+                stall_steps > kStallSteps);
+    }
+
+    void dropStalled() {
+        ++st.stall_drops;
+        resetEstimators();
+        loseLock(CarrierLockLoss::NoFrames);
+    }
+
+    // ------------------------------------------------------------------
     // Timing correction (engine: applyTimingCorrection)
     // ------------------------------------------------------------------
-    void applyTimingCorrection() {
-        if (!cfg.fine_timing) return;
+    /// False when the correction was not a timing move (more than a whole
+    /// symbol, which the loop's own bound rules out): the lock was dropped.
+    bool applyTimingCorrection() {
+        if (!cfg.fine_timing) return true;
         // takeTimingCorrection() consumes the queued correction AND tells the
         // demodulator it was applied (notifyWindowShift), so its pilot memory
         // is rotated into the new timing frame. Positive = advance (drop
         // samples), negative = retard (put consumed samples back).
-        shiftWindow(demod->takeTimingCorrection());
+        const int corr = demod->takeTimingCorrection();
+        if (guard_state && std::abs(static_cast<long long>(corr)) > static_cast<long long>(sym)) {
+            dropForBadState();
+            return false;
+        }
+        shiftWindow(corr);
+        return true;
     }
 
     /// Move the read pointer by `corr` samples: positive advances (drops
@@ -742,6 +851,7 @@ struct CarrierRx::Impl {
         if (state != CarrierRxState::Locked) return;
         state = CarrierRxState::Searching;
         provisional = false;
+        lb_hold_on = false; lb_run = 0; lb_pre.clear();
         last_loss = why;
         ++st.locks_lost;
         if (why == CarrierLockLoss::SignalGone) ++st.signal_gone;
@@ -1106,6 +1216,8 @@ struct CarrierRx::Impl {
             ref_power = 0.f;
             silent_fails = 0;
             consec_fail = 0;
+            stall_consumed = 0;
+            stall_steps = 0;
             pre_pending_frame0 = true;
             // The frame starts K sym / 2 after the middle of the K long symbols.
             resetDriftRate(0.5 * static_cast<double>(K * sym));
@@ -1136,6 +1248,7 @@ struct CarrierRx::Impl {
         frame_count = 0; ref_power = 0.f; silent_fails = 0; consec_fail = 0;
         pre_pending_frame0 = false;
         pending_advance = 0;
+        lb_hold_on = false; lb_run = 0; lb_pre.clear();
         rd = prov_rd;
         searched = prov_searched;
         acq_scan_from = 0;
@@ -1305,6 +1418,59 @@ struct CarrierRx::Impl {
 
     ComplexBuf pre_seg;
 
+    /// A frame has just failed (no header, no codeword accepted) and the
+    /// frames of the run so far are behind the read pointer. A transmission that
+    /// starts with new timing puts its preamble into one of them, cut blind as
+    /// payload. Search the samples cut since the run began (each stretch once,
+    /// overlapping the last by one preamble so none is split) for a confirmed
+    /// preamble; one the periodic cadence does not put there (lb_pre: the frames
+    /// of the run that carried one, within the check reach and a prefix) is a new
+    /// timing. Then the read pointer goes back to just before it, the lock is
+    /// dropped as SamplesLost and the acquisition takes the preamble from the
+    /// samples held, losing nothing of what follows it. True when that was done.
+    /// Nothing else changes: when no such preamble is found the frames go on as
+    /// before, and the signal-gone and no-frames rules below run unchanged.
+    bool lookBack() {
+        const size_t ovl = psearch->windowOverlap();
+        const uint64_t end_abs = buf_abs0 + rd;
+        uint64_t s_abs = lb_from_abs;
+        if (lb_done_abs > lb_from_abs + ovl) s_abs = lb_done_abs - ovl;
+        if (s_abs < buf_abs0 || end_abs <= s_abs || end_abs - s_abs <= ovl) return false;
+        const size_t s = static_cast<size_t>(s_abs - buf_abs0);
+        const size_t W = rd - s;
+        lb_done_abs = end_abs;
+        lb_hold_abs = std::max(lb_from_abs, end_abs - ovl);
+        win.assign(buf.begin() + static_cast<ptrdiff_t>(s), buf.begin() + static_cast<ptrdiff_t>(rd));
+        const uint64_t explain = static_cast<uint64_t>(check_reach + cp);
+        const size_t step = std::max<size_t>(pre_len / 2, 1);
+        size_t from = 0;
+        for (int it = 0; it < 4 && from < W && W - from > ovl; ++it) {
+            PreambleHit h = psearch->search(win.data() + from, W - from);
+            while (h.confirmed) {
+                const long start = h.body_start - static_cast<long>(cp + short_total);
+                if (start < static_cast<long>(ovl)) break;
+                const PreambleHit e = psearch->search(win.data() + from, static_cast<size_t>(start));
+                if (!e.confirmed) break;
+                h = e;
+            }
+            if (!h.confirmed) return false;
+            const size_t ps = from + static_cast<size_t>(std::max(0L, h.body_start - static_cast<long>(cp + short_total)));
+            const uint64_t ps_abs = s_abs + ps;
+            bool usable = std::fabs(h.offset_sc) <= accept_sc;
+            for (const uint64_t p : lb_pre)
+                if ((ps_abs > p ? ps_abs - p : p - ps_abs) <= explain) usable = false;
+            if (usable) {
+                const size_t margin = 2 * psearch->tolerance();
+                rd = s + (ps > margin ? ps - margin : 0);
+                ++st.lookback_relocks;
+                loseLock(CarrierLockLoss::SamplesLost);
+                return true;
+            }
+            from = ps + step;
+        }
+        return false;
+    }
+
     /// Cut, demodulate and decode one frame. False when the buffer does not
     /// hold it yet.
     bool oneFrame() {
@@ -1312,6 +1478,8 @@ struct CarrierRx::Impl {
                            frame_count % cfg.preamble_every_frames == 0;
         const size_t need = (every ? pre_len : 0) + frame_len;
         if (!fill(need)) return false;
+        const uint64_t frame_abs = buf_abs0 + rd;
+        if (lb_run == 0) { lb_hold_abs = frame_abs; lb_hold_on = true; }
 
         if (every) {
             // The periodic preamble must be where the count says it is. When
@@ -1384,7 +1552,9 @@ struct CarrierRx::Impl {
         for (size_t s = 0; s < S; ++s) {
             one_sym.assign(buf.begin() + static_cast<ptrdiff_t>(rd + s * sym),
                            buf.begin() + static_cast<ptrdiff_t>(rd + (s + 1) * sym));
-            for (const auto& v : one_sym) power += std::norm(v);
+            // Squared in double: a float norm overflows past 1.8e19.
+            for (const auto& v : one_sym)
+                power += static_cast<double>(v.real()) * v.real() + static_cast<double>(v.imag()) * v.imag();
             if (dr_applied != 0.0) removeDriftChirp(one_sym, dr_n + static_cast<double>(s * sym));
             eq.clear();
             // A front-end step inside the symbol's body: its pilots are not
@@ -1448,6 +1618,8 @@ struct CarrierRx::Impl {
         }
 
         ++st.frames;
+        stall_consumed = 0;
+        stall_steps = 0;
         st.codewords    += r.codewords;
         st.codewords_ok += r.codewords_ok;
         if (!r.pls_ok) ++st.pls_failed;
@@ -1455,7 +1627,9 @@ struct CarrierRx::Impl {
         CarrierRxFrame rep;
         rep.link         = r;
         rep.had_preamble = had_pre;
-        rep.power        = static_cast<float>(power);
+        rep.power        = std::isfinite(power)
+                               ? static_cast<float>(std::min(power, static_cast<double>(std::numeric_limits<float>::max())))
+                               : 0.f;
         rep.snr_db       = demod->snrEstimate();
         rep.evm_db       = std::numeric_limits<float>::quiet_NaN();
         rep.samples      = frame_len + (had_pre ? pre_len : 0);
@@ -1489,8 +1663,15 @@ struct CarrierRx::Impl {
         if (frames.size() >= kMaxFrameReports) frames.erase(frames.begin());
         frames.push_back(std::move(rep));
 
+        // A frame that left a number that is not a number in a long-lived
+        // estimator (or a power that is not finite) is not carried forward.
+        if (guard_state && (!std::isfinite(power) || !estimatorsFinite())) {
+            dropForBadState();
+            return true;
+        }
+
         // Keep the FFT window at the CP centre.
-        applyTimingCorrection();
+        if (!applyTimingCorrection()) return true;
 
         // Close the SFO loop: drive the resampler from the window position
         // error, once per frame, with gains per OFDM symbol so the loop
@@ -1503,14 +1684,25 @@ struct CarrierRx::Impl {
         }
         ++frame_count;
 
+        // A header that fails is evidence that the timing the frames are cut
+        // on may be dead (a new transmission's preamble cut as payload).
+        if (!ok && !r.pls_ok) {
+            if (lb_run == 0) { lb_from_abs = frame_abs; lb_done_abs = frame_abs; lb_pre.clear(); }
+            ++lb_run;
+            if (every) lb_pre.push_back(frame_abs);
+            if (lookBack()) return true;
+        } else {
+            lb_run = 0;
+            lb_pre.clear();
+        }
+
         // Signal gone: failed frames far below the power of the accepted
         // ones are not a decoding problem, the transmitter has stopped. Drop
         // the lock now so the next preamble is found at once, not after the
         // no-frame limit.
         if (ok) {
-            ref_power = (ref_power <= 0.f)
-                ? static_cast<float>(power)
-                : 0.9f * ref_power + 0.1f * static_cast<float>(power);
+            const float pw = static_cast<float>(std::min(power, static_cast<double>(std::numeric_limits<float>::max())));
+            ref_power = (ref_power <= 0.f) ? pw : 0.9f * ref_power + 0.1f * pw;
             silent_fails = 0;
             consec_fail = 0;
         } else {
@@ -1534,9 +1726,10 @@ struct CarrierRx::Impl {
 
     // ------------------------------------------------------------------
     size_t process(const ComplexSample* samples, size_t n, size_t max_frames) {
-        if (n > 0) push(samples, n);
+        if (n > 0) push(screenInput(samples, n), n);
         size_t done = 0;
         for (;;) {
+            if (stalled()) dropStalled();
             if (state == CarrierRxState::Searching) {
                 if (!fill(std::max(acq_window, acq_hold))) break;
                 acquire();
@@ -1545,6 +1738,7 @@ struct CarrierRx::Impl {
                 const uint64_t before = st.frames;
                 if (!oneFrame()) break;
                 if (st.frames != before) ++done;
+                else ++stall_steps;
             }
         }
         // Hard cap: keep at most ~2 s of samples (a producer outpacing the
@@ -1585,6 +1779,11 @@ std::vector<CarrierRxFrame> CarrierRx::takeFrames() {
 void CarrierRx::notifySamplesLost() {
     Impl& m = *impl_;
     if (m.state == CarrierRxState::Locked) m.loseLock(CarrierLockLoss::SamplesLost);
+}
+
+void CarrierRx::setGuardsForTest(bool input_screen, bool state_check) {
+    impl_->guard_input = input_screen;
+    impl_->guard_state = state_check;
 }
 
 void CarrierRx::dropLock() {
@@ -1658,8 +1857,9 @@ float CarrierRx::clockPpm() const {
     // the demodulator's measured drift otherwise. The pilot-slope window
     // POSITION error goes to ~0 once the loop is locked whatever the real
     // offset is, so it is only the loop's error input, never the readout.
-    return impl_->sfo_active ? static_cast<float>(impl_->sfo.rateEstimatePpm())
-                             : impl_->demod->clockRatePpm();
+    const float ppm = impl_->sfo_active ? static_cast<float>(impl_->sfo.rateEstimatePpm())
+                                        : impl_->demod->clockRatePpm();
+    return std::isfinite(ppm) ? ppm : 0.f;
 }
 float CarrierRx::windowDelaySamples() const { return impl_->demod->windowDelaySamples(); }
 const ComplexBuf& CarrierRx::channelEstimate() const { return impl_->demod->channelEstimate(); }

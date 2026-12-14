@@ -761,14 +761,27 @@ inline bool readNumber(const JsonValue& obj, const char* key,
     return true;
 }
 
-/** Integer field: rounds to nearest, then stores. */
+/** Integer field. The value must be a whole number (48000.0 is one) inside
+ *  [lo, hi] and inside the range of T. A fraction, a value outside that range,
+ *  or something that is not a number refuses the file with a sentence naming
+ *  the key and the range (isRefusal knows the wording). This is the one place
+ *  an integer is read, so the stored value is always what the file holds. */
 template <typename T>
 inline void readInt(const JsonValue& obj, const char* key,
                     double lo, double hi, T& dst,
                     const char* ctx, std::vector<std::string>& errors) {
-    double d = 0.0;
-    if (readNumber(obj, key, lo, hi, d, ctx, errors))
-        dst = static_cast<T>(std::llround(d));
+    if (!obj.has(key)) return;
+    const JsonValue& v = obj.at(key);
+    const double a = std::max(lo, static_cast<double>(std::numeric_limits<T>::lowest()));
+    const double b = std::min(hi, static_cast<double>(std::numeric_limits<T>::max()));
+    if (!v.isFiniteNumber() || v.n != std::floor(v.n) || !(v.n >= a && v.n <= b)) {
+        cfgErr(errors, std::string(ctx) + key + ": must be a whole number from " +
+               numToStr(a) + " to " + numToStr(b) + " (the file has " +
+               (v.isFiniteNumber() ? numToStr(v.n) : std::string("a value that is not a number")) +
+               ")");
+        return;
+    }
+    dst = static_cast<T>(v.n);
 }
 
 /** Floating-point field. */
@@ -992,61 +1005,58 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
             return -e.low_hz <= 0.98 * static_cast<double>(fc) &&
                    e.high_hz <= 0.98 * static_cast<double>(nyq - fc);
         };
-        const float max_bw = maxBwAround(m.center_freq);
         if (!(m.signal_bw >= 0.f)) {
             note("signal_bw is not a valid bandwidth — using auto (0)");
             m.signal_bw = 0.f;
-        }
-        if (m.signal_bw > max_bw) {
-            note("signal_bw exceeds the passband around center_freq — using " +
-                 std::to_string(static_cast<int>(max_bw)) + " Hz");
-            m.signal_bw = max_bw;
         }
         // "Auto" (0) is autoSignalBandwidthHz, the one rule the engine, the
         // GUI, and the command-line tools share. It is resolved here so the
         // stored configuration carries the value the modem will use.
         const bool was_auto = (m.signal_bw == 0.f);
-        if (was_auto) {
-            m.signal_bw = autoSignalBandwidthHz(m.sample_rate, m.center_freq);
-        }
-        // What the modem checks is the band the CARRIERS occupy, which can be
-        // wider than signal_bw: the allocation keeps a minimum carrier count
-        // (15 at FFT 64 is 11 250 Hz at 48 kHz whatever signal_bw says), and
-        // the SoundcardModem constructor rejects carriers that would fold
-        // through DC or Nyquist. Check the same thing here so a config that
-        // cannot build is repaired at load time instead of leaving the engine
-        // dead: recentre the band in the passband when it does not fit. The
-        // edges need not be symmetric about the center (a run list can be
-        // one-sided), so the band's midpoint, not center_freq, goes at the
-        // middle of the passband.
-        {
+        const float bw_asked = m.signal_bw;
+        const float center_asked = m.center_freq;
+        // The band must sit in the passband around the center, and what the
+        // modem places is the band the CARRIERS occupy, which can be wider
+        // than signal_bw: the allocation keeps a minimum carrier count (15 at
+        // FFT 64 is 11 250 Hz at 48 kHz whatever signal_bw says), and the
+        // SoundcardModem constructor rejects carriers that would fold through
+        // DC or Nyquist. So the width is limited around the center, and when
+        // the occupied band still does not fit, the center moves to put the
+        // band's midpoint (the edges need not be symmetric: a run list can be
+        // one-sided) in the middle of the passband. Moving the center changes
+        // how wide a band fits, so the two steps repeat until neither moves
+        // anything. The state that comes out is then a fixed point of this
+        // code: loading it again changes nothing. A pair that never settles is
+        // refused.
+        float occ = 0.f;
+        bool settled = false;
+        for (int pass = 0; pass < 64 && !settled; ++pass) {
+            const float center_before = m.center_freq;
+            const float bw_before = m.signal_bw;
+            if (was_auto)   // Automatic follows the center it is resolved at.
+                m.signal_bw = autoSignalBandwidthHz(m.sample_rate, m.center_freq);
+            m.signal_bw = std::min(m.signal_bw, maxBwAround(m.center_freq));
             OFDMParams probe = o;
             probe.target_bw_hz = m.signal_bw;
             const BandEdges e = occupiedBandEdgesHz(probe);
-            const float occ = static_cast<float>(e.high_hz - e.low_hz);
-            if (!fitsAround(m.center_freq, e)) {
-                const float mid = static_cast<float>(0.5 * (e.low_hz + e.high_hz));
-                const float fc_mid = nyq * 0.5f - mid;
-                note("the allocation occupies " +
-                     std::to_string(static_cast<int>(occ)) +
-                     " Hz, which does not fit around center_freq " +
-                     std::to_string(static_cast<int>(m.center_freq)) +
-                     " Hz — centring the band at " +
-                     std::to_string(static_cast<int>(nyq * 0.5f)) + " Hz");
-                m.center_freq = fc_mid;
-                if (was_auto) {
-                    // Automatic follows the center it is resolved at.
-                    m.signal_bw = autoSignalBandwidthHz(m.sample_rate, m.center_freq);
-                }
-                if (!fitsAround(fc_mid, e)) {
-                    note("the allocation (" +
-                         std::to_string(static_cast<int>(occ)) +
-                         " Hz) is wider than the passband at this sample "
-                         "rate — the modem will refuse this configuration; "
-                         "use a larger FFT or a higher sample rate");
-                }
-            }
+            occ = static_cast<float>(e.high_hz - e.low_hz);
+            if (!fitsAround(m.center_freq, e))
+                m.center_freq = nyq * 0.5f - static_cast<float>(0.5 * (e.low_hz + e.high_hz));
+            settled = (m.center_freq == center_before && m.signal_bw == bw_before);
         }
+        if (!settled) {
+            note("center_freq: cannot be placed in the passband with this signal_bw, "
+                 "FFT size, and guards; change one of them");
+        }
+        if (!was_auto && m.signal_bw < bw_asked)
+            note("signal_bw exceeds the passband around center_freq — using " +
+                 std::to_string(static_cast<int>(m.signal_bw)) + " Hz");
+        if (m.center_freq != center_asked)
+            note("the allocation occupies " + std::to_string(static_cast<int>(occ)) +
+                 " Hz, which does not fit around center_freq " +
+                 std::to_string(static_cast<int>(center_asked)) +
+                 " Hz — centring the band at " +
+                 std::to_string(static_cast<int>(m.center_freq)) + " Hz");
     }
     // The allocation's guard calculation is driven by target_bw_hz; the
     // engine mirrors signal_bw into it on every sync, so keep the two
@@ -1419,7 +1429,7 @@ inline void readOFDMFields(const JsonValue& v, OFDMParams& o,
 inline void readFrameFields(const JsonValue& v, FrameParams& f,
                             const char* ctx, std::vector<std::string>& errors) {
     readEnum(v, "fec_rate", f.fec_rate, strToFECRateChecked, ctx, errors);
-    readInt(v, "preamble_interval", 0, 1000000, f.preamble_interval, ctx, errors);
+    readInt(v, "preamble_interval", 0, 65535, f.preamble_interval, ctx, errors);
 }
 
 /** One count of a carrier's "frame_profile": 0 (derive it from the plan) or a
@@ -2426,7 +2436,8 @@ inline bool isRefusal(const std::string& msg) {
     static const char* const marks[] = {
         ": not a finite number", ": not a boolean", ": not a string",
         ": unknown value '", ": not an object", ": not an array", ": missing",
-        ": not a positive number", ": not allowed"
+        ": not a positive number", ": not allowed",
+        ": must be a whole number", ": cannot be placed"
     };
     for (const char* m : marks)
         if (msg.find(m) != std::string::npos) return true;
@@ -2792,10 +2803,15 @@ inline void collectUnreadKeys(const JsonValue& v, const std::string& path,
  * build does not read; a section or field of the wrong type; an enum word it
  * does not know; a carrier plan that derivePlan() refuses (its own sentence is
  * in `refusal`; the carrier's numerology is never substituted); two carriers
- * that overlap or disagree on rate or route.
+ * that overlap or disagree on rate or route; a whole-number key that holds a
+ * fraction, a value outside its range, or a non-number; a center and bandwidth
+ * that cannot be placed together; a state the engine's start rule refuses
+ * (carriersProblem, with its sentence).
  *
- * Repaired, and listed in `notes`: a number outside its range (clamped, as
- * validateAppState() does for every preset slot too), keys no reader asked
+ * Repaired, and listed in `notes`: a decimal number outside its range, and a
+ * parameter the validators below replace by a fixed value. Every repair
+ * reaches its final value in one pass, so loading, saving, and loading again
+ * gives the same state and the same file. Also noted: keys no reader asked
  * for, and a file that asked for transmit on.
  *
  * Versions: 4 is what is written. 2 and 3 are read as one carrier with no
@@ -2865,7 +2881,8 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         };
 
         // ---- Active config ----
-        readInt (root, "active_preset", -1000, 1000, st.active_preset_slot, "", errs);
+        readInt (root, "active_preset", -1, static_cast<double>(NUM_PRESETS) - 1.0,
+                 st.active_preset_slot, "", errs);
         // Read so a typed-wrong value is caught, then dropped: a file never
         // keys the transmitter.
         bool file_asked_tx = false;
@@ -3023,19 +3040,17 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                 auto wholeCount = [&](const char* key, uint16_t& dst) -> bool {
                     if (!rt->has(key)) return true;
                     const JsonValue& v = rt->at(key);
-                    if (!v.isFiniteNumber() || v.n != std::floor(v.n)) {
+                    if (!v.isFiniteNumber() || v.n != std::floor(v.n) || v.n < 0.0 ||
+                        v.n > static_cast<double>(routing::kMaxChannels)) {
                         refusal = std::string("Not loaded: routing ") + key +
-                                  ": not a whole number; give a channel count from 0 to " +
-                                  std::to_string(routing::kMaxChannels) + ".";
+                                  ": must be a whole number from 0 to " +
+                                  std::to_string(routing::kMaxChannels) + " (the file has " +
+                                  (v.isFiniteNumber() ? numToStr(v.n)
+                                                      : std::string("a value that is not a number")) +
+                                  ").";
                         return false;
                     }
-                    const double c = std::min<double>(
-                        std::max(v.n, 0.0), static_cast<double>(routing::kMaxChannels));
-                    if (c != v.n)
-                        cfgErr(errs, std::string("routing ") + key + ": " + numToStr(v.n) +
-                               " is outside [0, " + std::to_string(routing::kMaxChannels) +
-                               "] — using " + numToStr(c));
-                    dst = static_cast<uint16_t>(c);
+                    dst = static_cast<uint16_t>(v.n);
                     return true;
                 };
                 if (!wholeCount("capture_channels", r.capture_channels)) return false;
@@ -3083,12 +3098,13 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                             }
                             if (is_delay) {
                                 const double hi = static_cast<double>(routing::kMaxPassThroughDelay);
-                                const double c = std::min(std::max(v.n, 0.0), hi);
-                                if (c != v.n)
-                                    cfgErr(errs, name + " delay_samples: " + numToStr(v.n) +
-                                           " is outside [0, " + numToStr(hi) + "] — using " +
-                                           numToStr(c));
-                                pe.delay_samples = static_cast<uint32_t>(c);
+                                if (v.n < 0.0 || v.n > hi) {
+                                    refusal = "Not loaded: " + name + " delay_samples: must be "
+                                              "a whole number from 0 to " + numToStr(hi) +
+                                              " (the file has " + numToStr(v.n) + ").";
+                                    return false;
+                                }
+                                pe.delay_samples = static_cast<uint32_t>(v.n);
                             } else if (std::strcmp(k, "capture") == 0) {
                                 pe.capture_ch = static_cast<uint16_t>(v.n);
                             } else {
@@ -3120,8 +3136,13 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         if (const JsonValue* h = section("hier")) {
             readBool(*h, "enabled", st.hier.enabled, "hier.", errs);
             int mode = static_cast<int>(st.hier.mode);
-            readInt(*h, "mode", -1000, 1000, mode, "hier.", errs);
-            st.hier.mode = static_cast<HierarchicalMode>(mode);
+            readInt(*h, "mode", 0, 255, mode, "hier.", errs);
+            if (mode > 15 && mode != static_cast<int>(HierarchicalMode::Custom))
+                cfgErr(errs, "hier.mode: must be a whole number from 0 to 15, or " +
+                             std::to_string(static_cast<int>(HierarchicalMode::Custom)) +
+                             " for a custom split (the file has " + std::to_string(mode) + ")");
+            else
+                st.hier.mode = static_cast<HierarchicalMode>(mode);
             readFloat(*h, "alpha", 0.0, 1000.0, st.hier.alpha, "hier.", errs);
             readInt(*h, "hp_bits", 0, 255, st.hier.hp_bits, "hier.", errs);
             readInt(*h, "lp_bits", 0, 255, st.hier.lp_bits, "hier.", errs);
@@ -3138,7 +3159,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             readFloat(*lb, "freq_mhz",       0.001, 1e6,  d.freq_mhz,      ctx, errs);
             readFloat(*lb, "tx_height_m",     0.0, 1e5,   d.tx_height_m,   ctx, errs);
             readFloat(*lb, "rx_height_m",     0.0, 1e5,   d.rx_height_m,   ctx, errs);
-            readInt  (*lb, "terrain_idx",  -1000, 1000,   d.terrain_idx,   ctx, errs);
+            readInt  (*lb, "terrain_idx",  0, 4,          d.terrain_idx,   ctx, errs);
             readFloat(*lb, "nf_db",           0.0, 60.0,  d.nf_db,         ctx, errs);
             readFloat(*lb, "margin_db",     -60.0, 60.0,  d.margin_db,     ctx, errs);
         }
@@ -3186,13 +3207,13 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                     readFloat(sv, "tone_amplitude", 0.0, 100.0, sc.tone_amplitude, ctx, errs);
                     readCharArray(sv, "file_path", sc.file_path, sizeof(sc.file_path),
                                   ctx, errs);
-                    readInt(sv, "input_device", -1000, 1000, sc.input_device, ctx, errs);
+                    readInt(sv, "input_device", -1, 1000, sc.input_device, ctx, errs);
                     readCharArray(sv, "input_device_name", sc.input_device_name,
                                   sizeof(sc.input_device_name), ctx, errs);
-                    readInt(sv, "opus_dred_frames", -1000, 1000, sc.opus_dred_frames,
+                    readInt(sv, "opus_dred_frames", 0, 104, sc.opus_dred_frames,
                             ctx, errs);
                     int app = static_cast<int>(sc.app);
-                    readInt(sv, "app", -1000, 1000, app, ctx, errs);
+                    readInt(sv, "app", 0, 2, app, ctx, errs);
                     sc.app = static_cast<OpusApplication>(app);
                     readFloat(sv, "mid_side_split", 0.0, 10.0, sc.mid_side_split,
                               ctx, errs);
@@ -3242,6 +3263,12 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         // every preset slot, so a corrupt or hand-edited config can't build
         // an invalid DSP chain. ---
         validateAppState(st, errs);
+        for (const std::string& e : errs) {
+            if (isRefusal(e)) {
+                refusal = "Not loaded: " + e + ".";
+                return false;
+            }
+        }
 
         // The link layer sends its preamble on a fixed 1 s cadence and does
         // not read preamble_interval. The field is still read and written so

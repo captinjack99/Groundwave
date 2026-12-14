@@ -652,6 +652,11 @@ public:
     void disableFineTiming();
     bool fineTimingEnabled() const { return fine_timing_; }
 
+    /** Test seam: false turns off the guards that keep a NaN window reading
+     *  out of the fine-timing loop (process-wide, on by default). Only a
+     *  test that needs a stalled receiver turns it off. */
+    static void setTimingGuardForTest(bool on);
+
     /** Delay, in samples, between the start of the FFT window and the
      *  channel's arrival, measured from the last demodulated symbol's pilot
      *  phase slope. Positive = the window opens EARLY (the channel appears

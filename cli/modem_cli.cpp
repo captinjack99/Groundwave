@@ -112,36 +112,6 @@ void usage() {
 using cli::parseMod;
 using cli::parseFec;
 
-/// Strict option-value parsing: "-F abc" must be an error, not FFT size 0.
-bool parseU32(const std::string& s, uint32_t& out) {
-    if (s.empty()) return false;
-    char* end = nullptr;
-    const unsigned long v = std::strtoul(s.c_str(), &end, 10);
-    if (end == s.c_str() || *end != '\0') return false;
-    if (v > 0xFFFFFFFFul) return false;
-    out = static_cast<uint32_t>(v);
-    return true;
-}
-
-bool parseInt(const std::string& s, int& out) {
-    if (s.empty()) return false;
-    char* end = nullptr;
-    const long v = std::strtol(s.c_str(), &end, 10);
-    if (end == s.c_str() || *end != '\0') return false;
-    if (v < -2147483647L || v > 2147483647L) return false;
-    out = static_cast<int>(v);
-    return true;
-}
-
-bool parseFloat(const std::string& s, float& out) {
-    if (s.empty()) return false;
-    char* end = nullptr;
-    const double v = std::strtod(s.c_str(), &end);
-    if (end == s.c_str() || *end != '\0') return false;
-    out = static_cast<float>(v);
-    return true;
-}
-
 void listDevices() {
 #ifdef GW_ENABLE_AUDIO
     HWAudioDevice dev;
@@ -280,31 +250,31 @@ static int run(int argc, char** argv) {
             continue;
         }
         bool ok = true;
+        std::string perr;
         if      (a == "--mode") mode = v;
-        else if (a == "--pb")   ok = parseInt(v, pb_dev);
-        else if (a == "--cap")  ok = parseInt(v, cap_dev);
+        else if (a == "--pb")   ok = cli::takeInt(a, v, -1, pb_dev, perr);
+        else if (a == "--cap")  ok = cli::takeInt(a, v, -1, cap_dev, perr);
         // An explicit --bw must be a positive bandwidth; 0 is reserved for
         // "auto" and is only the default, never something a user types.
-        else if (a == "--bw")   ok = parseFloat(v, signal_bw_hz) && signal_bw_hz > 0.f;
-        else if (a == "--tone") ok = parseFloat(v, tone_hz) && tone_hz > 0.f &&
+        else if (a == "--bw")   ok = cli::takeFloat(a, v, 0.0, true, cli::kFloatMax,
+                                                    signal_bw_hz, perr);
+        else if (a == "--tone") ok = cli::takeFloat(a, v, 0.0, true, 24000.0, tone_hz, perr) &&
                                      tone_hz < 24000.f;   // below the 48 kHz Nyquist
         else if (a == "--snr")  {
-            ok = parseFloat(v, awgn_snr_db) && std::isfinite(awgn_snr_db);
+            ok = cli::takeFloat(a, v, -cli::kFloatMax, false, cli::kFloatMax, awgn_snr_db, perr);
             awgn_enabled = ok;
         }
-        else if (a == "--slip") ok = parseInt(v, slip_samples) && slip_samples > 0;
+        else if (a == "--slip") ok = cli::takeInt(a, v, 1, slip_samples, perr);
         else if (a == "--min-accepted")
-            ok = parseFloat(v, min_accepted_pct) && min_accepted_pct >= 0.f &&
-                 min_accepted_pct <= 100.f;
+            ok = cli::takeFloat(a, v, 0.0, false, 100.0, min_accepted_pct, perr);
         else if (a == "--max-lock-losses")
-            ok = parseInt(v, max_lock_losses) && max_lock_losses >= 0;
+            ok = cli::takeInt(a, v, 0, max_lock_losses, perr);
         else if (a == "--min-received")
-            ok = parseFloat(v, min_received_pct) && min_received_pct >= 0.f &&
-                 min_received_pct <= 100.f;
-        else if (a == "-d")     ok = parseInt(v, duration_sec);
-        else if (a == "-c")    ok = parseFloat(v, center_hz);
-        else if (a == "-s")     ok = parseU32(v, sample_rate);
-        else if (a == "-F")     ok = parseU32(v, fft_size);
+            ok = cli::takeFloat(a, v, 0.0, false, 100.0, min_received_pct, perr);
+        else if (a == "-d")     ok = cli::takeInt(a, v, 1, duration_sec, perr);
+        else if (a == "-c")     ok = cli::takeFloat(a, v, 0.0, false, cli::kFloatMax, center_hz, perr);
+        else if (a == "-s")     ok = cli::takeU32(a, v, sample_rate, perr);
+        else if (a == "-F")     ok = cli::takeU32(a, v, fft_size, perr);
         else if (a == "-m") {
             mod = parseMod(v, ok);
             if (!ok) { std::fprintf(stderr, "Error: unknown modulation '%s'\n", v.c_str()); return 1; }
@@ -314,8 +284,11 @@ static int run(int argc, char** argv) {
             if (!ok) { std::fprintf(stderr, "Error: unknown FEC rate '%s'\n", v.c_str()); return 1; }
         }
         if (!ok) {
-            std::fprintf(stderr, "Error: '%s' is not a valid value for %s.\n",
-                         v.c_str(), a.c_str());
+            if (!perr.empty())
+                std::fprintf(stderr, "Error: %s\n", perr.c_str());
+            else
+                std::fprintf(stderr, "Error: '%s' is not a valid value for %s.\n",
+                             v.c_str(), a.c_str());
             return 1;
         }
     }
@@ -735,6 +708,13 @@ static int run(int argc, char** argv) {
                      static_cast<unsigned long long>(st.acquisitions));
         std::fprintf(stderr, "  Lock losses  : %llu (each followed by a new preamble search)\n",
                      static_cast<unsigned long long>(st.locks_lost));
+        if (st.samples_rejected == 1)
+            std::fprintf(stderr, "  Warning      : 1 input sample was not a valid number (or was "
+                         "impossibly large) and was ignored. Check the input device.\n");
+        else if (st.samples_rejected > 1)
+            std::fprintf(stderr, "  Warning      : %llu input samples were not valid numbers (or "
+                         "were impossibly large) and were ignored. Check the input device.\n",
+                         static_cast<unsigned long long>(st.samples_rejected));
         if (slip_samples > 0)
             std::fprintf(stderr, "  Slip         : %d samples dropped %s, receiver %s\n",
                          slip_samples, slip_done ? "once" : "never (the run ended first)",

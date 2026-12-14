@@ -257,6 +257,9 @@ if(TARGET gw_encode AND TARGET gw_decode)
     add_executable(cli_roundtrip_test cli_roundtrip_test.cpp)
     target_link_libraries(cli_roundtrip_test gw_core)
     add_dependencies(cli_roundtrip_test gw_encode gw_decode)
+    if(TARGET gw_modem)
+        add_dependencies(cli_roundtrip_test gw_modem)
+    endif()
     add_test(NAME cli_roundtrip_test
              COMMAND cli_roundtrip_test $<TARGET_FILE:gw_encode>
                      $<TARGET_FILE:gw_decode> ${CMAKE_CURRENT_BINARY_DIR})

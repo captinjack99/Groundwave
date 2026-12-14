@@ -2510,6 +2510,46 @@ void testOpenFailures(QCoreApplication& app) {
               "12g: the give-up notice names the device and the reason, once per selection (" +
                   std::to_string(countNotices(r, "did not open in 3 tries")) + " seen)");
     }
+    // After the give-up notice, any selection the user makes again gives the
+    // open its tries and the notice again: the same device chosen once more, and
+    // an explicit rate changed. (Each selection is one open at the rebuild and 3
+    // tries, as above.)
+    for (const bool rate_change : {false, true}) {
+        std::mutex mtx;
+        std::vector<uint32_t> rates;
+        std::vector<Step> steps = ticks;
+        for (double t = 15.0; t < 30.0; t += 1.0)
+            steps.push_back({t, [](AudioEngine&, AppState&) {}});
+        steps.push_back({15.5, [rate_change](AudioEngine& e, AppState& st) {
+            if (rate_change) {
+                std::lock_guard<std::mutex> lk(st.mtx);
+                st.modem.sample_rate = 48000;
+            } else {
+                e.setEngineConfig(e.engineConfig());
+            }
+            e.onConfigChanged();
+        }});
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            st.device_rate_automatic = !rate_change;
+            st.modem.sample_rate = rate_change ? 96000 : 48000;
+            lists(ec);
+            ec.playback_device_name = "Cable";
+            ec.capture_device_name = "Mic";
+            ec.test_open = [&](uint32_t rate, DeviceStreamPolicy) {
+                std::lock_guard<std::mutex> lk(mtx);
+                rates.push_back(rate);
+                return refused;
+            };
+        }, 30.0, steps);
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        const char* what = rate_change ? "an explicit rate changed" : "the same device chosen again";
+        check(rates.size() == 8,
+              std::string("12g: ") + what + " after the give-up opens the device 4 more times (" +
+                  std::to_string(rates.size()) + " opens in all, need 8)");
+        check(countNotices(r, "did not open in 3 tries") == 2,
+              std::string("12g: ") + what + " after the give-up says the give-up notice again (" +
+                  std::to_string(countNotices(r, "did not open in 3 tries")) + " seen, need 2)");
+    }
     // Format: the rate steps down, each step said once, and stops at the rate that opens.
     {
         std::mutex mtx;
@@ -5850,6 +5890,74 @@ void testFarEndNotices(QCoreApplication& app) {
     }
 }
 
+// 17g. Input that is not a number. A passband source with a few not-a-number
+// samples in it makes the receiver remove the samples it sees as bad; the
+// engine says so once, with the carrier and the count the receiver reports, and
+// says nothing for a clean source.
+void testRejectedInputNotice(QCoreApplication& app) {
+    std::printf("\n=== 17g. Input samples that are not numbers are reported once ===\n");
+    const CarrierSpec spec = realBand(8000.0, 8000.0 + kFarEndBandHz);
+    const CarrierPlan plan = derivePlan(48000, spec);
+    check(plan.ok, "the plan derives (" + plan.refusal + ")");
+    const auto setup = [&](const std::string& tx_tap, const std::string& rx_src) {
+        return [=](AppState& st, AudioEngineConfig& ec) {
+            defaultSeamSetup(st);
+            st.device_rate_automatic = false;
+            st.modem.sample_rate = 48000;
+            gw::detail::applyPlanNumerology(st.ofdm, plan.ofdm);
+            st.modem.center_freq = static_cast<float>(plan.center_hz);
+            st.modem.signal_bw = 0.f;
+            st.ofdm.target_bw_hz = st.modem.signal_bw;
+            st.plan1 = spec;
+            const LinkMode* lm = linkMode(linkModeFor(Modulation::QPSK, FECRate::Rate_1_2));
+            setModcod(st, lm->mod, lm->rate);
+            toneStreams(st);
+            ec.loopback_real_if = true;
+            if (!tx_tap.empty()) ec.tx_passband_tap_path = tx_tap;
+            if (!rx_src.empty()) ec.rx_passband_source_path = rx_src;
+        };
+    };
+    const std::string dir = outDir();
+    const std::string clean = dir + "/engine_tap_17g_clean.f32";
+    const std::string dirty = dir + "/engine_tap_17g_nan.f32";
+    std::remove(clean.c_str());
+    runEngine(app, setup(clean, ""), 6.0, {});
+
+    std::vector<float> x;
+    if (std::FILE* f = std::fopen(clean.c_str(), "rb")) {
+        float buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, sizeof(float), 4096, f)) > 0) x.insert(x.end(), buf, buf + n);
+        std::fclose(f);
+    }
+    check(x.size() > 48000u * 4u, "the clean tap holds at least 4 s of passband (" + std::to_string(x.size()) + " samples)");
+    if (x.size() <= 48000u * 4u) return;
+    // Three not-a-number samples a little over 3 s in, where the link is locked.
+    const size_t at = 48000u * 3u + 1000u;
+    for (size_t i = 0; i < 3; ++i) x[at + i] = std::numeric_limits<float>::quiet_NaN();
+    bool wrote = false;
+    if (std::FILE* f = std::fopen(dirty.c_str(), "wb")) {
+        wrote = std::fwrite(x.data(), sizeof(float), x.size(), f) == x.size();
+        wrote = std::fclose(f) == 0 && wrote;
+    }
+    check(wrote, "the tap with three not-a-number samples was written");
+    if (!wrote) return;
+
+    CarrierRxStats cs{}, ds{};
+    const Run rc = runEngine(app, setup("", clean), 7.0, {}, [&](AudioEngine& e) { cs = e.carrierRxStatsSnapshot(0); }, false);
+    const Run rd = runEngine(app, setup("", dirty), 7.0, {}, [&](AudioEngine& e) { ds = e.carrierRxStatsSnapshot(0); }, false);
+    for (const auto& n : rd.notices) std::printf("    notice: %s\n", n.c_str());
+    check(countNotices(rc, "input sample") == 0 && cs.samples_rejected == 0,
+          "a clean source: no notice about input samples, nothing rejected (" + std::to_string(cs.samples_rejected) + ")");
+    check(rc.end.stats.frames_ok >= 5, "the clean source decodes (" + counts(rc.end.stats) + ")");
+    check(ds.samples_rejected >= 3, "the receiver removed the bad samples (" + std::to_string(ds.samples_rejected) + ")");
+    check(countNotices(rd, "input sample") == 1, "the bad source: exactly one notice about input samples (" +
+                                                       std::to_string(countNotices(rd, "input sample")) + " seen)");
+    const std::string said = "Carrier 1: " + std::to_string(ds.samples_rejected) + " input samples were not valid numbers";
+    check(countNotices(rd, said.c_str()) == 1 && countNotices(rd, "Check the input device or file.") == 1,
+          "the notice names the carrier and the receiver's own count: \"" + said + "\"");
+}
+
 // 17b. A neighbor too close for the highest mode: the adaptive ladder stops at
 // the highest mode the filter supports, with one notice that names the limit;
 // a VCM slot or a fixed mode above it is refused at the start with the
@@ -6555,6 +6663,7 @@ void testPlannerInputs(QCoreApplication& app) {
     testPreambleFloorMode(app);
     testFrameProfileFromPlan(app);
     testFarEndNotices(app);
+    testRejectedInputNotice(app);
     testAmcCap(app);
     testMixedModePair(app);
     testUnequalLevels(app);
@@ -6764,6 +6873,11 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string(argv[1]) == "farend") {
         testFarEndNotices(app);
+        std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "rejected-input") {
+        testRejectedInputNotice(app);
         std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }

@@ -64,26 +64,6 @@ void usage() {
 using cli::parseMod;
 using cli::parseFec;
 
-/// Strict integer option parsing: "-F abc" must be an error, not FFT size 0.
-bool parseU32(const std::string& s, uint32_t& out) {
-    if (s.empty()) return false;
-    char* end = nullptr;
-    const unsigned long v = std::strtoul(s.c_str(), &end, 10);
-    if (end == s.c_str() || *end != '\0') return false;
-    if (v > 0xFFFFFFFFul) return false;
-    out = static_cast<uint32_t>(v);
-    return true;
-}
-
-bool parseFloat(const std::string& s, float& out) {
-    if (s.empty()) return false;
-    char* end = nullptr;
-    const double v = std::strtod(s.c_str(), &end);
-    if (end == s.c_str() || *end != '\0') return false;
-    out = static_cast<float>(v);
-    return true;
-}
-
 inline bool isPow2InRange(uint32_t n) {
     return n >= 64 && n <= 16384 && (n & (n - 1)) == 0;
 }
@@ -147,6 +127,7 @@ static int run(int argc, char** argv) {
             continue;
         }
         bool ok = true;
+        std::string perr;
         if      (a == "-i") in_path = v;
         else if (a == "-o") out_path = v;
         else if (a == "-m") {
@@ -157,12 +138,15 @@ static int run(int argc, char** argv) {
             fec = parseFec(v, ok);
             if (!ok) { std::fprintf(stderr, "Error: unknown FEC rate '%s'\n", v.c_str()); return 1; }
         }
-        else if (a == "-F") ok = parseU32(v, fft_size);
-        else if (a == "-s") ok = parseU32(v, sample_rate);
-        else if (a == "-c") ok = parseFloat(v, center_hz);
+        else if (a == "-F") ok = cli::takeU32(a, v, fft_size, perr);
+        else if (a == "-s") ok = cli::takeU32(a, v, sample_rate, perr);
+        else if (a == "-c") ok = cli::takeFloat(a, v, 0.0, false, cli::kFloatMax, center_hz, perr);
         if (!ok) {
-            std::fprintf(stderr, "Error: '%s' is not a valid value for %s.\n",
-                         v.c_str(), a.c_str());
+            if (!perr.empty())
+                std::fprintf(stderr, "Error: %s\n", perr.c_str());
+            else
+                std::fprintf(stderr, "Error: '%s' is not a valid value for %s.\n",
+                             v.c_str(), a.c_str());
             return 1;
         }
     }
@@ -333,6 +317,13 @@ static int run(int argc, char** argv) {
     if (opus_failed > 0)
         std::fprintf(stderr, "Warning: Opus rejected %llu packets.\n",
                      static_cast<unsigned long long>(opus_failed));
+    if (st.samples_rejected == 1)
+        std::fprintf(stderr, "Warning: 1 input sample was not a valid number (or was impossibly "
+                     "large) and was ignored. Check the input file.\n");
+    else if (st.samples_rejected > 1)
+        std::fprintf(stderr, "Warning: %llu input samples were not valid numbers (or were "
+                     "impossibly large) and were ignored. Check the input file.\n",
+                     static_cast<unsigned long long>(st.samples_rejected));
 
     if (old_layout_hint && (st.acquisitions == 0 || st.codewords_ok == 0)) {
         std::fprintf(stderr,

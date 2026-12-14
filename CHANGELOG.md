@@ -1205,6 +1205,72 @@ Known limits of this round:
   `--far` gates the matching pair and both mismatches at −4.37 dB on the three
   plans.
 
+### Receiver hardening, strict input, and new-timing recovery (third pass)
+
+- **A few corrupted input samples no longer silence a receiver.** Three
+  samples near the largest float could leave a receiver locked and delivering
+  nothing for good: a value that is not a number reached the timing loop, was
+  converted to an integer, and made the loop discard about twelve hours of
+  samples. The receiver now replaces any input sample that is not a finite
+  number, or whose real or imaginary part is past 1e12, by zero and counts
+  it. The timing loop ignores a value that is not a number, an estimator
+  found holding one is reset with a lock drop, and a locked receiver that
+  consumes four frame lengths of samples without cutting a frame drops the
+  lock and searches again, whatever the cause. The counters are
+  `samples_rejected`, `state_resets`, and `stall_drops` in `CarrierRxStats`.
+  `CarrierRxFrame::power` and `clockPpm()` never return a value that is not a
+  number. `carrier_link_test --guards` runs each layer alone, the three
+  samples that caused the fault, and 200 bursts of random garbage.
+- **The receiver does not depend on input scale, and says when it drops
+  samples.** The same bursts deliver the same packets at their normal level
+  and with peaks at 32,767, 8,388,607, 2.1e9, and 1e11, so I/Q data stored as
+  floating-point numbers at integer scale needs no gain stage. When samples
+  are rejected the engine raises one notice per carrier with the count, again
+  no sooner than a minute later, and `gw_decode` and `gw_modem` print a
+  warning line with the count at the end of a run.
+- **A second transmission with new timing is no longer missed.** A receiver
+  that stayed locked after one transmission cut its frames blind, and a new
+  transmission whose timing did not continue the old one (a pause that is not
+  a whole number of frames, or a transmitter restart) had its preamble
+  swallowed by one of them. On the default plan, after a first transmission
+  of one or three frames, the second was missed entirely. When a frame now
+  fails its header and no codeword of it is accepted, the receiver searches
+  the samples it has just cut for a preamble that the periodic cadence does
+  not account for, steps back to it, drops the lock, and acquires the new
+  transmission from the samples it already holds. Over 5,376 runs on four
+  plans the packets of the second transmission missed fell from 26,169 to 27
+  of 142,965. The 27 are restarts whose pause lies within a few samples of a
+  whole frame, where the cadence explains the preamble and the first frame is
+  refused once by the frame-counter rule. The search runs only after a failed
+  frame (3.6 ms becomes 6.7 ms per failed frame on the default plan) and
+  caused no false relock in 4,000 bursts a plan at the loss point and 1 dB
+  below it, nor in about 5,700 failed headers 4 to 6 dB below it.
+  `CarrierRxStats::lookback_relocks` counts the events, and
+  `carrier_link_test --newtiming` gates four cases.
+- **Resetting the receiver forgets a far-end length seen once,** so a look
+  before a reset no longer pairs with a look after it.
+- **A device that gave up opening gets its tries again.** Choosing the device
+  again, even the same one, or changing an explicit sample rate gives the
+  open its three tries and the notice again.
+- **A configuration file that loads now loads to a state that saves and loads
+  again unchanged.** A center and bandwidth that cannot be placed together in
+  the passband are refused instead of repaired twice, and what the engine
+  would refuse the loader refuses with the same sentence.
+- **Whole-number keys are read strictly.** A key that holds a fraction, a
+  value outside its range, or something that is not a number is refused with
+  the key and the range, instead of being rounded or wrapped.
+- **The command-line tools read every numeric option strictly:** digits only,
+  in range, the whole argument. Negative values that wrapped, spaces, and
+  plus signs are refused with the option named.
+- **An absurd carrier-offset search range no longer overflows an integer.** A
+  range that is not a number, or wider than half the largest FFT, is refused
+  as before, and a search is not built for it.
+- **Two tests no longer depend on the platform's allocator or float
+  rounding.** `low_snr_estimate_test` counts every form of `new`, and
+  `carrier_tx_test` pins a fingerprint of the transmit samples with a
+  tolerance of 1e-6 of their norm in place of a bit hash (the Windows and
+  Linux math libraries differ by one float step on a few FFT twiddles).
+
 ### Modulation and mapping
 
 - Anti-Gray labelling is a closed-form construction (1024- and 4096-QAM built

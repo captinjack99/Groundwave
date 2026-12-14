@@ -27,7 +27,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -52,6 +54,12 @@ void expect(bool ok, const std::string& what) {
 std::string fmt(const char* f, double a, double b) {
     char buf[200];
     std::snprintf(buf, sizeof buf, f, a, b);
+    return buf;
+}
+
+std::string fmt1(const char* f, double a) {
+    char buf[200];
+    std::snprintf(buf, sizeof buf, f, a);
     return buf;
 }
 
@@ -663,10 +671,48 @@ void testContinues() {
             }
 }
 
+/** The offset-hypothesis count for ranges that are not numbers, are absurd, or
+ *  sit at the edge of what the search can tell apart. The count used to cast
+ *  the range to long unchecked: a huge range, an infinity, or a NaN made that
+ *  cast undefined and the 2 * half + 1 after it overflowed (found by the
+ *  undefined-behavior sanitizer on the validator's refusal of a range of 1e300).
+ *  A range past the widest one (half the largest FFT, in subcarriers) gets the
+ *  count of the widest, and the search itself refuses to be built with it. */
+void testRangeBounds() {
+    std::printf("search range bounds\n");
+    const double widest = 0.5 * static_cast<double>(constants::MAX_FFT_SIZE);
+    const size_t h_widest = preambleSearchHypotheses(widest);
+    expect(h_widest == 2 * static_cast<size_t>(constants::MAX_FFT_SIZE) + 1,
+           "the widest range counts one hypothesis per half subcarrier: " + std::to_string(h_widest));
+    const double inf = std::numeric_limits<double>::infinity();
+    const double bad[] = {1e300, 1e18, 9.3e18 * kSearchStep, inf, std::nan(""), std::nextafter(widest, inf), widest + 0.5};
+    for (double r : bad)
+        expect(preambleSearchHypotheses(r) == h_widest, fmt1("range %g counts as the widest range", r));
+    expect(preambleSearchHypotheses(-1.0) == 1 && preambleSearchHypotheses(-1e300) == 1 &&
+               preambleSearchHypotheses(0.0) == 1,
+           "a negative range and a range of 0 each test the one offset 0");
+    expect(preambleSearchHypotheses(0.5) == 3 && preambleSearchHypotheses(widest - 0.5) == h_widest - 2,
+           "the count steps by two for each half subcarrier of range");
+    const size_t h_k = preambleSearchHypotheses(kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
+    expect(h_k == 89, "the default range keeps its count: " + std::to_string(h_k));
+
+    // The search is built for the widest range and refuses what is past it.
+    const OFDMParams p = makeParams({"", 64, 12000, 8, 5, false});
+    bool built = true;
+    try { const PreambleSearch s(p, 2, widest); (void)s; } catch (const std::exception&) { built = false; }
+    expect(built, "a search of the widest range is built");
+    for (double r : {1e300, inf, std::nan(""), widest + 0.5}) {
+        bool refused = false;
+        try { const PreambleSearch s(p, 2, r); (void)s; } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, fmt1("a search of range %g is refused", r));
+    }
+}
+
 } // namespace
 
 int main() {
     try {
+        testRangeBounds();
         testOffsetRefinement();
         testOffsetTail();
         testNarrowReach();

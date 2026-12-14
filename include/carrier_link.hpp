@@ -295,7 +295,9 @@ enum class CarrierLockLoss : uint8_t {
     NoFrames,        ///< no codeword accepted for the configured number of frames
     SamplesLost,     ///< a hole in the stream: reported by the caller, or found by the receiver when
                      ///< the periodic preamble is not where the frame count says (an unreported
-                     ///< slip, a transmit discontinuity or restart off the cadence)
+                     ///< slip, a transmit discontinuity or restart off the cadence), or when a frame
+                     ///< whose header failed has a preamble the cadence does not explain among the
+                     ///< frames just cut (counted in CarrierRxStats::lookback_relocks)
     Requested,       ///< dropLock() or reset()
     DriftLimit       ///< the carrier drifted until the receiver's own correction would pass driftLimitHz()
 };
@@ -307,6 +309,28 @@ enum class CarrierLockLoss : uint8_t {
  *  codeword decoded; 16 leaves 34 % above that. With a range the limit is the
  *  range plus one spacing. */
 constexpr double kCarrierDriftLimitSubcarriers = 16.0;
+
+/** The largest sample component the receiver accepts, in either part of a
+ *  complex sample. A sound device delivers at most 1.0. A software-radio
+ *  source stored as floating-point numbers at integer scale reaches 32767 for
+ *  16-bit data, 8388607 for 24-bit data, and about 2.1e9 for 32-bit data. The
+ *  receiver does not depend on the scale of its input (the same burst delivers
+ *  the same packets at every scale up to this limit, measured in the carrier
+ *  link test), so this limit only removes values that no source produces,
+ *  before they can overflow the arithmetic. A sample that is not a finite
+ *  number is always removed. A removed sample is replaced by zero and counted
+ *  in CarrierRxStats::samples_rejected, and the engine and the command-line
+ *  tools tell the user when that count is not zero. */
+constexpr float kCarrierRxMaxSample = 1.0e12f;
+
+/** A locked receiver that has consumed this many frame lengths (a frame and
+ *  its preamble) of samples without cutting one frame is stalled and drops the
+ *  lock. A healthy lock cuts a frame for every frame length it consumes; the
+ *  most it consumes between two cuts is a preamble, a frame, and the window
+ *  moves of one periodic-preamble check. The receiver already gives up after
+ *  3 failed frames far below the accepted power and after 8 or more frames
+ *  with no codeword accepted, and each of those is a frame cut. */
+constexpr size_t kCarrierRxStallFrames = 4;
 
 /** One received frame, in order. */
 struct CarrierRxFrame {
@@ -334,6 +358,10 @@ struct CarrierRxStats {
     uint64_t acq_unconfirmed = 0;  ///< provisional locks dropped because the first frame's PLS did not pass (a false lock, or a true one lost to a PLS error)
     double   refused_hz_last = 0.0;///< carrier offset of the last refused preamble, Hz (0 before the first)
     uint64_t window_realigned = 0; ///< times a periodic preamble found the block more than half a cyclic prefix from the lock's window and moved the window back
+    uint64_t samples_rejected = 0; ///< input samples that were not a finite number or were past kCarrierRxMaxSample, replaced by zero before the receiver saw them
+    uint64_t state_resets   = 0;   ///< times an estimator held a value that is not a number (or a timing move larger than a symbol): the estimators were reset and the lock dropped
+    uint64_t stall_drops    = 0;   ///< locks dropped because samples were consumed for kCarrierRxStallFrames frames and preambles with no frame cut (also counted in locks_lost)
+    uint64_t lookback_relocks = 0; ///< locks dropped (as SamplesLost, also counted in locks_lost) because a frame whose header failed had a preamble inside the frames just cut that the periodic cadence does not explain: the search resumed at that preamble, from the samples held
 
     // Far-end diagnosis. These say what the transmitter heard from is doing
     // when it does not match this end's plan; they are never needed for
@@ -385,6 +413,11 @@ public:
 
     /** Drop the lock and search again. */
     void dropLock();
+
+    /** Test seam: false turns off the input screen (samples reach the
+     *  receiver as given) and the estimator check. The stall watchdog stays
+     *  on. Only tests that need a damaged receiver turn them off. */
+    void setGuardsForTest(bool input_screen, bool state_check);
 
     /** Back to the state after construction (buffers, counters, packets). */
     void reset();

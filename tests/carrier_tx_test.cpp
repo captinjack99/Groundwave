@@ -526,6 +526,49 @@ uint64_t hashSamples(const ComplexBuf& x) {
     return h;
 }
 
+// A fingerprint of a sample stream that survives the last bit of a float. The
+// FFT twiddles (fft_engine.cpp) are float cosf and sinf, and the C libraries
+// disagree on a few of them by one ulp (the default plan below, MSVC against
+// glibc: 4 of the 128 twiddles of the 256-point transform), so the transmitted
+// samples differ between platforms by up to one float ulp (measured: 733 of
+// 31808 floats differ, largest difference 1.49e-8 on a peak of 0.18, which is
+// 1.2e-8 of the signal's rms). A bit-exact hash of the samples therefore only
+// holds on the compiler it was measured with. This takes kProjections random
+// +-1 projections of the stream (a fixed xorshift generator), each a sum in
+// double over every float. Measured on the default plan below (L2 norm 7.955):
+// MSVC against g++ moves a projection by 2.0e-7 at most (2.5e-8 of the norm).
+// The tolerance (1e-6 of the norm, 8e-6) is 40 times that and still catches any
+// single sample changed by more than 8e-6, or a gain change of about 1e-6; a
+// changed pilot polarity moves the stream by a few percent of its norm.
+constexpr size_t kProjections = 16;
+
+struct Fingerprint {
+    size_t floats = 0;
+    double norm = 0.0;                  // L2 norm of the samples
+    double proj[kProjections] = {};
+};
+
+Fingerprint fingerprint(const ComplexBuf& x) {
+    Fingerprint f;
+    f.floats = 2 * x.size();
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    auto sign = [&s]() {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+        return ((s * 0x2545F4914F6CDD1Dull) >> 63) ? 1.0 : -1.0;
+    };
+    for (size_t j = 0; j < kProjections; ++j) {
+        double acc = 0.0, e = 0.0;
+        for (const auto& c : x) {
+            const double re = static_cast<double>(c.real()), im = static_cast<double>(c.imag());
+            acc += sign() * re + sign() * im;
+            e += re * re + im * im;
+        }
+        f.proj[j] = acc;
+        f.norm = std::sqrt(e);
+    }
+    return f;
+}
+
 // ---------------------------------------------------------------------
 void testPreambleLength() {
     std::printf("=== 8: preamble long symbols ===\n");
@@ -543,15 +586,33 @@ void testPreambleLength() {
         const uint64_t h = hashSamples(out);
         std::printf("  default FFT 256 plan, 3 frames: %zu samples, hash %016llx\n", out.size(),
                     static_cast<unsigned long long>(h));
-        // Old values 0xac2bfe8e2454b45d (before the preamble cover) and
-        // 0xa0805c61d7513e29 (before the pilot polarity); new value measured
-        // with the polarity on the pilots of every frame symbol, same 15904
-        // samples (only the pilots changed on the air). Then 0xffe4f51b82ba7f6d
-        // until the two pilots within one subcarrier of the carrier's center
-        // were given a constant sign; the new value has those two pilots
-        // changed and nothing else, same 15904 samples.
-        constexpr uint64_t kPin = 0x00efc0f5de16ec58ull;
-        check(h == kPin, "default plan's three frames hash to the stored value");
+        // The pin is the fingerprint (above) of the samples measured with MSVC;
+        // the bit hash is printed for reference only: it is 00efc0f5de16ec58 with
+        // MSVC and 651e954ffb404bb2 with g++ 13 on glibc, for the same input,
+        // because of the one-ulp twiddle differences described at fingerprint().
+        // History of the pin: 0xac2bfe8e2454b45d (before the preamble cover),
+        // 0xa0805c61d7513e29 (before the pilot polarity), the polarity on the
+        // pilots of every frame symbol (same 15904 samples, only the pilots
+        // changed on the air), 0xffe4f51b82ba7f6d until the two pilots within
+        // one subcarrier of the carrier's center were given a constant sign;
+        // the fingerprint below was taken after that change (those two pilots
+        // changed and nothing else, same 15904 samples).
+        constexpr size_t kPinFloats = 31808;
+        constexpr double kPinProj[kProjections] = {
+            -10.6902203422, -3.18284841115, 2.18520034408, -3.57440112508,
+            10.6287818563, 5.32139604189, -3.33789131744, -0.559730008015,
+            6.11715472862, 7.38749674476, -5.44809670071, 5.55904691923,
+            5.43743664655, 4.05019074887, -10.7379244296, -3.66099016741
+        };
+        constexpr double kRelTol = 1e-6;   // of the L2 norm; MSVC against g++ measured 2.0e-7 absolute, 2.5e-8 of the norm
+        const Fingerprint fp = fingerprint(out);
+        double worst = 0.0;
+        for (size_t j = 0; j < kProjections; ++j) worst = std::max(worst, std::fabs(fp.proj[j] - kPinProj[j]));
+        std::printf("  fingerprint: %zu floats, norm %.9g, largest projection error %.3e (tolerance %.3e)\n",
+                    fp.floats, fp.norm, worst, kRelTol * fp.norm);
+        for (size_t j = 0; j < kProjections; ++j) std::printf("    proj[%zu] = %.12g\n", j, fp.proj[j]);
+        check(fp.floats == kPinFloats, "default plan's three frames are 15904 samples");
+        check(worst <= kRelTol * fp.norm, "default plan's three frames match the stored fingerprint");
     }
     // K from the rule through makeCarrierLinkConfig.
     OFDMParams ssb;

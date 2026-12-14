@@ -41,21 +41,77 @@
 #include <random>
 #include <string>
 #include <vector>
+#if defined(_MSC_VER)
+#include <malloc.h>   // _aligned_malloc, _aligned_free
+#endif
 
 using namespace gw;
 
 // Allocation counter for the capture-path check: counts calls to the global
-// allocation function while armed.
+// allocation functions while armed. The whole family is replaced (plain,
+// array, nothrow, and over-aligned, with every matching delete), so each block
+// is counted and each block is released by the function that matches the one
+// that made it. Replacing only the throwing plain forms left the nothrow new
+// of std::stable_sort's temporary buffer to the system allocator while the
+// replaced delete freed it with free(), a mismatch the address sanitizer
+// reports, and left those allocations out of the count.
 static std::atomic<bool> g_count_allocs{false};
 static std::atomic<long> g_allocs{0};
-void* operator new(std::size_t n) {
+namespace {
+void countAlloc() {
     if (g_count_allocs.load(std::memory_order_relaxed)) g_allocs.fetch_add(1, std::memory_order_relaxed);
-    void* p = std::malloc(n ? n : 1);
+}
+void* rawAlloc(std::size_t n) noexcept {
+    countAlloc();
+    return std::malloc(n ? n : 1);
+}
+void* rawAlignedAlloc(std::size_t n, std::size_t align) noexcept {
+    countAlloc();
+    if (align < sizeof(void*)) align = sizeof(void*);
+#if defined(_MSC_VER)
+    return _aligned_malloc(n ? n : 1, align);
+#else
+    // aligned_alloc wants a size that is a multiple of the alignment
+    return std::aligned_alloc(align, ((n ? n : 1) + align - 1) / align * align);
+#endif
+}
+void rawFree(void* p) noexcept { std::free(p); }
+void rawAlignedFree(void* p) noexcept {
+#if defined(_MSC_VER)
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+void* orThrow(void* p) {
     if (!p) throw std::bad_alloc();
     return p;
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+} // namespace
+void* operator new(std::size_t n) { return orThrow(rawAlloc(n)); }
+void* operator new[](std::size_t n) { return orThrow(rawAlloc(n)); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept { return rawAlloc(n); }
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept { return rawAlloc(n); }
+void* operator new(std::size_t n, std::align_val_t a) { return orThrow(rawAlignedAlloc(n, static_cast<std::size_t>(a))); }
+void* operator new[](std::size_t n, std::align_val_t a) { return orThrow(rawAlignedAlloc(n, static_cast<std::size_t>(a))); }
+void* operator new(std::size_t n, std::align_val_t a, const std::nothrow_t&) noexcept {
+    return rawAlignedAlloc(n, static_cast<std::size_t>(a));
+}
+void* operator new[](std::size_t n, std::align_val_t a, const std::nothrow_t&) noexcept {
+    return rawAlignedAlloc(n, static_cast<std::size_t>(a));
+}
+void operator delete(void* p) noexcept { rawFree(p); }
+void operator delete[](void* p) noexcept { rawFree(p); }
+void operator delete(void* p, std::size_t) noexcept { rawFree(p); }
+void operator delete[](void* p, std::size_t) noexcept { rawFree(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { rawFree(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { rawFree(p); }
+void operator delete(void* p, std::align_val_t) noexcept { rawAlignedFree(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { rawAlignedFree(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { rawAlignedFree(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { rawAlignedFree(p); }
+void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept { rawAlignedFree(p); }
+void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept { rawAlignedFree(p); }
 
 namespace {
 

@@ -1253,11 +1253,15 @@ bool AudioEngine::resolvedAutomaticChoice(DeviceRateChoice& out) const {
 // and the failure sentence last said belong to.
 std::string AudioEngine::selectionKey() const {
     bool automatic = false;
+    uint32_t explicit_rate = 0;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         automatic = state_.device_rate_automatic;
+        // An explicit rate is the user's own; the automatic one is rewritten
+        // by the engine and is not part of the selection.
+        if (!automatic) explicit_rate = state_.modem.sample_rate;
     }
-    std::string k = automatic ? "A|" : "E|";
+    std::string k = automatic ? "A|" : "E" + std::to_string(explicit_rate) + "|";
     k += std::to_string(ecfg_.playback_device) + "|" + ecfg_.playback_device_name + "|";
     k.append(ecfg_.playback_device_id.begin(), ecfg_.playback_device_id.end());
     k += "|" + std::to_string(ecfg_.capture_device) + "|" + ecfg_.capture_device_name + "|";
@@ -1388,9 +1392,19 @@ bool AudioEngine::resolveDeviceRate() {
         stored    = state_.modem.sample_rate;
     }
     // A lowered rate and a failure sentence belong to the devices and the
-    // policy they were found with; another selection starts clean.
+    // policy they were found with; another selection starts clean. A
+    // selection handed in again, even the same device, gives the open its
+    // three tries and the give-up notice again.
     {
         const std::string key = selectionKey();
+        const uint64_t serial = select_serial_.load();
+        if (serial != select_serial_seen_) {
+            select_serial_seen_ = serial;
+            open_failure_said_.clear();
+            open_retry_wait_ = 0;
+            hw_open_tries_   = 0;
+            once_.release("open-gave-up");
+        }
         if (key != rate_below_key_) {
             rate_below_      = 0;
             open_failure_said_.clear();
@@ -2711,6 +2725,7 @@ void AudioEngine::setEngineConfig(const AudioEngineConfig& cfg) {
         std::lock_guard<std::mutex> lk(ecfg_mtx_);
         ecfg_req_ = cfg;
     }
+    ++select_serial_;
     if (running_.load()) {
         AudioEngineConfig copy = cfg;
         QMetaObject::invokeMethod(this, [this, copy]() {
@@ -2819,6 +2834,15 @@ CarrierLinkConfig AudioEngine::linkConfigSnapshot(size_t carrier) const {
     onEngineThread([this, carrier, &out]() {
         for (const Carrier& c : carriers_)
             if (c.index == carrier && c.link_ready) { out = c.link_cfg; return; }
+    });
+    return out;
+}
+
+CarrierRxStats AudioEngine::carrierRxStatsSnapshot(size_t carrier) const {
+    CarrierRxStats out;
+    onEngineThread([this, carrier, &out]() {
+        for (const Carrier& c : carriers_)
+            if (c.index == carrier && c.link_ready) { out = c.link->rx().stats(); return; }
     });
     return out;
 }
@@ -6091,6 +6115,7 @@ void AudioEngine::syncRxState(Carrier& c) {
         c.rx_drift_limit.store(st.drift_limit, std::memory_order_relaxed);
     }
     reportFarEnd(c);
+    reportRejectedInput(c);
 }
 
 void AudioEngine::reportFarEnd(Carrier& c) {
@@ -6160,6 +6185,26 @@ void AudioEngine::reportFarEnd(Carrier& c) {
                    .arg(copies)
                    .arg(remedy));
     }
+}
+
+void AudioEngine::reportRejectedInput(Carrier& c) {
+    const uint64_t total = c.link->rx().stats().samples_rejected;
+    // A receiver built after the link (an adaptive rebuild) counts from zero.
+    if (total < c.rejected_said) c.rejected_said = total;
+    if (total == c.rejected_said) return;
+    const auto now = engineNow();
+    const auto again = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(REJECTED_INPUT_NOTICE_INTERVAL_S));
+    if (c.rejected_at != std::chrono::steady_clock::time_point{} && now - c.rejected_at < again) return;
+    const uint64_t n = total - c.rejected_said;
+    c.rejected_said = total;
+    c.rejected_at   = now;
+    notify(n == 1
+        ? QString("Carrier %1: 1 input sample was not a valid number (or was impossibly large) and "
+                  "was ignored. Check the input device or file.").arg(c.index + 1)
+        : QString("Carrier %1: %2 input samples were not valid numbers (or were impossibly large) "
+                  "and were ignored. Check the input device or file.")
+              .arg(c.index + 1).arg(static_cast<qulonglong>(n)));
 }
 
 bool AudioEngine::hasAcquisitionRange(const Carrier& c) const {

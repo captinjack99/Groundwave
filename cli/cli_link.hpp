@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -40,6 +41,128 @@ inline constexpr double kPreambleIntervalS = 1.0;
 
 /// Per-packet cost in the container: 2 header bytes and the CRC-16.
 inline constexpr size_t kPacketOverheadBytes = 2 + kLinkPacketCrcBytes;
+
+// ---------------------------------------------------------------------------
+// Numeric option values
+//
+// One strict reader for every numeric option of the three tools. The whole
+// argument must be the number: digits only, with one decimal point where the
+// option is fractional, and a leading minus only where the option takes
+// negative values. A plus sign, a leading or trailing space, an exponent, a
+// hexadecimal form, "nan" and "inf", and anything after the digits are
+// refused, and so is a value outside the option's range. (strtoul reads
+// "-4294967040" as 256 and skips leading spaces; none of that is wanted.)
+// ---------------------------------------------------------------------------
+
+/// A whole number: digits, with a leading '-' only when `lo` is negative.
+/// False when the text is not exactly that or the value is outside [lo, hi].
+inline bool parseWhole(const std::string& s, long long lo, long long hi, long long& out) {
+    size_t i = 0;
+    bool neg = false;
+    if (i < s.size() && s[i] == '-') {
+        if (lo >= 0) return false;
+        neg = true;
+        ++i;
+    }
+    if (i == s.size()) return false;
+    long long v = 0;
+    for (; i < s.size(); ++i) {
+        const int d = s[i] - '0';
+        if (d < 0 || d > 9) return false;
+        if (v > (std::numeric_limits<long long>::max() - d) / 10) return false;
+        v = v * 10 + d;
+    }
+    if (neg) v = -v;
+    if (v < lo || v > hi) return false;
+    out = v;
+    return true;
+}
+
+/// A decimal number: digits, optionally a '.' and more digits, and a leading
+/// '-' only when `lo` is negative. A value at or below `lo` is refused when
+/// `lo_open`. False when the text is not exactly that or is outside the range.
+inline bool parseDecimal(const std::string& s, double lo, bool lo_open, double hi, double& out) {
+    size_t i = 0;
+    if (i < s.size() && s[i] == '-') {
+        if (lo >= 0.0) return false;
+        ++i;
+    }
+    size_t int_digits = 0;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') { ++i; ++int_digits; }
+    if (int_digits == 0) return false;
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        size_t frac_digits = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') { ++i; ++frac_digits; }
+        if (frac_digits == 0) return false;
+    }
+    if (i != s.size()) return false;
+    const double v = std::strtod(s.c_str(), nullptr);
+    if (!std::isfinite(v) || v > hi || v < lo || (lo_open && v <= lo)) return false;
+    out = v;
+    return true;
+}
+
+inline std::string wholeRangeText(long long lo, long long hi) {
+    return "a whole number from " + std::to_string(lo) + " to " + std::to_string(hi) +
+           ", digits only";
+}
+
+inline std::string decimalRangeText(double lo, bool lo_open, double hi) {
+    char b[64];
+    std::string t = "a number, digits with an optional decimal point, ";
+    std::snprintf(b, sizeof(b), "%.10g", lo);
+    t += lo_open ? std::string("greater than ") + b : std::string("at least ") + b;
+    if (hi < 1e30) {
+        std::snprintf(b, sizeof(b), "%.10g", hi);
+        t += std::string(" and at most ") + b;
+    }
+    return t;
+}
+
+inline std::string badValueText(const std::string& opt, const std::string& v,
+                                const std::string& want) {
+    return "'" + v + "' is not a valid value for " + opt + " (" + want + ").";
+}
+
+/// Read option `opt`'s whole-number value into `out`; on failure `err` holds
+/// the sentence that names the option and the range.
+inline bool takeWhole(const std::string& opt, const std::string& v, long long lo, long long hi,
+                      long long& out, std::string& err) {
+    if (parseWhole(v, lo, hi, out)) return true;
+    err = badValueText(opt, v, wholeRangeText(lo, hi));
+    return false;
+}
+
+inline bool takeU32(const std::string& opt, const std::string& v, uint32_t& out,
+                    std::string& err) {
+    long long x = 0;
+    if (!takeWhole(opt, v, 0, 4294967295LL, x, err)) return false;
+    out = static_cast<uint32_t>(x);
+    return true;
+}
+
+inline bool takeInt(const std::string& opt, const std::string& v, int lo, int& out,
+                    std::string& err) {
+    long long x = 0;
+    if (!takeWhole(opt, v, lo, 2147483647LL, x, err)) return false;
+    out = static_cast<int>(x);
+    return true;
+}
+
+/// A fractional option into a float; `lo_open` makes `lo` itself invalid.
+inline bool takeFloat(const std::string& opt, const std::string& v, double lo, bool lo_open,
+                      double hi, float& out, std::string& err) {
+    double d = 0.0;
+    if (!parseDecimal(v, lo, lo_open, hi, d)) {
+        err = badValueText(opt, v, decimalRangeText(lo, lo_open, hi));
+        return false;
+    }
+    out = static_cast<float>(d);
+    return true;
+}
+
+inline constexpr double kFloatMax = 3.0e38;   // below the float limit, so the cast stays finite
 
 inline Modulation parseMod(const std::string& s, bool& ok) {
     ok = true;
@@ -199,18 +322,10 @@ inline bool parseDeclaredMode(const std::string& tok, uint8_t& out, std::string&
  *  value is not valid. */
 inline bool parseFrameOption(const std::string& a, const std::string& v, FrameOptions& fo,
                              std::string& err) {
-    const auto whole = [&](unsigned long lo, unsigned long hi, unsigned long& out) {
-        char* end = nullptr;
-        const unsigned long x = v.empty() ? 0ul : std::strtoul(v.c_str(), &end, 10);
-        if (v.empty() || end == v.c_str() || *end != '\0' || x < lo || x > hi) {
-            err = "'" + v + "' is not a valid value for " + a + " (a whole number from " +
-                  std::to_string(lo) + " to " + std::to_string(hi) + ").";
-            return false;
-        }
-        out = x;
-        return true;
+    const auto whole = [&](long long lo, long long hi, long long& out) {
+        return takeWhole(a, v, lo, hi, out, err);
     };
-    unsigned long x = 0;
+    long long x = 0;
     if (a == "--long-syms") {
         if (!whole(2, 16, x)) return false;
         fo.frame.profile_long_syms = static_cast<uint8_t>(x);

@@ -51,6 +51,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <string>
@@ -384,6 +385,24 @@ int main(int argc, char** argv) {
               contains(bad_log, "codewords failed"),
               "two frames drowned in noise: gw_decode exits 5, prints the counts, writes the WAV");
         std::remove(bad.c_str());
+
+        // Not-a-number samples in the file: the receiver removes them and the
+        // decoder says so on standard error, with the count. The clean file
+        // above said nothing of the kind.
+        CHECK(!contains(clean_log, "valid number"), "a clean file: no warning about input samples");
+        const std::string nanf = dir + "/cli_rt_nan.raw";
+        std::vector<float> nn = good_pb;
+        for (size_t i = P + 3 * F; i < P + 3 * F + 3 && i < nn.size(); ++i)
+            nn[i] = std::numeric_limits<float>::quiet_NaN();
+        writeFloats(nanf, nn.data(), nn.size());
+        std::remove(out.c_str());
+        run(quote(dec) + " -i " + quote(nanf) + " -o " + quote(out) + " -m qpsk -f 1/2 2> " + quote(dlog));
+        const std::string nan_log = slurp(dlog);
+        std::printf("    file with three not-a-number samples, decoder said: %s", nan_log.c_str());
+        CHECK(contains(nan_log, "Warning:") && contains(nan_log, "input sample") &&
+              contains(nan_log, "valid number") && contains(nan_log, "Check the input file."),
+              "a file with not-a-number samples: gw_decode prints one warning line with the count");
+        std::remove(nanf.c_str());
     }
     {
         // Noise: nothing to acquire.
@@ -708,6 +727,111 @@ int main(int argc, char** argv) {
         CHECK(r4 != 0 && contains(slurp(elog), "Frame profile symbols is 2, below the "),
               "a length below the need is refused with the validator's sentence");
         for (const auto& f : {wav3, raw3, out3, plan}) std::remove(f.c_str());
+    }
+
+
+    // ---- numeric options: one strict reader in all three tools ----
+    // Digits only (a decimal point where the option is fractional), in range,
+    // and the whole argument consumed. strtoul used to turn "-4294967040" into
+    // 256 and skip leading spaces and a plus sign, so a tool encoded with an FFT
+    // size the user never typed and exited 0.
+    {
+        // The reader itself.
+        long long w = 0;
+        double d = 0.0;
+        CHECK(cli::parseWhole("64", 0, 100, w) && w == 64 && cli::parseWhole("0", 0, 100, w) &&
+              cli::parseWhole("-1", -1, 100, w) && w == -1 && cli::parseWhole("4294967295", 0, 4294967295LL, w),
+              "parseWhole reads digits, and a minus where the range is negative");
+        CHECK(!cli::parseWhole("-4294967040", 0, 4294967295LL, w) && !cli::parseWhole("+64", 0, 100, w) &&
+              !cli::parseWhole(" 64", 0, 100, w) && !cli::parseWhole("64 ", 0, 100, w) &&
+              !cli::parseWhole("64x", 0, 100, w) && !cli::parseWhole("", 0, 100, w) &&
+              !cli::parseWhole("-", -1, 100, w) && !cli::parseWhole("101", 0, 100, w) &&
+              !cli::parseWhole("99999999999999999999", 0, 4294967295LL, w) &&
+              !cli::parseWhole("1.0", 0, 100, w) && !cli::parseWhole("0x10", 0, 100, w),
+              "parseWhole refuses a wrapped negative, a plus, spaces, trailing text, and out-of-range values");
+        CHECK(cli::parseDecimal("12000", 0.0, false, 1e9, d) && d == 12000.0 &&
+              cli::parseDecimal("12000.5", 0.0, false, 1e9, d) && d == 12000.5 &&
+              cli::parseDecimal("-3.25", -1e9, false, 1e9, d) && d == -3.25,
+              "parseDecimal reads digits with an optional decimal point");
+        CHECK(!cli::parseDecimal("+5", 0.0, false, 1e9, d) && !cli::parseDecimal(" 5", 0.0, false, 1e9, d) &&
+              !cli::parseDecimal("5 ", 0.0, false, 1e9, d) && !cli::parseDecimal("1e1", 0.0, false, 1e9, d) &&
+              !cli::parseDecimal("nan", 0.0, false, 1e9, d) && !cli::parseDecimal("inf", 0.0, false, 1e9, d) &&
+              !cli::parseDecimal("0x10", 0.0, false, 1e9, d) && !cli::parseDecimal("5.", 0.0, false, 1e9, d) &&
+              !cli::parseDecimal(".5", 0.0, false, 1e9, d) && !cli::parseDecimal("-5", 0.0, false, 1e9, d) &&
+              !cli::parseDecimal("0", 0.0, true, 1e9, d) && !cli::parseDecimal("2e9", 0.0, false, 1e9, d),
+              "parseDecimal refuses a plus, spaces, an exponent, nan, inf, hex, a bare point, a sign it cannot take, and out-of-range values");
+
+        std::string modem = enc;
+        {
+            const size_t at = modem.rfind("gw_encode");
+            if (at != std::string::npos) modem.replace(at, 9, "gw_modem");
+        }
+        const std::string wavN = dir + "/cli_rt_num.wav";
+        const std::string rawN = dir + "/cli_rt_num.raw";
+        const std::string outN = dir + "/cli_rt_num_out.wav";
+        CHECK(writeToneWav(wavN, 4), "wrote a short WAV for the option checks");
+        CHECK(fileExists(modem), "gw_modem sits beside gw_encode");
+
+        const std::vector<std::string> kWholeBad = {
+            "-4294967040", "-4294967295", "-1", "+64", " 64", "64 ", "64x", "0x40", "6.4e1", "64.0",
+            "", "99999999999999999999", "4294967296"};
+        const std::vector<std::string> kDecimalBad = {
+            "+5", " 5", "5 ", "5x", "1e1", "0x10", "nan", "inf", "-inf", "", ".", ".5", "5.", "--5", "-"};
+
+        // `tool` is run with `fixed` and then the option; every value must be
+        // refused with a nonzero exit, the option named, and no output written.
+        auto allRefused = [&](const std::string& tool, const std::string& fixed, const std::string& opt,
+                              const std::vector<std::string>& values, const std::string& made) {
+            std::string accepted;
+            for (const std::string& v : values) {
+                std::remove(made.c_str());
+                const int rc = run(quote(tool) + " " + fixed + " " + opt + " " + quote(v) +
+                                   " 2> " + quote(elog));
+                const std::string log = slurp(elog);
+                if (rc == 0 || !contains(log, opt.c_str()) || (!made.empty() && fileExists(made)))
+                    accepted += " [" + v + "] exit " + std::to_string(rc);
+            }
+            const std::string msg = tool.substr(tool.find_last_of("/\\") + 1) + " " + opt +
+                                    " refuses " + std::to_string(values.size()) + " bad values" +
+                                    (accepted.empty() ? "" : ", but took:" + accepted);
+            CHECK(accepted.empty(), msg.c_str());
+        };
+        auto plus = [](std::vector<std::string> a, const std::vector<std::string>& b) {
+            a.insert(a.end(), b.begin(), b.end());
+            return a;
+        };
+        const std::string encFixed = "-i " + quote(wavN) + " -o " + quote(rawN) + " --headless";
+        const std::string decFixed = "-i " + quote(wavN) + " -o " + quote(outN);
+        for (const char* o : {"-F", "-s", "-b", "--long-syms", "--frame-symbols", "--carrier"})
+            allRefused(enc, encFixed, o, kWholeBad, rawN);
+        allRefused(enc, encFixed, "-c", plus(kDecimalBad, {"-12000"}), rawN);
+        for (const char* o : {"-F", "-s", "--long-syms", "--frame-symbols", "--carrier"})
+            allRefused(dec, decFixed, o, kWholeBad, outN);
+        allRefused(dec, decFixed, "-c", plus(kDecimalBad, {"-12000"}), outN);
+
+        const std::string modemFixed = "-d 1";
+        for (const char* o : {"-F", "-s", "--long-syms", "--frame-symbols", "--carrier",
+                              "--slip", "--max-lock-losses"})
+            allRefused(modem, modemFixed, o, kWholeBad, "");
+        allRefused(modem, "", "-d", plus(kWholeBad, {"0"}), "");
+        for (const char* o : {"--pb", "--cap"})
+            allRefused(modem, modemFixed, o,
+                       {"-2", "+1", " 1", "1x", "1.5", "", "-4294967295", "99999999999", "0x1"}, "");
+        for (const char* o : {"-c", "--bw", "--tone", "--min-accepted", "--min-received"})
+            allRefused(modem, modemFixed, o, plus(kDecimalBad, {"-5"}), "");
+        allRefused(modem, modemFixed, "--snr", kDecimalBad, "");
+        allRefused(modem, modemFixed, "--min-accepted", {"100.5", "101"}, "");
+        allRefused(modem, modemFixed, "--min-received", {"100.5", "101"}, "");
+        allRefused(modem, modemFixed, "--bw", {"0", "0.0"}, "");
+        allRefused(modem, modemFixed, "--tone", {"0", "24000", "30000"}, "");
+
+        // The same values still work when they are written plainly.
+        const int rc_ok = run(quote(enc) + " " + encFixed + " -F 256 -s 48000 -c 12000.0 2> " + quote(elog));
+        CHECK(rc_ok == 0 && fileExists(rawN), "gw_encode takes -F 256 -s 48000 -c 12000.0");
+        const int rc_dec = run(quote(dec) + " -i " + quote(rawN) + " -o " + quote(outN) +
+                               " -F 256 -s 48000 -c 12000.0 2> " + quote(dlog));
+        CHECK(rc_dec == 0 && fileExists(outN), "gw_decode takes the same numbers");
+        for (const auto& f : {wavN, rawN, outN}) std::remove(f.c_str());
     }
 
     for (const auto& f : {wav, wav2, raw, good, out, elog, dlog})

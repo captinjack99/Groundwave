@@ -7,11 +7,13 @@
  */
 #include "config_json.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -1390,11 +1392,11 @@ void testRoutingRefusals() {
 
     // Counts and pass-through fields.
     refused(routing4("\"capture_channels\":\"2\",\"playback_channels\":2"),
-            "capture_channels: not a whole number", "count as text");
+            "capture_channels: must be a whole number from 0 to 32", "count as text");
     refused(routing4("\"capture_channels\":1.5,\"playback_channels\":2"),
-            "capture_channels: not a whole number", "fractional count");
+            "capture_channels: must be a whole number from 0 to 32", "fractional count");
     refused(routing4("\"capture_channels\":null,\"playback_channels\":2"),
-            "capture_channels: not a whole number", "count as null");
+            "capture_channels: must be a whole number from 0 to 32", "count as null");
     refused(routing4(both + ",\"pass_through\":{}"), "pass_through: not an array", "pass_through as object");
     refused(routing4(both + ",\"pass_through\":[7]"), "pass_through[0]: not an object", "entry as number");
     refused(routing4(both + ",\"pass_through\":[{\"capture\":0,\"playback\":1}]"),
@@ -1492,26 +1494,25 @@ void testRoutingClamps() {
     check(loadC(v4("{\"injection_percent\":1e308}"), s, notes, refusal) &&
               s.carrier1_injection_percent == 100.0, "an enormous injection clamps");
 
-    check(loadC(routing4("\"capture_channels\":99,\"playback_channels\":99"), s, notes, refusal),
-          "counts out of range load");
-    check(s.routing.capture_channels == 32 && s.routing.playback_channels == 32 &&
-          anyNote(notes, "routing capture_channels: 99") &&
-          anyNote(notes, "routing playback_channels: 99"), "counts clamp to 32 with notes");
-    check(loadC(routing4("\"capture_channels\":-4,\"playback_channels\":-4"), s, notes, refusal),
-          "negative counts load");
-    check(s.routing.capture_channels == 0 && s.routing.playback_channels == 0 &&
-          anyNote(notes, "routing capture_channels: -4"), "counts clamp to 0 with a note");
-
-    check(loadC(
-              routing4("\"capture_channels\":2,\"playback_channels\":2,\"pass_through\":["
-                       "{\"capture\":0,\"playback\":0,\"delay_samples\":1e30},"
-                       "{\"capture\":1,\"playback\":1,\"delay_samples\":-12}]"),
-              s, notes, refusal), "huge and negative delays load: " + refusal);
-    check(s.routing.pass_through.size() == 2 &&
-          s.routing.pass_through[0].delay_samples == routing::kMaxPassThroughDelay &&
-          s.routing.pass_through[1].delay_samples == 0 &&
-          anyNote(notes, "pass_through[0] delay_samples") &&
-          anyNote(notes, "pass_through[1] delay_samples: -12"), "delay clamps to [0, 1920000] with notes");
+    // A count or a delay outside its range is refused, naming the key and the range.
+    refused(routing4("\"capture_channels\":99,\"playback_channels\":99"),
+            "capture_channels: must be a whole number from 0 to 32 (the file has 99)",
+            "counts above 32");
+    refused(routing4("\"capture_channels\":-4,\"playback_channels\":-4"),
+            "capture_channels: must be a whole number from 0 to 32 (the file has -4)",
+            "negative counts");
+    refused(routing4("\"capture_channels\":2,\"playback_channels\":2,\"pass_through\":["
+                     "{\"capture\":0,\"playback\":0,\"delay_samples\":1e30}]"),
+            "delay_samples: must be a whole number from 0 to 1920000", "a huge delay");
+    refused(routing4("\"capture_channels\":2,\"playback_channels\":2,\"pass_through\":["
+                     "{\"capture\":1,\"playback\":1,\"delay_samples\":-12}]"),
+            "delay_samples: must be a whole number from 0 to 1920000", "a negative delay");
+    check(loadC(routing4("\"capture_channels\":2,\"playback_channels\":2,\"pass_through\":["
+                         "{\"capture\":0,\"playback\":0,\"delay_samples\":1920000}]"),
+                s, notes, refusal) &&
+              s.routing.pass_through.size() == 1 &&
+              s.routing.pass_through[0].delay_samples == routing::kMaxPassThroughDelay,
+          "the largest delay loads as written: " + refusal);
 
     const std::string cal = "\"calibration\":{\"pilot_injection_percent\":500,\"pilot_hz\":5,"
                             "\"spectrum_check_s\":0.01,\"tone_level_dbfs_peak\":20,"
@@ -2749,6 +2750,410 @@ void testImageDcAndKeepOutLevels() {
     }
 }
 
+
+// ---- numbers from outside: strict integers, one-pass repairs ------------------
+
+/** `json` with the number after the first `"key":` found at or after `anchor`
+ *  replaced by `text`. An empty `anchor` starts at the top; a `"streams":`
+ *  anchor means the last one, which is the top-level stream table. */
+std::string withNumber(const std::string& json, const std::string& anchor,
+                       const std::string& key, const std::string& text) {
+    size_t from = 0;
+    if (!anchor.empty()) {
+        from = anchor == "\"streams\":" ? json.rfind(anchor) : json.find(anchor);
+        if (from == std::string::npos) return json;
+    }
+    const std::string k = "\"" + key + "\":";
+    const size_t at = json.find(k, from);
+    if (at == std::string::npos) return json;
+    const size_t b = at + k.size();
+    size_t e = b;
+    while (e < json.size() && (json[e] == '-' || json[e] == '+' || json[e] == '.' ||
+                               json[e] == 'e' || json[e] == 'E' ||
+                               (json[e] >= '0' && json[e] <= '9')))
+        ++e;
+    return json.substr(0, b) + text + json.substr(e);
+}
+
+/** What the loader and the saver do with a file. `Stable`: accepted, and
+ *  load, save, load gives the same state and the second save is the same
+ *  text as the first. */
+enum class Fate { Refused, Stable, Unstable };
+
+Fate loadSaveLoad(const std::string& json, std::string& why) {
+    AppState a;
+    std::vector<std::string> notes;
+    std::string refusal;
+    if (!loadConfigDocument(json, a, notes, refusal)) { why = refusal; return Fate::Refused; }
+    for (const std::string& n : notes)
+        if (contains(n, "will refuse")) { why = "load note: " + n; return Fate::Unstable; }
+    const std::string engine = carriersProblem(a);
+    if (!engine.empty()) { why = "accepted, but the engine refuses: " + engine; return Fate::Unstable; }
+    const std::string saver = configSaveProblem(a);
+    if (!saver.empty()) { why = "accepted, but it cannot be saved: " + saver; return Fate::Unstable; }
+    const std::string s1 = serializeConfig(a);
+    AppState b;
+    std::vector<std::string> notes2;
+    std::string refusal2;
+    if (!loadConfigDocument(s1, b, notes2, refusal2)) {
+        why = "the saved file is refused: " + refusal2;
+        return Fate::Unstable;
+    }
+    for (const std::string& n : notes2)
+        if (!contains(n, "preamble_interval is not used")) {
+            why = "the second load repairs again: " + n;
+            return Fate::Unstable;
+        }
+    const std::string s2 = serializeConfig(b);
+    if (s1 != s2) {
+        size_t i = 0;
+        while (i < s1.size() && i < s2.size() && s1[i] == s2[i]) ++i;
+        why = "second save differs at byte " + std::to_string(i) + ": " +
+              s1.substr(i > 30 ? i - 30 : 0, 80) + " | " + s2.substr(i > 30 ? i - 30 : 0, 80);
+        return Fate::Unstable;
+    }
+    std::string w;
+    if (!eqModem(a.modem, b.modem) || !eqCarriers(a, b, w)) {
+        why = "the second load holds a different state" + (w.empty() ? std::string() : ": " + w);
+        return Fate::Unstable;
+    }
+    return Fate::Stable;
+}
+
+void checkStable(const std::string& json, const std::string& what) {
+    std::string why;
+    const Fate f = loadSaveLoad(json, why);
+    check(f == Fate::Stable, what + (f == Fate::Refused ? ": refused: " : ": ") + why);
+}
+
+void checkWholeRefused(const std::string& json, const std::string& key, const std::string& what) {
+    AppState s;
+    s.tx_gain_db = -4.f;
+    const std::string before = serializeConfig(s);
+    std::vector<std::string> notes;
+    std::string refusal;
+    const bool ok = loadConfigDocument(json, s, notes, refusal);
+    check(!ok, what + ": refused");
+    if (ok) return;
+    check(contains(refusal, key + ": must be a whole number from "),
+          what + ": the sentence names the key and the range (" + refusal + ")");
+    check(serializeConfig(s) == before, what + ": nothing applied");
+}
+
+void testStableLoad() {
+    std::printf("\n=== a loaded file is a fixed point of load, save, load ===\n");
+    // The band edges of a preset with guard_right 1 are not symmetric about the
+    // center, so the center moves to put the band in the middle of the passband;
+    // a width limited against the old center used to be limited again after the
+    // move, and the saved file loaded to something else.
+    const std::string preset =
+        "{\"valid\":true,\"name\":\"Standard\",\"fft_size\":256,\"pilot_spacing\":8,"
+        "\"sample_rate\":48000,\"guard_left\":0,\"guard_right\":1,\"modulation\":\"QPSK\","
+        "\"cyclic_prefix\":\"1/8\",\"fec_rate\":\"1/2\",\"center_freq\":12000,"
+        "\"signal_bw\":16000}";
+    const std::string carrier =
+        "{\"modulation\":\"QAM16\",\"cyclic_prefix\":\"1/8\",\"fec_rate\":\"3/4\","
+        "\"center_hz\":12000,\"fft_size\":512,\"pilot_spacing\":8,\"sample_rate\":48000,"
+        "\"guard_left\":0,\"guard_right\":0}";
+    checkStable(v4(carrier, "\"presets\":[" + preset + "]"),
+                "a preset with guard_right 1 at center 12000 and signal_bw 16000");
+    // Other numbers on the same preset: each used to load to a pair that the next
+    // load changed again.
+    for (const char* sr : {"0", "-0", "8000", "44100", "96000"})
+        checkStable(v4(carrier, "\"presets\":[" + withNumber(preset, "", "sample_rate", sr) + "]"),
+                    std::string("the same preset with sample_rate ") + sr);
+    for (const char* fc : {"500", "4000", "20000", "23900", "24000", "30000"})
+        for (const char* bw : {"0", "100", "16000", "23520", "47000", "1e9"})
+            checkStable(v4(carrier, "\"presets\":[" +
+                          withNumber(withNumber(preset, "", "center_freq", fc), "", "signal_bw", bw) + "]"),
+                        std::string("the same preset with center_freq ") + fc + " and signal_bw " + bw);
+    for (const char* gr : {"0", "1", "5", "30", "90", "127"})
+        checkStable(v4(carrier, "\"presets\":[" + withNumber(preset, "", "guard_right", gr) + "]"),
+                    std::string("the same preset with guard_right ") + gr);
+
+    // The same on the live parameters: validateParams called on its own result
+    // finds nothing to repair.
+    int cases = 0, bad = 0, refused_pairs = 0;
+    for (const int fft : {64, 256, 1024})
+        for (const uint32_t sr : {44100u, 48000u, 96000u})
+            for (const int gr : {0, 1, 5, 30})
+                for (const int gl : {0, 7})
+                    for (const float fc : {500.f, 4000.f, 12000.f, 20000.f, 23000.f, -5.f, 0.f, 1e9f})
+                        for (const float bw : {0.f, 100.f, 8000.f, 16000.f, 23520.f, 40000.f, 1e9f}) {
+                            OFDMParams o;
+                            o.fft_size = static_cast<uint16_t>(fft);
+                            o.sample_rate = sr;
+                            o.guard_right = static_cast<uint16_t>(gr);
+                            o.guard_left = static_cast<uint16_t>(gl);
+                            FrameParams f;
+                            ModemConfig m;
+                            m.sample_rate = sr;
+                            m.center_freq = fc;
+                            m.signal_bw = bw;
+                            std::vector<std::string> e1, e2;
+                            validateParams(o, f, m, "", e1);
+                            const float c1 = m.center_freq, b1 = m.signal_bw, t1 = o.target_bw_hz;
+                            validateParams(o, f, m, "", e2);
+                            ++cases;
+                            bool unplaced = false;
+                            for (const std::string& n : e1) unplaced = unplaced || contains(n, "cannot be placed");
+                            if (unplaced) { ++refused_pairs; continue; }
+                            if (!e2.empty() || m.center_freq != c1 || m.signal_bw != b1 ||
+                                o.target_bw_hz != t1) {
+                                if (++bad <= 5)
+                                    std::printf("  [FAIL] fft %u sr %u guards %u/%u center %g bw %g: "
+                                                "(%g, %g) became (%g, %g)%s\n",
+                                                fft, sr, gl, gr, double(fc), double(bw),
+                                                double(c1), double(b1), double(m.center_freq),
+                                                double(m.signal_bw),
+                                                e2.empty() ? "" : (" and said: " + e2[0]).c_str());
+                            }
+                        }
+    check(bad == 0, "validateParams on its own result changes nothing and says nothing (" +
+                    std::to_string(bad) + " of " + std::to_string(cases) + " differ, " +
+                    std::to_string(refused_pairs) + " are marked as not placeable)");
+}
+
+void testLoaderAgreesWithEngine() {
+    std::printf("\n=== what the loader accepts the engine starts ===\n");
+    const std::string carrier =
+        "{\"modulation\":\"QPSK\",\"cyclic_prefix\":\"1/8\",\"fec_rate\":\"1/2\","
+        "\"center_hz\":12000,\"fft_size\":64,\"pilot_spacing\":8,\"sample_rate\":48000,"
+        "\"guard_left\":0,\"guard_right\":0}";
+    // A narrow passband and a wide minimum allocation: the loader used to say
+    // "the modem will refuse this configuration" and load the file anyway while
+    // the engine's own start rule found nothing wrong. It says nothing of the
+    // kind now, and what it loads passes carriersProblem and configSaveProblem.
+    for (const char* sr : {"8000", "12000", "16000"}) {
+        const std::string doc =
+            "{\"version\":4,\"device\":{\"sample_rate\":" + std::string(sr) + "},\"carriers\":[" +
+            withNumber(carrier, "", "sample_rate", sr) + "]}";
+        AppState a;
+        std::vector<std::string> notes;
+        std::string refusal;
+        const bool ok = loadConfigDocument(doc, a, notes, refusal);
+        if (ok) {
+            check(carriersProblem(a).empty() && configSaveProblem(a).empty(),
+                  std::string("a file accepted at ") + sr + " Hz passes the engine's start rule");
+            bool said = false;
+            for (const std::string& n : notes) said = said || contains(n, "will refuse");
+            check(!said, std::string("no note at ") + sr + " Hz claims the modem will refuse it");
+        } else {
+            check(!refusal.empty(), std::string("a file refused at ") + sr + " Hz gives a sentence");
+        }
+    }
+    // A file the engine's rule refuses is refused by the loader with that sentence.
+    {
+        const std::string c2 =
+            "{\"modulation\":\"QPSK\",\"cyclic_prefix\":\"1/8\",\"fec_rate\":\"1/2\","
+            "\"center_hz\":12100,\"fft_size\":256,\"pilot_spacing\":8,\"sample_rate\":48000}";
+        const std::string c1 = withNumber(c2, "", "center_hz", "12000");
+        const std::string doc = v4(c1 + "," + c2);
+        AppState a;
+        std::vector<std::string> notes;
+        std::string refusal;
+        const bool ok = loadConfigDocument(doc, a, notes, refusal);
+        check(!ok && contains(refusal, "Not loaded: "), "two overlapping carriers are refused (" + refusal + ")");
+    }
+}
+
+void testWholeNumbers() {
+    std::printf("\n=== whole-number keys refuse fractions, wrong ranges, and non-numbers ===\n");
+    const AppState def;
+    const std::string base = serializeConfig(def);
+    std::string why_default;
+    check(loadSaveLoad(base, why_default) == Fate::Stable,
+          "the default file is a fixed point: " + why_default);
+
+    for (const char* m : {"-1", "256", "0.5", "16", "100", "1e30"})
+        checkWholeRefused(withNumber(base, "\"hier\":", "mode", m), "hier.mode",
+                          std::string("hier.mode ") + m);
+    for (const char* m : {"0", "1", "15", "255", "3.0"}) {
+        AppState s;
+        std::vector<std::string> notes;
+        std::string refusal;
+        const bool ok = loadConfigDocument(withNumber(base, "\"hier\":", "mode", m), s, notes, refusal);
+        check(ok, std::string("hier.mode ") + m + " is accepted (" + refusal + ")");
+    }
+    for (const char* a : {"-1", "3", "256", "0.5", "1e30"})
+        checkWholeRefused(withNumber(base, "\"streams\":", "app", a), "app",
+                          std::string("stream app ") + a);
+    {
+        AppState s;
+        std::vector<std::string> notes;
+        std::string refusal;
+        check(loadConfigDocument(withNumber(base, "\"streams\":", "app", "2"), s, notes, refusal) &&
+                  s.stream_configs[0].app == OpusApplication::LowDelay,
+              "stream app 2 is stored as 2");
+    }
+
+    struct Key { const char* anchor; const char* key; const char* bad; };
+    const Key keys[] = {
+        {"\"modem\":", "agc_block_size", "0.5"}, {"\"modem\":", "lpf_taps", "0.5"},
+        {"\"modem\":", "tx_lpf_taps", "2.5"},    {"\"modem\":", "agc_block_size", "-1"},
+        {"\"streams\":", "channels", "1.5"},     {"\"streams\":", "channels", "256"},
+        {"\"streams\":", "opus_dred_frames", "0.5"}, {"\"streams\":", "opus_dred_frames", "105"},
+        {"\"streams\":", "opus_dred_frames", "-1"},  {"\"streams\":", "input_device", "0.5"},
+        {"\"streams\":", "input_device", "-2"},  {"\"streams\":", "bitrate_bps", "24000.5"},
+        {"\"streams\":", "frame_ms", "19.9"},    {"\"streams\":", "sample_rate", "48000.5"},
+        {"", "active_preset", "0.5"},            {"", "active_preset", "99"},
+        {"", "active_preset", "-2"},             {"\"hier\":", "hp_bits", "0.5"},
+        {"\"hier\":", "lp_bits", "256"},         {"\"carriers\":", "sample_rate", "48000.5"},
+        {"\"carriers\":", "fft_size", "256.5"},  {"\"carriers\":", "guard_left", "-1"},
+        {"\"carriers\":", "pilot_spacing", "8.25"}, {"\"carriers\":", "preamble_interval", "70000"},
+        {"\"device\":", "sample_rate", "-1"},    {"\"device\":", "sample_rate", "48000.5"},
+        {"\"link_budget\":", "terrain_idx", "1.5"}, {"\"link_budget\":", "terrain_idx", "5"},
+        {"\"presets\":", "fft_size", "255.5"},   {"\"presets\":", "guard_right", "0.5"},
+        {"\"presets\":", "sample_rate", "-0.5"}, {"\"presets\":", "preamble_interval", "0.5"},
+    };
+    for (const Key& k : keys) {
+        const std::string doc = withNumber(base, k.anchor, k.key, k.bad);
+        check(doc != base, std::string("test document differs for ") + k.key);
+        checkWholeRefused(doc, k.key, std::string(k.key) + " " + k.bad);
+    }
+    // A whole number written with a decimal point is a whole number; a value
+    // that is not a number is refused with the same sentence.
+    {
+        AppState s;
+        std::vector<std::string> notes;
+        std::string refusal;
+        const std::string doc = withNumber(withNumber(base, "\"device\":", "sample_rate", "48000.0"),
+                                           "\"modem\":", "agc_block_size", "0.0");
+        check(loadConfigDocument(doc, s, notes, refusal) && s.modem.sample_rate == 48000,
+              "48000.0 is accepted as 48000 (" + refusal + ")");
+        std::string bad = base;
+        const size_t at = bad.find("\"agc_block_size\":");
+        if (at != std::string::npos) {
+            const size_t b = at + std::strlen("\"agc_block_size\":");
+            size_t e = b;
+            while (e < bad.size() && bad[e] != ',' && bad[e] != '}') ++e;
+            bad = bad.substr(0, b) + "\"7\"" + bad.substr(e);
+        }
+        checkWholeRefused(bad, "agc_block_size", "agc_block_size \"7\"");
+    }
+    // The routing counts and the pass-through delay were clamped with a note; a
+    // value outside the range is refused now.
+    {
+        const std::string doc = withNumber(base, "\"routing\":", "capture_channels", "99");
+        refused(doc, "capture_channels: must be a whole number from 0 to", "routing capture_channels 99");
+        const std::string doc2 = withNumber(base, "\"routing\":", "capture_channels", "-1");
+        refused(doc2, "capture_channels: must be a whole number from 0 to", "routing capture_channels -1");
+    }
+}
+
+/** A small deterministic generator, so a failing case can be repeated. */
+struct Lcg {
+    uint64_t s;
+    explicit Lcg(uint64_t seed) : s(seed) {}
+    uint32_t next() {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>(s >> 33);
+    }
+    size_t below(size_t n) { return static_cast<size_t>(next()) % n; }
+};
+
+struct NumTok { size_t b, e; std::string key; };
+
+std::vector<NumTok> numberTokens(const std::string& j) {
+    std::vector<NumTok> out;
+    size_t i = 0;
+    while (i + 2 < j.size()) {
+        if (j[i] == '"') {
+            const size_t q = j.find('"', i + 1);
+            if (q == std::string::npos) break;
+            if (q + 1 < j.size() && j[q + 1] == ':' && q + 2 < j.size() &&
+                (j[q + 2] == '-' || (j[q + 2] >= '0' && j[q + 2] <= '9'))) {
+                size_t e = q + 2;
+                while (e < j.size() && (j[e] == '-' || j[e] == '+' || j[e] == '.' || j[e] == 'e' ||
+                                        j[e] == 'E' || (j[e] >= '0' && j[e] <= '9')))
+                    ++e;
+                out.push_back({q + 2, e, j.substr(i + 1, q - i - 1)});
+                i = e;
+                continue;
+            }
+            i = q + 1;
+            continue;
+        }
+        ++i;
+    }
+    return out;
+}
+
+void testMutatedFilesAreStable() {
+    std::printf("\n=== mutated numbers: accepted files are fixed points, refused files change nothing ===\n");
+    static const char* const kEdge[] = {
+        "0", "-0", "1", "2", "-1", "0.5", "1.5", "-0.5", "255", "256", "65535", "65536",
+        "100000", "2147483647", "2147483648", "4294967296", "48000.0", "48000.5", "7999.5",
+        "8000", "44100", "96000", "192000", "1e30", "-1e30", "1e-9", "23520", "16000", "12000",
+        "4218.75", "24000", "23999", "30000", "99", "3.5"};
+    const size_t n_edge = sizeof(kEdge) / sizeof(kEdge[0]);
+    constexpr int kTrialsPerPreset = 250;
+    const std::clock_t t_start = std::clock();
+    int tried = 0, accepted = 0, refused_n = 0, unchanged_ok = 0, failures = 0;
+    for (size_t slot = 0; slot < NUM_PRESETS; ++slot) {
+        AppState src;
+        if (!src.presets[slot].valid) continue;
+        src.applyPreset(static_cast<int>(slot));
+        const std::string base = serializeConfig(src);
+        const std::vector<NumTok> toks = numberTokens(base);
+        if (toks.empty()) continue;
+        Lcg rng(0x6777ull + slot);
+        for (int t = 0; t < kTrialsPerPreset; ++t) {
+            std::string doc = base;
+            const int edits = 1 + static_cast<int>(rng.below(2));
+            // Apply from the back so earlier positions stay valid.
+            std::vector<std::pair<size_t, std::string>> change;
+            for (int k = 0; k < edits; ++k) {
+                const size_t a = rng.below(toks.size());
+                if (rng.below(4) == 0) {   // swap two values
+                    const size_t b = rng.below(toks.size());
+                    change.push_back({a, base.substr(toks[b].b, toks[b].e - toks[b].b)});
+                    change.push_back({b, base.substr(toks[a].b, toks[a].e - toks[a].b)});
+                } else {
+                    change.push_back({a, kEdge[rng.below(n_edge)]});
+                }
+            }
+            std::vector<size_t> order;
+            for (size_t i = 0; i < change.size(); ++i) order.push_back(i);
+            std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+                return toks[change[x].first].b > toks[change[y].first].b;
+            });
+            size_t last_b = std::string::npos;
+            for (const size_t i : order) {
+                const NumTok& tk = toks[change[i].first];
+                if (tk.b == last_b) continue;   // the same token twice: keep the first
+                last_b = tk.b;
+                doc = doc.substr(0, tk.b) + change[i].second + doc.substr(tk.e);
+            }
+            ++tried;
+            // A refused file leaves the session as it was.
+            AppState probe;
+            probe.tx_gain_db = -3.f;
+            const std::string before = serializeConfig(probe);
+            std::vector<std::string> notes;
+            std::string refusal;
+            if (!loadConfigDocument(doc, probe, notes, refusal)) {
+                ++refused_n;
+                if (serializeConfig(probe) == before) ++unchanged_ok;
+                else if (++failures <= 5)
+                    std::printf("  [FAIL] preset %zu trial %d: a refused file changed the session\n", slot, t);
+                continue;
+            }
+            ++accepted;
+            std::string why;
+            if (loadSaveLoad(doc, why) != Fate::Stable && ++failures <= 5)
+                std::printf("  [FAIL] preset %zu trial %d: %s\n", slot, t, why.c_str());
+        }
+    }
+    check(failures == 0, "no accepted file is unstable and no refusal changes the session (" +
+                         std::to_string(failures) + " failures)");
+    check(accepted >= 300 && refused_n >= 300 && unchanged_ok == refused_n,
+          "the mutations reach both outcomes: " + std::to_string(tried) + " tried, " +
+          std::to_string(accepted) + " accepted, " + std::to_string(refused_n) + " refused");
+    std::printf("    mutated files: %d tried, %d accepted, %d refused, %.1f s\n", tried, accepted,
+                refused_n, static_cast<double>(std::clock() - t_start) / CLOCKS_PER_SEC);
+}
+
 } // namespace
 
 int main() {
@@ -2773,6 +3178,10 @@ int main() {
     testLinkRefusals();
     testFrameProfile();
     testImageDcAndKeepOutLevels();
+    testStableLoad();
+    testLoaderAgreesWithEngine();
+    testWholeNumbers();
+    testMutatedFilesAreStable();
     std::printf("\n--- config_v4_test: %d passed, %d failed ---\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
