@@ -157,6 +157,20 @@ CarrierLinkConfig makeCfg(const OFDMParams& o, uint8_t mode, uint8_t floor_mode,
     return c;
 }
 
+// Two independent standard normal draws (Box-Muller) from the 32-bit outputs
+// of a std::mt19937. The engine is specified exactly by the standard; the
+// library's normal_distribution is not, and the order in which a call's
+// arguments are evaluated is not either, so noise drawn with them differs
+// between compilers. Here the order is written out and the noise is the same
+// on every platform.
+void gaussPair(std::mt19937& rng, double& g0, double& g1) {
+    const double u1 = (static_cast<double>(rng()) + 1.0) / 4294967297.0;   // (0, 1)
+    const double u2 = static_cast<double>(rng()) / 4294967296.0;           // [0, 1)
+    const double r = std::sqrt(-2.0 * std::log(u1));
+    g0 = r * std::cos(2.0 * kPi * u2);
+    g1 = r * std::sin(2.0 * kPi * u2);
+}
+
 struct Packets {
     size_t n = 0;
     std::mt19937 rng;
@@ -260,8 +274,12 @@ void makeBurst(const Setup& u, uint32_t seed, size_t frames, double off_sc, Burs
     bu.clean.resize(bu.clean.size() + u.frame_len + u.pre_len, ComplexSample(0.f, 0.f));
     noise.assign(bu.clean.size(), ComplexSample(0.f, 0.f));
     std::mt19937 rng(0x9F100000u + seed);
-    std::normal_distribution<double> nd(0.0, std::sqrt(u.sigma2 / 2.0));
-    for (auto& s : noise) s = ComplexSample(static_cast<float>(nd(rng)), static_cast<float>(nd(rng)));
+    const double sd = std::sqrt(u.sigma2 / 2.0);
+    for (auto& s : noise) {
+        double gi, gq;
+        gaussPair(rng, gi, gq);
+        s = ComplexSample(static_cast<float>(sd * gi), static_cast<float>(sd * gq));
+    }
     off_hz = ((seed & 1u) ? -1.0 : 1.0) * off_sc * u.spacing;
 }
 
@@ -326,8 +344,17 @@ Tally realCell(int plan, uint8_t mode, double esn0, size_t bursts, uint32_t batc
 // What poolFrame() decided, summed over the frames a genie cell offered it.
 // Each ratio is the value over the limit it was held against (a frame is
 // refused for a cause when its ratio is above 1).
+struct WorseFrame {
+    uint32_t seed = 0;                 // the burst's seed (batch * 100000 + burst + 1)
+    size_t frame = 0;                  // frame index in the burst
+    size_t ok_pooled = 0, ok_plain = 0;
+    double misfit = 0.0, step = 0.0, gap = 0.0;   // the poolFrame() figures over their limits
+};
+
 struct RefStats {
+    std::vector<WorseFrame> worse;                // the first few accepted frames that decoded worse
     uint64_t tried = 0, refused = 0, c_misfit = 0, c_step = 0, c_gap = 0;
+    uint64_t accepted = 0;                        // frames the pooled estimate took (the denominator of acc_worse)
     uint64_t acc_worse = 0;                       // accepted frames that decoded fewer codewords than the per-symbol path
     uint64_t cw_acc_pooled = 0, cw_acc_plain = 0;
     std::vector<double> r_misfit, r_step, r_gap;
@@ -446,9 +473,18 @@ Tally genieCell(int plan, uint8_t mode, double esn0, size_t bursts, uint32_t bat
             off += d.takeTimingCorrection();
             const LinkFrameResult r = dec.decodeFrame(cells.data(), nv.data(), cells.size(), &m, dz);
             if (watch && took) {
+                ++rs->accepted;
                 rs->cw_acc_pooled += r.codewords_ok;
                 rs->cw_acc_plain += plain_ok;
-                if (r.codewords_ok < plain_ok) ++rs->acc_worse;
+                if (r.codewords_ok < plain_ok) {
+                    ++rs->acc_worse;
+                    if (rs->worse.size() < 16) {
+                        WorseFrame w;
+                        w.seed = seed; w.frame = f; w.ok_pooled = r.codewords_ok; w.ok_plain = plain_ok;
+                        w.misfit = rs->r_misfit.back(); w.step = rs->r_step.back(); w.gap = rs->r_gap.back();
+                        rs->worse.push_back(w);
+                    }
+                }
             }
             LinkPacket sink; while (dz.pop(sink)) {}
             t.sent += u.g.codewords; t.ok += r.codewords_ok; ++t.frames;
@@ -511,16 +547,19 @@ int cli(int argc, char** argv) {
         const Tally t = genieCell(plan, mode, esn0, bursts, batch, frames, every, thr, ch, &rs, st);
         const double n = static_cast<double>(std::max<uint64_t>(rs.tried, 1));
         std::printf("stats %s mode %u Es/N0 %.2f thr %.1f step %d%s: offered %llu, refused %.2f %% (misfit %.2f %%, delay step %.2f %%, half gap %.2f %%), "
-                    "accepted frames worse than per-symbol %llu, codewords on accepted: pooled %llu plain %llu; total ok %.2f %%\n",
+                    "accepted %llu, of them worse than per-symbol %llu, codewords on accepted: pooled %llu plain %llu; total ok %.2f %%\n",
                     planName(plan), (unsigned)mode, esn0, (double)thr, st.samples, st.mid ? " mid-frame" : "",
                     (unsigned long long)rs.tried, 100.0 * static_cast<double>(rs.refused) / n,
                     100.0 * static_cast<double>(rs.c_misfit) / n, 100.0 * static_cast<double>(rs.c_step) / n,
-                    100.0 * static_cast<double>(rs.c_gap) / n, (unsigned long long)rs.acc_worse,
+                    100.0 * static_cast<double>(rs.c_gap) / n, (unsigned long long)rs.accepted, (unsigned long long)rs.acc_worse,
                     (unsigned long long)rs.cw_acc_pooled, (unsigned long long)rs.cw_acc_plain, 100.0 - t.loss_pct());
         std::printf("  value/limit  p50 / p99 / max:  misfit %.2f / %.2f / %.2f   delay step %.2f / %.2f / %.2f   half gap %.2f / %.2f / %.2f\n",
                     quantile(rs.r_misfit, 0.5), quantile(rs.r_misfit, 0.99), quantile(rs.r_misfit, 1.0),
                     quantile(rs.r_step, 0.5), quantile(rs.r_step, 0.99), quantile(rs.r_step, 1.0),
                     quantile(rs.r_gap, 0.5), quantile(rs.r_gap, 0.99), quantile(rs.r_gap, 1.0));
+        for (const WorseFrame& w : rs.worse)
+            std::printf("  worse: burst seed %u frame %zu: pooled %zu codewords, per-symbol %zu; misfit/limit %.3f, step/limit %.3f, gap/limit %.3f\n",
+                        w.seed, w.frame, w.ok_pooled, w.ok_plain, w.misfit, w.step, w.gap);
         return 0;
     }
     if (argc > 13) {
@@ -566,9 +605,16 @@ PoolTiming timePool(int fft, unsigned sr, bool count_allocs) {
     double ps = 0.0;
     for (auto& v : body) ps += std::norm(v);
     ps /= static_cast<double>(body.size());
-    std::normal_distribution<float> g(0.f, static_cast<float>(std::sqrt(ps / 2.0)));   // 0 dB
-    for (auto& v : pre) v += ComplexSample(g(rng), g(rng));
-    for (auto& v : body) v += ComplexSample(g(rng), g(rng));
+    const double nsd = std::sqrt(ps / 2.0);   // 0 dB
+    auto addNoise = [&](ComplexBuf& x) {
+        for (auto& v : x) {
+            double gi, gq;
+            gaussPair(rng, gi, gq);
+            v += ComplexSample(static_cast<float>(nsd * gi), static_cast<float>(nsd * gq));
+        }
+    };
+    addNoise(pre);
+    addNoise(body);
     const size_t sym = p.symbolLength();
     const size_t st = 10 * (p.fft_size / 4);
     ComplexBuf ls(pre.begin() + static_cast<std::ptrdiff_t>(st), pre.begin() + static_cast<std::ptrdiff_t>(st + K * sym));
@@ -634,17 +680,38 @@ double okPct(const Tally& t) { return 100.0 - t.loss_pct(); }
 // Gates. Every figure is the measurement of a 200 burst cell (mode 48,
 // Es/N0 -4.37 dB, 12 frames a burst, real receiver, pooling off -> default),
 // less a margin for the smaller cells run here (pooled ok: at least 99, the
-// lowest table figure 99.96 less about a point; off is 89.6 to 98.4):
-//   ok %        FFT 64 92.62 -> 99.96, FFT 128 98.42 -> 100.00,
-//               SSB 89.62 -> 99.96, default 98.04 -> 99.96
-//   refused %   stationary frames, genie receiver: 0.42, 0, 0, 0 (limit 2)
+// lowest table figure 99.92 less about a point; off is 91.0 to 98.5):
+//   ok %        FFT 64 92.88 -> 99.96, FFT 128 98.54 -> 100.00,
+//               SSB 90.96 -> 99.96, default 98.42 -> 99.92
+//   refused %   stationary frames, genie receiver: 0.19, 0.02, 0.02, 0 (limit 2)
 //   step        a 4 sample step at the start of frame 3: 100 % refused
-//   fading      default plan, walking echo at -2 dB: 73.75 -> 97.83
-//   high order  1024-QAM 8/9 at 30 dB: 23951/26400 codewords both ways
+//   fading      default plan, walking echo at -2 dB: 71.33 -> 96.21
+//   high order  1024-QAM 8/9 at 30 dB: 24014/26400 codewords both ways
 // `on_thr` is the threshold the pooled arm runs with; the test is run with
 // kOff to show that the gates fail when the pooled estimate does nothing.
+//
+// Accepted frames that decode worse than the per-symbol path. A frame the
+// pooled estimate took can still lose a codeword the per-symbol estimate
+// would have decoded (the two see the same noise and are not independent
+// draws, but each is a noisy estimate). The old gate demanded none in 480
+// frames; that is a coin toss at the real rate. The noise is now identical on
+// every platform, and the rate was measured with `stats` on plans 0 to 3 at
+// Es/N0 -4.37 dB (genie receiver, 12 frame bursts, batch 0, 700 bursts for
+// plans 0 to 2 and 1800 for plan 3): 2 of 8372, 0 of 8396, 0 of 8397 and 6
+// of 21600 accepted frames, 8 of 46765 (1.7e-4 a frame, 95 % interval 0.7e-4
+// to 3.4e-4), the same counts with MSVC and g++. The check runs kGenieBursts
+// bursts on each of the four plans (about 7600 accepted frames, 1.3 expected
+// at the measured rate) and allows kWorseMax = 4: a fault-free receiver
+// exceeds it with probability 1.1 %, one 5 times as bad with 78 % and one 10
+// times as bad with 99.7 %. A receiver twice as bad (13 %) is not separable
+// from the measured one at this size; the figure above is the place to look
+// for that (`low_snr_estimate_test stats <plan> -4.37 <bursts> 8 48 0 12 2`).
+constexpr size_t kGenieBursts = 160;
+constexpr uint64_t kWorseMax = 4;
+
 void runChecks(float on_thr) {
     const double esn0 = -4.37;
+    uint64_t acc_total = 0, worse_total = 0;
     for (int plan = 0; plan < 4; ++plan) {
         const Tally off = realCell(plan, 48, esn0, 60, 0, 12, 2, kOff);
         const Tally on = realCell(plan, 48, esn0, 60, 0, 12, 2, on_thr);
@@ -652,16 +719,18 @@ void runChecks(float on_thr) {
         std::printf("  %s: ok %.2f -> %.2f %%\n", n.c_str(), okPct(off), okPct(on));
         check(okPct(on) >= 99.0, n + fmt(": pooled ok %.2f %% is at least 99", okPct(on)));
         check(okPct(on) >= okPct(off), n + fmt(": pooled %.2f %% is not worse than off %.2f %%", okPct(on), okPct(off)));
-        if (plan == 0 || plan == 2)   // measured gain 7.4 and 10.4 points
+        if (plan == 0 || plan == 2)   // measured gain 7.1 and 9.0 points
             check(okPct(on) - okPct(off) >= 3.0, n + fmt(": gain %.2f points is at least 3", okPct(on) - okPct(off)));
 
         RefStats rs;
-        genieCell(plan, 48, esn0, 40, 0, 12, 2, on_thr, Chan(), &rs);
+        genieCell(plan, 48, esn0, kGenieBursts, 0, 12, 2, on_thr, Chan(), &rs);
         const double pr = rs.tried ? 100.0 * static_cast<double>(rs.refused) / static_cast<double>(rs.tried) : 0.0;
         std::printf("  %s: stationary frames offered %llu, refused %.2f %%\n", n.c_str(), (unsigned long long)rs.tried, pr);
-        check(rs.tried >= 300, n + fmt(": %.0f stationary frames offered to the pooled estimate, at least 300", static_cast<double>(rs.tried)));
+        check(rs.tried >= 1200, n + fmt(": %.0f stationary frames offered to the pooled estimate, at least 1200", static_cast<double>(rs.tried)));
         check(pr <= 2.0, n + fmt(": %.2f %% of stationary frames refused, at most 2", pr));
-        check(rs.acc_worse == 0, n + fmt(": %.0f accepted frames decode worse than per-symbol", static_cast<double>(rs.acc_worse)));
+        std::printf("  %s: accepted %llu, decoded worse than per-symbol %llu\n", n.c_str(), (unsigned long long)rs.accepted, (unsigned long long)rs.acc_worse);
+        acc_total += rs.accepted;
+        worse_total += rs.acc_worse;
 
         if (plan < 3) {
             RefStats st;
@@ -673,6 +742,10 @@ void runChecks(float on_thr) {
             check(sr >= 95.0, n + fmt(": %.2f %% of frames after a 4 sample step refused, at least 95", sr));
         }
     }
+    std::printf("  stationary frames over the four plans: accepted %llu, decoded worse than per-symbol %llu (at most %llu)\n",
+                (unsigned long long)acc_total, (unsigned long long)worse_total, (unsigned long long)kWorseMax);
+    check(acc_total >= 7000, fmt("%.0f frames accepted by the pooled estimate over the four plans, at least 7000", static_cast<double>(acc_total)));
+    check(worse_total <= kWorseMax, fmt("%.0f accepted frames decode worse than per-symbol, at most ", static_cast<double>(worse_total)) + std::to_string(kWorseMax));
     // Large plans: the pooled estimate has to decode, and has to be quick. A
     // frame's pooled estimate costs a few transforms of the FFT size and a few
     // passes over the active bins; at FFT 8192 and 16384 (96 kHz) the delay
@@ -686,7 +759,7 @@ void runChecks(float on_thr) {
         const std::string n = planName(plan);
         std::printf("  %s: ok %.2f -> %.2f %%\n", n.c_str(), okPct(off), okPct(on));
         check(okPct(on) >= 99.0, n + fmt(": pooled ok %.2f %% is at least 99", okPct(on)));
-        // measured 87.08 -> 100.00 (FFT 2048) and 75.67 -> 99.92 (FFT 8192), 20 bursts
+        // measured 83.33 -> 100.00 (FFT 2048) and 71.92 -> 99.67 (FFT 8192), 20 bursts
         check(okPct(on) - okPct(off) >= 8.0, n + fmt(": gain %.2f points is at least 8", okPct(on) - okPct(off)));
     }
     {

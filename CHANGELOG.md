@@ -1281,6 +1281,17 @@ Known limits of this round:
   saturation, the synchronizer's timing step ignores a reading that is not a
   number, and the PAPR reserve fraction is bounded before it becomes a tone
   count.
+- **Two test gates no longer pass or fail by the draw.** Both tests now make
+  their noise with a generator written out in the test, so Windows and Linux
+  see the same samples and print the same figures. `multipath_estimate_test`
+  judges each noisy case on the mean error power over 3 to 600 noise
+  realizations (it used one seed, and 10 of 30 seeds exceeded its 0.5 dB
+  bound); the pooled worst excess is 0.35 dB and the bound stays 0.5 dB.
+  Noiseless cases at the round-off floor are gated on an absolute level of
+  -100 dB. `low_snr_estimate_test` replaces "0 of 480 accepted frames decode
+  worse than per-symbol" with a rate: at most 4 of about 7,700 accepted
+  frames over four plans (measured 1; 8 in 46,765 in a longer run), and its
+  "frames offered" floor moves from 300 to 1200 with the larger sample.
 
 ### Modulation and mapping
 
