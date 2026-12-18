@@ -304,21 +304,8 @@ std::unique_ptr<ModeCtx> buildCtx(const LinkFrameConfig& cfg, uint8_t mode_index
     c->rs = planRSOuter(c->payload_bytes, m->rs_outer);
     const int ov = bitPermOverride()[mode_index].load();
     if (ov >= 0) c->mode.bit_perm = static_cast<uint8_t>(ov);
-    if (c->mode.bit_perm == 0) {
-        c->bit_perm = linkPermutation(
-            d.n, mix32(cfg.interleaver_seed, static_cast<uint32_t>(d.n), kBitPermTag));
-    } else if (c->mode.bit_perm == 1) {
-        // BitInterleaver default order: pass the indices through it, so that
-        // sent bit i = codeword bit bit_perm[i], as interleave() does.
-        BitInterleaver bi(d.n);
-        std::vector<float> in(d.n), out(d.n);
-        for (size_t i = 0; i < d.n; ++i) in[i] = static_cast<float>(i);
-        bi.interleave(in.data(), out.data());
-        c->bit_perm.resize(d.n);
-        for (size_t i = 0; i < d.n; ++i) c->bit_perm[i] = static_cast<uint32_t>(out[i]);
-    } else {
-        return nullptr;   // unknown selector: the mode cannot be built
-    }
+    c->bit_perm = linkModeBitPermutation(mode_index, cfg.interleaver_seed);
+    if (c->bit_perm.empty()) return nullptr;   // unknown selector: the mode cannot be built
     const size_t region = g.codewords * g.cells_per_codeword;
     c->cell_perm = linkPermutation(
         region, mix32(cfg.interleaver_seed, static_cast<uint32_t>(region), kCellPermTag));
@@ -327,6 +314,52 @@ std::unique_ptr<ModeCtx> buildCtx(const LinkFrameConfig& cfg, uint8_t mode_index
 }
 
 } // anonymous namespace
+
+std::vector<uint32_t> linkModeBitPermutation(uint8_t mode_index, uint32_t interleaver_seed) {
+    const LinkMode* m = linkMode(mode_index);
+    if (!m) return {};
+    const CodeDims d = codeDims(*m);
+    uint8_t selector = m->bit_perm;
+    const int ov = bitPermOverride()[mode_index].load();
+    if (ov >= 0) selector = static_cast<uint8_t>(ov);
+    std::vector<uint32_t> perm;
+    if (selector == 0) {
+        perm = linkPermutation(
+            d.n, mix32(interleaver_seed, static_cast<uint32_t>(d.n), kBitPermTag));
+    } else if (selector == 1) {
+        // BitInterleaver default order: pass the indices through it, so that
+        // sent bit i = codeword bit perm[i], as interleave() does.
+        BitInterleaver bi(d.n);
+        std::vector<float> in(d.n), out(d.n);
+        for (size_t i = 0; i < d.n; ++i) in[i] = static_cast<float>(i);
+        bi.interleave(in.data(), out.data());
+        perm.resize(d.n);
+        for (size_t i = 0; i < d.n; ++i) perm[i] = static_cast<uint32_t>(out[i]);
+    }
+    return perm;
+}
+
+void linkFillerCells(uint8_t counter, size_t first, size_t count, ComplexBuf& out) {
+    out.clear();
+    if (count == 0) return;
+    SymbolMapper qpsk(Modulation::QPSK);
+    const size_t total = first + count;
+    std::vector<uint8_t> bytes((total * 2 + 7) / 8);
+    Prbs prbs(linkScramblerSeed(counter, kFillerIndex));
+    for (auto& b : bytes) b = prbs.nextByte();
+    ComplexBuf all;
+    qpsk.mapBytes(bytes.data(), total * 2, all);
+    out.assign(all.begin() + static_cast<std::ptrdiff_t>(first), all.end());
+}
+
+void linkSanitizeCell(ComplexSample& y, float& nv) {
+    if (!std::isfinite(nv) || !(nv > 0.f) || !std::isfinite(y.real()) ||
+        !std::isfinite(y.imag())) {
+        y = ComplexSample(0.f, 0.f);
+        nv = kNoiseVarMax;
+    }
+    nv = std::min(std::max(nv, kNoiseVarMin), kNoiseVarMax);
+}
 
 // =========================================================================
 // Mode table, geometry, plan check
@@ -1122,12 +1155,8 @@ bool LinkFrameEncoder::encodeFrame(uint8_t mode_index, uint8_t counter,
 
     // Filler: QPSK from the scrambler generator
     if (g.filler_cells > 0) {
-        SymbolMapper qpsk(Modulation::QPSK);
-        std::vector<uint8_t> bytes((g.filler_cells * 2 + 7) / 8);
-        Prbs prbs(linkScramblerSeed(counter, kFillerIndex));
-        for (auto& b : bytes) b = prbs.nextByte();
         ComplexBuf fill;
-        qpsk.mapBytes(bytes.data(), g.filler_cells * 2, fill);
+        linkFillerCells(counter, 0, g.filler_cells, fill);
         std::copy(fill.begin(), fill.end(),
                   frame.begin() + static_cast<std::ptrdiff_t>(g.cells - g.filler_cells));
     }
@@ -1302,13 +1331,9 @@ LinkFrameResult LinkFrameDecoder::decodeFrame(const ComplexSample* cells,
         const size_t p = c.cell_perm[i];
         ComplexSample y = cells[pls_cells + i];
         float nv = cell_noise_var[pls_cells + i];
-        if (!std::isfinite(nv) || !(nv > 0.f) || !std::isfinite(y.real()) ||
-            !std::isfinite(y.imag())) {
-            y = ComplexSample(0.f, 0.f);
-            nv = kNoiseVarMax;
-        }
+        linkSanitizeCell(y, nv);
         pre[p] = y;
-        pre_nv[p] = std::min(std::max(nv, kNoiseVarMin), kNoiseVarMax);
+        pre_nv[p] = nv;
     }
 
     ComplexBuf cw_cells(cpc);

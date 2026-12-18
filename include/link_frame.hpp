@@ -321,6 +321,23 @@ uint32_t mix32(uint32_t a, uint32_t b, uint32_t c);
 struct CodeDims { size_t n = 0; size_t k = 0; };
 CodeDims codeDims(const LinkMode& m);
 
+/** The bit permutation of a mode's full-length codeword: sent bit i = codeword
+ *  bit perm[i], `n` entries (`codeDims(*linkMode(mode_index)).n`). The seeded
+ *  permutation (mix32 of the seed, n, and a fixed tag) or the BitInterleaver
+ *  default order, by the mode's `bit_perm` selector (a test override of the
+ *  selector is honored). Empty for an undefined mode or an unknown selector. */
+std::vector<uint32_t> linkModeBitPermutation(uint8_t mode_index, uint32_t interleaver_seed);
+
+/** Filler cells `first .. first + count - 1` of the QPSK filler sequence of a
+ *  frame with this counter: two bits a cell from the scrambler generator seeded
+ *  with `linkScramblerSeed(counter, 0x7F)`, from the sequence's first cell. */
+void linkFillerCells(uint8_t counter, size_t first, size_t count, ComplexBuf& out);
+
+/** The receiver's cell conditioning: a cell whose value is not finite, or whose
+ *  noise variance is not finite or not above 0, becomes 0 with the largest
+ *  variance (an erasure); every variance is clamped to [1e-6, 1e6]. */
+void linkSanitizeCell(ComplexSample& y, float& nv);
+
 /** XOR `len` bytes with the PRBS x^15 + x^14 + 1 from `linkScramblerSeed`.
  *  Self-inverse. */
 void linkScramble(uint8_t* data, size_t len, uint8_t counter, uint16_t index);

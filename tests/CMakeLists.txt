@@ -230,6 +230,11 @@ add_test(NAME air_frame_test COMMAND air_frame_test)
 add_executable(air_interleave_test air_interleave_test.cpp)
 target_link_libraries(air_interleave_test gw_core)
 add_test(NAME air_interleave_test COMMAND air_interleave_test)
+# Codeword codec of the stream air interface: a full word equals the frame codec's,
+# shortened words and repetition cells, golden vectors 9 to 12, loopback with and without noise.
+add_executable(air_codeword_test air_codeword_test.cpp)
+target_link_libraries(air_codeword_test gw_core)
+add_test(NAME air_codeword_test COMMAND air_codeword_test)
 
 # LowRate LDPC codes (1/4, 1/3, 2/5 Short): structure, round trip, a
 # fixed-seed FER gate, recommended normalization, existing matrices unchanged.
