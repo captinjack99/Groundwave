@@ -217,6 +217,12 @@ add_executable(link_pls_test link_pls_test.cpp)
 target_link_libraries(link_pls_test gw_core)
 add_test(NAME link_pls_test COMMAND link_pls_test)
 
+# Frame arithmetic of the stream air interface: frame length by rule, period grid,
+# interleaver class and parameters, tune-in positions, burst length, rates.
+add_executable(air_frame_test air_frame_test.cpp)
+target_link_libraries(air_frame_test gw_core)
+add_test(NAME air_frame_test COMMAND air_frame_test)
+
 # LowRate LDPC codes (1/4, 1/3, 2/5 Short): structure, round trip, a
 # fixed-seed FER gate, recommended normalization, existing matrices unchanged.
 add_executable(ldpc_lowrate_test ldpc_lowrate_test.cpp)

@@ -311,6 +311,16 @@ std::vector<uint32_t> linkPermutation(size_t len, uint32_t seed);
 /** Nonzero 15-bit scrambler state for (frame counter, codeword index). */
 uint16_t linkScramblerSeed(uint8_t counter, uint16_t index);
 
+/** The 32-bit hash of three words behind every seed in this layer (FNV-style
+ *  mixing). Fixed: both ends of a link compute it. */
+uint32_t mix32(uint32_t a, uint32_t b, uint32_t c);
+
+/** Dimensions of the LDPC code a mode names: `n` is the transmitted length
+ *  (the mother code's length less its punctured leading positions), `k` the
+ *  mother code's information bits. Cached per code. */
+struct CodeDims { size_t n = 0; size_t k = 0; };
+CodeDims codeDims(const LinkMode& m);
+
 /** XOR `len` bytes with the PRBS x^15 + x^14 + 1 from `linkScramblerSeed`.
  *  Self-inverse. */
 void linkScramble(uint8_t* data, size_t len, uint8_t counter, uint16_t index);

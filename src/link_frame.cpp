@@ -54,6 +54,8 @@ uint16_t crc16Ccitt(const uint8_t* d, size_t len, uint16_t crc = 0xFFFFu) {
     return crc;
 }
 
+}  // namespace
+
 uint32_t mix32(uint32_t a, uint32_t b, uint32_t c) {
     const uint32_t in[3] = {a, b, c};
     uint32_t h = 0x811C9DC5u;
@@ -66,6 +68,8 @@ uint32_t mix32(uint32_t a, uint32_t b, uint32_t c) {
     }
     return h;
 }
+
+namespace {
 
 // -------------------------------------------------------------------------
 // Mode table
@@ -153,11 +157,11 @@ const ModeTable& modeTable() {
     return t;
 }
 
+}  // namespace
+
 // -------------------------------------------------------------------------
 // LDPC dimensions per code, cached (building H is not free)
 // -------------------------------------------------------------------------
-struct CodeDims { size_t n = 0; size_t k = 0; };
-
 CodeDims codeDims(const LinkMode& m) {
     static std::mutex mtx;
     static std::map<uint32_t, CodeDims> cache;
@@ -174,6 +178,8 @@ CodeDims codeDims(const LinkMode& m) {
     cache.emplace(key, d);
     return d;
 }
+
+namespace {
 
 // -------------------------------------------------------------------------
 // PRBS x^15 + x^14 + 1
