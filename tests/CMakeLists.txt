@@ -226,6 +226,11 @@ add_executable(air_frame_test air_frame_test.cpp)
 target_link_libraries(air_frame_test gw_core)
 add_test(NAME air_frame_test COMMAND air_frame_test)
 
+# Block and convolutional cell interleavers and their de-interleavers.
+add_executable(air_interleave_test air_interleave_test.cpp)
+target_link_libraries(air_interleave_test gw_core)
+add_test(NAME air_interleave_test COMMAND air_interleave_test)
+
 # LowRate LDPC codes (1/4, 1/3, 2/5 Short): structure, round trip, a
 # fixed-seed FER gate, recommended normalization, existing matrices unchanged.
 add_executable(ldpc_lowrate_test ldpc_lowrate_test.cpp)
