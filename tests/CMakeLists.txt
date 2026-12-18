@@ -483,3 +483,8 @@ endif()
 add_executable(sample_convert_test sample_convert_test.cpp)
 target_link_libraries(sample_convert_test gw_core)
 add_test(NAME sample_convert_test COMMAND sample_convert_test)
+
+# Per-symbol impulse and dropout detector (receiver side).
+add_executable(air_detector_test air_detector_test.cpp)
+target_link_libraries(air_detector_test gw_core)
+add_test(NAME air_detector_test COMMAND air_detector_test)

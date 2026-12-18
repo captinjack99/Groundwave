@@ -174,6 +174,7 @@ add_library(gw_core STATIC
     src/hierarchical_mod.cpp
     src/pls.cpp
     src/link_frame.cpp
+    src/air_detector.cpp
     src/carrier_tx.cpp
     src/carrier_link.cpp
     src/carrier_rx.cpp
