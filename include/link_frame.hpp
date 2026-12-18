@@ -312,7 +312,7 @@ std::vector<uint32_t> linkPermutation(size_t len, uint32_t seed);
 uint16_t linkScramblerSeed(uint8_t counter, uint16_t index);
 
 /** The 32-bit hash of three words behind every seed in this layer (FNV-style
- *  mixing). Fixed: both ends of a link compute it. */
+ *  mixing). Fixed: both ends of a link compute it. mix32(1, 2, 3) == 0x37121CCC. */
 uint32_t mix32(uint32_t a, uint32_t b, uint32_t c);
 
 /** Dimensions of the LDPC code a mode names: `n` is the transmitted length

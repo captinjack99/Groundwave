@@ -639,7 +639,14 @@ size_t OFDMModulator::modulateSymbols(const ComplexSample* syms, size_t n,
         }
 
         // Insert pilots: the fixed BPSK values times their polarity in this symbol
-        pilotPolarities(alloc_, sym_counter_, pol_buf_);
+        if (sign_source_) {
+            pol_buf_.assign(alloc_.pilotCount(), 1.f);
+            sign_source_(sym_counter_, pol_buf_);
+            if (pol_buf_.size() != alloc_.pilotCount())
+                throw std::logic_error("pilot sign source returned the wrong number of signs");
+        } else {
+            pilotPolarities(alloc_, sym_counter_, pol_buf_);
+        }
         for (size_t i = 0; i < alloc_.pilotCount(); ++i)
             freq_buf_[alloc_.pilot_indices[i]] = alloc_.pilot_values[i] * pol_buf_[i];
 
@@ -1230,7 +1237,14 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
 
     // The pilots of this symbol are the allocation's values times their
     // polarities (pilotPolarity); every pilot reference below carries cur_sign_.
-    pilotPolarities(alloc_, sym_index_, cur_sign_);
+    if (sign_source_) {
+        cur_sign_.assign(alloc_.pilotCount(), 1.f);
+        sign_source_(sym_index_, cur_sign_);
+        if (cur_sign_.size() != alloc_.pilotCount())
+            throw std::logic_error("pilot sign source returned the wrong number of signs");
+    } else {
+        pilotPolarities(alloc_, sym_index_, cur_sign_);
+    }
     ++sym_index_;
 
     // Strip CP + apply fractional-CFO derotation (a plain CP strip when no
@@ -1239,6 +1253,9 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
 
     // FFT
     fft_->forward(fft_in_, fft_out_);
+    last_pilot_values_.resize(alloc_.pilotCount());
+    for (size_t i = 0; i < alloc_.pilotCount(); ++i)
+        last_pilot_values_[i] = fft_out_[alloc_.pilot_indices[i]];
 
 
     // A symbol marked with markDiscontinuity() holds a known step: its pilots

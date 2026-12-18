@@ -21,6 +21,7 @@
 #include "integer_cfo.hpp"
 #include "phase_tracker.hpp"
 #include "sample_rate_offset.hpp"
+#include <functional>
 #include <memory>
 
 namespace gw {
@@ -274,6 +275,15 @@ constexpr int kSteadyPilotMaxIndex = 1;
  *  covered. */
 void pilotPolarities(const SubcarrierAllocation& a, uint32_t s, std::vector<float>& out);
 
+/** A caller-supplied source of pilot signs. Called with the symbol index s
+ *  (the index pilotPolarity would take) and the pilot count; it fills out[k],
+ *  +1 or -1 for k = 0 .. out.size() - 1 in the order of pilot_indices, and
+ *  replaces pilotPolarities for one modulator or demodulator instance. The
+ *  transmitted pilot is pilot_values[k] * out[k]; the receiver divides by the
+ *  same product, so its channel estimators and trackers see the channel
+ *  whatever the signs. */
+using PilotSignSource = std::function<void(uint32_t s, std::vector<float>& out)>;
+
 /** Generate frequency-domain preamble reference: the Zadoff-Chu body times
  *  preambleCover on all active bins, |X| = 1.
  *  Used directly by the demodulator for channel estimation. */
@@ -355,6 +365,15 @@ public:
     uint32_t symbolIndex() const { return sym_counter_; }
     void setSymbolIndex(uint32_t s) { sym_counter_ = s; }
 
+    /** Take the pilot signs of every following symbol from `src` instead of
+     *  pilotPolarities, until clearPilotSignSource(). With none set the signs
+     *  are today's. The source is per instance; it is not copied by reset(),
+     *  beginFrame(), or generatePreamble(). The demodulator that reads this
+     *  signal needs a source that gives the same signs. */
+    void setPilotSignSource(PilotSignSource src) { sign_source_ = std::move(src); }
+    void clearPilotSignSource() { sign_source_ = nullptr; }
+    bool hasPilotSignSource() const { return static_cast<bool>(sign_source_); }
+
     /** Set an optional PAPR reducer (applied after data+pilot placement, before IFFT).
      *  Caller retains ownership — must outlive this modulator. */
     void setPAPRReducer(PAPRReducer* reducer) { papr_ = reducer; }
@@ -368,6 +387,7 @@ private:
     ComplexBuf freq_buf_;
     ComplexBuf time_buf_;
     std::vector<float> pol_buf_;   // pilot polarities of the symbol being written
+    PilotSignSource sign_source_;  // empty: pilotPolarities
     uint32_t   sym_counter_;
     float      data_scale_ = 1.f;   // levelScales().data; 1 unless normalize_level
     PAPRReducer* papr_ = nullptr;  ///< Optional, not owned
@@ -852,6 +872,19 @@ public:
     uint32_t symbolIndex() const { return sym_index_; }
     void setSymbolIndex(uint32_t s) { sym_index_ = s; }
 
+    /** Take the pilot signs of every following symbol from `src` instead of
+     *  pilotPolarities, until clearPilotSignSource(). With none set the signs
+     *  are today's. The source is per instance; reset() and
+     *  processPreamble() keep it. */
+    void setPilotSignSource(PilotSignSource src) { sign_source_ = std::move(src); }
+    void clearPilotSignSource() { sign_source_ = nullptr; }
+    bool hasPilotSignSource() const { return static_cast<bool>(sign_source_); }
+    /** The received value at every pilot bin (position k of pilot_indices) in
+     *  the last demodulate() call, as the FFT gives it: before the channel
+     *  estimate divides it and before the pilot's value and sign come off.
+     *  Empty before the first call. */
+    const ComplexBuf& lastPilotValues() const { return last_pilot_values_; }
+
 private:
     /** LS at the pilot bins plus the time-direction IIR into pilot_ls_prev_. */
     void updatePilotLS(const ComplexBuf& freq);
@@ -1044,6 +1077,8 @@ private:
     // working on (cur_sign_[k] for pilot k of the allocation).
     uint32_t                sym_index_  = 0;
     std::vector<float>      cur_sign_;
+    PilotSignSource         sign_source_;       // empty: pilotPolarities
+    ComplexBuf              last_pilot_values_; // lastPilotValues()
 
     // Work buffers
     ComplexBuf fft_in_;
