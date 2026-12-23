@@ -158,7 +158,8 @@ constexpr double kResidualGainMin = 1.1;
 /// measurement's predicted standard deviation. The correction then moves by at
 /// most kDriftMaxStepSubcarriers of a subcarrier spacing beyond what the drift
 /// followed so far explains: what the last retune left, and the followed rate
-/// times the time since the last preamble that was measured. A steady drift is
+/// times the time since the last preamble that was measured, when the reading
+/// shows at least half of that movement. A steady drift is
 /// followed whatever the interval, over a missed preamble too, and one bad
 /// reading moves the correction off its path no further than the cap.
 /// Measured on the SSB plan (FFT 256 at 8 kHz, spacing 31.25 Hz, QPSK 1/2, 220
@@ -423,6 +424,11 @@ struct CarrierRx::Impl {
     /// the centers of their long symbols.
     double sinceMeasured() const {
         return (dr_n + static_cast<double>(long_off) + 0.5 * static_cast<double>(K * sym)) / sampleRate();
+    }
+
+    /// Samples from one periodic preamble to the next.
+    size_t preambleCadence() const {
+        return (cfg.air.on ? cfg.air.preamble_every_frames : cfg.preamble_every_frames) * frame_len + pre_len;
     }
 
     /// How far the applied rate has moved the carrier since then, Hz.
@@ -1569,10 +1575,19 @@ struct CarrierRx::Impl {
         double r = 0.0, sigma = 0.0;
         // The alias is chosen by the followed rate alone. What the last retune
         // left may be the error of a bad reading, and must not pick the alias
-        // of the good one after it.
+        // of the good one after it. Over a missed preamble the prediction is
+        // twice as far out, and a drift that turned meanwhile would be read a
+        // whole alias off: from halfway, the steepest drift followed and its
+        // reverse are both within reach.
         const double moved = driftSinceMeasured();
-        if (!longSymbolResidual(rd, static_cast<double>(demod->fractionalCFOHz()), r, sigma, moved)) return false;
-        const double expected = moved + dr_prev_left;
+        const double toward = sinceMeasured() * sampleRate() > 1.5 * static_cast<double>(preambleCadence()) ? 0.5 * moved : moved;
+        if (!longSymbolResidual(rd, static_cast<double>(demod->fractionalCFOHz()), r, sigma, toward)) return false;
+        // The drift followed so far explains a longer step only when this
+        // reading shows at least half of the movement it predicts. A rate
+        // learned from one bad reading does not, and the next bad one must not
+        // be taken whole on its account.
+        const bool shown = moved != 0.0 && moved * (r - dr_prev_left) >= 0.5 * moved * moved;
+        const double expected = shown ? moved + dr_prev_left : 0.0;
         const double spacing = sampleRate() / static_cast<double>(N);
         // Within three standard deviations of nothing, or dust: leave the
         // correction as it is (a clean stream stays byte for byte what it was).

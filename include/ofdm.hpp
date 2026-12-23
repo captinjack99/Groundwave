@@ -1118,6 +1118,7 @@ private:
     int                     pre_shift_  = 0;
     size_t                  pre_age_    = 0;     ///< symbols demodulated since that preamble
     double                  cap_since_  = 0.0;   ///< symbols from the middle of its long symbols to the captured frame
+    double                  pool_drift_ = 0.0;   ///< drift of the delay the last pooled frame since the preamble had, samples a symbol
     bool                    pool_on_    = false;
     bool                    pool_blocked_ = false;  ///< poolFrame() refused a frame since the last preamble
     bool                    capturing_  = false;

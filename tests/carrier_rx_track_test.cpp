@@ -79,6 +79,8 @@ struct Case {
     bool    told = true;        ///< word and counter given; false: the receiver tunes in by itself
     float   pool_db = kPooledEstimateDefaultThresholdDb;
     bool    cubic = false;      ///< the clock error taken out by SFOResampler ahead of the receiver
+    double  tone_hz = 0.0, tone_db = 0.0;       ///< a tone at tone_hz, tone_db over the signal (0 Hz: none)
+    double  tone_from = 0.0, tone_to = 0.0;     ///< seconds
 };
 
 CarrierLinkConfig configOf(const Case& c) {
@@ -155,6 +157,12 @@ Out runCase(const Case& c, uint32_t seed, Harm harm = Harm::None, size_t hurt = 
     if (harm != Harm::None && hurt < preambles.size()) damage(sent, preambles[hurt], cfg, harm, 77 + seed);
     ComplexBuf x = resampled(sent, c.ppm);
     if (c.drift_hz_s != 0.0 || c.offset_hz != 0.0) drift(x, c.offset_hz, c.drift_hz_s, fs);
+    if (c.tone_hz != 0.0) {
+        const double a = std::sqrt(meanPower(sent) * std::pow(10.0, c.tone_db / 10.0));
+        const double hz = c.tone_hz + 1.7 * static_cast<double>(seed % 7);
+        for (size_t n = static_cast<size_t>(c.tone_from * fs); n < std::min(x.size(), static_cast<size_t>(c.tone_to * fs)); ++n)
+            x[n] += ComplexSample(std::polar(a, 2.0 * kPi * std::fmod(hz / fs * static_cast<double>(n), 1.0) + static_cast<double>(seed)));
+    }
     x.resize(x.size() + 4 * cfg.ofdm.symbolLength());
     addNoise(x, sigma2For(cfg, static_cast<double>(linkModeLossPointDb(c.mode)) + c.over_db), 1000 + seed);
     if (c.cubic) {
@@ -308,6 +316,53 @@ void still() {
     }
 }
 
+// Interference over the signal makes the preambles' offset read wrong, the same
+// way each time. The first such reading looks like a drift; the second does not
+// show the movement that drift predicts, and must not widen the step. When it
+// did, the correction went 0.42 of a spacing off and 10 of 24 locks were lost.
+void tone() {
+    const airtest::Plan p = plans()[0];
+    Case c;
+    c.ofdm = p.p; c.mode = 8; c.over_db = 6.0; c.seconds = 18.0;
+    c.tone_hz = 405.0; c.tone_db = 4.0; c.tone_from = 8.0; c.tone_to = 11.0;
+    size_t ok = 0, tried = 0, lost = 0;
+    for (uint32_t seed = 201; seed <= 212; ++seed) {
+        const Out o = runCase(c, seed);
+        ok += static_cast<size_t>(o.st.codewords_ok);
+        tried += static_cast<size_t>(o.st.codewords);
+        lost += static_cast<size_t>(o.st.locks_lost);
+    }
+    const std::string n = nameOf(p, c) + ", a tone 4 dB over the signal for 3 s";
+    std::printf("  %s: %zu of %zu codewords, %zu locks lost\n", n.c_str(), ok, tried, lost);
+    check(lost <= 1, n + ": the locks are kept");
+    check(ok * 100 >= tried * 84, n + ": what the tone does not cover decodes");
+}
+
+// The delay the pilots can tell apart is N / spacing samples. Where the clock
+// moves the window further than half of that between two preambles, the drift
+// read from one frame alone has two answers, and the wrong one was taken in a
+// third of the frames.
+void aliases() {
+    struct Row { uint16_t fft; uint8_t spacing; double ppm; int mode; double least; };
+    for (const Row& r : {Row{128, 16, 200.0, 48, 0.9}, Row{256, 32, -150.0, 48, 0.8}, Row{128, 16, -200.0, 0, 0.8}}) {
+        airtest::Plan p = plans()[0];
+        p.p = airtest::ofdmOf(r.fft, 48000, CyclicPrefix::CP_1_8, 0);
+        p.p.pilot_spacing = r.spacing;
+        Case c;
+        c.ofdm = p.p; c.mode = static_cast<uint8_t>(r.mode); c.over_db = 0.5; c.ppm = r.ppm; c.seconds = 8.0;
+        size_t ok = 0, tried = 0;
+        for (uint32_t seed = 1; seed <= 4; ++seed) {
+            const Out o = runCase(c, seed);
+            ok += static_cast<size_t>(o.st.codewords_ok);
+            tried += static_cast<size_t>(o.st.codewords);
+        }
+        const std::string n = "FFT " + std::to_string(r.fft) + ", a pilot every " + std::to_string(r.spacing) + ", mode " +
+                              std::to_string(r.mode) + ", " + std::to_string(static_cast<int>(r.ppm)) + " ppm";
+        std::printf("  %s: %zu of %zu codewords\n", n.c_str(), ok, tried);
+        check(tried > 0 && static_cast<double>(ok) >= r.least * static_cast<double>(tried), n + ": the drift is read on the right side");
+    }
+}
+
 // The drift rate comes from the offsets of two preambles and the time between
 // them. The offset belongs to the middle of the long symbols: taken from
 // anywhere else in the preamble the time is wrong by the short block's pad, 224
@@ -412,6 +467,8 @@ int main(int argc, char** argv) {
     else if (what == "drift") drifts();
     else if (what == "preambles") preambles();
     else if (what == "still") still();
+    else if (what == "tone") tone();
+    else if (what == "aliases") aliases();
     else if (what == "rate") rate();
     else if (what == "held") held();
     else { std::printf("no section '%s'\n", what.c_str()); return 2; }

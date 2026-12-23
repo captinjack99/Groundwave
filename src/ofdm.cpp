@@ -1233,6 +1233,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     pre_shift_ = 0;
     pre_age_   = 0;
     pool_blocked_ = false;
+    pool_drift_ = 0.0;
 
     return true;
 }
@@ -2665,7 +2666,9 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     // t being the symbols from the middle of the preamble's long symbols to
     // the middle of this one. It is read on a grid of a quarter sample at the
     // frame's last symbol and placed by Newton steps. The delay the pilots can
-    // tell apart is N / spacing samples, so the search stops at half of that.
+    // tell apart is N / spacing samples, so the search stops at half of that,
+    // on either side of the drift the frame before had from the same preamble:
+    // a delay that has grown past the half is then still read on the right side.
     double drift = 0.0, sig_drift = 0.0;
     auto since = [&](size_t s) { return cap_since_ + static_cast<double>(s) + 0.5; };
     {
@@ -2686,9 +2689,10 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
             st2 += since(s) * since(s);
             for (size_t p = 0; p < npil; ++p) {
                 const size_t bin = alloc_.pilot_indices[p];
-                const double a = step * static_cast<double>(sfreq(bin)) * dd * since(s);
-                r[s * npil + p] = std::polar(1.0, a);
-                v[s * npil + p] = std::conj(hp[bin]) * yx[s * npil + p] * std::polar(1.0, -a * static_cast<double>(steps));
+                const double w = step * static_cast<double>(sfreq(bin)) * since(s);
+                r[s * npil + p] = std::polar(1.0, w * dd);
+                v[s * npil + p] = std::conj(hp[bin]) * yx[s * npil + p] *
+                                  std::polar(1.0, w * (pool_drift_ - dd * static_cast<double>(steps)));
             }
         }
         double best = -1.0;
@@ -2703,7 +2707,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
                 }
                 m += std::norm(acc);
             }
-            if (m > best) { best = m; drift = static_cast<double>(g) * dd; }
+            if (m > best) { best = m; drift = pool_drift_ + static_cast<double>(g) * dd; }
         }
         const double d0 = drift;
         for (int it = 0; it < 6 && dd > 0.0; ++it) {
@@ -2736,6 +2740,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
         sig_drift = st2 > 0.0 ? std::sqrt(ss * ss / st2 + sp * sp * st1 * st1 / (st2 * st2))
                               : std::numeric_limits<double>::infinity();
         if (!(std::abs(drift) > kPooledDriftSigmas * sig_drift)) drift = 0.0;
+        pool_drift_ = drift;
         if (drift != 0.0) {
             for (size_t s = 0; s < S; ++s) {
                 cd acc(0.0, 0.0);
@@ -2852,7 +2857,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
 }
 
 void OFDMDemodulator::reset() {
-    pre_k_ = 0; pre_shift_ = 0; pre_age_ = 0; pool_on_ = false; pool_blocked_ = false;
+    pre_k_ = 0; pre_shift_ = 0; pre_age_ = 0; pool_on_ = false; pool_blocked_ = false; pool_drift_ = 0.0;
     sym_index_ = 0; cur_sign_.clear();
     disc_pending_ = false; disc_restart_ = false; restart_now_ = false; disc_nv_ = 0.f;
     hold_pending_ = false; held_last_ = false; sro_held_ = 0; pool_h_.clear();
