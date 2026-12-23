@@ -4675,6 +4675,7 @@ void AudioEngine::processRX() {
             if (!c.link || !c.rx_chan) continue;
             if (c.rx_out.empty()) continue;
             if (c.index == 0) rxDiagnostics(c.rx_out);
+            evenOutGain(c);
             processCarrierRx(c, c.rx_out);
             c.rx_out.clear();
         }
@@ -6851,6 +6852,7 @@ bool AudioEngine::hasAcquisitionRange(const Carrier& c) const {
 }
 
 void AudioEngine::resetCarrierHandover(Carrier& c) {
+    c.rx_gain_db = std::numeric_limits<float>::quiet_NaN();
     c.nco_offset_hz  = 0.0;
     c.nco_settled_at = 0;
     c.handover_said  = false;
@@ -6940,6 +6942,38 @@ bool AudioEngine::handOverOffset(Carrier& c, double delta_hz) {
     return counted;
 }
 
+void AudioEngine::evenOutGain(Carrier& c) {
+    // The AGC is free until the receiver reports a preamble, up to half a
+    // preamble after its end, and steps by up to 0.5 dB a symbol until then.
+    // Left in the samples, those steps fall between the preamble the channel
+    // is measured on and the first frame: 1024-QAM 8/9 on an I/Q pair lost the
+    // first frame of 9 locks in 192 at 45 dB, and no later one.
+    constexpr float kFarOffDb = 30.f;
+    const RxChannelizer& ch = *c.rx_chan;
+    const bool searching = c.link->rx().state() == CarrierRxState::Searching;
+    const uint64_t first = ch.outputSamples() - c.rx_out.size();
+    // The converter keeps the gains of its last second. What is older, after a
+    // stall, takes the oldest of them.
+    size_t known = 0;
+    while (known < c.rx_out.size() && std::isnan(ch.agcGainDbAt(first + known))) ++known;
+    if (known == c.rx_out.size()) return;
+    float at = std::numeric_limits<float>::quiet_NaN();
+    float k  = 1.f;
+    for (size_t i = 0; i < c.rx_out.size(); ++i) {
+        const float g = ch.agcGainDbAt(first + std::max(i, known));
+        if (g != at) {
+            at = g;
+            // The receiver works at any level near the AGC's target. The gain
+            // its samples carry moves only when the level has changed for good,
+            // and never under a lock.
+            if (std::isnan(c.rx_gain_db) || (searching && std::fabs(g - c.rx_gain_db) > kFarOffDb))
+                c.rx_gain_db = g;
+            k = std::pow(10.f, (c.rx_gain_db - g) / 20.f);
+        }
+        c.rx_out[i] *= k;
+    }
+}
+
 void AudioEngine::pushChannelResponse(Carrier& c) {
     // Channel-response trace: |H(k)| in dB over the active carriers in
     // ascending frequency (-Nyquist .. +Nyquist), run by run.
@@ -6947,6 +6981,8 @@ void AudioEngine::pushChannelResponse(Carrier& c) {
     const size_t N = c.ofdm.fft_size;
     const auto& alloc = rx.allocation();
     const auto& H     = rx.channelEstimate();
+    // Shown behind the AGC (see evenOutGain).
+    const float agc_db = c.rx_chan && !std::isnan(c.rx_gain_db) ? c.rx_chan->agcGainDb() - c.rx_gain_db : 0.f;
     std::vector<float> mag_db;
     mag_db.reserve(alloc.dataCount() + alloc.pilotCount());
     std::vector<bool> act(N, false);
@@ -6955,7 +6991,7 @@ void AudioEngine::pushChannelResponse(Carrier& c) {
     auto pushDb = [&](size_t k) {
         if (k < H.size()) {
             const float m = std::abs(H[k]);
-            mag_db.push_back(m > 1e-12f ? 20.f * std::log10(m) : -80.f);
+            mag_db.push_back(m > 1e-12f ? 20.f * std::log10(m) + agc_db : -80.f);
         }
     };
     for (size_t k = N / 2; k < N; ++k) if (act[k]) pushDb(k);

@@ -432,7 +432,7 @@ if(TARGET gw_gui)
     set(GW_ENGINE_repairs_fixd
         fixb2-tone-ref fixb2-checked-entry fixb2-rate-retry fixb2-rate-below
         fixb2-iq-pair fixb2-ref-band fixd-iq-pairs fixd-ref-band fixd-peak-moved
-        fixd-dc-blocker)
+        fixd-dc-blocker first-frame-gain)
 
     set(GW_ENGINE_planner_ENTRIES
         planner mixed_modes unequal_levels unequal_ladder profile_plan amc_cap)

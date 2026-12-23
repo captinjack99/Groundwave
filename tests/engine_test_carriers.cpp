@@ -886,14 +886,17 @@ Run neighborRun(QCoreApplication& app, double c2_center, int other, double snr_d
         st.carrier2.center_hz = c2_center;
         ec.loopback_channel.snr_db = snr_db;
         ec.loopback_channel.seed = seed;
-        // The quiet runs of the pair keep the passband too, for the levels.
-        if (snr_db < -100.0) ec.tx_passband_tap_path = outDir() + "/engine_11c_tap.f32";
+        // The quiet runs of the pair keep the passband too, for the levels. The
+        // runs with noise write another file: their test entries may run beside
+        // the quiet one.
+        const std::string tap = outDir() + (snr_db < -100.0 ? "/engine_11c_tap.f32" : "/engine_11c_noise.f32");
+        if (snr_db < -100.0) ec.tx_passband_tap_path = tap;
         if (other != 0) {
             // A single carrier takes the summed route (the channelizers, the
             // same front end as the pair) only when a passband seam is set;
             // otherwise it is the modem route's complex loopback, which has
             // no filters at all.
-            ec.tx_passband_tap_path = outDir() + "/engine_11c_tap.f32";
+            ec.tx_passband_tap_path = tap;
             // Carrier 2's stream goes with it; both on one carrier would not
             // fit (the packet planner says so).
             st.stream_configs[1].enabled = false;

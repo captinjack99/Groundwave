@@ -813,6 +813,7 @@ private:
         DCBlocker          rx_dc;                 ///< modem_p_.enable_dc_blocker, real receive route
         bool               key_up_pending  = true;///< the next emitted frame starts a burst
         ComplexBuf         rx_out;                ///< RxChannelizer output of this tick
+        float              rx_gain_db = std::numeric_limits<float>::quiet_NaN();  ///< gain the receiver's samples carry (evenOutGain); NaN = none yet
         double             nco_offset_hz  = 0.0;  ///< the receive NCO's offset from center_hz (wide-offset handover)
         uint64_t           nco_settled_at = 0;    ///< channelizer output sample from which that offset is fully applied
         bool               handover_said  = false;///< the "no handover" fact was said for this build
@@ -1366,6 +1367,9 @@ private:
     void handleRxFrame(Carrier& c, const CarrierRxFrame& f);
     /** Send the channel estimate of the last preamble to the GUI trace. */
     void pushChannelResponse(Carrier& c);
+    /** Takes the AGC's steps out of the converter's output (Carrier::rx_out):
+     *  the receiver gets every sample at one gain, Carrier::rx_gain_db. */
+    void evenOutGain(Carrier& c);
     /** Adaptive modulation: feed the measured SNR to the selector and write
      *  its recommendation back to AppState. */
     void amcStep(Carrier& c);

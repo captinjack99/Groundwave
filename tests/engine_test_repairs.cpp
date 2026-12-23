@@ -1038,10 +1038,10 @@ void testWideOffset(QCoreApplication& app) {
     std::printf("  range 0, no shift: %s, SNR %.2f dB, wide %d, handovers %llu\n", counts(s).c_str(),
                 static_cast<double>(s.snr_db), z.h.wide ? 1 : 0,
                 static_cast<unsigned long long>(z.h.handovers));
-    // 11 frames of 1024-QAM 8/9 at 45 dB: one of them failed in 1 of 17 runs, with where
-    // in the 64-frame count the carrier starts, so one is let through.
-    check(s.sync_state >= SyncState::Locked && s.frames_bad <= 1 && s.frames_ok >= 9 && z.h.handovers == 0,
-          "range 0: locked, at most 1 bad frame, no handover");
+    // 11 frames of 1024-QAM 8/9 at 45 dB. The first one could fail, by where in the
+    // 64-frame count the carrier starts, while the AGC's steps reached the receiver (16e).
+    check(s.sync_state >= SyncState::Locked && s.frames_bad == 0 && s.frames_ok >= 9 && z.h.handovers == 0,
+          "range 0: locked, no bad frame, no handover");
 }
 
 // Squelch off: every burst decodes, and every frame made in it decodes, at
@@ -2477,10 +2477,33 @@ void testFixDDcBlocker(QCoreApplication& app) {
         check(countNotices(r, "DC blocker") == 0 && countNotices(r, "Neither carrier") == 0, m);
         std::snprintf(m, sizeof(m), "1024-QAM 8/9 at %.0f Hz: the carrier transmits and decodes (%s)",
                       static_cast<double>(cutoff), counts(r.end.stats).c_str());
-        // 8 frames in the 6 s, inside the 10 s in which the router's I/Q balance
-        // estimate settles: a frame of 1024-QAM 8/9 can fail there (1 in 33
-        // runs). A tracker cutoff that cut into the carrier would fail them all.
-        check(r.end.stats.frames_tx > 0 && r.end.stats.frames_ok >= 5 && r.end.stats.frames_bad <= 1, m);
+        // 8 frames in the 6 s. The first one failed in 9 of 192 starts while the
+        // AGC's steps reached the receiver (16e), and in none of 192 since.
+        check(r.end.stats.frames_tx > 0 && r.end.stats.frames_ok >= 5 && r.end.stats.frames_bad == 0, m);
+    }
+}
+
+// 16e. The AGC tracks until the receiver reports a preamble, and that is after
+// the first symbols of the first frame. Its steps are kept from the receiver: with
+// a loop that moves by up to 3 dB a symbol every frame decodes, the first one too,
+// wherever in the frame count the carrier starts.
+void testFirstFrameGain(QCoreApplication& app) {
+    std::printf("\n=== 16e. First frame of a lock behind an AGC that still moves ===\n");
+    for (int start = 0; start < 4; ++start) {
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            iqPlanSetup(st);
+            setModcod(st, Modulation::QAM1024, FECRate::Rate_8_9);
+            st.modem.agc.attack_ms   = 1.f;
+            st.modem.agc.release_ms  = 1.f;
+            st.modem.agc.max_step_db = 3.f;
+            ec.loopback_channel.snr_db = 45.0;
+            ec.loopback_channel.seed   = 100u + static_cast<uint32_t>(start);
+        }, 6.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        const ModemStats& s = r.end.stats;
+        // 8 frames of 0.671 s in the 6 s; the last may still be on its way.
+        check(s.frames_bad == 0 && s.frames_ok >= 6 && s.frames_ok + 2 >= s.frames_tx,
+              "1024-QAM 8/9 behind a fast AGC: every frame of the lock decodes (" + counts(s) + ")");
     }
 }
 
@@ -2518,6 +2541,7 @@ int main(int argc, char** argv) {
             {"fixd-ref-band", testFixDReferenceBand},
             {"fixd-peak-moved", testFixDPeakMoved},
             {"fixd-dc-blocker", testFixDDcBlocker},
+            {"first-frame-gain", testFirstFrameGain},
         },
         {
             {"routing", {"legacy-device", "pass-exact", "capture-channels", "iq-route", "full-scale", "pass-carrier"}},
@@ -2527,10 +2551,10 @@ int main(int argc, char** argv) {
             {"burst-e", {"wide-offset"}},
             {"burst-f", {"squelch-off"}},
             {"drift", {"fixb2-drift", "fixb2-iq-pair"}},
-            {"fixd", {"fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker"}},
+            {"fixd", {"fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker", "first-frame-gain"}},
             {"fixb1", {"fixb1-refused", "fixb1-rebuild", "fixb1-calibration", "fixb1-margin"}},
-            {"fixb2", {"fixb2-blocked", "fixb2-amc", "fixb2-amc-one", "fixb2-unit-peak", "fixb2-drift", "fixb2-tone-ref", "fixb2-checked-entry", "fixb2-rate-retry", "fixb2-rate-below", "fixb2-iq-pair", "fixb2-ref-band", "fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker"}},
-            {"fixb", {"fixb1-refused", "fixb1-rebuild", "fixb1-calibration", "fixb1-margin", "fixb2-blocked", "fixb2-amc", "fixb2-amc-one", "fixb2-unit-peak", "fixb2-drift", "fixb2-tone-ref", "fixb2-checked-entry", "fixb2-rate-retry", "fixb2-rate-below", "fixb2-iq-pair", "fixb2-ref-band", "fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker"}},
+            {"fixb2", {"fixb2-blocked", "fixb2-amc", "fixb2-amc-one", "fixb2-unit-peak", "fixb2-drift", "fixb2-tone-ref", "fixb2-checked-entry", "fixb2-rate-retry", "fixb2-rate-below", "fixb2-iq-pair", "fixb2-ref-band", "fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker", "first-frame-gain"}},
+            {"fixb", {"fixb1-refused", "fixb1-rebuild", "fixb1-calibration", "fixb1-margin", "fixb2-blocked", "fixb2-amc", "fixb2-amc-one", "fixb2-unit-peak", "fixb2-drift", "fixb2-tone-ref", "fixb2-checked-entry", "fixb2-rate-retry", "fixb2-rate-below", "fixb2-iq-pair", "fixb2-ref-band", "fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker", "first-frame-gain"}},
         }};
     return runProgram(program, argc, argv);
 }
