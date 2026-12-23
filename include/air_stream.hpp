@@ -39,7 +39,7 @@
  *   layer calls and does not own): the filler cell sequence is built per call
  *   in a frame that holds filler (start-up frames, the frames of a flush, and
  *   frames before the first block of a mid-superframe start); the codec's
- *   decoder and outer-code calls are used as the frame codec uses them; the
+ *   decoder and outer-code calls may allocate; the
  *   detector keeps its symbol history in a deque that grows by chunks until the
  *   layer releases old symbols; a period whose length or mode was not
  *   scheduled builds its tables when first met.

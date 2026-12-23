@@ -216,7 +216,7 @@ constexpr uint32_t kPilotPolaritySeed = 0x504C5459u;
  *  position in SubcarrierAllocation::pilot_indices (ascending bin), s counts the
  *  OFDM symbols sent since the last frame start (OFDMModulator::beginFrame,
  *  OFDMDemodulator::beginFrame) or preamble, from 0 on the first symbol after
- *  it; the PLS symbols are symbols like any other and carry it too. The
+ *  it. The
  *  transmitted pilot is pilot_values[k] * pilotPolarity(s, k). Without it the
  *  pilots are the same comb in every symbol, which adds up coherently across
  *  the bodies a preamble search correlates and makes payload look like a

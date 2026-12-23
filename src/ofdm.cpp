@@ -1229,7 +1229,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
         // fine-timing loop's fraction and any correction still queued — and
         // re-anchors only what the new channel estimate replaces: the PLL
         // phase (the estimate now carries the carrier phase) and the rate
-        // differentiator's previous position (the preamble and PLS lie
+        // differentiator's previous position (the preamble lies
         // between the last data symbol and the next one, so the next
         // difference would span several symbols).
         if (phase_tracker_) phase_tracker_->resetPhase();

@@ -486,7 +486,7 @@ void testOffsetRefinement() {
  *  fine offset used to start from takes in mostly noise, and some hits were
  *  0.1 to 0.3 subcarrier off, more than the fit on the active bins could
  *  repair (the receiver then locked off its carrier, its channel estimate
- *  collapsed, and the first frame's PLS failed). The fraction of found hits
+ *  collapsed, and the first frame was lost). The fraction of found hits
  *  with an error above kTailSubcarriers is gated on the SSB plan (77 of 256
  *  bins) at -4.37 and -5.37 dB. Measured over 4000 windows a level at offset
  *  0.3: the first-stage-then-fit search had 6 of 3993 found hits in the tail

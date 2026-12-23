@@ -1119,7 +1119,6 @@ void testFarEnd(QCoreApplication& app) {
     printNotices(r);
     std::snprintf(m, sizeof(m), "a stream of them, %llu counted: said %zu time(s)", static_cast<unsigned long long>(events), countNotices(r, kLong));
     check(countNotices(r, kLong) == 1, m);
-    check(countNotices(r, "plan check") == 0, "no notice about the plan check");
     std::remove(tap.c_str());
     std::remove(in.c_str());
 }

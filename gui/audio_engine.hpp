@@ -562,8 +562,8 @@ public:
     bool txFloorMet(size_t carrier) const {
         return carrier < 2 ? tx_floor_met_[carrier].load(std::memory_order_relaxed) : true;
     }
-    /// Observation (tests): the link configuration carrier `carrier` was built with (frame
-    /// shape, preamble length, plan check source); a default configuration while the carrier
+    /// Observation (tests): the link configuration carrier `carrier` was built with (frame,
+    /// preamble, pilot plan); a default configuration while the carrier
     /// has no link. Read on the engine thread, behind every rebuild already queued to it: a
     /// rebuild asked for by the driving call (or by the adaptive loop in its last tick) runs
     /// after that call returns, so a plain read from the calling thread could find the carrier

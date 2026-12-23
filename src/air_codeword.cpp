@@ -7,7 +7,7 @@ namespace gw {
 
 namespace {
 
-constexpr size_t kAirBpIterations = 25;   // belief-propagation iterations, as the frame codec
+constexpr size_t kAirBpIterations = 25;   // belief-propagation iterations
 
 inline unsigned getBit(const uint8_t* d, size_t i) {
     return (d[i >> 3] >> (7 - (i & 7))) & 1u;

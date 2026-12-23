@@ -107,8 +107,8 @@ struct AirPilotPlan {
     int8_t signatureSign(size_t f, size_t k) const { return signature[(f % kPilotSuperframeFrames) * pilots + k]; }
 };
 
-/** mix32 of the three words as the plan check uses it: the hash path's
- *  building block (mix32(1, 2, 3) == 0x37121CCC). */
+/** mix32 of the three words, the building block of the plan's identity and of
+ *  the seeds (mix32(1, 2, 3) == 0x37121CCC). */
 uint32_t airSeedMix(uint32_t a, uint32_t b, uint32_t c);
 
 /** pol(seed, s, k): the pattern sign of symbol s, pilot k, for a seed. With

@@ -57,7 +57,7 @@ std::string tuneInHoldProblem(const OFDMParams& o, size_t frame_symbols, uint32_
     return text;
 }
 
-// Every derived field of cfg.air and the copies of it in the older fields,
+// The plan, the frame, the preamble interval, and the pilot plan of cfg.air
 // against the rules. Empty when they all agree.
 std::string airFieldProblem(const CarrierLinkConfig& cfg, const SubcarrierAllocation& alloc) {
     const CarrierAir& a = cfg.air;

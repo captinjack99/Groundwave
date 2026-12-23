@@ -1,30 +1,22 @@
 /**
  * @file engine_test_common.hpp
- * @brief The real AudioEngine, headless, across mid-flight modcod changes.
+ * @brief The real AudioEngine, headless, across mode and configuration changes.
  *
  * Every other suite drives the DSP objects directly; this one runs the
  * engine the GUI runs (its own thread, the loopback modem on a virtual
- * transmit clock, the per-frame TX/RX coding chains, the PLS-driven receive
- * switch and the full rebuild a configuration change triggers) and holds it
- * across the changes that used to be able to swap a decoder while a
- * stale-sized LLR buffer was in flight:
+ * transmit clock, one CarrierTx and one CarrierRx a carrier, and the rebuild
+ * a configuration change triggers) and holds it across those changes:
  *
  *   1. a steady link (QPSK 1/2): every received frame passes CRC;
- *   2. VCM schedules switched ON THE FLY (setEngineConfig, no rebuild): the
- *      transmitter changes rate AND constellation from one frame to the next
- *      (QPSK 1/2 <-> 16-QAM 3/4 in pairs, then 64-QAM 5/6 <-> QPSK 1/4 on
- *      every frame) and the receiver must follow each change through the PLS
- *      without losing a frame or the lock;
+ *   2. a VCM schedule switched on while the engine runs is refused with one
+ *      sentence, and the carrier stays in its configured mode;
  *   3. configuration changes the way the GUI makes them (AppState edit +
- *      onConfigChanged, i.e. teardown and rebuild), twice in quick
- *      succession and then once more: the link must come back and decode at
- *      each new modcod.
- *   4. a modcod change made by the TRANSMITTER ALONE (setTxModcodOverride),
- *      so the receiver learns it from the PLS and nothing else: QPSK 1/2 ->
- *      16-QAM 1/2 -> QPSK 1/2, and QPSK 1/2 -> QPSK 1/3 (was 2/5 before
- *      the link layer: 2/5 is not in its mode table, see 3b). The receiver must
- *      follow without re-acquiring: a frame is cut with the modcod its own
- *      PLS announces;
+ *      onConfigChanged): two mode changes in quick succession, one more, and
+ *      a change of the cyclic prefix, which rebuilds the link. The link must
+ *      come back and decode after each;
+ *   4. a mode change made by the TRANSMITTER ALONE (setTxModcodOverride):
+ *      QPSK 1/2 -> 16-QAM 1/2 -> QPSK 1/2, and QPSK 1/2 -> QPSK 1/3. The
+ *      receiver is not told and tunes in again;
  *   3b/3c. a modulation and rate the mode table does not have (QPSK 2/5), and
  *      a hierarchical setting, are refused with one notice and nothing is
  *      transmitted; correcting the setting makes the engine transmit and
@@ -54,7 +46,7 @@
  *      loopback_real_if): transmit baseband -> up-converter -> a channel
  *      model on the REAL passband stream (clock offset in ppm, fractional
  *      delay, noise: LoopbackChannel) -> squelch / AGC / down-converter ->
- *      acquisition, PLS, Reed-Solomon, tracking. Cases 7a-7g. A case that
+ *      acquisition, pilot word, Reed-Solomon, tracking. Cases 7a-7g. A case that
  *      fails because of a receiver defect is listed under "KNOWN FAILING (not\n *      gated)" with its numbers and does not decide the exit code.
  *
  * Needs Qt Core (the engine is a QObject on a QThread) but no display: it

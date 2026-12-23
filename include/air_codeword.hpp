@@ -5,13 +5,16 @@
  *        shortened word) and the repetition cells that follow it, the receive
  *        side back to container bytes, and the filler cell sequence.
  *
- * The codec works on cells only: no frame, no interleaver, no carrier. For a
- * full word it produces exactly the bits and cells the frame codec produces
- * for the same container, scrambler seed, and mode, in codeword order (before
- * any cell permutation), and it decodes them the same way. It shares today's
- * building blocks (scrambler, outer code, LDPC code, bit permutations, Gray
- * map, demapper, container seal and open) and adds the shortening and the
- * repetition cells.
+ * The codec works on cells only: no frame, no cell interleaver, no carrier.
+ * Sending: scrambler, outer code, LDPC code, bit permutation, Gray map.
+ * Receiving, the settings of the decoder:
+ *   demapper       piecewise-linear, which gives the max-log values exactly
+ *   LDPC decoder   layered min-sum belief propagation, 25 iterations, with
+ *                  the normalization of ldpcRecommendedNormalization()
+ *   k mod 8 != 0   the k mod 8 bits past the last whole byte are sent as
+ *                  zeros, and the decoder is not told (setKnownZeroTail stays
+ *                  off: measured no gain); a shortened word's dropped bits
+ *                  are known to it
  *
  * Terms
  *   word       one codeword: `n_t` transmitted bits, in codeword order t[0 ..
@@ -86,8 +89,7 @@ struct AirCwDecodeResult {
  * (`prepare` builds them ahead, off the real-time path). Allocated per call:
  * nothing of this class's own once `prepare` has run for the shape and the
  * repetition count is at most one full word's cells; the LDPC decoder,
- * Reed-Solomon, and mapper calls are used as the frame codec uses them and
- * were not audited for their own allocations.
+ * Reed-Solomon, and mapper calls were not audited for their own allocations.
  */
 class AirCodewordCodec {
 public:

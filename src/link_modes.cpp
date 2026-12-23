@@ -7,7 +7,6 @@
 #include "carrier_link.hpp"   // kCarrierDriftLimitSubcarriers
 #include "interleaver.hpp"    // BitInterleaver (LinkMode::bit_perm 1)
 #include "ofdm.hpp"           // computeAllocation, preambleSearchHypotheses
-#include "reed_solomon.hpp"
 #include "snr_calculator.hpp"  // linkModeRequiredEsN0Db
 #include "symbol_mapper.hpp"
 
@@ -19,7 +18,6 @@
 #include <limits>
 #include <map>
 #include <mutex>
-#include <stdexcept>
 #include <utility>
 
 namespace gw {

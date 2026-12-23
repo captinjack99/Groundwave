@@ -117,7 +117,7 @@ public:
      *                         same settling time).
      *  @param interval_samples samples (at this resampler's output) since the
      *                         previous update: the frame just decoded,
-     *                         preamble and PLS included.
+     *                         its preamble included.
      *  @param symbol_samples  samples per OFDM symbol (FFT + CP).
      *
      *  Per update of S = interval/symbol symbols the proportional gain is

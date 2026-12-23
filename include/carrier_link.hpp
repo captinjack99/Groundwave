@@ -62,9 +62,12 @@ struct CarrierModes {
     uint32_t interleaver_seed = kAirDefaultInterleaverSeed;
 };
 
-/** The part of a configuration that belongs to the stream air interface. Every
- *  field but `interleaver_seed` is derived by makeCarrierLinkConfig,
- *  and validateCarrierLinkConfig compares each with its rule. */
+/** The part of a configuration that belongs to the stream air interface.
+ *  makeCarrierLinkConfig sets every field from the numerology and the modes.
+ *  validateCarrierLinkConfig derives the plan, the frame, the preamble
+ *  interval, and the pilot plan again and compares them. K has no such check,
+ *  since the declared modes are not kept here: it must lie in 2 to 16, let a
+ *  receiver acquire, and, unless forced, suffice for `tx_mode`. */
 struct CarrierAir {
     uint32_t interleaver_seed = kAirDefaultInterleaverSeed;
     uint8_t  preamble_long_syms = 2; ///< K, from the declared modes
