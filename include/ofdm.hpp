@@ -1172,6 +1172,7 @@ private:
     bool                    disc_pending_ = false;  ///< the next symbol is marked
     bool                    disc_restart_ = false;  ///< a marked symbol went by: the next unmarked one starts the pilot smoothing over
     bool                    restart_now_  = false;  ///< the symbol being demodulated does (updatePilotLS reads it)
+    bool                    jump_seen_    = false;  ///< the last symbol showed a small step of the delay, but not one path
     float                   disc_nv_      = 0.f;    ///< discontinuityNoiseVariance() of the last symbol
     bool                    hold_pending_ = false;  ///< the next symbol is held (holdNextSymbol)
     bool                    held_last_    = false;  ///< the last demodulated symbol was

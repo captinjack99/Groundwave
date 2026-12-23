@@ -24,17 +24,18 @@
  *   slow     both paths fade slowly (0.02 Hz), 4096-QAM 9/10 on FFT 64, 10 dB
  *            over the loss point: the carriers beside 0 Hz need the pilots of
  *            both sides
- *   drift    a clock 300 ppm off and an echo one sample away: the paths followed
+ *   drift    a clock 250 ppm off and an echo one sample away: the paths followed
  *            together show little of their shift
- *   slip     one path, the timing slips by 3 samples every 0.9 s
+ *   slip     one path, the timing slips by 3 samples every 0.9 or 0.5 s,
+ *            without and with a tone on a pilot
  *   tone     one path and a steady tone on a pilot, from 4 s on: FFT 64 does not
- *            tune in under one of 13 dB
- * Each case holds the share of the codewords decoded against a floor.
+ *            tune in under one of 13 dB; two equal paths and a tone on a data
+ *            carrier
  *   takeover the demodulator alone, FFT 64, 256, and 1024: the direct path
  *            drops to a fifth between two preambles and an echo 3/8 of a prefix
  *            later comes up in its place. The cells after it keep their error,
  *            and demodulate() asks for no memory, before or after.
- *
+ * Each case but the last holds the share of the codewords decoded against a floor.
  *
  * Run with:  ./echo_link_test [fixed|short|fading|tracker|slow|drift|slip|tone|takeover ...]
  * Exits non-zero if any check fails.
@@ -228,6 +229,13 @@ void fadingEchoes() {
     }
 }
 
+uint8_t densestMode() {
+    uint8_t top = 0;
+    for (int i = 0; i < 64; ++i)
+        if (linkMode(static_cast<uint8_t>(i)) && linkModeLossPointDb(static_cast<uint8_t>(i)) > linkModeLossPointDb(top)) top = static_cast<uint8_t>(i);
+    return top;
+}
+
 void dcTracker() {
     std::printf("=== Behind the DC tracker of an I/Q route ===\n");
     const std::vector<airtest::Plan> p = airtest::measuredPlans();
@@ -236,6 +244,8 @@ void dcTracker() {
     one.single = one.tracker = two.tracker = true;
     two.turn_hz = 0.02;
     hold(fft64, "4096-QAM 2/3, one path", one, 8.0, 97.0, 2, 38);
+    // The pilots beside 0 Hz count for less than the others here.
+    hold(fft64, "4096-QAM 9/10, one path", one, 6.0, 90.0, 3, densestMode());
     two.samples = 3;
     hold(fft64, "64-QAM 2/3, two paths", two, 16.0, 95.0, 4, 20);
     two.samples = 6;
@@ -244,25 +254,23 @@ void dcTracker() {
 
 void slowEchoes() {
     std::printf("=== Two equal paths fading slowly, the densest mode ===\n");
-    uint8_t top = 0;
-    for (int i = 0; i < 64; ++i)
-        if (linkMode(static_cast<uint8_t>(i)) && linkModeLossPointDb(static_cast<uint8_t>(i)) > linkModeLossPointDb(top)) top = static_cast<uint8_t>(i);
     const EchoPlan fft64{airtest::measuredPlans()[0], 40.0};
     Echo e;
     e.samples = fft64.plan.p.cpLength() / 2;
     e.fade_hz = 0.02;
-    hold(fft64, "4096-QAM 9/10, 0.02 Hz", e, 10.0, 93.0, 6, top);
+    hold(fft64, "4096-QAM 9/10, 0.02 Hz", e, 10.0, 93.0, 6, densestMode());
 }
 
 void drift() {
     std::printf("=== A clock offset on two close paths ===\n");
-    const EchoPlan fft256{airtest::measuredPlans()[3], 8.0};
+    const EchoPlan fft256{airtest::measuredPlans()[3], 6.0};
     Echo e;
     e.samples = 1;
     e.turn_hz = 0.05;
-    e.ppm     = 300.0;
-    // Measured 82.8, and 77.8 with the zero taken off after the scaling.
-    hold(fft256, "256-QAM 2/3, echo 1 sample away, 300 ppm", e, 8.0, 80.0, 12, 26);
+    e.ppm     = 250.0;
+    // Measured 86.1, and 77.5 with the zero taken off after the scaling. A draw
+    // moves by up to 40 points with the phase between the paths, so many of them.
+    hold(fft256, "256-QAM 2/3, echo 1 sample away, 250 ppm", e, 8.0, 82.0, 24, 26);
 }
 
 void slips() {
@@ -272,6 +280,17 @@ void slips() {
     e.single = true;
     e.slip_s = 0.9;
     hold(fft128, "256-QAM 2/3, 3 samples every 0.9 s", e, 6.0, 98.0, 4, 26);
+    // Some of these fall inside a symbol, which is then no path's at all (89.8,
+    // and 83.7 when that symbol decides).
+    const EchoPlan fft256{airtest::measuredPlans()[3], 8.0};
+    e.slip_s = 0.5;
+    hold(fft256, "1024-QAM, 3 samples every 0.5 s", e, 3.0, 86.5, 6, 32);
+    e.slip_s = 0.9;
+    // The pilot under a tone is no sign of a second path.
+    e.tone_at = 9.1;
+    e.tone_db = 6.0;
+    e.tone_s  = 1.5;
+    hold(fft256, "256-QAM 2/3, the same with a tone 6 dB over a carrier", e, 4.0, 95.0, 4, 26);
 }
 
 void tones() {
@@ -284,6 +303,16 @@ void tones() {
     hold(fft64, "QPSK, 13 dB over a carrier", e, 6.0, 85.0, 4, 8);
     e.tone_db = -3.0;
     hold(fft64, "1024-QAM, 3 dB under a carrier", e, 6.0, 90.0, 4, 32);
+    // On a data carrier it is the same error in both interpolators' scores and
+    // must not decide between them (98.6, and 39.0 with the local one taken
+    // when it is worse by up to 1 dB).
+    const EchoPlan fft256{airtest::measuredPlans()[3], 8.0};
+    e.single  = false;
+    e.samples = fft256.plan.p.cpLength() * 3 / 8;
+    e.tone_at = 8.0;
+    e.tone_db = 20.0;
+    e.tone_s  = 1.5;
+    hold(fft256, "16-QAM, 20 dB over a data carrier, two paths", e, 3.0, 80.0, 5);
 }
 
 /// Error of the cells of symbols [from, to) in dB, and the allocations made there.

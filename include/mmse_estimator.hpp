@@ -71,8 +71,8 @@ struct DelayPath {
 };
 
 /** A carrier (by its signed frequency index) whose power in the preamble no path
- *  explains, a tone that lies on it for one: that power, against the channel's
- *  mean. */
+ *  explains, a tone that lies on it or the edge of a steep filter: that power,
+ *  against the channel's mean. */
 struct StrayCarrier {
     int    freq  = 0;
     double power = 0.0;

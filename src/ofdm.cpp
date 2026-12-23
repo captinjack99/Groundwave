@@ -829,16 +829,16 @@ static constexpr double kFloorSigma      = 3.0;
 /// The filter's error on the preamble, in noise powers of the preamble's
 /// estimate, from which the paths found do not describe the channel. Noise
 /// alone gives 1 and the filter's own part, under 0.5.
-static constexpr double kMisfitFactor    = 4.0;
+static constexpr double kMisfitFactor    = 2.0;
 /// The filter takes pilots across 0 Hz unless it then misses the preamble by this
 /// many times the error it has without them.
 static constexpr double kJoinMisfit      = 1.25;
 /// A carrier is a stray (StrayCarrier) when the paths leave this many times the
-/// mean of the others on it, which noise does once in 2 * 10^4 carriers, and at
-/// least kStrayShare of the channel's mean power: the carriers at the edge of a
-/// steep filter stand out as well, by less, and their pilots are good.
+/// mean of the others on it, which noise does once in 2 * 10^4 carriers. However
+/// little that is of the channel: the carriers at the edge of a steep filter and
+/// those a DC tracker bends beside 0 Hz stand out as well, and the filter spreads
+/// what their pilots say over the band unless they count for less.
 static constexpr double kStrayFactor     = 10.0;
-static constexpr double kStrayShare      = 0.1;
 static constexpr double kCenterPathShare = 0.02;   ///< paths the window's set point makes room for, against the strongest
 static constexpr double kGroupPathShare  = 0.003;  ///< paths the tracking follows together, against the strongest
 static constexpr size_t kGroupPaths      = 4;      ///< most of them
@@ -1206,6 +1206,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     window_jump_run_ = 0;
     window_dead_run_ = 0;
     window_peak_mean_ = 0.f;
+    jump_seen_ = false;
 
     // Pilot interpolator for the linear (non-Wiener) path, chosen on this
     // preamble's own full-band estimate unless one is forced.
@@ -1311,22 +1312,21 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
             // (measured: 15 dB SNR, 4-sample echo, FFT 256 — a plain
             // comparison chose local at -15.5 dB EVM where Wiener gives
             // -16.1 dB).
-            // A filter built from the measured paths is held to more. As long as
-            // it misses the preamble by little more than the noise it stays: the
-            // local interpolator can win a preamble by chance, and is noisier
-            // after it. Beyond that the channel has something no path describes,
-            // the edge of a steep filter or the tracker that takes the DC out of
-            // an I/Q route. The local interpolator leaves that error on the few
-            // carriers where it arises, the filter spreads it over the band, so
-            // the local one is taken unless it is worse by 1 dB (64-QAM 2/3 at
-            // FFT 64 behind a filter of order 6 with its corner at the band edge:
-            // 96 % of the codewords, 81 % when it had to win by 1 dB).
-            if (mmse_->delayProfileActive()) {
-                const double noise = prof_var_ * static_cast<double>(alloc_.dataCount());
-                wiener_active_ = !(e_w > kMisfitFactor * noise && e_l < 1.26 * e_w);
-            } else {
-                wiener_active_ = !(e_l < 0.794 * e_w);
-            }
+            // A filter built from the measured paths gives way only when it also
+            // misses the preamble by clearly more than the noise: the channel
+            // then has something no path describes. The tracker that takes the DC
+            // out of an I/Q route is one: it bends the few subcarriers beside
+            // 0 Hz, and the filter spreads that over the band (4096-QAM 9/10 at
+            // 52 dB lost up to 60 % of its codewords). Within the noise the local
+            // interpolator can win a preamble by chance, and is noisier after it.
+            // Nor is it taken in a near-tie beyond the noise: a tone on a data
+            // carrier is the same large error in both scores, and behind steep
+            // filters the near-ties decode better with the filter (256-QAM 2/3 at
+            // FFT 64, order 4 with its corner at the band edge: 80 % of the
+            // codewords, 56 % with the local one taken up to 1 dB worse).
+            const double noise = mmse_->delayProfileActive()
+                ? kMisfitFactor * prof_var_ * static_cast<double>(alloc_.dataCount()) : 0.0;
+            wiener_active_ = !(e_l < 0.794 * e_w && e_w > noise);
         }
     }
 
@@ -1455,6 +1455,8 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
             const float held_at = window_delay_;
             window_delay_ = trackWindowDelay();
             const double jump = static_cast<double>(window_delay_) - static_cast<double>(held_at);
+            const bool second = jump_seen_;
+            jump_seen_ = false;
             if (!prof_.paths.empty() && snr_db_ >= kNewPathMinSnrDb && std::fabs(jump) > kNewPathMinSamples &&
                 std::fabs(jump) <= static_cast<double>(p_.cpLength())) {
                 // The timing has slipped, or another path has come up over the
@@ -1469,6 +1471,11 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
                 const float at = estimateWindowOffset(lo, hi);
                 if (onePathAt(static_cast<double>(at))) {
                     window_delay_ = at;
+                    mmse_->restartSmoothing();
+                } else if (!second && std::fabs(jump) <= static_cast<double>(windowJumpLimit())) {
+                    // A step this small is seen at once, and may lie inside this
+                    // very symbol, which is then no path's. The next one tells.
+                    jump_seen_ = true;
                 } else {
                     // The reference stays, the path joins the profile.
                     for (DelayPath& q : prof_.paths) q.power *= 0.5;
@@ -2254,7 +2261,7 @@ void OFDMDemodulator::measureDelayProfile(double moved, bool keep) {
     std::vector<double> rest(r.size());
     for (size_t i = 0; i < r.size(); ++i) rest[i] = std::norm(r[i]);
     std::nth_element(rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(rest.size() / 2), rest.end());
-    const double most = std::max(kStrayFactor * rest[rest.size() / 2] / std::log(2.0), kStrayShare * sig);
+    const double most = kStrayFactor * rest[rest.size() / 2] / std::log(2.0);
     prof_.strays.clear();
     double left = 0.0, sum = 0.0;
     size_t at_r = 0;
@@ -2361,16 +2368,19 @@ void OFDMDemodulator::applyDelayProfile() {
 }
 
 bool OFDMDemodulator::onePathAt(double delay) const {
-    const size_t np = pf_pos_.size();
-    if (np < 3) return false;
     const double w = 2.0 * M_PI / static_cast<double>(p_.fft_size) * delay;
     std::complex<double> a(0.0, 0.0);
     double e = 0.0;
-    for (size_t k = 0; k < np; ++k) {
+    size_t np = 0;
+    for (size_t k = 0; k < pf_pos_.size(); ++k) {
+        // What a tone adds to its pilot is not the channel's.
+        if (std::any_of(prof_.strays.begin(), prof_.strays.end(), [&](const StrayCarrier& c) { return c.freq == pf_freq_[k]; })) continue;
+        ++np;
         const std::complex<double> h(pilot_ls_prev_[pf_pos_[k]]);
         e += std::norm(h);
         a += h * std::polar(1.0, w * static_cast<double>(pf_freq_[k]));
     }
+    if (np < 3) return false;
     // The path's gain and its delay are fitted. The chance part of the rest is
     // 1 / sqrt(pilots) of the noise.
     const double n = static_cast<double>(np), dof = n - 2.0;
@@ -3318,7 +3328,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
 void OFDMDemodulator::reset() {
     pre_k_ = 0; pre_shift_ = 0; pre_age_ = 0; pool_on_ = false; pool_blocked_ = false; pool_drift_ = 0.0;
     sym_index_ = 0; cur_sign_.clear();
-    disc_pending_ = false; disc_restart_ = false; restart_now_ = false; disc_nv_ = 0.f;
+    disc_pending_ = false; disc_restart_ = false; restart_now_ = false; jump_seen_ = false; disc_nv_ = 0.f;
     hold_pending_ = false; held_last_ = false; sro_held_ = 0; pool_h_.clear();
     frame_pooled_ = false;
     std::fill(ch_est_.begin(), ch_est_.end(), ComplexSample(1.f, 0.f));
