@@ -1101,7 +1101,6 @@ std::string AudioEngine::txRingProblem(const CarrierLinkConfig& cfg) {
 
 double AudioEngine::wantedTxRingSeconds() const {
     double s = std::max(TX_RING_MIN_SECONDS, tx_ring_asked_s_);
-    if (std::getenv("GW_OLD_RING")) return 2.0;   // TEMPORARY
     for (const Carrier& c : carriers_) {
         if (c.index != 0 && !c.enabled) continue;
         try {
@@ -1126,6 +1125,7 @@ std::unique_ptr<SoundcardModem> AudioEngine::makeModem() const {
 
 void AudioEngine::startHardwareAudio() {
     hw_audio_.reset();
+    holes_ahead_.clear();
     last_capture_overruns_       = 0;
     last_capture_overrun_events_ = 0;
     last_playback_underruns_     = 0;
@@ -1853,7 +1853,7 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         return;
     }
     c.link_cfg = lc;
-    if (!std::getenv("GW_OLD_RING") && txRingSeconds(lc) > tx_ring_s_.load(std::memory_order_relaxed)) {
+    if (txRingSeconds(lc) > tx_ring_s_.load(std::memory_order_relaxed)) {
         // A rebuild that kept the device layer: its ring is too short for this
         // frame, which would wait for room for ever.
         tx_ring_asked_s_ = txRingSeconds(lc);
@@ -2396,27 +2396,29 @@ void AudioEngine::teardownCarriers() {
 // Configuration sync (read AppState under lock)
 // =========================================================================
 
-std::string AudioEngine::configWithoutModes() {
-    // Values the engine reads on every tick, and the rate it writes back itself,
-    // are no change either. Nobody else sees them: the lock is held.
-    const auto mod1 = state_.ofdm.modulation;
-    const auto mod2 = state_.carrier2.ofdm.modulation;
-    const auto fec1 = state_.frame.fec_rate;
-    const auto fec2 = state_.carrier2.frame.fec_rate;
-    const float gain = state_.tx_gain_db;
-    const auto  rate = state_.modem.sample_rate;
-    state_.ofdm.modulation = state_.carrier2.ofdm.modulation = Modulation::QPSK;
-    state_.frame.fec_rate  = state_.carrier2.frame.fec_rate  = FECRate::Rate_1_2;
-    state_.tx_gain_db = 0.f;
-    if (state_.device_rate_automatic) state_.modem.sample_rate = kAudioSampleRate;
-    std::string text = serializeConfig(state_);
-    state_.ofdm.modulation = mod1;
-    state_.carrier2.ofdm.modulation = mod2;
-    state_.frame.fec_rate = fec1;
-    state_.carrier2.frame.fec_rate = fec2;
-    state_.tx_gain_db = gain;
-    state_.modem.sample_rate = rate;
-    return text;
+std::string AudioEngine::configWithoutModes() const {
+    const auto copy = std::make_unique<AppState>();
+    AppState& s = *copy;
+    detail::copyConfigFields(s, state_);
+    s.ofdm.modulation = s.carrier2.ofdm.modulation = Modulation::QPSK;
+    s.frame.fec_rate  = s.carrier2.frame.fec_rate  = FECRate::Rate_1_2;
+    // What the engine takes over on every tick needs no rebuild: the gains
+    // (processTick) and the test tones (processTX, pumpAudioSources).
+    s.tx_gain_db       = 0.f;
+    s.modem.rx_gain_db = 0.f;
+    for (StreamConfig& sc : s.stream_configs) {
+        sc.tone_freq_hz   = 0.f;
+        sc.tone_amplitude = 0.f;
+        sc.name[0]        = '\0';
+    }
+    // The rate it writes back itself, and what it never reads: the streams'
+    // names, the saved presets, and the panels' own values.
+    if (s.device_rate_automatic) s.modem.sample_rate = kAudioSampleRate;
+    s.presets            = {};
+    s.active_preset_slot = -1;
+    s.link_budget        = {};
+    s.alarm_thresh       = {};
+    return serializeConfig(s);
 }
 
 bool AudioEngine::restartInNewModes() {
@@ -3321,14 +3323,10 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
             requestTxPreamble();
             tx_streaming_      = false;
             tx_seen_underruns_ = 0;
-            // Samples were lost across the outage: the frame alignment is
-            // gone, so the receiver drops its lock and searches again.
-            for (auto& c : carriers_) {
-                if (c.link && c.link->rx().state() == CarrierRxState::Locked) {
-                    c.link->rx().notifySamplesLost();
-                    syncRxState(c);
-                }
-            }
+            // Samples were lost across the outage, and the ring ran empty in
+            // it: the frame alignment is gone.
+            holes_ahead_.clear();
+            for (auto& c : carriers_) (void)samplesLost(c);
             notify("The radio audio device is back; transmission resumes and "
                    "the receiver re-acquires.");
         }
@@ -4561,25 +4559,18 @@ void AudioEngine::deviceHealth() {
         if (ov != last_capture_overruns_ || ev != last_capture_overrun_events_) {
             overrun_unreported_samples_ += ov - last_capture_overruns_;
             overrun_unreported_events_  += ev - last_capture_overrun_events_;
+            // Samples were lost from the middle of the capture: every symbol
+            // boundary after the hole is shifted by the loss. The hole's place
+            // is known once its event is, which may be a tick after its samples.
+            const bool hole = ev != last_capture_overrun_events_;
             last_capture_overrun_events_ = ev;
             last_capture_overruns_ = ov;
             status_.capture_overruns = ov;
-            // Samples were lost from the middle of the capture: every symbol
-            // boundary after the hole is shifted by the loss, so the frame
-            // alignment is gone. The receiver drops its lock and searches for
-            // the next preamble deliberately instead of decoding garbage.
-            // Without a lock there is nothing to re-acquire from.
-            for (auto& c : carriers_) {
-                if (c.link && c.link->rx().state() == CarrierRxState::Locked) {
-                    std::fprintf(stderr,
-                                 "[engine] re-acquiring: capture overrun (carrier %zu)\n",
-                                 c.index + 1);
-                    std::fflush(stderr);
-                    c.link->rx().notifySamplesLost();
-                    syncRxState(c);
-                    ++status_.resyncs_forced;
-                    ++overrun_unreported_resyncs_;
-                }
+            if (hole && modem_) {
+                const size_t held = multi_channel_ && mc_rx_ring_ ? mc_rx_ring_->available() / cap_ch_
+                                                                  : modem_->rxRing().available();
+                const uint64_t since = hw_audio_->captureFramesSinceOverrun();
+                noteCaptureHole(since < held ? held - static_cast<size_t>(since) : 0);
             }
         }
         // Tell the user at most once per OVERRUN_NOTICE_INTERVAL_S, with
@@ -4588,8 +4579,10 @@ void AudioEngine::deviceHealth() {
         // costs the GUI thread a status-bar update, a TX-panel refresh and a
         // link-budget recompute — work it can least afford then. The live
         // count is in EngineStatus::capture_overruns regardless.
+        // It waits for the holes still ahead, so that it can say what they did.
+        reportCaptureHoles();
         const auto now = std::chrono::steady_clock::now();
-        if (overrun_unreported_events_ > 0 &&
+        if (overrun_unreported_events_ > 0 && holes_ahead_.empty() &&
             (!overrun_noticed_ ||
              now - last_overrun_notice_ >=
                  std::chrono::duration<double>(OVERRUN_NOTICE_INTERVAL_S))) {
@@ -4613,6 +4606,39 @@ void AudioEngine::deviceHealth() {
         if (ur != last_playback_underruns_) {
             last_playback_underruns_ = ur;
             status_.playback_underruns = ur;
+        }
+    }
+}
+
+void AudioEngine::noteCaptureHole(size_t ahead) {
+    // The later one lies behind the earlier, or is the same one gone on.
+    if (holes_ahead_.empty() || holes_ahead_.back() < ahead) holes_ahead_.push_back(ahead);
+}
+
+void AudioEngine::captureTaken(size_t frames) {
+    for (size_t& ahead : holes_ahead_) ahead -= std::min(ahead, frames);
+}
+
+size_t AudioEngine::captureLimit(size_t want) const {
+    return holes_ahead_.empty() ? want : std::min(want, holes_ahead_.front());
+}
+
+bool AudioEngine::samplesLost(Carrier& c) {
+    if (!c.link || c.link->rx().state() == CarrierRxState::Searching) return false;
+    c.link->rx().notifySamplesLost();
+    syncRxState(c);
+    return true;
+}
+
+void AudioEngine::reportCaptureHoles() {
+    while (!holes_ahead_.empty() && holes_ahead_.front() == 0) {
+        holes_ahead_.erase(holes_ahead_.begin());
+        for (Carrier& c : carriers_) {
+            if (!samplesLost(c)) continue;
+            std::fprintf(stderr, "[engine] re-acquiring: capture overrun (carrier %zu)\n", c.index + 1);
+            std::fflush(stderr);
+            ++status_.resyncs_forced;
+            ++overrun_unreported_resyncs_;
         }
     }
 }
@@ -4650,6 +4676,7 @@ void AudioEngine::processRX() {
         return;
     }
     if (!c1().link) {
+        holes_ahead_.clear();   // nobody to tell
         if (summed) {
             if (multi_channel_) {
                 // Whatever the device or the loopback holds is dropped.
@@ -4672,7 +4699,10 @@ void AudioEngine::processRX() {
 
     // ---- Input: live capture, or a recorded file replacing it ----
     const size_t want = c1().ofdm.sample_rate / 10;
-    ComplexBuf rx_new = modem_->receive(want);
+    const size_t ask  = captureLimit(want);
+    const size_t held = hw_audio_ ? modem_->rxRing().available() : 0;
+    ComplexBuf rx_new = modem_->receive(ask);
+    captureTaken(std::min(ask, held));
     // IQ playback REPLACES the live input before anything looks at it, so
     // the level meter, the level alarms and a simultaneous IQ recording all
     // describe what the demodulator really processes.
@@ -5028,6 +5058,8 @@ void AudioEngine::closePassbandFiles() {
     rx_src_credit_  = 0.0;
     rx_src_started_ = false;
     rx_src_ended_   = false;
+    rx_src_taken_      = 0;
+    rx_src_hole_noted_ = false;
 }
 
 // ---- Routing layer ----
@@ -5533,12 +5565,13 @@ void AudioEngine::captureTick() {
         if (multi_channel_) {
             RingBuffer* ring = hw_audio_ ? mc_rx_ring_.get() : mc_loop_ring_.get();
             if (ring) {
-                frames = std::min(want, ring->available() / ch);
+                frames = std::min(captureLimit(want), ring->available() / ch);
                 if (frames > 0) ring->read(cap_frames_.data(), frames * ch);
             }
         } else {
-            frames = modem_->receiveRaw(cap_frames_.data(), want);
+            frames = modem_->receiveRaw(cap_frames_.data(), captureLimit(want));
         }
+        captureTaken(frames);
     } else {
         // The source file replaces the device and the loopback: the loopback
         // ring is drained and discarded, and the file is read at the device
@@ -5565,12 +5598,24 @@ void AudioEngine::captureTick() {
         if (dt < 0.0) dt = 0.0;
         if (dt > 0.25) dt = 0.25;   // a stall must not bank a burst
         rx_src_credit_ += dt * static_cast<double>(modem_p_.sample_rate);
-        const size_t ask = static_cast<size_t>(rx_src_credit_);
+        const AudioEngineConfig::SourceHole& hole = ecfg_.rx_source_hole;
+        const bool to_come = hole.lost > 0 && rx_src_taken_ < hole.at;
+        if (hole.lost > 0 && !rx_src_hole_noted_ && rx_src_taken_ + hole.early >= hole.at) {
+            rx_src_hole_noted_ = true;
+            noteCaptureHole(static_cast<size_t>(hole.at - rx_src_taken_));
+        }
+        reportCaptureHoles();
+        size_t ask = captureLimit(static_cast<size_t>(rx_src_credit_));
+        if (to_come) ask = std::min<size_t>(ask, static_cast<size_t>(hole.at - rx_src_taken_));
         if (ask == 0) return;
         rx_src_credit_ -= static_cast<double>(ask);
         cap_frames_.resize(ask * ch);
         const size_t got = std::fread(cap_frames_.data(), sizeof(float), ask * ch, rx_src_);
         frames = got / ch;
+        captureTaken(frames);
+        rx_src_taken_ += frames;
+        if (to_come && rx_src_taken_ == hole.at)
+            std::fseek(rx_src_, static_cast<long>(hole.lost * ch * sizeof(float)), SEEK_CUR);
         if (got < ask * ch) {
             std::fclose(rx_src_);
             rx_src_ = nullptr;

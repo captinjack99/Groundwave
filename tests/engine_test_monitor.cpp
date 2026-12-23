@@ -18,6 +18,10 @@
  *   level            the receive level is the converter's, and its overload alone is said
  *   other-station    no latency is shown for a signal that is not this end's
  *   squelch-lock     the gain stands still while locked, also after the squelch closed
+ *   live-edits       a mode change of one carrier after an edit that needs no
+ *                    rebuild leaves the other carrier alone
+ *   capture-hole     samples missing from the capture, while tuning in and while
+ *                    locked: the receiver is told at the hole, once
  *
  * The harness is engine_test_common.hpp.
  */
@@ -25,6 +29,14 @@
 #include "engine_test_common.hpp"
 
 #include <complex>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <ctime>
+#endif
 
 namespace {
 
@@ -334,73 +346,204 @@ void testLateLock(QCoreApplication& app) {
     check(a >= 0.99 && b >= 0.99 && c >= 0.99 && h.dropped.back() == 0, m);
 }
 
-// A plan of its own on carrier 1, `lo` to `hi` Hz.
-bool planCarrier(AppState& st, double lo, double hi, double spacing_hz, double cp_s) {
+// A band of a carrier; `hi` 0 = the default carrier.
+struct Band { const char* name; double lo, hi, spacing_hz, cp_s; };
+
+// `b` as a plan at 48 kHz, its numbers put into `o`; false = refused.
+bool planBand(const Band& b, OFDMParams& o, std::optional<CarrierSpec>& plan, double& center_hz) {
     CarrierSpec s;
-    s.segments.push_back({lo, hi});
-    s.subcarrier_spacing_hz = spacing_hz;
-    s.cp_duration_s = cp_s;
+    s.segments.push_back({b.lo, b.hi});
+    s.subcarrier_spacing_hz = b.spacing_hz;
+    s.cp_duration_s = b.cp_s;
     const CarrierPlan p = derivePlan(48000, s);
-    if (!p.ok) { check(false, "the plan is accepted: " + p.refusal); return false; }
-    st.modem.sample_rate = 48000;
-    detail::applyPlanNumerology(st.ofdm, p.ofdm);
-    st.modem.center_freq = static_cast<float>(p.center_hz);
-    st.ofdm.target_bw_hz = st.modem.signal_bw;
-    st.plan1 = s;
+    if (!p.ok) { check(false, std::string(b.name) + ": the plan is accepted: " + p.refusal); return false; }
+    detail::applyPlanNumerology(o, p.ofdm);
+    o.target_bw_hz = 0.f;
+    center_hz = p.center_hz;
+    plan = s;
     return true;
+}
+
+// Carrier 1 on `b` at 48 kHz, QPSK 1/2.
+bool setBand(AppState& st, const Band& b) {
+    const auto plain = std::make_unique<AppState>();
+    std::lock_guard<std::mutex> lk(st.mtx);
+    st.ofdm  = plain->ofdm;
+    st.frame = plain->frame;
+    st.modem = plain->modem;
+    st.plan1.reset();
+    st.device_rate_automatic = false;
+    st.modem.sample_rate = 48000;
+    if (b.hi > 0) {
+        double center = 0.0;
+        if (!planBand(b, st.ofdm, st.plan1, center)) return false;
+        st.modem.center_freq = static_cast<float>(center);
+        st.modem.signal_bw   = 0.f;   // the plan says what is occupied
+    }
+    st.ofdm.modulation = Modulation::QPSK;
+    st.frame.fec_rate  = FECRate::Rate_1_2;
+    return true;
+}
+
+// Processor time the calling thread has used, in seconds.
+double threadSeconds() {
+#ifdef _WIN32
+    FILETIME made, gone, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &made, &gone, &kernel, &user)) return 0.0;
+    const auto s = [](const FILETIME& f) { return 1e-7 * static_cast<double>((static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime); };
+    return s(kernel) + s(user);
+#else
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
+#endif
+}
+
+// What the engine's own thread sees between its ticks, taken on that thread.
+struct TickLook { double t, cpu, queued_s; uint64_t missing; bool sent; };
+
+// The samples missing at the device, and whose doing that is. The engine
+// queues 100 ms ahead in every tick; it has done its part when that much was
+// queued and it has needed less processor time than that until the gap. Then
+// the computer kept its thread, or the device's, from running. (A thread that
+// waits for a lock looks the same.)
+struct Gaps { uint64_t engine = 0, computer = 0; double held_off_s = 0.0, held_off_cpu_s = 0.0, most_s = 0.0, tick_cpu_s = 0.0; };
+
+Gaps judgeGaps(const std::vector<TickLook>& v) {
+    constexpr double kLead = 0.1;
+    Gaps g;
+    size_t first = 0;
+    while (first < v.size() && !v[first].sent) ++first;
+    if (first >= v.size()) return g;
+    // The device found nothing before the first frame, which is counted a tick later.
+    const double from = v[first].t + 0.1;
+    for (size_t i = first + 1; i < v.size(); ++i) {
+        if (v[i].t < from) continue;
+        g.most_s  = std::max(g.most_s, v[i].queued_s);
+        g.tick_cpu_s = std::max(g.tick_cpu_s, v[i].cpu - v[i - 1].cpu);
+        const uint64_t lost = v[i].missing - v[i - 1].missing;
+        if (lost == 0) continue;
+        // Counted in the tick after it happened at the latest: from two ticks before.
+        size_t j = i - 1;
+        while (j > first && v[i - 1].t - v[j].t < 0.02) --j;
+        if (v[j].queued_s >= 0.8 * kLead && v[i].cpu - v[j].cpu < 0.8 * kLead) {
+            g.computer += lost;
+            g.held_off_s     += v[i].t - v[j].t;
+            g.held_off_cpu_s += v[i].cpu - v[j].cpu;
+        } else {
+            g.engine += lost;
+        }
+    }
+    return g;
+}
+
+struct QueueCase {
+    const Band& on;
+    const Band* from;      // carrier 1's band until the change, made while keyed off
+    const Band* beside;    // carrier 2
+    double seconds;        // keyed
+};
+
+// Returns "" or what is wrong; `m` says what was measured.
+std::string queueRun(QCoreApplication& app, const QueueCase& k, std::string& m) {
+    AppState st;
+    st.stream_configs[0].enabled = true;
+    if (!setBand(st, k.from ? *k.from : k.on)) return "no plan";
+    if (k.beside) {
+        st.carrier2.ofdm    = st.ofdm;
+        st.carrier2.frame   = st.frame;
+        if (!planBand(*k.beside, st.carrier2.ofdm, st.carrier2.plan, st.carrier2.center_hz)) return "no plan";
+        st.carrier2.enabled = true;
+        st.stream_configs[1] = st.stream_configs[0];
+        st.carrier2.stream_mask = 1u << 1;
+    }
+    st.tx_enabled = k.from == nullptr;
+    std::vector<TickLook> looks;   // the engine's thread writes it until the watch is gone
+    const auto start = std::chrono::steady_clock::now();
+    AudioEngineConfig ec;
+    ec.stream_air = true;
+    ec.use_hw_audio = true;
+    ec.test_null_device = true;
+    DataBridge bridge(st);
+    AudioEngine eng(st, bridge);
+    std::vector<std::string> notices;
+    QObject::connect(&eng, &AudioEngine::engineError, &app, [&](const QString& n) { notices.push_back(n.toStdString()); });
+    eng.setEngineConfig(ec);
+    eng.startup();
+    auto* watch = new QTimer;
+    watch->setTimerType(Qt::PreciseTimer);
+    watch->setInterval(5);
+    watch->moveToThread(eng.thread());
+    QObject::connect(watch, &QTimer::timeout, watch, [&] {
+        const Snapshot s = snapshot(st);
+        looks.push_back({std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), threadSeconds(),
+                         0.001 * static_cast<double>(s.status.tx_queue_ms), s.status.playback_underruns,
+                         s.stats.frames_tx > 0 && s.status.tx_queue_ms > 0.f});
+    });
+    QMetaObject::invokeMethod(watch, [watch] { watch->start(); }, Qt::QueuedConnection);
+    const auto wait = [](double s) {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < s) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    if (k.from) {
+        wait(0.5);
+        if (!setBand(st, k.on)) return "no plan";
+        eng.onConfigChanged();
+        wait(0.5);
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.tx_enabled = true;
+    }
+    wait(k.seconds);
+    QMetaObject::invokeMethod(watch, [watch] { delete watch; }, Qt::BlockingQueuedConnection);
+    const Snapshot s = snapshot(st);
+    const CarrierLinkConfig cfg = eng.linkConfigSnapshot(0);
+    const double held = eng.txRingHeldSeconds();
+    eng.shutdown();
+    QCoreApplication::processEvents();
+    for (const auto& n : notices)
+        if (n.find("monitor is off") == std::string::npos && n.find("do not fit") == std::string::npos)
+            std::printf("    notice: %s\n", n.substr(0, 200).c_str());
+    if (!cfg.air.on) return "the engine built no link";
+    const double fs = cfg.ofdm.sample_rate, whole = static_cast<double>(carrierFrameSamples(cfg) + carrierPreambleSamples(cfg)) / fs;
+    const Gaps g = judgeGaps(looks);
+    const uint64_t want = static_cast<uint64_t>(std::max(0.0, k.seconds - 1.0 - g.held_off_s) / whole) + 1;
+    char b[400];
+    std::snprintf(b, sizeof(b), "a first frame of %.3f s and a queue of %.2f s: %llu frames sent in %.1f s, %llu samples missing at the device after the first, "
+                  "at most %.0f ms queued, at most %.0f ms of processor time in a tick", whole, held,
+                  static_cast<unsigned long long>(s.stats.frames_tx), k.seconds, static_cast<unsigned long long>(g.engine + g.computer),
+                  1000.0 * g.most_s, 1000.0 * g.tick_cpu_s);
+    m = b;
+    if (g.computer > 0) {
+        std::snprintf(b, sizeof(b), "; %llu of them because the computer was busy: the engine's thread had %.0f ms of processor time in %.0f ms",
+                      static_cast<unsigned long long>(g.computer), 1000.0 * g.held_off_cpu_s, 1000.0 * g.held_off_s);
+        m += b;
+    }
+    if (k.beside && held < 3.0) return "the queue is not the long one";
+    if (s.stats.frames_tx < want) return "too few frames";
+    if (g.engine != 0) return "a gap in the signal";
+    // One frame on top of the 100 ms lead, whatever the queue could hold.
+    if (g.most_s > whole + 0.15) return "too much waits";
+    return {};
 }
 
 // The device is miniaudio's null one: it takes 48,000 samples a second in real
 // time and plays nowhere, so this section runs on the wall clock.
 void testTxQueue(QCoreApplication& app) {
     std::printf("\n--- tx-queue: long frames on an audio device ---\n");
-    struct Case { const char* name; double lo, hi, spacing, cp, seconds; };
-    for (const Case& k : {Case{"the default carrier", 0, 0, 0, 0, 4.0}, Case{"1.5 kHz at 31.25 Hz", 1000, 2500, 31.25, 0.004, 9.0},
-                          Case{"1 kHz at 23.4 Hz", 1000, 2000, 23.4375, 0.004, 13.0}}) {
-        AppState st;
-        st.stream_configs[0].enabled = true;
-        st.device_rate_automatic = false;
-        st.modem.sample_rate = 48000;
-        if (k.hi > 0 && !planCarrier(st, k.lo, k.hi, k.spacing, k.cp)) continue;
-        setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
-        st.tx_enabled = true;
-        AudioEngineConfig ec;
-        ec.stream_air = true;
-        ec.use_hw_audio = true;
-        ec.test_null_device = true;
-        DataBridge bridge(st);
-        AudioEngine eng(st, bridge);
-        std::vector<std::string> notices;
-        QObject::connect(&eng, &AudioEngine::engineError, &app, [&](const QString& m) { notices.push_back(m.toStdString()); });
-        eng.setEngineConfig(ec);
-        eng.startup();
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto now = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
-        double first = -1.0, most_ms = 0.0;
-        uint64_t dry = 0;
-        while (now() < k.seconds) {
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            const Snapshot s = snapshot(st);
-            most_ms = std::max(most_ms, static_cast<double>(s.status.tx_queue_ms));
-            // The queue is empty until the first frame; a gap after that is one in the signal.
-            if (first < 0.0 && s.stats.frames_tx > 0 && s.status.tx_queue_ms > 0.f) { first = now(); dry = s.status.playback_underruns; }
-            if (first >= 0.0 && now() < first + 0.1) dry = s.status.playback_underruns;
-        }
-        const Snapshot s = snapshot(st);
-        const CarrierLinkConfig cfg = eng.linkConfigSnapshot(0);
-        eng.shutdown();
-        QCoreApplication::processEvents();
-        for (const auto& n : notices) if (n.find("monitor is off") == std::string::npos) std::printf("    notice: %s\n", n.substr(0, 200).c_str());
-        const double fs = cfg.ofdm.sample_rate, frame = static_cast<double>(carrierFrameSamples(cfg)) / fs,
-                     whole = frame + static_cast<double>(carrierPreambleSamples(cfg)) / fs;
-        char m[400];
-        std::snprintf(m, sizeof(m), "%s: the first frame lasts %.3f s; %llu frames sent in %.0f s, %llu samples missing at the device after the first, "
-                      "at most %.0f ms queued (a queue of %.2f s)", k.name, whole, static_cast<unsigned long long>(s.stats.frames_tx), k.seconds,
-                      static_cast<unsigned long long>(s.status.playback_underruns - dry), most_ms, eng.txRingHeldSeconds());
-        // One frame on top of the 100 ms lead, whatever the queue could hold.
-        check(first >= 0.0 && s.stats.frames_tx >= static_cast<uint64_t>((k.seconds - 1.0) / whole) + 1 &&
-                  s.status.playback_underruns == dry && most_ms <= 1000.0 * (whole + 0.15), m);
+    const Band standard{"the default carrier", 0, 0, 0, 0}, wide{"1.5 kHz at 31.25 Hz", 1000, 2500, 31.25, 0.004},
+               narrow{"1 kHz at 23.4 Hz", 1000, 2000, 23.4375, 0.004}, low{"5 kHz at 93.75 Hz", 3000, 8000, 93.75, 0.00133},
+               high{"1 kHz at 23.4 Hz", 18500, 19500, 23.4375, 0.004};
+    for (const QueueCase& k : {QueueCase{standard, nullptr, nullptr, 3.0}, QueueCase{wide, nullptr, nullptr, 7.0},
+                               QueueCase{narrow, &standard, nullptr, 9.5}, QueueCase{standard, &narrow, nullptr, 3.0},
+                               QueueCase{low, nullptr, &high, 5.0}}) {
+        std::string m;
+        const std::string why = queueRun(app, k, m);
+        check(why.empty(), std::string(k.on.name) + (k.from ? std::string(", changed to from ") + k.from->name : std::string()) +
+                               (k.beside ? std::string(", beside a carrier of ") + k.beside->name : std::string()) + ": " + m +
+                               (why.empty() ? "" : " (" + why + ")"));
     }
     CarrierLinkConfig cfg = makeCarrierLinkConfig(OFDMParams{}, CarrierModes{{static_cast<uint8_t>(linkModeFor(Modulation::QPSK, FECRate::Rate_1_2))}});
     const bool fine = AudioEngine::txRingProblem(cfg).empty();
@@ -726,6 +869,203 @@ void testStatusLine(QCoreApplication& app) {
     }
 }
 
+// Something is edited at 8 s without telling the engine, as the panels do for a
+// value that needs no rebuild, and carrier 1's mode changes at 12 s.
+void testLiveEdits(QCoreApplication& app) {
+    std::printf("\n--- live-edits: a mode change after an edit that needs no rebuild ---\n");
+    struct Case { const char* name; bool kept; std::function<void(AppState&)> edit; };
+    const std::vector<Case> cases = {
+        {"RX gain", true, [](AppState& st) { st.modem.rx_gain_db = 1.f; }},
+        {"tone level and pitch", true, [](AppState& st) {
+             st.stream_configs[0].tone_amplitude = 0.2f;
+             st.stream_configs[1].tone_freq_hz   = 1300.f;
+         }},
+        {"what the engine does not read (a name, alarm limits, link budget, presets)", true, [](AppState& st) {
+             std::snprintf(st.stream_configs[1].name, sizeof(st.stream_configs[1].name), "%s", "News");
+             st.alarm_thresh.snr_low_db += 1.f;
+             st.link_budget.tx_power_w  += 1.f;
+             st.presets[4] = st.presets[1];
+             st.presets[4].setName("Mine");
+             st.active_preset_slot = 4;
+         }},
+        // This one waits for a rebuild, and must get it.
+        {"a stream's bitrate", false, [](AppState& st) { st.stream_configs[1].bitrate_bps += 4000; }}};
+    for (const Case& k : cases) {
+        CarrierRxStats before, after;
+        CarrierLinkConfig cfg;
+        std::vector<Step> v;
+        v.push_back({8.0, [&](AudioEngine&, AppState& st) { std::lock_guard<std::mutex> lk(st.mtx); k.edit(st); }});
+        v.push_back({12.0, [&](AudioEngine& e, AppState& st) {
+                         before = e.carrierRxStatsSnapshot(1);
+                         {
+                             std::lock_guard<std::mutex> lk(st.mtx);
+                             st.frame.fec_rate = FECRate::Rate_2_3;
+                         }
+                         e.onConfigChanged();
+                     }});
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) { twoStreamCarriers(st, ec); }, 13.0, v,
+                                [&](AudioEngine& e) { after = e.carrierRxStatsSnapshot(1); cfg = e.linkConfigSnapshot(0); });
+        printNotices(r);
+        const bool kept = after.samples_in > before.samples_in && after.acquisitions == before.acquisitions && after.locks_lost == 0;
+        char m[320];
+        std::snprintf(m, sizeof(m), "%s: carrier 2's receiver %s (%llu samples taken before the mode change, %llu one second after it)", k.name,
+                      kept ? "goes on" : "is built again", static_cast<unsigned long long>(before.samples_in),
+                      static_cast<unsigned long long>(after.samples_in));
+        check(before.acquisitions == 1 && kept == k.kept &&
+                  cfg.tx_mode == static_cast<uint8_t>(linkModeFor(Modulation::QAM256, FECRate::Rate_2_3)), m);
+    }
+}
+
+// What carrier 1's receiver did, tick by tick.
+struct RxLook { double t; bool tuning, locked; };
+
+// The passband of carrier 1 alone, with `hole` in it.
+struct HoleRun { std::vector<RxLook> looks; CarrierRxStats rx; uint64_t told = 0; double heard = 0.0; };
+
+using Setup = std::function<void(AppState&, AudioEngineConfig&)>;
+
+HoleRun runHole(QCoreApplication& app, const Setup& plan, const std::string& in, double T, const AudioEngineConfig::SourceHole& hole) {
+    HoleRun h;
+    Heard ear;
+    std::vector<Step> v;
+    for (int i = 1; i < static_cast<int>(T * 100.0); ++i)
+        v.push_back({0.01 * i, [&h, &ear, i](AudioEngine& e, AppState&) {
+                         ear.tick(e);
+                         const CarrierRxStats s = e.carrierRxStatsSnapshot(0);
+                         uint64_t over = s.acquisitions;
+                         for (const uint64_t n : s.acq_failed) over += n;
+                         h.looks.push_back({0.01 * i, s.acq_attempts > over, s.acquisitions > s.locks_lost});
+                     }});
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                                plan(st, ec);
+                                ec.rx_passband_source_path = in;
+                                ec.rx_source_hole = hole;
+                            },
+                            T, v, [&h](AudioEngine& e) { h.rx = e.carrierRxStatsSnapshot(0); }, false);
+    printNotices(r);
+    h.told  = r.end.status.resyncs_forced;
+    h.heard = ear.share(500.0, T - 1.0, T);
+    return h;
+}
+
+// A hole in the capture shifts every symbol boundary behind it. It is noticed
+// when the engine looks, up to a full ring (2 s) before the receiver gets there.
+// A receiver that tunes in within that time and is told too early has locked again
+// when the hole comes; one that takes longer is still at it.
+void testHoleOn(QCoreApplication& app, const char* name, const Setup& plan, double T) {
+    const std::string in = outDir() + "/engine_monitor_hole.f32";
+    (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                        plan(st, ec);
+                        ec.tx_passband_tap_path = in;
+                    },
+                    T + 2.0, {});
+    const HoleRun whole = runHole(app, plan, in, T, {});
+    double tuning = -1.0, locked = -1.0;
+    for (const RxLook& l : whole.looks) {
+        if (tuning < 0.0 && l.tuning) tuning = l.t;
+        if (locked < 0.0 && l.locked) locked = l.t;
+    }
+    char m[400];
+    std::snprintf(m, sizeof(m), "%s, no hole: the receiver tunes in from %.2f s and locks at %.2f s, %llu codewords, %llu failed, told %llu times", name, tuning, locked,
+                  static_cast<unsigned long long>(whole.rx.codewords), static_cast<unsigned long long>(whole.rx.codewords - whole.rx.codewords_ok),
+                  static_cast<unsigned long long>(whole.told));
+    check(tuning > 0.0 && locked > tuning + 0.1 && whole.rx.codewords > 0 && whole.rx.codewords == whole.rx.codewords_ok && whole.told == 0, m);
+    if (tuning < 0.0 || locked < 0.0) { std::remove(in.c_str()); return; }
+
+    const auto at = [](double t) { return static_cast<uint64_t>(std::llround(t * 48000.0)); };
+    const double mid = 0.5 * (tuning + locked);
+    struct Case { const char* name; AudioEngineConfig::SourceHole hole; };
+    for (const Case& k : {Case{"100 samples while tuning in", {at(mid), 100, 0}},
+                          Case{"4,800 samples while tuning in", {at(mid), 4800, 0}},
+                          Case{"48,000 samples, noticed 2 s before them while tuning in", {at(mid + 2.0), 48000, 96000}},
+                          Case{"48,000 samples, noticed 2 s before them while locked", {at(locked + 3.0), 48000, 96000}}}) {
+        const HoleRun h = runHole(app, plan, in, T, k.hole);
+        // The state in the tick before the hole is reached, and the lock after it.
+        const double t = static_cast<double>(k.hole.at) / 48000.0;
+        bool had = false, gone = false;
+        double again = -1.0;
+        for (const RxLook& l : h.looks) {
+            if (l.t < t - 0.02) had = l.locked;
+            else if (!l.locked) gone = true;
+            else if (gone && again < 0.0) again = l.t;
+        }
+        const uint64_t failed = h.rx.codewords - h.rx.codewords_ok, lost = had ? 1 : 0;
+        std::snprintf(m, sizeof(m), "%s, %s: told %llu times, %llu of %llu codewords failed, %llu locks made and %llu lost (%s at the hole), "
+                      "locked %.2f s after it, the tone in %.0f %% of the last second", name, k.name,
+                      static_cast<unsigned long long>(h.told), static_cast<unsigned long long>(failed),
+                      static_cast<unsigned long long>(h.rx.codewords), static_cast<unsigned long long>(h.rx.acquisitions),
+                      static_cast<unsigned long long>(h.rx.locks_lost), had ? "locked" : "not locked", again < 0.0 ? -1.0 : again - t, 100.0 * h.heard);
+        check(h.told == 1 && failed == 0 && h.rx.codewords > 0 && h.rx.locks_lost == lost && h.rx.acquisitions == lost + 1 &&
+                  h.rx.acq_unconfirmed == 0 && h.looks.back().locked && h.heard >= 0.99, m);
+    }
+    std::remove(in.c_str());
+}
+
+// The engine stands still for 2.6 s on an audio device whose capture ring holds
+// 2 s: the ring is full of what came before the hole when it goes on. It takes
+// at most 100 ms of that in a tick, so the hole comes 20 ticks later at the
+// earliest, and the user is told then. The device is miniaudio's null one.
+void testHoleOnDevice(bool two) {
+    AppState st;
+    AudioEngineConfig ec;
+    if (two) twoStreamCarriers(st, ec);
+    ec.stream_air = true;
+    ec.use_hw_audio = true;
+    ec.test_null_device = true;
+    DataBridge bridge(st);
+    AudioEngine eng(st, bridge);
+    std::atomic<int64_t> went_on{0};
+    std::vector<double> told;   // seconds after the engine went on
+    std::string text;
+    const auto ns = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    // Called on the engine's thread; read after its end.
+    QObject::connect(&eng, &AudioEngine::engineError, &eng, [&](const QString& n) {
+        if (!n.startsWith("Capture overrun")) return;
+        told.push_back(went_on.load() ? 1e-9 * static_cast<double>(ns() - went_on.load()) : -1.0);
+        text = n.toStdString();
+    }, Qt::DirectConnection);
+    eng.setEngineConfig(ec);
+    eng.startup();
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    auto* stop = new QObject;
+    stop->moveToThread(eng.thread());
+    QMetaObject::invokeMethod(stop, [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2600));
+        went_on = ns();
+    }, Qt::BlockingQueuedConnection);
+    for (int i = 0; i < 150; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    stop->deleteLater();
+    eng.shutdown();
+    QCoreApplication::processEvents();
+    char m[300];
+    std::snprintf(m, sizeof(m), "%s on a device, 2.6 s without the engine: told %zu time(s), %.2f s after it went on ('%s')", two ? "two carriers" : "one carrier",
+                  told.size(), told.empty() ? -1.0 : told[0], text.substr(0, 60).c_str());
+    check(!told.empty() && told[0] >= 0.15, m);
+}
+
+void testCaptureHole(QCoreApplication& app) {
+    std::printf("\n--- capture-hole: samples missing from the capture ---\n");
+    testHoleOnDevice(false);
+    testHoleOnDevice(true);
+    testHoleOn(app, "the default carrier", [](AppState& st, AudioEngineConfig& ec) {
+                   ec.stream_air = true;
+                   (void)setBand(st, {"", 0, 0, 0, 0});
+                   st.stream_configs[0].enabled = true;
+                   st.stream_configs[0].tone_freq_hz = 500.f;
+                   st.stream_configs[0].tone_amplitude = 0.5f;
+               }, 9.0);
+    testHoleOn(app, "5 kHz at 256-QAM", [](AppState& st, AudioEngineConfig& ec) {
+                   twoStreamCarriers(st, ec);
+                   st.carrier2.enabled = false;
+                   st.stream_configs[1].enabled = false;
+               }, 18.0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -741,6 +1081,8 @@ int main(int argc, char** argv) {
             {"other-station", testOtherStation},
             {"squelch-lock", testSquelchLock},
             {"status-line", testStatusLine},
+            {"live-edits", testLiveEdits},
+            {"capture-hole", testCaptureHole},
         },
         {}};
     return runProgram(program, argc, argv);

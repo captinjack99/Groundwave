@@ -1578,6 +1578,44 @@ void test_hw_frames() {
                 CHECK(silent, "the null backend captured silence, delivered without mixing");
                 CHECK(dev.actualCaptureChannels() == 0, "stopped: no capture channels");
             }
+            // Where the hole is: the ring's level less the frames counted since
+            // the overrun is what is left in it from before the hole. One, two
+            // averaged, and three whole channels take a path each in the callback.
+            for (const uint16_t ch : {uint16_t{1}, uint16_t{2}, uint16_t{3}}) {
+                const bool whole = ch == 3;
+                const size_t width = whole ? ch : 1, size = 9600, left = 4000;
+                RingBuffer out(width * 480), in(width * size);
+                HWAudioConfig hc;
+                hc.sample_rate = 48000; hc.buffer_frames = 480;
+                hc.capture_channels = ch; hc.playback_channels = whole ? ch : uint16_t{1};
+                bool found = false;
+                size_t before = 0;
+                if (whole ? dev.startDuplexChannels(out, in, hc) : dev.start(out, in, hc)) {
+                    std::vector<float> x(width * size);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    // A round is void when the ring overflows again before it is looked at.
+                    while (!found && std::chrono::steady_clock::now() - t1 < std::chrono::seconds(10)) {
+                        const uint64_t was = dev.captureOverrunEvents();
+                        while (dev.captureOverrunEvents() == was && std::chrono::steady_clock::now() - t1 < std::chrono::seconds(10))
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                        in.read(x.data(), width * (size - left));
+                        const uint64_t ev = dev.captureOverrunEvents();
+                        for (int i = 0; i < 40 && !found && dev.captureOverrunEvents() == ev; ++i) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                            const uint64_t since = dev.captureFramesSinceOverrun();
+                            const size_t level = in.available() / width;
+                            if (since == 0 || dev.captureFramesSinceOverrun() != since || dev.captureOverrunEvents() != ev) continue;
+                            before  = level - static_cast<size_t>(since);
+                            found = true;
+                        }
+                    }
+                    dev.stop();
+                }
+                char m[160];
+                std::snprintf(m, sizeof(m), "%d capture channel(s): %zu frames are left from before the hole, %zu by the device's count",
+                              static_cast<int>(ch), left, before);
+                CHECK(found && before == left, m);
+            }
         }
     }
 #endif

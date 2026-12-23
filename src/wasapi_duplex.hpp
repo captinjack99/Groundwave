@@ -29,6 +29,10 @@ namespace wasapi {
 struct IoCounters {
     std::atomic<uint64_t> capture_overrun_frames{0};
     std::atomic<uint64_t> capture_overrun_events{0};
+    /// Frames that went into the capture ring after the last hole. Counted
+    /// before they are written, so that a reader of the ring's level never
+    /// takes them for older ones; set to 0 before the hole's event is published.
+    std::atomic<uint64_t> capture_since_hole{0};
     std::atomic<uint64_t> playback_underrun_frames{0};
     std::atomic<uint64_t> playback_frames{0};     ///< frames handed to the device
     std::atomic<uint64_t> capture_frames{0};      ///< frames taken from the device (gaps included)

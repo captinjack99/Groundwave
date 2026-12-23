@@ -180,6 +180,12 @@ struct AudioEngineConfig {
     /// set the file is interleaved, capture_channels floats per frame; with 0
     /// it is mono.
     std::string rx_passband_source_path;
+    /// TEST SEAM. With rx_passband_source_path: the capture overran. `lost`
+    /// frames of the file are missing from frame `at` on, and the engine
+    /// notices `early` frames before it gets there: a ring that was full when
+    /// the engine woke up holds up to 2 s from before the hole. 0 lost = none.
+    struct SourceHole { uint64_t at = 0, lost = 0, early = 0; };
+    SourceHole rx_source_hole;
     bool   generate_tone  = true;   ///< Generate test tone for TX (vs silence)
     float  tone_freq_hz   = 1000.f;  ///< Test tone frequency
     float  tone_amplitude = 0.5f;    ///< Test tone amplitude
@@ -869,6 +875,8 @@ private:
     double      rx_src_credit_ = 0.0;
     bool        rx_src_started_ = false;
     bool        rx_src_ended_ = false;
+    uint64_t    rx_src_taken_ = 0;                    ///< frames read from it (those of rx_source_hole not counted)
+    bool        rx_src_hole_noted_ = false;
     std::chrono::steady_clock::time_point rx_src_last_{};
     void closePassbandFiles();
     std::vector<float> mix_scratch_, raw_scratch_, chan_scratch_;
@@ -1033,6 +1041,18 @@ private:
     void teardownCarriers();            ///< soft rebuild: carriers go, the device layer and the tails stay
     void endCarrierBurst(Carrier& c);   ///< key a carrier's converter down into its pending
     void deviceHealth();                ///< the radio device's loss, overrun, and underrun reports (processRX)
+    /** A hole in the capture lies `ahead` frames on in what is still to be taken. The
+     *  receivers are told when it is reached, not when it is noticed: after a stall the ring
+     *  holds up to 2 s from before it, on which a receiver told at once would tune in again,
+     *  only to meet the hole unwarned. */
+    void   noteCaptureHole(size_t ahead);
+    void   reportCaptureHoles();        ///< tell the receivers of the holes reached
+    size_t captureLimit(size_t want) const;   ///< `want` frames, or as many as come before the next hole
+    void   captureTaken(size_t frames); ///< `frames` were taken from the capture
+    /** Samples were lost ahead of c's receiver: drop its lock or its attempt to tune in, which
+     *  would end in a lock on a broken alignment. False when it was searching. */
+    bool   samplesLost(Carrier& c);
+    std::vector<size_t> holes_ahead_;   ///< frames to take before each hole, the nearest first
     QString passNote() const {          ///< appended to a carrier refusal while the composite flows
         return (pass_active_ && passPaced()) ? QStringLiteral(" The pass-through keeps running.") : QString();
     }
@@ -1275,7 +1295,10 @@ private:
      *  changed or the new mode needs another preamble, another channel filter,
      *  or a refusal: a rebuild follows. */
     bool   restartInNewModes();
-    std::string configWithoutModes();   ///< the configuration as text without the carriers' modes; state_.mtx held
+    /** The configuration as text without what restartInNewModes() or the running
+     *  engine takes over by itself, and without what the engine never reads: two
+     *  that are equal differ in nothing a rebuild is for. state_.mtx held. */
+    std::string configWithoutModes() const;
     void   describeTxChain(const CarrierLinkConfig& lc);
     static uint64_t packetKey(uint8_t stream, const uint8_t* data, size_t n);
     struct LatencySum { double s = 0.0; uint32_t n = 0; };

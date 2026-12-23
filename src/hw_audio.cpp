@@ -149,12 +149,14 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
             }
         }
         if (impl->rx_ring && in && fcap > 0) {
+            impl->counters.capture_since_hole.fetch_add(frames, std::memory_order_relaxed);
             const size_t wrote = gw::ringWriteWholeFrames(*impl->rx_ring, in,
                                                           frames, fcap);
             if (wrote < frames) {
                 impl->counters.capture_overrun_frames.fetch_add(
                     static_cast<uint64_t>(frames - wrote),
                     std::memory_order_relaxed);
+                impl->counters.capture_since_hole.store(0, std::memory_order_relaxed);
                 impl->counters.capture_overrun_events.fetch_add(
                     1, std::memory_order_release);
             }
@@ -237,11 +239,13 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
     // Capture: collapse cap_ch channels into mono, write to RX ring.
     if (impl->rx_ring && in && cap_ch > 0) {
         if (cap_ch == 1) {
+            impl->counters.capture_since_hole.fetch_add(frames, std::memory_order_relaxed);
             size_t wrote = impl->rx_ring->write(in, frames);
             if (wrote < frames) {
                 impl->counters.capture_overrun_frames.fetch_add(
                     static_cast<uint64_t>(frames - wrote),
                     std::memory_order_relaxed);
+                impl->counters.capture_since_hole.store(0, std::memory_order_relaxed);
                 impl->counters.capture_overrun_events.fetch_add(
                     1, std::memory_order_release);
             }
@@ -263,11 +267,13 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
                     }
                     mono[f] = sum * inv_ch;
                 }
+                impl->counters.capture_since_hole.fetch_add(take, std::memory_order_relaxed);
                 size_t wrote = impl->rx_ring->write(mono, take);
                 if (wrote < take) {
                     impl->counters.capture_overrun_frames.fetch_add(
                         static_cast<uint64_t>(take - wrote),
                         std::memory_order_relaxed);
+                    impl->counters.capture_since_hole.store(0, std::memory_order_relaxed);
                     lost = true;
                 }
                 in_off  += take;
@@ -1098,6 +1104,11 @@ uint64_t HWAudioDevice::captureOverrunEvents() const {
     return impl_->counters.capture_overrun_events.load(std::memory_order_acquire);
 }
 
+uint64_t HWAudioDevice::captureFramesSinceOverrun() const {
+    if (!impl_) return 0;
+    return impl_->counters.capture_since_hole.load(std::memory_order_relaxed);
+}
+
 uint64_t HWAudioDevice::playbackUnderrunFrames() const {
     if (!impl_) return 0;
     return impl_->counters.playback_underrun_frames.load(std::memory_order_relaxed);
@@ -1129,6 +1140,7 @@ void HWAudioDevice::resetIoCounters() {
     // false by the open itself, the second is monotonic over the object.
     impl_->counters.capture_overrun_frames.store(0, std::memory_order_relaxed);
     impl_->counters.capture_overrun_events.store(0, std::memory_order_relaxed);
+    impl_->counters.capture_since_hole.store(0, std::memory_order_relaxed);
     impl_->counters.playback_underrun_frames.store(0, std::memory_order_relaxed);
     impl_->counters.playback_frames.store(0, std::memory_order_relaxed);
     impl_->counters.capture_frames.store(0, std::memory_order_relaxed);

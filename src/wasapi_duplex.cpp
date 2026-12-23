@@ -975,11 +975,14 @@ bool drainCapture(Stream& s, IoCounters& c, bool& have_expected, uint64_t& expec
             const uint64_t missing = devpos - expected;
             c.capture_overrun_frames.fetch_add(missing, std::memory_order_relaxed);
             c.capture_frames.fetch_add(missing, std::memory_order_relaxed);
+            c.capture_since_hole.store(0, std::memory_order_relaxed);
             c.capture_overrun_events.fetch_add(1, std::memory_order_release);
             counted = true;
         }
-        if (!counted && !first && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0)
+        if (!counted && !first && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0) {
+            c.capture_since_hole.store(0, std::memory_order_relaxed);
             c.capture_overrun_events.fetch_add(1, std::memory_order_release);
+        }
         first = false;
 
         const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
@@ -991,6 +994,7 @@ bool drainCapture(Stream& s, IoCounters& c, bool& have_expected, uint64_t& expec
             const size_t samples = static_cast<size_t>(take) * ch;
             if (silent) std::fill(s.fbuf.begin(), s.fbuf.begin() + static_cast<std::ptrdiff_t>(samples), 0.f);
             else deviceToFloat(p + static_cast<size_t>(done) * bpf, samples, s.fmt, s.fbuf.data());
+            c.capture_since_hole.fetch_add(take, std::memory_order_relaxed);
             size_t wrote = 0;
             if (s.req.layout == RingLayout::MonoAverage) {
                 const float inv = 1.f / static_cast<float>(ch);
@@ -1003,7 +1007,10 @@ bool drainCapture(Stream& s, IoCounters& c, bool& have_expected, uint64_t& expec
             } else {
                 wrote = ringWriteWholeFrames(*s.ring, s.fbuf.data(), take, ch);
             }
-            if (wrote < take) lost += take - wrote;
+            if (wrote < take) {
+                lost += take - wrote;
+                c.capture_since_hole.store(0, std::memory_order_relaxed);
+            }
             done += take;
         }
         if (lost > 0) {

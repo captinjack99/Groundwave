@@ -841,6 +841,12 @@ public:
      *  separate hole in the stream), since the last resetIoCounters(). */
     uint64_t captureOverrunEvents() const;
 
+    /** Frames that went into the capture ring after the last event of
+     *  captureOverrunEvents(). What the ring holds beyond that number came
+     *  before the hole. Read it after the ring's level: a callback at the same
+     *  time then puts the hole at most one callback too early, never too late. */
+    uint64_t captureFramesSinceOverrun() const;
+
     /** Playback frames the callback had to zero-fill because the TX ring
      *  was empty, since the last resetIoCounters(). */
     uint64_t playbackUnderrunFrames() const;
@@ -929,6 +935,7 @@ public:
     uint32_t rerouteCount() const { return 0; }
     uint64_t captureOverrunFrames() const { return 0; }
     uint64_t captureOverrunEvents() const { return 0; }
+    uint64_t captureFramesSinceOverrun() const { return 0; }
     uint64_t playbackUnderrunFrames() const { return 0; }
     void resetIoCounters() {}
 private:

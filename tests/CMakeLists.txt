@@ -437,8 +437,10 @@ if(TARGET gw_gui)
         latency far-end)
 
     # What a listener hears and reads on it.
-    set(GW_ENGINE_monitor_ENTRIES monitor device_queue readouts)
+    set(GW_ENGINE_monitor_ENTRIES monitor live_edits capture_hole device_queue readouts)
     set(GW_ENGINE_monitor two-carriers same-carrier rates catch-up late-lock)
+    set(GW_ENGINE_live_edits live-edits)
+    set(GW_ENGINE_capture_hole capture-hole)
     set(GW_ENGINE_device_queue tx-queue)
     set(GW_ENGINE_readouts level other-station squelch-lock status-line)
 
