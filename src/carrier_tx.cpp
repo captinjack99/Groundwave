@@ -4,6 +4,7 @@
  */
 #include "carrier_link.hpp"
 
+#include "air_control.hpp"
 #include "air_stream.hpp"
 
 #include <array>
@@ -38,7 +39,17 @@ struct StreamTx {
     uint64_t pending_Z = 0;
     int      queued    = -1;
     bool     held      = false;
-    bool     fresh     = true;   // nothing emitted since the last start
+    // True until a frame goes out after a start: a request then applies at
+    // once. A start that puts an announced change into force clears it.
+    bool     fresh     = true;
+    bool     begun     = false;  // a frame has gone out since the last start
+    // The announcement of a change. `copies` messages naming `copies_mode` have
+    // left the slot; 0 again once a change is on the air. A listener may hold
+    // any one of them and cannot be told to forget it.
+    bool      announce    = false;
+    uint32_t  copies      = 0;
+    uint8_t   copies_mode = 0;
+    int       air_mode    = -1;   // that of the last frame emitted
     ComplexBuf        cells;   // the data cells of one frame
     ComplexBuf        body;    // its symbols; modulateSymbols() replaces it
 
@@ -86,6 +97,9 @@ struct StreamTx {
         pending = queued = -1;
         held = false;
         fresh = true;
+        begun = false;
+        // What waits in the slot was written for the old schedule.
+        pk.clearService();
     }
 
     // Tell the encoder of a change. It names the superframe.
@@ -101,6 +115,20 @@ struct StreamTx {
             throw std::logic_error("CarrierTx: the stream encoder refused the mode change: " + enc.reason());
     }
 
+    // The same right after a start, before its first frame. A start inside a
+    // superframe leaves only the rest of it to announce the change in, perhaps
+    // no frame that carries a copy: the change then waits for the superframe
+    // after the next one, as after a hole.
+    void scheduleAfterStart(uint8_t mode) {
+        if (enc.nextFrame() == 0) {
+            mustSchedule(mode);
+            return;
+        }
+        pending   = mode;
+        pending_Z = enc.nextSuperframe() + 2;
+        held      = true;
+    }
+
     // `mode` can be sent (the caller has asked).
     bool setMode(uint8_t mode) {
         prepare(mode);
@@ -113,7 +141,89 @@ struct StreamTx {
             startAt({enc.nextSuperframe(), enc.nextFrame()}, mode);
             return true;
         }
-        return schedule(mode);
+        if (!begun) scheduleAfterStart(mode);
+        else if (!schedule(mode)) return false;
+        arm();
+        return true;
+    }
+
+    // Put the service slot right for the next frame. It holds a copy of the
+    // announcement before every kCarrierAnnounceEveryFrames-th frame of the
+    // superframe before the change, and nothing from the change on: a header
+    // that left in the target superframe would name the one after it. Called
+    // after whatever moves the position or the schedule, so that the message
+    // is already waiting when framePayloadBytes() is asked about that frame.
+    void arm() {
+        if (pending < 0) return;
+        const uint64_t Z = enc.nextSuperframe();
+        if (Z >= pending_Z) {
+            pk.clearService();
+            return;
+        }
+        if (!announce || Z + 1 != pending_Z || enc.nextFrame() % kCarrierAnnounceEveryFrames != 0 ||
+            pk.serviceWaiting())
+            return;
+        AirLinkControl msg;
+        msg.pending = true;
+        msg.wraps = 1;
+        msg.word = wordOf(static_cast<uint8_t>(pending));
+        uint8_t data[kAirLinkControlBytes];
+        if (!airLinkControlPack(msg, data) || !pk.pushService(data, sizeof data))
+            throw std::logic_error("CarrierTx: the link-control message was refused");
+    }
+
+    void setAnnounce(bool on) {
+        announce = on;
+        if (on) arm();
+        else pk.clearService();
+    }
+
+    // Start again at `at` when a copy of a change has gone out and the change is
+    // not on the air yet. A listener switches at the superframe the copy named.
+    // Where the start stays before it (later in the superframe before it), the
+    // change keeps that superframe; anywhere else the announced mode is in
+    // force from the start on, so that no listener switches ahead of the
+    // transmitter. `wanted`, when it is another mode, follows as a request.
+    void restartTold(AirTxPosition at, uint8_t wanted) {
+        const uint8_t told = copies_mode;
+        const uint64_t next = enc.nextSuperframe() * kAirSuperframeFrames + enc.nextFrame();
+        const bool keep = pending == told && at.superframe + 1 == pending_Z &&
+                          at.superframe * kAirSuperframeFrames + at.frame >= next;
+        startAt(at, keep ? enc.currentMode() : told);
+        prepare(wanted);   // it may be named here for the first time
+        if (keep) {
+            mustSchedule(told);
+            if (wanted != told) queued = wanted;
+        } else {
+            fresh = false;
+            if (wanted != told) scheduleAfterStart(wanted);
+        }
+    }
+
+    bool toldAhead() const { return copies > 0 && air_mode != copies_mode; }
+
+    // `mode` can be sent (the caller has asked), or is -1.
+    void restart(AirTxPosition at, int mode) {
+        const uint8_t wanted = mode == -1 ? latestMode() : static_cast<uint8_t>(mode);
+        if (toldAhead()) restartTold(at, wanted);
+        else startAt(at, wanted);
+        arm();
+    }
+
+    size_t framesUntilChange() const {
+        if (pending < 0) return 0;
+        const uint64_t next = enc.nextSuperframe() * kAirSuperframeFrames + enc.nextFrame();
+        const uint64_t target = pending_Z * kAirSuperframeFrames;
+        return target > next ? static_cast<size_t>(target - next) : 0;
+    }
+
+    double secondsUntilChange() const {
+        const size_t frames = framesUntilChange();
+        size_t preambles = 0;
+        for (size_t i = 0; i < frames; ++i)
+            if ((enc.nextFrame() + i) % kAirSuperframeFrames % cfg.air.preamble_every_frames == 0) ++preambles;
+        return static_cast<double>(frames * carrierFrameSamples(cfg) + preambles * carrierPreambleSamples(cfg)) /
+               static_cast<double>(cfg.ofdm.sample_rate);
     }
 
     // The mode asked for last.
@@ -138,7 +248,9 @@ struct StreamTx {
         const int was_pending = pending, was_queued = queued;
         const uint64_t was_Z = pending_Z;
         const bool due = was_pending >= 0 && was_Z <= at.superframe;   // the jump reaches it
+        const bool told = toldAhead();
         startAt(at, due ? static_cast<uint8_t>(was_pending) : enc.currentMode());
+        if (due && told) fresh = false;   // listeners expect this mode
         const int next = due ? was_queued : was_pending;
         if (next < 0) return;
         queued = due ? -1 : was_queued;
@@ -151,6 +263,7 @@ struct StreamTx {
             pending_Z = at.superframe + 2;
             held      = true;
         }
+        arm();
     }
 
     bool preambleDue() const { return enc.nextFrame() % cfg.air.preamble_every_frames == 0; }
@@ -164,10 +277,19 @@ struct StreamTx {
         const uint32_t f = enc.nextFrame();
         // Read before the encoder moves on: the mode of this frame, not of the
         // one after it.
-        const uint8_t word = wordOf(enc.currentMode());
+        const uint8_t mode = enc.currentMode();
+        const uint8_t word = wordOf(mode);
         const bool pre = preambleDue();
         const size_t expected = nextFrameSamples();
 
+        if (air_mode >= 0 && mode != air_mode) {   // a change goes on the air
+            stats.change_copies = copies_mode == mode ? copies : 0;
+            if (announce && stats.change_copies == 0) ++stats.changes_unannounced;
+            copies = 0;
+        }
+        air_mode = mode;
+
+        const bool waiting = pk.serviceWaiting();
         const AirStreamEncoderStats was = enc.stats();
         const size_t before = pk.queuedBytes();
         if (!enc.emitFrame(Z, f, pk, cells.data()))
@@ -175,6 +297,11 @@ struct StreamTx {
         const AirStreamEncoderStats& now = enc.stats();
 
         fresh = false;
+        begun = true;
+        if (waiting && !pk.serviceWaiting() && pending >= 0) {   // a copy's header left
+            ++copies;
+            copies_mode = static_cast<uint8_t>(pending);
+        }
         signs = words[word].get();
         if (!signs) throw std::logic_error("CarrierTx::emitFrame: no pilot signs for the frame's word");
         signs->setFrame(f);
@@ -210,6 +337,7 @@ struct StreamTx {
             if (queued >= 0) mustSchedule(static_cast<uint8_t>(queued));
             queued = -1;
         }
+        arm();
         return added;
     }
 };
@@ -247,9 +375,9 @@ bool CarrierTx::push(uint8_t stream, const uint8_t* data, size_t len) {
     return impl_->pk.push(stream, data, len);
 }
 
-size_t CarrierTx::queuedBytes() const { return impl_->pk.queuedBytes(); }
+size_t CarrierTx::queuedBytes() const { return impl_->pk.queuedBytes() - impl_->pk.serviceBytes(); }
 
-size_t CarrierTx::framePayloadBytes() const { return impl_->air.enc.nextFramePayloadBytes(); }
+size_t CarrierTx::framePayloadBytes() const { return impl_->air.enc.nextFramePayloadBytes(impl_->pk); }
 
 size_t CarrierTx::framesUntilSent() const { return impl_->air.enc.framesUntilSent(); }
 
@@ -265,7 +393,7 @@ bool CarrierTx::restart(AirTxPosition at, int mode) {
     if (mode != -1 &&
         (mode < 0 || mode > 255 || !carrierModeProblem(impl_->cfg, static_cast<uint8_t>(mode)).empty()))
         return false;
-    t.startAt(at, mode == -1 ? t.latestMode() : static_cast<uint8_t>(mode));
+    t.restart(at, mode);
     ++impl_->stats.restarts;
     return true;
 }
@@ -277,6 +405,14 @@ bool CarrierTx::setMode(uint8_t mode) {
 }
 
 uint8_t CarrierTx::mode() const { return impl_->air.enc.currentMode(); }
+
+void CarrierTx::setAnnounce(bool on) { impl_->air.setAnnounce(on); }
+
+bool CarrierTx::announce() const { return impl_->air.announce; }
+
+size_t CarrierTx::framesUntilModeChange() const { return impl_->air.framesUntilChange(); }
+
+double CarrierTx::secondsUntilModeChange() const { return impl_->air.secondsUntilChange(); }
 
 void CarrierTx::markDiscontinuity() { impl_->air.markDiscontinuity(); }
 
@@ -291,6 +427,8 @@ void CarrierTx::reset() {
     s.mod.reset();
     s.pk.clear();
     s.stats = CarrierTxStats{};
+    s.air.copies = 0;
+    s.air.air_mode = -1;
     s.air.startAt(AirTxPosition{}, s.cfg.tx_mode);
 }
 

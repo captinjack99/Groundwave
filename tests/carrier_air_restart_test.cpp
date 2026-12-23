@@ -1,23 +1,29 @@
 /**
  * @file carrier_air_restart_test.cpp
  * @brief CarrierTx on the stream air interface where the stream does not simply
- *        run on: restart(), a hole in the sample stream, mode changes, and the
- *        peak reducer on the frames.
+ *        run on: restart(), a hole in the sample stream, mode changes, their
+ *        announcement, and the peak reducer on the frames.
  *
  * A model transmitter is made of the same public parts (stream encoder,
  * modulator, pilot signs) and is driven by the test, which says where it starts
  * and when a change is asked of its encoder. CarrierTx must give the same
  * samples, so every word, counter, cell, and preamble is compared at once.
  *
- * Usage: carrier_air_restart_test <restart | hole | mode | papr>
+ * For the announcement a listener demodulates what CarrierTx sends, with known
+ * timing, and hears of a change from the link-control message alone.
+ *
+ * Usage: carrier_air_restart_test <restart | hole | mode | announce | papr>
  */
+#include "air_control.hpp"
 #include "air_test_signal.hpp"
 #include "carrier_link.hpp"
 #include "papr_reducer.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -449,6 +455,412 @@ void testModes() {
 }
 
 // ---------------------------------------------------------------------------
+// The announcement of a mode change
+// ---------------------------------------------------------------------------
+
+const std::vector<uint8_t> kModes = {48, 12, 32};
+
+// A transmitter that announces, and a listener on its samples. The listener
+// demodulates with the pilot signs of the mode on the air; its decoder changes
+// mode only when a link-control message says so. A change it has not heard of
+// (`untold`) is given to it at the change, so that it goes on decoding.
+struct Air {
+    struct Frame { uint64_t Z; uint8_t mode; };
+    struct Copy { uint64_t Z; uint8_t mode; };   // header superframe, announced mode
+
+    CarrierLinkConfig cfg;
+    CarrierTx tx;
+    OFDMDemodulator demod;
+    AirStreamDecoder dec;
+    LinkDepacketizer sink;
+    std::vector<std::unique_ptr<AirPilotSigns>> signs;
+    std::vector<std::pair<uint64_t, uint8_t>> told;   // the listener's schedule
+    std::vector<Frame> log;
+    std::vector<Copy> copies;
+    std::vector<uint32_t> got;
+    size_t long_bytes = 0;   // nonzero: every packet of this length
+    uint32_t next_id = 0;
+    bool tuned = false;
+    size_t untold = 0, payload_bad = 0, time_bad = 0, count_bad = 0, message_bad = 0, damaged = 0;
+    size_t changes = 0, copies_at_change = 0, message_frames = 0;
+
+    static AirStreamConfig streamConfig(const CarrierLinkConfig& c) {
+        AirStreamConfig sc;
+        sc.plan = c.air.plan;
+        sc.mode = c.tx_mode;
+        sc.interleaver_seed = c.air.interleaver_seed;
+        sc.P_pre = c.air.preamble_every_frames;
+        return sc;
+    }
+
+    explicit Air(const CarrierLinkConfig& c) : cfg(c), tx(c), demod(c.ofdm), dec(streamConfig(c)) {
+        sink.keepServiceApart(true);
+        for (uint8_t m : kModes)
+            signs.push_back(std::make_unique<AirPilotSigns>(cfg.air.pilots, airWordEncode(m, 0), 0));
+        told.emplace_back(0, c.tx_mode);
+        tx.setAnnounce(true);
+    }
+
+    static size_t indexOf(uint8_t mode) {
+        for (size_t i = 0; i < kModes.size(); ++i)
+            if (kModes[i] == mode) return i;
+        return 0;
+    }
+
+    void push() {
+        LinkPacket p = airtest::testPacket(next_id);
+        if (long_bytes) p.data.resize(long_bytes, static_cast<uint8_t>(next_id));
+        ++next_id;
+        tx.push(static_cast<uint8_t>(next_id % 7), p.data.data(), p.data.size());
+    }
+
+    void emit(bool fill = true) {
+        if (fill)
+            while (tx.queuedBytes() < tx.framePayloadBytes() + 400) push();
+        const uint64_t Z = tx.superframe();
+        const uint32_t f = tx.frameCounter();
+        const uint8_t mode = tx.mode();
+        const bool pre = tx.nextFrameHasPreamble();
+        const size_t room = tx.framePayloadBytes(), queued = tx.queuedBytes();
+        const size_t until = tx.framesUntilModeChange();
+        const double seconds = tx.secondsUntilModeChange();
+        const CarrierTxStats was = tx.stats();
+        ComplexBuf out;
+        tx.emitFrame(out);
+        const CarrierTxStats& now = tx.stats();
+
+        // The room a frame offers is what it takes of a queue that does not
+        // run dry, but for a length field split at a container's end.
+        const size_t taken = queued - tx.queuedBytes();
+        const size_t containers = static_cast<size_t>(now.codewords - was.codewords);
+        if (taken > room || (queued >= room + containers && taken + containers < room)) ++payload_bad;
+        if (now.payload_bytes - was.payload_bytes > taken) ++message_frames;
+
+        // The time to the change falls by what was sent.
+        if (until > 1) {
+            const double left = seconds - static_cast<double>(out.size()) / cfg.ofdm.sample_rate;
+            if (tx.framesUntilModeChange() != until - 1 || std::fabs(tx.secondsUntilModeChange() - left) > 1e-9)
+                ++time_bad;
+        }
+
+        if (!log.empty() && mode != log.back().mode) {
+            ++changes;
+            copies_at_change += static_cast<size_t>(now.change_copies);
+            if (now.changes_unannounced - was.changes_unannounced != (now.change_copies == 0 ? 1u : 0u))
+                ++count_bad;
+        } else if (now.changes_unannounced != was.changes_unannounced) {
+            ++count_bad;
+        }
+        log.push_back({Z, mode});
+
+        size_t i = told.size();
+        while (i > 1 && told[i - 1].first > Z) --i;
+        if (told[i - 1].second != mode) {
+            ++untold;
+            listenerSet(Z, mode);
+        }
+        listen(out, Z, f, mode, pre);
+    }
+
+    void listenerSet(uint64_t Z, uint8_t mode) {
+        while (told.size() > 1 && told.back().first >= Z) told.pop_back();
+        told.emplace_back(Z, mode);
+        if (!dec.setMode(Z, mode)) ++message_bad;
+    }
+
+    void listen(const ComplexBuf& out, uint64_t Z, uint32_t f, uint8_t mode, bool pre) {
+        const AirPilotPlan& plan = *cfg.air.pilots;
+        const size_t Ls = cfg.ofdm.symbolLength(), S = plan.symbols;
+        const size_t K = cfg.air.preamble_long_syms;
+        AirPilotSigns& s = *signs[indexOf(mode)];
+        s.setFrame(f);
+        demod.setPilotSignSource(s.source());
+        if (pre) {
+            const ComplexBuf longs(out.begin() + static_cast<std::ptrdiff_t>(3 * Ls),
+                                   out.begin() + static_cast<std::ptrdiff_t>((3 + K) * Ls));
+            if (!demod.processPreamble(longs, tuned ? PreambleUse::Refresh : PreambleUse::Acquire, K)) ++message_bad;
+            tuned = true;
+        }
+        demod.beginFrame();
+        ComplexBuf one(Ls), eq, cells;
+        for (size_t sym = 0; sym < S; ++sym) {
+            const size_t off = (pre ? (3 + K) * Ls : 0) + sym * Ls;
+            one.assign(out.begin() + static_cast<std::ptrdiff_t>(off), out.begin() + static_cast<std::ptrdiff_t>(off + Ls));
+            demod.demodulate(one, eq);
+            cells.insert(cells.end(), eq.begin(), eq.end());
+        }
+        const std::vector<float> var(cells.size(), 1e-3f);
+        dec.feedFrame(Z, f, cells.data(), var.data(), sink);
+
+        LinkPacket p;
+        while (sink.popService(p)) {
+            AirLinkControl msg;
+            if (airLinkControlParse(p.data.data(), p.data.size(), msg) != AirControlStatus::Ok || !msg.pending ||
+                msg.wraps != 1 || msg.counter != 0) { ++message_bad; continue; }
+            int m = -1;
+            for (uint8_t c : kModes)
+                if (airWordEncode(c, 0) == msg.word) m = c;
+            if (m < 0) { ++message_bad; continue; }
+            copies.push_back({p.superframe, static_cast<uint8_t>(m)});
+            const uint64_t target = airLinkControlTarget(p.superframe, msg);
+            if (target < told.back().first) ++message_bad;
+            else listenerSet(target, static_cast<uint8_t>(m));
+        }
+        while (sink.pop(p)) {
+            const uint32_t id = airtest::testPacketId(p);
+            if (!long_bytes && p.data != airtest::testPacket(id).data) ++damaged;
+            got.push_back(id);
+        }
+    }
+
+    // Copies that do not name the superframe the transmitter changes in: every
+    // frame from the copy's superframe up to the target is in another mode than
+    // the announced one, and the first frame at or after the target is in it.
+    size_t wrongCopies() const {
+        size_t bad = 0;
+        for (const Copy& c : copies) {
+            size_t i = 0;
+            while (i < log.size() && log[i].Z < c.Z) ++i;
+            bool ok = true;
+            for (; i < log.size() && log[i].Z < c.Z + 1; ++i) ok = ok && log[i].mode != c.mode;
+            if (i < log.size()) ok = ok && log[i].mode == c.mode;
+            if (!ok) ++bad;
+        }
+        return bad;
+    }
+
+    void settle() {
+        while (tx.pendingMode() >= 0) emit();
+        while (tx.queuedBytes() > 0 || tx.framesUntilSent() > 0) emit(false);
+    }
+
+    void checkCommon(const std::string& tag) {
+        check(wrongCopies() == 0, tag + ": every copy names the superframe of the change");
+        check(message_bad == 0, tag + ": every message reads, and the decoder takes it");
+        check(payload_bad == 0, tag + ": framePayloadBytes is what the frame takes");
+        check(time_bad == 0, tag + ": the time to the change");
+        check(count_bad == 0, tag + ": changes with no copy are counted");
+        check(damaged == 0, tag + ": no packet damaged");
+    }
+
+    void checkNothingLost(const std::string& tag) {
+        bool all = got.size() == next_id;
+        for (size_t i = 0; all && i < got.size(); ++i) all = got[i] == i;
+        check(untold == 0, tag + ": the listener heard of every change in time");
+        check(all && dec.stats().failed == 0 && dec.stats().lost == 0, tag + ": no packet lost");
+        check(copies.size() == copies_at_change, tag + ": the copies counted are the copies received");
+        check(tx.stats().changes_unannounced == 0, tag + ": no change went out without a copy");
+    }
+};
+
+// Changes without holes: asked in mid-superframe, at its first frame, at its
+// last, and with requests waiting. 48 to 32, 32 to 48, and 48 to 12 are among
+// them.
+void announceClean(const airtest::Plan& pl) {
+    const std::string tag = std::string(pl.name) + " announced";
+    Air a(configFor(pl.p, kModes, 48));
+    auto to = [&](uint64_t Z, uint32_t f) {
+        while (a.tx.superframe() * 64 + a.tx.frameCounter() < Z * 64 + f) a.emit();
+    };
+    to(0, 5);
+    check(a.tx.framesUntilModeChange() == 0 && a.tx.secondsUntilModeChange() == 0.0, tag + ": nothing pending");
+    check(a.tx.setMode(32) && a.tx.framesUntilModeChange() == 2 * 64 - 5, tag + ": frames to the change");
+    to(3, 0);
+    check(a.tx.setMode(48) && a.tx.pendingSuperframe() == 4, tag + ": one superframe ahead");
+    check(a.tx.framePayloadBytes() > 0, tag + ": room beside the message");
+    to(4, 63);
+    check(a.tx.setMode(12), tag + ": asked at the last frame");
+    to(6, 9);
+    check(a.tx.setMode(48) && a.tx.setMode(32) && a.tx.setMode(48), tag + ": three requests");
+    to(8, 3);
+    check(a.tx.setMode(32) && a.tx.setMode(12), tag + ": requests waiting");
+    a.settle();
+    a.checkCommon(tag);
+    a.checkNothingLost(tag);
+    check(a.changes >= 5 && a.copies.size() >= 7 * a.changes, tag + ": copies every eighth frame");
+    std::printf("  announce %s: %zu changes, %zu copies, %zu packets of %u\n", pl.name, a.changes,
+                a.copies.size(), a.got.size(), a.next_id);
+}
+
+// Long packets hold a copy up; one that is still waiting at the change must not
+// leave after it.
+void announceHeldUp(const airtest::Plan& pl) {
+    const std::string tag = std::string(pl.name) + " long packets";
+    Air a(configFor(pl.p, kModes, 48));
+    a.long_bytes = kLinkMaxPacketBytes;
+    const uint8_t next[3] = {12, 32, 48};
+    for (int i = 0; i < 12; ++i) {
+        for (int n = 0; n < 7; ++n) a.emit();
+        check(a.tx.setMode(next[i % 3]), tag + ": request");
+        while (a.tx.pendingMode() >= 0) a.emit();
+    }
+    a.settle();
+    a.checkCommon(tag);
+    check(a.changes == 12, tag + ": every change happened");
+    check(a.copies.size() == a.copies_at_change, tag + ": the copies counted are the copies received");
+    std::printf("  announce %s long packets: %zu changes, %zu copies, %zu untold\n", pl.name, a.changes,
+                a.copies.size(), a.untold);
+}
+
+// Random requests, holes, and restarts ahead.
+void announceRandom(const airtest::Plan& pl, uint32_t seed) {
+    const std::string tag = std::string(pl.name) + " random, seed " + std::to_string(seed);
+    Air a(configFor(pl.p, kModes, 48));
+    const uint32_t P = a.cfg.air.preamble_every_frames;
+    std::mt19937 rng(seed);
+    size_t holes = 0, restarts = 0;
+    for (int i = 0; i < 1500; ++i) {
+        const uint32_t r = rng() % 200;
+        if (r < 6) {
+            check(a.tx.setMode(kModes[rng() % 3]), tag + ": request");
+        } else if (r < 9) {
+            a.tx.markDiscontinuity();
+            ++holes;
+        } else if (r < 11) {
+            // A preamble slot ahead: near, or up to two superframes on.
+            uint64_t A = a.tx.superframe() * 64 + a.tx.frameCounter();
+            A = (A + P - 1) / P * P + P * (rng() % 3 == 0 ? rng() % (128 / P) : rng() % 2);
+            const int mode = rng() % 2 ? -1 : kModes[rng() % 3];
+            check(a.tx.restart({A / 64, static_cast<uint32_t>(A % 64)}, mode), tag + ": restart");
+            ++restarts;
+        }
+        a.emit();
+    }
+    a.settle();
+    a.checkCommon(tag);
+    std::printf("  announce %s: %zu changes, %zu copies, %zu holes, %zu restarts, %zu untold\n", tag.c_str(),
+                a.changes, a.copies.size(), holes, restarts, a.untold);
+}
+
+// restart() and a hole around an announcement.
+void announceRestart(const airtest::Plan& pl) {
+    const std::string tag = std::string(pl.name) + " restart while announced";
+    const CarrierLinkConfig cfg = configFor(pl.p, kModes, 48);
+    const uint32_t P = cfg.air.preamble_every_frames;
+    const uint32_t slot = (16 + P - 1) / P * P;
+    // Superframe 1 announces 12; `copied` frames of it have gone out.
+    auto make = [&](uint32_t copied) {
+        auto a = std::make_unique<Air>(cfg);
+        while (a->tx.frameCounter() != 5) a->emit();
+        check(a->tx.setMode(12) && a->tx.pendingSuperframe() == 2, tag + ": scheduled");
+        while (a->tx.superframe() * 64 + a->tx.frameCounter() < 64 + copied) a->emit();
+        return a;
+    };
+    auto done = [&](Air& a, const std::string& what) {
+        a.settle();
+        a.checkCommon(tag + ", " + what);
+    };
+    {   // No copy yet: as without announcing.
+        auto a = make(0);
+        check(a->tx.restart({1, slot}, 32) && a->tx.mode() == 32 && a->tx.pendingMode() == -1,
+              tag + ": before the first copy the request applies at once");
+        done(*a, "no copy");
+        check(a->copies.empty() && a->tx.stats().changes_unannounced == 1, tag + ": counted as unannounced");
+    }
+    {   // Later in the announcing superframe: the superframe is kept.
+        auto a = make(9);
+        check(a->tx.restart({1, slot}) && a->tx.mode() == 48 && a->tx.pendingMode() == 12 &&
+                  a->tx.pendingSuperframe() == 2,
+              tag + ": kept");
+        done(*a, "kept");
+        check(a->untold == 0 && a->tx.stats().changes_unannounced == 0, tag + ": kept, and heard");
+    }
+    {   // Kept, and another mode asked for follows.
+        auto a = make(9);
+        check(a->tx.restart({1, slot}, 32) && a->tx.mode() == 48 && a->tx.pendingMode() == 12, tag + ": not overruled");
+        while (a->tx.pendingMode() == 12) a->emit();
+        check(a->tx.mode() == 12 && a->tx.pendingMode() == 32 && a->tx.pendingSuperframe() == 4,
+              tag + ": the named mode follows");
+        done(*a, "kept, another mode");
+        check(a->untold == 0 && a->changes == 2, tag + ": both changes heard");
+    }
+    // Anywhere else: in force from the start on. The target, past it, far
+    // ahead, back to the start, and back within the announcing superframe.
+    for (AirTxPosition at : {AirTxPosition{2, 0}, AirTxPosition{2, slot}, AirTxPosition{9, 0}, AirTxPosition{0, 0},
+                             AirTxPosition{1, 0}}) {
+        auto a = make(17);
+        check(a->tx.restart(at) && a->tx.mode() == 12 && a->tx.pendingMode() == -1,
+              tag + ": in force at once, superframe " + std::to_string(at.superframe));
+        check(a->tx.restart(at) && a->tx.mode() == 12, tag + ": also after a second restart");
+        if (at.superframe >= 2) done(*a, "at once");
+    }
+    {   // In force at once, and the mode asked for is announced after it.
+        auto a = make(17);
+        check(a->tx.restart({3, 0}, 48) && a->tx.mode() == 12 && a->tx.pendingMode() == 48 &&
+                  a->tx.pendingSuperframe() == 4,
+              tag + ": the old mode, asked again, is announced");
+        done(*a, "at once, then back");
+        check(a->tx.mode() == 48 && a->tx.stats().changes_unannounced == 0, tag + ": announced");
+    }
+    // The same from the last preamble slot of a superframe, where no frame is
+    // left that carries a copy: the change waits for a superframe of its own.
+    for (const bool later : {false, true}) {
+        auto a = make(17);
+        const uint32_t last = 64 - P;
+        check(a->tx.restart({3, last}, later ? -1 : 48) && (!later || a->tx.setMode(48)) && a->tx.mode() == 12 &&
+                  a->tx.pendingMode() == 48 && a->tx.pendingSuperframe() == 5,
+              tag + ": from frame " + std::to_string(last) + ", the change waits");
+        done(*a, "at once near the end, then back");
+        check(a->tx.mode() == 48 && a->tx.stats().changes_unannounced == 0 && a->tx.stats().change_copies == 8,
+              tag + ": announced in the whole superframe before it");
+    }
+    {   // A hole inside the announcing superframe.
+        auto a = make(9);
+        a->tx.markDiscontinuity();
+        check(a->tx.pendingMode() == 12 && a->tx.pendingSuperframe() == 2, tag + ": a hole keeps it");
+        done(*a, "hole");
+        check(a->untold == 0, tag + ": hole, heard");
+    }
+    if (P > 1) {   // A hole that reaches the change: a request after it waits.
+        auto a = make(64 - P + 1);
+        a->tx.markDiscontinuity();
+        check(a->tx.superframe() == 2 && a->tx.mode() == 12, tag + ": the hole reaches the change");
+        check(a->tx.setMode(32) && a->tx.mode() == 12 && a->tx.pendingMode() == 32,
+              tag + ": a request right after it is scheduled");
+        done(*a, "hole to the change");
+    }
+    {   // reset() keeps the setting; announcing turned off sends no copy.
+        auto a = make(9);
+        a->tx.reset();
+        check(a->tx.announce() && a->tx.stats().change_copies == 0, tag + ": the setting survives reset");
+        CarrierTx off(cfg);
+        check(!off.announce(), tag + ": off after construction");
+    }
+    std::printf("  announce %s done\n", tag.c_str());
+}
+
+// Without a change, announcing adds nothing to the air.
+void announceIdle(const airtest::Plan& pl) {
+    const CarrierLinkConfig cfg = configFor(pl.p, kModes, 48);
+    CarrierTx on(cfg), off(cfg);
+    on.setAnnounce(true);
+    ComplexBuf a, b;
+    size_t bad = 0;
+    for (uint32_t i = 0; i < 70; ++i) {
+        const LinkPacket p = airtest::testPacket(i);
+        on.push(0, p.data.data(), p.data.size());
+        off.push(0, p.data.data(), p.data.size());
+        a.clear();
+        b.clear();
+        on.emitFrame(a);
+        off.emitFrame(b);
+        if (!same(a, b)) ++bad;
+    }
+    check(bad == 0, std::string(pl.name) + ": no change, no message");
+}
+
+void testAnnounce() {
+    for (const airtest::Plan& pl : airtest::measuredPlans()) {
+        announceIdle(pl);
+        announceClean(pl);
+        announceHeldUp(pl);
+        for (uint32_t seed : {1u, 2u, 3u}) announceRandom(pl, seed);
+    }
+    announceRestart(airtest::measuredPlans()[0]);
+    announceRestart({"default", OFDMParams{}});
+}
+
+// ---------------------------------------------------------------------------
 // The peak reducer
 // ---------------------------------------------------------------------------
 
@@ -519,8 +931,9 @@ int main(int argc, char** argv) {
         if (part == "restart") testRestart();
         else if (part == "hole") testHole();
         else if (part == "mode") testModes();
+        else if (part == "announce") testAnnounce();
         else if (part == "papr") testReducer();
-        else { std::printf("usage: carrier_air_restart_test <restart | hole | mode | papr>\n"); return 2; }
+        else { std::printf("usage: carrier_air_restart_test <restart | hole | mode | announce | papr>\n"); return 2; }
     } catch (const std::exception& e) {
         check(false, std::string("unexpected exception: ") + e.what());
     }

@@ -239,6 +239,11 @@ double carrierNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode);
 // Transmit
 // =========================================================================
 
+/** While CarrierTx announces a mode change, a copy of the link-control message
+ *  (air_control.hpp) goes into the service slot before every frame of the
+ *  superframe before the change whose counter is a multiple of this. */
+inline constexpr uint32_t kCarrierAnnounceEveryFrames = 8;
+
 struct CarrierTxStats {
     uint64_t frames         = 0;
     uint64_t preambles      = 0;
@@ -248,6 +253,12 @@ struct CarrierTxStats {
     uint64_t filler_cells   = 0;  ///< cells on the air that carry filler
     uint64_t flush_cells    = 0;  ///< input cells given up to interleaver flushes
     uint64_t restarts       = 0;  ///< times the stream was started again at another position
+    /** Copies of the announcement sent for the mode change that went on the
+     *  air last (0: none has, or it had none). */
+    uint64_t change_copies  = 0;
+    /** Mode changes that went on the air with no copy sent, counted while
+     *  announcing is on. */
+    uint64_t changes_unannounced = 0;
 };
 
 /** `codewords` in the statistics counts containers pulled. */
@@ -267,13 +278,15 @@ public:
      *  CRC) would take it past kLinkMaxQueuedBytes (1 MiB). */
     bool push(uint8_t stream, const uint8_t* data, size_t len);
 
-    /** Bytes (with packet headers) waiting to be sent. */
+    /** Bytes (with packet headers) of the queued packets still to be sent. The
+     *  link-control message is not counted. */
     size_t queuedBytes() const;
 
     /** Payload bytes the next frame can carry in the current mode: exactly the
-     *  room for packets in the containers the next emitFrame fills, which may
-     *  be 0. The queue can shrink by one byte less for each
-     *  container, where a packet's length field would be split. */
+     *  room for queued packets in the containers the next emitFrame fills,
+     *  less what a waiting link-control message takes, which may be 0. The queue
+     *  can shrink by one byte less for each container, where a packet's length
+     *  field would be split. */
     size_t framePayloadBytes() const;
 
     /** Frames still to be emitted until every packet byte already pulled from
@@ -285,13 +298,13 @@ public:
      *
      *  Before the first frame after a start (construction, reset(), restart(),
      *  or a jump of markDiscontinuity()) the change applies at once, unless a
-     *  scheduled change outlived the jump and is still pending; after that it
-     *  is scheduled for a superframe start 1 to 2 superframes later. A
-     *  scheduled change is not cancelled or replaced: the last request made
-     *  while one is pending (which may be for the mode still in force) is
+     *  scheduled change outlived the jump and is still pending, or the start put
+     *  an announced mode in force; after that it is scheduled for a superframe
+     *  start 1 to 2 superframes later. A scheduled change is not cancelled or
+     *  replaced: the last request made while one is pending (which may be for the mode still in force) is
      *  scheduled when the pending one has taken effect, and one for the pending
      *  mode itself drops what waited behind it. mode() is the mode of the next
-     *  frame. No receiver is told. */
+     *  frame. Receivers are told only with setAnnounce(true). */
     bool    setMode(uint8_t mode);
     uint8_t mode() const;
     /** The mode scheduled for pendingSuperframe(), or -1 when none is, until
@@ -299,6 +312,23 @@ public:
      *  behind it is not reported. */
     int      pendingMode() const;
     uint64_t pendingSuperframe() const;   ///< meaningful while pendingMode() >= 0
+    /** Frames to be emitted before the first frame in pendingMode(), and the
+     *  time they and their preambles take on the air. 0 when no change is
+     *  pending. A request waiting behind the pending one is not included. */
+    size_t framesUntilModeChange() const;
+    double secondsUntilModeChange() const;
+
+    /** Announce mode changes ahead, so that listeners follow without losing a
+     *  packet. Off after construction; reset() keeps the setting. A copy of the
+     *  link-control message, naming the new mode and the superframe it starts
+     *  in, is put in the service slot every kCarrierAnnounceEveryFrames frames
+     *  of the superframe before a scheduled change. A packet in progress can
+     *  hold a copy up; one still waiting when the target superframe begins is
+     *  dropped. A change that applies at once is not announced.
+     *
+     *  Once a copy has gone out, the change is not withdrawn: see restart(). */
+    void setAnnounce(bool on);
+    bool announce() const;
 
     /** Start the stream again at `at`, with `mode` (-1: the one asked for
      *  last, whether in force, scheduled, or waiting). No change stays pending.
@@ -306,7 +336,14 @@ public:
      *  not yet on the air is lost: see framesUntilSent(). A packet only partly
      *  pulled is lost as well, although its remaining bytes are still sent.
      *  False, with nothing changed, unless `at.frame` is below 64 with
-     *  at.frame % P_pre == 0, and for a mode carrierModeProblem refuses. */
+     *  at.frame % P_pre == 0, and for a mode carrierModeProblem refuses.
+     *
+     *  With a change announced (a copy sent) and not yet on the air, the
+     *  announced mode cannot be overruled. When `at` is in the superframe
+     *  before the target and not behind the stream's position, the stream
+     *  starts in the mode still in force and the change keeps its superframe.
+     *  Anywhere else the announced mode applies from `at` on. In both cases
+     *  the mode asked for, when it is another one, is scheduled after it. */
     bool restart(AirTxPosition at, int mode = -1);
 
     /** The sample stream was interrupted (key-on, playback underrun, device
@@ -321,7 +358,8 @@ public:
      *  the stream starts again there, as restart() does it (the container
      *  sequence starts at 0, and what was pulled and not yet sent is lost). A
      *  scheduled change keeps its superframe, or applies at once when the skip
-     *  reaches it. */
+     *  reaches it. A copy of its announcement still waiting is dropped, and
+     *  later copies follow the new start. */
     void markDiscontinuity();
 
     /** Whether the next emitFrame() will carry a preamble, and how many
