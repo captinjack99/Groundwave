@@ -177,6 +177,7 @@ add_library(gw_core STATIC
     src/air_detector.cpp
     src/air_frame.cpp
     src/air_pilots.cpp
+    src/air_acquire.cpp
     src/air_interleave.cpp
     src/air_codeword.cpp
     src/air_stream.cpp

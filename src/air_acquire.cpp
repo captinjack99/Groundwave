@@ -1,0 +1,247 @@
+#include "air_acquire.hpp"
+
+#include "link_frame.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <vector>
+
+namespace gw {
+
+double airCounterThreshold(size_t pilots, size_t terms, size_t slip_points) {
+    if (pilots < 2 || terms == 0 || slip_points == 0)
+        throw std::invalid_argument("airCounterThreshold: needs 2 pilots, 1 term, and 1 slip point");
+    // P(x > t) = sum over j < a of C(n, j) t^j (1 - t)^(n - j), n = a P - 1.
+    const size_t a = terms;
+    const size_t n = a * pilots - 1;
+    std::vector<double> log_binomial(a);
+    double c = 0.0;
+    for (size_t j = 0; j < a; ++j) {
+        log_binomial[j] = c;
+        c += std::log(static_cast<double>(n - j)) - std::log(static_cast<double>(j + 1));
+    }
+    const double target = std::log(kAirCounterFalsePass /
+                                   (static_cast<double>(kPilotSuperframeFrames) * static_cast<double>(slip_points)));
+    std::vector<double> term(a);
+    const auto logTail = [&](double t) {
+        const double lt = std::log(t), lu = std::log1p(-t);
+        for (size_t j = 0; j < a; ++j)
+            term[j] = log_binomial[j] + static_cast<double>(j) * lt + static_cast<double>(n - j) * lu;
+        const double top = *std::max_element(term.begin(), term.end());
+        double sum = 0.0;
+        for (double v : term) sum += std::exp(v - top);
+        return top + std::log(sum);
+    };
+    double lo = 0.0, hi = 1.0;   // the tail falls from 1 at t = 0 to 0 at t = 1
+    for (int i = 0; i < 60; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        if (logTail(mid) > target) lo = mid;
+        else hi = mid;
+    }
+    return hi;
+}
+
+void AirAcquire::WordAccumulator::clear(size_t symbols, size_t groups) {
+    x.assign((symbols - 1) * groups, std::complex<double>(0.0, 0.0));
+    seen.assign(symbols, 0);
+    missing = symbols - 1;
+}
+
+void AirAcquire::WordAccumulator::add(const AirPilotPlan& plan, uint32_t s, const PilotValues& now,
+                                      const PilotValues& prev) {
+    airWordAccumulate(plan, s, now, prev, x);
+    if (seen[s]++ == 0) --missing;
+}
+
+AirAcquire::AirAcquire(std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre)
+    : plan_(std::move(plan)), p_pre_(P_pre) {
+    if (!plan_ || plan_->symbols < 2) throw std::invalid_argument("AirAcquire: no pilot plan");
+    if (P_pre == 0 || (P_pre & (P_pre - 1)) != 0 || kPilotSuperframeFrames % P_pre != 0)
+        throw std::invalid_argument("AirAcquire: the preamble interval must be a power of two up to 64");
+    grid_ = airSlipGrid(*plan_);
+    const size_t points = static_cast<size_t>(grid_.points);
+    const size_t blocks = plan_->symbols / kSubBlockSymbols;
+    for (size_t K = kAirCounterMinBoundaries; K <= kAirCounterMaxBoundaries; ++K) {
+        tau_coherent_[K] = airCounterThreshold(plan_->pilots, K, points);
+        if (blocks > 0) tau_sub_block_[K] = airCounterThreshold(plan_->pilots, K * blocks, points);
+    }
+    reset();
+}
+
+void AirAcquire::reset() {
+    status_ = Status::Running;
+    info_ = CarrierAcquireInfo{};
+    frames_.clear();
+    symbols_ = 0;
+    first_word_.clear(plan_->symbols, plan_->groups);
+    fresh_word_.clear(plan_->symbols, plan_->groups);
+    message_ = 0;
+    word_symbol_ = counter_symbol_ = 0;
+    word_again_ = counter_again_ = false;
+    c0_ = b0_ = used_ = 0;
+}
+
+const PilotValues& AirAcquire::stored(size_t m) const {
+    return frames_[m / plan_->symbols][m % plan_->symbols];
+}
+
+void AirAcquire::fail(CarrierAcquireFail why) {
+    status_ = Status::Failed;
+    info_.last_fail = why;
+}
+
+// The latest min(available, 4) complete boundaries from first_allowed on,
+// coherent first, then in sub-blocks.
+AirAcquire::Read AirAcquire::readCounter(size_t first_allowed) const {
+    Read r;
+    const size_t complete = symbols_ / plan_->symbols - 1;   // boundary b joins frames b and b + 1
+    if (complete < first_allowed + kAirCounterMinBoundaries) return r;
+    r.count = std::min(complete - first_allowed, kAirCounterMaxBoundaries);
+    r.first = complete - r.count;
+
+    std::vector<PilotValues> e;
+    for (size_t b = 0; b < r.count; ++b)
+        e.push_back(airBoundaryProduct(frames_[r.first + b], frames_[r.first + b + 1], 0, plan_->symbols));
+    r.decision = decideCounter(*plan_, e, grid_.dmax, grid_.step);
+    r.passes = r.decision.x >= tau_coherent_[r.count];
+    if (r.passes || plan_->symbols < kSubBlockSymbols) return r;
+
+    std::vector<PilotValues> sub;
+    std::vector<int> boundary_of;
+    for (size_t b = 0; b < r.count; ++b)
+        for (PilotValues& v : airSubBlockBoundaryProducts(frames_[r.first + b], frames_[r.first + b + 1])) {
+            sub.push_back(std::move(v));
+            boundary_of.push_back(static_cast<int>(b));
+        }
+    const AirCounterDecision d = decideCounter(*plan_, sub, grid_.dmax, grid_.step, -1, &boundary_of);
+    if (d.x >= tau_sub_block_[r.count]) {
+        r.decision = d;
+        r.passes = true;
+    }
+    return r;
+}
+
+AirAcquire::Status AirAcquire::push(const PilotValues& q) {
+    if (status_ != Status::Running) return status_;
+    if (q.size() != plan_->pilots) throw std::invalid_argument("AirAcquire: wrong number of pilots");
+
+    const size_t S = plan_->symbols;
+    const size_t m = symbols_++;
+    const uint32_t s = static_cast<uint32_t>(m % S);
+    if (s == 0) {
+        frames_.emplace_back();
+        frames_.back().reserve(S);
+    }
+    frames_.back().push_back(q);
+    info_.frames_read = static_cast<uint32_t>(symbols_ / S);
+
+    // The word. The pair that starts a frame is not used.
+    if (s != 0) {
+        const PilotValues& prev = stored(m - 1);
+        first_word_.add(*plan_, s, q, prev);
+        // Fresh symbols: both symbols of the pair come after the declaration.
+        if (info_.word_known && m >= word_symbol_ + 2) fresh_word_.add(*plan_, s, q, prev);
+    }
+    if (!info_.word_known) {
+        if (first_word_.missing == 0) {
+            const AirWordDecision d = decodeWord(first_word_.x);
+            unsigned mode = 0, version = 0;
+            airWordDecode(d.message, mode, version);
+            if (d.passes && airWordIsVersion0(d.message) && linkMode(static_cast<uint8_t>(mode))) {
+                info_.word_known = true;
+                info_.mode = static_cast<uint8_t>(mode);
+                info_.version = static_cast<uint8_t>(version);
+                message_ = d.message;
+                word_symbol_ = m;
+            }
+        }
+    } else if (!word_again_) {
+        const WordAccumulator& again = reuse_first_word_ ? first_word_ : fresh_word_;
+        if (again.missing == 0) {
+            const AirWordDecision d = decodeWord(again.x);
+            unsigned mode = 0, version = 0;
+            airWordDecode(d.message, mode, version);
+            if (d.passes && airWordIsVersion0(d.message) && linkMode(static_cast<uint8_t>(mode))) {
+                if (d.message != message_) {
+                    fail(CarrierAcquireFail::WordDisagrees);
+                    return status_;
+                }
+                word_again_ = true;
+            }
+        }
+    }
+
+    // The counter, once per completed boundary.
+    if (s + 1 == S) {
+        if (!info_.counter_known) {
+            const Read r = readCounter(0);
+            if (r.passes) {
+                info_.counter_known = true;
+                info_.slip_samples = r.decision.slip;
+                c0_ = static_cast<size_t>(r.decision.best);
+                b0_ = r.first;
+                used_ = r.count;
+                counter_symbol_ = m;
+                info_.counter = static_cast<uint8_t>(
+                    (c0_ + kPilotSuperframeFrames - b0_ % kPilotSuperframeFrames) % kPilotSuperframeFrames);
+                // Frame 0 follows a preamble, and preambles sit where f mod P_pre = 0.
+                if (info_.counter % p_pre_ != 0) {
+                    fail(CarrierAcquireFail::CounterOffPreamble);
+                    return status_;
+                }
+            }
+        } else if (!counter_again_) {
+            const Read r = readCounter(b0_ + used_);
+            if (r.passes) {
+                const size_t expected = (c0_ + r.first - b0_) % kPilotSuperframeFrames;
+                if (static_cast<size_t>(r.decision.best) != expected) {
+                    fail(CarrierAcquireFail::CounterDisagrees);
+                    return status_;
+                }
+                counter_again_ = true;
+            }
+        }
+    }
+
+    if (info_.word_known && info_.counter_known && word_again_ && counter_again_) {
+        status_ = Status::Confirmed;
+        return status_;
+    }
+
+    // Deadlines. The second read of the word is timed only once there is a word:
+    // one never declared ends at the word deadline and is reported as such.
+    if (!info_.word_known && m >= kAirWordDeadlineFrames * S)
+        fail(CarrierAcquireFail::WordDeadline);
+    else if (!info_.counter_known && m >= kAirCounterDeadlineFrames * S)
+        fail(CarrierAcquireFail::CounterDeadline);
+    else if ((!counter_again_ && m >= kAirRepeatDeadlineFrames * S) ||
+             (info_.word_known && info_.counter_known && !word_again_ && m >= counter_symbol_ + kAirWordAgainDeadlineFrames * S) ||
+             m >= kAirAcquireEndFrames * S)
+        fail(CarrierAcquireFail::RepeatDeadline);
+    return status_;
+}
+
+void AirAcquire::replaceStored(const std::vector<std::vector<PilotValues>>& frames) {
+    if (status_ != Status::Running) return;
+    bool same = frames.size() == frames_.size();
+    for (size_t i = 0; same && i < frames.size(); ++i) {
+        same = frames[i].size() == frames_[i].size();
+        for (size_t s = 0; same && s < frames[i].size(); ++s) same = frames[i][s].size() == plan_->pilots;
+    }
+    if (!same) throw std::invalid_argument("AirAcquire: replaceStored needs the symbols pushed so far");
+    frames_ = frames;
+    if (!frames_.empty()) frames_.back().reserve(plan_->symbols);
+}
+
+AirAcquire::Status AirAcquire::confirmByPayload() {
+    if (status_ == Status::Running && info_.word_known && info_.counter_known) status_ = Status::Confirmed;
+    return status_;
+}
+
+AirAcquire::Status AirAcquire::failTiming() {
+    if (status_ != Status::Failed) fail(CarrierAcquireFail::Timing);
+    return status_;
+}
+
+} // namespace gw
