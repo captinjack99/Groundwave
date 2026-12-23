@@ -595,10 +595,11 @@ void testModeChange(QCoreApplication& app) {
                       comeBackSeconds(cfg, plan), frameSeconds(cfg));
         check(comeBackSeconds(cfg, plan) < 36.0 && a.codewords_ok > before.codewords_ok + 10 &&
                   cfg.tx_mode == modeOf(Modulation::QAM16, FECRate::Rate_1_2), m);
-        std::snprintf(m, sizeof(m), "two carriers: carrier 1 locked %llu times, carrier 2 %llu time(s), %llu of its %llu codewords decoded",
-                      static_cast<unsigned long long>(a.acquisitions), static_cast<unsigned long long>(b.acquisitions),
+        std::snprintf(m, sizeof(m), "two carriers: carrier 1 locked %llu time(s) and moved its lock %llu time(s), carrier 2 locked %llu time(s), %llu of its %llu codewords decoded",
+                      static_cast<unsigned long long>(a.acquisitions), static_cast<unsigned long long>(a.lock_moves),
+                      static_cast<unsigned long long>(b.acquisitions),
                       static_cast<unsigned long long>(b.codewords_ok), static_cast<unsigned long long>(b.codewords));
-        check(a.acquisitions == 2 && b.acquisitions == 1 && b.locks_lost == 0 && b.codewords > 0 &&
+        check(a.acquisitions + a.lock_moves == 2 && b.acquisitions == 1 && b.locks_lost == 0 && b.codewords > 0 &&
                   b.codewords_ok == b.codewords, m);
     }
 

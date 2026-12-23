@@ -66,7 +66,7 @@ inline std::vector<Plan> measuredPlans() {
 inline gw::LinkPacket testPacket(uint32_t id) {
     auto h = [](uint32_t x) { x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; return x ^ (x >> 16); };
     gw::LinkPacket p;
-    p.stream = static_cast<uint8_t>(id & 7);
+    p.stream = static_cast<uint8_t>(id % gw::kLinkServiceStream);   // the receiver keeps that one to itself
     p.data.resize(8 + h(id) % 150);
     for (size_t j = 0; j < p.data.size(); ++j)
         p.data[j] = j < 4 ? static_cast<uint8_t>(id >> (8 * j))

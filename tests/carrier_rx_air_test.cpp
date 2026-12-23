@@ -253,9 +253,11 @@ void controls(const std::vector<airtest::Plan>& plans) {
                             decoded, static_cast<unsigned long long>(r.stats.acquisitions - 1), r.got.size(),
                             static_cast<int>(r.loss));
                 check(n > 0 && decoded == 0, tag + ": the lock decodes nothing");
-                check(r.stats.locks_lost > 0 && (r.stats.acquisitions > 1 || r.loss == CarrierLockLoss::NoFrames ||
-                                                 r.loss == CarrierLockLoss::SamplesLost),
-                      tag + ": the lock ends");
+                // A wrong word shows in the pilots of every frame, and the lock
+                // moves. A wrong counter shows only after ten seconds without a
+                // codeword, more than this run holds (carrier_rx_loss_test, wrong).
+                if (c.word_step != 0)
+                    check(r.stats.lock_moves + r.stats.locks_lost > 0, tag + ": the lock ends");
             }
         }
     }

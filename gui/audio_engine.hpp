@@ -443,8 +443,8 @@ public:
     uint64_t signalLostCount() const {
         return signal_lost_.load(std::memory_order_relaxed);
     }
-    /// Codewords the receiver has decoded and accepted of those it has cut
-    /// since the last rebuild (the link layer's own counts).
+    /// Codewords the receiver has cut and those it has decoded since the last
+    /// rebuild. Those it cut a second time after its lock moved count once.
     uint64_t codewordCount() const {
         return codewords_total_.load(std::memory_order_relaxed);
     }

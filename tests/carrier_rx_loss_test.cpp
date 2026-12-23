@@ -665,7 +665,9 @@ void wrongCounter() {
         for (const uint32_t wrong : {1u, 13u}) {
             Run r(s.cfg);
             r.rx.setAcquisitionForTest(airWordEncode(s.mode, 0), wrong * static_cast<uint32_t>(s.every()) % kAirSuperframeFrames);
-            const size_t ended = r.feed(y, 0, y.size(), [&] { return r.rx.stats().locks_lost > 0; });
+            // It ends by a look, which moves the lock, or by a preamble that is not
+            // where the wrong count puts it.
+            const size_t ended = r.feed(y, 0, y.size(), [&] { return r.rx.stats().locks_lost + r.rx.stats().lock_moves > 0; });
             const std::string tag = std::string(plans()[pi].name) + ", counter off by " + std::to_string(wrong * s.every());
             const double sec = s.seconds(ended - s.preLen());
             // The frames of the wrong lock: where the count breaks off, the receiver
@@ -678,18 +680,15 @@ void wrongCounter() {
             }
             std::printf("  %s: held %.2f s (%zu frames, %zu codewords failed, word read in %zu), ended by %d, packets %zu, %s\n", tag.c_str(), sec,
                         r.frames.size(), failed, word, static_cast<int>(r.rx.lastLockLoss()), r.ids.size(), r.figures().c_str());
-            // Twice eight frames or 4.32 s, for the lock looks alive, and the
-            // preambles among them.
-            const double limit = 2.0 * std::max(4.32, 8.0 * s.seconds(s.frameLen())) + s.seconds(s.frameLen() + 17 * s.preLen());
-            check(decoded == 0 && r.rx.stats().locks_lost == 1 && (r.ids.empty() || r.rx.stats().lookback_relocks == 1),
-                  tag + ": decodes nothing and ends");
-            // As NoFrames, or a little before that by a preamble that is not where
-            // the wrong count puts it (14 of 80 noise draws): both are right.
-            check(pi == 3 || r.rx.lastLockLoss() == CarrierLockLoss::NoFrames ||
-                  (r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost && r.rx.stats().lookback_relocks == 1), tag + ": as NoFrames, or by a preamble");
+            // Ten seconds without a codeword, then a look of at most 20 frames.
+            const double limit = 10.0 + 20.0 * s.seconds(s.frameLen());
+            check(decoded == 0 && r.rx.stats().locks_lost + r.rx.stats().lock_moves == 1, tag + ": decodes nothing and ends");
+            check(r.rx.stats().lock_moves == 1 || r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost,
+                  tag + ": by a look, or by a preamble");
             check(sec < limit, tag + ": within the limit of " + std::to_string(limit) + " s");
             r.feed(y, ended, y.size());
-            check(r.locked() && r.rx.stats().acquisitions == 2 && !r.ids.empty(), tag + ": the next lock is right");
+            check(r.locked() && r.rx.stats().acquisitions + r.rx.stats().lock_moves == 2 && !r.ids.empty(),
+                  tag + ": the next lock is right");
         }
     }
 }

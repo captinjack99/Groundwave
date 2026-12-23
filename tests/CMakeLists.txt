@@ -820,6 +820,15 @@ foreach(section noise otherplan timing clockloop missed slip holes notnumber low
     add_test(NAME carrier_rx_loss_test_${section} COMMAND carrier_rx_loss_test ${section})
 endforeach()
 
+# The word and the counter read a second time beside the stream receiver's lock.
+add_executable(carrier_rx_look_test carrier_rx_look_test.cpp)
+target_link_libraries(carrier_rx_look_test gw_core)
+foreach(section change counter jump clock quiet unread noise follow forced)
+    foreach(plan RANGE 3)
+        add_test(NAME carrier_rx_look_test_${section}${plan} COMMAND carrier_rx_look_test ${section} ${plan})
+    endforeach()
+endforeach()
+
 # The stream receiver tuning in by itself, without being told word or counter.
 add_executable(carrier_rx_acquire_test carrier_rx_acquire_test.cpp)
 target_link_libraries(carrier_rx_acquire_test gw_core)

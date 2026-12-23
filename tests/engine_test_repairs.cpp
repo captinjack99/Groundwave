@@ -1550,7 +1550,7 @@ struct Rb3Sample {
     uint64_t bursts = 0;
     uint64_t ok = 0, bad = 0;
     SyncState sync = SyncState::Searching;
-    uint64_t acq = 0;
+    uint64_t acq = 0, moves = 0;
 };
 
 // The sentence for adaptive modulation on the stream format.
@@ -1590,6 +1590,7 @@ void testFixB2Amc(QCoreApplication& app) {
                                  s.sync = sn.stats.sync_state;
                                  s.bursts = e.txBurstStarts(0);
                                  s.acq = e.acquisitionCount();
+                                 s.moves = e.carrierRxStatsSnapshot(0).lock_moves;
                                  smp.push_back(s);
                                  if (t == 15.0) userMode(e, st, Modulation::QPSK, FECRate::Rate_1_2);
                              }});
@@ -1614,12 +1615,12 @@ void testFixB2Amc(QCoreApplication& app) {
                         static_cast<unsigned long long>(smp[i].bad), syncStateName(smp[i].sync));
         if (smp.size() != 179) { check(false, "15g: the steps ran"); return; }
         const Rb3Sample& at = smp[59];   // 15 s, before the change is applied
-        // The first sample after the change at which the receiver has tuned in
-        // again and counted a good frame.
+        // The first sample after the change at which the receiver has moved its
+        // lock, or tuned in again, and counted a good frame.
         double back = -1.0;
         uint64_t bad_back = 0;
         for (size_t i = 60; i < smp.size() && back < 0.0; ++i)
-            if (smp[i].acq > at.acq && smp[i].ok > smp[i - 1].ok) { back = smp[i].t - 15.0; bad_back = smp[i].bad; }
+            if (smp[i].acq + smp[i].moves > at.acq + at.moves && smp[i].ok > smp[i - 1].ok) { back = smp[i].t - 15.0; bad_back = smp[i].bad; }
         std::printf("  shift %+.0f Hz: %s, acquisitions %llu, back %.2f s after the change, DSP builds %llu, burst starts %llu\n",
                     shift, counts(r.end.stats).c_str(), static_cast<unsigned long long>(acq), back,
                     static_cast<unsigned long long>(builds), static_cast<unsigned long long>(bursts_end));
@@ -1631,11 +1632,10 @@ void testFixB2Amc(QCoreApplication& app) {
         check(r.end.modulation == Modulation::QPSK, "the user's change stands");
         check(builds == 1 && bursts_end == 1, "no rebuild, and the converter was keyed once (builds " +
                                                   std::to_string(builds) + ", keyed " + std::to_string(bursts_end) + ")");
-        // Frames of 1.512 s: 8 that fail until the lock is dropped (12 s), the
-        // tune-in over 5 or 6 (9 s), and the key-on wait (1.5 s). Measured 22.75
-        // and 24.0 s.
+        // Frames of 1.512 s: the word is read at a preamble over 5 or 6 (9 s),
+        // and the key-on wait is 1.5 s.
         check(back > 0.0 && back <= 27.0 && r.end.stats.sync_state >= SyncState::Locked,
-              "the receiver tunes in again and decodes within 27 s of the change (" + std::to_string(back) + " s)");
+              "the receiver decodes the new mode within 27 s of the change (" + std::to_string(back) + " s)");
         check(countNotices(r, "cannot be named") == 0, "no notice says a retune sample cannot be named");
         check(back > 0.0 && smp.back().bad == bad_back, "no bad frame once it is back (" +
                                                             std::to_string(smp.back().bad - bad_back) + ")");

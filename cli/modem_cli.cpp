@@ -654,7 +654,7 @@ static int run(int argc, char** argv) {
                 "\r[%3llds] TX=%llu RX=%llu OK=%llu  SNR=%.1f dB  AGC=%.1f dB  %-12s",
                 static_cast<long long>(elapsed_s),
                 static_cast<unsigned long long>(frames_tx),
-                static_cast<unsigned long long>(crx.stats().frames),
+                static_cast<unsigned long long>(crx.stats().frames - crx.stats().frames_again),
                 static_cast<unsigned long long>(crx.stats().codewords_ok),
                 static_cast<double>(crx.snrDb()),
                 static_cast<double>(modem.agcGainDB()),
@@ -684,7 +684,10 @@ static int run(int argc, char** argv) {
     // "RX OK" is the codeword CRC inside the frame decoder, the same test
     // every conformant receiver applies. The payload check confirms the
     // recovered Opus packets are byte-identical to the ones transmitted.
-    const CarrierRxStats& st = crx.stats();
+    // Frames that were cut again after the receiver found a mode change count once.
+    CarrierRxStats st = crx.stats();
+    st.frames    -= st.frames_again;
+    st.codewords -= st.codewords_again;
     auto pct = [](uint64_t n, uint64_t of) {
         return of > 0 ? 100.0 * static_cast<double>(n) / static_cast<double>(of)
                       : 0.0;

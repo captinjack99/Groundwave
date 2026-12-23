@@ -398,10 +398,10 @@ void testBigConfigs() {
 // 9. Mode changes
 // ---------------------------------------------------------------------------
 
-// Frames after a change of mode by which the receiver delivers again. It goes on
-// cutting frames on the old mode until it gives the lock up, and then tunes in
-// at the next preamble. Measured: 46 and 43.
-constexpr long kModeChangeFrames = 56;
+// Frames after a change of mode by which the receiver delivers again. It reads
+// the new word at the preamble the change starts with while it goes on cutting
+// frames on the old mode, moves its lock, and cuts those frames again.
+constexpr long kModeChangeFrames = 8;
 
 void testModeChange() {
     std::printf("=== 9: setMode mid-stream ===\n");
@@ -412,8 +412,8 @@ void testModeChange() {
     CarrierTx tx(cfg);
     Packets pk(0x30DE0000u);
     Timed t;
-    // The receiver is not told of a change: it loses the lock and tunes in
-    // again. `change` holds the first frame of each new mode.
+    // The receiver is not told of a change: it finds it in the pilots and moves
+    // its lock. `change` holds the first frame of each new mode.
     std::vector<size_t> change;
     t.emit(tx, pk, 20);
     for (uint8_t m : {m_q64, m_low}) {
@@ -453,15 +453,15 @@ void testModeChange() {
     char msg[320];
     std::snprintf(msg, sizeof msg,
         "%zu frames, changes at %zu and %zu, %zu of %zu packets missing, pushed %ld to %ld frames from a change, "
-        "acquisitions %llu, locks lost %llu, %zu corrupt, lastMode %u",
+        "acquisitions %llu, locks lost %llu, moved %llu, %zu corrupt, lastMode %u",
         t.s.frames, change[0], change[1], m.n, pk.sent.size(), before, after, (unsigned long long)o.st.acquisitions,
-        (unsigned long long)o.st.locks_lost, o.d.corrupt, (unsigned)rx.lastMode().mode);
+        (unsigned long long)o.st.locks_lost, (unsigned long long)o.st.lock_moves, o.d.corrupt, (unsigned)rx.lastMode().mode);
     std::printf("  %s\n", msg);
     check(o.d.corrupt == 0 && o.d.in_order, "no wrong data across two mode changes");
     check(outside == 0 && !o.d.ids.empty() && o.d.ids.back() + 1 == pk.sent.size(),
           "packets are lost only around a change, and the receiver is back within kModeChangeFrames of it");
-    check(o.st.locks_lost == 2 && o.st.acquisitions == 3 && o.state == CarrierRxState::Locked,
-          "the lock is lost and made again once for each change");
+    check(o.st.locks_lost == 0 && o.st.acquisitions == 1 && o.st.lock_moves == 2 && o.state == CarrierRxState::Locked,
+          "one lock, moved once for each change");
     check(rx.lastMode().valid && rx.lastMode().mode == m_low, "lastMode() is the last decoded mode");
 }
 

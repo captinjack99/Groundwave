@@ -288,7 +288,10 @@ static int run(int argc, char** argv) {
     }
     drain();
 
-    const CarrierRxStats& st = rx.stats();
+    // Frames that were cut again after the receiver found a mode change count once.
+    CarrierRxStats st = rx.stats();
+    st.frames    -= st.frames_again;
+    st.codewords -= st.codewords_again;
     std::fprintf(stderr, "Frames: %llu, codewords accepted %llu of %llu, "
                  "packets %llu, lock losses %llu\n",
                  static_cast<unsigned long long>(st.frames),

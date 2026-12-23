@@ -137,7 +137,7 @@ void link(const airtest::Plan& plan, uint8_t mode) {
         ++wrong_frames;
         wrong_ok += f.stream.decoded;
     }
-    check(g.total == 0 && wrong_frames > 0 && wrong_ok == 0, tag + ": control: a wrong word delivers nothing");
+    check(g.damaged == 0 && wrong_frames > 0 && wrong_ok == 0, tag + ": control: a wrong word delivers nothing");
 }
 
 }  // namespace

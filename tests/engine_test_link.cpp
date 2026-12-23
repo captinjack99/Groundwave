@@ -98,15 +98,14 @@ void testVcmRefused(QCoreApplication& app) {
 }
 
 // A change of mode by the user or by the transmitter's override restarts the
-// stream. The receiver is not told: it keeps its old lock until the preamble is
-// not where the count says, or for at most 4.32 s without a codeword (kNoFrameSeconds),
-// then tunes in again (a preamble interval of 0.9 s and about 1.2 s). Measured
-// here: 1.1 to 5.6 s.
+// stream. The receiver is not told: it reads the new word at a preamble and moves
+// its lock, or, where the preamble is not at the place the count says, tunes in
+// again (a preamble interval of 0.9 s and about 1.2 s).
 constexpr double kComeBackSeconds = 7.5;
 
 struct Return {
     double             back  = -1.0;   // seconds from the change to the new lock
-    uint64_t           acq0  = 0, acq = 0;
+    uint64_t           acq0  = 0, acq = 0;   // locks made, and moves of a lock
     unsigned long long ok_back = 0, bad_back = 0;
     ModemStats         last;           // at the end of the window
     // Input samples the receiver has taken, at the change and at the end of the
@@ -117,11 +116,13 @@ struct Return {
     FECRate            fec = FECRate::Rate_1_2;
 };
 
+uint64_t locksOf(AudioEngine& e) { return e.acquisitionCount() + e.carrierRxStatsSnapshot(0).lock_moves; }
+
 // `act` at `at`, then a reading every 0.1 s until just before `until`.
 void addChange(std::vector<Step>& steps, double at, double until,
                std::function<void(AudioEngine&, AppState&)> act, Return& out) {
     steps.push_back({at, [act, &out](AudioEngine& e, AppState& st) {
-                         out.acq0 = e.acquisitionCount();
+                         out.acq0 = locksOf(e);
                          out.samples0 = e.carrierRxStatsSnapshot(0).samples_in;
                          out.fs = e.linkConfigSnapshot(0).ofdm.sample_rate;
                          act(e, st);
@@ -131,7 +132,7 @@ void addChange(std::vector<Step>& steps, double at, double until,
                              out.samples = e.carrierRxStatsSnapshot(0).samples_in;
                              out.window  = 0.1 * i;
                              out.last = snapshot(st).stats;
-                             out.acq  = e.acquisitionCount();
+                             out.acq  = locksOf(e);
                              const auto log = e.txFrameLog();
                              if (!log.empty()) { out.mod = log.back().modulation; out.fec = log.back().fec; }
                              if (out.back < 0.0 && out.acq > out.acq0 && out.last.sync_state >= SyncState::Locked) {
@@ -142,7 +143,8 @@ void addChange(std::vector<Step>& steps, double at, double until,
                          }});
 }
 
-// Tuned in again once, within the bound, and every frame good from there on.
+// The lock moved or made again, once, within the bound, and every frame good from
+// there on.
 void checkReturn(const Return& r, Modulation mod, FECRate fec, const std::string& what) {
     char b[320];
     std::snprintf(b, sizeof(b), "%s: %s %s on the air, locked again after %.1f s (at most %.1f), "
@@ -372,7 +374,7 @@ void testKeyOffKeyOn(QCoreApplication& app) {
     check(signal_lost == 1, "the signal that stopped is counted once (" + std::to_string(signal_lost) + ")");
 
     // Keyed off for good, with the channel's noise still coming in: the readout
-    // leaves the lock once no codeword has come for 4.32 s (kNoFrameSeconds), or before.
+    // leaves the lock once the signal is gone.
     Snapshot locked;
     uint64_t lost = 0;
     const Run n = runEngine(app, [](AppState&, AudioEngineConfig& ec) { ec.loopback_channel.snr_db = 30.0; }, 9.0,

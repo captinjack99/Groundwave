@@ -57,6 +57,13 @@ public:
         integ_ = 0.0;
     }
 
+    /** No update to make: hold the clock offset rateEstimatePpm() reads and
+     *  correct no window error. The loop goes on from there. */
+    void rest() {
+        correction_ppm_ = integ_;
+        step_ = 1.0 + correction_ppm_ * 1e-6;
+    }
+
     /** Resample `in` (n_in samples) into `out` (appended). The number of
      *  outputs is approximately n_in / step_; it varies by ±1 as the
      *  fractional phase carries. State persists across calls (streaming). */

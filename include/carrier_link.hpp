@@ -248,7 +248,7 @@ struct CarrierTxStats {
     uint64_t frames         = 0;
     uint64_t preambles      = 0;
     uint64_t codewords      = 0;
-    uint64_t payload_bytes  = 0;  ///< bytes taken from the packet queue (headers included)
+    uint64_t payload_bytes  = 0;  ///< bytes taken from the packet queue, headers and link-control messages included
     uint64_t padding_bytes  = 0;  ///< container bytes sent as padding
     uint64_t filler_cells   = 0;  ///< cells on the air that carry filler
     uint64_t flush_cells    = 0;  ///< input cells given up to interleaver flushes
@@ -372,7 +372,10 @@ public:
      *  appended. */
     size_t emitFrame(ComplexBuf& out);
 
-    /** Forget queued packets and start over as after construction. */
+    /** Forget queued packets and start over as after construction. A change
+     *  that has been announced is forgotten as well: listeners told of it switch
+     *  at the superframe they heard. To start a running stream again at another
+     *  position use restart(), which keeps to what was announced. */
     void reset();
 
     const CarrierLinkConfig&    config() const;
@@ -403,7 +406,6 @@ enum class CarrierRxState : uint8_t {
 enum class CarrierLockLoss : uint8_t {
     None,
     SignalGone,      ///< failed frames far below the power of accepted ones
-    NoFrames,        ///< no codeword accepted for the configured number of frames
     SamplesLost,     ///< a hole in the stream: reported by the caller, or found by the receiver when
                      ///< the periodic preamble is not where the frame count says (an unreported
                      ///< slip, a transmit discontinuity or restart off the cadence), or when a frame
@@ -440,9 +442,7 @@ constexpr float kCarrierRxMaxSample = 1.0e12f;
  *  its preamble) of samples without cutting one frame is stalled and drops the
  *  lock. A healthy lock cuts a frame for every frame length it consumes; the
  *  most it consumes between two cuts is a preamble, a frame, and the window
- *  moves of one periodic-preamble check. The receiver already gives up after
- *  3 failed frames far below the accepted power and after 8 or more frames
- *  with no codeword accepted, and each of those is a frame cut. */
+ *  moves of one periodic-preamble check. */
 constexpr size_t kCarrierRxStallFrames = 4;
 
 /** One received frame, in order. */
@@ -461,7 +461,7 @@ struct CarrierRxFrame {
     AirStreamFrameReport stream;    ///< codewords completed, decoded, failed, and lost in this frame
     bool     word_ok    = false;    ///< this frame's own pilots read as the declared word
     float    word_power = 0.f;      ///< soft power of the declared word in this frame, 0 to 1
-    bool     from_hold  = false;    ///< received while Acquiring, decoded afterwards
+    bool     from_hold  = false;    ///< received while Acquiring, or before the lock was moved, and decoded afterwards
     uint16_t symbols_held = 0;      ///< symbols kept out of the channel estimate
 };
 
@@ -497,6 +497,21 @@ struct CarrierRxStats {
     uint64_t frames_from_hold = 0; ///< frames decoded from samples held while Acquiring
     uint64_t symbols_held     = 0; ///< symbols kept out of the channel estimate
     uint64_t hold_samples_max = 0; ///< most samples after its preamble one attempt has needed
+
+    // The look beside the lock (CarrierRx::process). None of these is an
+    // attempt, an acquisition, or a lost lock.
+    uint64_t looks          = 0;   ///< looks begun; one given up before it is decided is in none of the next three
+    uint64_t looks_same     = 0;   ///< looks that confirmed the lock's own word and counter
+    uint64_t looks_failed   = 0;   ///< looks that confirmed nothing
+    uint64_t lock_moves     = 0;   ///< looks that confirmed another word or counter: the lock went back to the look's preamble and on with them
+    uint64_t look_samples_max = 0; ///< most samples one look has read
+    uint64_t frames_again     = 0; ///< frames a move went back over, counted at the move (`frames` counts them and those of the second time)
+    uint64_t codewords_again  = 0; ///< codewords that failed in them before the move (`codewords` counts them and those of the second time)
+
+    // Mode changes the transmitter announces (CarrierTx::setAnnounce).
+    uint64_t changes_told     = 0; ///< announced changes taken, each once however many copies came
+    uint64_t changes_followed = 0; ///< those that have come into force
+    uint64_t changes_ignored  = 0; ///< messages that came too late or named a mode this carrier's plan cannot carry
 };
 
 class CarrierRx {
@@ -536,12 +551,40 @@ public:
      *  reads no more samples than it brought plus one search window and one
      *  frame with its preamble. The search for another transmission among
      *  frames that did not decode comes on top, up to two preamble intervals in
-     *  one call. */
+     *  one call, and so does a look (below), up to four frames read again for
+     *  each frame cut.
+     *
+     *  A lock on which nothing decodes is kept as long as its preambles are
+     *  where the count puts them and, at the end of each wait below, no other
+     *  preamble stands in the last preamble interval: the level may be too low
+     *  for the mode, and a new tune-in would find the same. That the word and
+     *  the counter still hold is checked beside it. A look reads both again
+     *  from the samples held, from a preamble the lock found on, as an attempt
+     *  does, while the lock goes on cutting frames. It begins when two frames
+     *  have failed with none decoded between them and the pilots of two in a
+     *  row read as another mode's word, and otherwise 10 s after the last
+     *  decoded codeword (or the lock, when none has decoded). A look that confirms another word or counter moves the lock: the
+     *  receiver goes back to the look's preamble and cuts the frames held
+     *  since then again with the new values, so they are reported a second
+     *  time (from_hold is set). It stays Locked, no lock is lost or made, and
+     *  lastMode() may change. A look that confirms the lock's own values
+     *  changes nothing, and the next one waits 20 s, then 40 s, then 60 s each
+     *  time. One that confirms nothing is followed by another from a later
+     *  preamble; from the second in a row on, not before the lock has gone on
+     *  for as long as that look read, then twice as long, up to four times and
+     *  10 s. A decoded codeword ends a look and sets the waits back.
+     *
+     *  A mode change the transmitter announces (CarrierTx::setAnnounce) is
+     *  followed at the superframe it names, with no codeword lost and with the
+     *  lock kept: mode() of the frames and lastMode() change with that
+     *  superframe's first frame. A listener that got no copy of the
+     *  announcement in time finds the new mode by a look. */
     size_t process(const ComplexSample* samples, size_t n, size_t max_frames = 0);
 
     /** Next complete packet, oldest first. False when none is waiting. At most
      *  kLinkMaxPendingPackets wait: past that the oldest is dropped for each
-     *  new one and counted in packetStats().packets_dropped_full. */
+     *  new one and counted in packetStats().packets_dropped_full. Messages of
+     *  the service stream (kLinkServiceStream) are not among them. */
     bool pop(LinkPacket& out);
 
     /** Per-frame reports since the last call, oldest first. */
@@ -574,6 +617,14 @@ public:
      *  be received. reset() clears it. */
     void setAcquisitionForTest(uint8_t word, uint32_t frame_counter);
 
+    /** Test seam: when looks beside the lock begin. */
+    enum class LookForTest : uint8_t {
+        AsNeeded,         ///< by the rules of process()
+        Never,
+        EveryPreamble     ///< at every preamble the lock finds while no look is running; a decoded codeword does not end it
+    };
+    void setLookForTest(LookForTest when);
+
     /** Back to the state after construction (buffers, counters, packets). */
     void reset();
 
@@ -590,8 +641,9 @@ public:
     bool gainShouldHold() const;
     CarrierLockLoss lastLockLoss() const;
 
-    /** Mode declared by the pilot word of the latest lock. `valid` is false
-     *  until a lock has been made. */
+    /** Mode declared by the pilot word the receiver last locked on, moved its
+     *  lock to, or was told of and has reached. `valid` is false until a lock
+     *  has been made. */
     struct LastMode { bool valid = false; uint8_t mode = 0; };
     LastMode lastMode() const;
 

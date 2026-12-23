@@ -59,7 +59,6 @@ constexpr size_t kLinkPacketOverheadBytes = 2 + kLinkPacketCrcBytes;
 const char* lockLossName(CarrierLockLoss l) {
     switch (l) {
         case CarrierLockLoss::SignalGone:  return "signal gone";
-        case CarrierLockLoss::NoFrames:    return "no codeword accepted for the configured number of frames";
         case CarrierLockLoss::SamplesLost: return "samples were lost";
         case CarrierLockLoss::Requested:   return "requested";
         case CarrierLockLoss::DriftLimit:  return "the carrier drifted past the receiver's limit";
@@ -3455,7 +3454,7 @@ void AudioEngine::processTick() {
             r.frame_payload_bytes =
                 averageFramePayload(c2.link_cfg, c2.link_cfg.tx_mode);
             const CarrierRxStats& st = c2.link->rx().stats();
-            r.codewords    = st.codewords;
+            r.codewords    = st.codewords - st.codewords_again;
             r.codewords_ok = st.codewords_ok;
         }
     }
@@ -6529,7 +6528,7 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
         updateRxMeasurements(c);
         if (c.index == 0) {
             const CarrierRxStats& st = rx.stats();
-            codewords_total_.store(st.codewords, std::memory_order_relaxed);
+            codewords_total_.store(st.codewords - st.codewords_again, std::memory_order_relaxed);
             codewords_ok_.store(st.codewords_ok, std::memory_order_relaxed);
         }
         amcStep(c);
