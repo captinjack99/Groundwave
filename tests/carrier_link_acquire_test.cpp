@@ -600,6 +600,35 @@ void testSmallFftAcquisition(int only_plan = -1) {
     }
 }
 
+// 14r2: the first codeword after a lock. The receiver holds the samples while it
+// tunes in and then decodes the held frames, so a burst that starts with a
+// preamble gives up its first packet too. Bursts of floor mode 48, 3 dB over
+// its loss point, random lead-ins: one acquisition, none dropped unconfirmed,
+// every frame cut but at most the last, no failed codeword, and packet 0 comes
+// out first and unchanged. (carrier_rx_acquire_test judges the same from random
+// instants of a running signal; this is the start of a burst.)
+void testFirstCodeword() {
+    std::printf("=== 14r2: first codeword after a lock ===\n");
+    struct P { const char* name; OFDMParams o; };
+    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
+                     {"SSB FFT 256 at 8 kHz (one run of 77)", ssbOfdm()} };
+    const double esn0 = kLoss1.lowrate_bpsk_14 + 3.0;
+    const uint32_t kBursts = 24;
+    for (const P& p : ps) {
+        size_t good = 0;
+        for (uint32_t seed = 1; seed <= kBursts; ++seed) {
+            const BurstResult r = runSmallFftBurst(p.o, kLowRateFloor, esn0, seed, kBurstFrames);
+            if (r.acq == 1 && r.unconfirmed == 0 && r.frames + 1 >= r.sent_frames && r.cw > 0 &&
+                r.cw_ok == r.cw && r.first_packet_ok) ++good;
+        }
+        char msg[260];
+        std::snprintf(msg, sizeof msg, "%s at %.2f dB: %zu of %u bursts gave packet 0 first after one lock with no failed codeword",
+                      p.name, esn0, good, static_cast<unsigned>(kBursts));
+        std::printf("  %s\n", msg);
+        check(good == kBursts, msg);
+    }
+}
+
 // 14r3: the burst's start against the search windows. The same noise (seed
 // 2406) with the burst slid: a first preamble that is missed for one lead-in
 // length and found for its neighbors would show here. The sweep takes every
@@ -1950,6 +1979,7 @@ const Section kSections[] = {
     {"small_fft_acq_fft64", true, [](const Modes&) { testSmallFftAcquisition(0); }},
     {"small_fft_acq_fft128", true, [](const Modes&) { testSmallFftAcquisition(1); }},
     {"small_fft_acq_ssb", true, [](const Modes&) { testSmallFftAcquisition(2); }},
+    {"first_codeword", true, [](const Modes&) { testFirstCodeword(); }},
     {"start_sweep", true, [](const Modes&) { testStartSweep(); }},
     {"lock_latency", true, [](const Modes&) { testLockLatency(); }},
     {"window_tracking_fft64_a", true, [](const Modes&) { testWindowTracking(kTrackBursts, 0, 0); }},
@@ -2025,7 +2055,7 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        if (argc == 2 && std::string(argv[1]) == "--smallfft") { testPreambleCheckSmallFft(); testSmallFftAcquisition(); testStartSweep(); testLockLatency(); testCheckScanExact(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc == 2 && std::string(argv[1]) == "--smallfft") { testPreambleCheckSmallFft(); testSmallFftAcquisition(); testFirstCodeword(); testStartSweep(); testLockLatency(); testCheckScanExact(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--fastsearch") { testCheckScanExact(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--pchecktime") { measurePreambleCheckTime(); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--pcheck") { measurePreambleCheck(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 400); return 0; }

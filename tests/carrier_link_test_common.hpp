@@ -54,6 +54,7 @@
  *  14q. pcheck_small_fft: the threshold of the periodic preamble check across
  *       FFT sizes.
  *  14r. small_fft_acq_<plan>: acquisition at FFT 64 and 128 and on the SSB plan.
+ *  14r2. first_codeword: the first codeword after a lock comes out.
  *  14r3. start_sweep: the burst's start slid against the search windows.
  *  14u. lock_latency: the lock stands soon after the preamble ends.
  *  14x. window_tracking_<plan>_a, _b: the window delay through timing steps and a two-ray
