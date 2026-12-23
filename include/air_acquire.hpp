@@ -83,7 +83,15 @@ struct CarrierAcquireInfo {
     bool     counter_known = false;
     uint8_t  counter = 0;            ///< frame counter of frame 0
     uint32_t frames_read = 0;        ///< whole frames read since the preamble
-    double   slip_samples = 0.0;     ///< per frame, from the counter decision
+    /** From the counter decision: samples per S symbols, preambles not
+     *  included (a boundary that holds a preamble slips by more, in
+     *  proportion to its span). */
+    double   slip_samples = 0.0;
+    /** The same from the second counter decision, 0 until that rule is met.
+     *  Both are read from the values as they were referenced then: after
+     *  replaceStored() this one is the slip left over by the caller's timing
+     *  model. */
+    double   slip_again_samples = 0.0;
     CarrierAcquireFail last_fail = CarrierAcquireFail::None;
     uint64_t at_preamble = 0;        ///< input sample indices; the carrier fills
     uint64_t at_word = 0;            ///< them in, AirAcquire leaves them at 0
@@ -104,10 +112,11 @@ class AirAcquire {
 public:
     enum class Status : uint8_t { Running, Confirmed, Failed };
 
-    /** `P_pre` is the number of frames between preambles. Throws
-     *  std::invalid_argument for no plan, or a P_pre that is not a power of two
-     *  dividing kPilotSuperframeFrames. */
-    AirAcquire(std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre);
+    /** `P_pre` is the number of frames between preambles and
+     *  `preamble_symbols` the symbol durations of one padded preamble, 3 + K.
+     *  Throws std::invalid_argument for no plan, or a P_pre that is not a power
+     *  of two dividing kPilotSuperframeFrames. */
+    AirAcquire(std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre, uint32_t preamble_symbols);
 
     void reset();
 
@@ -162,6 +171,7 @@ private:
 
     std::shared_ptr<const AirPilotPlan> plan_;
     uint32_t p_pre_ = 1;
+    double preamble_factor_ = 1.0;     ///< slip of a boundary that holds a preamble, (S + M) / S
     AirSlipGrid grid_;
     double tau_coherent_[kAirCounterMaxBoundaries + 1] = {};
     double tau_sub_block_[kAirCounterMaxBoundaries + 1] = {};

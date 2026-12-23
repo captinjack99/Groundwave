@@ -99,13 +99,10 @@ public:
      *  already stored included. */
     void   setRate(double samples_per_symbol) { rate_ = samples_per_symbol; }
     double rate() const { return rate_; }
-    /** The rate from a counter decision's slip, taken over the `boundaries`
-     *  boundaries that follow frames first_boundary, first_boundary + 1, ...:
-     *  rate = -slip / (mean symbol durations from one of those frames to the
-     *  next). A boundary that holds a preamble spans more than S. Replaces the
-     *  rate: it is the reading of values not yet corrected (rate 0). Throws
-     *  std::invalid_argument for 0 boundaries. */
-    void   setSlip(double slip, size_t first_boundary, size_t boundaries);
+    /** The rate from a counter decision's slip, which is in samples per S
+     *  symbols: rate = -slip / S. Replaces the rate: it is the reading of
+     *  values not yet corrected (rate 0). */
+    void   setSlip(double slip);
 
     /** Symbol duration j of symbol s of frame i. */
     uint64_t symbolNumber(uint64_t frame, uint32_t s) const;

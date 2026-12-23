@@ -245,10 +245,19 @@ struct AirCounterDecision {
  *  boundary of e[0]. `boundary_of` (optional) gives the boundary index of each
  *  entry, so several sub-block entries of one boundary share its hypothesis
  *  (the sub-block form). `fix_h` >= 0 restricts the best to one hypothesis.
- *  `dmax` = 0 searches no slip. */
+ *  `dmax` = 0 searches no slip.
+ *
+ *  A boundary between two frames with a preamble between them spans more symbol
+ *  durations than S, so its slip under a clock offset is larger in that
+ *  proportion. `factor` (optional) holds one value for each entry of `e`: the
+ *  searched slip d is that of a boundary of factor 1, and entry i is turned by
+ *  factor[i] x d. Entries of one boundary take that boundary's factor. Without
+ *  it every factor is 1. Throws std::invalid_argument when `e`, `boundary_of`,
+ *  `factor`, or the pilots of an entry disagree in length. */
 AirCounterDecision decideCounter(const AirPilotPlan& plan, const std::vector<PilotValues>& e,
                                  double dmax, double step, int fix_h = -1,
-                                 const std::vector<int>* boundary_of = nullptr);
+                                 const std::vector<int>* boundary_of = nullptr,
+                                 const std::vector<double>* factor = nullptr);
 
 /** The values the demodulator's last symbol gave at the pilot bins, as a
  *  PilotValues. */

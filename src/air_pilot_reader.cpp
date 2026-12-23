@@ -111,10 +111,8 @@ void AirPilotReader::reset(double f_read_hz) {
     rate_ = 0.0;
 }
 
-void AirPilotReader::setSlip(double slip, size_t first_boundary, size_t boundaries) {
-    if (boundaries == 0) throw std::invalid_argument("AirPilotReader::setSlip: no boundary");
-    const uint64_t span = symbolNumber(first_boundary + boundaries, 0) - symbolNumber(first_boundary, 0);
-    rate_ = -slip * static_cast<double>(boundaries) / static_cast<double>(span);
+void AirPilotReader::setSlip(double slip) {
+    rate_ = -slip / static_cast<double>(plan_->symbols);
 }
 
 uint64_t AirPilotReader::symbolNumber(uint64_t frame, uint32_t s) const {

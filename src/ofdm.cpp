@@ -1480,6 +1480,9 @@ bool OFDMDemodulator::previewSymbol(const ComplexBuf& samples, ComplexBuf& cells
     const size_t N = p_.fft_size;
     if (samples.size() < p_.symbolLength()) return false;
 
+    // Scratch is sized on the first call, whichever estimate it uses.
+    preview_pre_.reserve(N);
+
     // fft_in_ and fft_out_ are scratch between calls; the derotation's sample
     // position is state and is put back.
     const uint64_t pos = rx_sample_pos_;
@@ -1487,7 +1490,8 @@ bool OFDMDemodulator::previewSymbol(const ComplexBuf& samples, ComplexBuf& cells
     rx_sample_pos_ = pos;
     fft_->forward(fft_in_, fft_out_);
 
-    std::vector<float> sign(alloc_.pilotCount(), 1.f);
+    std::vector<float>& sign = preview_sign_;
+    sign.assign(alloc_.pilotCount(), 1.f);
     if (sign_source_) {
         sign_source_(sym_index_, sign);
         if (sign.size() != alloc_.pilotCount())
@@ -1499,11 +1503,11 @@ bool OFDMDemodulator::previewSymbol(const ComplexBuf& samples, ComplexBuf& cells
     // The estimate: per symbol, or, in a pooled frame, the last pooled gain,
     // or the preamble's in this frame's timing.
     const ComplexBuf* h = &ch_est_;
-    ComplexBuf pre;
     if (capturing_ && pool_h_.size() == N) {
         h = &pool_h_;
     } else if (capturing_ && pre_k_ > 0 && pre_h_.size() == N) {
-        pre = pre_h_;
+        ComplexBuf& pre = preview_pre_;
+        pre.assign(pre_h_.begin(), pre_h_.end());
         const double step = 2.0 * M_PI * static_cast<double>(pre_shift_) / static_cast<double>(N);
         for (size_t bin = 0; bin < N; ++bin) {
             const long f = bin < N / 2 ? static_cast<long>(bin)

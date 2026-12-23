@@ -528,6 +528,21 @@ void testCounter() {
             w.push_back(v);
         }
         check(decideCounter(*plan, w, 0.0, 1.0).best == 62, std::string(plans[i].name) + ": the decision runs across the wrap");
+        {   // factors: all 1 changes no bit; a wrong count is refused
+            const std::vector<double> one(w.size(), 1.0), short_of(w.size() - 1, 1.0);
+            const AirSlipGrid g1 = airSlipGrid(*plan);
+            const AirCounterDecision u = decideCounter(*plan, w, g1.dmax, g1.step);
+            const AirCounterDecision v = decideCounter(*plan, w, g1.dmax, g1.step, -1, nullptr, &one);
+            check(u.best == v.best && u.x == v.x && u.slip == v.slip && u.slip_index == v.slip_index && u.T == v.T,
+                  std::string(plans[i].name) + ": factors of 1 give the decision without factors, to the bit");
+            bool refused = false;
+            try {
+                decideCounter(*plan, w, g1.dmax, g1.step, -1, nullptr, &short_of);
+            } catch (const std::invalid_argument&) {
+                refused = true;
+            }
+            check(refused, std::string(plans[i].name) + ": a factor short is refused");
+        }
     }
 }
 

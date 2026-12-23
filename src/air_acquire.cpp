@@ -54,11 +54,12 @@ void AirAcquire::WordAccumulator::add(const AirPilotPlan& plan, uint32_t s, cons
     if (seen[s]++ == 0) --missing;
 }
 
-AirAcquire::AirAcquire(std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre)
+AirAcquire::AirAcquire(std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre, uint32_t preamble_symbols)
     : plan_(std::move(plan)), p_pre_(P_pre) {
     if (!plan_ || plan_->symbols < 2) throw std::invalid_argument("AirAcquire: no pilot plan");
     if (P_pre == 0 || (P_pre & (P_pre - 1)) != 0 || kPilotSuperframeFrames % P_pre != 0)
         throw std::invalid_argument("AirAcquire: the preamble interval must be a power of two up to 64");
+    preamble_factor_ = static_cast<double>(plan_->symbols + preamble_symbols) / static_cast<double>(plan_->symbols);
     grid_ = airSlipGrid(*plan_);
     const size_t points = static_cast<size_t>(grid_.points);
     const size_t blocks = plan_->symbols / kSubBlockSymbols;
@@ -101,20 +102,25 @@ AirAcquire::Read AirAcquire::readCounter(size_t first_allowed) const {
     r.first = complete - r.count;
 
     std::vector<PilotValues> e;
-    for (size_t b = 0; b < r.count; ++b)
+    std::vector<double> factor;   // frame 0 follows a preamble, so does every P_pre-th frame after it
+    for (size_t b = 0; b < r.count; ++b) {
         e.push_back(airBoundaryProduct(frames_[r.first + b], frames_[r.first + b + 1], 0, plan_->symbols));
-    r.decision = decideCounter(*plan_, e, grid_.dmax, grid_.step);
+        factor.push_back((r.first + b + 1) % p_pre_ == 0 ? preamble_factor_ : 1.0);
+    }
+    r.decision = decideCounter(*plan_, e, grid_.dmax, grid_.step, -1, nullptr, &factor);
     r.passes = r.decision.x >= tau_coherent_[r.count];
     if (r.passes || plan_->symbols < kSubBlockSymbols) return r;
 
     std::vector<PilotValues> sub;
     std::vector<int> boundary_of;
+    std::vector<double> sub_factor;
     for (size_t b = 0; b < r.count; ++b)
         for (PilotValues& v : airSubBlockBoundaryProducts(frames_[r.first + b], frames_[r.first + b + 1])) {
             sub.push_back(std::move(v));
             boundary_of.push_back(static_cast<int>(b));
+            sub_factor.push_back(factor[b]);
         }
-    const AirCounterDecision d = decideCounter(*plan_, sub, grid_.dmax, grid_.step, -1, &boundary_of);
+    const AirCounterDecision d = decideCounter(*plan_, sub, grid_.dmax, grid_.step, -1, &boundary_of, &sub_factor);
     if (d.x >= tau_sub_block_[r.count]) {
         r.decision = d;
         r.passes = true;
@@ -200,6 +206,7 @@ AirAcquire::Status AirAcquire::push(const PilotValues& q) {
                     return status_;
                 }
                 counter_again_ = true;
+                info_.slip_again_samples = r.decision.slip;
             }
         }
     }

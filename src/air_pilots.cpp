@@ -583,13 +583,16 @@ AirSlipGrid airSlipGrid(const AirPilotPlan& plan) {
 }
 
 AirCounterDecision decideCounter(const AirPilotPlan& plan, const std::vector<PilotValues>& e, double dmax,
-                                 double step, int fix_h, const std::vector<int>* boundary_of) {
+                                 double step, int fix_h, const std::vector<int>* boundary_of,
+                                 const std::vector<double>* factor) {
     const size_t P = plan.pilots;
     const int SF = static_cast<int>(kPilotSuperframeFrames);
     for (const PilotValues& v : e)
         if (v.size() != P) throw std::invalid_argument("decideCounter: wrong number of pilots in a boundary vector");
     if (boundary_of && boundary_of->size() != e.size())
         throw std::invalid_argument("decideCounter: boundary_of must have one entry per vector");
+    if (factor && factor->size() != e.size())
+        throw std::invalid_argument("decideCounter: factor must have one entry per vector");
     AirCounterDecision d;
     const int nh = static_cast<int>(std::ceil(dmax / step - 1e-9));
     const int nD = 2 * nh + 1;
@@ -598,8 +601,13 @@ AirCounterDecision decideCounter(const AirPilotPlan& plan, const std::vector<Pil
     std::vector<std::complex<double>> w(P), e2(P);
     for (int i = 0; i < nD; ++i) {
         const double dl = (i - nh) * step;
-        for (size_t k = 0; k < P; ++k) w[k] = std::polar(1.0, -2.0 * kPi * plan.stream_bin[k] * dl / static_cast<double>(plan.fft_size));
+        double turned = 0.0;   // the slip `w` was made for
         for (size_t b = 0; b < e.size(); ++b) {
+            const double own = factor ? (*factor)[b] * dl : dl;
+            if (b == 0 || own != turned) {
+                for (size_t k = 0; k < P; ++k) w[k] = std::polar(1.0, -2.0 * kPi * plan.stream_bin[k] * own / static_cast<double>(plan.fft_size));
+                turned = own;
+            }
             for (size_t k = 0; k < P; ++k) e2[k] = e[b][k] * w[k];
             const int bb = boundary_of ? (*boundary_of)[b] : static_cast<int>(b);
             for (int h = 0; h < SF; ++h) {

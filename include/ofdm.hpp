@@ -1127,6 +1127,11 @@ private:
     PilotSignSource         sign_source_;       // empty: pilotPolarities
     ComplexBuf              last_pilot_values_; // lastPilotValues()
 
+    // previewSymbol() scratch, sized on its first call: the pilot signs and the
+    // preamble's estimate turned into this frame's timing.
+    std::vector<float>      preview_sign_;
+    ComplexBuf              preview_pre_;
+
     // Work buffers
     ComplexBuf fft_in_;
     ComplexBuf fft_out_;

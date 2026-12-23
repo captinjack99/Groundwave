@@ -77,6 +77,11 @@ constexpr size_t kMeasuredPlans = 4;
 
 struct Named { const char* name; OFDMParams p; uint32_t P_pre; };
 
+// Symbol durations of the padded preamble, at the length of the mode 48 floor.
+uint32_t preambleSymbols(const OFDMParams& p) {
+    return static_cast<uint32_t>(kAirPreambleShortSymbols + linkPreambleLongSymsFor(48, p));
+}
+
 Named planAt(size_t i) {
     switch (i) {
     case 0: return {"FFT 64 at 12 kHz", mk(64, 12000, CyclicPrefix::CP_1_8, 8), 4};
@@ -187,7 +192,9 @@ struct Signal {
     double amp = 1.0, sd = 0.0;
     uint8_t word = 192;
     uint32_t f0 = 0;                       // frame counter of frame 0
-    double slip = 0.0;                     // samples a frame the window moves
+    double slip = 0.0;                     // samples per S symbols the window moves
+    size_t p_pre = 0;                      // frames between preambles; 0: the stream holds none
+    size_t pre_symbols = 0;                // symbol durations of one preamble
     size_t word_from = static_cast<size_t>(-1);   // symbol from which `word_after` is sent
     uint8_t word_after = 0;
     size_t jump_frame = static_cast<size_t>(-1);  // frame from which the counter is off by `jump`
@@ -223,7 +230,9 @@ struct Signal {
             const double im = nd(rng);
             q[k] = std::complex<double>(re * sd, im * sd);
             if (noise_only) continue;
-            const double turn = kPi2 * plan->stream_bin[k] * slip * (static_cast<double>(m) / static_cast<double>(S)) /
+            // Symbol durations since symbol 0, the preambles between included.
+            const size_t j = m + (p_pre ? i / p_pre * pre_symbols : 0);
+            const double turn = kPi2 * plan->stream_bin[k] * slip * (static_cast<double>(j) / static_cast<double>(S)) /
                                 static_cast<double>(plan->fft_size);
             std::complex<double> v = h[k] * std::polar(amp * airPilotSign(*plan, w, f, s, k), turn);
             if (i >= scramble_from) v *= scramble[k];
@@ -284,7 +293,7 @@ void testTuneIns(size_t index, size_t runs, uint64_t seed) {
     const Named n = planAt(index);
     const auto plan = planOf(n.p);
     const std::vector<uint8_t> words = legalWords();
-    AirAcquire acq(plan, n.P_pre);
+    AirAcquire acq(plan, n.P_pre, preambleSymbols(n.p));
     std::mt19937 pick(static_cast<uint32_t>(seed * 2654435761u + index));
     Times word, counter, confirmed;
     size_t ok = 0, wrong_word = 0, wrong_counter = 0;
@@ -322,6 +331,78 @@ void testTuneIns(size_t index, size_t runs, uint64_t seed) {
 }
 
 // -------------------------------------------------------------------------
+// Tune-ins under a clock offset: the values are not rewritten, so both counter
+// decisions search the slip, each boundary at its own.
+// -------------------------------------------------------------------------
+void testClockTuneIns(size_t index, double ppm) {
+    const Named n = planAt(index);
+    const auto plan = planOf(n.p);
+    const std::vector<uint8_t> words = legalWords();
+    const AirSlipGrid g = airSlipGrid(*plan);
+    AirAcquire acq(plan, n.P_pre, preambleSymbols(n.p));
+    std::mt19937 pick(static_cast<uint32_t>(0x434Cu + index));
+    const size_t runs = 200;
+    const double slip = ppm * 1e-6 * static_cast<double>(plan->symbols * plan->symbol_samples);
+    size_t ok = 0, wrong_word = 0, wrong_counter = 0;
+    double worst_first = 0.0, worst_again = 0.0;
+    for (size_t r = 0; r < runs; ++r) {
+        Signal sig(plan, 0xA00000000ull + (static_cast<uint64_t>(index) << 24) + (ppm > 0 ? 0u : 100000u) + r, -4.37);
+        sig.word = words[pick() % words.size()];
+        sig.f0 = n.P_pre * (pick() % (kPilotSuperframeFrames / n.P_pre));
+        sig.slip = slip;
+        sig.p_pre = n.P_pre;
+        sig.pre_symbols = preambleSymbols(n.p);
+        const Outcome o = attempt(acq, sig);
+        unsigned mode = 0, version = 0;
+        airWordDecode(sig.word, mode, version);
+        wrong_word += o.info.word_known && o.info.mode != mode;
+        wrong_counter += o.info.counter_known && o.info.counter != sig.f0;
+        if (o.status != AirAcquire::Status::Confirmed) continue;
+        ++ok;
+        worst_first = std::max(worst_first, std::fabs(o.info.slip_samples - slip));
+        worst_again = std::max(worst_again, std::fabs(o.info.slip_again_samples - slip));
+    }
+    const double factor = static_cast<double>(plan->symbols + preambleSymbols(n.p)) / static_cast<double>(plan->symbols);
+    std::printf("  %s %+4.0f ppm at -4.37 dB, %zu tune-ins: %zu confirmed, %zu wrong word, %zu wrong counter; slip %+.3f "
+                "of dmax %.3f (with a preamble %+.3f), worst error %.3f and %.3f of a step %.3f\n",
+                n.name, ppm, runs, ok, wrong_word, wrong_counter, slip, g.dmax, factor * slip, worst_first, worst_again,
+                g.step);
+    check(ok == runs && wrong_word == 0 && wrong_counter == 0,
+          std::string(n.name) + ": every tune-in under a clock offset confirmed, none wrong");
+}
+
+// What the grid's step costs: noiseless boundaries at every slip between grid
+// points, over the windows a decision can take.
+void testGridLoss(size_t index) {
+    const Named n = planAt(index);
+    const auto plan = planOf(n.p);
+    const AirSlipGrid g = airSlipGrid(*plan);
+    const size_t P = plan->pilots;
+    const double factor = static_cast<double>(plan->symbols + preambleSymbols(n.p)) / static_cast<double>(plan->symbols);
+    double worst = 0.0, worst_alone = 0.0;
+    for (size_t K = 1; K <= kAirCounterMaxBoundaries; ++K)
+        for (size_t first = 0; first < n.P_pre; ++first) {
+            std::vector<double> f;
+            for (size_t b = first; b < first + K; ++b) f.push_back((b + 1) % n.P_pre == 0 ? factor : 1.0);
+            for (int t = 0; t <= 100; ++t) {
+                const double d = (static_cast<double>(t) / 100.0 - 0.5) * g.step;   // about the grid point 0
+                std::vector<PilotValues> e(K, PilotValues(P));
+                for (size_t b = 0; b < K; ++b)
+                    for (size_t k = 0; k < P; ++k)
+                        e[b][k] = static_cast<double>(plan->signatureSign(first + b, k)) *
+                                  std::polar(1.0, kPi2 * plan->stream_bin[k] * f[b] * d / static_cast<double>(plan->fft_size));
+                const AirCounterDecision r = decideCounter(*plan, e, g.dmax, g.step, static_cast<int>(first), nullptr, &f);
+                const double loss = 1.0 - r.x;
+                if (K >= kAirCounterMinBoundaries) worst = std::max(worst, loss);
+                else worst_alone = std::max(worst_alone, loss);
+            }
+        }
+    std::printf("  %s: preamble factor %.3f, worst loss between grid points %.2f %% over 2 to 4 boundaries, %.2f %% on "
+                "one boundary\n", n.name, factor, 100.0 * worst, 100.0 * worst_alone);
+    check(worst < 0.05, std::string(n.name) + ": the step costs under 5 %");
+}
+
+// -------------------------------------------------------------------------
 // (2), (4) to (7), and the two other ways in: payload and timing
 // -------------------------------------------------------------------------
 void testRules(size_t index) {
@@ -329,7 +410,7 @@ void testRules(size_t index) {
     const std::string name = n.name;
     const auto plan = planOf(n.p);
     const size_t S = plan->symbols;
-    AirAcquire acq(plan, n.P_pre);
+    AirAcquire acq(plan, n.P_pre, preambleSymbols(n.p));
     using Status = AirAcquire::Status;
 
     // (2) High SNR: the word at the end of frame 0, the counter at the end of
@@ -391,7 +472,7 @@ void testRules(size_t index) {
     }
 
     // (6) The word changes on the symbol after it was declared.
-    AirAcquire mutant(plan, n.P_pre);
+    AirAcquire mutant(plan, n.P_pre, preambleSymbols(n.p));
     mutant.reuseFirstWordForTest();
     size_t mutant_confirmed = 0;
     for (const uint8_t other : {static_cast<uint8_t>(54), static_cast<uint8_t>(11)}) {
@@ -488,12 +569,15 @@ void testRules(size_t index) {
     for (const double ppm : {200.0, -200.0}) {
         Signal sig(plan, 800u, kHighSnrDb);
         sig.slip = ppm * 1e-6 * static_cast<double>(S * plan->symbol_samples);
+        sig.p_pre = n.P_pre;
+        sig.pre_symbols = preambleSymbols(n.p);
         acq.reset();
         std::vector<std::vector<PilotValues>> kept;
         double rate = 0.0;   // samples a symbol taken out of the values
         const auto referenced = [&](PilotValues q, size_t m) {
+            const size_t j = m + m / S / n.P_pre * preambleSymbols(n.p);
             for (size_t k = 0; k < plan->pilots; ++k)
-                q[k] *= std::polar(1.0, -kPi2 * plan->stream_bin[k] * rate * static_cast<double>(m) /
+                q[k] *= std::polar(1.0, -kPi2 * plan->stream_bin[k] * rate * static_cast<double>(j) /
                                             static_cast<double>(plan->fft_size));
             return q;
         };
@@ -517,6 +601,9 @@ void testRules(size_t index) {
         check(st == Status::Confirmed && acq.info().counter == 0, name + ": confirms with a 200 ppm clock offset");
         check(std::fabs(acq.info().slip_samples - sig.slip) <= 0.25 * airSlipGrid(*plan).step,
               name + ": slip " + std::to_string(acq.info().slip_samples) + " against " + std::to_string(sig.slip));
+        check(rewritten && std::fabs(acq.info().slip_again_samples) <= 0.25 * airSlipGrid(*plan).step,
+              name + ": the second decision reads no slip left after the rewrite (" +
+                  std::to_string(acq.info().slip_again_samples) + ")");
     }
 }
 
@@ -526,7 +613,7 @@ void testRules(size_t index) {
 void testNoise(size_t index) {
     const Named n = planAt(index);
     const auto plan = planOf(n.p);
-    AirAcquire acq(plan, n.P_pre);
+    AirAcquire acq(plan, n.P_pre, preambleSymbols(n.p));
     const size_t attempts = 2000, S = plan->symbols;
     size_t confirmed = 0, at_deadline = 0, off_preamble = 0, counters = 0, words = 0;
     for (size_t r = 0; r < attempts; ++r) {
@@ -555,7 +642,9 @@ void testNoise(size_t index) {
 void testPlan(size_t index) {
     std::printf("=== %s ===\n", planAt(index).name);
     testRules(index);
+    testGridLoss(index);
     testTuneIns(index, 500, 1);
+    for (const double ppm : {200.0, -200.0}) testClockTuneIns(index, ppm);
     testNoise(index);
 }
 

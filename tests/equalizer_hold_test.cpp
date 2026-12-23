@@ -5,17 +5,84 @@
 #include "types.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
 
+#if defined(_MSC_VER)
+#include <malloc.h>   // _aligned_malloc, _aligned_free
+#endif
+
 using namespace gw;
+
+// Allocation counter for the preview check: the whole family of global
+// allocation functions is replaced, so every block is counted while armed.
+static std::atomic<bool> g_count_allocs{false};
+static std::atomic<long> g_allocs{0};
+namespace {
+void countAlloc() {
+    if (g_count_allocs.load(std::memory_order_relaxed)) g_allocs.fetch_add(1, std::memory_order_relaxed);
+}
+void* rawAlloc(std::size_t n) noexcept {
+    countAlloc();
+    return std::malloc(n ? n : 1);
+}
+void* rawAlignedAlloc(std::size_t n, std::size_t align) noexcept {
+    countAlloc();
+    if (align < sizeof(void*)) align = sizeof(void*);
+#if defined(_MSC_VER)
+    return _aligned_malloc(n ? n : 1, align);
+#else
+    // aligned_alloc wants a size that is a multiple of the alignment
+    return std::aligned_alloc(align, ((n ? n : 1) + align - 1) / align * align);
+#endif
+}
+void rawFree(void* p) noexcept { std::free(p); }
+void rawAlignedFree(void* p) noexcept {
+#if defined(_MSC_VER)
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+void* orThrow(void* p) {
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+} // namespace
+void* operator new(std::size_t n) { return orThrow(rawAlloc(n)); }
+void* operator new[](std::size_t n) { return orThrow(rawAlloc(n)); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept { return rawAlloc(n); }
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept { return rawAlloc(n); }
+void* operator new(std::size_t n, std::align_val_t a) { return orThrow(rawAlignedAlloc(n, static_cast<std::size_t>(a))); }
+void* operator new[](std::size_t n, std::align_val_t a) { return orThrow(rawAlignedAlloc(n, static_cast<std::size_t>(a))); }
+void* operator new(std::size_t n, std::align_val_t a, const std::nothrow_t&) noexcept {
+    return rawAlignedAlloc(n, static_cast<std::size_t>(a));
+}
+void* operator new[](std::size_t n, std::align_val_t a, const std::nothrow_t&) noexcept {
+    return rawAlignedAlloc(n, static_cast<std::size_t>(a));
+}
+void operator delete(void* p) noexcept { rawFree(p); }
+void operator delete[](void* p) noexcept { rawFree(p); }
+void operator delete(void* p, std::size_t) noexcept { rawFree(p); }
+void operator delete[](void* p, std::size_t) noexcept { rawFree(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { rawFree(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { rawFree(p); }
+void operator delete(void* p, std::align_val_t) noexcept { rawAlignedFree(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { rawAlignedFree(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { rawAlignedFree(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { rawAlignedFree(p); }
+void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept { rawAlignedFree(p); }
+void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept { rawAlignedFree(p); }
 
 namespace {
 
@@ -190,6 +257,60 @@ void testPreviewChangesNothing(const Plan& pl, bool loops, bool pooled) {
     }
     check(same == 5 * kS, tag + ": " + std::to_string(same) + " of 200 symbols identical");
     if (pooled) check(pooled_frames > 0, tag + ": no frame was pooled");
+}
+
+// ---- A preview allocates nothing after the first ----------------------------
+// Both estimates a captured frame can use (the preamble's before the first
+// pooled frame, the pooled one after) and the per-symbol estimate.
+void testPreviewAllocations(const Plan& pl) {
+    Channel ch;
+    ch.noise = 0.4f;
+    ch.echo = 0.1f;
+    const Signal sig(pl.p, 3, ch);
+    for (int first_captured = 0; first_captured < 2; ++first_captured) {
+        OFDMDemodulator d(pl.p);
+        allLoops(d);
+        // With a sign source set in the second pass: the signs the signal was
+        // made with, so that frames still pool.
+        if (first_captured)
+            d.setPilotSignSource([al = d.allocation()](uint32_t s, std::vector<float>& out) { pilotPolarities(al, s, out); });
+        const std::string tag = std::string(pl.name) + (first_captured ? ", first call captured" : ", first call plain");
+        check(d.processPreamble(sig.pre), tag + ": preamble");
+        ComplexBuf pv, eq;
+        std::vector<float> nv;
+        pv.reserve(d.allocation().dataCount());
+        nv.reserve(d.allocation().dataCount());
+        long first = -1, later = 0;
+        size_t calls = 0, pooled = 0;
+        const auto preview = [&](const ComplexBuf& x) {
+            g_allocs = 0;
+            g_count_allocs = true;
+            d.previewSymbol(x, pv, nv);
+            g_count_allocs = false;
+            if (first < 0) first = g_allocs;
+            else later += g_allocs;
+            ++calls;
+        };
+        for (size_t f = 0; f < 3; ++f) {
+            const bool captured = first_captured ? f != 2 : f != 0;
+            if (captured) d.beginFrameCapture(kS);
+            d.beginFrame();
+            for (size_t s = 0; s < kS; ++s) {
+                preview(sig.syms[f * kS + s]);
+                d.demodulate(sig.syms[f * kS + s], eq);
+            }
+            if (captured) {
+                ComplexBuf c;
+                std::vector<float> n;
+                if (d.poolFrame(c, n)) ++pooled;
+                d.endFrameCapture();
+            }
+        }
+        std::printf("  %s: preview allocations, first call %ld, %zu later calls %ld\n", tag.c_str(), first, calls - 1, later);
+        check(pooled > 0, tag + ": a frame was pooled");
+        check(first > 0, tag + ": control, the first call is seen to allocate");
+        check(later == 0, tag + ": no allocation after the first call");
+    }
 }
 
 // ---- What a preview returns -----------------------------------------------
@@ -449,6 +570,7 @@ int main() {
             testHeldEstimate(pl, loops != 0);
         }
         testPreviewValues(pl);
+        testPreviewAllocations(pl);
         testPooled(pl);
         reportCost(pl);
     }

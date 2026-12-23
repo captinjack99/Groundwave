@@ -261,6 +261,11 @@ void testValues(const airtest::Plan& pl) {
     check(off < 1e-3, std::string(pl.name) + ": a 37 Hz offset turned out by the read offset");
 }
 
+// Span of the boundary after frame b over S: more than 1 where a preamble stands.
+double boundaryFactor(const AirPilotReader& rd, const AirPilotPlan& plan, size_t b) {
+    return static_cast<double>(rd.symbolNumber(b + 1, 0) - rd.symbolNumber(b, 0)) / static_cast<double>(plan.symbols);
+}
+
 // Counter decision on one boundary of symbol values held frame by frame.
 AirCounterDecision oneBoundary(const AirPilotPlan& plan, const std::vector<std::vector<PilotValues>>& q, size_t b) {
     const AirSlipGrid g = airSlipGrid(plan);
@@ -421,15 +426,23 @@ void testClock(const airtest::Plan& pl, double ppm) {
     const long f0 = f0Of(sig, pl.p, sig.frames().front().tx_start);
     const AirPilotPlan& plan = *sig.plan();
     const AirSlipGrid g = airSlipGrid(plan);
+    bool with_factors = true;
     auto decide = [&](size_t first, size_t K) {
         const std::vector<std::vector<PilotValues>> q = rd.referencedFrames();
         std::vector<PilotValues> e;
-        for (size_t b = first; b < first + K; ++b) e.push_back(airBoundaryProduct(q[b], q[b + 1], 0, plan.symbols));
-        return decideCounter(plan, e, g.dmax, g.step);
+        std::vector<double> factor;
+        for (size_t b = first; b < first + K; ++b) {
+            e.push_back(airBoundaryProduct(q[b], q[b + 1], 0, plan.symbols));
+            factor.push_back(boundaryFactor(rd, plan, b));
+        }
+        return decideCounter(plan, e, g.dmax, g.step, -1, nullptr, with_factors ? &factor : nullptr);
     };
     readFrames(rd, x, f0, 3);
     const AirCounterDecision first = decide(0, 2);
-    rd.setSlip(first.slip, 0, 2);
+    with_factors = false;
+    const AirCounterDecision unfactored = decide(0, 2);
+    with_factors = true;
+    rd.setSlip(first.slip);
     const AirCounterDecision again = decide(0, 2);
     const double true_rate = ppm * 1e-6 * static_cast<double>(sig.symbolSamples());
     const double rate = rd.rate();
@@ -447,13 +460,13 @@ void testClock(const airtest::Plan& pl, double ppm) {
                                        static_cast<int64_t>(rd.symbolNumber(rd.framesRead() - 1, 0) * sig.symbolSamples())));
     check(counters, std::string(pl.name) + ": the counter at every boundary under a clock offset");
     check(worst < g.step, std::string(pl.name) + ": residual slip under one grid step after the first decision");
-    // Control: where a preamble stands in both boundaries, the slip over S alone
-    // is too large a rate.
+    // Control: where a preamble stands in both boundaries, a decision without
+    // the factors reads the slip of the longer span, and the rate is too large.
     if (sig.P_pre() == 1) {
-        const double naive = -first.slip / static_cast<double>(plan.symbols);
+        const double naive = -unfactored.slip / static_cast<double>(plan.symbols);
         const double left = std::fabs(naive - true_rate) * static_cast<double>(rd.symbolNumber(1, 0) - rd.symbolNumber(0, 0));
-        std::printf("  %s %+4.0f ppm: a rate of -slip / S would leave %.3f samples a boundary\n", pl.name, ppm, left);
-        check(left > g.step, std::string(pl.name) + ": control, -slip / S leaves more than one grid step");
+        std::printf("  %s %+4.0f ppm: without the factors the rate would leave %.3f samples a boundary\n", pl.name, ppm, left);
+        check(left > g.step, std::string(pl.name) + ": control, no factors leaves more than one grid step");
     }
 }
 
@@ -484,10 +497,12 @@ void measureClock(const airtest::Plan& pl, double ppm, double esn0_db, size_t ru
         const ComplexBuf y = delayed(x, f0, len, 0.0, sigma2, rng);
         readFrames(rd, y, 0, 3);
         const std::vector<std::vector<PilotValues>> q = rd.referencedFrames();
+        const std::vector<double> factor = {boundaryFactor(rd, plan, 0), boundaryFactor(rd, plan, 1)};
         const AirCounterDecision d = decideCounter(plan, {airBoundaryProduct(q[0], q[1], 0, plan.symbols),
-                                                          airBoundaryProduct(q[1], q[2], 0, plan.symbols)}, g.dmax, g.step);
+                                                          airBoundaryProduct(q[1], q[2], 0, plan.symbols)}, g.dmax, g.step,
+                                                   -1, nullptr, &factor);
         if (d.best != 0) { ++wrong; continue; }
-        rd.setSlip(d.slip, 0, 2);
+        rd.setSlip(d.slip);
         const double left = std::fabs(rd.rate() - true_rate) * 0.5 * static_cast<double>(rd.symbolNumber(2, 0)) / g.step;
         sum2 += left * left;
         worst = std::max(worst, left);
@@ -498,9 +513,12 @@ void measureClock(const airtest::Plan& pl, double ppm, double esn0_db, size_t ru
 }
 
 // -------------------------------------------------------------------------
-// What one common slip loses on a boundary that holds a preamble
+// What a boundary that holds a preamble costs the counter decision
 // -------------------------------------------------------------------------
 
+// Each decision is compared with the same boundaries turned to the slip of a
+// plain frame, on the grid and on a fine one. With the factors the loss stays
+// under 5 %; without them it does not where a preamble doubles a boundary.
 void testPreambleSlip(const airtest::Plan& pl, double ppm) {
     airtest::SignalConfig c;
     c.ofdm = pl.p;
@@ -521,9 +539,7 @@ void testPreambleSlip(const airtest::Plan& pl, double ppm) {
     const AirPilotPlan& plan = *sig.plan();
     const AirSlipGrid g = airSlipGrid(plan);
     const std::vector<std::vector<PilotValues>> q = rd.referencedFrames();
-    auto slipOf = [&](size_t b) {
-        return -ppm * 1e-6 * static_cast<double>((rd.symbolNumber(b + 1, 0) - rd.symbolNumber(b, 0)) * sig.symbolSamples());
-    };
+    const double plain = -ppm * 1e-6 * static_cast<double>(sig.symbols() * sig.symbolSamples());
     auto turned = [&](PilotValues e, double slip) {
         for (size_t k = 0; k < plan.pilots; ++k)
             e[k] *= std::polar(1.0, -2.0 * 3.14159265358979323846 * plan.stream_bin[k] * slip / static_cast<double>(plan.fft_size));
@@ -532,23 +548,30 @@ void testPreambleSlip(const airtest::Plan& pl, double ppm) {
     for (size_t K : {size_t(2), size_t(4)}) {
         // The K boundaries that end with the one before the second preamble.
         const size_t pre = std::max<size_t>(P, K) - 1, b0 = pre + 1 - K;
-        const double plain = -ppm * 1e-6 * static_cast<double>(sig.symbols() * sig.symbolSamples());
-        const bool every = P == 1;
         std::vector<PilotValues> e, ideal;
+        std::vector<double> factor;
         for (size_t b = b0; b <= pre; ++b) {
             e.push_back(airBoundaryProduct(q[b], q[b + 1], 0, plan.symbols));
-            ideal.push_back(every ? e.back() : turned(e.back(), slipOf(b) - plain));
+            factor.push_back(boundaryFactor(rd, plan, b));
+            ideal.push_back(turned(e.back(), plain * (factor.back() - 1.0)));
         }
-        const AirCounterDecision a = decideCounter(plan, e, g.dmax, g.step), i = decideCounter(plan, ideal, g.dmax, g.step);
-        const AirCounterDecision af = decideCounter(plan, e, g.dmax, g.step / 32), jf = decideCounter(plan, ideal, g.dmax, g.step / 32);
-        // The preamble's boundary alone at the slip the K boundaries chose.
-        const double own = decideCounter(plan, {e.back()}, g.dmax, g.step / 32).x;
-        const double common = decideCounter(plan, {turned(e.back(), af.slip)}, 0.0, 1.0).x;
-        std::printf("  D3 %-7s %+4.0f ppm K=%zu boundaries %zu..%zu: preamble slip %+.3f, others %+.3f, chosen %+.3f; statistic loss %.2f %% on the grid, %.2f %% fine grid; that boundary alone %.2f %%; x %.4f\n",
-                    pl.name, ppm, K, b0, pre, slipOf(pre), every ? slipOf(pre) : plain, af.slip,
-                    100.0 * (1.0 - a.x / i.x), 100.0 * (1.0 - af.x / jf.x), 100.0 * (1.0 - common / own), a.x);
-        check(a.best == static_cast<int>(b0) && af.best == static_cast<int>(b0), std::string(pl.name) + ": counter with a preamble boundary at 200 ppm");
-        check(jf.x > 0.98, std::string(pl.name) + ": with each boundary at its own slip the statistic is whole");
+        auto run = [&](const std::vector<PilotValues>& v, double step, const std::vector<double>* f) {
+            return decideCounter(plan, v, g.dmax, step, -1, nullptr, f);
+        };
+        const AirCounterDecision a = run(e, g.step, &factor), i = run(ideal, g.step, nullptr);
+        const AirCounterDecision af = run(e, g.step / 32, &factor), jf = run(ideal, g.step / 32, nullptr);
+        const AirCounterDecision n = run(e, g.step, nullptr), nf = run(e, g.step / 32, nullptr);
+        const double loss = 1.0 - a.x / i.x, fine = 1.0 - af.x / jf.x;
+        const double without = 1.0 - n.x / i.x, without_fine = 1.0 - nf.x / jf.x;
+        std::printf("  D3 %-8s %+4.0f ppm K=%zu boundaries %zu..%zu: factor of the last %.3f, slip %+.3f (true %+.3f); loss %.2f %% on the grid, %.2f %% fine grid; without factors %.2f %% and %.2f %%; x %.4f\n",
+                    pl.name, ppm, K, b0, pre, factor.back(), af.slip, plain, 100.0 * loss, 100.0 * fine,
+                    100.0 * without, 100.0 * without_fine, a.x);
+        const std::string tag = std::string(pl.name) + ", K " + std::to_string(K);
+        check(a.best == static_cast<int>(b0) && af.best == static_cast<int>(b0), tag + ": counter with a preamble boundary at 200 ppm");
+        check(loss < 0.05 && fine < 0.05, tag + ": under 5 % lost with the factors");
+        check(jf.x > 0.98, tag + ": with each boundary at its own slip the statistic is whole");
+        if (pl.p.fft_size == 1024)
+            check(without > 0.05 && without_fine > 0.05, tag + ": control, without factors over 5 % is lost");
     }
 }
 
@@ -574,7 +597,7 @@ void runClock() {
         }
 }
 void runPreambleSlip() {
-    std::printf("=== one slip for boundaries with and without a preamble ===\n");
+    std::printf("=== boundaries with and without a preamble ===\n");
     for (const airtest::Plan& p : airtest::measuredPlans())
         for (double ppm : {200.0, -200.0}) testPreambleSlip(p, ppm);
     // Not one of the four: the plan on which a preamble doubles a boundary.
