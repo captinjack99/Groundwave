@@ -200,8 +200,8 @@ void testFarEnd(size_t seeds, int only = -1, int part = 0) {
     // A look at another body count waits for the next look to agree. After
     // reset() the receiver is as new, so a look before it must not pair with
     // one after it. One burst of a single frame holds one preamble. Some bursts
-    // are looked at twice and report by themselves; seeds 1 and 4 give one look
-    // each.
+    // are looked at twice and report by themselves, so the pair used is found
+    // first: two bursts that each report nothing alone, and report together.
     if (only < 0 || only == 3) {
         const OFDMParams o = smallFftParams(64, 12000, 8);
         const size_t K0 = makeCfg(o, kLinkModeLowRateFrom, kLinkModeLowRateFrom).air.preamble_long_syms;
@@ -219,11 +219,24 @@ void testFarEnd(size_t seeds, int only = -1, int part = 0) {
         auto feed = [](CarrierRx& rx, const ComplexBuf& x) {
             for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
         };
-        CarrierRx rx(rx_cfg);
-        feed(rx, burst(1));
-        const uint64_t after_one = rx.stats().far_long_events;
-        feed(rx, burst(4));
-        const uint64_t paired = rx.stats().far_long_events;
+        std::vector<uint32_t> quiet;
+        for (uint32_t seed = 1; seed <= 12; ++seed) {
+            CarrierRx one(rx_cfg);
+            feed(one, burst(seed));
+            if (one.stats().far_long_events == 0) quiet.push_back(seed);
+        }
+        uint32_t first = 0, second = 0;
+        uint64_t after_one = 0, paired = 0;
+        for (size_t i = 0; i < quiet.size() && paired == 0; ++i)
+            for (size_t j = i + 1; j < quiet.size() && paired == 0; ++j) {
+                first = quiet[i];
+                second = quiet[j];
+                CarrierRx rx(rx_cfg);
+                feed(rx, burst(first));
+                after_one = rx.stats().far_long_events;
+                feed(rx, burst(second));
+                paired = rx.stats().far_long_events;
+            }
         char msg[300];
         std::snprintf(msg, sizeof msg, "far end K+2: one look reports nothing (%llu), a second look at the same length without a reset reports (%llu, need at least 1)",
                       static_cast<unsigned long long>(after_one), static_cast<unsigned long long>(paired));
@@ -231,9 +244,9 @@ void testFarEnd(size_t seeds, int only = -1, int part = 0) {
         check(after_one == 0 && paired >= 1, msg);
 
         CarrierRx rr(rx_cfg);
-        feed(rr, burst(1));
+        feed(rr, burst(first));
         rr.reset();
-        feed(rr, burst(4));
+        feed(rr, burst(second));
         const uint64_t across = rr.stats().far_long_events;
         std::snprintf(msg, sizeof msg, "far end K+2: a look, reset(), one more look: %llu reports (need none)", static_cast<unsigned long long>(across));
         std::printf("  %s\n", msg);

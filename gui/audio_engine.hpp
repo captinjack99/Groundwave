@@ -594,6 +594,13 @@ public:
     /// Observation (tests): the largest CarrierTx::queuedBytes() left after a
     /// frame of carrier `carrier` since the last rebuild.
     size_t txQueuePeakBytes(size_t carrier) const;
+    /// Observation (tests): carrier `carrier` holds the I/Q balance of its receive pair, read on
+    /// the engine thread like linkConfigSnapshot.
+    bool iqBalanceFrozenSnapshot(size_t carrier) const;
+    /// The far-end preamble notice on the stream air interface waits for a second preamble:
+    /// a report read at input position `at` is kept back while it can be of the preamble first
+    /// seen at `from` (`open`), which is less than half a preamble interval before it.
+    static bool farReportWaits(bool& open, uint64_t& from, uint64_t at, uint64_t interval);
     /// Observation (tests): carrier `carrier`'s transmitter statistics and feed plan, read on the
     /// engine thread like linkConfigSnapshot; default while the carrier has no link.
     CarrierTxStats carrierTxStatsSnapshot(size_t carrier) const;

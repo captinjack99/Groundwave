@@ -706,6 +706,12 @@ void Router::freezeIqBalance(size_t carrier, bool frozen) {
     s.applyFreeze(static_cast<size_t>(p));
 }
 
+bool Router::iqBalanceFrozen(size_t carrier) const {
+    const Impl& s = *impl_;
+    if (carrier >= s.cfg.carriers.size() || s.rx_pair[carrier] < 0) return false;
+    return s.frozen[carrier] != 0;
+}
+
 size_t Router::beginPlayback(size_t frames, size_t pass_skip, size_t pass_insert) {
     Impl& s = *impl_;
     const size_t M = s.cfg.playback_channels;

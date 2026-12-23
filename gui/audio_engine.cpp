@@ -3092,6 +3092,14 @@ AudioEngine::StreamPacketCounts AudioEngine::streamPacketCounts(size_t carrier,
     return r;
 }
 
+bool AudioEngine::iqBalanceFrozenSnapshot(size_t carrier) const {
+    bool out = false;
+    onEngineThread([this, carrier, &out]() {
+        out = router_ && router_->iqBalanceFrozen(carrier);
+    });
+    return out;
+}
+
 size_t AudioEngine::txQueuePeakBytes(size_t carrier) const {
     if (carrier >= kMaxCarriers) return 0;
     return carriers_[carrier].tx_queue_peak_bytes.load(std::memory_order_relaxed);
@@ -6568,6 +6576,13 @@ void AudioEngine::syncRxState(Carrier& c) {
     reportRejectedInput(c);
 }
 
+bool AudioEngine::farReportWaits(bool& open, uint64_t& from, uint64_t at, uint64_t interval) {
+    if (open && at >= from && at - from >= interval / 2) return false;
+    if (!open || at < from) from = at;
+    open = true;
+    return true;
+}
+
 void AudioEngine::reportFarEnd(Carrier& c) {
     const CarrierRxStats& st = c.link->rx().stats();
     const auto now = engineNow();
@@ -6607,13 +6622,10 @@ void AudioEngine::reportFarEnd(Carrier& c) {
         if (st.far_long_syms == 0) c.far_long_open = false;
         const uint64_t held = c.link->rx().buffered();
         const uint64_t at   = st.samples_in - std::min(st.samples_in, held);
-        const uint64_t half = static_cast<uint64_t>(c.link_cfg.air.preamble_every_frames) *
-                              carrierFrameSamples(c.link_cfg) / 2;
-        if (long_rose && (!c.far_long_open || at < c.far_long_from || at - c.far_long_from < half)) {
-            if (!c.far_long_open || at < c.far_long_from) c.far_long_from = at;
-            c.far_long_open = true;
+        const uint64_t interval = static_cast<uint64_t>(c.link_cfg.air.preamble_every_frames) *
+                                  carrierFrameSamples(c.link_cfg);
+        if (long_rose && farReportWaits(c.far_long_open, c.far_long_from, at, interval))
             long_rose = false;
-        }
     }
 
     if (long_rose && st.far_long_syms != 0 &&

@@ -265,6 +265,8 @@ public:
      *  carrier `carrier` receives on. The pair stays frozen while any
      *  carrier on it holds a freeze. No effect on a real route. */
     void   freezeIqBalance(size_t carrier, bool frozen);
+    /** True while carrier `carrier` holds a freeze; false on a real route. */
+    bool   iqBalanceFrozen(size_t carrier) const;
 
     // ---- transmit ----
 

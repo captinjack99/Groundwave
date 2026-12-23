@@ -717,7 +717,7 @@ void test_wav_fuzz() {
 // old 129-tap default for both directions (which in version 3 FORCES a 129-
 // tap filter) and a TX value of 0 that meant "no TX filter" (1 in version 3).
 // The loader translates both; a version-3 file is taken as written, and what
-// the writer emits (version 4, which keeps version 3's filter fields) must
+// the writer emits (version 5, which keeps version 3's filter fields) must
 // read back unchanged.
 void test_config_version_migration() {
     std::printf("\n=== Config version 2 -> 3 converter-filter migration ===\n");
@@ -752,10 +752,10 @@ void test_config_version_migration() {
         std::vector<std::string> errs;
         const bool ok = deserializeConfig(js, b, errs);
         const JsonValue root = JsonReader::parse(js);
-        const bool v4 = root.type == JsonValue::Object && root.has("version") &&
-                        root.at("version").asInt() == 4;
-        CHECK(ok && v4 && b.modem.lpf_taps == 129 && b.modem.tx_lpf_taps == 1,
-              "writer emits version 4 and a forced 129 / TX-off reads back unchanged");
+        const bool v5 = root.type == JsonValue::Object && root.has("version") &&
+                        root.at("version").asInt() == 5;
+        CHECK(ok && v5 && b.modem.lpf_taps == 129 && b.modem.tx_lpf_taps == 1,
+              "writer emits version 5 and a forced 129 / TX-off reads back unchanged");
     }
 }
 

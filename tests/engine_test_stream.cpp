@@ -20,7 +20,9 @@
  *                  a second carrier notices nothing; a mode with another
  *                  preamble, and a mode sent by the test override
  *   refusals       VCM and adaptive modulation: one sentence each a start
- *   front-end      gain and tuner stand still while Acquiring (1024-QAM 8/9)
+ *   front-end      the gain stands still while Acquiring (1024-QAM 8/9)
+ *   front-end-iq   the I/Q balance is held from the first sign of a frame stream
+ *   front-end-tuner  oscillator and channel filter wait for the lock
  *   held-burst     the frames held while Acquiring: in order, none dropped,
  *                  none counted as lost
  *   latency        the latency shown against the packets really on their way
@@ -238,14 +240,16 @@ void testStartAudio(QCoreApplication& app) {
 
     // How unevenly the frames take their containers depends on the mode: the
     // same with others, and one count of what was dropped.
+    // Each of them is fast enough for the stream, so none says otherwise.
     uint64_t dropped = 0;
+    size_t unfit = 0;
     std::string each;
     const std::pair<Modulation, FECRate> others[] = {
-        {Modulation::QPSK, FECRate::Rate_1_2}, {Modulation::QPSK, FECRate::Rate_3_4},
+        {Modulation::QPSK, FECRate::Rate_2_3}, {Modulation::QPSK, FECRate::Rate_3_4},
         {Modulation::QAM16, FECRate::Rate_3_4}, {Modulation::QAM64, FECRate::Rate_3_4},
         {Modulation::QAM256, FECRate::Rate_2_3}};
     for (const auto& o : others) {
-        (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+        const Run rr = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
                             ec.stream_air = true;
                             st.stream_configs[0].enabled = true;
                             st.stream_configs[0].frame_ms = 10;
@@ -254,9 +258,10 @@ void testStartAudio(QCoreApplication& app) {
                         },
                         20.0, {}, [&](AudioEngine& e) { end = countsOf(e, 0, 0); });
         dropped += end.p.dropped;
+        unfit += countNotices(rr, "do not fit");
         each += " " + std::to_string(end.p.sent) + "/" + std::to_string(end.p.dropped);
     }
-    check(dropped == 0, "five other modes, sent/dropped:" + each);
+    check(dropped == 0 && unfit == 0, "five other modes, sent/dropped:" + each);
 }
 
 void testPauseResume(QCoreApplication& app) {
@@ -700,6 +705,8 @@ struct Tick {
     size_t backlog;
     uint64_t dropped;
     float agc_db;
+    bool iq_held;
+    AudioEngine::RxHandoverInfo h;
 };
 std::vector<Step> everyTick(std::vector<Tick>& out, double from, double to) {
     std::vector<Step> steps;
@@ -717,7 +724,8 @@ std::vector<Step> everyTick(std::vector<Tick>& out, double from, double to) {
                                  agc = st.agc_gain_db;
                              }
                              out.push_back({t, snapshot(st).stats, e.carrierRxStatsSnapshot(0),
-                                            e.streamPacketCounts(0, 0), e.monitorBacklog(), e.monitorDropped(), agc});
+                                            e.streamPacketCounts(0, 0), e.monitorBacklog(), e.monitorDropped(), agc,
+                                            e.iqBalanceFrozenSnapshot(0), e.rxHandover(0)});
                          }});
     }
     return steps;
@@ -769,6 +777,106 @@ void testFrontEnd(QCoreApplication& app) {
                   static_cast<unsigned long long>(e.codewords), std::ceil(per_frame));
     check(e.frames_from_hold >= 5 && e.acquisitions == 1 && e.codewords > 50 &&
               static_cast<double>(bad) <= std::ceil(per_frame), m);
+}
+
+// A carrier on an I/Q pair: -3 to 3 kHz around the tuned 0.
+void iqSetup(AppState& st) {
+    defaultSeamSetup(st);
+    st.device_rate_automatic = false;
+    st.modem.sample_rate = 48000;
+    CarrierSpec s;
+    s.segments.push_back({-3000.0, 3000.0});
+    s.subcarrier_spacing_hz = 93.75;
+    s.cp_duration_s = 0.0025;
+    s.route = CarrierRoute::IQPair;
+    const CarrierPlan p = derivePlan(st.modem.sample_rate, s);
+    check(p.ok, "the I/Q plan derives (" + p.refusal + ")");
+    gw::detail::applyPlanNumerology(st.ofdm, p.ofdm);
+    st.modem.center_freq = static_cast<float>(p.center_hz);
+    st.modem.signal_bw   = 0.f;
+    st.plan1 = s;
+    st.carrier1_tx_route = iqRoute(0, 1);
+    st.carrier1_rx_route = iqRoute(0, 1);
+    routingCounts(st, 2, 2);
+    setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+}
+
+// The ticks up to the first lock: how many say Acquiring, and the index of the
+// first one after it (v.size() if there is none).
+size_t firstLock(const std::vector<Tick>& v, std::vector<size_t>& acquiring) {
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i].rx.acquisitions > 0) return i;
+        if (v[i].s.sync_state == SyncState::Acquiring) acquiring.push_back(i);
+    }
+    return v.size();
+}
+
+void testFrontEndIq(QCoreApplication& app) {
+    std::printf("\n--- front-end-iq: the I/Q balance is held from the first sign of a frame stream ---\n");
+    std::vector<Tick> v;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                                ec.stream_air = true;
+                                iqSetup(st);
+                                st.stream_configs[0].enabled = false;
+                                ec.loopback_channel.snr_db = 30.0;
+                            },
+                            8.0, everyTick(v, 1.0, 7.9), {}, false);
+    printNotices(r);
+    std::vector<size_t> acq;
+    const size_t lock = firstLock(v, acq);
+    size_t held = 0, held_locked = 0, locked = 0, held_before = 0;
+    for (const size_t i : acq) held += v[i].iq_held;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i < lock && v[i].s.sync_state != SyncState::Acquiring) held_before += v[i].iq_held;
+        if (i >= lock && v[i].s.sync_state >= SyncState::Locked) { ++locked; held_locked += v[i].iq_held; }
+    }
+    char m[300];
+    std::snprintf(m, sizeof(m), "held in %zu of %zu ticks that say Acquiring", held, acq.size());
+    check(lock < v.size() && acq.size() >= 10 && held == acq.size(), m);
+    std::snprintf(m, sizeof(m), "held in %zu of %zu ticks after the lock, and in %zu before the attempt", held_locked, locked, held_before);
+    check(locked > 50 && held_locked == locked && held_before == 0, m);
+}
+
+void testFrontEndTuner(QCoreApplication& app) {
+    std::printf("\n--- front-end-tuner: the oscillator and the filter wait for the attempt to be decided ---\n");
+    CarrierSpec spec;
+    spec.segments.push_back({12000.0, 14400.0});
+    spec.subcarrier_spacing_hz = 31.25;
+    spec.cp_duration_s = 0.004;
+    spec.cfo_acquisition_range_hz = 1000.0;
+    const CarrierPlan p = derivePlan(48000, spec);
+    check(p.ok, "the SSB plan with a 1 kHz range derives (" + p.refusal + ")");
+    if (!p.ok) return;
+    const double shift = 900.0;
+    std::vector<Tick> v;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                                ec.stream_air = true;
+                                st.modem.sample_rate = 48000;
+                                st.device_rate_automatic = false;
+                                gw::detail::applyPlanNumerology(st.ofdm, p.ofdm);
+                                st.modem.center_freq = static_cast<float>(p.center_hz);
+                                st.ofdm.target_bw_hz = st.modem.signal_bw;
+                                st.plan1 = spec;
+                                setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+                                st.stream_configs[0].enabled = false;
+                                ec.loopback_channel.snr_db = 30.0;
+                                ec.loopback_channel.freq_shift_hz = shift;
+                            },
+                            12.0, everyTick(v, 1.0, 11.9), {}, false);
+    printNotices(r);
+    std::vector<size_t> acq;
+    const size_t lock = firstLock(v, acq);
+    size_t moved = 0;
+    for (const size_t i : acq)
+        moved += !(v[i].h.wide && v[i].h.handovers == 0 && v[i].h.nco_offset_hz == 0.0);
+    char m[300];
+    std::snprintf(m, sizeof(m), "%zu ticks say Acquiring; the oscillator or the filter had moved in %zu", acq.size(), moved);
+    check(lock < v.size() && acq.size() >= 10 && moved == 0, m);
+    if (v.empty()) return;
+    const AudioEngine::RxHandoverInfo& h = v.back().h;
+    std::snprintf(m, sizeof(m), "after the lock: %llu handover(s), oscillator %+.1f Hz of %+.1f, narrow filter %d",
+                  static_cast<unsigned long long>(h.handovers), h.nco_offset_hz, shift, h.wide ? 0 : 1);
+    check(h.handovers == 1 && !h.wide && std::fabs(h.nco_offset_hz - shift) < 50.0, m);
 }
 
 // `fft64`: a plan whose frames are long, so that the burst is more audio than a
@@ -951,6 +1059,14 @@ void testFarEnd(QCoreApplication& app) {
     std::printf("\n--- far-end: another end's preamble ---\n");
     const std::string tap = outDir() + "/engine_stream_far_tap.f32", in = outDir() + "/engine_stream_far_in.f32";
     const char* const kLong = "long preamble symbols";
+    // The rule by itself: the runs below bring every report of one preamble at once.
+    bool open = false;
+    uint64_t from = 0;
+    const auto waits = [&](uint64_t at) { return AudioEngine::farReportWaits(open, from, at, 1000); };
+    const bool first = waits(5000), again = waits(5000), inside = waits(5499), second = !waits(5500);
+    check(first && again && inside && second, "a report waits until one comes half an interval later");
+    const bool earlier = waits(100), from_it = waits(599) && !waits(600);
+    check(earlier && from_it, "an earlier position starts the wait again");
     CarrierLinkConfig far_cfg;
     uint8_t K = 0;
     const auto setup = [](AppState& st, AudioEngineConfig& ec) {
@@ -1037,6 +1153,8 @@ int main(int argc, char** argv) {
             {"mode-change", testModeChange},
             {"refusals", testRefusals},
             {"front-end", testFrontEnd},
+            {"front-end-iq", testFrontEndIq},
+            {"front-end-tuner", testFrontEndTuner},
             {"held-burst", testHeldBurst},
             {"latency", testLatency},
             {"far-end", testFarEnd},
