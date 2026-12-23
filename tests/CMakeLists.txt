@@ -703,6 +703,13 @@ foreach(section fft64_48 fft64_12 ssb_48 default_48 default_12 controls losses)
     add_test(NAME carrier_rx_air_test_${section} COMMAND carrier_rx_air_test ${section})
 endforeach()
 
+# CarrierTx into CarrierRx on the stream air interface: one entry a plan.
+add_executable(carrier_air_link_test carrier_air_link_test.cpp)
+target_link_libraries(carrier_air_link_test gw_core)
+foreach(plan RANGE 0 3)
+    add_test(NAME carrier_air_link_test_${plan} COMMAND carrier_air_link_test ${plan})
+endforeach()
+
 # CarrierTx on the stream air interface: restarts, holes in the sample stream,
 # mode changes, and the peak reducer.
 add_executable(carrier_air_restart_test carrier_air_restart_test.cpp)
