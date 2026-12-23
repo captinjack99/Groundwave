@@ -6,9 +6,10 @@
  *        neighbor and composite gates, and the loopback through CarrierTx and
  *        CarrierRx at integer and rational rate ratios.
  *
- * Usage: channelizer_test [section ...]   (no argument runs every section)
- * Sections: rate capture exact plan foreign pass stop delay block agc wide retune tx
- *           refuse loop neighbor composite
+ * Usage: channelizer_test [--full] [section ...]   (no section runs the default run)
+ *        channelizer_test --list                   (prints the sections)
+ *        channelizer_test --covers name ...        (checks that the names given are the
+ *                                                   default run's sections, each once)
  * `channelizer_test sweep` prints the neighbor loss table without gates.
  */
 #include "channelizer.hpp"
@@ -2196,6 +2197,8 @@ void testSkirt() {
     }
 }
 
+void modeFloorPicks(bool controls);
+
 void testModeFloor() {
     std::printf("=== 9b: rejection floor of a mode ===\n");
     struct M { const char* name; Modulation m; FECRate r; double figure; };
@@ -2291,6 +2294,18 @@ void testModeFloor() {
         }
     }
 
+    modeFloorPicks(false);
+}
+
+// The one point that also runs the controls of the decode measurement. It is a section of its own
+// because it takes about as long as all the other points together.
+void testModeFloorControls() {
+    std::printf("=== 9b: the neighbor at the floor's gap, with the controls ===\n");
+    modeFloorPicks(true);
+}
+
+// Each point stands alone: `controls` picks the one with the controls, or all the others.
+void modeFloorPicks(bool controls) {
     // Cost of a neighbor at the smallest gap the floor accepts: the interference
     // measured through the whole link (EVM with the neighbor against alone), turned
     // into the loss of the mode's 1 % point, 10 log10(1 + I/N) with I/N = I/S x S/N
@@ -2314,6 +2329,8 @@ void testModeFloor() {
     const char* only = std::getenv("GW_MODEFLOOR_ONLY");
     for (const Pick& pk : picks) {
         if (only && (pk.s.name + " " + pk.name).find(only) == std::string::npos) continue;
+        const bool has_controls = pk.m == Modulation::QAM1024 && pk.s.ofdm.cp_samples == 128;
+        if (has_controls != controls) continue;
         const int idx = modeIndexOf(pk.m, pk.r);
         const double R = requiredRejectionDb(idx, std::nan(""), false);
         const double sp = static_cast<double>(pk.s.fo) / pk.s.ofdm.fft_size;
@@ -2383,7 +2400,7 @@ void testModeFloor() {
             auto allowedLoss = [](double alone) { return alone + 1.0 + 2.5 * std::sqrt(alone + 1.0); };
             check(measured_seeds == 0 || sum_with <= allowedLoss(sum_alone),
                   pk.s.name + ", " + pk.name + ": decoded, the neighbor at the floor's minimum gap costs at most 0.1 dB at the 1 % point (within the count's spread)");
-            if (pk.m == Modulation::QAM1024 && pk.s.ofdm.cp_samples == 128 && measured_seeds > 0 && np.i_over_s_db > -190.0) {
+            if (has_controls && measured_seeds > 0 && np.i_over_s_db > -190.0) {
                 // The gate can fail: the same neighbor raised until it alone costs 0.5 dB (I/N = 10^0.05 - 1
                 // at the 1 % point) must lose more codewords than the spread allows.
                 const double boost = 10.0 * std::log10(std::pow(10.0, 0.05) - 1.0) - (np.i_over_s_db + dc.th);
@@ -2398,7 +2415,7 @@ void testModeFloor() {
                             boost, bad_boost, bad_ref, allowedLoss(bad_ref), 10);
                 check(bad_boost > allowedLoss(bad_ref), "the decode gate fails on a neighbor that costs 0.5 dB (it can fail)");
             }
-            if (pk.m == Modulation::QAM1024 && pk.s.ofdm.cp_samples == 128) {
+            if (has_controls) {
                 // Control: the same neighbor 50 dB stronger must show up in the decode.
                 const DecodeCost ct = decodeCost(pk.s, pk.m, pk.r, kmin, nf, 50.0);
                 std::printf("    control, neighbor 50 dB stronger: lost %.0f of %zu (alone %.0f)%c", ct.bad_with, ct.codewords, ct.bad_alone, 10);
@@ -3943,10 +3960,86 @@ void testNbBAlone() {
     }
 }
 
+// Every section, in the order a run takes them. A section in the default run belongs to one of the
+// ctest entries of tests/CMakeLists.txt, which hands the names it registers back to --covers; the
+// others run only when named.
+struct Section {
+    const char* name;
+    void (*fn)();
+    bool in_default;
+};
+
+const Section kSections[] = {
+    {"rate", testRate, true},
+    {"capture", testCapture, true},
+    {"exact", testExact, true},
+    {"plan", testPlan, true},
+    {"plancache", testPlanCache, true},
+    {"foreign", testForeign, true},
+    {"pass", testPass, true},
+    {"stop", testStop, true},
+    {"delay", testDelay, true},
+    {"block", testBlock, true},
+    {"agc", [] { testSquelch(); testAgc(); }, true},
+    {"wide", testWide, true},
+    {"widefloor", testWideFloor, true},
+    {"retune", testRetune, true},
+    {"tx", testTx, true},
+    {"refuse", testRefuse, true},
+    {"loop", testLoop, true},
+    {"composite", testComposite, true},
+    {"neighbor", testNeighbor, true},
+    {"modefloor", testModeFloor, true},
+    {"modefloorcontrols", testModeFloorControls, true},
+    {"mixed", testMixedModes, true},
+    {"calib", testRxCalibration, true},
+    {"unlike", testUnlike, true},
+    {"mix", testMixImage, true},
+    {"skirt", testSkirt, true},
+    {"wideacq", testWideAcquire, true},
+    {"cost", testCost, false},
+    {"straddle", testStraddle, false},
+    {"nbb", testNbBAlone, false},
+    {"wacq", testWideLockDiag, false},
+    // The ungated neighbor-gap table over the whole grid (14 frames a point): with --full, or
+    // when named.
+    {"sweep", [] {
+         for (const NeighborSetup& s : neighborConfigs()) printNeighbor(s, modeQpsk12(), 14, gapGrid(planGapMinSpacings(s)));
+     }, false},
+};
+
+// The names given must be the sections of the default run, each of them once.
+int checkCovers(const std::vector<std::string>& given) {
+    int bad = 0;
+    for (const Section& s : kSections) {
+        const auto n = std::count(given.begin(), given.end(), std::string(s.name));
+        if (s.in_default && n != 1) {
+            std::printf("  FAIL: section %s is in %d registered entries, not 1\n", s.name, static_cast<int>(n));
+            ++bad;
+        }
+    }
+    for (const std::string& g : given) {
+        const bool known = std::any_of(std::begin(kSections), std::end(kSections),
+                                       [&](const Section& s) { return s.in_default && g == s.name; });
+        if (!known) {
+            std::printf("  FAIL: registered name %s is not a section of the default run\n", g.c_str());
+            ++bad;
+        }
+    }
+    std::printf("%zu registered names, %d failures\n", given.size(), bad);
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> want;
     bool full = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--list") == 0) {
+            for (const Section& s : kSections) std::printf("%s%s\n", s.name, s.in_default ? "" : " (named only)");
+            return 0;
+        }
+        if (std::strcmp(argv[i], "--covers") == 0)
+            return checkCovers(std::vector<std::string>(argv + i + 1, argv + argc));
         if (std::strcmp(argv[i], "--full") == 0) full = true;
         else want.emplace_back(argv[i]);
     }
@@ -3956,7 +4049,7 @@ int main(int argc, char** argv) {
     //   full1: rate capture exact plan plancache foreign pass stop delay block agc wide widefloor retune
     //          tx refuse loop composite skirt   (about 1 minute)
     //   full2: neighbor                          (2 to 4 minutes)
-    //   full3: modefloor unlike                  (about 4 minutes)
+    //   full3: modefloor modefloorcontrols mixed calib unlike   (about 4 minutes)
     //   full4: wideacq sweep                     (3 to 4 minutes)
     {
         std::vector<std::string> expanded;
@@ -3967,62 +4060,37 @@ int main(int argc, char** argv) {
                     expanded.emplace_back(n);
                 full = true;
             } else if (w == "full2") { expanded.emplace_back("neighbor"); full = true; }
-            else if (w == "full3") { expanded.emplace_back("modefloor"); expanded.emplace_back("calib"); expanded.emplace_back("unlike"); full = true; }
-            else if (w == "full4") { expanded.emplace_back("wideacq"); expanded.emplace_back("sweep"); full = true; }
+            else if (w == "full3") {
+                for (const char* n : {"modefloor", "modefloorcontrols", "mixed", "calib", "unlike"}) expanded.emplace_back(n);
+                full = true;
+            } else if (w == "full4") { expanded.emplace_back("wideacq"); expanded.emplace_back("sweep"); full = true; }
             else expanded.push_back(w);
         }
         want = expanded;
     }
+    for (const std::string& w : want) {
+        if (std::none_of(std::begin(kSections), std::end(kSections), [&](const Section& s) { return w == s.name; })) {
+            std::printf("channelizer_test: no section named %s (--list prints them)\n", w.c_str());
+            return 2;
+        }
+    }
     g_full = full;
-    auto on = [&](const char* name) {
-        if (want.empty()) return true;
-        for (const auto& w : want) if (w == name) return true;
-        return false;
-    };
-    // Each section is timed so the cost of a section is visible in the log.
-    auto run = [&](const char* name, void (*fn)()) {
-        if (!on(name)) return;
-        const auto t0 = std::chrono::steady_clock::now();
-        fn();
-        std::printf("    [section %s: %.1f s]\n", name,
-                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    auto on = [&](const Section& s) {
+        if (!want.empty()) return std::find(want.begin(), want.end(), std::string(s.name)) != want.end();
+        // With no name: the default run, and with --full the neighbor-gap table as well.
+        return s.in_default || (full && std::strcmp(s.name, "sweep") == 0);
     };
     std::printf("channelizer_test: %s run\n", full ? "full" : "default");
     try {
-        run("rate", testRate);
-        run("capture", testCapture);
-        run("exact", testExact);
-        run("plan", testPlan);
-        run("plancache", testPlanCache);
-        run("foreign", testForeign);
-        run("pass", testPass);
-        run("stop", testStop);
-        run("delay", testDelay);
-        run("block", testBlock);
-        run("agc", [] { testSquelch(); testAgc(); });
-        run("wide", testWide);
-        run("widefloor", testWideFloor);
-        run("retune", testRetune);
-        run("tx", testTx);
-        run("refuse", testRefuse);
-        run("loop", testLoop);
-        run("composite", testComposite);
-        run("neighbor", testNeighbor);
-        run("modefloor", [] { if (!std::getenv("GW_MIXED_ONLY")) testModeFloor(); testMixedModes(); });
-        run("calib", testRxCalibration);
-        run("unlike", testUnlike);
-        run("mix", testMixImage);
-        run("skirt", testSkirt);
-        run("wideacq", testWideAcquire);
-        if (!want.empty()) run("cost", testCost);
-        if (!want.empty()) run("straddle", testStraddle);
-        if (!want.empty() && on("nbb")) run("nbb", testNbBAlone);
-        if (!want.empty() && on("wacq")) run("wacq", testWideLockDiag);
-        // The ungated neighbor-gap table over the whole grid (14 frames a point):
-        // with --full, or when named.
-        if (full || !want.empty()) run("sweep", [] {
-            for (const NeighborSetup& s : neighborConfigs()) printNeighbor(s, modeQpsk12(), 14, gapGrid(planGapMinSpacings(s)));
-        });
+        for (const Section& s : kSections) {
+            if (!on(s)) continue;
+            // Each section is timed so the cost of a section is visible in the log.
+            const auto t0 = std::chrono::steady_clock::now();
+            s.fn();
+            std::printf("    [section %s: %.1f s]\n", s.name,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            std::fflush(stdout);
+        }
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         return 2;

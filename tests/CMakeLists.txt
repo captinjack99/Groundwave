@@ -248,7 +248,26 @@ add_test(NAME ldpc_lowrate_test COMMAND ldpc_lowrate_test)
 # gates, and the loopback through CarrierTx and CarrierRx.
 add_executable(channelizer_test channelizer_test.cpp)
 target_link_libraries(channelizer_test gw_core)
-add_test(NAME channelizer_test COMMAND channelizer_test)
+# It runs as several entries of similar length that can run side by side. Every
+# section of the default run is in exactly one of them: the _sections entry
+# fails when the program has a section that none of the lists below names.
+set(GW_CHANNELIZER_modefloor modefloor)
+set(GW_CHANNELIZER_modefloorcontrols modefloorcontrols)
+set(GW_CHANNELIZER_mixed mixed)
+set(GW_CHANNELIZER_neighbor neighbor)
+set(GW_CHANNELIZER_rest rate capture exact plan plancache foreign pass stop
+    delay block agc wide widefloor retune tx refuse loop composite calib unlike
+    mix skirt wideacq)
+set(GW_CHANNELIZER_TESTS "")
+set(GW_CHANNELIZER_COVERED "")
+foreach(P modefloor modefloorcontrols mixed neighbor rest)
+    add_test(NAME channelizer_test_${P}
+             COMMAND channelizer_test ${GW_CHANNELIZER_${P}})
+    list(APPEND GW_CHANNELIZER_TESTS channelizer_test_${P})
+    list(APPEND GW_CHANNELIZER_COVERED ${GW_CHANNELIZER_${P}})
+endforeach()
+add_test(NAME channelizer_test_sections
+         COMMAND channelizer_test --covers ${GW_CHANNELIZER_COVERED})
 
 # Level calibration: pilot detector accuracy and refusals, injection
 # arithmetic, spectrum check on a synthetic composite, calibration tone.
@@ -440,7 +459,7 @@ foreach(T benchmark_waterfall_smoke benchmark_waterfall_awgn_gate
           passband_loopback_test integration_test rs_chain_test
           dsp_primitives_test computed_params_test passband_snr_test
           window_offset_test link_impairment_test engine_test
-          channelizer_test)
+          ${GW_CHANNELIZER_TESTS})
     if(TEST ${T})
         set_tests_properties(${T} PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})
     endif()
