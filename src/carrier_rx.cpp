@@ -549,7 +549,7 @@ struct CarrierRx::Impl {
         pending_advance = 0; acq_scan_from = 0; searched = 0;
         stall_consumed = 0; stall_steps = 0;
         lb_hold_on = false; lb_run = 0; lb_pre.clear();
-        wsegs.clear(); buf_abs0 = 0; fe_pending.clear(); disc_marks.clear();
+        wsegs.clear(); buf_abs0 = 0; fe_pending.clear(); disc_marks.clear(); fe_held.clear();
         wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
         resetDriftRate(0.0);
         state = CarrierRxState::Searching;
@@ -724,8 +724,11 @@ struct CarrierRx::Impl {
         size_t keep = std::min(rd, 2 * hist_keep);
         // The frames of a failing run are searched for a preamble: what the
         // search may still need is not dropped.
-        if (lb_hold_on && lb_hold_abs >= buf_abs0 && buf_abs0 + rd > lb_hold_abs)
-            keep = std::max(keep, static_cast<size_t>(buf_abs0 + rd - lb_hold_abs));
+        // On the stream air interface makeRoom() may have dropped a part of it:
+        // the rest still stays.
+        const uint64_t from = cfg.air.on ? std::max(lb_hold_abs, buf_abs0) : lb_hold_abs;
+        if (lb_hold_on && from >= buf_abs0 && buf_abs0 + rd > from)
+            keep = std::max(keep, static_cast<size_t>(buf_abs0 + rd - from));
         return keep;
     }
 
@@ -735,6 +738,9 @@ struct CarrierRx::Impl {
         buf.erase(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(drop));
         rd -= drop;
         buf_abs0 += drop;
+        fe_held.erase(std::remove_if(fe_held.begin(), fe_held.end(),
+                                     [&](const FrontEvent& e) { return e.from < buf_abs0; }),
+                      fe_held.end());
         // A piece that ended before the buffer's first sample is no longer needed.
         size_t dead = 0;
         while (dead + 1 < wsegs.size() && wsegs[dead + 1].from <= buf_abs0) ++dead;
@@ -826,9 +832,33 @@ struct CarrierRx::Impl {
     /// drop; its next acquisition measures the offset on the stream as it
     /// arrives. An attempt's samples are turned back like a lock's.
     void applyFrontEvent(size_t idx, double delta_hz, double early) {
+        holdStep(buf_abs0 + idx, delta_hz, early);
         if (state == CarrierRxState::Searching) return;
         retuneFrom(idx, -delta_hz, early);
         if (delta_hz != 0.0) disc_marks.push_back(buf_abs0 + idx);
+    }
+
+    /// Stream air interface: the front-end steps on samples still held, `from`
+    /// counted as buf_abs0 is. A turn-back that is undone (a failed attempt, a
+    /// lost lock) takes its steps with it, and the next lock may be on a
+    /// preamble before them.
+    std::vector<FrontEvent> fe_held;
+
+    void holdStep(uint64_t from, double delta_hz, double early) {
+        if (cfg.air.on && delta_hz != 0.0) fe_held.push_back({from, delta_hz, early});
+    }
+
+    /// A lock was just made: its offset was measured on a preamble that now
+    /// ends at buf[rd], so it lacks every held step from there on. Steps before
+    /// are in the measurement. A turn-back starts with none applied, so each
+    /// is applied once.
+    void applyHeldSteps() {
+        for (const FrontEvent& e : fe_held) {
+            if (e.from < buf_abs0 + rd) continue;
+            retuneFrom(static_cast<size_t>(e.from - buf_abs0), -e.delta_hz, e.early);
+            if (std::find(disc_marks.begin(), disc_marks.end(), e.from) == disc_marks.end())
+                disc_marks.push_back(e.from);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -966,6 +996,13 @@ struct CarrierRx::Impl {
         if (why == CarrierLockLoss::DriftLimit) ++st.drift_limit;
         clearWide();
         resetDriftRate(0.0);
+        // A lock that dies runs the resampler's loop on noise, as far as its
+        // limit, and nothing moves the loop while no lock is held: the search
+        // would run at a ratio no transmission has. Back to the nominal ratio,
+        // where a first tune-in starts. (With no proportional gain, one step
+        // of the integral sets the estimate and the ratio and leaves the
+        // filter's samples in place.)
+        if (sfo_active) sfo.nudge(1.f, 0.f, -static_cast<float>(sfo.rateEstimatePpm()));
         // The buffered samples stay: a preamble that arrived while the frames
         // were failing is in them, and acquisition scans them from the start.
         acq_scan_from = 0;
@@ -1355,6 +1392,7 @@ struct CarrierRx::Impl {
         consume(used);
         if (ok && offset_hz != 0.0) commitWide(offset_hz, used);
         if (state == CarrierRxState::Acquiring) beginTuneIn();
+        if (ok) applyHeldSteps();   // after beginTuneIn(): it may move the buffer
         return true;
     }
 
@@ -1380,6 +1418,9 @@ struct CarrierRx::Impl {
             wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
         }
         state = CarrierRxState::Searching;
+        // The preamble and the frames read behind it left a channel and a
+        // noise estimate that the next preamble would be weighed with.
+        if (cfg.air.on) demod->reset();
         ever_locked = prov_ever_locked;
         st.frames_skipped -= std::min<uint64_t>(st.frames_skipped, prov_skipped);
         resetDriftRate(0.0);
@@ -1586,7 +1627,9 @@ struct CarrierRx::Impl {
         const size_t s = static_cast<size_t>(s_abs - buf_abs0);
         const size_t W = rd + ahead - s;
         lb_done_abs = end_abs;
-        lb_hold_abs = std::max(lb_from_abs, end_abs - ovl);
+        // (The stream air interface says at every frame what it holds: a second
+        // missed preamble searches these samples again.)
+        if (!cfg.air.on) lb_hold_abs = std::max(lb_from_abs, end_abs - ovl);
         win.assign(buf.begin() + static_cast<ptrdiff_t>(s), buf.begin() + static_cast<ptrdiff_t>(rd + ahead));
         const size_t step = std::max<size_t>(pre_len / 2, 1);
         size_t from = 0;
@@ -2092,9 +2135,6 @@ struct CarrierRx::Impl {
                 const size_t near = miss_run < kAirPreamblesMissedLimit ? sym + cp : cp;
                 if (lookBack(pre_len + sym + cp, static_cast<uint64_t>(near))) return true;
                 lb_run = 0;
-                // The second miss searches from the last preamble found again,
-                // so what a search that found nothing let go of is still held.
-                lb_hold_abs = std::min(miss_from_abs, frame_prev_abs);
                 // Otherwise its place is passed over and the channel estimate
                 // stays.
                 ++st.preambles_missed;
@@ -2163,10 +2203,13 @@ struct CarrierRx::Impl {
 
         // A frame that decodes nothing and whose own pilots do not read as the
         // declared word may have been cut on a dead timing. The frame before it
-        // is searched with it: noise reads as the word once in 256 frames.
-        if (!decoded && !read) {
+        // is searched with it: noise reads as the word once in 256 frames. So is
+        // the first frame after it that does read, for a preamble across the
+        // boundary of the two: a new transmission can start on the old one's
+        // frame grid.
+        if (!decoded && (!read || lb_run > 0)) {
             if (lb_run == 0) lb_from_abs = lb_done_abs = std::max(frame_prev_abs, miss_from_abs);
-            ++lb_run;
+            lb_run = read ? 0 : lb_run + 1;
             if (lookBack()) return true;
         } else {
             lb_run = 0;
@@ -2465,6 +2508,7 @@ void CarrierRx::frontEndRetuned(double delta_hz, uint64_t from_sample, double ea
         if (from_sample < oldest)
             throw std::invalid_argument(
                 "frontEndRetuned: from_sample is before the oldest input the receiver still holds");
+        m.holdStep(from_sample, delta_hz, early_samples);
         if (m.state != CarrierRxState::Searching) {
             m.retuneFrom(static_cast<size_t>(from_sample - m.buf_abs0), -delta_hz, early_samples);
             if (delta_hz != 0.0) m.disc_marks.push_back(from_sample);

@@ -67,7 +67,7 @@ CarrierLinkConfig configOf(const OFDMParams& ofdm, uint8_t mode, uint64_t seed_s
 }
 
 Stream makeStream(const OFDMParams& ofdm, uint8_t mode, size_t n_frames, double over_loss_db,
-                  uint64_t first_frame = 0, double ppm = 0.0) {
+                  uint64_t first_frame = 0, double ppm = 0.0, uint32_t first_packet = 0) {
     Stream s;
     s.cfg = configOf(ofdm, mode);
     s.mode = mode;
@@ -78,6 +78,7 @@ Stream makeStream(const OFDMParams& ofdm, uint8_t mode, size_t n_frames, double 
     sc.first_frame = first_frame;
     sc.clock_ppm = ppm;
     sc.fill_bytes = 20000;
+    sc.first_packet = first_packet;
     airtest::Signal sig(sc);
     for (size_t i = 0; i < n_frames; ++i) {
         sig.appendFrames(1, s.x);
@@ -266,17 +267,17 @@ void newTiming() {
     // that is not at its place is what gives it away.
     struct C { size_t plan, first; double pause; double late; };
     const C cs[] = {{3, 1, 5.0, 0.0}, {3, 3, 1.5, 0.0}, {0, 1, 1.0, 0.0}, {0, 1, 0.0, 0.0},
-                    {3, 13, 5.0, 2.3}, {3, 13, 1.5, 2.3}, {0, 13, 1.0, 5.3}, {0, 13, 0.0, 5.3}, {0, 14, 2.3, 2.3},
+                    {3, 13, 5.0, 2.3}, {3, 13, 1.5, 2.3}, {0, 13, 1.0, 5.3}, {0, 12, 0.0, 5.3}, {0, 14, 2.3, 2.3},
                     {1, 9, 1.4, 2.3}};
-    for (const C& c : cs) {
+    for (const C& c : cs) for (uint64_t noise = 1; noise <= 4; ++noise) {
         const Stream a = makeStream(plans()[c.plan].p, 48, c.first, 20.0, 7);
-        const Stream b = makeStream(plans()[c.plan].p, 48, 24, 20.0);
+        const Stream b = makeStream(plans()[c.plan].p, 48, 24, 20.0, 0, 0.0, 100000);   // packets the first one never sent
         ComplexBuf x(1000, ComplexSample(0.f, 0.f));
         x.insert(x.end(), a.x.begin(), a.x.end());
         x.insert(x.end(), static_cast<size_t>(c.pause * static_cast<double>(a.frameLen())) + 37, ComplexSample(0.f, 0.f));
         const size_t begins = x.size();
         x.insert(x.end(), b.x.begin(), b.x.end());
-        addNoise(x, 0, x.size(), a.sigma2, 7);
+        addNoise(x, 0, x.size(), a.sigma2, noise);
         Run r(a.cfg);
         // The input that was there when the receiver took the new preamble.
         size_t at = 0, taken = 0;
@@ -287,7 +288,8 @@ void newTiming() {
         }
         const Ids want = packetsFrom(b, 0, b.frames.size() - 1);
         char tag[160];
-        std::snprintf(tag, sizeof tag, "%s, %zu frames, pause %.1f", plans()[c.plan].name, c.first, c.pause);
+        std::snprintf(tag, sizeof tag, "%s, %zu frames, pause %.1f, noise %llu", plans()[c.plan].name, c.first, c.pause,
+                      static_cast<unsigned long long>(noise));
         const double late = taken > begins ? static_cast<double>(taken - begins - b.preLen()) / static_cast<double>(b.frameLen()) : 1e9;
         std::printf("  %s: %zu packets, %zu missing, taken %.2f frames after its preamble, %s\n", tag, want.size(),
                     missing(want, r.ids), late, r.figures().c_str());

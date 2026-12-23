@@ -754,3 +754,17 @@ endforeach()
 foreach(plan 0 1 2 3 4 5)
     add_test(NAME carrier_rx_track_test_clock${plan} COMMAND carrier_rx_track_test clock ${plan})
 endforeach()
+
+# What the stream receiver keeps and gives back after a lost lock or a failed
+# attempt to tune in.
+add_executable(carrier_rx_recover_test carrier_rx_recover_test.cpp)
+target_link_libraries(carrier_rx_recover_test gw_core)
+foreach(plan 0 1 3)
+    add_test(NAME carrier_rx_recover_test_afc${plan} COMMAND carrier_rx_recover_test afc ${plan})
+    add_test(NAME carrier_rx_recover_test_demod${plan} COMMAND carrier_rx_recover_test demod ${plan})
+    add_test(NAME carrier_rx_recover_test_retune${plan} COMMAND carrier_rx_recover_test retune ${plan})
+endforeach()
+add_test(NAME carrier_rx_recover_test_afc_clock0 COMMAND carrier_rx_recover_test afc 0 10 150)
+add_test(NAME carrier_rx_recover_test_afc_clock3 COMMAND carrier_rx_recover_test afc 3 10 -150 150)
+add_test(NAME carrier_rx_recover_test_afc_old COMMAND carrier_rx_recover_test afc_old)
+add_test(NAME carrier_rx_recover_test_held COMMAND carrier_rx_recover_test held)

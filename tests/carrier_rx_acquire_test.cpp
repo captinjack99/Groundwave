@@ -571,7 +571,10 @@ void fading(size_t pi, size_t runs) {
           std::string(plan.name) + ": the check of the second slip refuses at most 1 lock of 50");
     check(most_again <= 0.8 * limit, std::string(plan.name) + ": the second slip of a right lock is well inside the limit");
     check(left_over < 0.5, std::string(plan.name) + ": the slip of the counter that replaced one is right as well");
-    check(with_replaced > 0, std::string(plan.name) + ": a counter was replaced during an attempt that locked");
+    check(replaced_right == with_replaced, std::string(plan.name) + ": every counter that replaced one is right");
+    // One attempt in five replaces its counter on SSB, one in fifty on FFT 64.
+    if (pi == 1)
+        check(with_replaced > 0, std::string(plan.name) + ": a counter was replaced during an attempt that locked");
     check(confirmed * 100 >= runs * 96, std::string(plan.name) + ": at least 96 of 100 lock");
 }
 

@@ -146,9 +146,10 @@ struct SignalConfig {
     double   cfo_hz = 0.0;
     double   esn0_db = std::numeric_limits<double>::infinity();   ///< a data cell
     uint64_t seed = 1;                 ///< of the noise
-    /** Keep the packet queue at least this long with testPacket(0), (1), ...;
-     *  0: the caller pushes into packetizer() itself. */
+    /** Keep the packet queue at least this long with testPacket(first_packet),
+     *  (first_packet + 1), ...; 0: the caller pushes into packetizer() itself. */
     size_t   fill_bytes = 0;
+    uint32_t first_packet = 0;
 };
 
 struct FrameInfo {
@@ -160,6 +161,7 @@ struct FrameInfo {
 class Signal {
 public:
     explicit Signal(const SignalConfig& c) : cfg_(c), mod_(c.ofdm), rng_(c.seed) {
+        next_id_ = c.first_packet;
         if (c.ofdm.cp_window_taper_pct > 0.f)
             throw std::invalid_argument("airtest::Signal: no tapered signals");
         auto plan = std::make_shared<gw::AirPilotPlan>();

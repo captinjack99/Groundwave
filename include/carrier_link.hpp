@@ -553,7 +553,9 @@ public:
      *  read from the pilots, 5 frames in a clear signal and at most 20. When
      *  the lock is confirmed, the frames held are decoded first, from the first
      *  one after the preamble, and then the ones that follow; with a limit on
-     *  the frames that takes several calls. The buffer has room for a whole
+     *  the frames that takes several calls. An attempt that fails leaves
+     *  nothing behind: the search goes on from one sample after that
+     *  preamble's first body, with the demodulator as new. The buffer has room for a whole
      *  attempt and two more frames with their preambles; it is allocated at
      *  construction and does not grow. With a limit on the frames a call also
      *  searches or reads no more samples than it brought plus one search window
@@ -707,7 +709,10 @@ public:
      *  beyond that are refused, not silently changed). A retune reported
      *  before the receiver's own latest correction change (a drift retune at
      *  the periodic preamble of a frame still being decoded) composes with it:
-     *  the two steps add. Also throws with afc on (the resampler breaks the
+     *  the two steps add. With air.on true a step stays with its sample while
+     *  that is held: when an attempt fails or a lock is lost, and the next
+     *  lock is on a preamble before the step, it is applied again to the
+     *  samples from there on. Also throws with afc on (the resampler breaks the
      *  sample-index mapping) and for a non-finite delta_hz.
      *
      *  early_samples, at least 0 and less than 1 (else it throws): the
@@ -729,7 +734,10 @@ public:
      *  filter narrowed then must be centered there or be left that much
      *  wider. */
     double searchRangeHz() const;
-    float clockPpm() const;           ///< sample-rate offset estimate
+    /** Sample-rate offset estimate, in ppm. With afc on it is the resampler
+     *  loop's, and a lost lock puts the loop back to 0: after noise it says
+     *  nothing about the next transmission. */
+    float clockPpm() const;
     float windowDelaySamples() const;
     /** Channel estimate per FFT bin at the last preamble. */
     const ComplexBuf& channelEstimate() const;
