@@ -989,7 +989,7 @@ void testHoleOn(QCoreApplication& app, const char* name, const Setup& plan, doub
                       static_cast<unsigned long long>(h.rx.codewords), static_cast<unsigned long long>(h.rx.acquisitions),
                       static_cast<unsigned long long>(h.rx.locks_lost), had ? "locked" : "not locked", again < 0.0 ? -1.0 : again - t, 100.0 * h.heard);
         check(h.told == 1 && failed == 0 && h.rx.codewords > 0 && h.rx.locks_lost == lost && h.rx.acquisitions == lost + 1 &&
-                  h.rx.acq_unconfirmed == 0 && h.looks.back().locked && h.heard >= 0.99, m);
+                  h.looks.back().locked && h.heard >= 0.99, m);
     }
     std::remove(in.c_str());
 }

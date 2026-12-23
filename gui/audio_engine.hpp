@@ -242,7 +242,7 @@ struct TxFeedPlan {
     double   longest_wait_s   = 0.0;    ///< longest time between the starts of two frames that take something
 };
 
-/** The feed plan of `mode` on `cfg` (air.on true). `opus_frame_s` is the longest
+/** The feed plan of `mode` on `cfg`. `opus_frame_s` is the longest
  *  Opus frame of the carrier's streams. Throws std::invalid_argument for a mode
  *  the configuration cannot send. */
 TxFeedPlan makeTxFeedPlan(const CarrierLinkConfig& cfg, uint8_t mode, double opus_frame_s);
@@ -442,10 +442,6 @@ public:
     /// SIGNAL_GONE_FRAMES), since startup.
     uint64_t signalLostCount() const {
         return signal_lost_.load(std::memory_order_relaxed);
-    }
-    /// Frames whose PLS was not accepted by the link layer, since startup.
-    uint64_t plsFailureCount() const {
-        return pls_failures_.load(std::memory_order_relaxed);
     }
     /// Codewords the receiver has decoded and accepted of those it has cut
     /// since the last rebuild (the link layer's own counts).
@@ -701,7 +697,6 @@ private:
     static constexpr size_t kMaxCarriers       = 2;
     static constexpr size_t FER_DISPLAY_WINDOW = 128;
     static constexpr size_t FER_SYNC_WINDOW    = 16;
-    static constexpr size_t PENDING_RING       = 64;   // the link's 6-bit frame counter
     static constexpr size_t SENT_LOG_PACKETS   = 4096; // Carrier::sent_log
 
     /** The result of one unit-peak measurement (see startUnitPeak()). */
@@ -752,7 +747,6 @@ private:
         bool     tx_held = false;               ///< emits nothing: injection blocked, or mode or frame refused
         bool     tx_stall_said = false;         ///< "the mix has not taken its samples" was said (loopback)
         float    level_db = 0.f;                ///< carrier level on the summed route (0 on the modem route)
-        std::array<std::chrono::steady_clock::time_point, PENDING_RING> pending_tx_times{};
         // The last packets given to the transmitter. A received packet that is
         // one of them says that the signal is this end's own, and how long it took.
         struct SentPacket { uint64_t key; double at_s; uint8_t stream; };
@@ -1293,6 +1287,8 @@ private:
      *  its push to `sum`. A packet this end never sent takes the latency shown
      *  back to 0 (no figure): it is another station's signal. */
     void   noteReceivedPacket(Carrier& c, const LinkPacket& p, LatencySum& sum);
+    /** Book one frame report: frame statistics, the frame-error windows, the
+     *  sync FSM, EVM, concealment for the audio that was lost. */
     void   handleStreamFrame(Carrier& c, const CarrierRxFrame& f);
     std::string built_config_;          ///< configWithoutModes() as syncConfig() read it
     uint64_t    built_gen_ = 0;         ///< config_gen_ at the last rebuild
@@ -1347,9 +1343,6 @@ private:
     /// The carrier's receive filter plan has a wide passband beyond the
     /// narrow one (cfo_acquisition_range_hz above 0) and the converter exists.
     bool hasAcquisitionRange(const Carrier& c) const;
-    /** Book one frame report: frame statistics, the frame-error windows, the
-     *  sync FSM, EVM, concealment for the audio that was lost. */
-    void handleRxFrame(Carrier& c, const CarrierRxFrame& f);
     /** Send the channel estimate of the last preamble to the GUI trace. */
     void pushChannelResponse(Carrier& c);
     /** Takes the AGC's steps out of the converter's output (Carrier::rx_out):
@@ -1499,7 +1492,6 @@ private:
     std::vector<TxFrameRecord>   tx_log_;
     std::atomic<uint64_t>        acquisitions_{0};
     std::atomic<uint64_t>        signal_lost_{0};
-    std::atomic<uint64_t>        pls_failures_{0};
     std::atomic<uint64_t>        codewords_total_{0};
     std::atomic<uint64_t>        codewords_ok_{0};
     /// Test seam (setTxModcodOverride): -1 = none, else (modulation << 8 | rate).

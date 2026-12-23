@@ -524,7 +524,6 @@ struct LinkResult {
     double   t_step      = -1.0, t_back = -1.0;
     unsigned long long ok_step = 0, bad_step = 0, ok_back = 0, bad_back = 0;
     uint64_t signal_lost = 0;
-    uint64_t pls_fail    = 0;
     SyncState sync_end   = SyncState::Searching;
     double   snr_db      = 0.0;     // means over the last window of the run
     double   clock_ppm   = 0.0;
@@ -605,7 +604,6 @@ LinkResult runLink(QCoreApplication& app,
     r.acq_total   = eng.acquisitionCount();
     r.reacq       = locked ? r.acq_total - acq_lock : 0;
     r.signal_lost = eng.signalLostCount();
-    r.pls_fail    = eng.plsFailureCount();
     r.sync_end    = end.stats.sync_state;
     r.log         = eng.txFrameLog();
     if (locked) {
@@ -652,12 +650,12 @@ LinkResult runLinkCase(QCoreApplication& app, const LinkCase& c) {
     const double exp_cfo   = -12000.0 * c.ch.clock_ppm * 1e-6;
     std::printf("  first lock %.2f s | after lock: ok %llu, bad %llu (FER %.4f) | "
                 "acquisitions %llu (re-acquisitions %llu) | signal lost %llu | "
-                "PLS failures %llu | end sync %s\n",
+                "end sync %s\n",
                 r.t_lock, r.ok_after, r.bad_after, r.fer(),
                 static_cast<unsigned long long>(r.acq_total),
                 static_cast<unsigned long long>(r.reacq),
                 static_cast<unsigned long long>(r.signal_lost),
-                static_cast<unsigned long long>(r.pls_fail), syncStateName(r.sync_end));
+                syncStateName(r.sync_end));
     std::printf("  readouts (last 4 s): SNR %.1f dB (injected %.1f per sample, about "
                 "%.1f in band) | clock %.2f ppm (range %.2f..%.2f; injected %+.1f) | "
                 "CFO %.3f Hz (injected %+.3f)\n",

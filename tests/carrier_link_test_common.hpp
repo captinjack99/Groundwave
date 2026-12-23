@@ -495,7 +495,6 @@ struct WideTrial {
     size_t cut_after_fail = 0, good_after_fail = 0;  // frames cut after the first failed one, and how many decoded in full
     double frame_s = 0.0;
     int    loss = 0;            // last lock loss
-    size_t pls_failed = 0;
     size_t drift_retunes = 0;
     size_t drift_limit = 0;     // locks lost at the drift limit
     size_t realigned = 0;       // times a periodic preamble moved the window back
@@ -551,7 +550,6 @@ inline WideTrial wideTrial(const CarrierLinkConfig& cfg, double off_hz, double d
     r.cfo_err_hz = std::fabs(static_cast<double>(o.cfo_hz) - end_off);
     r.frame_s = static_cast<double>(carrierFrameSamples(cfg)) / fs;
     r.loss = static_cast<int>(o.loss);
-    r.pls_failed = o.st.pls_failed;
     r.drift_retunes = o.st.drift_retunes;
     r.drift_limit = o.st.drift_limit;
     r.realigned = o.st.window_realigned;

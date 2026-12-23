@@ -498,7 +498,7 @@ constexpr size_t kBurstFrames = 16;
 // One burst through CarrierRx: random leading noise, F frames of mode 48 with
 // a periodic preamble every second frame (so the periodic check runs), noise
 // at `esn0_db`. Returns the receiver's counts.
-struct BurstResult { uint64_t acq = 0, lost = 0, frames = 0, checks_failed = 0, realigned = 0, jumps = 0, jumps_followed = 0, unconfirmed = 0, pls_failed = 0, stall = 0, resets = 0, lookback = 0; size_t sent_frames = 0; uint64_t cw = 0, cw_ok = 0; bool first_packet_ok = false, ok = false; };
+struct BurstResult { uint64_t acq = 0, lost = 0, frames = 0, checks_failed = 0, realigned = 0, jumps = 0, jumps_followed = 0, stall = 0, resets = 0, lookback = 0; size_t sent_frames = 0; uint64_t cw = 0, cw_ok = 0; bool first_packet_ok = false, ok = false; };
 
 // `pad_fixed` >= 0 replaces the seed's random lead-in (samples before the
 // burst); the noise stays the seed's, sample for sample.
@@ -525,8 +525,6 @@ BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db
     r.lost = rx.stats().locks_lost;
     r.frames = rx.stats().frames;
     r.realigned = rx.stats().window_realigned;
-    r.unconfirmed = rx.stats().acq_unconfirmed;
-    r.pls_failed = rx.stats().pls_failed;
     r.cw = rx.stats().codewords;
     r.cw_ok = rx.stats().codewords_ok;
     LinkPacket first;
@@ -603,8 +601,7 @@ void testSmallFftAcquisition(int only_plan = -1) {
 // 14r2: the first codeword after a lock. The receiver holds the samples while it
 // tunes in and then decodes the held frames, so a burst that starts with a
 // preamble gives up its first packet too. Bursts of floor mode 48, 3 dB over
-// its loss point, random lead-ins: one acquisition, none dropped unconfirmed,
-// every frame cut but at most the last, no failed codeword, and packet 0 comes
+// its loss point, random lead-ins: one acquisition, every frame cut but at most the last, no failed codeword, and packet 0 comes
 // out first and unchanged. (carrier_rx_acquire_test judges the same from random
 // instants of a running signal; this is the start of a burst.)
 void testFirstCodeword() {
@@ -618,7 +615,7 @@ void testFirstCodeword() {
         size_t good = 0;
         for (uint32_t seed = 1; seed <= kBursts; ++seed) {
             const BurstResult r = runSmallFftBurst(p.o, kLowRateFloor, esn0, seed, kBurstFrames);
-            if (r.acq == 1 && r.unconfirmed == 0 && r.frames + 1 >= r.sent_frames && r.cw > 0 &&
+            if (r.acq == 1 && r.frames + 1 >= r.sent_frames && r.cw > 0 &&
                 r.cw_ok == r.cw && r.first_packet_ok) ++good;
         }
         char msg[260];
@@ -634,8 +631,7 @@ void testFirstCodeword() {
 // length and found for its neighbors would show here. The sweep takes every
 // 14th length across 1500 samples (more than a window step) and every length
 // around 171 and 915, at the floor level and at 30 dB. Every burst must be
-// found on its first preamble: one acquisition, none dropped unconfirmed, every
-// frame cut.
+// found on its first preamble: one acquisition, every frame cut.
 void testStartSweep() {
     std::printf("=== 14r3: burst start slid against the search windows (SSB, noise seed 2406) ===\n");
     std::vector<long> pads;
@@ -650,7 +646,7 @@ void testStartSweep() {
         std::string which;
         for (long pad : pads) {
             const BurstResult r = runSmallFftBurst(o, kLowRateFloor, esn0, 2406, kBurstFrames, pad);
-            if (!(r.acq == 1 && r.unconfirmed == 0 && r.frames == r.sent_frames)) {
+            if (!(r.acq == 1 && r.frames == r.sent_frames)) {
                 ++missed;
                 if (which.size() < 60) which += (which.empty() ? "" : ",") + std::to_string(pad);
             }
@@ -858,9 +854,8 @@ void testLockLatency() {
 //                 report the offset to 0.1 subcarrier;
 //   past the limit R + 1 and R + 4: the preamble is found and refused, nothing
 //                 locks, no frame is delivered;
-//   beyond the search R + 8, R + 12, 40: nothing may lock or deliver (a
-//                 provisional lock dropped unconfirmed is allowed).
-struct GridBurst { uint64_t acq = 0, frames = 0, refused = 0, unconfirmed = 0; size_t sent = 0, delivered = 0, corrupt = 0; uint64_t cw = 0, cw_ok = 0; double cfo_err_sc = 1e9; };
+//   beyond the search R + 8, R + 12, 40: nothing may lock or deliver.
+struct GridBurst { uint64_t acq = 0, frames = 0, refused = 0; size_t sent = 0, delivered = 0, corrupt = 0; uint64_t cw = 0, cw_ok = 0; double cfo_err_sc = 1e9; };
 
 GridBurst runGridBurst(const OFDMParams& o, double range_sc, double off_sc, double esn0_db, uint32_t seed, size_t frames) {
     const uint8_t m48 = kLinkModeLowRateFrom;
@@ -890,14 +885,13 @@ GridBurst runGridBurst(const OFDMParams& o, double range_sc, double off_sc, doub
     feedChunks(rx, x, 2048);
     const RxOut o2 = finish(rx, pk.sent);
     r.acq = o2.st.acquisitions; r.frames = o2.st.frames; r.refused = o2.st.offset_refused;
-    r.unconfirmed = o2.st.acq_unconfirmed;
     r.cw = o2.st.codewords; r.cw_ok = o2.st.codewords_ok;
     r.delivered = o2.d.ids.size(); r.corrupt = o2.d.corrupt;
     r.cfo_err_sc = std::fabs(static_cast<double>(o2.cfo_hz) - off_hz) / spacing;
     return r;
 }
 
-struct GridCell { size_t n = 0, locked = 0, decoded = 0, refused = 0, falsel = 0, unconfirmed = 0, freq_ok = 0, delivered = 0; uint64_t cw = 0, cw_ok = 0; };
+struct GridCell { size_t n = 0, locked = 0, decoded = 0, refused = 0, falsel = 0, freq_ok = 0, delivered = 0; uint64_t cw = 0, cw_ok = 0; };
 
 void testAcquisitionGrid(size_t bursts, bool full, int only_plan = -1, double low_shift_db = 0.0, bool beyond_only = false) {
     std::printf("=== 14v: acquisition grid (%zu bursts a cell%s) ===\n", bursts, full ? ", full grid" : "");
@@ -940,7 +934,7 @@ void testAcquisitionGrid(size_t bursts, bool full, int only_plan = -1, double lo
         // kLoss1 + 1 dB; the lock itself is gated at -4.37 dB by 14r.
         const double low = kLoss1.lowrate_bpsk_14 + 1.0 + low_shift_db;
         const double levels[] = {low, 10.0, 30.0};
-        std::printf("  %s\n    offset(sc) range  level(dB)  locked decoded refused false unconfirmed delivered  codewords ok\n", p.name);
+        std::printf("  %s\n    offset(sc) range  level(dB)  locked decoded refused false delivered  codewords ok\n", p.name);
         for (const Off& of : offs) {
             // An offset at or past half the sample rate wraps onto the other
             // side of the band and means nothing; the range must also fit the
@@ -962,10 +956,9 @@ void testAcquisitionGrid(size_t bursts, bool full, int only_plan = -1, double lo
                         if (r.refused > 0 && r.acq == 0) ++c.refused;
                         if (r.acq > 0 || r.frames > 0 || r.delivered > 0) ++c.falsel;
                     }
-                    c.unconfirmed += r.unconfirmed;
                     c.delivered += r.delivered;
                 }
-                std::printf("    %9.2f %5.0f %9.2f  %6zu %7zu %7zu %5zu %11zu %9zu  %5.1f %%\n", of.sc, of.range, esn0, c.locked, c.decoded, c.refused, c.falsel, c.unconfirmed, c.delivered,
+                std::printf("    %9.2f %5.0f %9.2f  %6zu %7zu %7zu %5zu %9zu  %5.1f %%\n", of.sc, of.range, esn0, c.locked, c.decoded, c.refused, c.falsel, c.delivered,
                             c.cw ? 100.0 * static_cast<double>(c.cw_ok) / static_cast<double>(c.cw) : 0.0);
                 char msg[260];
                 const bool lowlvl = esn0 < 0.0;
@@ -979,22 +972,9 @@ void testAcquisitionGrid(size_t bursts, bool full, int only_plan = -1, double lo
                                   p.name, of.sc, of.range, esn0, c.refused, c.n, c.falsel, need_pct);
                     check(c.falsel == 0 && c.refused * 100 >= c.n * need_pct, msg);
                 } else {
-                    std::snprintf(msg, sizeof msg, "%s, offset %.2f sc beyond the search (range %.0f) at %.2f dB: %zu of %zu bursts with a lock or a frame that survived (need 0), %zu dropped unconfirmed",
-                                  p.name, of.sc, of.range, esn0, c.falsel, c.n, c.unconfirmed);
+                    std::snprintf(msg, sizeof msg, "%s, offset %.2f sc beyond the search (range %.0f) at %.2f dB: %zu of %zu bursts with a lock or a frame that survived (need 0)",
+                                  p.name, of.sc, of.range, esn0, c.falsel, c.n);
                     check(c.falsel == 0, msg);
-                    // A narrow plan (the SSB plan, 77 of 256 bins) searches 12
-                    // subcarriers past its range, so a preamble past the range
-                    // is found at its own offset and refused instead of
-                    // aliasing into the range and being dropped after a
-                    // provisional lock. Measured on the SSB plan with 100 bursts
-                    // a cell, 24 cells at 23 to 40 subcarriers at 10 and 30 dB:
-                    // unconfirmed 7 to 18 a cell before, 0 in every cell after.
-                    // The wider plans stay at 0 to 4 in 300, so no gate there.
-                    if (narrow) {
-                        std::snprintf(msg, sizeof msg, "%s, offset %.2f sc (range %.0f) at %.2f dB: %zu of %zu bursts dropped unconfirmed (need 0)",
-                                      p.name, of.sc, of.range, esn0, c.unconfirmed, c.n);
-                        check(c.unconfirmed == 0, msg);
-                    }
                 }
             }
         }
@@ -1033,99 +1013,6 @@ void testAcceptEdge() {
                           p.name, esn0, in_ok, n, p.limit_sc, out_ok, n);
             std::printf("  %s\n", msg);
             check(in_ok == n && out_ok == n, msg);
-        }
-    }
-}
-
-// 14z: what a provisional lock that is dropped unconfirmed costs. A burst of
-// `a_frames` frames at a carrier offset past the search (the receiver takes it
-// for a preamble at an aliased offset, locks provisionally, and drops the lock
-// when the first frame's PLS fails), directly followed by an in-range burst of
-// 4 frames at 0.45 subcarrier, so the second preamble arrives one preamble
-// spacing (a_frames = 2) or one frame (a_frames = 1) after the first. The
-// control is the same stream with silence in place of the first burst.
-struct ProvTrial {
-    uint64_t acq = 0, unconfirmed = 0;
-    size_t delivered = 0, sent = 0;
-    long lock_at = -1, drop_at = -1;   // sample index (64-sample chunks) of the provisional lock and of its drop
-    long b_start = 0;
-};
-
-ProvTrial runProvTrial(const OFDMParams& o, double off_a_sc, double esn0_db, uint32_t seed, size_t a_frames, bool with_a) {
-    const uint8_t m48 = kLinkModeLowRateFrom;
-    CarrierLinkConfig cfg = makeCfg(o, m48, m48, kLowRateFloor);
-    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
-    const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
-    const size_t pad = 37 + (seed * 2654435761u) % (3 * cfg.ofdm.symbolLength());
-    ComplexBuf xa(pad, ComplexSample(0.f, 0.f));
-    {
-        CarrierTx tx(cfg);
-        Packets pk(0x9E000000u + seed);
-        for (size_t f = 0; f < a_frames; ++f) {
-            pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
-            tx.emitFrame(xa);
-        }
-    }
-    ComplexBuf xb;
-    CarrierTx txb(cfg);
-    Packets pkb(0x9E100000u + seed);
-    for (size_t f = 0; f < 4; ++f) {
-        pkb.topUp(txb, 2 * txb.framePayloadBytes() + 64);
-        txb.emitFrame(xb);
-    }
-    rotateCarrier(xb, 0.45 * spacing, fs);
-    if (with_a) rotateCarrier(xa, ((seed & 1u) ? -1.0 : 1.0) * off_a_sc * spacing, fs);
-    else std::fill(xa.begin(), xa.end(), ComplexSample(0.f, 0.f));
-    ProvTrial r;
-    r.b_start = static_cast<long>(xa.size());
-    ComplexBuf x = xa;
-    x.insert(x.end(), xb.begin(), xb.end());
-    x.insert(x.end(), 2 * cfg.ofdm.symbolLength(), ComplexSample(0.f, 0.f));
-    addNoise(x, sigma2For(cfg, esn0_db), 0x9E200000u + seed);
-    CarrierRx rx(cfg);
-    const size_t chunk = 64;
-    for (size_t i = 0; i < x.size(); i += chunk) {
-        rx.process(x.data() + i, std::min(chunk, x.size() - i));
-        const long at = static_cast<long>(std::min(x.size(), i + chunk));
-        if (r.lock_at < 0 && rx.state() == CarrierRxState::Locked) r.lock_at = at;
-        if (r.lock_at >= 0 && r.drop_at < 0 && rx.stats().acq_unconfirmed > 0) r.drop_at = at;
-    }
-    const RxOut out = finish(rx, pkb.sent);
-    r.acq = out.st.acquisitions;
-    r.unconfirmed = out.st.acq_unconfirmed;
-    r.delivered = out.d.ids.size();
-    r.sent = pkb.sent.size();
-    return r;
-}
-
-void measureProvisionalCost(size_t bursts, int only_plan, double off_sc, double esn0_db) {
-    std::printf("=== 14z: cost of a dropped provisional lock (offset %.1f sc, %.2f dB, %zu bursts a cell) ===\n", off_sc, esn0_db, bursts);
-    struct P { const char* name; OFDMParams o; };
-    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
-                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
-                     {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
-    std::printf("  plan                       first burst  dropped locks  mean s locked  second burst in those: packets delivered, control, bursts with fewer than control, first burst ends (s) after its preamble\n");
-    int pi = -1;
-    for (const P& p : ps) {
-        if (only_plan >= 0 && ++pi != only_plan) continue;
-        const CarrierLinkConfig cfg = makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, kLowRateFloor);
-        const double frame_s = static_cast<double>(cfg.frame.symbols_per_frame * cfg.ofdm.symbolLength()) / static_cast<double>(p.o.sample_rate);
-        for (size_t a_frames : {static_cast<size_t>(2), static_cast<size_t>(1)}) {
-            size_t dropped = 0, deliv = 0, ctrl = 0, worse = 0;
-            double sec = 0.0;
-            for (size_t b = 0; b < bursts; ++b) {
-                const uint32_t seed = static_cast<uint32_t>(b + 1);
-                const ProvTrial t = runProvTrial(p.o, off_sc, esn0_db, seed, a_frames, true);
-                if (t.unconfirmed == 0 || t.lock_at < 0 || t.drop_at < 0) continue;
-                const ProvTrial c = runProvTrial(p.o, off_sc, esn0_db, seed, a_frames, false);
-                ++dropped;
-                sec += static_cast<double>(t.drop_at - t.lock_at) / static_cast<double>(p.o.sample_rate);
-                deliv += t.delivered;
-                ctrl += c.delivered;
-                if (t.delivered < c.delivered) ++worse;
-            }
-            std::printf("  %-26s %2zu frames    %9zu       %9.2f      %zu, %zu, %zu   (frame %.2f s)\n", p.name, a_frames, dropped,
-                        dropped ? sec / static_cast<double>(dropped) : 0.0, deliv, ctrl, worse, frame_s);
         }
     }
 }
@@ -1491,8 +1378,8 @@ void measureWide(int which) {
             }
             const double woff = ((static_cast<int>(rng() % 20001) - 10000) / 10000.0) * kSsbRangeHz;
             const WideTrial t = wideTrial(ssbConfig(kSsbRangeHz), woff, delay, kLoss1.qpsk_half, 5000 + k, 12);
-            std::printf("    wide, offset %+6.2f subcarriers: %zu of %zu codewords failed, acq %zu, lock at %.2f s, cfo error %.2f Hz, wide %.2f Hz, last loss %d, frames %zu, pls failed %zu\n",
-                        woff / kSsbSpacingHz, t.cw - t.cw_ok, t.cw, t.acq, t.lock_s, t.cfo_err_hz, t.wide_hz, t.loss, t.frames, t.pls_failed);
+            std::printf("    wide, offset %+6.2f subcarriers: %zu of %zu codewords failed, acq %zu, lock at %.2f s, cfo error %.2f Hz, wide %.2f Hz, last loss %d, frames %zu\n",
+                        woff / kSsbSpacingHz, t.cw - t.cw_ok, t.cw, t.acq, t.lock_s, t.cfo_err_hz, t.wide_hz, t.loss, t.frames);
         }
         std::printf("  range 0 with offset: %zu of %zu codewords failed; wide range with offset: %zu of %zu; range 0 without offset: %zu of %zu\n",
                     bad[0], cw[0], bad[1], cw[1], bad[2], cw[2]);
@@ -1502,8 +1389,8 @@ void measureWide(int which) {
         int bad = 0;
         for (uint32_t k = 0; k < 16; ++k) {
             const WideTrial t = wideTrial(ssbConfig(kSsbRangeHz), hz, 0.1 * (k % 10), kLoss1.qpsk_half, 6000 + k, 8);
-            if (t.pls_failed > 0 || t.acq != 1) ++bad;
-            std::printf("  seed %u: acq %zu pls failed %zu cw %zu/%zu wide %.1f%s", k, t.acq, t.pls_failed, t.cw_ok, t.cw, t.wide_hz, (k % 2) ? "\n" : "   |");
+            if (t.acq != 1) ++bad;
+            std::printf("  seed %u: acq %zu cw %zu/%zu wide %.1f%s", k, t.acq, t.cw_ok, t.cw, t.wide_hz, (k % 2) ? "\n" : "   |");
         }
         std::printf("trials with a bad lock: %d of 16\n", bad);
     }
@@ -1563,7 +1450,7 @@ void measureLockRate(size_t bursts) {
 // that hold no preamble (noise alone, or payload turned by a random offset to
 // 12 subcarriers plus noise) and how many of them make it acquire. The SSB
 // plan has its +-10 subcarrier offset range on, the others have none.
-struct FalseLockRun { size_t acquisitions = 0, streams_locked = 0, delivered = 0, unconfirmed = 0; double seconds = 0.0; };
+struct FalseLockRun { size_t acquisitions = 0, streams_locked = 0, delivered = 0; double seconds = 0.0; };
 
 ComplexBuf payloadStream(const CarrierLinkConfig& cfg, uint32_t st, int mask, int frames = 40);
 
@@ -1586,7 +1473,6 @@ FalseLockRun falseLockRun(const OFDMParams& o, double range_hz, const FaSource& 
         CarrierRx rx(cfg);
         for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
         r.acquisitions += rx.stats().acquisitions;
-        r.unconfirmed += rx.stats().acq_unconfirmed;
         { LinkPacket lp; while (rx.pop(lp)) ++r.delivered; }
         if (rx.stats().acquisitions) ++r.streams_locked;
         samples += x.size();
@@ -1597,9 +1483,7 @@ FalseLockRun falseLockRun(const OFDMParams& o, double range_hz, const FaSource& 
 
 // 14w: false locks. Streams of 100 frames that hold no preamble (noise alone, or
 // payload turned by a random offset of up to 12 subcarriers plus noise), through
-// the whole receiver: no lock may survive the provisional state and no frame
-// may be delivered. A provisional lock that the first frame's PLS does not
-// confirm is dropped and counts as refused (acq_unconfirmed), which is allowed.
+// the whole receiver: no lock may be made and no frame may be delivered.
 void testFalseLockGate(size_t streams, int only_plan = -1) {
     std::printf("=== 14w: false locks on input with no preamble (%zu streams a cell) ===\n", streams);
     struct P { const char* name; OFDMParams o; double range_hz; };
@@ -1614,8 +1498,8 @@ void testFalseLockGate(size_t streams, int only_plan = -1) {
         for (const FaSource& s : srcs) {
             const FalseLockRun r = falseLockRun(p.o, p.range_hz, s, streams);
             char msg[300];
-            std::snprintf(msg, sizeof msg, "%s, %s: %zu of %zu streams (%.0f s) acquired, %zu frames delivered, %zu locks dropped unconfirmed (allowed; need none acquired and none delivered)",
-                          p.name, s.name, r.streams_locked, streams, r.seconds, r.delivered, r.unconfirmed);
+            std::snprintf(msg, sizeof msg, "%s, %s: %zu of %zu streams (%.0f s) acquired, %zu frames delivered (need none acquired and none delivered)",
+                          p.name, s.name, r.streams_locked, streams, r.seconds, r.delivered);
             std::printf("  %s\n", msg);
             check(r.streams_locked == 0 && r.acquisitions == 0 && r.delivered == 0, msg);
         }
@@ -2010,7 +1894,6 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--searchwin") { printSearchWindows(); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--payloadratio") { measurePayloadRatio(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 10000u, argc > 3 ? std::atoi(argv[3]) : -1, argc > 4 ? static_cast<uint32_t>(std::atoi(argv[4])) : 0u); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--grid") { testAcquisitionGrid(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200u, true, argc > 3 ? std::atoi(argv[3]) : -1, argc > 4 ? std::atof(argv[4]) : 0.0, argc > 5 && std::string(argv[5]) == "beyond"); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
-        if (argc >= 2 && std::string(argv[1]) == "--provlock") { measureProvisionalCost(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 40u, argc > 3 ? std::atoi(argv[3]) : -1, argc > 4 ? std::atof(argv[4]) : 24.0, argc > 5 ? std::atof(argv[5]) : 10.0); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--payloadfa") { measurePayloadFalseAlarm(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 10000u, argc > 3 ? std::atoi(argv[3]) : 2, argc > 4 ? std::atof(argv[4]) : 30.0, argc > 5 ? std::atof(argv[5]) : 12.0, argc > 6 ? std::atoi(argv[6]) : 3); return 0; }
         if (argc >= 2 && std::string(argv[1]) == "--falsegate") { testFalseLockGate(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 20u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc >= 2 && std::string(argv[1]) == "--falselock") { measureFalseLock(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 20u); return 0; }
@@ -2031,8 +1914,8 @@ int main(int argc, char** argv) {
             for (long k = 0; k < count; ++k) {
                 const long pad = first + k * step;
                 const BurstResult r = runSmallFftBurst(plans[pi], kLowRateFloor, esn0, seed, kBurstFrames, pad);
-                std::printf("pad %ld: %s acq %llu dropped %llu cut %llu\n", pad, (r.acq == 1 && r.unconfirmed == 0 && r.frames == r.sent_frames) ? "found" : "MISSED",
-                            static_cast<unsigned long long>(r.acq), static_cast<unsigned long long>(r.unconfirmed), static_cast<unsigned long long>(r.frames));
+                std::printf("pad %ld: %s acq %llu cut %llu\n", pad, (r.acq == 1 && r.frames == r.sent_frames) ? "found" : "MISSED",
+                            static_cast<unsigned long long>(r.acq), static_cast<unsigned long long>(r.frames));
             }
             return 0;
         }
@@ -2047,10 +1930,10 @@ int main(int argc, char** argv) {
             const size_t frames = argc > 6 ? static_cast<size_t>(std::atoi(argv[6])) : kBurstFrames;
             for (uint32_t s = first; s < first + count; ++s) {
                 const BurstResult r = runSmallFftBurst(plans[pi], kLowRateFloor, esn0, s, frames);
-                std::printf("burst %u at %.2f dB: %llu acquisitions, %llu locks lost, %llu provisional locks dropped, %llu of %zu frames cut, %llu frames without a PLS, %llu stall drops, %llu estimator resets, %llu look-back relocks\n",
+                std::printf("burst %u at %.2f dB: %llu acquisitions, %llu locks lost, %llu of %zu frames cut, %llu stall drops, %llu estimator resets, %llu look-back relocks\n",
                             static_cast<unsigned>(s), esn0, static_cast<unsigned long long>(r.acq), static_cast<unsigned long long>(r.lost),
-                            static_cast<unsigned long long>(r.unconfirmed), static_cast<unsigned long long>(r.frames), r.sent_frames,
-                            static_cast<unsigned long long>(r.pls_failed), static_cast<unsigned long long>(r.stall),
+                            static_cast<unsigned long long>(r.frames), r.sent_frames,
+                            static_cast<unsigned long long>(r.stall),
                             static_cast<unsigned long long>(r.resets), static_cast<unsigned long long>(r.lookback));
             }
             return 0;
@@ -2071,7 +1954,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 3 && std::string(argv[1]) == "--widemeasure") { measureWide(std::atoi(argv[2])); return 0; }
         if (argc == 2 && std::string(argv[1]) == "--payloadknown") { testPayloadKnownFalse(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
-        return runProgram(argc, argv, "carrier_link_acquire_test", "|--searchwin|--payloadratio|--grid|--provlock|--payloadfa|--falsegate|--falselock|--lockrate|--searchcpu|--track|--acceptedge|--startsweep|--burst|--smallfft|--fastsearch|--pchecktime|--pcheck|--driftzero|--driftrate|--widemeasure|--payloadknown",
+        return runProgram(argc, argv, "carrier_link_acquire_test", "|--searchwin|--payloadratio|--grid|--payloadfa|--falsegate|--falselock|--lockrate|--searchcpu|--track|--acceptedge|--startsweep|--burst|--smallfft|--fastsearch|--pchecktime|--pcheck|--driftzero|--driftrate|--widemeasure|--payloadknown",
                           kSections, sizeof kSections / sizeof kSections[0]);
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
