@@ -311,6 +311,7 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierMod
         linkPreambleLongSymsFor(static_cast<uint8_t>(floor_mode), ofdm) == 0)
         throw std::invalid_argument(tooNarrowForPreamble(alloc.dataCount()));
     cfg.air.preamble_long_syms = K;
+    cfg.air.preamble_forced = modes.preamble_long_syms != 0;
     cfg.air.plan = airPlanFromOfdm(ofdm);
     cfg.air.frame = airFrame(cfg.air.plan);
     if (!cfg.air.frame.ok) throw std::invalid_argument(cfg.air.frame.reason);
@@ -331,7 +332,7 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierMod
     cfg.frame.interleaver_seed = modes.interleaver_seed;
     cfg.preamble_every_frames = pre.P_pre;
     cfg.tx_mode = static_cast<uint8_t>(floor_mode);
-    why = carrierModeProblem(cfg, cfg.tx_mode);
+    why = validateCarrierLinkConfig(cfg);
     if (!why.empty()) throw std::invalid_argument(why);
     return cfg;
 }
@@ -356,6 +357,15 @@ std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode) {
     if (!rate.ok) return name + " cannot be sent on this carrier. " + rate.reason;
     if (rate.payload_bytes == 0)
         return name + " carries no payload on this carrier: choose a more compact mode.";
+    if (!cfg.air.preamble_forced) {
+        // A receiver at this mode's loss point does not find a shorter one.
+        const uint8_t need = linkPreambleLongSymsFor(mode, cfg.ofdm);
+        if (need == 0) return tooNarrowForPreamble(cfg.air.plan.data_cells);
+        if (need > cfg.air.preamble_long_syms)
+            return name + " needs a preamble of " + std::to_string(need) +
+                   " long symbols and this carrier sends " + std::to_string(cfg.air.preamble_long_syms) +
+                   ": declare the mode when the carrier is set up.";
+    }
     return {};
 }
 
@@ -369,8 +379,8 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
     }
     if (alloc.dataCount() == 0)
         return "The allocation has no data carriers: widen the occupied band or reduce the pilot count.";
-    if (cfg.ofdm.fft_size < 8 || (cfg.ofdm.fft_size % 4) != 0)
-        return "The FFT size must be a multiple of 4 and at least 8 for the short training block.";
+    if (cfg.ofdm.fft_size < 8 || (cfg.ofdm.fft_size & (cfg.ofdm.fft_size - 1)) != 0)
+        return "The FFT size must be a power of two and at least 8.";
     if (cfg.ofdm.cpLength() > cfg.ofdm.fft_size / 2)
         return "The cyclic prefix of " + std::to_string(cfg.ofdm.cpLength()) +
                " samples is longer than half the FFT size (" + std::to_string(cfg.ofdm.fft_size) +

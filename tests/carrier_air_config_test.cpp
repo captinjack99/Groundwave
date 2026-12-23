@@ -214,6 +214,21 @@ void testAlteredFields() {
         {"pilots.data_cells", [&](CarrierLinkConfig& c) { pilots(c, [](AirPilotPlan& q) { ++q.data_cells; }); }},
         {"pilots sign table", [&](CarrierLinkConfig& c) { pilots(c, [](AirPilotPlan& q) { q.p.push_back(1); }); }},
     };
+    // The other four tables: one entry more, or one less, is refused.
+    const std::vector<std::pair<const char*, std::function<void(AirPilotPlan&, int)>>> tables = {
+        {"p", [](AirPilotPlan& q, int d) { q.p.resize(q.p.size() + static_cast<size_t>(d)); }},
+        {"family.r", [](AirPilotPlan& q, int d) { q.family.r.resize(q.family.r.size() + static_cast<size_t>(d)); }},
+        {"signature", [](AirPilotPlan& q, int d) { q.signature.resize(q.signature.size() + static_cast<size_t>(d)); }},
+        {"group", [](AirPilotPlan& q, int d) { q.group.resize(q.group.size() + static_cast<size_t>(d)); }},
+        {"stream_bin", [](AirPilotPlan& q, int d) { q.stream_bin.resize(q.stream_bin.size() + static_cast<size_t>(d)); }},
+    };
+    for (const auto& [name, alter] : tables)
+        for (const int d : {1, -1}) {
+            CarrierLinkConfig c = good;
+            pilots(c, [&](AirPilotPlan& q) { alter(q, d); });
+            check(!validateCarrierLinkConfig(c).empty(),
+                  std::string("pilot table ") + name + (d > 0 ? " one too long" : " one too short") + " is refused");
+        }
     std::set<std::string> sentences;
     for (const auto& [name, alter] : cases) {
         CarrierLinkConfig c = good;
@@ -291,6 +306,30 @@ void testRefusedModes() {
 }
 
 // -------------------------------------------------------------------------
+// K comes from the declared modes. A mode that needs a longer preamble is
+// refused, unless K was given.
+void testPreambleNeed() {
+    std::printf("[a mode that needs a longer preamble]\n");
+    for (const auto& [name, ofdm] : {std::pair<const char*, OFDMParams>{"FFT 64", fft64()}, {"SSB", ssbMeasured()}}) {
+        const uint8_t need48 = linkPreambleLongSymsFor(48, ofdm), need12 = linkPreambleLongSymsFor(12, ofdm);
+        check(need48 > need12, std::string(name) + ": mode 48 needs the longer preamble");
+        const CarrierLinkConfig only12 = makeCarrierLinkConfig(ofdm, modesOf({12}));
+        checkEq(only12.air.preamble_long_syms, need12, "K for mode 12 alone");
+        const std::string why = carrierModeProblem(only12, 48);
+        std::printf("  %s: %s\n", name, why.c_str());
+        check(why.find(std::to_string(need48) + " long symbols") != std::string::npos, "mode 48 is refused, with its need");
+        check(carrierNetBitrate(only12, 48) == 0.0, "a refused mode has no rate");
+        CarrierLinkConfig bad = only12;
+        bad.tx_mode = 48;
+        check(validateCarrierLinkConfig(bad) == why, "it is refused as tx_mode, with that sentence");
+        const CarrierLinkConfig both = makeCarrierLinkConfig(ofdm, modesOf({12, 48}));
+        check(carrierModeProblem(both, 48).empty() && carrierModeProblem(both, 12).empty(), "declared together both can be sent");
+        const CarrierLinkConfig given = makeCarrierLinkConfig(ofdm, modesOf({12}, need12));
+        check(carrierModeProblem(given, 48).empty(), "a given K is not compared");
+    }
+}
+
+// -------------------------------------------------------------------------
 void testFactoryRefusals() {
     std::printf("[factory refusals]\n");
     std::set<std::string> sentences;
@@ -315,6 +354,8 @@ void testFactoryRefusals() {
         refuse("fewer than 8 pilots", few, modesOf({48}));
     }
     refuse("a symbol under 1.25 ms", mk(256, 300000), modesOf({48}));
+    refuse("a cyclic prefix over half the FFT size", mk(64, 12000, 40), modesOf({48}));
+    refuse("an FFT size that is not a power of two", mk(96, 12000, 12), modesOf({48}));
 }
 
 // -------------------------------------------------------------------------
@@ -361,6 +402,7 @@ int main() {
         testModesAndSeed();
         testAlteredFields();
         testRefusedModes();
+        testPreambleNeed();
         testFactoryRefusals();
         testTransmitterStubs();
     } catch (const std::exception& e) {

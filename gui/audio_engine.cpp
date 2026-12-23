@@ -63,6 +63,8 @@ const char* lockLossName(CarrierLockLoss l) {
         case CarrierLockLoss::SamplesLost: return "samples were lost";
         case CarrierLockLoss::Requested:   return "requested";
         case CarrierLockLoss::DriftLimit:  return "the carrier drifted past the receiver's limit";
+        case CarrierLockLoss::StateInvalid: return "a receiver estimate was not a number";
+        case CarrierLockLoss::Stalled:     return "samples passed with no frame cut";
         case CarrierLockLoss::None:        break;
     }
     return "no lock yet";

@@ -81,6 +81,7 @@ struct CarrierAir {
     bool     on = false;             ///< true: the stream air interface; false: the frames with a header
     uint32_t interleaver_seed = kAirDefaultInterleaverSeed;
     uint8_t  preamble_long_syms = 2; ///< K, from the declared modes
+    bool     preamble_forced = false;///< K was given in CarrierModes; carrierModeProblem then does not compare it with a mode's need
     AirPlan  plan;                   ///< airPlanFromOfdm(ofdm)
     AirFrame frame;                  ///< airFrame(plan): S, cells, samples
     uint32_t preamble_every_frames = 0;  ///< airPreamble(plan, K).P_pre
@@ -224,14 +225,16 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
  *  Throws std::invalid_argument, with a sentence for the user, for an empty
  *  declared set, an undefined mode, K outside 2 to 16, a carrier too narrow
  *  for an acquirable preamble, a refused frame, preamble interval, or pilot
- *  plan, and a tx_mode that carrierModeProblem refuses. A declared mode other
- *  than tx_mode that cannot be sent is not an error here: ask
- *  carrierModeProblem. */
+ *  plan, a tx_mode that carrierModeProblem refuses, and anything else that
+ *  validateCarrierLinkConfig refuses. A declared mode other than tx_mode that
+ *  cannot be sent is not an error here: ask carrierModeProblem. */
 CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierModes& modes);
 
 /** Empty when `mode` can be sent on this configuration; otherwise one sentence
  *  saying why not (undefined, its outer code does not fit, its interleaver is
- *  refused on this plan; with air.on false, it does not fit the frame). */
+ *  refused on this plan, it needs more long symbols in the preamble than the
+ *  declared modes gave the carrier; with air.on false, it does not fit the
+ *  frame). */
 std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode);
 
 /** Longest frame, in seconds, a configuration may have. The receiver buffers

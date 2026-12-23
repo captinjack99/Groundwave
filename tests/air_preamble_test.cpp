@@ -195,6 +195,20 @@ void testRefusals() {
     check(out == mod.generatePreamble(2), "no pad: not generatePreamble");
 }
 
+// The built preamble is kept between calls: another count of long symbols must
+// build it again.
+void testLongSymbolChange() {
+    OFDMModulator mod{OFDMParams{}};
+    const size_t block = 10 * (mod.params().fft_size / 4);
+    for (const size_t K : {2u, 5u, 1u, 5u}) {
+        OFDMModulator fresh{OFDMParams{}};
+        ComplexBuf kept, want;
+        mod.appendPreamble(K, block + 64, kept);
+        fresh.appendPreamble(K, block + 64, want);
+        check(kept == want, "K " + std::to_string(K) + " after another K differs from a fresh modulator's");
+    }
+}
+
 // -------------------------------------------------------------------------
 // Where the search places the block (report only)
 // -------------------------------------------------------------------------
@@ -272,6 +286,7 @@ int main() {
             for (float taper : {0.f, 25.f})
                 testPlan(pl, K, taper);
     testRefusals();
+    testLongSymbolChange();
 
     std::printf("preamble search, first long body against the true start (report)\n");
     const double none = std::numeric_limits<double>::infinity();
