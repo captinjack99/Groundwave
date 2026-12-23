@@ -125,8 +125,8 @@ coded-OFDM link works, since every stage is on screen.
 
 Requires **CMake ≥ 3.16**, a **C++17** compiler and **libopus**. **Qt 6** is
 needed only for the GUI: `-DBUILD_GUI=OFF` builds the core library, the CLI
-tools and the test suite with no Qt on the machine at all (only `engine_test`,
-which runs the Qt-based engine, needs the GUI build).
+tools and the test suite with no Qt on the machine at all (only the
+`engine_test_*` programs, which run the Qt-based engine, need the GUI build).
 
 > **CPU requirements.** The binaries — the published release included — run
 > on any x86-64 CPU. `ENABLE_SIMD` (default `ON`) adds AVX2/FMA kernels in one

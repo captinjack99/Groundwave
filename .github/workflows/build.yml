@@ -47,7 +47,7 @@ jobs:
   # access, and it is what makes the malformed-input fuzz_test suite mean
   # something. BUILD_GUI=OFF keeps Qt (and Qt's allocation patterns) out of
   # the picture entirely — every ctest suite in that configuration links
-  # gw_core only (engine_test, the one Qt suite, exists only in GUI builds).
+  # gw_core only (the engine_test_* programs, which need Qt, exist only in GUI builds).
   sanitize-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 45

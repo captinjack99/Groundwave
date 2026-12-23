@@ -3,9 +3,9 @@
 # Included from the top-level CMakeLists.txt via add_subdirectory(tests)
 # under BUILD_TESTS, after enable_testing(). Every suite is a standalone
 # console executable that links gw_core only — no Qt — so the whole test
-# tree builds and runs in a -DBUILD_GUI=OFF container. The one exception,
-# engine_test, runs the Qt-based AudioEngine and is registered only when the
-# GUI library is built.
+# tree builds and runs in a -DBUILD_GUI=OFF container. The exception is the
+# engine_test_* programs, which run the Qt-based AudioEngine and are registered
+# only when the GUI library is built.
 #
 # tests/gui_walker.cpp is NOT built here: it drives a live MainWindow, needs
 # Qt, and registers no ctest suite, so it is built with the GUI instead.
@@ -364,22 +364,80 @@ set(GW_TEST_MONITOR_DEVICE "none" CACHE STRING "Playback device the engine's aud
 # "Run the GUI"), so on Windows the test runs with Qt's bin directory — which
 # in a vcpkg tree also holds Qt's own dependencies — at the front of PATH.
 if(TARGET gw_gui)
-    add_executable(engine_test engine_test.cpp)
-    target_link_libraries(engine_test gw_gui)
-    add_test(NAME engine_test COMMAND engine_test)
-    set_property(TEST engine_test APPEND PROPERTY ENVIRONMENT "GW_MONITOR_DEVICE=${GW_TEST_MONITOR_DEVICE}")
-    # Case 9d writes files, 9e runs the tools: the output directory and the tool paths.
-    target_compile_definitions(engine_test PRIVATE
-        GW_TEST_OUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-    if(TARGET gw_encode AND TARGET gw_decode)
-        add_dependencies(engine_test gw_encode gw_decode)
-        target_compile_definitions(engine_test PRIVATE
-            GW_ENCODE_EXE="$<TARGET_FILE:gw_encode>"
-            GW_DECODE_EXE="$<TARGET_FILE:gw_decode>")
-    endif()
+    # The engine's cases are four programs that share engine_test_common.hpp.
+    # Each runs as one or more entries naming the sections it runs
+    # ("<program> --list" names them all), so that they can run side by side.
+    # The longest single sections have an entry each. A new section goes into
+    # one of its program's lists: the program's engine_test_sections_ entry
+    # fails until it does. The target "engine_test" builds all four.
+    set(GW_ENGINE_PROGRAMS link carriers repairs planner)
+
+    set(GW_ENGINE_link_ENTRIES link)
+    set(GW_ENGINE_link
+        steady vcm gui-rebuilds refused-pair hierarchical tx-modcod key-off-on
+        packet-plan packet-plan-multi rate-check real-if)
+
+    set(GW_ENGINE_carriers_ENTRIES carriers neighbor)
+    set(GW_ENGINE_carriers
+        carrier-pair overlap carrier2-off file-seam tools carrier-notices
+        amc-modes amc-carrier2 notices-once start-refusals carrier2-rate
+        chan-planned chan-rates chan-bursts chan-fft512 auto-rate
+        auto-rate-exclusive open-failures snapshots high-rate)
+    set(GW_ENGINE_neighbor chan-neighbor)
+
+    set(GW_ENGINE_repairs_ENTRIES repairs)
+    set(GW_ENGINE_repairs
+        legacy-device pass-exact capture-channels iq-route full-scale pass-carrier
+        cal-pilot cal-spectrum cal-tone burst-start wide-offset squelch-off
+        fixb1-refused fixb1-rebuild fixb1-calibration fixb1-margin fixb2-blocked
+        fixb2-amc fixb2-amc-one fixb2-unit-peak fixb2-drift fixb2-tone-ref
+        fixb2-checked-entry fixb2-rate-retry fixb2-rate-below fixb2-iq-pair
+        fixb2-ref-band fixd-iq-pairs fixd-ref-band fixd-peak-moved fixd-dc-blocker)
+
+    set(GW_ENGINE_planner_ENTRIES planner unequal_levels profile_plan amc_cap)
+    set(GW_ENGINE_planner
+        preamble-floor profile-pins farend rejected-input mixed-modes image-dc
+        mirrored-pair)
+    set(GW_ENGINE_unequal_levels unequal-levels)
+    set(GW_ENGINE_profile_plan profile-from-plan)
+    set(GW_ENGINE_amc_cap amc-cap)
+
+    set(GW_ENGINE_TARGETS)
+    set(GW_ENGINE_TESTS)
+    foreach(P ${GW_ENGINE_PROGRAMS})
+        add_executable(engine_test_${P} engine_test_${P}.cpp)
+        target_link_libraries(engine_test_${P} gw_gui)
+        list(APPEND GW_ENGINE_TARGETS engine_test_${P})
+        set(GW_ENGINE_ALL_SECTIONS)
+        foreach(E ${GW_ENGINE_${P}_ENTRIES})
+            add_test(NAME engine_test_${E} COMMAND engine_test_${P} ${GW_ENGINE_${E}})
+            list(APPEND GW_ENGINE_ALL_SECTIONS ${GW_ENGINE_${E}})
+            list(APPEND GW_ENGINE_TESTS engine_test_${E})
+        endforeach()
+        add_test(NAME engine_test_sections_${P}
+                 COMMAND engine_test_${P} --covers ${GW_ENGINE_ALL_SECTIONS})
+        list(APPEND GW_ENGINE_TESTS engine_test_sections_${P})
+    endforeach()
+    add_custom_target(engine_test)
+    add_dependencies(engine_test ${GW_ENGINE_TARGETS})
+    foreach(T ${GW_ENGINE_TESTS})
+        set_property(TEST ${T} APPEND PROPERTY ENVIRONMENT "GW_MONITOR_DEVICE=${GW_TEST_MONITOR_DEVICE}")
+    endforeach()
+    # Some cases write files, and 9e runs the tools: the output directory and
+    # the tool paths.
+    foreach(T ${GW_ENGINE_TARGETS})
+        target_compile_definitions(${T} PRIVATE
+            GW_TEST_OUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+        if(TARGET gw_encode AND TARGET gw_decode)
+            add_dependencies(${T} gw_encode gw_decode)
+            target_compile_definitions(${T} PRIVATE
+                GW_ENCODE_EXE="$<TARGET_FILE:gw_encode>"
+                GW_DECODE_EXE="$<TARGET_FILE:gw_decode>")
+        endif()
+    endforeach()
     if(WIN32)
         if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
-            set_tests_properties(engine_test PROPERTIES ENVIRONMENT_MODIFICATION
+            set_tests_properties(${GW_ENGINE_TESTS} PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
         else()
             # ENVIRONMENT_MODIFICATION needs CMake 3.22 and is ignored before
@@ -387,7 +445,7 @@ if(TARGET gw_gui)
             # configure time follows Qt's directory; its separators are
             # escaped so the property keeps it as one entry.
             string(REPLACE ";" "\\;" GW_CONFIGURE_PATH "$ENV{PATH}")
-            set_tests_properties(engine_test PROPERTIES ENVIRONMENT
+            set_tests_properties(${GW_ENGINE_TESTS} PROPERTIES ENVIRONMENT
                 "PATH=$<TARGET_FILE_DIR:Qt6::Core>\\;${GW_CONFIGURE_PATH}")
         endif()
     endif()
@@ -437,11 +495,11 @@ endif()
 # whole run, with no indication of which suite hung or whether the rest
 # passed. For scale, measured on one Windows machine whose load varied:
 #   - MSVC Release, serial: most suites under a second; cli_roundtrip_test
-#     1.1-1.6 s; engine_test about 20 s before its real-IF section, 161 s with it (it runs the engine in real time);
+#     1.1-1.6 s; engine_test, all its entries together, about 500 s (it runs the engine on simulated time);
 #     computed_params_test 14-33 s; benchmark_waterfall_awgn_gate 18-57 s.
 #   - MSVC Debug, --parallel 4 (the Windows Debug leg): computed_params_test
 #     344 s and benchmark_waterfall_awgn_gate 483 s, 2.5x to 3.5x inside the
-#     long budget below; engine_test 19 s against the default one.
+#     long budget below.
 # The long budget cannot grow much without outliving the 45-minute jobs,
 # where a hang would again end as a job kill instead of a named failure.
 set(GW_TEST_TIMEOUT_DEFAULT 300)   # seconds
@@ -458,7 +516,7 @@ foreach(T benchmark_waterfall_smoke benchmark_waterfall_awgn_gate
           ldpc_protograph_test labeling_test
           passband_loopback_test integration_test rs_chain_test
           dsp_primitives_test computed_params_test passband_snr_test
-          window_offset_test link_impairment_test engine_test
+          window_offset_test link_impairment_test ${GW_ENGINE_TESTS}
           ${GW_CHANNELIZER_TESTS})
     if(TEST ${T})
         set_tests_properties(${T} PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})
@@ -605,6 +663,7 @@ add_test(NAME air_clock_test COMMAND air_clock_test)
 add_executable(carrier_air_config_test carrier_air_config_test.cpp)
 target_link_libraries(carrier_air_config_test gw_core)
 add_test(NAME carrier_air_config_test COMMAND carrier_air_config_test)
+
 # Link-layer parts that do not depend on a frame format: mode table, scrambler,
 # packets and containers, bit-permutation selector, preamble length rule.
 add_executable(link_modes_test link_modes_test.cpp)
