@@ -494,15 +494,13 @@ constexpr size_t kCarrierRxStallFrames = 4;
 
 /** One received frame, in order. */
 struct CarrierRxFrame {
-    LinkFrameResult link;           ///< what the frame decoder made of it
     bool     had_preamble = false;  ///< a preamble preceded this frame
     float    power        = 0.f;    ///< mean |sample|^2 over the frame
     float    snr_db       = 0.f;    ///< demodulator's estimate at this frame
     float    evm_db       = 0.f;    ///< data cells against their decisions; NaN when not decoded
     size_t   samples      = 0;      ///< samples consumed, preamble included
 
-    // Stream air interface only; `link` above stays at its defaults there.
-    // `evm_db` there is over every data cell of the frame, set when the frame
+    // `evm_db` is over every data cell of the frame, set when the frame
     // completed a decoded codeword.
     uint64_t superframe = 0;        ///< Z, counted from the lock
     uint8_t  counter    = 0;        ///< f, 0 to 63
@@ -519,30 +517,25 @@ struct CarrierRxStats {
     uint64_t locks_lost     = 0;
     uint64_t signal_gone    = 0;   ///< locks lost as SignalGone
     uint64_t frames         = 0;   ///< frames cut while locked
-    uint64_t frames_skipped = 0;   ///< frames that passed while no lock was held, reported to the decoder as skipped (an estimate from the samples consumed)
-    uint64_t pls_failed     = 0;   ///< frames with no accepted PLS
+    uint64_t frames_skipped = 0;   ///< frames that passed while no lock was held (an estimate from the samples consumed)
     uint64_t codewords      = 0;
     uint64_t codewords_ok   = 0;
     uint64_t samples_in     = 0;   ///< samples passed to process(), every one counted once (reset() sets it to 0)
     uint64_t drift_retunes  = 0;   ///< times a periodic preamble moved the receiver's carrier correction
     uint64_t drift_limit    = 0;   ///< locks lost as DriftLimit (also counted in locks_lost)
     uint64_t offset_refused = 0;   ///< preambles confirmed whose carrier offset was past the accept range (cfo_acquisition_range_hz, else driftLimitHz(), plus half a subcarrier): not locked on
-    uint64_t acq_unconfirmed = 0;  ///< provisional locks dropped because the first frame's PLS did not pass (a false lock, or a true one lost to a PLS error)
     double   refused_hz_last = 0.0;///< carrier offset of the last refused preamble, Hz (0 before the first)
     uint64_t window_realigned = 0; ///< times a periodic preamble found the block more than half a cyclic prefix from the lock's window and moved the window back
     uint64_t samples_rejected = 0; ///< input samples that were not a finite number or were past kCarrierRxMaxSample, replaced by zero before the receiver saw them
     uint64_t state_resets   = 0;   ///< times an estimator held a value that is not a number (or a timing move larger than a symbol): the estimators were reset and the lock dropped
     uint64_t stall_drops    = 0;   ///< locks dropped because samples were consumed for kCarrierRxStallFrames frames and preambles with no frame cut (also counted in locks_lost)
-    uint64_t lookback_relocks = 0; ///< locks dropped (as SamplesLost, also counted in locks_lost) because a frame whose header failed had a preamble inside the frames just cut that the periodic cadence does not explain: the search resumed at that preamble, from the samples held
+    uint64_t lookback_relocks = 0; ///< locks dropped (as SamplesLost, also counted in locks_lost) because a frame that decoded nothing had a preamble inside the frames just cut that the periodic cadence does not explain: the search resumed at that preamble, from the samples held
 
     // Far-end diagnosis. These say what the transmitter heard from is doing
     // when it does not match this end's plan; they are never needed for
     // decoding. 0 / -1 mean "nothing seen".
     int      far_long_syms  = 0;   ///< long symbols (bodies) in the last preamble counted whose count was not this end's K, 2 or more; 0 = none seen, or the last count equalled K (a counted preamble that matches clears it)
     uint64_t far_long_events = 0;  ///< counts that differed from K (the engine reports on a rise)
-    int      far_plan_check = -1;  ///< plan check (0 to 15) of a PLS that decoded with another plan check than this end's, seen on two failed frames in a row; -1 = none seen, or a PLS of this plan passed since (0 is a real value)
-    int      far_pls_copies = 0;   ///< PLS copies (1 up to this end's count) that PLS decoded with; 0 while far_plan_check is -1
-    uint64_t far_plan_events = 0;  ///< reports of far_plan_check (the engine reports on a rise)
 
     // Stream air interface only.
     uint64_t acq_attempts     = 0; ///< attempts to read the word and the counter after a preamble
@@ -603,10 +596,9 @@ public:
 
     /** Samples were lost from the stream (capture overrun, a seek): every
      *  symbol boundary after the hole is shifted. Drops the lock and searches
-     *  for the next preamble. The frames that pass until then are reported to
-     *  the frame decoder as skipped when lock returns. On the stream air
-     *  interface the whole frames held from before the hole are decoded first,
-     *  an attempt in progress fails as SamplesLost, and nothing else from
+     *  for the next preamble. The frames that pass until then are counted as
+     *  skipped when lock returns. The whole frames held from before the hole
+     *  are decoded first, an attempt in progress fails as SamplesLost, and nothing else from
      *  before the hole is kept. All of that happens in this call, whatever
      *  limit process() was given. */
     void notifySamplesLost();
@@ -644,16 +636,10 @@ public:
     /** True while a gain or balance ahead of the receiver must not move:
      *  state() is not Searching. */
     bool gainShouldHold() const;
-    /** True while the lock is provisional: made by the acquisition search but
-     *  the first frame's PLS has not passed yet (state() is Locked). A
-     *  provisional lock is dropped, and counted in CarrierRxStats::
-     *  acq_unconfirmed, when that PLS fails; its frame is not reported. */
-    bool provisional() const;
     CarrierLockLoss lastLockLoss() const;
 
-    /** Mode of the last frame that decoded at least one codeword; the mode a
-     *  frame with no PLS is decoded with. `valid` is false until a frame has
-     *  decoded. */
+    /** Mode declared by the pilot word of the latest lock. `valid` is false
+     *  until a lock has been made. */
     struct LastMode { bool valid = false; uint8_t mode = 0; };
     LastMode lastMode() const;
 
