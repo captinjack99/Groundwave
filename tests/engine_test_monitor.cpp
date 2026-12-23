@@ -547,7 +547,7 @@ void testTxQueue(QCoreApplication& app) {
     }
     CarrierLinkConfig cfg = makeCarrierLinkConfig(OFDMParams{}, CarrierModes{{static_cast<uint8_t>(linkModeFor(Modulation::QPSK, FECRate::Rate_1_2))}});
     const bool fine = AudioEngine::txRingProblem(cfg).empty();
-    cfg.frame.symbols_per_frame = static_cast<size_t>(60.0 / cfg.ofdm.symbolDuration());
+    cfg.air.frame.symbols = static_cast<uint64_t>(60.0 / cfg.ofdm.symbolDuration());
     const std::string why = AudioEngine::txRingProblem(cfg);
     check(fine && !why.empty(), "a frame of a minute is refused: '" + why + "'");
 }

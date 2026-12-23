@@ -402,14 +402,14 @@ void testValidate() {
     check(validateCarrierLinkConfig(good).empty(), "a made configuration validates");
 
     CarrierLinkConfig c = good;
-    c.frame.data_cells_per_symbol += 1;
+    c.air.plan.data_cells += 1;
     std::string s = validateCarrierLinkConfig(c);
     check(mentions(s, "data cells"), "cell-count mismatch names the data cells");
     std::printf("  %s\n", s.c_str());
 
-    c = good; c.frame.symbols_per_frame = 0;
+    c = good; c.air.frame.symbols = 0;
     s = validateCarrierLinkConfig(c);
-    check(mentions(s, "no OFDM symbols"), "empty frame");
+    check(mentions(s, "frame length in symbols"), "empty frame");
     std::printf("  %s\n", s.c_str());
 
     c = good; c.tx_mode = 60;
@@ -470,12 +470,11 @@ void testMake() {
         std::printf("  %s: %u symbols, K %u, preamble every %u frames, starts in mode %u\n", c.name,
                     static_cast<unsigned>(frame.symbols), static_cast<unsigned>(K),
                     static_cast<unsigned>(cfg.air.preamble_every_frames), static_cast<unsigned>(cfg.tx_mode));
-        check(cfg.air.frame.symbols == frame.symbols && cfg.frame.symbols_per_frame == frame.symbols,
+        check(cfg.air.frame.symbols == frame.symbols,
               "the frame is the plan's");
-        check(cfg.air.preamble_long_syms == K && cfg.frame.preamble_long_syms == K,
+        check(cfg.air.preamble_long_syms == K,
               "K is the largest over the declared modes");
-        check(cfg.air.preamble_every_frames == airPreamble(plan, K).P_pre &&
-              cfg.preamble_every_frames == cfg.air.preamble_every_frames, "the preamble interval is the plan's");
+        check(cfg.air.preamble_every_frames == airPreamble(plan, K).P_pre, "the preamble interval is the plan's");
         check(cfg.tx_mode == start, "tx_mode is the declared mode with the lowest loss point");
         check(cfg.air.pilots != nullptr && validateCarrierLinkConfig(cfg).empty(), "made configuration validates");
         check(cfg.ofdm.fft_size == c.p.fft_size && cfg.ofdm.sample_rate == c.p.sample_rate &&
@@ -633,7 +632,7 @@ void testPreambleLength() {
     // Forced counts and refusals.
     {
         const CarrierLinkConfig f = configOf(OFDMParams{}, {8}, 8, 7);
-        check(f.air.preamble_long_syms == 7 && f.frame.preamble_long_syms == 7, "forced count of 7");
+        check(f.air.preamble_long_syms == 7, "forced count of 7");
         const CarrierLinkConfig g = configOf(OFDMParams{}, {8, kLinkModeLowRateFrom}, 8, 3);
         check(g.air.preamble_long_syms == 3, "a forced count overrides the rule");
         for (unsigned bad : {1u, 17u, 200u}) {
@@ -645,9 +644,9 @@ void testPreambleLength() {
                   "a forced count outside 2 to 16 throws the sentence");
         }
         CarrierLinkConfig v = f;
-        v.frame.preamble_long_syms = 1;
+        v.air.preamble_long_syms = 1;
         check(validateCarrierLinkConfig(v).find("between 2 and 16 long symbols") != std::string::npos, "validate refuses K = 1");
-        v.frame.preamble_long_syms = 17;
+        v.air.preamble_long_syms = 17;
         check(validateCarrierLinkConfig(v).find("between 2 and 16 long symbols") != std::string::npos, "validate refuses K = 17");
     }
 }

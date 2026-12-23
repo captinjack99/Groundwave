@@ -86,22 +86,10 @@ std::string airFieldProblem(const CarrierLinkConfig& cfg, const SubcarrierAlloca
     if (a.frame.superframe_samples != frame.superframe_samples)
         return differs("samples a superframe", a.frame.superframe_samples, frame.superframe_samples);
 
-    if (a.preamble_long_syms != cfg.frame.preamble_long_syms)
-        return "The configuration's two counts of preamble long symbols differ (" +
-               std::to_string(a.preamble_long_syms) + " and " +
-               std::to_string(cfg.frame.preamble_long_syms) +
-               "): rebuild the configuration with makeCarrierLinkConfig.";
     const AirPreamble pre = airPreamble(plan, a.preamble_long_syms);
     if (!pre.ok) return pre.reason;
     if (a.preamble_every_frames != pre.P_pre)
         return differs("preamble interval in frames", a.preamble_every_frames, pre.P_pre);
-    if (cfg.preamble_every_frames != pre.P_pre)
-        return differs("copy of the preamble interval in frames", cfg.preamble_every_frames, pre.P_pre);
-    if (cfg.frame.symbols_per_frame != frame.symbols)
-        return differs("copy of the frame length in symbols", cfg.frame.symbols_per_frame, frame.symbols);
-    if (cfg.frame.interleaver_seed != a.interleaver_seed)
-        return differs("copy of the interleaver seed", cfg.frame.interleaver_seed, a.interleaver_seed);
-
     if (!a.pilots)
         return "The configuration has no pilot plan: build it with makeCarrierLinkConfig.";
     const AirPilotPlan& q = *a.pilots;
@@ -138,11 +126,11 @@ size_t carrierPreambleShortSamples(const CarrierLinkConfig& cfg) {
 
 size_t carrierPreambleSamples(const CarrierLinkConfig& cfg) {
     return carrierPreambleShortSamples(cfg) +
-           static_cast<size_t>(cfg.frame.preamble_long_syms) * cfg.ofdm.symbolLength();
+           static_cast<size_t>(cfg.air.preamble_long_syms) * cfg.ofdm.symbolLength();
 }
 
 size_t carrierFrameSamples(const CarrierLinkConfig& cfg) {
-    return cfg.frame.symbols_per_frame * cfg.ofdm.symbolLength();
+    return static_cast<size_t>(cfg.air.frame.symbols) * cfg.ofdm.symbolLength();
 }
 
 CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierModes& modes) {
@@ -172,9 +160,7 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierMod
     cfg.ofdm = ofdm;
     cfg.air.interleaver_seed = modes.interleaver_seed;
     uint8_t K = modes.preamble_long_syms;
-    uint8_t copies = 1;
     for (const uint8_t m : modes.declared) {
-        copies = std::max(copies, linkModeRefHeaderCopies(m));
         if (modes.preamble_long_syms == 0) K = std::max(K, linkPreambleLongSymsFor(m, ofdm));
     }
     if (modes.preamble_long_syms == 0 &&
@@ -195,12 +181,6 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierMod
         throw std::invalid_argument(pilotRefusal(why));
     cfg.air.pilots = std::move(pilots);
 
-    cfg.frame.data_cells_per_symbol = alloc.dataCount();
-    cfg.frame.symbols_per_frame = static_cast<size_t>(cfg.air.frame.symbols);
-    cfg.frame.preamble_long_syms = K;
-    cfg.frame.pls_copies = copies;
-    cfg.frame.interleaver_seed = modes.interleaver_seed;
-    cfg.preamble_every_frames = pre.P_pre;
     cfg.tx_mode = static_cast<uint8_t>(floor_mode);
     why = validateCarrierLinkConfig(cfg);
     if (!why.empty()) throw std::invalid_argument(why);
@@ -290,18 +270,9 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         return "The cyclic prefix of " + std::to_string(cfg.ofdm.cpLength()) +
                " samples is longer than half the FFT size (" + std::to_string(cfg.ofdm.fft_size) +
                "): the receiver cannot place its window with it. Shorten the cyclic prefix.";
-    if (cfg.frame.data_cells_per_symbol != alloc.dataCount())
-        return "The frame is set up for " + std::to_string(cfg.frame.data_cells_per_symbol) +
-               " data cells per symbol but the allocation has " +
-               std::to_string(alloc.dataCount()) +
-               " data carriers: rebuild the frame configuration from the allocation.";
-    if (cfg.frame.symbols_per_frame == 0)
-        return "The frame has no OFDM symbols: set at least one symbol per frame.";
-    if (cfg.frame.pls_copies == 0)
-        return "The frame has no PLS copies: at least one is needed.";
-    if (cfg.frame.preamble_long_syms < 2 || cfg.frame.preamble_long_syms > 16)
+    if (cfg.air.preamble_long_syms < 2 || cfg.air.preamble_long_syms > 16)
         return "The preamble must have between 2 and 16 long symbols (asked for " +
-               std::to_string(cfg.frame.preamble_long_syms) + ").";
+               std::to_string(cfg.air.preamble_long_syms) + ").";
     {
         // The search statistic the receiver acquires on is at most K x data
         // carriers (a noiseless block), and about half that at 0 dB Es/N0. A
@@ -309,16 +280,16 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
         // (preambleSearchThresholdA for this K and the offset hypotheses of
         // the plan's search range) can never be found, so the plan is refused
         // rather than left to lock on nothing.
-        const double k = static_cast<double>(cfg.frame.preamble_long_syms);
+        const double k = static_cast<double>(cfg.air.preamble_long_syms);
         const double best = k * static_cast<double>(alloc.dataCount());
         const double spacing_hz = static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u) /
                                   static_cast<double>(cfg.ofdm.fft_size);
         const double r_acc = cfg.cfo_acquisition_range_hz > 0.0 ? cfg.cfo_acquisition_range_hz / spacing_hz
                                                                 : kCarrierDriftLimitSubcarriers;
         const double need = 2.0 * preambleSearchThresholdA(
-            cfg.frame.preamble_long_syms, preambleSearchHypothesesFor(cfg.ofdm, r_acc + kSearchGuardSubcarriers), kAcquirePfaA);
+            cfg.air.preamble_long_syms, preambleSearchHypothesesFor(cfg.ofdm, r_acc + kSearchGuardSubcarriers), kAcquirePfaA);
         if (best < need)
-            return "The preamble cannot be acquired: " + std::to_string(cfg.frame.preamble_long_syms) +
+            return "The preamble cannot be acquired: " + std::to_string(cfg.air.preamble_long_syms) +
                    " long symbols on " + std::to_string(alloc.dataCount()) +
                    " data carriers give at most " + std::to_string(static_cast<int>(best)) +
                    ", and acquisition at 0 dB needs " + std::to_string(static_cast<int>(std::ceil(need))) +

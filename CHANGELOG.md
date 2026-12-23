@@ -34,6 +34,10 @@ one.
   the plan travel as signs on the pilots, which the receiver removes once it
   knows them, so every data cell carries payload. The frame header with its
   copies and the filler behind the last whole codeword of a frame are gone.
+- **One frame format in the library.** The codec of the frames with a header,
+  and the configuration fields that repeated numbers of the air interface, are
+  gone. `link_modes.hpp` holds the mode table, the packet format, and the
+  preamble rules.
 - **Codewords run across frames.** The data cells of all frames form one
   stream, cut into codewords from fixed restart points in a superframe of 64
   frames. The robust modes pass a convolutional interleaver and the dense
@@ -470,14 +474,13 @@ are not compatible where noted.
 
 ### Link layer (new)
 
-`link_frame.hpp` holds the frame codec and `carrier_link.hpp` the carrier
-built on it. The engine and the command-line tools share both.
+`link_modes.hpp` holds the mode table and the packet format, and
+`carrier_link.hpp` the carrier built on them. The engine and the command-line
+tools share both.
 
-- **The engine runs on `CarrierLink`.** Frames are about 100 ms and hold as
-  many codewords as fit; a preamble goes out about once a second and after
-  every transmit discontinuity. A modulation or code-rate change is followed
-  from the PLS with no lost frame. The 15-packets-per-frame limit and the
-  per-tick frame caps are gone.
+- **The engine runs on `CarrierLink`.** A preamble goes out about once a
+  second and after every transmit discontinuity. The 15-packets-per-frame
+  limit and the per-tick frame caps are gone.
 - **Settings the air interface cannot carry are refused, not replaced.** A
   modulation and code-rate pair with no mode in the table (QPSK 2/5, for
   one) and hierarchical modulation each give one message and nothing is
@@ -778,17 +781,6 @@ built on it. The engine and the command-line tools share both.
   fallback to the default. The test suite runs with `none` unless
   `GW_TEST_MONITOR_DEVICE` names a device at configure time.
 
-- **Fixed-length frames.** A frame is a set number of OFDM symbols holding
-  the PLS, as many whole codewords as fit, and filler. The receiver cuts
-  frames by counting symbols, so a lost or false PLS costs that frame's
-  payload and nothing after it.
-- **PLS of 24 bits**: mode, frame counter, a 4-bit check of the plan, and a
-  CRC-8, coded as four Reed-Muller (32,6) blocks and sent in one or more
-  copies that are combined as LLRs with per-cell channel weighting. Word
-  error reaches 1e-3 at about −2, −5.2, and −8 dB Es/N0 with 1, 2, and 4
-  copies. A locked receiver accepts only the frame counter it expects, which
-  takes the rate at which pure noise passes as a PLS from 1.9e-4 to 3.4e-6;
-  a transmitter restart costs one frame.
 - **Mode table.** A 6-bit index selects modulation, code, block size, outer
   code, repetition, and hierarchy. The table (id 4) defines 48 modes: BPSK
   and QPSK 1/2 sent four times and twice, BPSK through 4096-QAM on the
@@ -805,22 +797,9 @@ built on it. The engine and the command-line tools share both.
 - **Scrambler.** Container bytes and filler cells are scrambled with a PRBS
   seeded from the frame counter and the codeword index, so a mostly padded
   frame no longer piles its energy at the start of the symbol.
-- **Interleaving.** One permutation over the frame's cells spreads a
-  one-symbol hit across all its codewords. The order of a codeword's bits is
-  chosen per mode from two measured on every mode of 256-QAM and above: a
-  seeded permutation, and the existing interleaver order, which is kept on
-  the seven modes where it measured better (256-QAM 2/3 and 5/6, and
-  4096-QAM at every rate but 4/5, by 0.05 to 0.42 dB).
 - **Every packet carries a CRC-16** after its data. A loss of exactly 32
   containers that nobody reported could otherwise join the head of one packet
   to the tail of another; the joined packet is now dropped and counted.
-- **PLS copies follow the plan's most robust mode** (`linkPlsCopiesFor`): one
-  copy for BPSK 3/4 and every mode less robust than it, two or three for the
-  modes below that, four for BPSK on the rate-1/4 code, and six for BPSK
-  1/2 sent four times (its frame is 48 symbols at FFT 256). The rule is that the PLS word error reaches 1e-3 at
-  least 2 dB below the mode's own 1 % loss point, on a flat channel and with
-  16 cells faded. It was measured for the modes up to 16-QAM 1/2; the modes
-  above that are far enough up that one copy is taken to be enough.
 - **`CarrierTx`, `CarrierRx`, and `CarrierLink`** (`carrier_link.hpp`) are one
   carrier end to end: packets in, complex baseband at the carrier's OFDM
   rate out, and back. The receiver is the engine's acquisition and tracking
@@ -919,37 +898,11 @@ version.**
   be dropped after a provisional lock (SSB plan, 100 bursts a cell at 10 and
   30 dB, 23 to 30, 32, and 36 subcarriers out: 7 to 18 of 100 bursts, none
   now).
-- **The receiver diagnoses a far end with another plan.** It counts the long
-  preamble symbols the far end sends and the plan check of its PLS. The
-  engine says so once per change, again after 60 s if it persists, naming
-  both figures and asking that both ends use the same plan and mode set and,
-  if the plans cannot match, that both ends pin the same frame shape. A
-  receiver that pins its own says so and gives its pin.
 - **Window tracking has a third rule.** The window delay follows a timing
   step of 2 to 4 samples after two readings when the pilots at the old delay
   have gone dead and the new delay's are alive; otherwise the six-reading
   hold stays. At FFT 64 and 15 dB such steps go from 1010 to 1031 of 1200
   codewords (84 to 86 %) to 1178 to 1200 (98 to 100 %).
-- **The frame follows the plan's declared modes.** Frame length, preamble
-  length, and PLS copies come from the configured mode, the VCM slots, and
-  the whole adaptive ladder (`linkFrameProfileFor`), not from the mode being
-  sent, so two ends with the same plan build the same frames. With BPSK 1/4
-  declared, FFT 64 at 12 kHz gets K 5 and 59 symbols, the SSB plan K 4 and
-  41, the default plan K 2 and 17. Two long symbols need 21 data carriers on
-  a plan that is not narrow (was 23). An adaptive carrier is framed for its
-  ladder's longest mode, so a test plan that fit before is refused with
-  "streams do not fit" (961.5 ms frame). The command-line tools build their
-  carrier from `-m` and `-f` the same way when one mode is declared and
-  nothing is pinned, and take the declaration and the pin as options
-  (below).
-- **A plan can pin its frame shape.** `"frame_profile": {"long_syms": 6,
-  "symbols": 120}` in a carrier entry, `long_syms` 2 to 16 and `symbols` 1 to
-  4096, either 0 for automatic; both ends must carry the same values. A pin
-  below the K that automatic would pick for the plan's declared modes, or
-  below what the plan's longest mode needs in symbols, or past a 12 s frame,
-  is refused at load and at start with a sentence naming the field, the
-  value, and the limit; it is never raised. The TX panel has two fields for
-  carrier 1's pin, "Pre" and "Syms".
 - **Below 8 dB the receiver pools the channel estimate per frame.** One
   estimate from the preamble bodies and all the frame's pilots equalizes the
   frame when the preamble SNR is under 8 dB (`pooled_estimate_threshold_db`).
@@ -1012,9 +965,6 @@ Known limits of this round:
 - At a 0.5 subcarrier offset, 0.2 Hz of DC drift at 31.25 Hz spacing still
   loses 11 of 480 codewords at 4096-QAM with the pilot sign sequence the
   code ships (5 to 14 over 14 sequences): the DC tracker's own limit.
-- First-frame header failures at and below the loss point of BPSK on the
-  rate-1/4 code, of 4000 locks at −3.37, −4.37, and −5.37 dB: 0, 1, and 2
-  on FFT 64; none on the SSB plan or FFT 128.
 - 4096-QAM 9/10 at FFT 256 with CP 128 loses 1.6 % of codewords at every
   level from 38 to 58 dB.
 
@@ -1110,18 +1060,11 @@ Known limits of this round:
   between bodies.** A small residual rotation was read as a gain step and
   corrected. The residual is now measured against the phase-aligned last
   body.
-- **The frame profile is sized for the largest need of any declared mode.**
-  K and the PLS copy count are the largest that any declared mode needs, and
-  the floor mode is the declared mode with the lowest loss point (ties go to
-  the lowest index). Five pairs of defined modes rank differently by
-  required Es/N0 and by loss point, so neither ordering alone sizes a set.
-  One plan and mode set changes on the air: FFT 64 at 12 kHz with modes 5
-  and 51 declared goes from K 2 to K 3 (PLS copies 2, frame 56 symbols
-  before and after). A set that held mode 5 and mode 51 had been sized for
-  mode 5, 0.39 dB short for mode 51. FFT 128 at 24 kHz, the SSB plan, and the
-  default plan move for no set, and any set with mode 0 is unchanged.
-  `link_frame_test` `testFloorOrdering` runs every pair of the 12-mode
-  ladder and the triples, 160 sets in all, on FFT 64 and the SSB plan.
+- **The preamble is sized for the largest need of any declared mode.** K is
+  the largest that any declared mode needs, and the transmitter starts in the
+  declared mode with the lowest loss point (ties go to the lowest index). Five
+  pairs of defined modes rank differently by required Es/N0 and by loss point,
+  so neither ordering alone sizes a set.
 - **One hypothesis count serves the K rule, the validation, and the
   search.** `preambleSearchHypothesesFor` counts the offsets the receiver's
   search tests, including the extra reach of a narrow plan. The rule and the
@@ -1523,14 +1466,11 @@ delay at 30 dB, AFC on, FFT 512, 64-QAM 2/3, and a transmitter-side modcod
 change. Each locks once and stays locked with no failed frame, and the
 clock readout lands within 3 ppm of the injected offset.
 
-Six suites cover the placement-layer work: `band_plan_test` (accepted plans
+Four suites cover the placement-layer work: `band_plan_test` (accepted plans
 built and checked carrier by carrier, and every refusal checked for its
 reason), `run_alloc_test` (explicit run lists, the short block, transmit
 level, and timing on notched allocations at every tenth of a sample),
-`wide_cfo_test`, `link_frame_test` (frame geometry against a brute-force
-count, every mode end to end, lost codewords, lost frames, and a transmitter
-restart), `link_pls_test` (word error by copy count and false accepts on
-2,000,000 noise vectors), and `ldpc_lowrate_test`. `carrier_tx_test` and
+`wide_cfo_test`, and `ldpc_lowrate_test`. `carrier_tx_test` and
 `carrier_link_test` cover the carrier classes, the second with the
 impairments a real link adds, a signal that goes away and comes back,
 dropped samples, and a transmitter restart. The test loopback channel can

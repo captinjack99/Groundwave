@@ -1276,7 +1276,7 @@ void measureWide(int which) {
                 const Sig s12 = transmit(t12, p12, 12);
                 std::printf("     12-frame stream: %zu preambles, mean power %.6f = %+.2f dB against the data symbols, cadence %u frames\n",
                             s12.preambles, meanPower(s12.x), 10 * std::log10(meanPower(s12.x) / pd),
-                            static_cast<unsigned>(c.preamble_every_frames));
+                            static_cast<unsigned>(c.air.preamble_every_frames));
             }
             OFDMSynchronizer sync(pl.o);
             for (double rel : {-3.0, -1.0, 0.0, 1.0, 3.0}) {
@@ -1575,7 +1575,7 @@ void measureSearchCpu() {
             const double c0 = threadCpuSeconds();
             for (int r = 0; r < reps; ++r) h = search.check(whole.data(), seg, d0, span);
             const double cpu = (threadCpuSeconds() - c0) / reps;
-            const double interval_s = (static_cast<double>(carrierFrameSamples(cfg)) * static_cast<double>(cfg.preamble_every_frames) + static_cast<double>(pre_len)) / cfg.ofdm.sample_rate;
+            const double interval_s = (static_cast<double>(carrierFrameSamples(cfg)) * static_cast<double>(cfg.air.preamble_every_frames) + static_cast<double>(pre_len)) / cfg.ofdm.sample_rate;
             std::printf("%s: periodic check while locked: %.2f ms once an interval of %.2f s = %.2f %% of real time\n", p.name, cpu * 1e3, interval_s, 100.0 * cpu / interval_s);
         }
     }

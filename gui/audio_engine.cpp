@@ -1644,8 +1644,8 @@ bool AudioEngine::verifyDeviceRates() {
 // packet bytes it carries on average (on the stream air interface a superframe's
 // bytes over its 64 frames, rounded down).
 static double averageFrameSeconds(const CarrierLinkConfig& cfg) {
-    const double pre_avg = (cfg.preamble_every_frames > 0)
-        ? static_cast<double>(carrierPreambleSamples(cfg)) / cfg.preamble_every_frames
+    const double pre_avg = (cfg.air.preamble_every_frames > 0)
+        ? static_cast<double>(carrierPreambleSamples(cfg)) / cfg.air.preamble_every_frames
         : 0.0;
     return (static_cast<double>(carrierFrameSamples(cfg)) + pre_avg) /
            static_cast<double>(cfg.ofdm.sample_rate);
@@ -1848,7 +1848,7 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         tx_ring_asked_s_ = txRingSeconds(lc);
         requestFullRebuild();
     }
-    preamble_syms_[c.index].store(static_cast<uint8_t>(lc.frame.preamble_long_syms),
+    preamble_syms_[c.index].store(static_cast<uint8_t>(lc.air.preamble_long_syms),
                                   std::memory_order_relaxed);
     c.plan_modes = vcm ? modes : std::vector<uint8_t>{static_cast<uint8_t>(base)};
     c.link_ready = true;
@@ -6077,7 +6077,7 @@ std::string AudioEngine::unitPeakKey(const UnitPeakInput& in) {
                   static_cast<double>(o.pilot_boost_db), o.dc_null ? 1 : 0,
                   static_cast<unsigned>(o.guard_left), static_cast<unsigned>(o.guard_right),
                   static_cast<double>(o.target_bw_hz), static_cast<double>(o.papr_reserve_fraction),
-                  static_cast<unsigned>(in.link_cfg.preamble_every_frames),
+                  static_cast<unsigned>(in.link_cfg.air.preamble_every_frames),
                   in.chan.center_hz, in.chan.complex_output ? 1 : 0,
                   static_cast<unsigned>(in.chan.filters.rate.up),
                   static_cast<unsigned>(in.chan.filters.rate.down),
@@ -6667,7 +6667,7 @@ void AudioEngine::reportFarEnd(Carrier& c) {
     const auto due = [&](std::chrono::steady_clock::time_point said_at) {
         return said_at == std::chrono::steady_clock::time_point{} || now - said_at >= again;
     };
-    const LinkFrameConfig& own = c.link_cfg.frame;
+    const CarrierAir& own = c.link_cfg.air;
     // What can be done in the window. Carrier 1 has Mod, FEC, and Pre in the
     // Controls panel; carrier 2 has no controls, so only the configuration file
     // changes it.

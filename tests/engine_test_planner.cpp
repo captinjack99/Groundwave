@@ -233,9 +233,9 @@ void testFrameProfilePins(QCoreApplication& app) {
     };
     const auto show = [](const char* who, const CarrierLinkConfig& c) {
         std::printf("  %s: K %u, %zu symbols, a preamble every %u frames\n", who,
-                    static_cast<unsigned>(c.frame.preamble_long_syms),
-                    static_cast<size_t>(c.frame.symbols_per_frame),
-                    static_cast<unsigned>(c.preamble_every_frames));
+                    static_cast<unsigned>(c.air.preamble_long_syms),
+                    static_cast<size_t>(c.air.frame.symbols),
+                    static_cast<unsigned>(c.air.preamble_every_frames));
     };
     const auto sendTo = [&](uint8_t k, const std::string& tap, double seconds, CarrierLinkConfig* cfg) {
         std::remove(tap.c_str());
@@ -251,8 +251,8 @@ void testFrameProfilePins(QCoreApplication& app) {
     CarrierLinkConfig probe;
     runEngine(app, endOf(0, "", ""), 0.5, {}, [&](AudioEngine& e) { probe = e.linkConfigSnapshot(0); });
     show("automatic", probe);
-    check(probe.frame.symbols_per_frame > 0, "the automatic carrier was built");
-    const uint8_t pin_k = static_cast<uint8_t>(probe.frame.preamble_long_syms + 1);
+    check(probe.air.frame.symbols > 0, "the automatic carrier was built");
+    const uint8_t pin_k = static_cast<uint8_t>(probe.air.preamble_long_syms + 1);
     check(pin_k <= 16, "the pinned count is within the limits");
     const size_t n_data = computeAllocation(probe.ofdm).dataCount();
 
@@ -268,10 +268,10 @@ void testFrameProfilePins(QCoreApplication& app) {
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         show("pinned sender", tx_cfg);
         show("pinned receiver", rx_cfg);
-        check(tx_cfg.frame.preamble_long_syms == pin_k && rx_cfg.frame.preamble_long_syms == pin_k &&
-                  tx_cfg.frame.symbols_per_frame == rx_cfg.frame.symbols_per_frame,
+        check(tx_cfg.air.preamble_long_syms == pin_k && rx_cfg.air.preamble_long_syms == pin_k &&
+                  tx_cfg.air.frame.symbols == rx_cfg.air.frame.symbols,
               "both snapshots show the pinned preamble (K " + std::to_string(pin_k) + ")");
-        check(tx_cfg.frame.symbols_per_frame == probe.frame.symbols_per_frame,
+        check(tx_cfg.air.frame.symbols == probe.air.frame.symbols,
               "the pin changes the preamble only: the frame length stays the automatic one");
         check(r.end.stats.frames_ok >= 10 && r.end.stats.frames_bad == 0 &&
                   countNotices(r, kNeedleK) == 0,
@@ -282,10 +282,10 @@ void testFrameProfilePins(QCoreApplication& app) {
         const Run ro = listen(0, tap, 17.0, nullptr);
         for (const auto& n : ro.notices) std::printf("    notice: %s\n", n.c_str());
         const std::string says = "sends " + std::to_string(pin_k) + " long preamble symbols and this end expects " +
-                                 std::to_string(static_cast<int>(probe.frame.preamble_long_syms));
+                                 std::to_string(static_cast<int>(probe.air.preamble_long_syms));
         check(countNotices(ro, kNeedleK) == 1 && countNotices(ro, says.c_str()) == 1,
               "pinned at one end only: one notice, with the far end's " + std::to_string(pin_k) +
-                  " and this end's " + std::to_string(static_cast<int>(probe.frame.preamble_long_syms)) +
+                  " and this end's " + std::to_string(static_cast<int>(probe.air.preamble_long_syms)) +
                   " (" + std::to_string(countNotices(ro, kNeedleK)) + " seen)");
         check(countNotices(ro, ("under Modulation & FEC, set Pre to " + std::to_string(pin_k) + ",").c_str()) == 1,
               "the notice names the field and the count to set");
@@ -301,14 +301,14 @@ void testFrameProfilePins(QCoreApplication& app) {
         const Run rp = listen(pin_k, tap_auto, 17.0, nullptr);
         for (const auto& n : rp.notices) std::printf("    notice: %s\n", n.c_str());
         check(countNotices(rp, kNeedleK) == 1 &&
-                  countNotices(rp, ("set Pre to " + std::to_string(probe.frame.preamble_long_syms) + " or back to automatic").c_str()) >= 1,
+                  countNotices(rp, ("set Pre to " + std::to_string(probe.air.preamble_long_syms) + " or back to automatic").c_str()) >= 1,
               "a pinned receiver says to change its own pin (" + std::to_string(countNotices(rp, kNeedleK)) + " seen)");
     }
 
     // A pin below what the plan needs is refused at start, with the sentence, and
     // nothing is built.
     {
-        const size_t min_k = probe.frame.preamble_long_syms;   // what automatic derives
+        const size_t min_k = probe.air.preamble_long_syms;   // what automatic derives
         const Run rk = runEngine(app, endOf(1, "", ""), 2.0, {});
         for (const auto& n : rk.notices) std::printf("    notice: %s\n", n.c_str());
         const std::string want_k = "Frame profile long_syms is 1, below the " + std::to_string(min_k) +
@@ -325,7 +325,7 @@ void testFrameProfilePins(QCoreApplication& app) {
         CarrierLinkConfig at_min;
         const Run ra = runEngine(app, endOf(static_cast<uint8_t>(min_k), "", ""), 3.0, {},
                                  [&](AudioEngine& e) { at_min = e.linkConfigSnapshot(0); });
-        check(at_min.frame.preamble_long_syms == min_k && countNotices(ra, "Frame profile") == 0 &&
+        check(at_min.air.preamble_long_syms == min_k && countNotices(ra, "Frame profile") == 0 &&
                   ra.end.stats.frames_tx > 0,
               "a preamble of exactly the derived count builds and sends (" + counts(ra.end.stats) + ")");
     }
@@ -376,11 +376,11 @@ void testFrameProfileFromPlan(QCoreApplication& app) {
     }, 3.0, {}, [&](AudioEngine& e) { b = e.linkConfigSnapshot(0); });
     show("QPSK 1/2 current", a);
     show("16-QAM 3/4 current", b);
-    check(a.frame.symbols_per_frame > 0 && b.frame.symbols_per_frame > 0, "both carriers were built");
+    check(a.air.frame.symbols > 0 && b.air.frame.symbols > 0, "both carriers were built");
     check(a.tx_mode != b.tx_mode, "the two ends transmit different modes");
     check(same(a, b), "different current modes: the same K, frame length, and preamble interval");
     const int qpsk12 = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
-    check(a.frame.preamble_long_syms == linkPreambleLongSymsFor(static_cast<uint8_t>(qpsk12), a.ofdm),
+    check(a.air.preamble_long_syms == linkPreambleLongSymsFor(static_cast<uint8_t>(qpsk12), a.ofdm),
           "K is the declared mode's count");
 
     // Different current modes, and the two decode each other: the first sends
@@ -402,7 +402,7 @@ void testFrameProfileFromPlan(QCoreApplication& app) {
     }, 7.0, {}, [&](AudioEngine& e) { rx_cfg = e.linkConfigSnapshot(0); }, false);
     show("sender", tx_cfg);
     show("receiver", rx_cfg);
-    check(tx_cfg.frame.symbols_per_frame > 0 && same(tx_cfg, rx_cfg) && tx_cfg.tx_mode != rx_cfg.tx_mode,
+    check(tx_cfg.air.frame.symbols > 0 && same(tx_cfg, rx_cfg) && tx_cfg.tx_mode != rx_cfg.tx_mode,
           "the sender and the receiver build the same frame");
     check(rr.end.stats.frames_ok >= 20 && rr.end.stats.frames_bad == 0,
           "the receiver, which declares another mode, decodes the sender (" + counts(rr.end.stats) + ")");
@@ -420,7 +420,7 @@ void testFrameProfileFromPlan(QCoreApplication& app) {
         e.onConfigChanged();
         for (int i = 0; i < kReads; ++i) {
             const CarrierLinkConfig now = e.linkConfigSnapshot(0);
-            if (now.frame.symbols_per_frame == 0) ++unbuilt;
+            if (now.air.frame.symbols == 0) ++unbuilt;
             else if (!same(now, before)) ++changed;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -468,7 +468,7 @@ void testFarEndNotices(QCoreApplication& app) {
     const int l_a = linkModeFor(Modulation::QAM16, FECRate::Rate_3_4);
     CarrierLinkConfig probe;
     runEngine(app, endSetup(k_b, "", ""), 0.5, {}, [&](AudioEngine& e) { probe = e.linkConfigSnapshot(0); });
-    check(probe.frame.symbols_per_frame > 0, "the probe carrier was built");
+    check(probe.air.frame.symbols > 0, "the probe carrier was built");
     const int far_k = static_cast<int>(builtPreambleSyms(probe.ofdm, {static_cast<uint8_t>(k_a)}));
     const int own_k = static_cast<int>(builtPreambleSyms(probe.ofdm, {static_cast<uint8_t>(k_b)}));
     std::printf("  BPSK 1/4: K %d; QPSK 1/2: K %d\n", far_k, own_k);
@@ -511,10 +511,10 @@ void testFarEndNotices(QCoreApplication& app) {
         const Run r = listen(k_b, tap, 9.0, &rx_cfg);
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         const std::string says = "sends " + std::to_string(far_k) + " long preamble symbols and this end expects " +
-                                 std::to_string(static_cast<int>(rx_cfg.frame.preamble_long_syms));
+                                 std::to_string(static_cast<int>(rx_cfg.air.preamble_long_syms));
         check(countNotices(r, kNeedleK) == 1 && countNotices(r, says.c_str()) == 1,
               "different K: one notice, with the far end's " + std::to_string(far_k) +
-                  " and this end's " + std::to_string(static_cast<int>(rx_cfg.frame.preamble_long_syms)) +
+                  " and this end's " + std::to_string(static_cast<int>(rx_cfg.air.preamble_long_syms)) +
                   " (" + std::to_string(countNotices(r, kNeedleK)) + " seen)");
         check(countNotices(r, "Carrier 1:") >= 1 && countNotices(r, "Mod, and FEC") +
                   countNotices(r, "Mod, FEC, and VCM") >= 1,

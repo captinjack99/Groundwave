@@ -211,7 +211,7 @@ Setup makeSetup(int plan, uint8_t mode, double esn0, float thr) {
     u.cp = u.cfg.ofdm.cpLength();
     u.N = u.cfg.ofdm.fft_size;
     u.short_total = carrierPreambleShortSamples(u.cfg);
-    u.S = u.cfg.frame.symbols_per_frame;
+    u.S = u.cfg.air.frame.symbols;
     u.frame_len = carrierFrameSamples(u.cfg);
     u.Nd = computeAllocation(u.cfg.ofdm).dataCount();
     u.fs = static_cast<double>(u.cfg.ofdm.sample_rate);

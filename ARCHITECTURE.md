@@ -79,11 +79,14 @@ confuse the architecture.
 ## Signal Chain (as built today)
 
 ```
-TX: Audio → Opus (per stream) → FrameBuilder → Reed-Solomon outer code
+TX: Audio → Opus (per stream) → FrameBuilder → packet queue
+    → codeword containers (header, CRC-32, scrambler) → Reed-Solomon outer code
     (optional; ceil(payload/255) byte-interleaved codewords)
-    → QC-LDPC encode → bit interleave → QAM map
+    → QC-LDPC encode → bit permutation → QAM map
+    → cell interleaver over the stream of frames
+    → fixed-length frames without a header (mode and frame counter are signs
+      on the pilots), a preamble before every P_pre-th frame
     → OFDM mod (IFFT + CP, optional overlap-add CP windowing)
-    → [preamble + PLS + codeword per frame]
     → I/Q upconvert (automatic converter lowpass) → Soundcard
 
 RX: Soundcard → squelch (on the pre-AGC input) → AGC (symbol-sized
@@ -92,7 +95,7 @@ RX: Soundcard → squelch (on the pre-AGC input) → AGC (symbol-sized
     → channel estimate (per-run pilots, delay-compensated; Wiener or local
     interpolation, chosen per preamble) → equalize → soft demap (per-carrier noise variance)
     → deinterleave → layered min-sum BP (ORBGRAND / BICM-ID opt-in)
-    → Reed-Solomon → FrameParser (CRC32 decides acceptance) → Opus → Audio
+    → Reed-Solomon → container CRC-32 → packets → FrameParser → Opus → Audio
 ```
 
 ## Frame Structure (bytes)

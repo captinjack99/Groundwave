@@ -3263,7 +3263,7 @@ void testWideLockDiag() {
     CarrierLinkConfig lc = linkCfg(s.ofdm, modeQpsk12());
     lc.cfo_acquisition_range_hz = R;
     int lockB = 0, lockN = 0, lockP = 0, lockNP = 0;
-    std::printf("  preamble long symbols %u\n", static_cast<unsigned>(lc.frame.preamble_long_syms));
+    std::printf("  preamble long symbols %u\n", static_cast<unsigned>(lc.air.preamble_long_syms));
     for (int t = 0; t < trials; ++t) {
         const uint32_t sa = 500 + 2 * static_cast<uint32_t>(t), sb = 501 + 2 * static_cast<uint32_t>(t);
         const std::vector<float> a = txDevice(ca, lc, kWideFrames, sa, true, s.fcA + 0.8 * R);
@@ -4129,7 +4129,7 @@ void testNbBAlone() {
         const uint8_t idx = static_cast<uint8_t>(linkModeFor(md.m, md.r));
         const CarrierLinkConfig lc = linkCfg(s.ofdm, idx);
         std::printf("  %s: preamble long syms %u, frame symbols %u, preamble %zu samples\n", md.n,
-                    static_cast<unsigned>(lc.frame.preamble_long_syms), static_cast<unsigned>(lc.frame.symbols_per_frame),
+                    static_cast<unsigned>(lc.air.preamble_long_syms), static_cast<unsigned>(lc.air.frame.symbols),
                     static_cast<size_t>(carrierPreambleSamples(lc)));
         const std::vector<float> dev = txDevice(ca, lc, nfr, 41, true, s.fcA);
         const ComplexBuf chain = rxBaseband(ca, lc, dev, prx, s.fcA);

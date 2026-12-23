@@ -109,16 +109,8 @@ int linkModeIndex(Modulation mod, FECRate rate, uint8_t repeat = 1,
 int linkModeFor(Modulation mod, FECRate rate);
 
 // =========================================================================
-// Frame settings and preamble rules
+// Preamble rules
 // =========================================================================
-
-struct LinkFrameConfig {
-    size_t   data_cells_per_symbol = 0;
-    size_t   symbols_per_frame     = 0;
-    uint8_t  pls_copies            = 1;
-    uint32_t interleaver_seed      = 0x47574C4Bu;
-    uint8_t  preamble_long_syms    = 2;   ///< identical long symbols in the preamble, 2 to 16
-};
 
 /** Preamble energy on the data carriers over N0, summed over the long symbols,
  *  that the receiver's acquisition statistic needs to find 600 of 600
@@ -129,7 +121,7 @@ inline constexpr float kLinkPreambleEnergyTarget = 80.f;
 
 /** Es/N0 (dB) at which mode `mode_index` loses 1 % of its codewords: the
  *  through-receiver measurement where there is one (BPSK 1/2 x4, LowRate
- *  BPSK 1/4, QPSK 1/2, 64-QAM 2/3), the codec point of linkPlsCopiesFor's
+ *  BPSK 1/4, QPSK 1/2, 64-QAM 2/3), the codec point of linkModeRefHeaderCopies's
  *  table for modes 1 to 7, 49, 50, and 51, and for every other defined mode the
  *  modulation and code threshold less 10 log10(repeat). NaN for a mode that is
  *  not defined. */

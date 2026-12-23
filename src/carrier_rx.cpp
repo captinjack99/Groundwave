@@ -227,7 +227,7 @@ struct CarrierRx::Impl {
         cp          = cfg.ofdm.cpLength();
         sym         = cfg.ofdm.symbolLength();
         short_total = kCarrierShortReps * (N / 4);
-        K           = cfg.frame.preamble_long_syms;
+        K           = cfg.air.preamble_long_syms;
         // Where the long block starts in a preamble. The short block is padded
         // backward to whole symbols; the search looks for its last
         // kCarrierShortReps periods and the long symbols.
@@ -1342,8 +1342,8 @@ struct CarrierRx::Impl {
             // own length is unknown).
             if (ever_locked) {
                 const double per_frame = static_cast<double>(frame_len) +
-                    (cfg.preamble_every_frames > 0
-                         ? static_cast<double>(pre_len) / cfg.preamble_every_frames : 0.0);
+                    (cfg.air.preamble_every_frames > 0
+                         ? static_cast<double>(pre_len) / cfg.air.preamble_every_frames : 0.0);
                 const size_t n = static_cast<size_t>(
                     static_cast<double>(searched + static_cast<size_t>(long_start)) / per_frame);
                 if (n > 0) {

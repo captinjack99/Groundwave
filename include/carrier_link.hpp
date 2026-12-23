@@ -19,7 +19,7 @@
  *
  *   preamble  short_reps x N/4 samples of the short training block, padded
  *             backward to whole symbols, then K identical long Zadoff-Chu
- *             symbols, K = frame.preamble_long_syms, 2 to 16.
+ *             symbols, K = air.preamble_long_syms, 2 to 16.
  *
  * makeCarrierLinkConfig builds a configuration.
  *
@@ -82,18 +82,8 @@ struct CarrierLinkConfig {
      *  `modulation` is not used: the frame's mode sets the constellation. */
     OFDMParams ofdm;
 
-    /** The stream air interface. `frame` and `preamble_every_frames` below
-     *  hold the same numbers as `air` (data cells, S symbols, K, interleaver
-     *  seed, P_pre). */
+    /** The stream air interface. */
     CarrierAir air;
-
-    /** Frame shape. data_cells_per_symbol must equal the data-carrier count
-     *  of `ofdm`'s allocation (validateCarrierLinkConfig checks it). */
-    LinkFrameConfig frame;
-
-    /** A preamble is sent before every this-many-th frame, counted from the
-     *  last preamble. 0 = only at the start and after a discontinuity. */
-    uint32_t preamble_every_frames = 0;
 
     /** Mode the transmitter starts in (index into the link mode table). */
     uint8_t tx_mode = 8;   // QPSK 1/2
@@ -202,14 +192,13 @@ inline constexpr size_t kAirHoldMaxBytes = 64u * 1024u * 1024u;
 /** Empty when the configuration can run; otherwise one sentence a user can
  *  act on (allocation invalid, data-cell count mismatch, a preamble that
  *  cannot be acquired, an undefined mode). It also refuses a plan no receiver
- *  could tune in to (kAirHoldMaxBytes), compares every derived field of `air`,
- *  the pilot plan's identity, and the numbers copied into `frame` and
- *  `preamble_every_frames` with their rules, and refuses a tx_mode that
+ *  could tune in to (kAirHoldMaxBytes), compares the derived fields of `air`
+ *  and the pilot plan's identity with their rules, and refuses a tx_mode that
  *  carrierModeProblem refuses. */
 std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg);
 
 /** Samples of one preamble for this configuration: the short block padded to
- *  M_sh = 3 whole symbols and frame.preamble_long_syms symbols of
+ *  M_sh = 3 whole symbols and air.preamble_long_syms symbols of
  *  symbolLength() each, (M_sh + K) Ls. */
 size_t carrierPreambleSamples(const CarrierLinkConfig& cfg);
 

@@ -107,10 +107,6 @@ void testPlans() {
         checkEq(c.air.frame.symbols, r.S, n + ": S");
         checkEq(c.air.preamble_every_frames, r.P_pre, n + ": P_pre");
         checkEq(c.air.preamble_long_syms, r.K, n + ": K");
-        checkEq(c.frame.symbols_per_frame, r.S, n + ": copy of S");
-        checkEq(c.frame.data_cells_per_symbol, r.D, n + ": copy of D");
-        checkEq(c.frame.preamble_long_syms, r.K, n + ": copy of K");
-        checkEq(c.preamble_every_frames, r.P_pre, n + ": copy of P_pre");
         checkEq(c.tx_mode, 48, n + ": tx_mode");
         checkEq(carrierFrameSamples(c), static_cast<uint64_t>(r.S) * r.Ls, n + ": frame samples");
         checkEq(carrierPreambleShortSamples(c), 3ull * r.Ls, n + ": offset of the first long symbol");
@@ -154,7 +150,6 @@ void testModesAndSeed() {
     checkEq(a.tx_mode, 48, "tx_mode is the lowest loss point");
     checkEq(b.tx_mode, 48, "tx_mode does not depend on order");
     checkEq(a.air.preamble_long_syms, 5, "K is the largest over the declared modes");
-    checkEq(a.frame.pls_copies, linkModeRefHeaderCopies(48), "the header copy count is filled for unmigrated readers");
     checkEq(makeCarrierLinkConfig(fft64(), modesOf({12})).air.preamble_long_syms,
             linkPreambleLongSymsFor(12, fft64()), "K of mode 12 alone");
     const CarrierLinkConfig forced = makeCarrierLinkConfig(fft64(), modesOf({48}, 9));
@@ -220,15 +215,8 @@ void testAlteredFields() {
         {"frame.frame_samples", [](CarrierLinkConfig& c) { ++c.air.frame.frame_samples; }},
         {"frame.superframe_cells", [](CarrierLinkConfig& c) { ++c.air.frame.superframe_cells; }},
         {"frame.superframe_samples", [](CarrierLinkConfig& c) { ++c.air.frame.superframe_samples; }},
-        {"air.preamble_long_syms", [](CarrierLinkConfig& c) { ++c.air.preamble_long_syms; }},
-        {"frame.preamble_long_syms", [](CarrierLinkConfig& c) { ++c.frame.preamble_long_syms; }},
         {"air.preamble_every_frames", [](CarrierLinkConfig& c) { ++c.air.preamble_every_frames; }},
-        {"preamble_every_frames", [](CarrierLinkConfig& c) { ++c.preamble_every_frames; }},
-        {"frame.symbols_per_frame", [](CarrierLinkConfig& c) { ++c.frame.symbols_per_frame; }},
-        {"frame.data_cells_per_symbol", [](CarrierLinkConfig& c) { ++c.frame.data_cells_per_symbol; }},
-        {"frame.interleaver_seed", [](CarrierLinkConfig& c) { ++c.frame.interleaver_seed; }},
         {"air.interleaver_seed", [](CarrierLinkConfig& c) { ++c.air.interleaver_seed; }},
-        {"both seeds", [](CarrierLinkConfig& c) { ++c.air.interleaver_seed; ++c.frame.interleaver_seed; }},
         {"no pilot plan", [](CarrierLinkConfig& c) { c.air.pilots.reset(); }},
         {"pilots.symbols", [&](CarrierLinkConfig& c) { pilots(c, [](AirPilotPlan& q) { ++q.symbols; }); }},
         {"pilots.groups", [&](CarrierLinkConfig& c) { pilots(c, [](AirPilotPlan& q) { ++q.groups; }); }},

@@ -47,7 +47,7 @@ inline constexpr uint32_t kAirBitPermTag = 0xB175u;
 /** Codeword index of the filler sequence's generator seed. */
 inline constexpr uint16_t kAirFillerIndex = 0x7F;
 
-/** Today's default interleaver seed (`LinkFrameConfig::interleaver_seed`). */
+/** The default interleaver seed. */
 inline constexpr uint32_t kAirDefaultInterleaverSeed = 0x47574C4Bu;
 
 /** The size of one word of a mode: a full word (`Delta` 0) or a word shortened
