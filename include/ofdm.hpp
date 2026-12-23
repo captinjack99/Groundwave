@@ -349,6 +349,22 @@ public:
      *  data symbols (see modulateSymbols). */
     ComplexBuf generatePreamble(size_t long_syms = 2);
 
+    /** Append the padded preamble to `out`: a short part of `short_samples`
+     *  samples, then `long_syms` long symbols. The short part is the 10
+     *  periods of N/4 of generatePreamble's short block, extended backward by
+     *  its own periodic continuation (sample n < 0 of the block equals sample
+     *  n mod N/4), so it is N/4-periodic from its first sample and the last
+     *  10 x N/4 + long_syms x symbolLength() samples are generatePreamble's.
+     *  The pad in front has the short block's level. With CP windowing on, the
+     *  overlap-add is generatePreamble's, at the first samples of the pad.
+     *  Like generatePreamble() it restarts the pilot polarity sequence.
+     *
+     *  The unshaped preamble is built on the first call for a given
+     *  `long_syms` and kept; later calls allocate nothing when `out` has the
+     *  capacity. Throws std::invalid_argument for long_syms of 0 or a
+     *  short_samples under 10 x N/4. */
+    void appendPreamble(size_t long_syms, size_t short_samples, ComplexBuf& out);
+
     const OFDMParams&         params()     const { return p_; }
     const SubcarrierAllocation& allocation() const { return alloc_; }
     size_t dataSubcarriers()  const { return alloc_.dataCount(); }
@@ -386,6 +402,8 @@ private:
     std::unique_ptr<SymbolMapper> mapper_;
     ComplexBuf freq_buf_;
     ComplexBuf time_buf_;
+    ComplexBuf pre_raw_;           // appendPreamble's unshaped preamble
+    size_t     pre_raw_long_ = 0;  // long symbols in pre_raw_; 0: not built
     std::vector<float> pol_buf_;   // pilot polarities of the symbol being written
     PilotSignSource sign_source_;  // empty: pilotPolarities
     uint32_t   sym_counter_;

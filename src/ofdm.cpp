@@ -708,6 +708,37 @@ ComplexBuf OFDMModulator::generatePreamble(size_t long_syms) {
     return pre;
 }
 
+void OFDMModulator::appendPreamble(size_t long_syms, size_t short_samples,
+                                   ComplexBuf& out) {
+    const size_t period = p_.fft_size / 4;
+    const size_t block  = 10 * period;   // the short block of generatePreamble
+    if (long_syms == 0)
+        throw std::invalid_argument("padded preamble: no long symbol");
+    if (short_samples < block)
+        throw std::invalid_argument(
+            "padded preamble: the short part is shorter than the short block");
+    if (pre_raw_long_ != long_syms) {
+        pre_raw_ = generatePreambleTimeDomain(p_, 10, long_syms, *fft_);
+        pre_raw_long_ = long_syms;
+    }
+    sym_counter_ = 0;   // the symbols that follow a preamble count from 0
+
+    const size_t base = out.size();
+    const size_t pad  = short_samples - block;
+    // Sample n < 0 of the short block is its sample n mod period.
+    size_t phase = (period - pad % period) % period;
+    for (size_t i = 0; i < pad; ++i) {
+        out.push_back(pre_raw_[phase]);
+        if (++phase == period) phase = 0;
+    }
+    out.insert(out.end(), pre_raw_.begin(), pre_raw_.end());
+
+    if (!w_rise_.empty()) {
+        applyWolaHead(out, base);
+        storeWolaTail(out.data() + (out.size() - p_.fft_size));
+    }
+}
+
 void OFDMModulator::reset() {
     sym_counter_ = 0;   // symbol 0 of the pilot polarity sequence
     wola_pending_ = false;
