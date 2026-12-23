@@ -182,6 +182,7 @@ add_library(gw_core STATIC
     src/air_codeword.cpp
     src/air_stream.cpp
     src/air_pilot_reader.cpp
+    src/air_clock.cpp
     src/carrier_tx.cpp
     src/carrier_link.cpp
     src/carrier_rx.cpp

@@ -35,9 +35,107 @@ std::string fmtHz(double hz) {
     return b;
 }
 
+std::string tooNarrowForPreamble(size_t data_carriers) {
+    return "The carrier has " + std::to_string(data_carriers) +
+           " data carriers, too few for a preamble the receiver can acquire (16 long symbols "
+           "give at most " + std::to_string(16 * data_carriers) + "). Widen the carrier.";
+}
+
+std::string pilotRefusal(const std::string& why) {
+    return "The pilots of this carrier cannot carry the stream air interface: " + why +
+           ". Change the pilot spacing, the FFT size, the sample rate, or the carrier runs.";
+}
+
+std::string differs(const char* what, unsigned long long have, unsigned long long rule) {
+    return std::string("The configuration's ") + what + " is " + std::to_string(have) +
+           " but the rule gives " + std::to_string(rule) +
+           ": rebuild the configuration with makeCarrierLinkConfig.";
+}
+
+// Every derived field of cfg.air and the copies of it in the older fields,
+// against the rules. Empty when they all agree.
+std::string airFieldProblem(const CarrierLinkConfig& cfg, const SubcarrierAllocation& alloc) {
+    const CarrierAir& a = cfg.air;
+    const AirPlan plan = airPlanFromOfdm(cfg.ofdm);
+    if (a.plan.fft_size != plan.fft_size) return differs("plan FFT size", a.plan.fft_size, plan.fft_size);
+    if (a.plan.cp_samples != plan.cp_samples)
+        return differs("plan cyclic prefix in samples", a.plan.cp_samples, plan.cp_samples);
+    if (a.plan.sample_rate != plan.sample_rate)
+        return differs("plan sample rate", a.plan.sample_rate, plan.sample_rate);
+    if (a.plan.data_cells != plan.data_cells)
+        return differs("plan data cells a symbol", a.plan.data_cells, plan.data_cells);
+
+    const AirFrame frame = airFrame(plan);
+    if (!frame.ok) return frame.reason;
+    if (!a.frame.ok || !a.frame.reason.empty())
+        return "The configuration's frame is marked as refused: rebuild the configuration with "
+               "makeCarrierLinkConfig.";
+    if (a.frame.symbols != frame.symbols)
+        return differs("frame length in symbols", a.frame.symbols, frame.symbols);
+    if (a.frame.cells_per_frame != frame.cells_per_frame)
+        return differs("cells a frame", a.frame.cells_per_frame, frame.cells_per_frame);
+    if (a.frame.frame_samples != frame.frame_samples)
+        return differs("samples a frame", a.frame.frame_samples, frame.frame_samples);
+    if (a.frame.superframe_cells != frame.superframe_cells)
+        return differs("cells a superframe", a.frame.superframe_cells, frame.superframe_cells);
+    if (a.frame.superframe_samples != frame.superframe_samples)
+        return differs("samples a superframe", a.frame.superframe_samples, frame.superframe_samples);
+
+    if (a.preamble_long_syms != cfg.frame.preamble_long_syms)
+        return "The configuration's two counts of preamble long symbols differ (" +
+               std::to_string(a.preamble_long_syms) + " and " +
+               std::to_string(cfg.frame.preamble_long_syms) +
+               "): rebuild the configuration with makeCarrierLinkConfig.";
+    const AirPreamble pre = airPreamble(plan, a.preamble_long_syms);
+    if (!pre.ok) return pre.reason;
+    if (a.preamble_every_frames != pre.P_pre)
+        return differs("preamble interval in frames", a.preamble_every_frames, pre.P_pre);
+    if (cfg.preamble_every_frames != pre.P_pre)
+        return differs("copy of the preamble interval in frames", cfg.preamble_every_frames, pre.P_pre);
+    if (cfg.frame.symbols_per_frame != frame.symbols)
+        return differs("copy of the frame length in symbols", cfg.frame.symbols_per_frame, frame.symbols);
+    if (cfg.frame.interleaver_seed != a.interleaver_seed)
+        return differs("copy of the interleaver seed", cfg.frame.interleaver_seed, a.interleaver_seed);
+
+    if (!a.pilots)
+        return "The configuration has no pilot plan: build it with makeCarrierLinkConfig.";
+    const AirPilotPlan& q = *a.pilots;
+    // airPilotGroups marks the steady pilots -1; the rest share the word groups.
+    std::vector<int> group;
+    airPilotGroups(alloc, 1, group);
+    size_t carrying = 0;
+    for (const int g : group)
+        if (g >= 0) ++carrying;
+    const size_t S = static_cast<size_t>(frame.symbols);
+    const size_t G = airWordGroups(S, carrying);
+    const AirPlanIdentity id = airPlanIdentity(cfg.ofdm, alloc, S, G, a.interleaver_seed);
+    if (q.identity.h != id.h || q.identity.c != id.c)
+        return "The pilot plan belongs to another carrier setup or interleaver seed: rebuild the "
+               "configuration with makeCarrierLinkConfig.";
+    if (q.symbols != S) return differs("pilot plan's frame length in symbols", q.symbols, S);
+    if (q.groups != G) return differs("pilot plan's word group count", q.groups, G);
+    const size_t P = alloc.pilotCount();
+    if (q.pilots != P) return differs("pilot plan's pilot count", q.pilots, P);
+    if (q.data_cells != alloc.dataCount())
+        return differs("pilot plan's data cells a symbol", q.data_cells, alloc.dataCount());
+    if (q.p.size() != S * P || q.family.r.size() != kPilotSuperframeFrames * P ||
+        q.signature.size() != kPilotSuperframeFrames * P || q.group.size() != P || q.stream_bin.size() != P)
+        return "The pilot plan's sign tables do not have the size of this carrier: rebuild the "
+               "configuration with makeCarrierLinkConfig.";
+    return {};
+}
+
 }  // namespace
 
+size_t carrierPreambleShortSamples(const CarrierLinkConfig& cfg) {
+    if (cfg.air.on) return kAirPreambleShortSymbols * cfg.ofdm.symbolLength();
+    return kCarrierShortReps * (static_cast<size_t>(cfg.ofdm.fft_size) / 4);
+}
+
 size_t carrierPreambleSamples(const CarrierLinkConfig& cfg) {
+    if (cfg.air.on)
+        return carrierPreambleShortSamples(cfg) +
+               static_cast<size_t>(cfg.frame.preamble_long_syms) * cfg.ofdm.symbolLength();
     return kCarrierShortReps * (static_cast<size_t>(cfg.ofdm.fft_size) / 4) +
            static_cast<size_t>(cfg.frame.preamble_long_syms) * cfg.ofdm.symbolLength();
 }
@@ -176,6 +274,91 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
                            "mode " + std::to_string(most_robust_mode));
 }
 
+CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierModes& modes) {
+    if (modes.declared.empty())
+        throw std::invalid_argument("The carrier declares no mode: give at least one.");
+    if (modes.preamble_long_syms != 0 && (modes.preamble_long_syms < 2 || modes.preamble_long_syms > 16))
+        throw std::invalid_argument("The preamble must have between 2 and 16 long symbols (asked for " +
+                                    std::to_string(modes.preamble_long_syms) + ").");
+    int floor_mode = -1;
+    float lowest = 0.f;
+    for (const uint8_t m : modes.declared) {
+        if (!linkMode(m))
+            throw std::invalid_argument("Mode " + std::to_string(m) +
+                                        " is not defined in the link mode table.");
+        const float loss = linkModeLossPointDb(m);
+        if (floor_mode < 0 || loss < lowest || (loss == lowest && m < floor_mode)) {
+            floor_mode = m;
+            lowest = loss;
+        }
+    }
+    const SubcarrierAllocation alloc = computeAllocation(ofdm);  // throws on an invalid plan
+    if (alloc.dataCount() == 0)
+        throw std::invalid_argument("The allocation has no data carriers: widen the occupied band "
+                                    "or reduce the pilot count.");
+
+    CarrierLinkConfig cfg;
+    cfg.ofdm = ofdm;
+    cfg.air.on = true;
+    cfg.air.interleaver_seed = modes.interleaver_seed;
+    uint8_t K = modes.preamble_long_syms;
+    uint8_t copies = 1;
+    for (const uint8_t m : modes.declared) {
+        copies = std::max(copies, linkPlsCopiesFor(m));
+        if (modes.preamble_long_syms == 0) K = std::max(K, linkPreambleLongSymsFor(m, ofdm));
+    }
+    if (modes.preamble_long_syms == 0 &&
+        linkPreambleLongSymsFor(static_cast<uint8_t>(floor_mode), ofdm) == 0)
+        throw std::invalid_argument(tooNarrowForPreamble(alloc.dataCount()));
+    cfg.air.preamble_long_syms = K;
+    cfg.air.plan = airPlanFromOfdm(ofdm);
+    cfg.air.frame = airFrame(cfg.air.plan);
+    if (!cfg.air.frame.ok) throw std::invalid_argument(cfg.air.frame.reason);
+    const AirPreamble pre = airPreamble(cfg.air.plan, K);
+    if (!pre.ok) throw std::invalid_argument(pre.reason);
+    cfg.air.preamble_every_frames = pre.P_pre;
+
+    auto pilots = std::make_shared<AirPilotPlan>();
+    std::string why;
+    if (!makeAirPilotPlan(ofdm, *pilots, why, modes.interleaver_seed))
+        throw std::invalid_argument(pilotRefusal(why));
+    cfg.air.pilots = std::move(pilots);
+
+    cfg.frame.data_cells_per_symbol = alloc.dataCount();
+    cfg.frame.symbols_per_frame = static_cast<size_t>(cfg.air.frame.symbols);
+    cfg.frame.preamble_long_syms = K;
+    cfg.frame.pls_copies = copies;
+    cfg.frame.interleaver_seed = modes.interleaver_seed;
+    cfg.preamble_every_frames = pre.P_pre;
+    cfg.tx_mode = static_cast<uint8_t>(floor_mode);
+    why = carrierModeProblem(cfg, cfg.tx_mode);
+    if (!why.empty()) throw std::invalid_argument(why);
+    return cfg;
+}
+
+std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode) {
+    const std::string name = "Mode " + std::to_string(mode);
+    if (!linkMode(mode)) return name + " is not defined in the link mode table: choose a mode from the table.";
+    if (!cfg.air.on) {
+        const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, mode);
+        return g.ok ? std::string() : name + " does not fit this frame (" + g.reason + ").";
+    }
+    const AirModeInfo info = airModeInfo(mode);
+    if (!info.defined)
+        return name + " cannot carry a payload: its outer code does not fit its codeword. "
+                      "Choose another mode.";
+    // airNetRate gives a rate for a mode whose interleaver is refused, so the
+    // interleaver is asked first.
+    const AirInterleaver il = airInterleaver(cfg.air.plan, info, AirFraming::Broadcast);
+    if (!il.ok) return name + " cannot be sent on this carrier. " + il.reason;
+    const AirRate rate = airNetRate(cfg.air.plan, mode, AirStage::StageA, kAirPreambleRestarts,
+                                    cfg.air.preamble_long_syms);
+    if (!rate.ok) return name + " cannot be sent on this carrier. " + rate.reason;
+    if (rate.payload_bytes == 0)
+        return name + " carries no payload on this carrier: choose a more compact mode.";
+    return {};
+}
+
 std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
     SubcarrierAllocation alloc;
     try {
@@ -229,18 +412,26 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
                               std::to_string(linkPreambleMinLongSyms(cfg.ofdm, r_acc)) + " long symbols."
                         : ": widen the carrier, 16 long symbols are not enough on it.");
     }
-    {
+    if (cfg.air.on) {
+        const std::string why = airFieldProblem(cfg, alloc);
+        if (!why.empty()) return why;
+    } else {
         const std::string why = frameTooLong(cfg, alloc.dataCount());
         if (!why.empty()) return why;
     }
     if (!linkMode(cfg.tx_mode))
         return "The transmit mode " + std::to_string(cfg.tx_mode) +
                " is not defined in the link mode table: choose a mode from the table.";
-    const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, cfg.tx_mode);
-    if (!g.ok)
-        return "The frame is too short or too long for transmit mode " +
-               std::to_string(cfg.tx_mode) + " (" + g.reason +
-               "): lengthen the frame, use fewer PLS copies, or choose a more compact mode.";
+    if (cfg.air.on) {
+        const std::string why = carrierModeProblem(cfg, cfg.tx_mode);
+        if (!why.empty()) return why;
+    } else {
+        const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, cfg.tx_mode);
+        if (!g.ok)
+            return "The frame is too short or too long for transmit mode " +
+                   std::to_string(cfg.tx_mode) + " (" + g.reason +
+                   "): lengthen the frame, use fewer PLS copies, or choose a more compact mode.";
+    }
     if (!std::isfinite(cfg.pooled_estimate_threshold_db))
         return "The pooled-estimate threshold must be a number of dB: set it to " +
                std::to_string(static_cast<int>(kPooledEstimateOffDb)) +
@@ -270,6 +461,12 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
 }
 
 double carrierNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode) {
+    if (cfg.air.on) {
+        if (!carrierModeProblem(cfg, mode).empty()) return 0.0;
+        return airNetRate(cfg.air.plan, mode, AirStage::StageA, kAirPreambleRestarts,
+                          cfg.air.preamble_long_syms)
+            .bitsPerSecond();
+    }
     const LinkFrameGeometry g = linkFrameGeometry(cfg.frame, mode);
     if (!g.ok) return 0.0;
     const double sym_s   = cfg.ofdm.symbolDuration();

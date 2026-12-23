@@ -5,6 +5,7 @@
 #include "carrier_link.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace gw {
 
@@ -23,6 +24,15 @@ struct CarrierTx::Impl {
     explicit Impl(const CarrierLinkConfig& c)
         : cfg(c), alloc(computeAllocation(c.ofdm)), mod(c.ofdm), enc(c.frame),
           mode(c.tx_mode) {}
+
+    // The transmitter of the stream air interface is not built yet: whatever
+    // depends on the frame format refuses, so no frame with a header goes out
+    // under a configuration that says otherwise.
+    void requireHeaderFrames(const char* method) const {
+        if (cfg.air.on)
+            throw std::logic_error(std::string("CarrierTx::") + method +
+                                   ": the transmitter of the stream air interface is not built yet.");
+    }
 
     bool preambleDue() const {
         if (need_preamble) return true;
@@ -53,10 +63,39 @@ bool CarrierTx::push(uint8_t stream, const uint8_t* data, size_t len) {
 size_t CarrierTx::queuedBytes() const { return impl_->pk.queuedBytes(); }
 
 size_t CarrierTx::framePayloadBytes() const {
+    impl_->requireHeaderFrames("framePayloadBytes");
     return linkFrameGeometry(impl_->cfg.frame, impl_->mode).payload_bytes_per_frame;
 }
 
+// With the header frames every byte pulled is on the air when emitFrame
+// returns, no mode ever waits, and there is no superframe.
+size_t CarrierTx::framesUntilSent() const {
+    impl_->requireHeaderFrames("framesUntilSent");
+    return 0;
+}
+
+int CarrierTx::pendingMode() const {
+    impl_->requireHeaderFrames("pendingMode");
+    return -1;
+}
+
+uint64_t CarrierTx::pendingSuperframe() const {
+    impl_->requireHeaderFrames("pendingSuperframe");
+    return 0;
+}
+
+bool CarrierTx::restart(AirTxPosition, int) {
+    impl_->requireHeaderFrames("restart");
+    return false;
+}
+
+uint64_t CarrierTx::superframe() const {
+    impl_->requireHeaderFrames("superframe");
+    return 0;
+}
+
 bool CarrierTx::setMode(uint8_t mode) {
+    impl_->requireHeaderFrames("setMode");
     if (!linkFrameGeometry(impl_->cfg.frame, mode).ok) return false;
     impl_->mode = mode;
     return true;
@@ -65,21 +104,27 @@ bool CarrierTx::setMode(uint8_t mode) {
 uint8_t CarrierTx::mode() const { return impl_->mode; }
 
 void CarrierTx::markDiscontinuity() {
+    impl_->requireHeaderFrames("markDiscontinuity");
     impl_->need_preamble = true;
     // A pending cyclic postfix belongs to a signal that is no longer
     // contiguous with what follows.
     impl_->mod.reset();
 }
 
-bool CarrierTx::nextFrameHasPreamble() const { return impl_->preambleDue(); }
+bool CarrierTx::nextFrameHasPreamble() const {
+    impl_->requireHeaderFrames("nextFrameHasPreamble");
+    return impl_->preambleDue();
+}
 
 size_t CarrierTx::nextFrameSamples() const {
+    impl_->requireHeaderFrames("nextFrameSamples");
     return carrierFrameSamples(impl_->cfg) +
            (impl_->preambleDue() ? carrierPreambleSamples(impl_->cfg) : 0);
 }
 
 size_t CarrierTx::emitFrame(ComplexBuf& out) {
     Impl& s = *impl_;
+    s.requireHeaderFrames("emitFrame");
     const LinkFrameGeometry g = linkFrameGeometry(s.cfg.frame, s.mode);
     if (!g.ok)
         throw std::logic_error("CarrierTx::emitFrame: frame geometry no longer fits: " + g.reason);

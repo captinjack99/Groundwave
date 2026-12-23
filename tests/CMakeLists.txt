@@ -571,18 +571,23 @@ add_test(NAME air_stream_test COMMAND air_stream_test)
 add_executable(air_preamble_test air_preamble_test.cpp)
 target_link_libraries(air_preamble_test gw_core)
 add_test(NAME air_preamble_test COMMAND air_preamble_test)
+
+# The demodulator's symbol hold and preview.
 add_executable(equalizer_hold_test equalizer_hold_test.cpp)
 target_link_libraries(equalizer_hold_test gw_core)
 add_test(NAME equalizer_hold_test COMMAND equalizer_hold_test)
+
 # Pilot values from samples and the pilot timing, on the test signal of the
 # stream air interface.
 add_executable(air_pilot_reader_test air_pilot_reader_test.cpp)
 target_link_libraries(air_pilot_reader_test gw_core)
 add_test(NAME air_pilot_reader_test COMMAND air_pilot_reader_test)
+
 # Stream encoder: the next frame's payload, frames until sent, and restarts.
 add_executable(air_encoder_test air_encoder_test.cpp)
 target_link_libraries(air_encoder_test gw_core)
 add_test(NAME air_encoder_test COMMAND air_encoder_test)
+
 # Counter thresholds, and the decisions from pilot values to a confirmed lock.
 add_executable(air_acquire_test air_acquire_test.cpp)
 target_link_libraries(air_acquire_test gw_core)
@@ -590,3 +595,13 @@ add_test(NAME air_acquire_test_thresholds COMMAND air_acquire_test thresholds)
 foreach(plan RANGE 0 5)
     add_test(NAME air_acquire_test_plan${plan} COMMAND air_acquire_test plan ${plan})
 endforeach()
+
+# Transmitter frame clock: clock time to superframe and frame.
+add_executable(air_clock_test air_clock_test.cpp)
+target_link_libraries(air_clock_test gw_core)
+add_test(NAME air_clock_test COMMAND air_clock_test)
+
+# Carrier configuration of the stream air interface.
+add_executable(carrier_air_config_test carrier_air_config_test.cpp)
+target_link_libraries(carrier_air_config_test gw_core)
+add_test(NAME carrier_air_config_test COMMAND carrier_air_config_test)
