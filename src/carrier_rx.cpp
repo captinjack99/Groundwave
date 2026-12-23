@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -328,6 +329,12 @@ struct CarrierRx::Impl {
     size_t     rd = 0;
     ComplexBuf raw;
     size_t     raw_rd = 0;
+    uint64_t   raw_abs0 = 0;          ///< samples dropped from the front of raw so far
+    /// One block that went through the resampler: where its output starts (as
+    /// buf_abs0 counts), where its input starts (as raw_abs0 counts), and the
+    /// resampler as it was before it.
+    struct ResampledBlock { uint64_t out; uint64_t in; SFOResampler before; };
+    std::deque<ResampledBlock> blocks;   ///< stream air interface: the blocks the held part of buf came from
     size_t     pending_advance = 0;   ///< timing advance the buffer could not yet satisfy
     size_t     stall_consumed = 0;    ///< samples consumed while locked since the last frame cut or lock
     size_t     stall_steps = 0;       ///< frame attempts that returned without cutting a frame since the last cut or lock
@@ -342,6 +349,7 @@ struct CarrierRx::Impl {
     size_t     lb_run = 0;            ///< consecutive frames in which no header and no codeword was accepted
     uint64_t   lb_from_abs = 0;       ///< start of the first frame of the run
     uint64_t   lb_done_abs = 0;       ///< samples before this have been searched
+    size_t     looked_back = 0;       ///< samples looked back over since process() last took account of them
     std::vector<uint64_t> lb_pre;     ///< starts of the frames of the run that carried a periodic preamble
     // The same on the stream air interface, whose run also starts at a missed preamble.
     uint64_t   miss_from_abs = 0;     ///< end of the last preamble found
@@ -545,12 +553,12 @@ struct CarrierRx::Impl {
 
     void resetAll() {
         build();
-        buf.clear(); rd = 0; raw.clear(); raw_rd = 0;
-        pending_advance = 0; acq_scan_from = 0; searched = 0;
+        buf.clear(); rd = 0; raw.clear(); raw_rd = 0; raw_abs0 = 0; forgetBlocks();
+        pending_advance = 0; acq_scan_from = 0; searched = 0; looked_back = 0;
         stall_consumed = 0; stall_steps = 0;
         lb_hold_on = false; lb_run = 0; lb_pre.clear();
         wsegs.clear(); buf_abs0 = 0; fe_pending.clear(); disc_marks.clear(); fe_held.clear();
-        wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0;
+        wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0; fe_hz = 0.0;
         resetDriftRate(0.0);
         state = CarrierRxState::Searching;
         provisional = false;
@@ -782,20 +790,57 @@ struct CarrierRx::Impl {
     bool fill(size_t need) {
         while (avail() < need) {
             if (!sfo_active || rawAvail() < kSfoBlock) return false;
-            makeRoom(2 * kSfoBlock);
-            const size_t before = buf.size();
-            sfo.process(raw.data() + raw_rd, kSfoBlock, buf);
-            rotateAppended(before);
-            raw_rd += kSfoBlock;
-            if (raw_rd == raw.size()) { raw.clear(); raw_rd = 0; }
-            else if (raw_rd >= 32768 && raw_rd * 2 >= raw.size()) {
-                raw.erase(raw.begin(), raw.begin() + static_cast<ptrdiff_t>(raw_rd));
-                raw_rd = 0;
-            }
+            resampleBlock();
             applyPending();
         }
         return true;
     }
+
+    /// The next block of raw through the resampler into buf.
+    void resampleBlock() {
+        makeRoom(2 * kSfoBlock);
+        const size_t before = buf.size();
+        if (cfg.air.on) {
+            // The input of what buf holds stays, for resampleAgain().
+            while (blocks.size() > 1 && blocks[1].out <= buf_abs0) blocks.pop_front();
+            blocks.push_back({buf_abs0 + before, raw_abs0 + raw_rd, sfo});
+        }
+        sfo.process(raw.data() + raw_rd, kSfoBlock, buf);
+        rotateAppended(before);
+        raw_rd += kSfoBlock;
+        const size_t spent = cfg.air.on ? static_cast<size_t>(blocks.front().in - raw_abs0) : raw_rd;
+        if (spent == raw.size() || (spent >= 32768 && spent * 2 >= raw.size())) {
+            raw.erase(raw.begin(), raw.begin() + static_cast<ptrdiff_t>(spent));
+            raw_rd -= spent;
+            raw_abs0 += spent;
+        }
+    }
+
+    /// Stream air interface with AFC, a lock just lost: the samples from the
+    /// read position on were resampled at the ratios of that lock's loop, which
+    /// may have run on noise, and an attempt that reads them sees a clock that
+    /// changes inside it. They are made again from the input at the nominal
+    /// ratio, from the start of the block that holds the read position. When
+    /// that start is no longer in buf, the block after it is the first.
+    void resampleAgain() {
+        const uint64_t at = buf_abs0 + rd;
+        size_t k = blocks.size();
+        while (k > 0 && blocks[k - 1].out > at) --k;   // blocks[k - 1] holds the read position
+        if (k > 0 && blocks[k - 1].out >= buf_abs0) --k;
+        if (k == blocks.size()) return;
+        const ResampledBlock b = blocks[k];
+        blocks.erase(blocks.begin() + static_cast<ptrdiff_t>(k), blocks.end());
+        buf.resize(static_cast<size_t>(b.out - buf_abs0));
+        raw_rd = static_cast<size_t>(b.in - raw_abs0);
+        sfo = b.before;
+        sfo.clearLoop();
+        while (buf.size() < rd && rawAvail() >= kSfoBlock) resampleBlock();
+        rd = std::min(rd, buf.size());   // the new ratio may give a sample less
+    }
+
+    /// The input not yet resampled is gone, or a part of it: nothing before it
+    /// can be made again.
+    void forgetBlocks() { blocks.clear(); }
 
     void push(const ComplexSample* s, size_t n) {
         const uint64_t first = st.samples_in;   // input index of s[0]
@@ -848,13 +893,14 @@ struct CarrierRx::Impl {
         if (cfg.air.on && delta_hz != 0.0) fe_held.push_back({from, delta_hz, early});
     }
 
-    /// A lock was just made: its offset was measured on a preamble that now
-    /// ends at buf[rd], so it lacks every held step from there on. Steps before
-    /// are in the measurement. A turn-back starts with none applied, so each
-    /// is applied once.
+    /// A lock was just made: its offset was measured on the K bodies that now
+    /// end at buf[rd], so it lacks every held step from there on, and most of
+    /// one in their second half. Steps before are in the measurement. A
+    /// turn-back starts with none applied, so each is applied once.
     void applyHeldSteps() {
+        const size_t half = std::min(rd, K * sym / 2);
         for (const FrontEvent& e : fe_held) {
-            if (e.from < buf_abs0 + rd) continue;
+            if (e.from < buf_abs0 + rd - half) continue;
             retuneFrom(static_cast<size_t>(e.from - buf_abs0), -e.delta_hz, e.early);
             if (std::find(disc_marks.begin(), disc_marks.end(), e.from) == disc_marks.end())
                 disc_marks.push_back(e.from);
@@ -999,10 +1045,10 @@ struct CarrierRx::Impl {
         // A lock that dies runs the resampler's loop on noise, as far as its
         // limit, and nothing moves the loop while no lock is held: the search
         // would run at a ratio no transmission has. Back to the nominal ratio,
-        // where a first tune-in starts. (With no proportional gain, one step
-        // of the integral sets the estimate and the ratio and leaves the
-        // filter's samples in place.)
-        if (sfo_active) sfo.nudge(1.f, 0.f, -static_cast<float>(sfo.rateEstimatePpm()));
+        // where a first tune-in starts. The samples held are made again at it,
+        // unless a value that is no number may be in what made them.
+        if (sfo_active) sfo.clearLoop();
+        if (sfo_active && cfg.air.on && why != CarrierLockLoss::StateInvalid) resampleAgain();
         // The buffered samples stay: a preamble that arrived while the frames
         // were failing is in them, and acquisition scans them from the start.
         acq_scan_from = 0;
@@ -1636,6 +1682,7 @@ struct CarrierRx::Impl {
         const size_t s = static_cast<size_t>(s_abs - buf_abs0);
         const size_t W = rd + ahead - s;
         lb_done_abs = end_abs;
+        looked_back += W;
         // (The stream air interface says at every frame what it holds: a second
         // missed preamble searches these samples again.)
         if (!cfg.air.on) lb_hold_abs = std::max(lb_from_abs, end_abs - ovl);
@@ -2017,7 +2064,8 @@ struct CarrierRx::Impl {
         if (state == CarrierRxState::Acquiring) failTuneIn(CarrierAcquireFail::SamplesLost);
         loseLock(CarrierLockLoss::SamplesLost);
         consume(avail());
-        raw.clear(); raw_rd = 0;
+        raw_abs0 += raw.size();
+        raw.clear(); raw_rd = 0; forgetBlocks();
         acq_hold = 0;
     }
 
@@ -2368,9 +2416,11 @@ struct CarrierRx::Impl {
         // A stream receiver takes a long call in parts, so that no call makes
         // the buffer grow. With a limit on the frames it also limits the work
         // that decodes none, the search and the reads of an attempt: as many
-        // samples as the call brought, so it never falls behind, and one search
-        // window and one frame more. An attempt that fails is searched again
-        // from its preamble on, and that takes several calls.
+        // samples as the call brought, and one search window and one frame
+        // more. An attempt that fails is searched again from its preamble on,
+        // and that takes several calls: several failures in a row can leave the
+        // receiver behind until a lock or a stretch without preambles. A look
+        // back is made whole in one call, and counts against what follows it.
         size_t done = 0, at = 0, looked = 0;
         const size_t look_limit = cfg.air.on && max_frames != 0
                                       ? n + acq_window + pre_len + frame_len
@@ -2396,7 +2446,10 @@ struct CarrierRx::Impl {
                 } else {
                     if (max_frames != 0 && done >= max_frames) break;
                     const uint64_t before = st.frames;
-                    if (!(cfg.air.on ? oneFrameAir() : oneFrame())) break;
+                    const bool went = cfg.air.on ? oneFrameAir() : oneFrame();
+                    looked += looked_back;
+                    looked_back = 0;
+                    if (!went) break;
                     if (st.frames != before) ++done;
                     else ++stall_steps;
                 }
@@ -2407,12 +2460,13 @@ struct CarrierRx::Impl {
             // in it, and so it is from the samples an attempt holds.
             if (avail() + rawAvail() > cap) {
                 if (state == CarrierRxState::Acquiring) failTuneIn(CarrierAcquireFail::SamplesLost);
-                size_t excess = avail() + rawAvail() - cap;
-                const size_t d = std::min(excess, avail());
                 if (state == CarrierRxState::Locked) loseLock(CarrierLockLoss::SamplesLost);
+                const size_t held = avail() + rawAvail();   // the loss may have resampled what is held
+                size_t excess = held > cap ? held - cap : 0;
+                const size_t d = std::min(excess, avail());
                 consume(d);
                 excess -= d;
-                if (excess > 0) { raw_rd += excess; }
+                if (excess > 0) { raw_rd += excess; forgetBlocks(); }
             }
         } while (at < n);
         return done;

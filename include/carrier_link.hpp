@@ -566,9 +566,12 @@ public:
      *  nothing behind: the search goes on from one sample after that
      *  preamble's first body, with the demodulator as new. The buffer has room for a whole
      *  attempt and two more frames with their preambles; it is allocated at
-     *  construction and does not grow. With a limit on the frames a call also
-     *  searches or reads no more samples than it brought plus one search window
-     *  and one frame with its preamble. */
+     *  construction and does not grow. (With afc the input of the samples held
+     *  is held as well.) With a limit on the frames a call also searches or
+     *  reads no more samples than it brought plus one search window and one
+     *  frame with its preamble. The search for another transmission among
+     *  frames that did not decode comes on top, up to two preamble intervals in
+     *  one call. */
     size_t process(const ComplexSample* samples, size_t n, size_t max_frames = 0);
 
     /** Next complete packet, oldest first. False when none is waiting. At most
@@ -585,7 +588,8 @@ public:
      *  the frame decoder as skipped when lock returns. On the stream air
      *  interface the whole frames held from before the hole are decoded first,
      *  an attempt in progress fails as SamplesLost, and nothing else from
-     *  before the hole is kept. */
+     *  before the hole is kept. All of that happens in this call, whatever
+     *  limit process() was given. */
     void notifySamplesLost();
 
     /** Drop the lock and search again. An attempt in progress fails as

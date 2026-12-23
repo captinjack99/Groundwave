@@ -727,7 +727,7 @@ add_test(NAME carrier_air_alloc_test COMMAND carrier_air_alloc_test)
 # The stream receiver losing an attempt or a lock, and what it decodes after that.
 add_executable(carrier_rx_loss_test carrier_rx_loss_test.cpp)
 target_link_libraries(carrier_rx_loss_test gw_core)
-foreach(section noise otherplan timing missed slip holes notnumber lowest limits early wrong noisy)
+foreach(section noise otherplan timing clockloop missed slip holes notnumber lowest limits early wrong noisy)
     add_test(NAME carrier_rx_loss_test_${section} COMMAND carrier_rx_loss_test ${section})
 endforeach()
 
@@ -748,7 +748,7 @@ endforeach()
 # What the locked receiver follows: a clock error and a carrier drift.
 add_executable(carrier_rx_track_test carrier_rx_track_test.cpp)
 target_link_libraries(carrier_rx_track_test gw_core)
-foreach(section drift preambles still rate held)
+foreach(section drift preambles still tone aliases rate held)
     add_test(NAME carrier_rx_track_test_${section} COMMAND carrier_rx_track_test ${section})
 endforeach()
 foreach(plan 0 1 2 3 4 5)

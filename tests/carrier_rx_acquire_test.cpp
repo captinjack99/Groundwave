@@ -469,7 +469,32 @@ void frontEnd() {
             check(r.st.acquisitions == 1 && r.st.acq_attempts == 1 && r.st.locks_lost == 0, tag + ": one attempt, one lock");
             check(!want.empty() && r.ids == want, tag + ": every packet from the first preamble on");
             check(std::fabs(rx.coarseOffsetHz()) < 0.05 * s.spacing(), tag + ": the receiver gives the offset up");
+            check(std::fabs(static_cast<double>(rx.cfoHz()) - off) < 0.05 * s.spacing(), tag + ": the total stays the signal's");
+            rx.reset();
+            check(rx.cfoHz() == CarrierRx(s.cfg).cfoHz(), tag + ": reset() forgets what the front end took");
         }
+    }
+    // A step in the preamble's last symbol: most of the offset was measured
+    // before it, so the lock has to take the step off again.
+    for (const size_t pi : {size_t{0}, size_t{1}, size_t{2}, size_t{3}}) {
+        const airtest::Plan plan = plans()[pi];
+        const Stream s = makeStream(plan.p, 48, 24, 6.0, 3.0, 0);
+        const double fs = s.cfg.ofdm.sample_rate, off = 0.4 * s.spacing();
+        const size_t step = static_cast<size_t>(s.start[0]) - s.cfg.ofdm.symbolLength() / 2;
+        ComplexBuf x(s.x);
+        for (size_t i = 0; i < x.size(); ++i) {
+            const std::complex<double> w = std::polar(1.0, kTwoPi * std::fmod(off / fs * static_cast<double>(std::min(i, step)), 1.0));
+            x[i] *= ComplexSample(static_cast<float>(w.real()), static_cast<float>(w.imag()));
+        }
+        const ComplexBuf y = receivedFrom(x, 0, x.size(), 0.0, fs, s.sigma2, 32);
+        CarrierRx rx(s.cfg);
+        rx.frontEndRetuned(off, step);
+        const Result r = receive(rx, y, 480);
+        const std::vector<uint32_t> want = packetsFrom(s, 0, r.frames.size());
+        const std::string tag = std::string(plan.name) + ", front end retuned in the preamble's last symbol";
+        std::printf("  %s: packets %zu of %zu, offset left %.2f Hz\n", tag.c_str(), r.ids.size(), want.size(), rx.coarseOffsetHz());
+        check(r.st.acquisitions == 1 && r.st.locks_lost == 0, tag + ": one lock");
+        check(!want.empty() && r.ids == want, tag + ": every packet from the first preamble on");
     }
 }
 

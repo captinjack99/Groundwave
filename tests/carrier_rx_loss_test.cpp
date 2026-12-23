@@ -301,6 +301,42 @@ void newTiming() {
     }
 }
 
+/// With afc on the clock loop runs on the dead timing until the new preamble is
+/// found, and the samples the receiver then goes back to went through the
+/// resampler at its ratios. An attempt that reads them as they are sees a clock
+/// that changes inside it: 8 to 12 of 25 failed as Timing.
+void newTimingWithClockLoop() {
+    for (const size_t pi : {size_t{0}, size_t{2}, size_t{3}}) {
+        size_t lost = 0, want_all = 0;
+        for (uint64_t draw = 1; draw <= 10; ++draw) {
+            const Stream a = makeStream(plans()[pi].p, 48, 20, 6.0, 7);
+            const Stream b = makeStream(plans()[pi].p, 48, 24, 6.0, 0, 0.0, 100000);
+            CarrierLinkConfig cfg = a.cfg;
+            cfg.afc = true;
+            // The first one breaks off inside a frame, another place each time.
+            // (Not on its preambles' own cadence: a new one there is taken only
+            // when the old lock gives up.)
+            const size_t end = a.at(10) + static_cast<size_t>(draw) * a.frameLen() * 7 / 10 + a.frameLen() / 20;
+            ComplexBuf x(1000, ComplexSample(0.f, 0.f));
+            x.insert(x.end(), a.x.begin(), a.x.begin() + static_cast<ptrdiff_t>(end));
+            x.insert(x.end(), b.x.begin(), b.x.end());
+            x.resize(x.size() + 1024);   // the resampler works in blocks of 256
+            addNoise(x, 0, x.size(), a.sigma2, 200 + draw);
+            Run r(cfg);
+            r.feed(x);
+            const Ids want = packetsFrom(b, 0, b.frames.size() - 1);
+            const size_t m = missing(want, r.ids);
+            lost += m; want_all += want.size();
+            const std::string tag = std::string(plans()[pi].name) + ", afc on, draw " + std::to_string(draw);
+            if (m > 0 || r.rx.stats().acq_attempts != 2)
+                std::printf("  %s: %zu missing, %s\n", tag.c_str(), m, r.figures().c_str());
+            check(r.rx.stats().acq_attempts == 2 && r.rx.stats().acquisitions == 2, tag + ": the first attempt on it locks");
+            check(m == 0, tag + ": every packet of the second transmission");
+        }
+        std::printf("  %s, afc on: %zu of %zu packets missing\n", plans()[pi].name, lost, want_all);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Missed preambles, and samples dropped without notice
 // ---------------------------------------------------------------------------
@@ -738,6 +774,7 @@ int main(int argc, char** argv) {
     if (what == "noise") noiseAfterPreamble();
     else if (what == "otherplan") otherPlan();
     else if (what == "timing") newTiming();
+    else if (what == "clockloop") newTimingWithClockLoop();
     else if (what == "missed") missedPreambles();
     else if (what == "slip") slips();
     else if (what == "holes") holes();

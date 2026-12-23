@@ -49,6 +49,14 @@ public:
         integ_ = 0.0;
     }
 
+    /** Back to the nominal ratio with nothing in the loop. The filter keeps
+     *  its samples and its phase, so the output goes on without a break. */
+    void clearLoop() {
+        step_ = 1.0;
+        correction_ppm_ = 0.0;
+        integ_ = 0.0;
+    }
+
     /** Resample `in` (n_in samples) into `out` (appended). The number of
      *  outputs is approximately n_in / step_; it varies by ±1 as the
      *  fractional phase carries. State persists across calls (streaming). */
