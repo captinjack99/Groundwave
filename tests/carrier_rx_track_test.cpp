@@ -90,7 +90,7 @@ CarrierLinkConfig configOf(const Case& c) {
         m.declared = {c.mode};
         cfg = makeCarrierLinkConfig(c.ofdm, m);
     } else {
-        cfg = makeCfg(c.ofdm, c.mode, c.mode);
+        cfg = makeCarrierLinkConfig(c.ofdm, c.mode, 0.100, 1.0);   // a header on every frame
     }
     cfg.tx_mode = c.mode;
     cfg.afc = c.afc;

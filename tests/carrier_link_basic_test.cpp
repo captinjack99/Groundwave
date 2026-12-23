@@ -4,16 +4,10 @@
  *        the numbered list of what is checked is in
  *        carrier_link_test_common.hpp.
  */
-#include "carrier_link_air_common.hpp"
+#include "carrier_link_test_common.hpp"
 
 namespace cltest {
 namespace {
-
-using airlink_a::allBack;
-using airlink_a::badCodewords;
-using airlink_a::drain;
-using airlink_a::emitFull;
-using airlink_a::makeAir;
 
 // y[m] = x(m * ratio): a sample clock that runs 1/ratio times as fast as the
 // transmitter's.
@@ -54,11 +48,11 @@ void testClean() {
     const Plan plans[] = { {"default FFT 256", defaultOfdm()}, {"notched FFT 512", notchedOfdm()} };
     for (const Plan& pl : plans) {
         for (const ModeCase& mc : modeCases()) {
-            const CarrierLinkConfig cfg = makeAir(pl.o, mc.mode);
+            const CarrierLinkConfig cfg = makeCfg(pl.o, mc.mode);
             CarrierTx tx(cfg);
             Packets pk(0xC1EA0000u + mc.mode);
             // 12 frames' worth of packets, then frames until all of it is out.
-            const double frame_bytes = carrierNetBitrate(cfg, mc.mode) * airlink_a::frameSeconds(cfg) / 8.0;
+            const double frame_bytes = carrierNetBitrate(cfg, mc.mode) * frameSeconds(cfg) / 8.0;
             pk.topUp(tx, static_cast<size_t>(12.0 * frame_bytes));
             Sig s;
             drain(tx, s);
@@ -101,7 +95,7 @@ void impairmentCase(const char* name, const CarrierLinkConfig& cfg_tx, const Mod
                     const Impair& im, bool afc, size_t frames = 205) {
     CarrierTx tx(cfg_tx);
     Packets pk(0xBAD00000u + static_cast<uint32_t>(im.delay * 100) + static_cast<uint32_t>(std::fabs(im.ppm)) + mc.mode);
-    Sig s = airlink_a::transmit(tx, pk, frames);
+    Sig s = transmit(tx, pk, frames);
     drain(tx, s);
     CarrierLinkConfig rc = cfg_tx;
     rc.afc = afc;
@@ -135,7 +129,7 @@ void impairmentCase(const char* name, const CarrierLinkConfig& cfg_tx, const Mod
 void testImpairments(const std::vector<ModeCase>& modes) {
     std::printf("=== 2: impairments at the 1 %% loss point + 3 dB ===\n");
     const ModeCase& q = modes[0];   // QPSK 1/2
-    const CarrierLinkConfig cfg = makeAir(defaultOfdm(), q.mode);
+    const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), q.mode);
     const double esn0 = q.loss1_db + 3.0;
     std::printf("  %s, Es/N0 %.2f dB\n", q.name, esn0);
     for (int t = 0; t < 10; ++t) {
@@ -160,7 +154,7 @@ void testImpairments(const std::vector<ModeCase>& modes) {
 void testNoiseAllModes(const std::vector<ModeCase>& modes) {
     std::printf("=== 3: every mode at its 1 %% point + 3 dB ===\n");
     for (const ModeCase& mc : modes) {
-        const CarrierLinkConfig cfg = makeAir(defaultOfdm(), mc.mode);
+        const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), mc.mode);
         Impair im; im.delay = 0.3; im.esn0_db = mc.loss1_db + 3.0;
         char nm[96]; std::snprintf(nm, sizeof nm, "%s at %.2f dB, delay 0.3", mc.name, im.esn0_db);
         impairmentCase(nm, cfg, mc, im, false, 205);
@@ -188,10 +182,10 @@ void testChunking(const std::vector<ModeCase>& modes) {
     std::printf("=== 4: chunking ===\n");
     const ModeCase& q = modes[0];
     for (bool afc : {false, true}) {
-        CarrierLinkConfig cfg = makeAir(defaultOfdm(), q.mode);
+        CarrierLinkConfig cfg = makeCfg(defaultOfdm(), q.mode);
         CarrierTx tx(cfg);
         Packets pk(0xC400C400u);
-        const Sig s = airlink_a::transmit(tx, pk, 45);
+        const Sig s = transmit(tx, pk, 45);
         Impair im; im.delay = 0.4; im.esn0_db = q.loss1_db + 3.0; im.ppm = afc ? 60.0 : 0.0;
         const ComplexBuf x = impaired(cfg, s.x, im, 0xC4C4u);
         CarrierLinkConfig rc = cfg; rc.afc = afc;
@@ -234,7 +228,7 @@ void testChunking(const std::vector<ModeCase>& modes) {
 void testControls(const std::vector<ModeCase>& modes) {
     std::printf("=== 10: max_frames, dropLock, reset ===\n");
     const ModeCase& q = modes[0];
-    const CarrierLinkConfig cfg = makeAir(defaultOfdm(), q.mode);
+    const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), q.mode);
     const size_t P = cfg.air.preamble_every_frames;
     const size_t dropped_in = 2 * P + 3, again = 3 * P;   // a frame, and the next preamble after it
     CarrierTx tx(cfg);
@@ -331,10 +325,10 @@ void probeFlags(CarrierLinkConfig& rc) {
 int probe(int which, double esn0, uint32_t seed, double delay) {
     const std::vector<ModeCase> modes = modeCases();
     const ModeCase& mc = modes[static_cast<size_t>(which)];
-    const CarrierLinkConfig cfg = makeAir(defaultOfdm(), mc.mode);
+    const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), mc.mode);
     CarrierTx tx(cfg);
     Packets pk(0x9B0BE000u + seed);
-    const Sig s = airlink_a::transmit(tx, pk, 120);
+    const Sig s = transmit(tx, pk, 120);
     ComplexBuf x = fracDelay(s.x, delay);
     addNoise(x, sigma2For(cfg, esn0), seed);
     CarrierLinkConfig rc = cfg;
@@ -359,12 +353,12 @@ int probe(int which, double esn0, uint32_t seed, double delay) {
 // codewords a point).
 int measureOfdmLoss() {
     for (const ModeCase& mc : modeCases()) {
-        const CarrierLinkConfig cfg = makeAir(defaultOfdm(), mc.mode);
+        const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), mc.mode);
         // Frames for 400 codewords: one frame's worth of the net rate holds about
         // payload / kAirContainerBytes of them.
         CarrierTx tx(cfg);
         Packets pk(0x0FD30000u + mc.mode);
-        Sig s = airlink_a::transmit(tx, pk, 60);
+        Sig s = transmit(tx, pk, 60);
         while (tx.stats().codewords < 420) emitFull(tx, pk, s);
         const double table = linkModeLossPointDb(mc.mode);
         std::printf("%-18s mode %2u (%zu frames):", mc.name, (unsigned)mc.mode, s.frames);
@@ -409,7 +403,7 @@ void testManyPackets(const std::vector<ModeCase>& modes) {
     const Plan plans[] = { {"default FFT 256", defaultOfdm()}, {"notched FFT 512", notchedOfdm()} };
     for (const Plan& pl : plans) {
         for (const ModeCase& mc : modes) {
-            const CarrierLinkConfig cfg = makeAir(pl.o, mc.mode);
+            const CarrierLinkConfig cfg = makeCfg(pl.o, mc.mode);
             CarrierTx tx(cfg);
             Packets pk(0x5A110000u + mc.mode);
             // 4 to 6 bytes each (the 4-byte id plus up to two more), streams 0..6,

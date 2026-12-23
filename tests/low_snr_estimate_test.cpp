@@ -677,10 +677,11 @@ constexpr size_t kRealBursts = 200;
 
 // Plans 0 to 3: the real receiver (`real`), and the genie receiver with the
 // figures summed over the four (`genie`).
-void smallPlanChecks(float on_thr, bool real, bool genie) {
+// The real-receiver cells of plans `first` to `last` - 1; the genie cells take all four.
+void smallPlanChecks(float on_thr, bool real, bool genie, int first = 0, int last = 4) {
     const double esn0 = -4.37;
     uint64_t acc_total = 0, worse_total = 0;
-    for (int plan = 0; plan < 4; ++plan) {
+    for (int plan = first; plan < last; ++plan) {
         const std::string n = planName(plan);
         if (real) {
             const Tally off = realCell(plan, 48, esn0, kRealBursts, 0, kFrames, kOff);
@@ -780,11 +781,14 @@ int main(int argc, char** argv) {
     const int at = control ? 2 : 1;
     const std::string part = argc == at + 1 ? argv[at] : "";
     const bool real = part == "real", genie = part == "genie", large = part == "large";
+    // real0 to real3: the cells of `real` for one plan.
+    const int one = part.size() == 5 && part.compare(0, 4, "real") == 0 && part[4] >= '0' && part[4] <= '3' ? part[4] - '0' : -1;
     const bool all = argc == at;
-    if (!all && !real && !genie && !large) return cli(argc, argv);
+    if (!all && !real && !genie && !large && one < 0) return cli(argc, argv);
     // check-off: the gates against a receiver that never pools. Some must fail.
     const float thr = control ? kOff : kPooledEstimateDefaultThresholdDb;
     if (all || real || genie) smallPlanChecks(thr, all || real, all || genie);
+    if (one >= 0) smallPlanChecks(thr, true, false, one, one + 1);
     if (all || large) largePlanChecks(thr);
     std::printf("%d checks, %d failed%s\n", g_checks, g_failures, control ? " (pooling off: failures are expected)" : "");
     return g_failures ? 1 : 0;

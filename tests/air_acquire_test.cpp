@@ -904,19 +904,23 @@ void testNoise(size_t index) {
 }
 
 // -------------------------------------------------------------------------
-// The regular gates over two fading paths, and another plan's pilots
+// The regular gates over two fading paths, and another plan's pilots. `only` is
+// one of the cases (0, 1, or 2 for the other plan's pilots), -1 for all.
 // -------------------------------------------------------------------------
-void testFading() {
+void testFading(int only = -1) {
     std::printf("=== two equal paths that fade ===\n");
     constexpr size_t kRuns = 3000;
     struct Case { size_t plan; double fd; };
+    int at = 0;
     for (const Case c : {Case{1, 0.5}, Case{0, 1.0}}) {
+        if (only >= 0 && only != at++) continue;
         const Fading t = fadingTuneIns(c.plan, c.fd, -4.37, kRuns, 1, false);
         printFading(c.plan, c.fd, -4.37, 1, t);
         check(t.share(t.right) >= 98.5, std::string(planAt(c.plan).name) + ": at least 98.5 % confirmed right under fading");
         // SSB: 25 of 48,000 (0 to 4 in 3000), so 6 are allowed.
         check(t.wrong <= 6, std::string(planAt(c.plan).name) + ": at most 6 wrong locks");
     }
+    if (only >= 0 && only < 2) return;
     const Fading f = fadingTuneIns(1, 0.0, 10.0, 8000, 1, true);
     printFading(1, 0.0, 10.0, 1, f);
     check(f.wrong <= 1, "at most 1 of 8000 attempts confirms on another interleaver seed's pilots");
@@ -936,7 +940,7 @@ void testPlan(size_t index) {
 int main(int argc, char** argv) {
     const std::string what = argc > 1 ? argv[1] : "all";
     if (what == "all" || what == "thresholds") testThresholds();
-    if (what == "all" || what == "fading") testFading();
+    if (what == "all" || what == "fading") testFading(argc > 2 ? std::atoi(argv[2]) : -1);
     if (what == "all")
         for (size_t i = 0; i < kPlans; ++i) testPlan(i);
     if (what == "plan" && argc > 2) {

@@ -1,51 +1,96 @@
 /**
  * @file carrier_link_test_common.hpp
  * @brief CarrierTx -> impairments -> CarrierRx: the gate of the receive side
- *        of carrier_link.hpp.
+ *        of carrier_link.hpp, on the stream air interface.
  *
- *  1. Clean loopback, default allocation (FFT 256 / 48 kHz) and a notched
- *     two-run plan (FFT 512), four modes: every pushed packet comes back, in
- *     order.
- *  2. Impairments, each with noise at the mode's cell-level 1 % codeword-loss
- *     point plus 3 dB (kLoss1, measured by `carrier_link_basic_test --losspoints`
- *     below): fractional delay at every tenth of a sample, +-100 ppm clock
- *     offset with AFC on and off, carrier offsets of 0.5, 5 and 20 Hz. Zero
- *     failed codewords after lock over at least 200 frames, one acquisition,
- *     no lock loss.
- *  3. Noise at that level for each of the four modes.
- *  4. Chunking: random chunk sizes (1 sample to several frames) give results
- *     identical to one call, with AFC off and on.
- *  5. Signal removed for 1 s and returned: SignalGone, re-acquired at the
- *     next preamble, no corrupt packet.
- *  6. 37 samples dropped without notice, and with notifySamplesLost().
- *     Without notice at most one preamble cadence of frames fail.
- *  7. Transmitter restart (counter back to 0) while locked, on the receiver's
- *     preamble cadence and off it (reset() and markDiscontinuity()): at most
- *     one cadence of frames lost.
- *  8. 60 s of pure noise: no packet, false acquisitions counted.
- *  9. setMode changes mid-stream followed with no lost frame.
- *  10. max_frames, dropLock(), reset().
- *  11. At least 40 packets of 4 to 6 bytes in one frame, every mode: each
- *      comes back once, in order per stream, with its own bytes.
- *  12. Unreported slips of 60 to 500 samples (both directions) at the floor
- *      modes, three noise seeds and chunk sizes from 1,000 samples to one
- *      call: one lock loss and at most one cadence of failed frames (the
- *      re-acquisition loop of the 150-sample slip at BPSK 1/2 x4 is the
- *      case this exists for).
- *  13. A 9.7 s frame, a 6.4 s frame, FFT 8192 at 48 kHz and FFT 16384 at 96
- *      kHz acquire and decode; a frame over kCarrierMaxFrameSeconds is
- *      refused with a sentence.
- *  14. Wide carrier-offset acquisition (cfo_acquisition_range_hz): a 2.4 kHz
- *      carrier at 31.25 Hz spacing (19 comb tones) at QPSK 1/2 plus 3 dB over
- *      its 1 % point, offsets from 0 to the range edge in both signs with
- *      fractional delays, offsets past the range (no wrong data), refusals,
- *      an offset ramp after lock, zero offset against range 0, noise only.
+ *  Numbered as the sections print them, each with its name for --run. "Floor
+ *  mode" is the most robust declared mode; mode 48 is LowRate BPSK 1/4. A
+ *  <plan> in a name is fft64, fft128, or ssb: one section for each.
  *
- *  Four programs hold the list: carrier_link_basic_test (1 to 4, 10, 11),
- *  carrier_link_recovery_test (5 to 7, 9, 12, 13), carrier_link_acquire_test
- *  (8, 14a to 14g, 14p to 14x, the payload windows), and
- *  carrier_link_frontend_test (14h to 14n, 14t, 14y, guards). Each lists its
- *  sections with --sections and runs some of them with --run.
+ *  carrier_link_basic_test
+ *  1. clean: clean loopback on the default plan (FFT 256 / 48 kHz) and a
+ *     notched two-run plan (FFT 512), four modes: every packet comes back, in
+ *     order, one acquisition, every codeword good.
+ *  2. impairments: QPSK 1/2 with noise at its kLoss1 figure (1 % codeword
+ *     loss) plus 3 dB: fractional delay at every tenth of a sample, +-100 ppm
+ *     clock offset with AFC off and on, carrier offsets of 0.5, 5, and 20 Hz.
+ *     At least 200 frames, no failed codeword, every packet back, one
+ *     acquisition, no lock loss.
+ *  3. noise_modes: the same gate for each of the four modes, delay 0.3 sample.
+ *  4. chunking: one call and random chunk sizes (1 sample to several frames)
+ *     give identical results, with AFC off and on.
+ *  10. controls: max_frames, dropLock(), reset(), and a push past the
+ *      receiver's buffer (reported as samples lost).
+ *  11. many_packets: many packets of 4 to 6 bytes in one frame, four modes on
+ *      both plans: each comes back once, in order per stream, with its bytes.
+ *
+ *  carrier_link_recovery_test
+ *  5. signal_removed: 1 s of silence: dropped as SignalGone once,
+ *     re-acquired, only the packets around the gap lost.
+ *  6. samples_dropped: 37 samples dropped. Without notice the next preamble
+ *     moves the window and the lock holds; with notifySamplesLost() the lock
+ *     is dropped and made again, and no codeword fails.
+ *  7. tx_restart: the transmitter restarts while the receiver stays on the
+ *     air (by the clock with and without a pause, the clock stepped back,
+ *     markDiscontinuity()): at most one lock loss, no packet pushed after the
+ *     restart lost.
+ *  9. mode_change: two setMode() changes mid-stream: the receiver loses the
+ *     lock and tunes in once for each; packets are lost only around a change.
+ *  12. slip_recovery: unreported drops of 60 to 500 samples and a repeat of
+ *      150, on three floor modes: at most one lock loss, and every packet from
+ *      two preamble intervals after the slip on arrives.
+ *  13. big_configs: FFT 4096 at 48 kHz and FFT 8192 at 96 kHz decode; plans
+ *      that cannot run are refused with a sentence that says what to change.
+ *
+ *  carrier_link_acquire_test
+ *  8. noise: 60 s of pure noise gives no packet.
+ *  14a. wide_validation: what cfo_acquisition_range_hz accepts and refuses.
+ *  14g. wide_search_range: searchRangeHz() follows state().
+ *  14b. wide_lock: SSB plan (77 carriers, FFT 256 at 8 kHz), offsets across
+ *       +-10 subcarriers in both signs with fractional delays.
+ *  14c. wide_outside: offsets past the range deliver no wrong data.
+ *  14d. wide_drift: the offset ramps after the lock.
+ *  14p. drift_rate: the drift-rate follower, and no loss by it without drift.
+ *  14q. pcheck_small_fft: the threshold of the periodic preamble check across
+ *       FFT sizes.
+ *  14r. small_fft_acq_<plan>: acquisition at FFT 64 and 128 and on the SSB plan.
+ *  14r2. first_frame_pls: the first codeword after a lock comes out.
+ *  14r3. start_sweep: the burst's start slid against the search windows.
+ *  14u. lock_latency: the lock stands soon after the preamble ends.
+ *  14x. window_tracking_<plan>_a, _b: the window delay through timing steps and a two-ray
+ *       channel.
+ *  14v. acq_grid_<plan>: plans, carrier offsets, and levels: what must lock and what
+ *       must not.
+ *  14v2. accept_edge: 0.1 subcarrier inside and outside the accept limit.
+ *  14s. check_scan_exact: the preamble check's pruned scan against the exact
+ *       statistic at every start.
+ *  14e. wide_zero_offset: with no offset, the wide range gives what range 0
+ *       gives.
+ *  14f. wide_noise: 120 s of noise, with and without a range, gives no packet.
+ *  14w. false_lock_gate_<plan>: noise and payload with no preamble are never
+ *       acquired.
+ *  payload_known_false_<plan>: payload windows that the preamble search once
+ *       confirmed, and its stage A count on payload against noise.
+ *
+ *  carrier_link_frontend_test
+ *  14h. frontend_retuned: a front end takes over the offset
+ *       (frontEndRetuned).
+ *  14i. drift_frontend: a ramp with a front end that reports retunes.
+ *  14k. retune_window: how far back frontEndRetuned reaches.
+ *  14l. undo_history: the lock dropped after a front-end retune.
+ *  14n. drift_limit: a ramp past the limit drops the lock.
+ *  14j. handover_8k, handover_16k, handover_16k_shift: the handover through a
+ *       real RxChannelizer.
+ *  14y. far_end_*: a far end whose preamble has another number of long symbols
+ *       is reported; a matching one, noise, and payload report nothing.
+ *  14o. guards: samples that are not numbers or are absurdly large.
+ *  14o2. guards_garbage: short bursts damaged at random, 200 times.
+ *  14o3. guards_scale: the result does not depend on the input's scale.
+ *
+ *  Every run also checks that the stall watchdog and the estimator reset never
+ *  acted on a healthy link. Each program lists its sections with --sections and
+ *  runs some of them with --run. Its other flags are measurements, not part of
+ *  the gate.
  */
 
 #pragma once
@@ -108,26 +153,10 @@ inline int findMode(Modulation m, FECRate r, uint8_t repeat, bool lowrate = fals
 
 struct ModeCase { const char* name; uint8_t mode; double loss1_db; };
 
-// Es/N0 per cell (dB) at 1 % codeword loss. kCell1 is the cell-level figure
-// (no OFDM): `--losspoints`, 400 codewords a point, 0.25 dB steps, 8 PLS copies.
-// 64-QAM 2/3 and BPSK 1/2 x4 read the
-// first grid point with no loss in 400 codewords (14.25 dB: 4.7 %, 14.50 dB: 0;
-// -7.50 dB: 2.2 %, -7.25 dB: 0), so those two are upper bounds within 0.25 dB.
-// kLoss1 is the same point measured through CarrierTx, noise and CarrierRx
-// with the default receiver (Wiener estimator on): `--ofdmloss`, 400 codewords
-// or 60 frames a point, 0.5 dB steps.
-// The two lowest modes were 3.9 and 3.5 dB above the cell-level figure
-// (kLoss1 -3.40 and -1.29) until the Wiener estimator smoothed its pilot
-// residuals in the frame of the current delay estimate rather than of the
-// earlier symbols' delay estimates, which jitter at low SNR. Measured through
-// the receiver, same seeds, 600 codewords a point, 1 % point before -> after:
-// BPSK 1/2 x4 -3.35 -> -6.30 dB, LowRate BPSK 1/4 -1.24 -> -4.37 dB, QPSK 1/2
-// 2.15 -> 1.72 dB, 64-QAM 2/3 14.88 -> 14.54 dB (the point is good to about
-// +-0.25 dB; the receiver also changed its noise-variance weights and the
-// mode 0 PLS copy count). The gate of items 2 and 3 stays this figure plus
-// 3 dB. kLoss1 for QPSK 1/2 and 64-QAM 2/3 keeps the value of the earlier run
-// (2.38 and 14.93, other seeds, 0.7 and 0.4 dB above the new points): the
-// wide offset gates are tuned to it.
+// Es/N0 per cell (dB) that the gates take as each mode's 1 % codeword-loss
+// point on the default plan: items 2 and 3 run at these plus 3 dB, and the
+// wide-offset gates are tuned to them. `carrier_link_basic_test --ofdmloss`
+// measures the points of the receiver as it is.
 struct LossPoints { double qpsk_half, qam64_23, bpsk_half_x4, lowrate_bpsk_14; };
 inline constexpr LossPoints kLoss1 = { 2.38, 14.93, -6.30, -4.37 };
 
@@ -162,16 +191,35 @@ inline OFDMParams notchedOfdm() {
     return p;
 }
 
-inline CarrierLinkConfig makeCfg(const OFDMParams& o, uint8_t robust_mode, uint8_t tx_mode,
-                          double preamble_s = 1.0, int floor_mode = -1) {
-    CarrierLinkConfig c = makeCarrierLinkConfig(o, robust_mode, 0.100, preamble_s, floor_mode);
-    c.tx_mode = tx_mode;
-    const std::string why = validateCarrierLinkConfig(c);
-    if (!why.empty()) {
+/** The carrier sending `tx_mode`, with the modes of `declared` in the order
+ *  given; `declared` empty: `tx_mode` alone. Exits on a refusal. */
+inline CarrierLinkConfig makeCfg(const OFDMParams& o, uint8_t tx_mode, std::vector<uint8_t> declared = {}) {
+    CarrierModes m;
+    m.declared = declared.empty() ? std::vector<uint8_t>{tx_mode} : std::move(declared);
+    try {
+        CarrierLinkConfig c = makeCarrierLinkConfig(o, m);
+        c.tx_mode = tx_mode;
+        const std::string why = validateCarrierLinkConfig(c);
+        if (why.empty()) return c;
         std::printf("config refused: %s\n", why.c_str());
-        std::exit(2);
+    } catch (const std::invalid_argument& e) {
+        std::printf("config refused: %s\n", e.what());
     }
-    return c;
+    std::exit(2);
+}
+
+/** Declares the robust mode, the transmit mode, and the floor mode when given,
+ *  each once. */
+inline CarrierLinkConfig makeCfg(const OFDMParams& o, uint8_t robust_mode, uint8_t tx_mode, int floor_mode = -1) {
+    std::vector<uint8_t> declared{robust_mode};
+    if (tx_mode != robust_mode) declared.push_back(tx_mode);
+    if (floor_mode >= 0 && floor_mode != robust_mode && floor_mode != tx_mode)
+        declared.push_back(static_cast<uint8_t>(floor_mode));
+    return makeCfg(o, tx_mode, std::move(declared));
+}
+
+inline double frameSeconds(const CarrierLinkConfig& cfg) {
+    return static_cast<double>(carrierFrameSamples(cfg)) / cfg.ofdm.sample_rate;
 }
 
 // ---------------------------------------------------------------------------
@@ -327,17 +375,43 @@ struct Sig {
     size_t preambles = 0;
 };
 
-// Emit `nframes` frames, keeping the queue full.
+/** Queue bytes that no frame of the current mode can use up. */
+inline size_t fillBytes(const CarrierTx& tx) {
+    const double frame = carrierNetBitrate(tx.config(), tx.mode()) * frameSeconds(tx.config()) / 8.0;
+    return 2 * std::max(static_cast<size_t>(frame), tx.framePayloadBytes()) + 256;
+}
+
+/** One frame with the queue kept filled. */
+inline void emitFull(CarrierTx& tx, Packets& pk, Sig& s) {
+    pk.topUp(tx, fillBytes(tx));
+    if (tx.nextFrameHasPreamble()) ++s.preambles;
+    tx.emitFrame(s.x);
+    ++s.frames;
+}
+
+/** `nframes` frames, keeping the queue full. */
 inline Sig transmit(CarrierTx& tx, Packets& pk, size_t nframes) {
     Sig s;
-    for (size_t f = 0; f < nframes; ++f) {
-        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
-        const bool pre = tx.nextFrameHasPreamble();
+    for (size_t f = 0; f < nframes; ++f) emitFull(tx, pk, s);
+    return s;
+}
+
+/** Frames with nothing new pushed, until every packet queued is on the air,
+ *  and `tail` more. Codewords run across frames, and a robust mode's leave the
+ *  interleaver frames after they went in: a test that ends its signal calls
+ *  this, so that every packet sent can come back. */
+inline void drain(CarrierTx& tx, Sig& s, size_t tail = 3) {
+    size_t more = tail;
+    for (size_t guard = 0; guard < 100000; ++guard) {
+        if (tx.queuedBytes() == 0 && tx.framesUntilSent() == 0) {
+            if (more == 0) return;
+            --more;
+        }
+        if (tx.nextFrameHasPreamble()) ++s.preambles;
         tx.emitFrame(s.x);
         ++s.frames;
-        if (pre) ++s.preambles;
     }
-    return s;
+    check(false, "the transmitter never finished its queue");
 }
 
 struct RxOut {
@@ -367,6 +441,27 @@ inline RxOut finish(CarrierRx& rx, const std::vector<LinkPacket>& sent) {
     o.clock_ppm = rx.clockPpm();
     o.cfo_hz = rx.cfoHz();
     return o;
+}
+
+/** Codewords of a frame that were decoded and rejected, or never came. A
+ *  codeword runs across frames, so a frame may complete none. */
+inline uint32_t badCodewords(const CarrierRxFrame& f) { return f.stream.failed + f.stream.lost; }
+
+inline size_t badCodewords(const std::vector<CarrierRxFrame>& v) {
+    size_t n = 0;
+    for (const CarrierRxFrame& f : v) n += badCodewords(f);
+    return n;
+}
+
+/** True when a frame completed codewords and every one of them decoded. */
+inline bool frameGood(const CarrierRxFrame& f) { return f.stream.completed > 0 && f.stream.decoded == f.stream.completed; }
+
+/** True when the ids delivered are 0, 1, 2, ... and there are `sent` of them. */
+inline bool allBack(const Delivered& d, size_t sent) {
+    if (d.ids.size() != sent || d.corrupt != 0) return false;
+    for (size_t i = 0; i < d.ids.size(); ++i)
+        if (d.ids[i] != i) return false;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -462,17 +557,18 @@ inline WideTrial wideTrial(const CarrierLinkConfig& cfg, double off_hz, double d
     r.realigned = o.st.window_realigned;
     r.offset_refused = o.st.offset_refused;
     for (size_t i = 0; i < o.frames.size(); ++i)
-        if (o.frames[i].link.codewords_ok < o.frames[i].link.codewords || o.frames[i].link.codewords == 0) {
+        if (badCodewords(o.frames[i]) > 0) {
             r.first_fail_s = (static_cast<double>(i) + 1.0) * r.frame_s;
             for (size_t j = i + 1; j < o.frames.size(); ++j) {
                 ++r.cut_after_fail;
-                if (o.frames[j].link.codewords > 0 && o.frames[j].link.codewords_ok == o.frames[j].link.codewords) ++r.good_after_fail;
+                if (frameGood(o.frames[j])) ++r.good_after_fail;
             }
             break;
         }
     return r;
 }
 
+/** ssbOfdm() at QPSK 1/2 with the acquisition range `range_hz`. */
 inline CarrierLinkConfig ssbConfig(double range_hz) {
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
     CarrierLinkConfig c = makeCfg(ssbOfdm(), q, q);

@@ -2051,7 +2051,8 @@ DecodeCost decodeCost(const NeighborSetup& s, Modulation m, FECRate r, int k, si
     return out;
 }
 
-void testNeighbor() {
+// The setups `first` to `last` - 1 of neighborConfigs().
+void neighborSetups(size_t first, size_t last) {
     std::printf("=== 9: neighbor carrier ===\n");
     const uint8_t mode = modeQpsk12();
     // Threshold figure (Es/N0, dB) of the most demanding mode this test covers:
@@ -2063,7 +2064,9 @@ void testNeighbor() {
     const double gate_db = -(snr_th + 13.3);
     std::printf("  gate: interference at most %.1f dB below the signal (64-QAM 2/3 threshold %.2f dB + 13.3 dB)\n",
                 -gate_db, snr_th);
-    for (const NeighborSetup& s : neighborConfigs()) {
+    const std::vector<NeighborSetup> setups = neighborConfigs();
+    for (size_t si = first; si < std::min(last, setups.size()); ++si) {
+        const NeighborSetup& s = setups[si];
         const int kmin = planGapMinSpacings(s);
         // The gap the band plan accepts: one spacing past the filter plan's own
         // minimum, and further where the neighbor's transmit image sets it.
@@ -2128,6 +2131,10 @@ void testNeighbor() {
         }
     }
 }
+
+// The three setups of the FFT 256 numerology, and the rest.
+void testNeighbor() { neighborSetups(0, 3); }
+void testNeighborShort() { neighborSetups(3, neighborConfigs().size()); }
 
 
 // ---------------------------------------------------------------------------
@@ -2342,8 +2349,8 @@ void testSkirt() {
 // What a run of modeFloorPicks covers: every point without controls, or the one
 // point that has them, with the control at the cost the gate must catch or with
 // the far stronger neighbors.
-enum class FloorPart { Points, Control, Bounds };
-void modeFloorPicks(FloorPart part);
+enum class FloorPart { Points, Control, Bounds, Bound24, BoundSteps };
+void modeFloorPicks(FloorPart part, int pick = -1);
 
 void testModeFloor() {
     std::printf("=== 9b: rejection floor of a mode ===\n");
@@ -2440,7 +2447,21 @@ void testModeFloor() {
         }
     }
 
-    modeFloorPicks(FloorPart::Points);
+    modeFloorPicks(FloorPart::Points);   // the points only --full has
+}
+
+// The points of the default run without the controls, one section each.
+void testModeFloorQpsk() {
+    std::printf("=== 9b: the neighbor at the floor's gap, QPSK 1/2, prefix 128 ===\n");
+    modeFloorPicks(FloorPart::Points, 0);
+}
+void testModeFloorCp64() {
+    std::printf("=== 9b: the neighbor at the floor's gap, 1024-QAM 8/9, prefix 64 ===\n");
+    modeFloorPicks(FloorPart::Points, 2);
+}
+void testModeFloorCp32() {
+    std::printf("=== 9b: the neighbor at the floor's gap, 1024-QAM 8/9, prefix 32 ===\n");
+    modeFloorPicks(FloorPart::Points, 3);
 }
 
 // The one point that also runs the controls of the decode measurement, in two sections of their
@@ -2455,8 +2476,32 @@ void testModeFloorBounds() {
     modeFloorPicks(FloorPart::Bounds);
 }
 
-// Each point stands alone: `part` picks the one with the controls, or all the others.
-void modeFloorPicks(FloorPart part) {
+// The boundary itself: the neighbor 12 and 18 dB stronger, printed only.
+void testModeFloorBoundSteps() {
+    std::printf("=== 9b: the neighbor at the floor's gap, 12 and 18 dB stronger ===\n");
+    modeFloorPicks(FloorPart::BoundSteps);
+}
+
+// The boundary itself: the neighbor 24 dB stronger.
+void testModeFloorBound24() {
+    std::printf("=== 9b: the neighbor at the floor's gap, 24 dB stronger ===\n");
+    modeFloorPicks(FloorPart::Bound24);
+}
+
+// The neighbor raised `up` dB above its level at the minimum gap, where the measured I/S is `i_over_s_db`.
+// The decode is checked from 24 dB up.
+void boundaryPoint(const NeighborSetup& s, Modulation m, FECRate r, int kmin, double i_over_s_db, double up) {
+    const size_t nf = 900 * (g_full ? 2 : 1);   // as the point's own decode (1024-QAM)
+    const DecodeCost cu = decodeCost(s, m, r, kmin, nf, up);
+    std::printf("    boundary, neighbor %.0f dB stronger (I/S %.1f dB): lost %.0f of %zu (alone %.0f)%c", up,
+                i_over_s_db + up, cu.bad_with, cu.codewords, cu.bad_alone, 10);
+    if (up >= 24.0)
+        check(cu.bad_with > cu.bad_alone + 3.0, "at the minimum gap, a neighbor 24 dB stronger shows in the decode");
+}
+
+// Each point stands alone: `part` picks the one with the controls, or the others.
+// Of those, `pick` is one point of the default run, or -1 for all that only --full has.
+void modeFloorPicks(FloorPart part, int pick) {
     // Cost of a neighbor at the smallest gap the floor accepts: the interference
     // measured through the whole link (EVM with the neighbor against alone), turned
     // into the loss of the mode's 1 % point, 10 log10(1 + I/N) with I/N = I/S x S/N
@@ -2478,7 +2523,9 @@ void modeFloorPicks(FloorPart part) {
     // GW_MODEFLOOR_ONLY=<text>: run only the picks whose "<setup name> <mode>" contains the text
     // (for one point alone, e.g. "4096-QAM" or "FFT 64 at 12 kHz").
     const char* only = std::getenv("GW_MODEFLOOR_ONLY");
-    for (const Pick& pk : picks) {
+    for (size_t pi = 0; pi < picks.size(); ++pi) {
+        const Pick& pk = picks[pi];
+        if (part == FloorPart::Points && (pick >= 0 ? pi != static_cast<size_t>(pick) : pi < 4)) continue;
         if (only && (pk.s.name + " " + pk.name).find(only) == std::string::npos) continue;
         const bool has_controls = pk.m == Modulation::QAM1024 && pk.s.ofdm.cp_samples == 128;
         if (has_controls != (part != FloorPart::Points)) continue;
@@ -2509,6 +2556,12 @@ void modeFloorPicks(FloorPart part) {
                 std::printf("    gap %d spacings: leak %.1f dB\n", k,
                             neighborLeakDb(pk.s, k * sp, static_cast<uint8_t>(idx), 4, R));
             }
+        }
+        if (part == FloorPart::Bound24 || part == FloorPart::BoundSteps) {
+            if (has_controls && part == FloorPart::Bound24) boundaryPoint(pk.s, pk.m, pk.r, kmin, np.i_over_s_db, 24.0);
+            if (has_controls && part == FloorPart::BoundSteps)
+                for (double up : {12.0, 18.0}) boundaryPoint(pk.s, pk.m, pk.r, kmin, np.i_over_s_db, up);
+            continue;
         }
         check(np.planned, std::string(pk.name) + ": the plan accepts the floor's gap");
         // The gate stays 0.1 dB. The interference is what lands inside A's occupied band
@@ -2573,13 +2626,8 @@ void modeFloorPicks(FloorPart part) {
                 check(ct.bad_with > ct.bad_alone + 3.0, "the decode measurement sees a neighbor 50 dB stronger (it can fail)");
                 // The boundary: the measured I/S at the minimum gap sits np.i_over_s_db under the signal,
                 // the rule at -R; the neighbor raised by the slack plus a stated step must show.
-                for (double up : {12.0, 18.0, 24.0}) {
-                    const DecodeCost cu = decodeCost(pk.s, pk.m, pk.r, kmin, nf, up);
-                    std::printf("    boundary, neighbor %.0f dB stronger (I/S %.1f dB): lost %.0f of %zu (alone %.0f)%c", up,
-                                np.i_over_s_db + up, cu.bad_with, cu.codewords, cu.bad_alone, 10);
-                    if (up >= 24.0)
-                        check(cu.bad_with > cu.bad_alone + 3.0, "at the minimum gap, a neighbor 24 dB stronger shows in the decode");
-                }
+                // The boundary itself is in the sections modefloorbound24 (checked) and
+                // modefloorboundsteps (12 and 18 dB, printed).
             }
         }
     }
@@ -2910,7 +2958,8 @@ void testRxCalibration() {
 // asks of it (the victim's required rejection plus kTxImageHeadroomDb); the control builds it to the
 // plain 30 dB. The gap is the smallest the rule accepts with the neighbor stated. Codewords lost
 // alone against with the neighbor, the gate of decodeCost.
-void testMixedModes() {
+// One of the two pairs.
+void mixedPair(int pair) {
     std::printf("=== 9c: mixed modes beside each other ===\n");
     NeighborSetup s;
     s.name = "FFT 128 at 12 kHz, M=4 CP 16";
@@ -2922,6 +2971,7 @@ void testMixedModes() {
     const Pair pairs[] = {{"1024-QAM 8/9 beside QPSK 1/2", Modulation::QAM1024, FECRate::Rate_8_9, Modulation::QPSK, FECRate::Rate_1_2},
                           {"QPSK 1/2 beside 1024-QAM 8/9", Modulation::QPSK, FECRate::Rate_1_2, Modulation::QAM1024, FECRate::Rate_8_9}};
     for (const Pair& pr : pairs) {
+        if (&pr != pairs + pair) continue;
         const int iv = modeIndexOf(pr.mv, pr.rv), in = modeIndexOf(pr.mn, pr.rn);
         const double R = requiredRejectionDb(iv, std::nan(""), false);
         const double floor_db = R + static_cast<double>(channelizer::kTxImageHeadroomDb);
@@ -3027,6 +3077,9 @@ void testMixedModes() {
                   std::string(pr.name) + ": at the smallest accepted gap the neighbor costs at most 0.1 dB (decode)");
     }
 }
+
+void testMixedModes() { mixedPair(0); }
+void testMixedModesSwapped() { mixedPair(1); }
 
 // ---------------------------------------------------------------------------
 // Acquisition next to a neighbor, through the wide filter
@@ -4144,10 +4197,17 @@ const Section kSections[] = {
     {"loop", testLoop, true},
     {"composite", testComposite, true},
     {"neighbor", testNeighbor, true},
+    {"neighborshort", testNeighborShort, true},
     {"modefloor", testModeFloor, true},
+    {"modefloorqpsk", testModeFloorQpsk, true},
+    {"modefloorcp64", testModeFloorCp64, true},
+    {"modefloorcp32", testModeFloorCp32, true},
     {"modefloorcontrols", testModeFloorControls, true},
     {"modefloorbounds", testModeFloorBounds, true},
+    {"modefloorbound24", testModeFloorBound24, true},
+    {"modefloorboundsteps", testModeFloorBoundSteps, true},
     {"mixed", testMixedModes, true},
+    {"mixedswapped", testMixedModesSwapped, true},
     {"calib", testRxCalibration, true},
     {"unlike", testUnlike, true},
     {"mix", testMixImage, true},
@@ -4204,8 +4264,8 @@ int main(int argc, char** argv) {
     // the --full sizes, none over about four minutes; a group name implies --full:
     //   full1: rate capture exact plan plancache foreign pass stop delay block agc wide widefloor retune
     //          tx refuse loop composite skirt   (about 1 minute)
-    //   full2: neighbor                          (2 to 4 minutes)
-    //   full3: modefloor modefloorcontrols modefloorbounds mixed calib unlike   (about 4 minutes)
+    //   full2: neighbor neighborshort            (2 to 4 minutes)
+    //   full3: the modefloor sections, mixed mixedswapped calib unlike   (about 4 minutes)
     //   full4: wideacq sweep                     (3 to 4 minutes)
     {
         std::vector<std::string> expanded;
@@ -4215,9 +4275,10 @@ int main(int argc, char** argv) {
                                       "agc", "wide", "widefloor", "retune", "tx", "refuse", "loop", "composite", "skirt"})
                     expanded.emplace_back(n);
                 full = true;
-            } else if (w == "full2") { expanded.emplace_back("neighbor"); full = true; }
+            } else if (w == "full2") { expanded.emplace_back("neighbor"); expanded.emplace_back("neighborshort"); full = true; }
             else if (w == "full3") {
-                for (const char* n : {"modefloor", "modefloorcontrols", "modefloorbounds", "mixed", "calib", "unlike"}) expanded.emplace_back(n);
+                for (const char* n : {"modefloor", "modefloorqpsk", "modefloorcp64", "modefloorcp32", "modefloorcontrols", "modefloorbounds",
+                                      "modefloorbound24", "modefloorboundsteps", "mixed", "mixedswapped", "calib", "unlike"}) expanded.emplace_back(n);
                 full = true;
             } else if (w == "full4") { expanded.emplace_back("wideacq"); expanded.emplace_back("sweep"); full = true; }
             else expanded.push_back(w);

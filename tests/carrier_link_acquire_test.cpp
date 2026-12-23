@@ -3,13 +3,10 @@
  * @brief One program of the carrier link tests; the numbered list of what is
  *        checked is in carrier_link_test_common.hpp.
  */
-#include "carrier_link_air_common_b.hpp"
+#include "carrier_link_test_common.hpp"
 
 namespace cltest {
 namespace {
-
-using airlink_b::makeCfg;
-using airlink_b::ssbConfig;
 
 // ---------------------------------------------------------------------------
 // 8. Pure noise
@@ -415,7 +412,7 @@ struct PcheckResult { std::vector<float> pre, pay; size_t k = 0; };
 PcheckResult preambleCheckMetrics(const OFDMParams& o, double esn0_db, size_t frames, uint32_t seed,
                                   int floor_mode = kLowRateFloor) {
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
-    CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0, floor_mode);
+    CarrierLinkConfig cfg = makeCfg(o, q, q, floor_mode);
     const std::string why = validateCarrierLinkConfig(cfg);
     if (!why.empty()) { std::printf("pcheck config refused: %s\n", why.c_str()); check(false, "pcheck config validates"); return PcheckResult(); }
     CarrierTx tx(cfg);
@@ -456,7 +453,7 @@ PcheckResult preambleCheckMetrics(const OFDMParams& o, double esn0_db, size_t fr
 
 float checkThresholdOf(const OFDMParams& o) {
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
-    return CarrierRx(makeCfg(o, q, q, 1.0, kLowRateFloor)).preambleCheckThreshold();
+    return CarrierRx(makeCfg(o, q, q, kLowRateFloor)).preambleCheckThreshold();
 }
 
 // 14q: the receiver's preamble check across FFT sizes, at the floor mode's 1 %
@@ -507,7 +504,7 @@ struct BurstResult { uint64_t acq = 0, lost = 0, frames = 0, checks_failed = 0, 
 // burst); the noise stays the seed's, sample for sample.
 BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db, uint32_t seed, size_t frames, long pad_fixed = -1) {
     const uint8_t m48 = kLinkModeLowRateFrom;
-    CarrierLinkConfig cfg = makeCfg(o, m48, m48, 0.0, floor_mode);
+    CarrierLinkConfig cfg = makeCfg(o, m48, m48, floor_mode);
     BurstResult r;
     r.sent_frames = frames;
     CarrierTx tx(cfg);
@@ -550,7 +547,7 @@ BurstResult runSmallFftBurst(const OFDMParams& o, int floor_mode, double esn0_db
 // burst must lock on its first preamble (one acquisition), every frame of the
 // burst must be cut, and no lock may be lost; at 30 dB, 40 bursts, one
 // acquisition and no lost lock, so nothing but a preamble was taken for one.
-void testSmallFftAcquisition() {
+void testSmallFftAcquisition(int only_plan = -1) {
     std::printf("=== 14r: acquisition at small FFT, floor mode 48 ===\n");
     struct P { const char* name; OFDMParams o; };
     const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
@@ -558,6 +555,7 @@ void testSmallFftAcquisition() {
                      {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
     const size_t kBursts = 40, kBurstsLow = 200, kFrames = kBurstFrames;
     for (const P& p : ps) {
+        if (only_plan >= 0 && &p != ps + only_plan) continue;
         for (double esn0 : {kLoss1.lowrate_bpsk_14, 30.0}) {
             const bool low = esn0 < 0.0;
             const size_t bursts = low ? kBurstsLow : kBursts;
@@ -681,7 +679,7 @@ constexpr size_t kTrackLead = 12, kTrackFrames = 18;
 TrackBurst runTrackBurst(const OFDMParams& o, double esn0_db, uint32_t seed, int drop, double ray_gain, bool qpsk) {
     const uint8_t m48 = kLinkModeLowRateFrom;
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
-    CarrierLinkConfig cfg = makeCfg(o, m48, qpsk ? q : m48, 0.0, kLowRateFloor);
+    CarrierLinkConfig cfg = makeCfg(o, m48, qpsk ? q : m48, kLowRateFloor);
     CarrierTx tx(cfg);
     Packets pk(0x9E000000u + seed);
     const size_t sym = cfg.ofdm.symbolLength(), cp = cfg.ofdm.cpLength();
@@ -740,7 +738,7 @@ TrackBurst trackCell(const OFDMParams& o, const TrackCase& c, size_t bursts, siz
 // ray the window is never moved back.
 constexpr size_t kTrackBursts = 40;
 
-void testWindowTracking(size_t bursts) {
+void testWindowTracking(size_t bursts, int only_plan = -1, int only_half = -1) {
     std::printf("=== 14x: window delay through timing steps and a two-ray channel, %zu bursts a cell ===\n", bursts);
     struct P { const char* name; OFDMParams o; };
     const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
@@ -758,7 +756,9 @@ void testWindowTracking(size_t bursts) {
         {"two-ray 0.7, floor",   low,  0, 0.7, false},
     };
     for (const P& p : ps) {
+        if (only_plan >= 0 && &p != ps + only_plan) continue;
         for (size_t ci = 0; ci < sizeof cases / sizeof cases[0]; ++ci) {
+            if (only_half >= 0 && static_cast<int>(ci / 4) != only_half) continue;
             const TrackCase& c = cases[ci];
             size_t br = 0;
             const TrackBurst t = trackCell(p.o, c, bursts, br);
@@ -790,7 +790,7 @@ struct LatencyRun { bool locked = false; long latency = 0; size_t frames = 0, se
 
 LatencyRun runLockLatency(const OFDMParams& o, double esn0_db, uint32_t seed, size_t frames) {
     const uint8_t m48 = kLinkModeLowRateFrom;
-    CarrierLinkConfig cfg = makeCfg(o, m48, m48, 0.0, kLowRateFloor);
+    CarrierLinkConfig cfg = makeCfg(o, m48, m48, kLowRateFloor);
     const size_t pre = carrierPreambleSamples(cfg);
     LatencyRun r;
     r.sent = frames;
@@ -828,7 +828,7 @@ void testLockLatency() {
     const size_t kBursts = 24, kFrames = kBurstFrames;
     for (const P& p : ps) {
         for (double esn0 : {kLoss1.lowrate_bpsk_14 + 3.0, 30.0}) {
-            const CarrierLinkConfig cfg = makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, 0.0, kLowRateFloor);
+            const CarrierLinkConfig cfg = makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, kLowRateFloor);
             const long pre = static_cast<long>(carrierPreambleSamples(cfg));
             const long limit = pre / 2 + static_cast<long>(p.o.cpLength()) + 256;
             size_t locked = 0, within = 0, cut = 0;
@@ -864,7 +864,7 @@ struct GridBurst { uint64_t acq = 0, frames = 0, refused = 0, unconfirmed = 0; s
 
 GridBurst runGridBurst(const OFDMParams& o, double range_sc, double off_sc, double esn0_db, uint32_t seed, size_t frames) {
     const uint8_t m48 = kLinkModeLowRateFrom;
-    CarrierLinkConfig cfg = makeCfg(o, m48, m48, 0.0, kLowRateFloor);
+    CarrierLinkConfig cfg = makeCfg(o, m48, m48, kLowRateFloor);
     const double fs = static_cast<double>(cfg.ofdm.sample_rate);
     const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
     if (range_sc > 0.0) {
@@ -1053,7 +1053,7 @@ struct ProvTrial {
 
 ProvTrial runProvTrial(const OFDMParams& o, double off_a_sc, double esn0_db, uint32_t seed, size_t a_frames, bool with_a) {
     const uint8_t m48 = kLinkModeLowRateFrom;
-    CarrierLinkConfig cfg = makeCfg(o, m48, m48, 0.0, kLowRateFloor);
+    CarrierLinkConfig cfg = makeCfg(o, m48, m48, kLowRateFloor);
     const double fs = static_cast<double>(cfg.ofdm.sample_rate);
     const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
     const size_t pad = 37 + (seed * 2654435761u) % (3 * cfg.ofdm.symbolLength());
@@ -1108,7 +1108,7 @@ void measureProvisionalCost(size_t bursts, int only_plan, double off_sc, double 
     int pi = -1;
     for (const P& p : ps) {
         if (only_plan >= 0 && ++pi != only_plan) continue;
-        const CarrierLinkConfig cfg = makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, 0.0, kLowRateFloor);
+        const CarrierLinkConfig cfg = makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom, kLowRateFloor);
         const double frame_s = static_cast<double>(cfg.frame.symbols_per_frame * cfg.ofdm.symbolLength()) / static_cast<double>(p.o.sample_rate);
         for (size_t a_frames : {static_cast<size_t>(2), static_cast<size_t>(1)}) {
             size_t dropped = 0, deliv = 0, ctrl = 0, worse = 0;
@@ -1148,7 +1148,7 @@ void testCheckScanExact() {
             for (double esn0 : {kLoss1.lowrate_bpsk_14, 0.0, 30.0}) {
                 const OFDMParams o = smallFftParams(p.fft, p.rate, p.cp);
                 const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
-                CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0);
+                CarrierLinkConfig cfg = makeCfg(o, q, q);
                 CarrierTx tx(cfg);
                 Packets pk(0x9F000000u + static_cast<uint32_t>(p.fft));
                 ComplexBuf x;
@@ -1207,7 +1207,7 @@ void measurePreambleCheckTime() {
     for (const P& p : ps) {
         const OFDMParams o = smallFftParams(p.fft, p.rate, p.cp);
         const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
-        CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0);
+        CarrierLinkConfig cfg = makeCfg(o, q, q);
         CarrierTx tx(cfg);
         Packets pk(0x9E000000u);
         ComplexBuf x;
@@ -1543,7 +1543,7 @@ void measureLockRate(size_t bursts) {
                      {"FFT 256 at 48 kHz, CP 32", smallFftParams(256, 48000, 32)} };
     for (const P& p : ps) {
         const uint8_t m48 = kLinkModeLowRateFrom;
-        const CarrierLinkConfig cfg = makeCfg(p.o, m48, m48, 0.0, kLowRateFloor);
+        const CarrierLinkConfig cfg = makeCfg(p.o, m48, m48, kLowRateFloor);
         for (double esn0 : {kLoss1.lowrate_bpsk_14, kLoss1.lowrate_bpsk_14 - 1.0, kLoss1.lowrate_bpsk_14 - 2.0}) {
             size_t first_ok = 0, lost = 0, cut = 0;
             for (size_t b = 0; b < bursts; ++b) {
@@ -1569,7 +1569,7 @@ ComplexBuf payloadStream(const CarrierLinkConfig& cfg, uint32_t st, int mask, in
 
 FalseLockRun falseLockRun(const OFDMParams& o, double range_hz, const FaSource& s, size_t streams) {
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
-    CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0, kLowRateFloor);
+    CarrierLinkConfig cfg = makeCfg(o, q, q, kLowRateFloor);
     cfg.cfo_acquisition_range_hz = range_hz;
     const double fs = static_cast<double>(cfg.ofdm.sample_rate);
     const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
@@ -1600,7 +1600,7 @@ FalseLockRun falseLockRun(const OFDMParams& o, double range_hz, const FaSource& 
 // the whole receiver: no lock may survive the provisional state and no frame
 // may be delivered. A provisional lock that the first frame's PLS does not
 // confirm is dropped and counts as refused (acq_unconfirmed), which is allowed.
-void testFalseLockGate(size_t streams) {
+void testFalseLockGate(size_t streams, int only_plan = -1) {
     std::printf("=== 14w: false locks on input with no preamble (%zu streams a cell) ===\n", streams);
     struct P { const char* name; OFDMParams o; double range_hz; };
     const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8), 0.0},
@@ -1610,6 +1610,7 @@ void testFalseLockGate(size_t streams) {
                               {"payload at -4.37 dB, offset to 12 sc", kLoss1.lowrate_bpsk_14, 12.0, true},
                               {"payload at 30 dB, offset to 12 sc", 30.0, 12.0, true} };
     for (const P& p : ps) {
+        if (only_plan >= 0 && &p != ps + only_plan) continue;
         for (const FaSource& s : srcs) {
             const FalseLockRun r = falseLockRun(p.o, p.range_hz, s, streams);
             char msg[300];
@@ -1646,7 +1647,7 @@ void measureSearchCpu() {
                      {"FFT 8192 at 48 kHz, CP 1024", smallFftParams(8192, 48000, 1024)} };
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
     for (const P& p : ps) {
-        const CarrierLinkConfig cfg = makeCfg(p.o, q, q, 1.0, kLowRateFloor);
+        const CarrierLinkConfig cfg = makeCfg(p.o, q, q, kLowRateFloor);
         const size_t K = cfg.air.preamble_long_syms;
         PreambleSearch search(cfg.ofdm, K, kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
         CarrierTx tx(cfg);
@@ -1711,7 +1712,7 @@ void printSearchWindows() {
     const double offs[] = {0.0, 0.45, 1.5, 5.0, -9.5, 15.5};
     const double levels[] = {-4.37, 10.0, 30.0};
     for (const P& p : ps) {
-        const CarrierLinkConfig cfg = makeCfg(p.o, q, q, 1.0, kLowRateFloor);
+        const CarrierLinkConfig cfg = makeCfg(p.o, q, q, kLowRateFloor);
         const size_t K = cfg.air.preamble_long_syms;
         PreambleSearch search(cfg.ofdm, K, kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
         const double spacing = cfg.ofdm.sample_rate / static_cast<double>(cfg.ofdm.fft_size);
@@ -1777,7 +1778,7 @@ ComplexBuf payloadStream(const CarrierLinkConfig& cfg, uint32_t st, int mask, in
 
 CarrierLinkConfig payloadFaConfig(const OFDMParams& o) {
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
-    CarrierLinkConfig cfg = makeCfg(o, q, q, 1.0, kLowRateFloor);
+    CarrierLinkConfig cfg = makeCfg(o, q, q, kLowRateFloor);
     return cfg;
 }
 
@@ -1823,15 +1824,16 @@ FaCounts payloadFaCounts(const OFDMParams& o, size_t windows, double level_db, d
 // their comb matched the long block and the short block at a wrong offset. The
 // pilots now carry a sign per pilot and symbol (pilotPolarity), and the search
 // finds nothing on any of them.
-void testPayloadKnownFalse() {
+void testPayloadKnownFalse(int only_plan = -1) {
     std::printf("\n=== payload windows that once confirmed ===\n");
-    struct W { const char* name; OFDMParams o; uint32_t st; size_t start; double u; uint32_t ns; };
+    struct W { const char* name; OFDMParams o; uint32_t st; size_t start; double u; uint32_t ns; int plan; };
     const W ws[] = {
-        {"FFT 64", smallFftParams(64, 12000, 8), 109, 31494, 1.3214, 2970470894u},
-        {"FFT 64", smallFftParams(64, 12000, 8), 176, 60072, 4.4374, 2970537951u},
-        {"SSB", ssbOfdm(), 71, 183558, 6.5340, 2970432870u},
+        {"FFT 64", smallFftParams(64, 12000, 8), 109, 31494, 1.3214, 2970470894u, 0},
+        {"FFT 64", smallFftParams(64, 12000, 8), 176, 60072, 4.4374, 2970537951u, 0},
+        {"SSB", ssbOfdm(), 71, 183558, 6.5340, 2970432870u, 2},
     };
     for (const W& w : ws) {
+        if (only_plan >= 0 && w.plan != only_plan) continue;
         const CarrierLinkConfig cfg = payloadFaConfig(w.o);
         const PreambleSearch search(cfg.ofdm, cfg.air.preamble_long_syms, kCarrierDriftLimitSubcarriers + kSearchGuardSubcarriers);
         const double fs = static_cast<double>(cfg.ofdm.sample_rate);
@@ -1867,6 +1869,7 @@ void testPayloadKnownFalse() {
         {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
         {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
     for (const auto& p : plans) {
+        if (only_plan >= 0 && &p != plans + only_plan) continue;
         const FaCounts pay = payloadFaCounts(p.o, 4000, 30.0, 12.0, false);
         const FaCounts noi = payloadFaCounts(p.o, 4000, 30.0, 12.0, true);
         const size_t bound = p.o.fft_size == 64 ? 28 : 2 * noi.found + 8;
@@ -1962,7 +1965,9 @@ void measurePayloadFalseAlarm(size_t windows, int plan, double level_db, double 
 }
 
 const Section kSections[] = {
-    {"payload_known_false", false, [](const Modes&) { testPayloadKnownFalse(); }},
+    {"payload_known_false_fft64", false, [](const Modes&) { testPayloadKnownFalse(0); }},
+    {"payload_known_false_fft128", false, [](const Modes&) { testPayloadKnownFalse(1); }},
+    {"payload_known_false_ssb", false, [](const Modes&) { testPayloadKnownFalse(2); }},
     {"noise", false, [](const Modes&) { testNoise(); }},
     {"wide_validation", true, [](const Modes&) { testWideValidation(); }},
     {"wide_search_range", true, [](const Modes&) { testWideSearchRange(); }},
@@ -1971,17 +1976,28 @@ const Section kSections[] = {
     {"wide_drift", true, [](const Modes&) { testWideDrift(); }},
     {"drift_rate", true, [](const Modes&) { testDriftRate(); }},
     {"pcheck_small_fft", true, [](const Modes&) { testPreambleCheckSmallFft(); }},
-    {"small_fft_acq", true, [](const Modes&) { testSmallFftAcquisition(); }},
+    {"small_fft_acq_fft64", true, [](const Modes&) { testSmallFftAcquisition(0); }},
+    {"small_fft_acq_fft128", true, [](const Modes&) { testSmallFftAcquisition(1); }},
+    {"small_fft_acq_ssb", true, [](const Modes&) { testSmallFftAcquisition(2); }},
     {"first_frame_pls", true, [](const Modes&) { testFirstFramePls(); }},
     {"start_sweep", true, [](const Modes&) { testStartSweep(); }},
     {"lock_latency", true, [](const Modes&) { testLockLatency(); }},
-    {"window_tracking", true, [](const Modes&) { testWindowTracking(kTrackBursts); }},
-    {"acq_grid", true, [](const Modes&) { testAcquisitionGrid(7, false); }},
+    {"window_tracking_fft64_a", true, [](const Modes&) { testWindowTracking(kTrackBursts, 0, 0); }},
+    {"window_tracking_fft64_b", true, [](const Modes&) { testWindowTracking(kTrackBursts, 0, 1); }},
+    {"window_tracking_fft128_a", true, [](const Modes&) { testWindowTracking(kTrackBursts, 1, 0); }},
+    {"window_tracking_fft128_b", true, [](const Modes&) { testWindowTracking(kTrackBursts, 1, 1); }},
+    {"window_tracking_ssb_a", true, [](const Modes&) { testWindowTracking(kTrackBursts, 2, 0); }},
+    {"window_tracking_ssb_b", true, [](const Modes&) { testWindowTracking(kTrackBursts, 2, 1); }},
+    {"acq_grid_fft64", true, [](const Modes&) { testAcquisitionGrid(7, false, 0); }},
+    {"acq_grid_fft128", true, [](const Modes&) { testAcquisitionGrid(7, false, 1); }},
+    {"acq_grid_ssb", true, [](const Modes&) { testAcquisitionGrid(7, false, 2); }},
     {"accept_edge", true, [](const Modes&) { testAcceptEdge(); }},
     {"check_scan_exact", true, [](const Modes&) { testCheckScanExact(); }},
     {"wide_zero_offset", true, [](const Modes&) { testWideZeroOffsetSame(); }},
     {"wide_noise", true, [](const Modes&) { testWideNoise(); }},
-    {"false_lock_gate", false, [](const Modes&) { testFalseLockGate(5); }},
+    {"false_lock_gate_fft64", false, [](const Modes&) { testFalseLockGate(5, 0); }},
+    {"false_lock_gate_fft128", false, [](const Modes&) { testFalseLockGate(5, 1); }},
+    {"false_lock_gate_ssb", false, [](const Modes&) { testFalseLockGate(5, 2); }},
 };
 
 } // namespace

@@ -49,7 +49,16 @@ void checkEq(uint64_t got, uint64_t want, const std::string& what) {
         std::printf("  FAIL: %s: got %" PRIu64 ", want %" PRIu64 "\n", what.c_str(), got, want);
     }
 }
-bool want(const char* title) { return g_only.empty() || std::string(title).find(g_only) != std::string::npos; }
+// The default run is also two entries: "events" runs the titles listed here and
+// "vectors" every other one, so a new title runs without being listed.
+std::string g_part;
+bool want(const char* title) {
+    if (!g_only.empty() && std::string(title).find(g_only) == std::string::npos) return false;
+    if (g_part.empty()) return true;
+    bool event = false;
+    for (const char* t : {"late", "untold", "toldctl", "noise", "hits"}) event = event || std::string(title) == t;
+    return (g_part == "events") == event;
+}
 
 uint32_t crc32List(const std::vector<uint32_t>& v) {
     std::vector<uint8_t> b;
@@ -1688,7 +1697,12 @@ void testHits(const std::vector<RefPlan>& plans) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1) g_part = argv[1];
+    if (!g_part.empty() && g_part != "vectors" && g_part != "events") {
+        std::printf("usage: air_stream_test [vectors|events]\n");
+        return 2;
+    }
     g_print = std::getenv("GW_AIR_STREAM_PRINT") != nullptr;
     if (const char* o = std::getenv("GW_AIR_STREAM_ONLY")) g_only = o;
     const std::vector<RefPlan> plans = makePlans();

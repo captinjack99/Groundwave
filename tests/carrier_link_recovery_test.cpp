@@ -8,17 +8,11 @@
  *  tuning in by carrier_rx_loss_test holes, and the transmitter's own side of a
  *  restart, a hole, and a mode change by carrier_air_restart_test.
  */
-#include "carrier_link_air_common.hpp"
+#include "carrier_link_test_common.hpp"
 #include "air_clock.hpp"
 
 namespace cltest {
 namespace {
-
-using airlink_a::allBack;
-using airlink_a::badCodewords;
-using airlink_a::drain;
-using airlink_a::emitFull;
-using airlink_a::makeAir;
 
 // A transmission with the number of packets queued before each of its frames,
 // so that a lost packet can be placed in time: packet `id` was pushed before
@@ -71,7 +65,7 @@ Missing missingOf(const Delivered& d, const Timed& t, size_t sent) {
 void testSignalRemoved(const std::vector<ModeCase>& modes) {
     std::printf("=== 5: signal removed for 1 s ===\n");
     const ModeCase& q = modes[0];
-    const CarrierLinkConfig cfg = makeAir(defaultOfdm(), q.mode);
+    const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), q.mode);
     const size_t P = cfg.air.preamble_every_frames;
     CarrierTx tx(cfg);
     Packets pk(0x51600000u);
@@ -116,7 +110,7 @@ void testSignalRemoved(const std::vector<ModeCase>& modes) {
 void testSamplesDropped(const std::vector<ModeCase>& modes) {
     std::printf("=== 6: 37 samples dropped ===\n");
     const ModeCase& q = modes[0];
-    const CarrierLinkConfig cfg = makeAir(defaultOfdm(), q.mode);
+    const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), q.mode);
     const size_t P = cfg.air.preamble_every_frames;
     for (bool notify : {false, true}) {
         CarrierTx tx(cfg);
@@ -236,7 +230,7 @@ void restartCase(const CarrierLinkConfig& cfg, Restart how, size_t before, doubl
     // Nothing pushed after the restart is lost, and before it only what was not
     // on the air yet: what still waited in the queue (a new transmitter starts
     // with an empty one) or had been taken from it and not sent.
-    const double per_frame = carrierNetBitrate(cfg, cfg.tx_mode) * airlink_a::frameSeconds(cfg) / 8.0;
+    const double per_frame = carrierNetBitrate(cfg, cfg.tx_mode) * frameSeconds(cfg) / 8.0;
     const size_t lag = static_cast<size_t>(std::ceil(static_cast<double>(queued) / per_frame)) + owed + 2;
     check(m.n == 0 || (m.first + lag >= before && m.last < before), msg);
 }
@@ -244,7 +238,7 @@ void restartCase(const CarrierLinkConfig& cfg, Restart how, size_t before, doubl
 void testTxRestart(const std::vector<ModeCase>& modes) {
     std::printf("=== 7: transmitter restart while locked ===\n");
     for (const ModeCase* mc : {&modes[0], &modes[3]}) {
-        const CarrierLinkConfig cfg = makeAir(defaultOfdm(), mc->mode);
+        const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), mc->mode);
         const double esn0 = mc->loss1_db + 3.0;
         uint32_t seed = mc->mode;
         for (Restart how : {Restart::ClockNoPause, Restart::ClockAfterPause, Restart::ClockStepsBack})
@@ -303,7 +297,7 @@ void testSlipRecovery(const std::vector<ModeCase>& modes) {
     // checks drops and repeats on mode 48; here is the four-fold repeated mode
     // the failure was seen on, with other noise, chunk sizes, and floors.
     const ModeCase& floor_mode = modes[2];                       // BPSK 1/2 x4
-    const CarrierLinkConfig cfg = makeAir(defaultOfdm(), floor_mode.mode);
+    const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), floor_mode.mode);
     size_t worst = 0, runs = 0, bad = 0;
     auto gate = [&](const CarrierLinkConfig& c, const char* what, long slip, double esn0, uint32_t seed, size_t chunk) {
         const SlipRun r = slipRun(c, slip, esn0, seed, chunk);
@@ -330,7 +324,7 @@ void testSlipRecovery(const std::vector<ModeCase>& modes) {
         gate(cfg, "floor mode", slip, floor_mode.loss1_db + 3.0, 3u, 4800);
     // The other two floors.
     for (uint8_t fm : {uint8_t(48), uint8_t(8)}) {
-        const CarrierLinkConfig c2 = makeAir(defaultOfdm(), fm);
+        const CarrierLinkConfig c2 = makeCfg(defaultOfdm(), fm);
         for (long slip : {150L, 500L})
             gate(c2, fm == 48 ? "floor mode 48" : "floor mode 8", slip, 12.0, 3u, 4800);
     }
@@ -352,11 +346,11 @@ void testBigConfigs() {
     { OFDMParams o; o.fft_size = 8192; o.sample_rate = 96000; cases.push_back({"FFT 8192 at 96 kHz, QPSK 1/2", o, 12}); }
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
     for (const Case& c : cases) {
-        const CarrierLinkConfig cfg = makeAir(c.o, q);
+        const CarrierLinkConfig cfg = makeCfg(c.o, q);
         for (const uint32_t seed : {0xB16Cu, 11u, 3u}) {
             CarrierTx tx(cfg);
             Packets pk(0xB16C0000u + seed);
-            Sig s = airlink_a::transmit(tx, pk, c.frames);
+            Sig s = transmit(tx, pk, c.frames);
             drain(tx, s);
             addNoise(s.x, sigma2For(cfg, 30.0), seed);
             // A burst needs trailing samples: see CarrierRx::process.
@@ -366,7 +360,7 @@ void testBigConfigs() {
             const RxOut o = finish(rx, pk.sent);
             char msg[300];
             std::snprintf(msg, sizeof msg, "%s, seed %u: frame %.3f s, %zu frames sent, %zu packets of %zu back, %zu corrupt, %llu acquisitions",
-                          c.name, seed, airlink_a::frameSeconds(cfg), s.frames, o.d.ids.size(), pk.sent.size(), o.d.corrupt,
+                          c.name, seed, frameSeconds(cfg), s.frames, o.d.ids.size(), pk.sent.size(), o.d.corrupt,
                           (unsigned long long)o.st.acquisitions);
             std::printf("  %s\n", msg);
             // The frames of the signal only: the receiver cuts frames out of the
@@ -414,7 +408,7 @@ void testModeChange() {
     const uint8_t m_qpsk = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
     const uint8_t m_q64  = static_cast<uint8_t>(findMode(Modulation::QAM64, FECRate::Rate_2_3, 1));
     const uint8_t m_low  = kLinkModeLowRateFrom;
-    const CarrierLinkConfig cfg = makeAir(defaultOfdm(), m_qpsk, {m_qpsk, m_q64, m_low});
+    const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), m_qpsk, {m_qpsk, m_q64, m_low});
     CarrierTx tx(cfg);
     Packets pk(0x30DE0000u);
     Timed t;
@@ -489,7 +483,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 5 && std::string(argv[1]) == "--slip") {
             const std::vector<ModeCase> modes = modeCases();
-            const CarrierLinkConfig cfg = airlink_a::makeAir(defaultOfdm(), modes[2].mode);
+            const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), modes[2].mode);
             const SlipRun r = slipRun(cfg, std::atol(argv[2]), std::atof(argv[3]), static_cast<uint32_t>(std::atoi(argv[4])), 4800);
             std::printf("slip %s: %zu packets missing (frames %zu to %zu), acq %zu, lost %zu, %zu corrupt\n", argv[2],
                         r.missing, r.first, r.last, r.acq, r.lost, r.corrupt);

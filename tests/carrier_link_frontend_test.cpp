@@ -3,16 +3,10 @@
  * @brief One program of the carrier link tests; the numbered list of what is
  *        checked is in carrier_link_test_common.hpp.
  */
-#include "carrier_link_air_common_b.hpp"
+#include "carrier_link_test_common.hpp"
 
 namespace cltest {
 namespace {
-
-using airlink_b::makeCfg;
-using airlink_b::ssbConfig;
-using airlink_b::wideTrial;
-using airlink_b::frameBad;
-using airlink_b::frameGood;
 
 // 14y: far-end diagnosis. The transmitter of one plan, the receiver of another
 // whose preamble has another number of long symbols (K). The burst holds four
@@ -70,7 +64,7 @@ FarRun runFarEnd(const CarrierLinkConfig& tx_cfg, const CarrierLinkConfig& rx_cf
 
 // `only`: -1 all of it, 0 to 2 one plan, 3 the two looks across a reset().
 // `part`: 0 all of a plan, 1 the floor cells, 2 the rest.
-void testFarEnd(size_t seeds, int only = -1, int part = 0) {
+void testFarEnd(size_t seeds, int only = -1, int part = 0, int floor_cell = -1) {
     std::printf("=== 14y: far-end diagnosis (%zu seeds a cell) ===\n", seeds);
     struct P { const char* name; OFDMParams o; };
     const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
@@ -91,19 +85,21 @@ void testFarEnd(size_t seeds, int only = -1, int part = 0) {
             if (part != 0 && (esn0 < 0.0) != (part == 1)) continue;
             if (esn0 < 0.0) {
                 // 60 bursts each, one acquisition a burst: none may report.
-                uint64_t events = 0, acq = 0;
-                size_t locked = 0;
                 const size_t floor_seeds = std::max<size_t>(seeds, 60);
-                for (size_t s = 0; s < floor_seeds; ++s) {
-                    const FarRun r = runFarEnd(base, base, esn0, static_cast<uint32_t>(s + 1));
-                    events += r.long_events; acq += r.acq;
-                    if (r.acq >= 1) ++locked;
+                if (floor_cell < 0 || floor_cell == 0) {
+                    uint64_t events = 0, acq = 0;
+                    size_t locked = 0;
+                    for (size_t s = 0; s < floor_seeds; ++s) {
+                        const FarRun r = runFarEnd(base, base, esn0, static_cast<uint32_t>(s + 1));
+                        events += r.long_events; acq += r.acq;
+                        if (r.acq >= 1) ++locked;
+                    }
+                    char msg[300];
+                    std::snprintf(msg, sizeof msg, "%s, matching far end (K %zu), %.2f dB: %llu far-end reports over %llu acquisitions in %zu bursts (need none), %zu bursts locked",
+                                  p.name, K0, esn0, static_cast<unsigned long long>(events), static_cast<unsigned long long>(acq), floor_seeds, locked);
+                    std::printf("  %s\n", msg);
+                    check(events == 0 && locked * 10 >= floor_seeds * 9, msg);
                 }
-                char msg[300];
-                std::snprintf(msg, sizeof msg, "%s, matching far end (K %zu), %.2f dB: %llu far-end reports over %llu acquisitions in %zu bursts (need none), %zu bursts locked",
-                              p.name, K0, esn0, static_cast<unsigned long long>(events), static_cast<unsigned long long>(acq), floor_seeds, locked);
-                std::printf("  %s\n", msg);
-                check(events == 0 && locked * 10 >= floor_seeds * 9, msg);
                 // A K mismatch at the floor: reported within 3 periods in at
                 // least 80 % of the bursts (`--farfloor 200` measured FFT 64
                 // 196 and 178 of 200, FFT 128 200 and 200, SSB 199 and 198;
@@ -112,6 +108,7 @@ void testFarEnd(size_t seeds, int only = -1, int part = 0) {
                 struct FCell { const char* what; size_t far_k, near_k; };
                 const FCell fcells[] = { {"far end K+2, this end K", K0 + 2, K0}, {"far end K, this end K+2", K0, K0 + 2} };
                 for (const FCell& c : fcells) {
+                    if (floor_cell >= 0 && &c != fcells + floor_cell - 1) continue;
                     const CarrierLinkConfig tx_cfg = farConfig(p.o, c.far_k), rx_cfg = farConfig(p.o, c.near_k);
                     size_t ok = 0, wrong = 0;
                     for (size_t s = 0; s < floor_seeds; ++s) {
@@ -567,7 +564,7 @@ void testUndoLeavesHistory() {
     size_t tail_ok = 0, tail_n = 0;
     for (size_t i = o.frames.size() > 12 ? o.frames.size() - 12 : 0; i < o.frames.size(); ++i) {
         ++tail_n;
-        if (!frameBad(o.frames[i])) ++tail_ok;
+        if (badCodewords(o.frames[i]) == 0) ++tail_ok;
     }
     char msg[200];
     std::snprintf(msg, sizeof msg, "locked again on the rest: %zu acquisitions, %zu lost, last %zu frames %zu ok, %zu corrupt",
@@ -736,7 +733,7 @@ HandoverRun handoverRun(size_t fft, uint32_t rate, double range_hz, double off_h
     r.acq = o.st.acquisitions; r.lost = o.st.locks_lost;
     r.coarse_after = rx.coarseOffsetHz();
     for (size_t fi = kFirstCounted; fi < o.frames.size(); ++fi)
-        if (frameBad(o.frames[fi])) ++r.bad_frames;
+        if (badCodewords(o.frames[fi]) > 0) ++r.bad_frames;
     return r;
 }
 
@@ -747,7 +744,8 @@ HandoverRun handoverRun(size_t fft, uint32_t rate, double range_hz, double off_h
 // 1024-QAM 8/9 at 45 dB (the engine's measurement: that frame was lost), each
 // with the receiver's frame boundary at several places against the step (the
 // input in chunks of 160 to 1600 OFDM samples), both signs, three routes.
-void testHandover() {
+// part: -1 all, 0 the 8 kHz plan, 1 the 16 kHz plan on route 0, 2 its routes 1 and 2.
+void testHandover(int part = -1) {
     std::printf("=== 14j: the handover through a real converter ===\n");
     struct Plan { const char* name; size_t fft; uint32_t rate; double range; };
     const Plan plans[] = {
@@ -763,6 +761,7 @@ void testHandover() {
     for (const Plan& pl : plans) {
         for (const Case& cs : cases) {
             for (int route : {0, 1, 2}) {
+                if (part >= 0 && part != (&pl == plans ? 0 : route == 0 ? 1 : 2)) continue;
                 if (route == 2 && cs.mod != Modulation::QAM1024) continue;   // the analytic shift's noise is wideband
                 for (size_t chunk : {480u, 1000u, 2048u, 4800u}) {
                     for (double sign : {1.0, -1.0}) {
@@ -783,12 +782,13 @@ void testHandover() {
         }
     }
     std::printf("  %zu runs (2 plans, 2 modes, routes, 4 input chunk sizes, both signs), %zu failed\n", runs, bad_runs);
-    check(bad_runs == 0, "handover at 0.9 x range with the step reported at its instant: no failed frame in any of " +
+    // One check for all parts: the first makes it, a later part only when it has a failed run.
+    if (part <= 0 || bad_runs != 0) check(bad_runs == 0, "handover at 0.9 x range with the step reported at its instant: no failed frame in any of " +
                          std::to_string(runs) + " runs");
 }
 
 // ---------------------------------------------------------------------------
-// 14k: samples that are not numbers, or are absurdly large. Three bad samples
+// 14o: samples that are not numbers, or are absurdly large. Three bad samples
 // in a valid burst (one finite and large, two past the float range once
 // squared) used to leave the receiver locked and silent for good: the fine
 // timing loop turned a NaN window reading into a queued correction of two
@@ -863,7 +863,7 @@ static void guardPoison(GuardBurst& b) {
 struct GuardCase { const char* name; bool input, state, timing; };
 
 static void testGuards() {
-    std::printf("=== 14k: samples that are not numbers or are absurdly large ===\n");
+    std::printf("=== 14o: samples that are not numbers or are absurdly large ===\n");
     const CarrierLinkConfig cfg = guardCfg();
     const GuardBurst clean = guardBurst(cfg, 4242, 40);
     const GuardBurst clean2 = guardBurst(cfg, 777, 40);
@@ -962,7 +962,7 @@ static void testGuards() {
 // float, and huge finite values, 200 times on one receiver. After every one, a
 // clean burst comes back in full and every readout is a number.
 static void testGuardsGarbage(size_t iters) {
-    std::printf("=== 14k2: garbage property, %zu iterations ===\n", iters);
+    std::printf("=== 14o2: garbage property, %zu iterations ===\n", iters);
     const CarrierLinkConfig cfg = guardCfg(true);
     const GuardBurst sb = guardBurst(cfg, 91, 8);   // a lock takes 5 frames or more
     size_t corrupt0 = 0;
@@ -1017,12 +1017,19 @@ static void testGuardsGarbage(size_t iters) {
     std::printf("  %s\n", msg);
     check(bad_recover == 0 && corrupt == 0, "every clean burst after damage comes back in full: " + std::string(msg));
     check(bad_finite == 0, "every readout is finite after every iteration");
-    // An 8-frame burst and its gaps each iteration: 16 to 21 s measured.
-    check(secs < 40.0, "the property runs in under 40 s of processor time");
+    // An 8-frame burst and its gaps each iteration: 16 to 21 s measured, 52 s with
+    // the address and undefined-behavior checks compiled in.
+#if defined(__SANITIZE_ADDRESS__)
+    constexpr double kLimit = 160.0;
+#else
+    constexpr double kLimit = 40.0;
+#endif
+    std::snprintf(msg, sizeof msg, "the property runs in under %.0f s of processor time", kLimit);
+    check(secs < kLimit, msg);
 }
 
 // ---------------------------------------------------------------------------
-// 14k3: the receiver does not depend on the scale of its input, up to the
+// 14o3: the receiver does not depend on the scale of its input, up to the
 // limit. kCarrierRxMaxSample is only honest if a burst delivers the same
 // packets at every scale below it, with nothing rejected, no estimator reset,
 // no stall drop, and every readout a number. The scales are the ones real
@@ -1055,7 +1062,7 @@ static GuardScaleRun guardScaleRun(const CarrierLinkConfig& cfg, const GuardBurs
 }
 
 static void testGuardsScale() {
-    std::printf("=== 14k3: input scale up to the limit ===\n");
+    std::printf("=== 14o3: input scale up to the limit ===\n");
     for (const bool small : {false, true}) {
         const char* plan = small ? "FFT 64 at 12 kHz" : "default plan";
         const CarrierLinkConfig cfg = guardCfg(small);
@@ -1118,10 +1125,17 @@ const Section kSections[] = {
     {"retune_window", true, [](const Modes&) { testRetuneWindow(); }},
     {"undo_history", true, [](const Modes&) { testUndoLeavesHistory(); }},
     {"drift_limit", true, [](const Modes&) { testDriftLimit(); }},
-    {"handover", true, [](const Modes&) { testHandover(); }},
-    {"far_end_fft64_floor", true, [](const Modes&) { testFarEnd(8, 0, 1); }},
+    {"handover_8k", true, [](const Modes&) { testHandover(0); }},
+    {"handover_16k", true, [](const Modes&) { testHandover(1); }},
+    {"handover_16k_shift", true, [](const Modes&) { testHandover(2); }},
+    {"far_end_fft64_floor", true, [](const Modes&) { testFarEnd(8, 0, 1, 0); }},
+    {"far_end_fft64_floor_far_up", true, [](const Modes&) { testFarEnd(8, 0, 1, 1); }},
+    {"far_end_fft64_floor_near_up", true, [](const Modes&) { testFarEnd(8, 0, 1, 2); }},
     {"far_end_fft64", true, [](const Modes&) { testFarEnd(8, 0, 2); }},
-    {"far_end_fft128", true, [](const Modes&) { testFarEnd(8, 1); }},
+    {"far_end_fft128_floor", true, [](const Modes&) { testFarEnd(8, 1, 1, 0); }},
+    {"far_end_fft128_floor_far_up", true, [](const Modes&) { testFarEnd(8, 1, 1, 1); }},
+    {"far_end_fft128_floor_near_up", true, [](const Modes&) { testFarEnd(8, 1, 1, 2); }},
+    {"far_end_fft128", true, [](const Modes&) { testFarEnd(8, 1, 2); }},
     {"far_end_ssb_floor", true, [](const Modes&) { testFarEnd(8, 2, 1); }},
     {"far_end_ssb", true, [](const Modes&) { testFarEnd(8, 2, 2); }},
     {"far_end_reset", true, [](const Modes&) { testFarEnd(8, 3); }},
