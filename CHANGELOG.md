@@ -1202,6 +1202,8 @@ Known limits of this round:
   them. The report is withdrawn when a frame behind a further preamble of the
   lock decodes, when the station is not heard for 20 s or 6 preamble intervals,
   or when the front end retunes.
+- **A cell of any size no longer stops the impulse detector.** One data cell of
+  about 1e19 or more kept its search for the noise from ending.
 
 ### Receiver hardening, strict input, and new-timing recovery (third pass)
 

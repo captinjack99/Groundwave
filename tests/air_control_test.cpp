@@ -41,6 +41,8 @@ void testVector15() {
     check(pz.queuedBytes() == 8, "8 bytes on the air");
     uint8_t air[8] = {};
     uint16_t pointer = 0;
+    check(pz.fillContainer(nullptr, 0, pointer) == 0 && pointer == kLinkNoPointer && pz.queuedBytes() == 8,
+          "an empty container takes nothing");
     check(pz.fillContainer(air, sizeof air, pointer) == 8 && pointer == 0, "taken whole");
     const uint8_t want[8] = {0xE0, 0x10, 0x01, 0x58, 0x01, 0x5A, 0xC8, 0x27};
     check(std::memcmp(air, want, sizeof want) == 0, "the 8 bytes on the air");

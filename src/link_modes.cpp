@@ -535,6 +535,7 @@ void LinkPacketizer::clear() {
 size_t LinkPacketizer::fillContainer(uint8_t* data, size_t data_bytes,
                                      uint16_t& pointer) {
     pointer = kLinkNoPointer;
+    if (data_bytes == 0) return 0;
     size_t pos = 0, taken = 0;
 
     // The packet left over from the previous container comes first.

@@ -14,8 +14,12 @@ size_t windowCells(size_t cells) {
     return w < 1 ? 1 : w;
 }
 
+// Past this power a cell tells nothing, and the sums over the cells would leave
+// the range of a float: it counts as one that is not finite.
+constexpr float kCellPowerMost = 1e30f;
+
 bool validCell(ComplexSample y, float nv) {
-    return std::isfinite(y.real()) && std::isfinite(y.imag()) && std::isfinite(nv) && nv > 0.f;
+    return std::norm(y) <= kCellPowerMost && std::isfinite(nv) && nv > 0.f;
 }
 
 }  // namespace
@@ -235,7 +239,7 @@ AirDetResult AirDetector::judge(int64_t s, int64_t last) const {
     if (!c.usable) return r;
     if (c.imp) {
         r.state = AirDetState::Impulse;
-        r.var_scale = static_cast<float>(c.noise);
+        r.var_scale = static_cast<float>(std::min(c.noise, static_cast<double>(kCellPowerMost)));
         return r;
     }
     if (last > next_ - 1) last = next_ - 1;

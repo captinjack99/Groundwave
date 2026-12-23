@@ -657,6 +657,27 @@ void printCells() {
 
 }  // namespace
 
+// One cell of any size in a symbol of ordinary ones: the detector comes back,
+// and what it says is a number. (A power past the range of a float once kept the
+// search for the noise from ending.)
+void testHugeCells() {
+    std::printf("cells of any size\n");
+    for (const bool qam : {false, true})
+        for (const float size : {1e6f, 1e12f, 1e15f, 1e18f, 1e19f, 1e20f, 3e38f})
+            for (const float var : {0.1f, 1e-12f, 1e-38f}) {
+                AirDetector det(points(qam), 197);
+                ComplexBuf y(197, points(qam)[0]);
+                const std::vector<float> nv(y.size(), var);
+                y[100] = ComplexSample(size, 0.f);
+                y[101] = ComplexSample(0.f, -size);
+                const AirDetResult r = det.judge(det.push(y.data(), nv.data()), 0);
+                char what[120];
+                std::snprintf(what, sizeof(what), "%s, a cell of %g, noise %g: factor %g", qam ? "16-QAM" : "BPSK",
+                              static_cast<double>(size), static_cast<double>(var), static_cast<double>(r.var_scale));
+                check(std::isfinite(r.var_scale) && r.var_scale >= 0.f, what);
+            }
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--dump")) g_dump = true;
@@ -679,6 +700,7 @@ int main(int argc, char** argv) {
     testFalseAlarms();
     testHonestReceiver();
     testBurstNoise();
+    testHugeCells();
 
     // A detector that never flags, one that always flags, and one that leaves
     // the variance as it was must each fail the vectors and the semantics.
