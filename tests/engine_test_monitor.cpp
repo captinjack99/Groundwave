@@ -229,8 +229,8 @@ void testRates(QCoreApplication& app) {
                                     st.carrier2.ofdm.fft_size    = 256;
                                     st.stream_configs[0].sample_rate = 16000;
                                     st.stream_configs[1].sample_rate = 24000;
-                                    check(carriersProblem(st, nullptr, nullptr, true).empty(),
-                                          "the carriers are accepted: '" + carriersProblem(st, nullptr, nullptr, true) + "'");
+                                    check(carriersProblem(st).empty(),
+                                          "the carriers are accepted: '" + carriersProblem(st) + "'");
                                 },
                                 T, steps, [&](AudioEngine& e) { b.look(e, 0); b.look(e, 1); });
         judgeTwo(fast_device ? "two rates, device at 96 kHz" : "two rates", r, h, change, T, b);

@@ -639,25 +639,25 @@ CarrierPlan numerologyPlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
 }
 
 // What the link says to a plan the numerology rules accept.
-std::string linkProblemOf(const CarrierPlan& p, bool stream_air) {
-    return carrierLinkProblemOfCounts(p.ofdm, p.data_carriers, p.pilot_carriers, stream_air);
+std::string linkProblemOf(const CarrierPlan& p) {
+    return carrierLinkProblemOfCounts(p.ofdm, p.data_carriers, p.pilot_carriers);
 }
 
 // Whether the whole of derivePlan() accepts a request.
-bool planAccepted(uint32_t device_rate_hz, const CarrierSpec& spec, bool stream_air) {
+bool planAccepted(uint32_t device_rate_hz, const CarrierSpec& spec) {
     const CarrierPlan p = numerologyPlan(device_rate_hz, spec);
-    return p.ok && linkProblemOf(p, stream_air).empty();
+    return p.ok && linkProblemOf(p).empty();
 }
 
 // What to do about a plan the link refuses. Every figure it names has been put
 // through planAccepted(), which never comes back here.
-std::string linkRemedy(uint32_t device_rate_hz, const CarrierSpec& spec, bool stream_air) {
+std::string linkRemedy(uint32_t device_rate_hz, const CarrierSpec& spec) {
     for (const double divisor : {2.0, 4.0}) {
         // The figure as the user would type it is the one that is tried.
         const std::string hz = fmt("%.6g", spec.subcarrier_spacing_hz / divisor);
         CarrierSpec s = spec;
         s.subcarrier_spacing_hz = std::stod(hz);
-        if (planAccepted(device_rate_hz, s, stream_air))
+        if (planAccepted(device_rate_hz, s))
             return "Set the subcarrier spacing to " + hz + " Hz.";
     }
     const std::string neither = "Half and a quarter of this subcarrier spacing do not help";
@@ -672,7 +672,7 @@ std::string linkRemedy(uint32_t device_rate_hz, const CarrierSpec& spec, bool st
         const double w = 100.0 * std::ceil(width / 100.0);
         CarrierSpec s = spec;
         s.segments.front() = {mid - 0.5 * w, mid + 0.5 * w};
-        if (planAccepted(device_rate_hz, s, stream_air))
+        if (planAccepted(device_rate_hz, s))
             return neither + "; the band has to be wider: " +
                    fmt("%.8g to %.8g Hz is accepted.", mid - 0.5 * w, mid + 0.5 * w);
     }
@@ -682,12 +682,16 @@ std::string linkRemedy(uint32_t device_rate_hz, const CarrierSpec& spec, bool st
 
 } // namespace
 
-CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec, bool stream_air) {
+CarrierPlan derivePlanOfBand(uint32_t device_rate_hz, const CarrierSpec& spec) {
+    return numerologyPlan(device_rate_hz, spec);
+}
+
+CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
     CarrierPlan plan = numerologyPlan(device_rate_hz, spec);
     if (!plan.ok) return plan;
-    const std::string why = linkProblemOf(plan, stream_air);
+    const std::string why = linkProblemOf(plan);
     if (why.empty()) return plan;
-    return refused(std::move(plan), why + " " + linkRemedy(device_rate_hz, spec, stream_air));
+    return refused(std::move(plan), why + " " + linkRemedy(device_rate_hz, spec));
 }
 
 // What a carrier's receive filter needs of a neighbor. checkNeighborGap() decides

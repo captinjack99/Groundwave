@@ -185,11 +185,6 @@ AirRestart airRestart(const AirFrame& frame, uint32_t f, bool preamble_restarts,
 
 enum class AirTail { None, Shortened, Repeat, Filler };
 
-/** The air interface of a carrier that nobody has set: false = frames with a
- *  header, true = the stream air interface. AudioEngineConfig::stream_air and the
- *  checks of a configuration start from it. */
-inline constexpr bool kStreamAirDefault = true;
-
 /** The grid of a period of `N` cells for one mode. */
 struct AirPeriod {
     bool     ok = false;

@@ -106,9 +106,9 @@ Case caseB() {
     s.center_hz = 67000.0;
     // The filters are judged on this numerology; no link is built on it (the
     // stream air interface refuses its frame), so the link is not asked for one.
-    const CarrierPlan p = derivePlan(192000, s, false);
+    const CarrierPlan p = derivePlanOfBand(192000, s);
     if (!p.ok || p.decimation != 16 || p.ofdm.sample_rate != 12000) {
-        std::printf("case B: derivePlan did not give M = 16 at 12 kHz: ok=%d M=%u rate=%u (%s)\n",
+        std::printf("case B: derivePlanOfBand did not give M = 16 at 12 kHz: ok=%d M=%u rate=%u (%s)\n",
                     p.ok ? 1 : 0, p.decimation, p.ofdm.sample_rate, p.refusal.c_str());
         std::exit(2);
     }

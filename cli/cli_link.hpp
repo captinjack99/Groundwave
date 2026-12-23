@@ -36,11 +36,6 @@
 namespace gw {
 namespace cli {
 
-/// Frame length target and preamble interval of the header frame format
-/// (makeCliLinkConfig). The tools do not use them.
-inline constexpr double kFrameTargetS      = 0.100;
-inline constexpr double kPreambleIntervalS = 1.0;
-
 /// Per-packet cost in the container: 2 header bytes and the CRC-16.
 inline constexpr size_t kPacketOverheadBytes = 2 + kLinkPacketCrcBytes;
 
@@ -293,28 +288,6 @@ inline size_t cliTailSamples(const CarrierLinkConfig& cfg) { return cfg.ofdm.sym
  *  2400 Hz carrier lost codewords. */
 inline constexpr size_t kCliDownTaps   = 129;
 inline constexpr float  kCliDownCutoff = 0.6f;
-
-/** A carrier on the header frame format: frames of about kFrameTargetS, a preamble
- *  every kPreambleIntervalS, transmitting `mode`. The frame shape comes from
- *  the modes the carrier declares: `declared_modes` when a plan names them,
- *  else `mode` alone, which is what -m and -f state. Throws
- *  std::invalid_argument (a sentence a user can act on) when `ofdm` and the
- *  modes cannot make a carrier. `frame` carries a pinned frame shape
- *  (profile_long_syms) the way a plan's carrier does: 0 derives
- *  it, a nonzero value is held against what the modes need and refused when
- *  below it (frameProfileOfPlan). Both ends of a link must carry the same. */
-inline CarrierLinkConfig makeCliLinkConfig(const OFDMParams& ofdm, int mode,
-                                           bool use_mmse,
-                                           const std::vector<uint8_t>& declared_modes = {},
-                                           const FrameParams& frame = FrameParams{}) {
-    std::vector<uint8_t> declared = declared_modes;
-    declared.push_back(static_cast<uint8_t>(mode));
-    CarrierLinkConfig cfg = makeCarrierLinkConfig(
-        ofdm, frameProfileOfPlan(ofdm, declared, frame, kFrameTargetS), kPreambleIntervalS);
-    cfg.tx_mode  = static_cast<uint8_t>(mode);
-    cfg.use_mmse = use_mmse;
-    return cfg;
-}
 
 /** What a tool is told about the preamble of its carrier, beyond -m and -f: a
  *  pinned length and the other modes the far end declares. A GUI carrier that

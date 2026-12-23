@@ -1643,9 +1643,9 @@ int main(int argc, char** argv) {
         const CarrierPlan p = derivePlan(192000, s);
         check(p.refusal.find("Set the subcarrier spacing to 93.75 Hz.") != std::string::npos,
               "the refusal names the spacing that works");
-        const CarrierPlan h = derivePlan(192000, s, false);
-        check(h.ok, "the same plan is accepted for the header frame format");
-        check(!builderRefusal(h.ofdm).empty(), "and the stream air interface does not build on it");
+        const CarrierPlan h = derivePlanOfBand(192000, s);
+        check(h.ok, "the band and numerology rules alone accept the same plan");
+        check(!builderRefusal(h.ofdm).empty(), "and the link does not build on it");
 
         s.subcarrier_spacing_hz = 93.75;
         const CarrierPlan q = derivePlan(192000, s);
@@ -1701,10 +1701,10 @@ int main(int argc, char** argv) {
         size_t named = 0, named_refused = 0;
         const std::string lead = "Set the subcarrier spacing to ";
         for (const SweepPlan& p : sweepPlans(500)) {
-            const CarrierPlan h = derivePlan(p.dev, p.spec, false);
+            const CarrierPlan h = derivePlanOfBand(p.dev, p.spec);
             const CarrierPlan c = derivePlan(p.dev, p.spec);
-            // The numerology rules alone: a plan the header format refuses is
-            // one the stream format refuses too.
+            // A plan the band and numerology rules refuse, derivePlan()
+            // refuses too.
             if (!h.ok) {
                 if (c.ok) ++disagree;
                 continue;

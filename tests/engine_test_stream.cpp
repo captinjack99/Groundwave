@@ -428,11 +428,11 @@ void testTwoCarriers(QCoreApplication& app) {
                                 // counter needs 8; with a pilot every 4 subcarriers
                                 // a frame has more symbols than the pilot word.
                                 for (OFDMParams* o : {&st.ofdm, &st.carrier2.ofdm}) { o->fft_size = 256; o->pilot_spacing = 8; }
-                                refused = carriersProblem(st, nullptr, nullptr, true);
+                                refused = carriersProblem(st);
                                 for (OFDMParams* o : {&st.ofdm, &st.carrier2.ofdm}) o->pilot_spacing = 4;
-                                refused_long = carriersProblem(st, nullptr, nullptr, true);
+                                refused_long = carriersProblem(st);
                                 for (OFDMParams* o : {&st.ofdm, &st.carrier2.ofdm}) o->fft_size = 512;
-                                accepted = carriersProblem(st, nullptr, nullptr, true);
+                                accepted = carriersProblem(st);
                             },
                             15.0, {}, [&](AudioEngine& e) {
                                 for (size_t c = 0; c < 2; ++c) {

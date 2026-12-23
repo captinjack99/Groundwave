@@ -356,24 +356,23 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierMod
     return cfg;
 }
 
-std::string carrierLinkProblem(const OFDMParams& o, bool stream_air) {
+std::string carrierLinkProblem(const OFDMParams& o) {
     SubcarrierAllocation alloc;
     try {
         alloc = computeAllocation(o);
     } catch (const std::exception&) {
         return std::string();   // the plan's own refusal names it
     }
-    return carrierLinkProblemOfCounts(o, alloc.dataCount(), alloc.pilotCount(), stream_air);
+    return carrierLinkProblemOfCounts(o, alloc.dataCount(), alloc.pilotCount());
 }
 
-std::string carrierLinkProblemOfCounts(const OFDMParams& o, size_t n_data, size_t n_pilots, bool stream_air) {
+std::string carrierLinkProblemOfCounts(const OFDMParams& o, size_t n_data, size_t n_pilots) {
     if (n_data == 0) return std::string();
     // The counts are tested from the functions the builder uses, without
     // building a link: this runs inside plan searches.
     const uint8_t k_min = linkPreambleMinLongSymsOfCounts(n_data, n_data + n_pilots, o.fft_size);
     if (o.cpLength() > o.fft_size / 2 || k_min == 0) {
-        // Either format refuses it; the builder states the refusal, and any
-        // table mode serves to ask it.
+        // The builder states the refusal, and any table mode serves to ask it.
         for (unsigned m = 0; m < 256; ++m) {
             if (!linkMode(static_cast<uint8_t>(m))) continue;
             try {
@@ -385,7 +384,6 @@ std::string carrierLinkProblemOfCounts(const OFDMParams& o, size_t n_data, size_
         }
         return std::string();
     }
-    if (!stream_air) return std::string();
     // In the builder's order, so that the sentence is the one it would give.
     const AirPlan plan = airPlanFromOfdm(o, n_data);
     const AirFrame frame = airFrame(plan);

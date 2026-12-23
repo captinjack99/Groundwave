@@ -253,13 +253,17 @@ inline int iqPairKey(unsigned in_phase, unsigned quadrature) {
 
 /** Derive the plan for one carrier at a given device rate. Never throws.
  *
- *  A plan that is sound in Hz is then put to the link (carrierLinkProblem, on
- *  the stream air interface when `stream_air`). One the link cannot be built on
+ *  A plan that is sound in Hz is then put to the link (carrierLinkProblem). One
+ *  the link cannot be built on
  *  is refused with the link's reason and a remedy: half or a quarter of the
  *  subcarrier spacing where the whole of this function accepts it, else a wider
  *  band. Nothing in the request is changed. */
-CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec,
-                       bool stream_air = kStreamAirDefault);
+CarrierPlan derivePlan(uint32_t device_rate_hz, const CarrierSpec& spec);
+
+/** derivePlan() without the link's needs: the plan as the band and numerology
+ *  rules alone make it, for a caller that wants its figures and builds no link
+ *  on it. Never throws. */
+CarrierPlan derivePlanOfBand(uint32_t device_rate_hz, const CarrierSpec& spec);
 
 /** Check a set of carriers that share one device. Returns an empty string when
  *  fine, otherwise the reason: a plan that is not ok, plans that differ in

@@ -5061,7 +5061,7 @@ double AudioEngine::iqDcCutoffOf(uint32_t rate, const std::optional<CarrierSpec>
             if (plan->route != CarrierRoute::IQPair) return 0.0;
             CarrierSpec spec = *plan;
             spec.modes.clear();   // the cutoff is a matter of the band alone,
-            p = derivePlan(rate, spec, false);   // not of what the link needs
+            p = derivePlanOfBand(rate, spec);    // not of what the link needs
         } else {
             // No band plan: the band is the carrier's own allocation around 0 Hz.
             p.ok = true;

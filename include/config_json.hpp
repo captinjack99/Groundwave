@@ -1679,7 +1679,7 @@ inline void writeCarrier(JsonWriter& w, const OFDMParams& o, const FrameParams& 
     if (plan.has_value()) {
         w.key("plan");
         // The stamp is the numerology alone, so the link is not asked.
-        const CarrierPlan derived = derivePlan(device_rate, *plan, false);
+        const CarrierPlan derived = derivePlanOfBand(device_rate, *plan);
         writePlanSpec(w, *plan, &derived);
     } else {
         w.key("center_hz"); w.valueDouble(center_hz);
@@ -1917,18 +1917,6 @@ inline unsigned preambleLongSymsOfPlan(const OFDMParams& o,
     return k;
 }
 
-/** The frame profile of a carrier on the header frame format: the profile the
- *  plan derives (linkFrameProfileFor), with K pinned as
- *  preambleLongSymsOfPlan() allows. */
-inline LinkFrameProfile frameProfileOfPlan(const OFDMParams& o,
-                                           const std::vector<uint8_t>& declared,
-                                           const FrameParams& frame,
-                                           double frame_target_s = 0.100) {
-    if (frame.profile_long_syms == 0) return linkFrameProfileFor(o, declared, frame_target_s);
-    const unsigned k = preambleLongSymsOfPlan(o, declared, frame);
-    return linkFrameProfileFor(o, declared, frame_target_s, static_cast<uint8_t>(k));
-}
-
 /** The plan of carrier `index` (0 = carrier 1, 1 = carrier 2) as
  *  validateCarriers() wants it: derived from the spec at the device rate
  *  when the carrier has a plan (otherwise built from its guard-based
@@ -1941,8 +1929,7 @@ inline LinkFrameProfile frameProfileOfPlan(const OFDMParams& o,
  *  carrier that cannot be described comes back with ok == false and a
  *  sentence in `refusal`. */
 inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
-                                 const CarrierModeSet* modes = nullptr,
-                                 bool stream_air = kStreamAirDefault) {
+                                 const CarrierModeSet* modes = nullptr) {
     const bool first = (index == 0);
     const std::optional<CarrierSpec>& spec = first ? state.plan1 : state.carrier2.plan;
     const uint32_t device_rate = state.modem.sample_rate;
@@ -1951,7 +1938,7 @@ inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
         CarrierSpec sp = *spec;
         sp.modes = set.modes;
         sp.cap_modes = set.cap_modes;
-        return withReceiverPullIn(limitOfdmRate(derivePlan(device_rate, sp, stream_air), index));
+        return withReceiverPullIn(limitOfdmRate(derivePlan(device_rate, sp), index));
     }
 
     return unplannedCarrierPlan(device_rate,
@@ -2020,8 +2007,8 @@ inline std::vector<double> carrierTxLevelsDb(const std::vector<double>& injectio
  *  sentence (a plan that does not derive, different rates or routes,
  *  overlapping bands, a receive filter that cannot keep a neighbor or a
  *  keep-out out of a fixed or VCM carrier's highest mode, a cyclic prefix over
- *  half the FFT, too few data carriers to acquire, with `stream_air` pilots or a
- *  frame it cannot use; see carrierLinkProblem). This is the
+ *  half the FFT, too few data carriers to acquire, pilots or a frame the link
+ *  cannot use; see carrierLinkProblem). This is the
  *  engine's start rule: each carrier's modes are stated as the engine states
  *  them (`sets`, one per carrier; null = each carrier's fixed mode) and the
  *  plans go through validateCarriersCapped(), so gaps and floors follow each
@@ -2032,8 +2019,7 @@ inline std::vector<double> carrierTxLevelsDb(const std::vector<double>& injectio
  *  whose ladder the plan caps (only when the result is empty). */
 inline std::string carriersProblem(const AppState& state,
                                    const std::array<CarrierModeSet, 2>* sets = nullptr,
-                                   std::vector<std::string>* notices = nullptr,
-                                   bool stream_air = kStreamAirDefault) {
+                                   std::vector<std::string>* notices = nullptr) {
     const size_t n = state.carrier2.enabled ? 2u : 1u;
     {
         // Two I/Q carriers must read the same pair of channels or disjoint
@@ -2066,7 +2052,7 @@ inline std::string carriersProblem(const AppState& state,
     }
     std::vector<CarrierPlan> plans;
     for (size_t i = 0; i < n; ++i)
-        plans.push_back(carrierPlanOf(state, i, sets ? &(*sets)[i] : nullptr, stream_air));
+        plans.push_back(carrierPlanOf(state, i, sets ? &(*sets)[i] : nullptr));
     // Carrier 1's transmit filter length set by hand is judged as the engine
     // builds it, as in the engine's own plan.
     if (!plans.empty()) plans[0].forced_tx_taps = state.modem.tx_lpf_taps;
@@ -2074,7 +2060,7 @@ inline std::string carriersProblem(const AppState& state,
     // the sentence the engine gives at start.
     for (const CarrierPlan& p : plans) {
         if (!p.ok) continue;
-        const std::string why = carrierLinkProblem(p.ofdm, stream_air);
+        const std::string why = carrierLinkProblem(p.ofdm);
         if (!why.empty()) return why;
     }
     // A preamble pinned in the plan is held against what the carrier's
