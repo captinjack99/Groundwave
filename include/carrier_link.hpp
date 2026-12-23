@@ -46,6 +46,8 @@
 #include "air_codeword.hpp"
 #include "air_frame.hpp"
 #include "air_pilots.hpp"
+#include "air_acquire.hpp"
+#include "air_stream.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -389,6 +391,7 @@ private:
 
 enum class CarrierRxState : uint8_t {
     Searching,   ///< no preamble found yet
+    Acquiring,   ///< stream air interface: a preamble was found, the word and the frame counter are being read
     Locked       ///< counting frames from a preamble
 };
 
@@ -403,7 +406,9 @@ enum class CarrierLockLoss : uint8_t {
                      ///< whose header failed has a preamble the cadence does not explain among the
                      ///< frames just cut (counted in CarrierRxStats::lookback_relocks)
     Requested,       ///< dropLock() or reset()
-    DriftLimit       ///< the carrier drifted until the receiver's own correction would pass driftLimitHz()
+    DriftLimit,      ///< the carrier drifted until the receiver's own correction would pass driftLimitHz()
+    StateInvalid,    ///< an estimator held a value that is not a number (reported as SamplesLost so far)
+    Stalled          ///< samples consumed with no frame cut (reported as NoFrames so far)
 };
 
 /** With no acquisition range, the most the receiver's own carrier correction
@@ -444,6 +449,18 @@ struct CarrierRxFrame {
     float    snr_db       = 0.f;    ///< demodulator's estimate at this frame
     float    evm_db       = 0.f;    ///< data cells against their decisions; NaN when not decoded
     size_t   samples      = 0;      ///< samples consumed, preamble included
+
+    // Stream air interface only; `link` above stays at its defaults there.
+    // `evm_db` there is over every data cell of the frame, set when the frame
+    // completed a decoded codeword.
+    uint64_t superframe = 0;        ///< Z, counted from the lock
+    uint8_t  counter    = 0;        ///< f, 0 to 63
+    uint8_t  mode       = 0;        ///< the mode the frame was decoded with
+    AirStreamFrameReport stream;    ///< codewords completed, decoded, failed, and lost in this frame
+    bool     word_ok    = false;    ///< this frame's own pilots read as the declared word
+    float    word_power = 0.f;      ///< soft power of the declared word in this frame, 0 to 1
+    bool     from_hold  = false;    ///< received while Acquiring, decoded afterwards
+    uint16_t symbols_held = 0;      ///< symbols kept out of the channel estimate
 };
 
 struct CarrierRxStats {
@@ -475,6 +492,14 @@ struct CarrierRxStats {
     int      far_plan_check = -1;  ///< plan check (0 to 15) of a PLS that decoded with another plan check than this end's, seen on two failed frames in a row; -1 = none seen, or a PLS of this plan passed since (0 is a real value)
     int      far_pls_copies = 0;   ///< PLS copies (1 up to this end's count) that PLS decoded with; 0 while far_plan_check is -1
     uint64_t far_plan_events = 0;  ///< reports of far_plan_check (the engine reports on a rise)
+
+    // Stream air interface only.
+    uint64_t acq_attempts     = 0; ///< attempts to read the word and the counter after a preamble
+    uint64_t acq_failed[11]   = {};///< attempts that failed, indexed by CarrierAcquireFail
+    uint64_t preambles_missed = 0; ///< periodic preambles that were not where the counter puts them, with the lock kept
+    uint64_t frames_from_hold = 0; ///< frames decoded from samples held while Acquiring
+    uint64_t symbols_held     = 0; ///< symbols kept out of the channel estimate
+    uint64_t hold_samples_max = 0; ///< most samples held by one attempt
 };
 
 class CarrierRx {
@@ -523,10 +548,23 @@ public:
      *  on. Only tests that need a damaged receiver turn them off. */
     void setGuardsForTest(bool input_screen, bool state_check);
 
+    /** Test seam of the stream air interface: the next preamble the search
+     *  confirms is locked on, with `word` as the pilot word and
+     *  `frame_counter` (0 to 63) as the counter of the first frame after it.
+     *  Used once. A receiver of a stream configuration locks by no other way:
+     *  without this call it passes over the preambles it finds. Throws
+     *  std::logic_error without the stream air interface, and
+     *  std::invalid_argument for a counter past 63 or a word whose mode cannot
+     *  be received. reset() clears it. */
+    void setAcquisitionForTest(uint8_t word, uint32_t frame_counter);
+
     /** Back to the state after construction (buffers, counters, packets). */
     void reset();
 
     CarrierRxState  state() const;
+    /** True while a gain or balance ahead of the receiver must not move:
+     *  state() is not Searching. */
+    bool gainShouldHold() const;
     /** True while the lock is provisional: made by the acquisition search but
      *  the first frame's PLS has not passed yet (state() is Locked). A
      *  provisional lock is dropped, and counted in CarrierRxStats::

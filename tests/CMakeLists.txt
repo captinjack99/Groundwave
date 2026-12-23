@@ -695,3 +695,10 @@ target_link_libraries(carrier_air_loop_test gw_core)
 foreach(plan RANGE 0 4)
     add_test(NAME carrier_air_loop_test_${plan} COMMAND carrier_air_loop_test ${plan})
 endforeach()
+
+# The locked receiver of the stream air interface.
+add_executable(carrier_rx_air_test carrier_rx_air_test.cpp)
+target_link_libraries(carrier_rx_air_test gw_core)
+foreach(section fft64_48 fft64_12 ssb_48 default_48 default_12 controls losses)
+    add_test(NAME carrier_rx_air_test_${section} COMMAND carrier_rx_air_test ${section})
+endforeach()
