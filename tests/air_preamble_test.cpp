@@ -10,6 +10,7 @@
  * A last section reports, without a gate, where PreambleSearch places the
  * first long body of the padded preamble and of generatePreamble's.
  */
+#include "alloc_counter.hpp"
 #include "air_frame.hpp"
 #include "carrier_link.hpp"
 #include "ofdm.hpp"
@@ -23,18 +24,6 @@
 #include <random>
 #include <string>
 #include <vector>
-
-namespace {
-size_t g_allocations = 0;
-}
-
-void* operator new(std::size_t n) {
-    ++g_allocations;
-    if (void* p = std::malloc(n ? n : 1)) return p;
-    throw std::bad_alloc();
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 using namespace gw;
 
@@ -139,10 +128,11 @@ void testPlan(const Plan& pl, size_t K, float taper) {
     ComplexBuf again;
     again.reserve(3 + padded.size());
     again.assign(3, ComplexSample(2.f, 3.f));
-    const size_t before = g_allocations;
+    g_allocs = 0;
+    g_count_allocs = true;
     plain.appendPreamble(K, short_part, again);
-    const size_t after = g_allocations;
-    check(after == before, tag + "a later call allocates");
+    g_count_allocs = false;
+    check(g_allocs == 0, tag + "a later call allocates");
     check(again.size() == 3 + padded.size() && again[0] == ComplexSample(2.f, 3.f) &&
           again[2] == ComplexSample(2.f, 3.f) && equalAt(again, 3, padded, 0, padded.size()),
           tag + "appending to a filled buffer differs");

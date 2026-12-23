@@ -5,6 +5,7 @@
  *        the receiver, and restarts that keep or name the mode; with controls
  *        that fail on the defects they name.
  */
+#include "alloc_counter.hpp"
 #include "air_stream.hpp"
 
 #include "air_frame.hpp"
@@ -17,20 +18,6 @@
 #include <new>
 #include <string>
 #include <vector>
-
-namespace {
-bool     g_count_new = false;
-uint64_t g_new_calls = 0;
-}
-
-void* operator new(std::size_t n) {
-    if (g_count_new) ++g_new_calls;
-    void* p = std::malloc(n ? n : 1);
-    if (!p) throw std::bad_alloc();
-    return p;
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 using namespace gw;
 
@@ -128,11 +115,11 @@ bool predictRun(Tx& t, uint64_t n, const std::string& tag, Tally& tl) {
         t.queue(8000);
         const size_t q0 = t.q.queuedBytes();
         const uint64_t p0 = t.payload(), c0 = t.enc.stats().containers;
-        g_new_calls = 0;
-        g_count_new = true;
+        g_allocs = 0;
+        g_count_allocs = true;
         const size_t pred = t.enc.nextFramePayloadBytes();
-        g_count_new = false;
-        const uint64_t news = g_new_calls;
+        g_count_allocs = false;
+        const uint64_t news = static_cast<uint64_t>(g_allocs.load());
         if (news != 0) { check(false, tag + ": the prediction allocates"); return false; }
         if (t.enc.nextFramePayloadBytes() != pred) { check(false, tag + ": the prediction changes when asked twice"); return false; }
         if (!t.emit()) { check(false, tag + ": emit refused"); return false; }

@@ -103,7 +103,7 @@ int main() {
             { 256, 8,      0.f, 0.05f},   // with PAPR reserved tones carved out
         };
         bool ok = true;
-        char msg[192] = {0};
+        char msg[320] = {0};
         for (const auto& g : geoms) {
             OFDMParams p;
             p.fft_size      = g.fft;

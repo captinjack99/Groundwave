@@ -10,6 +10,14 @@
 # tests/gui_walker.cpp is NOT built here: it drives a live MainWindow, needs
 # Qt, and registers no ctest suite, so it is built with the GUI instead.
 
+# GCC 15 at -O3 reports a null copy and a free of an offset pointer inside its
+# own standard library headers, for vector copies that are in bounds. The
+# sanitizer job runs the same suites and checks both at run time. They stay
+# visible as warnings here; the library and the programs keep them as errors.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+    add_compile_options(-Wno-error=nonnull -Wno-error=free-nonheap-object)
+endif()
+
 # Keep the suites next to the other executables (<build>/Release on a
 # multi-config generator, <build> on a single-config one) rather than under
 # <build>/tests, which is where a subdirectory would otherwise put them.

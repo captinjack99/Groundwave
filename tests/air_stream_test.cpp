@@ -57,12 +57,6 @@ uint32_t crc32List(const std::vector<uint32_t>& v) {
     return crc32(b.data(), b.size());
 }
 
-// A pinned value: compared, or printed under GW_AIR_STREAM_PRINT.
-void pin(uint64_t got, uint64_t want_v, const std::string& what) {
-    if (g_print) std::printf("  PIN %s = 0x%" PRIX64 " (%" PRIu64 ")\n", what.c_str(), got, got);
-    else checkEq(got, want_v, what);
-}
-
 // -------------------------------------------------------------------------
 // Plans
 // -------------------------------------------------------------------------

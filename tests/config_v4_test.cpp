@@ -250,8 +250,6 @@ std::unique_ptr<AppState> twoCarriersWithPlans() {
     return a;
 }
 
-std::string serializeOf(const AppState& a) { return serializeConfig(a); }
-
 bool sameDocument(const AppState& a, const AppState& b) {
     return serializeConfig(a) == serializeConfig(b);
 }
