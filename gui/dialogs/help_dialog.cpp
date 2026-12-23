@@ -108,7 +108,9 @@ center frequency):</p>
   <li><b>Ctrl+4 — High Capacity:</b> 64-QAM / Rate 4/5 — needs good SNR</li>
   <li><b>Ctrl+5 — Ultra HD:</b> 256-QAM / Rate 8/9 — wide channel, premium audio</li>
   <li><b>Ctrl+6 — Broadcast Studio:</b> 1024-QAM, 192 kHz SR — top quality, top SNR</li>
-  <li><b>Ctrl+7 — Emergency:</b> BPSK, 1/4, tiny FFT — last-resort robustness</li>
+  <li><b>Ctrl+7 — Emergency:</b> BPSK, 1/4, 6 kHz wide, for last-resort robustness.
+      It carries about 830 bit/s of data, too little for live audio, and a
+      receiver takes about 3.5 to 5 s to tune in to a clean signal</li>
   <li><b>Ctrl+8 — Custom:</b> empty slot, save your own via Presets → Manage Presets…</li>
 </ul>
 

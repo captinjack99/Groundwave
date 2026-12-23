@@ -509,13 +509,13 @@ void testIdentity() {
         checkU32("ssbOfdm r-table CRC", crcInt8(q.family.r), 0x4A77A2DFu);
         check(q.identity.bytes.size() == 278, "ssbOfdm identity length");
     }
-    // refused: today's Emergency, FFT 128, P = 4
+    // refused: a carrier with 4 pilots (FFT 128, 6 kHz)
     {
         AirPilotPlan plan;
         std::string why;
         const bool ok = makeAirPilotPlan(mk(128, 48000, CyclicPrefix::CP_1_4, 0, 6000.f), plan, why);
-        std::printf("  Emergency today: %s\n", why.c_str());
-        check(!ok && why.find("4 pilots") != std::string::npos, "today's Emergency is refused with a sentence naming 4 pilots");
+        std::printf("  4 pilots: %s\n", why.c_str());
+        check(!ok && why.find("4 pilots") != std::string::npos, "a carrier with 4 pilots is refused with a sentence naming its count");
     }
     // a change of one identity field takes a known plan out of the table
     {

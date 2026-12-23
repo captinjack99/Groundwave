@@ -158,13 +158,13 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         auto& p = presets[6];
         p.setName("Emergency");
         p.valid = true;
-        p.ofdm.fft_size       = 128;
+        p.ofdm.fft_size       = 512;
         p.ofdm.modulation     = Modulation::BPSK;
         p.ofdm.cyclic_prefix  = CyclicPrefix::CP_1_4;
         p.frame.fec_rate      = FECRate::Rate_1_4;
         p.modem.center_freq   = 12000.f;
         p.modem.sample_rate   = 48000;
-        setPresetBandwidth(p, 6000.f);    // 15 carriers, 9.0-15.0 kHz
+        setPresetBandwidth(p, 6000.f);    // 63 carriers, 9.0-15.0 kHz
     }
     // 7 — Custom (empty, user-editable)
     {

@@ -227,6 +227,11 @@ target_link_libraries(config_v4_test gw_core)
 add_test(NAME config_v4_test COMMAND config_v4_test rest)
 add_test(NAME config_v4_agreement_test COMMAND config_v4_test agreement)
 
+# Every factory preset builds, passes the checks, and decodes by itself.
+add_executable(config_presets_test config_presets_test.cpp)
+target_link_libraries(config_presets_test gw_core)
+add_test(NAME config_presets_test COMMAND config_presets_test)
+
 add_executable(air_pilots_test air_pilots_test.cpp)
 target_link_libraries(air_pilots_test gw_core)
 add_test(NAME air_pilots_test COMMAND air_pilots_test)
