@@ -36,6 +36,11 @@ bool contains(const std::string& s, const std::string& part) {
     return s.find(part) != std::string::npos;
 }
 
+bool anyNote(const std::vector<std::string>& notes, const std::string& part) {
+    for (const auto& n : notes) if (contains(n, part)) return true;
+    return false;
+}
+
 void checkContains(const std::string& s, const std::string& part, const std::string& what) {
     if (contains(s, part)) { ++g_pass; return; }
     ++g_fail;
@@ -134,7 +139,7 @@ bool eqCarriers(const AppState& a, const AppState& b, std::string& why) {
 bool eqModem(const ModemConfig& a, const ModemConfig& b) {
     return a.sample_rate == b.sample_rate && a.center_freq == b.center_freq &&
            a.signal_bw == b.signal_bw && a.lpf_taps == b.lpf_taps &&
-           a.tx_lpf_taps == b.tx_lpf_taps && a.enable_rs_outer == b.enable_rs_outer &&
+           a.tx_lpf_taps == b.tx_lpf_taps &&
            a.enable_afc == b.enable_afc && a.enable_rx_squelch == b.enable_rx_squelch &&
            a.enable_dc_blocker == b.enable_dc_blocker &&
            a.enable_iq_balance == b.enable_iq_balance &&
@@ -463,7 +468,7 @@ void testOldVersions() {
     check(s.ofdm.explicit_runs.empty() && s.ofdm.cp_samples == 0, "v3 carrier has no run list or CP length");
     check(s.frame.fec_rate == FECRate::Rate_3_4 && s.frame.preamble_interval == 40, "v3 frame fields");
     check(s.modem.center_freq == 12500.f && s.modem.signal_bw == 15000.f &&
-          s.modem.lpf_taps == 129 && s.modem.tx_lpf_taps == 129 && !s.modem.enable_rs_outer &&
+          s.modem.lpf_taps == 129 && s.modem.tx_lpf_taps == 129 &&
           s.modem.enable_afc && s.modem.enable_rx_squelch && !s.modem.enable_dc_blocker &&
           s.modem.enable_iq_balance && s.modem.dc_blocker_cutoff_hz == 7.5f &&
           s.modem.rx_gain_db == 3.5f && s.modem.agc.target_rms == 0.3f &&
@@ -471,6 +476,10 @@ void testOldVersions() {
           s.modem.agc.max_gain == 50.f && s.modem.agc.max_step_db == 0.75f &&
           s.modem.agc.block_size == 128 && s.modem.squelch.open_threshold_db == -45.f &&
           s.modem.squelch.close_threshold_db == -50.f, "v3 modem fields");
+    // The outer code is the mode's, not a setting: the old field is reported
+    // like any key the loader does not read, and nothing else changes.
+    check(anyNote(notes, "ignored a key this build does not read: modem.enable_rs_outer"),
+          "v3 file: the removed outer-code switch is reported");
     check(s.active_preset_slot == 3 && s.tx_gain_db == -6.5f, "v3 active preset and gain");
     check(!s.tx_enabled, "v3 file asking for transmit on does not key the transmitter");
     check(s.hier.alpha == 2.5f && s.link_budget.freq_mhz == 146.f && s.link_budget.terrain_idx == 1 &&
@@ -1176,11 +1185,6 @@ bool loadC(const std::string& json, AppState& s, std::vector<std::string>& notes
     return ok;
 }
 
-bool anyNote(const std::vector<std::string>& notes, const std::string& part) {
-    for (const auto& n : notes) if (contains(n, part)) return true;
-    return false;
-}
-
 bool defaultWiring(const AppState& s) {
     const ChannelRoute d;
     auto same = [&](const ChannelRoute& r) {
@@ -1768,7 +1772,6 @@ void testModemDefaultsNotSession() {
         s.ofdm.target_bw_hz = 6000.f;
         m.lpf_taps = 101;
         m.tx_lpf_taps = 103;
-        m.enable_rs_outer = false;
         m.enable_afc = true;
         m.enable_rx_squelch = true;
         m.enable_dc_blocker = true;
@@ -1807,7 +1810,7 @@ void testModemDefaultsNotSession() {
                   sameDocument(fresh, other),
               what + ": the same result in both sessions");
         check(other.modem.center_freq == ModemConfig{}.center_freq &&
-                  other.modem.lpf_taps == 0u && other.modem.enable_rs_outer,
+                  other.modem.lpf_taps == 0u,
               what + ": the defaults");
         check(anyNote(n2, "no modem section") == c.noted, what + ": the note");
     }

@@ -60,10 +60,8 @@ int g_failed = 0;
 bool computedParamsFinite(const ComputedParams& c) {
     const float vals[] = {
         c.symbol_duration_ms, c.subcarrier_spacing_hz,
-        c.gross_bitrate_bps, c.fec_coded_bitrate_bps, c.net_bitrate_bps,
-        c.spectral_eff_bps_hz, c.signal_bandwidth_hz,
-        c.cp_overhead_pct, c.pilot_overhead_pct, c.fec_overhead_pct,
-        c.rs_overhead_pct,
+        c.gross_bitrate_bps, c.signal_bandwidth_hz,
+        c.cp_overhead_pct, c.pilot_overhead_pct,
     };
     for (float v : vals) if (!std::isfinite(v)) return false;
     return true;

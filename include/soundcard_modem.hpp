@@ -98,7 +98,6 @@ struct ModemConfig {
     /// length is not bounded against the cyclic prefix.
     size_t   lpf_taps      = 0;       ///< RX (downconverter) lowpass
     size_t   tx_lpf_taps   = 0;       ///< TX (upconverter) lowpass
-    bool     enable_rs_outer = true;  // Reed-Solomon (16-byte parity) outer code wrapping LDPC info bytes
     bool     loopback      = true;    // Loopback mode (no hardware)
     bool     complex_loopback = false; // Complex baseband loopback (bypass IQ)
     AGCConfig agc;

@@ -1372,7 +1372,6 @@ inline void writeModemRestFields(JsonWriter& w, const ModemConfig& m) {
     w.key("signal_bw");    w.valueFloat(m.signal_bw);
     w.key("lpf_taps");     w.valueInt(static_cast<int64_t>(m.lpf_taps));
     w.key("tx_lpf_taps");  w.valueInt(static_cast<int64_t>(m.tx_lpf_taps));
-    w.key("enable_rs_outer"); w.valueBool(m.enable_rs_outer);
     // User-settable DSP toggles that previously reset to defaults on load.
     w.key("enable_afc");        w.valueBool(m.enable_afc);
     w.key("enable_rx_squelch"); w.valueBool(m.enable_rx_squelch);
@@ -1544,7 +1543,6 @@ inline void readModemRestFields(const JsonValue& v, ModemConfig& m, int file_ver
             else if (m.tx_lpf_taps == 0) m.tx_lpf_taps = 1;
         }
     }
-    readBool (v, "enable_rs_outer",   m.enable_rs_outer,   ctx, errors);
     readBool (v, "enable_afc",        m.enable_afc,        ctx, errors);
     readBool (v, "enable_rx_squelch", m.enable_rx_squelch, ctx, errors);
     readBool (v, "enable_dc_blocker", m.enable_dc_blocker, ctx, errors);

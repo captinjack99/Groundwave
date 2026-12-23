@@ -5,16 +5,18 @@
  *        (computeThreshold, held within [-1, +2] dB of the measured AWGN closing by
  *        benchmark_waterfall --awgn-gate; currently within 0.5 dB) and the
  *        net info bitrate delivered when the OFDM signal occupies each scenario
- *        bandwidth (net_bitrate from ComputedParams = the real allocation math,
- *        RS outer code on, auto guard bands, default pilots/CP).
+ *        bandwidth (carrierNetBitrate of the link built on that numerology: the
+ *        mode table's outer code, preambles, auto guard bands, default
+ *        pilots/CP).
  *
  * Scenario B: ~36 kHz SCA baseband (rides alongside analog FM).
  * Scenario C: ~140 kHz = the RF footprint hybrid IBOC's digital sidebands use.
  *
  * Occupied bandwidth is modeled as the complex-baseband sample rate, so net
- * bitrate already accounts for guard bands, pilots, CP, FEC and RS overhead.
+ * bitrate already accounts for guard bands, pilots, CP, FEC, outer code,
+ * codeword headers, and preambles.
  */
-#include "app_state.hpp"
+#include "carrier_link.hpp"
 #include "snr_calculator.hpp"
 #include "types.hpp"
 
@@ -35,9 +37,11 @@ float netKbps(Modulation m, FECRate fec, uint32_t occupied_bw_hz) {
     o.cyclic_prefix = CyclicPrefix::CP_1_8;
     o.dc_null       = true;
     o.target_bw_hz  = 0.f;              // auto guard (~5%/side)
-    FrameParams fp;  fp.fec_rate = fec;
-    ComputedParams c = ComputedParams::compute(o, fp, /*rs_enabled=*/true);
-    return c.net_bitrate_bps / 1000.f;
+    const int mode = linkModeFor(m, fec);
+    if (mode < 0) return 0.f;
+    const CarrierLinkConfig cfg =
+        makeCarrierLinkConfig(o, CarrierModes{{static_cast<uint8_t>(mode)}});
+    return static_cast<float>(carrierNetBitrate(cfg, static_cast<uint8_t>(mode)) / 1000.0);
 }
 } // namespace
 
@@ -63,8 +67,7 @@ int main(int argc, char** argv) {
     };
 
     std::printf("=== Groundwave modcod ladder: required SNR + net throughput ===\n");
-    std::printf("(net kbps = ComputedParams net_bitrate, RS on, auto guards, "
-                "pilot/8, CP 1/8)\n\n");
+    std::printf("(net kbps = the link's net rate, auto guards, pilot/8, CP 1/8)\n\n");
     std::printf("  modcod     | reqEs/N0 | bits/Hz | SCA 36 kHz | IBOC-fp 140 kHz\n");
     std::printf("  -----------+----------+---------+------------+----------------\n");
     for (const auto& mc : ladder) {

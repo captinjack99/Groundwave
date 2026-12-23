@@ -558,7 +558,6 @@ struct LinkBudgetEntry {
     float      threshold_db;     ///< Required SCA SNR (dB)
     float      margin_db;        ///< SNR margin at reference distance
     float      max_range_km;     ///< Maximum range for QEF (km)
-    float      net_bitrate_bps;  ///< Net data rate (bps)
     float      spectral_eff;     ///< Spectral efficiency (bits/sym)
     bool       viable;           ///< True if achievable at reference distance
 };
@@ -598,7 +597,6 @@ struct LinkBudget {
  * @param prop    Propagation parameters
  * @param sca     SCA channel parameters
  * @param ref_km  Reference distance for margin calculations
- * @param ofdm    OFDM parameters (for net bitrate computation)
  * @param hier    Optional hierarchical config (nullptr = skip)
  * @param hp_fec  HP FEC rate (for hierarchical)
  * @param lp_fec  LP FEC rate (for hierarchical)
@@ -607,7 +605,6 @@ inline LinkBudget computeLinkBudget(
         const PropagationParams& prop,
         const SCAChannelParams& sca,
         float ref_km,
-        const OFDMParams& ofdm,
         const HierarchicalConfig* hier = nullptr,
         FECRate hp_fec = FECRate::Rate_1_2,
         FECRate lp_fec = FECRate::Rate_3_4) {
@@ -649,12 +646,6 @@ inline LinkBudget computeLinkBudget(
     // (The triangular-noise term is already inside lb.sca_snr_db.)
     lb.fm_gain_db = scaFmGainDb(sca);
 
-    // Compute OFDM-derived net bitrate parameters
-    auto cp = ComputedParams::compute(ofdm, FrameParams{});
-    float sym_rate = (cp.symbol_duration_ms > 0.f)
-        ? 1000.0f / cp.symbol_duration_ms : 0.f;
-    float data_syms = static_cast<float>(cp.data_subcarriers);
-
     // Per-ModCod entries
     auto all_thresh = computeAllThresholds();
     lb.entries.reserve(all_thresh.size());
@@ -667,10 +658,6 @@ inline LinkBudget computeLinkBudget(
         e.spectral_eff  = t.spectral_eff;
         e.margin_db     = lb.sca_snr_db - t.threshold_db;
         e.viable        = (e.margin_db >= 0.f);
-
-        // Net bitrate: data_subcarriers × bps × code_rate × symbol_rate
-        float bps = static_cast<float>(bitsPerSymbol(t.modulation));
-        e.net_bitrate_bps = data_syms * bps * codeRateValue(t.fec_rate) * sym_rate;
 
         // Max range: find distance where SCA SNR = threshold
         // Binary search over distance

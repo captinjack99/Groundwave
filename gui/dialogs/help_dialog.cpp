@@ -214,12 +214,11 @@ rate = stronger protection at the cost of throughput:</p>
   <li><b>Rate 1/2</b> — balanced default</li>
   <li><b>Rate 9/10</b> — least redundancy, needs a clean channel</li>
 </ul>
-<p>An <b>outer Reed-Solomon</b> code wraps the LDPC payload to mop up
-residual byte errors in the LDPC waterfall region: 16 parity bytes per
-RS codeword, with the payload split into as many byte-interleaved
-codewords as it needs (two at the Short 8/9 and 9/10 rates). Default on.
-A frame is accepted only when RS and the frame CRC both pass. The Info
-panel's <b>Engine</b> section shows what the running engine applied.</p>
+<p>An <b>outer Reed-Solomon</b> code wraps the LDPC payload of the modes the
+mode table gives one, to mop up residual byte errors in the LDPC waterfall
+region: 16 parity bytes per RS codeword, with a payload over 255 bytes
+split into two byte-interleaved codewords. The Info panel's <b>Engine</b>
+section shows the outer code of the mode on the air.</p>
 <p>The receive decoder is <b>layered min-sum belief propagation</b>.
 ORBGRAND is opt-in (Engine menu) and only used where its query budget
 covers the code; elsewhere the engine refuses it and says why.</p>
@@ -447,7 +446,7 @@ C++17 with Qt 6 for the GUI and miniaudio + Opus for I/O.</p>
   <li>OFDM with FFT 64 – 16384, CP 1/4 – 1/32</li>
   <li>Modulations BPSK through QAM-4096 (uniform and hierarchical)</li>
   <li>LDPC FEC at 11 rates from 1/4 to 9/10 with layered min-sum decoding</li>
-  <li>Reed-Solomon outer code (16 parity bytes per codeword, interleaved codewords) for waterfall-region cleanup</li>
+  <li>Reed-Solomon outer code on the modes the mode table gives one (16 parity bytes per codeword, interleaved codewords)</li>
   <li>Up to 8 simultaneous Opus-coded audio streams; voice streams carry inband FEC, and the UI shows the protection each stream actually embeds</li>
   <li>Mid/Side stereo over hierarchical modulation with predictive Side reconstruction</li>
   <li>Adaptive Modulation &amp; Coding driven by measured SNR</li>

@@ -3,6 +3,7 @@
  */
 #include "preset_dialog.hpp"
 #include "../panels/param_edit.hpp"
+#include "../../include/link_rate.hpp"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -166,17 +167,20 @@ void PresetDialog::refreshTable() {
         if (p.valid) {
             table_->setItem(i, 2, mkItem(modName(p.ofdm.modulation)));
             table_->setItem(i, 3, mkItem(fecName(p.frame.fec_rate)));
-            // Match InfoPanel's net rate: mirror the preset's signal_bw into
-            // target_bw_hz and honour its RS-outer flag (else the column
-            // diverges for non-default BW / RS-off presets). (#56)
-            OFDMParams o = p.ofdm;
-            o.target_bw_hz = p.modem.signal_bw;
-            auto cp = ComputedParams::compute(o, p.frame, p.modem.enable_rs_outer);
-            float bps = cp.net_bitrate_bps;
-            QString br = bps >= 1e6f
-                ? QString("%1 Mbps").arg(bps/1e6f, 0,'f',2)
-                : QString("%1 kbps").arg(bps/1e3f, 0,'f',1);
+            // The rate of this preset's carrier once loaded.
+            LinkRateInputs in;
+            {
+                std::lock_guard<std::mutex> lock(state_.mtx);
+                in = presetRateInputs(state_, p);
+            }
+            const LinkRate rate = carrierLinkRate(in, 0);
+            QString br = "—";
+            if (rate.ok)
+                br = rate.net_bps >= 1e6
+                    ? QString("%1 Mbps").arg(rate.net_bps/1e6, 0,'f',2)
+                    : QString("%1 kbps").arg(rate.net_bps/1e3, 0,'f',1);
             table_->setItem(i, 4, mkItem(br));
+            table_->item(i, 4)->setToolTip(QString::fromStdString(rate.refusal));
         } else {
             for (int c = 2; c <= 4; ++c)
                 table_->setItem(i, c, mkItem("—"));

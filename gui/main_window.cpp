@@ -340,6 +340,11 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
     // ---- Wire stream panel + scope ----
     connect(stream_panel_, &StreamPanel::streamConfigChanged,
             &engine_, &AudioEngine::onConfigChanged);
+    // A carrier left without a stream cannot run, so its rate depends on them.
+    connect(stream_panel_, &StreamPanel::streamConfigChanged,
+            info_panel_, &InfoPanel::refresh);
+    connect(stream_panel_, &StreamPanel::streamConfigChanged,
+            link_budget_panel_, &LinkBudgetPanel::recompute);
     connect(&bridge_, &DataBridge::streamLevels,
             stream_panel_, &StreamPanel::onStreamLevels);
     connect(&bridge_, &DataBridge::scopeSamples,
@@ -457,7 +462,6 @@ void MainWindow::restoreUiPrefs() {
         {"act_dd",       "engine/dd"},
         {"act_bicm",     "engine/bicm"},
         {"act_papr",     "engine/papr"},
-        {"act_rs",       "engine/rs"},
         {"act_mask",     "view/mask"},
         {"act_evm",      "view/evm"},
         {"act_theme",    "view/theme"},
@@ -559,7 +563,6 @@ void MainWindow::saveUiPrefs() {
         {"act_dd",       "engine/dd"},
         {"act_bicm",     "engine/bicm"},
         {"act_papr",     "engine/papr"},
-        {"act_rs",       "engine/rs"},
         {"act_mask",     "view/mask"},
         {"act_evm",      "view/evm"},
         {"act_theme",    "view/theme"},
@@ -1300,51 +1303,17 @@ void MainWindow::buildMenuBar() {
         cfg.papr.max_iterations = 8;
         cfg.papr.reserve_fraction = 0.05f;
         engine_.setEngineConfig(cfg);
-        engine_.onConfigChanged();
-        statusBar()->showMessage(
-            on ? "PAPR: Tone Reservation (7 dB target)"
-               : "PAPR: Disabled", 3000);
-    });
-
-    auto* rs_action = engine_menu->addAction("Reed-Solomon Outer Code");
-    rs_action->setObjectName("act_rs");
-    rs_action->setCheckable(true);
-    rs_action->setChecked(state_.modem.enable_rs_outer);
-    rs_action->setToolTip(
-        "Outer Reed-Solomon code for residual byte-error cleanup in the "
-        "LDPC waterfall region: 16 parity bytes per RS codeword, and the "
-        "LDPC payload is split into as many byte-interleaved codewords as "
-        "it needs (one per 255 bytes — two at the Short 8/9 and 9/10 "
-        "rates). The Info panel shows the codeword count and the exact "
-        "overhead for the current rate. When OFF, the engine relies on "
-        "LDPC plus the frame CRC alone.");
-    connect(rs_action, &QAction::toggled, [this, rs_action](bool on) {
-        QString why;
         {
+            // The reserved subcarriers carry no data, so the readouts count them.
             std::lock_guard<std::mutex> lock(state_.mtx);
-            const OFDMParams  o0 = state_.ofdm;
-            const FrameParams f0 = state_.frame;
-            ModemConfig       m1 = state_.modem;
-            const ModemConfig m0 = m1;
-            m1.enable_rs_outer = on;
-            const std::string problem = paramEditProblem(
-                o0, f0, m0, state_.plan1.has_value(), o0, f0, m1);
-            if (problem.empty()) state_.modem = m1;
-            else why = QString::fromStdString(problem);
-        }
-        if (!why.isEmpty()) {
-            // Put the check mark back without re-entering this handler.
-            QSignalBlocker blocker(rs_action);
-            rs_action->setChecked(!on);
-            statusBar()->showMessage("Reed-Solomon setting not changed: " + why, 8000);
-            return;
+            state_.papr_reserve_fraction = on ? cfg.papr.reserve_fraction : 0.f;
         }
         engine_.onConfigChanged();
         if (info_panel_)        info_panel_->refresh();
         if (link_budget_panel_) link_budget_panel_->recompute();
         statusBar()->showMessage(
-            on ? "Reed-Solomon outer code: ON  (16 parity bytes per RS codeword)"
-               : "Reed-Solomon outer code: OFF  (LDPC only)", 4000);
+            on ? "PAPR: Tone Reservation (7 dB target)"
+               : "PAPR: Disabled", 3000);
     });
 
     auto* hier_action = engine_menu->addAction("Hierarchical Modulation…");

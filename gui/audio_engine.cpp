@@ -662,7 +662,6 @@ void AudioEngine::initDSP(bool soft) {
         live_stats_.pre_fec_ber = std::numeric_limits<float>::quiet_NaN();
         live_stats_.sync_state = c1().sync_fsm.state();
 
-        status_.rs_requested = modem_p_.enable_rs_outer;
     } catch (const std::exception& e) {
         if (!device_done) {
             // An exception before the device layer stood must not leave the
@@ -1079,19 +1078,11 @@ std::unique_ptr<PAPRReducer> AudioEngine::makePaprReducer(const OFDMParams& ofdm
 }
 
 double AudioEngine::txRingSeconds(const CarrierLinkConfig& cfg) {
-    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
-    return TX_LEAD_SECONDS + 0.05 +
-           static_cast<double>(carrierPreambleSamples(cfg) + carrierFrameSamples(cfg) +
-                               3 * cfg.ofdm.symbolLength()) / fs;
+    return carrierTxRingSeconds(cfg);
 }
 
 std::string AudioEngine::txRingProblem(const CarrierLinkConfig& cfg) {
-    const double s = txRingSeconds(cfg);
-    if (s <= TX_RING_MAX_SECONDS) return {};
-    char m[256];
-    std::snprintf(m, sizeof(m), "A frame of this carrier needs %.0f s in the transmit queue of the audio device, "
-                  "which holds at most %.0f s; use a wider band or a larger subcarrier spacing.", s, TX_RING_MAX_SECONDS);
-    return m;
+    return carrierTxRingProblem(cfg);
 }
 
 double AudioEngine::wantedTxRingSeconds() const {

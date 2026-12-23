@@ -23,6 +23,7 @@
 #include "interleaver.hpp"
 #include "frame.hpp"
 #include "snr_calculator.hpp"
+#include "link_rate.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -156,22 +157,19 @@ static void test_computed_params() {
     REQUIRE_NEAR("T03e: gross bit rate",
                  cp.gross_bitrate_bps, expected_gross, expected_gross * 0.01f);
 
-    // After-FEC bit rate = gross * FEC rate. ComputedParams now exposes
-    // this as `fec_coded_bitrate_bps` (distinct from `net_bitrate_bps`
-    // which further accounts for Reed-Solomon outer-code overhead when
-    // enabled, default on).
-    REQUIRE_NEAR("T03f: fec_coded = gross * 1/2",
-                 cp.fec_coded_bitrate_bps, cp.gross_bitrate_bps * 0.5f,
-                 cp.gross_bitrate_bps * 0.01f);
-    // Net bit rate is fec_coded minus RS overhead. With RS enabled at
-    // QPSK 1/2 (k_bytes=135), RS overhead = 16/135 ≈ 11.85%.
-    REQUIRE("T03f-rs: net < fec_coded (RS overhead applied)",
-            cp.net_bitrate_bps < cp.fec_coded_bitrate_bps);
-    REQUIRE("T03f-rs: net > 0.85 * fec_coded (overhead bounded)",
-            cp.net_bitrate_bps > cp.fec_coded_bitrate_bps * 0.85f);
-
-    // Spectral efficiency
-    REQUIRE("T03g: spectral eff > 0", cp.spectral_eff_bps_hz > 0.f);
+    // The net rate is the link's: under the gross rate, the inner code at
+    // 1/2 taking half of it, and the parts adding up to the difference.
+    const gw::LinkRate lr = gw::carrierLinkRate(gw::linkRateInputs(st), 0);
+    REQUIRE("T03f: the preset's carrier runs", lr.ok);
+    REQUIRE_NEAR("T03f: link gross = displayed gross",
+                 static_cast<float>(lr.gross_bps), cp.gross_bitrate_bps,
+                 cp.gross_bitrate_bps * 0.0001f);
+    REQUIRE("T03f: net under half the gross", lr.net_bps > 0.0 && lr.net_bps < 0.5 * lr.gross_bps);
+    const float net  = static_cast<float>(lr.net_bps);
+    const float left = static_cast<float>(lr.gross_bps - lr.repeat_bps - lr.code_bps - lr.outer_bps -
+                                          lr.preamble_bps - lr.packet_bps);
+    REQUIRE_NEAR("T03f: the parts add up", left, net, 1.0f);
+    REQUIRE("T03g: spectral eff > 0", lr.spectral_eff > 0.0);
     REQUIRE("T03h: signal bandwidth > 0", cp.signal_bandwidth_hz > 0.f);
 
     // All 8 presets should compute without throwing
@@ -179,8 +177,7 @@ static void test_computed_params() {
     for (int i = 0; i < static_cast<int>(gw::NUM_PRESETS); ++i) {
         if (!st.presets[i].valid) continue;
         try {
-            auto c = gw::ComputedParams::compute(st.presets[i].ofdm,
-                                                    st.presets[i].frame);
+            auto c = gw::ComputedParams::compute(st.presets[i].ofdm);
             if (c.data_subcarriers == 0) { all_ok = false; break; }
         } catch (...) { all_ok = false; break; }
     }
@@ -533,7 +530,7 @@ static void print_preset_info() {
             std::printf("%-4zu %-20s  (empty)\n", i, p.name);
             continue;
         }
-        auto cp = gw::ComputedParams::compute(p.ofdm, p.frame);
+        const gw::LinkRate lr = gw::carrierLinkRate(gw::presetRateInputs(st, p), 0);
         static const char* mods[] =
             {"BPSK","QPSK","QAM16","QAM64","QAM256","QAM1024","QAM4096"};
         static const char* fecs[] =
@@ -545,7 +542,7 @@ static void print_preset_info() {
                     (mi>=0&&mi<7)?mods[mi]:"?",
                     (fi>=0&&fi<=11)?fecs[fi]:"?",
                     p.ofdm.sample_rate / 1000,
-                    cp.net_bitrate_bps / 1000.f);
+                    lr.net_bps / 1000.0);
     }
     std::printf("----------------------\n\n");
 }
@@ -1871,12 +1868,7 @@ static void test_link_budget() {
     prop.terrain     = gw::TerrainType::Suburban;
 
     gw::SCAChannelParams sca;
-    gw::OFDMParams ofdm;
-    ofdm.fft_size = 256;
-    ofdm.modulation = gw::Modulation::QPSK;
-    ofdm.sample_rate = 48000;
-
-    auto lb = gw::computeLinkBudget(prop, sca, 10.0f, ofdm);
+    auto lb = gw::computeLinkBudget(prop, sca, 10.0f);
 
     // ERP checks
     REQUIRE_NEAR("lb_erp_dbw", lb.erp_dbw, 30.0f, 0.1f);
@@ -1916,9 +1908,6 @@ static void test_link_budget() {
         prev_range = lb.entries[i].max_range_km;
     }
     REQUIRE("lb_range_decreasing", range_decreasing);
-
-    // Bitrates should increase with modcod order
-    REQUIRE("lb_bitrate_positive", lb.entries.back().net_bitrate_bps > lb.entries[0].net_bitrate_bps);
 }
 
 // --- Hierarchical SNR thresholds ---
@@ -1950,11 +1939,7 @@ static void test_hier_snr_thresholds() {
     prop.terrain = gw::TerrainType::Suburban;
 
     gw::SCAChannelParams sca;
-    gw::OFDMParams ofdm;
-    ofdm.fft_size = 256;
-    ofdm.sample_rate = 48000;
-
-    auto lb = gw::computeLinkBudget(prop, sca, 10.0f, ofdm,
+    auto lb = gw::computeLinkBudget(prop, sca, 10.0f,
                                        &cfg, gw::FECRate::Rate_1_2,
                                        gw::FECRate::Rate_3_4);
     REQUIRE("lb_has_hier", lb.has_hier);

@@ -1,26 +1,25 @@
 /**
  * @file computed_params_test.cpp
- * @brief Value-sanity sweep for ComputedParams (the bitrate / subcarrier
- *        readouts shown in the GUI).
+ * @brief Value-sanity sweep for ComputedParams (the subcarrier and gross
+ *        rate readouts shown in the GUI).
  *
  * Motivated by a real bug: changing the sample rate sent the displayed bitrate
  * "through the roof". Root cause — ComputedParams::compute() counted usable
  * subcarriers with a hand-rolled `fft_size/2 - gl - gr - dc` formula on a
  * size_t, which UNDERFLOWED (wrapped to ~1.8e19) when the sample-rate-dependent
  * auto-guard maxed out, and which also diverged from the modem's real
- * allocation. This test sweeps modulation × FEC × FFT × sample-rate × signal-BW
+ * allocation. This test sweeps modulation × FFT × sample-rate × signal-BW
  * × pilot-spacing × CP × dc-null and asserts, for every combination:
  *   1. the displayed data/pilot counts EXACTLY match the modem's
  *      computeAllocation() (single source of truth), and
  *   2. every derived value is finite and physically sane (no overflow, no
- *      bitrate above a generous ceiling, monotone gross >= fec >= net).
+ *      bitrate above a generous ceiling).
  */
 #include "app_state.hpp"
 #include "ofdm.hpp"
 #include "types.hpp"
 #include "snr_calculator.hpp"
 #include "hierarchical_mod.hpp"
-#include "ldpc.hpp"
 
 #include <cstdio>
 #include <cmath>
@@ -40,11 +39,11 @@ void chk(bool ok, const char* what, double v) {
     }
 }
 
-void fail(const char* what, const OFDMParams& o, FECRate fec, float bw, double val) {
+void fail(const char* what, const OFDMParams& o, float bw, double val) {
     if (g_fail < 25) {
-        std::printf("  [FAIL] %s  (fft=%u sr=%u mod=%d fec=%d signal_bw=%.0f pilot=%u "
+        std::printf("  [FAIL] %s  (fft=%u sr=%u mod=%d signal_bw=%.0f pilot=%u "
                     "cp=%d dc=%d) value=%.6g\n",
-                    what, o.fft_size, o.sample_rate, (int)o.modulation, (int)fec,
+                    what, o.fft_size, o.sample_rate, (int)o.modulation,
                     bw, o.pilot_spacing, (int)o.cyclic_prefix, o.dc_null ? 1 : 0, val);
     }
     ++g_fail;
@@ -59,9 +58,6 @@ int main() {
     const Modulation mods[] = {Modulation::BPSK, Modulation::QPSK, Modulation::QAM16,
                                Modulation::QAM64, Modulation::QAM256,
                                Modulation::QAM1024, Modulation::QAM4096};
-    const FECRate fecs[]    = {FECRate::Rate_1_2, FECRate::Rate_2_3,
-                               FECRate::Rate_3_4, FECRate::Rate_5_6,
-                               FECRate::Rate_9_10};
     const uint8_t pilots[]  = {4, 8, 16};
     const CyclicPrefix cps[]= {CyclicPrefix::CP_1_4, CyclicPrefix::CP_1_8,
                                CyclicPrefix::CP_1_16, CyclicPrefix::CP_1_32};
@@ -83,7 +79,6 @@ int main() {
                                   5000.f,
                                   0.20f * sr, 0.40f * sr, 0.49f * sr,
                                   (float)sr};   // intentionally past Nyquist
-        for (FECRate fec : fecs)
         for (float bw : bws) {
             OFDMParams o;
             o.fft_size      = fft;
@@ -94,38 +89,26 @@ int main() {
             o.dc_null       = (dc != 0);
             o.target_bw_hz  = bw;     // == AppState::computedParams() mirror of signal_bw
 
-            FrameParams f;
-            f.fec_rate = fec;
-
-            ComputedParams c = ComputedParams::compute(o, f, /*rs_enabled=*/true);
+            ComputedParams c = ComputedParams::compute(o);
             SubcarrierAllocation a = computeAllocation(o);
             ++g_cases;
 
             // (1) Display MUST match the modem's real allocation.
             if (c.data_subcarriers != a.dataCount())
-                fail("data_subcarriers != computeAllocation.dataCount", o, fec, bw,
+                fail("data_subcarriers != computeAllocation.dataCount", o, bw,
                      (double)c.data_subcarriers);
             if (c.pilot_subcarriers != a.pilotCount())
-                fail("pilot_subcarriers != computeAllocation.pilotCount", o, fec, bw,
+                fail("pilot_subcarriers != computeAllocation.pilotCount", o, bw,
                      (double)c.pilot_subcarriers);
 
             // (2) Physical sanity.
             if (c.active_subcarriers > fft)
-                fail("active_subcarriers > fft_size", o, fec, bw, (double)c.active_subcarriers);
+                fail("active_subcarriers > fft_size", o, bw, (double)c.active_subcarriers);
             if (c.data_subcarriers > fft)
-                fail("data_subcarriers > fft_size", o, fec, bw, (double)c.data_subcarriers);
+                fail("data_subcarriers > fft_size", o, bw, (double)c.data_subcarriers);
             if (!std::isfinite(c.gross_bitrate_bps) || c.gross_bitrate_bps < 0.f ||
                 c.gross_bitrate_bps > BITRATE_CEILING)
-                fail("gross_bitrate out of range", o, fec, bw, c.gross_bitrate_bps);
-            if (!std::isfinite(c.net_bitrate_bps) || c.net_bitrate_bps < 0.f)
-                fail("net_bitrate not finite/>=0", o, fec, bw, c.net_bitrate_bps);
-            if (c.fec_coded_bitrate_bps > c.gross_bitrate_bps * 1.0001f + 1.f)
-                fail("fec_coded > gross", o, fec, bw, c.fec_coded_bitrate_bps);
-            if (c.net_bitrate_bps > c.fec_coded_bitrate_bps * 1.0001f + 1.f)
-                fail("net > fec_coded", o, fec, bw, c.net_bitrate_bps);
-            if (!std::isfinite(c.spectral_eff_bps_hz) || c.spectral_eff_bps_hz < 0.f ||
-                c.spectral_eff_bps_hz > 30.f)
-                fail("spectral_eff out of range", o, fec, bw, c.spectral_eff_bps_hz);
+                fail("gross_bitrate out of range", o, bw, c.gross_bitrate_bps);
         }
     }
 
@@ -187,34 +170,6 @@ int main() {
         chk(std::isfinite(h.coverage_gain_db), "hier.coverage_gain_db", h.coverage_gain_db);
     }
     std::printf("Swept %ld computeHierThreshold configurations.\n", hier_cases);
-
-    // ---- Outer-code readout: codewords and overhead, independently ----
-    // The readout must report the outer code the engine really builds:
-    // ceil(payload / 255) RS codewords of 16 parity bytes each over the Short
-    // block's floor(k/8)-byte payload (2 at 8/9 and 9/10, 1 elsewhere), and
-    // nothing with the outer code disabled. Computed here from the encoder,
-    // not from planRSOuter, so a wrong plan cannot confirm itself.
-    for (FECRate fec : all_fecs) {
-        OFDMParams o;
-        FrameParams f;
-        f.fec_rate = fec;
-        const size_t payload = LDPCEncoder(fec, LDPCBlockSize::Short).payloadBytes();
-        const size_t want_cw = (payload + 254) / 255;
-        const float want_pct = 100.f * static_cast<float>(16 * want_cw) /
-                               static_cast<float>(payload);
-        const ComputedParams on  = ComputedParams::compute(o, f, true);
-        const ComputedParams off = ComputedParams::compute(o, f, false);
-        chk(on.rs_codewords == want_cw, "rs_codewords (outer code on)",
-            static_cast<double>(on.rs_codewords));
-        chk(std::fabs(on.rs_overhead_pct - want_pct) < 1e-3f,
-            "rs_overhead_pct (outer code on)", on.rs_overhead_pct);
-        chk(off.rs_codewords == 0 && off.rs_overhead_pct == 0.f,
-            "rs readout with the outer code off", off.rs_overhead_pct);
-        std::printf("  RS readout %-5s: payload %3zu B, %zu codeword%s, "
-                    "%.2f %% overhead\n", fecRateName(fec), payload,
-                    on.rs_codewords, on.rs_codewords == 1 ? " " : "s",
-                    static_cast<double>(on.rs_overhead_pct));
-    }
 
     std::printf("\n%s (%d failure%s)\n",
                 g_fail == 0 ? "ALL PASS" : "FAILURES",

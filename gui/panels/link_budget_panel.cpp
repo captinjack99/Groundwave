@@ -3,6 +3,7 @@
  */
 #include "link_budget_panel.hpp"
 #include "../style.hpp"
+#include "../../include/link_rate.hpp"
 #include <QVBoxLayout>
 #include <QLabel>
 #include <QFrame>
@@ -184,6 +185,7 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     addOut("Path Loss",    out_path_loss_);
     addOut("Max Range",    out_max_range_);
     addOut("Net Bitrate",  out_net_bitrate_);
+    out_net_bitrate_->setObjectName("lb_net_rate");
     addOut("Spec. Eff.",   out_spectral_eff_);
     addOut("Margin @ 1km", out_margin_at_1km_);
     addOut("Min Pr",       out_required_pr_);
@@ -473,20 +475,20 @@ void LinkBudgetPanel::recompute() {
     }
     out_max_range_->setText(QString("%1 km").arg(lo, 0, 'f', 1));
 
-    // Net bitrate: use the SAME calculation the InfoPanel does so the
-    // two readouts track each other exactly. ComputedParams accounts
-    // for OFDM CP overhead, pilot subcarriers, FEC code rate, and
-    // (optionally) Reed-Solomon outer-code parity.
-    ComputedParams cp;
+    // Net bitrate: carrier 1's, from the same function as the Info panel.
+    LinkRateInputs in;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        cp = state_.computedParams();
+        in = linkRateInputs(state_);
     }
-    float bitrate = cp.net_bitrate_bps;
-    QString bps_str = (bitrate >= 1.0e6f)
-        ? QString("%1 Mbps").arg(bitrate / 1.0e6f, 0, 'f', 2)
-        : QString("%1 kbps").arg(bitrate / 1.0e3f, 0, 'f', 1);
+    const LinkRate rate = carrierLinkRate(in, 0);
+    QString bps_str = "—";
+    if (rate.ok)
+        bps_str = (rate.net_bps >= 1.0e6)
+            ? QString("%1 Mbps").arg(rate.net_bps / 1.0e6, 0, 'f', 2)
+            : QString("%1 kbps").arg(rate.net_bps / 1.0e3, 0, 'f', 1);
     out_net_bitrate_->setText(bps_str);
+    out_net_bitrate_->setToolTip(QString::fromStdString(rate.refusal));
 
     // ---- Hierarchical-layer thresholds ----
     if (hier_on) {

@@ -52,9 +52,9 @@ you can watch it decode end-to-end before it ever touches a transmitter.
 - **FEC**: girth-conditioned **QC-LDPC** (protograph construction, 4-cycle
   free) over 11 code rates, decoded by **layered min-sum BP** (the default),
   with **ORBGRAND** and iterative **BICM-ID** as opt-in alternatives, and an
-  optional **Reed-Solomon** outer code over the whole LDPC payload at every
-  rate (split into byte-interleaved RS codewords, 16 parity bytes each, when
-  the payload is longer than one 255-byte codeword). ORBGRAND is only used
+  **Reed-Solomon** outer code over the whole LDPC payload on the modes the
+  mode table gives one (16 parity bytes per RS codeword, two byte-interleaved
+  codewords when the payload is longer than one 255-byte codeword). ORBGRAND is only used
   where its query budget can cover the codeword's redundancy — at the highest
   rates — and the engine says so rather than silently degrading elsewhere. A
   frame is accepted on Reed-Solomon plus CRC, never on a decoder's own

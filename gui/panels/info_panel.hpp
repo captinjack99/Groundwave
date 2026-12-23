@@ -37,12 +37,13 @@ private:
     QLabel* data_sc_;
     QLabel* pilot_sc_;
     QLabel* gross_br_;
-    QLabel* fec_br_;     ///< after FEC overhead
-    QLabel* net_br_;     ///< after FEC + RS overhead
+    QLabel* fec_br_;     ///< after repeats and the inner code
+    QLabel* net_br_;     ///< the link's net rate (carrierLinkRate)
+    QLabel* throughput_title_;
     QLabel* spec_eff_;
     QLabel* sig_bw_;
     QLabel* configured_bw_;   ///< modem.signal_bw (allocation bandwidth target)
-    QLabel* overheads_;       ///< CP / pilot / FEC / RS breakdown
+    QLabel* overheads_;       ///< CP, pilots, and the parts from gross to net
 
     // Hierarchical-modulation layer status. The whole block is hidden when
     // the engine isn't running in hierarchical mode (hier_active == false

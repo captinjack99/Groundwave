@@ -126,10 +126,10 @@ The SCA subcarrier is not a friendly channel — it sits where the FM
 demodulator's noise is worst and injection is capped — so the **realistic
 operating window is the robust end of the modcod ladder**:
 
-- **QPSK to 16-QAM, ~22–44 kbps** for solid coverage. That's enough for one to
+- **QPSK to 16-QAM, ~18–36 kbps** for solid coverage. That's enough for one to
   a few Opus stereo programs that already sound better than analog SCA or
   HD2/HD3 at the same rate.
-- **64-QAM (~92 kbps)** only on strong local signals.
+- **64-QAM (~76 kbps)** only on strong local signals.
 - The **256-QAM / 1024-QAM** rows the modem *can* do are strong-signal
   headroom, not a real SCA operating point — treat them as a ceiling, not a
   target.

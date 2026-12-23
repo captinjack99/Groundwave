@@ -439,23 +439,6 @@ struct LevelMeter {
 // Computed Modem Parameters (derived, not stored)
 // =========================================================================
 
-/** LDPC payload capacity, floor(k/8) bytes, of a Short-block rate — read
- *  from LDPCEncoder::payloadBytes() itself, so a display can never disagree
- *  with what the encoder carries. Each rate's encoder is built once (the
- *  first call builds all eleven) and the answers cached. 0 for FECRate::None. */
-inline size_t ldpcShortPayloadBytes(FECRate rate) {
-    static const std::array<size_t, 11> table = [] {
-        std::array<size_t, 11> t{};
-        for (size_t i = 0; i < t.size(); ++i) {
-            t[i] = LDPCEncoder(static_cast<FECRate>(i),
-                               LDPCBlockSize::Short).payloadBytes();
-        }
-        return t;
-    }();
-    const size_t i = static_cast<size_t>(rate);
-    return (i < table.size()) ? table[i] : 0;
-}
-
 struct ComputedParams {
     size_t active_subcarriers   = 0;
     size_t data_subcarriers     = 0;
@@ -464,36 +447,16 @@ struct ComputedParams {
     float  symbol_duration_ms   = 0.f;
     float  subcarrier_spacing_hz = 0.f;
 
-    // Bit-rate breakdown — what the user pays, where each cost goes.
-    //   gross_bitrate_bps  = data_subcarriers × bps / symbol_duration
-    //                        (raw OFDM payload before any coding)
-    //   fec_coded_bps      = gross × FEC code rate
-    //                        (after LDPC parity overhead)
-    //   net_bitrate_bps    = fec_coded × (1 − rs_overhead_fraction)
-    //                        (after Reed-Solomon parity overhead if enabled)
-    //
-    // The 10–20% drop from gross → fec_coded is FEC overhead (1/4 .. 9/10).
-    // The 6–24% drop from fec_coded → net is RS overhead (block-size
-    // dependent: 16 parity bytes per LDPC info block).
+    /** data_subcarriers x bits / symbol_duration: before any coding. What the
+     *  link delivers of it is carrierLinkRate()'s (link_rate.hpp). */
     float  gross_bitrate_bps    = 0.f;
-    float  fec_coded_bitrate_bps = 0.f;
-    float  net_bitrate_bps      = 0.f;
 
-    float  spectral_eff_bps_hz  = 0.f;
     float  signal_bandwidth_hz  = 0.f;     ///< OFDM-OCCUPIED bandwidth
                                            ///  (active_subcarriers × spacing)
     float  cp_overhead_pct      = 0.f;     ///< CP airtime cost (1/4..1/32)
     float  pilot_overhead_pct   = 0.f;     ///< Pilot subcarrier fraction
-    float  fec_overhead_pct     = 0.f;     ///< 1 − code_rate
-    float  rs_overhead_pct      = 0.f;     ///< RS parity / LDPC payload (0 if RS off)
-    size_t rs_codewords         = 0;       ///< RS codewords per LDPC payload (0 = off)
 
-    /** @param rs_enabled  Whether the Reed-Solomon outer code is active.
-     *                     When true, net bitrate accounts for the 16-byte
-     *                     RS parity per LDPC info block (block-size-
-     *                     dependent overhead). When false, net == fec_coded. */
-    static ComputedParams compute(const OFDMParams& o, const FrameParams& f,
-                                   bool rs_enabled = true) {
+    static ComputedParams compute(const OFDMParams& o) {
         ComputedParams c;
         c.subcarrier_spacing_hz = static_cast<float>(
             static_cast<double>(o.sample_rate) / o.fft_size);
@@ -526,36 +489,7 @@ struct ComputedParams {
                                static_cast<float>(o.sample_rate);
             c.cp_overhead_pct = 100.f * (1.f - useful_dur / sym_dur_s);
         }
-        float cr = codeRateValue(f.fec_rate);
-        c.fec_coded_bitrate_bps = c.gross_bitrate_bps * cr;
-        c.fec_overhead_pct      = 100.f * (1.f - cr);
-
-        // RS overhead: the parity the outer code really adds to one LDPC
-        // payload, from the same two sources the engine uses — the encoder's
-        // own payloadBytes() (floor(k/8)) and planRSOuter(). The codeword
-        // length is NOT 2160 bits at every Short rate (2/5, 3/5 and 4/5 are
-        // 2250, 8/9 is 2430, 9/10 is 2700), and at 8/9 (270 B) and 9/10
-        // (303 B) the payload exceeds one RS codeword, where the outer code
-        // is two interleaved codewords (32 parity bytes) — the old readout
-        // assumed n = 2160 and one codeword everywhere.
-        c.rs_overhead_pct = 0.f;
-        c.rs_codewords    = 0;
-        if (rs_enabled) {
-            const RSOuterPlan plan =
-                planRSOuter(ldpcShortPayloadBytes(f.fec_rate), true);
-            if (plan.active() && plan.block_bytes > 0) {
-                c.rs_codewords = plan.codewords;
-                c.rs_overhead_pct = 100.f * static_cast<float>(plan.parityBytes()) /
-                                    static_cast<float>(plan.block_bytes);
-            }
-        }
-        c.net_bitrate_bps = c.fec_coded_bitrate_bps *
-                            (1.f - c.rs_overhead_pct / 100.f);
-
         c.signal_bandwidth_hz = c.active_subcarriers * c.subcarrier_spacing_hz;
-        if (c.signal_bandwidth_hz > 0.f) {
-            c.spectral_eff_bps_hz = c.net_bitrate_bps / c.signal_bandwidth_hz;
-        }
         return c;
     }
 };
@@ -615,7 +549,6 @@ struct CalibrationReadout {
  *  requested. Written by the engine thread under AppState::mtx. */
 struct EngineStatus {
     // ---- Outer code on the transmit chain ----
-    bool   rs_requested        = true;  ///< ModemConfig::enable_rs_outer
     size_t rs_codewords        = 0;     ///< RS codewords per LDPC payload, 0 = off
     size_t rs_parity_bytes     = 0;     ///< Parity bytes per LDPC payload
     size_t ldpc_payload_bytes  = 0;     ///< LDPC payload capacity, floor(k/8)
@@ -684,6 +617,9 @@ struct AppState {
     OFDMParams  ofdm;
     FrameParams frame;
     ModemConfig modem;
+    /// Share of carrier 1's subcarriers held back for peak reduction (0 = off),
+    /// as the engine's setting has it. Not saved in a configuration file.
+    float       papr_reserve_fraction = 0.f;
     /// True when the device rate is to be the highest rate the selected
     /// playback and capture devices share (see resolveAutomaticDeviceRate()),
     /// false when modem.sample_rate was chosen by hand or read from a file
@@ -912,12 +848,13 @@ struct AppState {
         // OFDMModulator (see audio_engine.cpp syncConfig).
         OFDMParams o = ofdm;
         o.target_bw_hz = modem.signal_bw;
+        o.papr_reserve_fraction = papr_reserve_fraction;
         // A signal_bw of 0 is "automatic": the engine resolves it to
         // autoSignalBandwidthHz, so the displayed numbers do the same. A
         // planned carrier's run list does not read target_bw_hz.
         if (o.target_bw_hz == 0.f && !plan1.has_value())
             o.target_bw_hz = autoSignalBandwidthHz(modem.sample_rate, modem.center_freq);
-        return ComputedParams::compute(o, frame, modem.enable_rs_outer);
+        return ComputedParams::compute(o);
     }
 
     // ---- DSP thread interface (mutex-protected) ----

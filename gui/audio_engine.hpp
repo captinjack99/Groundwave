@@ -53,6 +53,7 @@
 #include "../include/amc.hpp"
 #include "../include/multi_stream.hpp"
 #include "../include/iq_io.hpp"
+#include "../include/link_rate.hpp"
 #include "../include/routing.hpp"
 #include "../include/calibration.hpp"
 #include "data_bridge.hpp"
@@ -693,6 +694,8 @@ private slots:
     void processTick();
 
 private:
+    friend struct EngineLinkPeer;   ///< tests read the link a configuration builds
+
     static constexpr size_t kMaxCarriers       = 2;
     static constexpr size_t FER_DISPLAY_WINDOW = 128;
     static constexpr size_t FER_SYNC_WINDOW    = 16;
@@ -1561,10 +1564,10 @@ private:
     /// frame waits, in seconds. Deep enough to ride out a late tick, shallow
     /// enough that key-up latency and a modcod change are not stuck behind
     /// seconds of queued audio. The queue can exceed it by at most one frame.
-    static constexpr double TX_LEAD_SECONDS = 0.10;
+    static constexpr double TX_LEAD_SECONDS = kTxLeadSeconds;
     static constexpr double TX_RING_MIN_SECONDS = 2.0;
     /// Longest transmit ring that is built (a frame may last kAirFrameMaxSeconds).
-    static constexpr double TX_RING_MAX_SECONDS = 40.0;
+    static constexpr double TX_RING_MAX_SECONDS = kTxRingMaxSeconds;
     std::atomic<double> tx_ring_s_{TX_RING_MIN_SECONDS};   ///< of the device layer that stands
     double              tx_ring_asked_s_ = 0.0;            ///< a link built since asked for this much
     double wantedTxRingSeconds() const;

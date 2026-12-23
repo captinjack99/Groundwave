@@ -2,6 +2,7 @@
  * @file info_panel.cpp
  */
 #include "info_panel.hpp"
+#include "../../include/link_rate.hpp"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFrame>
@@ -67,10 +68,12 @@ void InfoPanel::buildUi() {
     pilot_sc_     = addRow(root, "Pilot subcarriers");
 
     sep();
-    sec("Throughput");
+    throughput_title_ = new QLabel("THROUGHPUT");
+    throughput_title_->setObjectName("sectionTitle");
+    root->addWidget(throughput_title_);
     gross_br_      = addRow(root, "Gross  (raw OFDM)");
     fec_br_        = addRow(root, "After FEC");
-    net_br_        = addRow(root, "Net  (after RS)");
+    net_br_        = addRow(root, "Net");
     spec_eff_      = addRow(root, "Spectral eff.");
     sig_bw_        = addRow(root, "OFDM-occupied BW");
     // signal_bw is the allocation's bandwidth TARGET (the guards widen so
@@ -79,6 +82,12 @@ void InfoPanel::buildUi() {
     configured_bw_ = addRow(root, "Configured BW (target)");
     overheads_     = addRow(root, "Overheads");
     overheads_->setStyleSheet("color:#8E8E93; font-size:10px;");
+    overheads_->setWordWrap(true);
+    gross_br_->setObjectName("info_gross_rate");
+    fec_br_->setObjectName("info_coded_rate");
+    net_br_->setObjectName("info_net_rate");
+    spec_eff_->setObjectName("info_spec_eff");
+    overheads_->setObjectName("info_overheads");
 
     // Link Budget section removed — its hardcoded SNR table didn't track
     // FEC rate / CP / FFT changes and shadowed the proper LinkBudgetPanel
@@ -175,10 +184,12 @@ void InfoPanel::buildUi() {
 
 void InfoPanel::refresh() {
     ComputedParams cp;
+    LinkRateInputs in;
     float configured_bw_hz = 0.f;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         cp          = state_.computedParams();
+        in          = linkRateInputs(state_);
         configured_bw_hz = state_.modem.signal_bw;
     }
 
@@ -190,11 +201,18 @@ void InfoPanel::refresh() {
     data_sc_->setText(QString::number(cp.data_subcarriers));
     pilot_sc_->setText(QString::number(cp.pilot_subcarriers));
 
+    const LinkRate rate = carrierLinkRate(in, 0);
+    throughput_title_->setText(in.carrier2.enabled ? "THROUGHPUT (CARRIER 1)" : "THROUGHPUT");
     gross_br_->setText(fmtBitrate(cp.gross_bitrate_bps));
-    fec_br_->setText(fmtBitrate(cp.fec_coded_bitrate_bps));
-    net_br_->setText(fmtBitrate(cp.net_bitrate_bps));
-    spec_eff_->setText(QString("%1 bps/Hz")
-        .arg(cp.spectral_eff_bps_hz, 0, 'f', 2));
+    const QString why = QString::fromStdString(rate.refusal);
+    fec_br_->setText(rate.ok ? fmtBitrate(rate.gross_bps - rate.repeat_bps - rate.code_bps)
+                             : QString("—"));
+    net_br_->setText(rate.ok ? fmtBitrate(rate.net_bps) : QString("—"));
+    spec_eff_->setText(rate.ok ? QString("%1 bps/Hz").arg(rate.spectral_eff, 0, 'f', 2)
+                               : QString("—"));
+    fec_br_->setToolTip(why);
+    net_br_->setToolTip(why);
+    spec_eff_->setToolTip(why);
     sig_bw_->setText(QString("%1 kHz")
         .arg(cp.signal_bandwidth_hz / 1000.f, 0, 'f', 1));
     if (configured_bw_hz > 0.f) {
@@ -203,11 +221,24 @@ void InfoPanel::refresh() {
     } else {
         configured_bw_->setText("auto");
     }
-    overheads_->setText(QString("CP %1%  ·  Pilot %2%  ·  FEC %3%  ·  RS %4%")
+    QString over = QString("CP %1%  ·  Pilot %2%")
         .arg(cp.cp_overhead_pct,    0, 'f', 1)
-        .arg(cp.pilot_overhead_pct, 0, 'f', 1)
-        .arg(cp.fec_overhead_pct,   0, 'f', 1)
-        .arg(cp.rs_overhead_pct,    0, 'f', 1));
+        .arg(cp.pilot_overhead_pct, 0, 'f', 1);
+    if (rate.ok) {
+        over += QString("\nGross to net: ");
+        if (rate.repeat_bps > 0.0)
+            over += QString("repeats %1  ·  ").arg(fmtBitrate(rate.repeat_bps));
+        over += QString("code %1  ·  outer code %2  ·  preambles %3  ·  packets %4")
+            .arg(fmtBitrate(rate.code_bps))
+            .arg(rate.outer_code ? fmtBitrate(rate.outer_bps) : QString("none"))
+            .arg(fmtBitrate(rate.preamble_bps))
+            .arg(fmtBitrate(rate.packet_bps));
+    }
+    overheads_->setText(over);
+    overheads_->setToolTip(rate.ok
+        ? QString("CP and Pilot are already outside the gross rate. Packets: the header "
+                  "and check of each codeword, and cells left over that hold no data.")
+        : why);
 
     refreshLive();
 }
@@ -328,22 +359,20 @@ void InfoPanel::refreshCarrier2(const CarrierReadout& c2) {
 }
 
 void InfoPanel::refreshEngine(const EngineStatus& es) {
-    // Outer code: what the transmit chain really wraps each LDPC payload
-    // in. The payload is covered by ceil(payload / 255) byte-interleaved
-    // RS codewords, so the high rates carry two, not zero.
+    // Outer code: what the mode on the air wraps each LDPC payload in. A
+    // payload over 255 bytes takes two byte-interleaved RS codewords.
     if (es.rs_codewords > 0) {
-        eng_outer_->setText(QString("RS on  ·  %1 codeword%2, %3 B parity")
+        eng_outer_->setText(QString("Reed-Solomon  ·  %1 codeword%2, %3 B parity")
             .arg(es.rs_codewords)
             .arg(es.rs_codewords == 1 ? "" : "s")
             .arg(es.rs_parity_bytes));
-    } else if (es.rs_requested && es.ldpc_payload_bytes > 0) {
-        eng_outer_->setText("RS requested, NOT applied");
     } else {
-        eng_outer_->setText(es.rs_requested ? QString("—") : QString("RS off"));
+        eng_outer_->setText(es.ldpc_payload_bytes > 0 ? QString("none for this mode")
+                                                      : QString("—"));
     }
     eng_outer_->setToolTip(
-        "Reed-Solomon outer code on the transmit chain as the engine built "
-        "it (not as configured). Frames are accepted on RS plus CRC.");
+        "Reed-Solomon outer code of the mode on the air, as the mode table "
+        "gives it. Codewords are accepted on their CRC.");
 
     eng_payload_->setText(es.ldpc_payload_bytes > 0
         ? QString("%1 B audio  ·  %2 B LDPC payload")

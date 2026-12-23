@@ -471,11 +471,18 @@ if(TARGET gw_gui)
                  COMMAND engine_test_${P} --covers ${GW_ENGINE_ALL_SECTIONS})
         list(APPEND GW_ENGINE_TESTS engine_test_sections_${P})
     endforeach()
+    # The window's net rate against the link the engine builds.
+    add_executable(gui_rate_test gui_rate_test.cpp)
+    target_link_libraries(gui_rate_test gw_gui)
+    add_test(NAME gui_rate_test COMMAND gui_rate_test)
+    list(APPEND GW_ENGINE_TARGETS gui_rate_test)
+    list(APPEND GW_ENGINE_TESTS gui_rate_test)
     add_custom_target(engine_test)
     add_dependencies(engine_test ${GW_ENGINE_TARGETS})
     foreach(T ${GW_ENGINE_TESTS})
         set_property(TEST ${T} APPEND PROPERTY ENVIRONMENT "GW_MONITOR_DEVICE=${GW_TEST_MONITOR_DEVICE}")
     endforeach()
+    set_property(TEST gui_rate_test APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     # Some cases write files, and 9e runs the tools: the output directory and
     # the tool paths.
     foreach(T ${GW_ENGINE_TARGETS})

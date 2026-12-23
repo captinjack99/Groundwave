@@ -446,11 +446,16 @@ are not compatible where noted.
 
 - **LDPC payload capacity is floor(k/8) bytes** (`payloadBytes()`); the
   codeword, the outer code and the tools all use it. `infoBytes()` is only a buffer size.
-- **Reed–Solomon is active at every code rate.** A payload longer than one
-  255-byte codeword is split into byte-interleaved codewords (two at the Short
-  8/9 and 9/10 rates, 2–5 at the Normal block), each with 16 parity bytes. It
-  used to switch itself off at 8/9 and 9/10. A failed RS decode leaves the
-  block exactly as received.
+- **The Reed–Solomon outer code belongs to the mode.** The mode table says
+  which modes have it; the Engine menu has no switch for it, and a settings
+  file that still carries `enable_rs_outer` loads with a note. A payload longer
+  than one 255-byte codeword is split into byte-interleaved codewords, each
+  with 16 parity bytes. A failed RS decode leaves the block exactly as
+  received.
+- **The net bit rate shown is the link's.** The Info panel, the link budget,
+  and the preset list give the rate of the carrier as the engine builds it,
+  preambles and codeword headers counted, or a dash with the reason for a
+  carrier that cannot run.
 - **Codewords are accepted on Reed–Solomon plus CRC**, never on the decoder's
   "converged" flag.
 - **Layered min-sum BP is the default decoder.** ORBGRAND is opt-in and is
