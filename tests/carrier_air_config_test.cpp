@@ -328,17 +328,11 @@ void testTransmitterStubs() {
     checkEq(tx.mode(), 48, "mode");
     ComplexBuf out;
     const std::vector<std::pair<const char*, std::function<void()>>> calls = {
-        {"framePayloadBytes", [&] { tx.framePayloadBytes(); }},
-        {"framesUntilSent", [&] { tx.framesUntilSent(); }},
         {"setMode", [&] { tx.setMode(12); }},
         {"pendingMode", [&] { tx.pendingMode(); }},
         {"pendingSuperframe", [&] { tx.pendingSuperframe(); }},
         {"restart", [&] { tx.restart({}, -1); }},
         {"markDiscontinuity", [&] { tx.markDiscontinuity(); }},
-        {"nextFrameHasPreamble", [&] { tx.nextFrameHasPreamble(); }},
-        {"nextFrameSamples", [&] { tx.nextFrameSamples(); }},
-        {"emitFrame", [&] { tx.emitFrame(out); }},
-        {"superframe", [&] { tx.superframe(); }},
     };
     for (const auto& [name, f] : calls) {
         std::string why;

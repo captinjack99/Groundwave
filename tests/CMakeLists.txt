@@ -683,3 +683,15 @@ add_test(NAME link_modes_test COMMAND link_modes_test)
 add_executable(air_codeword_channel_test air_codeword_channel_test.cpp)
 target_link_libraries(air_codeword_channel_test gw_core)
 add_test(NAME air_codeword_channel_test COMMAND air_codeword_channel_test)
+
+# CarrierTx on the stream air interface, checked at known positions.
+add_executable(carrier_air_tx_test carrier_air_tx_test.cpp)
+target_link_libraries(carrier_air_tx_test gw_core)
+add_test(NAME carrier_air_tx_test COMMAND carrier_air_tx_test)
+
+# What CarrierTx sends, received with known timing: one entry a plan.
+add_executable(carrier_air_loop_test carrier_air_loop_test.cpp)
+target_link_libraries(carrier_air_loop_test gw_core)
+foreach(plan RANGE 0 4)
+    add_test(NAME carrier_air_loop_test_${plan} COMMAND carrier_air_loop_test ${plan})
+endforeach()

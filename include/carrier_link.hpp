@@ -300,11 +300,9 @@ struct CarrierTxStats {
     uint64_t restarts       = 0;  ///< times the stream was started again at another position
 };
 
-/** With config().air.on true, `codewords` counts containers pulled, and until
- *  the transmitter of the stream air interface is built these throw
- *  std::logic_error: framePayloadBytes, framesUntilSent, setMode, pendingMode,
- *  pendingSuperframe, restart, markDiscontinuity, nextFrameHasPreamble,
- *  nextFrameSamples, emitFrame, and superframe. */
+/** With config().air.on true, `codewords` counts containers pulled, and these
+ *  are not built yet and throw std::logic_error: setMode, pendingMode,
+ *  pendingSuperframe, restart, and markDiscontinuity. */
 class CarrierTx {
 public:
     /** Throws std::invalid_argument with validateCarrierLinkConfig()'s
@@ -325,8 +323,9 @@ public:
     size_t queuedBytes() const;
 
     /** Payload bytes the next frame can carry in the current mode. With air.on
-     *  true: exactly the container bytes the next emitFrame pulls from the
-     *  queue, which may be 0. */
+     *  true: exactly the room for packets in the containers the next emitFrame
+     *  fills, which may be 0. The queue can shrink by one byte less for each
+     *  container, where a packet's length field would be split. */
     size_t framePayloadBytes() const;
 
     /** Frames still to be emitted until every packet byte already pulled from
