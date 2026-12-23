@@ -77,6 +77,7 @@ struct AirStreamConfig {
 struct AirStreamEncoderStats {
     uint64_t frames = 0;             ///< frames emitted
     uint64_t containers = 0;         ///< containers pulled from the packetizer
+    uint64_t container_bytes = 0;    ///< their sizes, header and CRC included (6 bytes a container)
     uint64_t filler_cells = 0;       ///< cells on the air that carry filler
     uint64_t flush_cells = 0;        ///< input cells given up to flushes (sum of D_il over flushes)
 };
@@ -96,9 +97,18 @@ public:
     /** The first frame to emit is frame `f` of superframe `Z`. A start inside a
      *  period sends filler up to the first codeword (robust mode) or block
      *  (dense mode) the grid allows; the container sequence starts at 0 and
-     *  the codeword numbers are the grid's. Call once, before the first
-     *  `emitFrame`; calling again starts over. */
+     *  the codeword numbers are the grid's. Call before the first
+     *  `emitFrame`; calling again restarts the stream there, dropping what was
+     *  pulled and not yet sent, and any scheduled mode change.
+     *  A restart keeps the mode in force at the time, which is the mode of the
+     *  frame that was next (the configuration's before the first start), and it
+     *  does not clear the statistics. */
     bool start(uint64_t Z, uint32_t f);
+
+    /** As above, in `mode`, whatever ran before. False (nothing changed,
+     *  `reason()` says why) for a refused mode. Allocates the mode's tables if
+     *  it was not used before. */
+    bool start(uint64_t Z, uint32_t f, uint8_t mode);
 
     /** A mode change takes effect only at an f = 0, and only at one whose
      *  preceding superframe has not been laid out yet (its last period has not
@@ -117,10 +127,23 @@ public:
      *  frame, a frame before `start`, or a period the layer refuses. */
     bool emitFrame(uint64_t Z, uint32_t f, LinkPacketizer& src, ComplexSample* out);
 
+    /** The container payload bytes (container size less 6) the next `emitFrame`
+     *  takes from its packetizer: the room it offers, whatever is queued. 0 is
+     *  usual on low-rate modes, and is also the answer before `start`. Changes
+     *  nothing and allocates nothing. */
+    size_t nextFramePayloadBytes() const;
+
+    /** The frames still to be emitted until a receiver has every packet byte
+     *  pulled so far: on robust modes through the whole interleaver delay and a
+     *  repeated tail, on dense modes through the end of the block. Containers
+     *  that took nothing from the queue do not count. 0 when nothing is
+     *  outstanding, and after `start`. */
+    size_t framesUntilSent() const;
+
     /** The frame `emitFrame` expects next. */
     uint64_t nextSuperframe() const;
     uint32_t nextFrame() const;
-    /** The mode of the next frame's period. */
+    /** The mode of the next frame, also just before the first frame of a change. */
     uint8_t  currentMode() const;
     /** The container sequence number the next container takes. */
     uint8_t  sequence() const;
@@ -213,8 +236,10 @@ public:
     void reset();
 
     /** The detector's causal result for stream symbol `symbol` (absolute frame
-     *  x S + s), what the receiver's equalizer needs while the symbol is
-     *  fresh. False when no detector is running or the symbol is not held. */
+     *  x S + s). `feedFrame` gives the detector a whole frame at once, so the
+     *  result is known only after the frame that holds the symbol was fed: too
+     *  late for an equalizer that needs it while the symbol is fresh. False
+     *  when no detector is running or the symbol is not held. */
     bool provisional(uint64_t symbol, AirDetResult& out) const;
 
     const AirStreamDecoderStats& stats() const;

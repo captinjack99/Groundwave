@@ -1296,7 +1296,7 @@ struct ChangeRun {
     uint64_t n_sf = 0, SD = 0, sfN = 0;
     std::vector<SfGrid> sf;
     Run run;
-    std::vector<uint8_t> mode_after;      // the encoder's currentMode() after each frame
+    std::vector<uint8_t> mode_after;      // the encoder's currentMode() before each frame
     std::vector<Sealed> sealed;
     std::vector<uint64_t> first_unit;     // the global index of each superframe's first unit
     uint32_t sent = 0;
@@ -1326,9 +1326,9 @@ ChangeRun changeRun(const RefPlan& rp, uint8_t m0, uint8_t m1, uint64_t sched_af
     pp.ft = 0;
     for (uint64_t k = 0; k < n_sf * kAirSuperframeFrames; ++k) {
         if (k == sched_after) R.scheduled = pp.enc->scheduleModeChange(m1, R.Z_e);
+        R.mode_after.push_back(pp.enc->currentMode());
         if (!pp.emit()) { check(false, "emit refused"); break; }
         R.run.fr.push_back(pp.frame);
-        R.mode_after.push_back(pp.enc->currentMode());
         pp.advance();
     }
     R.es = pp.enc->stats();

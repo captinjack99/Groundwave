@@ -525,3 +525,7 @@ add_test(NAME equalizer_hold_test COMMAND equalizer_hold_test)
 add_executable(air_pilot_reader_test air_pilot_reader_test.cpp)
 target_link_libraries(air_pilot_reader_test gw_core)
 add_test(NAME air_pilot_reader_test COMMAND air_pilot_reader_test)
+# Stream encoder: the next frame's payload, frames until sent, and restarts.
+add_executable(air_encoder_test air_encoder_test.cpp)
+target_link_libraries(air_encoder_test gw_core)
+add_test(NAME air_encoder_test COMMAND air_encoder_test)
