@@ -70,6 +70,14 @@ struct DelayPath {
     double power = 0.0;
 };
 
+/** A carrier (by its signed frequency index) whose power in the preamble no path
+ *  explains, a tone that lies on it for one: that power, against the channel's
+ *  mean. */
+struct StrayCarrier {
+    int    freq  = 0;
+    double power = 0.0;
+};
+
 /** Where a channel's power lies in delay, as measured from the preamble
  *  (OFDMDemodulator::measureDelayProfile): the paths found, each taken as
  *  spread evenly over +-path_half samples, and an even floor for what was not
@@ -80,6 +88,7 @@ struct DelayProfile {
     double floor_power  = 0.0;   ///< share of the power spread over the floor
     double floor_center = 0.0;   ///< middle of the floor (samples, as DelayPath::delay)
     double floor_span   = 0.0;   ///< width of the floor (samples)
+    std::vector<StrayCarrier> strays;   ///< the pilots on them count as that much noisier
 };
 
 /// Highest preamble SNR combineLongPreamble() reports (dB). Two float32
@@ -239,10 +248,18 @@ public:
      *  exponential one, from the next initFromPreambleK() on. `noise_share` is
      *  the noise variance of a data carrier over the channel's mean power. The
      *  pilots' own noise follows from it, their boost, and the time smoothing.
-     *  Each run of carriers is filtered from its own pilots. */
+     *  Which pilots a run of carriers is filtered from: joinRuns(). */
     void setDelayProfile(const DelayProfile& profile, double noise_share);
     /** Back to the exponential profile (MMSEConfig::tau_rms_us). */
     void clearDelayProfile() { profile_on_ = false; profile_new_ = true; }
+    /** Whether neighboring runs lie closer than the pilot spacing, as the two
+     *  sides of 0 Hz do. The filter of a measured profile can then take pilots
+     *  across the gap or not. */
+    bool hasCloseRuns() const { return close_runs_; }
+    /** Take them, or not (the start: taken). The weights of both forms are kept
+     *  until the profile changes, so going back costs nothing. */
+    void joinRuns(bool on);
+    bool runsJoined() const { return joined_; }
     bool delayProfileActive() const { return profile_on_; }
     /** Make the weights for a profile set between two preambles. */
     void rebuildWeights() { if (profile_new_) computeWienerWeights(); }
@@ -322,6 +339,10 @@ private:
     int                 pilot_step_ = 1;   ///< the most common gap between neighbors
     std::vector<size_t> pf_run_begin_;
     std::vector<size_t> pf_run_end_;
+    std::vector<size_t> pf_join_begin_;    // the same with the runs closer than pilot_step_ taken together
+    std::vector<size_t> pf_join_end_;
+    bool                close_runs_ = false;
+    bool                joined_     = true;
 
     // Wiener weights, one entry per TARGET bin (every active carrier — pilots
     // included, so a pilot's own estimate is Wiener-denoised by its
@@ -334,6 +355,9 @@ private:
     std::vector<Taps>          taps_;
     std::vector<ComplexSample> tap_w_;
     size_t                     tap_max_ = 0;
+    std::vector<Taps>          taps_other_;       // the same for the other setting of joinRuns()
+    std::vector<ComplexSample> tap_w_other_;
+    bool                       other_valid_ = false;
     mutable ComplexBuf         res_pf_;       // h_res_pilot_ in the order of pf_pos_ (work buffer)
 
     // Pilots on each side of a target in the filter built from a measured delay
@@ -347,6 +371,7 @@ private:
     double             noise_share_ = 0.0;
     std::vector<std::complex<double>>   wk_corr_;           // work buffers of computeProfileWeights
     std::vector<std::pair<int, size_t>> wk_done_;
+    std::vector<double>                 wk_stray_;          // stray power on each pilot
     ComplexBuf                          wk_cur_;            // and of lsEstimateAtPilots
 
     // Motion of the channel, read from the pilots: the mean square step of the

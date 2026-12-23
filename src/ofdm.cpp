@@ -829,13 +829,25 @@ static constexpr double kFloorSigma      = 3.0;
 /// The filter's error on the preamble, in noise powers of the preamble's
 /// estimate, from which the paths found do not describe the channel. Noise
 /// alone gives 1 and the filter's own part, under 0.5.
-static constexpr double kMisfitFactor    = 2.0;
+static constexpr double kMisfitFactor    = 4.0;
+/// The filter takes pilots across 0 Hz unless it then misses the preamble by this
+/// many times the error it has without them.
+static constexpr double kJoinMisfit      = 1.25;
+/// A carrier is a stray (StrayCarrier) when the paths leave this many times the
+/// mean of the others on it, which noise does once in 2 * 10^4 carriers, and at
+/// least kStrayShare of the channel's mean power: the carriers at the edge of a
+/// steep filter stand out as well, by less, and their pilots are good.
+static constexpr double kStrayFactor     = 10.0;
+static constexpr double kStrayShare      = 0.1;
 static constexpr double kCenterPathShare = 0.02;   ///< paths the window's set point makes room for, against the strongest
 static constexpr double kGroupPathShare  = 0.003;  ///< paths the tracking follows together, against the strongest
 static constexpr size_t kGroupPaths      = 4;      ///< most of them
 static constexpr double kGroupStep       = 0.1;    ///< how far their delay moves in a symbol, at most about (samples)
 static constexpr double kNewPathMinSamples = 1.5;  ///< a reading this far off is another path
 static constexpr float  kNewPathMinSnrDb   = 8.0f; ///< and is believed from this signal to noise on
+/// Share of the pilots' power that weak echoes may leave beside one path, the
+/// noise apart, for it to be the whole channel (onePathAt).
+static constexpr double kOnePathRest     = 0.01;
 
 OFDMDemodulator::~OFDMDemodulator() = default;
 
@@ -1184,7 +1196,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
                 const size_t np = pf_pos_.size();
                 pw_pin_.resize(np);
                 for (size_t k = 0; k < np; ++k) pw_pin_[pf_pos_[k]] = ch_est_[alloc_.pilot_indices[pf_pos_[k]]];
-                if (!groupShift(pw_pin_, static_cast<double>(window_delay_), grp_zero_)) grp_zero_ = 0.0;
+                if (!groupShift(pw_pin_, static_cast<double>(window_delay_), 0.0, grp_zero_)) grp_zero_ = 0.0;
             }
         }
     }
@@ -1248,13 +1260,40 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
         else                      mmse_->clearDelayProfile();
         mmse_->initFromPreambleK(hk, level_ratio_ * level_ratio_);
         wiener_active_ = true;
+        ComplexBuf wien;
+        if (mmse_->hasCloseRuns() && mmse_->delayProfileActive()) {
+            // The two sides of 0 Hz are one channel, and a carrier beside it is
+            // read best from the pilots of both: without those across it two
+            // fading paths cost FFT 64 a sixth of the codewords of 4096-QAM.
+            // Where a filter takes the DC out, that of an I/Q route or the
+            // radio's own, it turns the carriers beside 0 Hz in opposite
+            // directions on its two sides, a step no path describes, and the
+            // filter across it decodes next to nothing of 256-QAM on two paths.
+            // The preamble shows which is the case: each form rebuilds it from
+            // its pilots, and the carriers where they differ are compared.
+            ComplexBuf other;
+            const bool joined = mmse_->runsJoined();
+            mmse_->interpolatePilots(joined ? wien : other);
+            mmse_->joinRuns(!joined);
+            mmse_->interpolatePilots(joined ? other : wien);
+            double with = 0.0, without = 0.0;
+            for (size_t bin : alloc_.data_indices) {
+                if (bin >= N || wien[bin] == other[bin]) continue;
+                with    += static_cast<double>(std::norm(wien[bin]  - ch_est_[bin]));
+                without += static_cast<double>(std::norm(other[bin] - ch_est_[bin]));
+            }
+            const bool join = with <= kJoinMisfit * without;
+            mmse_->joinRuns(join);
+            if (!join) wien.swap(other);
+        } else if (wiener_auto_) {
+            mmse_->interpolatePilots(wien);
+        }
         if (wiener_auto_ && alloc_.pilotCount() > 0) {
             // Score both estimators on this preamble: reconstruct the
             // full-band estimate (ch_est_, measured on every active carrier)
             // from its pilot bins alone and compare at the data carriers.
             // The reference's own noise is common to both scores.
-            ComplexBuf wien, local(N, ComplexSample(0.f, 0.f));
-            mmse_->interpolatePilots(wien);
+            ComplexBuf local(N, ComplexSample(0.f, 0.f));
             ComplexBuf pil(alloc_.pilotCount());
             for (size_t i = 0; i < alloc_.pilotCount(); ++i)
                 pil[i] = ch_est_[alloc_.pilot_indices[i]];
@@ -1272,16 +1311,22 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
             // (measured: 15 dB SNR, 4-sample echo, FFT 256 — a plain
             // comparison chose local at -15.5 dB EVM where Wiener gives
             // -16.1 dB).
-            // A filter built from the measured paths gives way only when it also
-            // misses the preamble by clearly more than the noise: the channel
-            // then has something no path describes. The tracker that takes the DC
-            // out of an I/Q route is one: it bends the few subcarriers beside
-            // 0 Hz, and the filter spreads that over the band (4096-QAM 9/10 at
-            // 52 dB lost up to 60 % of its codewords). Within the noise the local
-            // interpolator can win a preamble by chance, and is noisier after it.
-            const double noise = mmse_->delayProfileActive()
-                ? kMisfitFactor * prof_var_ * static_cast<double>(alloc_.dataCount()) : 0.0;
-            wiener_active_ = !(e_l < 0.794 * e_w && e_w > noise);
+            // A filter built from the measured paths is held to more. As long as
+            // it misses the preamble by little more than the noise it stays: the
+            // local interpolator can win a preamble by chance, and is noisier
+            // after it. Beyond that the channel has something no path describes,
+            // the edge of a steep filter or the tracker that takes the DC out of
+            // an I/Q route. The local interpolator leaves that error on the few
+            // carriers where it arises, the filter spreads it over the band, so
+            // the local one is taken unless it is worse by 1 dB (64-QAM 2/3 at
+            // FFT 64 behind a filter of order 6 with its corner at the band edge:
+            // 96 % of the codewords, 81 % when it had to win by 1 dB).
+            if (mmse_->delayProfileActive()) {
+                const double noise = prof_var_ * static_cast<double>(alloc_.dataCount());
+                wiener_active_ = !(e_w > kMisfitFactor * noise && e_l < 1.26 * e_w);
+            } else {
+                wiener_active_ = !(e_l < 0.794 * e_w);
+            }
         }
     }
 
@@ -1412,14 +1457,26 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
             const double jump = static_cast<double>(window_delay_) - static_cast<double>(held_at);
             if (!prof_.paths.empty() && snr_db_ >= kNewPathMinSnrDb && std::fabs(jump) > kNewPathMinSamples &&
                 std::fabs(jump) <= static_cast<double>(p_.cpLength())) {
-                // Not the window has moved but another path has come up over the
-                // one followed. The reference stays, the path joins the profile.
+                // The timing has slipped, or another path has come up over the
+                // one followed. The pilots of this symbol alone tell: after a
+                // slip one path at the new delay is all there is, while a path
+                // that fades is still there when another passes it.
                 window_delay_ = held_at;
-                for (DelayPath& q : prof_.paths) q.power *= 0.5;
-                prof_.paths.push_back({jump, 0.5});
-                applyDelayProfile();
-                mmse_->setDelayProfile(prof_, prof_noise_);
-                mmse_->rebuildWeights();
+                restart_now_ = true;
+                updatePilotLS(fft_out_);
+                int lo = 0, hi = 0;
+                windowSearchRange(/*acquire=*/false, lo, hi);
+                const float at = estimateWindowOffset(lo, hi);
+                if (onePathAt(static_cast<double>(at))) {
+                    window_delay_ = at;
+                } else {
+                    // The reference stays, the path joins the profile.
+                    for (DelayPath& q : prof_.paths) q.power *= 0.5;
+                    prof_.paths.push_back({static_cast<double>(at) - static_cast<double>(held_at), 0.5});
+                    applyDelayProfile();
+                    mmse_->setDelayProfile(prof_, prof_noise_);
+                    mmse_->rebuildWeights();
+                }
             }
         }
         mmse_->setCommonDelay(window_delay_);
@@ -2189,9 +2246,25 @@ void OFDMDemodulator::measureDelayProfile(double moved, bool keep) {
             }
         }
     }
+    // What the paths leave over. Echoes not found spread over all carriers; a
+    // tone stands on one or two, and counted as echoes it opens the filter to
+    // delays where nothing is (13 dB over a carrier at FFT 64, QPSK: 30 % of the
+    // codewords decoded, 94 % with the tone apart). The mean of the others comes
+    // from the median, which a few carriers do not move.
+    std::vector<double> rest(r.size());
+    for (size_t i = 0; i < r.size(); ++i) rest[i] = std::norm(r[i]);
+    std::nth_element(rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(rest.size() / 2), rest.end());
+    const double most = std::max(kStrayFactor * rest[rest.size() / 2] / std::log(2.0), kStrayShare * sig);
+    prof_.strays.clear();
     double left = 0.0, sum = 0.0;
-    for (const cd& v : r) left += std::norm(v);
-    left = left / n - var;
+    size_t at_r = 0;
+    for (const CarrierRun& run : alloc_.runs)
+        for (size_t j = 0; j < run.count; ++j, ++at_r) {
+            const double p = std::norm(r[at_r]);
+            if (p > most) prof_.strays.push_back({static_cast<int>(run.first_freq) + static_cast<int>(j), p / sig});
+            else          left += p;
+        }
+    left = left / (n - static_cast<double>(prof_.strays.size())) - var;
     if (!(left > kFloorSigma * var / std::sqrt(n))) left = 0.0;
     for (const Found& q : got) sum += std::norm(q.g);
     const double all = sum + left;
@@ -2287,7 +2360,26 @@ void OFDMDemodulator::applyDelayProfile() {
     grp_zero_ = 0.0;
 }
 
-bool OFDMDemodulator::groupShift(const ComplexBuf& pilots, double held, double& shift) {
+bool OFDMDemodulator::onePathAt(double delay) const {
+    const size_t np = pf_pos_.size();
+    if (np < 3) return false;
+    const double w = 2.0 * M_PI / static_cast<double>(p_.fft_size) * delay;
+    std::complex<double> a(0.0, 0.0);
+    double e = 0.0;
+    for (size_t k = 0; k < np; ++k) {
+        const std::complex<double> h(pilot_ls_prev_[pf_pos_[k]]);
+        e += std::norm(h);
+        a += h * std::polar(1.0, w * static_cast<double>(pf_freq_[k]));
+    }
+    // The path's gain and its delay are fitted. The chance part of the rest is
+    // 1 / sqrt(pilots) of the noise.
+    const double n = static_cast<double>(np), dof = n - 2.0;
+    const double rest = (e - std::norm(a) / n) / dof * n;
+    const double noise = prof_noise_ / (1.0 + prof_noise_);
+    return rest <= (noise * (1.0 + 3.0 / std::sqrt(dof)) + kOnePathRest) * e;
+}
+
+bool OFDMDemodulator::groupShift(const ComplexBuf& pilots, double held, double zero, double& shift) {
     using cd = std::complex<double>;
     const size_t np = pf_pos_.size(), L = grp_n_;
     const double w0 = 2.0 * M_PI / static_cast<double>(p_.fft_size);
@@ -2330,13 +2422,15 @@ bool OFDMDemodulator::groupShift(const ComplexBuf& pilots, double held, double& 
     const double after = den > 1e-9 * e ? std::max(left - num * num / den, 0.0) : left;
     const double n = after / static_cast<double>(np - L > 1 ? np - L - 1 : 1);
     const double load = 0.5 * n / (kGroupStep * kGroupStep);
-    if (den + load > 0.0) shift = std::clamp(num / (std::max(den, 0.0) + load), -1.0, 1.0);
+    // The zero is taken from the reading before that: a reading scaled down
+    // against a zero that is not would leave the rest of the zero as a shift.
+    if (den + load > 0.0) shift = std::clamp((num - zero * std::max(den, 0.0)) / (std::max(den, 0.0) + load), -1.0, 1.0);
     return true;
 }
 
 float OFDMDemodulator::trackProfileDelay() {
     double d = 0.0;
-    if (!groupShift(pilot_ls_prev_, static_cast<double>(window_delay_), d)) {
+    if (!groupShift(pilot_ls_prev_, static_cast<double>(window_delay_), grp_zero_, d)) {
         // The group is not where it was: the timing has made a step. Where the
         // search finds a path the whole group is tried, and followed at once
         // when it fits: held for some symbols the estimate settles at the old
@@ -2347,9 +2441,9 @@ float OFDMDemodulator::trackProfileDelay() {
         const float at = estimateWindowOffset(lo, hi);
         if (snr_db_ >= kNewPathMinSnrDb && std::isfinite(at) &&
             std::fabs(at - window_delay_) <= static_cast<float>(windowJumpLimit()) &&
-            groupShift(pilot_ls_prev_, static_cast<double>(at), d)) {
+            groupShift(pilot_ls_prev_, static_cast<double>(at), grp_zero_, d)) {
             grp_lost_ = 0;
-            return static_cast<float>(static_cast<double>(at) + d - grp_zero_);
+            return static_cast<float>(static_cast<double>(at) + d);
         }
         // Nowhere for several symbols: one path is searched for again until a
         // preamble has measured the profile anew.
@@ -2359,7 +2453,7 @@ float OFDMDemodulator::trackProfileDelay() {
         return trackWindowDelay();
     }
     grp_lost_ = 0;
-    return static_cast<float>(static_cast<double>(window_delay_) + d - grp_zero_);
+    return static_cast<float>(static_cast<double>(window_delay_) + d);
 }
 
 float OFDMDemodulator::trackWindowDelay() {

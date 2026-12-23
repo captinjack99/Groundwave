@@ -211,6 +211,15 @@ MMSEChannelEstimator::MMSEChannelEstimator(
             i = j;
         }
     }
+    pf_join_begin_ = pf_run_begin_;
+    pf_join_end_   = pf_run_end_;
+    auto close = [&](size_t r) {   // run r and the one before it
+        return runs_[r].first_freq - (runs_[r - 1].first_freq + static_cast<int>(runs_[r - 1].count)) < pilot_step_;
+    };
+    for (size_t r = 1; r < runs_.size(); ++r)
+        if (close(r)) { pf_join_begin_[r] = pf_join_begin_[r - 1]; close_runs_ = true; }
+    for (size_t r = runs_.size(); r-- > 1;)
+        if (close(r)) pf_join_end_[r - 1] = pf_join_end_[r];
 
     // Targets: every active carrier, in ascending frequency, tagged with the
     // run it belongs to via the pilot ranges above.
@@ -235,6 +244,7 @@ MMSEChannelEstimator::MMSEChannelEstimator(
 
 void MMSEChannelEstimator::computeWienerWeights() {
     profile_new_ = false;
+    other_valid_ = false;
     if (profile_on_) { computeProfileWeights(); return; }
     // tau_rms: explicit, or an eighth of the cyclic prefix. It has to scale
     // with the system — a fixed few microseconds makes every correlation
@@ -350,6 +360,16 @@ void MMSEChannelEstimator::setDelayProfile(const DelayProfile& profile, double n
     profile_new_ = true;
 }
 
+void MMSEChannelEstimator::joinRuns(bool on) {
+    if (on == joined_) return;
+    joined_ = on;
+    if (!close_runs_ || !profile_on_ || profile_new_) return;   // the same filter, or one that is built later
+    taps_.swap(taps_other_);
+    tap_w_.swap(tap_w_other_);
+    if (!other_valid_) computeProfileWeights();
+    other_valid_ = true;
+}
+
 // Weights from the measured delay profile. The correlation of the channel at
 // two carriers df apart is the transform of the profile,
 //   R(df) = sum_l P_l e^{-j 2 pi df d_l / N} sinc(2 h df / N) + the floor's,
@@ -394,12 +414,18 @@ void MMSEChannelEstimator::computeProfileWeights() {
     const double s = std::clamp(static_cast<double>(smooth_now_), 0.0, 0.95);
     const double nv = std::max(noise_share_ / xx * (1.0 - s) / (1.0 + s), 1e-6);
 
-    // A target uses the pilots of its own run only, the two sides of 0 Hz
-    // included: the tracker that takes the DC out of an I/Q route turns the
-    // carriers beside 0 Hz in opposite directions on its two sides, a step no
-    // path describes. Two equal paths at FFT 64 decoded 78, 8, and 5 % of the
-    // codewords of 64-, 256-, and 1024-QAM with pilots taken across it, and
-    // 99, 88, and 93 % without.
+    // A pilot under a tone is noisier than the others by the power of the tone.
+    // Taken as good as they are it spoils every carrier within reach.
+    std::vector<double>& stray = wk_stray_;
+    stray.assign(np, 0.0);
+    for (const StrayCarrier& c : profile_.strays)
+        for (size_t p = 0; p < np; ++p)
+            if (pf_freq_[p] == c.freq) stray[p] = c.power;
+
+    // The pilots a target may use: those of its own run and, joined, of the runs
+    // closer to it than the pilot spacing (joinRuns).
+    const std::vector<size_t>& first_of = joined_ ? pf_join_begin_ : pf_run_begin_;
+    const std::vector<size_t>& end_of   = joined_ ? pf_join_end_ : pf_run_end_;
     constexpr size_t kMost = 2 * kProfileTaps + 1;
     cd L[kMost * kMost], y[kMost], a[kMost], b[kMost], u[kMost];   // u = C^-1 1
     cd u_sum(1.0, 0.0);
@@ -413,7 +439,7 @@ void MMSEChannelEstimator::computeProfileWeights() {
             if (pf_run_end_[r] <= pf_run_begin_[r]) continue;   // no pilots in this run
             const int f = target_freq_[t];
             while (near + 1 < pf_run_end_[r] && std::abs(pf_freq_[near + 1] - f) < std::abs(pf_freq_[near] - f)) ++near;
-            const size_t p_lo = pf_run_begin_[r], p_hi = pf_run_end_[r];
+            const size_t p_lo = first_of[r], p_hi = end_of[r];
             size_t lo = near > p_lo + half ? near - half : p_lo;
             size_t hi = std::min(near + half + 1, p_hi);
             // At an edge the window keeps its length.
@@ -426,14 +452,14 @@ void MMSEChannelEstimator::computeProfileWeights() {
             taps_[t].count = static_cast<uint32_t>(n);
 
             bool same = have < np && have_n == n;
-            for (size_t i = 1; same && i < n; ++i)
-                same = pf_freq_[lo + i] - pf_freq_[lo] == pf_freq_[have + i] - pf_freq_[have];
+            for (size_t i = 0; same && i < n; ++i)
+                same = pf_freq_[lo + i] - pf_freq_[lo] == pf_freq_[have + i] - pf_freq_[have] && stray[lo + i] == stray[have + i];
             if (!same) {
                 for (size_t i = 0; i < n; ++i)
                     for (size_t k = 0; k <= i; ++k) {
                         // E[h_i conj(h_k)]
                         cd v = corr(pf_freq_[lo + i] - pf_freq_[lo + k]);
-                        if (i == k) v += nv;
+                        if (i == k) v += nv + stray[lo + i];
                         for (size_t m = 0; m < k; ++m) v -= L[i * tap_max_ + m] * std::conj(L[k * tap_max_ + m]);
                         L[i * tap_max_ + k] = i == k ? cd(std::sqrt(std::max(v.real(), 1e-9)), 0.0)
                                                      : v / L[k * tap_max_ + k].real();
@@ -1134,6 +1160,7 @@ void MMSEChannelEstimator::reset() {
     forgetRotation();
     forgetMotion();
     clearDelayProfile();
+    joined_ = true;
     common_delay_ = 0.f;
     smooth_delay_ = 0.f;
     delay_rate_ = 0.f;

@@ -1046,8 +1046,11 @@ private:
      *  whole group, which does not change when one path overtakes another. */
     float trackProfileDelay();
     /** The shift of the group against `held` in one set of pilots (in the order
-     *  of the allocation); false when the group explains too little of them. */
-    bool  groupShift(const ComplexBuf& pilots, double held, double& shift);
+     *  of the allocation), counted from `zero`, the shift a group that stands
+     *  still reads; false when the group explains too little of them. */
+    bool  groupShift(const ComplexBuf& pilots, double held, double zero, double& shift);
+    /** Whether one path at `delay` accounts for pilot_ls_prev_ but for noise. */
+    bool  onePathAt(double delay) const;
     int   windowJumpLimit() const;
 
     /** Acquisition-time window delay, from the preamble channel estimate in

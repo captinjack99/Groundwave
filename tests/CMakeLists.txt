@@ -205,7 +205,7 @@ target_link_libraries(multipath_estimate_test gw_core)
 # prefix, echoes closer than the band resolves, and fading.
 add_executable(echo_link_test echo_link_test.cpp)
 target_link_libraries(echo_link_test gw_core)
-foreach(section fixed short fading takeover)
+foreach(section fixed short fading tracker slow drift slip tone takeover)
     add_test(NAME echo_link_test_${section} COMMAND echo_link_test ${section})
 endforeach()
 

@@ -21,13 +21,22 @@
  *   tracker  the tracker that takes the DC out of an I/Q route ahead of the
  *            receiver, its cutoff an eighth of a carrier spacing: one path, and
  *            two equal ones 0.4 of a prefix apart, at higher orders
+ *   slow     both paths fade slowly (0.02 Hz), 4096-QAM 9/10 on FFT 64, 10 dB
+ *            over the loss point: the carriers beside 0 Hz need the pilots of
+ *            both sides
+ *   drift    a clock 300 ppm off and an echo one sample away: the paths followed
+ *            together show little of their shift
+ *   slip     one path, the timing slips by 3 samples every 0.9 s
+ *   tone     one path and a steady tone on a pilot, from 4 s on: FFT 64 does not
+ *            tune in under one of 13 dB
  * Each case holds the share of the codewords decoded against a floor.
  *   takeover the demodulator alone, FFT 64, 256, and 1024: the direct path
  *            drops to a fifth between two preambles and an echo 3/8 of a prefix
  *            later comes up in its place. The cells after it keep their error,
  *            and demodulate() asks for no memory, before or after.
  *
- * Run with:  ./echo_link_test [fixed|short|fading|tracker|takeover ...]
+ *
+ * Run with:  ./echo_link_test [fixed|short|fading|tracker|slow|drift|slip|tone|takeover ...]
  * Exits non-zero if any check fails.
  */
 
@@ -65,7 +74,32 @@ struct Echo {
     double fade_hz = 0.0;       ///< Doppler of both paths; 0: neither fades
     bool   single  = false;     ///< the direct path alone
     bool   tracker = false;     ///< a one-pole DC tracker at an eighth of a carrier spacing follows
+    double slip_s  = 0.0;       ///< every so many seconds 3 samples are left out and put in again by turns
+    double ppm     = 0.0;       ///< clock offset
+    double tone_at = 0.0;       ///< a tone at this carrier (0: none)
+    double tone_db = 0.0;       ///< its power over that of one carrier
+    double tone_s  = 4.0;       ///< it starts here
 };
+
+/// x read at n (1 + ppm / 10^6): a windowed sinc over 32 samples.
+ComplexBuf resampled(const ComplexBuf& x, double ppm) {
+    ComplexBuf y(x.size());
+    for (size_t n = 0; n < x.size(); ++n) {
+        const double t = static_cast<double>(n) * (1.0 + ppm * 1e-6);
+        const long c = static_cast<long>(std::floor(t));
+        const double f = t - static_cast<double>(c), s0 = std::sin(kPi * f) / kPi;
+        if (c < 15 || c + 16 >= static_cast<long>(x.size())) continue;
+        std::complex<double> a(0.0, 0.0);
+        if (f < 1e-9) a = std::complex<double>(x[static_cast<size_t>(c)]);
+        else
+            for (long k = -15; k <= 16; ++k) {
+                const double u = static_cast<double>(k) - f, w = 0.5 + 0.5 * std::cos(kPi * u / 17.0);
+                a += std::complex<double>(x[static_cast<size_t>(c + k)]) * (((k & 1) ? s0 : -s0) / u * w);
+            }
+        y[n] = ComplexSample(a);
+    }
+    return y;
+}
 
 /// Codewords decoded, of those the receiver finished, in percent.
 double decodedPct(const OFDMParams& ofdm, const Echo& e, double over_db, double seconds, uint32_t seed, uint8_t mode = 12) {
@@ -108,6 +142,32 @@ double decodedPct(const OFDMParams& ofdm, const Echo& e, double over_db, double 
             dc += take * (std::complex<double>(v) - dc);
             v = ComplexSample(std::complex<double>(v) - dc);
         }
+    }
+    if (e.ppm != 0.0) x = resampled(x, e.ppm);
+    if (e.slip_s > 0.0) {
+        ComplexBuf y;
+        y.reserve(x.size() + 64);
+        double next = e.slip_s * fs;
+        bool out = true;
+        for (size_t n = 0; n < x.size(); ++n) {
+            if (static_cast<double>(n) >= next) {
+                next += e.slip_s * fs;
+                if (out) n += 3;
+                else     y.insert(y.end(), 3, x[n]);
+                out = !out;
+                if (n >= x.size()) break;
+            }
+            y.push_back(x[n]);
+        }
+        x.swap(y);
+    }
+    if (e.tone_at != 0.0) {
+        const SubcarrierAllocation al = computeAllocation(cfg.ofdm);
+        const double carrier = meanPower(s) / static_cast<double>(al.dataCount() + al.pilotCount());
+        const double level = std::sqrt(carrier * std::pow(10.0, e.tone_db / 10.0)), phase = uniform(r);
+        const double turns = e.tone_at / static_cast<double>(cfg.ofdm.fft_size);
+        for (size_t n = static_cast<size_t>(e.tone_s * fs); n < x.size(); ++n)
+            x[n] += ComplexSample(std::polar(level, 2.0 * kPi * std::fmod(phase + turns * static_cast<double>(n), 1.0)));
     }
     addNoise(x, sigma2For(cfg, static_cast<double>(linkModeLossPointDb(mode)) + over_db), 1000 + seed);
 
@@ -180,6 +240,50 @@ void dcTracker() {
     hold(fft64, "64-QAM 2/3, two paths", two, 16.0, 95.0, 4, 20);
     two.samples = 6;
     hold(fft128, "256-QAM 4/5, two paths", two, 18.0, 90.0, 4, 28);
+}
+
+void slowEchoes() {
+    std::printf("=== Two equal paths fading slowly, the densest mode ===\n");
+    uint8_t top = 0;
+    for (int i = 0; i < 64; ++i)
+        if (linkMode(static_cast<uint8_t>(i)) && linkModeLossPointDb(static_cast<uint8_t>(i)) > linkModeLossPointDb(top)) top = static_cast<uint8_t>(i);
+    const EchoPlan fft64{airtest::measuredPlans()[0], 40.0};
+    Echo e;
+    e.samples = fft64.plan.p.cpLength() / 2;
+    e.fade_hz = 0.02;
+    hold(fft64, "4096-QAM 9/10, 0.02 Hz", e, 10.0, 93.0, 6, top);
+}
+
+void drift() {
+    std::printf("=== A clock offset on two close paths ===\n");
+    const EchoPlan fft256{airtest::measuredPlans()[3], 8.0};
+    Echo e;
+    e.samples = 1;
+    e.turn_hz = 0.05;
+    e.ppm     = 300.0;
+    // Measured 82.8, and 77.8 with the zero taken off after the scaling.
+    hold(fft256, "256-QAM 2/3, echo 1 sample away, 300 ppm", e, 8.0, 80.0, 12, 26);
+}
+
+void slips() {
+    std::printf("=== The timing slips ===\n");
+    const EchoPlan fft128{airtest::measuredPlans()[2], 14.0};
+    Echo e;
+    e.single = true;
+    e.slip_s = 0.9;
+    hold(fft128, "256-QAM 2/3, 3 samples every 0.9 s", e, 6.0, 98.0, 4, 26);
+}
+
+void tones() {
+    std::printf("=== A tone on a pilot ===\n");
+    const EchoPlan fft64{airtest::measuredPlans()[0], 20.0};
+    Echo e;
+    e.single  = true;
+    e.tone_at = 9.1;
+    e.tone_db = 13.0;
+    hold(fft64, "QPSK, 13 dB over a carrier", e, 6.0, 85.0, 4, 8);
+    e.tone_db = -3.0;
+    hold(fft64, "1024-QAM, 3 dB under a carrier", e, 6.0, 90.0, 4, 32);
 }
 
 /// Error of the cells of symbols [from, to) in dB, and the allocations made there.
@@ -257,6 +361,10 @@ int main(int argc, char** argv) {
     if (wanted("short"))  shortEchoes();
     if (wanted("fading")) fadingEchoes();
     if (wanted("tracker")) dcTracker();
+    if (wanted("slow")) slowEchoes();
+    if (wanted("drift")) drift();
+    if (wanted("slip")) slips();
+    if (wanted("tone")) tones();
     if (wanted("takeover")) takeOver();
     std::printf("echo_link_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

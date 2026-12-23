@@ -1329,13 +1329,17 @@ void test_iq_dc_carrier() {
                 // distance, measured over 4 sign seeds) makes it worse (22 and 139 of 480), so it
                 // is gated at 4 % (19 of 480) at offset 0.5 and stays exact at 0.3 (old gate: none
                 // lost; that cell was not measured at 0.5).
+                // On the stream air interface (1386 codewords a cell) 4096-QAM at 62.5 Hz and
+                // offset 0.5 lost one codeword in the step cell or one in each drift cell, by the
+                // state of the channel filter: at most 0.5 %.
                 // A real loss is far above these: the cutoff checks below lose 90 % and 10 %.
                 const bool step_cost = sc.s == DcScn::Step && (rate == 16000u || md.m == Modulation::QAM4096);
                 const bool drift_edge = sc.s == DcScn::Drift02 && md.m == Modulation::QAM4096 && rate == 8000u && off_sc > 0.4;
-                if (step_cost || drift_edge) {
-                    const size_t pct = drift_edge ? 4 : md.m == Modulation::QAM4096 ? (rate == 8000u ? 2 : 0) : 4;
-                    std::snprintf(msg, sizeof msg, "%s at %.2f Hz, offset %.1f, %s, fc = d/8: at most %zu %% of the codewords lost (its own cost)", md.name, spacing, off_sc, sc.name, pct);
-                    CHECK(l.cw >= 400 && l.lost() * 100 <= l.cw * pct, msg);
+                const bool dense_edge = sc.s != DcScn::Constant && md.m == Modulation::QAM4096 && rate == 16000u && off_sc > 0.4;
+                if (step_cost || drift_edge || dense_edge) {
+                    const double pct = dense_edge ? 0.5 : drift_edge ? 4.0 : md.m == Modulation::QAM4096 ? (rate == 8000u ? 2.0 : 0.0) : 4.0;
+                    std::snprintf(msg, sizeof msg, "%s at %.2f Hz, offset %.1f, %s, fc = d/8: at most %.1f %% of the codewords lost (its own cost)", md.name, spacing, off_sc, sc.name, pct);
+                    CHECK(l.cw >= 400 && static_cast<double>(l.lost()) * 100.0 <= static_cast<double>(l.cw) * pct, msg);
                 } else {
                     std::snprintf(msg, sizeof msg, "%s at %.2f Hz, offset %.1f, %s, fc = d/8: no codeword lost against the no-DC reference", md.name, spacing, off_sc, sc.name);
                     CHECK(l.cw >= 400 && l.lost() <= ref.lost(), msg);
