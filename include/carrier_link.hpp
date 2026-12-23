@@ -340,7 +340,8 @@ public:
      *
      *  With air.on true: false when carrierModeProblem refuses the mode. Before
      *  the first frame after a start (construction, reset(), restart(), or a
-     *  jump of markDiscontinuity()) the change applies at once; after that it
+     *  jump of markDiscontinuity()) the change applies at once, unless a
+     *  scheduled change outlived the jump and is still pending; after that it
      *  is scheduled for a superframe start 1 to 2 superframes later. A
      *  scheduled change is not cancelled or replaced: the last request made
      *  while one is pending (which may be for the mode still in force) is
@@ -413,8 +414,8 @@ private:
 
 enum class CarrierRxState : uint8_t {
     Searching,   ///< no preamble found yet
-    Acquiring,   ///< stream air interface: a preamble was found, the word and the frame counter are being read
-    Locked       ///< counting frames from a preamble
+    Acquiring,   ///< stream air interface: a preamble was found, the word and the frame counter are being read, the samples are held
+    Locked       ///< counting frames from a preamble (stream air interface: word, counter, and frame position are confirmed)
 };
 
 /** Why a lock ended. */
@@ -486,7 +487,7 @@ struct CarrierRxFrame {
 };
 
 struct CarrierRxStats {
-    uint64_t acquisitions   = 0;
+    uint64_t acquisitions   = 0;   ///< locks made (stream air interface: attempts confirmed)
     uint64_t locks_lost     = 0;
     uint64_t signal_gone    = 0;   ///< locks lost as SignalGone
     uint64_t frames         = 0;   ///< frames cut while locked
@@ -517,11 +518,11 @@ struct CarrierRxStats {
 
     // Stream air interface only.
     uint64_t acq_attempts     = 0; ///< attempts to read the word and the counter after a preamble
-    uint64_t acq_failed[11]   = {};///< attempts that failed, indexed by CarrierAcquireFail
+    uint64_t acq_failed[11]   = {};///< attempts that failed, indexed by CarrierAcquireFail. WordDeadline also counts a word whose mode this carrier's plan cannot carry, SamplesLost also an attempt that would hold more than 64 MB or was cut at the buffer's limit
     uint64_t preambles_missed = 0; ///< periodic preambles that were not where the counter puts them, with the lock kept
     uint64_t frames_from_hold = 0; ///< frames decoded from samples held while Acquiring
     uint64_t symbols_held     = 0; ///< symbols kept out of the channel estimate
-    uint64_t hold_samples_max = 0; ///< most samples held by one attempt
+    uint64_t hold_samples_max = 0; ///< most samples after its preamble one attempt has needed
 };
 
 class CarrierRx {
@@ -545,7 +546,18 @@ public:
      *  the device keeps delivering samples and nothing needs appending. The
      *  buffer holds at least two seconds, and more when the configuration
      *  needs it (two of the acquisition window or of a frame and its
-     *  preamble). */
+     *  preamble).
+     *
+     *  With air.on true a preamble opens an attempt (state Acquiring): the
+     *  samples after it are held while the pilot word and the frame counter are
+     *  read from the pilots, 5 frames in a clear signal and at most 20. When
+     *  the lock is confirmed, the frames held are decoded first, from the first
+     *  one after the preamble, and then the ones that follow; with a limit on
+     *  the frames that takes several calls. The buffer has room for a whole
+     *  attempt and two more frames with their preambles; it is allocated at
+     *  construction and does not grow. With a limit on the frames a call also
+     *  searches or reads no more samples than it brought plus one search window
+     *  and one frame with its preamble. */
     size_t process(const ComplexSample* samples, size_t n, size_t max_frames = 0);
 
     /** Next complete packet, oldest first. False when none is waiting. At most
@@ -572,9 +584,9 @@ public:
 
     /** Test seam of the stream air interface: the next preamble the search
      *  confirms is locked on, with `word` as the pilot word and
-     *  `frame_counter` (0 to 63) as the counter of the first frame after it.
-     *  Used once. A receiver of a stream configuration locks by no other way:
-     *  without this call it passes over the preambles it finds. Throws
+     *  `frame_counter` (0 to 63) as the counter of the first frame after it:
+     *  nothing is read from the pilots and nothing is confirmed. Used once; the
+     *  receiver reads both itself at every other preamble. Throws
      *  std::logic_error without the stream air interface, and
      *  std::invalid_argument for a counter past 63 or a word whose mode cannot
      *  be received. reset() clears it. */
@@ -584,6 +596,13 @@ public:
     void reset();
 
     CarrierRxState  state() const;
+    /** The attempt in progress, or the last one (stream air interface). Its
+     *  input sample indices count as frontEndRetuned() describes: at_preamble
+     *  is the first sample after the preamble, the others the sample after the
+     *  symbol that decided, so their differences are times. The counter and
+     *  at_counter change when a later decision takes the first one's place. A
+     *  lock made by setAcquisitionForTest() leaves no trace here. */
+    CarrierAcquireInfo acquisition() const;
     /** True while a gain or balance ahead of the receiver must not move:
      *  state() is not Searching. */
     bool gainShouldHold() const;
@@ -602,6 +621,9 @@ public:
 
     /** Samples buffered and not yet consumed. */
     size_t buffered() const;
+    /** Samples the buffer can hold as it is allocated. With air.on true it
+     *  never changes after construction. */
+    size_t bufferCapacity() const;
 
     // ---- readouts ----
     const CarrierLinkConfig&    config() const;
@@ -658,8 +680,8 @@ public:
     float wideCfoHz() const;
     /** A front end ahead of this receiver has retuned: from input sample
      *  `from_sample` on, the input it delivers is shifted by -delta_hz (the
-     *  front end removes delta_hz of the carrier offset). While locked the
-     *  receiver's own correction drops by delta_hz from that sample on, phase
+     *  front end removes delta_hz of the carrier offset). While locked or
+     *  acquiring the receiver's own correction drops by delta_hz from that sample on, phase
      *  continuous, so coarseOffsetHz() falls by delta_hz and cfoHz() does not
      *  change. While searching nothing is corrected, so only cfoHz()'s
      *  bookkeeping changes.

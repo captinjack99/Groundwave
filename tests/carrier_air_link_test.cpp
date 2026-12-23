@@ -86,6 +86,7 @@ Got receive(CarrierRx& rx, const ComplexBuf& x, uint8_t word, uint32_t counter) 
             if (id == g.total) ++g.in_place;
             ++g.total;
         }
+        if (rx.stats().locks_lost > 0) break;   // the receiver would now find the next preamble by itself
     }
     return g;
 }

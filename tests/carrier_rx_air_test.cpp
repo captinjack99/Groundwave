@@ -73,9 +73,10 @@ void popAll(LinkDepacketizer& d, std::vector<uint32_t>& ids) {
     while (d.pop(p)) ids.push_back(airtest::testPacketId(p));
 }
 
-/// `seam_counter_step` and `seam_word_step` are added to what the receiver is
+/// The run ends when the lock is lost: what the receiver then finds by itself
+/// is not this test's. `seam_counter_step` and `seam_word_step` are added to what the receiver is
 /// given (the controls).
-Run run(const OFDMParams& ofdm, uint8_t mode, const Variant& v, bool seam,
+Run run(const OFDMParams& ofdm, uint8_t mode, const Variant& v,
         uint32_t seam_counter_step, uint8_t seam_word_step, const Damage& damage = Damage()) {
     CarrierModes modes;
     modes.declared = {mode};
@@ -143,15 +144,15 @@ Run run(const OFDMParams& ofdm, uint8_t mode, const Variant& v, bool seam,
     }
 
     CarrierRx rx(cfg);
-    if (seam)
-        rx.setAcquisitionForTest(static_cast<uint8_t>(airWordEncode(mode, 0) + seam_word_step),
-                                 (r.first_counter + seam_counter_step) % kAirSuperframeFrames);
+    rx.setAcquisitionForTest(static_cast<uint8_t>(airWordEncode(mode, 0) + seam_word_step),
+                             (r.first_counter + seam_counter_step) % kAirSuperframeFrames);
     LinkPacket p;
     for (size_t at = from; at < samples.size(); at += 4096) {
         rx.process(samples.data() + at, std::min<size_t>(4096, samples.size() - at));
         while (rx.pop(p)) r.got.push_back(airtest::testPacketId(p));
         std::vector<CarrierRxFrame> f = rx.takeFrames();
         r.frames.insert(r.frames.end(), f.begin(), f.end());
+        if (rx.stats().locks_lost > 0) break;
     }
     r.stats = rx.stats();
     r.state = rx.state();
@@ -163,7 +164,7 @@ Run run(const OFDMParams& ofdm, uint8_t mode, const Variant& v, bool seam,
 void section(const char* name, const OFDMParams& ofdm, uint8_t mode) {
     for (const Variant& v : kVariants) {
         const std::string tag = std::string(name) + " mode " + std::to_string(mode) + ", " + v.name;
-        const Run r = run(ofdm, mode, v, true, 0, 0);
+        const Run r = run(ofdm, mode, v, 0, 0);
 
         const size_t n = r.expected.size();
         size_t same = 0;
@@ -210,7 +211,7 @@ void losses(const std::vector<airtest::Plan>& plans) {
 
         Damage d;
         d.payload_for_preamble = 24;   // a multiple of both cadences (4 and 1)
-        const Run a = run(plans[pi].p, 48, plain, true, 0, 0, d);
+        const Run a = run(plans[pi].p, 48, plain, 0, 0, d);
         std::printf("  %s, one preamble overwritten: packets expected %zu, received %zu, missed %llu, lost %llu\n",
                     name.c_str(), a.expected.size(), a.got.size(),
                     static_cast<unsigned long long>(a.stats.preambles_missed),
@@ -222,7 +223,7 @@ void losses(const std::vector<airtest::Plan>& plans) {
 
         Damage q;
         q.silent_from = 30;
-        const Run b = run(plans[pi].p, 48, plain, true, 0, 0, q);
+        const Run b = run(plans[pi].p, 48, plain, 0, 0, q);
         std::printf("  %s, silence from frame 30: frames %zu, loss reason %d\n", name.c_str(), b.frames.size(),
                     static_cast<int>(b.loss));
         check(b.loss == CarrierLockLoss::SignalGone && b.state == CarrierRxState::Searching &&
@@ -234,21 +235,19 @@ void losses(const std::vector<airtest::Plan>& plans) {
 void controls(const std::vector<airtest::Plan>& plans) {
     const Variant plain = kVariants[0];
     const Variant middle = kVariants[3];
-    struct Control { const char* name; bool seam; uint32_t counter_step; uint8_t word_step; };
+    struct Control { const char* name; uint32_t counter_step; uint8_t word_step; };
     const Control all[] = {
-        {"the counter one too high", true, 1, 0},
-        {"word of another version", true, 0, 2},
-        {"nothing given", false, 0, 0},
+        {"the counter one too high", 1, 0},
+        {"word of another version", 0, 2},
     };
     for (const size_t pi : {size_t{0}, size_t{1}, size_t{3}}) {
         for (const Control& c : all) {
             for (const Variant& v : {plain, middle}) {
                 const std::string tag = std::string(plans[pi].name) + " mode 48, " + v.name + ", " + c.name;
-                const Run r = run(plans[pi].p, 48, v, c.seam, c.counter_step, c.word_step);
+                const Run r = run(plans[pi].p, 48, v, c.counter_step, c.word_step);
                 std::printf("  %s: packets received %zu, frames %zu\n", tag.c_str(), r.got.size(), r.frames.size());
                 check(r.got.empty(), tag + ": no packet");
-                if (c.seam) check(r.loss == CarrierLockLoss::NoFrames, tag + ": the lock ends for lack of frames");
-                if (!c.seam) check(r.frames.empty() && r.stats.acquisitions == 0, tag + ": no lock");
+                check(r.loss == CarrierLockLoss::NoFrames, tag + ": the lock ends for lack of frames");
             }
         }
     }

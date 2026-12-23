@@ -36,9 +36,15 @@ inline constexpr uint32_t kAirAcquireEndFrames = 20;
  *  fewer than 2. */
 inline constexpr size_t kAirCounterMinBoundaries = 2;
 inline constexpr size_t kAirCounterMaxBoundaries = 4;
-/** The pilot timing check fails when |bd| exceeds this share of the cyclic
- *  prefix. The check is the caller's; it reports through failTiming(). */
-inline constexpr double kAirTimingLimitPrefixShare = 0.5;
+/** Once the caller's timing model has taken the slip of the counter in force
+ *  (replaceStored), the second counter decision should read no slip. When it
+ *  reads more than this share of the slips searched (AirSlipGrid::dmax), the
+ *  two decisions agree on the counter by chance and the lock is refused. Over
+ *  two paths that fade independently from pilot to pilot no right lock of
+ *  288,000 read more than 0.47 of the range. An echo about dmax samples late
+ *  can still refuse a right lock; the next preamble opens a new attempt. The
+ *  check is the caller's; it reports through failTiming(). */
+inline constexpr double kAirSlipAgainLimitShare = 0.5;
 
 /** Share of noise-only counter decisions that may pass a threshold. */
 inline constexpr double kAirCounterFalsePass = 1e-4;
@@ -71,7 +77,7 @@ enum class CarrierAcquireFail : uint8_t {
     CounterDisagrees,    ///< no two decisions agreed within 18 frames, and a later one read another value than an earlier one
     WordDisagrees,       ///< the second word read gives another legal word
     RepeatDeadline,      ///< a second read did not arrive in time
-    Timing,              ///< the pilot timing check did not pass
+    Timing,              ///< the second counter decision read another clock slip than the first
     PreambleAbsent,      ///< set by the carrier
     SamplesLost,         ///< set by the carrier
     Requested            ///< set by the carrier
@@ -156,8 +162,8 @@ public:
      *  value it saw. */
     Status confirmByPayload();
 
-    /** The pilot timing check did not pass. Fails a running or a confirmed
-     *  attempt. */
+    /** The caller's check of the timing did not pass
+     *  (kAirSlipAgainLimitShare). Fails a running or a confirmed attempt. */
     Status failTiming();
 
     Status status() const { return status_; }

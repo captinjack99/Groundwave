@@ -357,6 +357,9 @@ void modeChanges(const airtest::Plan& pl, uint8_t A, uint8_t B, uint8_t C) {
     check(p.tx.pendingMode() == C && p.tx.pendingSuperframe() == 12, tag + ": and the old mode follows it");
     check(p.tx.setMode(B) && p.tx.setMode(C), tag + ": a request and its withdrawal");
     check(p.runTo(12, 1) == 0 && p.tx.pendingMode() == -1 && p.tx.mode() == C, tag + ": nothing waits behind it");
+    // A robust mode ends with a flush of its interleaver at a change.
+    check(p.tx.stats().flush_cells > 0 && p.tx.stats().flush_cells == p.model.enc->stats().flush_cells,
+          tag + ": the cells given up to flushes are counted");
 
     // Across a restart: the latest request applies at once.
     p.model.schedule(A, 14);
