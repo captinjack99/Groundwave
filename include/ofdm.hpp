@@ -898,15 +898,24 @@ public:
      *  markDiscontinuity() is treated as marked. Consumed by the next
      *  demodulate() call. */
     void holdNextSymbol() { hold_pending_ = true; }
+    /** The channel estimate no longer describes the channel, for a reason the
+     *  caller knows (the signal was away, or its level or timing was wrong):
+     *  the next symbol that is not held starts the pilot smoothing and the
+     *  channel estimate over from its own pilots, and the pooled gain is
+     *  dropped, so previews use the preamble's estimate until a frame has been
+     *  pooled again. Unlike markDiscontinuity(), no symbol's noise variance is
+     *  raised and every symbol is learned from. */
+    void restartEstimate() { disc_restart_ = true; pool_h_.clear(); }
     /** Look at the next symbol without demodulating it: `cells` receives its
      *  data carriers over the estimate as it stands, turned back by the common
      *  phase of this symbol's own pilots, and `cell_nv` the noise variance of
      *  each cell (the per-bin noise over |H|^2). While a frame is being
      *  captured for poolFrame(), the estimate is the last pooled one, or the
-     *  preamble's before there is one; otherwise it is the per-symbol
-     *  estimate. Changes nothing: the demodulate() call that follows takes the
-     *  same samples as the same symbol. False, with the outputs untouched, when
-     *  `samples` is shorter than a symbol. */
+     *  preamble's when there is none: poolFrame() returning false drops it, and
+     *  so does a preamble when the frame before it was not pooled. Otherwise it
+     *  is the per-symbol estimate. Changes nothing: the demodulate() call that
+     *  follows takes the same samples as the same symbol. False, with the
+     *  outputs untouched, when `samples` is shorter than a symbol. */
     bool previewSymbol(const ComplexBuf& samples, ComplexBuf& cells,
                        std::vector<float>& cell_nv);
     /** Index the next demodulate() call is taken to have in the sequence. */
@@ -1118,6 +1127,7 @@ private:
     // The gain of the last pooled frame, fft_size entries in the window timing
     // in force (notifyWindowShift turns it); empty when there is none.
     ComplexBuf              pool_h_;
+    bool                    frame_pooled_ = false;  ///< no symbol demodulated since poolFrame() last succeeded
 
     // Pilot polarity (pilotPolarity): index of the next symbol in the
     // sequence, and the signs of the pilots of the symbol demodulate() is

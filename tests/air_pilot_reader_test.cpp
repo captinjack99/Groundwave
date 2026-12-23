@@ -259,6 +259,25 @@ void testValues(const airtest::Plan& pl) {
             for (size_t k = 0; k < sig.plan()->pilots; ++k)
                 off = std::max(off, std::abs(b.raw(i, s)[k] - turn * a.raw(i, s)[k]) / maxAbs(a.raw(i, s)));
     check(off < 1e-3, std::string(pl.name) + ": a 37 Hz offset turned out by the read offset");
+
+    // The same with the window moved after the first frame: the turn counts the
+    // samples from F0 at which each read was in fact made.
+    x0.resize(x0.size() + 8);   // the last reads run 4 samples past the signal
+    y.resize(y.size() + 8);
+    a.reset();
+    b.reset(c.cfo_hz);
+    for (size_t i = 0; i < frames; ++i) {
+        a.setCorrection(i ? 4.0 : 0.0);
+        b.setCorrection(i ? 4.0 : 0.0);
+        for (uint32_t s = 0; s < S; ++s) { readNext(a, x0, f0); readNext(b, y, f0); }
+    }
+    const std::complex<double> moved_turn = b.raw(0, 0)[0] / a.raw(0, 0)[0];
+    double moved_off = 0.0;
+    for (size_t i = 0; i < frames; ++i)
+        for (uint32_t s = 0; s < S; ++s)
+            for (size_t k = 0; k < sig.plan()->pilots; ++k)
+                moved_off = std::max(moved_off, std::abs(b.raw(i, s)[k] - moved_turn * a.raw(i, s)[k]) / maxAbs(a.raw(i, s)));
+    check(moved_off < 1e-3, std::string(pl.name) + ": the offset's turn follows a window move");
 }
 
 // Span of the boundary after frame b over S: more than 1 where a preamble stands.
@@ -407,6 +426,35 @@ void testTiming(const airtest::Plan& pl) {
     std::printf("  %s at 80 ppm: delay at the last symbol %.3f, bd says %.3f (%s, %zu frames)\n",
                 pl.name, want, -t.bd, t.from_line ? "line" : "no line", t.frames_fitted);
     check(t.from_line && std::fabs(-t.bd - want) < 0.3, std::string(pl.name) + ": the line gives the delay at the last symbol");
+}
+
+// The line through the frames runs over symbol durations, the preambles between
+// them included. A timing model that drifts while the signal does not gives a
+// delay that is a straight line in those, and in nothing else: nine frames of
+// FFT 1024, where the preamble before the last one is as long as a frame.
+void testTimingAcrossPreamble() {
+    const airtest::Plan big{"FFT 1024", airtest::ofdmOf(1024, 48000, CyclicPrefix::CP_1_8, 0)};
+    airtest::SignalConfig c;
+    c.ofdm = big.p;
+    c.fill_bytes = 4000;
+    airtest::Signal sig(c);
+    ComplexBuf x;
+    sig.appendFrames(10, x);
+    AirPilotReader rd = readerOf(sig, big.p);
+    const size_t frames = 9;
+    const uint32_t S = static_cast<uint32_t>(sig.symbols());
+    const uint64_t last_j = rd.symbolNumber(frames - 1, S - 1);
+    const double rate = 4.5 / static_cast<double>(last_j);
+    rd.setRate(rate);
+    readFrames(rd, x, f0Of(sig, big.p, sig.frames()[0].tx_start), frames);
+    const AirPilotTiming t = rd.timing(sig.word(), 0);
+    const double want = rate * static_cast<double>(last_j);
+    std::printf("  %s across a preamble (P_pre %u, %u symbols of %u a preamble): bd %.3f for %.3f (%s, %zu frames)\n",
+                big.name, sig.P_pre(), sig.preambleSymbols(), S, t.bd, want, t.from_line ? "line" : "no line",
+                t.frames_fitted);
+    check(sig.P_pre() == frames - 1, "the preamble falls before the last frame read");
+    check(t.from_line && std::fabs(t.bd - want) < 0.12,
+          "the line counts the preamble's symbols between the frames");
 }
 
 // -------------------------------------------------------------------------
@@ -586,6 +634,7 @@ void runBoundary() {
 void runTiming() {
     std::printf("=== pilot timing ===\n");
     for (const airtest::Plan& p : airtest::measuredPlans()) testTiming(p);
+    testTimingAcrossPreamble();
 }
 void runClock() {
     std::printf("=== 200 ppm ===\n");

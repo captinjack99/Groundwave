@@ -49,8 +49,8 @@ void AirAcquire::WordAccumulator::clear(size_t symbols, size_t groups) {
 }
 
 void AirAcquire::WordAccumulator::add(const AirPilotPlan& plan, uint32_t s, const PilotValues& now,
-                                      const PilotValues& prev) {
-    airWordAccumulate(plan, s, now, prev, x);
+                                      const PilotValues& prev, bool with_steady) {
+    airWordAccumulate(plan, s, now, prev, x, with_steady);
     if (seen[s]++ == 0) --missing;
 }
 
@@ -78,6 +78,7 @@ void AirAcquire::reset() {
     first_word_.clear(plan_->symbols, plan_->groups);
     fresh_word_.clear(plan_->symbols, plan_->groups);
     message_ = 0;
+    off_preamble_ = disagreed_ = false;
     word_symbol_ = counter_symbol_ = 0;
     word_again_ = counter_again_ = false;
     c0_ = b0_ = used_ = 0;
@@ -128,6 +129,22 @@ AirAcquire::Read AirAcquire::readCounter(size_t first_allowed) const {
     return r;
 }
 
+uint8_t AirAcquire::frame0Of(const Read& r) const {
+    return static_cast<uint8_t>((static_cast<size_t>(r.decision.best) + kPilotSuperframeFrames -
+                                 r.first % kPilotSuperframeFrames) % kPilotSuperframeFrames);
+}
+
+// Put a decision in force, at symbol m.
+void AirAcquire::takeCounter(const Read& r, size_t m) {
+    info_.counter_known = true;
+    info_.counter = frame0Of(r);
+    info_.slip_samples = r.decision.slip;
+    c0_ = static_cast<size_t>(r.decision.best);
+    b0_ = r.first;
+    used_ = r.count;
+    counter_symbol_ = m;
+}
+
 AirAcquire::Status AirAcquire::push(const PilotValues& q) {
     if (status_ != Status::Running) return status_;
     if (q.size() != plan_->pilots) throw std::invalid_argument("AirAcquire: wrong number of pilots");
@@ -145,9 +162,11 @@ AirAcquire::Status AirAcquire::push(const PilotValues& q) {
     // The word. The pair that starts a frame is not used.
     if (s != 0) {
         const PilotValues& prev = stored(m - 1);
-        first_word_.add(*plan_, s, q, prev);
+        first_word_.add(*plan_, s, q, prev, true);
         // Fresh symbols: both symbols of the pair come after the declaration.
-        if (info_.word_known && m >= word_symbol_ + 2) fresh_word_.add(*plan_, s, q, prev);
+        // The steady pilots are left out: their pairs read the word of any plan
+        // on these bins, so they would be no second proof of this one.
+        if (info_.word_known && m >= word_symbol_ + 2) fresh_word_.add(*plan_, s, q, prev, false);
     }
     if (!info_.word_known) {
         if (first_word_.missing == 0) {
@@ -179,34 +198,23 @@ AirAcquire::Status AirAcquire::push(const PilotValues& q) {
     }
 
     // The counter, once per completed boundary.
-    if (s + 1 == S) {
-        if (!info_.counter_known) {
-            const Read r = readCounter(0);
-            if (r.passes) {
-                info_.counter_known = true;
-                info_.slip_samples = r.decision.slip;
-                c0_ = static_cast<size_t>(r.decision.best);
-                b0_ = r.first;
-                used_ = r.count;
-                counter_symbol_ = m;
-                info_.counter = static_cast<uint8_t>(
-                    (c0_ + kPilotSuperframeFrames - b0_ % kPilotSuperframeFrames) % kPilotSuperframeFrames);
-                // Frame 0 follows a preamble, and preambles sit where f mod P_pre = 0.
-                if (info_.counter % p_pre_ != 0) {
-                    fail(CarrierAcquireFail::CounterOffPreamble);
-                    return status_;
-                }
-            }
-        } else if (!counter_again_) {
-            const Read r = readCounter(b0_ + used_);
-            if (r.passes) {
-                const size_t expected = (c0_ + r.first - b0_) % kPilotSuperframeFrames;
-                if (static_cast<size_t>(r.decision.best) != expected) {
-                    fail(CarrierAcquireFail::CounterDisagrees);
-                    return status_;
-                }
+    if (s + 1 == S && !counter_again_) {
+        const Read r = readCounter(info_.counter_known ? b0_ + used_ : 0);
+        if (r.passes) {
+            // Frame 0 follows a preamble, and preambles sit where f mod P_pre = 0.
+            const bool on_preamble = frame0Of(r) % p_pre_ == 0;
+            if (!info_.counter_known) {
+                if (on_preamble) takeCounter(r, m);
+                else off_preamble_ = true;
+            } else if (static_cast<size_t>(r.decision.best) == (c0_ + r.first - b0_) % kPilotSuperframeFrames) {
                 counter_again_ = true;
                 info_.slip_again_samples = r.decision.slip;
+            } else {
+                disagreed_ = true;
+                if (on_preamble) {
+                    takeCounter(r, m);
+                    ++info_.counter_replaced;
+                }
             }
         }
     }
@@ -221,9 +229,11 @@ AirAcquire::Status AirAcquire::push(const PilotValues& q) {
     if (!info_.word_known && m >= kAirWordDeadlineFrames * S)
         fail(CarrierAcquireFail::WordDeadline);
     else if (!info_.counter_known && m >= kAirCounterDeadlineFrames * S)
-        fail(CarrierAcquireFail::CounterDeadline);
-    else if ((!counter_again_ && m >= kAirRepeatDeadlineFrames * S) ||
-             (info_.word_known && info_.counter_known && !word_again_ && m >= counter_symbol_ + kAirWordAgainDeadlineFrames * S) ||
+        fail(off_preamble_ ? CarrierAcquireFail::CounterOffPreamble : CarrierAcquireFail::CounterDeadline);
+    else if (!counter_again_ && m >= kAirRepeatDeadlineFrames * S)
+        fail(disagreed_ ? CarrierAcquireFail::CounterDisagrees : CarrierAcquireFail::RepeatDeadline);
+    else if ((info_.word_known && info_.counter_known && !word_again_ &&
+              m >= std::max(counter_symbol_, word_symbol_) + kAirWordAgainDeadlineFrames * S) ||
              m >= kAirAcquireEndFrames * S)
         fail(CarrierAcquireFail::RepeatDeadline);
     return status_;

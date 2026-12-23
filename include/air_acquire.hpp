@@ -27,8 +27,8 @@ inline constexpr uint32_t kAirWordDeadlineFrames = 8;
 inline constexpr uint32_t kAirCounterDeadlineFrames = 12;
 /** The counter must have been decided a second time by symbol m1 + 18 S. */
 inline constexpr uint32_t kAirRepeatDeadlineFrames = 18;
-/** A declared word must have been read a second time within 5 S of the
- *  counter being known. */
+/** A declared word must have been read a second time within 5 S of the later
+ *  of its declaration and the counter in force being decided. */
 inline constexpr uint32_t kAirWordAgainDeadlineFrames = 5;
 /** No attempt runs past symbol m1 + 20 S. */
 inline constexpr uint32_t kAirAcquireEndFrames = 20;
@@ -60,13 +60,15 @@ double airCounterThreshold(size_t pilots, size_t terms, size_t slip_points);
 // The attempt
 // ---------------------------------------------------------------------------
 
-/** Why an attempt ended without a lock. */
+/** Why an attempt ended without a lock. A counter decision that does not fit
+ *  never ends an attempt by itself: the attempt runs on to a deadline, and
+ *  CounterOffPreamble or CounterDisagrees says then what was seen on the way. */
 enum class CarrierAcquireFail : uint8_t {
     None,
     WordDeadline,        ///< no word within 8 frames
-    CounterDeadline,     ///< no counter within 12 frames
-    CounterOffPreamble,  ///< the counter does not put a preamble where one was found
-    CounterDisagrees,    ///< the second counter decision reads another value
+    CounterDeadline,     ///< no counter within 12 frames, and no decision passed
+    CounterOffPreamble,  ///< no counter within 12 frames: every passing decision put no preamble where one was found
+    CounterDisagrees,    ///< no two decisions agreed within 18 frames, and a later one read another value than an earlier one
     WordDisagrees,       ///< the second word read gives another legal word
     RepeatDeadline,      ///< a second read did not arrive in time
     Timing,              ///< the pilot timing check did not pass
@@ -81,17 +83,25 @@ struct CarrierAcquireInfo {
     uint8_t  mode = 0;
     uint8_t  version = 0;
     bool     counter_known = false;
-    uint8_t  counter = 0;            ///< frame counter of frame 0
+    /** Frame counter of frame 0. May change while the attempt runs, see
+     *  counter_replaced. */
+    uint8_t  counter = 0;
     uint32_t frames_read = 0;        ///< whole frames read since the preamble
-    /** From the counter decision: samples per S symbols, preambles not
+    /** From the counter decision in force: samples per S symbols, preambles not
      *  included (a boundary that holds a preamble slips by more, in
-     *  proportion to its span). */
+     *  proportion to its span). Read from the values as they were referenced
+     *  then: after replaceStored(), a replacing decision gives the slip left
+     *  over by the caller's timing model. */
     double   slip_samples = 0.0;
     /** The same from the second counter decision, 0 until that rule is met.
      *  Both are read from the values as they were referenced then: after
      *  replaceStored() this one is the slip left over by the caller's timing
      *  model. */
     double   slip_again_samples = 0.0;
+    /** How often a later decision that read another value took the counter's
+     *  place. counter, slip_samples, and the time of the decision are then the
+     *  later one's. */
+    uint32_t counter_replaced = 0;
     CarrierAcquireFail last_fail = CarrierAcquireFail::None;
     uint64_t at_preamble = 0;        ///< input sample indices; the carrier fills
     uint64_t at_word = 0;            ///< them in, AirAcquire leaves them at 0
@@ -107,7 +117,13 @@ struct CarrierAcquireInfo {
  *  and the lock is confirmed when the counter has been decided again on later
  *  boundaries and the word read again from later symbols. A status other than
  *  Running is final until reset(), except that failTiming() may still refuse a
- *  confirmed lock. */
+ *  confirmed lock.
+ *
+ *  A channel that fades differently from pilot to pilot can make one counter
+ *  decision wrong. So a passing decision that puts no preamble at frame 0 is
+ *  ignored, and a later one that reads another value than the counter in force
+ *  replaces it; the wait for a second, agreeing decision, on boundaries that
+ *  do not overlap the first's, starts again from there. */
 class AirAcquire {
 public:
     enum class Status : uint8_t { Running, Confirmed, Failed };
@@ -133,7 +149,11 @@ public:
     void replaceStored(const std::vector<std::vector<PilotValues>>& frames);
 
     /** A codeword decoded from the held frames passed its CRC: confirms the
-     *  lock when word and counter are known, and does nothing otherwise. */
+     *  lock when word and counter are known, and does nothing otherwise. The
+     *  counter then in force is the lock's. A counter may have been replaced
+     *  after it was announced, so a caller that decodes before the lock is
+     *  confirmed must follow info() and frame0Counter() and not keep the first
+     *  value it saw. */
     Status confirmByPayload();
 
     /** The pilot timing check did not pass. Fails a running or a confirmed
@@ -143,7 +163,8 @@ public:
     Status status() const { return status_; }
     const CarrierAcquireInfo& info() const { return info_; }
 
-    /** Frame counter of frame 0, (c0 - b0) mod 64. 0 until the counter is known. */
+    /** Frame counter of frame 0, (c0 - b0) mod 64. 0 until the counter is known.
+     *  Until the status is Confirmed a later decision may change it. */
     uint32_t frame0Counter() const { return info_.counter; }
 
     /** Test control only: read the word the second time from the first
@@ -156,7 +177,8 @@ private:
         std::vector<uint32_t> seen;    ///< pairs added at in-frame index s
         size_t missing = 0;            ///< in-frame indices still without one
         void clear(size_t symbols, size_t groups);
-        void add(const AirPilotPlan& plan, uint32_t s, const PilotValues& now, const PilotValues& prev);
+        void add(const AirPilotPlan& plan, uint32_t s, const PilotValues& now, const PilotValues& prev,
+                 bool with_steady);
     };
     struct Read {
         bool passes = false;
@@ -182,12 +204,17 @@ private:
     std::vector<std::vector<PilotValues>> frames_;
     size_t symbols_ = 0;               ///< symbols pushed
     WordAccumulator first_word_, fresh_word_;
+    bool off_preamble_ = false;        ///< a passing decision was ignored: frame 0 off the preamble interval
+    bool disagreed_ = false;           ///< a later decision read another value than the counter in force
     uint8_t message_ = 0;              ///< the declared word
     size_t word_symbol_ = 0;           ///< symbol at which it was declared
     bool word_again_ = false;          ///< rule: the word read a second time
     bool counter_again_ = false;       ///< rule: the counter decided a second time
     size_t counter_symbol_ = 0;        ///< symbol at which the counter was decided
     size_t c0_ = 0, b0_ = 0, used_ = 0;  ///< counter of the frame before boundary b0; boundaries used
+
+    uint8_t frame0Of(const Read& r) const;
+    void takeCounter(const Read& r, size_t m);
 };
 
 } // namespace gw

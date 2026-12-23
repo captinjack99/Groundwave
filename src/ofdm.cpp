@@ -816,8 +816,11 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
 
     sym_index_ = 0;   // the symbols that follow a preamble count from 0
     // A new lock, or a window moved without notice, leaves the pooled gain
-    // behind; so does a new preamble for the clock-rate gap count.
-    if (!refresh || refresh_wide_) pool_h_.clear();
+    // behind, and so does a frame that was not pooled: the gain would be of
+    // unlimited age beside this preamble's estimate. A new preamble also
+    // restarts the clock-rate gap count.
+    if (!refresh || refresh_wide_ || !frame_pooled_) pool_h_.clear();
+    frame_pooled_ = false;
     sro_held_ = 0;
 
     // ---- Fractional CFO estimate (Moose) ----------------------------------
@@ -1303,6 +1306,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     const bool held = hold_pending_ && !disc;
     hold_pending_ = false;
     held_last_ = held;
+    frame_pooled_ = false;
 
     // Channel estimation: Wiener or LS + pilot interpolation (chosen per
     // preamble when MMSE is enabled, see setWienerAutoSelect()).
@@ -2386,6 +2390,10 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     const size_t npil = alloc_.pilotCount();
     const size_t Nd   = alloc_.dataCount();
     if (info) *info = PooledFrameInfo();
+    // A frame that is not pooled, for any reason, leaves no gain for previews:
+    // one from an earlier frame may no longer be the channel, and a preview over
+    // it can hold every symbol of the frames that follow.
+    pool_h_.clear();
     if (S == 0 || npil == 0 || Nd == 0 || pre_k_ == 0 || pre_h_.size() != N ||
         cap_y_.size() != S * N || cap_hp_.size() != S * npil ||
         cap_sign_.size() != S * npil || cap_disc_.size() != S || cap_disc_nv_.size() != S) return false;
@@ -2721,6 +2729,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
 
     pool_h_.assign(N, ComplexSample(0.f, 0.f));
     for (size_t bin : act) pool_h_[bin] = ComplexSample(hp[bin]);
+    frame_pooled_ = true;
 
     cells.assign(S * Nd, ComplexSample(0.f, 0.f));
     cell_nv.assign(S * Nd, 0.f);
@@ -2744,6 +2753,7 @@ void OFDMDemodulator::reset() {
     sym_index_ = 0; cur_sign_.clear();
     disc_pending_ = false; disc_restart_ = false; restart_now_ = false; disc_nv_ = 0.f;
     hold_pending_ = false; held_last_ = false; sro_held_ = 0; pool_h_.clear();
+    frame_pooled_ = false;
     std::fill(ch_est_.begin(), ch_est_.end(), ComplexSample(1.f, 0.f));
     std::fill(ch_mag_.begin(), ch_mag_.end(), 1.f);
     std::fill(pilot_ls_prev_.begin(), pilot_ls_prev_.end(), ComplexSample(1.f, 0.f));

@@ -200,10 +200,15 @@ private:
 
 /** Add the pair product of symbol s (in-frame index, 1 .. S - 1) to the word
  *  soft vector x (size (S - 1) G, zero-filled by the caller before the first
- *  call): for every non-steady and steady pilot k of group q, x[(s - 1) G + q]
- *  += p(s, k) p(s - 1, k) q_now[k] conj(q_prev[k]). */
+ *  call): for every pilot k of group q, x[(s - 1) G + q]
+ *  += p(s, k) p(s - 1, k) q_now[k] conj(q_prev[k]). The steady pilots count in
+ *  group 0.
+ *
+ *  A steady pilot's sign p is +1 in every plan, so its pairs read the word of
+ *  any plan on the same bins. With `with_steady` false they are left out, and
+ *  what is read depends on this plan's signs alone. */
 void airWordAccumulate(const AirPilotPlan& plan, uint32_t s, const PilotValues& q_now,
-                       const PilotValues& q_prev, PilotValues& x);
+                       const PilotValues& q_prev, PilotValues& x, bool with_steady = true);
 
 struct AirWordDecision {
     uint8_t message = 0;      ///< the best of the 256 messages

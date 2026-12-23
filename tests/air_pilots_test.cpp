@@ -300,6 +300,41 @@ void testWordNoise() {
 }
 
 // -------------------------------------------------------------------------
+// The accumulator without the steady pilots
+// -------------------------------------------------------------------------
+void testWordWithoutSteady() {
+    std::printf("=== word soft vector without the steady pilots ===\n");
+    std::mt19937_64 rng(0x57EAu);
+    std::normal_distribution<double> g(0.0, 1.0);
+    for (const Named& np : refPlans()) {
+        const auto plan = planOf(np.p);
+        const size_t n = (plan->symbols - 1) * plan->groups;
+        PilotValues now(plan->pilots), prev(plan->pilots), with(n), without(n);
+        size_t steady = 0;
+        for (size_t k = 0; k < plan->pilots; ++k) {
+            now[k] = {g(rng), g(rng)};
+            prev[k] = {g(rng), g(rng)};
+            steady += plan->group[k] < 0;
+        }
+        const uint32_t s = 2;
+        airWordAccumulate(*plan, s, now, prev, with);
+        airWordAccumulate(*plan, s, now, prev, without, false);
+        PilotValues fixed(n);
+        for (size_t k = 0; k < plan->pilots; ++k)
+            if (plan->group[k] < 0) fixed[(s - 1) * plan->groups] += now[k] * std::conj(prev[k]);
+        double worst = 0.0;
+        for (size_t i = 0; i < n; ++i) worst = std::max(worst, std::abs(with[i] - without[i] - fixed[i]));
+        check(steady > 0 && worst < 1e-12, std::string(np.name) + ": exactly the steady pilots' pairs are left out");
+        // The steady pilots' signs are the same in every plan.
+        bool fixed_sign = true;
+        for (size_t t = 0; t < plan->symbols; ++t)
+            for (size_t k = 0; k < plan->pilots; ++k)
+                if (plan->group[k] < 0) fixed_sign = fixed_sign && plan->patternSign(t, k) == 1;
+        check(fixed_sign, std::string(np.name) + ": a steady pilot's pattern sign is +1");
+    }
+}
+
+// -------------------------------------------------------------------------
 // W, the counter pattern, and the full pilot sign
 // -------------------------------------------------------------------------
 void testCounterAndSigns() {
@@ -793,6 +828,7 @@ int main() {
     testPolarity();
     testWord();
     testWordNoise();
+    testWordWithoutSteady();
     testCounterAndSigns();
     testIdentity();
     testCounter();
