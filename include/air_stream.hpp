@@ -133,6 +133,10 @@ public:
      *  nothing and allocates nothing. */
     size_t nextFramePayloadBytes() const;
 
+    /** As above, less what the service message of `src` takes of it, waiting
+     *  or already started: the room left for the queued packets. */
+    size_t nextFramePayloadBytes(const LinkPacketizer& src) const;
+
     /** The frames still to be emitted until a receiver has every packet byte
      *  pulled so far: on robust modes through the whole interleaver delay and a
      *  repeated tail, on dense modes through the end of the block. Containers

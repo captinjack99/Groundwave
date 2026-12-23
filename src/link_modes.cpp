@@ -457,9 +457,14 @@ bool linkContainerOpen(const uint8_t* container, size_t container_bytes,
 // Packetizer
 // =========================================================================
 
-bool LinkPacketizer::push(uint8_t stream, const uint8_t* data, size_t len) {
-    if (stream >= kLinkMaxStreams || len == 0 || len > kLinkMaxPacketBytes || !data)
-        return false;
+namespace {
+
+bool packetFits(uint8_t stream, const uint8_t* data, size_t len) {
+    return stream < kLinkMaxStreams && len != 0 && len <= kLinkMaxPacketBytes && data;
+}
+
+/** Header, data, and CRC-16: the packet as it goes into containers. */
+std::vector<uint8_t> packetBytes(uint8_t stream, const uint8_t* data, size_t len) {
     std::vector<uint8_t> p(2 + len + kLinkPacketCrcBytes);
     const unsigned hdr = (static_cast<unsigned>(stream) << 13) |
                          (static_cast<unsigned>(len) << 2);
@@ -469,13 +474,60 @@ bool LinkPacketizer::push(uint8_t stream, const uint8_t* data, size_t len) {
     const uint16_t crc = crc16Ccitt(p.data(), 2 + len);
     p[2 + len] = static_cast<uint8_t>(crc >> 8);
     p[3 + len] = static_cast<uint8_t>(crc & 0xFFu);
+    return p;
+}
+
+}  // namespace
+
+bool LinkPacketizer::push(uint8_t stream, const uint8_t* data, size_t len) {
+    if (!packetFits(stream, data, len)) return false;
+    std::vector<uint8_t> p = packetBytes(stream, data, len);
     bytes_ += p.size();
     q_.push_back(std::move(p));
     return true;
 }
 
+bool LinkPacketizer::pushService(const uint8_t* data, size_t len) {
+    if (!packetFits(kLinkServiceStream, data, len)) return false;
+    std::vector<uint8_t> p = packetBytes(kLinkServiceStream, data, len);
+    bytes_ += p.size();
+    bytes_ -= svc_.size();
+    svc_ = std::move(p);
+    return true;
+}
+
+size_t LinkPacketizer::serviceBytes() const {
+    return svc_.size() + (front_is_service_ && off_ > 0 ? q_.front().size() - off_ : 0);
+}
+
+LinkServiceShare LinkPacketizer::serviceShare() const {
+    LinkServiceShare s;
+    if (off_ > 0) {
+        s.head = q_.front().size() - off_;
+        s.head_is_service = front_is_service_;
+    }
+    s.waiting = svc_.size();
+    return s;
+}
+
+void LinkServiceShare::container(size_t data_bytes) {
+    size_t pos = std::min(head, data_bytes);
+    head -= pos;
+    if (head_is_service) taken += pos;
+    // The rule of fillContainer: a header never straddles two containers.
+    if (head == 0 && waiting > 0 && data_bytes - pos >= 2) {
+        const size_t take = std::min(waiting, data_bytes - pos);
+        head = waiting - take;
+        head_is_service = true;
+        waiting = 0;
+        taken += take;
+    }
+}
+
 void LinkPacketizer::clear() {
     q_.clear();
+    svc_.clear();
+    front_is_service_ = false;
     bytes_ = 0;
     off_ = 0;
 }
@@ -495,13 +547,19 @@ size_t LinkPacketizer::fillContainer(uint8_t* data, size_t data_bytes,
         taken += take;
         if (off_ == f.size()) { bytes_ -= f.size(); q_.pop_front(); off_ = 0; }
     }
-    while (pos < data_bytes && !q_.empty()) {
+    while (pos < data_bytes && !empty()) {
         const size_t rem = data_bytes - pos;
         if (rem < 2) {             // a header never straddles two containers
             data[pos++] = 0;
             break;
         }
         if (pointer == kLinkNoPointer) pointer = static_cast<uint16_t>(pos);
+        // A packet boundary: the service message goes first.
+        front_is_service_ = !svc_.empty();
+        if (front_is_service_) {
+            q_.push_front(std::move(svc_));
+            svc_.clear();
+        }
         const auto& f = q_.front();
         const size_t take = std::min(f.size(), rem);
         std::memcpy(data + pos, f.data(), take);
@@ -519,6 +577,8 @@ size_t LinkPacketizer::fillContainer(uint8_t* data, size_t data_bytes,
 
 void LinkDepacketizer::reset() {
     out_.clear();
+    service_out_.clear();
+    superframe_ = 0;
     stats_ = LinkDepacketizerStats();
     resync_ = true;
     have_seq_ = false;
@@ -533,6 +593,13 @@ bool LinkDepacketizer::pop(LinkPacket& out) {
     if (out_.empty()) return false;
     out = std::move(out_.front());
     out_.pop_front();
+    return true;
+}
+
+bool LinkDepacketizer::popService(LinkPacket& out) {
+    if (service_out_.empty()) return false;
+    out = std::move(service_out_.front());
+    service_out_.pop_front();
     return true;
 }
 
@@ -564,10 +631,12 @@ void LinkDepacketizer::finishPacket() {
     }
     if (ok) {
         d.resize(len);
-        out_.push_back(std::move(partial_pkt_));
-        ++stats_.packets;
-        if (out_.size() > kLinkMaxPendingPackets) {   // nobody is popping: drop the oldest, loudly
-            out_.pop_front();
+        const bool service = service_apart_ && partial_pkt_.stream == kLinkServiceStream;
+        std::deque<LinkPacket>& q = service ? service_out_ : out_;
+        q.push_back(std::move(partial_pkt_));
+        ++(service ? stats_.service_packets : stats_.packets);
+        if (q.size() > kLinkMaxPendingPackets) {   // nobody is popping: drop the oldest, loudly
+            q.pop_front();
             ++stats_.packets_dropped_full;
         }
     } else {
@@ -611,6 +680,7 @@ void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t 
         const size_t total = len + kLinkPacketCrcBytes;  // data, then CRC-16
         const size_t take = std::min(total, data_bytes - pos);
         partial_pkt_.stream = stream;
+        partial_pkt_.superframe = superframe_;
         partial_pkt_.data.assign(data + pos, data + pos + take);
         partial_len_ = len;
         pos += take;
@@ -625,7 +695,8 @@ void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t 
 }
 
 void LinkDepacketizer::onContainer(const uint8_t* data, size_t data_bytes,
-                                   uint16_t pointer, uint8_t seq) {
+                                   uint16_t pointer, uint8_t seq, uint64_t superframe) {
+    superframe_ = superframe;
     ++stats_.containers;
     seq = static_cast<uint8_t>(seq & 31u);
     if (!resync_ && have_seq_ && seq != expect_seq_) {

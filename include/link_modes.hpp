@@ -246,11 +246,15 @@ bool linkContainerOpen(const uint8_t* container, size_t container_bytes,
 struct LinkPacket {
     uint8_t              stream = 0;
     std::vector<uint8_t> data;
+    /** The superframe of the container that holds the packet's header, as
+     *  given to LinkDepacketizer::onContainer (0 where there are none). */
+    uint64_t             superframe = 0;
 };
 
 inline constexpr size_t kLinkMaxPacketBytes = 2047;     ///< data bytes (the 11-bit length field)
 inline constexpr size_t kLinkPacketCrcBytes = 2;        ///< CRC-16 after the data, not in the length
 inline constexpr unsigned kLinkMaxStreams   = 8;
+inline constexpr uint8_t  kLinkServiceStream = 7;       ///< the stream of service messages
 
 /** Bytes (with packet headers) a transmit queue may hold. CarrierTx::push
  *  refuses a packet that would take the queue past this: 1 MiB is 85 s of
@@ -263,12 +267,39 @@ inline constexpr size_t kLinkMaxQueuedBytes = size_t(1) << 20;
  *  LinkDepacketizerStats::packets_dropped_full. */
 inline constexpr size_t kLinkMaxPendingPackets = 4096;
 
-/** TX side: a queue of packets that fills containers. Copyable. */
+/** What a service message takes from the containers that come next, worked
+ *  out without touching the queue: call container() once for each, in order,
+ *  with its data size. Made by LinkPacketizer::serviceShare(). */
+struct LinkServiceShare {
+    size_t   head = 0;               ///< bytes still to go of the packet in progress
+    bool     head_is_service = false;
+    size_t   waiting = 0;            ///< size of a message not yet started (0: none)
+    uint64_t taken = 0;              ///< service bytes in the containers so far
+    void container(size_t data_bytes);
+};
+
+/** TX side: a queue of packets that fills containers, and one slot for a
+ *  service message. Copyable. */
 class LinkPacketizer {
 public:
     /** Queue one packet. False (nothing queued) for a stream above 7 or a
      *  length of 0 or more than 2047. */
     bool push(uint8_t stream, const uint8_t* data, size_t len);
+
+    /** Put a message of kLinkServiceStream in the service slot. It leaves at
+     *  the next packet boundary, ahead of every queued packet. A newer message
+     *  replaces one that has not started; one already started is finished, and
+     *  the newer one follows it. False (nothing changed) for a length that
+     *  push() refuses. */
+    bool pushService(const uint8_t* data, size_t len);
+    /** Drop the message in the slot, if it has not started. */
+    void clearService() { bytes_ -= svc_.size(); svc_.clear(); }
+    /** A message is in the slot: none of it has left yet. */
+    bool serviceWaiting() const { return !svc_.empty(); }
+    /** Bytes (with header and CRC) of the service messages still to be sent:
+     *  the waiting one and the rest of one already started. */
+    size_t serviceBytes() const;
+    LinkServiceShare serviceShare() const;
 
     /** Fill `data_bytes` of container data. Continues the packet left over
      *  from the last call, then starts new ones; pads with zero bytes when the
@@ -277,22 +308,26 @@ public:
      *  from the queue (header and packet bytes, no padding). */
     size_t fillContainer(uint8_t* data, size_t data_bytes, uint16_t& pointer);
 
-    bool   empty() const { return q_.empty(); }
-    size_t queuedPackets() const { return q_.size(); }
+    /** These three count the service message too. */
+    bool   empty() const { return q_.empty() && svc_.empty(); }
+    size_t queuedPackets() const { return q_.size() + (svc_.empty() ? 0 : 1); }
     /** Bytes (with headers) still to be sent. */
     size_t queuedBytes() const { return bytes_ - off_; }
     void   clear();
 
 private:
     std::deque<std::vector<uint8_t>> q_;  ///< header + payload per packet
-    size_t bytes_ = 0;                    ///< total size of everything in q_
+    std::vector<uint8_t> svc_;            ///< the service slot, header + payload
+    size_t bytes_ = 0;                    ///< total size of everything in q_ and svc_
     size_t off_ = 0;                      ///< bytes of q_.front() already sent
+    bool   front_is_service_ = false;     ///< q_.front() came from the slot
 };
 
 struct LinkDepacketizerStats {
     uint64_t containers      = 0;  ///< containers fed
     uint64_t containers_lost = 0;  ///< reported lost (onLost count)
     uint64_t packets         = 0;
+    uint64_t service_packets = 0;  ///< complete service messages kept apart (see keepServiceApart)
     uint64_t partials_dropped = 0; ///< packets abandoned part-way
     uint64_t resyncs         = 0;  ///< times a pointer re-established sync
     uint64_t seq_gaps        = 0;  ///< containers whose sequence number was not the next one
@@ -305,9 +340,10 @@ struct LinkDepacketizerStats {
 class LinkDepacketizer {
 public:
     /** One container whose CRC passed. `data` is the container data
-     *  (container_bytes - 6 bytes). */
+     *  (container_bytes - 6 bytes). `superframe` says where the container lies
+     *  and goes on the packets whose header it holds. */
     void onContainer(const uint8_t* data, size_t data_bytes,
-                     uint16_t pointer, uint8_t seq);
+                     uint16_t pointer, uint8_t seq, uint64_t superframe = 0);
 
     /** `count` containers (at least one) did not decode. The partial packet is
      *  dropped and the next container's pointer re-establishes sync. The 5-bit
@@ -326,6 +362,13 @@ public:
     bool pop(LinkPacket& out);
     size_t available() const { return out_.size(); }
 
+    /** Off (default): packets of kLinkServiceStream come out of pop() like any
+     *  other. On: they are kept apart and come out of popService() only. The
+     *  setting survives reset(). */
+    void keepServiceApart(bool on) { service_apart_ = on; }
+    /** Next complete service message, oldest first. False when none waits. */
+    bool popService(LinkPacket& out);
+
     const LinkDepacketizerStats& stats() const { return stats_; }
     void reset();
 
@@ -334,6 +377,9 @@ private:
     void parseFrom(const uint8_t* data, size_t data_bytes, size_t pos);
 
     std::deque<LinkPacket> out_;
+    std::deque<LinkPacket> service_out_;
+    bool     service_apart_ = false;
+    uint64_t superframe_ = 0;   ///< of the container being read
     LinkDepacketizerStats  stats_;
     bool    resync_   = true;
     bool    have_seq_ = false;

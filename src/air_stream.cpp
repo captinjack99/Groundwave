@@ -209,14 +209,18 @@ uint64_t startFillerEnd(const Grid& g, bool robust, uint64_t u) {
 /** The payload bytes of the containers that filling the period cells [a, b)
  *  pulls, when codewords up to `loaded` (-1: none) are already built; advances
  *  `loaded`. */
-uint64_t pullBytes(const Grid& g, uint64_t a, uint64_t b, uint64_t pre_end, int64_t& loaded) {
+uint64_t pullBytes(const Grid& g, uint64_t a, uint64_t b, uint64_t pre_end, int64_t& loaded,
+                   LinkServiceShare* share) {
     a = std::max(a, pre_end);
     b = std::min(b, g.Ng);
     if (a >= b) return 0;
     const uint64_t first = std::max(g.unitIndexAt(a), static_cast<uint64_t>(loaded + 1));
     const uint64_t last = g.unitIndexAt(b - 1);
     uint64_t bytes = 0;
-    for (uint64_t i = first; i <= last; ++i) bytes += g.unitBytes(i);
+    for (uint64_t i = first; i <= last; ++i) {
+        bytes += g.unitBytes(i);
+        if (share) share->container(static_cast<size_t>(g.unitBytes(i)));
+    }
     loaded = std::max(loaded, static_cast<int64_t>(last));
     return bytes;
 }
@@ -287,7 +291,7 @@ struct AirStreamEncoder::Impl {
         return (p.last_of_superframe && needsFlush(m, next)) ? m.il.conv.D_il : 0;
     }
 
-    size_t nextPayload() const;
+    size_t nextPayload(LinkServiceShare* share) const;
 
     Conv* convFor(uint64_t B_c, uint64_t P) {
         for (auto& c : convs)
@@ -418,7 +422,7 @@ struct AirStreamEncoder::Impl {
 
 /** The walk of emitFrame and produce() over the next frame, with the grid
  *  arithmetic alone: nothing is built and nothing changes. */
-size_t AirStreamEncoder::Impl::nextPayload() const {
+size_t AirStreamEncoder::Impl::nextPayload(LinkServiceShare* share) const {
     if (!ok || !started) return 0;
     const PeriodInfo p = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, Zn * kAirSuperframeFrames + fn);
     if (!p.ok) return 0;
@@ -437,7 +441,7 @@ size_t AirStreamEncoder::Impl::nextPayload() const {
     } else {
         g = *lay;
     }
-    if (m.robust()) return static_cast<size_t>(pullBytes(g, at, at + SD, filler_end, loaded));
+    if (m.robust()) return static_cast<size_t>(pullBytes(g, at, at + SD, filler_end, loaded, share));
 
     uint64_t bytes = 0;
     uint64_t left = SD - std::min(SD, held);
@@ -450,7 +454,7 @@ size_t AirStreamEncoder::Impl::nextPayload() const {
         }
         const uint64_t len = airBlockLength(g.Ng, g.K_b, g.C, at / (g.K_b * g.C));
         if (len == 0) break;
-        bytes += pullBytes(g, at, at + len, filler_end, loaded);
+        bytes += pullBytes(g, at, at + len, filler_end, loaded, share);
         at += len;
         left -= std::min(left, len);
     }
@@ -483,7 +487,13 @@ uint8_t AirStreamEncoder::currentMode() const { return impl_->cur ? impl_->nextM
 uint8_t AirStreamEncoder::sequence() const { return impl_->seq; }
 const AirStreamEncoderStats& AirStreamEncoder::stats() const { return impl_->st; }
 
-size_t AirStreamEncoder::nextFramePayloadBytes() const { return impl_->nextPayload(); }
+size_t AirStreamEncoder::nextFramePayloadBytes() const { return impl_->nextPayload(nullptr); }
+
+size_t AirStreamEncoder::nextFramePayloadBytes(const LinkPacketizer& src) const {
+    LinkServiceShare share = src.serviceShare();
+    const size_t room = impl_->nextPayload(&share);
+    return room - static_cast<size_t>(share.taken);
+}
 
 size_t AirStreamEncoder::framesUntilSent() const {
     const Impl& m = *impl_;
@@ -860,7 +870,7 @@ struct AirStreamDecoder::Impl {
         if (accepted) {
             flushLost();
             sink->onContainer(cont.data() + 2, static_cast<size_t>(shape.container_bytes) - kLinkContainerOverhead,
-                              pointer, sq);
+                              pointer, sq, ap.Z);
             ++rep->decoded;
             ++st.decoded;
         } else {
