@@ -83,12 +83,6 @@ std::string tag(const RefPlan& p, int mode, const char* what) {
     return std::string(p.name) + " mode " + std::to_string(mode) + ": " + what;
 }
 
-// Checks that a section adds for itself; main runs them.
-std::vector<void (*)(const std::vector<RefPlan>&)>& liveChecks() {
-    static std::vector<void (*)(const std::vector<RefPlan>&)> v;
-    return v;
-}
-
 // -------------------------------------------------------------------------
 void testFrameRule(const std::vector<RefPlan>& plans) {
     std::printf("[frame rule: vector 1]\n");
@@ -684,52 +678,11 @@ void testCapacity(const std::vector<RefPlan>& plans) {
     }
 }
 
-// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-// Comparisons with the header-frame geometry and profile. Everything that
-// needs them is between these two lines and registers itself: the section is
-// removed whole with them. GW_AIR_FRAME_PRINT=1 also prints the recorded
-// per-mode rows from the geometry.
-// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-namespace frame_codec_comparison {
-
-void testAgainstHeaderFrames(const std::vector<RefPlan>& plans) {
-    std::printf("[live: frame length and codeword sizes against the header frames]\n");
-    // The header frame's own length for mode 48 is the same S on every plan.
-    for (const RefPlan& p : plans) {
-        const LinkFrameProfile prof = linkFrameProfileFor(p.ofdm, {48}, 0.100);
-        checkEq(prof.symbols, p.S, std::string(p.name) + ": the header frame of mode 48 is S");
-    }
-    const bool print = std::getenv("GW_AIR_FRAME_PRINT") != nullptr;
-    size_t row = 0;
-    for (int m = 0; m < 64; ++m) {
-        if (!linkMode(static_cast<uint8_t>(m))) continue;
-        LinkFrameConfig cfg;
-        cfg.data_cells_per_symbol = 97;
-        cfg.symbols_per_frame = 400;
-        cfg.pls_copies = linkPlsCopiesFor(static_cast<uint8_t>(m));
-        const LinkFrameGeometry g = linkFrameGeometry(cfg, static_cast<uint8_t>(m));
-        check(g.ok, "linkFrameGeometry builds every defined mode on a long frame");
-        if (print)
-            std::printf("    {%d, %zu, %zu},\n", m, g.cells_per_codeword, g.payload_bytes_per_codeword);
-        const bool same = row < sizeof kRecordedModes / sizeof kRecordedModes[0] && kRecordedModes[row].mode == m &&
-                          kRecordedModes[row].C == g.cells_per_codeword &&
-                          kRecordedModes[row].B_full == g.payload_bytes_per_codeword;
-        check(print || same, "the recorded row of each mode is the header frame's");
-        ++row;
-    }
-}
-
-const bool kRegistered = (liveChecks().push_back(&testAgainstHeaderFrames), true);
-
-} // namespace frame_codec_comparison
-// <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
-
 } // namespace
 
 int main() {
     const std::vector<RefPlan> plans = makePlans();
     testModeInfo();
-    for (auto f : liveChecks()) f(plans);
     testFrameRule(plans);
     testGrid(plans);
     testInterleaver(plans);

@@ -227,11 +227,6 @@ target_link_libraries(config_v4_test gw_core)
 add_test(NAME config_v4_test COMMAND config_v4_test rest)
 add_test(NAME config_v4_agreement_test COMMAND config_v4_test agreement)
 
-# Air interface v2 frame codec: geometry, PLS v2, containers and packets,
-# loss handling, AWGN gates, repetition gain, OFDM end to end.
-add_executable(link_frame_test link_frame_test.cpp)
-target_link_libraries(link_frame_test gw_core)
-add_test(NAME link_frame_test COMMAND link_frame_test)
 add_executable(air_pilots_test air_pilots_test.cpp)
 target_link_libraries(air_pilots_test gw_core)
 add_test(NAME air_pilots_test COMMAND air_pilots_test)
