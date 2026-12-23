@@ -7,6 +7,7 @@
 #include "air_stream.hpp"
 
 #include <array>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -14,7 +15,7 @@ namespace gw {
 
 namespace {
 
-// The transmitter of the stream air interface: the cells of AirStreamEncoder,
+// The frames of a CarrierTx: the cells of AirStreamEncoder,
 // pilots that carry the mode word and the frame counter, and the padded
 // preamble before every frame with f mod P_pre = 0. The position on the air is
 // the encoder's. It drives the modulator and the packet queue of its owner.
@@ -219,28 +220,12 @@ struct CarrierTx::Impl {
     CarrierLinkConfig    cfg;
     SubcarrierAllocation alloc;
     OFDMModulator        mod;
-    LinkFrameEncoder     enc;
     LinkPacketizer       pk;
     CarrierTxStats       stats;
-    uint8_t  mode          = 0;
-    uint8_t  counter       = 0;   // 6-bit counter of the next frame
-    bool     need_preamble = true;
-    uint32_t since_preamble = 0;  // frames sent since (and including) the last preamble frame
-    // Set when cfg.air.on: every method that depends on the frame format goes
-    // to it, and the header-frame members above are not used.
-    std::unique_ptr<StreamTx> air;
+    StreamTx             air;   // uses the members above
 
     explicit Impl(const CarrierLinkConfig& c)
-        : cfg(c), alloc(computeAllocation(c.ofdm)), mod(c.ofdm), enc(c.frame),
-          mode(c.tx_mode) {
-        if (cfg.air.on) air = std::make_unique<StreamTx>(cfg, mod, pk, stats);
-    }
-
-    bool preambleDue() const {
-        if (need_preamble) return true;
-        return cfg.preamble_every_frames > 0 &&
-               since_preamble >= cfg.preamble_every_frames;
-    }
+        : cfg(c), alloc(computeAllocation(c.ofdm)), mod(c.ofdm), air(cfg, mod, pk, stats) {}
 };
 
 CarrierTx::CarrierTx(const CarrierLinkConfig& cfg) {
@@ -264,27 +249,18 @@ bool CarrierTx::push(uint8_t stream, const uint8_t* data, size_t len) {
 
 size_t CarrierTx::queuedBytes() const { return impl_->pk.queuedBytes(); }
 
-size_t CarrierTx::framePayloadBytes() const {
-    if (impl_->air) return impl_->air->enc.nextFramePayloadBytes();
-    return linkFrameGeometry(impl_->cfg.frame, impl_->mode).payload_bytes_per_frame;
-}
+size_t CarrierTx::framePayloadBytes() const { return impl_->air.enc.nextFramePayloadBytes(); }
 
-// With the header frames every byte pulled is on the air when emitFrame
-// returns, no mode ever waits, and there is no superframe.
-size_t CarrierTx::framesUntilSent() const {
-    if (impl_->air) return impl_->air->enc.framesUntilSent();
-    return 0;
-}
+size_t CarrierTx::framesUntilSent() const { return impl_->air.enc.framesUntilSent(); }
 
-int CarrierTx::pendingMode() const { return impl_->air ? impl_->air->pending : -1; }
+int CarrierTx::pendingMode() const { return impl_->air.pending; }
 
 uint64_t CarrierTx::pendingSuperframe() const {
-    return impl_->air && impl_->air->pending >= 0 ? impl_->air->pending_Z : 0;
+    return impl_->air.pending >= 0 ? impl_->air.pending_Z : 0;
 }
 
 bool CarrierTx::restart(AirTxPosition at, int mode) {
-    if (!impl_->air) return false;
-    StreamTx& t = *impl_->air;
+    StreamTx& t = impl_->air;
     if (at.frame >= kAirSuperframeFrames || at.frame % impl_->cfg.air.preamble_every_frames != 0) return false;
     if (mode != -1 &&
         (mode < 0 || mode > 255 || !carrierModeProblem(impl_->cfg, static_cast<uint8_t>(mode)).empty()))
@@ -294,100 +270,35 @@ bool CarrierTx::restart(AirTxPosition at, int mode) {
     return true;
 }
 
-uint64_t CarrierTx::superframe() const {
-    return impl_->air ? impl_->air->enc.nextSuperframe() : 0;
-}
+uint64_t CarrierTx::superframe() const { return impl_->air.enc.nextSuperframe(); }
 
 bool CarrierTx::setMode(uint8_t mode) {
-    if (impl_->air)
-        return carrierModeProblem(impl_->cfg, mode).empty() && impl_->air->setMode(mode);
-    if (!linkFrameGeometry(impl_->cfg.frame, mode).ok) return false;
-    impl_->mode = mode;
-    return true;
+    return carrierModeProblem(impl_->cfg, mode).empty() && impl_->air.setMode(mode);
 }
 
-uint8_t CarrierTx::mode() const { return impl_->air ? impl_->air->enc.currentMode() : impl_->mode; }
+uint8_t CarrierTx::mode() const { return impl_->air.enc.currentMode(); }
 
-void CarrierTx::markDiscontinuity() {
-    if (impl_->air) {
-        impl_->air->markDiscontinuity();
-        return;
-    }
-    impl_->need_preamble = true;
-    // A pending cyclic postfix belongs to a signal that is no longer
-    // contiguous with what follows.
-    impl_->mod.reset();
-}
+void CarrierTx::markDiscontinuity() { impl_->air.markDiscontinuity(); }
 
-bool CarrierTx::nextFrameHasPreamble() const {
-    return impl_->air ? impl_->air->preambleDue() : impl_->preambleDue();
-}
+bool CarrierTx::nextFrameHasPreamble() const { return impl_->air.preambleDue(); }
 
-size_t CarrierTx::nextFrameSamples() const {
-    if (impl_->air) return impl_->air->nextFrameSamples();
-    return carrierFrameSamples(impl_->cfg) +
-           (impl_->preambleDue() ? carrierPreambleSamples(impl_->cfg) : 0);
-}
+size_t CarrierTx::nextFrameSamples() const { return impl_->air.nextFrameSamples(); }
 
-size_t CarrierTx::emitFrame(ComplexBuf& out) {
-    Impl& s = *impl_;
-    if (s.air) return s.air->emitFrame(out);
-    const LinkFrameGeometry g = linkFrameGeometry(s.cfg.frame, s.mode);
-    if (!g.ok)
-        throw std::logic_error("CarrierTx::emitFrame: frame geometry no longer fits: " + g.reason);
-
-    const size_t before_q = s.pk.queuedBytes();
-    ComplexBuf cells;
-    if (!s.enc.encodeFrame(s.mode, s.counter, s.pk, cells))
-        throw std::logic_error("CarrierTx::emitFrame: the frame encoder refused a frame that fits");
-    if (cells.size() != g.cells)
-        throw std::logic_error("CarrierTx::emitFrame: the frame encoder returned a wrong cell count");
-
-    const size_t start = out.size();
-    const bool pre = s.preambleDue();
-    if (pre) {
-        const ComplexBuf p = s.mod.generatePreamble(s.cfg.frame.preamble_long_syms);
-        out.insert(out.end(), p.begin(), p.end());
-        s.since_preamble = 0;
-        s.need_preamble  = false;
-        ++s.stats.preambles;
-    }
-    ComplexBuf body;   // modulateSymbols() replaces its output buffer
-    s.mod.beginFrame();   // the frame's first symbol (the PLS) is symbol 0 of the pilot polarity
-    s.mod.modulateSymbols(cells.data(), cells.size(), body);
-    out.insert(out.end(), body.begin(), body.end());
-    const size_t added = out.size() - start;
-    if (added != carrierFrameSamples(s.cfg) + (pre ? carrierPreambleSamples(s.cfg) : 0))
-        throw std::logic_error("CarrierTx::emitFrame: the modulator produced an unexpected sample count");
-
-    const size_t taken = before_q - s.pk.queuedBytes();
-    s.stats.payload_bytes += taken;
-    s.stats.padding_bytes += g.codewords * g.payload_bytes_per_codeword - taken;
-    s.stats.codewords     += g.codewords;
-    ++s.stats.frames;
-    ++s.since_preamble;
-    s.counter = static_cast<uint8_t>((s.counter + 1) & 0x3F);
-    return added;
-}
+size_t CarrierTx::emitFrame(ComplexBuf& out) { return impl_->air.emitFrame(out); }
 
 void CarrierTx::reset() {
     Impl& s = *impl_;
     s.mod.reset();
-    s.enc.reset();
     s.pk.clear();
     s.stats = CarrierTxStats{};
-    s.mode = s.cfg.tx_mode;
-    s.counter = 0;
-    s.need_preamble = true;
-    s.since_preamble = 0;
-    if (s.air) s.air->startAt(AirTxPosition{}, s.cfg.tx_mode);
+    s.air.startAt(AirTxPosition{}, s.cfg.tx_mode);
 }
 
 const CarrierLinkConfig&    CarrierTx::config() const { return impl_->cfg; }
 const SubcarrierAllocation& CarrierTx::allocation() const { return impl_->alloc; }
 const CarrierTxStats&       CarrierTx::stats() const { return impl_->stats; }
 uint8_t                     CarrierTx::frameCounter() const {
-    return impl_->air ? static_cast<uint8_t>(impl_->air->enc.nextFrame()) : impl_->counter;
+    return static_cast<uint8_t>(impl_->air.enc.nextFrame());
 }
 
 void CarrierTx::setPAPRReducer(PAPRReducer* reducer) { impl_->mod.setPAPRReducer(reducer); }
