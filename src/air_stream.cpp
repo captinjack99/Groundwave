@@ -329,7 +329,9 @@ struct AirStreamEncoder::Impl {
     bool beginPeriod(uint64_t Z, uint32_t f) {
         pi = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, Z * kAirSuperframeFrames + f);
         if (!pi.ok) { why = "The restart choice is refused."; return false; }
-        if (modeOf(pi) != cur) {
+        // The change is taken at its superframe, also when it names the mode
+        // in force, so that none stays pending for good.
+        if (pend && pi.f_r == 0 && pend_Z == pi.Z) {
             cur = pend;
             pend = nullptr;
         }

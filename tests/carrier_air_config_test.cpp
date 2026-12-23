@@ -368,18 +368,16 @@ void testTransmitterStubs() {
     check(tx.queuedBytes() > 0, "queued");
     checkEq(tx.mode(), 48, "mode");
     ComplexBuf out;
-    const std::vector<std::pair<const char*, std::function<void()>>> calls = {
-        {"setMode", [&] { tx.setMode(12); }},
-        {"pendingMode", [&] { tx.pendingMode(); }},
-        {"pendingSuperframe", [&] { tx.pendingSuperframe(); }},
-        {"restart", [&] { tx.restart({}, -1); }},
-        {"markDiscontinuity", [&] { tx.markDiscontinuity(); }},
-    };
-    for (const auto& [name, f] : calls) {
-        std::string why;
-        check(throwsA<std::logic_error>(f, &why) && why.find(name) != std::string::npos,
-              std::string(name) + " refuses until it is built");
-    }
+    check(tx.pendingMode() == -1 && tx.pendingSuperframe() == 0, "nothing pending");
+    check(tx.setMode(12) && tx.mode() == 12 && tx.pendingMode() == -1, "setMode before the first frame applies");
+    check(!tx.setMode(255) && tx.mode() == 12, "an undefined mode is refused");
+    check(!tx.restart({1, 1}, -1), "restart off the preamble grid is refused");
+    check(tx.restart({3, 0}, -1) && tx.superframe() == 3 && tx.frameCounter() == 0 && tx.mode() == 12 &&
+              tx.stats().restarts == 1,
+          "restart");
+    tx.markDiscontinuity();
+    check(tx.superframe() == 3 && tx.frameCounter() == 0 && tx.nextFrameHasPreamble(),
+          "a hole on a preamble slot leaves the position");
     check(out.empty() && tx.stats().frames == 0, "nothing was sent");
     tx.reset();
     checkEq(tx.queuedBytes(), 0, "reset empties the queue");

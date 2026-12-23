@@ -702,3 +702,16 @@ target_link_libraries(carrier_rx_air_test gw_core)
 foreach(section fft64_48 fft64_12 ssb_48 default_48 default_12 controls losses)
     add_test(NAME carrier_rx_air_test_${section} COMMAND carrier_rx_air_test ${section})
 endforeach()
+
+# CarrierTx on the stream air interface: restarts, holes in the sample stream,
+# mode changes, and the peak reducer.
+add_executable(carrier_air_restart_test carrier_air_restart_test.cpp)
+target_link_libraries(carrier_air_restart_test gw_core)
+foreach(part restart hole mode papr)
+    add_test(NAME carrier_air_restart_test_${part} COMMAND carrier_air_restart_test ${part})
+endforeach()
+
+# CarrierTx on the stream air interface allocates no more than its encoder.
+add_executable(carrier_air_alloc_test carrier_air_alloc_test.cpp)
+target_link_libraries(carrier_air_alloc_test gw_core)
+add_test(NAME carrier_air_alloc_test COMMAND carrier_air_alloc_test)

@@ -362,6 +362,54 @@ void testStart(const std::vector<RefPlan>& plans) {
     check(sameFrames(u, v, 3), "a refused start changes nothing");
 }
 
+// A change that names the mode in force is taken at its superframe like any
+// other: it must not stay pending and refuse every later one.
+void testRepeatOfMode(const std::vector<RefPlan>& plans) {
+    std::printf("[a change to the mode in force]\n");
+    const RefPlan& p = plans[1];
+    for (uint8_t mode : {p.robust, p.dense}) {
+        const std::string tag = tagOf(p, mode, false) + " repeated";
+        const uint8_t other = mode == p.robust ? p.dense : p.robust;
+        Tx t(mkCfg(p, mode)), ref(mkCfg(p, mode));
+        t.start(0, 0);
+        ref.start(0, 0);
+        check(sameFrames(t, ref, 3), tag + ": two encoders agree");
+        uint64_t Ze = 0, Z2 = 0;
+        check(t.enc.scheduleModeChange(mode, Ze), tag + ": the mode in force is scheduled");
+        const uint64_t past = (Ze + 1) * kAirSuperframeFrames + 1 - (t.Z * kAirSuperframeFrames + t.f);
+        check(sameFrames(t, ref, static_cast<size_t>(past)), tag + ": the cells are those of an encoder never asked");
+        check(t.enc.scheduleModeChange(other, Z2) && Z2 > Ze, tag + ": a later change is accepted");
+        if (Z2 <= Ze) continue;
+        uint64_t Zr = 0;
+        check(ref.enc.scheduleModeChange(other, Zr) && Zr == Z2, tag + ": at the same superframe");
+        while (t.Z * kAirSuperframeFrames + t.f + 1 < Z2 * kAirSuperframeFrames) check(sameFrames(t, ref, 1), tag + ": before it");
+        checkEq(t.enc.currentMode(), mode, tag + ": the old mode up to the superframe");
+        check(sameFrames(t, ref, 1), tag + ": the last old frame");
+        checkEq(t.enc.currentMode(), other, tag + ": the new mode from the reported superframe");
+        check(sameFrames(t, ref, 3), tag + ": frames in the new mode");
+    }
+}
+
+// A start inside the last period of a superframe, followed at once by a change
+// that flushes the interleaver: the prediction must leave the flush out of the
+// room it reports.
+void testPredictionWithFlush(const std::vector<RefPlan>& plans) {
+    std::printf("[payload of the next frame: a start followed by a change]\n");
+    for (const RefPlan& p : plans) {
+        for (int pre = 0; pre < 2; ++pre) {
+            const std::string tag = tagOf(p, p.robust, pre != 0) + " start and change";
+            Tx t(mkCfg(p, p.robust, pre != 0));
+            Tally tl;
+            for (uint32_t f = 0; f < kAirSuperframeFrames; ++f) {
+                t.start(3, f, p.robust);
+                uint64_t Ze = 0;
+                check(t.enc.scheduleModeChange(p.dense, Ze), tag + ": change scheduled");
+                if (!predictRun(t, kAirSuperframeFrames - f, tag + " at " + std::to_string(f), tl)) break;
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -370,6 +418,8 @@ int main() {
     testPrediction(plans);
     testFramesUntilSent(plans);
     testStart(plans);
+    testRepeatOfMode(plans);
+    testPredictionWithFlush(plans);
     std::printf(g_failures ? "%d failures\n" : "all checks passed\n", g_failures);
     return g_failures ? 1 : 0;
 }

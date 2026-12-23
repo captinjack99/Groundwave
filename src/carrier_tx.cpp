@@ -6,6 +6,7 @@
 
 #include "air_stream.hpp"
 
+#include <array>
 #include <stdexcept>
 #include <string>
 
@@ -23,7 +24,20 @@ struct StreamTx {
     LinkPacketizer&   pk;
     CarrierTxStats&   stats;
     AirStreamEncoder  enc;
-    AirPilotSigns     signs;
+    // The pilot signs of every word that may go on the air, each built when its
+    // mode is asked for, so that the frame on which the word changes only has
+    // to point at another one.
+    std::array<std::unique_ptr<AirPilotSigns>, 256> words;
+    AirPilotSigns*    signs = nullptr;   // those of the frame being modulated
+    // A mode change in the making. The encoder holds one, `pending`, for the
+    // superframe `pending_Z`; a later request waits in `queued` until that one
+    // is on the air. `held` is true while the encoder is still to be told of
+    // `pending`, after a jump over a hole.
+    int      pending   = -1;
+    uint64_t pending_Z = 0;
+    int      queued    = -1;
+    bool     held      = false;
+    bool     fresh     = true;   // nothing emitted since the last start
     ComplexBuf        cells;   // the data cells of one frame
     ComplexBuf        body;    // its symbols; modulateSymbols() replaces it
 
@@ -42,10 +56,11 @@ struct StreamTx {
     // one preamble go through the modulator so that the buffers it keeps have
     // their size (the padded preamble is built once and cached).
     StreamTx(const CarrierLinkConfig& c, OFDMModulator& m, LinkPacketizer& p, CarrierTxStats& st)
-        : cfg(c), mod(m), pk(p), stats(st), enc(streamConfig(c)),
-          signs(c.air.pilots, wordOf(c.tx_mode), 0) {
+        : cfg(c), mod(m), pk(p), stats(st), enc(streamConfig(c)) {
         if (!enc.ok()) throw std::invalid_argument(enc.reason());
-        mod.setPilotSignSource(signs.source());
+        prepare(c.tx_mode);
+        signs = words[wordOf(c.tx_mode)].get();
+        mod.setPilotSignSource([this](uint32_t s, std::vector<float>& out) { signs->fill(s, out); });
         cells.assign(static_cast<size_t>(cfg.air.frame.cells_per_frame), ComplexSample(0.f, 0.f));
         ComplexBuf scratch;
         scratch.reserve(carrierPreambleSamples(cfg));
@@ -55,12 +70,86 @@ struct StreamTx {
         startAt(AirTxPosition{}, cfg.tx_mode);
     }
 
+    void prepare(uint8_t mode) {
+        std::unique_ptr<AirPilotSigns>& w = words[wordOf(mode)];
+        if (!w) w = std::make_unique<AirPilotSigns>(cfg.air.pilots, wordOf(mode), 0);
+    }
+
     // The stream starts (again) at `at` in `mode`. What was pulled and not yet
-    // sent is dropped, and so is a pending cyclic postfix.
+    // sent is dropped, and so are a pending cyclic postfix and mode change.
     void startAt(AirTxPosition at, uint8_t mode) {
+        prepare(mode);
         if (!enc.start(at.superframe, at.frame, mode))
             throw std::logic_error("CarrierTx: the stream encoder refused the start: " + enc.reason());
         mod.reset();
+        pending = queued = -1;
+        held = false;
+        fresh = true;
+    }
+
+    // Tell the encoder of a change. It names the superframe.
+    bool schedule(uint8_t mode) {
+        uint64_t Z = 0;
+        if (!enc.scheduleModeChange(mode, Z)) return false;
+        pending   = mode;
+        pending_Z = Z;
+        return true;
+    }
+    void mustSchedule(uint8_t mode) {
+        if (!schedule(mode))
+            throw std::logic_error("CarrierTx: the stream encoder refused the mode change: " + enc.reason());
+    }
+
+    // `mode` can be sent (the caller has asked).
+    bool setMode(uint8_t mode) {
+        prepare(mode);
+        if (pending >= 0) {
+            queued = mode == pending ? -1 : mode;
+            return true;
+        }
+        if (mode == enc.currentMode()) return true;
+        if (fresh) {
+            startAt({enc.nextSuperframe(), enc.nextFrame()}, mode);
+            return true;
+        }
+        return schedule(mode);
+    }
+
+    // The mode asked for last.
+    uint8_t latestMode() const {
+        if (queued >= 0) return static_cast<uint8_t>(queued);
+        if (pending >= 0) return static_cast<uint8_t>(pending);
+        return enc.currentMode();
+    }
+
+    // A hole in the sample stream: the next frame needs a preamble. Where one
+    // is due anyway the stream runs on. Elsewhere it starts again at the next
+    // preamble slot, keeping a change that was asked for.
+    void markDiscontinuity() {
+        const uint32_t P_pre = cfg.air.preamble_every_frames;
+        const uint32_t f = enc.nextFrame();
+        if (f % P_pre == 0) {
+            mod.reset();
+            return;
+        }
+        const uint64_t A = enc.nextSuperframe() * kAirSuperframeFrames + f - f % P_pre + P_pre;
+        const AirTxPosition at{A / kAirSuperframeFrames, static_cast<uint32_t>(A % kAirSuperframeFrames)};
+        const int was_pending = pending, was_queued = queued;
+        const uint64_t was_Z = pending_Z;
+        const bool due = was_pending >= 0 && was_Z <= at.superframe;   // the jump reaches it
+        startAt(at, due ? static_cast<uint8_t>(was_pending) : enc.currentMode());
+        const int next = due ? was_queued : was_pending;
+        if (next < 0) return;
+        queued = due ? -1 : was_queued;
+        if (!due && was_Z == at.superframe + 1) {
+            mustSchedule(static_cast<uint8_t>(next));
+        } else {
+            // Told now, the encoder would take the superframe after this one.
+            // Told after the first frame, it takes the one after that.
+            pending   = next;
+            pending_Z = at.superframe + 2;
+            held      = true;
+        }
     }
 
     bool preambleDue() const { return enc.nextFrame() % cfg.air.preamble_every_frames == 0; }
@@ -79,13 +168,15 @@ struct StreamTx {
         const size_t expected = nextFrameSamples();
 
         const AirStreamEncoderStats was = enc.stats();
-        const size_t queued = pk.queuedBytes();
+        const size_t before = pk.queuedBytes();
         if (!enc.emitFrame(Z, f, pk, cells.data()))
             throw std::logic_error("CarrierTx::emitFrame: the stream encoder refused the frame");
         const AirStreamEncoderStats& now = enc.stats();
 
-        if (word != signs.word()) signs.setWord(word);
-        signs.setFrame(f);
+        fresh = false;
+        signs = words[word].get();
+        if (!signs) throw std::logic_error("CarrierTx::emitFrame: no pilot signs for the frame's word");
+        signs->setFrame(f);
 
         const size_t start = out.size();
         if (pre) {
@@ -101,13 +192,23 @@ struct StreamTx {
 
         const uint64_t containers = now.containers - was.containers;
         const uint64_t data = now.container_bytes - was.container_bytes - containers * kLinkContainerOverhead;
-        const uint64_t taken = queued - pk.queuedBytes();
+        const uint64_t taken = before - pk.queuedBytes();
         stats.payload_bytes += taken;
         stats.padding_bytes += data - taken;
         stats.codewords     += containers;
         stats.filler_cells  += now.filler_cells - was.filler_cells;
         stats.flush_cells   += now.flush_cells - was.flush_cells;
         ++stats.frames;
+
+        if (held) {
+            held = false;
+            mustSchedule(static_cast<uint8_t>(pending));
+        } else if (pending >= 0 && Z >= pending_Z) {
+            // The change is on the air; a request that waited for it goes next.
+            pending = -1;
+            if (queued >= 0) mustSchedule(static_cast<uint8_t>(queued));
+            queued = -1;
+        }
         return added;
     }
 };
@@ -133,14 +234,6 @@ struct CarrierTx::Impl {
         : cfg(c), alloc(computeAllocation(c.ofdm)), mod(c.ofdm), enc(c.frame),
           mode(c.tx_mode) {
         if (cfg.air.on) air = std::make_unique<StreamTx>(cfg, mod, pk, stats);
-    }
-
-    // What the stream transmitter cannot do yet refuses, so that no caller
-    // takes a change or a restart for done.
-    void requireHeaderFrames(const char* method) const {
-        if (cfg.air.on)
-            throw std::logic_error(std::string("CarrierTx::") + method +
-                                   ": the transmitter of the stream air interface does not do this yet.");
     }
 
     bool preambleDue() const {
@@ -183,19 +276,22 @@ size_t CarrierTx::framesUntilSent() const {
     return 0;
 }
 
-int CarrierTx::pendingMode() const {
-    impl_->requireHeaderFrames("pendingMode");
-    return -1;
-}
+int CarrierTx::pendingMode() const { return impl_->air ? impl_->air->pending : -1; }
 
 uint64_t CarrierTx::pendingSuperframe() const {
-    impl_->requireHeaderFrames("pendingSuperframe");
-    return 0;
+    return impl_->air && impl_->air->pending >= 0 ? impl_->air->pending_Z : 0;
 }
 
-bool CarrierTx::restart(AirTxPosition, int) {
-    impl_->requireHeaderFrames("restart");
-    return false;
+bool CarrierTx::restart(AirTxPosition at, int mode) {
+    if (!impl_->air) return false;
+    StreamTx& t = *impl_->air;
+    if (at.frame >= kAirSuperframeFrames || at.frame % impl_->cfg.air.preamble_every_frames != 0) return false;
+    if (mode != -1 &&
+        (mode < 0 || mode > 255 || !carrierModeProblem(impl_->cfg, static_cast<uint8_t>(mode)).empty()))
+        return false;
+    t.startAt(at, mode == -1 ? t.latestMode() : static_cast<uint8_t>(mode));
+    ++impl_->stats.restarts;
+    return true;
 }
 
 uint64_t CarrierTx::superframe() const {
@@ -203,7 +299,8 @@ uint64_t CarrierTx::superframe() const {
 }
 
 bool CarrierTx::setMode(uint8_t mode) {
-    impl_->requireHeaderFrames("setMode");
+    if (impl_->air)
+        return carrierModeProblem(impl_->cfg, mode).empty() && impl_->air->setMode(mode);
     if (!linkFrameGeometry(impl_->cfg.frame, mode).ok) return false;
     impl_->mode = mode;
     return true;
@@ -212,7 +309,10 @@ bool CarrierTx::setMode(uint8_t mode) {
 uint8_t CarrierTx::mode() const { return impl_->air ? impl_->air->enc.currentMode() : impl_->mode; }
 
 void CarrierTx::markDiscontinuity() {
-    impl_->requireHeaderFrames("markDiscontinuity");
+    if (impl_->air) {
+        impl_->air->markDiscontinuity();
+        return;
+    }
     impl_->need_preamble = true;
     // A pending cyclic postfix belongs to a signal that is no longer
     // contiguous with what follows.

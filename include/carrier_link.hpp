@@ -305,9 +305,7 @@ struct CarrierTxStats {
     uint64_t restarts       = 0;  ///< times the stream was started again at another position
 };
 
-/** With config().air.on true, `codewords` counts containers pulled, and these
- *  are not built yet and throw std::logic_error: setMode, pendingMode,
- *  pendingSuperframe, restart, and markDiscontinuity. */
+/** With config().air.on true, `codewords` counts containers pulled. */
 class CarrierTx {
 public:
     /** Throws std::invalid_argument with validateCarrierLinkConfig()'s
@@ -341,24 +339,45 @@ public:
      *  is undefined or its geometry does not fit this frame.
      *
      *  With air.on true: false when carrierModeProblem refuses the mode. Before
-     *  the first frame after a start the change applies at once; after that it
-     *  is scheduled for a superframe start 1 to 2 superframes later. No
-     *  receiver is told. */
+     *  the first frame after a start (construction, reset(), restart(), or a
+     *  jump of markDiscontinuity()) the change applies at once; after that it
+     *  is scheduled for a superframe start 1 to 2 superframes later. A
+     *  scheduled change is not cancelled or replaced: the last request made
+     *  while one is pending (which may be for the mode still in force) is
+     *  scheduled when the pending one has taken effect, and one for the pending
+     *  mode itself drops what waited behind it. mode() is the mode of the next
+     *  frame. No receiver is told. */
     bool    setMode(uint8_t mode);
     uint8_t mode() const;
-    /** The mode waiting for pendingSuperframe(), or -1 when none is. */
+    /** The mode scheduled for pendingSuperframe(), or -1 when none is, until
+     *  the first frame of that superframe has been emitted. A request waiting
+     *  behind it is not reported. */
     int      pendingMode() const;
     uint64_t pendingSuperframe() const;   ///< meaningful while pendingMode() >= 0
 
-    /** Start the stream again at `at`, with `mode` (-1: the current or pending
-     *  one). False, with nothing changed, unless at.frame % P_pre == 0, and
-     *  always with air.on false. */
+    /** Start the stream again at `at`, with `mode` (-1: the one asked for
+     *  last, whether in force, scheduled, or waiting). No change stays pending.
+     *  The queue keeps its packets, but what was already pulled from it and is
+     *  not yet on the air is lost: see framesUntilSent(). A packet only partly
+     *  pulled is lost as well, although its remaining bytes are still sent.
+     *  False, with nothing changed, unless `at.frame` is below 64 with
+     *  at.frame % P_pre == 0, for a mode carrierModeProblem refuses, and always
+     *  with air.on false. */
     bool restart(AirTxPosition at, int mode = -1);
 
     /** The sample stream was interrupted (key-on, playback underrun, device
      *  reopened): the next frame starts with a preamble and the preamble
      *  cadence restarts from it. The frame counter and the container
-     *  sequence keep running. */
+     *  sequence keep running.
+     *
+     *  With air.on true preambles stand only before frames with
+     *  f % P_pre == 0, and the next frame is the first such one that is not
+     *  behind the stream's position. If that is the next frame itself, the
+     *  stream runs on unchanged. Otherwise the frames before it are skipped and
+     *  the stream starts again there, as restart() does it (the container
+     *  sequence starts at 0, and what was pulled and not yet sent is lost). A
+     *  scheduled change keeps its superframe, or applies at once when the skip
+     *  reaches it. */
     void markDiscontinuity();
 
     /** Whether the next emitFrame() will carry a preamble, and how many
