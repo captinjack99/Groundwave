@@ -1,7 +1,8 @@
 /**
  * @file air_codeword_test.cpp
  * @brief The codeword codec of the stream air interface (air_codeword.hpp): a
- *        full word equals the frame codec's, shortened words and repetition
+ *        full words and filler against recorded fingerprints (and, while it
+ *        exists, against the frame codec), shortened words and repetition
  *        cells against a step-by-step reference, the golden vectors of the
  *        tail codewords and the seeds, loopback without noise on every mode,
  *        loopback through white noise, and tests that fail on the defect they
@@ -81,6 +82,12 @@ uint32_t hashCells(const ComplexSample* c, size_t n) {
         b.push_back(static_cast<uint8_t>(static_cast<int8_t>(std::max(-128L, std::min(127L, im)))));
     }
     return hashBytes(b);
+}
+
+// Checks that a section adds for itself; main runs them.
+std::vector<void (*)()>& liveChecks() {
+    static std::vector<void (*)()> v;
+    return v;
 }
 
 // A list of values written as little-endian uint32.
@@ -235,28 +242,14 @@ ComplexBuf refRepetition(uint8_t mode, const Ref& ref, uint64_t delta, size_t co
 }
 
 // =========================================================================
-// 1. A full word equals the frame codec's
+// 1. Full words and filler against recorded fingerprints
+//
+// A fingerprint is a CRC-32 over constellation point indices (16 bits each,
+// little-endian), so it does not depend on how a platform rounds a float. The
+// containers come from the packetizer with a fixed seed, the frame counter is
+// 37, and the words are numbered from 0.
 // =========================================================================
-struct FrameCase {
-    LinkFrameConfig cfg;
-    LinkFrameGeometry g;
-};
-
-bool frameCase(uint8_t mode, FrameCase& fc) {
-    for (size_t S = 1; S <= 4096; ++S) {
-        fc.cfg = LinkFrameConfig();
-        fc.cfg.data_cells_per_symbol = 64;
-        fc.cfg.symbols_per_frame = S;
-        fc.g = linkFrameGeometry(fc.cfg, mode);
-        if (fc.g.ok && fc.g.codewords >= 2) return true;
-    }
-    return false;
-}
-
-std::vector<uint32_t> cellPerm(const FrameCase& fc) {
-    const size_t region = fc.g.codewords * fc.g.cells_per_codeword;
-    return linkPermutation(region, mix32(fc.cfg.interleaver_seed, static_cast<uint32_t>(region), kAirCellPermTag));
-}
+constexpr uint8_t kRecordedCounter = 37;
 
 void pushPackets(LinkPacketizer& p, Rng& rng) {
     const size_t lens[] = {20, 300, 7, 90};
@@ -267,110 +260,122 @@ void pushPackets(LinkPacketizer& p, Rng& rng) {
     }
 }
 
-void testEqualsFrameCodec() {
-    std::printf("=== 1: a full word equals the frame codec's, cell for cell ===\n");
-    for (uint8_t mode : definedModes()) {
-        FrameCase fc;
-        if (!frameCase(mode, fc)) { check(false, "mode " + std::to_string(mode) + ": no frame holds two words"); continue; }
-        Rng rng(1000u + mode);
-        LinkPacketizer p1, p2;
-        pushPackets(p1, rng);
-        p2 = p1;
-        LinkFrameEncoder enc(fc.cfg);
-        const uint8_t counter = 37;
-        ComplexBuf frame;
-        check(enc.encodeFrame(mode, counter, p1, frame), "mode " + std::to_string(mode) + ": frame encoded");
-        const std::vector<uint32_t> cp = cellPerm(fc);
-        ComplexBuf pre(cp.size());
-        for (size_t i = 0; i < cp.size(); ++i) pre[cp[i]] = frame[fc.g.pls_cells + i];
-
-        AirCodewordCodec codec(mode);
-        check(codec.ok(), "mode " + std::to_string(mode) + ": codec built");
-        const AirCwShape s = codec.shape(0);
-        checkEq(s.cells, fc.g.cells_per_codeword, "mode " + std::to_string(mode) + ": cells a word");
-        checkEq(s.container_bytes, fc.g.container_bytes, "mode " + std::to_string(mode) + ": container bytes");
-        checkEq(s.payload_bytes, fc.g.payload_bytes_per_codeword, "mode " + std::to_string(mode) + ": payload bytes");
-        checkEq(codec.info().B_full, fc.g.payload_bytes_per_codeword, "mode " + std::to_string(mode) + ": B_full");
-        bool all = true;
-        ComplexBuf cells(static_cast<size_t>(s.cells));
-        for (size_t w = 0; w < fc.g.codewords; ++w) {
-            std::vector<uint8_t> cont(static_cast<size_t>(s.container_bytes), 0);
-            uint16_t pointer = kLinkNoPointer;
-            p2.fillContainer(cont.data() + 2, cont.size() - kLinkContainerOverhead, pointer);
-            linkContainerSeal(cont.data(), cont.size(), pointer, static_cast<uint8_t>(w & 31u));
-            all = codec.encode(s, cont.data(), counter, static_cast<uint16_t>(w), cells.data()) && all;
-            all = sameCells(cells.data(), pre.data() + w * cells.size(), cells.size()) && all;
-        }
-        check(all, "mode " + std::to_string(mode) + ": every word equals the frame codec's cells");
-        if (fc.g.filler_cells > 0) {
-            ComplexBuf fill;
-            airFillerCells(counter, 0, fc.g.filler_cells, fill);
-            check(sameCells(fill.data(), frame.data() + (frame.size() - fc.g.filler_cells), fill.size()),
-                  "mode " + std::to_string(mode) + ": filler equals the frame codec's");
-        }
+// Appends the index of the constellation point of every cell; false when a
+// cell is not a point of the constellation.
+bool pointIndices(Modulation mod, const ComplexSample* cells, size_t n, std::vector<uint8_t>& out) {
+    const SymbolMapper map(mod);
+    const size_t bps = bitsPerSymbol(mod);
+    ComplexBuf points, one;
+    for (size_t v = 0; v < (size_t(1) << bps); ++v) {
+        const uint32_t x = static_cast<uint32_t>(v) << (16 - bps);
+        const uint8_t packed[2] = {static_cast<uint8_t>(x >> 8), static_cast<uint8_t>(x)};
+        map.mapBytes(packed, bps, one);
+        points.push_back(one.at(0));
     }
+    bool all = true;
+    for (size_t i = 0; i < n; ++i) {
+        size_t best = 0;
+        for (size_t v = 1; v < points.size(); ++v)
+            if (std::norm(cells[i] - points[v]) < std::norm(cells[i] - points[best])) best = v;
+        all = all && std::norm(cells[i] - points[best]) < 1e-9f;
+        out.push_back(static_cast<uint8_t>(best));
+        out.push_back(static_cast<uint8_t>(best >> 8));
+    }
+    return all;
 }
 
-// The decoder agrees with the frame decoder on noisy cells: the same words
-// accepted and the same belief-propagation iterations.
-void testDecodeEqualsFrameCodec() {
-    std::printf("=== 1b: decoding agrees with the frame decoder ===\n");
-    const uint8_t modes[] = {48, 12, 0, 26, 50};
-    for (uint8_t mode : modes) {
-        FrameCase fc;
-        check(frameCase(mode, fc), "frame case");
-        AirCodewordCodec codec(mode);
+struct WordFingerprint {
+    uint8_t  mode;
+    uint32_t words, cells, container_bytes, payload_bytes, cells_crc, filler_cells, filler_crc;
+};
+
+const WordFingerprint kRecordedWords[] = {
+    {0, 2, 8640, 119, 113, 0x3A80D41Eu, 0, 0x00000000u},
+    {1, 2, 4320, 119, 113, 0x246F67D9u, 0, 0x00000000u},
+    {2, 2, 4320, 119, 113, 0x816670E7u, 0, 0x00000000u},
+    {3, 2, 2160, 119, 113, 0x7BD13A24u, 32, 0xCEB2F421u},
+    {4, 2, 2160, 119, 113, 0xA024FA15u, 32, 0xCEB2F421u},
+    {5, 2, 2250, 152, 146, 0xB878FA38u, 44, 0x8B74241Bu},
+    {6, 2, 2160, 164, 158, 0xAC42EC65u, 32, 0xCEB2F421u},
+    {7, 2, 2160, 186, 180, 0x528B598Eu, 32, 0xCEB2F421u},
+    {8, 2, 1080, 119, 113, 0xD3356137u, 16, 0x131D8BBCu},
+    {9, 2, 1125, 152, 146, 0xED8C9A1Eu, 54, 0x919FC1CCu},
+    {10, 2, 1080, 164, 158, 0xBCEBCBB0u, 16, 0x131D8BBCu},
+    {11, 2, 1080, 186, 180, 0xF28494A0u, 16, 0x131D8BBCu},
+    {12, 2, 540, 119, 113, 0x57072417u, 8, 0xEDCAE438u},
+    {13, 2, 563, 152, 146, 0xC8944374u, 26, 0x078790A6u},
+    {14, 2, 540, 164, 158, 0x247DFF00u, 8, 0xEDCAE438u},
+    {15, 2, 540, 186, 180, 0x6319712Au, 8, 0xEDCAE438u},
+    {16, 2, 563, 209, 203, 0xBC42F1A7u, 26, 0x078790A6u},
+    {17, 2, 540, 209, 203, 0xC09A3565u, 8, 0xEDCAE438u},
+    {18, 2, 360, 119, 113, 0x30BDD03Au, 48, 0x8028390Cu},
+    {19, 2, 375, 152, 146, 0xDB1B23F1u, 18, 0x54986B4Fu},
+    {20, 2, 360, 164, 158, 0x8F1023D0u, 48, 0x8028390Cu},
+    {21, 2, 360, 186, 180, 0x788A61EFu, 48, 0x8028390Cu},
+    {22, 2, 375, 209, 203, 0xC8791BE0u, 18, 0x54986B4Fu},
+    {23, 2, 360, 209, 203, 0xED976B04u, 48, 0x8028390Cu},
+    {24, 2, 405, 238, 232, 0xDFBEBDA5u, 22, 0x939CE9E8u},
+    {25, 2, 450, 271, 265, 0xAF86966Bu, 60, 0xCFB0C67Fu},
+    {26, 2, 270, 164, 158, 0x7C72C91Fu, 36, 0x4FFF06A5u},
+    {27, 2, 270, 186, 180, 0xF6CFAB50u, 36, 0x4FFF06A5u},
+    {28, 2, 282, 209, 203, 0xD3314AC2u, 12, 0xE7ED58E7u},
+    {29, 2, 270, 209, 203, 0x539C96AEu, 36, 0x4FFF06A5u},
+    {30, 2, 304, 238, 232, 0x78A7FEF1u, 32, 0xCEB2F421u},
+    {31, 2, 338, 271, 265, 0x1A892D78u, 28, 0x7AA1F7C7u},
+    {32, 2, 216, 164, 158, 0x2C4582BDu, 16, 0x131D8BBCu},
+    {33, 2, 216, 186, 180, 0x85322DEAu, 16, 0x131D8BBCu},
+    {34, 2, 225, 209, 203, 0xC04D25A6u, 62, 0x903C02FEu},
+    {35, 2, 216, 209, 203, 0x825E3BF8u, 16, 0x131D8BBCu},
+    {36, 2, 243, 238, 232, 0x5F1B3EDCu, 26, 0x078790A6u},
+    {37, 2, 270, 271, 265, 0x45D9D8D0u, 36, 0x4FFF06A5u},
+    {38, 2, 180, 164, 158, 0xBF7F4DE1u, 24, 0xC79FFF38u},
+    {39, 2, 180, 186, 180, 0x5C6CB3ADu, 24, 0xC79FFF38u},
+    {40, 2, 188, 209, 203, 0x97216A47u, 8, 0xEDCAE438u},
+    {41, 2, 180, 209, 203, 0x65608BF7u, 24, 0xC79FFF38u},
+    {42, 2, 203, 238, 232, 0x2A9BC4E2u, 42, 0x82D6CD8Au},
+    {43, 2, 225, 271, 265, 0x039CE4CAu, 62, 0x903C02FEu},
+    {48, 2, 2112, 66, 60, 0xC5345149u, 0, 0x00000000u},
+    {49, 2, 1056, 66, 60, 0x21DE46C9u, 0, 0x00000000u},
+    {50, 2, 2160, 90, 84, 0xFCD58CF4u, 32, 0xCEB2F421u},
+    {51, 2, 1080, 90, 84, 0x26DA9FD3u, 16, 0x131D8BBCu},
+};
+
+void testRecordedWords() {
+    std::printf("=== 1: full words and filler against the recorded fingerprints ===\n");
+    std::vector<uint8_t> seen;
+    for (const WordFingerprint& t : kRecordedWords) {
+        const std::string who = "mode " + std::to_string(t.mode);
+        seen.push_back(t.mode);
+        Rng rng(1000u + t.mode);
+        LinkPacketizer pz;
+        pushPackets(pz, rng);
+        AirCodewordCodec codec(t.mode);
+        check(codec.ok(), who + ": codec built");
         const AirCwShape s = codec.shape(0);
-        const float loss = linkModeLossPointDb(mode);
-        int words = 0, agree_ok = 0, agree_it = 0, ok_total = 0;
-        for (double off : {1.0, -2.0}) {
-            Rng rng(5000u + mode);
-            LinkFrameDecoder dec(fc.cfg);
-            LinkFrameEncoder enc(fc.cfg);
-            for (int fr = 0; fr < 6; ++fr) {
-                LinkPacketizer p;
-                pushPackets(p, rng);
-                const uint8_t counter = static_cast<uint8_t>(fr);
-                ComplexBuf frame;
-                enc.encodeFrame(mode, counter, p, frame);
-                const float nvf = static_cast<float>(std::pow(10.0, -(static_cast<double>(loss) + off) / 10.0));
-                ComplexBuf rx = frame;
-                std::vector<float> nv(rx.size(), nvf);
-                const float sd = std::sqrt(nvf / 2.f);
-                for (size_t i = 0; i < rx.size(); ++i) {
-                    if (i < fc.g.pls_cells) { nv[i] = 1e-3f; continue; }
-                    rx[i] += ComplexSample(sd * rng.gauss(), sd * rng.gauss());
-                }
-                LinkDepacketizer sink;
-                const LinkFrameResult r = dec.decodeFrame(rx.data(), nv.data(), rx.size(), nullptr, sink);
-                check(r.pls_ok && r.decoded, "frame decoded with its PLS");
-                if (!r.decoded) continue;
-                const std::vector<uint32_t> cp = cellPerm(fc);
-                ComplexBuf pre(cp.size());
-                std::vector<float> pnv(cp.size());
-                for (size_t i = 0; i < cp.size(); ++i) {
-                    pre[cp[i]] = rx[fc.g.pls_cells + i];
-                    pnv[cp[i]] = nv[fc.g.pls_cells + i];
-                }
-                for (size_t w = 0; w < fc.g.codewords; ++w) {
-                    std::vector<uint8_t> out(static_cast<size_t>(s.container_bytes));
-                    const AirCwDecodeResult a = codec.decode(
-                        s, pre.data() + w * static_cast<size_t>(s.cells), pnv.data() + w * static_cast<size_t>(s.cells),
-                        nullptr, nullptr, 0, counter, static_cast<uint16_t>(w), out.data());
-                    uint16_t ptr = 0; uint8_t seq = 0;
-                    const bool mine = a.outer_ok && linkContainerOpen(out.data(), out.size(), ptr, seq);
-                    ++words;
-                    ok_total += mine ? 1 : 0;
-                    if (mine == (r.cw_ok[w] != 0)) ++agree_ok;
-                    if (a.iterations == r.cw_iterations[w]) ++agree_it;
-                }
-            }
+        checkEq(s.cells, t.cells, who + ": cells a word");
+        checkEq(s.container_bytes, t.container_bytes, who + ": container bytes");
+        checkEq(s.payload_bytes, t.payload_bytes, who + ": payload bytes");
+        checkEq(codec.info().B_full, t.payload_bytes, who + ": B_full");
+        std::vector<uint8_t> idx;
+        ComplexBuf cells(static_cast<size_t>(s.cells));
+        bool ok = true;
+        for (size_t w = 0; w < t.words; ++w) {
+            std::vector<uint8_t> cont(static_cast<size_t>(s.container_bytes), 0);
+            uint16_t pointer = kLinkNoPointer;
+            pz.fillContainer(cont.data() + 2, cont.size() - kLinkContainerOverhead, pointer);
+            linkContainerSeal(cont.data(), cont.size(), pointer, static_cast<uint8_t>(w & 31u));
+            ok = codec.encode(s, cont.data(), kRecordedCounter, static_cast<uint16_t>(w), cells.data()) && ok;
+            ok = pointIndices(linkMode(t.mode)->mod, cells.data(), cells.size(), idx) && ok;
         }
-        std::printf("  mode %2u: %d words, %d accepted, same verdict %d, same iterations %d\n",
-                    static_cast<unsigned>(mode), words, ok_total, agree_ok, agree_it);
-        checkEq(static_cast<uint64_t>(agree_ok), static_cast<uint64_t>(words), "mode " + std::to_string(mode) + ": same verdict");
-        checkEq(static_cast<uint64_t>(agree_it), static_cast<uint64_t>(words), "mode " + std::to_string(mode) + ": same iterations");
+        check(ok, who + ": words encoded onto constellation points");
+        checkEq(hashBytes(idx), t.cells_crc, who + ": fingerprint of the cells");
+        ComplexBuf fill;
+        airFillerCells(kRecordedCounter, 0, t.filler_cells, fill);
+        std::vector<uint8_t> fidx;
+        check(pointIndices(Modulation::QPSK, fill.data(), fill.size(), fidx), who + ": filler is QPSK");
+        checkEq(hashBytes(fidx), t.filler_crc, who + ": fingerprint of the filler");
     }
+    check(seen == definedModes(), "one fingerprint for every defined mode");
 }
 
 // =========================================================================
@@ -774,14 +779,177 @@ void testDefects() {
     }
 }
 
+// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+// Comparisons with the header-frame codec (LinkFrameEncoder and
+// LinkFrameDecoder). Everything that needs it is between these two lines and
+// registers itself: the section is removed whole with that codec.
+// GW_AIR_CW_PRINT=1 also prints the recorded fingerprints from its frames.
+// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+namespace frame_codec_comparison {
+
+struct FrameCase {
+    LinkFrameConfig cfg;
+    LinkFrameGeometry g;
+};
+
+bool frameCase(uint8_t mode, FrameCase& fc) {
+    for (size_t S = 1; S <= 4096; ++S) {
+        fc.cfg = LinkFrameConfig();
+        fc.cfg.data_cells_per_symbol = 64;
+        fc.cfg.symbols_per_frame = S;
+        fc.g = linkFrameGeometry(fc.cfg, mode);
+        if (fc.g.ok && fc.g.codewords >= 2) return true;
+    }
+    return false;
+}
+
+std::vector<uint32_t> cellPerm(const FrameCase& fc) {
+    const size_t region = fc.g.codewords * fc.g.cells_per_codeword;
+    return linkPermutation(region, mix32(fc.cfg.interleaver_seed, static_cast<uint32_t>(region), kAirCellPermTag));
+}
+
+void testEqualsFrameCodec() {
+    std::printf("=== live: a full word equals the frame codec's, cell for cell ===\n");
+    for (uint8_t mode : definedModes()) {
+        FrameCase fc;
+        if (!frameCase(mode, fc)) { check(false, "mode " + std::to_string(mode) + ": no frame holds two words"); continue; }
+        Rng rng(1000u + mode);
+        LinkPacketizer p1, p2;
+        pushPackets(p1, rng);
+        p2 = p1;
+        LinkFrameEncoder enc(fc.cfg);
+        const uint8_t counter = 37;
+        ComplexBuf frame;
+        check(enc.encodeFrame(mode, counter, p1, frame), "mode " + std::to_string(mode) + ": frame encoded");
+        const std::vector<uint32_t> cp = cellPerm(fc);
+        ComplexBuf pre(cp.size());
+        for (size_t i = 0; i < cp.size(); ++i) pre[cp[i]] = frame[fc.g.pls_cells + i];
+
+        AirCodewordCodec codec(mode);
+        check(codec.ok(), "mode " + std::to_string(mode) + ": codec built");
+        const AirCwShape s = codec.shape(0);
+        checkEq(s.cells, fc.g.cells_per_codeword, "mode " + std::to_string(mode) + ": cells a word");
+        checkEq(s.container_bytes, fc.g.container_bytes, "mode " + std::to_string(mode) + ": container bytes");
+        checkEq(s.payload_bytes, fc.g.payload_bytes_per_codeword, "mode " + std::to_string(mode) + ": payload bytes");
+        checkEq(codec.info().B_full, fc.g.payload_bytes_per_codeword, "mode " + std::to_string(mode) + ": B_full");
+        bool all = true;
+        ComplexBuf cells(static_cast<size_t>(s.cells));
+        // The recorded fingerprint of this mode, taken from the frame's cells.
+        std::vector<uint8_t> idx, fidx;
+        bool points = pointIndices(linkMode(mode)->mod, pre.data(), pre.size(), idx);
+        points = pointIndices(Modulation::QPSK, frame.data() + (frame.size() - fc.g.filler_cells),
+                              fc.g.filler_cells, fidx) && points;
+        check(points, "mode " + std::to_string(mode) + ": frame cells are constellation points");
+        const WordFingerprint got{mode, static_cast<uint32_t>(fc.g.codewords),
+                                  static_cast<uint32_t>(fc.g.cells_per_codeword),
+                                  static_cast<uint32_t>(fc.g.container_bytes),
+                                  static_cast<uint32_t>(fc.g.payload_bytes_per_codeword), hashBytes(idx),
+                                  static_cast<uint32_t>(fc.g.filler_cells), hashBytes(fidx)};
+        if (g_print)
+            std::printf("    {%u, %u, %u, %u, %u, 0x%08Xu, %u, 0x%08Xu},\n", static_cast<unsigned>(got.mode), got.words,
+                        got.cells, got.container_bytes, got.payload_bytes, got.cells_crc, got.filler_cells,
+                        got.filler_crc);
+        bool recorded = false;
+        for (const WordFingerprint& t : kRecordedWords)
+            recorded = recorded || (t.mode == got.mode && t.words == got.words && t.cells == got.cells &&
+                                    t.container_bytes == got.container_bytes && t.payload_bytes == got.payload_bytes &&
+                                    t.cells_crc == got.cells_crc && t.filler_cells == got.filler_cells &&
+                                    t.filler_crc == got.filler_crc);
+        check(g_print || recorded, "mode " + std::to_string(mode) + ": the recorded fingerprint is the frame codec's");
+        for (size_t w = 0; w < fc.g.codewords; ++w) {
+            std::vector<uint8_t> cont(static_cast<size_t>(s.container_bytes), 0);
+            uint16_t pointer = kLinkNoPointer;
+            p2.fillContainer(cont.data() + 2, cont.size() - kLinkContainerOverhead, pointer);
+            linkContainerSeal(cont.data(), cont.size(), pointer, static_cast<uint8_t>(w & 31u));
+            all = codec.encode(s, cont.data(), counter, static_cast<uint16_t>(w), cells.data()) && all;
+            all = sameCells(cells.data(), pre.data() + w * cells.size(), cells.size()) && all;
+        }
+        check(all, "mode " + std::to_string(mode) + ": every word equals the frame codec's cells");
+        if (fc.g.filler_cells > 0) {
+            ComplexBuf fill;
+            airFillerCells(counter, 0, fc.g.filler_cells, fill);
+            check(sameCells(fill.data(), frame.data() + (frame.size() - fc.g.filler_cells), fill.size()),
+                  "mode " + std::to_string(mode) + ": filler equals the frame codec's");
+        }
+    }
+}
+
+// The decoder agrees with the frame decoder on noisy cells: the same words
+// accepted and the same belief-propagation iterations.
+void testDecodeEqualsFrameCodec() {
+    std::printf("=== live: decoding agrees with the frame decoder ===\n");
+    const uint8_t modes[] = {48, 12, 0, 26, 50};
+    for (uint8_t mode : modes) {
+        FrameCase fc;
+        check(frameCase(mode, fc), "frame case");
+        AirCodewordCodec codec(mode);
+        const AirCwShape s = codec.shape(0);
+        const float loss = linkModeLossPointDb(mode);
+        int words = 0, agree_ok = 0, agree_it = 0, ok_total = 0;
+        for (double off : {1.0, -2.0}) {
+            Rng rng(5000u + mode);
+            LinkFrameDecoder dec(fc.cfg);
+            LinkFrameEncoder enc(fc.cfg);
+            for (int fr = 0; fr < 6; ++fr) {
+                LinkPacketizer p;
+                pushPackets(p, rng);
+                const uint8_t counter = static_cast<uint8_t>(fr);
+                ComplexBuf frame;
+                enc.encodeFrame(mode, counter, p, frame);
+                const float nvf = static_cast<float>(std::pow(10.0, -(static_cast<double>(loss) + off) / 10.0));
+                ComplexBuf rx = frame;
+                std::vector<float> nv(rx.size(), nvf);
+                const float sd = std::sqrt(nvf / 2.f);
+                for (size_t i = 0; i < rx.size(); ++i) {
+                    if (i < fc.g.pls_cells) { nv[i] = 1e-3f; continue; }
+                    rx[i] += ComplexSample(sd * rng.gauss(), sd * rng.gauss());
+                }
+                LinkDepacketizer sink;
+                const LinkFrameResult r = dec.decodeFrame(rx.data(), nv.data(), rx.size(), nullptr, sink);
+                check(r.pls_ok && r.decoded, "frame decoded with its PLS");
+                if (!r.decoded) continue;
+                const std::vector<uint32_t> cp = cellPerm(fc);
+                ComplexBuf pre(cp.size());
+                std::vector<float> pnv(cp.size());
+                for (size_t i = 0; i < cp.size(); ++i) {
+                    pre[cp[i]] = rx[fc.g.pls_cells + i];
+                    pnv[cp[i]] = nv[fc.g.pls_cells + i];
+                }
+                for (size_t w = 0; w < fc.g.codewords; ++w) {
+                    std::vector<uint8_t> out(static_cast<size_t>(s.container_bytes));
+                    const AirCwDecodeResult a = codec.decode(
+                        s, pre.data() + w * static_cast<size_t>(s.cells), pnv.data() + w * static_cast<size_t>(s.cells),
+                        nullptr, nullptr, 0, counter, static_cast<uint16_t>(w), out.data());
+                    uint16_t ptr = 0; uint8_t seq = 0;
+                    const bool mine = a.outer_ok && linkContainerOpen(out.data(), out.size(), ptr, seq);
+                    ++words;
+                    ok_total += mine ? 1 : 0;
+                    if (mine == (r.cw_ok[w] != 0)) ++agree_ok;
+                    if (a.iterations == r.cw_iterations[w]) ++agree_it;
+                }
+            }
+        }
+        std::printf("  mode %2u: %d words, %d accepted, same verdict %d, same iterations %d\n",
+                    static_cast<unsigned>(mode), words, ok_total, agree_ok, agree_it);
+        checkEq(static_cast<uint64_t>(agree_ok), static_cast<uint64_t>(words), "mode " + std::to_string(mode) + ": same verdict");
+        checkEq(static_cast<uint64_t>(agree_it), static_cast<uint64_t>(words), "mode " + std::to_string(mode) + ": same iterations");
+    }
+}
+
+const bool kRegistered = (liveChecks().push_back(&testEqualsFrameCodec),
+                          liveChecks().push_back(&testDecodeEqualsFrameCodec), true);
+
+} // namespace frame_codec_comparison
+// <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
 } // namespace
 
 int main() {
     g_print = std::getenv("GW_AIR_CW_PRINT") != nullptr;
     if (const char* w = std::getenv("GW_AIR_CW_WORDS")) g_words = std::max(1, std::atoi(w));
     testShapes();
-    testEqualsFrameCodec();
-    testDecodeEqualsFrameCodec();
+    testRecordedWords();
+    for (void (*f)() : liveChecks()) f();
     testVectors9to12();
     testLoopbackNoNoise();
     testNoise();

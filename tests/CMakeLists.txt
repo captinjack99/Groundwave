@@ -230,7 +230,7 @@ add_test(NAME air_frame_test COMMAND air_frame_test)
 add_executable(air_interleave_test air_interleave_test.cpp)
 target_link_libraries(air_interleave_test gw_core)
 add_test(NAME air_interleave_test COMMAND air_interleave_test)
-# Codeword codec of the stream air interface: a full word equals the frame codec's,
+# Codeword codec of the stream air interface: full words against recorded fingerprints,
 # shortened words and repetition cells, golden vectors 9 to 12, loopback with and without noise.
 add_executable(air_codeword_test air_codeword_test.cpp)
 target_link_libraries(air_codeword_test gw_core)
@@ -605,3 +605,14 @@ add_test(NAME air_clock_test COMMAND air_clock_test)
 add_executable(carrier_air_config_test carrier_air_config_test.cpp)
 target_link_libraries(carrier_air_config_test gw_core)
 add_test(NAME carrier_air_config_test COMMAND carrier_air_config_test)
+# Link-layer parts that do not depend on a frame format: mode table, scrambler,
+# packets and containers, bit-permutation selector, preamble length rule.
+add_executable(link_modes_test link_modes_test.cpp)
+target_link_libraries(link_modes_test gw_core)
+add_test(NAME link_modes_test COMMAND link_modes_test)
+
+# Stream codewords on a channel: every mode through the stream layer, codeword
+# loss, white noise gates, repetition gain, energy dispersal, bad input.
+add_executable(air_codeword_channel_test air_codeword_channel_test.cpp)
+target_link_libraries(air_codeword_channel_test gw_core)
+add_test(NAME air_codeword_channel_test COMMAND air_codeword_channel_test)

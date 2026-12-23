@@ -15,6 +15,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -82,6 +83,12 @@ std::string tag(const RefPlan& p, int mode, const char* what) {
     return std::string(p.name) + " mode " + std::to_string(mode) + ": " + what;
 }
 
+// Checks that a section adds for itself; main runs them.
+std::vector<void (*)(const std::vector<RefPlan>&)>& liveChecks() {
+    static std::vector<void (*)(const std::vector<RefPlan>&)> v;
+    return v;
+}
+
 // -------------------------------------------------------------------------
 void testFrameRule(const std::vector<RefPlan>& plans) {
     std::printf("[frame rule: vector 1]\n");
@@ -98,12 +105,6 @@ void testFrameRule(const std::vector<RefPlan>& plans) {
         checkEq(f.frame_samples * 1000 / p.plan.sample_rate, frame_ms[i], std::string(p.name) + ": frame ms");
         check(f.frame_samples * 1000 % p.plan.sample_rate == 0, "frame is a whole number of ms");
     }
-    // The product's own frame length for mode 48 is the same S on every plan.
-    for (const RefPlan& p : plans) {
-        const LinkFrameProfile prof = linkFrameProfileFor(p.ofdm, {48}, 0.100);
-        checkEq(prof.symbols, p.S, std::string(p.name) + ": today's mode 48 frame is S");
-    }
-
     // The rule is exact at a quotient that lies on an integer: 0.1 s is 15 symbols of 6.667 ms
     // and 30 symbols of 3.333 ms.
     {
@@ -156,6 +157,23 @@ void testFrameRule(const std::vector<RefPlan>& plans) {
     }
 }
 
+// Cells and payload bytes of a codeword of every defined mode.
+struct RecordedMode { int mode; uint32_t C, B_full; };
+const RecordedMode kRecordedModes[] = {
+    {0, 8640, 113}, {1, 4320, 113}, {2, 4320, 113}, {3, 2160, 113},
+    {4, 2160, 113}, {5, 2250, 146}, {6, 2160, 158}, {7, 2160, 180},
+    {8, 1080, 113}, {9, 1125, 146}, {10, 1080, 158}, {11, 1080, 180},
+    {12, 540, 113}, {13, 563, 146}, {14, 540, 158}, {15, 540, 180},
+    {16, 563, 203}, {17, 540, 203}, {18, 360, 113}, {19, 375, 146},
+    {20, 360, 158}, {21, 360, 180}, {22, 375, 203}, {23, 360, 203},
+    {24, 405, 232}, {25, 450, 265}, {26, 270, 158}, {27, 270, 180},
+    {28, 282, 203}, {29, 270, 203}, {30, 304, 232}, {31, 338, 265},
+    {32, 216, 158}, {33, 216, 180}, {34, 225, 203}, {35, 216, 203},
+    {36, 243, 232}, {37, 270, 265}, {38, 180, 158}, {39, 180, 180},
+    {40, 188, 203}, {41, 180, 203}, {42, 203, 232}, {43, 225, 265},
+    {48, 2112, 60}, {49, 1056, 60}, {50, 2160, 84}, {51, 1080, 84},
+};
+
 // -------------------------------------------------------------------------
 void testModeInfo() {
     std::printf("[per-mode quantities]\n");
@@ -175,27 +193,27 @@ void testModeInfo() {
     check(!airModeInfo(44).defined && !airModeInfo(52).defined && !airModeInfo(63).defined,
           "undefined modes are refused");
 
-    // Over the whole table: C and B_full agree with the product's geometry for a frame that holds them,
-    // and the shortest codeword is the constant the superframe bound uses.
+    // Over the whole table: C and B_full are the recorded ones, and the
+    // shortest codeword is the constant the superframe bound uses.
     uint64_t Cmin = ~0ull;
     int Cmin_mode = -1;
     int defined = 0;
+    size_t row = 0;
     for (int m = 0; m < 64; ++m) {
         const AirModeInfo i = airModeInfo(static_cast<uint8_t>(m));
         if (!i.defined) continue;
         ++defined;
         if (i.C < Cmin) { Cmin = i.C; Cmin_mode = m; }
-        LinkFrameConfig cfg;
-        cfg.data_cells_per_symbol = 97;
-        cfg.symbols_per_frame = 400;
-        cfg.pls_copies = linkPlsCopiesFor(static_cast<uint8_t>(m));
-        const LinkFrameGeometry g = linkFrameGeometry(cfg, static_cast<uint8_t>(m));
-        if (g.ok) {
-            checkEq(i.C, g.cells_per_codeword, "mode " + std::to_string(m) + ": C against linkFrameGeometry");
-        } else {
-            check(false, "linkFrameGeometry builds every defined mode on a long frame");
+        const bool listed = row < sizeof kRecordedModes / sizeof kRecordedModes[0] && kRecordedModes[row].mode == m;
+        check(listed, "every defined mode has a recorded row, in order");
+        if (listed) {
+            checkEq(i.C, kRecordedModes[row].C, "mode " + std::to_string(m) + ": C against the recorded value");
+            checkEq(i.B_full, kRecordedModes[row].B_full,
+                    "mode " + std::to_string(m) + ": B_full against the recorded value");
+            ++row;
         }
     }
+    checkEq(row, sizeof kRecordedModes / sizeof kRecordedModes[0], "every recorded row is a defined mode");
     checkEq(static_cast<uint64_t>(defined), kLinkModeDefinedCount, "every defined mode has info");
     checkEq(Cmin, kAirMinCodewordCells, "the shortest codeword of the table is the constant of the superframe bound");
     checkEq(static_cast<uint64_t>(Cmin_mode), 38, "the shortest codeword is mode 38 (4096-QAM 2/3)");
@@ -666,11 +684,52 @@ void testCapacity(const std::vector<RefPlan>& plans) {
     }
 }
 
+// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+// Comparisons with the header-frame geometry and profile. Everything that
+// needs them is between these two lines and registers itself: the section is
+// removed whole with them. GW_AIR_FRAME_PRINT=1 also prints the recorded
+// per-mode rows from the geometry.
+// >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+namespace frame_codec_comparison {
+
+void testAgainstHeaderFrames(const std::vector<RefPlan>& plans) {
+    std::printf("[live: frame length and codeword sizes against the header frames]\n");
+    // The header frame's own length for mode 48 is the same S on every plan.
+    for (const RefPlan& p : plans) {
+        const LinkFrameProfile prof = linkFrameProfileFor(p.ofdm, {48}, 0.100);
+        checkEq(prof.symbols, p.S, std::string(p.name) + ": the header frame of mode 48 is S");
+    }
+    const bool print = std::getenv("GW_AIR_FRAME_PRINT") != nullptr;
+    size_t row = 0;
+    for (int m = 0; m < 64; ++m) {
+        if (!linkMode(static_cast<uint8_t>(m))) continue;
+        LinkFrameConfig cfg;
+        cfg.data_cells_per_symbol = 97;
+        cfg.symbols_per_frame = 400;
+        cfg.pls_copies = linkPlsCopiesFor(static_cast<uint8_t>(m));
+        const LinkFrameGeometry g = linkFrameGeometry(cfg, static_cast<uint8_t>(m));
+        check(g.ok, "linkFrameGeometry builds every defined mode on a long frame");
+        if (print)
+            std::printf("    {%d, %zu, %zu},\n", m, g.cells_per_codeword, g.payload_bytes_per_codeword);
+        const bool same = row < sizeof kRecordedModes / sizeof kRecordedModes[0] && kRecordedModes[row].mode == m &&
+                          kRecordedModes[row].C == g.cells_per_codeword &&
+                          kRecordedModes[row].B_full == g.payload_bytes_per_codeword;
+        check(print || same, "the recorded row of each mode is the header frame's");
+        ++row;
+    }
+}
+
+const bool kRegistered = (liveChecks().push_back(&testAgainstHeaderFrames), true);
+
+} // namespace frame_codec_comparison
+// <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
 } // namespace
 
 int main() {
     const std::vector<RefPlan> plans = makePlans();
     testModeInfo();
+    for (auto f : liveChecks()) f(plans);
     testFrameRule(plans);
     testGrid(plans);
     testInterleaver(plans);
