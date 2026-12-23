@@ -639,15 +639,15 @@ public:
     /** Check if MMSE is active */
     bool isMMSEEnabled() const { return mmse_ != nullptr; }
 
-    /** With MMSE enabled, whether each preamble chooses between the Wiener
-     *  filter and the local pilot interpolator (true, default) or the Wiener
-     *  filter is always used (false). Neither estimator wins everywhere:
-     *  the Wiener filter follows echoes the local polynomials cannot (a -6 dB
-     *  echo at 16 samples, FFT 256: -31.7 vs -8.2 dB EVM), while on a short
-     *  echo at high SNR its delay-spread prior over-smooths (4 samples,
-     *  35 dB: -29.2 vs -34.6 dB). The choice scores both on the preamble's
-     *  full-band estimate, the same test chooseInterpolator() uses. Takes
-     *  effect at the next processPreamble(). */
+    /** With MMSE enabled the Wiener filter is built from the delay profile
+     *  each preamble shows (delayProfile()), or from a fixed delay-spread prior
+     *  where it showed no path. True (default): the local pilot interpolator
+     *  takes its place until the next preamble when it reconstructs the
+     *  preamble's own full-band estimate better by 1 dB, and, against a measured
+     *  profile, only when the filter misses that estimate by more than the noise
+     *  (a channel no path describes, such as the dent a DC tracker leaves
+     *  beside 0 Hz). False always takes the filter. Takes effect at the next
+     *  processPreamble(). */
     void setWienerAutoSelect(bool on) { wiener_auto_ = on; }
     bool wienerAutoSelect() const { return wiener_auto_; }
     /** True when the Wiener filter is estimating the channel since the last
@@ -727,10 +727,23 @@ public:
      *  before it starts eating the previous symbol. Driving the measured
      *  position to zero instead would park the window exactly on the symbol
      *  body with no margin at all, so every sub-sample wobble of the clock
-     *  recovery crosses into inter-symbol interference. */
+     *  recovery crosses into inter-symbol interference.
+     *
+     *  windowDelaySamples() is the delay of one path. When the last preambles
+     *  showed others so far from it that they would come within an eighth of
+     *  the prefix of its ends, or fall outside, the point is moved by as much
+     *  as brings them back in (profileCenterSamples()). */
     float windowTargetSamples() const {
-        return 0.5f * static_cast<float>(p_.cpLength());
+        return 0.5f * static_cast<float>(p_.cpLength()) - prof_center_;
     }
+
+    /** The point of the channel held at the middle of the prefix, in samples
+     *  after the path windowDelaySamples() follows; 0 for a channel whose paths
+     *  all lie well inside the prefix with that path at its middle. */
+    float profileCenterSamples() const { return prof_center_; }
+    /** The delay profile the Wiener filter is built from, delays against
+     *  windowDelaySamples(). No paths before the first preamble or without MMSE. */
+    const DelayProfile& delayProfile() const { return prof_; }
 
     /** Window position error: the measurement minus the set point above. This
      *  is what the timing loops drive to zero. */
@@ -1020,6 +1033,21 @@ private:
      *  so a single-symbol step of that size is the pilot grid's aliases or
      *  noise at a flat metric, not the channel. */
     float trackWindowDelay();
+
+    /** Measure the paths of the channel from the preamble's estimate in ch_est_
+     *  and bring prof_ up to date. `moved` is how far window_delay_ has moved
+     *  against the reference prof_ was held in; with `keep` the paths seen at
+     *  earlier preambles stay, with a weight that fades. */
+    void  measureDelayProfile(double moved, bool keep);
+    /** What follows from prof_: the window's set point, and the paths the
+     *  tracking follows together. */
+    void  applyDelayProfile();
+    /** trackWindowDelay() for a channel of several paths: the shift of the
+     *  whole group, which does not change when one path overtakes another. */
+    float trackProfileDelay();
+    /** The shift of the group against `held` in one set of pilots (in the order
+     *  of the allocation); false when the group explains too little of them. */
+    bool  groupShift(const ComplexBuf& pilots, double held, double& shift);
     int   windowJumpLimit() const;
 
     /** Acquisition-time window delay, from the preamble channel estimate in
@@ -1180,8 +1208,8 @@ private:
     // since the last preamble (false = linear, true = cubic).
     PilotInterpolation pilot_interp_mode_ = PilotInterpolation::Auto;
     bool               cubic_interp_      = false;
-    // Wiener-vs-local choice (MMSE enabled only): the policy and the
-    // estimator in use since the last preamble.
+    // Wiener-vs-local choice (MMSE enabled only, see setWienerAutoSelect()):
+    // the policy and the estimator in use since the last preamble.
     bool               wiener_auto_       = true;
     bool               wiener_active_     = true;
 
@@ -1203,6 +1231,25 @@ private:
     uint64_t window_jumps_seen_ = 0;     ///< readings beyond the limit
     uint64_t window_jumps_accepted_ = 0; ///< of them, confirmed and followed
     float window_ref_     = 0.f;
+
+    // Delay profile (measureDelayProfile), kept over the preambles of a lock.
+    DelayProfile prof_;
+    double prof_noise_  = 0.0;       ///< noise of a data carrier over the channel's mean power
+    double prof_var_    = 0.0;       ///< noise of the preamble's estimate at one carrier
+    float  prof_center_ = 0.f;
+    // The paths followed together: their turns at every pilot (paths x pilots,
+    // pilots in frequency order) and the inverse of their Gram matrix. Empty: one path.
+    std::vector<std::complex<double>> grp_turn_, grp_inv_, grp_h_;
+    size_t grp_n_    = 0;
+    double grp_zero_ = 0.0;          ///< shift read from the preamble itself
+    int    grp_lost_ = 0;            ///< symbols in a row the group explained too little of the pilots
+    std::vector<std::complex<double>> prof_res_;   ///< work buffer
+    ComplexBuf pw_pin_, pw_pout_;                  ///< work buffers
+    ComplexBuf pt_eq_, pt_ref_;                    ///< pilots handed to the phase loop
+    mutable ComplexBuf          wk_h_, wk_rot_, wk_step_, wk_acc_;   ///< work buffers of the pilot delay search
+    mutable std::vector<size_t> wk_rid_;
+    mutable std::vector<float>  wk_phi_;
+    size_t pre_bodies_ = 0;          ///< long symbols of the last preamble
     float window_track_   = 0.f;
     float timing_accum_   = 0.f;
     int   timing_pending_ = 0;

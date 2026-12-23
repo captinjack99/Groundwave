@@ -140,17 +140,19 @@ are not compatible where noted.
   is found too (it used to alias onto delay 0 at FFT 1024: +36 dB EVM).
 - **MMSE/Wiener channel estimation rewritten**: complex correlation, a
   distortionless solve, neighbor windows chosen inside the carrier's own run.
-  Its weights are now tuned to the SNR each preamble measures instead of a
-  fixed 20 dB prior. With it enabled (the default in the GUI and the
-  command-line tools; `--no-mmse` turns it off) every preamble picks the
-  Wiener filter or the local pilot interpolator for that burst, by which one
-  reconstructs the preamble's full-band channel better. Neither wins
-  everywhere: the Wiener filter holds up on long echoes (FFT 256, an echo 6 dB
-  down 16 samples late, noiseless: −31.7 dB EVM against −8.2 dB), while its
-  delay-spread prior over-smooths short echoes at high SNR (4 samples, 35 dB:
-  −29.2 dB against −34.6 dB). Across FFT 256/1024, 9.6/19.2 kHz, SNR 15 dB to
-  noiseless and echoes up to 64 samples, the per-burst choice stays within
-  0.3 dB of the better estimator.
+  With it enabled (the default in the GUI and the command-line tools;
+  `--no-mmse` turns it off) its weights are built from the echoes and the noise
+  each preamble shows.
+- **Strong and late echoes no longer break the link.** The receiver measures
+  the arrival time and strength of every path from each preamble, builds the
+  channel estimate from them, keeps the FFT window centered on the group of
+  paths in place of the strongest one, and shortens its averaging when the
+  channel moves. Two equally strong paths half a cyclic prefix apart that fade
+  independently at 0.5 Hz used to lose 42 to 59 % of the 16-QAM codewords at any
+  signal level, with a header or without; they now lose none at 24 dB over the
+  mode's limit and under 1 % at 12 dB. An echo at nine tenths of the prefix lost
+  64 to 69 % and now loses none. Over 209 channels no case got worse by more
+  than 1 codeword in 1000. The transmitted signal is unchanged.
 - **The reported SNR is honest on the Wiener path.** With the Wiener
   estimator active, every data symbol used to replace the preamble's SNR and
   noise variance with the filter's pilot-residual figure, which is built

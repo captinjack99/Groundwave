@@ -196,6 +196,22 @@ MMSEChannelEstimator::MMSEChannelEstimator(
         }
     }
 
+    // The regular pilot spacing, i.e. the most common gap. Not the smallest: a
+    // run's end pilot can sit one bin from a grid pilot.
+    {
+        std::vector<int> gaps;
+        for (size_t k = 0; k + 1 < pf_freq_.size(); ++k)
+            if (pf_freq_[k + 1] > pf_freq_[k]) gaps.push_back(pf_freq_[k + 1] - pf_freq_[k]);
+        std::sort(gaps.begin(), gaps.end());
+        size_t best = 0;
+        for (size_t i = 0; i < gaps.size();) {
+            size_t j = i;
+            while (j < gaps.size() && gaps[j] == gaps[i]) ++j;
+            if (j - i > best) { best = j - i; pilot_step_ = gaps[i]; }
+            i = j;
+        }
+    }
+
     // Targets: every active carrier, in ascending frequency, tagged with the
     // run it belongs to via the pilot ranges above.
     target_bins_.clear();
@@ -207,6 +223,8 @@ MMSEChannelEstimator::MMSEChannelEstimator(
         }
     }
 
+    smooth_now_ = cfg_.smoothing;
+    res_pf_.resize(pf_pos_.size());
     active_snr_db_ = clampWienerSnrDb(cfg_.pilot_snr_db);   // weights initially assume the config SNR
     computeWienerWeights();
 }
@@ -216,6 +234,8 @@ MMSEChannelEstimator::MMSEChannelEstimator(
 // =========================================================================
 
 void MMSEChannelEstimator::computeWienerWeights() {
+    profile_new_ = false;
+    if (profile_on_) { computeProfileWeights(); return; }
     // tau_rms: explicit, or an eighth of the cyclic prefix. It has to scale
     // with the system — a fixed few microseconds makes every correlation
     // entry ~1.0 at any sane subcarrier spacing and the solve degenerates
@@ -240,7 +260,9 @@ void MMSEChannelEstimator::computeWienerWeights() {
         : 1.f;
 
     const size_t half_win = cfg_.interp_order;
-    interp_weights_.assign(target_bins_.size(), InterpWeights{});
+    tap_max_ = 2 * half_win + 1;
+    taps_.assign(target_bins_.size(), Taps{});
+    tap_w_.assign(target_bins_.size() * tap_max_, ComplexSample(0.f, 0.f));
 
     size_t t = 0;
     for (size_t r = 0; r < runs_.size(); ++r) {
@@ -249,7 +271,6 @@ void MMSEChannelEstimator::computeWienerWeights() {
         const size_t np_r = (p_hi > p_lo) ? (p_hi - p_lo) : 0;
 
         for (size_t j = 0; j < runs_[r].count; ++j, ++t) {
-            InterpWeights& iw = interp_weights_[t];
             if (np_r == 0) continue;             // no pilots in this run
             const int f_d = target_freq_[t];
 
@@ -269,9 +290,9 @@ void MMSEChannelEstimator::computeWienerWeights() {
             const size_t w_hi = std::min(nearest + half_win + 1, p_hi);
             const size_t n = w_hi - w_lo;
 
-            iw.pilot_neighbors.resize(n);
-            for (size_t i = 0; i < n; ++i)
-                iw.pilot_neighbors[i] = pf_pos_[w_lo + i];
+            taps_[t].first = static_cast<uint32_t>(w_lo);
+            taps_[t].count = static_cast<uint32_t>(n);
+            ComplexSample* const w = &tap_w_[t * tap_max_];
 
             // A[i][j] = R(f_pj - f_pi) + delta_ij/SNR ; b[i] = R(f_d - f_pi)
             std::vector<ComplexSample> A(n * n), b(n), one(n, ComplexSample(1.f, 0.f));
@@ -305,19 +326,233 @@ void MMSEChannelEstimator::computeWienerWeights() {
             if (choleskySolveC(A, b, a0, n) && choleskySolveC(A, one, a1, n)) {
                 ComplexSample s0(0.f, 0.f), s1(0.f, 0.f);
                 for (size_t i = 0; i < n; ++i) { s0 += a0[i]; s1 += a1[i]; }
-                iw.weights.resize(n);
                 if (std::abs(s1) > 1e-12f) {
                     const ComplexSample lam = (ComplexSample(1.f, 0.f) - s0) / s1;
                     for (size_t i = 0; i < n; ++i)
-                        iw.weights[i] = a0[i] + lam * a1[i];
+                        w[i] = a0[i] + lam * a1[i];
                 } else {
-                    iw.weights = a0;
+                    std::copy(a0.begin(), a0.end(), w);
                 }
             } else {
-                iw.weights.assign(n, ComplexSample(1.0f / static_cast<float>(n), 0.f));
+                std::fill(w, w + n, ComplexSample(1.0f / static_cast<float>(n), 0.f));
             }
         }
     }
+}
+
+void MMSEChannelEstimator::setDelayProfile(const DelayProfile& profile, double noise_share) {
+    if (!(noise_share >= 0.0) || !std::isfinite(noise_share))
+        throw std::invalid_argument("setDelayProfile: noise_share must be finite and not negative");
+    profile_.paths.reserve(std::max<size_t>(profile.paths.capacity(), 1));
+    profile_ = profile;
+    noise_share_ = noise_share;
+    profile_on_ = true;
+    profile_new_ = true;
+}
+
+// Weights from the measured delay profile. The correlation of the channel at
+// two carriers df apart is the transform of the profile,
+//   R(df) = sum_l P_l e^{-j 2 pi df d_l / N} sinc(2 h df / N) + the floor's,
+// known for every df that occurs from one table. The Wiener solution a is held to
+// weights that sum to one, a + lambda C^-1 1, which passes what arrives at the
+// tracked delay whole: the delay read for a path scatters (by 0.4 of a sample for
+// a single path at -4.37 dB), and a filter centered beside the true one takes
+// from the edges of the band. FFT 128 lost 3 % of the codewords read symbol by
+// symbol to that. On channels with echoes the two solutions decode alike.
+//
+// Away from the band edges and DC every window of pilots looks the same, and
+// its factor and its weights are used again: a solve is made for about
+// 2 * interp_order windows at each irregular place and once for the rest.
+void MMSEChannelEstimator::computeProfileWeights() {
+    using cd = std::complex<double>;
+    const size_t nt = target_bins_.size(), np = pf_pos_.size();
+    const size_t half = kProfileTaps;
+    tap_max_ = 2 * half + 1;
+    taps_.assign(nt, Taps{});
+    tap_w_.assign(nt * tap_max_, ComplexSample(0.f, 0.f));
+    if (nt == 0 || np == 0 || fft_size_ == 0) return;
+
+    const double w0 = 2.0 * M_PI / static_cast<double>(fft_size_);
+    auto sinc = [](double x) { return std::fabs(x) < 1e-9 ? 1.0 : std::sin(x) / x; };
+    const size_t reach = static_cast<size_t>(target_freq_.back() - target_freq_.front()) + 1;
+    std::vector<cd>& R = wk_corr_;
+    R.assign(reach, cd(0.0, 0.0));
+    for (size_t k = 0; k < reach; ++k) {
+        const double a = w0 * static_cast<double>(k);
+        for (const DelayPath& p : profile_.paths)
+            R[k] += std::polar(p.power * sinc(a * profile_.path_half), -a * p.delay);
+        if (profile_.floor_power > 0.0)
+            R[k] += std::polar(1.0, -a * profile_.floor_center) *
+                    (profile_.floor_power * sinc(0.5 * a * profile_.floor_span));
+    }
+    auto corr = [&](int df) { return df >= 0 ? R[static_cast<size_t>(df)] : std::conj(R[static_cast<size_t>(-df)]); };
+
+    // Noise of a smoothed pilot against the channel's power.
+    double xx = 0.0;
+    for (const ComplexSample& v : pilot_ref_) xx += static_cast<double>(std::norm(v));
+    xx = std::max(xx / static_cast<double>(np), 1e-6);
+    const double s = std::clamp(static_cast<double>(smooth_now_), 0.0, 0.95);
+    const double nv = std::max(noise_share_ / xx * (1.0 - s) / (1.0 + s), 1e-6);
+
+    // The pilots a target may use: those of its own run and of the runs
+    // next to it that are closer than the pilot spacing (the two sides of DC).
+    // Bands further apart are kept separate.
+    std::vector<size_t> &g_lo = wk_lo_, &g_hi = wk_hi_;
+    g_lo.resize(runs_.size());
+    g_hi.resize(runs_.size());
+    for (size_t r = 0; r < runs_.size(); ++r) {
+        g_lo[r] = pf_run_begin_[r];
+        if (r > 0 && runs_[r].first_freq - (runs_[r - 1].first_freq + static_cast<int>(runs_[r - 1].count)) < pilot_step_)
+            g_lo[r] = g_lo[r - 1];
+    }
+    for (size_t r = runs_.size(); r-- > 0;) {
+        g_hi[r] = pf_run_end_[r];
+        if (r + 1 < runs_.size() && runs_[r + 1].first_freq - (runs_[r].first_freq + static_cast<int>(runs_[r].count)) < pilot_step_)
+            g_hi[r] = g_hi[r + 1];
+    }
+
+    constexpr size_t kMost = 2 * kProfileTaps + 1;
+    cd L[kMost * kMost], y[kMost], a[kMost], b[kMost], u[kMost];   // u = C^-1 1
+    cd u_sum(1.0, 0.0);
+    size_t have = np, have_n = 0;             // first pilot and length of the window L belongs to
+    std::vector<std::pair<int, size_t>>& done = wk_done_;   // offsets solved for that shape of window, and by which target
+    done.clear();
+    size_t t = 0;
+    for (size_t r = 0; r < runs_.size(); ++r) {
+        size_t near = pf_run_begin_[r];
+        for (size_t j = 0; j < runs_[r].count; ++j, ++t) {
+            if (pf_run_end_[r] <= pf_run_begin_[r]) continue;   // no pilots in this run
+            const int f = target_freq_[t];
+            while (near + 1 < pf_run_end_[r] && std::abs(pf_freq_[near + 1] - f) < std::abs(pf_freq_[near] - f)) ++near;
+            size_t lo = near > g_lo[r] + half ? near - half : g_lo[r];
+            size_t hi = std::min(near + half + 1, g_hi[r]);
+            // At an edge the window keeps its length.
+            if (hi - lo < tap_max_) {
+                lo = hi > g_lo[r] + tap_max_ ? std::min(lo, hi - tap_max_) : g_lo[r];
+                hi = std::min(g_hi[r], lo + tap_max_);
+            }
+            const size_t n = hi - lo;
+            taps_[t].first = static_cast<uint32_t>(lo);
+            taps_[t].count = static_cast<uint32_t>(n);
+
+            bool same = have < np && have_n == n;
+            for (size_t i = 1; same && i < n; ++i)
+                same = pf_freq_[lo + i] - pf_freq_[lo] == pf_freq_[have + i] - pf_freq_[have];
+            if (!same) {
+                for (size_t i = 0; i < n; ++i)
+                    for (size_t k = 0; k <= i; ++k) {
+                        // E[h_i conj(h_k)]
+                        cd v = corr(pf_freq_[lo + i] - pf_freq_[lo + k]);
+                        if (i == k) v += nv;
+                        for (size_t m = 0; m < k; ++m) v -= L[i * tap_max_ + m] * std::conj(L[k * tap_max_ + m]);
+                        L[i * tap_max_ + k] = i == k ? cd(std::sqrt(std::max(v.real(), 1e-9)), 0.0)
+                                                     : v / L[k * tap_max_ + k].real();
+                    }
+                for (size_t i = 0; i < n; ++i) {
+                    cd v(1.0, 0.0);
+                    for (size_t k = 0; k < i; ++k) v -= L[i * tap_max_ + k] * y[k];
+                    y[i] = v / L[i * tap_max_ + i].real();
+                }
+                u_sum = 0.0;
+                for (size_t i = n; i-- > 0;) {
+                    cd v = y[i];
+                    for (size_t k = i + 1; k < n; ++k) v -= std::conj(L[k * tap_max_ + i]) * u[k];
+                    u[i] = v / L[i * tap_max_ + i].real();
+                    u_sum += u[i];
+                }
+                done.clear();
+            }
+            have = lo;
+            have_n = n;
+            const int off = f - pf_freq_[lo];
+            const auto hit = std::find_if(done.begin(), done.end(), [&](const std::pair<int, size_t>& d) { return d.first == off; });
+            ComplexSample* const w = &tap_w_[t * tap_max_];
+            if (hit != done.end()) {
+                std::copy_n(&tap_w_[hit->second * tap_max_], n, w);
+                continue;
+            }
+            // The estimate is a^H y with C a = b, b_i = E[h_i conj(h_f)].
+            for (size_t i = 0; i < n; ++i) {
+                b[i] = corr(pf_freq_[lo + i] - f);
+                cd v = b[i];
+                for (size_t k = 0; k < i; ++k) v -= L[i * tap_max_ + k] * y[k];
+                y[i] = v / L[i * tap_max_ + i].real();
+            }
+            for (size_t i = n; i-- > 0;) {
+                cd v = y[i];
+                for (size_t k = i + 1; k < n; ++k) v -= std::conj(L[k * tap_max_ + i]) * a[k];
+                a[i] = v / L[i * tap_max_ + i].real();
+            }
+            cd lambda(1.0, 0.0);
+            for (size_t i = 0; i < n; ++i) lambda -= a[i];
+            lambda /= u_sum;
+            for (size_t i = 0; i < n; ++i) w[i] = ComplexSample(std::conj(a[i] + lambda * u[i]));
+            done.push_back({off, t});
+        }
+    }
+}
+
+void MMSEChannelEstimator::forgetMotion() {
+    mo_have_ = 0;
+    mo_d1_ = mo_d4_ = mo_w_ = mo_w2_ = mo_pw_ = 0.0;
+    motion_ = 0.0;
+    smooth_now_ = cfg_.smoothing;
+}
+
+// How far the channel moves in a symbol, and the smoothing memory that follows.
+// The mean square step of the pilot estimates over k symbols, a common phase
+// left out, is 2 sigma^2 + q k^2 for a channel that moves slowly against k
+// symbols: the step over kMotionLag symbols less the step over one is
+// (kMotionLag^2 - 1) q whatever the noise. A smoother of memory s lags by
+// s / (1 - s) symbols and passes (1 - s) / (1 + s) of the noise; the memory with
+// the least sum is taken. q counts only when it is more than four standard
+// deviations of its own reading from zero, so a channel that stands still is
+// smoothed with the configured memory.
+void MMSEChannelEstimator::measureMotion(const ComplexBuf& cur) {
+    const size_t np = pf_pos_.size();
+    if (np < 4 || !(cfg_.smoothing > 0.f)) return;
+    if (mo_ring_.size() != kMotionLag) mo_ring_.assign(kMotionLag, ComplexBuf(cur.size()));
+    auto step = [&](const ComplexBuf& old, double& e) {
+        std::complex<double> c(0.0, 0.0);
+        e = 0.0;
+        for (size_t i = 0; i < cur.size(); ++i) {
+            c += std::complex<double>(cur[i]) * std::conj(std::complex<double>(old[i]));
+            e += static_cast<double>(std::norm(cur[i])) + static_cast<double>(std::norm(old[i]));
+        }
+        return e - 2.0 * std::abs(c);
+    };
+    if (mo_have_ >= kMotionLag) {
+        double e1 = 0.0, e4 = 0.0;
+        const double d1 = step(mo_ring_[(mo_at_ + kMotionLag - 1) % kMotionLag], e1);
+        const double d4 = step(mo_ring_[mo_at_], e4);
+        if (e1 > 0.0 && std::isfinite(d1) && std::isfinite(d4)) {
+            mo_d1_ = kMotionMemory * mo_d1_ + d1;
+            mo_d4_ = kMotionMemory * mo_d4_ + d4;
+            mo_pw_ = kMotionMemory * mo_pw_ + 0.5 * e1;
+            mo_w_  = kMotionMemory * mo_w_ + 1.0;
+            mo_w2_ = kMotionMemory * kMotionMemory * mo_w2_ + 1.0;
+        }
+        const double n = mo_w2_ > 0.0 ? mo_w_ * mo_w_ / mo_w2_ : 0.0;
+        if (n >= 8.0 && mo_pw_ > 0.0) {
+            const double d1n = mo_d1_ / mo_pw_, d4n = mo_d4_ / mo_pw_;
+            const double q = (d4n - d1n) / static_cast<double>(kMotionLag * kMotionLag - 1);
+            const double sd = d1n * std::sqrt(3.0 / (n * static_cast<double>(np))) /
+                              static_cast<double>(kMotionLag * kMotionLag - 1);
+            motion_ = q > 4.0 * sd ? q : 0.0;
+            const double nv = std::max(0.5 * (d1n - motion_), 0.0);
+            float best_s = cfg_.smoothing;
+            double best = -1.0;
+            for (float s = cfg_.smoothing; motion_ > 0.0 && s > -0.01f; s -= 0.1f) {
+                const double v = std::max(static_cast<double>(s), 0.0), lag = v / (1.0 - v);
+                const double cost = lag * lag * motion_ + (1.0 - v) / (1.0 + v) * nv;
+                if (best < 0.0 || cost < best) { best = cost; best_s = static_cast<float>(v); }
+            }
+            smooth_now_ = best_s;
+        }
+    }
+    mo_ring_[mo_at_] = cur;
+    mo_at_ = (mo_at_ + 1) % kMotionLag;
+    ++mo_have_;
 }
 
 // =========================================================================
@@ -367,7 +602,8 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
         throw std::logic_error("MMSEChannelEstimator: pilot polarities do not match the pilots");
 
     // Pass 1: this symbol's raw LS estimates, with the delay ramp divided out.
-    ComplexBuf cur(np, ComplexSample(0.f, 0.f));
+    ComplexBuf& cur = wk_cur_;
+    cur.assign(np, ComplexSample(0.f, 0.f));
     for (size_t k = 0; k < pf_pos_.size(); ++k) {
         const size_t i   = pf_pos_[k];
         const size_t bin = pilot_idx_[i];
@@ -474,6 +710,8 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
         }
     }
 
+    if (profile_on_ && !restart_) measureMotion(cur);
+
     // Pass 2: store the raw residual and blend into the smoothed state.
     for (size_t k = 0; k < pf_pos_.size(); ++k) {
         const size_t i = pf_pos_[k];
@@ -482,8 +720,8 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
         if (!smooth) {
             h_res_pilot_[i] = cur[i];
         } else {
-            h_res_pilot_[i] = cfg_.smoothing * (h_res_pilot_[i] * rot) +
-                              (1.0f - cfg_.smoothing) * cur[i];
+            h_res_pilot_[i] = smooth_now_ * (h_res_pilot_[i] * rot) +
+                              (1.0f - smooth_now_) * cur[i];
         }
     }
     res_raw_valid_ = true;
@@ -511,12 +749,17 @@ void MMSEChannelEstimator::wienerInterpolateInto(ComplexBuf& out,
         ? two_pi * static_cast<double>(common_delay_) / static_cast<double>(fft_size_)
         : 0.0;
 
+    for (size_t k = 0; k < pf_pos_.size(); ++k) res_pf_[k] = h_res_pilot_[pf_pos_[k]];
     for (size_t t = 0; t < target_bins_.size(); ++t) {
-        const InterpWeights& iw = interp_weights_[t];
         const size_t bin = target_bins_[t];
-        ComplexSample h(0.f, 0.f);
-        for (size_t k = 0; k < iw.pilot_neighbors.size(); ++k)
-            h += h_res_pilot_[iw.pilot_neighbors[k]] * iw.weights[k];
+        const ComplexSample* const x = res_pf_.data() + taps_[t].first;
+        const ComplexSample* const w = &tap_w_[t * tap_max_];
+        float re = 0.f, im = 0.f;
+        for (size_t k = 0; k < taps_[t].count; ++k) {
+            re += x[k].real() * w[k].real() - x[k].imag() * w[k].imag();
+            im += x[k].real() * w[k].imag() + x[k].imag() * w[k].real();
+        }
+        ComplexSample h(re, im);
 
         // Put the common delay ramp back.
         const double a = -a1 * static_cast<double>(target_freq_[t]);
@@ -571,33 +814,15 @@ void MMSEChannelEstimator::updateNoiseEstimate() {
                    std::conj(std::complex<double>(res_prev_[i]));
         };
         // Slope: lag-1 correlation between neighbouring pilots at the
-        // REGULAR spacing, i.e. the most common gap. Not the smallest gap: a
-        // run's end pilot can sit one bin from a grid pilot, and a slope taken
-        // from that single one-bin pair, scaled up to the band edge, turned
-        // the fit into noise. Pairs straddling the gap between runs, or next
-        // to a run-end pilot, are skipped.
-        long step = 0;
-        {
-            std::vector<long> gaps;
-            gaps.reserve(nk);
-            for (size_t k = 0; k + 1 < nk; ++k) {
-                const long df = static_cast<long>(pf_freq_[k + 1]) - static_cast<long>(pf_freq_[k]);
-                if (df > 0) gaps.push_back(df);
-            }
-            std::sort(gaps.begin(), gaps.end());
-            size_t best = 0;
-            for (size_t i = 0; i < gaps.size();) {
-                size_t j = i;
-                while (j < gaps.size() && gaps[j] == gaps[i]) ++j;
-                if (j - i > best) { best = j - i; step = gaps[i]; }
-                i = j;
-            }
-        }
+        // regular spacing. A slope taken from a run-end pilot one bin from a
+        // grid pilot, scaled up to the band edge, turned the fit into noise.
+        // Pairs straddling the gap between runs, or next to a run-end pilot,
+        // are skipped.
+        const int step = pilot_step_;
         std::complex<double> c1(0.0, 0.0);
         if (step > 0) {
             for (size_t k = 0; k + 1 < nk; ++k) {
-                const long df = static_cast<long>(pf_freq_[k + 1]) - static_cast<long>(pf_freq_[k]);
-                if (df == step) c1 += z(k + 1) * std::conj(z(k));
+                if (pf_freq_[k + 1] - pf_freq_[k] == step) c1 += z(k + 1) * std::conj(z(k));
             }
         }
         const double beta = (step > 0 && std::abs(c1) > 0.0)
@@ -646,6 +871,8 @@ void MMSEChannelEstimator::update(const ComplexBuf& freq_data) {
     // every ~64 symbols, and only when the tracked SNR has drifted ≥ 3 dB from
     // what the current weights assume (otherwise the filter stays tuned to a
     // fixed 20 dB regardless of the real channel).
+    // Weights from a measured delay profile hold until the next preamble.
+    if (profile_on_) return;
     if (++weight_adapt_ctr_ >= 64) {
         weight_adapt_ctr_ = 0;
         // Compare the SNRs the weights would actually be built with: above
@@ -880,6 +1107,7 @@ void MMSEChannelEstimator::initFromPreambleK(const std::vector<ComplexBuf>& h,
     for (size_t k = 0; k < pf_pos_.size(); ++k)
         res_raw_[pf_pos_[k]] = h_res_pilot_[pf_pos_[k]];
     res_raw_valid_ = true;
+    mo_have_ = 0;              // no step is read across the preamble
 
     // Initial SNR and noise. The variance is normalised by the bins that
     // CONTRIBUTED, not by the FFT size — dividing by N under-estimated the
@@ -896,7 +1124,7 @@ void MMSEChannelEstimator::initFromPreambleK(const std::vector<ComplexBuf>& h,
         // (20 dB), which over-smooths a high-SNR link (measured: a -6 dB echo
         // at 4 samples, FFT 256, noiseless, capped at -28.8 dB EVM).
         const float want = clampWienerSnrDb(snr_db_);
-        if (std::abs(want - active_snr_db_) >= 1.f) {
+        if (profile_on_ || profile_new_ || std::abs(want - active_snr_db_) >= 1.f) {
             active_snr_db_ = want;
             computeWienerWeights();
         }
@@ -914,6 +1142,8 @@ void MMSEChannelEstimator::reset() {
     res_raw_valid_ = false;
     restart_ = false;
     forgetRotation();
+    forgetMotion();
+    clearDelayProfile();
     common_delay_ = 0.f;
     smooth_delay_ = 0.f;
     delay_rate_ = 0.f;
@@ -926,7 +1156,7 @@ void MMSEChannelEstimator::reset() {
     // (initFromPreamble), and update() keeps tracking it in the burst. (#46)
     weight_adapt_ctr_ = 0;
     const float base = clampWienerSnrDb(cfg_.pilot_snr_db);
-    if (active_snr_db_ != base) {
+    if (active_snr_db_ != base || profile_new_) {
         active_snr_db_ = base;
         computeWienerWeights();
     }

@@ -62,6 +62,26 @@ struct MMSEConfig {
     float  smoothing    = 0.8f;   ///< Temporal smoothing (0=no smooth, 1=no update)
 };
 
+/** One path of a channel: its delay in samples against the common delay the
+ *  estimator divides out (setCommonDelay; negative = it arrives earlier), and
+ *  its share of the channel's power. */
+struct DelayPath {
+    double delay = 0.0;
+    double power = 0.0;
+};
+
+/** Where a channel's power lies in delay, as measured from the preamble
+ *  (OFDMDemodulator::measureDelayProfile): the paths found, each taken as
+ *  spread evenly over +-path_half samples, and an even floor for what was not
+ *  found. Paths and floor together are about 1. */
+struct DelayProfile {
+    std::vector<DelayPath> paths;
+    double path_half    = 0.5;   ///< half width of a path (samples)
+    double floor_power  = 0.0;   ///< share of the power spread over the floor
+    double floor_center = 0.0;   ///< middle of the floor (samples, as DelayPath::delay)
+    double floor_span   = 0.0;   ///< width of the floor (samples)
+};
+
 /// Highest preamble SNR combineLongPreamble() reports (dB). Two float32
 /// channel estimates of order 1 cannot resolve a difference much below
 /// about 1e-14 in power, so readings above this are arithmetic, not
@@ -201,16 +221,36 @@ public:
      *  at the smoothing memory, to forget the old channel), and starts the
      *  noise estimate's symbol-to-symbol difference chain again. Smoothing
      *  resumes from that symbol. */
-    void restartSmoothing() { restart_ = true; }
+    void restartSmoothing() { restart_ = true; mo_have_ = 0; }
     /** Forget the steady rotation of the pilots from symbol to symbol (a new
      *  acquisition: the carrier offset it came from is measured again). A
      *  preamble refresh inside a lock keeps it. */
     void forgetRotation() { rot_acc_ = std::complex<double>(0.0, 0.0); rot_w_ = 0.0; rot_w2_ = 0.0; rot_skip_ = false; }
 
+    /** Forget how fast the channel moved (a new acquisition). */
+    void forgetMotion();
+
     /** The caller moved its FFT window by `samples` (positive = later): move
      *  the smoothed delay the estimator keeps into the new window's frame
      *  (OFDMDemodulator::notifyWindowShift calls this). */
     void shiftDelay(int samples);
+
+    /** Build the filter from a measured delay profile in place of the
+     *  exponential one, from the next initFromPreambleK() on. `noise_share` is
+     *  the noise variance of a data carrier over the channel's mean power. The
+     *  pilots' own noise follows from it, their boost, and the time smoothing.
+     *  The filter then also takes pilots across the gap at DC between two
+     *  neighboring runs. */
+    void setDelayProfile(const DelayProfile& profile, double noise_share);
+    /** Back to the exponential profile (MMSEConfig::tau_rms_us). */
+    void clearDelayProfile() { profile_on_ = false; profile_new_ = true; }
+    bool delayProfileActive() const { return profile_on_; }
+    /** Make the weights for a profile set between two preambles. */
+    void rebuildWeights() { if (profile_new_) computeWienerWeights(); }
+
+    /** Memory of the time smoothing in use: MMSEConfig::smoothing on a
+     *  channel that stands still, less when the pilots show it moving. */
+    float smoothingInUse() const { return smooth_now_; }
 
     /**
      * Process preamble for initial high-quality estimate.
@@ -257,6 +297,8 @@ public:
 
 private:
     void computeWienerWeights();
+    void computeProfileWeights();
+    void measureMotion(const ComplexBuf& cur);
     void lsEstimateAtPilots(const ComplexBuf& freq_data);
     void wienerInterpolate();
     void wienerInterpolateInto(ComplexBuf& out, SampleBuf* mag) const;
@@ -278,19 +320,47 @@ private:
     // [pf_run_begin_[r], pf_run_end_[r]).
     std::vector<size_t> pf_pos_;
     std::vector<int>    pf_freq_;
+    int                 pilot_step_ = 1;   ///< the most common gap between neighbors
     std::vector<size_t> pf_run_begin_;
     std::vector<size_t> pf_run_end_;
 
     // Wiener weights, one entry per TARGET bin (every active carrier — pilots
     // included, so a pilot's own estimate is Wiener-denoised by its
     // neighbourhood instead of by a separate scalar gain).
-    struct InterpWeights {
-        std::vector<size_t>        pilot_neighbors; // indices into pilot_idx_
-        std::vector<ComplexSample> weights;
-    };
+    // The pilots of a target are neighbors in frequency: `count` of them from
+    // pf_pos_[first] on, their weights from tap_w_[t * tap_max_] on.
+    struct Taps { uint32_t first = 0, count = 0; };
     std::vector<size_t>        target_bins_;
     std::vector<int>           target_freq_;
-    std::vector<InterpWeights> interp_weights_;
+    std::vector<Taps>          taps_;
+    std::vector<ComplexSample> tap_w_;
+    size_t                     tap_max_ = 0;
+    mutable ComplexBuf         res_pf_;       // h_res_pilot_ in the order of pf_pos_ (work buffer)
+
+    // Pilots on each side of a target in the filter built from a measured delay
+    // profile.
+    static constexpr size_t kProfileTaps = 5;
+
+    // The measured delay profile and what follows from it.
+    bool               profile_on_  = false;
+    bool               profile_new_ = false;  // the weights do not hold the profile set last
+    DelayProfile       profile_;
+    double             noise_share_ = 0.0;
+    std::vector<std::complex<double>>   wk_corr_;           // work buffers of computeProfileWeights
+    std::vector<size_t>                 wk_lo_, wk_hi_;
+    std::vector<std::pair<int, size_t>> wk_done_;
+    ComplexBuf                          wk_cur_;            // and of lsEstimateAtPilots
+
+    // Motion of the channel, read from the pilots: the mean square step of the
+    // pilot estimates over 1 and over kMotionLag symbols, a common phase left
+    // out. The noise is the same in both, so their difference is the channel's.
+    static constexpr size_t kMotionLag    = 4;
+    static constexpr double kMotionMemory = 0.97;
+    std::vector<ComplexBuf> mo_ring_;
+    size_t mo_at_ = 0, mo_have_ = 0;
+    double mo_d1_ = 0.0, mo_d4_ = 0.0, mo_w_ = 0.0, mo_w2_ = 0.0, mo_pw_ = 0.0;
+    double motion_ = 0.0;                     // mean square step a symbol, share of the power; 0 = none seen
+    float  smooth_now_ = 0.8f;
 
     // Channel state
     ComplexBuf h_est_;          // Full channel estimate (fft_size)

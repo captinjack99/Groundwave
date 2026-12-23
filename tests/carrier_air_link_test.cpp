@@ -79,6 +79,7 @@ Got receive(CarrierRx& rx, const ComplexBuf& x, uint8_t word, uint32_t counter) 
     LinkPacket p;
     for (size_t at = 0; at < x.size(); at += 4096) {
         rx.process(x.data() + at, std::min<size_t>(4096, x.size() - at));
+        if (rx.stats().locks_lost > 0) break;   // the receiver finds the next preamble by itself, in the same call if it is there
         while (rx.pop(p)) {
             const uint32_t id = airtest::testPacketId(p);
             const LinkPacket ref = packet(id);
@@ -86,7 +87,6 @@ Got receive(CarrierRx& rx, const ComplexBuf& x, uint8_t word, uint32_t counter) 
             if (id == g.total) ++g.in_place;
             ++g.total;
         }
-        if (rx.stats().locks_lost > 0) break;   // the receiver would now find the next preamble by itself
     }
     return g;
 }
@@ -131,7 +131,13 @@ void link(const airtest::Plan& plan, uint8_t mode) {
     }
     // Control: the word of the other mode.
     const Got g = receive(rx, x, airWordEncode(mode == 48 ? 12 : 48, 0), kFirstFrame);
-    check(g.total == 0, tag + ": control: a wrong word delivers nothing");
+    size_t wrong_ok = 0, wrong_frames = 0;
+    for (const CarrierRxFrame& f : rx.takeFrames()) {
+        if (f.mode == mode) continue;           // cut after the receiver had put itself right
+        ++wrong_frames;
+        wrong_ok += f.stream.decoded;
+    }
+    check(g.total == 0 && wrong_frames > 0 && wrong_ok == 0, tag + ": control: a wrong word delivers nothing");
 }
 
 }  // namespace

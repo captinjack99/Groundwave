@@ -355,11 +355,9 @@ void testFlatNoise() {
 
 void testWiener() {
     std::printf("\n=== 4. MMSE-enabled receiver (engine and CLI default) ===\n");
-    // With MMSE enabled each preamble chooses the Wiener filter or the local
-    // interpolator (OFDMDemodulator::setWienerAutoSelect). The Wiener filter
-    // uses every pilot in the run and a delay-spread prior tied to the CP, so
-    // it follows echoes the local polynomials cannot; the local interpolator
-    // is kept where the prior over-smooths (short echoes at high SNR).
+    // With MMSE enabled the Wiener filter is built from the delay profile each
+    // preamble shows (OFDMDemodulator::delayProfile), so it follows echoes the
+    // local polynomials cannot, and does not over-smooth short ones.
     struct Case { uint16_t fft; float bw; int delay; double snr; double gate; };
     const Case cases[] = {
         {256, 19200.f, 4,  kNoiseless, WIENER_GATE_256_4},
@@ -382,8 +380,15 @@ void testWiener() {
     }
 }
 
+// The receiver's estimate against the better of the filter and the local
+// interpolator. Errors under kNoMatterDb count as equal: the densest mode is
+// used from 52 dB up, where the noise is 8 dB above that. The filter takes a
+// path as one sample wide, so without noise it stops at -65 to -88 dB while the
+// interpolator goes on to the rounding error.
+constexpr double kNoMatterDb = -60.0;
+
 void testWienerChoice() {
-    std::printf("\n=== 5. Per-preamble Wiener/local choice vs the better of the two ===\n");
+    std::printf("\n=== 5. The receiver's estimate vs the better of filter and local interpolator ===\n");
     int worse = 0, cases = 0;
     double worst = -1e9;
     for (uint16_t fft : {uint16_t(256), uint16_t(1024)}) {
@@ -392,7 +397,7 @@ void testWienerChoice() {
                 const double a = evmDb(fft, 19200.f, d, snr, PilotInterpolation::Auto, 40, 11, true);
                 const double w = evmDb(fft, 19200.f, d, snr, PilotInterpolation::Auto, 40, 11, true, false);
                 const double l = evmDb(fft, 19200.f, d, snr, PilotInterpolation::Auto);
-                const double excess = a - std::min(w, l);
+                const double excess = a - std::max(std::min(w, l), kNoMatterDb);
                 worst = std::max(worst, excess);
                 ++cases;
                 if (excess > 0.5) {
@@ -405,7 +410,7 @@ void testWienerChoice() {
     }
     char m[200];
     std::snprintf(m, sizeof(m),
-                  "per-preamble choice within 0.5 dB of the better estimator in %d of %d "
+                  "the receiver's estimate within 0.5 dB of the better one, or under -60 dB, in %d of %d "
                   "cases (worst excess %+.2f dB)", cases - worse, cases, worst);
     check(worse == 0, m);
 }

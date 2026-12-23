@@ -65,27 +65,32 @@ inline float pilotPhaseSlope(const std::vector<int>& freq,
         const size_t m = end - begin;
         if (m < 2) { begin = end; continue; }
 
-        // Unwrap within the run only.
-        std::vector<float> phi(phases.begin() + static_cast<ptrdiff_t>(begin),
-                               phases.begin() + static_cast<ptrdiff_t>(end));
-        for (size_t i = 1; i < m; ++i) {
-            float d = phi[i] - phi[i - 1];
-            while (d >  PI_F) { phi[i] -= TWO_PI; d -= TWO_PI; }
-            while (d < -PI_F) { phi[i] += TWO_PI; d += TWO_PI; }
-        }
+        // Unwrap within the run only: the phase of pilot i next to that of the
+        // pilot before it.
+        auto unwrapped = [&](size_t i, float before) {
+            float v = phases[begin + i];
+            if (i == 0) return v;
+            float d = v - before;
+            while (d >  PI_F) { v -= TWO_PI; d -= TWO_PI; }
+            while (d < -PI_F) { v += TWO_PI; d += TWO_PI; }
+            return v;
+        };
+        float phi = 0.f;
         // Centre x and y within the run, so the run's own phase intercept
         // (2πδ between the negative- and positive-frequency clusters) drops
         // out instead of biasing the pooled slope.
         double xs = 0.0, ys = 0.0;
         for (size_t i = 0; i < m; ++i) {
+            phi = unwrapped(i, phi);
             xs += static_cast<double>(freq[begin + i]);
-            ys += static_cast<double>(phi[i]);
+            ys += static_cast<double>(phi);
         }
         const double xm = xs / static_cast<double>(m);
         const double ym = ys / static_cast<double>(m);
         for (size_t i = 0; i < m; ++i) {
             const double dx = static_cast<double>(freq[begin + i]) - xm;
-            num += dx * (static_cast<double>(phi[i]) - ym);
+            phi = unwrapped(i, phi);
+            num += dx * (static_cast<double>(phi) - ym);
             den += dx * dx;
         }
         begin = end;

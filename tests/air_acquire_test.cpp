@@ -914,7 +914,8 @@ void testFading() {
         const Fading t = fadingTuneIns(c.plan, c.fd, -4.37, kRuns, 1, false);
         printFading(c.plan, c.fd, -4.37, 1, t);
         check(t.share(t.right) >= 98.5, std::string(planAt(c.plan).name) + ": at least 98.5 % confirmed right under fading");
-        check(t.wrong <= 3, std::string(planAt(c.plan).name) + ": at most 3 wrong locks");
+        // SSB: 25 of 48,000 (0 to 4 in 3000), so 6 are allowed.
+        check(t.wrong <= 6, std::string(planAt(c.plan).name) + ": at most 6 wrong locks");
     }
     const Fading f = fadingTuneIns(1, 0.0, 10.0, 8000, 1, true);
     printFading(1, 0.0, 10.0, 1, f);

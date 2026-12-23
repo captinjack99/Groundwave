@@ -112,7 +112,7 @@ struct CarrierLinkConfig {
     uint8_t tx_mode = 8;   // QPSK 1/2
 
     // ---- receiver options (the engine's current defaults) ----
-    bool  use_mmse      = true;   ///< Wiener estimator with per-burst auto-select
+    bool  use_mmse      = true;   ///< Wiener estimator, built from each preamble's delay profile
     bool  phase_tracker = true;
     bool  fine_timing   = true;
     bool  afc           = false;  ///< sample-rate tracking through the SFO resampler

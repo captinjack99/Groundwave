@@ -326,15 +326,17 @@ struct K2Pin {
 // payload symbol included): snr by 0.03 dB at most (plan 0 14.1062422 to 14.1114016,
 // plan 1 13.5569 to 13.5310621, plan 2 19.0641575 to 19.0598392, plan 3 14.3018532
 // to 14.3143559), nvar by 0.0003 at most, cfo by 0.001 Hz at most.
+// Values with the Wiener filter built from the measured delay profile: only the
+// equalized symbol of the four rows with the filter on (mmse 1) moved.
 const K2Pin kK2Pins[] = {
     {0, 0, 1216, 0xcbdab5d23ddb0d65ull, 0xb54ab2dc5499a6dfull, 0xd1939f4a656e5614ull, 14.1114016f, 0.0380403474f, 37.5515671f},
-    {0, 1, 1216, 0xcbdab5d23ddb0d65ull, 0xb54ab2dc5499a6dfull, 0xfd0996707bae0df9ull, 14.1114016f, 0.0380403474f, 37.5515671f},
+    {0, 1, 1216, 0xcbdab5d23ddb0d65ull, 0xb54ab2dc5499a6dfull, 0x427d71c401563cbeull, 14.1114016f, 0.0380403474f, 37.5515671f},
     {1, 0, 304, 0xa84bb5e79e7fdb39ull, 0x48afc071c6c3baaeull, 0x63b086d83d574a67ull, 13.5310621f, 0.0451094396f, 37.2901688f},
-    {1, 1, 304, 0xa84bb5e79e7fdb39ull, 0x48afc071c6c3baaeull, 0x55c967f868be6fadull, 13.5310621f, 0.0451094396f, 37.2901688f},
+    {1, 1, 304, 0xa84bb5e79e7fdb39ull, 0x48afc071c6c3baaeull, 0xaf7252d2bcd48b13ull, 13.5310621f, 0.0451094396f, 37.2901688f},
     {2, 0, 1216, 0xf65ac7cf3a47c635ull, 0x7d9722691111c90full, 0x5db7b87678ca7880ull, 19.0598392f, 0.0159228444f, 6.18146133f},
-    {2, 1, 1216, 0xf65ac7cf3a47c635ull, 0x7d9722691111c90full, 0x5db7b87678ca7880ull, 19.0598392f, 0.0159228444f, 6.18146133f},
+    {2, 1, 1216, 0xf65ac7cf3a47c635ull, 0x7d9722691111c90full, 0xdbd8bd3b34a43160ull, 19.0598392f, 0.0159228444f, 6.18146133f},
     {3, 0, 608, 0xc200d8799a4c6523ull, 0x0e00d9008480955eull, 0xc184e4e835003fefull, 14.3143559f, 0.0475631133f, 38.0271645f},
-    {3, 1, 608, 0xc200d8799a4c6523ull, 0x0e00d9008480955eull, 0x038cd2f7a1519ce8ull, 14.3143559f, 0.0475631133f, 38.0271645f},
+    {3, 1, 608, 0xc200d8799a4c6523ull, 0x0e00d9008480955eull, 0xdbfdc38b6cd236feull, 14.3143559f, 0.0475631133f, 38.0271645f},
 };
 
 bool near(float a, float b) {
@@ -1100,8 +1102,10 @@ double pilotSpectrumError(const OFDMParams& p, const ComplexBuf& pay, size_t sym
 // bursts varies by about that much either way (FFT 64 has four pilots: 0.116 dB
 // better at plan 1 with the Wiener estimator, 0.014 dB worse at plan 1 without);
 // the gate's lower side only catches a change too large to be that.
+// Plan 1 with the filter on is the value with the filter built from the measured
+// delay profile (-28.200 before it).
 const double kEvmBefore[4][2] = {
-    {-28.623, -28.858}, {-26.142, -28.200}, {-33.653, -33.653}, {-28.459, -28.876}};
+    {-28.623, -28.858}, {-26.142, -28.828}, {-33.653, -33.653}, {-28.459, -28.876}};
 
 int testPilotPolarity() {
     int bad = 0;

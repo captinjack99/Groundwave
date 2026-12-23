@@ -201,6 +201,14 @@ target_link_libraries(frontend_test gw_core)
 add_executable(multipath_estimate_test multipath_estimate_test.cpp)
 target_link_libraries(multipath_estimate_test gw_core)
 
+# Stream receiver on two equal paths: fixed echoes up to three quarters of the
+# prefix, echoes closer than the band resolves, and fading.
+add_executable(echo_link_test echo_link_test.cpp)
+target_link_libraries(echo_link_test gw_core)
+foreach(section fixed short fading takeover)
+    add_test(NAME echo_link_test_${section} COMMAND echo_link_test ${section})
+endforeach()
+
 # Band plan: Hz-described carriers to FFT size, CP samples, run list and
 # decimation, the refusals, and that every accepted plan builds a modulator,
 # demodulator and allocation that match it.
