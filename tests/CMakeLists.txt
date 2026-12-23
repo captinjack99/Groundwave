@@ -843,3 +843,9 @@ endforeach()
 add_test(NAME carrier_rx_recover_test_afc_clock0 COMMAND carrier_rx_recover_test afc 0 10 150)
 add_test(NAME carrier_rx_recover_test_afc_clock3 COMMAND carrier_rx_recover_test afc 3 10 -150 150)
 add_test(NAME carrier_rx_recover_test_held COMMAND carrier_rx_recover_test held)
+
+# When a locked listener is told "Signal found, too weak": times to show and to clear,
+# restart of the sums, a series worked out by hand, and changes an hour.
+add_executable(air_status_test air_status_test.cpp)
+target_link_libraries(air_status_test gw_core)
+add_test(NAME air_status_test COMMAND air_status_test)
