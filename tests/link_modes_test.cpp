@@ -1,12 +1,12 @@
 /**
  * @file link_modes_test.cpp
  * @brief The parts of the link layer that do not depend on a frame format
- *        (link_frame.hpp): the mode table, the scrambler, packets and
+ *        (link_modes.hpp): the mode table, the scrambler, packets and
  *        containers, the packet CRC-16, the codeword bit-permutation selector,
  *        the depacketizer limits, the preamble length rule, and the offset
  *        hypotheses the acquisition threshold counts.
  */
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 
 #include "air_codeword.hpp"
 #include "carrier_link.hpp"

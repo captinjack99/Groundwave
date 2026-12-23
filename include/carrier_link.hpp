@@ -29,7 +29,7 @@
 
 #include "types.hpp"
 #include "ofdm.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "air_clock.hpp"
 #include "air_codeword.hpp"
 #include "air_frame.hpp"

@@ -193,7 +193,7 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
  *      ofdm.modulation is the constellation of the transmit mode.
  *    - frame: fec_rate (the code rate of the transmit mode) and
  *      preamble_interval. The link mode index is
- *      linkModeIndex(ofdm.modulation, frame.fec_rate) (link_frame.hpp), -1
+ *      linkModeIndex(ofdm.modulation, frame.fec_rate) (link_modes.hpp), -1
  *      when the mode table has none; consumers refuse that loudly.
  *    - center_hz: tuned center at the device (RealIF) or 0 (IQPair).
  *    - plan: when set, ofdm (fft_size, cp_samples, sample_rate, explicit_runs,

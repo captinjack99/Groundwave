@@ -3,7 +3,7 @@
 #include "ofdm.hpp"
 #include "channelizer.hpp"
 #include "routing.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "snr_calculator.hpp"
 #include "carrier_link.hpp"
 

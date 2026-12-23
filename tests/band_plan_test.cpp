@@ -9,7 +9,7 @@
 #include "channelizer.hpp"
 #include "ofdm.hpp"
 #include "snr_calculator.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "carrier_link.hpp"
 #include "types.hpp"
 

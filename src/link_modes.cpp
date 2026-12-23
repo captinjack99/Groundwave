@@ -1,8 +1,8 @@
 /**
- * @file link_frame.cpp
- * @brief Mode table, packet format, and preamble rules (see link_frame.hpp).
+ * @file link_modes.cpp
+ * @brief Mode table, packet format, and preamble rules (see link_modes.hpp).
  */
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 
 #include "carrier_link.hpp"   // kCarrierDriftLimitSubcarriers
 #include "interleaver.hpp"    // BitInterleaver (LinkMode::bit_perm 1)
@@ -27,7 +27,7 @@ namespace gw {
 namespace {
 
 // -------------------------------------------------------------------------
-// Fixed seeds and constants (documented in link_frame.hpp)
+// Fixed seeds and constants (documented in link_modes.hpp)
 // -------------------------------------------------------------------------
 constexpr uint32_t kBitPermTag  = 0xB175u;
 constexpr uint16_t kFillerIndex = 0x7F;

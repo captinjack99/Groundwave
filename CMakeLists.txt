@@ -173,7 +173,7 @@ add_library(gw_core STATIC
     src/papr_reducer.cpp
     src/hierarchical_mod.cpp
     src/pls.cpp
-    src/link_frame.cpp
+    src/link_modes.cpp
     src/air_detector.cpp
     src/air_frame.cpp
     src/air_pilots.cpp

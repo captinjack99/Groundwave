@@ -1,5 +1,5 @@
 /**
- * @file link_frame.hpp
+ * @file link_modes.hpp
  * @brief Mode table, packet format, and preamble rules of the air interface.
  *
  * The mode table says what a mode index means (constellation, code, repetition,

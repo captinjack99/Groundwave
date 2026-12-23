@@ -63,7 +63,7 @@
 #include "app_state.hpp"
 #include "carrier_link.hpp"
 #include "channelizer.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "snr_calculator.hpp"
 #include <algorithm>
 #include <array>

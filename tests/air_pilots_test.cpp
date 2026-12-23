@@ -2,7 +2,7 @@
 // pattern, and the reads from them, against the plans every measurement was
 // made on.
 #include "air_pilots.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "ofdm.hpp"
 #include "types.hpp"
 

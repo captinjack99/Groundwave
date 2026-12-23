@@ -19,7 +19,7 @@
 // The level is Es/N0 per data cell; a pilot is 3 dB above a data cell.
 #include "air_acquire.hpp"
 #include "air_pilots.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "ofdm.hpp"
 #include "types.hpp"
 

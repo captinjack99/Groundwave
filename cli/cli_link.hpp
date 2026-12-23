@@ -18,7 +18,7 @@
 
 #include "types.hpp"
 #include "ldpc.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "carrier_link.hpp"
 #include "config_json.hpp"
 

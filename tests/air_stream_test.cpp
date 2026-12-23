@@ -16,7 +16,7 @@
 #include "air_codeword.hpp"
 #include "air_frame.hpp"
 #include "air_interleave.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "ofdm.hpp"
 
 #include <algorithm>

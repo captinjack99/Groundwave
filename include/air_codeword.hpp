@@ -26,7 +26,7 @@
 
 #include "air_frame.hpp"
 #include "ldpc.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "reed_solomon.hpp"
 #include "symbol_mapper.hpp"
 #include "types.hpp"

@@ -6,7 +6,7 @@
 #include <QHBoxLayout>
 #include <QFrame>
 #include <QStringList>
-#include "../../include/link_frame.hpp"
+#include "../../include/link_modes.hpp"
 #include "../../include/snr_calculator.hpp"
 #include <cmath>
 

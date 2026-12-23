@@ -35,7 +35,7 @@
 #include "iq_converter.hpp"
 #include "soundcard_modem.hpp"
 #include "carrier_link.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 
 #include <algorithm>
 #include <random>

@@ -52,7 +52,7 @@ namespace {
 
 /// Bytes the link adds to every packet: the 2-byte packet header and the
 /// CRC-16 after the data (kLinkPacketCrcBytes). The header size is the
-/// link layer's packet format (link_frame.hpp, LinkPacketizer).
+/// link layer's packet format (link_modes.hpp, LinkPacketizer).
 constexpr size_t kLinkPacketOverheadBytes = 2 + kLinkPacketCrcBytes;
 
 /// Words for a lock loss, for the log line.

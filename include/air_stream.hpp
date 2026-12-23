@@ -7,7 +7,7 @@
  *
  * The layer joins the frame arithmetic (air_frame.hpp), the codeword codec
  * (air_codeword.hpp), the two interleavers (air_interleave.hpp), and the
- * impulse detector (air_detector.hpp) to the packet layer of link_frame.hpp.
+ * impulse detector (air_detector.hpp) to the packet layer of link_modes.hpp.
  *
  * Numbering
  *   frame counter f   0 .. 63, the frame's place in its superframe.
@@ -50,7 +50,7 @@
 #include "air_detector.hpp"
 #include "air_frame.hpp"
 #include "air_interleave.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "types.hpp"
 
 #include <cstddef>

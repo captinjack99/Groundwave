@@ -29,7 +29,7 @@
 #include "types.hpp"
 #include "ofdm.hpp"
 #include "ldpc.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "carrier_link.hpp"
 #include "opus_codec.hpp"
 #include "iq_converter.hpp"

@@ -89,7 +89,7 @@ struct CarrierSpec {
     uint8_t pilot_spacing  = 8;
     float   pilot_boost_db = 3.0f;
 
-    /** The link modes (indices of the table in link_frame.hpp) the carrier can
+    /** The link modes (indices of the table in link_modes.hpp) the carrier can
      *  run: one for a fixed mode, the ladder for adaptive modulation, the slots
      *  for VCM. The receive filter has to remove an interferer by the required
      *  Es/N0 of the highest of them plus kInterferenceMarginDb (see

@@ -12,7 +12,7 @@
 #include "air_pilots.hpp"
 #include "air_stream.hpp"
 #include "fft_engine.hpp"
-#include "link_frame.hpp"
+#include "link_modes.hpp"
 #include "ofdm.hpp"
 
 #include <algorithm>
