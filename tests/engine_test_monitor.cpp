@@ -1191,7 +1191,7 @@ void testPassLongFrame(QCoreApplication& app) {
     std::snprintf(m, sizeof(m), "a frame that asks for %.2f s, the ring %.2f s before and %.2f s after the change, %llu frames sent before and %llu after, "
                   "%llu samples missing at the device", AudioEngine::txRingSeconds(cfg), ring, after, static_cast<unsigned long long>(sent),
                   static_cast<unsigned long long>(s.stats.frames_tx), static_cast<unsigned long long>(s.status.playback_underruns));
-    check(set && cfg.air.on && AudioEngine::txRingSeconds(cfg) > ring && after == ring && s.stats.frames_tx > 0, m);
+    check(set && AudioEngine::txRingSeconds(cfg) > ring && after == ring && s.stats.frames_tx > 0, m);
 }
 
 }  // namespace

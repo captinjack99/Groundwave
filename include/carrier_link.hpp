@@ -10,30 +10,18 @@
  * device rate, Opus or Qt: the engine and the command-line tools put those
  * around it, and so send and receive exactly the same thing.
  *
- * On-air layout of one carrier:
- *
- *   [preamble] frame frame ... frame [preamble] frame ...
- *
- *   preamble  short_reps x N/4 samples of the short training block, then K
- *             identical long Zadoff-Chu symbols, K = frame.preamble_long_syms,
- *             2 to 16 (OFDMModulator::generatePreamble(K)).
- *   frame     symbols_per_frame OFDM symbols whose data cells are one
- *             link_frame.hpp frame (PLS, K codewords, filler).
- *
- * A preamble precedes the first frame, every frame that follows a transmit
- * discontinuity, and every preamble_every_frames-th frame counted from the
- * last preamble. Both ends derive preamble_every_frames from the same
- * configuration, so the receiver knows where every preamble is by counting.
- *
- * The stream air interface (CarrierLinkConfig::air.on) cuts the same frames
- * differently: the frame length is fixed by the plan (air_frame.hpp), codewords
- * run across frames, the pilots carry the mode and the frame counter
- * (air_pilots.hpp), and a preamble padded to whole symbols precedes every frame
- * whose counter f has f mod P_pre = 0:
+ * On-air layout of one carrier: the frame length is fixed by the plan
+ * (air_frame.hpp), codewords run across frames, the pilots carry the mode and
+ * the frame counter (air_pilots.hpp), and a preamble padded to whole symbols
+ * precedes every frame whose counter f has f mod P_pre = 0:
  *
  *   [pad | short block | K long symbols] frame frame ... (P_pre frames) ...
  *
- * makeCarrierLinkConfig with a CarrierModes builds such a configuration.
+ *   preamble  short_reps x N/4 samples of the short training block, padded
+ *             backward to whole symbols, then K identical long Zadoff-Chu
+ *             symbols, K = frame.preamble_long_syms, 2 to 16.
+ *
+ * makeCarrierLinkConfig builds a configuration.
  *
  * Threading: none inside. Each object is used from one thread at a time.
  */
@@ -64,7 +52,7 @@ namespace gw {
 /** Repetitions of the N/4 short training period in every preamble. */
 inline constexpr size_t kCarrierShortReps = 10;
 
-/** The modes a carrier declares it may send, for the stream air interface. */
+/** The modes a carrier declares it may send. */
 struct CarrierModes {
     std::vector<uint8_t> declared;       ///< link mode table indices; order and duplicates do not matter
     /** Long symbols in the preamble, 2 to 16. 0 = by rule: the largest
@@ -75,10 +63,9 @@ struct CarrierModes {
 };
 
 /** The part of a configuration that belongs to the stream air interface. Every
- *  field but `on` and `interleaver_seed` is derived by makeCarrierLinkConfig,
+ *  field but `interleaver_seed` is derived by makeCarrierLinkConfig,
  *  and validateCarrierLinkConfig compares each with its rule. */
 struct CarrierAir {
-    bool     on = false;             ///< true: the stream air interface; false: the frames with a header
     uint32_t interleaver_seed = kAirDefaultInterleaverSeed;
     uint8_t  preamble_long_syms = 2; ///< K, from the declared modes
     bool     preamble_forced = false;///< K was given in CarrierModes; carrierModeProblem then does not compare it with a mode's need
@@ -95,9 +82,9 @@ struct CarrierLinkConfig {
      *  `modulation` is not used: the frame's mode sets the constellation. */
     OFDMParams ofdm;
 
-    /** The stream air interface. With air.on false nothing here is read. With
-     *  it true, `frame` and `preamble_every_frames` below hold the same
-     *  numbers as `air` (data cells, S symbols, K, interleaver seed, P_pre). */
+    /** The stream air interface. `frame` and `preamble_every_frames` below
+     *  hold the same numbers as `air` (data cells, S symbols, K, interleaver
+     *  seed, P_pre). */
     CarrierAir air;
 
     /** Frame shape. data_cells_per_symbol must equal the data-carrier count
@@ -168,57 +155,7 @@ struct CarrierLinkConfig {
     float pooled_estimate_threshold_db = kPooledEstimateDefaultThresholdDb;
 };
 
-/** Fill `frame` and `preamble_every_frames` for a plan.
- *
- *  symbols_per_frame is the smallest count whose duration reaches
- *  frame_target_s and that holds at least one codeword of `most_robust_mode`
- *  with the PLS copies that mode needs (linkPlsCopiesFor). The preamble
- *  cadence is preamble_interval_s over the frame duration, rounded to the
- *  nearest whole frame and at least 1; an interval of 0 or less gives 0.
- *  Throws std::invalid_argument when that frame is longer than
- *  kCarrierMaxFrameSeconds (the sentence names the bandwidth and the mode).
- *  `ofdm` is copied into the result unchanged. tx_mode keeps its default
- *  unless that mode does not fit the frame, in which case it is set to
- *  `most_robust_mode`.
- *
- *  Long symbols in the preamble (frame.preamble_long_syms): `preamble_long_syms`
- *  2 to 16 forces that count. 0 sets it by linkPreambleLongSymsFor(floor mode,
- *  data carriers), where `preamble_floor_mode` is the most robust mode the
- *  carrier can transmit (a fixed-mode carrier's own mode, an AMC carrier's
- *  ladder floor, the most robust slot of a VCM carrier). It is separate from
- *  `most_robust_mode`, which keeps setting the frame and the PLS copies.
- *  A negative `preamble_floor_mode` (the default) means no floor mode is
- *  known: the count stays 2, as before this parameter existed. Throws
- *  std::invalid_argument for a floor mode that is not defined or a forced
- *  count outside 2 to 16.
- *
- *  Kept for callers that have no declared mode set: it builds a
- *  LinkFrameProfile from its arguments (frame and PLS copies from
- *  `most_robust_mode`, K from the floor mode) and takes the same path as the
- *  overload above. A caller with a plan builds its profile with
- *  linkFrameProfileFor and uses that overload. */
-CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
-                                        uint8_t most_robust_mode,
-                                        double frame_target_s = 0.100,
-                                        double preamble_interval_s = 1.0,
-                                        int preamble_floor_mode = -1,
-                                        uint8_t preamble_long_syms = 0);
-
-/** Fill `frame` and `preamble_every_frames` for a plan from its frame profile
- *  (linkFrameProfileFor): K, the frame length in symbols, and the PLS copy
- *  count are the profile's, never judged here. The preamble cadence is
- *  preamble_interval_s over the frame duration, rounded to the nearest whole
- *  frame and at least 1; an interval of 0 or less gives 0. tx_mode keeps its
- *  default unless that mode does not fit the frame, in which case it is set to
- *  the profile's floor mode (or stays when the profile names none). Throws
- *  std::invalid_argument for a profile out of range (K outside 2 to 16, no
- *  symbols, no PLS copies), a floor mode that does not fit the frame, and a
- *  frame longer than kCarrierMaxFrameSeconds. `ofdm` is copied unchanged. */
-CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
-                                        const LinkFrameProfile& profile,
-                                        double preamble_interval_s = 1.0);
-
-/** The configuration of a carrier on the stream air interface (air.on true).
+/** The configuration of a carrier.
  *
  *  K is modes.preamble_long_syms, or with 0 the largest
  *  linkPreambleLongSymsFor(mode, ofdm) over the declared modes. The plan, the
@@ -252,41 +189,32 @@ std::string carrierLinkProblemOfCounts(const OFDMParams& o, size_t n_data, size_
 /** Empty when `mode` can be sent on this configuration; otherwise one sentence
  *  saying why not (undefined, its outer code does not fit, its interleaver is
  *  refused on this plan, it needs more long symbols in the preamble than the
- *  declared modes gave the carrier; with air.on false, it does not fit the
- *  frame). */
+ *  declared modes gave the carrier). */
 std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode);
-
-/** Longest frame, in seconds, a configuration may have. The receiver buffers
- *  two of them (and a preamble) and the lock logic waits a few frames to
- *  decide, so a frame beyond this is refused where it is configured, not left
- *  to a link that is slow to lock and slow to give up. */
-inline constexpr double kCarrierMaxFrameSeconds = 12.0;
 
 /** Stream air interface: most bytes of samples one attempt to tune in may hold.
  *  An attempt's longest run, kAirAcquireEndFrames frames and the preambles
- *  among them, is under 4 MB on every preset; with the longest frame allowed
- *  it would be 92 MB at 48 kHz. An attempt that needs more fails, and a
- *  configuration whose kAirAcquireMinFrames frames need more is refused: no
- *  receiver could tune in to it. */
+ *  among them, is under 4 MB on every preset. An attempt that needs more
+ *  fails, and a configuration whose kAirAcquireMinFrames frames need more is
+ *  refused: no receiver could tune in to it. */
 inline constexpr size_t kAirHoldMaxBytes = 64u * 1024u * 1024u;
 
 /** Empty when the configuration can run; otherwise one sentence a user can
- *  act on (allocation invalid, data-cell count mismatch, a frame too short
- *  for its PLS or for one codeword of tx_mode, a frame longer than
- *  kCarrierMaxFrameSeconds, an undefined mode). With air.on true it also
- *  refuses a plan no receiver could tune in to (kAirHoldMaxBytes),
- *  compares every derived field of `air`, the pilot plan's identity, and the
- *  numbers copied into `frame` and `preamble_every_frames` with their rules,
- *  and refuses a tx_mode that carrierModeProblem refuses. */
+ *  act on (allocation invalid, data-cell count mismatch, a preamble that
+ *  cannot be acquired, an undefined mode). It also refuses a plan no receiver
+ *  could tune in to (kAirHoldMaxBytes), compares every derived field of `air`,
+ *  the pilot plan's identity, and the numbers copied into `frame` and
+ *  `preamble_every_frames` with their rules, and refuses a tx_mode that
+ *  carrierModeProblem refuses. */
 std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg);
 
-/** Samples of one preamble for this configuration: short_reps x N/4 plus
- *  frame.preamble_long_syms symbols of symbolLength() each. With air.on true
- *  the short block is padded to M_sh = 3 whole symbols: (M_sh + K) Ls. */
+/** Samples of one preamble for this configuration: the short block padded to
+ *  M_sh = 3 whole symbols and frame.preamble_long_syms symbols of
+ *  symbolLength() each, (M_sh + K) Ls. */
 size_t carrierPreambleSamples(const CarrierLinkConfig& cfg);
 
 /** Samples from the preamble's first sample to the first long symbol:
- *  short_reps x N/4, or M_sh Ls with air.on true. */
+ *  M_sh Ls. */
 size_t carrierPreambleShortSamples(const CarrierLinkConfig& cfg);
 
 /** How far either side of the expected position a locked receiver's periodic
@@ -312,9 +240,8 @@ inline size_t carrierPreambleCheckSearch(const OFDMParams& o) {
 size_t carrierFrameSamples(const CarrierLinkConfig& cfg);
 
 /** Net payload rate in bit/s of `mode` on this configuration, preamble cost
- *  included (linkNetBitrate with this configuration's numbers; with air.on true
- *  airNetRate over a superframe with its preambles). The one figure every
- *  readout shows. 0 when carrierModeProblem refuses the mode. */
+ *  included (airNetRate over a superframe with its preambles). The one figure
+ *  every readout shows. 0 when carrierModeProblem refuses the mode. */
 double carrierNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode);
 
 // =========================================================================
@@ -327,13 +254,12 @@ struct CarrierTxStats {
     uint64_t codewords      = 0;
     uint64_t payload_bytes  = 0;  ///< bytes taken from the packet queue (headers included)
     uint64_t padding_bytes  = 0;  ///< container bytes sent as padding
-    // Stream air interface only; 0 with air.on false.
     uint64_t filler_cells   = 0;  ///< cells on the air that carry filler
     uint64_t flush_cells    = 0;  ///< input cells given up to interleaver flushes
     uint64_t restarts       = 0;  ///< times the stream was started again at another position
 };
 
-/** With config().air.on true, `codewords` counts containers pulled. */
+/** `codewords` in the statistics counts containers pulled. */
 class CarrierTx {
 public:
     /** Throws std::invalid_argument with validateCarrierLinkConfig()'s
@@ -353,22 +279,21 @@ public:
     /** Bytes (with packet headers) waiting to be sent. */
     size_t queuedBytes() const;
 
-    /** Payload bytes the next frame can carry in the current mode. With air.on
-     *  true: exactly the room for packets in the containers the next emitFrame
-     *  fills, which may be 0. The queue can shrink by one byte less for each
+    /** Payload bytes the next frame can carry in the current mode: exactly the
+     *  room for packets in the containers the next emitFrame fills, which may
+     *  be 0. The queue can shrink by one byte less for each
      *  container, where a packet's length field would be split. */
     size_t framePayloadBytes() const;
 
     /** Frames still to be emitted until every packet byte already pulled from
-     *  the queue is on the air. 0 with air.on false. */
+     *  the queue is on the air. */
     size_t framesUntilSent() const;
 
     /** Mode for the frames that follow. False (mode unchanged) when the mode
-     *  is undefined or its geometry does not fit this frame.
+     *  is one carrierModeProblem refuses.
      *
-     *  With air.on true: false when carrierModeProblem refuses the mode. Before
-     *  the first frame after a start (construction, reset(), restart(), or a
-     *  jump of markDiscontinuity()) the change applies at once, unless a
+     *  Before the first frame after a start (construction, reset(), restart(),
+     *  or a jump of markDiscontinuity()) the change applies at once, unless a
      *  scheduled change outlived the jump and is still pending; after that it
      *  is scheduled for a superframe start 1 to 2 superframes later. A
      *  scheduled change is not cancelled or replaced: the last request made
@@ -390,8 +315,7 @@ public:
      *  not yet on the air is lost: see framesUntilSent(). A packet only partly
      *  pulled is lost as well, although its remaining bytes are still sent.
      *  False, with nothing changed, unless `at.frame` is below 64 with
-     *  at.frame % P_pre == 0, for a mode carrierModeProblem refuses, and always
-     *  with air.on false. */
+     *  at.frame % P_pre == 0, and for a mode carrierModeProblem refuses. */
     bool restart(AirTxPosition at, int mode = -1);
 
     /** The sample stream was interrupted (key-on, playback underrun, device
@@ -399,9 +323,9 @@ public:
      *  cadence restarts from it. The frame counter and the container
      *  sequence keep running.
      *
-     *  With air.on true preambles stand only before frames with
-     *  f % P_pre == 0, and the next frame is the first such one that is not
-     *  behind the stream's position. If that is the next frame itself, the
+     *  Preambles stand only before frames with f % P_pre == 0, and the next
+     *  frame is the first such one that is not behind the stream's position. If
+     *  that is the next frame itself, the
      *  stream runs on unchanged. Otherwise the frames before it are skipped and
      *  the stream starts again there, as restart() does it (the container
      *  sequence starts at 0, and what was pulled and not yet sent is lost). A
@@ -426,7 +350,7 @@ public:
     const SubcarrierAllocation& allocation() const;
     const CarrierTxStats&       stats() const;
     uint8_t                     frameCounter() const;  ///< counter of the next frame
-    uint64_t                    superframe() const;    ///< superframe of the next frame; 0 with air.on false
+    uint64_t                    superframe() const;    ///< superframe of the next frame
 
     /** Optional peak reduction, as OFDMModulator::setPAPRReducer. */
     void setPAPRReducer(PAPRReducer* reducer);
@@ -442,8 +366,8 @@ private:
 
 enum class CarrierRxState : uint8_t {
     Searching,   ///< no preamble found yet
-    Acquiring,   ///< stream air interface: a preamble was found, the word and the frame counter are being read, the samples are held
-    Locked       ///< counting frames from a preamble (stream air interface: word, counter, and frame position are confirmed)
+    Acquiring,   ///< a preamble was found, the word and the frame counter are being read, the samples are held
+    Locked       ///< counting frames from a preamble (word, counter, and frame position are confirmed)
 };
 
 /** Why a lock ended. */
@@ -454,12 +378,12 @@ enum class CarrierLockLoss : uint8_t {
     SamplesLost,     ///< a hole in the stream: reported by the caller, or found by the receiver when
                      ///< the periodic preamble is not where the frame count says (an unreported
                      ///< slip, a transmit discontinuity or restart off the cadence), or when a frame
-                     ///< whose header failed has a preamble the cadence does not explain among the
+                     ///< that decoded nothing has a preamble the cadence does not explain among the
                      ///< frames just cut (counted in CarrierRxStats::lookback_relocks)
     Requested,       ///< dropLock() or reset()
     DriftLimit,      ///< the carrier drifted until the receiver's own correction would pass driftLimitHz()
-    StateInvalid,    ///< stream air interface: an estimator held a value that is not a number (else reported as SamplesLost)
-    Stalled          ///< stream air interface: samples consumed with no frame cut (else reported as NoFrames)
+    StateInvalid,    ///< an estimator held a value that is not a number
+    Stalled          ///< samples consumed with no frame cut
 };
 
 /** With no acquisition range, the most the receiver's own carrier correction
@@ -513,7 +437,7 @@ struct CarrierRxFrame {
 };
 
 struct CarrierRxStats {
-    uint64_t acquisitions   = 0;   ///< locks made (stream air interface: attempts confirmed)
+    uint64_t acquisitions   = 0;   ///< locks made (attempts confirmed)
     uint64_t locks_lost     = 0;
     uint64_t signal_gone    = 0;   ///< locks lost as SignalGone
     uint64_t frames         = 0;   ///< frames cut while locked
@@ -537,7 +461,7 @@ struct CarrierRxStats {
     int      far_long_syms  = 0;   ///< long symbols (bodies) in the last preamble counted whose count was not this end's K, 2 or more; 0 = none seen, or the last count equalled K (a counted preamble that matches clears it)
     uint64_t far_long_events = 0;  ///< counts that differed from K (the engine reports on a rise)
 
-    // Stream air interface only.
+    // Tune-in.
     uint64_t acq_attempts     = 0; ///< attempts to read the word and the counter after a preamble
     uint64_t acq_failed[11]   = {};///< attempts that failed, indexed by CarrierAcquireFail. WordDeadline also counts a word whose mode this carrier's plan cannot carry, SamplesLost also an attempt that would hold more than 64 MB or was cut at the buffer's limit
     uint64_t preambles_missed = 0; ///< periodic preambles that were not where the counter puts them, with the lock kept
@@ -569,7 +493,7 @@ public:
      *  needs it (two of the acquisition window or of a frame and its
      *  preamble).
      *
-     *  With air.on true a preamble opens an attempt (state Acquiring): the
+     *  A preamble opens an attempt (state Acquiring): the
      *  samples after it are held while the pilot word and the frame counter are
      *  read from the pilots, 5 frames in a clear signal and at most 20. When
      *  the lock is confirmed, the frames held are decoded first, from the first
@@ -612,12 +536,11 @@ public:
      *  on. Only tests that need a damaged receiver turn them off. */
     void setGuardsForTest(bool input_screen, bool state_check);
 
-    /** Test seam of the stream air interface: the next preamble the search
+    /** Test seam: the next preamble the search
      *  confirms is locked on, with `word` as the pilot word and
      *  `frame_counter` (0 to 63) as the counter of the first frame after it:
      *  nothing is read from the pilots and nothing is confirmed. Used once; the
      *  receiver reads both itself at every other preamble. Throws
-     *  std::logic_error without the stream air interface, and
      *  std::invalid_argument for a counter past 63 or a word whose mode cannot
      *  be received. reset() clears it. */
     void setAcquisitionForTest(uint8_t word, uint32_t frame_counter);
@@ -626,7 +549,7 @@ public:
     void reset();
 
     CarrierRxState  state() const;
-    /** The attempt in progress, or the last one (stream air interface). Its
+    /** The attempt in progress, or the last one. Its
      *  input sample indices count as frontEndRetuned() describes: at_preamble
      *  is the first sample after the preamble, the others the sample after the
      *  symbol that decided, so their differences are times. The counter and
@@ -645,8 +568,8 @@ public:
 
     /** Samples buffered and not yet consumed. */
     size_t buffered() const;
-    /** Samples the buffer can hold as it is allocated. With air.on true it
-     *  never changes after construction. */
+    /** Samples the buffer can hold as it is allocated. It never changes after
+     *  construction. */
     size_t bufferCapacity() const;
 
     // ---- readouts ----
@@ -727,7 +650,7 @@ public:
      *  beyond that are refused, not silently changed). A retune reported
      *  before the receiver's own latest correction change (a drift retune at
      *  the periodic preamble of a frame still being decoded) composes with it:
-     *  the two steps add. With air.on true a step stays with its sample while
+     *  the two steps add. A step stays with its sample while
      *  that is held: when an attempt fails or a lock is lost, and the next
      *  lock is on a preamble before the step, it is applied again to the
      *  samples from there on. Also throws with afc on (the resampler breaks the
@@ -759,8 +682,8 @@ public:
     float windowDelaySamples() const;
     /** Channel estimate per FFT bin at the last preamble. */
     const ComplexBuf& channelEstimate() const;
-    /** Equalized data cells of the last decoded frame's codewords (for a
-     *  constellation display); filler and PLS cells are left out. */
+    /** Equalized data cells of the last frame that completed a decoded
+     *  codeword (for a constellation display): every data cell of it. */
     const ComplexBuf& lastCells() const;
 
     /** Access for diagnostics and tests. Do not drive the demodulator

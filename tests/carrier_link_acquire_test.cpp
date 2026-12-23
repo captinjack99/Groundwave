@@ -601,9 +601,10 @@ void testSmallFftAcquisition(int only_plan = -1) {
 // 14r2: the first codeword after a lock. The receiver holds the samples while it
 // tunes in and then decodes the held frames, so a burst that starts with a
 // preamble gives up its first packet too. Bursts of floor mode 48, 3 dB over
-// its loss point, random lead-ins: one acquisition, every frame cut but at most the last, no failed codeword, and packet 0 comes
-// out first and unchanged. (carrier_rx_acquire_test judges the same from random
-// instants of a running signal; this is the start of a burst.)
+// its loss point, random lead-ins: one acquisition, every frame cut but at most
+// the last, no failed codeword, and packet 0 comes out first and unchanged.
+// (carrier_rx_acquire_test judges the same from random instants of a running
+// signal; this is the start of a burst.)
 void testFirstCodeword() {
     std::printf("=== 14r2: first codeword after a lock ===\n");
     struct P { const char* name; OFDMParams o; };
@@ -924,8 +925,6 @@ void testAcquisitionGrid(size_t bursts, bool full, int only_plan = -1, double lo
     for (const P& p : ps) {
         if (only_plan >= 0 && ++plan_i != only_plan) continue;
         const double half = static_cast<double>(p.o.fft_size) / 2.0;
-        const SubcarrierAllocation al = computeAllocation(p.o);
-        const bool narrow = 2 * (al.dataCount() + al.pilotCount()) < p.o.fft_size;   // the active band under half the FFT
         // The most robust mode's 1 % point through CarrierTx, noise and
         // CarrierRx on the small plans is 1 dB above kLoss1 (measured with 30
         // bursts a cell, codewords ok at -4.37 dB / -3.37 dB / -2.37 dB: FFT
