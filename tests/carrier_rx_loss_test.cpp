@@ -264,12 +264,15 @@ void newTiming() {
     // frames after which the receiver must have taken the new preamble. Where
     // the pilots of the frames cut on the dead timing do not read, the frame
     // that fails is looked at when it ends; where they do read, the preamble
-    // that is not at its place is what gives it away.
+    // that is not at its place is what gives it away. A frame of noise can read
+    // as the word (2 of 1100 draws of the fifth case), and the new preamble is
+    // then taken when the old lock gives up: one draw of ten may be late.
     struct C { size_t plan, first; double pause; double late; };
     const C cs[] = {{3, 1, 5.0, 0.0}, {3, 3, 1.5, 0.0}, {0, 1, 1.0, 0.0}, {0, 1, 0.0, 0.0},
                     {3, 13, 5.0, 2.3}, {3, 13, 1.5, 2.3}, {0, 13, 1.0, 5.3}, {0, 12, 0.0, 5.3}, {0, 14, 2.3, 2.3},
                     {1, 9, 1.4, 2.3}};
-    for (const C& c : cs) for (uint64_t noise = 1; noise <= 4; ++noise) {
+    constexpr uint64_t kDraws = 10;
+    for (const C& c : cs) { size_t late_draws = 0; for (uint64_t noise = 1; noise <= kDraws; ++noise) {
         const Stream a = makeStream(plans()[c.plan].p, 48, c.first, 20.0, 7);
         const Stream b = makeStream(plans()[c.plan].p, 48, 24, 20.0, 0, 0.0, 100000);   // packets the first one never sent
         ComplexBuf x(1000, ComplexSample(0.f, 0.f));
@@ -297,8 +300,10 @@ void newTiming() {
         check(r.locked() && r.capacity_kept, std::string(tag) + ": locked at the end, the buffer's size kept");
         check(c.late == 0.0 || (r.rx.stats().acquisitions == 2 && r.rx.stats().locks_lost == 1),
               std::string(tag) + ": the lock on the first one is dropped");
-        check(c.late == 0.0 || late < c.late, std::string(tag) + ": in time");
-    }
+        late_draws += c.late > 0.0 && !(late < c.late) ? 1 : 0;
+        if (noise == kDraws)
+            check(late_draws <= 1, std::string(tag) + ": in time in all draws but one, late in " + std::to_string(late_draws));
+    } }
 }
 
 /// With afc on the clock loop runs on the dead timing until the new preamble is
@@ -671,7 +676,10 @@ void wrongCounter() {
             // preambles among them.
             const double limit = 2.0 * std::max(4.32, 8.0 * s.seconds(s.frameLen())) + s.seconds(s.frameLen() + 17 * s.preLen());
             check(r.ids.empty() && r.rx.stats().locks_lost == 1 && r.rx.stats().codewords_ok == 0, tag + ": decodes nothing and ends");
-            check(pi == 3 || r.rx.lastLockLoss() == CarrierLockLoss::NoFrames, tag + ": as NoFrames");
+            // As NoFrames, or a little before that by a preamble that is not where
+            // the wrong count puts it (14 of 80 noise draws): both are right.
+            check(pi == 3 || r.rx.lastLockLoss() == CarrierLockLoss::NoFrames ||
+                  (r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost && r.rx.stats().lookback_relocks == 1), tag + ": as NoFrames, or by a preamble");
             check(sec < limit, tag + ": within the limit of " + std::to_string(limit) + " s");
             r.feed(y, ended, y.size());
             check(r.locked() && r.rx.stats().acquisitions == 2 && !r.ids.empty(), tag + ": the next lock is right");

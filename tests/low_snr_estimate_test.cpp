@@ -670,6 +670,10 @@ double okPct(const Tally& t) { return 100.0 - t.loss_pct(); }
 constexpr size_t kGenieBursts = 160;
 constexpr uint64_t kWorseMax = 4;
 
+// SSB decodes 99.3 % (measured on 7800 codewords): with 60 bursts a single
+// failed codeword decided the 99 % gate.
+constexpr size_t kRealBursts = 200;
+
 // Plans 0 to 3: the real receiver (`real`), and the genie receiver with the
 // figures summed over the four (`genie`).
 void smallPlanChecks(float on_thr, bool real, bool genie) {
@@ -678,8 +682,8 @@ void smallPlanChecks(float on_thr, bool real, bool genie) {
     for (int plan = 0; plan < 4; ++plan) {
         const std::string n = planName(plan);
         if (real) {
-            const Tally off = realCell(plan, 48, esn0, 60, 0, kFrames, kOff);
-            const Tally on = realCell(plan, 48, esn0, 60, 0, kFrames, on_thr);
+            const Tally off = realCell(plan, 48, esn0, kRealBursts, 0, kFrames, kOff);
+            const Tally on = realCell(plan, 48, esn0, kRealBursts, 0, kFrames, on_thr);
             std::printf("  %s: ok %.2f -> %.2f %%\n", n.c_str(), okPct(off), okPct(on));
             check(okPct(on) >= 99.0, n + fmt(": pooled ok %.2f %% is at least 99", okPct(on)));
             check(okPct(on) >= okPct(off), n + fmt(": pooled %.2f %% is not worse than off %.2f %%", okPct(on), okPct(off)));
