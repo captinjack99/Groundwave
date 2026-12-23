@@ -363,13 +363,13 @@ set(GW_TEST_MONITOR_DEVICE "none" CACHE STRING "Playback device the engine's aud
 # "Run the GUI"), so on Windows the test runs with Qt's bin directory — which
 # in a vcpkg tree also holds Qt's own dependencies — at the front of PATH.
 if(TARGET gw_gui)
-    # The engine's cases are four programs that share engine_test_common.hpp.
+    # The engine's cases are five programs that share engine_test_common.hpp.
     # Each runs as one or more entries naming the sections it runs
     # ("<program> --list" names them all), so that they can run side by side.
     # The longest single sections have an entry each. A new section goes into
     # one of its program's lists: the program's engine_test_sections_ entry
-    # fails until it does. The target "engine_test" builds all four.
-    set(GW_ENGINE_PROGRAMS link carriers repairs planner)
+    # fails until it does. The target "engine_test" builds all five.
+    set(GW_ENGINE_PROGRAMS link carriers repairs planner stream)
 
     set(GW_ENGINE_link_ENTRIES link)
     set(GW_ENGINE_link
@@ -400,6 +400,11 @@ if(TARGET gw_gui)
     set(GW_ENGINE_unequal_levels unequal-levels)
     set(GW_ENGINE_profile_plan profile-from-plan)
     set(GW_ENGINE_amc_cap amc-cap)
+
+    # The engine on the stream air interface.
+    set(GW_ENGINE_stream_ENTRIES stream)
+    set(GW_ENGINE_stream
+        feed-plan start-audio pause-resume robust-fft64 own-codec two-carriers)
 
     set(GW_ENGINE_TARGETS)
     set(GW_ENGINE_TESTS)

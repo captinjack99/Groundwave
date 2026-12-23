@@ -1819,12 +1819,19 @@ inline CarrierPlan unplannedCarrierPlan(uint32_t device_rate, double center,
     return withReceiverPullIn(limitOfdmRate(std::move(p), index));
 }
 
+/** The air interface of a carrier that nobody has set: false = frames with a
+ *  header, true = the stream air interface. AudioEngineConfig::stream_air and the
+ *  checks of a configuration start from it. */
+inline constexpr bool kStreamAirDefault = false;
+
 /** Empty when the link layer can be built on numerology `o`; otherwise the
  *  sentence the link builder gives for it: a cyclic prefix longer than half
- *  the FFT, or too few data carriers for a preamble the receiver can acquire
- *  even with 16 long symbols. Anything else the link build can refuse is left
- *  to the engine. Neither refusal depends on the carrier's modes. */
-inline std::string carrierLinkProblem(const OFDMParams& o) {
+ *  the FFT, too few data carriers for a preamble the receiver can acquire even
+ *  with 16 long symbols, or, on the stream air interface (`stream_air`), a frame
+ *  or pilots that cannot carry it (fewer than 8 pilots, more than 81 symbols a
+ *  frame). Anything else the link build can refuse is left
+ *  to the engine. None of these refusals depends on the carrier's modes. */
+inline std::string carrierLinkProblem(const OFDMParams& o, bool stream_air = kStreamAirDefault) {
     SubcarrierAllocation alloc;
     try {
         alloc = computeAllocation(o);
@@ -1832,18 +1839,23 @@ inline std::string carrierLinkProblem(const OFDMParams& o) {
         return std::string();   // the plan's own refusal names it
     }
     if (alloc.dataCount() == 0) return std::string();
-    if (o.cpLength() <= o.fft_size / 2 && linkPreambleMinLongSyms(o) != 0) return std::string();
-    // The builder states the refusal; any table mode serves to ask it.
+    const bool buildable = o.cpLength() <= o.fft_size / 2 && linkPreambleMinLongSyms(o) != 0;
+    if (buildable && !stream_air) return std::string();
+    // The builder states the refusal; any table mode serves to ask it. Where only
+    // the stream air interface can refuse, one mode it builds with is enough:
+    // what stops a single mode is not this check's to say.
+    std::string first;
     for (unsigned m = 0; m < 256; ++m) {
         if (!linkMode(static_cast<uint8_t>(m))) continue;
         try {
             (void)makeCarrierLinkConfig(o, CarrierModes{{static_cast<uint8_t>(m)}});
+            return std::string();
         } catch (const std::invalid_argument& e) {
-            return e.what();
+            if (first.empty()) first = e.what();
         }
-        break;
+        if (!buildable) break;
     }
-    return std::string();
+    return first;
 }
 
 /** The long symbols (K) of a carrier's preamble, from the modes it declares and
@@ -1980,7 +1992,8 @@ inline std::vector<double> carrierTxLevelsDb(const std::vector<double>& injectio
  *  sentence (a plan that does not derive, different rates or routes,
  *  overlapping bands, a receive filter that cannot keep a neighbor or a
  *  keep-out out of a fixed or VCM carrier's highest mode, a cyclic prefix over
- *  half the FFT, too few data carriers to acquire; see carrierLinkProblem). This is the
+ *  half the FFT, too few data carriers to acquire, with `stream_air` pilots or a
+ *  frame it cannot use; see carrierLinkProblem). This is the
  *  engine's start rule: each carrier's modes are stated as the engine states
  *  them (`sets`, one per carrier; null = each carrier's fixed mode) and the
  *  plans go through validateCarriersCapped(), so gaps and floors follow each
@@ -1991,7 +2004,8 @@ inline std::vector<double> carrierTxLevelsDb(const std::vector<double>& injectio
  *  whose ladder the plan caps (only when the result is empty). */
 inline std::string carriersProblem(const AppState& state,
                                    const std::array<CarrierModeSet, 2>* sets = nullptr,
-                                   std::vector<std::string>* notices = nullptr) {
+                                   std::vector<std::string>* notices = nullptr,
+                                   bool stream_air = kStreamAirDefault) {
     const size_t n = state.carrier2.enabled ? 2u : 1u;
     {
         // Two I/Q carriers must read the same pair of channels or disjoint
@@ -2032,7 +2046,7 @@ inline std::string carriersProblem(const AppState& state,
     // the sentence the engine gives at start.
     for (const CarrierPlan& p : plans) {
         if (!p.ok) continue;
-        const std::string why = carrierLinkProblem(p.ofdm);
+        const std::string why = carrierLinkProblem(p.ofdm, stream_air);
         if (!why.empty()) return why;
     }
     // A preamble pinned in the plan is held against what the carrier's

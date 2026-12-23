@@ -258,7 +258,9 @@ void AudioEngine::startup() {
         // Test seam (enableSimulatedTicks): no timer, the test drives the ticks.
         sim_ticks_ = sim_requested_.load();
         if (sim_ticks_) sim_now_ = std::chrono::steady_clock::now();
-        else timer_->start(static_cast<int>(ecfg_.process_interval_ms));
+        air_clock_at_      = engineNow();
+        air_clock_unix_ns_ = airClockNowNs();
+        if (!sim_ticks_) timer_->start(static_cast<int>(ecfg_.process_interval_ms));
         running_.store(true);
         // A full rebuild asked for during the first build (a rate that did not
         // open) was not queued while the engine was not yet running.
@@ -371,6 +373,9 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.tx_frame_fail_reported   = false;
     c.tx_stall_said            = false;
     c.tx_held                  = false;
+    c.tx_place_due             = true;
+    c.feed                     = TxFeedPlan{};
+    c.feed_mode                = -1;
     c.pending_tx_times.fill(std::chrono::steady_clock::time_point{});
     // Windowed frame-error rates (see FER_DISPLAY_WINDOW).
     c.fer_display.reset();
@@ -894,7 +899,7 @@ void AudioEngine::buildCarriers(bool soft) {
             const std::string one = judgePlans(judged_plans_);
             if (c1().plan.has_value()) problem = one;
             else if (!judged_plans_[0].ok) problem = judged_plans_[0].refusal;
-            else problem = carrierLinkProblem(judged_plans_[0].ofdm);
+            else problem = carrierLinkProblem(judged_plans_[0].ofdm, ecfg_.stream_air);
         }
         // An adaptive carrier whose filter cannot give its highest mode's
         // rejection runs a shorter ladder: say so once (again only when the
@@ -1610,6 +1615,22 @@ bool AudioEngine::verifyDeviceRates() {
     return true;
 }
 
+// A frame's average length in seconds, with its share of the preambles, and the
+// packet bytes it carries on average (on the stream air interface a superframe's
+// bytes over its 64 frames, rounded down).
+static double averageFrameSeconds(const CarrierLinkConfig& cfg) {
+    const double pre_avg = (cfg.preamble_every_frames > 0)
+        ? static_cast<double>(carrierPreambleSamples(cfg)) / cfg.preamble_every_frames
+        : 0.0;
+    return (static_cast<double>(carrierFrameSamples(cfg)) + pre_avg) /
+           static_cast<double>(cfg.ofdm.sample_rate);
+}
+
+static size_t averageFramePayload(const CarrierLinkConfig& cfg, uint8_t mode) {
+    if (!cfg.air.on) return linkFrameGeometry(cfg.frame, mode).payload_bytes_per_frame;
+    return static_cast<size_t>(carrierNetBitrate(cfg, mode) / 8.0 * averageFrameSeconds(cfg) + 1e-6);
+}
+
 int AudioEngine::highestModulationBits(const Carrier& c) const {
     // The densest constellation the carrier can use: its configured one, the
     // VCM slots' (carrier 1), or, with adaptive modulation on carrier 1, the
@@ -1636,7 +1657,7 @@ void AudioEngine::configureAmcModes(const Carrier& c) {
     // rate of that frame in the candidate's mode.
     CarrierLinkConfig lc;
     try {
-        lc = makeCarrierLinkConfig(c.ofdm, frameProfileOf(c), 1.0);
+        lc = linkConfigOf(c);
     } catch (const std::invalid_argument&) {
         amc_.restrictTo(modes);
         amc_restricted_ = true;
@@ -1742,7 +1763,7 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     // that declare the same modes build the same preamble and frames.
     CarrierLinkConfig lc;
     try {
-        lc = makeCarrierLinkConfig(c.ofdm, frameProfileOf(c), 1.0);
+        lc = linkConfigOf(c);
     } catch (const std::invalid_argument& e) {
         notify(QString::fromStdString(e.what()) +
                " Nothing is transmitted or decoded until it is corrected.");
@@ -1769,10 +1790,16 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         return;
     }
     for (uint8_t m : modes) {
-        const LinkFrameGeometry g = linkFrameGeometry(lc.frame, m);
-        if (!g.ok) {
+        std::string bad;
+        if (lc.air.on) {
+            bad = carrierModeProblem(lc, m);
+        } else {
+            const LinkFrameGeometry g = linkFrameGeometry(lc.frame, m);
+            if (!g.ok) bad = g.reason;
+        }
+        if (!bad.empty()) {
             notify(QString("A VCM mode does not fit the frame: %1")
-                       .arg(QString::fromStdString(g.reason)));
+                       .arg(QString::fromStdString(bad)));
             return;
         }
     }
@@ -1795,19 +1822,21 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
 
     // What the transmit chain is, for the status readouts (carrier 1's).
     if (!first) return;
-    const LinkFrameGeometry g = linkFrameGeometry(lc.frame, lc.tx_mode);
+    const size_t container_bytes =
+        lc.air.on ? static_cast<size_t>(airModeInfo(lc.tx_mode).B_full) + kLinkContainerOverhead
+                  : linkFrameGeometry(lc.frame, lc.tx_mode).container_bytes;
     const LinkMode* lm = linkMode(lc.tx_mode);
-    status_.frame_payload_bytes = g.payload_bytes_per_frame;
+    status_.frame_payload_bytes = averageFramePayload(lc, lc.tx_mode);
     status_.rs_codewords    = 0;
     status_.rs_parity_bytes = 0;
-    status_.ldpc_payload_bytes = g.container_bytes;
+    status_.ldpc_payload_bytes = container_bytes;
     if (lm && lm->rs_outer) {
         for (size_t cw = 1; cw <= 2; ++cw) {
-            const RSOuterPlan p = planRSOuter(g.container_bytes + 16 * cw, true);
-            if (p.codewords == cw && p.data_bytes == g.container_bytes) {
+            const RSOuterPlan p = planRSOuter(container_bytes + 16 * cw, true);
+            if (p.codewords == cw && p.data_bytes == container_bytes) {
                 status_.rs_codewords       = cw;
                 status_.rs_parity_bytes    = 16 * cw;
-                status_.ldpc_payload_bytes = g.container_bytes + 16 * cw;
+                status_.ldpc_payload_bytes = container_bytes + 16 * cw;
                 break;
             }
         }
@@ -1943,7 +1972,7 @@ std::string AudioEngine::judgePlans(std::vector<CarrierPlan>& by_index) const {
     std::string why;
     for (const CarrierPlan& p : plans) {
         if (!p.ok) continue;
-        why = carrierLinkProblem(p.ofdm);
+        why = carrierLinkProblem(p.ofdm, ecfg_.stream_air);
         if (!why.empty()) break;
     }
     if (why.empty()) why = validateCarriersCapped(plans, keys, carrierTxLevelsDb(inj));
@@ -2014,6 +2043,22 @@ LinkFrameProfile AudioEngine::frameProfileOf(const Carrier& c) const {
     // against what the declared modes need; a pin below it is refused with a
     // sentence, never raised.
     return frameProfileOfPlan(c.ofdm, declared, c.frame, 0.100);
+}
+
+CarrierLinkConfig AudioEngine::linkConfigOf(const Carrier& c) const {
+    if (!ecfg_.stream_air) return makeCarrierLinkConfig(c.ofdm, frameProfileOf(c), 1.0);
+    CarrierModes m;
+    m.declared = declaredModesOf(c);
+    if (m.declared.empty())
+        throw std::invalid_argument(
+            "The configured modulation and code rate are not a mode of this air "
+            "interface; choose another pair (for example QPSK 1/2).");
+    // A preamble pinned in the plan is held against what the modes need, as in
+    // frameProfileOf(); 0 leaves the count to the rule.
+    if (c.frame.profile_long_syms != 0)
+        m.preamble_long_syms =
+            static_cast<uint8_t>(preambleLongSymsOfPlan(c.ofdm, m.declared, c.frame));
+    return makeCarrierLinkConfig(c.ofdm, m);
 }
 
 std::string AudioEngine::capNoticeOf(const Carrier& c, const CarrierPlan& p) const {
@@ -2105,28 +2150,29 @@ void AudioEngine::allocateAudio(Carrier& c) {
     // air time. The frame duration is averaged over the preamble cadence (a
     // frame with a preamble is longer and carries no more; the muxer defers
     // what does not fit into the frames that follow).
-    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
-    const double pre_avg = (cfg.preamble_every_frames > 0)
-        ? static_cast<double>(carrierPreambleSamples(cfg)) / cfg.preamble_every_frames
-        : 0.0;
-    const double T = (static_cast<double>(carrierFrameSamples(cfg)) + pre_avg) / fs;
+    // On the stream air interface the bytes are the average over a superframe:
+    // a frame takes none, or one container, or several.
+    const double T = averageFrameSeconds(cfg);
     size_t best_cap = 0;
     double best_rate = std::numeric_limits<double>::infinity();
     uint8_t best_mode = c.alloc_modes.empty() ? cfg.tx_mode : c.alloc_modes.front();
     for (uint8_t m : c.alloc_modes) {
-        const size_t cap = linkFrameGeometry(cfg.frame, m).payload_bytes_per_frame;
-        if (!(T > 0.0) || cap == 0) continue;
-        const double rate = static_cast<double>(cap) / T;
+        const size_t cap = averageFramePayload(cfg, m);
+        const double rate = cfg.air.on ? carrierNetBitrate(cfg, m) / 8.0
+                                       : static_cast<double>(cap) / T;
+        if (!(T > 0.0) || !(rate > 0.0)) continue;
         if (rate < best_rate) { best_rate = rate; best_cap = cap; best_mode = m; }
     }
-    if (!(T > 0.0) || best_cap == 0) return;
+    if (!(T > 0.0) || !std::isfinite(best_rate)) return;
     const double best_T = T;
     // Packets may continue in the next frame (LinkPacketizer), so the plan is
     // the average byte rate the link carries, not a packet count per frame.
     // T_alloc keeps a 1 % margin over the average frame duration.
     const double T_alloc = best_T * 1.01;
     const double net_bps = carrierNetBitrate(cfg, best_mode);
-    const double bps_link = static_cast<double>(best_cap) / T_alloc;   // packet bytes per second
+    // Packet bytes per second, with the same margin.
+    const double bps_link = cfg.air.on ? best_rate / 1.01
+                                       : static_cast<double>(best_cap) / T_alloc;
 
     FrameAllocation fa;
     if (streams_.activeCount() > 0 && c.stream_mask != 0 &&
@@ -2164,7 +2210,8 @@ void AudioEngine::allocateAudio(Carrier& c) {
         const double f_s = static_cast<double>(fms) / 1000.0;
         // Whole bytes per packet, and the largest CBR bitrate whose packet
         // libopus makes no longer than that (opusCbrBitrateForBytes).
-        const double per_pkt = std::floor(static_cast<double>(best_cap) * f_s / T_alloc) -
+        const double per_pkt = std::floor(cfg.air.on ? bps_link * f_s
+                                                     : static_cast<double>(best_cap) * f_s / T_alloc) -
                                static_cast<double>(kLinkPacketOverheadBytes);
         if (per_pkt < 1.0) continue;
         // opusCbrBitrateForBytes caps at the mono encoder's limit, so a
@@ -2187,7 +2234,7 @@ void AudioEngine::allocateAudio(Carrier& c) {
             const double f_s = static_cast<double>(fms) / 1000.0;
             const double pkt = 6000.0 * static_cast<double>(fms) / 8000.0;
             // Seconds of audio per second the link carries at that duration.
-            const double carried = (static_cast<double>(best_cap) / T_alloc) /
+            const double carried = bps_link /
                                    ((pkt + static_cast<double>(kLinkPacketOverheadBytes)) / f_s);
             if (carried > best_carried) { best_carried = carried; best_fms = fms; }
         }
@@ -2267,6 +2314,7 @@ void AudioEngine::teardownDSP() {
 }
 
 void AudioEngine::endCarrierBurst(Carrier& c) {
+    c.tx_place_due = true;
     if (c.tx_chan && c.tx_chan->inBurst()) {
         if (routes_tx_[c.index].kind == RouteKind::IQ) c.tx_chan->keyDown(c.tx_pending_iq);
         else                                           c.tx_chan->keyDown(c.tx_pending);
@@ -2449,7 +2497,10 @@ void AudioEngine::syncConfig() {
         if (mic_captures_.count(need.first)) continue;
         const StreamConfig& sc = *need.second;
         MicCapture mc;
-        mc.ring = std::make_unique<RingBuffer>(PLAYBACK_RING_SIZE);
+        // It is read once a frame, so it holds the longest frame there can be.
+        mc.ring = std::make_unique<RingBuffer>(
+            ecfg_.stream_air ? (kAirFrameMaxSeconds + 2) * size_t{kAudioSampleRate}
+                             : PLAYBACK_RING_SIZE);
         mc.dev  = std::make_unique<HWAudioDevice>();
         mc.cfg.sample_rate    = kAudioSampleRate;  // audio rate, not RF
         mc.cfg.capture_device = sc.input_device;
@@ -2768,7 +2819,40 @@ int AudioEngine::nextTxMode(const Carrier& c) const {
 
 void AudioEngine::requestTxPreamble() {
     for (auto& c : carriers_)
-        if (c.link) c.link->tx().markDiscontinuity();
+        if (c.link) {
+            if (c.link_cfg.air.on) c.tx_place_due = true;
+            else                   c.link->tx().markDiscontinuity();
+        }
+}
+
+uint64_t AudioEngine::airNowUnixNs() const {
+    return air_clock_unix_ns_ +
+           static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     engineNow() - air_clock_at_)
+                                     .count());
+}
+
+void AudioEngine::placeTxStream(Carrier& c) {
+    const CarrierLinkConfig& cfg = c.link_cfg;
+    if (!cfg.air.on) return;
+    CarrierTx& tx = c.link->tx();
+    // A converter that keys up needs a preamble at the head of its first frame.
+    if (route_ == PassbandRoute::Summed && c.key_up_pending && !tx.nextFrameHasPreamble())
+        c.tx_place_due = true;
+    if (!c.tx_place_due) return;
+    c.tx_place_due = false;
+    const uint64_t P = cfg.air.preamble_every_frames;
+    const AirTxPosition clock =
+        airPositionAt(cfg.air.plan, cfg.air.frame, cfg.air.preamble_long_syms,
+                      cfg.air.preamble_every_frames, airNowUnixNs());
+    // A frame is made a little ahead of the clock, so right after a start the
+    // clock can point behind what is already sent; the counter never goes back.
+    const uint64_t next = tx.superframe() * kAirSuperframeFrames + tx.frameCounter();
+    const uint64_t at   = std::max(clock.superframe * kAirSuperframeFrames + clock.frame,
+                                   (next + P - 1) / P * P);
+    tx.reset();
+    if (!tx.restart({at / kAirSuperframeFrames, static_cast<uint32_t>(at % kAirSuperframeFrames)}))
+        throw std::logic_error("The transmitter refused a preamble slot as its start.");
 }
 
 void AudioEngine::setTxModcodOverride(Modulation mod, FECRate fec) {
@@ -2877,6 +2961,24 @@ AudioEngine::StreamPacketCounts AudioEngine::streamPacketCounts(size_t carrier,
 size_t AudioEngine::txQueuePeakBytes(size_t carrier) const {
     if (carrier >= kMaxCarriers) return 0;
     return carriers_[carrier].tx_queue_peak_bytes.load(std::memory_order_relaxed);
+}
+
+CarrierTxStats AudioEngine::carrierTxStatsSnapshot(size_t carrier) const {
+    CarrierTxStats out;
+    onEngineThread([this, carrier, &out]() {
+        for (const Carrier& c : carriers_)
+            if (c.index == carrier && c.link_ready) { out = c.link->tx().stats(); return; }
+    });
+    return out;
+}
+
+TxFeedPlan AudioEngine::txFeedPlanSnapshot(size_t carrier) const {
+    TxFeedPlan out;
+    onEngineThread([this, carrier, &out]() {
+        for (const Carrier& c : carriers_)
+            if (c.index == carrier && c.link_ready) { out = c.feed; return; }
+    });
+    return out;
 }
 
 void AudioEngine::recoverAudioDevicesIfNeeded() {
@@ -3236,8 +3338,7 @@ void AudioEngine::processTick() {
         if (c2.link) {
             r.tx_mode = c2.link_cfg.tx_mode;
             r.frame_payload_bytes =
-                linkFrameGeometry(c2.link_cfg.frame, c2.link_cfg.tx_mode)
-                    .payload_bytes_per_frame;
+                averageFramePayload(c2.link_cfg, c2.link_cfg.tx_mode);
             const CarrierRxStats& st = c2.link->rx().stats();
             r.codewords    = st.codewords;
             r.codewords_ok = st.codewords_ok;
@@ -3362,6 +3463,7 @@ void AudioEngine::processTX() {
             // running in the mix once the lead-out has gone out.
             c.tx_held = injectionBlocked(c);
             if (c.tx_held) { endCarrierBurst(c); continue; }
+            placeTxStream(c);
             const double ofdm_rate = rateOf(c);
             size_t frames = 0;
             c.tx_credit_samples += dt * ofdm_rate;
@@ -3460,6 +3562,7 @@ void AudioEngine::processTX() {
             if (!c.link) continue;
             c.tx_held = injectionBlocked(c);
             if (c.tx_held) { endCarrierBurst(c); continue; }
+            placeTxStream(c);
             const double ratio = static_cast<double>(modem_->txRate()) / rateOf(c);
             size_t frames = 0;
             while (frames < MAX_FRAMES_PER_TICK) {
@@ -3502,7 +3605,7 @@ void AudioEngine::processTX() {
     }
 }
 
-void AudioEngine::pumpAudioSources(double seconds, uint32_t stream_mask) {
+void AudioEngine::pumpAudioSources(double seconds, uint32_t stream_mask, double still_due_s) {
     if (!(seconds > 0.0)) return;
 
     // The capture devices the masked streams read: a device none of them
@@ -3528,7 +3631,9 @@ void AudioEngine::pumpAudioSources(double seconds, uint32_t stream_mask) {
         mc.pump_frac += seconds * static_cast<double>(kAudioSampleRate);
         const size_t n = static_cast<size_t>(mc.pump_frac);
         mc.pump_frac -= static_cast<double>(n);
-        const size_t lead = kAudioSampleRate / 10;
+        // What the rest of the frame will still read is not late either.
+        const size_t lead = kAudioSampleRate / 10 +
+            static_cast<size_t>(std::ceil(still_due_s * static_cast<double>(kAudioSampleRate)));
         size_t avail = mc.ring->available();
         if (avail > n + lead) {
             std::vector<float> discard(std::min<size_t>(avail - n - lead, 8192));
@@ -3604,6 +3709,98 @@ void AudioEngine::pumpAudioSources(double seconds, uint32_t stream_mask) {
     }
 }
 
+TxFeedPlan makeTxFeedPlan(const CarrierLinkConfig& cfg, uint8_t mode, double opus_frame_s) {
+    const std::string why = cfg.air.on ? carrierModeProblem(cfg, mode)
+                                       : std::string("The carrier is not on the stream air interface.");
+    if (!why.empty()) throw std::invalid_argument(why);
+    const AirModeInfo    info = airModeInfo(mode);
+    const AirInterleaver il   = airInterleaver(cfg.air.plan, info, AirFraming::Broadcast);
+    const uint64_t       SD   = cfg.air.frame.cells_per_frame;
+    const AirPeriod      per  = airPeriod(info, cfg.air.frame.superframe_cells);
+    if (!il.ok)  throw std::invalid_argument(il.reason);
+    if (!per.ok) throw std::invalid_argument(per.reason);
+    static_assert(!kAirPreambleRestarts, "the codeword grid is laid out over a whole superframe here");
+
+    // The frame that holds the first cell of a codeword takes its container; a
+    // dense mode builds a block of K_b codewords at the block's first cell.
+    TxFeedPlan plan;
+    const uint64_t group = il.kind == AirInterleaverKind::Convolutional ? 1 : il.K_b;
+    const uint64_t words = per.F + (per.tail == AirTail::Shortened ? 1 : 0);
+    for (uint64_t i = 0; i < words; ++i)
+        plan.taken[static_cast<size_t>(i / group * group * info.C / SD)] +=
+            static_cast<uint32_t>(i < per.F ? info.B_full : per.B_sh);
+
+    std::array<uint64_t, kAirSuperframeFrames> length{};   // samples, preamble included
+    uint64_t air = 0, bytes = 0;
+    for (size_t f = 0; f < length.size(); ++f) {
+        length[f] = carrierFrameSamples(cfg) +
+                    (f % cfg.air.preamble_every_frames == 0 ? carrierPreambleSamples(cfg) : 0);
+        air   += length[f];
+        bytes += plan.taken[f];
+    }
+    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
+    plan.bytes_per_second = static_cast<double>(bytes) * fs / static_cast<double>(air);
+
+    // The backlog of a source at exactly that rate, in units of 1/air bytes so
+    // that it stays whole. The first superframe brings it to its steady state,
+    // the second is kept.
+    const uint64_t slack = static_cast<uint64_t>(std::ceil(plan.bytes_per_second * opus_frame_s));
+    uint64_t wait = 0, since = 0, longest = 0;
+    uint32_t empty = 0;
+    for (size_t k = 0; k < 2 * length.size(); ++k) {
+        const size_t f = k % length.size();
+        wait  += bytes * length[f];
+        if (k >= length.size())
+            plan.allowed[f] = std::max(plan.taken[f], static_cast<uint32_t>((wait + air - 1) / air)) +
+                              static_cast<uint32_t>(slack);
+        const uint64_t out = air * plan.taken[f];
+        wait = wait > out ? wait - out : 0;
+        if (plan.taken[f] != 0) {
+            longest = std::max(longest, since);
+            since = 0;
+            empty = 0;
+        } else {
+            plan.empty_frames = std::max(plan.empty_frames, ++empty);
+        }
+        since += length[f];
+    }
+    plan.longest_wait_s = static_cast<double>(longest) / fs;
+    return plan;
+}
+
+const TxFeedPlan& AudioEngine::feedPlanOf(Carrier& c) {
+    const uint8_t mode = c.link->tx().mode();
+    if (c.feed_mode == static_cast<int>(mode)) return c.feed;
+    double opus_s = 0.0;
+    if (streams_.activeCount() > 0) {
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if (tx_streams_[i].enabled && ((c.stream_mask >> i) & 1u))
+                opus_s = std::max(opus_s, static_cast<double>(tx_streams_[i].frame_ms) / 1000.0);
+    } else if (opus_enc_) {
+        opus_s = static_cast<double>(opus_enc_->config().frame_ms) / 1000.0;
+    }
+    c.feed      = makeTxFeedPlan(c.link_cfg, mode, opus_s);
+    c.feed_mode = mode;
+    return c.feed;
+}
+
+void AudioEngine::feedFrameAudio(Carrier& c, double frame_s) {
+    if (!c.link_cfg.air.on) {
+        pumpAudioSources(frame_s, c.stream_mask);
+        queueTxPackets(c);
+        return;
+    }
+    // An input ring of a stream holds half a second of stereo.
+    constexpr double SLICE_S = 0.1;
+    double left = frame_s;
+    while (left > 0.0) {
+        const double slice = std::min(left, SLICE_S);
+        left -= slice;
+        pumpAudioSources(slice, c.stream_mask, left);
+        queueTxPackets(c);
+    }
+}
+
 void AudioEngine::queueTxPackets(Carrier& c) {
     CarrierTx& tx = c.link->tx();
     // The frame about to be emitted carries tx.framePayloadBytes() (headers
@@ -3614,7 +3811,11 @@ void AudioEngine::queueTxPackets(Carrier& c) {
     // MultiStreamCoordinator). The queue holds at most one frame plus the
     // tail of one packet after the frame is built, and the latency stays
     // bounded.
-    const size_t cap    = tx.framePayloadBytes();
+    // On the stream air interface a frame can take nothing while audio comes, so
+    // the audio waits in the queue, as packets, up to the feed plan's bound for
+    // this frame; the input rings then never have to hold it.
+    const size_t cap    = c.link_cfg.air.on ? feedPlanOf(c).allowed[tx.frameCounter()]
+                                            : tx.framePayloadBytes();
     const size_t queued = tx.queuedBytes();
     if (queued >= cap) return;
     size_t budget = cap - queued;
@@ -3719,13 +3920,15 @@ size_t AudioEngine::emitFrame(Carrier& c) {
     // ---- 1. The audio due during this frame, then the packets ----
     // The frame is built completely before anything is queued: a frame is
     // either on the air complete or not at all.
-    pumpAudioSources(frame_s, c.stream_mask);
-    queueTxPackets(c);
+    feedFrameAudio(c, frame_s);
 
     // ---- 2. The frame (preamble when due, PLS, codewords) ----
     ComplexBuf burst;
     burst.reserve(frame_len);
-    const uint8_t counter = tx.frameCounter();
+    // Read before the transmitter moves on to the next frame.
+    const uint8_t  counter    = tx.frameCounter();
+    const uint8_t  sent_mode  = tx.mode();
+    const uint64_t superframe = tx.superframe();
     const size_t appended = tx.emitFrame(burst);
     {
         const size_t q = tx.queuedBytes();
@@ -3859,7 +4062,9 @@ size_t AudioEngine::emitFrame(Carrier& c) {
         TxFrameRecord rec;
         rec.frame_number = c.frame_number;
         rec.preamble     = with_preamble;
-        if (const LinkMode* lm = linkMode(tx.mode())) {
+        rec.superframe   = superframe;
+        rec.counter      = counter;
+        if (const LinkMode* lm = linkMode(sent_mode)) {
             rec.modulation = lm->mod;
             rec.fec        = lm->rate;
         }

@@ -38,6 +38,7 @@
 #include "../include/band_plan.hpp"
 #include "../include/ofdm.hpp"
 #include "../include/carrier_link.hpp"
+#include "../include/config_json.hpp"
 #include "../include/frame.hpp"
 #include "../include/opus_codec.hpp"
 #include "../include/soundcard_modem.hpp"
@@ -203,7 +204,41 @@ struct AudioEngineConfig {
     // Adaptive Modulation & Coding
     bool                use_amc      = false; ///< Enable AMC live loop
     AMCConfig           amc;
+
+    /** Every carrier uses the stream air interface (carrier_link.hpp,
+     *  CarrierAir::on). A build switch: no control shows it and no file saves
+     *  it. Read when the carriers are built. */
+    bool                stream_air   = kStreamAirDefault;
 };
+
+// =========================================================================
+// Packet feed of a carrier on the stream air interface
+// =========================================================================
+
+/** What a carrier's transmitter takes from its packet queue over a superframe,
+ *  and how much may wait there.
+ *
+ *  A codeword takes its whole container when its first cell is sent (a dense
+ *  mode: every container of an interleaver block at once), so some frames take
+ *  nothing and others one container or many. Audio comes at an even rate, so
+ *  what has come since the last container has to wait. `allowed[f]` is that
+ *  wait for a source that fills the link exactly, just before frame f is made
+ *  and with that frame's own audio in it, plus the audio of one Opus frame
+ *  (packets of several streams can end together). It never is less than
+ *  `taken[f]`. A source at or below the link's rate therefore never finds the
+ *  queue closed, and one above it is held to this much delay. */
+struct TxFeedPlan {
+    std::array<uint32_t, kAirSuperframeFrames> taken{};    ///< packet bytes frame f takes
+    std::array<uint32_t, kAirSuperframeFrames> allowed{};  ///< packet bytes that may wait before frame f
+    double   bytes_per_second = 0.0;    ///< the link's rate, preambles included
+    uint32_t empty_frames     = 0;      ///< the longest run of frames that take nothing
+    double   longest_wait_s   = 0.0;    ///< longest time between the starts of two frames that take something
+};
+
+/** The feed plan of `mode` on `cfg` (air.on true). `opus_frame_s` is the longest
+ *  Opus frame of the carrier's streams. Throws std::invalid_argument for a mode
+ *  the configuration cannot send. */
+TxFeedPlan makeTxFeedPlan(const CarrierLinkConfig& cfg, uint8_t mode, double opus_frame_s);
 
 // =========================================================================
 // Frame-error window
@@ -391,6 +426,8 @@ public:
         bool       preamble     = false;   ///< a preamble precedes this frame
         Modulation modulation   = Modulation::QPSK;
         FECRate    fec          = FECRate::Rate_1_2;
+        uint64_t   superframe   = 0;       ///< stream air interface: the frame's superframe
+        uint8_t    counter      = 0;       ///< the frame counter it carries
     };
     /// The last TX_LOG_SIZE transmitted frames, oldest first. Cleared by
     /// every rebuild (frame numbers restart then).
@@ -553,6 +590,10 @@ public:
     /// Observation (tests): the largest CarrierTx::queuedBytes() left after a
     /// frame of carrier `carrier` since the last rebuild.
     size_t txQueuePeakBytes(size_t carrier) const;
+    /// Observation (tests): carrier `carrier`'s transmitter statistics and feed plan, read on the
+    /// engine thread like linkConfigSnapshot; default while the carrier has no link.
+    CarrierTxStats carrierTxStatsSnapshot(size_t carrier) const;
+    TxFeedPlan     txFeedPlanSnapshot(size_t carrier) const;
 
     /// TEST SEAM. Changes the mode of the TRANSMITTER only (CarrierTx::setMode),
     /// from the next frame on, without a rebuild: the receiver is not told and
@@ -669,12 +710,18 @@ private:
         bool                 link_ready = false;
         std::vector<uint8_t> plan_modes;        ///< one per VCM slot, or the one mode
         std::vector<uint8_t> alloc_modes;       ///< modes the Opus allocation was sized for
+        TxFeedPlan           feed;              ///< stream air interface: feedPlanOf()
+        int                  feed_mode = -1;    ///< the mode `feed` is for; -1 = none made yet
         // ---- transmit ----
         uint32_t frame_number      = 0;         ///< frames emitted since the rebuild (VCM slot)
         double   tx_credit_samples = 0.0;       ///< loopback clock credit, this carrier's OFDM rate
         bool     tx_mode_refusal_reported = false;
         double   last_frame_s = 0.0;   ///< duration of the last received frame, in this carrier's own rate
         bool     tx_frame_fail_reported   = false;
+        /** Stream air interface: the stream starts (again) at the clock's
+         *  position before the next frame. Set by a new link, a pause, and a
+         *  hole in the samples; placeTxStream() clears it. */
+        bool     tx_place_due = true;
         bool     tx_held = false;               ///< emits nothing: injection blocked, or mode or frame refused
         bool     tx_stall_said = false;         ///< "the mix has not taken its samples" was said (loopback)
         float    level_db = 0.f;                ///< carrier level on the summed route (0 on the modem route)
@@ -813,6 +860,11 @@ private:
      *  current modes. Throws std::invalid_argument with a sentence a user can
      *  act on. */
     LinkFrameProfile frameProfileOf(const Carrier& c) const;
+    /** The link configuration of carrier c in the air interface the engine was
+     *  asked for, from its declared modes and its pinned preamble. The one place
+     *  that builds it; everything else asks the result (air.on). Throws
+     *  std::invalid_argument with a sentence for the user. */
+    CarrierLinkConfig linkConfigOf(const Carrier& c) const;
     /** The plans of the enabled carriers judged together (validateCarriersCapped),
      *  by carrier index (ok = false for a carrier that is off); "" or the
      *  planner's sentence. */
@@ -1135,6 +1187,13 @@ private:
      *  transmitter (CarrierTx::push): the streams' Opus packets, or the
      *  engine's own codec's when no stream is enabled. */
     void queueTxPackets(Carrier& c);
+    /** Stream air interface: the feed plan of the mode carrier c's next frame is
+     *  sent in, made again when that mode changes. */
+    const TxFeedPlan& feedPlanOf(Carrier& c);
+    /** The audio due during the next frame of `frame_s` seconds, encoded and
+     *  queued. On the stream air interface it goes in slices short enough for
+     *  the streams' input rings, since a frame can last seconds. */
+    void feedFrameAudio(Carrier& c, double frame_s);
     /** Build and queue exactly one frame (preamble when due, PLS, codewords).
      *  The whole frame is built before anything is queued, so a frame is
      *  either on the air complete or not at all.
@@ -1143,7 +1202,7 @@ private:
     /** Feed every enabled audio source `seconds` of audio: the duration of
      *  the frame about to be emitted, so sources run at exactly 1x the
      *  transmit clock whatever the mode's frame period is. */
-    void pumpAudioSources(double seconds, uint32_t stream_mask);
+    void pumpAudioSources(double seconds, uint32_t stream_mask, double still_due_s = 0.0);
     /** Link mode index of the next frame: the VCM slot's, the test
      *  override's, or the configured one. -1: the pair is not in the mode
      *  table (or there is no link). */
@@ -1153,6 +1212,15 @@ private:
      *  stall. The next frame carries a preamble, and the periodic cadence
      *  restarts from it. */
     void   requestTxPreamble();
+    /** Stream air interface: when a start is due, start carrier c's stream at
+     *  the preamble slot the clock points at, never before the frame it would
+     *  have sent next. Everything the transmitter still held goes: what was
+     *  pulled is lost with the stream, and packets left behind it would delay
+     *  all the audio that follows. */
+    void   placeTxStream(Carrier& c);
+    /** engineNow() as nanoseconds since the Unix epoch, for the frame counter:
+     *  the system clock at start-up plus the engine's own clock since. */
+    uint64_t airNowUnixNs() const;
     /** Complex loopback with the transmitter keyed off: feed the receiver the
      *  idle channel in real time (AudioEngineConfig::loopback_idle_channel). */
     void   feedIdleChannel();
@@ -1379,6 +1447,8 @@ private:
     std::chrono::steady_clock::time_point engineNow() const {
         return sim_ticks_ ? sim_now_ : std::chrono::steady_clock::now();
     }
+    std::chrono::steady_clock::time_point air_clock_at_{};   ///< engineNow() at start-up
+    uint64_t air_clock_unix_ns_ = 0;                         ///< the system clock at that moment
     std::atomic<bool> sim_requested_{false};   ///< enableSimulatedTicks() called
     bool sim_ticks_ = false;                   ///< engine thread's copy, set at startup
     std::chrono::steady_clock::time_point sim_now_{};
