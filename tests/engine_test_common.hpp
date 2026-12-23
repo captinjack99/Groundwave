@@ -293,39 +293,16 @@ void toneStreams(AppState& st) {
 // (256-QAM 2/3), 5 kHz wide each, on one 48 kHz real passband: the engine's
 // summed route. Each carries its own stream.
 //
-// The numerology is FFT 256 with a cyclic prefix of 1/4 (64 samples) on both
-// carriers. It replaces a cyclic prefix of 1/8 (32 samples) with carriers at 8
-// and 16 kHz, a 3,125 Hz gap: validateCarriers asks the two receive filters to
-// fit in half the cyclic prefix and to remove the neighbor, and at 32 samples
-// that pair needs 11,100 Hz or more between the bands, which no second center
-// below the 24 kHz Nyquist frequency gives (measured: the sentence still asked
-// 11,287.5 Hz at a gap of 11,100 Hz, stepping carrier 2 up in 25 Hz steps). At
-// 64 samples and carrier 1 at 5.5 kHz the first second center the rule
-// accepts is 18 kHz (measured the same way, a gap of 7,625 Hz between the
-// occupied bands); carrier 2 sits at 19 kHz, a gap of 8,625 Hz, 1,000 Hz more
-// than the rule asks. Carrier 1 moved from 8 to 5.5 kHz because the rule asks
-// 8,350 Hz at 8 kHz and the second carrier then ends too near 24 kHz for its
-// own filter (measured: at 21.5 kHz carrier 2 failed every frame). FFT 512
-// with a cyclic prefix of 1/4 (128 samples) needs only 3,875 to 3,937.5 Hz, but
-// each carrier then lost its first frame after a start (measured: one bad
-// frame on each carrier in the first 0.4 s), so it was not used.
+// The numerology is FFT 512 with a cyclic prefix of 1/4 (128 samples) and a
+// pilot on every fourth carrier: at 5 kHz that is 13 pilots, and the frame
+// counter needs 8 (FFT 256 with pilots eight apart has 6). A frame is about 1 s.
+// The two receive filters have to fit in half the cyclic prefix and remove the
+// neighbor, which takes 3,875 to 3,937.5 Hz between the occupied bands here;
+// the carriers stand 8,625 Hz apart.
 //
-// The modes are not the QPSK 1/2 and 16-QAM 1/2 first planned. Measured at
-// 5 kHz (carrier 1 QPSK 1/2: net 2.4 kb/s, 384.5 ms frames; carrier 2 16-QAM
-// 1/2: net 4.2 kb/s, 216.5 ms frames), neither carrier can carry Opus's 6 kb/s
-// minimum: the 'do not fit' notice came twice, the muxer dropped 18 and 3
-// packets, and a carrier made 51 and 92 frames in 20 s, below the 100 the
-// gate asked for. The longer cyclic prefix costs 10 percent of the symbol
-// rate (0.8 against 0.889 of the samples carry data), and 64-QAM 2/3 no
-// longer fits (measured at FFT 512 with the same cyclic prefix share: 158
-// bytes per frame every 168.9 ms is net 7.5 kb/s, 14 packets dropped); 64-QAM
-// 3/4 does (net 8.5 kb/s there) and so does 256-QAM 2/3.
-//
-// Frame floors of 9a. Old: at least 100 ok frames in 20 s per carrier, with
-// 127 measured (the share 100 / 127 = 0.79). New: 111 ok frames measured on
-// carrier 1 (64-QAM 3/4) and 137 on carrier 2 (256-QAM 2/3), over the same 20
-// s, so the floors are 0.79 x 111 = 88 and 0.79 x 137 = 108 (frame times of
-// about 0.18 s and 0.145 s).
+// The modes are the lowest that hold their stream: at QPSK 1/2, 16-QAM 1/2, and
+// 64-QAM 2/3 a 5 kHz carrier does not carry Opus's least rate of 6 kb/s with
+// its overhead, and the muxer drops packets.
 // ---------------------------------------------------------------------------
 
 // Fails loudly (a check with the numbers) when the defaults no longer give two

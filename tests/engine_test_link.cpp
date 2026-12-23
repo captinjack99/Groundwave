@@ -5,6 +5,29 @@
 
 #include "engine_test_common.hpp"
 
+std::string logSummary(const std::vector<AudioEngine::TxFrameRecord>& log) {
+    // "QPSK 1/2 x N, 16-QAM 1/2 x M, ..." in order of appearance.
+    std::string out;
+    size_t i = 0;
+    while (i < log.size()) {
+        size_t j = i;
+        while (j < log.size() && log[j].modulation == log[i].modulation &&
+               log[j].fec == log[i].fec) ++j;
+        if (!out.empty()) out += ", ";
+        out += std::string(modulationName(log[i].modulation)) + " " +
+               fecRateName(log[i].fec) + " x" + std::to_string(j - i);
+        i = j;
+    }
+    return out;
+}
+
+size_t countModcod(const std::vector<AudioEngine::TxFrameRecord>& log,
+                   Modulation m, FECRate f) {
+    size_t n = 0;
+    for (const auto& r : log) if (r.modulation == m && r.fec == f) ++n;
+    return n;
+}
+
 void testSteady(QCoreApplication& app) {
     std::printf("\n=== 1. Steady link, QPSK 1/2 ===\n");
     const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 3.0, {});
@@ -15,43 +38,128 @@ void testSteady(QCoreApplication& app) {
               counts(s) + ")");
 }
 
-void testVcmOnTheFly(QCoreApplication& app) {
-    std::printf("\n=== 2. VCM switched on the fly (no rebuild) ===\n");
-    const std::vector<Step> steps = {
-        {2.5, [](AudioEngine& e, AppState&) {
-             AudioEngineConfig c = e.engineConfig();
-             c.vcm = createStereoVCM(Modulation::QPSK, FECRate::Rate_1_2,
-                                     Modulation::QAM16, FECRate::Rate_3_4, 2, 2);
-             e.setEngineConfig(c);
-         }},
-        {5.0, [](AudioEngine& e, AppState&) {
-             AudioEngineConfig c = e.engineConfig();
-             c.vcm = createStereoVCM(Modulation::QAM64, FECRate::Rate_5_6,
-                                     Modulation::QPSK, FECRate::Rate_1_4, 1, 1);
-             e.setEngineConfig(c);
-         }},
+// The stream format does not carry a VCM schedule yet: switching one on is
+// refused with one sentence a start and the carrier goes on in its configured
+// mode. The schedules' own slot order and their modes in the table are checked
+// directly.
+void testVcmRefused(QCoreApplication& app) {
+    std::printf("\n=== 2. VCM switched on while running is refused ===\n");
+    const VCMSchedule pairs = createStereoVCM(Modulation::QPSK, FECRate::Rate_1_2,
+                                            Modulation::QAM16, FECRate::Rate_3_4, 2, 2);
+    const VCMSchedule every = createStereoVCM(Modulation::QAM64, FECRate::Rate_5_6,
+                                            Modulation::QPSK, FECRate::Rate_1_4, 1, 1);
+    auto order = [](const VCMSchedule& v) {
+        std::string out;
+        for (uint32_t f = 0; f < 8; ++f) {
+            const VCMSlot& sl = v.slotForFrame(f);
+            const int m = linkModeFor(sl.modulation, sl.fec_rate);
+            const LinkMode* lm = m < 0 ? nullptr : linkMode(static_cast<uint8_t>(m));
+            if (!lm || lm->mod != sl.modulation || lm->rate != sl.fec_rate) return std::string("?");
+            out += sl.modulation == v.slotForFrame(0).modulation ? 'a' : 'b';
+        }
+        return out;
     };
-    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 7.5, steps);
+    check(order(pairs) == "aabbaabb" && order(every) == "abababab",
+          "the two schedules follow the frame number and name modes of the table (" +
+              order(pairs) + ", " + order(every) + ")");
+    auto switchOn = [](const VCMSchedule& v) {
+        return [v](AudioEngine& e, AppState&) {
+            AudioEngineConfig c = e.engineConfig();
+            c.vcm = v;
+            e.setEngineConfig(c);
+        };
+    };
+    const std::vector<Step> steps = {{2.5, switchOn(pairs)}, {5.0, switchOn(every)}};
+    std::vector<AudioEngine::TxFrameRecord> log;
+    uint64_t acq = 0;
+    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 7.5, steps,
+                            [&](AudioEngine& e) {
+                                log = e.txFrameLog();
+                                acq = e.acquisitionCount();
+                            });
     if (r.before_step.size() != steps.size()) {
         check(false, "the scheduled changes ran");
         return;
     }
     const ModemStats& a = r.before_step[0].stats;
-    const ModemStats& b = r.before_step[1].stats;
     const ModemStats& c = r.end.stats;
+    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
     check(a.frames_ok >= kMinFramesPerWindow && a.frames_bad == 0,
           "uniform QPSK 1/2 before the first schedule (" + counts(a) + ")");
-    check(b.frames_ok >= a.frames_ok + kMinFramesPerWindow && b.frames_bad == 0,
-          "QPSK 1/2 <-> 16-QAM 3/4 in pairs: every frame decoded (" + counts(b) + ")");
-    check(c.frames_ok >= b.frames_ok + kMinFramesPerWindow && c.frames_bad == 0 &&
-              c.sync_state >= SyncState::Locked,
-          "64-QAM 5/6 <-> QPSK 1/4 on every frame: every frame decoded, still "
-          "locked (" + counts(c) + ")");
+    check(countNotices(r, "VCM is not available on this air interface yet") == 1,
+          "two schedules switched on: the refusal is said once");
+    std::printf("  transmitted: %s\n", logSummary(log).c_str());
+    check(!log.empty() && countModcod(log, Modulation::QPSK, FECRate::Rate_1_2) == log.size(),
+          "every frame sent is in the configured mode");
+    check(c.frames_ok >= a.frames_ok + 2 * kMinFramesPerWindow && c.frames_bad == 0 &&
+              c.sync_state >= SyncState::Locked && acq == 1,
+          "the link goes on: every frame decoded, locked, never re-acquired (" + counts(c) + ")");
 }
 
-void testGuiRebuilds(QCoreApplication& app) {
-    std::printf("\n=== 3. GUI-style configuration changes (rebuild) ===\n");
-    auto setModcod = [](Modulation m, FECRate f) {
+// A change of mode by the user or by the transmitter's override restarts the
+// stream. The receiver is not told: it keeps its old lock until the preamble is
+// not where the count says, or for at most 4.32 s without a codeword (kNoFrameSeconds),
+// then tunes in again (a preamble interval of 0.9 s and about 1.2 s). Measured
+// here: 1.1 to 5.6 s.
+constexpr double kComeBackSeconds = 7.5;
+
+struct Return {
+    double             back  = -1.0;   // seconds from the change to the new lock
+    uint64_t           acq0  = 0, acq = 0;
+    unsigned long long ok_back = 0, bad_back = 0;
+    ModemStats         last;           // at the end of the window
+    // Input samples the receiver has taken, at the change and at the end of the
+    // window: a receiver that was built again starts from none.
+    uint64_t           samples0 = 0, samples = 0;
+    double             window = 0.0, fs = 0.0;
+    Modulation         mod = Modulation::QPSK;   // of the last frame sent
+    FECRate            fec = FECRate::Rate_1_2;
+};
+
+// `act` at `at`, then a reading every 0.1 s until just before `until`.
+void addChange(std::vector<Step>& steps, double at, double until,
+               std::function<void(AudioEngine&, AppState&)> act, Return& out) {
+    steps.push_back({at, [act, &out](AudioEngine& e, AppState& st) {
+                         out.acq0 = e.acquisitionCount();
+                         out.samples0 = e.carrierRxStatsSnapshot(0).samples_in;
+                         out.fs = e.linkConfigSnapshot(0).ofdm.sample_rate;
+                         act(e, st);
+                     }});
+    for (int i = 1; at + 0.1 * i < until - 0.05; ++i)
+        steps.push_back({at + 0.1 * i, [i, &out](AudioEngine& e, AppState& st) {
+                             out.samples = e.carrierRxStatsSnapshot(0).samples_in;
+                             out.window  = 0.1 * i;
+                             out.last = snapshot(st).stats;
+                             out.acq  = e.acquisitionCount();
+                             const auto log = e.txFrameLog();
+                             if (!log.empty()) { out.mod = log.back().modulation; out.fec = log.back().fec; }
+                             if (out.back < 0.0 && out.acq > out.acq0 && out.last.sync_state >= SyncState::Locked) {
+                                 out.back     = 0.1 * i;
+                                 out.ok_back  = out.last.frames_ok;
+                                 out.bad_back = out.last.frames_bad;
+                             }
+                         }});
+}
+
+// Tuned in again once, within the bound, and every frame good from there on.
+void checkReturn(const Return& r, Modulation mod, FECRate fec, const std::string& what) {
+    char b[320];
+    std::snprintf(b, sizeof(b), "%s: %s %s on the air, locked again after %.1f s (at most %.1f), "
+                  "%llu new lock(s); then %llu good and %llu bad frames", what.c_str(),
+                  modulationName(r.mod), fecRateName(r.fec), r.back, kComeBackSeconds,
+                  static_cast<unsigned long long>(r.acq - r.acq0), r.last.frames_ok - r.ok_back,
+                  r.last.frames_bad - r.bad_back);
+    const bool kept = static_cast<double>(r.samples - std::min(r.samples, r.samples0)) >= 0.95 * r.window * r.fs;
+    if (!kept) std::printf("    the receiver was built again: %llu samples, %llu at the change\n",
+                           static_cast<unsigned long long>(r.samples), static_cast<unsigned long long>(r.samples0));
+    check(kept && r.mod == mod && r.fec == fec && r.back > 0.0 && r.back <= kComeBackSeconds &&
+              r.acq == r.acq0 + 1 && r.last.frames_ok >= r.ok_back + kMinFramesPerWindow &&
+              r.last.frames_bad == r.bad_back && r.last.sync_state >= SyncState::Locked, b);
+}
+
+void testGuiChanges(QCoreApplication& app) {
+    std::printf("\n=== 3. GUI-style configuration changes (mode restart, then rebuild) ===\n");
+    auto setMode = [](Modulation m, FECRate f) {
         return [m, f](AudioEngine& e, AppState& st) {
             {
                 std::lock_guard<std::mutex> lk(st.mtx);
@@ -62,31 +170,40 @@ void testGuiRebuilds(QCoreApplication& app) {
             e.onConfigChanged();
         };
     };
-    const std::vector<Step> steps = {
-        {2.5, setModcod(Modulation::QAM16, FECRate::Rate_2_3)},
-        {2.6, setModcod(Modulation::QAM64, FECRate::Rate_3_4)},   // supersedes
-        {5.5, setModcod(Modulation::QPSK,  FECRate::Rate_1_4)},   // low-rate mode via linkModeFor
-    };
-    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 8.5, steps);
-    if (r.before_step.size() != steps.size()) {
+    Return up, down;
+    std::vector<Step> steps;
+    steps.push_back({2.5, setMode(Modulation::QAM16, FECRate::Rate_2_3)});
+    addChange(steps, 2.6, 12.0, setMode(Modulation::QAM64, FECRate::Rate_3_4), up);     // supersedes
+    addChange(steps, 12.0, 22.0, setMode(Modulation::QPSK, FECRate::Rate_1_4), down);  // a low-rate mode
+    // A change the transmitter cannot restart over: the whole link is rebuilt
+    // while it runs.
+    ModemStats before_rebuild;
+    steps.push_back({22.0, [&before_rebuild](AudioEngine& e, AppState& st) {
+                         before_rebuild = snapshot(st).stats;
+                         {
+                             std::lock_guard<std::mutex> lk(st.mtx);
+                             st.ofdm.cyclic_prefix = CyclicPrefix::CP_1_4;
+                             st.preset_modified = true;
+                         }
+                         e.onConfigChanged();
+                     }});
+    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 28.0, steps);
+    if (r.before_step.empty()) {
         check(false, "the scheduled changes ran");
         return;
     }
-    // A rebuild restarts the counters, so each window is read on its own.
     const ModemStats& a = r.before_step[0].stats;
-    const ModemStats& b = r.before_step[2].stats;
     const ModemStats& c = r.end.stats;
     check(a.frames_ok >= kMinFramesPerWindow && a.frames_bad == 0,
           "QPSK 1/2 before the changes (" + counts(a) + ")");
-    check(r.before_step[2].modulation == Modulation::QAM64 &&
-              r.before_step[2].fec == FECRate::Rate_3_4 &&
-              b.frames_ok >= kMinFramesPerWindow && b.frames_bad == 0,
-          "two changes 100 ms apart: rebuilt at 64-QAM 3/4 and decoding (" +
-              counts(b) + ")");
-    check(r.end.modulation == Modulation::QPSK && r.end.fec == FECRate::Rate_1_4 &&
-              c.frames_ok >= kMinFramesPerWindow && c.frames_bad == 0 &&
+    checkReturn(up, Modulation::QAM64, FECRate::Rate_3_4, "two changes 100 ms apart");
+    checkReturn(down, Modulation::QPSK, FECRate::Rate_1_4, "down to QPSK 1/4");
+    check(c.frames_tx < before_rebuild.frames_tx,
+          "the mode changes kept the receiver; the cyclic prefix change rebuilt the link (" +
+              counts(c) + ")");
+    check(c.frames_ok >= kMinFramesPerWindow && c.frames_bad == 0 &&
               c.sync_state >= SyncState::Locked,
-          "back to QPSK 1/4: rebuilt, re-acquired and decoding (" + counts(c) + ")");
+          "after the rebuild: locked and decoding (" + counts(c) + ")");
 }
 
 // A pair the mode table does not have (QPSK 2/5), set at the start and then
@@ -167,29 +284,6 @@ void testHierarchicalRefused(QCoreApplication& app) {
               counts(c) + ")");
 }
 
-std::string logSummary(const std::vector<AudioEngine::TxFrameRecord>& log) {
-    // "QPSK 1/2 x N, 16-QAM 1/2 x M, ..." in order of appearance.
-    std::string out;
-    size_t i = 0;
-    while (i < log.size()) {
-        size_t j = i;
-        while (j < log.size() && log[j].modulation == log[i].modulation &&
-               log[j].fec == log[i].fec) ++j;
-        if (!out.empty()) out += ", ";
-        out += std::string(modulationName(log[i].modulation)) + " " +
-               fecRateName(log[i].fec) + " x" + std::to_string(j - i);
-        i = j;
-    }
-    return out;
-}
-
-size_t countModcod(const std::vector<AudioEngine::TxFrameRecord>& log,
-                   Modulation m, FECRate f) {
-    size_t n = 0;
-    for (const auto& r : log) if (r.modulation == m && r.fec == f) ++n;
-    return n;
-}
-
 void testTransmitterOnlyModcodChange(QCoreApplication& app) {
     std::printf("\n=== 4. Modcod changed by the transmitter alone ===\n");
     struct Case {
@@ -205,22 +299,17 @@ void testTransmitterOnlyModcodChange(QCoreApplication& app) {
         {"QPSK 1/2 -> QPSK 1/3",               Modulation::QPSK,  FECRate::Rate_1_3, false},
     };
     for (const Case& c : cases) {
-        uint64_t acq_at_change = 0, acq_end = 0;
         std::vector<AudioEngine::TxFrameRecord> log;
+        Return there, again;
         std::vector<Step> steps;
-        steps.push_back({2.5, [&c, &acq_at_change](AudioEngine& e, AppState&) {
-                             acq_at_change = e.acquisitionCount();
-                             e.setTxModcodOverride(c.mod, c.fec);
-                         }});
+        const double end = c.back ? 20.0 : 11.0;
+        addChange(steps, 2.5, c.back ? 11.0 : end,
+                  [&c](AudioEngine& e, AppState&) { e.setTxModcodOverride(c.mod, c.fec); }, there);
         if (c.back)
-            steps.push_back({5.0, [](AudioEngine& e, AppState&) { e.clearTxModcodOverride(); }});
-        const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {},
-                                c.back ? 7.5 : 5.0, steps,
-                                [&](AudioEngine& e) {
-                                    acq_end = e.acquisitionCount();
-                                    log = e.txFrameLog();
-                                });
-        const ModemStats& s = r.end.stats;
+            addChange(steps, 11.0, end,
+                      [](AudioEngine& e, AppState&) { e.clearTxModcodOverride(); }, again);
+        const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, end, steps,
+                                [&](AudioEngine& e) { log = e.txFrameLog(); });
         std::printf("  transmitted: %s\n", logSummary(log).c_str());
         const size_t other = countModcod(log, c.mod, c.fec);
         const size_t base  = countModcod(log, Modulation::QPSK, FECRate::Rate_1_2);
@@ -228,14 +317,12 @@ void testTransmitterOnlyModcodChange(QCoreApplication& app) {
               std::string(c.name) + ": the transmitter really changed modcod (" +
                   std::to_string(base) + " frames at QPSK 1/2, " +
                   std::to_string(other) + " at the other)");
-        check(acq_end == acq_at_change,
-              std::string(c.name) + ": the receiver did not re-acquire (" +
-                  std::to_string(acq_at_change) + " acquisitions at the change, " +
-                  std::to_string(acq_end) + " at the end)");
-        check(s.sync_state >= SyncState::Locked && s.frames_bad == 0 &&
-                  s.frames_ok >= 3 * kMinFramesPerWindow,
-              std::string(c.name) + ": still locked, every frame decoded (" +
-                  counts(s) + ")");
+        checkReturn(there, c.mod, c.fec, std::string(c.name) + ", the change");
+        if (c.back)
+            checkReturn(again, Modulation::QPSK, FECRate::Rate_1_2,
+                        std::string(c.name) + ", the change back");
+        check(r.notices.size() == countNotices(r, "do not fit"),
+              std::string(c.name) + ": no notice but the capacity notice (" + counts(r.end.stats) + ")");
     }
 }
 
@@ -418,6 +505,9 @@ struct LinkResult {
     unsigned long long bad_after = 0;
     uint64_t acq_total   = 0;       // acquisitions over the whole run
     uint64_t reacq       = 0;       // acquisitions after the first lock
+    // A case with a step: from the step to the new lock it causes.
+    double   t_step      = -1.0, t_back = -1.0;
+    unsigned long long ok_step = 0, bad_step = 0, ok_back = 0, bad_back = 0;
     uint64_t signal_lost = 0;
     uint64_t pls_fail    = 0;
     SyncState sync_end   = SyncState::Searching;
@@ -474,6 +564,11 @@ LinkResult runLink(QCoreApplication& app,
             bad_lock = s.stats.frames_bad;
             acq_lock = eng.acquisitionCount();
         }
+        if (r.t_step >= 0.0 && r.t_back < 0.0 && eng.acquisitionCount() > acq_lock) {
+            r.t_back   = t;
+            r.ok_back  = s.stats.frames_ok;
+            r.bad_back = s.stats.frames_bad;
+        }
         samples.push_back({t, static_cast<double>(s.stats.snr_db),
                            static_cast<double>(s.stats.clock_ppm),
                            static_cast<double>(s.stats.cfo_total_hz)});
@@ -482,7 +577,13 @@ LinkResult runLink(QCoreApplication& app,
         std::vector<SimEvent> events;
         for (double t = 0.05; t <= seconds + 1e-9; t += 0.05) events.push_back({t, poll});
         for (const Step& step : steps)
-            events.push_back({step.seconds, [&eng, &st, &step](double) { step.act(eng, st); }});
+            events.push_back({step.seconds, [&eng, &st, &step, &r](double t) {
+                                  const Snapshot s = snapshot(st);
+                                  r.t_step   = t;
+                                  r.ok_step  = s.stats.frames_ok;
+                                  r.bad_step = s.stats.frames_bad;
+                                  step.act(eng, st);
+                              }});
         driveSim(eng, seconds, events);
     }
     const Snapshot end = snapshot(st);
@@ -523,6 +624,7 @@ struct LinkCase {
     double clock_tol_ppm;    // |clock_ppm readout - expected|; < 0 = report only
     double expected_snr_db;  // report only: the in-band SNR the injected noise implies
     const char* known_failing;   // nullptr = gated; else the defect, in words
+    int restarts = 0;            // stream restarts the case makes: one new lock each
 };
 
 std::vector<std::string> g_known_failing;
@@ -556,12 +658,25 @@ LinkResult runLinkCase(QCoreApplication& app, const LinkCase& c) {
     std::snprintf(b, sizeof(b), "at least %.0f frames delivered after lock (%llu)",
                   c.min_frames, r.ok_after);
     conds.push_back({static_cast<double>(r.ok_after) >= c.min_frames, b});
-    std::snprintf(b, sizeof(b), "frame error rate after lock %.4f <= %.4f",
-                  r.fer(), c.fer_bound);
-    conds.push_back({r.t_lock >= 0.0 && r.fer() <= c.fer_bound, b});
-    std::snprintf(b, sizeof(b), "no re-acquisition after the first lock (%llu)",
+    // The frames of a restart's gap (the old lock decodes nothing) are lost by
+    // design and counted apart from the rate.
+    unsigned long long ok = r.ok_after, bad = r.bad_after, gap = 0;
+    if (c.restarts > 0 && r.t_back >= 0.0) {
+        gap = r.bad_back - r.bad_step;
+        bad -= gap;
+    }
+    const double fer = ok + bad ? static_cast<double>(bad) / static_cast<double>(ok + bad) : 1.0;
+    std::snprintf(b, sizeof(b), "frame error rate after lock %.4f <= %.4f", fer, c.fer_bound);
+    conds.push_back({r.t_lock >= 0.0 && fer <= c.fer_bound, b});
+    std::snprintf(b, sizeof(b), "%d new lock(s) after the first (%llu)", c.restarts,
                   static_cast<unsigned long long>(r.reacq));
-    conds.push_back({r.reacq == 0, b});
+    conds.push_back({r.reacq == static_cast<uint64_t>(c.restarts), b});
+    if (c.restarts > 0) {
+        const double back = r.t_back >= 0.0 ? r.t_back - r.t_step : -1.0;
+        std::snprintf(b, sizeof(b), "locked again %.2f s after the change (at most %.1f), %llu "
+                      "frames lost in the gap", back, kComeBackSeconds, gap);
+        conds.push_back({back > 0.0 && back <= kComeBackSeconds, b});
+    }
     std::snprintf(b, sizeof(b), "no signal-gone drop (%llu)",
                   static_cast<unsigned long long>(r.signal_lost));
     conds.push_back({r.signal_lost == 0, b});
@@ -604,13 +719,11 @@ LinkResult runLinkCase(QCoreApplication& app, const LinkCase& c) {
     return r;
 }
 
-// Frame error rate bound, 0.02 (and none at all in the clean case 7a): every
-// case below measured 0 bad frames in 96 to 311 frames after lock; with no
-// failure seen in n frames the 95 % upper limit on the rate is about 3 / n,
-// 0.02 at the smallest n, so the bound sits at what the data supports and a
-// third bad frame in the shortest run fails it. Each run is at least 12 s
-// (105 to 179 frames at QPSK 1/2 after lock: about 103 ms a frame; 7e and 7f carry more
-// frames per second); the whole of section 7 takes about 2 minutes.
+// Frame error rate bound, 0.02 (and none at all in the clean case 7a): no case
+// below measures a bad frame in the 45 to 140 frames it delivers after lock
+// outside a restart's gap, so one bad frame passes only in a run of 50 or more.
+// A frame at QPSK 1/2 takes 0.23 s on air (10,656 samples at 48 kHz and every
+// fourth a preamble of 1,440), so the cases that ask 80 frames run 22 s.
 void testRealIfLoopback(QCoreApplication& app) {
     testChannelModel();
     std::printf("\n=== 7. The engine through its real-IF front end ===\n");
@@ -625,20 +738,20 @@ void testRealIfLoopback(QCoreApplication& app) {
         runLinkCase(app, c);
     }
     {   // b
-        LinkCase c{"7b", "0.5 sample, +30 ppm, 30 dB, AFC off", standard, ch, 18.0, {},
+        LinkCase c{"7b", "0.5 sample, +30 ppm, 30 dB, AFC off", standard, ch, 22.0, {},
                    0.02, 80.0, 3.0, 31.8, nullptr};
         runLinkCase(app, c);
     }
     {   // c
         LoopbackChannelConfig cc = ch; cc.clock_ppm = -60.0;
-        LinkCase c{"7c", "0.5 sample, -60 ppm, 30 dB, AFC off", standard, cc, 18.0, {},
+        LinkCase c{"7c", "0.5 sample, -60 ppm, 30 dB, AFC off", standard, cc, 22.0, {},
                    0.02, 80.0, 3.0, 31.8, nullptr};
         runLinkCase(app, c);
     }
     {   // d
         LinkCase c{"7d", "0.5 sample, +30 ppm, 30 dB, AFC on",
                    [](AppState& st, AudioEngineConfig&) { st.modem.enable_afc = true; },
-                   ch, 18.0, {}, 0.02, 80.0, 3.0, 31.8, nullptr};
+                   ch, 22.0, {}, 0.02, 80.0, 3.0, 31.8, nullptr};
         runLinkCase(app, c);
     }
     {   // e
@@ -661,11 +774,11 @@ void testRealIfLoopback(QCoreApplication& app) {
     }
     {   // g
         std::vector<Step> steps;
-        steps.push_back({8.0, [](AudioEngine& e, AppState&) {
+        steps.push_back({11.0, [](AudioEngine& e, AppState&) {
                              e.setTxModcodOverride(Modulation::QAM16, FECRate::Rate_1_2);
                          }});
-        LinkCase c{"7g", "case b's channel, transmitter alone goes QPSK 1/2 -> 16-QAM 1/2 at 8 s",
-                   standard, ch, 20.0, steps, 0.02, 80.0, 3.0, 31.8, nullptr};
+        LinkCase c{"7g", "case b's channel, transmitter alone goes QPSK 1/2 -> 16-QAM 1/2 at 11 s",
+                   standard, ch, 28.0, steps, 0.02, 80.0, 3.0, 31.8, nullptr, 1};
         const LinkResult r = runLinkCase(app, c);
         check(countModcod(r.log, Modulation::QAM16, FECRate::Rate_1_2) >= 40 &&
                   countModcod(r.log, Modulation::QPSK, FECRate::Rate_1_2) >= 40,
@@ -694,22 +807,27 @@ void testPacketPlanning(QCoreApplication& app) {
     AudioEngine::StreamPacketCounts a, b;
     size_t peak = 0;
     std::vector<Step> steps;
-    steps.push_back({6.0, [&a](AudioEngine& e, AppState&) {
+    // Not before 16 s: soon after the lock about 24 packets are on their way (at
+    // 6 s), 9 to 13 from here on, so the window opens as it closes.
+    steps.push_back({16.0, [&a](AudioEngine& e, AppState&) {
                          a = e.streamPacketCounts(0, 0);
                      }});
     // A tone, not silence: with DTX a silent stream makes packets of a few
     // bytes, so nothing here could fail (review B-03).
     const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) { toneStreams(st); },
-                            36.0, steps,
+                            46.0, steps,
                             [&](AudioEngine& e) {
                                 b    = e.streamPacketCounts(0, 0);
                                 peak = e.txQueuePeakBytes(0);
                             });
+    // Packets are pushed a frame at a time, and a 229.5 ms frame takes 11.5 of
+    // them, so a 30 s window holds 1,500 to within one frame (measured over
+    // 120 s: 5,989 of 6,000).
     const long long sent = static_cast<long long>(b.sent) - static_cast<long long>(a.sent);
     const long long recv = static_cast<long long>(b.received) - static_cast<long long>(a.received);
     char m[320];
     std::snprintf(m, sizeof(m),
-                  "at 6 s: sent %llu, received %llu, dropped %llu; at 36 s: sent %llu, "
+                  "at 16 s: sent %llu, received %llu, dropped %llu; at 46 s: sent %llu, "
                   "received %llu, dropped %llu; queue peak %zu of %zu bytes; %s",
                   static_cast<unsigned long long>(a.sent), static_cast<unsigned long long>(a.received),
                   static_cast<unsigned long long>(a.dropped), static_cast<unsigned long long>(b.sent),
@@ -719,8 +837,8 @@ void testPacketPlanning(QCoreApplication& app) {
     check(countNotices(r, "do not fit") == 0,
           "the average-rate plan fits: no 'do not fit' notice");
     check(b.dropped == 0, "no audio was discarded by the muxer");
-    std::snprintf(m, sizeof(m), "30 s of 20 ms packets: sent %lld, expected 1500 +/- 6", sent);
-    check(sent >= 1494 && sent <= 1506, m);
+    std::snprintf(m, sizeof(m), "30 s of 20 ms packets: sent %lld, expected 1500 +/- 12", sent);
+    check(sent >= 1488 && sent <= 1512, m);
     std::snprintf(m, sizeof(m), "packets sent minus received over the window: %lld, within 12",
                   sent - recv);
     check(std::llabs(sent - recv) <= 12, m);
@@ -786,8 +904,8 @@ int main(int argc, char** argv) {
     const Program program{
         {
             {"steady", testSteady},
-            {"vcm", testVcmOnTheFly},
-            {"gui-rebuilds", testGuiRebuilds},
+            {"vcm", testVcmRefused},
+            {"gui-rebuilds", testGuiChanges},
             {"refused-pair", testRefusedPair},
             {"hierarchical", testHierarchicalRefused},
             {"tx-modcod", testTransmitterOnlyModcodChange},

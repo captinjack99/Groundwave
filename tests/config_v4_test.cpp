@@ -188,7 +188,9 @@ std::unique_ptr<AppState> twoCarriersNoPlans() {
     a->modem.center_freq = 5000.f;
     a->modem.signal_bw = 6000.f;
     a->ofdm.target_bw_hz = 6000.f;
-    a->ofdm.fft_size = 256;
+    // 93.75 Hz spacing: the stream air interface needs 8 pilots or more and a
+    // frame of at most 81 symbols, which 6 kHz at 187.5 Hz does not give.
+    a->ofdm.fft_size = 512;
     a->ofdm.modulation = Modulation::QAM16;
     a->ofdm.cyclic_prefix = CyclicPrefix::CP_1_16;
     a->ofdm.pilot_spacing = 7;
@@ -790,7 +792,7 @@ void testPlanRefusal() {
     }
     // Guard-based carriers: the receiver's carrier-offset pull-in (the OFDM
     // rate over twice the symbol length) widens each band in the check, as it
-    // does in the engine. Carrier 1 at 5500 Hz, FFT 256, CP 1/4, 5 kHz wide;
+    // does in the engine. Carrier 1 at 5500 Hz, FFT 512, CP 1/4, pilot spacing 4, 5 kHz wide;
     // carrier 2 the same numerology at a 32 kHz OFDM rate.
     {
         AppState g;
@@ -800,45 +802,48 @@ void testPlanRefusal() {
         g.ofdm.target_bw_hz = 5000.f;
         g.ofdm.fft_size     = 256;
         g.ofdm.cyclic_prefix = CyclicPrefix::CP_1_4;
+        g.ofdm.fft_size     = 512;
+        g.ofdm.pilot_spacing = 4;
         g.carrier2.enabled  = true;
         g.carrier2.ofdm     = g.ofdm;
         g.carrier2.ofdm.sample_rate = 32000;
         // Measured: with the pull-in the first accepted center of carrier 2
-        // (10 Hz steps from 12 kHz) is 17,810 Hz; the check without the
-        // pull-in accepted 17,800 Hz, and the engine refused it at Start.
-        g.carrier2.center_hz = 17800.0;
+        // (10 Hz steps from 11 kHz) is 13,680 Hz. The two pull-ins together are
+        // 62.5 Hz, so a check without them would accept 13,660 Hz, which the
+        // engine refuses at Start.
+        g.carrier2.center_hz = 13660.0;
         const std::string near_msg = carriersProblem(g);
-        std::printf("  carrier 2 at 17800 Hz: %s\n", near_msg.c_str());
+        std::printf("  carrier 2 at 13660 Hz: %s\n", near_msg.c_str());
         // The sentence names the gap and the gap the filters need (set by
         // carrier 2's mixing image) and advises a longer cyclic prefix.
         double apart2 = 0.0, needed2 = 0.0;
         check(gapFigures(near_msg, apart2, needed2) && needed2 > apart2 &&
               contains(near_msg, "cyclic prefix"),
-              "carrier 2 at 17800 Hz (32 kHz OFDM rate) is refused with the gap the filters need");
+              "carrier 2 at 13660 Hz (32 kHz OFDM rate) is refused with the gap the filters need");
         std::string near_err;
-        check(!saveSessionState(g, kTmp, near_err), "saving the 17800 Hz pair is refused");
-        checkContains(near_err, "the receive filters need at least", "save message, 17800 Hz");
+        check(!saveSessionState(g, kTmp, near_err), "saving the 13660 Hz pair is refused");
+        checkContains(near_err, "the receive filters need at least", "save message, 13660 Hz");
         std::remove(kTmp);
         const std::string near_doc = serializeConfig(g);
-        refused(near_doc, "the receive filters need at least", "the 17800 Hz pair in a file");
+        refused(near_doc, "the receive filters need at least", "the 13660 Hz pair in a file");
         // One move by the shortfall the sentence names (plus 1 Hz) is
         // accepted; half of it is not.
         if (needed2 > apart2) {
             const double short_hz = needed2 - apart2;
-            g.carrier2.center_hz = 17800.0 + short_hz + 1.0;
+            g.carrier2.center_hz = 13660.0 + short_hz + 1.0;
             check(carriersProblem(g).empty(),
                   "carrier 2 moved by the named shortfall is accepted: " + carriersProblem(g));
         }
         // A little farther apart is accepted, on check, save, and load.
-        g.carrier2.center_hz = 18000.0;
-        check(carriersProblem(g).empty(), "carrier 2 at 18000 Hz is accepted: " + carriersProblem(g));
+        g.carrier2.center_hz = 14000.0;
+        check(carriersProblem(g).empty(), "carrier 2 at 14000 Hz is accepted: " + carriersProblem(g));
         std::string far_err;
-        check(saveSessionState(g, kTmp, far_err), "saving the 18000 Hz pair works: " + far_err);
+        check(saveSessionState(g, kTmp, far_err), "saving the 14000 Hz pair works: " + far_err);
         std::remove(kTmp);
     }
     // Overlap of two guard-based carriers.
-    refused(v4("{\"center_hz\":12000,\"signal_bw\":6000,\"fft_size\":256},"
-               "{\"center_hz\":13000,\"signal_bw\":6000,\"fft_size\":256}"),
+    refused(v4("{\"center_hz\":12000,\"signal_bw\":6000,\"fft_size\":512,\"pilot_spacing\":4},"
+               "{\"center_hz\":13000,\"signal_bw\":6000,\"fft_size\":512,\"pilot_spacing\":4}"),
             "overlap", "two guard-based carriers at one place");
     // Carrier count.
     refused(v4(""), "0 entries", "no carriers");
@@ -1486,6 +1491,11 @@ void testRoutingClamps() {
     }
     check(s.carrier2.injection_percent == 0.0 && anyNote(notes, "carrier 2 injection_percent: -5"),
           "negative injection is clamped with a note");
+    // The files below leave the numerology to the defaults and state no bandwidth,
+    // and a load keeps the session's: back to automatic, since the 6 kHz of the
+    // pair above is too narrow for the default FFT size on the stream air interface.
+    s.modem.signal_bw = 0.f;
+    s.ofdm.target_bw_hz = 0.f;
     check(loadC(v4("{\"injection_percent\":1e308}"), s, notes, refusal) &&
               s.carrier1_injection_percent == 100.0, "an enormous injection clamps");
 
@@ -2062,6 +2072,8 @@ void testUnplannedRate() {
         AppState edge;
         edge.modem.sample_rate = 768000;
         edge.ofdm.sample_rate = 1000000;
+        // 122 Hz spacing: enough subcarriers for the pilots and the frame.
+        edge.ofdm.fft_size = 8192;
         check(carriersProblem(edge).empty(), "an OFDM rate of exactly 1 MHz is accepted: " + carriersProblem(edge));
     }
 
@@ -2102,8 +2114,11 @@ void testLinkRefusals() {
         (void)makeCarrierLinkConfig(st.ofdm, CarrierModes{{0}});
     } catch (const std::invalid_argument& e) { built = e.what(); }
     check(!built.empty() && why == built, "the sentence is the link builder's: " + why);
-    st.ofdm.explicit_runs = {CarrierRun{0, 40, 8, 0, 0}};
-    check(carriersProblem(st).empty(), "forty subcarriers are accepted: " + carriersProblem(st));
+    // 64 subcarriers with a pilot on every 4th: the stream air interface needs 8
+    // pilots or more and a frame of at most 81 symbols.
+    st.ofdm.pilot_spacing = 4;
+    st.ofdm.explicit_runs = {CarrierRun{0, 64, 8, 0, 0}};
+    check(carriersProblem(st).empty(), "sixty-four subcarriers are accepted: " + carriersProblem(st));
 
     // The same on carrier 2.
     AppState two;
@@ -2193,8 +2208,8 @@ void testFrameProfile() {
         const auto held = twoCarriersNoPlans();
         AppState& s = *held;
         const std::string v = "{\"version\":4,\"tx_gain_db\":-3,\"device\":{\"sample_rate\":48000},"
-                              "\"carriers\":[{\"modulation\":\"QPSK\",\"frame_profile\":"
-                              "{\"long_syms\":0,\"symbols\":150}},{\"center_hz\":18000,\"fft_size\":512,"
+                              "\"carriers\":[{\"modulation\":\"QPSK\",\"fft_size\":512,\"frame_profile\":"
+                              "{\"long_syms\":0,\"symbols\":150}},{\"center_hz\":18000,\"fft_size\":512,\"pilot_spacing\":8,"
                               "\"sample_rate\":48000,\"signal_bw\":8000,"
                               "\"frame_profile\":{\"long_syms\":9,\"symbols\":0}}]}";
         check(loadC(v, s, notes, refusal), "a version 4 file with a frame length loads: " + refusal);
@@ -2228,9 +2243,12 @@ void testFrameProfile() {
             return a;
         };
         const auto c2entry = [](const std::string& extra) {
-            return std::string("{\"center_hz\":18000,\"fft_size\":512,\"sample_rate\":48000,"
+            return std::string("{\"center_hz\":18000,\"fft_size\":512,\"pilot_spacing\":8,\"sample_rate\":48000,"
                                "\"signal_bw\":8000") + (extra.empty() ? "" : "," + extra) + "}";
         };
+        // Carrier 1 at FFT 512: the default size is too narrow at the session's
+        // 6 kHz, which a file without a modem section keeps.
+        const std::string c1entry = "{\"fft_size\":512}";
         const auto zero = [](const AppState& s) {
             return s.frame.profile_long_syms == 0 && s.carrier2.frame.profile_long_syms == 0;
         };
@@ -2242,20 +2260,20 @@ void testFrameProfile() {
         }
         {
             auto s = pinned();
-            check(loadC(v4("{\"frame_profile\":{\"symbols\":120}}"), *s, notes, refusal),
+            check(loadC(v4("{\"fft_size\":512,\"frame_profile\":{\"symbols\":120}}"), *s, notes, refusal),
                   "symbols-only file over pins: " + refusal);
             check(zero(*s), "a file with only the old length leaves long_syms at 0, not the session's 6");
         }
         {
             auto s = pinned();
-            check(loadC(v4("{\"frame_profile\":{\"long_syms\":4}}"), *s, notes, refusal),
+            check(loadC(v4("{\"fft_size\":512,\"frame_profile\":{\"long_syms\":4}}"), *s, notes, refusal),
                   "long_syms-only file over pins: " + refusal);
             check(s->frame.profile_long_syms == 4 && s->carrier2.frame.profile_long_syms == 0,
                   "a file with long_syms takes it, and carrier 2 has no pin");
         }
         {
             auto s = pinned();
-            check(loadC(v4("{}," + c2entry("\"frame_profile\":{\"long_syms\":4}")), *s, notes, refusal),
+            check(loadC(v4(c1entry + "," + c2entry("\"frame_profile\":{\"long_syms\":4}")), *s, notes, refusal),
                   "two-carrier file over pins: " + refusal);
             check(s->frame.profile_long_syms == 0 && s->carrier2.frame.profile_long_syms == 4,
                   "each carrier takes only its own entry's keys");
@@ -2273,7 +2291,7 @@ void testFrameProfile() {
             s->carrier2.injection_percent = 40.0;
             s->carrier2.stream_mask = 6;
             s->carrier1_injection_percent = 25.0;
-            check(loadC(v4("{}," + c2entry("")), *s, notes, refusal), "bare two-carrier file: " + refusal);
+            check(loadC(v4(c1entry + "," + c2entry("")), *s, notes, refusal), "bare two-carrier file: " + refusal);
             check(s->carrier2.injection_percent == 0.0 && s->carrier2.stream_mask == 0 &&
                   s->carrier1_injection_percent == 0.0,
                   "injection and streams a file does not state are the defaults");
@@ -3114,8 +3132,22 @@ void testMutatedFilesAreStable() {
 
 } // namespace
 
-int main() {
+/** No argument runs everything. "agreement" runs the engine agreement case
+ *  alone and "rest" everything else, so that each stays under a minute; the two
+ *  write different scratch files and may run side by side. */
+int main(int argc, char** argv) {
+    const std::string part = argc > 1 ? argv[1] : "";
+    if (argc > 2 || (!part.empty() && part != "agreement" && part != "rest")) {
+        std::printf("usage: config_v4_test [agreement|rest]\n");
+        return 2;
+    }
     std::printf("=== Configuration version 4, strict parser, session persistence ===\n");
+    if (part == "agreement") {
+        kTmp = "config_v4_agreement_tmp.json";
+        testEngineAgreement();
+        std::printf("\n--- config_v4_test: %d passed, %d failed ---\n", g_pass, g_fail);
+        return g_fail == 0 ? 0 : 1;
+    }
     testRoundTripNoPlans();
     testRoundTripPlans();
     testKeyWalk();
@@ -3130,7 +3162,7 @@ int main() {
     testRoutingRefusals();
     testRoutingClamps();
     testDeviceRateAutomatic();
-    testEngineAgreement();
+    if (part.empty()) testEngineAgreement();
     testPlanChangeNotices();
     testUnplannedRate();
     testLinkRefusals();

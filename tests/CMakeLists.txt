@@ -220,7 +220,9 @@ add_test(NAME band_plan_test COMMAND band_plan_test)
 # session persistence (loadSessionState / saveSessionState). Qt-free.
 add_executable(config_v4_test config_v4_test.cpp)
 target_link_libraries(config_v4_test gw_core)
-add_test(NAME config_v4_test COMMAND config_v4_test)
+# Two entries: the engine agreement case alone, and everything else.
+add_test(NAME config_v4_test COMMAND config_v4_test rest)
+add_test(NAME config_v4_agreement_test COMMAND config_v4_test agreement)
 
 # Air interface v2 frame codec: geometry, PLS v2, containers and packets,
 # loss handling, AWGN gates, repetition gain, OFDM end to end. link_pls_test
@@ -392,13 +394,17 @@ if(TARGET gw_gui)
         steady vcm gui-rebuilds refused-pair hierarchical tx-modcod key-off-on
         packet-plan packet-plan-multi rate-check real-if)
 
-    set(GW_ENGINE_carriers_ENTRIES carriers neighbor)
+    set(GW_ENGINE_carriers_ENTRIES
+        carriers carriers_channel carriers_rate neighbor neighbor_noise neighbor_sense)
     set(GW_ENGINE_carriers
         carrier-pair overlap carrier2-off file-seam tools carrier-notices
-        amc-modes amc-carrier2 notices-once start-refusals carrier2-rate
-        chan-planned chan-rates chan-bursts chan-fft512 auto-rate
-        auto-rate-exclusive open-failures snapshots high-rate)
+        amc-modes amc-carrier2 notices-once start-refusals carrier2-rate)
+    set(GW_ENGINE_carriers_channel chan-planned chan-rates chan-bursts chan-fft512)
+    set(GW_ENGINE_carriers_rate
+        auto-rate auto-rate-exclusive open-failures snapshots high-rate)
     set(GW_ENGINE_neighbor chan-neighbor)
+    set(GW_ENGINE_neighbor_noise chan-neighbor-noise)
+    set(GW_ENGINE_neighbor_sense chan-neighbor-sense)
 
     set(GW_ENGINE_repairs_ENTRIES repairs repairs_burst repairs_fixb repairs_fixd)
     set(GW_ENGINE_repairs
@@ -413,11 +419,13 @@ if(TARGET gw_gui)
         fixb2-iq-pair fixb2-ref-band fixd-iq-pairs fixd-ref-band fixd-peak-moved
         fixd-dc-blocker)
 
-    set(GW_ENGINE_planner_ENTRIES planner unequal_levels profile_plan amc_cap)
+    set(GW_ENGINE_planner_ENTRIES
+        planner mixed_modes unequal_levels unequal_ladder profile_plan amc_cap)
     set(GW_ENGINE_planner
-        preamble-floor profile-pins farend rejected-input mixed-modes image-dc
-        mirrored-pair)
+        preamble-floor profile-pins farend rejected-input image-dc mirrored-pair)
+    set(GW_ENGINE_mixed_modes mixed-modes)
     set(GW_ENGINE_unequal_levels unequal-levels)
+    set(GW_ENGINE_unequal_ladder unequal-ladder)
     set(GW_ENGINE_profile_plan profile-from-plan)
     set(GW_ENGINE_amc_cap amc-cap)
 
