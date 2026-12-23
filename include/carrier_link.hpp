@@ -430,8 +430,8 @@ enum class CarrierLockLoss : uint8_t {
                      ///< frames just cut (counted in CarrierRxStats::lookback_relocks)
     Requested,       ///< dropLock() or reset()
     DriftLimit,      ///< the carrier drifted until the receiver's own correction would pass driftLimitHz()
-    StateInvalid,    ///< an estimator held a value that is not a number (reported as SamplesLost so far)
-    Stalled          ///< samples consumed with no frame cut (reported as NoFrames so far)
+    StateInvalid,    ///< stream air interface: an estimator held a value that is not a number (else reported as SamplesLost)
+    Stalled          ///< stream air interface: samples consumed with no frame cut (else reported as NoFrames)
 };
 
 /** With no acquisition range, the most the receiver's own carrier correction
@@ -571,10 +571,14 @@ public:
     /** Samples were lost from the stream (capture overrun, a seek): every
      *  symbol boundary after the hole is shifted. Drops the lock and searches
      *  for the next preamble. The frames that pass until then are reported to
-     *  the frame decoder as skipped when lock returns. */
+     *  the frame decoder as skipped when lock returns. On the stream air
+     *  interface the whole frames held from before the hole are decoded first,
+     *  an attempt in progress fails as SamplesLost, and nothing else from
+     *  before the hole is kept. */
     void notifySamplesLost();
 
-    /** Drop the lock and search again. */
+    /** Drop the lock and search again. An attempt in progress fails as
+     *  Requested, and the samples it held are searched. */
     void dropLock();
 
     /** Test seam: false turns off the input screen (samples reach the

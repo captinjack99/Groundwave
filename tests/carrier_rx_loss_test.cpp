@@ -1,0 +1,761 @@
+// The stream receiver's ways out of an attempt and out of a lock, and back in:
+// attempts that fail, locks that are lost, and what the next lock decodes.
+//
+//   carrier_rx_loss_test SECTION [ARGS]
+//
+// Sections: noise, otherplan, timing, missed, slip, holes, notnumber, lowest,
+// limits, early, wrong, noisy, and fade P HZ RUNS (prints figures).
+// Plans: 0 FFT 64, 1 SSB, 2 FFT 128, 3 FFT 256.
+
+#include "air_test_signal.hpp"
+#include "carrier_link.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace gw;
+
+namespace {
+
+constexpr double kTwoPi = 6.283185307179586476925;
+
+int g_checks = 0, g_failed = 0;
+
+void check(bool ok, const std::string& what) {
+    ++g_checks;
+    if (ok) return;
+    ++g_failed;
+    std::printf("  FAIL: %s\n", what.c_str());
+}
+
+using Ids = std::vector<uint32_t>;
+
+size_t idx(CarrierAcquireFail f) { return static_cast<size_t>(f); }
+
+/// A stretch of a transmission without noise, and what each frame carried.
+struct Stream {
+    CarrierLinkConfig cfg;
+    uint8_t mode = 48;
+    ComplexBuf x;
+    std::vector<ComplexBuf> cells;
+    std::vector<airtest::FrameInfo> frames;
+    double sigma2 = 0.0;                  ///< noise for the stated level, a sample
+    double power = 0.0;                   ///< mean power of a sample
+
+    size_t sym() const { return cfg.ofdm.symbolLength(); }
+    size_t preLen() const { return carrierPreambleSamples(cfg); }
+    size_t frameLen() const { return static_cast<size_t>(cfg.air.frame.symbols) * sym(); }
+    size_t every() const { return cfg.air.preamble_every_frames; }
+    size_t at(size_t frame) const { return static_cast<size_t>(frames[frame].tx_start); }
+    double fs() const { return cfg.ofdm.sample_rate; }
+    double seconds(size_t samples) const { return static_cast<double>(samples) / fs(); }
+};
+
+CarrierLinkConfig configOf(const OFDMParams& ofdm, uint8_t mode, uint64_t seed_step = 0) {
+    CarrierModes modes;
+    modes.declared = {mode};
+    modes.interleaver_seed += static_cast<decltype(modes.interleaver_seed)>(seed_step);
+    return makeCarrierLinkConfig(ofdm, modes);
+}
+
+Stream makeStream(const OFDMParams& ofdm, uint8_t mode, size_t n_frames, double over_loss_db,
+                  uint64_t first_frame = 0, double ppm = 0.0) {
+    Stream s;
+    s.cfg = configOf(ofdm, mode);
+    s.mode = mode;
+    airtest::SignalConfig sc;
+    sc.ofdm = ofdm;
+    sc.mode = mode;
+    sc.preamble_long_syms = s.cfg.air.preamble_long_syms;
+    sc.first_frame = first_frame;
+    sc.clock_ppm = ppm;
+    sc.fill_bytes = 20000;
+    airtest::Signal sig(sc);
+    for (size_t i = 0; i < n_frames; ++i) {
+        sig.appendFrames(1, s.x);
+        s.cells.push_back(sig.lastCells());
+    }
+    s.frames = sig.frames();
+    sc.esn0_db = static_cast<double>(linkModeLossPointDb(mode)) + over_loss_db;
+    s.sigma2 = airtest::Signal(sc).noiseVariance();
+    for (const ComplexSample& v : s.x) s.power += std::norm(v);
+    s.power /= static_cast<double>(s.x.size());
+    return s;
+}
+
+void addNoise(ComplexBuf& x, size_t from, size_t n, double variance, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<float> g(0.f, static_cast<float>(std::sqrt(variance / 2.0)));
+    for (size_t i = from; i < from + n && i < x.size(); ++i) {
+        const float re = g(rng), im = g(rng);
+        x[i] += ComplexSample(re, im);
+    }
+}
+
+/// Noise of the signal's own power in the place of x[from, from + n).
+void overwrite(ComplexBuf& x, size_t from, size_t n, double power, uint64_t seed) {
+    for (size_t i = from; i < from + n && i < x.size(); ++i) x[i] = ComplexSample(0.f, 0.f);
+    addNoise(x, from, n, power, seed);
+}
+
+/// Packets a receiver delivers that starts with frame `first` and takes `n`.
+Ids packetsFrom(const Stream& s, size_t first, size_t n) {
+    AirStreamConfig rc;
+    rc.plan = s.cfg.air.plan;
+    rc.mode = s.mode;
+    rc.P_pre = s.cfg.air.preamble_every_frames;
+    AirStreamDecoder ref(rc);
+    LinkDepacketizer dep;
+    const std::vector<float> nv(static_cast<size_t>(s.cfg.air.frame.cells_per_frame), 1e-4f);
+    Ids ids;
+    LinkPacket p;
+    const uint64_t Z0 = s.frames[first].A / kAirSuperframeFrames;
+    for (size_t i = first; i < first + n && i < s.frames.size(); ++i) {
+        const uint64_t A = s.frames[i].A;
+        ref.feedFrame(A / kAirSuperframeFrames - Z0, static_cast<uint32_t>(A % kAirSuperframeFrames),
+                      s.cells[i].data(), nv.data(), dep);
+        while (dep.pop(p)) ids.push_back(airtest::testPacketId(p));
+    }
+    return ids;
+}
+
+/// A receiver and what came out of it so far.
+struct Run {
+    CarrierRx rx;
+    Ids ids;
+    std::vector<CarrierRxFrame> frames;
+    size_t capacity;
+    bool capacity_kept = true;
+
+    explicit Run(const CarrierLinkConfig& cfg) : rx(cfg), capacity(rx.bufferCapacity()) {}
+
+    void take() {
+        LinkPacket p;
+        while (rx.pop(p)) ids.push_back(airtest::testPacketId(p));
+        const std::vector<CarrierRxFrame> f = rx.takeFrames();
+        frames.insert(frames.end(), f.begin(), f.end());
+        if (rx.bufferCapacity() != capacity) capacity_kept = false;
+    }
+    /// y[from, to) in small calls; ends early, with the place, when `stop` says so.
+    size_t feed(const ComplexBuf& y, size_t from, size_t to, const std::function<bool()>& stop = nullptr) {
+        to = std::min(to, y.size());
+        while (from < to) {
+            const size_t n = std::min<size_t>(240, to - from);
+            rx.process(y.data() + from, n);
+            from += n;
+            take();
+            if (stop && stop()) break;
+        }
+        return from;
+    }
+    size_t feed(const ComplexBuf& y) { return feed(y, 0, y.size()); }
+    uint64_t failed(CarrierAcquireFail f) const { return rx.stats().acq_failed[idx(f)]; }
+    bool locked() const { return rx.state() == CarrierRxState::Locked; }
+    std::string figures() const {
+        const CarrierRxStats& st = rx.stats();
+        char m[240];
+        std::snprintf(m, sizeof m, "attempts %llu, locks %llu, lost %llu, look-back %llu, missed %llu, codewords %llu of %llu",
+                      (unsigned long long)st.acq_attempts, (unsigned long long)st.acquisitions,
+                      (unsigned long long)st.locks_lost, (unsigned long long)st.lookback_relocks,
+                      (unsigned long long)st.preambles_missed, (unsigned long long)st.codewords_ok,
+                      (unsigned long long)st.codewords);
+        std::string t = m;
+        for (size_t i = 0; i < 11; ++i)
+            if (st.acq_failed[i]) t += ", failed [" + std::to_string(i) + "] " + std::to_string(st.acq_failed[i]);
+        return t;
+    }
+};
+
+/// `ids` holds every number of `want`.
+size_t missing(const Ids& want, const Ids& ids) {
+    size_t n = 0;
+    for (const uint32_t w : want) n += std::find(ids.begin(), ids.end(), w) == ids.end() ? 1 : 0;
+    return n;
+}
+bool hasAll(const Ids& want, const Ids& ids) { return !want.empty() && missing(want, ids) == 0; }
+
+const std::vector<airtest::Plan>& plans() {
+    static const std::vector<airtest::Plan> p = airtest::measuredPlans();
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// A preamble followed by noise, then a transmission inside the held stretch
+// ---------------------------------------------------------------------------
+
+void noiseAfterPreamble() {
+    for (size_t pi = 0; pi < plans().size(); ++pi) {
+        const Stream s = makeStream(plans()[pi].p, 48, 26, 3.0);
+        const size_t gap = s.every() == 1 ? s.frameLen() / 3 : s.frameLen() * 3 / 2;
+        // A long stretch of something else first: the search has gone through
+        // it, and the attempt drops it from the buffer when it begins.
+        const size_t before = 30000;
+        ComplexBuf x(before, ComplexSample(0.f, 0.f));
+        x.insert(x.end(), s.x.begin(), s.x.begin() + static_cast<ptrdiff_t>(s.preLen()));
+        const size_t noise_from = x.size();
+        x.resize(x.size() + gap, ComplexSample(0.f, 0.f));
+        const size_t begins = x.size();
+        x.insert(x.end(), s.x.begin(), s.x.end());
+        addNoise(x, 0, x.size(), s.sigma2, 31 + pi);
+        overwrite(x, 0, before, s.power + s.sigma2, 51 + pi);
+        overwrite(x, noise_from, gap, s.power + s.sigma2, 41 + pi);
+        Run r(s.cfg);
+        const size_t ended = r.feed(x, 0, x.size(), [&] { return r.rx.stats().acq_failed[idx(CarrierAcquireFail::PreambleAbsent)] > 0; });
+        const std::string tag = std::string(plans()[pi].name) + ", noise after a preamble";
+        check(ended > begins + s.preLen(), tag + ": the attempt still ran when the transmission began");
+        r.feed(x, ended, x.size());
+        std::printf("  %s: %s\n", tag.c_str(), r.figures().c_str());
+        check(r.rx.stats().acq_attempts == 2 && r.failed(CarrierAcquireFail::PreambleAbsent) == 1, tag + ": the first attempt fails");
+        check(r.locked() && r.rx.stats().acquisitions == 1 && r.rx.stats().locks_lost == 0, tag + ": the second one locks");
+        const Ids want = packetsFrom(s, 0, r.frames.size());
+        check(!want.empty() && r.ids == want, tag + ": no packet of the transmission is lost");
+        check(r.capacity_kept, tag + ": the sample buffer keeps its size");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The signal of another plan
+// ---------------------------------------------------------------------------
+
+void otherPlan() {
+    OFDMParams wide = plans()[1].p;
+    wide.explicit_runs.clear();
+    CarrierRun run; run.first_freq = -38; run.count = 77;
+    wide.explicit_runs = {run};
+    OFDMParams longer = plans()[0].p;
+    longer.cp_samples = 16;
+    struct C { const char* name; OFDMParams sent, own; uint64_t seed_step; };
+    const C cs[] = {{"SSB of two runs, one run sent", wide, plans()[1].p, 0},
+                    {"FFT 64, a longer prefix sent", longer, plans()[0].p, 0},
+                    {"FFT 64, another seed", plans()[0].p, plans()[0].p, 1},
+                    {"SSB, another seed", plans()[1].p, plans()[1].p, 1}};
+    uint64_t attempts = 0;
+    for (const C& c : cs) {
+        Stream s = makeStream(c.sent, 48, 8, 10.0);
+        const size_t n = static_cast<size_t>(60.0 * s.fs() / static_cast<double>(s.x.size() / 8)) + 1;
+        s = makeStream(c.sent, 48, n, 10.0);
+        addNoise(s.x, 0, s.x.size(), s.sigma2, 5);
+        Run r(configOf(c.own, 48, c.seed_step));
+        r.feed(s.x);
+        std::printf("  %s: %.0f s, %s\n", c.name, s.seconds(s.x.size()), r.figures().c_str());
+        attempts += r.rx.stats().acq_attempts;
+        check(s.seconds(s.x.size()) >= 59.0, std::string(c.name) + ": a minute of signal");
+        check(r.rx.stats().acquisitions == 0 && r.frames.empty() && r.ids.empty(), std::string(c.name) + ": no lock");
+        check(r.capacity_kept, std::string(c.name) + ": the sample buffer keeps its size");
+    }
+    check(attempts >= 20, "other plans: their preambles were tried");
+}
+
+// ---------------------------------------------------------------------------
+// A new transmission with new timing after a pause
+// ---------------------------------------------------------------------------
+
+void newTiming() {
+    // The first transmission is too short to lock on, or long enough. `late`:
+    // frames after which the receiver must have taken the new preamble. Where
+    // the pilots of the frames cut on the dead timing do not read, the frame
+    // that fails is looked at when it ends; where they do read, the preamble
+    // that is not at its place is what gives it away.
+    struct C { size_t plan, first; double pause; double late; };
+    const C cs[] = {{3, 1, 5.0, 0.0}, {3, 3, 1.5, 0.0}, {0, 1, 1.0, 0.0}, {0, 1, 0.0, 0.0},
+                    {3, 13, 5.0, 2.3}, {3, 13, 1.5, 2.3}, {0, 13, 1.0, 5.3}, {0, 13, 0.0, 5.3}, {0, 14, 2.3, 2.3},
+                    {1, 9, 1.4, 2.3}};
+    for (const C& c : cs) {
+        const Stream a = makeStream(plans()[c.plan].p, 48, c.first, 20.0, 7);
+        const Stream b = makeStream(plans()[c.plan].p, 48, 24, 20.0);
+        ComplexBuf x(1000, ComplexSample(0.f, 0.f));
+        x.insert(x.end(), a.x.begin(), a.x.end());
+        x.insert(x.end(), static_cast<size_t>(c.pause * static_cast<double>(a.frameLen())) + 37, ComplexSample(0.f, 0.f));
+        const size_t begins = x.size();
+        x.insert(x.end(), b.x.begin(), b.x.end());
+        addNoise(x, 0, x.size(), a.sigma2, 7);
+        Run r(a.cfg);
+        // The input that was there when the receiver took the new preamble.
+        size_t at = 0, taken = 0;
+        while (at < x.size()) {
+            at = r.feed(x, at, at + 240);
+            if (taken == 0 && r.rx.state() != CarrierRxState::Searching &&
+                r.rx.acquisition().at_preamble > begins) taken = at;
+        }
+        const Ids want = packetsFrom(b, 0, b.frames.size() - 1);
+        char tag[160];
+        std::snprintf(tag, sizeof tag, "%s, %zu frames, pause %.1f", plans()[c.plan].name, c.first, c.pause);
+        const double late = taken > begins ? static_cast<double>(taken - begins - b.preLen()) / static_cast<double>(b.frameLen()) : 1e9;
+        std::printf("  %s: %zu packets, %zu missing, taken %.2f frames after its preamble, %s\n", tag, want.size(),
+                    missing(want, r.ids), late, r.figures().c_str());
+        check(hasAll(want, r.ids), std::string(tag) + ": every packet of the second transmission");
+        check(r.locked() && r.capacity_kept, std::string(tag) + ": locked at the end, the buffer's size kept");
+        check(c.late == 0.0 || (r.rx.stats().acquisitions == 2 && r.rx.stats().locks_lost == 1),
+              std::string(tag) + ": the lock on the first one is dropped");
+        check(c.late == 0.0 || late < c.late, std::string(tag) + ": in time");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Missed preambles, and samples dropped without notice
+// ---------------------------------------------------------------------------
+
+void missedPreambles() {
+    for (const size_t pi : {size_t{0}, size_t{1}, size_t{3}}) {
+        const Stream s = makeStream(plans()[pi].p, 48, pi == 1 ? 40 : 60, 6.0);
+        // Preambles by number; the first ones make the lock.
+        std::vector<size_t> pre;
+        for (size_t i = 0; i < s.frames.size(); ++i) if (s.frames[i].preamble) pre.push_back(i);
+        const size_t from = pi == 1 ? 12 : 4;
+        for (const size_t n : {size_t{1}, size_t{2}}) {
+            ComplexBuf x = s.x;
+            for (size_t k = 0; k < n; ++k) overwrite(x, s.at(pre[from + k]) - s.preLen(), s.preLen(), s.power, 60 + k);
+            addNoise(x, 0, x.size(), s.sigma2, 61);
+            Run r(s.cfg);
+            r.feed(x);
+            const std::string tag = std::string(plans()[pi].name) + ", " + std::to_string(n) + " preambles overwritten";
+            const Ids want = packetsFrom(s, 0, s.frames.size() - 1);
+            std::printf("  %s: %zu of %zu packets missing, %s\n", tag.c_str(), missing(want, r.ids), want.size(), r.figures().c_str());
+            check(r.rx.stats().preambles_missed == n, tag + ": counted");
+            check(r.locked() && r.capacity_kept, tag + ": locked at the end, the buffer's size kept");
+            if (n == 1) {
+                check(r.rx.stats().locks_lost == 0 && r.rx.stats().acquisitions == 1, tag + ": the lock is kept");
+                check(hasAll(want, r.ids) && r.rx.stats().codewords == r.rx.stats().codewords_ok, tag + ": it costs nothing");
+            } else {
+                check(r.rx.stats().locks_lost == 1 && r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost, tag + ": the lock is lost");
+                check(r.rx.stats().acquisitions == 2, tag + ": and made again");
+            }
+        }
+    }
+}
+
+void slips() {
+    struct C { size_t plan; long samples; };   // dropped, or (negative) repeated
+    for (const C& c : {C{0, 40}, C{0, 100}, C{0, -40}, C{0, 700}, C{3, 200}, C{3, 1000}, C{3, -300}, C{1, 200}, C{1, 900}}) {
+        const Stream s = makeStream(plans()[c.plan].p, 48, 60, 3.0);
+        size_t hit = 20;
+        while (hit % s.every() != s.every() / 2) ++hit;
+        const size_t at = s.at(hit) + s.frameLen() / 3;
+        ComplexBuf x(s.x.begin(), s.x.begin() + static_cast<ptrdiff_t>(at));
+        x.insert(x.end(), s.x.begin() + static_cast<ptrdiff_t>(static_cast<long>(at) + c.samples), s.x.end());
+        addNoise(x, 0, x.size(), s.sigma2, 71);
+        Run r(s.cfg);
+        r.feed(x);
+        char tag[120];
+        std::snprintf(tag, sizeof tag, "%s, %ld samples %s without notice", plans()[c.plan].name, std::labs(c.samples),
+                      c.samples > 0 ? "dropped" : "repeated");
+        const size_t again = (hit / s.every() + 1) * s.every();
+        const Ids want = packetsFrom(s, again, s.frames.size() - again - 1);
+        size_t word = 0, none = 0;
+        for (const CarrierRxFrame& f : r.frames) { word += f.word_ok ? 1 : 0; none += f.stream.failed; }
+        std::printf("  %s: %zu of %zu packets from the next preamble on missing, %zu codewords failed, word read in %zu of %zu, %s\n",
+                    tag, missing(want, r.ids), want.size(), none, word, r.frames.size(), r.figures().c_str());
+        check(r.locked() && r.rx.stats().acquisitions == 2 && r.rx.stats().locks_lost == 1, std::string(tag) + ": one new lock");
+        check(hasAll(want, r.ids), std::string(tag) + ": every packet from the next preamble on");
+        check(r.capacity_kept, std::string(tag) + ": the sample buffer keeps its size");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Holes the caller reports, and locks and attempts it ends
+// ---------------------------------------------------------------------------
+
+void holes() {
+    for (const size_t pi : {size_t{0}, size_t{1}, size_t{3}}) {
+        const Stream s = makeStream(plans()[pi].p, 48, 44, 3.0);
+        ComplexBuf y = s.x;
+        addNoise(y, 0, y.size(), s.sigma2, 81);
+        const std::string name = plans()[pi].name;
+        const size_t gone = 5 * s.sym() + 13;
+        const size_t every = s.every();
+        {   // While Locked, in the middle of a frame.
+            const size_t hit = 18 - 18 % every + (every > 1 ? 1 : 0);
+            const size_t at = s.at(hit) + s.frameLen() / 2;
+            Run r(s.cfg);
+            // The last frames before it come in one call that may cut one.
+            const size_t last = r.feed(y, 0, at - 3 * s.frameLen());
+            r.rx.process(y.data() + last, at - last, 1);
+            r.take();
+            check(r.locked() && r.rx.buffered() > s.frameLen(), name + ", a hole while locked: locked before it, with frames waiting");
+            r.rx.notifySamplesLost();
+            r.take();
+            check(r.rx.state() == CarrierRxState::Searching && r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost &&
+                      r.rx.stats().locks_lost == 1, name + ", a hole while locked: the lock ends as SamplesLost");
+            check(r.rx.buffered() == 0, name + ", a hole while locked: nothing before it is kept");
+            const Ids before = packetsFrom(s, 0, hit);
+            check(!before.empty() && r.ids == before, name + ", a hole while locked: every frame before it is decoded");
+            r.feed(y, at + gone, y.size());
+            const size_t next = every == 1 ? hit + 1 : (hit / every + 1) * every;
+            const Ids after = packetsFrom(s, next, s.frames.size() - next - 1);
+            std::printf("  %s, a hole while locked: %s\n", name.c_str(), r.figures().c_str());
+            check(r.locked() && r.rx.stats().acquisitions == 2 && r.rx.stats().acq_attempts == 2, name + ", a hole while locked: one new lock");
+            check(hasAll(after, r.ids) && r.capacity_kept, name + ", a hole while locked: every packet from the next preamble on");
+        }
+        for (const bool told : {true, false}) {   // while Acquiring: a hole, or dropLock()
+            const std::string tag = name + (told ? ", a hole while acquiring" : ", dropLock() while acquiring");
+            // The middle of the attempt's third frame.
+            const size_t at = s.at(2) + s.frameLen() / 2;
+            Run r(s.cfg);
+            r.feed(y, 0, at);
+            check(r.rx.state() == CarrierRxState::Acquiring, tag + ": acquiring before it");
+            if (told) r.rx.notifySamplesLost(); else r.rx.dropLock();
+            check(r.rx.state() == CarrierRxState::Searching && r.rx.stats().locks_lost == 0, tag + ": the attempt ends, and no lock was lost");
+            check(r.failed(told ? CarrierAcquireFail::SamplesLost : CarrierAcquireFail::Requested) == 1, tag + ": counted with its reason");
+            check(!told || r.rx.buffered() == 0, tag + ": nothing before the hole is kept");
+            r.feed(y, at + (told ? gone : 0), y.size());
+            const size_t next = told ? (2 / every + 1) * every : every;
+            const Ids want = packetsFrom(s, next, s.frames.size() - next - 1);
+            std::printf("  %s: %s\n", tag.c_str(), r.figures().c_str());
+            check(r.locked() && r.rx.stats().acquisitions == 1 && r.rx.stats().acq_attempts == 2, tag + ": the next attempt locks");
+            check(hasAll(want, r.ids) && r.capacity_kept, tag + ": every packet from the next preamble on");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Samples that are not a number
+// ---------------------------------------------------------------------------
+
+void notNumber() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    for (const size_t pi : {size_t{0}, size_t{1}, size_t{3}}) {
+        const Stream s = makeStream(plans()[pi].p, 48, 44, 6.0);
+        const size_t every = s.every();
+        for (const bool locked : {false, true})
+            for (const bool screen : {true, false}) {
+                const size_t hit = locked ? 18 - 18 % every + (every > 1 ? 1 : 0) : 1;
+                ComplexBuf y = s.x;
+                addNoise(y, 0, y.size(), s.sigma2, 91);
+                for (size_t k = 0; k < 5; ++k) y[s.at(hit) + s.frameLen() / 2 + k] = ComplexSample(nan, nan);
+                Run r(s.cfg);
+                r.rx.setGuardsForTest(screen, true);
+                r.feed(y);
+                const std::string tag = std::string(plans()[pi].name) + ", not a number while " + (locked ? "locked" : "acquiring") +
+                                        (screen ? ", screened" : ", not screened");
+                std::printf("  %s: rejected %llu, resets %llu, %s\n", tag.c_str(), (unsigned long long)r.rx.stats().samples_rejected,
+                            (unsigned long long)r.rx.stats().state_resets, r.figures().c_str());
+                const size_t next = screen ? 0 : (hit / every + 1) * every;
+                const Ids want = packetsFrom(s, next, s.frames.size() - next - 1);
+                check(r.rx.stats().samples_rejected == (screen ? 5u : 0u), tag + ": the screen's count");
+                // Every attempt that starts before them ends at them.
+                const uint64_t ended = screen ? 0 : locked ? 1 : hit / every + 1;
+                check(r.rx.stats().state_resets == ended, tag + ": the state's count");
+                if (!screen && locked) check(r.rx.lastLockLoss() == CarrierLockLoss::StateInvalid && r.rx.stats().locks_lost == 1, tag + ": the lock ends as StateInvalid");
+                if (!screen && !locked) check(r.failed(CarrierAcquireFail::SamplesLost) == ended && r.rx.stats().locks_lost == 0, tag + ": the attempt fails");
+                if (screen) check(r.rx.stats().locks_lost == 0 && r.rx.stats().acq_attempts == 1, tag + ": nothing else happens");
+                check(r.locked() && hasAll(want, r.ids) && r.capacity_kept, tag + ": every packet from the next lock on");
+            }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The lowest mode
+// ---------------------------------------------------------------------------
+
+void lowestMode() {
+    for (const size_t pi : {size_t{0}, size_t{1}, size_t{3}}) {
+        // The mode with the lowest loss point this plan carries.
+        int mode = -1;
+        for (int m = 0; m < 256; ++m) {
+            if (linkMode(static_cast<uint8_t>(m)) == nullptr) continue;
+            try { configOf(plans()[pi].p, static_cast<uint8_t>(m)); } catch (const std::exception&) { continue; }
+            if (mode < 0 || linkModeLossPointDb(static_cast<uint8_t>(m)) < linkModeLossPointDb(static_cast<uint8_t>(mode))) mode = m;
+        }
+        const Stream s = makeStream(plans()[pi].p, static_cast<uint8_t>(mode), 60, 1.0);
+        ComplexBuf y = s.x;
+        addNoise(y, 0, y.size(), s.sigma2, 101);
+        Run r(s.cfg);
+        r.feed(y);
+        size_t gap = 0, longest = 0;
+        for (const CarrierRxFrame& f : r.frames) { gap = f.stream.decoded > 0 ? 0 : gap + 1; longest = std::max(longest, gap); }
+        const std::string tag = std::string(plans()[pi].name) + ", mode " + std::to_string(mode);
+        std::printf("  %s at %.2f dB: %zu frames of %.2f s, at most %zu in a row without a codeword, %s\n", tag.c_str(),
+                    static_cast<double>(linkModeLossPointDb(static_cast<uint8_t>(mode))) + 1.0, r.frames.size(),
+                    s.seconds(s.frameLen()), longest, r.figures().c_str());
+        check(r.frames.size() >= 55 && r.rx.stats().acquisitions == 1 && r.rx.stats().locks_lost == 0 && r.locked(),
+              tag + ": one lock from the start to the end");
+        check(r.rx.stats().codewords_ok > 0 && r.capacity_kept, tag + ": it decodes, and the buffer's size is kept");
+        if (pi != 1) continue;
+
+        // A codeword of this mode takes more than three frames, so few of them
+        // fail in a stretch longer than the limit of 8 frames: that alone does
+        // not end the lock. The preambles stay whole.
+        y = s.x;
+        for (size_t i = 0; i < 6; ++i) overwrite(y, s.at(25 + i), s.frameLen(), s.power, 105 + i);
+        addNoise(y, 0, y.size(), s.sigma2 / 4.0, 102);
+        Run q(s.cfg);
+        q.feed(y);
+        size_t failed = 0, most_failed = 0;
+        gap = longest = 0;
+        for (const CarrierRxFrame& f : q.frames) {
+            gap = f.stream.decoded > 0 ? 0 : gap + 1;
+            failed = f.stream.decoded > 0 ? 0 : failed + f.stream.failed;
+            longest = std::max(longest, gap);
+            most_failed = std::max(most_failed, failed);
+        }
+        std::printf("  %s, six frames overwritten: at most %zu in a row without a codeword, %zu codewords failed in a row, %s\n",
+                    tag.c_str(), longest, most_failed, q.figures().c_str());
+        check(longest >= 8 && most_failed > 0 && most_failed < 4, tag + ", six frames overwritten: past the limit of frames, not of codewords");
+        check(q.rx.stats().locks_lost == 0 && q.rx.stats().acquisitions == 1 && q.locked(), tag + ", six frames overwritten: the lock is kept");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The limits on what an attempt holds
+// ---------------------------------------------------------------------------
+
+void limits() {
+    {   // Preambles where they belong and nothing between them, on frames so
+        // long that an attempt may hold six of them and not eight.
+        OFDMParams o = airtest::ofdmOf(32768, 192000, CyclicPrefix::CP_1_8, 0);
+        CarrierRun low; low.first_freq = -64; low.count = 64;
+        CarrierRun high; high.first_freq = 1; high.count = 64;
+        o.explicit_runs = {low, high};
+        constexpr size_t kQuiet = 8;
+        Stream s = makeStream(o, 48, 11, 20.0);
+        ComplexBuf quiet(s.x.begin(), s.x.begin() + static_cast<ptrdiff_t>(s.at(kQuiet - 1) + s.frameLen()));
+        for (size_t i = 0; i < kQuiet; ++i) overwrite(quiet, s.at(i), s.frameLen(), s.power / 10.0, 110 + i);
+        const size_t limit = 64u * 1024u * 1024u / sizeof(ComplexSample);
+        Run r(s.cfg);
+        const size_t pitch = s.frameLen() + s.preLen() / s.every();
+        check(8 * pitch > limit && 6 * pitch < limit, "the memory limit: between six frames and the word's deadline");
+        const auto feed = [&](const ComplexBuf& x) {
+            for (size_t at = 0; at < x.size(); at += 48000) { r.rx.process(x.data() + at, std::min<size_t>(48000, x.size() - at)); r.take(); }
+        };
+        feed(quiet);
+        std::printf("  the memory limit: %zu samples given, limit %zu, most held %llu, %s\n", quiet.size(), limit,
+                    (unsigned long long)r.rx.stats().hold_samples_max, r.figures().c_str());
+        check(r.failed(CarrierAcquireFail::SamplesLost) >= 1, "the memory limit: the attempt fails as SamplesLost");
+        check(r.rx.stats().hold_samples_max <= limit, "the memory limit: no more is held");
+        check(r.capacity_kept, "the memory limit: the sample buffer keeps its size");
+        // It goes on: the transmission that follows is taken.
+        addNoise(s.x, 0, s.x.size(), s.sigma2, 120);
+        feed(s.x);
+        std::printf("  the memory limit, a transmission after it: %s\n", r.figures().c_str());
+        check(r.locked() && r.rx.stats().acquisitions == 1, "the memory limit: the next transmission is locked on");
+        check(r.capacity_kept, "the memory limit: the sample buffer keeps its size to the end");
+    }
+    {   // One frame a call while three come in: the backlog grows to the cap.
+        const Stream s = makeStream(plans()[0].p, 48, 160, 6.0);
+        ComplexBuf y = s.x;
+        addNoise(y, 0, y.size(), s.sigma2, 130);
+        Run r(s.cfg);
+        const size_t part = 3 * s.frameLen();
+        size_t at = 0;
+        const auto step = [&] {
+            const size_t n = std::min(part, y.size() - at);
+            r.rx.process(y.data() + at, n, 1);
+            at += n;
+            r.take();
+        };
+        // The cap: 20 frames and the preambles among them, and two frames more.
+        const size_t cap = kAirAcquireEndFrames * s.frameLen() + (1 + (kAirAcquireEndFrames - 1) / s.every()) * s.preLen() +
+                           2 * (s.preLen() + s.frameLen());
+        while (at < y.size() && !(r.locked() && r.rx.buffered() + part > cap)) step();
+        check(r.locked(), "the cap: a backlog behind a lock");
+        const size_t backlog = r.rx.buffered();
+        r.rx.dropLock();
+        const uint64_t cut0 = r.failed(CarrierAcquireFail::SamplesLost);
+        int calls = 0;
+        while (at < y.size() && r.failed(CarrierAcquireFail::SamplesLost) == cut0 && calls < 40) { step(); ++calls; }
+        std::printf("  the cap: backlog %zu samples, attempt cut after %d calls, %s\n", backlog, calls, r.figures().c_str());
+        check(r.failed(CarrierAcquireFail::SamplesLost) > cut0, "the cap: the attempt fails as SamplesLost");
+        check(r.capacity_kept, "the cap: the sample buffer keeps its size");
+        const size_t cut_at = at;
+        const uint64_t locks = r.rx.stats().acquisitions;
+        const uint64_t cuts = r.failed(CarrierAcquireFail::SamplesLost);
+        while (at < y.size() && r.rx.stats().acquisitions == locks) step();
+        std::printf("  the cap, afterwards: %llu more cut, the next lock %.1f s of signal later, %s\n",
+                    (unsigned long long)(r.failed(CarrierAcquireFail::SamplesLost) - cuts), s.seconds(at - cut_at), r.figures().c_str());
+        check(r.rx.stats().acquisitions > locks && r.capacity_kept, "the cap: the receiver locks again, the buffer's size kept");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A lock two symbols early
+// ---------------------------------------------------------------------------
+
+void earlyPreamble() {
+    for (size_t pi = 0; pi < plans().size(); ++pi) {
+        const Stream s = makeStream(plans()[pi].p, 48, 30, 6.0);
+        // The first preamble two symbols early, noise up to the first frame.
+        const size_t early = 2 * s.sym();
+        ComplexBuf x(1000 + early, ComplexSample(0.f, 0.f));
+        const size_t base = x.size();
+        x.insert(x.end(), s.x.begin(), s.x.end());
+        std::copy(s.x.begin(), s.x.begin() + static_cast<ptrdiff_t>(s.preLen()), x.begin() + static_cast<ptrdiff_t>(base - early));
+        overwrite(x, base + s.preLen() - early, early, s.power, 140 + pi);
+        addNoise(x, 0, x.size(), s.sigma2, 150 + pi);
+        Run r(s.cfg);
+        const size_t ended = r.feed(x, 0, x.size(), [&] {
+            uint64_t n = 0;
+            for (const uint64_t f : r.rx.stats().acq_failed) n += f;
+            return n > 0;
+        });
+        const std::string tag = std::string(plans()[pi].name) + ", a preamble two symbols early";
+        const double frames = static_cast<double>(ended - base) / static_cast<double>(s.frameLen());
+        check(r.rx.stats().acquisitions == 0, tag + ": no lock is confirmed on it");
+        r.feed(x, ended, x.size());
+        std::printf("  %s: ended %.2f frames after it (reason %d), %s\n", tag.c_str(), frames,
+                    r.failed(CarrierAcquireFail::PreambleAbsent) ? static_cast<int>(idx(CarrierAcquireFail::PreambleAbsent)) : 0,
+                    r.figures().c_str());
+        check(r.failed(CarrierAcquireFail::PreambleAbsent) == 1 && r.rx.stats().acq_attempts == 2, tag + ": the attempt fails at the next preamble");
+        const Ids want = packetsFrom(s, s.every(), s.frames.size() - s.every() - 1);
+        const double off = static_cast<double>(r.rx.acquisition().at_preamble) - static_cast<double>(base + s.at(s.every()));
+        check(std::fabs(off) <= static_cast<double>(s.cfg.ofdm.cpLength()), tag + ": the next lock stands on the next preamble");
+        check(r.locked() && hasAll(want, r.ids) && r.capacity_kept, tag + ": every packet from that preamble on");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A lock with the wrong counter
+// ---------------------------------------------------------------------------
+
+void wrongCounter() {
+    for (const size_t pi : {size_t{0}, size_t{1}, size_t{3}}) {
+        const Stream s = makeStream(plans()[pi].p, 48, pi == 3 ? 130 : 60, 6.0);
+        ComplexBuf y = s.x;
+        addNoise(y, 0, y.size(), s.sigma2, 161);
+        for (const uint32_t wrong : {1u, 13u}) {
+            Run r(s.cfg);
+            r.rx.setAcquisitionForTest(airWordEncode(s.mode, 0), wrong * static_cast<uint32_t>(s.every()) % kAirSuperframeFrames);
+            const size_t ended = r.feed(y, 0, y.size(), [&] { return r.rx.stats().locks_lost > 0; });
+            const std::string tag = std::string(plans()[pi].name) + ", counter off by " + std::to_string(wrong * s.every());
+            const double sec = s.seconds(ended - s.preLen());
+            size_t failed = 0, word = 0;
+            for (const CarrierRxFrame& f : r.frames) { failed += f.stream.failed; word += f.word_ok ? 1 : 0; }
+            std::printf("  %s: held %.2f s (%zu frames, %zu codewords failed, word read in %zu), ended by %d, packets %zu, %s\n", tag.c_str(), sec,
+                        r.frames.size(), failed, word, static_cast<int>(r.rx.lastLockLoss()), r.ids.size(), r.figures().c_str());
+            // Twice eight frames or 4.32 s, for the lock looks alive, and the
+            // preambles among them.
+            const double limit = 2.0 * std::max(4.32, 8.0 * s.seconds(s.frameLen())) + s.seconds(s.frameLen() + 17 * s.preLen());
+            check(r.ids.empty() && r.rx.stats().locks_lost == 1 && r.rx.stats().codewords_ok == 0, tag + ": decodes nothing and ends");
+            check(pi == 3 || r.rx.lastLockLoss() == CarrierLockLoss::NoFrames, tag + ": as NoFrames");
+            check(sec < limit, tag + ": within the limit of " + std::to_string(limit) + " s");
+            r.feed(y, ended, y.size());
+            check(r.locked() && r.rx.stats().acquisitions == 2 && !r.ids.empty(), tag + ": the next lock is right");
+        }
+    }
+}
+
+/// A right lock through a stretch so noisy that no codeword of a dense mode
+/// decodes while the pilots go on reading: longer than the limit for a lock that
+/// does not look alive.
+void noisyStretch() {
+    for (const size_t pi : {size_t{0}, size_t{1}}) {
+        const size_t limit = pi == 0 ? 13 : 8, noisy = limit + 3, from = 20;
+        const uint8_t mode = pi == 0 ? 32 : 12;
+        const Stream s = makeStream(plans()[pi].p, mode, 60, 6.0);
+        ComplexBuf y = s.x;
+        addNoise(y, 0, y.size(), s.sigma2, 171);
+        const size_t at = s.at(from) - s.preLen();
+        addNoise(y, at, s.at(from + noisy) - s.preLen() - at, s.power, 172);
+        Run r(s.cfg);
+        r.feed(y);
+        size_t gap = 0, longest = 0, word = 0;
+        for (const CarrierRxFrame& f : r.frames) { gap = f.stream.decoded > 0 ? 0 : gap + 1; longest = std::max(longest, gap); word += f.word_ok ? 1 : 0; }
+        const std::string tag = std::string(plans()[pi].name) + ", mode " + std::to_string(mode) + ", a noisy stretch";
+        std::printf("  %s: at most %zu frames in a row without a codeword, word read in %zu of %zu, %s\n", tag.c_str(), longest, word,
+                    r.frames.size(), r.figures().c_str());
+        check(longest > limit, tag + ": longer than the shorter limit");
+        check(r.rx.stats().locks_lost == 0 && r.rx.stats().acquisitions == 1 && r.locked(), tag + ": the lock is kept");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two equal paths that fade: figures
+// ---------------------------------------------------------------------------
+
+/// One path's gain: a Gaussian Doppler spectrum of spread fd Hz (2 sigma).
+struct Fader {
+    std::vector<double> f, ph;
+    double a = 0.0;
+    Fader(std::mt19937_64& r, double fd, double power) {
+        std::normal_distribution<double> n;
+        constexpr int M = 24;
+        for (int i = 0; i < M; ++i) {
+            f.push_back(n(r) * fd * 0.5);
+            ph.push_back(kTwoPi * static_cast<double>(r() >> 32) / 4294967296.0);
+        }
+        a = std::sqrt(power / M);
+    }
+    std::complex<double> at(double t) const {
+        std::complex<double> s(0.0, 0.0);
+        for (size_t i = 0; i < f.size(); ++i) s += std::polar(a, kTwoPi * f[i] * t + ph[i]);
+        return s;
+    }
+};
+
+void fade(size_t pi, double fd, size_t runs, double over_db, size_t n_frames) {
+    const Stream s = makeStream(plans()[pi].p, 48, n_frames, over_db, 40);
+    const size_t echo = pi == 1 ? 16 : 20u * plans()[pi].p.fft_size / 256u;
+    uint64_t cw = 0, ok = 0, lost = 0, locks = 0, missed = 0, look = 0, attempts = 0, by[11] = {};
+    size_t got = 0, sent = 0;
+    for (size_t t = 0; t < runs; ++t) {
+        std::mt19937_64 rng(9000 + t);
+        const Fader a(rng, fd, 0.5), b(rng, fd, 0.5);
+        ComplexBuf x(s.x.size());
+        constexpr size_t kStep = 32;
+        for (size_t i = 0; i < x.size(); i += kStep) {
+            const std::complex<double> a0 = a.at(static_cast<double>(i) / s.fs()), a1 = a.at(static_cast<double>(i + kStep) / s.fs());
+            const std::complex<double> b0 = b.at(static_cast<double>(i) / s.fs()), b1 = b.at(static_cast<double>(i + kStep) / s.fs());
+            for (size_t k = 0; k < kStep && i + k < x.size(); ++k) {
+                const double u = static_cast<double>(k) / kStep;
+                std::complex<double> v = (a0 + (a1 - a0) * u) * std::complex<double>(s.x[i + k]);
+                if (i + k >= echo) v += (b0 + (b1 - b0) * u) * std::complex<double>(s.x[i + k - echo]);
+                x[i + k] = ComplexSample(static_cast<float>(v.real()), static_cast<float>(v.imag()));
+            }
+        }
+        addNoise(x, 0, x.size(), s.sigma2, 10000 + t);
+        Run r(s.cfg);
+        r.feed(x);
+        const CarrierRxStats& st = r.rx.stats();
+        cw += st.codewords; ok += st.codewords_ok; lost += st.locks_lost; locks += st.acquisitions;
+        missed += st.preambles_missed; look += st.lookback_relocks; attempts += st.acq_attempts;
+        for (size_t i = 0; i < 11; ++i) by[i] += st.acq_failed[i];
+        got += r.ids.size();
+        sent += packetsFrom(s, 0, n_frames).size();
+    }
+    std::printf("  %s, %.1f Hz, %+.1f dB: packets %zu of %zu, codewords %llu of %llu, attempts %llu, locks %llu, lost %llu, "
+                "look-back %llu, missed %llu; failed by reason", plans()[pi].name, fd, over_db, got, sent, (unsigned long long)ok,
+                (unsigned long long)cw, (unsigned long long)attempts, (unsigned long long)locks, (unsigned long long)lost,
+                (unsigned long long)look, (unsigned long long)missed);
+    for (size_t i = 1; i < 11; ++i) std::printf(" %llu", (unsigned long long)by[i]);
+    std::printf("\n");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string what = argc > 1 ? argv[1] : "";
+    std::printf("=== %s ===\n", what.c_str());
+    try {
+    if (what == "noise") noiseAfterPreamble();
+    else if (what == "otherplan") otherPlan();
+    else if (what == "timing") newTiming();
+    else if (what == "missed") missedPreambles();
+    else if (what == "slip") slips();
+    else if (what == "holes") holes();
+    else if (what == "notnumber") notNumber();
+    else if (what == "lowest") lowestMode();
+    else if (what == "limits") limits();
+    else if (what == "early") earlyPreamble();
+    else if (what == "wrong") wrongCounter();
+    else if (what == "noisy") noisyStretch();
+    else if (what == "fade" && argc > 4) {
+        fade(static_cast<size_t>(std::atoi(argv[2])), std::atof(argv[3]), static_cast<size_t>(std::atoi(argv[4])),
+             argc > 5 ? std::atof(argv[5]) : 6.0, argc > 6 ? static_cast<size_t>(std::atoi(argv[6])) : 60);
+        return 0;
+    } else {
+        std::printf("no such section\n");
+        return 2;
+    }
+    } catch (const std::exception& e) {
+        check(false, std::string("no exception: ") + e.what());
+    }
+    std::printf("%d checks, %d failed\n", g_checks, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

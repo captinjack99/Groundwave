@@ -110,6 +110,20 @@ constexpr size_t kMinNoFrameFrames = 8;
 // decoded one: a low-rate codeword spans several frames.
 constexpr uint32_t kAirNoFrameFailed = 4;
 
+// Stream air interface: this many periodic preambles missed in a row end the
+// lock, or the attempt. One can fall into a fade while the pilots still read;
+// a lock whose timing is dead can go on reading its word, so the word does not
+// decide.
+constexpr uint32_t kAirPreamblesMissedLimit = 2;
+
+// Stream air interface: a lock that decodes nothing is held this many times
+// longer while it looks alive: its last periodic preamble was found, and no more
+// than one frame in kAirUnreadShare since the last codeword did not read as the
+// declared word. In a slow fade that is a right lock far more often than one
+// with a wrong counter, which looks the same and so must still end.
+constexpr size_t kAirAliveHold   = 2;
+constexpr size_t kAirUnreadShare = 8;
+
 /// Frame attempts in a row that return without cutting a frame (window
 /// realignments and carrier retunes each take one) before the lock is judged
 /// stalled. A healthy periodic-preamble check takes only a few.
@@ -327,6 +341,12 @@ struct CarrierRx::Impl {
     uint64_t   lb_from_abs = 0;       ///< start of the first frame of the run
     uint64_t   lb_done_abs = 0;       ///< samples before this have been searched
     std::vector<uint64_t> lb_pre;     ///< starts of the frames of the run that carried a periodic preamble
+    // The same on the stream air interface, whose run also starts at a missed preamble.
+    uint64_t   miss_from_abs = 0;     ///< end of the last preamble found
+    uint64_t   frame_prev_abs = 0;    ///< start of the frame before the present one
+    uint32_t   miss_run = 0;          ///< periodic preambles missed in a row
+    size_t     unread = 0;            ///< frames since the last decoded codeword that did not read as the word
+    uint32_t   tune_miss_run = 0;     ///< the same count inside an attempt
 
     // ---- receive state ----
     CarrierRxState  state = CarrierRxState::Searching;
@@ -712,6 +732,8 @@ struct CarrierRx::Impl {
     void makeRoom(size_t n) {
         if (!cfg.air.on || provisional || state == CarrierRxState::Acquiring) return;
         if (buf.size() + n > buf.capacity()) dropFront(rd - historyKept());
+        // What the look-back would like to see is kept only while there is room.
+        if (buf.size() + n > buf.capacity()) dropFront(rd - std::min(rd, 2 * hist_keep));
     }
 
     void consume(size_t n) {
@@ -852,7 +874,7 @@ struct CarrierRx::Impl {
     void dropForBadState() {
         ++st.state_resets;
         resetEstimators();
-        loseLock(CarrierLockLoss::SamplesLost);
+        loseLock(cfg.air.on ? CarrierLockLoss::StateInvalid : CarrierLockLoss::SamplesLost);
     }
 
     /// Samples have gone by while locked and no frame has been cut: whatever
@@ -866,7 +888,7 @@ struct CarrierRx::Impl {
     void dropStalled() {
         ++st.stall_drops;
         resetEstimators();
-        loseLock(CarrierLockLoss::NoFrames);
+        loseLock(cfg.air.on ? CarrierLockLoss::Stalled : CarrierLockLoss::NoFrames);
     }
 
     // ------------------------------------------------------------------
@@ -1529,18 +1551,21 @@ struct CarrierRx::Impl {
     /// samples held, losing nothing of what follows it. True when that was done.
     /// Nothing else changes: when no such preamble is found the frames go on as
     /// before, and the signal-gone and no-frames rules below run unchanged.
-    bool lookBack() {
+    /// `ahead` samples past the read pointer are searched as well, and a
+    /// preamble within `explain` samples of a place in lb_pre is the stream's own.
+    bool lookBack() { return lookBack(0, static_cast<uint64_t>(check_reach + cp)); }
+    bool lookBack(size_t ahead, uint64_t explain) {
         const size_t ovl = psearch->windowOverlap();
-        const uint64_t end_abs = buf_abs0 + rd;
+        const uint64_t end_abs = buf_abs0 + rd + ahead;
         uint64_t s_abs = lb_from_abs;
         if (lb_done_abs > lb_from_abs + ovl) s_abs = lb_done_abs - ovl;
+        if (cfg.air.on) s_abs = std::max(s_abs, buf_abs0);
         if (s_abs < buf_abs0 || end_abs <= s_abs || end_abs - s_abs <= ovl) return false;
         const size_t s = static_cast<size_t>(s_abs - buf_abs0);
-        const size_t W = rd - s;
+        const size_t W = rd + ahead - s;
         lb_done_abs = end_abs;
         lb_hold_abs = std::max(lb_from_abs, end_abs - ovl);
-        win.assign(buf.begin() + static_cast<ptrdiff_t>(s), buf.begin() + static_cast<ptrdiff_t>(rd));
-        const uint64_t explain = static_cast<uint64_t>(check_reach + cp);
+        win.assign(buf.begin() + static_cast<ptrdiff_t>(s), buf.begin() + static_cast<ptrdiff_t>(rd + ahead));
         const size_t step = std::max<size_t>(pre_len / 2, 1);
         size_t from = 0;
         for (int it = 0; it < 4 && from < W && W - from > ovl; ++it) {
@@ -1778,6 +1803,8 @@ struct CarrierRx::Impl {
         last_mode.valid = true;
         last_mode.mode = static_cast<uint8_t>(mode);
         hold_frames = held;
+        miss_run = 0;
+        unread = 0;
         state = CarrierRxState::Locked;
         ++st.acquisitions;
     }
@@ -1819,6 +1846,7 @@ struct CarrierRx::Impl {
         tune_info = CarrierAcquireInfo();
         tune_info.at_preamble = inputIndex(rd);
         tune_held = 0;
+        tune_miss_run = 0;
         tune_pre_frame = 0;
         tune_pre_at = 0.0;   // the lock put rd where it found this one
         tune_pre_j = -0.5 * static_cast<double>(K);
@@ -1863,7 +1891,8 @@ struct CarrierRx::Impl {
     /// its bodies is outside the measurement's noise. The offset is otherwise
     /// left alone: two readings of a carrier that stands still differ by enough
     /// to turn the products between two frames. One that is not found ends an
-    /// attempt that has no word yet; with a word the pilots decide. (The locked
+    /// attempt that has no word yet; with a word the pilots decide, until a
+    /// second one in a row is not found, which would end the lock. (The locked
     /// receiver reads the same preambles again and counts the missed ones.)
     bool tuneInPreamble(uint64_t i) {
         const int64_t start = tune_reader->symbolStart(i, 0);   // of the frame after it
@@ -1875,9 +1904,12 @@ struct CarrierRx::Impl {
         const double f_read = tune_reader->readOffset();
         const ExpectedPreamble ep = checkExpectedPreamble(pos, f_read);
         if (!ep.present) {
-            if (!tune->info().word_known) failTuneIn(CarrierAcquireFail::PreambleAbsent);
+            ++tune_miss_run;
+            if (!tune->info().word_known || tune_miss_run >= kAirPreamblesMissedLimit)
+                failTuneIn(CarrierAcquireFail::PreambleAbsent);
             return true;
         }
+        tune_miss_run = 0;
         const uint64_t j = tune_reader->symbolNumber(i, 0);
         tune_pre_at = static_cast<double>(start - static_cast<int64_t>(j * sym) + ep.deviation);
         tune_pre_j  = static_cast<double>(j) - 0.5 * static_cast<double>(K);
@@ -1893,6 +1925,28 @@ struct CarrierRx::Impl {
         return true;
     }
 
+    static bool finite(const PilotValues& q) {
+        for (const std::complex<double>& v : q)
+            if (!std::isfinite(v.real()) || !std::isfinite(v.imag())) return false;
+        return true;
+    }
+
+    /// Samples are missing after the last one given. What a lock can still cut
+    /// from the samples before the hole is decoded; nothing else before it is
+    /// of use, since no attempt can be read across it.
+    void holeInStream() {
+        while (state == CarrierRxState::Locked && !stalled()) {
+            const uint64_t before = st.frames;
+            if (!oneFrameAir()) break;
+            if (st.frames == before) ++stall_steps;
+        }
+        if (state == CarrierRxState::Acquiring) failTuneIn(CarrierAcquireFail::SamplesLost);
+        loseLock(CarrierLockLoss::SamplesLost);
+        consume(avail());
+        raw.clear(); raw_rd = 0;
+        acq_hold = 0;
+    }
+
     /// One step of the attempt: a preamble among its frames, or one symbol.
     /// False when the buffer does not hold it yet; true after a step, also one
     /// that ended the attempt.
@@ -1905,8 +1959,14 @@ struct CarrierRx::Impl {
         const int64_t at = tune_reader->nextStart();
         const int64_t end = at + static_cast<int64_t>(sym);
         if (!holdUpTo(end)) return state != CarrierRxState::Acquiring;
-        const AirAcquire::Status status =
-            tune->push(tune_reader->read(buf.data() + static_cast<int64_t>(rd) + at));
+        const PilotValues q = tune_reader->read(buf.data() + static_cast<int64_t>(rd) + at);
+        if (guard_state && !finite(q)) {
+            // The sums the decisions are taken on would never hold a number again.
+            ++st.state_resets;
+            failTuneIn(CarrierAcquireFail::SamplesLost);
+            return true;
+        }
+        const AirAcquire::Status status = tune->push(q);
 
         // What this symbol decided, with its last sample as the time.
         const CarrierAcquireInfo was = tune_info;
@@ -1976,6 +2036,13 @@ struct CarrierRx::Impl {
         const bool every = frame_count > 0 && air_f % cfg.air.preamble_every_frames == 0;
         const size_t need = (every ? pre_len : 0) + frame_len;
         if (!fill(need)) return false;
+        const uint64_t frame_abs = buf_abs0 + rd;
+        if (frame_count == 0) {
+            miss_from_abs = frame_prev_abs = frame_abs;
+            lb_run = 0; lb_pre.clear();
+        }
+        lb_hold_on = true;
+        lb_hold_abs = std::min(miss_from_abs, frame_prev_abs);
 
         bool refreshed = false;
         if (every) {
@@ -1983,14 +2050,36 @@ struct CarrierRx::Impl {
             if (ep.present) {
                 if (!takePeriodicPreamble(ep)) return true;
                 refreshed = true;
+                miss_run = 0;
+                miss_from_abs = frame_prev_abs = buf_abs0 + rd;
+                lb_run = 0; lb_pre.clear();
             } else if (ep.silent) {
                 loseLock(CarrierLockLoss::SignalGone);
                 return true;
             } else {
-                // No preamble to read: its place is passed over, the channel
-                // estimate stays, and the frames decide whether the lock is
-                // any good.
+                // No preamble to read. When samples were dropped or repeated
+                // it stands elsewhere: search all that came since the last one
+                // found, as far as this one could reach. The search gives the
+                // start of the short block, which the pad stands before.
+                // In a fade it can read this very preamble one symbol out of
+                // place, so a place that near counts only at the second miss,
+                // which searches the same samples again.
+                ++miss_run;
+                lb_pre.push_back(frame_abs + (long_off - short_total));
+                lb_from_abs = lb_done_abs = miss_from_abs;
+                const size_t near = miss_run < kAirPreamblesMissedLimit ? sym + cp : cp;
+                if (lookBack(pre_len + sym + cp, static_cast<uint64_t>(near))) return true;
+                lb_run = 0;
+                // The second miss searches from the last preamble found again,
+                // so what a search that found nothing let go of is still held.
+                lb_hold_abs = std::min(miss_from_abs, frame_prev_abs);
+                // Otherwise its place is passed over and the channel estimate
+                // stays.
                 ++st.preambles_missed;
+                if (miss_run >= kAirPreamblesMissedLimit) {
+                    loseLock(CarrierLockLoss::SamplesLost);
+                    return true;
+                }
                 consume(pre_len);
                 dr_n += static_cast<double>(pre_len);
             }
@@ -2041,6 +2130,7 @@ struct CarrierRx::Impl {
                 rep.evm_db = 10.f * std::log10(static_cast<float>(std::max(err / ref, 1e-12)));
         }
         const uint32_t failed_now = rep.stream.failed;
+        const bool read = rep.word_ok;
         report(std::move(rep));
 
         if (guard_state && (!std::isfinite(power) || !estimatorsFinite())) {
@@ -2048,6 +2138,18 @@ struct CarrierRx::Impl {
             return true;
         }
         if (!closeLoops(pre_taken != 0)) return true;
+
+        // A frame that decodes nothing and whose own pilots do not read as the
+        // declared word may have been cut on a dead timing. The frame before it
+        // is searched with it: noise reads as the word once in 256 frames.
+        if (!decoded && !read) {
+            if (lb_run == 0) lb_from_abs = lb_done_abs = std::max(frame_prev_abs, miss_from_abs);
+            ++lb_run;
+            if (lookBack()) return true;
+        } else {
+            lb_run = 0;
+        }
+        frame_prev_abs = frame_abs;
         air_f = (air_f + 1) % kAirSuperframeFrames;
         if (air_f == 0) ++air_Z;
 
@@ -2056,7 +2158,10 @@ struct CarrierRx::Impl {
         // no decoded codeword only when codewords were also tried and failed.
         ++consec_fail;
         air_failed = decoded ? 0 : air_failed + failed_now;
-        levelRules(decoded, power, consec_fail >= no_frame_limit && air_failed >= kAirNoFrameFailed);
+        unread = decoded ? 0 : unread + (read ? 0 : 1);
+        const bool alive = miss_run == 0 && unread * kAirUnreadShare <= consec_fail;
+        const size_t limit = alive ? kAirAliveHold * no_frame_limit : no_frame_limit;
+        levelRules(decoded, power, consec_fail >= limit && air_failed >= kAirNoFrameFailed);
         return true;
     }
 
@@ -2261,7 +2366,8 @@ std::vector<CarrierRxFrame> CarrierRx::takeFrames() {
 
 void CarrierRx::notifySamplesLost() {
     Impl& m = *impl_;
-    if (m.state == CarrierRxState::Locked) m.loseLock(CarrierLockLoss::SamplesLost);
+    if (m.cfg.air.on) m.holeInStream();
+    else if (m.state == CarrierRxState::Locked) m.loseLock(CarrierLockLoss::SamplesLost);
 }
 
 void CarrierRx::setGuardsForTest(bool input_screen, bool state_check) {
@@ -2271,6 +2377,7 @@ void CarrierRx::setGuardsForTest(bool input_screen, bool state_check) {
 
 void CarrierRx::dropLock() {
     Impl& m = *impl_;
+    if (m.state == CarrierRxState::Acquiring) m.failTuneIn(CarrierAcquireFail::Requested);
     m.loseLock(CarrierLockLoss::Requested);
 }
 

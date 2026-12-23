@@ -245,9 +245,17 @@ void controls(const std::vector<airtest::Plan>& plans) {
             for (const Variant& v : {plain, middle}) {
                 const std::string tag = std::string(plans[pi].name) + " mode 48, " + v.name + ", " + c.name;
                 const Run r = run(plans[pi].p, 48, v, c.counter_step, c.word_step);
-                std::printf("  %s: packets received %zu, frames %zu\n", tag.c_str(), r.got.size(), r.frames.size());
-                check(r.got.empty(), tag + ": no packet");
-                check(r.loss == CarrierLockLoss::NoFrames, tag + ": the lock ends for lack of frames");
+                // The frames of the lock given; the receiver may tune in again
+                // by itself after it, and such a lock starts with held frames.
+                size_t n = 0, decoded = 0;
+                while (n < r.frames.size() && !r.frames[n].from_hold) decoded += r.frames[n++].stream.decoded;
+                std::printf("  %s: frames %zu, codewords %zu, then locks %llu, packets %zu, last loss %d\n", tag.c_str(), n,
+                            decoded, static_cast<unsigned long long>(r.stats.acquisitions - 1), r.got.size(),
+                            static_cast<int>(r.loss));
+                check(n > 0 && decoded == 0, tag + ": the lock decodes nothing");
+                check(r.stats.locks_lost > 0 && (r.stats.acquisitions > 1 || r.loss == CarrierLockLoss::NoFrames ||
+                                                 r.loss == CarrierLockLoss::SamplesLost),
+                      tag + ": the lock ends");
             }
         }
     }

@@ -527,22 +527,32 @@ void fading(size_t pi, size_t runs) {
         CarrierRx rx(s.cfg);
         LinkPacket p;
         // The first lock is judged; what a fade does to it later is not this test's.
-        for (size_t at = 0; at < y.size() && rx.stats().acquisitions == 0; at += 480)
+        CarrierAcquireInfo info;
+        for (size_t at = 0; at < y.size() && rx.stats().acquisitions == 0; at += 480) {
+            // The call that locks decodes the frames held. In a deep fade the
+            // lock can end in it, and a new attempt take the place of this one.
+            const uint64_t before = rx.stats().acq_attempts;
+            const uint64_t preamble = info.at_preamble;
             rx.process(y.data() + at, std::min<size_t>(480, y.size() - at));
+            info = rx.acquisition();
+            if (rx.stats().acquisitions > 0 && rx.stats().acq_attempts != before) {
+                info = CarrierAcquireInfo();
+                info.at_preamble = preamble;
+            }
+        }
         const CarrierRxStats st = rx.stats();
         attempts += st.acq_attempts;
         for (size_t i = 0; i < 11; ++i) by[i] += st.acq_failed[i];
         if (st.acquisitions == 0) continue;
         ++confirmed;
-        const CarrierAcquireInfo info = rx.acquisition();
         const std::vector<CarrierRxFrame> f = rx.takeFrames();
         const size_t F = frameOf(s, 0, info, static_cast<double>(echo + s.cp() / 2));
-        const bool ok = F != static_cast<size_t>(-1) && info.mode == 48 && !f.empty() &&
-                        info.counter == s.frames[F].A % kAirSuperframeFrames && f[0].counter == info.counter;
+        const bool ok = F != static_cast<size_t>(-1) && !f.empty() && f[0].mode == 48 &&
+                        f[0].counter == s.frames[F].A % kAirSuperframeFrames;
         check(ok, std::string(plan.name) + ", run " + std::to_string(t) + ": the lock has the right word and counter");
         right += ok ? 1 : 0;
         if (ok) most_again = std::max(most_again, std::fabs(info.slip_again_samples));
-        frames += static_cast<double>(info.at_confirmed) / static_cast<double>(s.frameLen());
+        frames += f.empty() ? 0.0 : static_cast<double>(rx.stats().samples_in) / static_cast<double>(s.frameLen());
         if (info.counter_replaced > 0) {
             ++with_replaced;
             replaced_right += ok ? 1 : 0;

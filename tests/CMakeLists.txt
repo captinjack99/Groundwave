@@ -724,6 +724,13 @@ add_executable(carrier_air_alloc_test carrier_air_alloc_test.cpp)
 target_link_libraries(carrier_air_alloc_test gw_core)
 add_test(NAME carrier_air_alloc_test COMMAND carrier_air_alloc_test)
 
+# The stream receiver losing an attempt or a lock, and what it decodes after that.
+add_executable(carrier_rx_loss_test carrier_rx_loss_test.cpp)
+target_link_libraries(carrier_rx_loss_test gw_core)
+foreach(section noise otherplan timing missed slip holes notnumber lowest limits early wrong noisy)
+    add_test(NAME carrier_rx_loss_test_${section} COMMAND carrier_rx_loss_test ${section})
+endforeach()
+
 # The stream receiver tuning in by itself, without being told word or counter.
 add_executable(carrier_rx_acquire_test carrier_rx_acquire_test.cpp)
 target_link_libraries(carrier_rx_acquire_test gw_core)
