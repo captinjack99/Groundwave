@@ -243,10 +243,19 @@ std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode);
  *  to a link that is slow to lock and slow to give up. */
 inline constexpr double kCarrierMaxFrameSeconds = 12.0;
 
+/** Stream air interface: most bytes of samples one attempt to tune in may hold.
+ *  An attempt's longest run, kAirAcquireEndFrames frames and the preambles
+ *  among them, is under 4 MB on every preset; with the longest frame allowed
+ *  it would be 92 MB at 48 kHz. An attempt that needs more fails, and a
+ *  configuration whose kAirAcquireMinFrames frames need more is refused: no
+ *  receiver could tune in to it. */
+inline constexpr size_t kAirHoldMaxBytes = 64u * 1024u * 1024u;
+
 /** Empty when the configuration can run; otherwise one sentence a user can
  *  act on (allocation invalid, data-cell count mismatch, a frame too short
  *  for its PLS or for one codeword of tx_mode, a frame longer than
  *  kCarrierMaxFrameSeconds, an undefined mode). With air.on true it also
+ *  refuses a plan no receiver could tune in to (kAirHoldMaxBytes),
  *  compares every derived field of `air`, the pilot plan's identity, and the
  *  numbers copied into `frame` and `preamble_every_frames` with their rules,
  *  and refuses a tx_mode that carrierModeProblem refuses. */

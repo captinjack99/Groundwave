@@ -136,12 +136,6 @@ constexpr size_t kSfoBlock = 256;
 
 constexpr double kPi = 3.14159265358979323846;
 
-/// Most bytes of samples one attempt may hold on the stream air interface. The
-/// attempt's own length, 20 frames and the preambles among them, is under 4 MB
-/// on every preset; a plan with the longest frame allowed (12 s) would hold 92
-/// MB at 48 kHz. An attempt that needs more fails.
-constexpr size_t kAirHoldMaxBytes = 64u * 1024u * 1024u;
-
 /// Carrier-offset check at a lock (bodyResidualSc). The search's offset is the
 /// peak of its scan of the coherent metric on the active bins, and the check
 /// scans the same bins in steps of kResidualStepSc on the samples as the lock

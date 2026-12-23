@@ -30,6 +30,8 @@ inline constexpr uint32_t kAirRepeatDeadlineFrames = 18;
 /** A declared word must have been read a second time within 5 S of the later
  *  of its declaration and the counter in force being decided. */
 inline constexpr uint32_t kAirWordAgainDeadlineFrames = 5;
+/** An attempt in a clear signal confirms its lock after this many frames. */
+inline constexpr uint32_t kAirAcquireMinFrames = 5;
 /** No attempt runs past symbol m1 + 20 S. */
 inline constexpr uint32_t kAirAcquireEndFrames = 20;
 /** A counter decision takes the latest min(available, 4) boundaries, never

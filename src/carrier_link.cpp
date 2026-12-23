@@ -425,6 +425,22 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
     if (cfg.air.on) {
         const std::string why = airFieldProblem(cfg, alloc);
         if (!why.empty()) return why;
+        // What the shortest attempt to tune in holds: its frames, from the
+        // first one after a preamble, and the preambles among them.
+        const size_t sym = cfg.ofdm.symbolLength();
+        const size_t frame = static_cast<size_t>(cfg.air.frame.symbols) * sym;
+        const size_t preambles = (kAirAcquireMinFrames - 1) / cfg.air.preamble_every_frames;
+        const size_t held = kAirAcquireMinFrames * frame +
+            preambles * (static_cast<size_t>(kAirPreambleShortSymbols) + cfg.air.preamble_long_syms) * sym;
+        if (held > kAirHoldMaxBytes / sizeof(ComplexSample)) {
+            const double rate = static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u);
+            char text[240];
+            std::snprintf(text, sizeof text,
+                          "A receiver could not tune in: it needs %u frames, %.0f s of samples at %.0f kHz, more than "
+                          "it can hold. Lower the carrier's sample rate, widen the carrier, or use a smaller FFT.",
+                          static_cast<unsigned>(kAirAcquireMinFrames), static_cast<double>(held) / rate, rate / 1000.0);
+            return text;
+        }
     } else {
         const std::string why = frameTooLong(cfg, alloc.dataCount());
         if (!why.empty()) return why;

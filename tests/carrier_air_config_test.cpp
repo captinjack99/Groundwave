@@ -176,6 +176,29 @@ void testModesAndSeed() {
 }
 
 // -------------------------------------------------------------------------
+void testTooLongToTuneIn() {
+    std::printf("[a plan no receiver could tune in to]\n");
+    // Two runs beside the center, at 192 kHz with FFT 32768.
+    const auto plan = [](int half) {
+        OFDMParams p = mk(32768, 192000, 4096);
+        CarrierRun low, high;
+        low.first_freq = -half;
+        high.first_freq = 1;
+        low.count = high.count = static_cast<size_t>(half);
+        p.explicit_runs = {low, high};
+        return p;
+    };
+    std::string why;
+    try {
+        makeCarrierLinkConfig(plan(38), modesOf({48}));
+    } catch (const std::invalid_argument& e) { why = e.what(); }
+    std::printf("  76 carriers: %s\n", why.c_str());
+    check(why.find("could not tune in") != std::string::npos, "five frames beyond what an attempt holds are refused");
+    const CarrierLinkConfig c = makeCarrierLinkConfig(plan(64), modesOf({48}));
+    check(validateCarrierLinkConfig(c).empty(), "the same with 128 carriers is valid");
+}
+
+// -------------------------------------------------------------------------
 void testAlteredFields() {
     std::printf("[every derived field altered by one]\n");
     const CarrierLinkConfig good = makeCarrierLinkConfig(fft64(), modesOf({48}));
@@ -398,6 +421,7 @@ int main() {
     try {
         testPlans();
         testModesAndSeed();
+        testTooLongToTuneIn();
         testAlteredFields();
         testRefusedModes();
         testPreambleNeed();
