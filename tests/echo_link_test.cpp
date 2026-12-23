@@ -18,19 +18,23 @@
  *            the loss point: closer than the band resolves
  *   fading   both paths fade on their own (Rayleigh, 0.5 Hz Doppler), half a
  *            prefix apart, 24 dB over the loss point
+ *   tracker  the tracker that takes the DC out of an I/Q route ahead of the
+ *            receiver, its cutoff an eighth of a carrier spacing: one path, and
+ *            two equal ones 0.4 of a prefix apart, at higher orders
  * Each case holds the share of the codewords decoded against a floor.
  *   takeover the demodulator alone, FFT 64, 256, and 1024: the direct path
  *            drops to a fifth between two preambles and an echo 3/8 of a prefix
  *            later comes up in its place. The cells after it keep their error,
  *            and demodulate() asks for no memory, before or after.
  *
- * Run with:  ./echo_link_test [fixed|short|fading|takeover ...]
+ * Run with:  ./echo_link_test [fixed|short|fading|tracker|takeover ...]
  * Exits non-zero if any check fails.
  */
 
 #include "alloc_counter.hpp"
 #include "carrier_link_test_common.hpp"
 #include "air_test_signal.hpp"
+#include "routing.hpp"
 
 using namespace cltest;
 
@@ -59,15 +63,16 @@ struct Echo {
     size_t samples = 0;
     double turn_hz = 0.0;       ///< turning of the echo against the direct path
     double fade_hz = 0.0;       ///< Doppler of both paths; 0: neither fades
+    bool   single  = false;     ///< the direct path alone
+    bool   tracker = false;     ///< a one-pole DC tracker at an eighth of a carrier spacing follows
 };
 
 /// Codewords decoded, of those the receiver finished, in percent.
-double decodedPct(const OFDMParams& ofdm, const Echo& e, double over_db, double seconds, uint32_t seed) {
-    constexpr uint8_t kMode = 12;
+double decodedPct(const OFDMParams& ofdm, const Echo& e, double over_db, double seconds, uint32_t seed, uint8_t mode = 12) {
     CarrierModes modes;
-    modes.declared = {kMode};
+    modes.declared = {mode};
     CarrierLinkConfig cfg = makeCarrierLinkConfig(ofdm, modes);
-    cfg.tx_mode = kMode;
+    cfg.tx_mode = mode;
     const double fs = static_cast<double>(cfg.ofdm.sample_rate);
 
     CarrierTx tx(cfg);
@@ -91,11 +96,20 @@ double decodedPct(const OFDMParams& ofdm, const Echo& e, double over_db, double 
         for (size_t k = i; k < std::min(i + kStep, s.size()); ++k) {
             const double w = static_cast<double>(k - i) / static_cast<double>(kStep);
             std::complex<double> v = (a0 + (a1 - a0) * w) * std::complex<double>(s[k]);
-            if (k >= e.samples) v += (b0 + (b1 - b0) * w) * std::complex<double>(s[k - e.samples]);
+            if (e.single) v = std::complex<double>(s[k]);
+            else if (k >= e.samples) v += (b0 + (b1 - b0) * w) * std::complex<double>(s[k - e.samples]);
             x[k] = ComplexSample(v);
         }
     }
-    addNoise(x, sigma2For(cfg, static_cast<double>(linkModeLossPointDb(kMode)) + over_db), 1000 + seed);
+    if (e.tracker) {
+        const double take = 1.0 - std::exp(-2.0 * kPi * kIqDcCutoffPerNearestHz / static_cast<double>(cfg.ofdm.fft_size));
+        std::complex<double> dc(0.0, 0.0);
+        for (ComplexSample& v : x) {
+            dc += take * (std::complex<double>(v) - dc);
+            v = ComplexSample(std::complex<double>(v) - dc);
+        }
+    }
+    addNoise(x, sigma2For(cfg, static_cast<double>(linkModeLossPointDb(mode)) + over_db), 1000 + seed);
 
     CarrierRx rx(cfg);
     for (size_t i = 0; i < x.size(); i += 4096) {
@@ -113,9 +127,9 @@ std::vector<EchoPlan> echoPlans() {
     return {{p[0], 20.0}, {p[1], 60.0}, {p[3], 8.0}};
 }
 
-void hold(const EchoPlan& p, const std::string& what, const Echo& e, double over_db, double least, int runs) {
+void hold(const EchoPlan& p, const std::string& what, const Echo& e, double over_db, double least, int runs, uint8_t mode = 12) {
     double sum = 0.0;
-    for (int i = 0; i < runs; ++i) sum += decodedPct(p.plan.p, e, over_db, p.seconds, 31 + static_cast<uint32_t>(i));
+    for (int i = 0; i < runs; ++i) sum += decodedPct(p.plan.p, e, over_db, p.seconds, 31 + static_cast<uint32_t>(i), mode);
     const double pct = sum / runs;
     char m[200];
     std::snprintf(m, sizeof(m), "%s, %s: %.2f %% of the codewords decoded, at least %.1f", p.plan.name, what.c_str(), pct, least);
@@ -152,6 +166,20 @@ void fadingEchoes() {
         e.fade_hz = 0.5;
         hold(p, "echo at 2/4 of the prefix, 0.5 Hz", e, 24.0, 98.0, 4);
     }
+}
+
+void dcTracker() {
+    std::printf("=== Behind the DC tracker of an I/Q route ===\n");
+    const std::vector<airtest::Plan> p = airtest::measuredPlans();
+    const EchoPlan fft64{p[0], 20.0}, fft128{p[2], 14.0};
+    Echo one, two;
+    one.single = one.tracker = two.tracker = true;
+    two.turn_hz = 0.02;
+    hold(fft64, "4096-QAM 2/3, one path", one, 8.0, 97.0, 2, 38);
+    two.samples = 3;
+    hold(fft64, "64-QAM 2/3, two paths", two, 16.0, 95.0, 4, 20);
+    two.samples = 6;
+    hold(fft128, "256-QAM 4/5, two paths", two, 18.0, 90.0, 4, 28);
 }
 
 /// Error of the cells of symbols [from, to) in dB, and the allocations made there.
@@ -228,6 +256,7 @@ int main(int argc, char** argv) {
     if (wanted("fixed"))  fixedEchoes();
     if (wanted("short"))  shortEchoes();
     if (wanted("fading")) fadingEchoes();
+    if (wanted("tracker")) dcTracker();
     if (wanted("takeover")) takeOver();
     std::printf("echo_link_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

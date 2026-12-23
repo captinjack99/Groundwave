@@ -239,8 +239,7 @@ public:
      *  exponential one, from the next initFromPreambleK() on. `noise_share` is
      *  the noise variance of a data carrier over the channel's mean power. The
      *  pilots' own noise follows from it, their boost, and the time smoothing.
-     *  The filter then also takes pilots across the gap at DC between two
-     *  neighboring runs. */
+     *  Each run of carriers is filtered from its own pilots. */
     void setDelayProfile(const DelayProfile& profile, double noise_share);
     /** Back to the exponential profile (MMSEConfig::tau_rms_us). */
     void clearDelayProfile() { profile_on_ = false; profile_new_ = true; }
@@ -347,7 +346,6 @@ private:
     DelayProfile       profile_;
     double             noise_share_ = 0.0;
     std::vector<std::complex<double>>   wk_corr_;           // work buffers of computeProfileWeights
-    std::vector<size_t>                 wk_lo_, wk_hi_;
     std::vector<std::pair<int, size_t>> wk_done_;
     ComplexBuf                          wk_cur_;            // and of lsEstimateAtPilots
 

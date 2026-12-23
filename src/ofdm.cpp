@@ -2324,8 +2324,11 @@ bool OFDMDemodulator::groupShift(const ComplexBuf& pilots, double held, double& 
     const double noise = prof_noise_ / (1.0 + prof_noise_);
     if (e - left < 0.6 * (1.0 - noise) * e) return false;
     // The reading counts against a delay known to kGroupStep beforehand: what
-    // the pilots do not show is not followed.
-    const double n = left / static_cast<double>(np - L);
+    // the pilots do not show is not followed. The noise is what the shift leaves
+    // over: with the shift counted in as well, a clock offset in fading was
+    // followed too slowly (60 ppm on FFT 128: 61 of 1596 codewords lost, 6 now).
+    const double after = den > 1e-9 * e ? std::max(left - num * num / den, 0.0) : left;
+    const double n = after / static_cast<double>(np - L > 1 ? np - L - 1 : 1);
     const double load = 0.5 * n / (kGroupStep * kGroupStep);
     if (den + load > 0.0) shift = std::clamp(num / (std::max(den, 0.0) + load), -1.0, 1.0);
     return true;
@@ -2337,11 +2340,13 @@ float OFDMDemodulator::trackProfileDelay() {
         // The group is not where it was: the timing has made a step. Where the
         // search finds a path the whole group is tried, and followed at once
         // when it fits: held for some symbols the estimate settles at the old
-        // delay, and the late move then breaks it a second time.
+        // delay, and the late move then breaks it a second time. Not in the
+        // noise, where a deep fade looks the same.
         int lo = 0, hi = 0;
         windowSearchRange(/*acquire=*/false, lo, hi);
         const float at = estimateWindowOffset(lo, hi);
-        if (std::isfinite(at) && std::fabs(at - window_delay_) <= static_cast<float>(windowJumpLimit()) &&
+        if (snr_db_ >= kNewPathMinSnrDb && std::isfinite(at) &&
+            std::fabs(at - window_delay_) <= static_cast<float>(windowJumpLimit()) &&
             groupShift(pilot_ls_prev_, static_cast<double>(at), d)) {
             grp_lost_ = 0;
             return static_cast<float>(static_cast<double>(at) + d - grp_zero_);
