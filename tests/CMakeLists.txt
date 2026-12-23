@@ -702,6 +702,11 @@ foreach(part vectors events)
     add_test(NAME air_stream_test_${part} COMMAND air_stream_test ${part})
 endforeach()
 
+# The link-control message and its place in the packet queue.
+add_executable(air_control_test air_control_test.cpp)
+target_link_libraries(air_control_test gw_core)
+add_test(NAME air_control_test COMMAND air_control_test)
+
 # The padded preamble of the modulator.
 add_executable(air_preamble_test air_preamble_test.cpp)
 target_link_libraries(air_preamble_test gw_core)

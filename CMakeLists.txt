@@ -181,6 +181,7 @@ add_library(gw_core STATIC
     src/air_interleave.cpp
     src/air_codeword.cpp
     src/air_stream.cpp
+    src/air_control.cpp
     src/air_pilot_reader.cpp
     src/air_clock.cpp
     src/carrier_tx.cpp
