@@ -847,6 +847,30 @@ inline void readCharArray(const JsonValue& obj, const char* key,
 // Validation — one clamp path for the live params AND every preset slot
 // =========================================================================
 
+/** What a carrier without a band plan has to leave between its band and 0 Hz
+ *  (`low_hz`) and half the device rate (`high_hz`): the receiver's pull-in
+ *  range (withReceiverPullIn), and more for a dense `mode` (-1 = none, or a
+ *  ladder that steps down by itself). Measured through both converters at
+ *  48 kHz, FFT 128 to 512: with less than 0.2 subcarrier spacings beyond the
+ *  range at 0 Hz, or 1.2 at half the device rate, 64-QAM 2/3 (15.9 dB) and
+ *  denser lose codewords to the mirror image (EVM near -24 dB), while 64-QAM
+ *  1/2 (13.1 dB) and more robust modes decode up to the fold. */
+struct UnplannedEdgeRoom {
+    double low_hz = 0.0, high_hz = 0.0;
+    bool dense = false;
+};
+inline UnplannedEdgeRoom unplannedEdgeRoom(const OFDMParams& o, int mode) {
+    UnplannedEdgeRoom r;
+    if (o.symbolLength() == 0 || o.fft_size == 0) return r;
+    const double range = static_cast<double>(o.sample_rate) /
+                         (2.0 * static_cast<double>(o.symbolLength()));
+    r.dense = mode >= 0 && linkModeRequiredEsN0DbByIndex(mode) > 15.0;
+    const double spacing = o.subcarrierSpacing();
+    r.low_hz  = range + (r.dense ? 0.15 * spacing : 0.0);
+    r.high_hz = range + (r.dense ? 1.15 * spacing : 0.0);
+    return r;
+}
+
 /**
  * Clamp one (OFDM, frame, modem) parameter set into the ranges the DSP
  * chain can actually build, appending one message per changed field.
@@ -1002,12 +1026,22 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
         // The band edges must sit strictly inside (0, Nyquist); 0.98 keeps
         // a sliver of margin from DC and Nyquist for the converter filters'
         // transition bands, which now sit just outside the occupied band.
+        // The room unplannedCarrierPlan asks (unplannedEdgeRoom) has to fit
+        // there too, and it can be the wider of the two margins.
+        const UnplannedEdgeRoom edge =
+            unplannedEdgeRoom(o, linkModeFor(o.modulation, f.fec_rate));
         auto maxBwAround = [&](float fc) {
-            return 2.f * std::min(fc, nyq - fc) * 0.98f;
+            const float room = std::min(fc, nyq - fc);
+            const float clear = std::min(fc - static_cast<float>(edge.low_hz),
+                                         nyq - fc - static_cast<float>(edge.high_hz));
+            const float bw = 2.f * room * 0.98f;
+            return clear > 0.f ? std::min(bw, 2.f * clear) : bw;
         };
         auto fitsAround = [&](float fc, const BandEdges& e) {
-            return -e.low_hz <= 0.98 * static_cast<double>(fc) &&
-                   e.high_hz <= 0.98 * static_cast<double>(nyq - fc);
+            const double lo = static_cast<double>(fc);
+            const double hi = static_cast<double>(nyq - fc);
+            return -e.low_hz <= std::min(0.98 * lo, lo - edge.low_hz) &&
+                   e.high_hz <= std::min(0.98 * hi, hi - edge.high_hz);
         };
         if (!(m.signal_bw >= 0.f)) {
             note("signal_bw is not a valid bandwidth — using auto (0)");
@@ -1785,6 +1819,9 @@ inline CarrierPlan limitOfdmRate(CarrierPlan p, size_t index) {
  *  the modes in `set`. A numerology that cannot be described, or an OFDM rate
  *  the converter cannot reach from `device_rate` (the converter's own rule,
  *  planRateFactor), comes back with ok == false and the sentence in `refusal`.
+ *  So does a carrier whose band, moved by up to the pull-in range either way,
+ *  reaches below 0 Hz or above half the device rate: a real signal folds there.
+ *  A dense fixed mode needs a little more room (unplannedEdgeRoom).
  *  `index` (0 = carrier 1) only names the carrier in that sentence. The engine
  *  and the configuration checks both call this. Never throws. */
 inline CarrierPlan unplannedCarrierPlan(uint32_t device_rate, double center,
@@ -1817,7 +1854,35 @@ inline CarrierPlan unplannedCarrierPlan(uint32_t device_rate, double center,
                         " could not be built: " + rf.refusal;
         }
     }
-    return withReceiverPullIn(limitOfdmRate(std::move(p), index));
+    p = withReceiverPullIn(limitOfdmRate(std::move(p), index));
+    if (p.ok) {
+        const double range = p.cfo_acquisition_range_hz;
+        const double half = 0.5 * static_cast<double>(device_rate);
+        const UnplannedEdgeRoom edge =
+            unplannedEdgeRoom(o, set.cap_modes ? -1 : p.highest_mode);
+        const bool below = p.occupied_low_hz < edge.low_hz;
+        if (below || p.occupied_high_hz > half - edge.high_hz) {
+            const bool folds = below ? p.occupied_low_hz < range
+                                     : p.occupied_high_hz > half - range;
+            const std::string limit = below ? std::string("0 Hz")
+                : "half the device rate (" + numToStr(half) + " Hz)";
+            p.ok = false;
+            p.refusal = "Carrier " + std::to_string(index + 1) + "'s band, " +
+                        numToStr(std::round(p.occupied_low_hz)) + " to " +
+                        numToStr(std::round(p.occupied_high_hz)) + " Hz with a pull-in of +/-" +
+                        numToStr(std::round(range)) + " Hz, " +
+                        (folds ? "reaches " + std::string(below ? "below " : "above ") + limit +
+                                     ", where it would fold onto itself; "
+                               : "comes within " +
+                                     numToStr(std::ceil((below ? edge.low_hz : edge.high_hz) - range)) +
+                                     " Hz of " + limit + ", where its mirror image breaks "
+                                     "64-QAM 2/3 and denser modes; use a more robust mode, ") +
+                        (below ? "raise the center" : "lower the center") +
+                        (below ? " or narrow the carrier."
+                               : ", narrow the carrier, or raise the device rate.");
+        }
+    }
+    return p;
 }
 
 /** The long symbols (K) of a carrier's preamble, from the modes it declares and

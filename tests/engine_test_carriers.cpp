@@ -485,6 +485,24 @@ void testTwoCarrierNotices(QCoreApplication& app) {
               "neither carrier transmitted (" + counts(r.end.stats) + "; carrier 2: " +
                   counts(r.end.status.carrier2.stats) + ")");
     }
+    // Carrier 2's band past half the device rate, where it would fold onto itself: refused at
+    // start with that sentence, and, as for every refusal of the pair, neither carrier is keyed.
+    {
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+            twoCarrierSetup(st);
+            ec.loopback_channel.snr_db = 30.0;
+            st.carrier2.center_hz = 22500.0;
+        }, 3.0, {});
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(countNotices(r, "Carrier 2's band") == 1 &&
+                  countNotices(r, "above half the device rate (24000 Hz)") == 1,
+              "one notice names carrier 2's band and half the device rate (" +
+                  std::to_string(countNotices(r, "Carrier 2's band")) + ")");
+        check(r.end.stats.frames_tx == 0 && r.end.status.carrier2.stats.frames_tx == 0 &&
+                  !r.end.status.carrier2.running,
+              "neither carrier transmitted (" + counts(r.end.stats) + "; carrier 2: " +
+                  counts(r.end.status.carrier2.stats) + ")");
+    }
     // Adaptive modulation with carrier 2: refused with a sentence, both carriers run as configured.
     {
         const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {

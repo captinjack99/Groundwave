@@ -2194,6 +2194,7 @@ void testLinkRefusals() {
     // pilots or more and a frame of at most 81 symbols.
     st.ofdm.pilot_spacing = 4;
     st.ofdm.explicit_runs = {CarrierRun{0, 64, 8, 0, 0}};
+    st.modem.center_freq = 6000.f;   // 12 kHz upward of the center, clear of the fold
     check(carriersProblem(st).empty(), "sixty-four subcarriers are accepted: " + carriersProblem(st));
 
     // The same on carrier 2.
@@ -3213,6 +3214,106 @@ void testMutatedFilesAreStable() {
 /** No argument runs everything. "agreement" runs the engine agreement case
  *  alone and "rest" everything else, so that each stays under a minute; the two
  *  write different scratch files and may run side by side. */
+// A carrier without a band plan is accepted exactly while its band, moved by up
+// to the pull-in range either way, stays between 0 Hz and half the device rate.
+void testFoldRule() {
+    std::printf("\n=== carriers without a plan at 0 Hz and at half the device rate ===\n");
+    const auto setup = [](AppState& st) {
+        st.modem.sample_rate = 48000;
+        st.modem.signal_bw   = 9000.f;
+        st.ofdm.target_bw_hz = 9000.f;
+        st.ofdm.fft_size     = 256;
+        st.ofdm.pilot_spacing = 4;
+        st.ofdm.cyclic_prefix = CyclicPrefix::CP_1_4;
+        st.ofdm.modulation    = Modulation::QPSK;
+        st.frame.fec_rate     = FECRate::Rate_1_2;
+    };
+    AppState base;
+    setup(base);
+    const BandEdges e = occupiedBandEdgesHz(base.ofdm);
+    const double range = 48000.0 / (2.0 * static_cast<double>(base.ofdm.symbolLength()));
+
+    for (int n = 1; n <= 2; ++n)
+        for (const bool high : {false, true}) {
+            AppState st;
+            setup(st);
+            if (n == 2) {
+                st.carrier2.enabled = true;
+                st.carrier2.ofdm    = st.ofdm;
+                st.carrier2.frame   = st.frame;
+                st.carrier2.stream_mask = 2;
+                st.stream_configs[1].enabled = true;
+            }
+            // Carrier 1 stands clear of the edge carrier 2 is swept across.
+            if (n == 2) st.modem.center_freq = high ? 6000.f : 18000.f;
+            const double limit = high ? 24000.0 - range - e.high_hz : range - e.low_hz;
+            int wrong = 0;
+            std::string first;
+            for (int k = -40; k <= 40; ++k) {
+                const double center = std::floor(limit) + 0.25 + 5.0 * k;
+                if (n == 1) st.modem.center_freq = static_cast<float>(center);
+                else        st.carrier2.center_hz = center;
+                const bool fits = center + e.low_hz - range >= 0.0 &&
+                                  center + e.high_hz + range <= 24000.0;
+                const std::string why = carriersProblem(st);
+                // Beside another carrier the converter's plan is asked too, and it has a
+                // refusal of its own for a narrow range of centers just above this edge.
+                const bool right = fits
+                    ? why.empty() || (n == 2 && !high && center - std::floor(limit) < range &&
+                                      contains(why, "reaches the mixing image"))
+                    : contains(why, "Carrier " + std::to_string(n) + "'s band") &&
+                      contains(why, high ? "above half the device rate (24000 Hz)" : "below 0 Hz");
+                if (!right && ++wrong == 1) first = std::to_string(center) + " Hz: " + why;
+            }
+            check(wrong == 0, "carrier " + std::to_string(n) + (high ? " at the top" : " at the bottom") +
+                              ": accepted exactly while it fits (" + std::to_string(wrong) +
+                              " wrong, first at " + first + ")");
+        }
+
+    // A dense mode (64-QAM 2/3 and up) stays 0.15 spacings clear of the fold
+    // at 0 Hz and 1.15 at half the device rate; 64-QAM 1/2 needs no more than
+    // the pull-in.
+    for (const bool high : {false, true})
+        for (const bool dense : {false, true}) {
+            AppState st;
+            setup(st);
+            st.ofdm.modulation = Modulation::QAM64;
+            st.frame.fec_rate  = dense ? FECRate::Rate_2_3 : FECRate::Rate_1_2;
+            const double spacing = st.ofdm.subcarrierSpacing();
+            const double need = dense ? (high ? 1.15 : 0.15) * spacing : 0.0;
+            for (const double clear : {need + 1.0, need - 1.0}) {
+                st.modem.center_freq = static_cast<float>(
+                    high ? 24000.0 - range - e.high_hz - clear : range - e.low_hz + clear);
+                const std::string why = carriersProblem(st);
+                const bool fits = clear >= need;
+                check(fits ? why.empty()
+                           : contains(why, dense ? "its mirror image breaks" : "fold onto itself"),
+                      std::string(dense ? "64-QAM 2/3" : "64-QAM 1/2") + (high ? " at the top, " : " at the bottom, ") +
+                          std::to_string(clear) + " Hz clear of the pull-in: " + why);
+            }
+        }
+
+    // What the loader makes of a band near an edge is accepted, too: its own
+    // margin of 2 % of the room around the center can be less than the pull-in.
+    for (const int fft : {64, 256, 1024})
+        for (const int center : {1500, 4000, 9000, 12000, 20000, 22500})
+            for (const int bw : {0, 5000, 23000}) {
+                const std::string doc = v4("{\"center_hz\":" + std::to_string(center) +
+                                           ",\"signal_bw\":" + std::to_string(bw) +
+                                           ",\"fft_size\":" + std::to_string(fft) + "}");
+                AppState a;
+                std::vector<std::string> notes;
+                std::string refusal;
+                if (!loadConfigDocument(doc, a, notes, refusal)) {
+                    check(!contains(refusal, "fold"), "loads " + doc + ": " + refusal);
+                    continue;
+                }
+                const std::string why = carriersProblem(a);
+                check(!contains(why, "fold") && !contains(why, "mirror image breaks"),
+                      "loaded " + doc + ": " + why);
+            }
+}
+
 int main(int argc, char** argv) {
     const std::string part = argc > 1 ? argv[1] : "";
     if (argc > 2 || (!part.empty() && part != "agreement" && part != "rest")) {
@@ -3243,6 +3344,7 @@ int main(int argc, char** argv) {
     if (part.empty()) testEngineAgreement();
     testPlanChangeNotices();
     testUnplannedRate();
+    testFoldRule();
     testLinkRefusals();
     testFrameProfile();
     testImageDcAndKeepOutLevels();
