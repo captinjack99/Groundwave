@@ -1625,7 +1625,7 @@ bool MainWindow::presetUsable(int slot, QString& why) const {
         why = QString::fromStdString(errors.front());
         return false;
     }
-    // The carrier keeps its pinned frame shape across a preset; a preset whose
+    // The carrier keeps its pinned preamble across a preset; a preset whose
     // modes need more than the pin allows is not applied.
     const std::string pin = presetPinProblem(state_, slot);
     if (!pin.empty()) {

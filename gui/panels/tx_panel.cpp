@@ -814,7 +814,7 @@ void TxPanel::onFrameProfileChanged() {
         const unsigned lo = derivedLongSyms(o, f);
         if (f.profile_long_syms == 0 && lo >= 2) k = static_cast<int>(lo);
     }
-    const bool ok = applyEdit("Frame shape", [k](AppState& s) {
+    const bool ok = applyEdit("Preamble", [k](AppState& s) {
         s.frame.profile_long_syms = static_cast<uint8_t>(k);
         s.preset_modified = true;
     });

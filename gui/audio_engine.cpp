@@ -1790,10 +1790,10 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         }
     }
 
-    // One frame shape serves every mode, and it comes from the modes the
+    // One preamble serves every mode, and it comes from the modes the
     // carrier declares (its configured mode, its VCM slots, the whole adaptive
     // ladder), never from the cap judged now or the mode sent now: two ends
-    // that declare the same modes build the same preamble and frames.
+    // that declare the same modes build the same preamble.
     CarrierLinkConfig lc;
     try {
         lc = linkConfigOf(c);

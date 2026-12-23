@@ -149,7 +149,7 @@ void InfoPanel::buildUi() {
     c2_state_   = addRow(c2, "State");
     c2_mode_    = addRow(c2, "Link mode");
     c2_streams_ = addRow(c2, "Streams");
-    c2_shape_   = addRow(c2, "Frame shape");
+    c2_shape_   = addRow(c2, "Preamble");
     c2_shape_->setToolTip(
         "Carrier 2's preamble long symbols, read only. "
         "Carrier 2 has no editor: change them with the carrier's "
