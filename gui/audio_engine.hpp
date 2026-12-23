@@ -5,7 +5,7 @@
  * Runs in a dedicated QThread, processing OFDM frames through the
  * complete signal chain:
  *
- *   TX: test tone/PCM → Opus encode → packets → CarrierTx (frame, PLS,
+ *   TX: test tone/PCM → Opus encode → packets → CarrierTx (frame,
  *       RS + LDPC, map, OFDM modulate) → SoundcardModem::transmit()
  *
  *   RX: SoundcardModem::receive() → CarrierRx (preamble search, OFDM
@@ -216,11 +216,6 @@ struct AudioEngineConfig {
     // Adaptive Modulation & Coding
     bool                use_amc      = false; ///< Enable AMC live loop
     AMCConfig           amc;
-
-    /** Every carrier uses the stream air interface (carrier_link.hpp,
-     *  CarrierAir::on). A build switch: no control shows it and no file saves
-     *  it. Read when the carriers are built. */
-    bool                stream_air   = kStreamAirDefault;
 };
 
 // =========================================================================
@@ -628,9 +623,9 @@ public:
 
     /// TEST SEAM. Changes the mode of the TRANSMITTER only (CarrierTx::setMode),
     /// from the next frame on, without a rebuild: the receiver is not told and
-    /// learns the change from the frame's PLS alone, as a receiver at the far
+    /// learns the change from the signal alone, as a receiver at the far
     /// end of a real link does. (A configuration change through AppState
-    /// rebuilds transmitter and receiver together, so the PLS path is never
+    /// rebuilds transmitter and receiver together, so that path is never
     /// exercised by it.) Ignored while a VCM schedule is active. A pair that
     /// is not in the link's mode table, or whose geometry does not fit the
     /// frame, stops the transmission with one message (nothing is
@@ -783,16 +778,12 @@ private:
         uint64_t         rx_acq_seen  = 0;
         uint64_t         rx_gone_seen = 0;
         // What the receiver has said about a far end with another plan (see
-        // reportFarEnd): the event counts already looked at, the value last
-        // put in a notice, and when. The said values go back to 0 and -1 when
-        // a far end that matches is heard.
+        // reportFarEnd): the event count already looked at, the value last
+        // put in a notice, and when. The said value goes back to 0 when a far
+        // end that matches is heard.
         uint64_t         far_long_events_seen = 0;
-        uint64_t         far_plan_events_seen = 0;
         int              far_long_said        = 0;    ///< long symbols named in the last notice; 0 = none said
-        int              far_plan_said        = -1;   ///< plan check named in the last notice; -1 = none said
-        int              far_copies_said      = 0;    ///< PLS copies named in the last plan notice
         std::chrono::steady_clock::time_point far_long_at{};
-        std::chrono::steady_clock::time_point far_plan_at{};
         // Input samples the receiver removed (not a finite number, or past kCarrierRxMaxSample):
         // how many of them the last notice counted, and when it was said (see reportRejectedInput).
         uint64_t         rejected_said    = 0;
@@ -907,15 +898,10 @@ private:
      *  filter or by the modes sent now). Sorted and without duplicates. Empty
      *  when the configured pair is no mode of the table. */
     std::vector<uint8_t> declaredModesOf(const Carrier& c) const;
-    /** The frame profile of carrier c from declaredModesOf(c): the same for two
-     *  ends that declare the same modes, whatever their adaptive caps or
-     *  current modes. Throws std::invalid_argument with a sentence a user can
-     *  act on. */
-    LinkFrameProfile frameProfileOf(const Carrier& c) const;
-    /** The link configuration of carrier c in the air interface the engine was
-     *  asked for, from its declared modes and its pinned preamble. The one place
-     *  that builds it; everything else asks the result (air.on). Throws
-     *  std::invalid_argument with a sentence for the user. */
+    /** The link configuration of carrier c from declaredModesOf(c) and its
+     *  pinned preamble: the same for two ends that declare the same modes,
+     *  whatever their adaptive caps or current modes. The one place that builds
+     *  it. Throws std::invalid_argument with a sentence a user can act on. */
     CarrierLinkConfig linkConfigOf(const Carrier& c) const;
     /** The plans of the enabled carriers judged together (validateCarriersCapped),
      *  by carrier index (ok = false for a carrier that is off); "" or the
@@ -1264,7 +1250,7 @@ private:
      *  queued. On the stream air interface it goes in slices short enough for
      *  the streams' input rings, since a frame can last seconds. */
     void feedFrameAudio(Carrier& c, double frame_s);
-    /** Build and queue exactly one frame (preamble when due, PLS, codewords).
+    /** Build and queue exactly one frame (preamble when due, codewords).
      *  The whole frame is built before anything is queued, so a frame is
      *  either on the air complete or not at all.
      *  @return samples queued, at the OFDM rate; 0 when nothing was. */
@@ -1308,7 +1294,7 @@ private:
      *  back to 0 (no figure): it is another station's signal. */
     void   noteReceivedPacket(Carrier& c, const LinkPacket& p, LatencySum& sum);
     void   handleStreamFrame(Carrier& c, const CarrierRxFrame& f);
-    std::string built_config_;          ///< configWithoutModes() as syncConfig() read it (stream air interface)
+    std::string built_config_;          ///< configWithoutModes() as syncConfig() read it
     uint64_t    built_gen_ = 0;         ///< config_gen_ at the last rebuild
     bool        ecfg_since_build_ = false;   ///< setEngineConfig() ran since the last build
     /** engineNow() as nanoseconds since the Unix epoch, for the frame counter:
@@ -1333,18 +1319,17 @@ private:
      *  a new lock, lock the AGC on lock and release it on loss, refresh the
      *  channel-response trace. */
     void syncRxState(Carrier& c);
-    /** Tell the user, once per change, what a far end with another plan is
-     *  doing: a long-preamble count that is not this end's K, or a PLS that
-     *  decodes with another plan check. A value is said when the receiver's
-     *  event count rises and it is new, or it was last said FAR_END_NOTICE_INTERVAL_S
-     *  ago; a far end that matches clears what was said. */
+    /** Tell the user, once per change, that a far end with another plan is
+     *  sending a long-preamble count that is not this end's K. The count is
+     *  said when the receiver's event count rises and it is new, or it was last
+     *  said FAR_END_NOTICE_INTERVAL_S ago; a far end that matches clears what
+     *  was said. */
     void reportFarEnd(Carrier& c);
-    /** VCM and adaptive modulation run on the frame format that tells the
-     *  receiver the mode in every frame. The stream air interface does not, so
-     *  there both are refused (refuseModeSchedules) and the carrier keeps its
-     *  configured mode. */
-    bool vcmRuns() const { return !ecfg_.stream_air && ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1; }
-    bool amcRuns() const { return !ecfg_.stream_air && ecfg_.use_amc; }
+    /** VCM and adaptive modulation need the receiver to be told the mode of
+     *  every frame, which the air interface does not do: both are refused
+     *  (refuseModeSchedules) and the carrier keeps its configured mode. */
+    bool vcmRuns() const { return false; }
+    bool amcRuns() const { return false; }
     void refuseModeSchedules();         ///< says so, one sentence each, once a start
     /** Tell the user when the carrier receiver removed input samples that were not valid
      *  numbers (or were impossibly large): one notice with the carrier and the count since the

@@ -197,8 +197,8 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
         bool good = (s.sync_state == SyncState::Locked ||
                      s.sync_state == SyncState::Tracking);
         bool bad  = (s.sync_state == SyncState::Lost);
-        // The stream air interface tunes in over seconds: say that it is at work.
-        const bool tuning = s.sync_state == SyncState::Acquiring && engine_.engineConfig().stream_air;
+        // The receiver tunes in over seconds: say that it is at work.
+        const bool tuning = s.sync_state == SyncState::Acquiring;
         status_sync_->setText(QString(good ? "● %1" : (bad ? "✗ %1" : "○ %1"))
                                   .arg(tuning ? QString("%1...").arg(name) : QString(name)));
         status_sync_->setStyleSheet(
@@ -364,12 +364,6 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
                 pls_widget_->update(static_cast<Modulation>(mod),
                                     static_cast<FECRate>(fec),
                                     slot, total, ok, conf);
-                // Mirror the active (post-AMC/VCM) modcod into the status bar.
-                QString txt = QString("MODCOD %1 / %2")
-                    .arg(QString::fromUtf8(modulationName(static_cast<Modulation>(mod))))
-                    .arg(QString::fromUtf8(fecRateName(static_cast<FECRate>(fec))));
-                if (total > 1) txt += QString("  [VCM %1/%2]").arg(slot).arg(total);
-                status_modcod_->setText(txt);
             });
 
     // Engine report: the Info panel's hierarchical/engine blocks and the
@@ -632,7 +626,6 @@ void MainWindow::restyleStatusBar() {
     const QString faint = QString("color:%1;font-size:11px;")
                               .arg(style::textFaint().name());
     if (status_snr_)    status_snr_->setStyleSheet(dim + mono);
-    if (status_modcod_) status_modcod_->setStyleSheet(dim + mono);
     if (status_preset_) status_preset_->setStyleSheet(faint);
     if (status_tick_)   status_tick_->setStyleSheet(faint + mono);
     // status_sync_ / status_engine_ carry a state colour and are rewritten
@@ -1458,19 +1451,6 @@ void MainWindow::buildStatusBar() {
     status_snr_->setToolTip("Post-equalization signal-to-noise ratio "
                              "estimate from pilot residuals.");
 
-    // Live modcod as signaled in the PLS header — i.e. the modulation/FEC the
-    // transmitter actually selected after AMC/VCM, which may differ from the
-    // configured TX modcod. Updated from DataBridge::plsUpdated.
-    status_modcod_ = new QLabel("MODCOD —");
-    status_modcod_->setStyleSheet("color:#8E8E93;font-size:11px;"
-                                  "font-family:'SF Mono',Menlo,'DejaVu Sans Mono',monospace;");
-    status_modcod_->setMinimumWidth(150);
-    status_modcod_->setToolTip(
-        "Live PLS-signaled modcod — the modulation and FEC rate actually "
-        "carried in the received signaling header (post-AMC / VCM), which "
-        "may differ from the configured TX modcod. Shows the VCM slot index "
-        "when a VCM schedule is active.");
-
     // Engine state — TX/RX frame counters so the user can SEE the engine
     // working. "TX 0  RX 0" while nothing's transmitting; counters tick
     // up at ~30 fps once TX is enabled. Green when frames are flowing,
@@ -1506,8 +1486,6 @@ void MainWindow::buildStatusBar() {
     statusBar()->addWidget(status_sync_);
     statusBar()->addWidget(new QLabel("  "));
     statusBar()->addWidget(status_snr_);
-    statusBar()->addWidget(new QLabel("  "));
-    statusBar()->addWidget(status_modcod_);
     statusBar()->addWidget(new QLabel("  "));
     statusBar()->addWidget(status_engine_);
     statusBar()->addPermanentWidget(status_audio_);
@@ -1987,7 +1965,7 @@ void MainWindow::showAboutDialog() {
         "  Layered min-sum BP (ORBGRAND opt-in)  ·  MMSE + Wiener\n"
         "  PWL LLR  ·  PAPR tone reservation\n"
         "  Hierarchical modulation  ·  VCM superframe\n"
-        "  PLS auto-detect  ·  Opus audio codec\n"
+        "  Opus audio codec\n"
         "  SNR/link budget  ·  FM SCA channel model")
         .arg(GW_BUILD_DATE)
         .arg(QT_VERSION_STR));

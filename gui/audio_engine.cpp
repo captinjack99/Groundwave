@@ -360,7 +360,6 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.rx_acq_seen  = 0;   // a new link counts from zero
     c.rx_gone_seen = 0;
     c.far_long_events_seen = 0;
-    c.far_plan_events_seen = 0;
     c.far_long_open   = false;
     c.sent_log.clear();
     c.sent_first = 1;
@@ -369,10 +368,7 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.hold_run_s      = 0.0;
     c.rx_wait_mode    = -1;
     c.far_long_said   = 0;
-    c.far_plan_said   = -1;
-    c.far_copies_said = 0;
     c.far_long_at = std::chrono::steady_clock::time_point{};
-    c.far_plan_at = std::chrono::steady_clock::time_point{};
     c.rx_state_prev = CarrierRxState::Searching;
     c.frame_number = 0;
     c.tx_mode_refusal_reported = false;
@@ -898,7 +894,7 @@ void AudioEngine::buildCarriers(bool soft) {
             const std::string one = judgePlans(judged_plans_);
             if (c1().plan.has_value()) problem = one;
             else if (!judged_plans_[0].ok) problem = judged_plans_[0].refusal;
-            else problem = carrierLinkProblem(judged_plans_[0].ofdm, ecfg_.stream_air);
+            else problem = carrierLinkProblem(judged_plans_[0].ofdm);
         }
         // An adaptive carrier whose filter cannot give its highest mode's
         // rejection runs a shorter ladder: say so once (again only when the
@@ -1678,7 +1674,6 @@ int AudioEngine::highestModulationBits(const Carrier& c) const {
 }
 
 void AudioEngine::refuseModeSchedules() {
-    if (!ecfg_.stream_air) return;
     if (ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1 && once_.say("stream-vcm"))
         notify("VCM is not available on this air interface yet; carrier 1 keeps "
                "its configured modulation and code rate.");
@@ -1930,7 +1925,7 @@ CarrierPlan AudioEngine::enginePlanBase(const Carrier& c) const {
     // The receiver's real pull-in, read from the plan's own numerology
     // (which is the carrier's: the loader and the GUI set the carrier's
     // numerology from its plan).
-    return withReceiverPullIn(limitOfdmRate(derivePlan(modem_p_.sample_rate, spec, ecfg_.stream_air),
+    return withReceiverPullIn(limitOfdmRate(derivePlan(modem_p_.sample_rate, spec),
                                               c.index));
 }
 
@@ -2026,7 +2021,7 @@ std::string AudioEngine::judgePlans(std::vector<CarrierPlan>& by_index) const {
     std::string why;
     for (const CarrierPlan& p : plans) {
         if (!p.ok) continue;
-        why = carrierLinkProblem(p.ofdm, ecfg_.stream_air);
+        why = carrierLinkProblem(p.ofdm);
         if (!why.empty()) break;
     }
     if (why.empty()) why = validateCarriersCapped(plans, keys, carrierTxLevelsDb(inj));
@@ -2087,28 +2082,16 @@ std::vector<uint8_t> AudioEngine::declaredModesOf(const Carrier& c) const {
     return out;
 }
 
-LinkFrameProfile AudioEngine::frameProfileOf(const Carrier& c) const {
-    const std::vector<uint8_t> declared = declaredModesOf(c);
-    if (declared.empty())
-        throw std::invalid_argument(
-            "The configured modulation and code rate are not a mode of this air "
-            "interface; choose another pair (for example QPSK 1/2).");
-    // A preamble pinned in the plan (FrameParams::profile_long_syms) is held
-    // against what the declared modes need; a pin below it is refused with a
-    // sentence, never raised.
-    return frameProfileOfPlan(c.ofdm, declared, c.frame, 0.100);
-}
-
 CarrierLinkConfig AudioEngine::linkConfigOf(const Carrier& c) const {
-    if (!ecfg_.stream_air) return makeCarrierLinkConfig(c.ofdm, frameProfileOf(c), 1.0);
     CarrierModes m;
     m.declared = declaredModesOf(c);
     if (m.declared.empty())
         throw std::invalid_argument(
             "The configured modulation and code rate are not a mode of this air "
             "interface; choose another pair (for example QPSK 1/2).");
-    // A preamble pinned in the plan is held against what the modes need, as in
-    // frameProfileOf(); 0 leaves the count to the rule.
+    // A preamble pinned in the plan (FrameParams::profile_long_syms) is held
+    // against what the modes need: a pin below it is refused with a sentence,
+    // never raised. 0 leaves the count to the rule.
     if (c.frame.profile_long_syms != 0)
         m.preamble_long_syms =
             static_cast<uint8_t>(preambleLongSymsOfPlan(c.ofdm, m.declared, c.frame));
@@ -2491,7 +2474,7 @@ bool AudioEngine::restartInNewModes() {
 void AudioEngine::syncConfig() {
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        built_config_     = ecfg_.stream_air ? configWithoutModes() : std::string();
+        built_config_     = configWithoutModes();
         ecfg_since_build_ = false;
         cal_ = state_.calibration;
         injection_pct_[0] = state_.carrier1_injection_percent;
@@ -2559,7 +2542,7 @@ void AudioEngine::syncConfig() {
     // on 0 Hz), not to the tuned frequency.
     for (Carrier& c : carriers_) {
         if (!c.plan.has_value() || c.plan->route != CarrierRoute::IQPair) continue;
-        const CarrierPlan dp = derivePlan(modem_p_.sample_rate, *c.plan, ecfg_.stream_air);
+        const CarrierPlan dp = derivePlan(modem_p_.sample_rate, *c.plan);
         if (dp.ok) c.center_hz = dp.center_hz;
     }
     // Microphone capture runs at the audio rate and the engine reads it by
@@ -2645,8 +2628,7 @@ void AudioEngine::syncConfig() {
         MicCapture mc;
         // It is read once a frame, so it holds the longest frame there can be.
         mc.ring = std::make_unique<RingBuffer>(
-            ecfg_.stream_air ? (kAirFrameMaxSeconds + 2) * size_t{kAudioSampleRate}
-                             : size_t{kAudioSampleRate});
+            (kAirFrameMaxSeconds + 2) * size_t{kAudioSampleRate});
         mc.dev  = std::make_unique<HWAudioDevice>();
         mc.cfg.sample_rate    = kAudioSampleRate;  // audio rate, not RF
         mc.cfg.capture_device = sc.input_device;
@@ -2906,7 +2888,7 @@ void AudioEngine::rebuildDSP() {
     built_gen_ = gen;
     // The device layer stays whatever kind of rebuild would follow: nothing it
     // is built from is in that one change.
-    if (!forced && single && ecfg_.stream_air && modem_ &&
+    if (!forced && single && modem_ &&
         ecfg_.use_hw_audio == (hw_audio_ != nullptr) && (!hw_audio_ || hw_audio_->isRunning()) &&
         restartInNewModes())
         return;
@@ -4056,7 +4038,7 @@ size_t AudioEngine::emitFrame(Carrier& c) {
 
     // Mode of this frame (VCM slot, test override, or the configured one). A
     // change switches the transmitter only; the receiver learns it from the
-    // frame's PLS.
+    // signal.
     const int mode = nextTxMode(c);
     if (mode < 0 || (mode != tx.mode() && !tx.setMode(static_cast<uint8_t>(mode)))) {
         if (!c.tx_mode_refusal_reported) {
@@ -4093,7 +4075,7 @@ size_t AudioEngine::emitFrame(Carrier& c) {
     // either on the air complete or not at all.
     feedFrameAudio(c, frame_s);
 
-    // ---- 2. The frame (preamble when due, PLS, codewords) ----
+    // ---- 2. The frame (preamble when due, codewords) ----
     ComplexBuf burst;
     burst.reserve(frame_len);
     // Read before the transmitter moves on to the next frame.
@@ -4296,7 +4278,7 @@ void AudioEngine::applyLoopbackAWGN(ComplexBuf& burst, const Carrier& c) {
     // (unit-average-energy) constellation point times the TX gain squared,
     // and complex white noise of variance s2 per sample puts N·s2 into every
     // FFT bin. Hence s2 = Es / (N · Es/N0), per sample of the WHOLE burst —
-    // preamble, PLS and codeword see the same channel. Each sample is
+    // preamble and codeword see the same channel. Each sample is
     // noised once, here; the previous path re-noised whatever the receiver
     // had not drained yet on every tick (3 dB of unearned penalty on any
     // backlog) and measured its "signal power" over samples that already
@@ -6556,7 +6538,7 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
             }
         }
         // Constellation of the frame just decoded: its codewords' own cells
-        // (filler and PLS cells are not in it).
+        // (filler cells are not in it).
         if (c.index == 0 && frame_decoded && !rx.lastCells().empty()) {
             std::lock_guard<std::mutex> lock(state_.mtx);
             state_.constellation.push(rx.lastCells());
@@ -6753,16 +6735,12 @@ void AudioEngine::reportFarEnd(Carrier& c) {
 
     // A receiver built after the link (an adaptive rebuild) counts from zero.
     if (st.far_long_events < c.far_long_events_seen) c.far_long_events_seen = st.far_long_events;
-    if (st.far_plan_events < c.far_plan_events_seen) c.far_plan_events_seen = st.far_plan_events;
-    bool       long_rose = st.far_long_events > c.far_long_events_seen;
-    const bool plan_rose = !c.link_cfg.air.on && st.far_plan_events > c.far_plan_events_seen;
+    bool long_rose = st.far_long_events > c.far_long_events_seen;
     c.far_long_events_seen = st.far_long_events;
-    c.far_plan_events_seen = st.far_plan_events;
 
-    // A preamble with this end's count, or a PLS of this end's plan, clears
-    // the receiver's figure; the next difference is then said at once.
+    // A preamble with this end's count clears the receiver's figure; the next
+    // difference is then said at once.
     if (st.far_long_syms == 0) c.far_long_said = 0;
-    if (st.far_plan_check < 0) { c.far_plan_said = -1; c.far_copies_said = 0; }
 
     if (c.link_cfg.air.on) {
         // One preamble can be searched more than once and be counted each time.
@@ -6805,20 +6783,6 @@ void AudioEngine::reportFarEnd(Carrier& c) {
                    .arg(st.far_long_syms)
                    .arg(static_cast<int>(own.preamble_long_syms))
                    .arg(action));
-    }
-    if (plan_rose && st.far_plan_check >= 0 &&
-        (st.far_plan_check != c.far_plan_said || st.far_pls_copies != c.far_copies_said ||
-         due(c.far_plan_at))) {
-        c.far_plan_said   = st.far_plan_check;
-        c.far_copies_said = st.far_pls_copies;
-        c.far_plan_at     = now;
-        notify(QString("Carrier %1: frames from the other station are heard but not decoded, "
-                       "because its plan differs (its plan check is %2 and this end's is %3). "
-                       "%4")
-                   .arg(c.index + 1)
-                   .arg(st.far_plan_check)
-                   .arg(static_cast<int>(linkPlanCheck(own)))
-                   .arg(match));
     }
 }
 
@@ -7091,8 +7055,7 @@ void AudioEngine::amcStep(Carrier& c) {
     if (c.index != 0) return;   // adaptation drives carrier 1 only
     // ---- AMC live loop ----
     // Feed the measured SNR into the selector, accept its ModCod
-    // recommendation and write it back into AppState; the PLS carries the
-    // change to the receiver. A pair the link's mode table does not have is
+    // recommendation and write it back into AppState. A pair the link's mode table does not have is
     // not taken.
     if (!amcRuns()) return;
     // AMC switched on while running: limit it to this link's modes first.

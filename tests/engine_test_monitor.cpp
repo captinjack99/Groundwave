@@ -1099,7 +1099,6 @@ void testOverrunNotice(QCoreApplication&) {
     AppState st;
     (void)setBand(st, {"", 0, 0, 0, 0});
     AudioEngineConfig ec;
-    ec.stream_air = true;
     ec.use_hw_audio = true;
     ec.test_null_device = true;
     DataBridge bridge(st);
@@ -1170,7 +1169,6 @@ void testPassLongFrame(QCoreApplication& app) {
     st.calibration.spectrum_check = false;
     st.tx_enabled = true;
     AudioEngineConfig ec;
-    ec.stream_air = true;
     ec.use_hw_audio = true;
     ec.test_null_device = true;
     DataBridge bridge(st);

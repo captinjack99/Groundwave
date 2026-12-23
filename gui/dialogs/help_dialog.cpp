@@ -283,8 +283,8 @@ them with kernel-shifted tones that null large time-domain peaks.</p>
 <h3 style="color:#0099FF;">Sync FSM</h3>
 <p>The receiver progresses through <b>Searching</b> →
 <b>Acquiring</b> → <b>Locked</b> → <b>Tracking</b> → <b>Lost</b>
-based on Zadoff-Chu preamble correlation, pilot quality, and PLS
-decode confirmations. The status bar shows the current state.</p>
+based on Zadoff-Chu preamble correlation, pilot quality, and
+decoded codewords. The status bar shows the current state.</p>
 )HTML";
 }
 

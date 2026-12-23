@@ -165,7 +165,6 @@ private:
     QLabel* status_tick_   = nullptr;   // engine tick latency max/avg
     QLabel* status_engine_ = nullptr;   // engine running/stopped + frame counter
     QLabel* status_audio_  = nullptr;   // audio_monitor health (tri-state)
-    QLabel* status_modcod_ = nullptr;   // live PLS-signaled modcod (post-AMC/VCM)
 
     // Non-modal configuration palettes. Single instance while open
     // (re-open raises), recreated on each open so they always seed from
