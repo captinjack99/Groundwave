@@ -1638,7 +1638,7 @@ private:
     std::array<std::atomic<size_t>, MAX_STREAMS> monitor_waiting_{};
     std::atomic<uint64_t> monitor_dropped_{0};
     std::vector<RingBuffer*> monitorRings() const;
-    const Carrier& carrierOfStream(size_t id) const;
+    const Carrier& carrierOfStream(size_t id) const;   ///< carrier 1 for a stream on none, as lane 0 without streams
     /** Append decoded audio to a stream's lane, up to its bound. */
     void queueMonitor(size_t id, const float* pcm, size_t n);
     /** Move what waits into the rings, as far as they have room. */
@@ -1662,6 +1662,10 @@ private:
     uint64_t     overrun_unreported_resyncs_ = 0;
     bool         overrun_noticed_ = false;
     std::chrono::steady_clock::time_point last_overrun_notice_{};
+    std::chrono::steady_clock::time_point overrun_since_{};   ///< the first one not yet reported
+    /// Longest a notice waits for the receiver to reach the hole: the capture
+    /// ring holds 2 s.
+    static constexpr double OVERRUN_WAIT_S = 3.0;
     static constexpr double OVERRUN_NOTICE_INTERVAL_S = 5.0;
     /// The same far-end finding is said again no sooner than this (seconds).
     static constexpr double FAR_END_NOTICE_INTERVAL_S = 60.0;

@@ -1853,9 +1853,11 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         return;
     }
     c.link_cfg = lc;
-    if (txRingSeconds(lc) > tx_ring_s_.load(std::memory_order_relaxed)) {
+    if (!passPaced() && txRingSeconds(lc) > tx_ring_s_.load(std::memory_order_relaxed)) {
         // A rebuild that kept the device layer: its ring is too short for this
-        // frame, which would wait for room for ever.
+        // frame, which would wait for room for ever. With a pass-through no
+        // frame waits for room (the converter holds it, processTX), and the
+        // composite would stop for nothing.
         tx_ring_asked_s_ = txRingSeconds(lc);
         requestFullRebuild();
     }
@@ -4558,16 +4560,15 @@ void AudioEngine::deviceHealth() {
         const uint64_t ev = hw_audio_->captureOverrunEvents();
         const uint64_t ov = hw_audio_->captureOverrunFrames();
         if (ov != last_capture_overruns_ || ev != last_capture_overrun_events_) {
-            overrun_unreported_samples_ += ov - last_capture_overruns_;
-            overrun_unreported_events_  += ev - last_capture_overrun_events_;
+            if (overrun_unreported_events_ == 0) overrun_since_ = std::chrono::steady_clock::now();
+            const uint64_t events = counterRise(ev, last_capture_overrun_events_);
+            overrun_unreported_samples_ += counterRise(ov, last_capture_overruns_);
+            overrun_unreported_events_  += events;
             // Samples were lost from the middle of the capture: every symbol
             // boundary after the hole is shifted by the loss. The hole's place
             // is known once its event is, which may be a tick after its samples.
-            const bool hole = ev != last_capture_overrun_events_;
-            last_capture_overrun_events_ = ev;
-            last_capture_overruns_ = ov;
             status_.capture_overruns = ov;
-            if (hole && modem_) {
+            if (events > 0 && modem_) {
                 const size_t held = multi_channel_ && mc_rx_ring_ ? mc_rx_ring_->available() / cap_ch_
                                                                   : modem_->rxRing().available();
                 const uint64_t since = hw_audio_->captureFramesSinceOverrun();
@@ -4580,10 +4581,13 @@ void AudioEngine::deviceHealth() {
         // costs the GUI thread a status-bar update, a TX-panel refresh and a
         // link-budget recompute — work it can least afford then. The live
         // count is in EngineStatus::capture_overruns regardless.
-        // It waits for the holes still ahead, so that it can say what they did.
+        // It waits for the holes still ahead, so that it can say what they did,
+        // but not for ever: an engine that stays too slow always has one ahead.
         reportCaptureHoles();
         const auto now = std::chrono::steady_clock::now();
-        if (overrun_unreported_events_ > 0 && holes_ahead_.empty() &&
+        const bool settled = holes_ahead_.empty() ||
+            now - overrun_since_ >= std::chrono::duration<double>(OVERRUN_WAIT_S);
+        if (overrun_unreported_events_ > 0 && settled &&
             (!overrun_noticed_ ||
              now - last_overrun_notice_ >=
                  std::chrono::duration<double>(OVERRUN_NOTICE_INTERVAL_S))) {
@@ -6990,7 +6994,7 @@ void AudioEngine::handleStreamFrame(Carrier& c, const CarrierRxFrame& f) {
     }
     c.hold_run_s = f.from_hold ? c.hold_run_s + frame_s : 0.0;
     for (size_t id = 0; id < monitor_.size(); ++id) {
-        if (((c.stream_mask >> id) & 1u) == 0) continue;
+        if (&carrierOfStream(id) != &c) continue;
         MonitorLane& lane = monitor_[id];
         if (f.from_hold && lane.waiting() == 0 && c.hold_run_s == frame_s) lane.hold_s = 0.0;
         lane.hold_s = std::max(lane.hold_s, c.hold_run_s);

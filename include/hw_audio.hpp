@@ -171,6 +171,15 @@ inline size_t ringsReadMixed(RingBuffer* const* rings, size_t count,
     return most;
 }
 
+/** What a counter of the device rose by since it stood at `seen`, which takes
+ *  the new value. A device sets its counters back to 0 whenever it is asked to
+ *  open, also when that fails: a reading below `seen` counts from 0. */
+inline uint64_t counterRise(uint64_t now, uint64_t& seen) {
+    const uint64_t rise = now < seen ? now : now - seen;
+    seen = now;
+    return rise;
+}
+
 /// Most channels startDuplexChannels() opens in either direction.
 constexpr uint32_t kMaxDeviceChannels = 32;
 

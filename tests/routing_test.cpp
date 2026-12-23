@@ -1597,20 +1597,24 @@ void test_hw_frames() {
                 if (whole ? dev.startDuplexChannels(out, in, hc) : dev.start(out, in, hc)) {
                     std::vector<float> x(width * size);
                     const auto t1 = std::chrono::steady_clock::now();
-                    // A round is void when the ring overflows again before it is looked at.
+                    // A round is void when the ring overflows again before it was looked at three
+                    // times. The callback counts its frames before it writes them, so a look in
+                    // between finds the hole one callback early, which the engine allows for; it
+                    // must never come out late. The latest of the looks counts.
                     while (!found && std::chrono::steady_clock::now() - t1 < std::chrono::seconds(10)) {
                         const uint64_t was = dev.captureOverrunEvents();
                         while (dev.captureOverrunEvents() == was && std::chrono::steady_clock::now() - t1 < std::chrono::seconds(10))
                             std::this_thread::sleep_for(std::chrono::milliseconds(2));
                         in.read(x.data(), width * (size - left));
                         const uint64_t ev = dev.captureOverrunEvents();
-                        for (int i = 0; i < 40 && !found && dev.captureOverrunEvents() == ev; ++i) {
+                        before = 0;
+                        for (int i = 0, looks = 0; i < 40 && !found && dev.captureOverrunEvents() == ev; ++i) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(2));
                             const uint64_t since = dev.captureFramesSinceOverrun();
                             const size_t level = in.available() / width;
                             if (since == 0 || dev.captureFramesSinceOverrun() != since || dev.captureOverrunEvents() != ev) continue;
-                            before  = level - static_cast<size_t>(since);
-                            found = true;
+                            before = std::max(before, level - static_cast<size_t>(since));
+                            found  = ++looks == 3;
                         }
                     }
                     dev.stop();

@@ -22,6 +22,10 @@
  *                    rebuild leaves the other carrier alone
  *   capture-hole     samples missing from the capture, while tuning in and while
  *                    locked: the receiver is told at the hole, once
+ *   counters-reset   a device that does not open again is no overrun
+ *   overrun-notice   an engine that stays too slow says that samples are lost
+ *   no-streams       the engine's own tone, without a stream: nothing dropped at the lock
+ *   pass-long-frame  a pass-through goes on when a carrier's frames get longer than the queue
  *
  * The harness is engine_test_common.hpp.
  */
@@ -1066,6 +1070,145 @@ void testCaptureHole(QCoreApplication& app) {
                }, 18.0);
 }
 
+void waitFor(double seconds) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < seconds) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+// A device that is gone is asked to open again every 3 s, and every attempt
+// sets its counters back. What is told of lost samples counts on from there.
+void testCountersReset(QCoreApplication&) {
+    std::printf("\n--- counters-reset: a device that does not open again ---\n");
+    HWAudioDevice d;
+    RingBuffer tx(4800), rx(960);   // nobody reads rx: it overruns
+    HWAudioConfig cfg;
+    cfg.sample_rate = 48000;
+    const bool up = d.initNullBackend() && d.start(tx, rx, cfg);
+    waitFor(0.4);
+    d.stop();
+    uint64_t events = d.captureOverrunEvents(), frames = d.captureOverrunFrames();
+    const uint64_t before = events;
+    cfg.capture_name = "no such device";
+    const bool again = d.start(tx, rx, cfg);
+    const uint64_t e = counterRise(d.captureOverrunEvents(), events), f = counterRise(d.captureOverrunFrames(), frames);
+    char m[240];
+    std::snprintf(m, sizeof(m), "%llu overruns, the device %s again, its count then %llu: %llu more overruns and %llu more samples reported",
+                  static_cast<unsigned long long>(before), again ? "opens" : "does not open", static_cast<unsigned long long>(events),
+                  static_cast<unsigned long long>(e), static_cast<unsigned long long>(f));
+    check(up && before > 0 && !again && e == 0 && f == 0, m);
+    uint64_t seen = 7;
+    const bool counts = counterRise(9, seen) == 2 && counterRise(3, seen) == 3 && counterRise(3, seen) == 0;
+    check(counts, "a count that went on, one set back, and one that stands");
+}
+
+// A computer that is too slow for good: the engine's thread is held for 500 ms
+// again and again, so the capture ring stays full and there is always another
+// hole ahead. The user has to be told all the same.
+void testOverrunNotice(QCoreApplication&) {
+    std::printf("\n--- overrun-notice: an engine that stays behind its capture device ---\n");
+    AppState st;
+    (void)setBand(st, {"", 0, 0, 0, 0});
+    AudioEngineConfig ec;
+    ec.stream_air = true;
+    ec.use_hw_audio = true;
+    ec.test_null_device = true;
+    DataBridge bridge(st);
+    AudioEngine eng(st, bridge);
+    const auto start = std::chrono::steady_clock::now();
+    const auto now = [start] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
+    std::atomic<double> told{-1.0};
+    std::string text;   // written on the engine's thread, read after its end
+    QObject::connect(&eng, &AudioEngine::engineError, &eng, [&](const QString& n) {
+        if (!n.startsWith("Capture overrun") || told.load() >= 0.0) return;
+        text = n.toStdString();
+        told = now();
+    }, Qt::DirectConnection);
+    eng.setEngineConfig(ec);
+    eng.startup();
+    waitFor(0.5);
+    auto* work = new QObject;
+    work->moveToThread(eng.thread());
+    double lost = -1.0;
+    for (int i = 0; i < 80 && told.load() < 0.0 && (lost < 0.0 || now() < lost + 8.0); ++i) {
+        QMetaObject::invokeMethod(work, [] { std::this_thread::sleep_for(std::chrono::milliseconds(500)); }, Qt::BlockingQueuedConnection);
+        waitFor(0.012);
+        if (lost < 0.0 && snapshot(st).status.capture_overruns > 0) lost = now();
+    }
+    const double end = now();
+    work->deleteLater();
+    eng.shutdown();
+    QCoreApplication::processEvents();
+    char m[300];
+    std::snprintf(m, sizeof(m), "samples lost from %.1f s on, the user told at %.1f s, the engine held until %.1f s ('%s')",
+                  lost, told.load(), end, text.substr(0, 70).c_str());
+    check(lost > 0.0 && told.load() >= 0.0 && told.load() <= end && told.load() < lost + 5.0, m);
+}
+
+// With every stream switched off the engine sends and plays its own tone. What
+// was held at the lock is played whole there too.
+void testNoStreams(QCoreApplication& app) {
+    std::printf("\n--- no-streams: the audio held at the lock without a stream ---\n");
+    Heard h;
+    Behind b;
+    const double T = 12.0;
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+                                twoStreamCarriers(st, ec);
+                                st.carrier2.enabled = false;
+                                for (StreamConfig& s : st.stream_configs) s.enabled = false;
+                                ec.tone_freq_hz = 500.f;
+                                ec.tone_amplitude = 0.4f;
+                            }, T, listen(h, T), [&b](AudioEngine& e) { b.look(e, 0); });
+    printNotices(r);
+    const double t = h.first(500.0);
+    char m[240];
+    std::snprintf(m, sizeof(m), "the tone from %.2f s on, in %.0f %% of the time after it, %.2f s of audio held at the lock, %llu samples dropped",
+                  t, 100.0 * h.share(500.0, t + 0.1, T - 0.1), b.held, static_cast<unsigned long long>(h.dropped.back()));
+    check(t > 0.0 && b.held > 1.0 && h.share(500.0, t + 0.1, T - 0.1) >= 0.99 && h.dropped.back() == 0, m);
+}
+
+// A pass-through runs and carrier 1 goes to a band whose frame is longer than
+// the transmit ring. No frame waits for room in the ring there, so the device
+// must not be opened again: the station's composite would stop.
+void testPassLongFrame(QCoreApplication& app) {
+    std::printf("\n--- pass-long-frame: a long frame beside a pass-through ---\n");
+    AppState st;
+    (void)setBand(st, {"", 0, 0, 0, 0});
+    routingCounts(st, 1, 1);
+    PassThroughEntry p;
+    p.capture_ch = 0; p.playback_ch = 0; p.delay_samples = 480;
+    st.routing.pass_through.push_back(p);
+    st.calibration.spectrum_check = false;
+    st.tx_enabled = true;
+    AudioEngineConfig ec;
+    ec.stream_air = true;
+    ec.use_hw_audio = true;
+    ec.test_null_device = true;
+    DataBridge bridge(st);
+    AudioEngine eng(st, bridge);
+    QObject::connect(&eng, &AudioEngine::engineError, &app, [](const QString& n) { std::printf("    notice: %s\n", n.left(160).toStdString().c_str()); });
+    eng.setEngineConfig(ec);
+    eng.startup();
+    waitFor(1.5);
+    const double ring = eng.txRingHeldSeconds();
+    const uint64_t sent = snapshot(st).stats.frames_tx;
+    const bool set = setBand(st, {"1 kHz", 1000, 2000, 23.4375, 0.004});
+    eng.onConfigChanged();
+    waitFor(6.0);
+    const CarrierLinkConfig cfg = eng.linkConfigSnapshot(0);
+    const Snapshot s = snapshot(st);
+    const double after = eng.txRingHeldSeconds();
+    eng.shutdown();
+    QCoreApplication::processEvents();
+    char m[300];
+    std::snprintf(m, sizeof(m), "a frame that asks for %.2f s, the ring %.2f s before and %.2f s after the change, %llu frames sent before and %llu after, "
+                  "%llu samples missing at the device", AudioEngine::txRingSeconds(cfg), ring, after, static_cast<unsigned long long>(sent),
+                  static_cast<unsigned long long>(s.stats.frames_tx), static_cast<unsigned long long>(s.status.playback_underruns));
+    check(set && cfg.air.on && AudioEngine::txRingSeconds(cfg) > ring && after == ring && s.stats.frames_tx > 0, m);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1083,6 +1226,10 @@ int main(int argc, char** argv) {
             {"status-line", testStatusLine},
             {"live-edits", testLiveEdits},
             {"capture-hole", testCaptureHole},
+            {"counters-reset", testCountersReset},
+            {"overrun-notice", testOverrunNotice},
+            {"no-streams", testNoStreams},
+            {"pass-long-frame", testPassLongFrame},
         },
         {}};
     return runProgram(program, argc, argv);
