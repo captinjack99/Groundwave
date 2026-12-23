@@ -400,14 +400,18 @@ if(TARGET gw_gui)
         auto-rate-exclusive open-failures snapshots high-rate)
     set(GW_ENGINE_neighbor chan-neighbor)
 
-    set(GW_ENGINE_repairs_ENTRIES repairs)
+    set(GW_ENGINE_repairs_ENTRIES repairs repairs_burst repairs_fixb repairs_fixd)
     set(GW_ENGINE_repairs
         legacy-device pass-exact capture-channels iq-route full-scale pass-carrier
-        cal-pilot cal-spectrum cal-tone burst-start wide-offset squelch-off
+        cal-pilot cal-spectrum cal-tone wide-offset)
+    set(GW_ENGINE_repairs_burst burst-start squelch-off fixb2-drift)
+    set(GW_ENGINE_repairs_fixb
         fixb1-refused fixb1-rebuild fixb1-calibration fixb1-margin fixb2-blocked
-        fixb2-amc fixb2-amc-one fixb2-unit-peak fixb2-drift fixb2-tone-ref
-        fixb2-checked-entry fixb2-rate-retry fixb2-rate-below fixb2-iq-pair
-        fixb2-ref-band fixd-iq-pairs fixd-ref-band fixd-peak-moved fixd-dc-blocker)
+        fixb2-amc fixb2-amc-one fixb2-unit-peak)
+    set(GW_ENGINE_repairs_fixd
+        fixb2-tone-ref fixb2-checked-entry fixb2-rate-retry fixb2-rate-below
+        fixb2-iq-pair fixb2-ref-band fixd-iq-pairs fixd-ref-band fixd-peak-moved
+        fixd-dc-blocker)
 
     set(GW_ENGINE_planner_ENTRIES planner unequal_levels profile_plan amc_cap)
     set(GW_ENGINE_planner
