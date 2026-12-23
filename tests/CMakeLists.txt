@@ -520,3 +520,8 @@ add_test(NAME air_preamble_test COMMAND air_preamble_test)
 add_executable(equalizer_hold_test equalizer_hold_test.cpp)
 target_link_libraries(equalizer_hold_test gw_core)
 add_test(NAME equalizer_hold_test COMMAND equalizer_hold_test)
+# Pilot values from samples and the pilot timing, on the test signal of the
+# stream air interface.
+add_executable(air_pilot_reader_test air_pilot_reader_test.cpp)
+target_link_libraries(air_pilot_reader_test gw_core)
+add_test(NAME air_pilot_reader_test COMMAND air_pilot_reader_test)
