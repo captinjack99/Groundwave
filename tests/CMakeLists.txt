@@ -539,7 +539,9 @@ add_test(NAME preamble_search_test COMMAND preamble_search_test)
 # The pooled per-frame channel estimate at low SNR, through CarrierTx and CarrierRx.
 add_executable(low_snr_estimate_test low_snr_estimate_test.cpp)
 target_link_libraries(low_snr_estimate_test gw_core)
-add_test(NAME low_snr_estimate_test COMMAND low_snr_estimate_test)
+foreach(part real genie large)
+    add_test(NAME low_snr_estimate_test_${part} COMMAND low_snr_estimate_test ${part})
+endforeach()
 
 # CarrierRx behind CarrierTx: loopback, impairments, chunking, lock loss and
 # recovery, noise, mode changes.
