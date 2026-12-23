@@ -7,7 +7,7 @@
 //   carrier_rx_track_test still       no drift, at the loss point: how far the correction wanders
 //   carrier_rx_track_test rate        the drift rate that is read off a clean signal
 //   carrier_rx_track_test held        the resampler's loop leaves the frames of the attempt alone
-//   carrier_rx_track_test measure PLAN MODE air|old OVER_DB PPM DRIFT AFC RUNS SECONDS [SEED] [POOL_DB] [CUBIC]
+//   carrier_rx_track_test measure PLAN MODE OVER_DB PPM DRIFT AFC RUNS SECONDS [SEED] [POOL_DB] [CUBIC]
 //       prints codewords decoded, tried, and sent; DRIFT in Hz/s. CUBIC 1: the
 //       clock error is taken out ahead of the receiver by SFOResampler at the
 //       exact ratio
@@ -68,7 +68,6 @@ void drift(ComplexBuf& x, double off_hz, double rate, double fs) {
 struct Case {
     OFDMParams ofdm;
     uint8_t mode = 48;
-    bool    air = true;
     double  over_db = 3.0;      ///< over the mode's loss point
     double  ppm = 0.0;
     double  drift_hz_s = 0.0;
@@ -84,14 +83,9 @@ struct Case {
 };
 
 CarrierLinkConfig configOf(const Case& c) {
-    CarrierLinkConfig cfg;
-    if (c.air) {
-        CarrierModes m;
-        m.declared = {c.mode};
-        cfg = makeCarrierLinkConfig(c.ofdm, m);
-    } else {
-        cfg = makeCarrierLinkConfig(c.ofdm, c.mode, 0.100, 1.0);   // a header on every frame
-    }
+    CarrierModes m;
+    m.declared = {c.mode};
+    CarrierLinkConfig cfg = makeCarrierLinkConfig(c.ofdm, m);
     cfg.tx_mode = c.mode;
     cfg.afc = c.afc;
     cfg.pooled_estimate_threshold_db = c.pool_db;
@@ -121,7 +115,7 @@ struct Out {
 
 void damage(ComplexBuf& x, size_t at, const CarrierLinkConfig& cfg, Harm h, uint32_t seed) {
     const size_t n = carrierPreambleSamples(cfg);
-    const size_t longs = cfg.air.on ? cfg.air.preamble_long_syms : cfg.frame.preamble_long_syms;
+    const size_t longs = cfg.air.preamble_long_syms;
     const size_t long_at = at + n - longs * cfg.ofdm.symbolLength();
     if (h == Harm::Payload) {
         const double p = meanPower(ComplexBuf(x.begin() + static_cast<std::ptrdiff_t>(at),
@@ -173,7 +167,7 @@ Out runCase(const Case& c, uint32_t seed, Harm harm = Harm::None, size_t hurt = 
         x.swap(y);
     }
     CarrierRx rx(cfg);
-    if (c.air && c.told) rx.setAcquisitionForTest(airWordEncode(c.mode, 0), 0);
+    if (c.told) rx.setAcquisitionForTest(airWordEncode(c.mode, 0), 0);
     Out o;
     bool locked = false;
     for (size_t i = 0; i < x.size(); i += c.chunk) {
@@ -209,8 +203,8 @@ double deviation(const std::vector<double>& v) {
 
 std::string nameOf(const airtest::Plan& p, const Case& c) {
     char b[160];
-    std::snprintf(b, sizeof b, "%s mode %d %s, %+.0f ppm, %+.1f Hz/s", p.name, c.mode,
-                  c.air ? "stream" : "frame a codeword", c.ppm, c.drift_hz_s);
+    std::snprintf(b, sizeof b, "%s mode %d, %+.0f ppm, %+.1f Hz/s", p.name, c.mode,
+                  c.ppm, c.drift_hz_s);
     return b;
 }
 
@@ -236,17 +230,13 @@ void allDecode(const airtest::Plan& p, const Case& c, uint32_t seeds, size_t at_
 // all of mode 8's at 200.
 void clock(size_t pi) {
     const airtest::Plan p = plans()[pi];
-    for (const bool air : {true, false})
-        for (const int mode : {48, 8})
-            for (const double ppm : {-200.0, 100.0, 200.0}) {
-                Case c;
-                c.ofdm = p.p; c.mode = static_cast<uint8_t>(mode); c.air = air; c.ppm = ppm;
-                c.seconds = pi == 4 ? 12.0 : 15.0;
-                // One case loses a lock once, with or without the drift term:
-                // the frame-a-codeword format on FFT 64, mode 48, at -200 ppm.
-                // Every codeword it tries still decodes.
-                allDecode(p, c, 2, 20, pi == 0 && !air && mode == 48 && ppm < 0.0 ? 1 : 0);
-            }
+    for (const int mode : {48, 8})
+        for (const double ppm : {-200.0, 100.0, 200.0}) {
+            Case c;
+            c.ofdm = p.p; c.mode = static_cast<uint8_t>(mode); c.ppm = ppm;
+            c.seconds = pi == 4 ? 12.0 : 15.0;
+            allDecode(p, c, 2, 20, 0);
+        }
 }
 
 // With the correction held to 0.15 subcarrier a preamble, whatever the drift
@@ -254,13 +244,12 @@ void clock(size_t pi) {
 // from 22 Hz/s on (FFT 64).
 void drifts() {
     struct Row { size_t plan; double rate; };
-    for (const Row r : {Row{5, 5.0}, Row{5, -5.0}, Row{1, 5.0}, Row{0, 25.0}, Row{0, -25.0}})
-        for (const bool air : {true, false}) {
-            const airtest::Plan p = plans()[r.plan];
-            Case c;
-            c.ofdm = p.p; c.mode = 8; c.air = air; c.over_db = 9.6; c.drift_hz_s = r.rate; c.seconds = 40.0;
-            allDecode(p, c, 2, 100);
-        }
+    for (const Row r : {Row{5, 5.0}, Row{5, -5.0}, Row{1, 5.0}, Row{0, 25.0}, Row{0, -25.0}}) {
+        const airtest::Plan p = plans()[r.plan];
+        Case c;
+        c.ofdm = p.p; c.mode = 8; c.over_db = 9.6; c.drift_hz_s = r.rate; c.seconds = 40.0;
+        allDecode(p, c, 2, 100);
+    }
 }
 
 // One damaged preamble in a drift. Its neighbors are whole, so the lock must
@@ -407,27 +396,26 @@ void held() {
 }
 
 int measure(int argc, char** argv) {
-    if (argc < 11) { std::printf("measure PLAN MODE air|old OVER_DB PPM DRIFT AFC RUNS SECONDS [SEED]\n"); return 2; }
+    if (argc < 10) { std::printf("measure PLAN MODE OVER_DB PPM DRIFT AFC RUNS SECONDS [SEED]\n"); return 2; }
     Case c;
     const airtest::Plan p = plans()[static_cast<size_t>(std::atoi(argv[2]))];
     c.ofdm = p.p;
     c.mode = static_cast<uint8_t>(std::atoi(argv[3]));
-    c.air = std::string(argv[4]) == "air";
-    c.over_db = std::atof(argv[5]);
-    c.ppm = std::atof(argv[6]);
-    c.drift_hz_s = std::atof(argv[7]);
-    c.afc = std::atoi(argv[8]) != 0;
-    const int runs = std::atoi(argv[9]);
-    c.seconds = std::atof(argv[10]);
-    const uint32_t seed0 = argc > 11 ? static_cast<uint32_t>(std::atoi(argv[11])) : 1u;
-    if (argc > 12) c.pool_db = static_cast<float>(std::atof(argv[12]));
-    if (argc > 13) c.cubic = std::atoi(argv[13]) != 0;
+    c.over_db = std::atof(argv[4]);
+    c.ppm = std::atof(argv[5]);
+    c.drift_hz_s = std::atof(argv[6]);
+    c.afc = std::atoi(argv[7]) != 0;
+    const int runs = std::atoi(argv[8]);
+    c.seconds = std::atof(argv[9]);
+    const uint32_t seed0 = argc > 10 ? static_cast<uint32_t>(std::atoi(argv[10])) : 1u;
+    if (argc > 11) c.pool_db = static_cast<float>(std::atof(argv[11]));
+    if (argc > 12) c.cubic = std::atoi(argv[12]) != 0;
     const CarrierLinkConfig cfg = configOf(c);
     const size_t S = carrierFrameSamples(cfg) / cfg.ofdm.symbolLength();
     size_t ok = 0, tried = 0, sent = 0, lost = 0, missed = 0, retunes = 0, realigned = 0;
     double sd = 0.0, sr = 0.0;
     std::map<uint32_t, size_t> fails, first;
-    const uint32_t every = c.air ? cfg.air.preamble_every_frames : static_cast<uint32_t>(cfg.preamble_every_frames);
+    const uint32_t every = cfg.air.preamble_every_frames;
     for (int r = 0; r < runs; ++r) {
         const Out o = runCase(c, seed0 + static_cast<uint32_t>(r));
         sd += deviation(o.correction) / runs;
@@ -445,9 +433,9 @@ int measure(int argc, char** argv) {
                 if (i < 4 * every) first[static_cast<uint32_t>(i)] += o.frames[i].stream.failed;
             }
     }
-    std::printf("%s mode %d %s +%.2f dB %+.0f ppm %.2f Hz/s afc %d (S %zu, sym %zu, preamble every %u): ok %zu of %zu tried, %zu sent, "
+    std::printf("%s mode %d +%.2f dB %+.0f ppm %.2f Hz/s afc %d (S %zu, sym %zu, preamble every %u): ok %zu of %zu tried, %zu sent, "
                 "lost %zu, missed %zu, retunes %zu, realigned %zu, correction sd %.4f Hz, rate sd %.4f Hz/s\n",
-                p.name, c.mode, c.air ? "air" : "old", c.over_db, c.ppm, c.drift_hz_s, c.afc ? 1 : 0, S,
+                p.name, c.mode, c.over_db, c.ppm, c.drift_hz_s, c.afc ? 1 : 0, S,
                 cfg.ofdm.symbolLength(), every, ok, tried, sent, lost, missed, retunes, realigned, sd, sr);
     if (!fails.empty()) {
         std::printf("  failed by frame since a preamble:");

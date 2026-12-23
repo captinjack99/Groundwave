@@ -267,15 +267,6 @@ void controls(const std::vector<airtest::Plan>& plans) {
     bool threw = false;
     try { rx.setAcquisitionForTest(airWordEncode(48, 0), 64); } catch (const std::invalid_argument&) { threw = true; }
     check(threw, "a counter of 64 is refused");
-    CarrierLinkConfig off = makeCarrierLinkConfig(plans[0].p, modes);
-    off.air.on = false;
-    off.frame = CarrierLinkConfig{}.frame;
-    bool refused = false;
-    try {
-        CarrierRx old(off);
-        old.setAcquisitionForTest(airWordEncode(48, 0), 0);
-    } catch (const std::logic_error&) { refused = true; }
-    check(refused, "the seam is refused without the stream air interface");
 }
 
 }  // namespace

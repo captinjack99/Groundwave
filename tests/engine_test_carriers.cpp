@@ -18,7 +18,7 @@ struct AirTimes {
 
 AirTimes airTimes(const CarrierLinkConfig& c) {
     AirTimes t;
-    if (!c.air.on || c.air.plan.sample_rate == 0) return t;
+    if (!c.air.pilots || c.air.plan.sample_rate == 0) return t;
     t.frame_s = static_cast<double>(c.air.frame.frame_samples) / static_cast<double>(c.air.plan.sample_rate);
     t.preamble_every_s = t.frame_s * static_cast<double>(c.air.preamble_every_frames);
     if (c.air.preamble_every_frames == 0) return AirTimes{};
@@ -1828,7 +1828,7 @@ void testSnapshotStates(QCoreApplication& app) {
     {
         const CarrierLinkConfig c = eng.linkConfigSnapshot(0);
         const ChannelFilterRequest f = eng.filterRequestSnapshot(0);
-        check(c.frame.symbols_per_frame == 0 && impliedByConfig(f),
+        check(c.air.frame.symbols == 0 && impliedByConfig(f),
               "12h: before startup the link snapshot is the default and the filter request is the configuration's (" +
                   std::to_string(f.subcarrier_spacing_hz) + " Hz spacing)");
     }
@@ -1838,9 +1838,9 @@ void testSnapshotStates(QCoreApplication& app) {
     eng.startup();
     const CarrierLinkConfig early = eng.linkConfigSnapshot(0);
     const ChannelFilterRequest early_f = eng.filterRequestSnapshot(0);
-    check(early.frame.symbols_per_frame > 0 && early_f.subcarrier_spacing_hz > 0.0 && !isDefault(early_f),
+    check(early.air.frame.symbols > 0 && early_f.subcarrier_spacing_hz > 0.0 && !isDefault(early_f),
           "12h: asked right after startup() the snapshots wait for the first build (" +
-              std::to_string(early.frame.symbols_per_frame) + " symbols per frame)");
+              std::to_string(early.air.frame.symbols) + " symbols per frame)");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (!eng.isRunning() && std::chrono::steady_clock::now() < deadline) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
@@ -1849,8 +1849,9 @@ void testSnapshotStates(QCoreApplication& app) {
     check(eng.isRunning(), "12h: the engine thread started");
     // Running.
     const CarrierLinkConfig run = eng.linkConfigSnapshot(0);
-    check(run.frame.symbols_per_frame == early.frame.symbols_per_frame &&
-              linkPlanCheck(run.frame) == linkPlanCheck(early.frame) &&
+    check(run.air.frame.symbols == early.air.frame.symbols &&
+              run.air.preamble_long_syms == early.air.preamble_long_syms &&
+              run.air.plan.data_cells == early.air.plan.data_cells &&
               eng.filterRequestSnapshot(0).subcarrier_spacing_hz == early_f.subcarrier_spacing_hz,
           "12h: running, the same carrier as the early read");
     check(isDefault(eng.filterRequestSnapshot(7)), "12h: running, an index past the carriers gives the default request");
@@ -1859,7 +1860,7 @@ void testSnapshotStates(QCoreApplication& app) {
         CarrierLinkConfig on_thread;
         QMetaObject::invokeMethod(&eng, [&]() { on_thread = eng.linkConfigSnapshot(0); },
                                   Qt::BlockingQueuedConnection);
-        check(on_thread.frame.symbols_per_frame == run.frame.symbols_per_frame,
+        check(on_thread.air.frame.symbols == run.air.frame.symbols,
               "12h: called on the engine thread it reads directly and returns the carrier");
     }
     // A shutdown under way: a reader on another thread runs through it and every answer is
@@ -1870,8 +1871,8 @@ void testSnapshotStates(QCoreApplication& app) {
         std::thread reader([&]() {
             while (!stop.load()) {
                 const CarrierLinkConfig c = eng.linkConfigSnapshot(0);
-                if (c.frame.symbols_per_frame == run.frame.symbols_per_frame) ++built;
-                else if (c.frame.symbols_per_frame == 0) ++empty;
+                if (c.air.frame.symbols == run.air.frame.symbols) ++built;
+                else if (c.air.frame.symbols == 0) ++empty;
                 else ++odd;
             }
         });
@@ -1888,7 +1889,7 @@ void testSnapshotStates(QCoreApplication& app) {
     // Stopped: the carriers are torn down, a default answer.
     {
         const CarrierLinkConfig c = eng.linkConfigSnapshot(0);
-        check(c.frame.symbols_per_frame == 0 && impliedByConfig(eng.filterRequestSnapshot(0)),
+        check(c.air.frame.symbols == 0 && impliedByConfig(eng.filterRequestSnapshot(0)),
               "12h: after shutdown the link snapshot is the default and the filter request is again the configuration's (the carrier is torn down, not gone)");
     }
 }

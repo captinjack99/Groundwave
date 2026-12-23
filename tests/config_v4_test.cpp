@@ -2515,7 +2515,8 @@ void testFrameProfile() {
         // at least what the receiver needs to acquire at all.
         const unsigned acq_min = min_k;
         min_k = preambleLongSymsOfPlan(o, modes, FrameParams{});
-        check(min_k == linkFrameProfileFor(o, modes, 0.100).K, "the plan check and the frame profile derive the same K");
+        const CarrierAir derived = makeCarrierLinkConfig(o, CarrierModes{modes}).air;
+        check(min_k == derived.preamble_long_syms, "the plan check and the link builder derive the same K");
         check(min_k >= acq_min, "the derived K is not below the acquisition minimum");
         const std::string low_k = sentence(static_cast<uint8_t>(min_k - 1));
         checkContains(low_k, "Frame profile long_syms is " + std::to_string(min_k - 1) + ", below the " +
@@ -2526,11 +2527,11 @@ void testFrameProfile() {
         checkContains(sentence(17), "above the 16", "K 17 is refused");
         FrameParams f;
         f.profile_long_syms = static_cast<uint8_t>(min_k + 1);
-        const LinkFrameProfile p = frameProfileOfPlan(o, modes, f);
-        check(p.K == min_k + 1 &&
-              p.symbols == linkFrameProfileFor(o, modes, 0.100, static_cast<uint8_t>(min_k + 1)).symbols &&
-              p.pls_copies == linkFrameProfileFor(o, modes, 0.100).pls_copies,
-              "a pinned K is used as given, the frame length and PLS copies stay derived");
+        CarrierModes forced{modes};
+        forced.preamble_long_syms = static_cast<uint8_t>(preambleLongSymsOfPlan(o, modes, f));
+        const CarrierAir p = makeCarrierLinkConfig(o, forced).air;
+        check(p.preamble_long_syms == min_k + 1 && p.frame.symbols == derived.frame.symbols,
+              "a pinned K is used as given, the frame length stays derived");
     }
 }
 

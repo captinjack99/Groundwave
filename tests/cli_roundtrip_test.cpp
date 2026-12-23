@@ -856,7 +856,7 @@ int main(int argc, char** argv) {
         FrameParams pin;
         pin.profile_long_syms = static_cast<uint8_t>(plain.air.preamble_long_syms + 1);
         const CarrierLinkConfig pinned = cli::makeCliStreamConfig(ofdm, kQpskHalf, true, {}, pin);
-        CHECK(plain.air.on && pinned.air.preamble_long_syms == pin.profile_long_syms &&
+        CHECK(pinned.air.preamble_long_syms == pin.profile_long_syms &&
               pinned.air.frame.symbols == plain.air.frame.symbols,
               "a pinned preamble is the carrier's, the frame length stays the plan's");
         FrameParams low;

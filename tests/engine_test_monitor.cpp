@@ -118,8 +118,7 @@ void setTone(AppState& st, size_t id, float hz) {
 }
 
 // Two carriers this air interface accepts: 5 kHz each, 256-QAM 3/4.
-void twoStreamCarriers(AppState& st, AudioEngineConfig& ec) {
-    ec.stream_air = true;
+void twoStreamCarriers(AppState& st, AudioEngineConfig&) {
     twoCarrierSetup(st);
     for (OFDMParams* o : {&st.ofdm, &st.carrier2.ofdm}) {
         o->pilot_spacing = 4;
@@ -192,8 +191,7 @@ void testSameCarrier(QCoreApplication& app) {
     const double T = 30.0, change = 22.0;
     auto steps = listen(h, T);
     steps.push_back({change, [](AudioEngine&, AppState& st) { setTone(st, 0, 700.f); setTone(st, 1, 1300.f); }});
-    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
                                 st.stream_configs[0].enabled = true;
                                 st.stream_configs[1] = st.stream_configs[0];
                                 setModcod(st, Modulation::QAM16, FECRate::Rate_3_4);
@@ -254,8 +252,7 @@ void testCatchUp(QCoreApplication& app) {
     Heard h;
     Behind b;
     const double T = 40.0;
-    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig&) {
                                 st.stream_configs[0].enabled = true;
                                 st.stream_configs[0].source = StreamAudioSource::File;
                                 std::snprintf(st.stream_configs[0].file_path, sizeof(st.stream_configs[0].file_path), "%s", src.c_str());
@@ -465,7 +462,6 @@ std::string queueRun(QCoreApplication& app, const QueueCase& k, std::string& m) 
     std::vector<TickLook> looks;   // the engine's thread writes it until the watch is gone
     const auto start = std::chrono::steady_clock::now();
     AudioEngineConfig ec;
-    ec.stream_air = true;
     ec.use_hw_audio = true;
     ec.test_null_device = true;
     DataBridge bridge(st);
@@ -510,7 +506,7 @@ std::string queueRun(QCoreApplication& app, const QueueCase& k, std::string& m) 
     for (const auto& n : notices)
         if (n.find("monitor is off") == std::string::npos && n.find("do not fit") == std::string::npos)
             std::printf("    notice: %s\n", n.substr(0, 200).c_str());
-    if (!cfg.air.on) return "the engine built no link";
+    if (!cfg.air.pilots) return "the engine built no link";
     const double fs = cfg.ofdm.sample_rate, whole = static_cast<double>(carrierFrameSamples(cfg) + carrierPreambleSamples(cfg)) / fs;
     const Gaps g = judgeGaps(looks);
     const uint64_t want = static_cast<uint64_t>(std::max(0.0, k.seconds - 1.0 - g.held_off_s) / whole) + 1;
@@ -559,10 +555,9 @@ void testTxQueue(QCoreApplication& app) {
 // ---- What the listener reads ----
 
 // The passband of this end's own transmitter with a tone of `hz`, `seconds` long.
-std::vector<float> recordPassband(QCoreApplication& app, bool stream, double seconds, float hz) {
+std::vector<float> recordPassband(QCoreApplication& app, double seconds, float hz) {
     const std::string tap = outDir() + "/engine_monitor_level_tap.f32";
     (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                        ec.stream_air = stream;
                         ec.loopback_real_if = true;
                         ec.tx_passband_tap_path = tap;
                         st.stream_configs[0].enabled = true;
@@ -615,9 +610,9 @@ std::vector<Step> watchPanel(std::vector<Panel>& v, double seconds, double every
 // A receiver that waits on noise 33 dB under the signal, then gets the signal
 // at -20 dBFS, for 6 s one that is 20 dB stronger and cut off at full scale, as
 // a converter does it, and at the end noise again.
-void levelOn(QCoreApplication& app, bool stream) {
-    const char* const name = stream ? "stream" : "old";
-    std::vector<float> x = recordPassband(app, stream, 25.0, 500.f);
+void levelOn(QCoreApplication& app) {
+    const char* const name = "stream";
+    std::vector<float> x = recordPassband(app, 25.0, 500.f);
     if (x.size() < 24 * 48000) { check(false, "the passband was written"); return; }
     x.resize(24 * 48000);
     const float k = static_cast<float>(0.1 / rmsOf(x, 48000, 480000));
@@ -634,7 +629,6 @@ void levelOn(QCoreApplication& app, bool stream) {
     writeFloats(path, in);
     std::vector<Panel> v;
     const Run run = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                  ec.stream_air = stream;
                                   ec.loopback_real_if = true;
                                   ec.rx_passband_source_path = path;
                                   st.stream_configs[0].enabled = true;
@@ -677,12 +671,11 @@ void levelOn(QCoreApplication& app, bool stream) {
 
 void testLevel(QCoreApplication& app) {
     std::printf("\n--- level: the receive level and the overload alarms ---\n");
-    for (const bool stream : {false, true}) {
-        levelOn(app, stream);
+    {
+        levelOn(app);
         // The baseband loopback has no converter and no gain.
         std::vector<Panel> v;
-        (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                            ec.stream_air = stream;
+        (void)runEngine(app, [&](AppState& st, AudioEngineConfig&) {
                             st.stream_configs[0].enabled = true;
                             setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
                             toneStreams(st);
@@ -691,17 +684,16 @@ void testLevel(QCoreApplication& app) {
         size_t alarms = 0;
         for (const Panel& p : v) alarms += (p.clip || p.high) ? 1 : 0;
         char m[200];
-        std::snprintf(m, sizeof(m), "%s, baseband loopback: %.1f dBFS shown, an overload said in %zu of %zu looks", stream ? "stream" : "old",
+        std::snprintf(m, sizeof(m), "%s, baseband loopback: %.1f dBFS shown, an overload said in %zu of %zu looks", "stream",
                       static_cast<double>(v.back().level), alarms, v.size());
         check(alarms == 0 && v.size() > 100, m);
     }
     // The route through the modem's own chain, with 20 dB of RX gain: a level the
     // converter carries, then one it cannot.
-    for (const bool stream : {false, true}) {
+    {
         for (const float tx_db : {0.f, 24.f}) {
             std::vector<Panel> v;
             const auto setup = [&](AppState& st, AudioEngineConfig& ec) {
-                ec.stream_air = stream;
                 ec.loopback_real_if = true;
                 st.tx_gain_db = tx_db;
                 st.modem.rx_gain_db = 20.f;
@@ -728,7 +720,7 @@ void testLevel(QCoreApplication& app) {
             level /= static_cast<double>(n);
             char m[240];
             std::snprintf(m, sizeof(m), "%s, modem route: %.1f dBFS shown for %.1f, full scale said in %zu and a high level in %zu of %zu looks",
-                          stream ? "stream" : "old", level, sent, clip, high, n);
+                          "stream", level, sent, clip, high, n);
             check(std::fabs(level - sent) < 1.5 && (tx_db > 0.f ? clip == n : clip + high == 0), m);
         }
     }
@@ -746,15 +738,14 @@ void testLevel(QCoreApplication& app) {
 // This end sends for 8 s and receives another station all the time.
 void testOtherStation(QCoreApplication& app) {
     std::printf("\n--- other-station: no latency for a signal that is not this end's ---\n");
-    for (const bool stream : {false, true}) {
+    {
         const std::string path = outDir() + "/engine_monitor_other.f32";
-        writeFloats(path, recordPassband(app, stream, 31.0, 1300.f));
+        writeFloats(path, recordPassband(app, 31.0, 1300.f));
         std::vector<Panel> v;
         std::vector<Step> steps = watchPanel(v, 30.0, 0.1);
         steps.push_back({8.0, [](AudioEngine&, AppState& st) { std::lock_guard<std::mutex> lk(st.mtx); st.tx_enabled = false; }});
         std::stable_sort(steps.begin(), steps.end(), [](const Step& a, const Step& b) { return a.seconds < b.seconds; });
         (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                            ec.stream_air = stream;
                             ec.loopback_real_if = true;
                             ec.rx_passband_source_path = path;
                             st.stream_configs[0].enabled = true;
@@ -768,7 +759,7 @@ void testOtherStation(QCoreApplication& app) {
         for (const Panel& p : v) (p.t < 8.0 ? keyed : after) = std::max(p.t < 8.0 ? keyed : after, p.latency);
         char m[240];
         std::snprintf(m, sizeof(m), "%s: at most %.0f ms shown while this end sends, %.0f ms after it stopped (0 = no figure), %llu codewords decoded",
-                      stream ? "stream" : "old", static_cast<double>(keyed), static_cast<double>(after),
+                      "stream", static_cast<double>(keyed), static_cast<double>(after),
                       static_cast<unsigned long long>(v.back().rx.codewords_ok));
         check(keyed == 0.f && after == 0.f && v.back().rx.codewords_ok > 50, m);
     }
@@ -777,8 +768,8 @@ void testOtherStation(QCoreApplication& app) {
 // The squelch closes in a gap the lock outlives. The signal then rises by 6 dB.
 void testSquelchLock(QCoreApplication& app) {
     std::printf("\n--- squelch-lock: the gain after a gap of the signal that the lock outlives ---\n");
-    for (const bool stream : {false, true}) {
-        std::vector<float> x = recordPassband(app, stream, 21.0, 500.f);
+    {
+        std::vector<float> x = recordPassband(app, 21.0, 500.f);
         if (x.size() < 20 * 48000) { check(false, "the passband was written"); return; }
         const float k = static_cast<float>(0.1 / rmsOf(x, 48000, 480000));
         std::mt19937 r(7);
@@ -792,7 +783,6 @@ void testSquelchLock(QCoreApplication& app) {
         writeFloats(path, x);
         std::vector<Panel> v;
         (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                            ec.stream_air = stream;
                             ec.loopback_real_if = true;
                             ec.rx_passband_source_path = path;
                             st.modem.enable_rx_squelch = true;
@@ -812,7 +802,7 @@ void testSquelchLock(QCoreApplication& app) {
         const Panel& e = v.back();
         char m[300];
         std::snprintf(m, sizeof(m), "%s: the gain is %.1f dB before the gap and %.1f to %.1f dB after it, %llu locks, %llu lost, "
-                      "%llu codewords failed in the gap and %llu later", stream ? "stream" : "old",
+                      "%llu codewords failed in the gap and %llu later", "stream",
                       static_cast<double>(at(7.9).gain), static_cast<double>(least), static_cast<double>(most),
                       static_cast<unsigned long long>(e.rx.acquisitions), static_cast<unsigned long long>(e.rx.locks_lost),
                       static_cast<unsigned long long>((at(11.9).rx.codewords - at(11.9).rx.codewords_ok) - (at(7.9).rx.codewords - at(7.9).rx.codewords_ok)),
@@ -826,8 +816,8 @@ void testSquelchLock(QCoreApplication& app) {
 // known noise and a known clock error.
 void testStatusLine(QCoreApplication& app) {
     std::printf("\n--- status-line: the figures shown against the channel's ---\n");
-    for (const bool stream : {false, true}) {
-        const char* const name = stream ? "stream" : "old";
+    {
+        const char* const name = "stream";
         constexpr double kSnr = 14.0, kPpm = 40.0;
         std::vector<std::pair<Panel, ModemStats>> v;
         double fc = 0.0, band = 0.0;
@@ -842,7 +832,6 @@ void testStatusLine(QCoreApplication& app) {
                                  v.push_back({p, st.stats});
                              }});
         (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                            ec.stream_air = stream;
                             ec.loopback_real_if = true;
                             ec.loopback_channel.snr_db    = kSnr;
                             ec.loopback_channel.clock_ppm = kPpm;
@@ -1013,7 +1002,6 @@ void testHoleOnDevice(bool two) {
     AppState st;
     AudioEngineConfig ec;
     if (two) twoStreamCarriers(st, ec);
-    ec.stream_air = true;
     ec.use_hw_audio = true;
     ec.test_null_device = true;
     DataBridge bridge(st);
@@ -1056,8 +1044,7 @@ void testCaptureHole(QCoreApplication& app) {
     std::printf("\n--- capture-hole: samples missing from the capture ---\n");
     testHoleOnDevice(false);
     testHoleOnDevice(true);
-    testHoleOn(app, "the default carrier", [](AppState& st, AudioEngineConfig& ec) {
-                   ec.stream_air = true;
+    testHoleOn(app, "the default carrier", [](AppState& st, AudioEngineConfig&) {
                    (void)setBand(st, {"", 0, 0, 0, 0});
                    st.stream_configs[0].enabled = true;
                    st.stream_configs[0].tone_freq_hz = 500.f;

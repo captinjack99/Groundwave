@@ -356,14 +356,14 @@ void testFrameProfileFromPlan(QCoreApplication& app) {
     };
     const auto show = [](const char* who, const CarrierLinkConfig& c) {
         std::printf("  %s: K %u, %zu symbols, a preamble every %u frames, tx mode %u\n", who,
-                    static_cast<unsigned>(c.frame.preamble_long_syms),
-                    static_cast<size_t>(c.frame.symbols_per_frame),
-                    static_cast<unsigned>(c.preamble_every_frames), static_cast<unsigned>(c.tx_mode));
+                    static_cast<unsigned>(c.air.preamble_long_syms),
+                    static_cast<size_t>(c.air.frame.symbols),
+                    static_cast<unsigned>(c.air.preamble_every_frames), static_cast<unsigned>(c.tx_mode));
     };
     const auto same = [](const CarrierLinkConfig& a, const CarrierLinkConfig& b) {
-        return a.air.on && b.air.on && a.frame.preamble_long_syms == b.frame.preamble_long_syms &&
-               a.frame.symbols_per_frame == b.frame.symbols_per_frame &&
-               a.preamble_every_frames == b.preamble_every_frames;
+        return a.air.pilots && b.air.pilots && a.air.preamble_long_syms == b.air.preamble_long_syms &&
+               a.air.frame.symbols == b.air.frame.symbols &&
+               a.air.preamble_every_frames == b.air.preamble_every_frames;
     };
 
     // Different current modes.

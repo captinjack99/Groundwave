@@ -526,7 +526,7 @@ void testSearchHypothesesAgree() {
                       "one long symbol fewer than the minimum does not");
             }
             // The validation of a plan agrees: the minimum is accepted, one fewer is refused.
-            CarrierLinkConfig cfg = makeCarrierLinkConfig(p.o, 48, 0.100, 1.0, 48);
+            CarrierLinkConfig cfg = makeCarrierLinkConfig(p.o, CarrierModes{{48}});
             cfg.frame.preamble_long_syms = static_cast<uint8_t>(std::max(2u, k_new));
             cfg.frame.symbols_per_frame = std::max<size_t>(cfg.frame.symbols_per_frame, 1);
             check(validateCarrierLinkConfig(cfg).find("cannot be acquired") == std::string::npos,

@@ -103,7 +103,6 @@ void testPlans() {
     for (const PlanRow& r : rows()) {
         const std::string n = r.name;
         const CarrierLinkConfig c = makeCarrierLinkConfig(r.ofdm, modesOf({48}));
-        check(c.air.on, n + ": on");
         checkEq(c.air.plan.data_cells, r.D, n + ": D");
         checkEq(c.air.frame.symbols, r.S, n + ": S");
         checkEq(c.air.preamble_every_frames, r.P_pre, n + ": P_pre");

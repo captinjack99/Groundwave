@@ -1,6 +1,6 @@
 /**
  * @file engine_test_stream.cpp
- * @brief AudioEngine on the stream air interface (AudioEngineConfig::stream_air).
+ * @brief AudioEngine on the stream air interface.
  *
  * Sections:
  *   feed-plan      what the transmitter takes from its packet queue frame by
@@ -181,8 +181,7 @@ void testStartAudio(QCoreApplication& app) {
                          log = e.txFrameLog();
                          first = countsOf(e, 0, 0);
                      }});
-    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
                                 st.stream_configs[0].enabled = true;
                                 // Short Opus frames: the input ring keeps four, 40 ms,
                                 // far less than the time between two containers.
@@ -197,8 +196,8 @@ void testStartAudio(QCoreApplication& app) {
                                 peak = e.txQueuePeakBytes(0);
                             });
     printNotices(r);
-    check(cfg.air.on, "the carrier is on the stream air interface");
-    if (!cfg.air.on || log.empty()) { check(false, "frames were sent"); return; }
+    check(cfg.air.pilots != nullptr, "the carrier is on the stream air interface");
+    if (!cfg.air.pilots || log.empty()) { check(false, "frames were sent"); return; }
 
     const uint64_t a0 = absoluteFrame(log.front());
     char m[320];
@@ -249,8 +248,7 @@ void testStartAudio(QCoreApplication& app) {
         {Modulation::QAM16, FECRate::Rate_3_4}, {Modulation::QAM64, FECRate::Rate_3_4},
         {Modulation::QAM256, FECRate::Rate_2_3}};
     for (const auto& o : others) {
-        const Run rr = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                            ec.stream_air = true;
+        const Run rr = runEngine(app, [&](AppState& st, AudioEngineConfig&) {
                             st.stream_configs[0].enabled = true;
                             st.stream_configs[0].frame_ms = 10;
                             setModcod(st, o.first, o.second);
@@ -290,8 +288,7 @@ void testPauseResume(QCoreApplication& app) {
                          resumed = countsOf(e, 0, 0);
                          log2    = e.txFrameLog();
                      }});
-    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
                                 st.stream_configs[0].enabled = true;
                                 toneStreams(st);
                             },
@@ -301,7 +298,7 @@ void testPauseResume(QCoreApplication& app) {
                                 end  = countsOf(e, 0, 0);
                             });
     printNotices(r);
-    if (!cfg.air.on || log1.empty() || log2.size() <= log1.size()) {
+    if (!cfg.air.pilots || log1.empty() || log2.size() <= log1.size()) {
         check(false, "frames were sent before and after the pause");
         return;
     }
@@ -346,8 +343,7 @@ void testRobustFft64(QCoreApplication& app) {
     TxFeedPlan plan;
     Counts mid, end;
     size_t peak = 0;
-    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig&) {
                                 st.modem.sample_rate = 48000;
                                 detail::applyPlanNumerology(st.ofdm, p.ofdm);
                                 st.modem.center_freq = static_cast<float>(p.center_hz);
@@ -366,7 +362,7 @@ void testRobustFft64(QCoreApplication& app) {
                                 peak = e.txQueuePeakBytes(0);
                             });
     printNotices(r);
-    if (!cfg.air.on) { check(false, "the carrier runs"); return; }
+    if (!cfg.air.pilots) { check(false, "the carrier runs"); return; }
     char m[320];
     std::snprintf(m, sizeof(m), "FFT %u at %u samples/s, mode %u: up to %u frame(s) in a row take nothing, %.0f bytes/s",
                   static_cast<unsigned>(cfg.ofdm.fft_size), cfg.ofdm.sample_rate, cfg.tx_mode, plan.empty_frames,
@@ -401,7 +397,6 @@ void testOwnCodec(QCoreApplication& app) {
     TxFeedPlan plan;
     Counts end;
     const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air     = true;
                                 ec.generate_tone  = true;
                                 ec.tone_amplitude = 0.3f;
                                 for (auto& sc : st.stream_configs) sc.enabled = false;
@@ -427,8 +422,7 @@ void testTwoCarriers(QCoreApplication& app) {
     Counts end[2];
     size_t peak[2] = {0, 0};
     std::string refused, refused_long, accepted;
-    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig&) {
                                 twoCarrierSetup(st);
                                 // 5 kHz at FFT 256 has 6 pilots, and the frame
                                 // counter needs 8; with a pilot every 4 subcarriers
@@ -455,7 +449,7 @@ void testTwoCarriers(QCoreApplication& app) {
           "one with too many symbols a frame as well: '" + refused_long.substr(0, 170) + "'");
     check(accepted.empty(), "at FFT 512 with a pilot every 4 subcarriers it is accepted" + accepted);
     for (size_t c = 0; c < 2; ++c) {
-        if (!cfg[c].air.on) { check(false, "carrier " + std::to_string(c + 1) + " runs"); continue; }
+        if (!cfg[c].air.pilots) { check(false, "carrier " + std::to_string(c + 1) + " runs"); continue; }
         uint32_t bound = 0;
         for (const uint32_t a : plan[c].allowed) bound = std::max(bound, a);
         const double late = pipelineSeconds(cfg[c], plan[c]);
@@ -525,8 +519,7 @@ void testModeChange(QCoreApplication& app) {
             steps.push_back({T + 0.3 + 0.01 * i, [&, i](AudioEngine& e, AppState&) {
                                  if (back < 0.0 && countsOf(e, 0, 0).p.received > received_then) back = 0.3 + 0.01 * i;
                              }});
-        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
-                                    ec.stream_air = true;
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
                                     st.stream_configs[0].enabled = true;
                                     setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
                                     toneStreams(st);
@@ -582,8 +575,7 @@ void testModeChange(QCoreApplication& app) {
                              before = e.carrierRxStatsSnapshot(0);
                              changeMode(e, st, 0, Modulation::QAM16, FECRate::Rate_1_2);
                          }});
-        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
-                                    ec.stream_air = true;
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
                                     twoCarrierSetup(st);
                                     for (OFDMParams* o : {&st.ofdm, &st.carrier2.ofdm}) {
                                         o->pilot_spacing = 4;
@@ -623,8 +615,7 @@ void testModeChange(QCoreApplication& app) {
                              was = e.linkConfigSnapshot(0);
                              changeMode(e, st, 0, lm->mod, lm->rate);
                          }});
-        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
-                                    ec.stream_air = true;
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
                                     setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
                                 },
                                 30.0, steps, [&](AudioEngine& e) {
@@ -668,7 +659,6 @@ void testRefusals(QCoreApplication& app) {
                              }});
         steps.push_back({4.0, [&](AudioEngine& e, AppState&) { e.onConfigChanged(); }});
         const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                    ec.stream_air = true;
                                     if (!live) schedules(ec);
                                     st.stream_configs[0].enabled = true;
                                     setModcod(st, Modulation::QPSK, FECRate::Rate_3_4);
@@ -738,7 +728,6 @@ void testFrontEnd(QCoreApplication& app) {
     std::vector<Tick> v;
     CarrierLinkConfig cfg;
     const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
                                 ec.loopback_real_if = true;
                                 ec.loopback_channel.snr_db = 45.f;
                                 ec.tx_passband_tap_path = tap;   // the route with converters
@@ -816,7 +805,6 @@ void testFrontEndIq(QCoreApplication& app) {
     std::printf("\n--- front-end-iq: the I/Q balance is held from the first sign of a frame stream ---\n");
     std::vector<Tick> v;
     const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
                                 iqSetup(st);
                                 st.stream_configs[0].enabled = false;
                                 ec.loopback_channel.snr_db = 30.0;
@@ -851,7 +839,6 @@ void testFrontEndTuner(QCoreApplication& app) {
     const double shift = 900.0;
     std::vector<Tick> v;
     const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
                                 st.modem.sample_rate = 48000;
                                 st.device_rate_automatic = false;
                                 gw::detail::applyPlanNumerology(st.ofdm, p.ofdm);
@@ -916,8 +903,7 @@ void heldBurst(QCoreApplication& app, bool fft64) {
     steps.insert(steps.begin(), Step{0.5, [&](AudioEngine& e, AppState&) {
                                          check(e.startStreamRecording(0, rec), "the decoded audio is recorded");
                                      }});
-    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                ec.stream_air = true;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig&) {
                                 st.stream_configs[0].enabled = true;
                                 st.stream_configs[0].source = StreamAudioSource::File;
                                 std::snprintf(st.stream_configs[0].file_path, sizeof(st.stream_configs[0].file_path), "%s", src.c_str());
@@ -1030,8 +1016,7 @@ void testLatency(QCoreApplication& app) {
                                  shown  += static_cast<double>(snapshot(st).stats.rt_latency_ms);
                                  ++n;
                              }});
-        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                    ec.stream_air = true;
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig&) {
                                     st.stream_configs[0].enabled = true;
                                     st.stream_configs[0].frame_ms = c.opus_ms;
                                     setModcod(st, c.m, c.r);
@@ -1071,7 +1056,6 @@ void testFarEnd(QCoreApplication& app) {
     CarrierLinkConfig far_cfg;
     uint8_t K = 0;
     const auto setup = [](AppState& st, AudioEngineConfig& ec) {
-        ec.stream_air = true;
         ec.loopback_real_if = true;
         setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
     };

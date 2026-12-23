@@ -470,7 +470,7 @@ void testMake() {
         std::printf("  %s: %u symbols, K %u, preamble every %u frames, starts in mode %u\n", c.name,
                     static_cast<unsigned>(frame.symbols), static_cast<unsigned>(K),
                     static_cast<unsigned>(cfg.air.preamble_every_frames), static_cast<unsigned>(cfg.tx_mode));
-        check(cfg.air.on && cfg.air.frame.symbols == frame.symbols && cfg.frame.symbols_per_frame == frame.symbols,
+        check(cfg.air.frame.symbols == frame.symbols && cfg.frame.symbols_per_frame == frame.symbols,
               "the frame is the plan's");
         check(cfg.air.preamble_long_syms == K && cfg.frame.preamble_long_syms == K,
               "K is the largest over the declared modes");

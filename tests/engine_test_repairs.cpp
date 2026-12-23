@@ -872,7 +872,7 @@ double largestSsbRange(CarrierPlan& plan_out) {
         }
         CarrierLinkConfig lc;
         try {
-            lc = makeCarrierLinkConfig(p.ofdm, linkFrameProfileFor(p.ofdm, {0}, 0.100), 1.0);
+            lc = makeCarrierLinkConfig(p.ofdm, CarrierModes{{0}});
         } catch (const std::exception&) {
             break;
         }
