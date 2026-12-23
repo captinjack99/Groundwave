@@ -161,8 +161,12 @@ constexpr double kResidualGainMin = 1.1;
 /// Drift retune at a periodic preamble (retuneForDrift): the residual offset is
 /// measured on the two long symbols (the phase between them, range +-0.44
 /// subcarrier) and acted on when it is more than kDriftDeadbandSigmas of the
-/// measurement's predicted standard deviation, and then by at most
-/// kDriftMaxStepSubcarriers of a subcarrier spacing per preamble.
+/// measurement's predicted standard deviation. The correction then moves by at
+/// most kDriftMaxStepSubcarriers of a subcarrier spacing beyond what the drift
+/// followed so far explains: what the last retune left, and the followed rate
+/// times the time since the last preamble that was measured. A steady drift is
+/// followed whatever the interval, over a missed preamble too, and one bad
+/// reading moves the correction off its path no further than the cap.
 /// Measured on the SSB plan (FFT 256 at 8 kHz, spacing 31.25 Hz, QPSK 1/2, 220
 /// preambles a level, fixed offsets, no drift, retunes allowed): the residual
 /// had a standard deviation of 0.43 Hz at the 1 % loss point plus 3 dB (the
@@ -170,8 +174,7 @@ constexpr double kResidualGainMin = 1.1;
 /// 0.85 Hz at 1 dB below it (0.61 Hz), largest value 2.34 Hz (0.075 subcarrier).
 /// The cap of 0.15 subcarrier (4.7 Hz here) is twice that largest value, so one
 /// wild estimate moves the correction by no more than half of the 0.25 to 0.33
-/// subcarrier of residual at which frames failed before the retune existed, and
-/// it still follows 5 Hz/s over the 0.68 s between this plan's preambles (3.4 Hz).
+/// subcarrier of residual at which frames failed before the retune existed.
 constexpr double kDriftDeadbandSigmas = 3.0;
 constexpr double kDriftMaxStepSubcarriers = 0.15;
 
@@ -187,14 +190,18 @@ constexpr double kDriftMaxStepSubcarriers = 0.15;
 /// against 0.51 predicted at the 1 % point, 0.85 against 0.61 one dB under,
 /// 0.43 against 0.32 three dB over, ratios 1.34 to 1.43). The rate may change
 /// by kDriftRateProcessFraction of its bound between preambles in the
-/// filter's model (the process noise), may move by at most
-/// kDriftRateMaxChange of the bound at one update, is bounded by the rate the
-/// retune's own cap can follow (kDriftMaxStepSubcarriers per interval), and
-/// is applied only when it is more than kDriftRateDeadbandSigmas of its own
+/// filter's model (the process noise) and may move by at most
+/// kDriftRateMaxChange of it at one update, where the bound is
+/// kDriftMaxStepSubcarriers per interval. The rate itself may build up over
+/// several preambles to kDriftMaxRateSubcarriers per interval, just inside the
+/// +-0.44 subcarrier the long symbols can tell apart: past that a drift
+/// outruns the first interval after a lock, before any rate is known. It is
+/// applied only when it is more than kDriftRateDeadbandSigmas of its own
 /// posterior standard deviation from zero.
 constexpr double kDriftSigmaScale = 1.5;
 constexpr double kDriftRateProcessFraction = 0.25;
 constexpr double kDriftRateMaxChange = 1.0;
+constexpr double kDriftMaxRateSubcarriers = 0.4;
 constexpr double kDriftRateDeadbandSigmas = 3.0;
 
 // The wide-offset search starts on the detector's own plateau trigger
@@ -418,16 +425,25 @@ struct CarrierRx::Impl {
         dr_have_prev = false; dr_prev_sigma = 0.0; dr_prev_left = 0.0;
     }
 
+    /// Seconds from the last measured preamble to the one at buf[rd], between
+    /// the centers of their long symbols.
+    double sinceMeasured() const {
+        return (dr_n + static_cast<double>(long_off) + 0.5 * static_cast<double>(K * sym)) / sampleRate();
+    }
+
+    /// How far the applied rate has moved the carrier since then, Hz.
+    double driftSinceMeasured() const { return dr_applied * std::max(sinceMeasured(), 0.0); }
+
     /// A preamble residual r (std sigma, both Hz) was measured at buf[rd] and
     /// the retune took `step` of it; cap is the retune's own limit. Update the
     /// rate and move the reference to this preamble's long-symbol center.
     void updateDriftRate(double r, double sigma, double step, double cap) {
-        const double center = dr_n + static_cast<double>(long_off) + 0.5 * static_cast<double>(K * sym);
+        const double dt = sinceMeasured();
         dr_n = -(static_cast<double>(long_off) + 0.5 * static_cast<double>(K * sym));   // the caller adds pre_len: frame 0 starts K sym / 2 after the center
         if (!cfg.follow_drift_rate) return;
-        const double dt = center / sampleRate();
         if (!(dt > 0.0)) return;
-        const double rmax = cap / dt;
+        const double rmax  = cap / dt;
+        const double limit = rmax * (kDriftMaxRateSubcarriers / kDriftMaxStepSubcarriers);
         const double sg = kDriftSigmaScale * sigma;
         if (!dr_have_prev) { dr_var = rmax * rmax; dr_rate = 0.0; }
         const double sp = dr_have_prev ? dr_prev_sigma : sg;
@@ -435,14 +451,14 @@ struct CarrierRx::Impl {
         // What the carrier moved since the last preamble: this residual less
         // what the last one left behind.
         double z = (r - lo) / dt;
-        z = std::max(-rmax, std::min(rmax, z));
+        z = std::max(-limit, std::min(limit, z));
         const double rm = (sg * sg + sp * sp) / (dt * dt);
         const double pp = dr_var + (kDriftRateProcessFraction * rmax) * (kDriftRateProcessFraction * rmax);
         const double k = pp / (pp + rm);
         double d = k * (z - dr_rate);
         const double dmax = kDriftRateMaxChange * rmax;
         d = std::max(-dmax, std::min(dmax, d));
-        dr_rate = std::max(-rmax, std::min(rmax, dr_rate + d));
+        dr_rate = std::max(-limit, std::min(limit, dr_rate + d));
         dr_var = (1.0 - k) * pp;
         dr_prev_sigma = sg;
         dr_prev_left = r - step;
@@ -1471,10 +1487,11 @@ struct CarrierRx::Impl {
     /// Carrier offset left on the periodic preamble at buf[pos], after the
     /// receiver's own correction (the input turn-back plus `offset_hz`, the
     /// derotation of whoever reads the symbols): the phase between the two long symbols (Moose), taken as
-    /// the alias nearest the derotation already in force. sigma_hz is the
+    /// the alias nearest the derotation already in force plus `expected_hz`,
+    /// the residual a followed drift predicts. sigma_hz is the
     /// measurement's standard deviation as the demodulator computes it from
     /// the symbols' coherence. False when the two symbols carry no energy.
-    bool longSymbolResidual(size_t pos, double offset_hz, double& r_hz, double& sigma_hz) const {
+    bool longSymbolResidual(size_t pos, double offset_hz, double& r_hz, double& sigma_hz, double expected_hz = 0.0) const {
         const ComplexSample* a = buf.data() + pos + long_off + cp;
         const ComplexSample* b = a + sym;
         std::complex<double> corr(0.0, 0.0);
@@ -1493,7 +1510,7 @@ struct CarrierRx::Impl {
         const double period = 2.0 * kPi / static_cast<double>(sym);    // rad per sample
         const double inforce = offset_hz * 2.0 * kPi / sampleRate();
         double d = std::arg(corr) / static_cast<double>(sym) - inforce;
-        d -= period * std::round(d / period);
+        d -= period * std::round((d - expected_hz * 2.0 * kPi / sampleRate()) / period);
         const double coh = std::min(1.0, std::abs(corr) / std::sqrt(ea * eb));
         const double inv_snr = std::max(1.0 / coh - 1.0, 1e-9);
         const double sigma = std::sqrt((inv_snr + 0.5 * inv_snr * inv_snr) / static_cast<double>((K - 1) * N)) /
@@ -1515,7 +1532,12 @@ struct CarrierRx::Impl {
     /// these samples as received).
     bool retuneForDrift() {
         double r = 0.0, sigma = 0.0;
-        if (!longSymbolResidual(rd, static_cast<double>(demod->fractionalCFOHz()), r, sigma)) return false;
+        // The alias is chosen by the followed rate alone. What the last retune
+        // left may be the error of a bad reading, and must not pick the alias
+        // of the good one after it.
+        const double moved = driftSinceMeasured();
+        if (!longSymbolResidual(rd, static_cast<double>(demod->fractionalCFOHz()), r, sigma, moved)) return false;
+        const double expected = moved + dr_prev_left;
         const double spacing = sampleRate() / static_cast<double>(N);
         // Within three standard deviations of nothing, or dust: leave the
         // correction as it is (a clean stream stays byte for byte what it was).
@@ -1524,7 +1546,7 @@ struct CarrierRx::Impl {
             updateDriftRate(r, sigma, 0.0, cap);
             return false;
         }
-        const double step = std::max(-cap, std::min(cap, r));
+        const double step = std::max(std::min(expected, 0.0) - cap, std::min(std::max(expected, 0.0) + cap, r));
         const double next = wide_hz + step;
         if (std::fabs(next) > driftLimitHz() && std::fabs(next) > std::fabs(wide_hz)) {
             loseLock(CarrierLockLoss::DriftLimit);
@@ -1656,7 +1678,7 @@ struct CarrierRx::Impl {
         // the per-symbol pass below still runs, for its loops and as the
         // fallback.
         const bool pooled = demod->pooledFrameWanted(cfg.pooled_estimate_threshold_db);
-        if (pooled) demod->beginFrameCapture(S);
+        if (pooled) demod->beginFrameCapture(S, dr_n / static_cast<double>(sym));
         demod->beginFrame();   // the frame's first symbol is symbol 0 of the pilot signs
         for (size_t s = 0; s < S; ++s) {
             one_sym.assign(buf.begin() + static_cast<ptrdiff_t>(rd + s * sym),

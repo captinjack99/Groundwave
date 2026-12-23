@@ -744,3 +744,13 @@ endforeach()
 foreach(plan 0 1)
     add_test(NAME carrier_rx_acquire_test_fading${plan} COMMAND carrier_rx_acquire_test fading ${plan})
 endforeach()
+
+# What the locked receiver follows: a clock error and a carrier drift.
+add_executable(carrier_rx_track_test carrier_rx_track_test.cpp)
+target_link_libraries(carrier_rx_track_test gw_core)
+foreach(section drift preambles still rate held)
+    add_test(NAME carrier_rx_track_test_${section} COMMAND carrier_rx_track_test ${section})
+endforeach()
+foreach(plan 0 1 2 3 4 5)
+    add_test(NAME carrier_rx_track_test_clock${plan} COMMAND carrier_rx_track_test clock ${plan})
+endforeach()

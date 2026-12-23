@@ -1231,6 +1231,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     pre_h_     = ch_est_;
     pre_k_     = K;
     pre_shift_ = 0;
+    pre_age_   = 0;
     pool_blocked_ = false;
 
     return true;
@@ -1284,6 +1285,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         pilotPolarities(alloc_, sym_index_, cur_sign_);
     }
     ++sym_index_;
+    ++pre_age_;
 
     // Strip CP + apply fractional-CFO derotation (a plain CP strip when no
     // CFO has been estimated, so a CFO-free stream is unchanged).
@@ -2365,7 +2367,9 @@ bool OFDMDemodulator::pooledFrameWanted(float thr) {
     return pool_on_;
 }
 
-void OFDMDemodulator::beginFrameCapture(size_t symbols) {
+void OFDMDemodulator::beginFrameCapture(size_t symbols, double since_preamble) {
+    cap_since_ = since_preamble >= 0.0
+        ? since_preamble : static_cast<double>(pre_age_) + 0.5 * static_cast<double>(pre_k_);
     cap_y_.clear(); cap_hp_.clear(); cap_trk_.clear(); cap_sign_.clear();
     cap_disc_.clear(); cap_disc_nv_.clear();
     // Reserved for the whole frame here; clear() keeps the capacity, so the
@@ -2563,13 +2567,13 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     }
     const double tau_pre = mlDelay(pre_num, pre_den, 0.0, static_cast<double>(N) / 4.0);
 
-    auto build = [&]() {
+    auto build = [&](bool with_frame = true) {
         std::fill(tN.begin(), tN.end(), cd(0.0, 0.0));
         std::fill(tD.begin(), tD.end(), 0.0);
         const double K = static_cast<double>(pre_k_);
         for (size_t bin : act) { tN[bin] = K * hpre[bin]; tD[bin] = K; }
         for (size_t s = 0; s < S; ++s) {
-            if (marked(s)) continue;
+            if (!with_frame || marked(s)) continue;
             const cd rot = std::polar(1.0, -psi[s]);
             for (size_t p = 0; p < npil; ++p) {
                 const size_t bin = alloc_.pilot_indices[p];
@@ -2654,6 +2658,98 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
             psi.swap(out);
         }
     };
+    // The drift of the delay since the preamble, `drift` samples a symbol: the
+    // one that brings every symbol's pilots into line with the preamble's own
+    // gain, smoothed over the bins. Each symbol's phase is free, so the figure
+    // of merit is the sum over the symbols of |sum_p conj(h) y e^{j 2 pi f d t / N}|^2,
+    // t being the symbols from the middle of the preamble's long symbols to
+    // the middle of this one. It is read on a grid of a quarter sample at the
+    // frame's last symbol and placed by Newton steps. The delay the pilots can
+    // tell apart is N / spacing samples, so the search stops at half of that.
+    double drift = 0.0, sig_drift = 0.0;
+    auto since = [&](size_t s) { return cap_since_ + static_cast<double>(s) + 0.5; };
+    {
+        build(false);
+        const double t_end = since(S - 1);
+        const double reach = std::min(kPooledDriftMaxPpm * 1e-6 * static_cast<double>(p_.symbolLength()) * t_end,
+                                      0.5 * static_cast<double>(N) / static_cast<double>(win));
+        const long   steps = static_cast<long>(std::ceil(reach / 0.25));
+        const double dd    = steps > 0 ? reach / (static_cast<double>(steps) * t_end) : 0.0;
+        std::vector<cd>& v = pw_dv_;   // conj(h) y of every pilot, turned to the drift in hand
+        std::vector<cd>& r = pw_dr_;   // its turn for one grid step
+        v.resize(S * npil);
+        r.resize(S * npil);
+        double st1 = 0.0, st2 = 0.0;
+        for (size_t s = 0; s < S; ++s) {
+            if (marked(s)) continue;
+            st1 += since(s);
+            st2 += since(s) * since(s);
+            for (size_t p = 0; p < npil; ++p) {
+                const size_t bin = alloc_.pilot_indices[p];
+                const double a = step * static_cast<double>(sfreq(bin)) * dd * since(s);
+                r[s * npil + p] = std::polar(1.0, a);
+                v[s * npil + p] = std::conj(hp[bin]) * yx[s * npil + p] * std::polar(1.0, -a * static_cast<double>(steps));
+            }
+        }
+        double best = -1.0;
+        for (long g = -steps; g <= steps; ++g) {
+            double m = 0.0;
+            for (size_t s = 0; s < S; ++s) {
+                if (marked(s)) continue;
+                cd acc(0.0, 0.0);
+                for (size_t p = 0; p < npil; ++p) {
+                    acc += v[s * npil + p];
+                    v[s * npil + p] *= r[s * npil + p];
+                }
+                m += std::norm(acc);
+            }
+            if (m > best) { best = m; drift = static_cast<double>(g) * dd; }
+        }
+        const double d0 = drift;
+        for (int it = 0; it < 6 && dd > 0.0; ++it) {
+            double g = 0.0, h = 0.0;
+            for (size_t s = 0; s < S; ++s) {
+                if (marked(s)) continue;
+                cd c0(0.0, 0.0), c1(0.0, 0.0), c2(0.0, 0.0);
+                for (size_t p = 0; p < npil; ++p) {
+                    const size_t bin = alloc_.pilot_indices[p];
+                    const double a = step * static_cast<double>(sfreq(bin)) * since(s);
+                    const cd u = std::conj(hp[bin]) * yx[s * npil + p] * std::polar(1.0, a * drift);
+                    c0 += u; c1 += u * a; c2 += u * (a * a);
+                }
+                const cd d1 = cd(0.0, 1.0) * c1;
+                g += 2.0 * std::real(std::conj(c0) * d1);
+                h += 2.0 * (std::norm(d1) - std::real(std::conj(c0) * c2));
+            }
+            if (!(h < 0.0)) break;
+            const double move = std::clamp(-g / h, -dd, dd);
+            drift = std::clamp(drift + move, d0 - dd, d0 + dd);
+            if (std::abs(move) * t_end < 1e-4) break;
+        }
+        // Its standard deviation: the bound of a delay read from one symbol's
+        // pilots, over the symbols' times, and the preamble's own delay noise,
+        // which every symbol is measured against.
+        std::vector<double>& one = tD;
+        std::fill(one.begin(), one.end(), 0.0);
+        for (size_t p = 0; p < npil; ++p) one[alloc_.pilot_indices[p]] = xx[p];
+        const double ss = delaySigma(one), sp = delaySigma(pre_den);
+        sig_drift = st2 > 0.0 ? std::sqrt(ss * ss / st2 + sp * sp * st1 * st1 / (st2 * st2))
+                              : std::numeric_limits<double>::infinity();
+        if (!(std::abs(drift) > kPooledDriftSigmas * sig_drift)) drift = 0.0;
+        if (drift != 0.0) {
+            for (size_t s = 0; s < S; ++s) {
+                cd acc(0.0, 0.0);
+                for (size_t p = 0; p < npil; ++p) {
+                    const size_t bin = alloc_.pilot_indices[p];
+                    cd& y = yx[s * npil + p];
+                    y *= std::polar(1.0, step * static_cast<double>(sfreq(bin)) * drift * since(s));
+                    acc += std::conj(hp[bin]) * y;
+                }
+                if (std::abs(acc) > 0.0) psi[s] = std::arg(acc);
+            }
+        }
+    }
+
     // Estimate, re-measure each symbol's phase against it, twice, then the
     // estimate the frame is equalized with.
     build(); refinePhases();
@@ -2714,6 +2810,8 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
         info->symbols       = S;
         info->step_limit    = static_cast<float>(step_limit);
         info->gap_limit     = static_cast<float>(gap_limit);
+        info->drift         = static_cast<float>(drift);
+        info->drift_sigma   = static_cast<float>(sig_drift);
     }
     // A frame the model does not explain says the channel or the timing is
     // moving: the frames after it are left to the per-symbol estimate until
@@ -2728,7 +2826,10 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     }
 
     pool_h_.assign(N, ComplexSample(0.f, 0.f));
-    for (size_t bin : act) pool_h_[bin] = ComplexSample(hp[bin]);
+    // In the timing of the frame's end when the delay drifts.
+    for (size_t bin : act)
+        pool_h_[bin] = ComplexSample(drift == 0.0 ? hp[bin]
+            : hp[bin] * std::polar(1.0, -step * static_cast<double>(sfreq(bin)) * drift * (since(S - 1) + 0.5)));
     frame_pooled_ = true;
 
     cells.assign(S * Nd, ComplexSample(0.f, 0.f));
@@ -2738,7 +2839,9 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
         for (size_t i = 0; i < Nd; ++i) {
             const size_t bin = alloc_.data_indices[i];
             const double h2 = std::max(std::norm(hp[bin]), 1e-12);
-            const cd y = cd(cap_y_[s * N + bin]) * rot / hp[bin];
+            const cd turn = drift == 0.0 ? rot
+                : rot * std::polar(1.0, step * static_cast<double>(sfreq(bin)) * drift * since(s));
+            const cd y = cd(cap_y_[s * N + bin]) * turn / hp[bin];
             cells[s * Nd + i] = ComplexSample(static_cast<float>(y.real()), static_cast<float>(y.imag()));
             float v = noise_bin_.size() == N ? noise_bin_[bin] : noise_var_;
             if (marked(s)) v = std::max(v, cap_disc_nv_[s]);
@@ -2749,7 +2852,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
 }
 
 void OFDMDemodulator::reset() {
-    pre_k_ = 0; pre_shift_ = 0; pool_on_ = false; pool_blocked_ = false;
+    pre_k_ = 0; pre_shift_ = 0; pre_age_ = 0; pool_on_ = false; pool_blocked_ = false;
     sym_index_ = 0; cur_sign_.clear();
     disc_pending_ = false; disc_restart_ = false; restart_now_ = false; disc_nv_ = 0.f;
     hold_pending_ = false; held_last_ = false; sro_held_ = 0; pool_h_.clear();

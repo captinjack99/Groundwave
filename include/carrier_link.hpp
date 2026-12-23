@@ -437,8 +437,8 @@ enum class CarrierLockLoss : uint8_t {
 /** With no acquisition range, the most the receiver's own carrier correction
  *  may reach by following drift, in subcarrier spacings. Measured on the SSB
  *  plan (FFT 256 at 8 kHz, 31.25 Hz spacing, QPSK 1/2, 90 frames, 5 Hz/s from
- *  5 Hz, range 0): the correction reached 372.5 Hz (11.9 spacings) and every
- *  codeword decoded; 16 leaves 34 % above that. With a range the limit is the
+ *  5 Hz, range 0): the correction reached 377.5 Hz (12.1 spacings) and every
+ *  codeword decoded; 16 leaves 32 % above that. With a range the limit is the
  *  range plus one spacing. */
 constexpr double kCarrierDriftLimitSubcarriers = 16.0;
 

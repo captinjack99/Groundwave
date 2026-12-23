@@ -489,6 +489,17 @@ inline constexpr float kPooledMisfitLimit = 1.5f;
 inline constexpr float kPooledDelayStepLimit = 0.25f;
 inline constexpr float kPooledHalfGapLimit   = 0.12f;
 
+/** Timing drift of the pooled estimate. A clock error between the two ends
+ *  moves the window against the signal by the same amount every symbol: 0.23
+ *  sample a symbol at 200 ppm on FFT 1024 with a 128 sample prefix, ten samples
+ *  over the 45 symbols between two preambles. poolFrame() fits that drift to
+ *  the pilots, looks for it up to kPooledDriftMaxPpm, and turns it out of the
+ *  frame when it is more than kPooledDriftSigmas standard deviations of its
+ *  own measurement from zero. Below that the frame is taken as it stands, so a
+ *  signal without a clock error is equalized as if there were no fit. */
+inline constexpr double kPooledDriftMaxPpm = 300.0;
+inline constexpr double kPooledDriftSigmas = 3.0;
+
 /** What OFDMDemodulator::poolFrame() reports. */
 struct PooledFrameInfo {
     float delay_samples = 0.f;   ///< delay ramp divided out of the frame (samples)
@@ -497,6 +508,8 @@ struct PooledFrameInfo {
     float misfit        = 0.f;   ///< pilot residual power / preamble noise power
     float step_limit    = 0.f;   ///< limit applied to delay_step (samples)
     float gap_limit     = 0.f;   ///< limit applied to half_gap (samples)
+    float drift         = 0.f;   ///< timing drift turned out of the frame (samples a symbol, positive: the delay grows)
+    float drift_sigma   = 0.f;   ///< standard deviation of the drift's measurement (samples a symbol)
     unsigned refused    = 0;     ///< refusal causes: 1 misfit, 2 delay step, 4 half gap (0 = accepted)
     size_t symbols      = 0;     ///< symbols pooled
 };
@@ -772,8 +785,11 @@ public:
 
     /** Keep the spectrum of the next `symbols` demodulate() calls (and what
      *  poolFrame() needs besides) so the frame can be equalized again from one
-     *  estimate. Demodulation itself is unchanged. */
-    void beginFrameCapture(size_t symbols);
+     *  estimate. Demodulation itself is unchanged. `since_preamble` is the
+     *  time from the middle of the last preamble's long symbols to the start
+     *  of the frame, in symbols; negative: counted from the symbols
+     *  demodulated since that preamble. */
+    void beginFrameCapture(size_t symbols, double since_preamble = -1.0);
 
     /** Drop the captured symbols and stop capturing. */
     void endFrameCapture();
@@ -792,7 +808,9 @@ public:
      *  checked: info->misfit is the pilots' residual power against the
      *  preamble's noise power (about 1 when the pooled model explains the
      *  pilots), and the call returns false, leaving `cells` alone, when it
-     *  exceeds kPooledMisfitLimit or when nothing was captured. The window
+     *  exceeds kPooledMisfitLimit or when nothing was captured. A clock error
+     *  is not a moving channel: the steady drift it gives the delay is fitted
+     *  first and turned out of every symbol (kPooledDriftMaxPpm). The window
      *  must not move between the captured symbols and the preamble except
      *  through notifyWindowShift().
      *  cells and cell_nv receive symbols x dataCount() entries, in the order
@@ -1098,6 +1116,8 @@ private:
     ComplexBuf              pre_h_;
     size_t                  pre_k_      = 0;
     int                     pre_shift_  = 0;
+    size_t                  pre_age_    = 0;     ///< symbols demodulated since that preamble
+    double                  cap_since_  = 0.0;   ///< symbols from the middle of its long symbols to the captured frame
     bool                    pool_on_    = false;
     bool                    pool_blocked_ = false;  ///< poolFrame() refused a frame since the last preamble
     bool                    capturing_  = false;
@@ -1112,7 +1132,7 @@ private:
     // nothing once the first one has run (sizes follow the plan and the frame).
     std::vector<size_t>                 pw_act_;      ///< active bins, ascending frequency
     std::vector<std::complex<double>>   pw_hpre_, pw_yx_, pw_tn_, pw_hp_, pw_pre_num_;
-    std::vector<std::complex<double>>   pw_pn_, pw_pnf_;
+    std::vector<std::complex<double>>   pw_pn_, pw_pnf_, pw_dv_, pw_dr_;
     std::vector<double>                 pw_xx_, pw_psi_, pw_td_, pw_pre_den_;
     std::vector<double>                 pw_pd_, pw_pdf_, pw_pdff_, pw_u_, pw_out_;
     ComplexBuf                          pw_fin_, pw_fout_;  ///< the delay search's transform
