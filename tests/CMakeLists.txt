@@ -384,8 +384,8 @@ if(TARGET gw_gui)
     # ("<program> --list" names them all), so that they can run side by side.
     # The longest single sections have an entry each. A new section goes into
     # one of its program's lists: the program's engine_test_sections_ entry
-    # fails until it does. The target "engine_test" builds all five.
-    set(GW_ENGINE_PROGRAMS link carriers repairs planner stream)
+    # fails until it does. The target "engine_test" builds all six.
+    set(GW_ENGINE_PROGRAMS link carriers repairs planner stream monitor)
 
     set(GW_ENGINE_link_ENTRIES link)
     set(GW_ENGINE_link
@@ -427,6 +427,12 @@ if(TARGET gw_gui)
         feed-plan start-audio pause-resume robust-fft64 own-codec two-carriers
         mode-change refusals front-end front-end-iq front-end-tuner held-burst
         latency far-end)
+
+    # What a listener hears and reads on it.
+    set(GW_ENGINE_monitor_ENTRIES monitor device_queue readouts)
+    set(GW_ENGINE_monitor two-carriers same-carrier rates catch-up late-lock)
+    set(GW_ENGINE_device_queue tx-queue)
+    set(GW_ENGINE_readouts level other-station squelch-lock status-line)
 
     set(GW_ENGINE_TARGETS)
     set(GW_ENGINE_TESTS)

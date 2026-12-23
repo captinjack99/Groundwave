@@ -124,6 +124,10 @@ struct ModemConfig {
     /// Exists to measure what the lead-in buys; leave it on.
     bool     enable_tx_lead_in  = true;
 
+    /// What the transmit ring (and the software loopback's) holds. A frame goes
+    /// into it whole, so it has room for the longest one with its preamble.
+    double   tx_ring_seconds    = 2.0;
+
     // Automatic Frequency Correction. When ON, the OFDMDemodulator's
     // 2nd-order phase-tracker PLL runs each frame and the SRO estimator
     // logs clock drift. Independent of `enable_iq_balance`.
@@ -441,6 +445,16 @@ public:
     }
     bool agcLocked() const { return agc_locked_; }
 
+    /** The real samples the last receive() read, as the converter delivered
+     *  them: ahead of the RX gain, the DC blocker, and the AGC. The complex
+     *  baseband loopback has no converter and leaves `samples` at 0. */
+    struct InputLevel {
+        size_t   samples     = 0;
+        double   mean_square = 0.0;
+        uint64_t clipped     = 0;   ///< samples at or above routing::kCaptureClipLevel
+    };
+    const InputLevel& inputLevel() const { return input_level_; }
+
     /** Set the AGC gain-update granularity, in samples at the CAPTURE rate.
      *  The constructor already sets this to one OFDM symbol; use this hook
      *  when the engine wants a different alignment (e.g. after an OFDM
@@ -624,6 +638,7 @@ private:
     // Engine-requested AGC freeze (acquisition lock). Independent of the
     // squelch hold, which is derived per buffer.
     bool agc_locked_ = false;
+    InputLevel input_level_;
 
     // Squelch delay line and burst start (squelch armed only). The detector
     // runs on the arriving samples; the AGC and everything after it see the

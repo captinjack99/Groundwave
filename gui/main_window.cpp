@@ -392,8 +392,9 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
             this, [this](gw::ModemStats s) {
                 meter_widget_->setTxPapr(s.papr_tx_db);
                 std::lock_guard<std::mutex> lock(state_.mtx);
+                // The squelch acts after the RX gain, the meter reads ahead of it.
                 meter_widget_->setSquelchThreshold(
-                    state_.modem.squelch.open_threshold_db);
+                    state_.modem.squelch.open_threshold_db - state_.modem.rx_gain_db);
             });
 
     // Snapshot the pristine arrangement BEFORE any saved state is applied —

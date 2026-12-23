@@ -250,8 +250,8 @@ struct AlarmThresholds {
     float snr_low_db    =  6.0f;  ///< Alarm when SNR falls below this
     float ber_high      =  1e-3f; ///< Alarm when BER exceeds this
     float evm_high_pct  = 30.0f;  ///< Alarm when EVM% exceeds this
-    float level_low_db  = -40.0f; ///< Alarm when RX level below this
-    float level_high_db =  -3.0f; ///< Alarm when RX level above this (clip)
+    float level_low_db  = -60.0f; ///< Alarm when the RX level at the converter is below this
+    float level_high_db =  -3.0f; ///< Alarm when the RX level at the converter is above this
     float agc_ripple_db =  6.0f;  ///< Alarm when AGC ripple exceeds this (pumping)
     bool  alarm_sync_loss   = true;
     bool  alarm_audio_clip  = true;
@@ -401,12 +401,18 @@ struct LevelMeter {
     float   peak_db     = -60.f;
     float   clip_db     = 0.f;   ///< Full-scale reference
     bool    clipping    = false;
+    bool    converter   = true;   ///< the reading is of a converter's samples: false in the
+                                  ///< baseband loopback and while an IQ file plays
     using Clock = std::chrono::steady_clock;
     Clock::time_point peak_hold_time = Clock::now();
 
     void update(float new_rms_db, float dt_sec) {
+        update(new_rms_db, dt_sec, new_rms_db >= -0.5f);
+    }
+
+    void update(float new_rms_db, float dt_sec, bool is_clipping) {
         rms_db = new_rms_db;
-        clipping = (new_rms_db >= -0.5f);
+        clipping = is_clipping;
         if (new_rms_db > peak_db) {
             peak_db = new_rms_db;
             peak_hold_time = Clock::now();
@@ -838,7 +844,9 @@ struct AppState {
         // threshold (previously it ignored level_high_db entirely and was
         // driven by the audio-clip flag, so the spinbox was dead). The
         // audio-clip alarm is its own status, gated by its checkbox.
-        alarm_status.level_high = rx_meter.rms_db > alarm_thresh.level_high_db;
+        // A reading that is not a converter's cannot overload one.
+        alarm_status.level_high = rx_meter.converter &&
+                                  rx_meter.rms_db > alarm_thresh.level_high_db;
         alarm_status.audio_clipped = alarm_thresh.alarm_audio_clip
                                       && rx_meter.clipping;
         // AGC pumping: gain ripple over the rolling window exceeds the

@@ -154,6 +154,23 @@ struct HWAudioConfig {
     DeviceStreamPolicy stream_policy = DeviceStreamPolicy::ExclusiveThenShared;
 };
 
+/** Add up `count` mono rings into `out`, `n` samples, limited to full scale.
+ *  A ring that has less than `n` is silent for the rest; the others are not
+ *  affected. `scratch` holds `n` samples. Returns the most any ring gave. */
+inline size_t ringsReadMixed(RingBuffer* const* rings, size_t count,
+                             float* out, size_t n, float* scratch) {
+    std::fill(out, out + n, 0.f);
+    size_t most = 0;
+    for (size_t r = 0; r < count; ++r) {
+        if (!rings[r]) continue;
+        const size_t got = rings[r]->read(scratch, n);
+        for (size_t i = 0; i < got; ++i) out[i] += scratch[i];
+        most = std::max(most, got);
+    }
+    for (size_t i = 0; i < n; ++i) out[i] = std::clamp(out[i], -1.f, 1.f);
+    return most;
+}
+
 /// Most channels startDuplexChannels() opens in either direction.
 constexpr uint32_t kMaxDeviceChannels = 32;
 
@@ -669,18 +686,13 @@ public:
     bool startPlaybackOnly(RingBuffer& playback_ring,
                            const HWAudioConfig& cfg = HWAudioConfig());
 
-    /** Start a PLAYBACK-ONLY device with per-channel routing. Each entry in
-     *  `channel_rings` feeds one output channel (channel `i` ← rings[i]).
-     *  Null entries produce silence on that channel. The device is opened
-     *  with `channel_rings.size()` channels and falls back to fewer if the
-     *  OS refuses; surplus stream rings then wrap with modulo so they still
-     *  produce audible mixed output (rather than silently dropping).
-     *
-     *  Use this to route per-stream decoded audio to distinct channels of a
-     *  multi-channel virtual audio cable (VAC, VoiceMeeter) or to L/R of a
-     *  stereo speaker pair. */
-    bool startMultiChannelPlayback(const std::vector<RingBuffer*>& channel_rings,
-                                   const HWAudioConfig& cfg = HWAudioConfig());
+    /** Start a PLAYBACK-ONLY device that plays the sum of `rings` (mono, one
+     *  source each) on every channel (ringsReadMixed). The sources are added
+     *  up as the device takes them, so one that is late or runs dry is silent
+     *  for that time and delays none of the others. Opened with two channels,
+     *  or fewer if the system refuses. */
+    bool startMixedPlayback(const std::vector<RingBuffer*>& rings,
+                            const HWAudioConfig& cfg = HWAudioConfig());
 
     /** Duplex start with interleaved rings: `playback_ring` holds whole frames
      *  of cfg.playback_channels floats, `capture_ring` receives whole frames of
@@ -861,7 +873,7 @@ public:
                const HWAudioConfig& /*cfg*/ = HWAudioConfig()) { return false; }
     bool startPlaybackOnly(RingBuffer& /*pb*/,
                const HWAudioConfig& /*cfg*/ = HWAudioConfig()) { return false; }
-    bool startMultiChannelPlayback(const std::vector<RingBuffer*>& /*rings*/,
+    bool startMixedPlayback(const std::vector<RingBuffer*>& /*rings*/,
                const HWAudioConfig& /*cfg*/ = HWAudioConfig()) { return false; }
     bool startDuplexChannels(RingBuffer& /*playback*/, RingBuffer& /*capture*/,
                const HWAudioConfig& /*cfg*/) {

@@ -795,7 +795,8 @@ public:
 
     /** Freeze the gain (acquisition) or let it track (lock lost). Takes effect
      *  on the next output sample; while locked the level estimate keeps
-     *  running for the displays. */
+     *  running for the displays. The lock is the caller's: it outlives a
+     *  squelch that closes and opens again, and the gain is not seeded then. */
     void lockAgc(bool on);
     AgcState agcState() const;
     float    agcGainDb() const;

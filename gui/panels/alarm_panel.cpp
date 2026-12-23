@@ -71,13 +71,14 @@ void AlarmPanel::buildUi() {
         "Causes: signal dropped below threshold, frequency drift exceeded "
         "AFC pull-in range, or RX clock skew became unrecoverable.");
     ind_clip_       = makeIndicator("Audio Clip",
-        "RX audio peaks reached or exceeded full-scale (0 dBFS). "
-        "Persistent clipping causes distortion and AGC pumping. Reduce "
-        "RX gain or check the input-stage analog headroom.");
+        "Samples from the sound card's input reached full scale within the "
+        "last second. Lower the level ahead of the input: the RX gain and "
+        "the AGC act after the converter and cannot undo the clipping.");
     ind_level_high_ = makeIndicator("Level High",
-        "RX input level above the configured high-threshold (default "
-        "-3 dBFS). Indicates a hot signal source — verify analog "
-        "front-end isn't overdriving the soundcard.");
+        "RX input level, ahead of the RX gain and the AGC, above the "
+        "configured high-threshold (default -3 dBFS). Indicates a hot "
+        "signal source — verify analog front-end isn't overdriving the "
+        "soundcard.");
 
     addSep();
     sec("Warning");
@@ -95,9 +96,9 @@ void AlarmPanel::buildUi() {
         "Frames are still arriving but failing CRC validation more "
         "often than expected.");
     ind_level_low_  = makeIndicator("Level Low",
-        "RX input level fell below the configured low-threshold "
-        "(default -40 dBFS). Signal may be too weak to decode reliably "
-        "even with AGC at max gain.");
+        "RX input level, ahead of the RX gain and the AGC, fell below the "
+        "configured low-threshold (default -60 dBFS). Signal may be too "
+        "weak to decode reliably even with AGC at max gain.");
 
     // Buttons row
     addSep();

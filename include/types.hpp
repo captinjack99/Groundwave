@@ -639,7 +639,7 @@ struct ModemStats {
     float      pre_fec_ber     = std::numeric_limits<float>::quiet_NaN();  ///< Uncoded BER; NaN = not available (the link layer does not measure it)
     float      papr_tx_db      = 0.f;     ///< Last computed TX PAPR
     float      agc_ripple_db   = 0.f;     ///< AGC pumping detector (peak-to-peak); NaN during IQ file playback
-    float      rt_latency_ms   = 0.f;     ///< TX→RX round-trip in ms (loopback)
+    float      rt_latency_ms   = 0.f;     ///< TX→RX round-trip in ms of this end's own signal; 0 = no figure
     float      tx_peak_dbfs    = -60.f;   ///< TX peak amplitude (dBFS, peak-held)
     bool       tx_clipping     = false;   ///< TX clipped this frame
 

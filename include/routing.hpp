@@ -189,6 +189,7 @@ std::string validateRouting(const RoutingConfig& cfg);
 /** Per capture channel, since construction or resetStats(). */
 struct CaptureChannelStats {
     float    peak = 0.f;            ///< largest |x| in the last capture() call
+    double   mean_square = 0.0;     ///< of the last capture() call
     uint64_t clipped_samples = 0;   ///< |x| >= routing::kCaptureClipLevel
     uint64_t samples = 0;
 };

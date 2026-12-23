@@ -55,24 +55,17 @@ struct HWAudioDevice::Impl {
     RingBuffer* tx_ring = nullptr;
     RingBuffer* rx_ring = nullptr;
 
-    // Per-channel routing for multi-channel playback. When ch_count > 0,
-    // the audio callback interleaves these rings into the device output
-    // instead of broadcasting tx_ring across all channels. ch_rings[i]
-    // feeds output channel i (wrapping with modulo if the device negotiated
-    // fewer channels than rings were provided).
-    static constexpr size_t MAX_CH_RINGS = 16;
-    std::array<RingBuffer*, MAX_CH_RINGS> ch_rings{};
-    size_t                                ch_count = 0;
+    // startMixedPlayback(): when mix_count > 0 the callback plays the sum of
+    // these rings on every channel instead of tx_ring.
+    static constexpr size_t MAX_MIX_RINGS = 16;
+    std::array<RingBuffer*, MAX_MIX_RINGS> mix_rings{};
+    size_t                                 mix_count = 0;
 
-    // Interleave scratch for the multi-channel playback callback. Lives
-    // here (not on the realtime callback's stack) — the old code
-    // value-initialized a 16×4096×4 B = 256 KB array on EVERY callback,
-    // a large frame on the ~1 MB WASAPI audio thread and a pointless
-    // per-call zero-init (every element used is written before read).
-    // miniaudio invokes the data callback non-reentrantly per device, so
-    // a shared member is safe. (#47)
+    // Scratch of that mix (the sum, and one ring's samples). Lives here, not
+    // on the realtime callback's stack; miniaudio invokes the data callback
+    // non-reentrantly per device, so a shared member is safe. (#47)
     static constexpr size_t CB_SCRATCH = 4096;
-    std::array<std::array<float, CB_SCRATCH>, MAX_CH_RINGS> cb_scratch;
+    std::array<std::array<float, CB_SCRATCH>, 2> cb_scratch;
 
     // I/O counters, device loss, and the reroute count. One set for both
     // paths: the library callbacks below write it, and so do the WASAPI
@@ -176,60 +169,19 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
     ::ma_uint32 pb_ch  = pDevice->playback.channels;
     ::ma_uint32 cap_ch = pDevice->capture.channels;
 
-    // Playback (multi-channel routing): interleave per-stream rings into
-    // the device output. Channel i takes its samples from ch_rings[i]; if
-    // the device negotiated fewer channels than rings were provided, the
-    // surplus stream rings wrap around modulo pb_ch so they still mix into
-    // the available channels rather than being silently dropped.
-    if (impl->ch_count > 0 && out && pb_ch > 0) {
-        constexpr size_t SCRATCH = gw::HWAudioDevice::Impl::CB_SCRATCH;
-        // Per-channel temporaries (Impl-resident, not stack — see #47).
-        // Pulling N samples per ring per chunk amortizes the atomic load
-        // cost in RingBuffer::read.
-        auto& ch_scratch = impl->cb_scratch;
+    // Playback (mixed): the sum of the rings, the same on every channel.
+    if (impl->mix_count > 0 && out && pb_ch > 0) {
         size_t pending = frames;
-        size_t out_off = 0;
         while (pending > 0) {
-            size_t take = std::min(pending, SCRATCH);
-            // Pull `take` samples from each provided ring.
-            for (size_t c = 0; c < impl->ch_count; ++c) {
-                if (impl->ch_rings[c]) {
-                    size_t got = impl->ch_rings[c]->read(ch_scratch[c].data(),
-                                                          take);
-                    if (got < take) {
-                        std::memset(ch_scratch[c].data() + got, 0,
-                                    (take - got) * sizeof(float));
-                        impl->counters.playback_underrun_frames.fetch_add(
-                            static_cast<uint64_t>(take - got),
-                            std::memory_order_relaxed);
-                    }
-                } else {
-                    std::memset(ch_scratch[c].data(), 0,
-                                take * sizeof(float));
-                }
-            }
-            // Interleave into the device output frames.
-            // pb_ch >= 1 is guaranteed by the surrounding `if`.
-            for (size_t f = 0; f < take; ++f) {
-                // Zero all output channels first, then sum stream rings
-                // into their assigned channel (wrapping modulo pb_ch
-                // when ch_count > pb_ch so excess streams still mix in).
-                for (::ma_uint32 c = 0; c < pb_ch; ++c) {
-                    out[(out_off + f) * pb_ch + c] = 0.f;
-                }
-                for (size_t s = 0; s < impl->ch_count; ++s) {
-                    ::ma_uint32 dst = static_cast<::ma_uint32>(s % pb_ch);
-                    out[(out_off + f) * pb_ch + dst] += ch_scratch[s][f];
-                }
-                // Soft clip the sum so multiple streams stacked into the
-                // same channel can't drive output past full-scale.
-                for (::ma_uint32 c = 0; c < pb_ch; ++c) {
-                    float& v = out[(out_off + f) * pb_ch + c];
-                    if      (v >  1.f) v =  1.f;
-                    else if (v < -1.f) v = -1.f;
-                }
-            }
-            out_off += take;
+            const size_t take = std::min(pending, gw::HWAudioDevice::Impl::CB_SCRATCH);
+            float* const mix = impl->cb_scratch[0].data();
+            const size_t got = ringsReadMixed(impl->mix_rings.data(), impl->mix_count, mix, take,
+                                              impl->cb_scratch[1].data());
+            if (got < take)
+                impl->counters.playback_underrun_frames.fetch_add(
+                    static_cast<uint64_t>(take - got), std::memory_order_relaxed);
+            for (size_t f = 0; f < take; ++f)
+                for (::ma_uint32 ch = 0; ch < pb_ch; ++ch) *out++ = mix[f];
             pending -= take;
         }
     }
@@ -1019,8 +971,8 @@ void HWAudioDevice::stop() {
     }
     impl_->tx_ring = nullptr;
     impl_->rx_ring = nullptr;
-    impl_->ch_rings.fill(nullptr);
-    impl_->ch_count = 0;
+    impl_->mix_rings.fill(nullptr);
+    impl_->mix_count = 0;
     impl_->frame_mode = false;
     running_ = false;
 }
@@ -1076,21 +1028,19 @@ bool HWAudioDevice::startPlaybackOnly(RingBuffer& playback_ring,
     return false;
 }
 
-bool HWAudioDevice::startMultiChannelPlayback(
-        const std::vector<RingBuffer*>& channel_rings,
+bool HWAudioDevice::startMixedPlayback(
+        const std::vector<RingBuffer*>& rings,
         const HWAudioConfig& cfg)
 {
     if (running_) stop();
     impl_->stream_notice.clear();
     if (!impl_->context_inited && !init()) return false;
-    if (channel_rings.empty()) return false;
+    if (rings.empty() || rings.size() > gw::HWAudioDevice::Impl::MAX_MIX_RINGS) return false;
 
     // Stash the rings into the Impl so audio_callback can find them.
-    size_t n = std::min<size_t>(channel_rings.size(),
-                                 gw::HWAudioDevice::Impl::MAX_CH_RINGS);
-    impl_->ch_rings.fill(nullptr);
-    for (size_t i = 0; i < n; ++i) impl_->ch_rings[i] = channel_rings[i];
-    impl_->ch_count = n;
+    impl_->mix_rings.fill(nullptr);
+    std::copy(rings.begin(), rings.end(), impl_->mix_rings.begin());
+    impl_->mix_count = rings.size();
     impl_->requested_rate = cfg.sample_rate;
     impl_->last_error.clear();
     impl_->frame_mode = false;
@@ -1100,32 +1050,12 @@ bool HWAudioDevice::startMultiChannelPlayback(
     ::ma_device_id* pb_id = nullptr;
     if (!resolveIdFromContext(impl_->context, pb_devices_, false,
                               playbackSelection(cfg), &pb_id)) {
-        impl_->ch_rings.fill(nullptr);
-        impl_->ch_count = 0;
+        impl_->mix_rings.fill(nullptr);
+        impl_->mix_count = 0;
         return false;
     }
 
-    // Channel-count negotiation: try the full set first, then progressively
-    // smaller standard layouts. The callback handles wrap-around when the
-    // device gives us fewer channels than rings were provided.
-    ::ma_uint32 desired = static_cast<::ma_uint32>(n);
-    ::ma_uint32 attempts[5];
-    int a = 0;
-    attempts[a++] = desired;
-    if (desired > 2) attempts[a++] = 2;
-    if (desired != 1) attempts[a++] = 1;
-    attempts[a++] = 0;  // native
-    int attempt_count = a;
-
-    for (int i = 0; i < attempt_count; ++i) {
-        ::ma_uint32 ch = attempts[i];
-        // Skip duplicates introduced by clamping (e.g., desired == 2).
-        bool dup = false;
-        for (int j = 0; j < i; ++j) {
-            if (attempts[j] == ch) { dup = true; break; }
-        }
-        if (dup) continue;
-
+    for (const ::ma_uint32 ch : {2u, 1u, 0u}) {   // 0 = the device's own count
         ::ma_device_config config =
             ::ma_device_config_init(::ma_device_type_playback);
         config.sampleRate         = cfg.sample_rate;
@@ -1150,8 +1080,8 @@ bool HWAudioDevice::startMultiChannelPlayback(
     }
 
     // Failed — clear the routing so a later call to start() works cleanly.
-    impl_->ch_rings.fill(nullptr);
-    impl_->ch_count = 0;
+    impl_->mix_rings.fill(nullptr);
+    impl_->mix_count = 0;
     return false;
 }
 

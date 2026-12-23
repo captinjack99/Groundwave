@@ -7,6 +7,7 @@
  */
 
 #include "soundcard_modem.hpp"
+#include "routing.hpp"
 #include <cmath>
 #include <algorithm>
 #include <random>
@@ -291,9 +292,9 @@ SoundcardModem::SoundcardModem(const ModemConfig& cfg,
                                          : IQBalanceConfig{0.f, 1e-6f, false}),
       squelch_(cfg.squelch),
       tx_ramp_(cfg.tx_ramp_samples),
-      tx_ring_(txRateOf(cfg) * 2),       // 2 seconds buffer
-      rx_ring_(rxRateOf(cfg) * 2),
-      loopback_ring_(std::max(txRateOf(cfg), rxRateOf(cfg)) * 2)
+      tx_ring_(static_cast<size_t>(txRateOf(cfg) * cfg.tx_ring_seconds)),
+      rx_ring_(rxRateOf(cfg) * 2),       // 2 seconds buffer
+      loopback_ring_(static_cast<size_t>(std::max(txRateOf(cfg), rxRateOf(cfg)) * cfg.tx_ring_seconds))
 {
     // Configure DC blocker pole based on requested cutoff. It sits on the
     // captured passband, so the cutoff is normalised to the CAPTURE rate.
@@ -1041,6 +1042,7 @@ size_t SoundcardModem::transmitRaw(const float* samples, size_t count) {
 }
 
 ComplexBuf SoundcardModem::receive(size_t max_samples) {
+    input_level_ = InputLevel{};
     // Complex baseband loopback: return complex samples directly
     if (cfg_.complex_loopback) {
         size_t n = std::min(max_samples, complex_loopback_buf_.size());
@@ -1073,6 +1075,13 @@ ComplexBuf SoundcardModem::receive(size_t max_samples) {
         passband.swap(channel_scratch_);
         if (passband.empty()) return {};
     }
+
+    for (const float s : passband) {
+        input_level_.mean_square += static_cast<double>(s) * s;
+        if (std::fabs(s) >= routing::kCaptureClipLevel) ++input_level_.clipped;
+    }
+    input_level_.samples      = passband.size();
+    input_level_.mean_square /= static_cast<double>(passband.size());
 
     // RX chain: rx_gain -> DC block -> [squelch detector, delay line, AGC
     //           seed and hold, gate] -> downconvert -> resample.

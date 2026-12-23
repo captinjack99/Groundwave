@@ -166,6 +166,11 @@ struct AudioEngineConfig {
     /// test_rate_lists (the same lists say whether the devices are listed).
     /// A success leaves the engine in software loopback. Never set by the GUI.
     std::function<std::string(uint32_t rate, DeviceStreamPolicy policy)> test_open;
+    /// TEST SEAM. With use_hw_audio: the radio device is miniaudio's null one
+    /// (HWAudioDevice::initNullBackend), which takes and gives samples at its
+    /// rate in real time, plays nowhere, and captures silence. Needs an
+    /// explicit device rate. Never set by the GUI.
+    bool   test_null_device = false;
     /// TEST SEAM. Non-empty: the receiver's real passband comes from this
     /// file (headerless float32 at the device rate) instead of the device or
     /// the loopback, at the device rate on the engine's clock (simulated time
@@ -232,9 +237,6 @@ struct TxFeedPlan {
     std::array<uint32_t, kAirSuperframeFrames> taken{};    ///< packet bytes frame f takes
     std::array<uint32_t, kAirSuperframeFrames> allowed{};  ///< packet bytes that may wait before frame f
     double   bytes_per_second = 0.0;    ///< the link's rate, preambles included
-    std::array<uint32_t, kAirSuperframeFrames> first_word{};   ///< codeword of the superframe that starts first in frame f
-    std::array<uint32_t, kAirSuperframeFrames> words{};        ///< codewords that take their containers in frame f
-    uint32_t word_count       = 0;      ///< codewords a superframe
     uint32_t empty_frames     = 0;      ///< the longest run of frames that take nothing
     double   longest_wait_s   = 0.0;    ///< longest time between the starts of two frames that take something
 };
@@ -337,12 +339,6 @@ public:
     AudioEngineConfig engineConfig() const {
         std::lock_guard<std::mutex> lk(ecfg_mtx_);
         return ecfg_req_;
-    }
-
-    /// Left-channel playback ring of the decoded-audio monitor (legacy entry
-    /// point; the engine mixes every stream into the left/right rings).
-    RingBuffer* playbackRing() {
-        return playback_rings_[0] ? playback_rings_[0].get() : nullptr;
     }
 
     /// Query the supported sample rates for the currently selected HW
@@ -605,10 +601,24 @@ public:
     /// engine thread like linkConfigSnapshot; default while the carrier has no link.
     CarrierTxStats carrierTxStatsSnapshot(size_t carrier) const;
     TxFeedPlan     txFeedPlanSnapshot(size_t carrier) const;
-    /// Observation (tests), stream air interface: decoded samples a channel that wait for the
-    /// monitor device, and those dropped because too many waited.
-    size_t   monitorBacklog() const { return monitor_backlog_now_.load(std::memory_order_relaxed); }
+    /// Observation (tests): decoded samples that wait for the monitor device, in the stream that
+    /// has most waiting or in stream `id`, and those dropped because too many waited.
+    size_t   monitorBacklog() const;
+    size_t   monitorWaiting(size_t id) const { return monitor_waiting_[id].load(std::memory_order_relaxed); }
     uint64_t monitorDropped() const { return monitor_dropped_.load(std::memory_order_relaxed); }
+    /// TEST SEAM. Takes `n` samples from the monitor as its device does (every stream added up,
+    /// silence for what a stream lacks); for a run without a monitor device. Returns the most any
+    /// stream gave.
+    size_t   readMonitor(float* out, size_t n);
+
+    /// What the transmit ring must hold for a carrier, in seconds: the lead the transmitter keeps
+    /// (it adds a frame only while less than that is queued), and on top of it the longest frame
+    /// with its preamble, the ramps, and the converter's delay. A frame goes in whole or not at all.
+    static double txRingSeconds(const CarrierLinkConfig& cfg);
+    /// Why a carrier's frame cannot go through the transmit ring; empty when it can.
+    static std::string txRingProblem(const CarrierLinkConfig& cfg);
+    /// Observation (tests): seconds the transmit ring of the running device layer holds.
+    double txRingHeldSeconds() const { return tx_ring_s_.load(std::memory_order_relaxed); }
 
     /// TEST SEAM. Changes the mode of the TRANSMITTER only (CarrierTx::setMode),
     /// from the next frame on, without a rebuild: the receiver is not told and
@@ -691,6 +701,7 @@ private:
     static constexpr size_t FER_DISPLAY_WINDOW = 128;
     static constexpr size_t FER_SYNC_WINDOW    = 16;
     static constexpr size_t PENDING_RING       = 64;   // the link's 6-bit frame counter
+    static constexpr size_t SENT_LOG_PACKETS   = 4096; // Carrier::sent_log
 
     /** The result of one unit-peak measurement (see startUnitPeak()). */
     struct UnitPeakResult { double peak = 0.0; std::string why; };
@@ -741,18 +752,21 @@ private:
         bool     tx_stall_said = false;         ///< "the mix has not taken its samples" was said (loopback)
         float    level_db = 0.f;                ///< carrier level on the summed route (0 on the modem route)
         std::array<std::chrono::steady_clock::time_point, PENDING_RING> pending_tx_times{};
-        // Latency on the stream air interface: the packets in the transmitter's
-        // queue (time of the push, bytes with their overhead), and for every
-        // codeword of the superframe the push times of the packets that end in it.
-        struct PushRecord { double at_s; size_t bytes; };
-        struct PushStamp  { double sum_s = 0.0; uint32_t n = 0; };
-        std::deque<PushRecord> push_log;
-        size_t                 push_log_used = 0;   ///< bytes of the first one already on their way
-        std::vector<PushStamp> push_stamps;
+        // The last packets given to the transmitter. A received packet that is
+        // one of them says that the signal is this end's own, and how long it took.
+        struct SentPacket { uint64_t key; double at_s; uint8_t stream; };
+        std::deque<SentPacket> sent_log;
+        uint64_t               sent_first = 1;       ///< number of the oldest one kept
+        std::array<uint64_t, MAX_STREAMS> sent_next{};   ///< per stream, the number after the last one received; 0 = none
+        bool                   own_signal = false;   ///< the last packet that tells was one of them
         // Stream air interface, receive: how much audio comes at once.
         double   hold_run_s   = 0.0;     ///< frames held while Acquiring, of the lock now being decoded
         int      rx_wait_mode = -1;
         double   rx_wait_s    = 0.0;     ///< longest time between two containers of the mode received
+        /// Most a stream of this carrier may have waiting for the monitor, in samples at
+        /// kAudioSampleRate, without the held frames: 150 ms and twice the longest time
+        /// between two bursts of audio (a frame, or a container).
+        size_t   monitor_limit = 12000;
         bool     far_long_open = false;  ///< another end's preamble was counted once, at far_long_from
         uint64_t far_long_from = 0;
         std::atomic<size_t>   tx_queue_peak_bytes{0};   ///< largest CarrierTx::queuedBytes() after a frame
@@ -948,6 +962,7 @@ private:
     ChannelRoute       routes_tx_[kMaxCarriers], routes_rx_[kMaxCarriers];   ///< snapshot
     std::vector<uint64_t> cap_clip_seen_;      ///< per capture channel, clipped_samples at the last tick
     std::vector<uint8_t>  cap_clip_reported_;
+    size_t                input_clip_left_ = 0;   ///< samples until the meter's clip flag goes out
     std::vector<size_t>   cap_clip_clean_;     ///< frames since the last clipped sample
     /** True when a pass-through exists and the capture has a source of its
      *  own (the device or a source file), so the playback block can follow
@@ -1157,6 +1172,11 @@ private:
     /** Meter, ripple, IQ record and eye block of processRX, on carrier 1's
      *  baseband. */
     void rxDiagnostics(const ComplexBuf& b);
+    /** The receive level meter and its clip flag, from `n` samples at `rate_hz`
+     *  taken ahead of every gain of this receiver. The flag stays for a second
+     *  after the last clipped sample. `converter` = false: baseband that no
+     *  converter delivered. */
+    void meterInput(double mean_square, uint64_t clipped, size_t n, uint32_t rate_hz, bool converter);
 
     // ---- Initialization (called in engine thread) ----
     void initDSP(bool soft = false);
@@ -1257,14 +1277,12 @@ private:
     bool   restartInNewModes();
     std::string configWithoutModes();   ///< the configuration as text without the carriers' modes; state_.mtx held
     void   describeTxChain(const CarrierLinkConfig& lc);
-    /** Stream air interface: `pulled` bytes left the packet queue into the
-     *  containers of frame `counter`; keep the push times of the packets that
-     *  end in each of them. */
-    void   stampContainers(Carrier& c, uint8_t counter, size_t pulled);
-    /** The latency of the packets of the codewords frame f completed: from the
-     *  push of the packet to now. Frames held while Acquiring are left out: they
-     *  waited for the lock, not for the link. */
-    void   measureLatency(Carrier& c, const CarrierRxFrame& f);
+    static uint64_t packetKey(uint8_t stream, const uint8_t* data, size_t n);
+    struct LatencySum { double s = 0.0; uint32_t n = 0; };
+    /** Looks a received packet up in Carrier::sent_log and adds the time since
+     *  its push to `sum`. A packet this end never sent takes the latency shown
+     *  back to 0 (no figure): it is another station's signal. */
+    void   noteReceivedPacket(Carrier& c, const LinkPacket& p, LatencySum& sum);
     void   handleStreamFrame(Carrier& c, const CarrierRxFrame& f);
     std::string built_config_;          ///< configWithoutModes() as syncConfig() read it (stream air interface)
     uint64_t    built_gen_ = 0;         ///< config_gen_ at the last rebuild
@@ -1349,10 +1367,8 @@ private:
      *  refused (no rate can be chosen; the user has been told and the DSP is
      *  not built). Explicit rate or software loopback: nothing happens. */
     bool resolveDeviceRate();
-    /** Mix every stream's decoded audio into the two playback rings. */
+    /** Move every stream's decoded audio into its monitor lane. */
     void drainPlayback();
-    /** Queue mono decoded audio on both monitor channels. */
-    void playMono(const float* pcm, size_t n);
 
     // ---- Shared helpers ----
     /** Record a frame outcome in the sliding window the sync FSM and the
@@ -1406,7 +1422,6 @@ private:
     std::unique_ptr<SoundcardModem>   makeModem() const;   ///< from modem_p_ and carrier 1
     std::unique_ptr<HWAudioDevice>    hw_audio_;       ///< modulated TX/RX duplex
     std::unique_ptr<HWAudioDevice>    audio_monitor_;  ///< plays decoded RX audio
-    uint32_t                          monitor_channels_ = 0;
     // ---- Mic capture (per-device) ----
     // Each distinct input device among enabled Microphone-source streams
     // gets its own HWAudioDevice and ring buffer, keyed by micKey() (the
@@ -1544,6 +1559,12 @@ private:
     /// enough that key-up latency and a modcod change are not stuck behind
     /// seconds of queued audio. The queue can exceed it by at most one frame.
     static constexpr double TX_LEAD_SECONDS = 0.10;
+    static constexpr double TX_RING_MIN_SECONDS = 2.0;
+    /// Longest transmit ring that is built (a frame may last kAirFrameMaxSeconds).
+    static constexpr double TX_RING_MAX_SECONDS = 40.0;
+    std::atomic<double> tx_ring_s_{TX_RING_MIN_SECONDS};   ///< of the device layer that stands
+    double              tx_ring_asked_s_ = 0.0;            ///< a link built since asked for this much
+    double wantedTxRingSeconds() const;
     /// Audio clock of each synthetic source: fraction of a sample carried
     /// from one frame to the next, so the source runs at exactly its rate.
     std::array<double, MAX_STREAMS> pump_frac_{};
@@ -1568,17 +1589,36 @@ private:
     //     loopback, the 128-frame window alone left the FSM flapping
     //     Locked<->Lost for the whole restored stretch.
     // The cumulative counters remain in frames_ok / frames_bad.
-    /// Longest the decoded-audio monitor may run behind, in samples: two
-    /// frame periods plus 150 ms (see drainPlayback). Updated per frame.
-    size_t monitor_backlog_limit_ = 12000;
-    /// Stream air interface: decoded audio that waits for room in the playback
-    /// rings, left and right, so that the burst at a lock is played whole. The
-    /// bound (monitor_backlog_limit_ plus the longest hold) is queueMonitor()'s.
-    std::array<std::vector<float>, 2> monitor_wait_;
-    double              monitor_hold_s_ = 0.0;
-    std::atomic<size_t>   monitor_backlog_now_{0};
+    // ---- Decoded-audio monitor ----
+    // Every stream has a lane of its own (lane 0 also serves the path without
+    // streams), and the device adds the lanes up as it plays them
+    // (HWAudioDevice::startMixedPlayback). So a stream that is short is silent
+    // by itself, and what waits in one lane delays or drops nothing in another.
+    // How far a lane plays behind its packets settles by itself: playback starts
+    // with the first sample, and a wait for the next container that outlasts the
+    // audio at hand is heard once, as a gap, and is covered from then on. The
+    // audio of the frames held at a lock comes in one burst and is played whole,
+    // so the lane runs behind by that much more until a pause in the audio lets
+    // it catch up (queueMonitor).
+    static constexpr size_t MONITOR_RING_SIZE = 48000;   ///< 1 s: what a late engine tick may take
+    struct MonitorLane {
+        std::unique_ptr<RingBuffer> ring;   ///< read by the device
+        std::vector<float> wait;            ///< what the ring has no room for yet
+        double hold_s = 0.0;                ///< longest burst of held frames that may still be waiting
+        size_t low    = SIZE_MAX;           ///< least that waited since low_from
+        double low_from = 0.0;              ///< engine time, s
+        size_t spare  = 0;                  ///< samples that wait without need: a pause may lose them
+        bool   quiet  = false;              ///< the last block was quiet and was kept
+        size_t waiting() const { return (ring ? ring->available() : 0) + wait.size(); }
+    };
+    std::array<MonitorLane, MAX_STREAMS> monitor_;
+    std::array<std::atomic<size_t>, MAX_STREAMS> monitor_waiting_{};
     std::atomic<uint64_t> monitor_dropped_{0};
-    void queueMonitor(const float* left, const float* right, size_t n);
+    std::vector<RingBuffer*> monitorRings() const;
+    const Carrier& carrierOfStream(size_t id) const;
+    /** Append decoded audio to a stream's lane, up to its bound. */
+    void queueMonitor(size_t id, const float* pcm, size_t n);
+    /** Move what waits into the rings, as far as they have room. */
     void pumpMonitor();
 
     // ---- Loopback channel model ----
@@ -1604,29 +1644,6 @@ private:
     static constexpr double FAR_END_NOTICE_INTERVAL_S = 60.0;
     /// Removed input samples are said again no sooner than this (seconds).
     static constexpr double REJECTED_INPUT_NOTICE_INTERVAL_S = 60.0;
-
-    // ---- Audio playback ----
-    // Two rings, one per physical output channel: ring 0 = LEFT, ring 1 =
-    // RIGHT. Every enabled stream is mixed into them by the engine's drain
-    // stage — mono streams centred (equal in both), M/S stereo streams as
-    // L = Mid + Side and R = Mid − Side. On a one-channel device the mix is
-    // folded to (L + R) / 2 on ring 0.
-    //
-    // The previous layout gave each stream its own output channel (ring i =
-    // stream i left, ring i+8 = stream i right) and opened the monitor with
-    // 16 channels. That only routes correctly on a device that really has 16
-    // channels: on an ordinary stereo device miniaudio accepts the 16-channel
-    // client format, converts internally, and the surplus channels land on
-    // non-spatial AUX positions whose downmix weight is zero — so every
-    // stream's RIGHT channel (and every mono stream above index 1) was
-    // silently discarded, taking the whole M/S stereo image with it.
-    static constexpr size_t PLAYBACK_CH_LEFT  = 0;
-    static constexpr size_t PLAYBACK_CH_RIGHT = 1;
-    static constexpr size_t PLAYBACK_RING_COUNT = 2;
-    std::array<std::unique_ptr<RingBuffer>, PLAYBACK_RING_COUNT> playback_rings_;
-    static constexpr size_t PLAYBACK_RING_SIZE = 48000; ///< ~1s at 48kHz
-    // Per-channel mix scratch for the drain stage (engine thread only).
-    std::vector<float> mix_left_, mix_right_;
 
     // Per-stream file playback state (one looping WAV reader per stream
     // whose source is set to File). Loaded lazily in syncConfig and torn

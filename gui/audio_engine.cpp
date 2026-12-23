@@ -362,9 +362,10 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.far_long_events_seen = 0;
     c.far_plan_events_seen = 0;
     c.far_long_open   = false;
-    c.push_log.clear();
-    c.push_log_used   = 0;
-    c.push_stamps.clear();
+    c.sent_log.clear();
+    c.sent_first = 1;
+    c.sent_next.fill(0);
+    c.own_signal = false;
     c.hold_run_s      = 0.0;
     c.rx_wait_mode    = -1;
     c.far_long_said   = 0;
@@ -570,10 +571,9 @@ void AudioEngine::initDSP(bool soft) {
         setupCalibration(soft);
 
         if (!soft) {
-            // Playback rings: ring 0 = left output channel, ring 1 = right. The
-            // engine mixes every enabled stream into them (drainPlayback).
-            for (auto& r : playback_rings_) {
-                r = std::make_unique<RingBuffer>(PLAYBACK_RING_SIZE);
+            for (auto& lane : monitor_) {
+                lane = MonitorLane{};
+                lane.ring = std::make_unique<RingBuffer>(MONITOR_RING_SIZE);
             }
             // mic_captures_ was populated by syncConfig() above: one capture
             // device per distinct input_device among enabled Microphone streams.
@@ -582,13 +582,7 @@ void AudioEngine::initDSP(bool soft) {
 
             // Always-on audio monitor: plays decoded RX audio out the system
             // default speakers regardless of whether the modem is in loopback or
-            // HW-radio mode. Opened as a STEREO device fed by the two mix rings:
-            // asking for one channel per stream only routes correctly on a
-            // device that really has that many channels; on an ordinary stereo
-            // output the surplus channels are assigned non-spatial positions and
-            // everything above channel 1 is dropped by the downmix — which is how
-            // the whole M/S right channel used to disappear.
-            monitor_channels_ = 0;
+            // HW-radio mode, every stream in the middle.
             audio_monitor_.reset();
             const MonitorRequest mon = monitorRequest();
             if (mon.off) {
@@ -606,16 +600,12 @@ void AudioEngine::initDSP(bool soft) {
                 pc.buffer_frames   = 1024;
                 pc.playback_device = -1;  // system default
                 pc.playback_name   = mon.name;   // empty = the system default
-                std::vector<RingBuffer*> rings;
-                rings.reserve(PLAYBACK_RING_COUNT);
-                for (auto& r : playback_rings_) rings.push_back(r.get());
                 if (monitorConflictsWithRadio(mon.name)) {
                     // The radio audio still holds this device exclusively.
                     status_.monitor_state = 2;
                     if (once_.say("monitor")) notify(kMonitorConflictNotice);
                     audio_monitor_.reset();
-                } else if (audio_monitor_->startMultiChannelPlayback(rings, pc)) {
-                    monitor_channels_ = audio_monitor_->actualPlaybackChannels();
+                } else if (audio_monitor_->startMixedPlayback(monitorRings(), pc)) {
                     status_.monitor_state = 1;
                     once_.release("monitor");
                 } else {
@@ -759,6 +749,8 @@ bool AudioEngine::buildDeviceLayer() {
     pass_margin_now_.store(0, std::memory_order_relaxed);
     pass_margin_frames_ = static_cast<size_t>(std::ceil(
         PASS_MARGIN_SECONDS * static_cast<double>(modem_p_.sample_rate)));
+    tx_ring_s_.store(wantedTxRingSeconds(), std::memory_order_relaxed);
+    tx_ring_asked_s_ = 0.0;
     modem_ = makeModem();
     if (route_ == PassbandRoute::Modem && modem_p_.loopback &&
         !modem_p_.complex_loopback)
@@ -778,7 +770,7 @@ bool AudioEngine::buildDeviceLayer() {
             // channel model, with the noise seed moved by the channel so
             // the channels' noise is independent.
             mc_loop_ring_ = std::make_unique<RingBuffer>(
-                static_cast<size_t>(modem_p_.sample_rate) * 2u * cap_ch_);
+                static_cast<size_t>(modem_p_.sample_rate * tx_ring_s_.load(std::memory_order_relaxed)) * cap_ch_);
             if (ecfg_.loopback_channel.active()) {
                 for (uint16_t ch = 0; ch < cap_ch_; ++ch) {
                     LoopbackChannelConfig m = lcc;
@@ -1091,8 +1083,40 @@ std::unique_ptr<PAPRReducer> AudioEngine::makePaprReducer(const OFDMParams& ofdm
     return p;
 }
 
+double AudioEngine::txRingSeconds(const CarrierLinkConfig& cfg) {
+    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
+    return TX_LEAD_SECONDS + 0.05 +
+           static_cast<double>(carrierPreambleSamples(cfg) + carrierFrameSamples(cfg) +
+                               3 * cfg.ofdm.symbolLength()) / fs;
+}
+
+std::string AudioEngine::txRingProblem(const CarrierLinkConfig& cfg) {
+    const double s = txRingSeconds(cfg);
+    if (s <= TX_RING_MAX_SECONDS) return {};
+    char m[256];
+    std::snprintf(m, sizeof(m), "A frame of this carrier needs %.0f s in the transmit queue of the audio device, "
+                  "which holds at most %.0f s; use a wider band or a larger subcarrier spacing.", s, TX_RING_MAX_SECONDS);
+    return m;
+}
+
+double AudioEngine::wantedTxRingSeconds() const {
+    double s = std::max(TX_RING_MIN_SECONDS, tx_ring_asked_s_);
+    if (std::getenv("GW_OLD_RING")) return 2.0;   // TEMPORARY
+    for (const Carrier& c : carriers_) {
+        if (c.index != 0 && !c.enabled) continue;
+        try {
+            const CarrierLinkConfig lc = linkConfigOf(c);
+            if (txRingProblem(lc).empty()) s = std::max(s, txRingSeconds(lc));
+        } catch (const std::invalid_argument&) {
+            // Refused with its reason when the link is built; it sends nothing.
+        }
+    }
+    return s;
+}
+
 std::unique_ptr<SoundcardModem> AudioEngine::makeModem() const {
     ModemConfig mc = modem_p_;
+    mc.tx_ring_seconds = tx_ring_s_.load(std::memory_order_relaxed);
     if (multi_channel_ && rx_iq(c1())) {
         mc.center_freq = static_cast<float>(mc.sample_rate) / 4.f;
         mc.signal_bw   = static_cast<float>(mc.sample_rate) / 8.f;
@@ -1139,7 +1163,7 @@ void AudioEngine::startHardwareAudio() {
 
     hw_audio_ = std::make_unique<HWAudioDevice>();
     bool hw_ok = false;
-    if (hw_audio_->init()) {
+    if (ecfg_.test_null_device ? hw_audio_->initNullBackend() : hw_audio_->init()) {
         HWAudioConfig hacfg;
         // The rate is the one resolveDeviceRate() settled (the modem was built
         // at it); a multi-channel open takes it from the configuration.
@@ -1163,12 +1187,13 @@ void AudioEngine::startHardwareAudio() {
                                                   : DeviceStreamPolicy::ExclusiveOnly;
         bool opened = false;
         if (multi_channel_) {
-            // Whole interleaved frames, two seconds each way. The device is
-            // opened with exactly these channel counts or not at all.
+            // Whole interleaved frames: two seconds of capture, and what the
+            // longest transmit frame needs. The device is opened with exactly
+            // these channel counts or not at all.
             hacfg.capture_channels  = cap_ch_;
             hacfg.playback_channels = pb_ch_;
             mc_tx_ring_ = std::make_unique<RingBuffer>(
-                static_cast<size_t>(hacfg.sample_rate) * 2u * pb_ch_);
+                static_cast<size_t>(hacfg.sample_rate * tx_ring_s_.load(std::memory_order_relaxed)) * pb_ch_);
             mc_rx_ring_ = std::make_unique<RingBuffer>(
                 static_cast<size_t>(hacfg.sample_rate) * 2u * cap_ch_);
             hw_cfg_ = hacfg;
@@ -1549,7 +1574,6 @@ void AudioEngine::releaseAuxDevicesOfRadio() {
     if (audio_monitor_ && monitorConflictsWithRadio(monitorRequest().name)) {
         audio_monitor_->stop();
         audio_monitor_.reset();
-        monitor_channels_     = 0;
         status_.monitor_state = 2;
         if (once_.say("monitor")) notify(kMonitorConflictNotice);
     }
@@ -1780,6 +1804,8 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     CarrierLinkConfig lc;
     try {
         lc = linkConfigOf(c);
+        const std::string queue = txRingProblem(lc);
+        if (!queue.empty()) throw std::invalid_argument(queue);
     } catch (const std::invalid_argument& e) {
         notify(QString::fromStdString(e.what()) +
                " Nothing is transmitted or decoded until it is corrected.");
@@ -1827,6 +1853,12 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         return;
     }
     c.link_cfg = lc;
+    if (!std::getenv("GW_OLD_RING") && txRingSeconds(lc) > tx_ring_s_.load(std::memory_order_relaxed)) {
+        // A rebuild that kept the device layer: its ring is too short for this
+        // frame, which would wait for room for ever.
+        tx_ring_asked_s_ = txRingSeconds(lc);
+        requestFullRebuild();
+    }
     preamble_syms_[c.index].store(static_cast<uint8_t>(lc.frame.preamble_long_syms),
                                   std::memory_order_relaxed);
     c.plan_modes = vcm ? modes : std::vector<uint8_t>{static_cast<uint8_t>(base)};
@@ -2280,7 +2312,6 @@ void AudioEngine::teardownDSP() {
         audio_monitor_->stop();
         audio_monitor_.reset();
     }
-    monitor_channels_ = 0;
     status_.monitor_state = 0;
     {
         // Published here as well as on the next tick: after a Stop there is
@@ -2329,10 +2360,8 @@ void AudioEngine::teardownDSP() {
     spec_state_ = SpecState::Idle;
     cal_tone_.reset();
     spectrum_upconv_.reset();
-    for (auto& r : playback_rings_) r.reset();
-    for (auto& w : monitor_wait_) w.clear();
-    monitor_hold_s_ = 0.0;
-    monitor_backlog_now_.store(0, std::memory_order_relaxed);
+    for (auto& lane : monitor_) lane = MonitorLane{};
+    for (auto& w : monitor_waiting_) w.store(0, std::memory_order_relaxed);
     monitor_dropped_.store(0, std::memory_order_relaxed);
 }
 
@@ -2612,7 +2641,7 @@ void AudioEngine::syncConfig() {
         // It is read once a frame, so it holds the longest frame there can be.
         mc.ring = std::make_unique<RingBuffer>(
             ecfg_.stream_air ? (kAirFrameMaxSeconds + 2) * size_t{kAudioSampleRate}
-                             : PLAYBACK_RING_SIZE);
+                             : size_t{kAudioSampleRate});
         mc.dev  = std::make_unique<HWAudioDevice>();
         mc.cfg.sample_rate    = kAudioSampleRate;  // audio rate, not RF
         mc.cfg.capture_device = sc.input_device;
@@ -2982,9 +3011,6 @@ void AudioEngine::placeTxStream(Carrier& c) {
     const uint64_t at   = std::max(clock.superframe * kAirSuperframeFrames + clock.frame,
                                    (next + P - 1) / P * P);
     tx.reset();
-    c.push_log.clear();
-    c.push_log_used = 0;
-    c.push_stamps.clear();
     if (!tx.restart({at / kAirSuperframeFrames, static_cast<uint32_t>(at % kAirSuperframeFrames)}, mode))
         throw std::logic_error("The transmitter refused a preamble slot as its start.");
 }
@@ -3137,7 +3163,6 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
             // The radio audio holds this device exclusively now: the monitor
             // does not come back until another monitor device is chosen.
             audio_monitor_.reset();
-            monitor_channels_     = 0;
             status_.monitor_state = 2;
             if (once_.say("monitor")) notify(kMonitorConflictNotice);
         } else {
@@ -3146,10 +3171,7 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
         pc.buffer_frames   = 1024;
         pc.playback_device = -1;
         pc.playback_name   = monitorRequest().name;   // GW_MONITOR_DEVICE; no fallback
-        std::vector<RingBuffer*> rings;
-        rings.reserve(PLAYBACK_RING_COUNT);
-        for (auto& r : playback_rings_) rings.push_back(r.get());
-        if (!audio_monitor_->startMultiChannelPlayback(rings, pc)) {
+        if (!audio_monitor_->startMixedPlayback(monitorRings(), pc)) {
             // Failed — leave the device object alive so the next check
             // can retry. Don't reset() it because that would lose the
             // device-list cache and force re-enumeration.
@@ -3157,7 +3179,6 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
             std::fflush(stderr);
             status_.monitor_state = 2;
         } else {
-            monitor_channels_ = audio_monitor_->actualPlaybackChannels();
             std::fprintf(stderr, "[engine] audio_monitor recovered\n");
             std::fflush(stderr);
             status_.monitor_state = 1;
@@ -3868,11 +3889,9 @@ TxFeedPlan makeTxFeedPlan(const CarrierLinkConfig& cfg, uint8_t mode, double opu
     TxFeedPlan plan;
     const uint64_t group = il.kind == AirInterleaverKind::Convolutional ? 1 : il.K_b;
     const uint64_t words = per.F + (per.tail == AirTail::Shortened ? 1 : 0);
-    plan.word_count = static_cast<uint32_t>(words);
     for (uint64_t i = 0; i < words; ++i) {
         const size_t f = static_cast<size_t>(i / group * group * info.C / SD);
         plan.taken[f] += static_cast<uint32_t>(i < per.F ? info.B_full : per.B_sh);
-        if (plan.words[f]++ == 0) plan.first_word[f] = static_cast<uint32_t>(i);
     }
 
     std::array<uint64_t, kAirSuperframeFrames> length{};   // samples, preamble included
@@ -3982,8 +4001,12 @@ void AudioEngine::queueTxPackets(Carrier& c) {
         }
         const size_t cost = n + kLinkPacketOverheadBytes;
         budget = (cost >= budget) ? 0 : budget - cost;
-        if (c.link_cfg.air.on)
-            c.push_log.push_back({std::chrono::duration<double>(engineNow().time_since_epoch()).count(), cost});
+        c.sent_log.push_back({packetKey(stream, data, n),
+                              std::chrono::duration<double>(engineNow().time_since_epoch()).count(), stream});
+        if (c.sent_log.size() > SENT_LOG_PACKETS) {
+            c.sent_log.pop_front();
+            ++c.sent_first;
+        }
         if (stream < MAX_STREAMS)
             c.sent_packets[stream].fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -4076,9 +4099,7 @@ size_t AudioEngine::emitFrame(Carrier& c) {
     const uint8_t  counter    = tx.frameCounter();
     const uint8_t  sent_mode  = tx.mode();
     const uint64_t superframe = tx.superframe();
-    const size_t   waiting    = tx.queuedBytes();
     const size_t appended = tx.emitFrame(burst);
-    if (c.link_cfg.air.on) stampContainers(c, counter, waiting - tx.queuedBytes());
     {
         const size_t q = tx.queuedBytes();
         if (q > c.tx_queue_peak_bytes.load(std::memory_order_relaxed))
@@ -4227,47 +4248,43 @@ size_t AudioEngine::emitFrame(Carrier& c) {
     return burst.size();
 }
 
-void AudioEngine::stampContainers(Carrier& c, uint8_t counter, size_t pulled) {
-    const TxFeedPlan& plan = feedPlanOf(c);
-    c.push_stamps.resize(plan.word_count);
-    const uint32_t n = plan.words[counter % kAirSuperframeFrames];
-    const uint32_t first = plan.first_word[counter % kAirSuperframeFrames];
-    for (uint32_t i = 0; i < n; ++i) c.push_stamps[first + i] = {};
-    if (n == 0 || pulled == 0) return;
-    const double share = static_cast<double>(pulled) / n;
-    size_t end = 0;                         // of the packet looked at, in the bytes pulled now
-    while (!c.push_log.empty()) {
-        const Carrier::PushRecord& p = c.push_log.front();
-        const size_t rest = p.bytes - c.push_log_used;
-        if (end + rest > pulled) {
-            c.push_log_used += pulled - end;
-            return;
-        }
-        end += rest;
-        const uint32_t w = std::min(n - 1, static_cast<uint32_t>(static_cast<double>(end - 1) / share));
-        c.push_stamps[first + w].sum_s += p.at_s;
-        ++c.push_stamps[first + w].n;
-        c.push_log.pop_front();
-        c.push_log_used = 0;
-    }
+uint64_t AudioEngine::packetKey(uint8_t stream, const uint8_t* data, size_t n) {
+    uint64_t h = (14695981039346656037ull ^ stream) * 1099511628211ull;   // FNV-1a
+    for (size_t i = 0; i < n; ++i) h = (h ^ data[i]) * 1099511628211ull;
+    return h;
 }
 
-void AudioEngine::measureLatency(Carrier& c, const CarrierRxFrame& f) {
-    const AirStreamFrameReport& s = f.stream;
-    if (f.from_hold || s.completed == 0 || s.decoded != s.completed || s.first_codeword < 0 ||
-        c.feed_mode != static_cast<int>(f.mode))
-        return;
-    double sum = 0.0;
-    uint32_t n = 0;
-    for (size_t i = static_cast<size_t>(s.first_codeword), k = 0;
-         k < s.completed && i < c.push_stamps.size(); ++i, ++k) {
-        sum += c.push_stamps[i].sum_s;
-        n   += c.push_stamps[i].n;
+void AudioEngine::noteReceivedPacket(Carrier& c, const LinkPacket& p, LatencySum& sum) {
+    if (p.stream >= c.sent_next.size()) return;
+    constexpr size_t kNone = static_cast<size_t>(-1);
+    const uint64_t key  = packetKey(p.stream, p.data.data(), p.data.size());
+    uint64_t&      next = c.sent_next[p.stream];
+    size_t at = kNone;
+    // The packets of a stream arrive in the order they were sent in.
+    if (next >= c.sent_first)
+        for (size_t i = static_cast<size_t>(next - c.sent_first); i < c.sent_log.size(); ++i) {
+            if (c.sent_log[i].stream != p.stream) continue;
+            if (c.sent_log[i].key == key) at = i;
+            break;
+        }
+    if (at == kNone) {
+        if (p.data.size() < 8) return;    // a pause of the codec: the same from every station
+        for (size_t i = 0; i < c.sent_log.size(); ++i) {
+            if (c.sent_log[i].key != key) continue;
+            if (at != kNone) return;      // sent more than once, as in silence: tells nothing
+            at = i;
+        }
     }
-    if (n == 0) return;
-    const double ms = 1000.0 * (std::chrono::duration<double>(engineNow().time_since_epoch()).count() - sum / n);
-    float& shown = statsOf(c).rt_latency_ms;
-    shown = shown > 0.f ? 0.9f * shown + 0.1f * static_cast<float>(ms) : static_cast<float>(ms);
+    c.own_signal = at != kNone;
+    if (at == kNone) {
+        next = 0;
+        statsOf(c).rt_latency_ms = 0.f;
+        sum = LatencySum{};
+        return;
+    }
+    next = c.sent_first + at + 1;
+    sum.s += std::chrono::duration<double>(engineNow().time_since_epoch()).count() - c.sent_log[at].at_s;
+    ++sum.n;
 }
 
 void AudioEngine::applyLoopbackAWGN(ComplexBuf& burst, const Carrier& c) {
@@ -4384,58 +4401,97 @@ void AudioEngine::feedIdleChannel() {
     modem_->transmit(idle);
 }
 
+std::vector<RingBuffer*> AudioEngine::monitorRings() const {
+    std::vector<RingBuffer*> rings;
+    for (const auto& lane : monitor_) rings.push_back(lane.ring.get());
+    return rings;
+}
+
+size_t AudioEngine::readMonitor(float* out, size_t n) {
+    const std::vector<RingBuffer*> rings = monitorRings();
+    std::vector<float> scratch(n);
+    return ringsReadMixed(rings.data(), rings.size(), out, n, scratch.data());
+}
+
+size_t AudioEngine::monitorBacklog() const {
+    size_t most = 0;
+    for (const auto& w : monitor_waiting_) most = std::max(most, w.load(std::memory_order_relaxed));
+    return most;
+}
+
+const AudioEngine::Carrier& AudioEngine::carrierOfStream(size_t id) const {
+    for (const Carrier& c : carriers_)
+        if (c.link && ((c.stream_mask >> id) & 1u)) return c;
+    return carriers_[0];
+}
+
 void AudioEngine::pumpMonitor() {
-    std::vector<float>& wl = monitor_wait_[PLAYBACK_CH_LEFT];
-    if (wl.empty() || !playback_rings_[PLAYBACK_CH_LEFT]) return;
-    size_t used = playback_rings_[PLAYBACK_CH_LEFT]->available();
-    if (monitor_channels_ != 1) used = std::max(used, playback_rings_[PLAYBACK_CH_RIGHT]->available());
-    const size_t room = PLAYBACK_RING_SIZE - std::min(PLAYBACK_RING_SIZE, used + 1);
-    const size_t n = std::min(room, wl.size());
-    for (size_t ch = 0; ch < playback_rings_.size(); ++ch) {
-        if (n > 0 && (ch == PLAYBACK_CH_LEFT || monitor_channels_ != 1))
-            playback_rings_[ch]->write(monitor_wait_[ch].data(), n);
-        monitor_wait_[ch].erase(monitor_wait_[ch].begin(), monitor_wait_[ch].begin() + static_cast<ptrdiff_t>(n));
+    constexpr double kLate = 0.1;   // s: what a late tick may take
+    const double now = std::chrono::duration<double>(engineNow().time_since_epoch()).count();
+    for (size_t id = 0; id < monitor_.size(); ++id) {
+        MonitorLane& lane = monitor_[id];
+        if (!lane.ring) continue;
+        // Moved in large pieces: the front of a long queue is not cheap to take off.
+        const size_t n = std::min(lane.ring->space(), lane.wait.size());
+        if (n > 0 && (n == lane.wait.size() || n >= MONITOR_RING_SIZE / 4)) {
+            lane.ring->write(lane.wait.data(), n);
+            lane.wait.erase(lane.wait.begin(), lane.wait.begin() + static_cast<ptrdiff_t>(n));
+        }
+        const size_t waiting = lane.waiting();
+        monitor_waiting_[id].store(waiting, std::memory_order_relaxed);
+        // What was still there when the least waited, over two of the longest
+        // times between containers, was not needed to bridge them.
+        lane.low = std::min(lane.low, waiting);
+        const Carrier& c = carrierOfStream(id);
+        if (now - lane.low_from >= std::max(1.0, 2.0 * std::max(c.last_frame_s, c.rx_wait_s))) {
+            const size_t keep = static_cast<size_t>(kLate * static_cast<double>(kAudioSampleRate));
+            lane.spare    = lane.low > keep ? lane.low - keep : 0;
+            lane.low      = waiting;
+            lane.low_from = now;
+        }
     }
-    monitor_backlog_now_.store(playback_rings_[PLAYBACK_CH_LEFT]->available() + wl.size(), std::memory_order_relaxed);
 }
 
-void AudioEngine::queueMonitor(const float* left, const float* right, size_t n) {
-    const size_t queued = playback_rings_[PLAYBACK_CH_LEFT]->available() + monitor_wait_[PLAYBACK_CH_LEFT].size();
-    const size_t limit  = monitor_backlog_limit_ +
-                          static_cast<size_t>(monitor_hold_s_ * static_cast<double>(kAudioSampleRate));
-    const size_t take   = queued >= limit ? 0 : std::min(n, limit - queued);
-    monitor_dropped_.fetch_add(n - take, std::memory_order_relaxed);
-    monitor_wait_[PLAYBACK_CH_LEFT].insert(monitor_wait_[PLAYBACK_CH_LEFT].end(), left, left + take);
-    monitor_wait_[PLAYBACK_CH_RIGHT].insert(monitor_wait_[PLAYBACK_CH_RIGHT].end(), right, right + take);
-    pumpMonitor();
-}
-
-void AudioEngine::playMono(const float* pcm, size_t n) {
-    if (n == 0 || !playback_rings_[PLAYBACK_CH_LEFT]) return;
-    if (ecfg_.stream_air) { queueMonitor(pcm, pcm, n); return; }
-    // Bound the monitor's latency (see drainPlayback).
-    const size_t queued = playback_rings_[PLAYBACK_CH_LEFT]->available();
-    n = (queued >= monitor_backlog_limit_) ? 0
-        : std::min(n, monitor_backlog_limit_ - queued);
-    if (n == 0) return;
-    if (monitor_channels_ == 1) {
-        if (playback_rings_[PLAYBACK_CH_LEFT])
-            playback_rings_[PLAYBACK_CH_LEFT]->write(pcm, n);
-        return;
+void AudioEngine::queueMonitor(size_t id, const float* pcm, size_t n) {
+    MonitorLane& lane = monitor_[id];
+    if (!lane.ring) return;
+    const size_t limit = carrierOfStream(id).monitor_limit +
+                         static_cast<size_t>(lane.hold_s * static_cast<double>(kAudioSampleRate));
+    constexpr size_t kBlock = 480;             // 10 ms
+    constexpr float  kQuiet = 1e-5f;           // mean square, -50 dBFS
+    const size_t before = lane.waiting();
+    size_t taken = 0, cut = 0;
+    for (size_t at = 0; at < n; at += kBlock) {
+        const size_t len = std::min(kBlock, n - at);
+        // A lane with more waiting than it needs catches up in the pauses:
+        // every other quiet block is left out, so a pause is halved at most.
+        float power = 0.f;
+        for (size_t i = 0; i < len; ++i) power += pcm[at + i] * pcm[at + i];
+        const bool quiet = len == kBlock && power < kQuiet * static_cast<float>(kBlock);
+        if (quiet && lane.quiet && lane.spare >= kBlock) {
+            lane.spare -= kBlock;
+            lane.quiet = false;
+            continue;
+        }
+        lane.quiet = quiet;
+        const size_t room = limit - std::min(limit, before + taken);
+        const size_t take = std::min(room, len);
+        lane.wait.insert(lane.wait.end(), pcm + at, pcm + at + take);
+        taken += take;
+        cut   += len - take;
     }
-    for (auto& r : playback_rings_) {
-        if (r) r->write(pcm, n);
-    }
+    if (cut > 0) monitor_dropped_.fetch_add(cut, std::memory_order_relaxed);
 }
 
 void AudioEngine::deliverFrame(Carrier& c, const ParsedFrame& parsed) {
     // Round-trip latency: look up the TX timestamp of the frame actually
     // decoded (keyed by its frame_number).
-    // The stream air interface measures it by codeword (measureLatency).
+    // The stream air interface measures it by packet (noteReceivedPacket), and
+    // a frame of another station has none.
     auto tx_t = c.pending_tx_times[parsed.frame_number % PENDING_RING];
     double ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - tx_t).count();
-    if (!c.link_cfg.air.on && ms > 0 && ms < 2000) {
+    if (!c.link_cfg.air.on && c.own_signal && ms > 0 && ms < 2000) {
         statsOf(c).rt_latency_ms =
             0.85f * statsOf(c).rt_latency_ms + 0.15f * static_cast<float>(ms);
     }
@@ -4456,13 +4512,13 @@ void AudioEngine::deliverFrame(Carrier& c, const ParsedFrame& parsed) {
             legacy_lost_frac_ -= static_cast<double>(k);
             for (size_t j = 0; j < k; ++j) {
                 pcm_out.clear();
-                if (opus_dec_->decodePLC(pcm_out) > 0) playMono(pcm_out.data(), pcm_out.size());
+                if (opus_dec_->decodePLC(pcm_out) > 0) queueMonitor(0, pcm_out.data(), pcm_out.size());
             }
             legacy_lost_frac_ = 0.0;
         }
         pcm_out.clear();
         if (opus_dec_->decode(pkt.data.data(), pkt.data.size(), pcm_out) > 0) {
-            playMono(pcm_out.data(), pcm_out.size());
+            queueMonitor(0, pcm_out.data(), pcm_out.size());
         }
     }
 }
@@ -4652,19 +4708,35 @@ void AudioEngine::processRX() {
     }
     if (rx_new.empty()) return;
 
+    const SoundcardModem::InputLevel& in = modem_->inputLevel();
+    if (in.samples > 0 && !from_file) {
+        const bool clip_known = input_clip_left_ > 0;
+        meterInput(in.mean_square, in.clipped, in.samples, modem_->rxRate(), true);
+        if (in.clipped > 0 && !clip_known && !modem_->isLoopback())
+            notify("The input reaches full scale; lower the level ahead of the converter.");
+    } else {
+        double p = 0.0;
+        for (const ComplexSample& s : rx_new) p += static_cast<double>(std::norm(s));
+        meterInput(p / static_cast<double>(rx_new.size()), 0, rx_new.size(), modem_->ofdmRate(), false);
+    }
     rxDiagnostics(rx_new);
     processCarrierRx(c1(), rx_new);
 }
 
+void AudioEngine::meterInput(double mean_square, uint64_t clipped, size_t n, uint32_t rate_hz,
+                             bool converter) {
+    if (!converter)       input_clip_left_ = 0;
+    else if (clipped > 0) input_clip_left_ = rate_hz;
+    else                  input_clip_left_ -= std::min(input_clip_left_, n);
+    const float level_db = static_cast<float>(10.0 * std::log10(std::max(mean_square, 1e-12)));
+    std::lock_guard<std::mutex> lock(state_.mtx);
+    state_.rx_meter.converter = converter;
+    state_.rx_meter.update(level_db, 0.01f, input_clip_left_ > 0);
+}
+
 void AudioEngine::rxDiagnostics(const ComplexBuf& rx_new) {
-    // RX level meter
-    float rx_power = 0.f;
-    for (auto& s : rx_new) rx_power += std::norm(s);
-    rx_power /= static_cast<float>(rx_new.size());
-    const float rx_rms_db = powerDb(rx_power);
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.rx_meter.update(rx_rms_db, 0.01f);
         state_.agc_gain_db = agcDisplayDb();
     }
 
@@ -5538,11 +5610,27 @@ void AudioEngine::captureTick() {
     // capture channel as captured, before the carriers' fixed gain.
     calibrationCapture(p, frames);
 
-    // Peaks and the input clip detector, per capture channel.
-    uint64_t clipped = 0;
+    // Peaks and the input clip detector, per capture channel. The meter reads
+    // carrier 1's channel, or the mean of its I and Q channels, and its clip
+    // flag stands for every channel a carrier receives from.
+    const auto feeds = [this](const Carrier& c, uint16_t k) {
+        if (c.index >= routing_cfg_.carriers.size()) return false;
+        const ChannelRoute& r = routing_cfg_.carriers[c.index].rx;
+        return k == r.ch || (r.kind == RouteKind::IQ && k == r.ch_q);
+    };
+    uint64_t clipped = 0, rx_clipped = 0;
+    double   rx_power = 0.0;
+    size_t   rx_channels = 0;
     for (uint16_t k = 0; k < cap_ch_; ++k) {
         const CaptureChannelStats& cs = router_->captureStats(k);
         clipped += cs.clipped_samples;
+        if (feeds(c1(), k)) {
+            rx_power += cs.mean_square;
+            ++rx_channels;
+        }
+        if (cs.clipped_samples != cap_clip_seen_[k])
+            for (const Carrier& c : carriers_)
+                if (c.link && feeds(c, k)) rx_clipped = 1;
         if (k < status_.capture_peak_dbfs.size())
             status_.capture_peak_dbfs[k] = (cs.peak > 0.f)
                 ? 20.f * std::log10(cs.peak) : -200.f;
@@ -5563,6 +5651,9 @@ void AudioEngine::captureTick() {
         }
     }
     status_.capture_clipped_samples = clipped;
+    if (rx_channels > 0)
+        meterInput(rx_power / static_cast<double>(rx_channels), rx_clipped, frames,
+                   modem_p_.sample_rate, true);
 
     // The carriers' inputs: a copy each (the fixed gain and the DC blocker
     // are theirs; the router's views stay as captured).
@@ -6399,6 +6490,7 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
         syncRxState(c);
 
         bool frame_decoded = false;
+        bool from_hold = false;
         uint8_t counter = 0;
         for (const CarrierRxFrame& f : rx.takeFrames()) {
             any_frame = true;
@@ -6409,7 +6501,7 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
             }
             if (c.link_cfg.air.on) {
                 frame_decoded = f.stream.decoded > 0;
-                measureLatency(c, f);
+                from_hold = from_hold || f.from_hold;
             }
         }
         // Constellation of the frame just decoded: its codewords' own cells
@@ -6423,7 +6515,9 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
         pf.valid = pf.crc_ok = pf.version_ok = true;
         pf.frame_number = counter;   // the latency stamp's key
         LinkPacket pkt;
+        LatencySum latency;
         while (rx.pop(pkt)) {
+            noteReceivedPacket(c, pkt, latency);
             ParsedFrame::Packet p;
             p.stream_id = pkt.stream;
             if (pkt.stream < MAX_STREAMS)
@@ -6434,18 +6528,22 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
         }
         pf.num_packets = static_cast<uint8_t>(std::min<size_t>(pf.packets.size(), 255));
         if (c.link_cfg.air.on) {
+            // The frames held while Acquiring waited for the lock as well.
+            if (latency.n > 0 && !from_hold) {
+                const float ms = static_cast<float>(1000.0 * latency.s / latency.n);
+                float& shown = statsOf(c).rt_latency_ms;
+                shown = shown > 0.f ? 0.9f * shown + 0.1f * ms : ms;
+            }
             // A codeword, or the frames held while Acquiring, can bring more
             // audio at once than a stream's ring holds: one packet at a time,
-            // and the ring is emptied into the monitor's queue in between.
+            // and the ring is emptied into the stream's monitor lane in between.
             for (ParsedFrame::Packet& p : pf.packets) {
                 ParsedFrame one;
                 one.valid = one.crc_ok = one.version_ok = true;
                 one.num_packets = 1;
                 one.packets.push_back(std::move(p));
                 deliverFrame(c, one);
-                for (size_t id = 0; id < MAX_STREAMS; ++id)
-                    while (streams_.activeCount() > 0 && streams_.rxAvailable(id) > kAudioSampleRate / 4)
-                        drainPlayback();
+                drainPlayback();
             }
         } else if (!pf.packets.empty()) {
             deliverFrame(c, pf);
@@ -6828,19 +6926,22 @@ void AudioEngine::handleStreamFrame(Carrier& c, const CarrierRxFrame& f) {
     statsOf(c).sync_state = c.sync_fsm.feed(s.completed > 0 ? bad == 0 : f.word_ok, 1.0f,
                                             c.fer_sync.filled > 0 ? c.fer_sync.fer() : 0.f);
 
-    // The monitor's queue covers what one container brings, and the audio of the
-    // frames held at a lock: they come in one burst, and the device was silent
-    // for at least as long before it.
+    // A lane covers what one container brings, and the audio of the frames held
+    // at a lock: they come in one burst, and the device was silent for at least
+    // as long before it.
     if (c.rx_wait_mode != static_cast<int>(f.mode)) {
         c.rx_wait_mode = f.mode;
         c.rx_wait_s    = makeTxFeedPlan(cfg, f.mode, 0.0).longest_wait_s;
     }
-    c.hold_run_s    = f.from_hold ? c.hold_run_s + frame_s : 0.0;
-    monitor_hold_s_ = std::max(monitor_hold_s_, c.hold_run_s);
-    double longest_s = 0.0;
-    for (const Carrier& k : carriers_)
-        if (k.link) longest_s = std::max({longest_s, k.last_frame_s, k.rx_wait_s});
-    monitor_backlog_limit_ = static_cast<size_t>((0.15 + 2.0 * longest_s) * static_cast<double>(kAudioSampleRate));
+    c.hold_run_s = f.from_hold ? c.hold_run_s + frame_s : 0.0;
+    for (size_t id = 0; id < monitor_.size(); ++id) {
+        if (((c.stream_mask >> id) & 1u) == 0) continue;
+        MonitorLane& lane = monitor_[id];
+        if (f.from_hold && lane.waiting() == 0 && c.hold_run_s == frame_s) lane.hold_s = 0.0;
+        lane.hold_s = std::max(lane.hold_s, c.hold_run_s);
+    }
+    c.monitor_limit = static_cast<size_t>((0.15 + 2.0 * std::max(frame_s, c.rx_wait_s)) *
+                                          static_cast<double>(kAudioSampleRate));
 }
 
 void AudioEngine::handleRxFrame(Carrier& c, const CarrierRxFrame& f) {
@@ -6885,13 +6986,9 @@ void AudioEngine::handleRxFrame(Carrier& c, const CarrierRxFrame& f) {
     }
 
     statsOf(c).sync_state = c.sync_fsm.feed(ok, 1.0f, c.fer_sync.fer());
-    // The monitor backlog covers the longest frame of any running carrier.
-    const double longest_s = std::max(carriers_[0].last_frame_s,
-                                      carriers_[1].enabled ? carriers_[1].last_frame_s : 0.0);
-    monitor_backlog_limit_ = std::min<size_t>(
-        PLAYBACK_RING_SIZE,
-        static_cast<size_t>((0.15 + 2.0 * longest_s) *
-                            static_cast<double>(kAudioSampleRate)));
+    c.monitor_limit = std::min<size_t>(
+        MONITOR_RING_SIZE,
+        static_cast<size_t>((0.15 + 2.0 * frame_s) * static_cast<double>(kAudioSampleRate)));
     if (c.index == 0 && amcRuns()) amc_.reportFrameResult(ok);
 }
 
@@ -6993,77 +7090,31 @@ void AudioEngine::rebuildCarrier1Now() {
 }
 
 void AudioEngine::drainPlayback() {
-    pumpMonitor();
-    if (streams_.activeCount() == 0) return;   // the no-stream path plays directly
-    if (!playback_rings_[PLAYBACK_CH_LEFT] || !playback_rings_[PLAYBACK_CH_RIGHT]) return;
-
-    constexpr size_t CHUNK = 2048;
-    std::array<float, CHUNK> mid_scratch{};
-    mix_left_.assign(CHUNK, 0.f);
-    mix_right_.assign(CHUNK, 0.f);
-    size_t mixed = 0;
-
-    for (size_t id = 0; id < MAX_STREAMS; ++id) {
-        const size_t avail = streams_.rxAvailable(id);
-        if (avail == 0) continue;
-        const size_t got = streams_.pullRX(id, mid_scratch.data(),
-                                           std::min<size_t>(CHUNK, avail));
-        if (got == 0) continue;
-
-        // Tee: per-stream WAV recorder (Mid PCM — recorders are mono).
-        // Guarded against a concurrent start/stopStreamRecording().
-        {
-            std::lock_guard<std::mutex> lk(io_mtx_);
-            if (stream_recorders_[id] && stream_recorders_[id]->f) {
-                auto& r = *stream_recorders_[id];
-                std::vector<int16_t> i16(got);
-                for (size_t k = 0; k < got; ++k) {
-                    float v = std::max(-1.f, std::min(1.f, mid_scratch[k]));
-                    i16[k] = static_cast<int16_t>(v * 32767.f);
+    // Every stream plays in the middle. A stereo stream arrives as its Mid
+    // (mono) signal: the Side layer rode the hierarchical modulation, which is
+    // not on this air interface yet. The device drains at its own clock, and
+    // concealment after an outage fills in audio for air time it has already
+    // played as silence, so a lane is bounded (queueMonitor).
+    std::array<float, 2048> pcm{};
+    for (size_t id = 0; streams_.activeCount() > 0 && id < MAX_STREAMS; ++id) {
+        while (const size_t got = streams_.pullRX(id, pcm.data(), std::min(pcm.size(), streams_.rxAvailable(id)))) {
+            // Tee: per-stream WAV recorder (Mid PCM — recorders are mono).
+            // Guarded against a concurrent start/stopStreamRecording().
+            {
+                std::lock_guard<std::mutex> lk(io_mtx_);
+                if (stream_recorders_[id] && stream_recorders_[id]->f) {
+                    auto& r = *stream_recorders_[id];
+                    std::vector<int16_t> i16(got);
+                    for (size_t k = 0; k < got; ++k)
+                        i16[k] = static_cast<int16_t>(std::clamp(pcm[k], -1.f, 1.f) * 32767.f);
+                    std::fwrite(i16.data(), sizeof(int16_t), got, r.f);
+                    r.frames_written += got;
                 }
-                std::fwrite(i16.data(), sizeof(int16_t), got, r.f);
-                r.frames_written += got;
             }
+            queueMonitor(id, pcm.data(), got);
         }
-
-        // Every stream plays centred, the same in both channels. A stereo
-        // stream arrives as its Mid (mono) signal: the Side layer rode the
-        // hierarchical modulation, which is not on this air interface yet.
-        for (size_t k = 0; k < got; ++k) {
-            mix_left_[k]  += mid_scratch[k];
-            mix_right_[k] += mid_scratch[k];
-        }
-        mixed = std::max(mixed, got);
     }
-    if (mixed == 0) return;
-    // The monitor device drains at its own clock. Concealment after an outage
-    // fills in audio for air time the device has already played out as
-    // silence, so without a bound every outage would add its length to the
-    // monitor's latency for the rest of the session. Keep at most two frame
-    // periods plus 150 ms queued (a frame's audio arrives as one burst) and
-    // drop the rest. On the stream air interface queueMonitor() keeps the bound.
-    if (!ecfg_.stream_air) {
-        const size_t queued = playback_rings_[PLAYBACK_CH_LEFT]->available();
-        mixed = (queued >= monitor_backlog_limit_) ? 0
-              : std::min(mixed, monitor_backlog_limit_ - queued);
-        if (mixed == 0) return;
-    }
-    for (size_t k = 0; k < mixed; ++k) {
-        mix_left_[k]  = std::clamp(mix_left_[k],  -1.f, 1.f);
-        mix_right_[k] = std::clamp(mix_right_[k], -1.f, 1.f);
-    }
-    if (monitor_channels_ == 1) {
-        // One-channel device: fold the mix, rather than letting the device
-        // sum two full-scale channels into one.
-        for (size_t k = 0; k < mixed; ++k)
-            mix_left_[k] = 0.5f * (mix_left_[k] + mix_right_[k]);
-        if (ecfg_.stream_air) { queueMonitor(mix_left_.data(), mix_left_.data(), mixed); return; }
-        playback_rings_[PLAYBACK_CH_LEFT]->write(mix_left_.data(), mixed);
-        return;
-    }
-    if (ecfg_.stream_air) { queueMonitor(mix_left_.data(), mix_right_.data(), mixed); return; }
-    playback_rings_[PLAYBACK_CH_LEFT]->write(mix_left_.data(), mixed);
-    playback_rings_[PLAYBACK_CH_RIGHT]->write(mix_right_.data(), mixed);
+    pumpMonitor();
 }
 
 // =========================================================================

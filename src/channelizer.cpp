@@ -1475,7 +1475,6 @@ struct RxChannelizer::Impl {
                     if (++below >= hold_n) {
                         sq_open = false;
                         below = 0;
-                        locked = false;
                         burst_hold = false;
                     }
                 } else {
@@ -1504,7 +1503,7 @@ struct RxChannelizer::Impl {
             recordGain();
             return;
         }
-        if (just_opened) seedGain();
+        if (just_opened && !locked) seedGain();
 
         // Level and gain on the delayed sample, one constant gain per block.
         const float dp = std::norm(d);
@@ -1539,7 +1538,6 @@ struct RxChannelizer::Impl {
         }
         block_fill = 0;
         block_acc = 0.0;
-        locked = false;
         burst_hold = true;
         hold_left = burst_hold_n;
         if (burst_hold_n == 0) burst_hold = false;

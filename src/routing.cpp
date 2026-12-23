@@ -605,15 +605,18 @@ void Router::capture(const float* interleaved, size_t frames) {
         std::vector<float>& ch = s.cap[c];
         ch.resize(frames);
         float peak = 0.f;
+        double power = 0.0;
         uint64_t clipped = 0;
         for (size_t k = 0; k < frames; ++k) {
             copyFloat(&ch[k], &interleaved[k * N + c]);
             const float a = std::fabs(ch[k]);
             if (a > peak) peak = a;
             if (a >= routing::kCaptureClipLevel) ++clipped;
+            power += static_cast<double>(a) * a;
         }
         CaptureChannelStats& st = s.cap_stats[c];
         st.peak = peak;
+        st.mean_square = frames > 0 ? power / static_cast<double>(frames) : 0.0;
         st.clipped_samples += clipped;
         st.samples += frames;
     }
