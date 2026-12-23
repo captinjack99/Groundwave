@@ -3,15 +3,17 @@
  * @brief CLI: Groundwave passband float file -> WAV audio.
  *
  * Inverse of gw_encode. Reads the real float32 passband, down-converts it to
- * complex baseband and feeds a gw::CarrierRx, which finds the preamble, cuts
- * frames by counting symbols and returns packets; stream-0 packets go to the
- * Opus decoder and the audio is written as a WAV. Any file or signal made by
- * a gw::CarrierTx at the same -m/-f/-F/-s/-c decodes here, whichever program
- * wrote it.
+ * complex baseband and feeds a gw::CarrierRx, which finds a preamble, reads
+ * the mode and the frame counter from the pilots, and returns packets;
+ * stream-0 packets go to the Opus decoder and the audio is written as a WAV.
+ * Any file or signal made by a gw::CarrierTx on the stream air interface at
+ * the same -F/-s/-c and preamble length decodes here, whichever program wrote
+ * it. A file that starts or ends part way through a transmission decodes from
+ * its first preamble to its last whole codeword.
  *
  * Exit status: 0 when every codeword after lock was accepted and lock was
  * never lost; 5 when the WAV was written but some codewords failed or lock was
- * lost (the counts are on stderr); 3 when no preamble was acquired, no frame
+ * lost (the counts are on stderr); 3 when no lock was made, no frame
  * was decoded, no codeword was accepted, or the file ended with zero packets
  * delivered (one line on stderr says which); 1 for a usage or configuration
  * error, 2 for an unreadable input file, 4 when the WAV cannot be written.
@@ -23,7 +25,6 @@
 #include "cli_link.hpp"
 #include "types.hpp"
 #include "ofdm.hpp"
-#include "ldpc.hpp"
 #include "carrier_link.hpp"
 #include "opus_codec.hpp"
 #include "iq_converter.hpp"
@@ -50,15 +51,14 @@ void usage() {
         "  -c: center frequency Hz (default: 12000)\n"
         "  --no-mmse: local pilot interpolation only (default: the Wiener\n"
         "             estimator, chosen per preamble against it)\n"
-        "-m/-f/-F/-s/-c must match the encoder: they set the frame layout the\n"
-        "receiver counts by. The mode of each frame is read from the frame.\n"
+        "-F/-s/-c must match the encoder, and so must the preamble's length, which\n"
+        "follows from -m/-f, --declare, and --long-syms. The mode sent is read from\n"
+        "the signal. Decoding starts at the first preamble in the file.\n"
         "Exit status: 0 every codeword after lock was accepted and lock was\n"
         "  never lost; 5 the WAV was written but some codewords failed or lock\n"
-        "  was lost (counts on stderr); 3 nothing decoded (no preamble, no\n"
-        "  frame, no accepted codeword, or no packet); 1 usage or configuration\n"
-        "  error; 2 unreadable input; 4 WAV not written.\n"
-        "A file written by an older build (one codeword per frame, a single\n"
-        "preamble) is refused.\n%s", cli::frameOptionUsage());
+        "  was lost (counts on stderr); 3 nothing decoded (no lock, no frame,\n"
+        "  no accepted codeword, or no packet); 1 usage or configuration error;\n"
+        "  2 unreadable input; 4 WAV not written.\n%s", cli::frameOptionUsage());
 }
 
 using cli::parseMod;
@@ -69,15 +69,15 @@ inline bool isPow2InRange(uint32_t n) {
 }
 
 /// Whether `total` samples are a whole number of frames with the preambles
-/// the carrier puts before them (the first frame, then every `every`-th;
-/// `every` of 0 means the first only).
-bool fitsCarrierLayout(size_t total, size_t preamble, size_t frame, size_t every) {
-    if (frame == 0) return false;
+/// the carrier puts before them (the first frame, then every `every`-th),
+/// followed by at most `tail` samples.
+bool fitsCarrierLayout(size_t total, size_t preamble, size_t frame, size_t every,
+                       size_t tail) {
+    if (frame == 0 || every == 0) return false;
     for (size_t nf = total / frame; nf >= 1; --nf) {
-        const size_t np = every ? (nf + every - 1) / every : 1;
+        const size_t np = (nf + every - 1) / every;
         const size_t t  = np * preamble + nf * frame;
-        if (t == total) return true;
-        if (t < total) return false;
+        if (t <= total) return total - t <= tail;
     }
     return false;
 }
@@ -217,40 +217,16 @@ static int run(int argc, char** argv) {
     // on both ends.
     const float signal_bw = autoSignalBandwidthHz(sample_rate, center_hz);
     ofdm.target_bw_hz = signal_bw;
-    const CarrierLinkConfig cfg = cli::makeCliLinkConfig(ofdm, mode, use_mmse, fo.declared, fo.frame);
+    const CarrierLinkConfig cfg = cli::makeCliStreamConfig(ofdm, mode, use_mmse, fo.declared, fo.frame);
 
-    // Which layout is the file in? Whole frames with the preambles the
-    // carrier places: the current one. Otherwise, one preamble and then whole
-    // single-codeword frames (what earlier builds of gw_encode wrote): refuse.
-    // Neither: a cut-off file or other parameters; decode what is there and
-    // say so.
-    const size_t total_samples = passband.size();
-    const size_t P = carrierPreambleSamples(cfg);
-    const size_t F = carrierFrameSamples(cfg);
-    const bool current_layout =
-        fitsCarrierLayout(total_samples, P, F, cfg.preamble_every_frames);
-    // The length of an older gw_encode file is only a hint, and a current
-    // file (a lead-in, silence before it, samples after it) can satisfy the
-    // same divisibility by chance. So the file is always tried with the
-    // current receiver first, and the older-layout explanation is given only
-    // when that decode produced nothing.
-    bool old_layout_hint = false;
-    if (!current_layout) {
-        LDPCDecoder old_ldpc(fec, LDPCBlockSize::Short);
-        OFDMModulator old_geom(ofdm);
-        const size_t bps_sym = old_geom.bitsPerOFDMSymbol();
-        if (bps_sym > 0) {
-            const size_t sym_len = ofdm.symbolLength();
-            const size_t old_cw  = ((old_ldpc.codewordBits() + bps_sym - 1) / bps_sym) * sym_len;
-            const size_t old_pre = 10 * (static_cast<size_t>(ofdm.fft_size) / 4) + 2 * sym_len;
-            old_layout_hint = total_samples > old_pre && old_cw > 0 &&
-                              (total_samples - old_pre) % old_cw == 0;
-        }
+    // A whole file of this carrier is frames, their preambles, and at most the
+    // closing silence. Anything else is decoded as far as it goes, and said.
+    if (!fitsCarrierLayout(passband.size(), carrierPreambleSamples(cfg), carrierFrameSamples(cfg),
+                           cfg.air.preamble_every_frames, cli::cliTailSamples(cfg)))
         std::fprintf(stderr,
-            "Warning: %s does not end on a frame boundary of this carrier "
-            "(truncated, or -m/-f/-F/-s/-c differ from the encoder's); "
+            "Warning: %s is not a whole number of frames of this carrier (cut, or "
+            "-F/-s/-c or the preamble's length differ from the encoder's); "
             "decoding what is there.\n", in_path.c_str());
-    }
     if (fsize % static_cast<long long>(sizeof(float)) != 0)
         std::fprintf(stderr, "Warning: %lld trailing bytes are not a whole "
                      "float32 sample and were ignored.\n",
@@ -260,9 +236,8 @@ static int run(int argc, char** argv) {
     // zeros so the last frame comes out whole; without this the final
     // (taps-1)/2 samples stay in the filter and the last frame of every file
     // was dropped.
-    constexpr size_t DN_TAPS = 65;
-    constexpr size_t GROUP_DELAY = (DN_TAPS - 1) / 2;
-    IQDownconverter dn(sample_rate, center_hz, signal_bw * 0.5f, DN_TAPS);
+    constexpr size_t GROUP_DELAY = (cli::kCliDownTaps - 1) / 2;
+    IQDownconverter dn(sample_rate, center_hz, signal_bw * cli::kCliDownCutoff, cli::kCliDownTaps);
     passband.insert(passband.end(), GROUP_DELAY, 0.f);
     ComplexBuf bb;
     dn.downconvert(passband.data(), passband.size(), bb);
@@ -299,6 +274,7 @@ static int run(int argc, char** argv) {
     constexpr size_t kBlock = 4096;
     for (size_t pos = 0; pos < bb.size(); pos += kBlock) {
         rx.process(bb.data() + pos, std::min(kBlock, bb.size() - pos));
+        (void)rx.takeFrames();   // the per-frame reports are not used
         drain();
     }
     drain();
@@ -325,18 +301,22 @@ static int run(int argc, char** argv) {
                      "impossibly large) and were ignored. Check the input file.\n",
                      static_cast<unsigned long long>(st.samples_rejected));
 
-    if (old_layout_hint && (st.acquisitions == 0 || st.codewords_ok == 0)) {
-        std::fprintf(stderr,
-            "Error: %s is in the layout of an older gw_encode (one "
-            "codeword per frame, one preamble at the start). This "
-            "version decodes only the carrier layout; encode the audio "
-            "again with the current gw_encode.\n", in_path.c_str());
-        return 3;
-    }
     if (st.acquisitions == 0) {
-        std::fprintf(stderr, "Error: no preamble was acquired in %s (written "
-                     "by gw_encode with the same -m/-f/-F/-s/-c?).\n",
-                     in_path.c_str());
+        uint64_t failed = 0;
+        for (const uint64_t n : st.acq_failed) failed += n;
+        if (failed == 0 && rx.state() == CarrierRxState::Acquiring)
+            std::fprintf(stderr, "Error: a preamble was found, but %s ended before the "
+                         "receiver could tune in (it needs at least %u whole frames after "
+                         "a preamble).\n", in_path.c_str(),
+                         static_cast<unsigned>(kAirAcquireMinFrames));
+        else if (st.acq_attempts > 0)
+            std::fprintf(stderr, "Error: a preamble was found in %s, but the receiver could "
+                         "not tune in (damaged, or -F/-s/-c or the preamble's length differ "
+                         "from the encoder's).\n", in_path.c_str());
+        else
+            std::fprintf(stderr, "Error: no preamble was acquired in %s (written "
+                         "by gw_encode with the same -F/-s/-c and preamble length?).\n",
+                         in_path.c_str());
         return 3;
     }
     if (st.frames == 0) {

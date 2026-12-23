@@ -2,8 +2,8 @@
  * @file modem_cli.cpp
  * @brief CLI: live soundcard modem with virtual-cable loopback support.
  *
- * Sends and receives through gw::CarrierTx / gw::CarrierRx, the same frames
- * as gw_encode, gw_decode and the GUI engine: a test tone goes through Opus
+ * Sends and receives through gw::CarrierTx / gw::CarrierRx, the same stream
+ * as gw_encode and gw_decode: a test tone goes through Opus
  * into stream 0, and what comes back is checked against what was sent. The
  * receiver's lock logic (preamble search, frame counting, loss of lock) is
  * CarrierRx's; this program adds only the audio devices, the AGC lock on
@@ -385,18 +385,23 @@ static int run(int argc, char** argv) {
 
     SoundcardModem modem(mcfg, ofdm);
 
-    // The carrier: the same frames gw_encode writes, gw_decode reads, and the
-    // GUI engine sends. Throws (and main() reports) when the mode does not fit.
-    const CarrierLinkConfig ccfg = cli::makeCliLinkConfig(ofdm, link_mode, use_mmse, fo.declared, fo.frame);
+    // The carrier: the stream gw_encode writes and gw_decode reads. Throws
+    // (and main() reports) when the plan cannot carry the mode.
+    const CarrierLinkConfig ccfg = cli::makeCliStreamConfig(ofdm, link_mode, use_mmse, fo.declared, fo.frame);
+    const std::string mode_problem = carrierModeProblem(ccfg, static_cast<uint8_t>(link_mode));
+    if (!mode_problem.empty()) {
+        std::fprintf(stderr, "Error: %s\n", mode_problem.c_str());
+        return 1;
+    }
     CarrierTx ctx(ccfg);
     CarrierRx crx(ccfg);
     const size_t   frame_len = carrierFrameSamples(ccfg);
     const size_t   pre_len   = carrierPreambleSamples(ccfg);
-    const uint32_t cadence   = ccfg.preamble_every_frames;
+    const uint32_t cadence   = ccfg.air.preamble_every_frames;   // P_pre of the plan
     const double   net_bps   = carrierNetBitrate(ccfg, static_cast<uint8_t>(link_mode));
     if (net_bps <= 0.0) {
-        std::fprintf(stderr, "Error: %s %s does not fit the frame this carrier "
-                     "uses.\n", modulationName(mod), fecRateName(fec));
+        std::fprintf(stderr, "Error: %s %s carries nothing on this plan.\n",
+                     modulationName(mod), fecRateName(fec));
         return 1;
     }
 
@@ -482,7 +487,7 @@ static int run(int argc, char** argv) {
         modem.filterPlan().over_budget
             ? " (span exceeds its share of the cyclic prefix)" : "",
         kOpusRate, static_cast<double>(oc.frame_ms), oc.bitrate,
-        ccfg.frame.symbols_per_frame,
+        static_cast<size_t>(ccfg.air.frame.symbols),
         1000.0 * static_cast<double>(frame_len) / static_cast<double>(sample_rate),
         1000.0 * static_cast<double>(pre_len) / static_cast<double>(sample_rate),
         cadence, net_bps, modulationName(mod), fecRateName(fec));
@@ -516,7 +521,7 @@ static int run(int argc, char** argv) {
     std::deque<std::vector<uint8_t>> sent;
     uint64_t sent_base = 0;     // index of sent.front()
     uint64_t next_match = 0;    // first index a match may use
-    constexpr size_t kSentHistory = 512;
+    constexpr size_t kSentHistory = 65536;   // covers the interleaver and the tune-in hold
     // Hardware TX keeps at most this much queued ahead of the playback
     // device: one frame with its preamble plus 250 ms.
     const size_t tx_lead = frame_len + pre_len + sample_rate / 4;
@@ -546,8 +551,9 @@ static int run(int argc, char** argv) {
         ++packets_tx;
         return true;
     };
-    // One frame (with its preamble when due): packets are queued until the
-    // frame is full, then handed to the modem.
+    // One frame (with its preamble when due): packets are queued until they
+    // fill what the frame takes, which is nothing for some frames of a robust
+    // mode, then the frame is handed to the modem.
     auto sendFrame = [&]() -> bool {
         while (ctx.queuedBytes() < ctx.framePayloadBytes())
             if (!queueTone()) return false;
@@ -615,11 +621,11 @@ static int run(int argc, char** argv) {
             }
             if (!rx.empty()) {
                 crx.process(rx.data(), rx.size());
-                // AGC is level control: freeze it while locked, as the engine
-                // does, so block-wise gain steps do not modulate the payload
-                // the preamble estimate describes.
-                const bool locked = crx.state() == CarrierRxState::Locked;
-                if (locked != agc_on) { modem.agcLock(locked); agc_on = locked; }
+                // AGC is level control: hold it while the receiver tunes in
+                // and while it is locked, so block-wise gain steps do not
+                // modulate the samples its estimates come from.
+                const bool hold = crx.gainShouldHold();
+                if (hold != agc_on) { modem.agcLock(hold); agc_on = hold; }
 
                 LinkPacket pkt;
                 while (crx.pop(pkt)) {
@@ -645,13 +651,14 @@ static int run(int argc, char** argv) {
         // Status line
         if ((passes & 7) == 0) {
             std::fprintf(stderr,
-                "\r[%3llds] TX=%llu RX=%llu OK=%llu  SNR=%.1f dB  AGC=%.1f dB    ",
+                "\r[%3llds] TX=%llu RX=%llu OK=%llu  SNR=%.1f dB  AGC=%.1f dB  %-12s",
                 static_cast<long long>(elapsed_s),
                 static_cast<unsigned long long>(frames_tx),
                 static_cast<unsigned long long>(crx.stats().frames),
                 static_cast<unsigned long long>(crx.stats().codewords_ok),
                 static_cast<double>(crx.snrDb()),
-                static_cast<double>(modem.agcGainDB()));
+                static_cast<double>(modem.agcGainDB()),
+                crx.state() == CarrierRxState::Acquiring ? "Acquiring..." : "");
             std::fflush(stderr);
         }
     }
@@ -744,7 +751,9 @@ static int run(int argc, char** argv) {
     // A transmit-only run has no receiver to judge.
     if (mode == "tx") return 0;
     if (st.acquisitions == 0) {
-        std::fprintf(stderr, "Error: no preamble was acquired (exit status 3).\n");
+        std::fprintf(stderr, st.acq_attempts > 0
+            ? "Error: a preamble was found, but the receiver did not tune in (exit status 3).\n"
+            : "Error: no preamble was acquired (exit status 3).\n");
         return 3;
     }
     if (st.codewords_ok == 0) {

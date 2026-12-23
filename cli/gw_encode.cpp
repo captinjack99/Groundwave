@@ -5,14 +5,16 @@
  * Reads a WAV input, encodes it with Opus, pushes the packets to a
  * gw::CarrierTx (stream 0) and writes the frames it emits, up-converted to a
  * real passband at the center frequency, as float32 samples. The file is the
- * carrier's on-air layout:
+ * carrier's on-air layout from superframe 0, frame 0:
  *
- *     [preamble] frame frame ... frame [preamble] frame ...
+ *     [preamble] frame frame ... frame [preamble] frame ... silence
  *
- * with a preamble first and then one every second of air time (a whole number
- * of frames, see carrier_link.hpp). Any receiver built on gw::CarrierRx
- * decodes it, gw_decode and gw_modem included, given the same
- * -m/-f/-F/-s/-c.
+ * with a preamble before every frame whose counter is a multiple of the plan's
+ * preamble interval (see carrier_link.hpp). Frames follow until the last
+ * codeword has left the interleaver and the file is long enough to tune in to,
+ * then one OFDM symbol of silence. Any receiver built on gw::CarrierRx decodes
+ * it, gw_decode and gw_modem included, given the same -F/-s/-c and preamble
+ * length.
  *
  * Usage:
  *   gw_encode -i input.wav -o output.raw [options]
@@ -62,16 +64,21 @@ void usage() {
         "  -c: center frequency Hz for IQ upconvert (default: 12000)\n"
         "  --headless: suppress progress output on stderr (errors still print)\n"
         "%s"
-        "The output is the carrier's frames (a preamble first, frames of about\n"
-        "100 ms, a preamble every second) as real float32 passband. Decode it\n"
-        "with gw_decode or any receiver built on CarrierRx, using the same\n"
-        "-m/-f/-F/-s/-c.\n"
+        "The output is the carrier's stream (a preamble first; the plan sets the\n"
+        "frame's length and how often a preamble recurs) as real float32 passband,\n"
+        "followed by one OFDM symbol of silence. Decode it with gw_decode or any\n"
+        "receiver built on CarrierRx, using the same -F/-s/-c and the same preamble\n"
+        "length (-m/-f, or --long-syms).\n"
         "Input WAV: PCM 16/24/32-bit or IEEE float 32-bit, plain or\n"
         "WAVE_FORMAT_EXTENSIBLE, at an Opus rate (8/12/16/24/48 kHz), 1-2 ch.\n", cli::frameOptionUsage());
 }
 
 using cli::parseMod;
 using cli::parseFec;
+
+/// Frames a file holds at the least: what a receiver needs to tune in to a
+/// clear signal, and one more.
+constexpr uint64_t kMinFileFrames = kAirAcquireMinFrames + 1;
 
 inline bool isPow2InRange(uint32_t n) {
     return n >= 64 && n <= 16384 && (n & (n - 1)) == 0;
@@ -230,14 +237,19 @@ static int run(int argc, char** argv) {
     ofdm.modulation  = mod;
     ofdm.sample_rate = sample_rate;
     ofdm.target_bw_hz = autoSignalBandwidthHz(sample_rate, center_hz);
-    const CarrierLinkConfig cfg = cli::makeCliLinkConfig(ofdm, mode, true, fo.declared, fo.frame);
+    const CarrierLinkConfig cfg = cli::makeCliStreamConfig(ofdm, mode, true, fo.declared, fo.frame);
+    const std::string mode_problem = carrierModeProblem(cfg, static_cast<uint8_t>(mode));
+    if (!mode_problem.empty()) {
+        std::fprintf(stderr, "Error: %s\n", mode_problem.c_str());
+        return 1;
+    }
     CarrierTx tx(cfg);
 
     // Net payload rate of the mode, preamble cost included.
     const double net_bps = carrierNetBitrate(cfg, static_cast<uint8_t>(mode));
     if (net_bps <= 0.0) {
-        std::fprintf(stderr, "Error: %s %s does not fit the frame this carrier "
-                     "uses.\n", modulationName(mod), fecRateName(fec));
+        std::fprintf(stderr, "Error: %s %s carries nothing on this plan.\n",
+                     modulationName(mod), fecRateName(fec));
         return 1;
     }
     // Without -b the Opus bitrate is fitted to it (never above 24 kbps).
@@ -364,10 +376,19 @@ static int run(int argc, char** argv) {
         padded_samples = opus_frame_samples - remain;
         if (encode_one(tail.data())) pcm_pos = pcm.size();
     }
-    // Whatever is still queued goes out in a last frame, padded.
-    if (!io_error && !capacity_error && !opus_error)
-        while (tx.queuedBytes() > 0)
+    // What is still queued goes out, and then as many frames as the last
+    // codeword needs to leave the interleaver. A receiver also needs some
+    // frames to tune in, so a very short input is filled up to that. Silence
+    // ends the file.
+    if (!io_error && !capacity_error && !opus_error) {
+        while (tx.queuedBytes() > 0 || tx.framesUntilSent() > 0 ||
+               tx.stats().frames < kMinFileFrames)
             if (!write_frame()) break;
+        const std::vector<float> silence(cli::cliTailSamples(cfg), 0.f);
+        if (!io_error &&
+            std::fwrite(silence.data(), sizeof(float), silence.size(), fout) != silence.size())
+            io_error = true;
+    }
 
     if (opus_error) {
         std::fprintf(stderr, "Error: Opus encode failed at packet %u.\n", packets);

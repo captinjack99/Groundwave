@@ -297,8 +297,9 @@ foreach(T loopback_test frame_test fec_test codec_test modem_test
 endforeach()
 
 # The command-line tools, end to end: gw_encode then gw_decode on a generated
-# WAV at every FEC rate, every frame through CRC. Only when the tools exist
-# (BUILD_CLI); the test drives the real executables by path.
+# WAV at every mode, other plans, cut files, and the failure exits. Only when
+# the tools exist (BUILD_CLI); the test drives the real executables by path, in
+# three parts that may run at the same time.
 if(TARGET gw_encode AND TARGET gw_decode)
     add_executable(cli_roundtrip_test cli_roundtrip_test.cpp)
     target_link_libraries(cli_roundtrip_test gw_core)
@@ -306,34 +307,27 @@ if(TARGET gw_encode AND TARGET gw_decode)
     if(TARGET gw_modem)
         add_dependencies(cli_roundtrip_test gw_modem)
     endif()
-    add_test(NAME cli_roundtrip_test
-             COMMAND cli_roundtrip_test $<TARGET_FILE:gw_encode>
-                     $<TARGET_FILE:gw_decode> ${CMAKE_CURRENT_BINARY_DIR})
+    foreach(PART modes cuts rest)
+        add_test(NAME cli_roundtrip_${PART}_test
+                 COMMAND cli_roundtrip_test $<TARGET_FILE:gw_encode>
+                         $<TARGET_FILE:gw_decode> ${CMAKE_CURRENT_BINARY_DIR} ${PART})
+    endforeach()
 endif()
 
 # gw_modem across a clock slip, end to end through the real executable. The
-# receiver is CarrierRx (frames cut by counting symbols from a preamble, a
-# preamble every 10 frames at this configuration, QPSK 1/2, one codeword per
-# frame). The slip is dropped at the first pass after a third of the run at
-# which the receiver has cut at least half a preamble period of frames, so it
-# always falls in the middle of a period.
-#  - 3 samples dropped (inside the cyclic prefix): the fine-timing loop absorbs
-#    it; no lock loss and every codeword accepted.
-#    Measured, 5 runs at -d 8: 240 to 245 codewords, all accepted, 0 lock losses.
-#  - 37 samples dropped, receiver not told (past the CP): the frames up to the
-#    next periodic preamble fail; the receiver finds that preamble displaced,
-#    drops its lock there, and takes it again from the same preamble. Gate: at
-#    least 90 % of codewords accepted (delivery resumes: had it not, the rate
-#    would be about a third) and at most 1 lock loss.
-#    Measured, 5 runs at -d 13: 4 failed codewords in every run, 1 lock loss,
-#    2 acquisitions. Before the receiver checked the position of the periodic
-#    preamble it kept its lock here (0 lock losses, the same 4 failed
-#    codewords) and re-estimated the channel wherever it expected a preamble.
-#  - 37 samples dropped and notifySamplesLost() called: the lock is dropped,
-#    the receiver searches and takes the next preamble. Gate: at least one lock
-#    loss, a second acquisition, and every codeword it did cut accepted.
-#    Measured, 5 runs at -d 13: 1 lock loss, 2 acquisitions, 378 to 396
-#    codewords, all accepted; the frames passed while searching are not cut.
+# receiver is CarrierRx on the stream air interface (FFT 256, QPSK 1/2: frames
+# of 186 ms, a preamble every 4 frames). The slip is dropped at the first pass
+# after a third of the run at which the receiver has cut at least half a
+# preamble interval of frames, so it falls in the middle of one.
+# Measured, 3 runs of each:
+#  - 3 samples dropped (inside the cyclic prefix), -d 8: 610 to 613 codewords,
+#    all accepted, no lock loss.
+#  - 37 samples dropped, receiver not told (past the CP), -d 13: 3 codewords of
+#    995 to 1000 fail and the lock holds. Gate: at least 90 % of codewords
+#    accepted and at most 1 lock loss.
+#  - 37 samples dropped and notifySamplesLost() called, -d 13: 1 lock loss, a
+#    second acquisition, and every codeword cut is accepted (995 to 1001). Gate:
+#    at least one lock loss and a second acquisition.
 if(TARGET gw_modem)
     # The gates are gw_modem's own exit status (0 only when the run met its
     # limits: --min-accepted percent of the received codewords accepted, at most
@@ -341,12 +335,9 @@ if(TARGET gw_modem)
     # the run itself transmitted cut by the receiver; 3, 5, 6, 7 otherwise). No
     # PASS_REGULAR_EXPRESSION: ctest would then ignore the exit status.
     # --min-received replaces a floor on the absolute codeword count, which
-    # failed on a loaded machine: the run lasts a fixed wall-clock time, and
-    # one run sent only 299 frames (293 received, a correct result) against a
-    # floor of 300. Measured share received: 249 of 250 and 256 of 257 with
-    # the 3-sample slip, 415 of 416 and 416 of 417 with the unreported
-    # 37-sample slip, 411 of 417, 409 of 415, and 420 of 426 with the reported
-    # one (the frames passed while searching are not cut). The gate is 90 %.
+    # failed on a loaded machine: the run lasts a fixed wall-clock time. Share
+    # of the transmitted frames received: 251 of 252, 409 of 410, and 410 of
+    # 412 (the frames passed while searching are not cut). The gate is 90 %.
     add_test(NAME gw_modem_slip_tracked_test
              COMMAND gw_modem --mode internal -d 8 --slip 3 --min-received 90)
     add_test(NAME gw_modem_reacquire_test

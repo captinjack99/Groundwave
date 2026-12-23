@@ -4,14 +4,15 @@
  *        table lookup, and the carrier configuration.
  *
  * gw_encode, gw_decode and gw_modem all send and receive through
- * gw::CarrierTx / gw::CarrierRx, so a signal made by one is decodable by any
- * other with the same -m, -f, -F, -s, -c and --bw. The configuration is built
- * in one place, here, so the three cannot drift apart.
+ * gw::CarrierTx / gw::CarrierRx on the stream air interface, so a signal made
+ * by one is decodable by any other with the same -F, -s, -c and --bw and the
+ * same preamble length. The configuration is built in one place, here
+ * (makeCliStreamConfig), so the three cannot drift apart.
  *
- * -m and -f name the link mode the carrier is planned for (the one mode its
- * frame length, preamble, and PLS copies are built for; linkFrameProfileFor)
- * and the mode the transmitter sends in. The receiver reads the mode of each frame from the
- * frame's PLS.
+ * -m and -f name the mode the transmitter sends in. The frame's length follows
+ * from the plan alone. The preamble's length follows from the declared modes
+ * (-m/-f, --declare, --plan), or is pinned with --long-syms. The receiver reads
+ * the mode from the pilots.
  */
 #pragma once
 
@@ -35,7 +36,8 @@
 namespace gw {
 namespace cli {
 
-/// Frame length target and preamble interval of every command-line carrier.
+/// Frame length target and preamble interval of the header frame format
+/// (makeCliLinkConfig). The tools do not use them.
 inline constexpr double kFrameTargetS      = 0.100;
 inline constexpr double kPreambleIntervalS = 1.0;
 
@@ -257,7 +259,42 @@ inline int requireCliLinkMode(Modulation mod, FECRate rate) {
     return idx;
 }
 
-/** The carrier every tool runs: frames of about kFrameTargetS, a preamble
+/** The carrier every tool runs, on the stream air interface, transmitting
+ *  `mode`. The declared modes are `declared_modes` and `mode`. They set the
+ *  preamble's long symbols unless `frame` pins them (profile_long_syms, held
+ *  against what the modes need by preambleLongSymsOfPlan). Throws
+ *  std::invalid_argument (a sentence a user can act on) when `ofdm` and the
+ *  modes cannot make a carrier. Both ends of a link must arrive at the same
+ *  preamble length. */
+inline CarrierLinkConfig makeCliStreamConfig(const OFDMParams& ofdm, int mode,
+                                             bool use_mmse,
+                                             const std::vector<uint8_t>& declared_modes = {},
+                                             const FrameParams& frame = FrameParams{}) {
+    CarrierModes modes;
+    modes.declared = declared_modes;
+    modes.declared.push_back(static_cast<uint8_t>(mode));
+    if (frame.profile_long_syms != 0)
+        modes.preamble_long_syms =
+            static_cast<uint8_t>(preambleLongSymsOfPlan(ofdm, modes.declared, frame));
+    CarrierLinkConfig cfg = makeCarrierLinkConfig(ofdm, modes);
+    cfg.tx_mode  = static_cast<uint8_t>(mode);
+    cfg.use_mmse = use_mmse;
+    return cfg;
+}
+
+/** Silence a tool puts after the last frame of a file: one OFDM symbol, so the
+ *  receiver has samples past the end of that frame. */
+inline size_t cliTailSamples(const CarrierLinkConfig& cfg) { return cfg.ofdm.symbolLength(); }
+
+/** The low-pass of the down-converter that reads a passband file: its length,
+ *  and its cut-off as a share of the occupied bandwidth. The cut-off stands
+ *  outside the band's edge (half the bandwidth), so the outer carriers come
+ *  through flat: with 65 taps cut at the edge, a clean 1024-QAM file of a
+ *  2400 Hz carrier lost codewords. */
+inline constexpr size_t kCliDownTaps   = 129;
+inline constexpr float  kCliDownCutoff = 0.6f;
+
+/** A carrier on the header frame format: frames of about kFrameTargetS, a preamble
  *  every kPreambleIntervalS, transmitting `mode`. The frame shape comes from
  *  the modes the carrier declares: `declared_modes` when a plan names them,
  *  else `mode` alone, which is what -m and -f state. Throws
@@ -279,11 +316,10 @@ inline CarrierLinkConfig makeCliLinkConfig(const OFDMParams& ofdm, int mode,
     return cfg;
 }
 
-/** What a tool is told about the frame its carrier is built for, beyond -m and
- *  -f: a pinned frame shape and the other modes the far end declares. A GUI
- *  carrier that pins its shape, runs VCM slots, or adapts its modulation builds
- *  a different frame than one mode alone gives, and a tool end decodes it only
- *  when it states the same. */
+/** What a tool is told about the preamble of its carrier, beyond -m and -f: a
+ *  pinned length and the other modes the far end declares. A GUI carrier that
+ *  pins its preamble or declares more modes can have a longer preamble than one
+ *  mode alone gives, and a tool end states the same. */
 struct FrameOptions {
     FrameParams frame;                 ///< profile_long_syms
     std::vector<uint8_t> declared;     ///< modes declared besides -m/-f
@@ -350,8 +386,8 @@ inline bool parseFrameOption(const std::string& a, const std::string& v, FrameOp
     return true;
 }
 
-/** After every option is read: with --plan, take the frame shape pinned in that
- *  file's carrier entry (--long-syms and --frame-symbols given on the line win)
+/** After every option is read: with --plan, take the preamble length pinned in
+ *  that file's carrier entry (--long-syms given on the line wins)
  *  and add the carrier's own mode to the declared modes. The file is read with
  *  the configuration reader, so a pin means what it means in the GUI. VCM and
  *  adaptive modulation are not saved in a file: state those modes with
@@ -388,13 +424,14 @@ inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
 inline const char* frameOptionUsage() {
     return
         "  --long-syms N: pin the preamble's long symbols (2 to 16); absent derives them\n"
-        "  --frame-symbols N: pin the frame length in OFDM symbols (1 to 4096)\n"
-        "  --declare m:r,m:r: modes the far end declares besides -m/-f (VCM slots or an\n"
-        "      adaptive ladder), each as modulation:rate, for example qpsk:1/2,bpsk:1/4\n"
-        "  --plan file [--carrier N]: take carrier N's (default 1) pinned frame shape and mode\n"
-        "      from a configuration file; --long-syms and --frame-symbols win over it\n"
-        "  The frame follows every declared mode, so both ends must state the same\n"
-        "  modes and pins as the GUI carrier they talk to.\n";
+        "      from the declared modes\n"
+        "  --declare m:r,m:r: modes the far end declares besides -m/-f, each as\n"
+        "      modulation:rate, for example qpsk:1/2,bpsk:1/4\n"
+        "  --plan file [--carrier N]: take carrier N's (default 1) pinned preamble and\n"
+        "      mode from a configuration file; --long-syms wins over it. Nothing else\n"
+        "      is read from the file: give -F, -s, -c, -m, and -f on the line\n"
+        "  The declared modes and the pin set the preamble's length, which both ends\n"
+        "  must share. The frame's length follows from the plan.\n";
 }
 
 /** Opus bitrate for a link that carries `net_bps`: one 20 ms CBR packet plus
