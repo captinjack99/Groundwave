@@ -2489,22 +2489,20 @@ void testFrameProfile() {
         check(refusedK(n, nk).empty(), "FFT 64 at 12 kHz: a pin at the derived K is accepted");
     }
 
-    // The helper itself, on a narrow carrier whose preamble needs more than 2.
+    // The helper itself, on the narrowest carrier the link takes, whose most
+    // robust mode needs a preamble of more than 2.
     {
         OFDMParams o;
         o.fft_size = 256;
         o.sample_rate = 48000;
         size_t n_pick = 0;
-        unsigned min_k = 0;
-        for (size_t n = 8; n <= 60 && n_pick == 0; ++n) {
-            o.explicit_runs = {CarrierRun{0, static_cast<uint32_t>(n), 8, 0, 0}};
-            const unsigned k = linkPreambleMinLongSyms(o);
-            if (k >= 3) { n_pick = n; min_k = k; }
+        const std::vector<uint8_t> modes{kLinkModeLowRateFrom};   // BPSK 1/4
+        for (size_t n = 8; n <= 120 && n_pick == 0; ++n) {
+            o.explicit_runs = {CarrierRun{0, static_cast<uint32_t>(n), 4, 0, 0}};
+            if (carrierLinkProblem(o).empty()) n_pick = n;
         }
-        check(n_pick != 0, "a carrier exists whose preamble needs at least 3 long symbols");
+        check(n_pick != 0, "the link takes a carrier of up to 120 subcarriers");
         if (n_pick == 0) return;
-        o.explicit_runs = {CarrierRun{0, static_cast<uint32_t>(n_pick), 8, 0, 0}};
-        const std::vector<uint8_t> modes{static_cast<uint8_t>(linkModeFor(Modulation::QPSK, FECRate::Rate_1_2))};
         const auto sentence = [&](uint8_t k) {
             FrameParams f;
             f.profile_long_syms = k;
@@ -2513,8 +2511,9 @@ void testFrameProfile() {
         };
         // The floor is the K automatic derives for the declared modes, which is
         // at least what the receiver needs to acquire at all.
-        const unsigned acq_min = min_k;
-        min_k = preambleLongSymsOfPlan(o, modes, FrameParams{});
+        const unsigned acq_min = linkPreambleMinLongSyms(o);
+        const unsigned min_k = preambleLongSymsOfPlan(o, modes, FrameParams{});
+        check(min_k >= 3, "its most robust mode needs at least 3 long symbols");
         const CarrierAir derived = makeCarrierLinkConfig(o, CarrierModes{modes}).air;
         check(min_k == derived.preamble_long_syms, "the plan check and the link builder derive the same K");
         check(min_k >= acq_min, "the derived K is not below the acquisition minimum");
