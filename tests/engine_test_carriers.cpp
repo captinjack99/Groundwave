@@ -5,6 +5,7 @@
 
 #include "engine_test_common.hpp"
 
+#include <complex>
 #include <limits>
 
 // Times of a built carrier, seconds: one frame, the preamble interval, and the air time a frame
@@ -94,6 +95,11 @@ void testTwoCarriers(QCoreApplication& app) {
               decodedThroughout(c2.stats, 20.0, times[1].period_s),
           "carrier 2 running, locked, no bad frame, its frames of 20 s decoded (" +
               counts(c2.stats) + ")");
+    // White noise alone: the EVM of the decided cells and the SNR read the same noise.
+    const double gap1 = evmDb(s1.evm_percent) + static_cast<double>(s1.snr_db);
+    const double gap2 = evmDb(c2.stats.evm_percent) + static_cast<double>(c2.stats.snr_db);
+    std::snprintf(m, sizeof(m), "EVM and SNR readings agree to 1.5 dB (%+.2f dB and %+.2f dB apart)", gap1, gap2);
+    check(std::fabs(gap1) <= 1.5 && std::fabs(gap2) <= 1.5, m);
     auto rise = [&](size_t c, size_t s) {
         return static_cast<long long>(b[c][s].received) - static_cast<long long>(a[c][s].received);
     };
@@ -843,6 +849,27 @@ void testChannelizerRates(QCoreApplication& app) {
 // Noise seeds of the pair's runs in 11c (the loopback channel's default is 12345).
 const std::array<uint32_t, 5> kNeighborSeeds = {100u, 101u, 102u, 103u, 104u};
 
+// Mean power, dB, of the part of a 48 kHz passband file between two frequencies, from `from_s` on.
+double bandPowerDb(const std::string& path, double low_hz, double high_hz, double from_s) {
+    constexpr size_t kBlock = 480;   // bins of 100 Hz
+    std::vector<float> x;
+    if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+        x.resize(static_cast<size_t>(std::max(0LL, fileSize(path))) / sizeof(float));
+        x.resize(std::fread(x.data(), sizeof(float), x.size(), f));
+        std::fclose(f);
+    }
+    double sum = 0.0;
+    size_t blocks = 0;
+    for (size_t at = static_cast<size_t>(from_s * 48000.0); at + kBlock <= x.size(); at += kBlock, ++blocks)
+        for (size_t k = static_cast<size_t>(low_hz / 100.0); k <= static_cast<size_t>(high_hz / 100.0); ++k) {
+            const std::complex<double> w = std::polar(1.0, -2.0 * 3.14159265358979 * static_cast<double>(k) / kBlock);
+            std::complex<double> p = 1.0, bin = 0.0;
+            for (size_t n = 0; n < kBlock; ++n, p *= w) bin += static_cast<double>(x[at + n]) * p;
+            sum += 2.0 * std::norm(bin) / static_cast<double>(kBlock * kBlock);
+        }
+    return blocks ? 10.0 * std::log10(sum / static_cast<double>(blocks)) : -999.0;
+}
+
 // Frame period of the last neighborRun's carrier 1 (both carriers of the pair have the same).
 double g_neighbor_period_s = 0.0;
 
@@ -859,6 +886,8 @@ Run neighborRun(QCoreApplication& app, double c2_center, int other, double snr_d
         st.carrier2.center_hz = c2_center;
         ec.loopback_channel.snr_db = snr_db;
         ec.loopback_channel.seed = seed;
+        // The quiet runs of the pair keep the passband too, for the levels.
+        if (snr_db < -100.0) ec.tx_passband_tap_path = outDir() + "/engine_11c_tap.f32";
         if (other != 0) {
             // A single carrier takes the summed route (the channelizers, the
             // same front end as the pair) only when a passband seam is set;
@@ -978,9 +1007,27 @@ void testChannelizerNeighbor(QCoreApplication& app, NeighborPart part) {
         // reference is a mean over as many seeds as the reading it is compared with.
         const uint32_t seed0 = kNeighborSeeds[0];
         const bool noisy = pass == 1;
+        // The level of each carrier's band on the passband, in the pair and alone, from 3 s on.
+        double lv_both[2] = {}, lv_solo[2] = {};
+        const auto level = [&](size_t c) {
+            const double mid = c == 0 ? probe.modem.center_freq : c2;
+            return noisy ? 0.0 : bandPowerDb(outDir() + "/engine_11c_tap.f32", mid - 2600.0, mid + 2600.0, 3.0);
+        };
         const Run both  = neighborRun(app, c2, 0, snr, seed0, noisy, seconds);
+        for (size_t c = 0; c < 2; ++c) lv_both[c] = level(c);
         const Run solo1 = neighborRun(app, c2, 1, snr_solo, seed0, noisy, seconds);
+        lv_solo[0] = level(0);
         const Run solo2 = neighborRun(app, c2, 2, snr_solo, seed0, noisy, seconds);
+        lv_solo[1] = level(1);
+        if (!noisy) {
+            // Two carriers share the converter: each goes out 6.02 dB under its level alone,
+            // and two of the same width go out alike.
+            std::snprintf(m, sizeof(m), "levels on the passband: carrier 1 %.2f dB in the pair and %.2f dB alone, "
+                          "carrier 2 %.2f dB and %.2f dB (alike, and 6.02 dB down, to 0.5 dB)",
+                          lv_both[0], lv_solo[0], lv_both[1], lv_solo[1]);
+            check(std::fabs(lv_both[0] - lv_both[1]) <= 0.5 && std::fabs(lv_solo[0] - lv_both[0] - 6.02) <= 0.5 &&
+                      std::fabs(lv_solo[1] - lv_both[1] - 6.02) <= 0.5, m);
+        }
         std::vector<Run> more;    // the pair under the other noise seeds (noisy pass only)
         std::vector<Run> more1, more2;   // carrier 1 and carrier 2 alone under the other seeds
         if (noisy)

@@ -30,11 +30,12 @@ size_t countModcod(const std::vector<AudioEngine::TxFrameRecord>& log,
 
 void testSteady(QCoreApplication& app) {
     std::printf("\n=== 1. Steady link, QPSK 1/2 ===\n");
-    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 3.0, {});
+    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 12.0, {});
     const ModemStats& s = r.end.stats;
-    check(s.frames_ok >= 2 * kMinFramesPerWindow && s.frames_bad == 0 &&
+    // 12 s in frames of 0.23 s is 52; the last two can still be on their way.
+    check(s.frames_tx >= 45 && s.frames_ok + 2 >= s.frames_tx && s.frames_bad == 0 &&
               s.sync_state >= SyncState::Locked,
-          "every received frame passes CRC and the link is locked (" +
+          "every frame sent but the last two passes CRC and the link is locked (" +
               counts(s) + ")");
 }
 
@@ -368,6 +369,20 @@ void testKeyOffKeyOn(QCoreApplication& app) {
     check(recovery > 0.0 && recovery <= 1.5, b);
     check(r.end.stats.sync_state >= SyncState::Locked,
           "locked at the end of the run");
+    check(signal_lost == 1, "the signal that stopped is counted once (" + std::to_string(signal_lost) + ")");
+
+    // Keyed off for good, with the channel's noise still coming in: the readout
+    // leaves the lock once no codeword has come for 4.32 s (kNoFrameSeconds), or before.
+    Snapshot locked;
+    uint64_t lost = 0;
+    const Run n = runEngine(app, [](AppState&, AudioEngineConfig& ec) { ec.loopback_channel.snr_db = 30.0; }, 9.0,
+                            {{3.0, [&](AudioEngine&, AppState& st) { locked = snapshot(st); setKey(false, st); }}},
+                            [&](AudioEngine& e) { lost = e.signalLostCount(); });
+    std::printf("  after 6 s of noise alone: %s, signal-gone drops %llu\n", counts(n.end.stats).c_str(),
+                static_cast<unsigned long long>(lost));
+    check(locked.stats.sync_state >= SyncState::Locked && n.end.stats.sync_state == SyncState::Searching,
+          "noise alone after the key-off: the lock is no longer shown (" +
+              std::string(syncStateName(n.end.stats.sync_state)) + ")");
 }
 
 void testRateCheck() {

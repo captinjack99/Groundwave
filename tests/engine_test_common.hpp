@@ -61,11 +61,12 @@
  * runs under QCoreApplication. Stream audio is silent so the always-on
  * monitor output plays nothing on a developer's speakers.
  *
- * Four programs share this header, one source file each:
+ * Six programs share this header, one source file each:
  *   engine_test_link      cases 1 to 8
  *   engine_test_carriers  cases 9 to 12
  *   engine_test_repairs   cases 13 to 16
  *   engine_test_planner   case 17
+ *   engine_test_stream, engine_test_monitor   named sections
  * Each includes this header from its one translation unit, so the definitions
  * here are not inline.
  * Each runs every section it has with no argument, and
@@ -254,10 +255,10 @@ std::string counts(const ModemStats& s) {
 }
 
 // Frames each window must deliver. Windows are simulated time (see driveSim):
-// at the default configuration a QPSK 1/2 frame is about 103 ms on air (one
-// link frame on one carrier; section 7 counts 105 to 179 frames after lock), about 9.7 frames a second, and every window below is at least 2.5 s long (the first
-// one includes start-up and acquisition). The floor is a fraction of that, so
-// a link that stopped decoding cannot pass. It no longer has to leave room
+// at the default configuration a frame is about 0.23 s on air, 4.3 frames a
+// second, and every window below is at least 2.5 s long (the first one includes
+// start-up and tuning in). The floor is half of that, so a link that stopped
+// decoding cannot pass; that no frame is missing is checked by the steady case. It no longer has to leave room
 // for a machine that falls behind real time: the counts do not depend on load.
 constexpr unsigned long long kMinFramesPerWindow = 5;
 
