@@ -368,7 +368,7 @@ bool airConvChannelIsStartupFiller(uint64_t X, uint64_t Q_s, uint64_t B_c, uint6
 namespace {
 
 AirBoundary boundary(const AirPlan& plan, uint8_t mode, bool preamble_restarts,
-                     uint32_t P_pre, uint32_t f) {
+                     uint32_t P_pre, uint32_t f, bool transmitter) {
     AirBoundary b;
     const AirFrame frame = airFrame(plan);
     if (!frame.ok) { b.reason = frame.reason; return b; }
@@ -387,9 +387,9 @@ AirBoundary boundary(const AirPlan& plan, uint8_t mode, bool preamble_restarts,
     b.u0 = static_cast<uint64_t>(f - b.restart.f_r) * frame.cells_per_frame;
 
     uint64_t base = 0;
+    // Codewords start at w C for each full codeword and at F C for a shortened tail word.
+    const uint64_t starts = g.F + (g.tail == AirTail::Shortened ? 1 : 0);
     if (il.kind == AirInterleaverKind::Convolutional) {
-        // Codewords start at w C for each full codeword and at F C for a shortened tail word.
-        const uint64_t starts = g.F + (g.tail == AirTail::Shortened ? 1 : 0);
         uint64_t w = ceilDiv(b.u0, info.C);
         if (w >= starts) { w = 0; base = N; b.next_period = true; }
         b.index = w;
@@ -403,7 +403,9 @@ AirBoundary boundary(const AirPlan& plan, uint8_t mode, bool preamble_restarts,
         const uint64_t len = il.K_b * info.C;
         const uint64_t nb = airBlockCount(N, il.K_b, info.C);
         uint64_t k = ceilDiv(b.u0, len);
-        if (k >= nb) { k = 0; base = N; b.next_period = true; }
+        // A block past the last codeword start holds repetition cells only. A transmitter that
+        // starts there never sent the codeword they repeat, so it waits for the next period.
+        if (k >= nb || (transmitter && k * il.K_b >= starts)) { k = 0; base = N; b.next_period = true; }
         b.index = k;
         b.u_start = base + k * len;
         b.u_complete = b.u_start + airBlockLength(N, il.K_b, info.C, k) - 1;
@@ -419,12 +421,12 @@ AirBoundary boundary(const AirPlan& plan, uint8_t mode, bool preamble_restarts,
 
 AirBoundary airTuneIn(const AirPlan& plan, uint8_t mode, bool preamble_restarts,
                       uint32_t P_pre, uint32_t f) {
-    return boundary(plan, mode, preamble_restarts, P_pre, f);
+    return boundary(plan, mode, preamble_restarts, P_pre, f, false);
 }
 
 AirBoundary airTxStart(const AirPlan& plan, uint8_t mode, bool preamble_restarts,
                        uint32_t P_pre, uint32_t f) {
-    return boundary(plan, mode, preamble_restarts, P_pre, f);
+    return boundary(plan, mode, preamble_restarts, P_pre, f, true);
 }
 
 // =========================================================================

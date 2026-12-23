@@ -507,3 +507,8 @@ add_test(NAME sample_convert_test COMMAND sample_convert_test)
 add_executable(air_detector_test air_detector_test.cpp)
 target_link_libraries(air_detector_test gw_core)
 add_test(NAME air_detector_test COMMAND air_detector_test)
+
+# Broadcast stream encoder and decoder: packets to frames of cells and back.
+add_executable(air_stream_test air_stream_test.cpp)
+target_link_libraries(air_stream_test gw_core)
+add_test(NAME air_stream_test COMMAND air_stream_test)

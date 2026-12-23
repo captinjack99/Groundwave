@@ -508,6 +508,26 @@ void testTuneIn(const std::vector<RefPlan>& plans) {
         const AirBoundary b = airTxStart(plans[0].plan, 48, false, 4, 0);
         check(b.ok && b.filler_cells == 0 && b.index == 0 && b.u_start == 0, "a start at f = 0 has no filler");
     }
+    // Default plan mode 8: 198 full codewords in blocks of 3, so block 66 holds the repeated tail
+    // alone. A transmitter that starts at frame 63 (cell 210,987, past the start of block 65) sends
+    // filler to the end of the period; a receiver there still names block 66.
+    {
+        const AirBoundary b = airTxStart(plans[3].plan, 8, false, 8, 63);
+        check(b.ok && b.kind == AirInterleaverKind::Block, "default plan mode 8 is a block");
+        check(b.next_period, "a first block of repetition cells only is not sent");
+        checkEq(b.index, 0, "block 0 of the next period"); checkEq(b.u0, 210987, "u0");
+        checkEq(b.u_start, 214336, "at the end of the period");
+        expectPos(b.start, 64, 0, 0, "position");
+        checkEq(b.filler_cells, 214336 - 210987, "filler to the end of the period");
+        const AirBoundary r = airTuneIn(plans[3].plan, 8, false, 8, 63);
+        check(r.ok && !r.next_period && r.index == 66, "a receiver at frame 63 names block 66");
+    }
+    // Mode 12 on the same plan has a shortened tail word in block 66: that block is sent.
+    {
+        const AirBoundary b = airTxStart(plans[3].plan, 12, false, 8, 63);
+        check(b.ok && !b.next_period && b.index == 66, "a last block with a shortened word is sent");
+        checkEq(b.u_start, 213840, "block 66 starts at 213,840");
+    }
     check(!airTuneIn(plans[0].plan, 44, false, 4, 0).ok, "tune-in with an undefined mode is refused");
     check(!airTuneIn(AirPlan{1024, 128, 8000, 2700}, 48, false, 4, 0).ok, "tune-in on a refused plan is refused");
 }

@@ -179,6 +179,7 @@ add_library(gw_core STATIC
     src/air_pilots.cpp
     src/air_interleave.cpp
     src/air_codeword.cpp
+    src/air_stream.cpp
     src/carrier_tx.cpp
     src/carrier_link.cpp
     src/carrier_rx.cpp

@@ -304,8 +304,8 @@ struct AirBoundary {
     bool     next_period = false;
     uint64_t u_start = 0;       ///< first cell of that codeword or block
     uint64_t u_complete = 0;    ///< channel cell at which it is complete
-    AirCell  start;             ///< position of u_start (frame counted from f_r)
-    AirCell  complete;          ///< position of u_complete
+    AirCell  start;             ///< position of u_start (its frame on the same count as f, so 64 and up in the next superframe)
+    AirCell  complete;          ///< position of u_complete (same frame count)
     uint64_t filler_cells = 0;  ///< u_start - u0
 };
 
@@ -318,7 +318,9 @@ AirBoundary airTuneIn(const AirPlan& plan, uint8_t mode, bool preamble_restarts,
 
 /** Transmitter whose first frame is `f`: the next codeword or block of that
  *  period's grid and the filler cells before it. Same arithmetic as the
- *  receiver's. */
+ *  receiver's, with one difference: a last block that holds repetition cells
+ *  only repeats a codeword this transmitter never sent, so it is filler too
+ *  and the next period's first block is named. */
 AirBoundary airTxStart(const AirPlan& plan, uint8_t mode, bool preamble_restarts,
                        uint32_t P_pre, uint32_t f);
 

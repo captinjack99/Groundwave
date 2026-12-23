@@ -1,0 +1,943 @@
+/**
+ * @file air_stream.cpp
+ * @brief The broadcast stream encoder and decoder (air_stream.hpp).
+ */
+#include "air_stream.hpp"
+
+#include "symbol_mapper.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+
+namespace gw {
+
+namespace {
+
+constexpr uint32_t kRecvRing = 128;   ///< frames whose arrival the decoder remembers
+
+uint64_t ceilDiv(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
+
+// =========================================================================
+// The grid of one period for one mode
+// =========================================================================
+
+/** The grid of a restart period of `N` cells whose last `flush` cells are
+ *  flush filler (the grid itself covers `Ng = N - flush`). */
+struct Layout {
+    uint64_t N = 0, flush = 0, Ng = 0;
+    AirPeriod per;
+    AirCwShape full, tail;               ///< the full word; the shortened tail word
+    uint64_t C = 0;
+    uint64_t units = 0;                  ///< codewords of the period: F, and the shortened word
+    uint64_t K_b = 0;                    ///< dense modes: codewords a block
+    std::vector<uint64_t> blocks;        ///< dense modes: block lengths
+    std::vector<AirBlockPerm> perms;     ///< one per distinct block length
+    std::vector<uint32_t> perm_of_block;
+    uint64_t max_block = 0;
+
+    /** The codeword that holds period cell `u` (u < Ng). */
+    uint64_t unitIndexAt(uint64_t u) const {
+        uint64_t i = u / C;
+        if (per.tail == AirTail::Repeat && i >= per.F) i = per.F - 1;
+        if (per.tail == AirTail::Shortened && i > per.F) i = per.F;
+        return i;
+    }
+    const AirCwShape& shapeOf(uint64_t i) const { return i < per.F ? full : tail; }
+    uint64_t unitRep(uint64_t i) const {
+        if (per.tail == AirTail::Repeat && i + 1 == per.F) return per.repetition_cells;
+        if (per.tail == AirTail::Shortened && i == per.F) return per.repetition_cells;
+        return 0;
+    }
+    uint64_t unitLen(uint64_t i) const { return shapeOf(i).cells + unitRep(i); }
+};
+
+/** Everything one mode needs, kept for the object's life. */
+struct ModeCtx {
+    uint8_t mode = 0;
+    uint32_t seed = 0;
+    AirModeInfo info;
+    AirInterleaver il;
+    std::unique_ptr<AirCodewordCodec> codec;
+    std::vector<std::unique_ptr<Layout>> layouts;
+    std::unique_ptr<AirDetector> det;     ///< decoder, robust modes
+    int64_t det_base = 0;                 ///< stream symbol of the detector's symbol 0
+    int64_t det_next = -1;                ///< stream symbol the detector expects next
+
+    bool robust() const { return il.ok && il.kind == AirInterleaverKind::Convolutional; }
+
+    bool init(const AirPlan& plan, uint8_t m, uint32_t interleaver_seed, bool decoder,
+              uint64_t SD, std::string& why) {
+        mode = m;
+        seed = interleaver_seed;
+        info = airModeInfo(m);
+        if (!info.defined) { why = "The mode is not defined or cannot carry a payload."; return false; }
+        il = airInterleaver(plan, info, AirFraming::Broadcast);
+        if (!il.ok) { why = il.reason; return false; }
+        codec = std::make_unique<AirCodewordCodec>(m, interleaver_seed);
+        if (!codec->ok()) { why = "The codeword codec refuses the mode."; return false; }
+        if (decoder && robust()) {
+            const uint64_t span = (2 * info.C + il.conv.D_il) / SD + 4;
+            if (span >= kRecvRing) {
+                why = "A codeword and the interleaver delay span more frames than the decoder remembers.";
+                return false;
+            }
+            SymbolMapper mapper(linkMode(m)->mod);
+            det = std::make_unique<AirDetector>(mapper.constellation(), plan.data_cells);
+        }
+        return true;
+    }
+
+    /** The grid of a period of `N` cells with `flush` flush cells at its end, built
+     *  (and its tables prepared) the first time it is asked for. */
+    const Layout* layout(uint64_t N, uint64_t flush, std::string& why) {
+        for (const auto& l : layouts)
+            if (l->N == N && l->flush == flush) return l.get();
+        if (flush >= N) { why = "The flush is as long as the period."; return nullptr; }
+        auto L = std::make_unique<Layout>();
+        L->N = N;
+        L->flush = flush;
+        L->Ng = N - flush;
+        L->C = info.C;
+        L->per = airPeriod(info, L->Ng);
+        if (!L->per.ok) { why = L->per.reason; return nullptr; }
+        if (L->per.tail == AirTail::Filler) {
+            why = "The period holds no full codeword and is too short to shorten; a broadcast period never does.";
+            return nullptr;
+        }
+        L->full = codec->shape(0);
+        if (!L->full.ok) { why = L->full.reason; return nullptr; }
+        if (!codec->prepare(L->full)) { why = "The codec cannot prepare the full word."; return nullptr; }
+        if (L->per.tail == AirTail::Shortened) {
+            L->tail = codec->shapeOfTail(L->per);
+            if (!L->tail.ok) { why = L->tail.reason; return nullptr; }
+            if (!codec->prepare(L->tail)) { why = "The codec cannot prepare the shortened word."; return nullptr; }
+        }
+        L->units = L->per.F + (L->per.tail == AirTail::Shortened ? 1 : 0);
+        if (!robust()) {
+            if (flush != 0) { why = "Only a convolutional interleaver is flushed."; return nullptr; }
+            L->K_b = il.K_b;
+            L->blocks = airBlockLengths(L->Ng, L->K_b, info.C);
+            std::vector<uint64_t> distinct;
+            for (uint64_t len : L->blocks) {
+                size_t at = 0;
+                while (at < distinct.size() && distinct[at] != len) ++at;
+                if (at == distinct.size()) {
+                    distinct.push_back(len);
+                    L->perms.emplace_back(seed, len);
+                }
+                L->perm_of_block.push_back(static_cast<uint32_t>(at));
+                L->max_block = std::max(L->max_block, len);
+            }
+        }
+        layouts.push_back(std::move(L));
+        return layouts.back().get();
+    }
+};
+
+/** A parameter change of the convolutional interleaver, or a move to or from a
+ *  dense mode, flushes the old interleaver. */
+bool needsFlush(const ModeCtx& old_m, const ModeCtx& new_m) {
+    if (!old_m.robust()) return false;
+    if (!new_m.robust()) return true;
+    return old_m.il.conv.B_c != new_m.il.conv.B_c || old_m.il.conv.P != new_m.il.conv.P;
+}
+
+/** The restart period that holds absolute frame `A`. */
+struct PeriodInfo {
+    bool     ok = false;
+    uint64_t Z = 0;
+    uint64_t A_r = 0;      ///< absolute frame of the restart point
+    uint32_t f_r = 0;
+    uint32_t frames = 0;
+    uint64_t N = 0;
+    bool     last_of_superframe = false;
+};
+
+PeriodInfo periodOf(const AirFrame& fr, bool pre, uint32_t P_pre, uint64_t A) {
+    PeriodInfo p;
+    const uint32_t f = static_cast<uint32_t>(A % kAirSuperframeFrames);
+    p.Z = A / kAirSuperframeFrames;
+    const AirRestart r = airRestart(fr, f, pre, P_pre);
+    if (!r.ok) return p;
+    p.A_r = p.Z * kAirSuperframeFrames + r.f_r;
+    p.f_r = r.f_r;
+    p.frames = r.frames;
+    p.N = r.N;
+    p.last_of_superframe = (r.f_r + r.frames == kAirSuperframeFrames);
+    p.ok = true;
+    return p;
+}
+
+} // namespace
+
+// =========================================================================
+// Encoder
+// =========================================================================
+
+struct AirStreamEncoder::Impl {
+    struct Conv {
+        uint64_t B_c = 0, P = 0;
+        AirConvInterleaver c;
+    };
+
+    AirStreamConfig cfg;
+    AirFrame fr;
+    bool ok = false;
+    std::string why;
+    uint64_t SD = 0, D = 0;
+
+    std::vector<std::unique_ptr<ModeCtx>> modes;
+    ModeCtx* cur = nullptr;
+    ModeCtx* pend = nullptr;
+    uint64_t pend_Z = 0;
+    std::vector<std::unique_ptr<Conv>> convs;
+    Conv* cur_conv = nullptr;
+
+    bool started = false, fresh = false, laid = false;
+    uint64_t Zn = 0;
+    uint32_t fn = 0;
+    uint8_t seq = 0;
+
+    // the period in progress
+    PeriodInfo pi;
+    const Layout* lay = nullptr;
+    uint64_t u = 0, pre_end = 0;
+    LinkPacketizer* src = nullptr;
+
+    // the codeword in progress
+    ComplexBuf unit_buf;
+    int64_t unit_idx = -1;
+    uint64_t unit_start = 0, unit_len = 0;
+    std::vector<uint8_t> container;
+    // the block in progress (dense modes)
+    ComplexBuf blk_in, blk_out;
+    uint64_t blk_pos = 0, blk_len = 0;
+    // one frame
+    ComplexBuf in_cells, filler;
+    std::vector<uint8_t> in_fl, out_fl;
+
+    AirStreamEncoderStats st;
+
+    Conv* convFor(uint64_t B_c, uint64_t P) {
+        for (auto& c : convs)
+            if (c->B_c == B_c && c->P == P) return c.get();
+        try {
+            auto c = std::make_unique<Conv>();
+            c->B_c = B_c;
+            c->P = P;
+            c->c = AirConvInterleaver(B_c, P);
+            convs.push_back(std::move(c));
+        } catch (const std::exception& e) {
+            why = e.what();
+            return nullptr;
+        }
+        return convs.back().get();
+    }
+
+    /** A ModeCtx for `mode`, with its first period built and the buffers that
+     *  mode needs. */
+    ModeCtx* addMode(uint8_t mode, std::string& why_out) {
+        auto m = std::make_unique<ModeCtx>();
+        if (!m->init(cfg.plan, mode, cfg.interleaver_seed, false, SD, why_out)) return nullptr;
+        if (m->robust() && !convFor(m->il.conv.B_c, m->il.conv.P)) { why_out = why; return nullptr; }
+        const PeriodInfo p0 = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, 0);
+        if (!p0.ok) { why_out = "The restart choice is refused."; return nullptr; }
+        if (!m->layout(p0.N, 0, why_out)) return nullptr;
+        unit_buf.resize(std::max<size_t>(unit_buf.size(), static_cast<size_t>(2 * m->info.C)));
+        container.resize(std::max<size_t>(container.size(), static_cast<size_t>(m->info.B_full + kAirContainerOverheadBytes)));
+        if (!m->robust()) {
+            const size_t need = static_cast<size_t>(m->il.K_b * m->info.C);
+            blk_in.resize(std::max(blk_in.size(), need));
+            blk_out.resize(std::max(blk_out.size(), need));
+        }
+        modes.push_back(std::move(m));
+        return modes.back().get();
+    }
+
+    /** Lay out the period that holds the frame about to be emitted. */
+    bool beginPeriod(uint64_t Z, uint32_t f) {
+        pi = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, Z * kAirSuperframeFrames + f);
+        if (!pi.ok) { why = "The restart choice is refused."; return false; }
+        bool switched = false;
+        if (pi.f_r == 0 && pend && pend_Z == pi.Z) {
+            cur = pend;
+            pend = nullptr;
+            switched = true;
+        }
+        const ModeCtx* next = (pend && pend_Z == pi.Z + 1) ? pend : cur;
+        const uint64_t flush = (pi.last_of_superframe && needsFlush(*cur, *next)) ? cur->il.conv.D_il : 0;
+        lay = cur->layout(pi.N, flush, why);
+        if (!lay) return false;
+        if (flush) st.flush_cells += flush;
+
+        if (cur->robust()) {
+            Conv* c = convFor(cur->il.conv.B_c, cur->il.conv.P);
+            if (!c) return false;
+            if (fresh) c->c.start(Z * kAirSuperframeFrames * SD + static_cast<uint64_t>(f) * SD);
+            else if (c != cur_conv) c->c.start(pi.A_r * SD);
+            cur_conv = c;
+        } else {
+            cur_conv = nullptr;
+        }
+        (void)switched;
+
+        u = static_cast<uint64_t>(f - pi.f_r) * SD;
+        pre_end = 0;
+        if (u > 0 && fresh) {
+            if (cur->robust()) {
+                const uint64_t i = ceilDiv(u, lay->C);
+                pre_end = i < lay->units ? i * lay->C : lay->N;
+            } else {
+                const uint64_t len = lay->K_b * lay->C;
+                const uint64_t k = ceilDiv(u, len);
+                // A last block of repetition cells alone repeats a codeword that is
+                // never sent, so a start that reaches only that block sends filler
+                // to the end of the period.
+                const bool rep_only = lay->per.tail == AirTail::Repeat && lay->per.F % lay->K_b == 0 &&
+                                      k + 1 == lay->blocks.size();
+                pre_end = (k < lay->blocks.size() && !rep_only) ? k * len : lay->N;
+            }
+        }
+        unit_idx = -1;
+        blk_pos = blk_len = 0;
+        laid = true;
+        return true;
+    }
+
+    /** Pull a container and encode codeword `i` of the period into `unit_buf`. */
+    void loadUnit(uint64_t i) {
+        const AirCwShape& shape = lay->shapeOf(i);
+        const uint64_t rep = lay->unitRep(i);
+        uint8_t* c = container.data();
+        uint16_t pointer = kLinkNoPointer;
+        src->fillContainer(c + 2, static_cast<size_t>(shape.container_bytes) - kLinkContainerOverhead, pointer);
+        linkContainerSeal(c, static_cast<size_t>(shape.container_bytes), pointer, seq);
+        seq = static_cast<uint8_t>((seq + 1) & 31u);
+        ++st.containers;
+        cur->codec->encode(shape, c, static_cast<uint8_t>(pi.f_r), static_cast<uint16_t>(i),
+                           unit_buf.data(), unit_buf.data() + shape.cells, static_cast<size_t>(rep));
+        unit_idx = static_cast<int64_t>(i);
+        unit_start = i * lay->C;
+        unit_len = shape.cells + rep;
+    }
+
+    /** The next `n` cells of the period's input stream: start-up filler (flagged), the
+     *  grid's cells, then the flush filler (flagged). */
+    void produce(ComplexSample* cells, uint8_t* fl, size_t n) {
+        size_t got = 0;
+        while (got < n) {
+            size_t take = 0;
+            if (u < pre_end) {
+                take = static_cast<size_t>(std::min<uint64_t>(n - got, pre_end - u));
+                std::fill(cells + got, cells + got + take, ComplexSample{});
+                if (fl) std::fill(fl + got, fl + got + take, uint8_t(1));
+            } else if (u >= lay->Ng) {
+                take = static_cast<size_t>(std::min<uint64_t>(n - got, lay->N - u));
+                std::fill(cells + got, cells + got + take, ComplexSample{});
+                if (fl) std::fill(fl + got, fl + got + take, uint8_t(1));
+            } else {
+                const uint64_t i = lay->unitIndexAt(u);
+                if (unit_idx != static_cast<int64_t>(i)) loadUnit(i);
+                take = static_cast<size_t>(std::min<uint64_t>(n - got, unit_start + unit_len - u));
+                std::copy_n(unit_buf.begin() + static_cast<std::ptrdiff_t>(u - unit_start), take, cells + got);
+                if (fl) std::fill(fl + got, fl + got + take, uint8_t(0));
+            }
+            u += take;
+            got += take;
+        }
+    }
+};
+
+AirStreamEncoder::AirStreamEncoder(const AirStreamConfig& cfg) : impl_(std::make_unique<Impl>()) {
+    Impl& m = *impl_;
+    m.cfg = cfg;
+    m.fr = airFrame(cfg.plan);
+    if (!m.fr.ok) { m.why = m.fr.reason; return; }
+    m.SD = m.fr.cells_per_frame;
+    m.D = cfg.plan.data_cells;
+    m.in_cells.assign(static_cast<size_t>(m.SD), ComplexSample{});
+    m.in_fl.assign(static_cast<size_t>(m.SD), 0);
+    m.out_fl.assign(static_cast<size_t>(m.SD), 0);
+    m.filler.reserve(static_cast<size_t>(m.SD));
+    m.cur = m.addMode(cfg.mode, m.why);
+    m.ok = m.cur != nullptr;
+}
+
+AirStreamEncoder::~AirStreamEncoder() = default;
+
+bool AirStreamEncoder::ok() const { return impl_->ok; }
+const std::string& AirStreamEncoder::reason() const { return impl_->why; }
+const AirFrame& AirStreamEncoder::frame() const { return impl_->fr; }
+uint64_t AirStreamEncoder::nextSuperframe() const { return impl_->Zn; }
+uint32_t AirStreamEncoder::nextFrame() const { return impl_->fn; }
+uint8_t AirStreamEncoder::currentMode() const { return impl_->cur ? impl_->cur->mode : 0; }
+uint8_t AirStreamEncoder::sequence() const { return impl_->seq; }
+const AirStreamEncoderStats& AirStreamEncoder::stats() const { return impl_->st; }
+
+bool AirStreamEncoder::start(uint64_t Z, uint32_t f) {
+    Impl& m = *impl_;
+    if (!m.ok || f >= kAirSuperframeFrames) return false;
+    // Back to the configured mode and a fresh stream.
+    m.cur = m.modes.front().get();
+    m.pend = nullptr;
+    m.cur_conv = nullptr;
+    m.started = true;
+    m.fresh = true;
+    m.laid = false;
+    m.Zn = Z;
+    m.fn = f;
+    m.seq = 0;
+    m.unit_idx = -1;
+    m.lay = nullptr;
+    m.st = AirStreamEncoderStats{};
+    return true;
+}
+
+bool AirStreamEncoder::scheduleModeChange(uint8_t mode, uint64_t& Z_effective) {
+    Impl& m = *impl_;
+    if (!m.ok || !m.started || m.pend) return false;
+    ModeCtx* nm = nullptr;
+    if (mode == m.cur->mode) {
+        nm = m.cur;
+    } else {
+        for (auto& c : m.modes) if (c->mode == mode) nm = c.get();
+        if (!nm) {
+            std::string why;
+            nm = m.addMode(mode, why);
+            if (!nm) { m.why = why; return false; }
+        }
+    }
+    const PeriodInfo last = periodOf(m.fr, m.cfg.preamble_restarts, m.cfg.P_pre,
+                                     m.Zn * kAirSuperframeFrames + (kAirSuperframeFrames - 1));
+    const bool laid_last = (m.fn >= last.f_r) && m.laid;
+    const uint64_t Z_e = m.Zn + (laid_last ? 2 : 1);
+    // Build the flush layout of the last old period now, off the real-time path.
+    if (needsFlush(*m.cur, *nm)) {
+        std::string why;
+        if (!m.cur->layout(last.N, m.cur->il.conv.D_il, why)) { m.why = why; return false; }
+    }
+    m.pend = nm;
+    m.pend_Z = Z_e;
+    Z_effective = Z_e;
+    return true;
+}
+
+bool AirStreamEncoder::emitFrame(uint64_t Z, uint32_t f, LinkPacketizer& src, ComplexSample* out) {
+    Impl& m = *impl_;
+    if (!m.ok || !m.started || !out || Z != m.Zn || f != m.fn) return false;
+    m.src = &src;
+    const PeriodInfo p = periodOf(m.fr, m.cfg.preamble_restarts, m.cfg.P_pre, Z * kAirSuperframeFrames + f);
+    if (!p.ok) return false;
+    if (f == p.f_r || m.fresh) {
+        if (!m.beginPeriod(Z, f)) return false;
+    }
+    m.fresh = false;
+
+    const size_t SD = static_cast<size_t>(m.SD);
+    std::fill(m.out_fl.begin(), m.out_fl.end(), uint8_t(0));
+    if (m.cur->robust()) {
+        m.produce(m.in_cells.data(), m.in_fl.data(), SD);
+        m.cur_conv->c.push(m.in_cells.data(), m.in_fl.data(), SD, out, m.out_fl.data());
+    } else {
+        const Layout& L = *m.lay;
+        size_t pos = 0;
+        while (pos < SD) {
+            if (m.blk_pos == m.blk_len) {
+                if (m.u < m.pre_end) {
+                    const size_t take = static_cast<size_t>(std::min<uint64_t>(SD - pos, m.pre_end - m.u));
+                    std::fill(out + pos, out + pos + take, ComplexSample{});
+                    std::fill(m.out_fl.begin() + static_cast<std::ptrdiff_t>(pos),
+                              m.out_fl.begin() + static_cast<std::ptrdiff_t>(pos + take), uint8_t(1));
+                    m.u += take;
+                    pos += take;
+                    continue;
+                }
+                const uint64_t b = m.u / (L.K_b * L.C);
+                const uint64_t len = L.blocks[static_cast<size_t>(b)];
+                m.produce(m.blk_in.data(), nullptr, static_cast<size_t>(len));
+                L.perms[L.perm_of_block[static_cast<size_t>(b)]].forward(m.blk_in.data(), m.blk_out.data());
+                m.blk_pos = 0;
+                m.blk_len = len;
+            }
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(SD - pos, m.blk_len - m.blk_pos));
+            std::copy_n(m.blk_out.begin() + static_cast<std::ptrdiff_t>(m.blk_pos), take, out + pos);
+            m.blk_pos += take;
+            pos += take;
+        }
+    }
+
+    // Filler cells take the filler sequence's value at their place in the frame.
+    bool any = false;
+    for (size_t i = 0; i < SD && !any; ++i) any = m.out_fl[i] != 0;
+    if (any) {
+        airFillerCells(static_cast<uint8_t>(f), 0, SD, m.filler);
+        for (size_t i = 0; i < SD; ++i)
+            if (m.out_fl[i]) { out[i] = m.filler[i]; ++m.st.filler_cells; }
+    }
+
+    ++m.st.frames;
+    // The next frame.
+    const uint64_t A = Z * kAirSuperframeFrames + f + 1;
+    m.Zn = A / kAirSuperframeFrames;
+    m.fn = static_cast<uint32_t>(A % kAirSuperframeFrames);
+    if (f + 1 == p.f_r + p.frames) m.laid = false;
+    return true;
+}
+
+// =========================================================================
+// Decoder
+// =========================================================================
+
+struct AirStreamDecoder::Impl {
+    struct Conv {
+        uint64_t B_c = 0, P = 0;
+        AirConvDeinterleaver d;
+    };
+
+    AirStreamConfig cfg;
+    AirFrame fr;
+    bool ok = false;
+    std::string why;
+    uint64_t SD = 0, D = 0, S = 0;
+    bool det_en = true;
+    bool erasures = false;
+
+    std::vector<std::unique_ptr<ModeCtx>> modes;
+    std::vector<std::pair<uint64_t, ModeCtx*>> sched;   ///< (first superframe, mode), ascending
+    std::vector<std::unique_ptr<Conv>> convs;
+
+    bool started = false;
+    uint64_t A_next = 0, Q0 = 0;
+    bool tuning = false;
+    std::vector<uint8_t> recv;     ///< frame received, by absolute frame mod kRecvRing
+
+    // the period the channel cells are in
+    bool cp_valid = false;
+    PeriodInfo cp;
+    ModeCtx* cp_mode = nullptr;
+    const Layout* cp_lay = nullptr;
+    Conv* cp_conv = nullptr;
+    uint64_t cp_end_A = 0;
+    // dense blocks
+    uint64_t cu = 0, skip_end = 0;
+    uint64_t b_idx = 0, b_pos = 0, b_len = 0;
+    ComplexBuf bi_c, bo_c;
+    std::vector<float> bi_v, bo_v;
+    std::vector<uint8_t> bi_b, bo_b;
+    // robust releases
+    std::vector<AirConvCell> rel;
+    ComplexBuf gap_cells;
+    std::vector<float> gap_var;
+
+    // the codeword assembler (its own period: inputs trail the channel by the interleaver delay)
+    bool ap_valid = false;
+    PeriodInfo ap;
+    ModeCtx* ap_mode = nullptr;
+    const Layout* ap_lay = nullptr;
+    uint64_t ap_Q_r = 0, ap_end_Q = 0;
+    int64_t a_unit = -1;
+    bool a_ok = false;
+    uint64_t a_start_Q = 0, a_bad = 0;
+    int64_t a_lastsym = 0;
+    ComplexBuf ucells;
+    std::vector<float> uvar;
+    std::vector<int64_t> usym;
+    std::vector<uint8_t> cont;
+
+    LinkDepacketizer* sink = nullptr;
+    AirStreamFrameReport* rep = nullptr;
+    uint32_t pend_lost = 0;
+    AirStreamDecoderStats st;
+
+    Conv* convFor(uint64_t B_c, uint64_t P) {
+        for (auto& c : convs)
+            if (c->B_c == B_c && c->P == P) return c.get();
+        try {
+            auto c = std::make_unique<Conv>();
+            c->B_c = B_c;
+            c->P = P;
+            c->d = AirConvDeinterleaver(B_c, P);
+            convs.push_back(std::move(c));
+        } catch (const std::exception& e) {
+            why = e.what();
+            return nullptr;
+        }
+        return convs.back().get();
+    }
+
+    ModeCtx* addMode(uint8_t mode, std::string& why_out) {
+        for (auto& c : modes) if (c->mode == mode) return c.get();
+        auto m = std::make_unique<ModeCtx>();
+        if (!m->init(cfg.plan, mode, cfg.interleaver_seed, true, SD, why_out)) return nullptr;
+        if (m->robust() && !convFor(m->il.conv.B_c, m->il.conv.P)) { why_out = why; return nullptr; }
+        const PeriodInfo p0 = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, 0);
+        if (!p0.ok) { why_out = "The restart choice is refused."; return nullptr; }
+        if (!m->layout(p0.N, 0, why_out)) return nullptr;
+        const size_t uc = static_cast<size_t>(2 * m->info.C);
+        if (ucells.size() < uc) {
+            ucells.resize(uc);
+            uvar.resize(uc);
+            usym.resize(uc);
+        }
+        cont.resize(std::max<size_t>(cont.size(), static_cast<size_t>(m->info.B_full + kAirContainerOverheadBytes)));
+        if (!m->robust()) {
+            const size_t need = static_cast<size_t>(m->il.K_b * m->info.C);
+            if (bi_c.size() < need) {
+                bi_c.resize(need); bo_c.resize(need);
+                bi_v.resize(need); bo_v.resize(need);
+                bi_b.resize(need); bo_b.resize(need);
+            }
+        }
+        modes.push_back(std::move(m));
+        return modes.back().get();
+    }
+
+    ModeCtx* modeForZ(uint64_t Z) const {
+        ModeCtx* m = sched.front().second;
+        for (const auto& e : sched) if (e.first <= Z) m = e.second;
+        return m;
+    }
+
+    /** The mode, grid, and flush of the period that holds frame `A`. */
+    const Layout* layoutOf(const PeriodInfo& p, ModeCtx*& mode) {
+        mode = modeForZ(p.Z);
+        const ModeCtx* next = modeForZ(p.Z + 1);
+        const uint64_t flush = (p.last_of_superframe && needsFlush(*mode, *next)) ? mode->il.conv.D_il : 0;
+        std::string w;
+        const Layout* l = mode->layout(p.N, flush, w);
+        if (!l) why = w;
+        return l;
+    }
+
+    void addLost(uint32_t n) { pend_lost += n; }
+    void flushLost() {
+        if (pend_lost) {
+            sink->onLost(pend_lost);
+            rep->reported_lost += pend_lost;
+            st.reported_lost += pend_lost;
+            pend_lost = 0;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // the assembler: grid cells in order, codewords out
+    // ---------------------------------------------------------------------
+
+    bool beginAsmPeriod(uint64_t Q) {
+        if (a_unit >= 0 && a_ok) {      // a codeword the period change cut short
+            addLost(1);
+            ++rep->lost; ++rep->completed; ++st.lost; ++st.completed;
+        }
+        a_unit = -1;
+        ap = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, Q / SD);
+        if (!ap.ok) return false;
+        ap_lay = layoutOf(ap, ap_mode);
+        if (!ap_lay) return false;
+        ap_Q_r = ap.A_r * SD;
+        ap_end_Q = (ap.A_r + ap.frames) * SD;
+        ap_valid = true;
+        return true;
+    }
+
+    void onGridCell(uint64_t Q, ComplexSample y, float nv, int64_t sym, bool bad) {
+        if (!ap_valid || Q >= ap_end_Q) {
+            if (!beginAsmPeriod(Q)) { ap_valid = false; return; }
+        }
+        const uint64_t u = Q - ap_Q_r;
+        if (u >= ap_lay->Ng) { a_unit = -1; return; }
+        const uint64_t i = ap_lay->unitIndexAt(u);
+        const uint64_t start = i * ap_lay->C;
+        const uint64_t pos = u - start;
+        if (a_unit != static_cast<int64_t>(i)) {
+            a_unit = static_cast<int64_t>(i);
+            a_ok = (pos == 0 && Q >= Q0);
+            a_bad = 0;
+            a_lastsym = 0;
+            a_start_Q = Q - pos;
+        }
+        if (a_ok) {
+            ucells[static_cast<size_t>(pos)] = y;
+            uvar[static_cast<size_t>(pos)] = nv;
+            usym[static_cast<size_t>(pos)] = sym;
+            if (bad) ++a_bad;
+            a_lastsym = std::max(a_lastsym, sym);
+        }
+        if (pos + 1 == ap_lay->unitLen(i)) {
+            if (a_ok) finishUnit(i);
+            a_unit = -1;
+        }
+    }
+
+    void finishUnit(uint64_t i) {
+        const Layout& L = *ap_lay;
+        const AirCwShape& shape = L.shapeOf(i);
+        const size_t repn = static_cast<size_t>(L.unitRep(i));
+        ++rep->completed;
+        ++st.completed;
+        if (st.first_index < 0) {
+            st.first_index = static_cast<int64_t>(i);
+            st.first_period_frame = ap.A_r;
+            st.first_start_cell = a_start_Q;
+        }
+        if (rep->first_codeword < 0) rep->first_codeword = static_cast<int64_t>(i);
+        if (a_bad > 0 && !erasures) {
+            addLost(1);
+            ++rep->lost;
+            ++st.lost;
+            return;
+        }
+        const size_t total = static_cast<size_t>(shape.cells) + repn;
+
+        // The detector's verdict on each cell, by the symbol it arrived in.
+        if (det_en && ap_mode->robust() && ap_mode->det) {
+            AirDetector& det = *ap_mode->det;
+            const int64_t base = ap_mode->det_base;
+            const int64_t newest = base + det.pushed() - 1;
+            const int64_t last = std::min(a_lastsym, newest);
+            int64_t cs[2] = {-1, -1};
+            AirDetResult cr[2];
+            int rr = 0;
+            for (size_t k = 0; k < total; ++k) {
+                const int64_t s = usym[k];
+                if (s < base || s > newest) continue;
+                int slot = -1;
+                if (cs[0] == s) slot = 0;
+                else if (cs[1] == s) slot = 1;
+                if (slot < 0) {
+                    if (!det.known(s - base)) continue;
+                    slot = rr;
+                    rr ^= 1;
+                    cs[slot] = s;
+                    cr[slot] = det.judge(s - base, std::max<int64_t>(s, last) - base);
+                }
+                const AirDetResult& r = cr[slot];
+                if (r.state == AirDetState::Clean) continue;
+                AirDetector::apply(r, &ucells[k], &uvar[k], 1);
+                if (r.state == AirDetState::Impulse) ++st.cells_impulse;
+                else if (r.state == AirDetState::Rescaled) ++st.cells_rescaled;
+                else ++st.cells_erased;
+            }
+        }
+
+        const AirCwDecodeResult dr = ap_mode->codec->decode(
+            shape, ucells.data(), uvar.data(), ucells.data() + shape.cells, uvar.data() + shape.cells,
+            repn, static_cast<uint8_t>(ap.f_r), static_cast<uint16_t>(i), cont.data());
+        uint16_t pointer = 0;
+        uint8_t sq = 0;
+        const bool accepted = dr.outer_ok &&
+            linkContainerOpen(cont.data(), static_cast<size_t>(shape.container_bytes), pointer, sq);
+        if (accepted) {
+            flushLost();
+            sink->onContainer(cont.data() + 2, static_cast<size_t>(shape.container_bytes) - kLinkContainerOverhead,
+                              pointer, sq);
+            ++rep->decoded;
+            ++st.decoded;
+        } else {
+            addLost(1);
+            ++rep->failed;
+            ++st.failed;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // the channel side
+    // ---------------------------------------------------------------------
+
+    bool beginChannelPeriod(uint64_t A) {
+        cp = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, A);
+        if (!cp.ok) { why = "The restart choice is refused."; return false; }
+        cp_lay = layoutOf(cp, cp_mode);
+        if (!cp_lay) return false;
+        cp_end_A = cp.A_r + cp.frames;
+        cp_valid = true;
+        if (cp_mode->robust()) {
+            Conv* c = convFor(cp_mode->il.conv.B_c, cp_mode->il.conv.P);
+            if (!c) return false;
+            if (tuning || c != cp_conv) c->d.start(A * SD, A * SD);
+            cp_conv = c;
+        } else {
+            cp_conv = nullptr;
+            cu = (A - cp.A_r) * SD;
+            skip_end = 0;
+            if (tuning && cu > 0) {
+                const uint64_t len = cp_lay->K_b * cp_lay->C;
+                const uint64_t k = ceilDiv(cu, len);
+                skip_end = k < cp_lay->blocks.size() ? k * len : cp_lay->N;
+            }
+            b_len = b_pos = 0;
+        }
+        tuning = false;
+        return true;
+    }
+
+    void completeBlock() {
+        const Layout& L = *cp_lay;
+        const AirBlockPerm& pm = L.perms[L.perm_of_block[static_cast<size_t>(b_idx)]];
+        pm.inverse(bi_c.data(), bo_c.data());
+        pm.inverse(bi_v.data(), bo_v.data());
+        pm.inverse(bi_b.data(), bo_b.data());
+        ++rep->blocks_completed;
+        const uint64_t Qb = cp.A_r * SD + b_idx * L.K_b * L.C;
+        for (uint64_t j = 0; j < b_len; ++j)
+            onGridCell(Qb + j, bo_c[static_cast<size_t>(j)], bo_v[static_cast<size_t>(j)], 0,
+                       bo_b[static_cast<size_t>(j)] != 0);
+        b_len = b_pos = 0;
+    }
+
+    /** One frame's cells (or a frame that never came, `present` false). */
+    bool feedOne(uint64_t A, const ComplexSample* cells, const float* var, bool present) {
+        recv[static_cast<size_t>(A % kRecvRing)] = present ? 1 : 0;
+        if (!cp_valid || A == cp_end_A) {
+            if (!beginChannelPeriod(A)) return false;
+        }
+        if (!present) {
+            cells = gap_cells.data();
+            var = gap_var.data();
+        }
+        if (cp_mode->robust()) {
+            ModeCtx& mc = *cp_mode;
+            if (det_en && present) {
+                const int64_t s0 = static_cast<int64_t>(A * S);
+                if (mc.det_next != s0) {
+                    mc.det->reset();
+                    mc.det_base = s0;
+                }
+                for (uint64_t s = 0; s < S; ++s) mc.det->push(cells + s * D, var + s * D);
+                mc.det_next = s0 + static_cast<int64_t>(S);
+            }
+            const size_t n = cp_conv->d.push(cells, var, static_cast<size_t>(SD), rel.data());
+            for (size_t k = 0; k < n; ++k) {
+                const AirConvCell& c = rel[k];
+                const bool bad = c.missing || !recv[static_cast<size_t>((c.arrival / SD) % kRecvRing)];
+                onGridCell(c.input, c.value, c.var, static_cast<int64_t>(c.arrival / D), bad);
+            }
+            if (det_en && present && mc.det_next >= 0) {
+                // Symbols older than the oldest codeword still being assembled are not needed.
+                const uint64_t from_Q = a_unit >= 0 ? a_start_Q : cp_conv->d.nextInput();
+                const int64_t w = static_cast<int64_t>(mc.det->windowSymbols());
+                const int64_t rel_sym = static_cast<int64_t>(from_Q / D) - w - 2 - mc.det_base;
+                if (rel_sym > 0) mc.det->release(rel_sym);
+            }
+        } else {
+            for (uint64_t i = 0; i < SD; ++i) {
+                if (cu < skip_end) { ++cu; continue; }
+                if (b_len == 0) {
+                    b_idx = cu / (cp_lay->K_b * cp_lay->C);
+                    b_len = cp_lay->blocks[static_cast<size_t>(b_idx)];
+                    b_pos = 0;
+                }
+                bi_c[static_cast<size_t>(b_pos)] = cells[i];
+                bi_v[static_cast<size_t>(b_pos)] = var[i];
+                bi_b[static_cast<size_t>(b_pos)] = present ? 0 : 1;
+                ++b_pos;
+                ++cu;
+                if (b_pos == b_len) completeBlock();
+            }
+        }
+        return true;
+    }
+};
+
+AirStreamDecoder::AirStreamDecoder(const AirStreamConfig& cfg) : impl_(std::make_unique<Impl>()) {
+    Impl& m = *impl_;
+    m.cfg = cfg;
+    m.fr = airFrame(cfg.plan);
+    if (!m.fr.ok) { m.why = m.fr.reason; return; }
+    m.SD = m.fr.cells_per_frame;
+    m.D = cfg.plan.data_cells;
+    m.S = m.fr.symbols;
+    m.recv.assign(kRecvRing, 0);
+    m.rel.resize(static_cast<size_t>(m.SD));
+    m.gap_cells.assign(static_cast<size_t>(m.SD), ComplexSample{});
+    m.gap_var.assign(static_cast<size_t>(m.SD), std::numeric_limits<float>::infinity());
+    ModeCtx* first = m.addMode(cfg.mode, m.why);
+    if (!first) return;
+    m.sched.emplace_back(0, first);
+    m.ok = true;
+}
+
+AirStreamDecoder::~AirStreamDecoder() = default;
+
+bool AirStreamDecoder::ok() const { return impl_->ok; }
+const std::string& AirStreamDecoder::reason() const { return impl_->why; }
+const AirFrame& AirStreamDecoder::frame() const { return impl_->fr; }
+const AirStreamDecoderStats& AirStreamDecoder::stats() const { return impl_->st; }
+void AirStreamDecoder::setDetectorEnabled(bool on) { impl_->det_en = on; }
+bool AirStreamDecoder::detectorEnabled() const { return impl_->det_en; }
+void AirStreamDecoder::setDecodeWithErasures(bool on) { impl_->erasures = on; }
+
+bool AirStreamDecoder::setMode(uint64_t Z_from, uint8_t mode) {
+    Impl& m = *impl_;
+    if (!m.ok) return false;
+    if (Z_from < m.sched.back().first) return false;
+    std::string why;
+    ModeCtx* nm = m.addMode(mode, why);
+    if (!nm) { m.why = why; return false; }
+    // Build the flush layout of the last period before the change, off the real-time path.
+    ModeCtx* old = m.sched.back().second;
+    if (needsFlush(*old, *nm)) {
+        const PeriodInfo last = periodOf(m.fr, m.cfg.preamble_restarts, m.cfg.P_pre, kAirSuperframeFrames - 1);
+        if (!old->layout(last.N, old->il.conv.D_il, why)) { m.why = why; return false; }
+    }
+    if (Z_from == m.sched.back().first && m.sched.size() > 1) m.sched.back().second = nm;
+    else m.sched.emplace_back(Z_from, nm);
+    return true;
+}
+
+void AirStreamDecoder::reset() {
+    Impl& m = *impl_;
+    m.started = false;
+    m.cp_valid = false;
+    m.ap_valid = false;
+    m.a_unit = -1;
+    m.cp_conv = nullptr;
+    m.pend_lost = 0;
+    for (auto& c : m.modes) { c->det_next = -1; if (c->det) c->det->reset(); }
+    std::fill(m.recv.begin(), m.recv.end(), uint8_t(0));
+}
+
+bool AirStreamDecoder::provisional(uint64_t symbol, AirDetResult& out) const {
+    const Impl& m = *impl_;
+    if (!m.cp_valid || !m.cp_mode || !m.cp_mode->robust() || !m.cp_mode->det || !m.det_en) return false;
+    const int64_t s = static_cast<int64_t>(symbol) - m.cp_mode->det_base;
+    if (s < 0 || !m.cp_mode->det->known(s)) return false;
+    out = m.cp_mode->det->provisional(s);
+    return true;
+}
+
+AirStreamFrameReport AirStreamDecoder::feedFrame(uint64_t Z, uint32_t f, const ComplexSample* cells,
+                                                 const float* noise_var, LinkDepacketizer& sink) {
+    Impl& m = *impl_;
+    AirStreamFrameReport rep;
+    if (!m.ok || f >= kAirSuperframeFrames || !cells || !noise_var) return rep;
+    const uint64_t A = Z * kAirSuperframeFrames + f;
+    if (m.started && A < m.A_next) return rep;
+    m.sink = &sink;
+    m.rep = &rep;
+    if (!m.started) {
+        m.started = true;
+        m.tuning = true;
+        m.A_next = A;
+        m.Q0 = A * m.SD;
+        m.cp_valid = false;
+        m.ap_valid = false;
+        m.a_unit = -1;
+        m.cp_conv = nullptr;
+    } else if (A > m.A_next) {
+        rep.frames_missing = static_cast<uint32_t>(std::min<uint64_t>(A - m.A_next, 0xFFFFFFFFu));
+        m.st.frames_missing += A - m.A_next;
+        for (uint64_t g = m.A_next; g < A; ++g)
+            if (!m.feedOne(g, nullptr, nullptr, false)) { m.flushLost(); return rep; }
+    }
+    if (!m.feedOne(A, cells, noise_var, true)) { m.flushLost(); return rep; }
+    m.A_next = A + 1;
+    ++m.st.frames;
+    rep.accepted = true;
+    m.flushLost();
+    return rep;
+}
+
+} // namespace gw
