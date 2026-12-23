@@ -569,7 +569,7 @@ function(gw_carrier_link_entry entry group)
 endfunction()
 gw_carrier_link_entry(basic basic clean impairments noise_modes chunking controls many_packets)
 gw_carrier_link_entry(recovery recovery signal_removed samples_dropped slip_recovery big_configs
-                      tx_restart new_timing mode_change)
+                      tx_restart mode_change)
 gw_carrier_link_entry(window acquire window_tracking)
 gw_carrier_link_entry(grid acquire acq_grid accept_edge check_scan_exact start_sweep lock_latency)
 gw_carrier_link_entry(false_lock acquire false_lock_gate payload_known_false)
