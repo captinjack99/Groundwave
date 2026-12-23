@@ -1598,7 +1598,8 @@ void testDeviceRateAutomatic() {
                 g, notes, refusal), "old version 4 file loads: " + refusal);
     check(!g.device_rate_automatic && g.modem.sample_rate == 96000u,
           "a rate with no marker loads as explicit at that rate");
-    check(notes.empty(), "old version 4 file loads with no note");
+    check(notes.size() == 1 && anyNote(notes, "no modem section"),
+          "old version 4 file: the only note is the absent modem section");
 
     // Version 2 and 3 files carry the rate they were made with.
     AppState h;
@@ -1751,6 +1752,81 @@ void testDeviceRateAutomatic() {
     // Neither form is a reason to refuse a save.
     check(configSaveProblem(d).empty() && configSaveProblem(e).empty(),
           "both forms can be saved");
+}
+
+// ---------------------------------------------------------------------------
+// What a file does not give about the modem is the default, whatever the
+// session held: the same file loads the same every time.
+// ---------------------------------------------------------------------------
+
+void testModemDefaultsNotSession() {
+    std::printf("\n=== modem settings the file does not give are the defaults ===\n");
+    const auto otherModem = [](AppState& s) {
+        ModemConfig& m = s.modem;
+        m.center_freq = 9000.f;
+        m.signal_bw = 6000.f;
+        s.ofdm.target_bw_hz = 6000.f;
+        m.lpf_taps = 101;
+        m.tx_lpf_taps = 103;
+        m.enable_rs_outer = false;
+        m.enable_afc = true;
+        m.enable_rx_squelch = true;
+        m.enable_dc_blocker = true;
+        m.enable_iq_balance = true;
+        m.dc_blocker_cutoff_hz = 11.f;
+        m.rx_gain_db = 7.f;
+        m.agc.target_rms = 0.11f;
+        m.agc.attack_ms = 3.f;
+        m.agc.release_ms = 333.f;
+        m.agc.max_gain = 17.f;
+        m.agc.max_step_db = 2.5f;
+        m.agc.block_size = 77;
+        m.squelch.open_threshold_db = -33.f;
+        m.squelch.close_threshold_db = -44.f;
+    };
+    struct Case { const char* what; std::string json; bool noted; };
+    const std::string some = "\"modem\":{\"enable_afc\":true,\"rx_gain_db\":3}";
+    const Case cases[] = {
+        {"version 5, no modem section",
+         "{\"version\":5,\"device\":{\"sample_rate\":48000},\"carriers\":[{}]}", true},
+        {"version 4, no modem section", v4("{}"), true},
+        {"version 4, part of a modem section", v4("{}", some), false},
+        {"version 3, no modem section", "{\"version\":3}", true},
+        {"version 3, part of a modem section", "{\"version\":3," + some + "}", false},
+        {"version 2, no modem section", "{\"version\":2}", true},
+    };
+    for (const Case& c : cases) {
+        AppState fresh, other;
+        otherModem(other);
+        std::vector<std::string> n1, n2;
+        std::string refusal;
+        const std::string what = c.what;
+        check(loadC(c.json, fresh, n1, refusal), what + ": loads into a new session: " + refusal);
+        check(loadC(c.json, other, n2, refusal), what + ": loads into another session: " + refusal);
+        check(eqModem(fresh.modem, other.modem) && eqOFDM(fresh.ofdm, other.ofdm) &&
+                  sameDocument(fresh, other),
+              what + ": the same result in both sessions");
+        check(other.modem.center_freq == ModemConfig{}.center_freq &&
+                  other.modem.lpf_taps == 0u && other.modem.enable_rs_outer,
+              what + ": the defaults");
+        check(anyNote(n2, "no modem section") == c.noted, what + ": the note");
+    }
+    // A carrier's plan places the carrier, not the default center.
+    AppState src;
+    setPlan1(src, makeSpec(500, 6500, 46.875, 0.0025));
+    std::string json = serializeConfig(src);
+    const size_t at = json.find("\"modem\":{");
+    check(at != std::string::npos, "the written file has a modem section");
+    if (at == std::string::npos) return;
+    json.replace(at, 8, "\"other\":");
+    AppState other;
+    otherModem(other);
+    std::vector<std::string> notes;
+    std::string refusal;
+    check(loadC(json, other, notes, refusal), "planned file without a modem section: " + refusal);
+    check(other.modem.center_freq == src.modem.center_freq &&
+              other.modem.center_freq != ModemConfig{}.center_freq,
+          "the plan sets the center frequency");
 }
 
 // ---------------------------------------------------------------------------
@@ -2208,7 +2284,8 @@ void testFrameProfile() {
         const auto held = twoCarriersNoPlans();
         AppState& s = *held;
         const std::string v = "{\"version\":4,\"tx_gain_db\":-3,\"device\":{\"sample_rate\":48000},"
-                              "\"carriers\":[{\"modulation\":\"QPSK\",\"fft_size\":512,\"frame_profile\":"
+                              "\"modem\":{\"signal_bw\":6000},"
+                              "\"carriers\":[{\"modulation\":\"QPSK\",\"fft_size\":512,\"center_hz\":4000,\"frame_profile\":"
                               "{\"long_syms\":0,\"symbols\":150}},{\"center_hz\":18000,\"fft_size\":512,\"pilot_spacing\":8,"
                               "\"sample_rate\":48000,\"signal_bw\":8000,"
                               "\"frame_profile\":{\"long_syms\":9,\"symbols\":0}}]}";
@@ -2246,9 +2323,10 @@ void testFrameProfile() {
             return std::string("{\"center_hz\":18000,\"fft_size\":512,\"pilot_spacing\":8,\"sample_rate\":48000,"
                                "\"signal_bw\":8000") + (extra.empty() ? "" : "," + extra) + "}";
         };
-        // Carrier 1 at FFT 512: the default size is too narrow at the session's
-        // 6 kHz, which a file without a modem section keeps.
-        const std::string c1entry = "{\"fft_size\":512}";
+        // Carrier 1 at FFT 512 in a 6 kHz band, stated by the file, clears
+        // carrier 2 at 18 kHz.
+        const std::string narrow = "\"modem\":{\"signal_bw\":6000}";
+        const std::string c1entry = "{\"fft_size\":512,\"center_hz\":4000}";
         const auto zero = [](const AppState& s) {
             return s.frame.profile_long_syms == 0 && s.carrier2.frame.profile_long_syms == 0;
         };
@@ -2273,7 +2351,7 @@ void testFrameProfile() {
         }
         {
             auto s = pinned();
-            check(loadC(v4(c1entry + "," + c2entry("\"frame_profile\":{\"long_syms\":4}")), *s, notes, refusal),
+            check(loadC(v4(c1entry + "," + c2entry("\"frame_profile\":{\"long_syms\":4}"), narrow), *s, notes, refusal),
                   "two-carrier file over pins: " + refusal);
             check(s->frame.profile_long_syms == 0 && s->carrier2.frame.profile_long_syms == 4,
                   "each carrier takes only its own entry's keys");
@@ -2291,7 +2369,7 @@ void testFrameProfile() {
             s->carrier2.injection_percent = 40.0;
             s->carrier2.stream_mask = 6;
             s->carrier1_injection_percent = 25.0;
-            check(loadC(v4(c1entry + "," + c2entry("")), *s, notes, refusal), "bare two-carrier file: " + refusal);
+            check(loadC(v4(c1entry + "," + c2entry(""), narrow), *s, notes, refusal), "bare two-carrier file: " + refusal);
             check(s->carrier2.injection_percent == 0.0 && s->carrier2.stream_mask == 0 &&
                   s->carrier1_injection_percent == 0.0,
                   "injection and streams a file does not state are the defaults");
@@ -3168,6 +3246,7 @@ int main(int argc, char** argv) {
     testLinkRefusals();
     testFrameProfile();
     testImageDcAndKeepOutLevels();
+    testModemDefaultsNotSession();
     testStableLoad();
     testLoaderAgreesWithEngine();
     testWholeNumbers();

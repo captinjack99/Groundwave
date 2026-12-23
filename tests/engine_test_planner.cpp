@@ -278,7 +278,7 @@ void testFrameProfilePins(QCoreApplication& app) {
               "the pinned pair decodes with no far-end notice (" + counts(r.end.stats) + ")");
 
         // Pinned at the sender only: a different plan. K differs, so the receiver
-        // on automatic says so once and names the override.
+        // on automatic says so once and names the field to set.
         const Run ro = listen(0, tap, 17.0, nullptr);
         for (const auto& n : ro.notices) std::printf("    notice: %s\n", n.c_str());
         const std::string says = "sends " + std::to_string(pin_k) + " long preamble symbols and this end expects " +
@@ -287,22 +287,22 @@ void testFrameProfilePins(QCoreApplication& app) {
               "pinned at one end only: one notice, with the far end's " + std::to_string(pin_k) +
                   " and this end's " + std::to_string(static_cast<int>(probe.frame.preamble_long_syms)) +
                   " (" + std::to_string(countNotices(ro, kNeedleK)) + " seen)");
-        check(countNotices(ro, "pin the same long_syms in frame_profile at both ends") == 1,
-              "the notice names the override");
+        check(countNotices(ro, ("under Modulation & FEC, set Pre to " + std::to_string(pin_k) + ",").c_str()) == 1,
+              "the notice names the field and the count to set");
         // The frames are the same at both counts, so this receiver reads some of
         // them between lock losses, never as many as a matched pair.
         check(ro.end.stats.frames_ok < r.end.stats.frames_ok,
               "the automatic receiver decodes less of the pinned sender than a matched one (" +
                   counts(ro.end.stats) + ")");
 
-        // The reverse: the receiver is the pinned end and says the far end must match it.
+        // The reverse: the receiver is the pinned end and says what to set its own field to.
         const std::string tap_auto = dir + "/engine_tap_17e_auto.f32";
         sendTo(0, tap_auto, 16.0, nullptr);
         const Run rp = listen(pin_k, tap_auto, 17.0, nullptr);
         for (const auto& n : rp.notices) std::printf("    notice: %s\n", n.c_str());
         check(countNotices(rp, kNeedleK) == 1 &&
-                  countNotices(rp, ("This end's preamble is pinned (long_syms " + std::to_string(pin_k) + ")").c_str()) >= 1,
-              "a pinned receiver names its own pin (" + std::to_string(countNotices(rp, kNeedleK)) + " seen)");
+                  countNotices(rp, ("set Pre to " + std::to_string(probe.frame.preamble_long_syms) + " or back to automatic").c_str()) >= 1,
+              "a pinned receiver says to change its own pin (" + std::to_string(countNotices(rp, kNeedleK)) + " seen)");
     }
 
     // A pin below what the plan needs is refused at start, with the sentence, and
@@ -516,8 +516,9 @@ void testFarEndNotices(QCoreApplication& app) {
               "different K: one notice, with the far end's " + std::to_string(far_k) +
                   " and this end's " + std::to_string(static_cast<int>(rx_cfg.frame.preamble_long_syms)) +
                   " (" + std::to_string(countNotices(r, kNeedleK)) + " seen)");
-        check(countNotices(r, "Carrier 1:") >= 1 && countNotices(r, "set of modes") >= 1,
-              "the notice names the carrier and the modes to make equal");
+        check(countNotices(r, "Carrier 1:") >= 1 && countNotices(r, "Mod, and FEC") +
+                  countNotices(r, "Mod, FEC, and VCM") >= 1,
+              "the notice names the carrier and the settings to make equal");
 
         // The reverse: the far end sends the smaller K.
         const std::string tap2 = dir + "/engine_tap_17f_k2.f32";

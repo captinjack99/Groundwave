@@ -2787,6 +2787,11 @@ inline void collectUnreadKeys(const JsonValue& v, const std::string& path,
  * gives the same state and the same file. Also noted: keys no reader asked
  * for, and a file that asked for transmit on.
  *
+ * Modem settings: what the file does not give takes the default of ModemConfig,
+ * in every version and never what `state` held, so that a file means the same
+ * thing every time. A carrier's own plan or center_hz still places it. A file
+ * with no modem section says so in `notes`.
+ *
  * Versions: 5 is what is written. 4 is read like 5, except that a pinned frame
  * length is dropped with a note. 2 and 3 are read as one carrier with no
  * plan in carrier 1 (the guard-based compatibility fill); version-2 filter
@@ -2864,6 +2869,13 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         readBool(root, "tx_enabled", file_asked_tx, "", errs);
         readFloat(root, "tx_gain_db", -200.0, 200.0, st.tx_gain_db, "", errs);
 
+        // The modem settings start from their defaults, so a field the file
+        // does not give is never what the session held. None of them names a
+        // device: the audio and monitor devices are not part of ModemConfig.
+        st.modem = ModemConfig{};
+        if (!root.has("modem"))
+            cfgErr(errs, "the file has no modem section: using the default modem settings");
+
         if (file_version < 4) {
             // Older files carry the rate they were made with: explicit.
             st.device_rate_automatic = false;
@@ -2886,15 +2898,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             // never what the session held before. The defaults are the
             // converters' own rate (Automatic) with 48000 Hz as the last rate
             // in force and no rate adaptation.
-            {
-                const ModemConfig def_modem;
-                st.modem.sample_rate      = 48000;
-                st.modem.enable_resampler = def_modem.enable_resampler;
-                st.modem.ofdm_sample_rate = def_modem.ofdm_sample_rate;
-                st.modem.tx_sample_rate   = def_modem.tx_sample_rate;
-                st.modem.rx_sample_rate   = def_modem.rx_sample_rate;
-                st.device_rate_automatic  = true;
-            }
+            st.device_rate_automatic = true;
             const JsonValue* d = section("device");
             if (d == nullptr) {
                 cfgErr(errs, "the file has no device section: using Automatic as "

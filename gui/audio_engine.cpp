@@ -6735,15 +6735,15 @@ void AudioEngine::reportFarEnd(Carrier& c) {
         return said_at == std::chrono::steady_clock::time_point{} || now - said_at >= again;
     };
     const LinkFrameConfig& own = c.link_cfg.frame;
-    // On automatic, the override is a way out when the plans cannot be made to
-    // match; with a preamble pinned here, the far end has to carry the same one.
-    const bool automatic = (c.frame.profile_long_syms == 0);
-    const QString remedy = automatic
-        ? QString(" If the plans cannot match, pin the same long_syms in "
-                  "frame_profile at both ends.")
-        : QString(" This end's preamble is pinned (long_syms %1); pin the "
-                  "same at the far end.")
-              .arg(static_cast<int>(own.preamble_long_syms));
+    // What can be done in the window. Carrier 1 has Mod, FEC, and Pre in the
+    // Controls panel; carrier 2 has no controls, so only the configuration file
+    // changes it.
+    const bool first = (c.index == 0);
+    const QString match = first
+        ? QString("Use the same carrier plan, Mod, and FEC as the other station.")
+        : QString("Carrier 2 has no controls in the window: in the configuration file, "
+                  "give it the other station's plan, modulation, and fec_rate, then "
+                  "load the file.");
 
     // A receiver built after the link (an adaptive rebuild) counts from zero.
     if (st.far_long_events < c.far_long_events_seen) c.far_long_events_seen = st.far_long_events;
@@ -6775,14 +6775,30 @@ void AudioEngine::reportFarEnd(Carrier& c) {
         (st.far_long_syms != c.far_long_said || due(c.far_long_at))) {
         c.far_long_said = st.far_long_syms;
         c.far_long_at   = now;
-        notify(QString("Carrier %1: the far end sends %2 long preamble symbols and this end "
-                       "expects %3, so the two ends do not share a plan. Both ends need the "
-                       "same carrier plan and the same set of modes: the modulation and code "
-                       "rate, the VCM slots, and adaptive modulation. Make them match.%4")
+        // A preamble count can be set here: from a pinned count to any other,
+        // from automatic only upwards (a count below the plan's is refused).
+        const bool pinned = (c.frame.profile_long_syms != 0);
+        const bool settable = pinned ||
+            st.far_long_syms > static_cast<int>(own.preamble_long_syms);
+        QString action = match;
+        if (settable && first)
+            action = QString("In the Controls panel, under Modulation & FEC, set Pre to %1%2, "
+                             "or match the other station's carrier plan, Mod, and FEC.")
+                         .arg(st.far_long_syms)
+                         .arg(pinned ? " or back to automatic" : "");
+        else if (settable)
+            action = QString("Carrier 2 has no controls in the window: in the configuration "
+                             "file, set long_syms in its frame_profile to %1%2, then load "
+                             "the file.")
+                         .arg(st.far_long_syms)
+                         .arg(pinned ? " (or 0 for automatic)" : "");
+        notify(QString("Carrier %1: the other station sends %2 long preamble symbols and this "
+                       "end expects %3, so the two do not share a plan and this end cannot "
+                       "decode it. %4")
                    .arg(c.index + 1)
                    .arg(st.far_long_syms)
                    .arg(static_cast<int>(own.preamble_long_syms))
-                   .arg(remedy));
+                   .arg(action));
     }
     if (plan_rose && st.far_plan_check >= 0 &&
         (st.far_plan_check != c.far_plan_said || st.far_pls_copies != c.far_copies_said ||
@@ -6790,20 +6806,13 @@ void AudioEngine::reportFarEnd(Carrier& c) {
         c.far_plan_said   = st.far_plan_check;
         c.far_copies_said = st.far_pls_copies;
         c.far_plan_at     = now;
-        const QString copies = (st.far_pls_copies != static_cast<int>(own.pls_copies))
-            ? QString(" Its PLS copy count is %1 and this end's is %2.")
-                  .arg(st.far_pls_copies).arg(static_cast<int>(own.pls_copies))
-            : QString();
-        notify(QString("Carrier %1: frames from the far end are heard but not decoded, because "
-                       "its plan differs: its plan check is %2 and this end's is %3.%4 The "
-                       "frame length, the PLS copies, or the interleaver differ. Both ends "
-                       "need the same carrier plan and the same set of modes: the modulation "
-                       "and code rate, the VCM slots, and adaptive modulation. Make them match.%5")
+        notify(QString("Carrier %1: frames from the other station are heard but not decoded, "
+                       "because its plan differs (its plan check is %2 and this end's is %3). "
+                       "%4")
                    .arg(c.index + 1)
                    .arg(st.far_plan_check)
                    .arg(static_cast<int>(linkPlanCheck(own)))
-                   .arg(copies)
-                   .arg(remedy));
+                   .arg(match));
     }
 }
 
