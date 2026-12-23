@@ -815,6 +815,10 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     if (K < 2 || long_sym_samples.size() < K * sym_len) return false;
 
     sym_index_ = 0;   // the symbols that follow a preamble count from 0
+    // A new lock, or a window moved without notice, leaves the pooled gain
+    // behind; so does a new preamble for the clock-rate gap count.
+    if (!refresh || refresh_wide_) pool_h_.clear();
+    sro_held_ = 0;
 
     // ---- Fractional CFO estimate (Moose) ----------------------------------
     // The K long preamble symbols are identical and sym_len samples apart.
@@ -1295,6 +1299,10 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     const bool disc = disc_pending_;
     disc_pending_ = false;
     disc_nv_ = 0.f;
+    // A held symbol (holdNextSymbol) is one nothing is learned from.
+    const bool held = hold_pending_ && !disc;
+    hold_pending_ = false;
+    held_last_ = held;
 
     // Channel estimation: Wiener or LS + pilot interpolation (chosen per
     // preamble when MMSE is enabled, see setWienerAutoSelect()).
@@ -1310,6 +1318,9 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         }
         if (n > 0) disc_nv_ = static_cast<float>(e / static_cast<double>(n));
         disc_restart_ = true;
+    } else if (held) {
+        // The estimate, the window delay, and the smoothing state stay.
+        ++sro_held_;
     } else if (mmse_ && wiener_active_) {
         // The channel moved at the step: the first symbol after it is taken
         // as it is, with no blend into the state from before it.
@@ -1381,7 +1392,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         // -24 dB EVM to positive dB within a few hundred symbols.
         // A marked symbol gives the loop nothing to measure: an empty
         // detection leaves it coasting on its frequency.
-        if (disc) { eq_pilots.clear(); ref_pilots.clear(); }
+        if (disc || held) { eq_pilots.clear(); ref_pilots.clear(); }
         float err = phase_tracker_->detectResidual(eq_pilots, ref_pilots);
         phase_tracker_->update(err);
         phase_tracker_->apply(data_symbols.data(), data_symbols.size());
@@ -1391,7 +1402,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     // channel estimator every symbol (it has to be, to divide the phase ramp
     // out before interpolating); the loops below only interpret it.
     window_track_ = window_delay_ + static_cast<float>(applied_timing_);
-    if (sro_ && !disc) {
+    if (sro_ && !disc && !held) {
         // The position ERROR the SFO resampler's PI loop consumes — measured
         // against the CP-centre set point, not against zero, so the loop parks
         // the window with half a cyclic prefix of margin either way instead of
@@ -1400,9 +1411,11 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         // ...and the honest clock RATE, from how the position drifts. Fed the
         // running position (corrections included) so an applied window nudge
         // does not read as a rate impulse.
-        sro_->updateRate(window_track_, sym_len);
+        // After held symbols the drift is the sum over all of them.
+        sro_->updateRate(window_track_, sym_len * (1 + sro_held_));
+        sro_held_ = 0;
     }
-    if (fine_timing_ && !disc) {
+    if (fine_timing_ && !disc && !held) {
         // Position loop: hold the window at the CP centre. The channel
         // estimator already divides the measured delay out, so this loop is
         // not fighting an EVM penalty — it exists to stop a slow clock offset
@@ -1455,10 +1468,70 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         for (size_t i = 0; i < alloc_.pilot_indices.size(); ++i) cap_hp_.push_back(ch_est_[alloc_.pilot_indices[i]]);
         cap_trk_.push_back(phase_tracker_ ? phase_tracker_->phaseRad() : 0.f);
         cap_sign_.insert(cap_sign_.end(), cur_sign_.begin(), cur_sign_.end());
-        cap_disc_.push_back(disc ? 1 : 0);
+        cap_disc_.push_back(disc ? 1 : held ? 2 : 0);
         cap_disc_nv_.push_back(disc_nv_);
     }
 
+    return true;
+}
+
+bool OFDMDemodulator::previewSymbol(const ComplexBuf& samples, ComplexBuf& cells,
+                                    std::vector<float>& cell_nv) {
+    const size_t N = p_.fft_size;
+    if (samples.size() < p_.symbolLength()) return false;
+
+    // fft_in_ and fft_out_ are scratch between calls; the derotation's sample
+    // position is state and is put back.
+    const uint64_t pos = rx_sample_pos_;
+    stripAndDerotate(samples);
+    rx_sample_pos_ = pos;
+    fft_->forward(fft_in_, fft_out_);
+
+    std::vector<float> sign(alloc_.pilotCount(), 1.f);
+    if (sign_source_) {
+        sign_source_(sym_index_, sign);
+        if (sign.size() != alloc_.pilotCount())
+            throw std::logic_error("pilot sign source returned the wrong number of signs");
+    } else {
+        pilotPolarities(alloc_, sym_index_, sign);
+    }
+
+    // The estimate: per symbol, or, in a pooled frame, the last pooled gain,
+    // or the preamble's in this frame's timing.
+    const ComplexBuf* h = &ch_est_;
+    ComplexBuf pre;
+    if (capturing_ && pool_h_.size() == N) {
+        h = &pool_h_;
+    } else if (capturing_ && pre_k_ > 0 && pre_h_.size() == N) {
+        pre = pre_h_;
+        const double step = 2.0 * M_PI * static_cast<double>(pre_shift_) / static_cast<double>(N);
+        for (size_t bin = 0; bin < N; ++bin) {
+            const long f = bin < N / 2 ? static_cast<long>(bin)
+                                       : static_cast<long>(bin) - static_cast<long>(N);
+            pre[bin] *= ComplexSample(std::polar(1.0, step * static_cast<double>(f)));
+        }
+        h = &pre;
+    }
+
+    std::complex<double> acc(0.0, 0.0);
+    for (size_t i = 0; i < alloc_.pilotCount(); ++i) {
+        const size_t idx = alloc_.pilot_indices[i];
+        const ComplexSample ref = (*h)[idx] * alloc_.pilot_values[i] * sign[i];
+        acc += std::complex<double>(fft_out_[idx]) * std::conj(std::complex<double>(ref));
+    }
+    const ComplexSample turn = std::abs(acc) > 0.0
+        ? ComplexSample(std::conj(acc) / std::abs(acc))
+        : ComplexSample(1.f, 0.f);
+
+    cells.resize(alloc_.dataCount());
+    cell_nv.resize(alloc_.dataCount());
+    for (size_t i = 0; i < alloc_.dataCount(); ++i) {
+        const size_t idx = alloc_.data_indices[i];
+        const ComplexSample g = (*h)[idx];
+        cells[i] = (std::abs(g) > 1e-6f ? fft_out_[idx] / g : fft_out_[idx]) * turn;
+        const float v = noise_bin_.empty() ? noise_var_ : noise_bin_[idx];
+        cell_nv[i] = v / std::max(std::norm(g), 1e-12f);
+    }
     return true;
 }
 
@@ -1490,6 +1563,11 @@ void OFDMDemodulator::notifyWindowShift(int samples) {
     applied_timing_ += samples;
     pre_shift_      += samples;
     if (mmse_) mmse_->shiftDelay(samples);
+    for (size_t bin = 0; bin < pool_h_.size(); ++bin) {
+        const long f = bin < N / 2 ? static_cast<long>(bin)
+                                   : static_cast<long>(bin) - static_cast<long>(N);
+        pool_h_[bin] *= ComplexSample(std::polar(1.0, a * static_cast<double>(f)));
+    }
     // The smoothed position (the SFO loop's input) is in the same frame.
     if (sro_) sro_->shiftWindow(static_cast<float>(samples), N);
 }
@@ -1655,7 +1733,8 @@ bool OFDMDemodulator::demodulateSoftDD(const ComplexBuf& samples,
     // get ~1, ambiguous symbols get ≪ 1 and contribute little to the
     // refinement.
     const auto& const_pts = mapper_->constellation();
-    if (const_pts.empty()) {
+    // A held symbol makes no decision-directed update.
+    if (const_pts.empty() || held_last_) {
         // BPSK with empty constellation array — fall back to plain LLR
         // (still per-bin weighted).
         if (eq_out) *eq_out = data_syms;
@@ -2310,6 +2389,12 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     // pilots are left out of every sum below, its phase is read off its
     // neighbors, and its cells carry the noise it measured.
     auto marked = [&](size_t s) { return cap_disc_[s] != 0; };
+    // A frame with no symbol left to fit, some of them held, has nothing to
+    // say about whether the channel moves: no estimate, and pooling is not
+    // blocked for the frames after it.
+    if (std::none_of(cap_disc_.begin(), cap_disc_.end(), [](char d) { return d == 0; }) &&
+        std::any_of(cap_disc_.begin(), cap_disc_.end(), [](char d) { return d == 2; }))
+        return false;
 
     const double step = 2.0 * M_PI / static_cast<double>(N);
     auto sfreq = [&](size_t bin) {
@@ -2630,6 +2715,9 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
         return false;
     }
 
+    pool_h_.assign(N, ComplexSample(0.f, 0.f));
+    for (size_t bin : act) pool_h_[bin] = ComplexSample(hp[bin]);
+
     cells.assign(S * Nd, ComplexSample(0.f, 0.f));
     cell_nv.assign(S * Nd, 0.f);
     for (size_t s = 0; s < S; ++s) {
@@ -2651,6 +2739,7 @@ void OFDMDemodulator::reset() {
     pre_k_ = 0; pre_shift_ = 0; pool_on_ = false; pool_blocked_ = false;
     sym_index_ = 0; cur_sign_.clear();
     disc_pending_ = false; disc_restart_ = false; restart_now_ = false; disc_nv_ = 0.f;
+    hold_pending_ = false; held_last_ = false; sro_held_ = 0; pool_h_.clear();
     std::fill(ch_est_.begin(), ch_est_.end(), ComplexSample(1.f, 0.f));
     std::fill(ch_mag_.begin(), ch_mag_.end(), 1.f);
     std::fill(pilot_ls_prev_.begin(), pilot_ls_prev_.end(), ComplexSample(1.f, 0.f));

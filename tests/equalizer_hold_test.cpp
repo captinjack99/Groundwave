@@ -1,0 +1,458 @@
+// equalizer_hold_test: the demodulator can look at a symbol before it learns
+// from it (previewSymbol) and can equalize one without learning from it
+// (holdNextSymbol).
+#include "ofdm.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <complex>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace gw;
+
+namespace {
+
+int g_fail = 0;
+int g_checks = 0;
+
+void check(bool ok, const std::string& what) {
+    ++g_checks;
+    if (!ok) {
+        ++g_fail;
+        std::printf("  FAIL: %s\n", what.c_str());
+    }
+}
+
+struct Plan { const char* name; OFDMParams p; };
+
+OFDMParams mk(uint16_t fft, uint32_t fs, uint32_t cps) {
+    OFDMParams p;
+    p.fft_size = fft;
+    p.sample_rate = fs;
+    p.cyclic_prefix = CyclicPrefix::CP_1_8;
+    p.cp_samples = cps;
+    p.target_bw_hz = 0.f;
+    p.modulation = Modulation::QPSK;
+    return p;
+}
+
+constexpr size_t kS = 40;   // symbols a frame
+
+struct Channel {
+    float noise = 0.01f;     // per-sample noise relative to the signal's rms
+    float echo = 0.3f;       // one echo, three samples late
+    float cfo_hz = 0.f;
+};
+
+// A preamble and `frames` frames of QPSK, through the channel.
+struct Signal {
+    OFDMParams p;
+    size_t sym = 0, nd = 0;
+    ComplexBuf pre;                   // the two long preamble symbols
+    std::vector<ComplexBuf> syms;     // frames * kS symbols
+    std::vector<ComplexBuf> sent;     // the data carriers of each
+
+    Signal(const OFDMParams& params, size_t frames, const Channel& ch) : p(params) {
+        OFDMModulator mod(p);
+        sym = p.symbolLength();
+        nd = mod.allocation().dataCount();
+        std::mt19937 rng(1234);
+        ComplexBuf tx = mod.generatePreamble(2);
+        const size_t pre_len = tx.size();
+        for (size_t f = 0; f < frames; ++f) {
+            ComplexBuf in(kS * nd), out;
+            const float a = std::sqrt(0.5f);
+            for (auto& v : in)
+                v = ComplexSample((rng() & 1u) ? a : -a, (rng() & 1u) ? a : -a);
+            for (size_t s = 0; s < kS; ++s)
+                sent.emplace_back(in.begin() + static_cast<ptrdiff_t>(s * nd),
+                                  in.begin() + static_cast<ptrdiff_t>((s + 1) * nd));
+            mod.beginFrame();
+            mod.modulateSymbols(in.data(), in.size(), out);
+            tx.insert(tx.end(), out.begin(), out.end());
+        }
+        double pw = 0.0;
+        for (const auto& v : tx) pw += std::norm(v);
+        const float rms = static_cast<float>(std::sqrt(pw / static_cast<double>(tx.size())));
+        std::normal_distribution<float> g(0.f, ch.noise * rms * std::sqrt(0.5f));
+        ComplexBuf rx(tx.size() + sym);
+        for (size_t n = 0; n < tx.size(); ++n) {
+            ComplexSample v = tx[n];
+            if (n >= 3) v += ch.echo * tx[n - 3];
+            const double ph = 2.0 * 3.141592653589793 * ch.cfo_hz * static_cast<double>(n) / p.sample_rate;
+            v *= ComplexSample(std::polar(1.0, ph));
+            const float re = g(rng);
+            const float im = g(rng);
+            rx[n] = v + ComplexSample(re, im);
+        }
+        // Every window opens half a cyclic prefix early, where a receiver
+        // puts it and where the timing loop holds it.
+        const size_t first = pre_len - p.cpLength() / 2;
+        pre.assign(rx.begin() + static_cast<ptrdiff_t>(first - 2 * sym), rx.begin() + static_cast<ptrdiff_t>(first));
+        for (size_t s = 0; s < frames * kS; ++s)
+            syms.emplace_back(rx.begin() + static_cast<ptrdiff_t>(first + s * sym),
+                              rx.begin() + static_cast<ptrdiff_t>(first + (s + 1) * sym));
+    }
+};
+
+void allLoops(OFDMDemodulator& d) {
+    d.enableMMSE();
+    d.enablePhaseTracker();
+    d.enableSROTracking(SROConfig());
+    d.enableFineTiming(FineTimingConfig());
+}
+
+template <class V>
+bool sameBytes(const V& a, const V& b) {
+    return a.size() == b.size() &&
+           (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
+}
+
+bool sameState(OFDMDemodulator& a, OFDMDemodulator& b) {
+    return sameBytes(a.channelEstimate(), b.channelEstimate()) &&
+           sameBytes(a.lastPilotValues(), b.lastPilotValues()) &&
+           a.symbolIndex() == b.symbolIndex() &&
+           a.trackedPhaseRad() == b.trackedPhaseRad() &&
+           a.trackedFreqHz() == b.trackedFreqHz() &&
+           a.clockRatePpm() == b.clockRatePpm() &&
+           a.timingSlopeNorm() == b.timingSlopeNorm() &&
+           a.windowOffsetSamples() == b.windowOffsetSamples() &&
+           a.noiseVariance() == b.noiseVariance();
+}
+
+// |a - b| / |b| over all entries.
+double relDiff(const ComplexBuf& a, const ComplexBuf& b) {
+    double e = 0.0, r = 0.0;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        e += std::norm(a[i] - b[i]);
+        r += std::norm(b[i]);
+    }
+    return r > 0.0 ? std::sqrt(e / r) : 0.0;
+}
+
+// The estimate on the active carriers only.
+ComplexBuf active(const OFDMDemodulator& d) {
+    ComplexBuf out;
+    for (size_t b : d.allocation().data_indices) out.push_back(d.channelEstimate()[b]);
+    for (size_t b : d.allocation().pilot_indices) out.push_back(d.channelEstimate()[b]);
+    return out;
+}
+
+// ---- A preview changes nothing -------------------------------------------
+void testPreviewChangesNothing(const Plan& pl, bool loops, bool pooled) {
+    const std::string tag = std::string(pl.name) + (loops ? ", all loops" : ", plain") +
+                            (pooled ? ", pooled" : "");
+    Channel ch;
+    ch.cfo_hz = 3.f;
+    ch.noise = pooled ? 0.4f : 0.03f;
+    if (pooled) ch.echo = 0.1f;
+    const Signal sig(pl.p, 5, ch);
+    OFDMDemodulator a(pl.p), b(pl.p);
+    if (loops) { allLoops(a); allLoops(b); }
+    check(a.processPreamble(sig.pre) && b.processPreamble(sig.pre), tag + ": preamble");
+    ComplexBuf ea, eb, pv;
+    std::vector<float> pnv;
+    size_t same = 0, pooled_frames = 0;
+    for (size_t f = 0; f < 5; ++f) {
+        if (f == 3) {
+            a.processPreamble(sig.pre, PreambleUse::Refresh);
+            b.processPreamble(sig.pre, PreambleUse::Refresh);
+        }
+        if (pooled) { a.beginFrameCapture(kS); b.beginFrameCapture(kS); }
+        a.beginFrame();
+        b.beginFrame();
+        for (size_t s = 0; s < kS; ++s) {
+            const ComplexBuf& x = sig.syms[f * kS + s];
+            b.previewSymbol(x, pv, pnv);
+            if (s % 7 == 0) b.previewSymbol(x, pv, pnv);
+            a.demodulate(x, ea);
+            b.demodulate(x, eb);
+            if (sameBytes(ea, eb) && sameState(a, b)) ++same;
+        }
+        if (pooled) {
+            ComplexBuf ca, cb;
+            std::vector<float> na, nb;
+            const bool ra = a.poolFrame(ca, na);
+            const bool rb = b.poolFrame(cb, nb);
+            check(ra == rb && sameBytes(ca, cb) && sameBytes(na, nb), tag + ": pooled frame identical");
+            if (ra) ++pooled_frames;
+            a.endFrameCapture();
+            b.endFrameCapture();
+        }
+        check(a.takeTimingCorrection() == b.takeTimingCorrection(), tag + ": timing correction");
+    }
+    check(same == 5 * kS, tag + ": " + std::to_string(same) + " of 200 symbols identical");
+    if (pooled) check(pooled_frames > 0, tag + ": no frame was pooled");
+}
+
+// ---- What a preview returns -----------------------------------------------
+void testPreviewValues(const Plan& pl) {
+    const std::string tag = pl.name;
+    Channel ch;
+    ch.cfo_hz = 2.f;
+    const Signal sig(pl.p, 1, ch);
+    OFDMDemodulator d(pl.p);
+    d.processPreamble(sig.pre);
+    d.beginFrame();
+    ComplexBuf eq, pv;
+    std::vector<float> nv;
+    double worst = 0.0, plain = 0.0;
+    for (size_t s = 0; s < 10; ++s) {
+        check(d.previewSymbol(sig.syms[s], pv, nv), tag + ": preview accepted");
+        d.demodulate(sig.syms[s], eq);
+        worst = std::max(worst, relDiff(pv, sig.sent[s]));
+        plain = std::max(plain, relDiff(eq, sig.sent[s]));
+    }
+    check(worst < 1.2 * plain + 0.02, tag + ": preview error " + std::to_string(worst) +
+                                          " against demodulate's " + std::to_string(plain));
+    check(nv.size() == sig.nd && nv[0] > 0.f, tag + ": preview variances");
+    const ComplexBuf zero(sig.sym, ComplexSample(0.f, 0.f));
+    d.previewSymbol(zero, pv, nv);
+    double p = 0.0;
+    for (const auto& v : pv) p += std::norm(v);
+    check(p == 0.0, tag + ": an empty symbol previews as empty");
+    const ComplexBuf short_buf(sig.sym - 1);
+    check(!d.previewSymbol(short_buf, pv, nv), tag + ": a short buffer is refused");
+
+    // In a pooled frame the estimate is the pooled one, which at low SNR is
+    // closer to the channel than the per-symbol one.
+    Channel low;
+    low.noise = 0.4f;
+    low.echo = 0.1f;
+    const Signal ls(pl.p, 2, low);
+    OFDMDemodulator a(pl.p), b(pl.p);
+    a.processPreamble(ls.pre, PreambleUse::Acquire, 2, true);
+    b.processPreamble(ls.pre, PreambleUse::Acquire, 2, true);
+    double per = 0.0, pool = 0.0;
+    ComplexBuf cells, pa;
+    std::vector<float> cnv;
+    for (size_t f = 0; f < 2; ++f) {
+        a.beginFrame();
+        b.beginFrame();
+        b.beginFrameCapture(kS);
+        for (size_t s = 0; s < kS; ++s) {
+            const size_t k = f * kS + s;
+            a.previewSymbol(ls.syms[k], pa, nv);
+            b.previewSymbol(ls.syms[k], pv, nv);
+            a.demodulate(ls.syms[k], eq);
+            b.demodulate(ls.syms[k], eq);
+            if (f == 1) {
+                per += std::pow(relDiff(pa, ls.sent[k]), 2);
+                pool += std::pow(relDiff(pv, ls.sent[k]), 2);
+            }
+        }
+        check(b.poolFrame(cells, cnv), tag + ": low SNR frame pooled");
+        b.endFrameCapture();
+    }
+    check(pool < 0.95 * per, tag + ": pooled preview error " + std::to_string(pool) +
+                                 " against per-symbol " + std::to_string(per));
+}
+
+// ---- Held symbols leave the estimate and the loops alone ------------------
+void testHeldEstimate(const Plan& pl, bool loops) {
+    const std::string tag = std::string(pl.name) + (loops ? ", all loops" : ", plain");
+    Channel ch;
+    ch.cfo_hz = 2.f;
+    const Signal sig(pl.p, 1, ch);
+    const ComplexBuf zero(sig.sym, ComplexSample(0.f, 0.f));
+    for (int hold = 1; hold >= 0; --hold) {
+        OFDMDemodulator d(pl.p);
+        if (loops) allLoops(d);
+        d.processPreamble(sig.pre);
+        d.beginFrame();
+        ComplexBuf eq;
+        for (size_t s = 0; s < 20; ++s) d.demodulate(sig.syms[s], eq);
+        d.takeTimingCorrection();
+        const ComplexBuf before = active(d);
+        const float freq = d.trackedFreqHz();
+        const float rate = d.clockRatePpm();
+        const float window = d.windowOffsetSamples();
+        const uint32_t index = d.symbolIndex();
+        float disc_nv = 0.f;
+        for (size_t s = 0; s < 6; ++s) {
+            if (hold) d.holdNextSymbol();
+            d.demodulate(zero, eq);
+            disc_nv = std::max(disc_nv, d.discontinuityNoiseVariance());
+        }
+        const double moved = relDiff(active(d), before);
+        if (!hold) {
+            check(moved > 0.2, tag + ": control: unheld empty symbols move the estimate, got " +
+                                   std::to_string(moved));
+            continue;
+        }
+        check(moved < 0.01, tag + ": estimate after six held symbols moved " + std::to_string(moved));
+        check(disc_nv == 0.f, tag + ": a held symbol raises no variance");
+        check(d.trackedFreqHz() == freq, tag + ": phase loop frequency held");
+        check(d.clockRatePpm() == rate, tag + ": clock rate held");
+        check(d.windowOffsetSamples() == window, tag + ": window reading held");
+        check(d.takeTimingCorrection() == 0, tag + ": no timing correction from held symbols");
+        check(d.symbolIndex() == index + 6, tag + ": held symbols are counted");
+        // The hold ends with the symbol it was asked for.
+        d.setSymbolIndex(26);
+        d.demodulate(sig.syms[26], eq);
+        check(relDiff(eq, sig.sent[26]) < 0.15, tag + ": first symbol after the hold, error " +
+                                                    std::to_string(relDiff(eq, sig.sent[26])));
+    }
+
+    // A symbol that is also marked is treated as marked.
+    OFDMDemodulator d(pl.p);
+    d.processPreamble(sig.pre);
+    ComplexBuf eq;
+    d.holdNextSymbol();
+    d.markDiscontinuity();
+    d.demodulate(zero, eq);
+    check(d.discontinuityNoiseVariance() > 0.f, tag + ": marked and held reports the marked noise");
+
+    // The decision-directed update takes nothing from a held symbol either.
+    OFDMDemodulator q(pl.p);
+    q.setPersistentDD(true);
+    q.processPreamble(sig.pre);
+    std::vector<float> llr;
+    for (size_t s = 0; s < 10; ++s) q.demodulateSoftDD(sig.syms[s], llr, 0.01f, false);
+    const ComplexBuf before = active(q);
+    for (size_t s = 10; s < 16; ++s) {
+        q.holdNextSymbol();
+        q.demodulateSoftDD(sig.syms[s], llr, 0.01f, false);
+    }
+    check(sameBytes(active(q), before), tag + ": decision-directed estimate held");
+}
+
+// ---- The clock rate after a hold counts the held symbols -------------------
+void testRateAfterHold() {
+    const OFDMParams p = mk(256, 48000, 0);
+    Channel ch;
+    ch.noise = 0.f;
+    ch.echo = 0.f;
+    const Signal sig(p, 1, ch);
+    float step[2] = {0.f, 0.f};
+    for (int hold = 0; hold < 2; ++hold) {
+        OFDMDemodulator d(p);
+        d.enableSROTracking(SROConfig());
+        d.processPreamble(sig.pre);
+        ComplexBuf eq;
+        for (size_t s = 0; s < 30; ++s) {
+            if (hold && s >= 10) d.holdNextSymbol();
+            d.demodulate(sig.syms[s], eq);
+        }
+        const float before = d.clockRatePpm();
+        // One sample early: the window position has stepped by one.
+        ComplexBuf late(sig.syms[29].end() - 1, sig.syms[29].end());
+        late.insert(late.end(), sig.syms[30].begin(), sig.syms[30].end() - 1);
+        d.demodulate(late, eq);
+        step[hold] = d.clockRatePpm() - 0.95f * before;
+    }
+    const float ratio = step[1] != 0.f ? step[0] / step[1] : 0.f;
+    check(std::fabs(ratio - 21.f) < 1.f,
+          "a drift seen after 20 held symbols reads 1/21 as fast, ratio " + std::to_string(ratio));
+}
+
+// ---- A pooled frame leaves held symbols out --------------------------------
+void testPooled(const Plan& pl) {
+    const std::string tag = pl.name;
+    Channel ch;
+    ch.noise = 0.4f;
+    ch.echo = 0.1f;
+    const Signal sig(pl.p, 1, ch);
+    const ComplexBuf zero(sig.sym, ComplexSample(0.f, 0.f));
+    auto dropped = [](size_t s) { return s >= 17 && s < 23; };
+
+    OFDMDemodulator held(pl.p), without(pl.p);
+    held.processPreamble(sig.pre, PreambleUse::Acquire, 2, true);
+    without.processPreamble(sig.pre, PreambleUse::Acquire, 2, true);
+    held.beginFrameCapture(kS);
+    without.beginFrameCapture(kS);
+    ComplexBuf eq;
+    for (size_t s = 0; s < kS; ++s) {
+        if (dropped(s)) {
+            held.holdNextSymbol();
+            held.demodulate(zero, eq);
+        } else {
+            held.demodulate(sig.syms[s], eq);
+            without.setSymbolIndex(static_cast<uint32_t>(s));
+            without.demodulate(sig.syms[s], eq);
+        }
+    }
+    ComplexBuf ch_h, ch_w;
+    std::vector<float> nv_h, nv_w;
+    check(held.poolFrame(ch_h, nv_h), tag + ": frame with held symbols pooled");
+    check(without.poolFrame(ch_w, nv_w), tag + ": frame without them pooled");
+    if (ch_h.size() != kS * sig.nd || ch_w.size() != (kS - 6) * sig.nd) {
+        check(false, tag + ": pooled sizes");
+        return;
+    }
+    ComplexBuf kept;
+    for (size_t s = 0; s < kS; ++s)
+        if (!dropped(s))
+            kept.insert(kept.end(), ch_h.begin() + static_cast<ptrdiff_t>(s * sig.nd),
+                        ch_h.begin() + static_cast<ptrdiff_t>((s + 1) * sig.nd));
+    const double diff = relDiff(kept, ch_w);
+    check(diff < 0.02, tag + ": pooled gain against the frame without them, " + std::to_string(diff));
+    bool flat = true;
+    for (size_t s = 0; s < kS; ++s)
+        for (size_t i = 0; i < sig.nd; ++i)
+            if (nv_h[s * sig.nd + i] != nv_h[i]) flat = false;
+    check(flat, tag + ": held symbols' pooled variances are not raised");
+
+    // Every symbol held: no estimate, and pooling is not blocked by it.
+    held.beginFrameCapture(kS);
+    for (size_t s = 0; s < kS; ++s) {
+        held.holdNextSymbol();
+        held.demodulate(zero, eq);
+    }
+    check(!held.poolFrame(ch_h, nv_h), tag + ": a frame held whole is not pooled");
+    check(held.pooledFrameWanted(100.f), tag + ": and pooling stays on");
+    held.endFrameCapture();
+}
+
+// ---- Cost ------------------------------------------------------------------
+void reportCost(const Plan& pl) {
+    Channel ch;
+    const Signal sig(pl.p, 1, ch);
+    OFDMDemodulator d(pl.p);
+    allLoops(d);
+    d.processPreamble(sig.pre);
+    using clock = std::chrono::steady_clock;
+    ComplexBuf eq, pv;
+    std::vector<float> nv;
+    double tp = 0.0, td = 0.0;
+    const size_t reps = 200;
+    for (size_t r = 0; r < reps; ++r) {
+        const auto t0 = clock::now();
+        for (size_t s = 0; s < kS; ++s) d.previewSymbol(sig.syms[s], pv, nv);
+        const auto t1 = clock::now();
+        for (size_t s = 0; s < kS; ++s) d.demodulate(sig.syms[s], eq);
+        const auto t2 = clock::now();
+        tp += std::chrono::duration<double>(t1 - t0).count();
+        td += std::chrono::duration<double>(t2 - t1).count();
+    }
+    const double n = static_cast<double>(reps * kS);
+    std::printf("cost, %s: preview %.3f us, demodulate %.3f us, ratio %.2f\n",
+                pl.name, tp / n * 1e6, td / n * 1e6, tp / td);
+}
+
+}  // namespace
+
+int main() {
+    const Plan plans[] = {{"FFT 64 at 12 kHz", mk(64, 12000, 8)},
+                          {"FFT 256 at 48 kHz", mk(256, 48000, 0)}};
+    for (const Plan& pl : plans) {
+        for (int loops = 0; loops < 2; ++loops) {
+            testPreviewChangesNothing(pl, loops != 0, false);
+            testPreviewChangesNothing(pl, loops != 0, true);
+            testHeldEstimate(pl, loops != 0);
+        }
+        testPreviewValues(pl);
+        testPooled(pl);
+        reportCost(pl);
+    }
+    testRateAfterHold();
+    std::printf("equalizer_hold_test: %d of %d checks failed\n", g_fail, g_checks);
+    return g_fail ? 1 : 0;
+}

@@ -886,6 +886,29 @@ public:
      *  held estimate. 0 for a symbol that was not marked. A caller takes the
      *  larger of this and the per-bin noise for that symbol's cells. */
     float discontinuityNoiseVariance() const { return disc_nv_; }
+    /** The next symbol is not to be learned from: a judgment of the caller on
+     *  that symbol (previewSymbol()), for example a dropout. It is equalized
+     *  with the estimate the earlier symbols left; no channel estimate, window
+     *  or timing measurement, clock-rate estimate, decision-directed update, or
+     *  pooled estimate takes anything from it, and the phase loop coasts.
+     *  Unlike markDiscontinuity(), its cells' noise variance is not raised
+     *  (discontinuityNoiseVariance() stays 0) and the symbol after it is
+     *  blended into the pilot smoothing as usual. It still counts as a symbol
+     *  (symbolIndex(), lastPilotValues()). A symbol also marked with
+     *  markDiscontinuity() is treated as marked. Consumed by the next
+     *  demodulate() call. */
+    void holdNextSymbol() { hold_pending_ = true; }
+    /** Look at the next symbol without demodulating it: `cells` receives its
+     *  data carriers over the estimate as it stands, turned back by the common
+     *  phase of this symbol's own pilots, and `cell_nv` the noise variance of
+     *  each cell (the per-bin noise over |H|^2). While a frame is being
+     *  captured for poolFrame(), the estimate is the last pooled one, or the
+     *  preamble's before there is one; otherwise it is the per-symbol
+     *  estimate. Changes nothing: the demodulate() call that follows takes the
+     *  same samples as the same symbol. False, with the outputs untouched, when
+     *  `samples` is shorter than a symbol. */
+    bool previewSymbol(const ComplexBuf& samples, ComplexBuf& cells,
+                       std::vector<float>& cell_nv);
     /** Index the next demodulate() call is taken to have in the sequence. */
     uint32_t symbolIndex() const { return sym_index_; }
     void setSymbolIndex(uint32_t s) { sym_index_ = s; }
@@ -1073,7 +1096,7 @@ private:
     ComplexBuf              cap_hp_;    ///< per-symbol channel estimate at the pilots, pilotCount() per symbol
     std::vector<float>      cap_trk_;   ///< phase tracker's correction at each symbol
     std::vector<float>      cap_sign_;  ///< pilot polarities of the captured symbols, pilotCount() per symbol
-    std::vector<char>       cap_disc_;  ///< 1 for a captured symbol that was marked (markDiscontinuity)
+    std::vector<char>       cap_disc_;  ///< 1 for a captured symbol that was marked (markDiscontinuity), 2 for a held one
     std::vector<float>      cap_disc_nv_; ///< its discontinuityNoiseVariance(), 0 for the others
 
     // poolFrame()'s work buffers, kept between calls so a frame allocates
@@ -1089,6 +1112,12 @@ private:
     bool                    disc_restart_ = false;  ///< a marked symbol went by: the next unmarked one starts the pilot smoothing over
     bool                    restart_now_  = false;  ///< the symbol being demodulated does (updatePilotLS reads it)
     float                   disc_nv_      = 0.f;    ///< discontinuityNoiseVariance() of the last symbol
+    bool                    hold_pending_ = false;  ///< the next symbol is held (holdNextSymbol)
+    bool                    held_last_    = false;  ///< the last demodulated symbol was
+    size_t                  sro_held_     = 0;      ///< held symbols since the last clock-rate update
+    // The gain of the last pooled frame, fft_size entries in the window timing
+    // in force (notifyWindowShift turns it); empty when there is none.
+    ComplexBuf              pool_h_;
 
     // Pilot polarity (pilotPolarity): index of the next symbol in the
     // sequence, and the signs of the pilots of the symbol demodulate() is
