@@ -3,6 +3,7 @@
 // field that does not match its rule.
 #include "carrier_link.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -150,6 +151,32 @@ void testModesAndSeed() {
     checkEq(a.tx_mode, 48, "tx_mode is the lowest loss point");
     checkEq(b.tx_mode, 48, "tx_mode does not depend on order");
     checkEq(a.air.preamble_long_syms, 5, "K is the largest over the declared modes");
+    // Two ends that list the same modes differently must build the same air
+    // interface: K, the preamble interval, the mode at the start, and the
+    // pilot plan. Every order of three modes, and lists with repeats.
+    size_t lists = 0;
+    for (const OFDMParams& o : {fft64(), ssbOneRun(), fft256()}) {
+        std::vector<uint8_t> m = {5, 12, 48};
+        const CarrierLinkConfig first = makeCarrierLinkConfig(o, modesOf(m));
+        do {
+            for (const bool repeats : {false, true}) {
+                std::vector<uint8_t> list = m;
+                if (repeats) {
+                    list.insert(list.begin(), m.back());
+                    list.push_back(m[1]);
+                }
+                const CarrierLinkConfig c = makeCarrierLinkConfig(o, modesOf(list));
+                const std::string n = "FFT " + std::to_string(o.fft_size) + ", modes in another order: ";
+                checkEq(c.air.preamble_long_syms, first.air.preamble_long_syms, n + "K");
+                checkEq(c.air.preamble_every_frames, first.air.preamble_every_frames, n + "P_pre");
+                checkEq(c.tx_mode, first.tx_mode, n + "tx_mode");
+                check(c.air.pilots->identity.h == first.air.pilots->identity.h &&
+                          c.air.pilots->identity.c == first.air.pilots->identity.c, n + "pilot plan");
+                ++lists;
+            }
+        } while (std::next_permutation(m.begin(), m.end()));
+    }
+    checkEq(lists, 36, "lists of modes compared");
     checkEq(makeCarrierLinkConfig(fft64(), modesOf({12})).air.preamble_long_syms,
             linkPreambleLongSymsFor(12, fft64()), "K of mode 12 alone");
     const CarrierLinkConfig forced = makeCarrierLinkConfig(fft64(), modesOf({48}, 9));
