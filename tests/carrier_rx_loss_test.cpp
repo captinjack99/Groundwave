@@ -668,14 +668,21 @@ void wrongCounter() {
             const size_t ended = r.feed(y, 0, y.size(), [&] { return r.rx.stats().locks_lost > 0; });
             const std::string tag = std::string(plans()[pi].name) + ", counter off by " + std::to_string(wrong * s.every());
             const double sec = s.seconds(ended - s.preLen());
-            size_t failed = 0, word = 0;
-            for (const CarrierRxFrame& f : r.frames) { failed += f.stream.failed; word += f.word_ok ? 1 : 0; }
+            // The frames of the wrong lock: where the count breaks off, the receiver
+            // has put itself right in the same call.
+            size_t failed = 0, word = 0, decoded = 0;
+            for (size_t i = 0; i < r.frames.size(); ++i) {
+                const CarrierRxFrame& f = r.frames[i];
+                if (i > 0 && f.counter != (r.frames[i - 1].counter + 1) % kAirSuperframeFrames) break;
+                failed += f.stream.failed; decoded += f.stream.decoded; word += f.word_ok ? 1 : 0;
+            }
             std::printf("  %s: held %.2f s (%zu frames, %zu codewords failed, word read in %zu), ended by %d, packets %zu, %s\n", tag.c_str(), sec,
                         r.frames.size(), failed, word, static_cast<int>(r.rx.lastLockLoss()), r.ids.size(), r.figures().c_str());
             // Twice eight frames or 4.32 s, for the lock looks alive, and the
             // preambles among them.
             const double limit = 2.0 * std::max(4.32, 8.0 * s.seconds(s.frameLen())) + s.seconds(s.frameLen() + 17 * s.preLen());
-            check(r.ids.empty() && r.rx.stats().locks_lost == 1 && r.rx.stats().codewords_ok == 0, tag + ": decodes nothing and ends");
+            check(decoded == 0 && r.rx.stats().locks_lost == 1 && (r.ids.empty() || r.rx.stats().lookback_relocks == 1),
+                  tag + ": decodes nothing and ends");
             // As NoFrames, or a little before that by a preamble that is not where
             // the wrong count puts it (14 of 80 noise draws): both are right.
             check(pi == 3 || r.rx.lastLockLoss() == CarrierLockLoss::NoFrames ||

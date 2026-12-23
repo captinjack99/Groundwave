@@ -1822,7 +1822,7 @@ inline CarrierPlan unplannedCarrierPlan(uint32_t device_rate, double center,
 /** The air interface of a carrier that nobody has set: false = frames with a
  *  header, true = the stream air interface. AudioEngineConfig::stream_air and the
  *  checks of a configuration start from it. */
-inline constexpr bool kStreamAirDefault = false;
+inline constexpr bool kStreamAirDefault = true;
 
 /** Empty when the link layer can be built on numerology `o`; otherwise the
  *  sentence the link builder gives for it: a cyclic prefix longer than half

@@ -337,7 +337,9 @@ void twoCarrierSetup(AppState& st) {
     st.modem.center_freq = 5500.f;
     st.modem.signal_bw   = 5000.f;
     st.ofdm.target_bw_hz = 5000.f;
-    st.ofdm.fft_size     = 256;
+    // 13 pilots; the frame counter needs 8.
+    st.ofdm.fft_size     = 512;
+    st.ofdm.pilot_spacing = 4;
     st.ofdm.cyclic_prefix = CyclicPrefix::CP_1_4;
     setModcod(st, Modulation::QAM64, FECRate::Rate_3_4);
     st.stream_configs[0].enabled = true;

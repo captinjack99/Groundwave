@@ -433,6 +433,7 @@ void testTwoCarriers(QCoreApplication& app) {
                                 // 5 kHz at FFT 256 has 6 pilots, and the frame
                                 // counter needs 8; with a pilot every 4 subcarriers
                                 // a frame has more symbols than the pilot word.
+                                for (OFDMParams* o : {&st.ofdm, &st.carrier2.ofdm}) { o->fft_size = 256; o->pilot_spacing = 8; }
                                 refused = carriersProblem(st, nullptr, nullptr, true);
                                 for (OFDMParams* o : {&st.ofdm, &st.carrier2.ofdm}) o->pilot_spacing = 4;
                                 refused_long = carriersProblem(st, nullptr, nullptr, true);
