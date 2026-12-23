@@ -357,7 +357,7 @@ void twoCarrierSetup(AppState& st) {
 // engine sends to the device (headerless float32 at the device rate); the
 // source reads one. 9d runs the engine against itself through a file; 9e runs
 // it against the command-line tools, which build their carrier with
-// cli::makeCliLinkConfig, in both directions.
+// cli::makeCliStreamConfig, in both directions.
 // ---------------------------------------------------------------------------
 
 std::string g_argv0;

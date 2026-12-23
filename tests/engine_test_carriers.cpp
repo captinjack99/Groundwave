@@ -225,8 +225,7 @@ std::string readText(const std::string& path) {
 // -F <fft> -s 48000 -c <center>: those five values. The bandwidth is left at
 // 0, "automatic", which the engine resolves from the sample rate and the
 // center with the rule the tools use (autoSignalBandwidthHz); nothing is
-// copied from the tools by hand. The frame target, the preamble cadence (a
-// time, 1 s, in both), and the receiver options are the engine's own. The
+// copied from the tools by hand. The receiver options are the engine's own. The
 // tools' link configuration is returned only for the printout, and carries
 // the same resolved bandwidth.
 CarrierLinkConfig toolMatchedSetup(AppState& st, float center, Modulation mod,
@@ -242,12 +241,12 @@ CarrierLinkConfig toolMatchedSetup(AppState& st, float center, Modulation mod,
     st.stream_configs[0].enabled = true;
     OFDMParams o = st.ofdm;
     o.target_bw_hz = autoSignalBandwidthHz(48000.0, center);
-    return cli::makeCliLinkConfig(o, cli::cliLinkMode(mod, rate), true);
+    return cli::makeCliStreamConfig(o, cli::cliLinkMode(mod, rate), true);
 }
 
 void printLinkConfig(const char* who, const CarrierLinkConfig& c) {
     std::printf("  %s: fft %u, sr %u, cp %zu, target_bw %.1f, guards %u/%u, runs %zu, "
-                "symbols/frame %zu, data cells/symbol %zu, pls copies %u, "
+                "symbols/frame %zu, cells/frame %zu, preamble long symbols %u, "
                 "preamble every %u frames, tx_mode %u, mmse %d, phase_tracker %d, "
                 "fine_timing %d, afc %d, pwl %d\n",
                 who, static_cast<unsigned>(c.ofdm.fft_size),
@@ -256,10 +255,10 @@ void printLinkConfig(const char* who, const CarrierLinkConfig& c) {
                 static_cast<double>(c.ofdm.target_bw_hz),
                 static_cast<unsigned>(c.ofdm.guard_left),
                 static_cast<unsigned>(c.ofdm.guard_right), c.ofdm.explicit_runs.size(),
-                static_cast<size_t>(c.frame.symbols_per_frame),
-                static_cast<size_t>(c.frame.data_cells_per_symbol),
-                static_cast<unsigned>(c.frame.pls_copies),
-                static_cast<unsigned>(c.preamble_every_frames),
+                static_cast<size_t>(c.air.frame.symbols),
+                static_cast<size_t>(c.air.frame.cells_per_frame),
+                static_cast<unsigned>(c.air.preamble_long_syms),
+                static_cast<unsigned>(c.air.preamble_every_frames),
                 static_cast<unsigned>(c.tx_mode), c.use_mmse, c.phase_tracker,
                 c.fine_timing, c.afc, c.use_pwl_demap);
 }
@@ -357,7 +356,7 @@ void testAgainstToolsAt(QCoreApplication& app, Modulation mod, FECRate rate,
     {
         AppState probe;
         const CarrierLinkConfig cfg = toolMatchedSetup(probe, center, mod, rate, fft);
-        printLinkConfig("tools' configuration (cli::makeCliLinkConfig)", cfg);
+        printLinkConfig("tools' configuration (cli::makeCliStreamConfig)", cfg);
         std::printf("  frame %zu samples, preamble %zu samples\n",
                     carrierFrameSamples(cfg), carrierPreambleSamples(cfg));
     }

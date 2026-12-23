@@ -404,15 +404,6 @@ void testTransmitterStubs() {
     check(out.empty() && tx.stats().frames == 0, "nothing was sent");
     tx.reset();
     checkEq(tx.queuedBytes(), 0, "reset empties the queue");
-
-    // With the header frames the new methods answer and nothing else changes.
-    CarrierTx old(makeCarrierLinkConfig(fft64(), static_cast<uint8_t>(8)));
-    checkEq(old.framesUntilSent(), 0, "header frames: framesUntilSent");
-    check(old.pendingMode() == -1, "header frames: pendingMode");
-    checkEq(old.superframe(), 0, "header frames: superframe");
-    check(!old.restart({}, -1), "header frames: restart");
-    const size_t sent = old.emitFrame(out);
-    check(sent > 0 && sent == out.size(), "header frames: emitFrame");
 }
 
 }  // namespace

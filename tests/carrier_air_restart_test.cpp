@@ -211,9 +211,6 @@ void testRestart() {
         }
         std::printf("  restart %s done\n", pl.name);
     }
-    // With the header frames there is nothing to start again.
-    CarrierTx old(makeCarrierLinkConfig(airtest::measuredPlans()[0].p, static_cast<uint8_t>(8)));
-    check(!old.restart({0, 0}) && old.stats().restarts == 0, "header frames: restart is refused");
 }
 
 // ---------------------------------------------------------------------------

@@ -4,8 +4,6 @@
 //   carrier_rx_recover_test afc P [RUNS] [PPM [PPM2]]
 //                                               resampler on: a transmission,
 //                                               noise, a second transmission
-//   carrier_rx_recover_test afc_old [RUNS]      the same without the stream air
-//                                               interface
 //   carrier_rx_recover_test demod P             after a failed attempt the
 //                                               receiver is as a new one
 //   carrier_rx_recover_test retune P            a front-end step on samples that
@@ -166,50 +164,6 @@ void afc(size_t pi, size_t runs, double ppm, double ppm_back) {
     check(worst_ppm < 1.0, std::string(plan.name) + ": noise does not leave the clock ratio off");
 }
 
-/// The same without the stream air interface.
-void afcOld(size_t runs) {
-    const OFDMParams ofdm = plans()[0].p;
-    constexpr uint8_t mode = 8;
-    CarrierLinkConfig cfg = makeCarrierLinkConfig(ofdm, mode, 0.100, 1.0);
-    cfg.afc = true;
-    CarrierTx tx(cfg);
-    std::mt19937 rng(5);
-    ComplexBuf one;
-    for (size_t i = 0; i < 40; ++i) {
-        while (tx.queuedBytes() < 2 * tx.framePayloadBytes()) {
-            std::vector<uint8_t> d(40);
-            for (uint8_t& b : d) b = static_cast<uint8_t>(rng());
-            tx.push(0, d.data(), d.size());
-        }
-        tx.emitFrame(one);
-    }
-    double power = 0.0;
-    for (const ComplexSample& v : one) power += std::norm(v);
-    power /= static_cast<double>(one.size());
-    const double sigma2 = power / std::pow(10.0, (static_cast<double>(linkModeLossPointDb(mode)) + 3.0) / 10.0);
-    size_t locked = 0;
-    double worst_ppm = 0.0;
-    for (size_t run = 0; run < runs; ++run) {
-        ComplexBuf y = one;
-        y.resize(y.size() + static_cast<size_t>(8.0 * ofdm.sample_rate), ComplexSample(0.f, 0.f));
-        const size_t second = y.size();
-        y.insert(y.end(), one.begin(), one.end());
-        y.resize(y.size() + 4096, ComplexSample(0.f, 0.f));
-        addNoise(y, sigma2, 100 + run);
-        CarrierRx rx(cfg);
-        Result r;
-        feed(rx, y.data(), second, 480, r);
-        const uint64_t c0 = r.st.codewords_ok;
-        worst_ppm = std::max(worst_ppm, std::fabs(static_cast<double>(rx.clockPpm())));
-        feed(rx, y.data() + second, y.size() - second, 480, r);
-        locked += r.st.codewords_ok > c0;
-    }
-    std::printf("  old format: second transmission decoded in %zu of %zu runs; clock left at %.1f ppm at most\n",
-                locked, runs, worst_ppm);
-    check(locked == runs, "old format: the second transmission is decoded in every run");
-    check(worst_ppm < 1.0, "old format: noise does not leave the clock ratio off");
-}
-
 // ---------------------------------------------------------------------------
 // What a failed attempt leaves behind
 // ---------------------------------------------------------------------------
@@ -342,7 +296,6 @@ int main(int argc, char** argv) {
     auto arg = [&](int i, double dflt) { return argc > i ? std::atof(argv[i]) : dflt; };
     const size_t pi = static_cast<size_t>(arg(2, 0));
     if (what == "afc") afc(pi, static_cast<size_t>(arg(3, 10)), arg(4, 0.0), arg(5, arg(4, 0.0)));
-    else if (what == "afc_old") afcOld(static_cast<size_t>(arg(2, 10)));
     else if (what == "demod") demodAfterFailure(pi);
     else if (what == "retune") retune(pi);
     else if (what == "held") held();
