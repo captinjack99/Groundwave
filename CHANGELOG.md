@@ -32,12 +32,7 @@ one.
 
 - **No header in the frames.** The mode, the frame counter, and the check of
   the plan travel as signs on the pilots, which the receiver removes once it
-  knows them, so every data cell carries payload. The frame header with its
-  copies and the filler behind the last whole codeword of a frame are gone.
-- **One frame format in the library.** The codec of the frames with a header,
-  and the configuration fields that repeated numbers of the air interface, are
-  gone. `link_modes.hpp` holds the mode table, the packet format, and the
-  preamble rules.
+  knows them, so every data cell carries payload.
 - **Codewords run across frames.** The data cells of all frames form one
   stream, cut into codewords from fixed restart points in a superframe of 64
   frames. The robust modes pass a convolutional interleaver and the dense
@@ -55,10 +50,8 @@ one.
   preamble is found.
 - **Dropouts and noise bursts are recognized.** A detector marks the symbols a
   burst or a hole has hit, and the decoder gives them little or no weight.
-- **The frame length is no longer a setting.** The format fixes it. Plan files
-  are version 5. A version 4 file still loads, and a pinned length is dropped
-  with a note. `gw_encode`, `gw_decode`, and `gw_modem` refuse
-  `--frame-symbols`.
+- **The format fixes the frame length.** Plan files are version 5. Files of
+  versions 2 to 4 still load.
 - **The command-line tools use it too.** A `.raw` file decodes from its first
   preamble to its last whole codeword. A file made with another set of declared
   modes decodes when both sets give the same preamble length. `gw_decode`
@@ -92,9 +85,22 @@ are not compatible where noted.
   mode needs and what its data-carrier count needs to be acquired at all; a
   carrier 16 symbols cannot cover is refused. Acquisition and the periodic
   preamble check use one statistic with thresholds set from a stated
-  false-alarm rate, replacing the thresholds by FFT size. Carriers with 23 or
-  more data carriers at QPSK 1/2 keep K = 2 and their old preamble. A carrier
-  with another K does not interoperate with an older build.
+  false-alarm rate, replacing the thresholds by FFT size. On a plan that is
+  not narrow, two long symbols can be acquired from 21 data carriers, and at
+  QPSK 1/2 a carrier with 24 or more keeps K = 2. The count comes from the
+  modes the carrier declares (the configured mode, the VCM slots, and the
+  whole adaptive ladder), not from the mode being sent, so two ends with the
+  same plan build the same preamble.
+- **A plan can pin its preamble length.** `"frame_profile": {"long_syms": 6}`
+  in a carrier entry, 2 to 16, or 0 for automatic; both ends must carry the
+  same value. A pin below the K that automatic would pick for the plan's
+  declared modes is refused at load and at start with a sentence naming the
+  field, the value, and the limit; it is never raised. The TX panel has a
+  field for carrier 1's pin, "Pre".
+- **The receiver reports a far end with another preamble length.** It counts
+  the long preamble symbols the far end sends. When the count differs from its
+  own, the engine says so once per change, again after 60 s if it persists,
+  naming both counts and what to change.
 - **The receiver refuses what it cannot decode.** A preamble whose measured
   offset is past the correction limit is refused instead of locked on. The
   timing estimate no longer jumps by a pilot-grid alias period at low signal
@@ -153,7 +159,7 @@ are not compatible where noted.
   paths in place of the strongest one, and shortens its averaging when the
   channel moves. Two equally strong paths half a cyclic prefix apart that fade
   independently at 0.5 Hz used to lose 42 to 59 % of the 16-QAM codewords at any
-  signal level, with a header or without; they now lose none at 24 dB over the
+  signal level; they now lose none at 24 dB over the
   mode's limit and under 1 % at 12 dB. An echo at nine tenths of the prefix lost
   64 to 69 % and now loses none. Over 209 channels no case got worse by more
   than 1 codeword in 1000. The transmitted signal is unchanged.
@@ -438,14 +444,14 @@ are not compatible where noted.
 
 ### FEC and outer code
 
-- **LDPC payload capacity is floor(k/8) bytes** (`payloadBytes()`); the frame,
-  the outer code and the tools all use it. `infoBytes()` is only a buffer size.
+- **LDPC payload capacity is floor(k/8) bytes** (`payloadBytes()`); the
+  codeword, the outer code and the tools all use it. `infoBytes()` is only a buffer size.
 - **Reed–Solomon is active at every code rate.** A payload longer than one
   255-byte codeword is split into byte-interleaved codewords (two at the Short
   8/9 and 9/10 rates, 2–5 at the Normal block), each with 16 parity bytes. It
   used to switch itself off at 8/9 and 9/10. A failed RS decode leaves the
   block exactly as received.
-- **Frames are accepted on Reed–Solomon plus CRC**, never on the decoder's
+- **Codewords are accepted on Reed–Solomon plus CRC**, never on the decoder's
   "converged" flag.
 - **Layered min-sum BP is the default decoder.** ORBGRAND is opt-in and is
   refused, with the reason shown, wherever its query budget cannot cover the
@@ -492,13 +498,12 @@ tools share both.
 - **The command-line tools use the same carrier.** A `gw_encode` file decodes
   in the library receiver and library output decodes in `gw_decode`, both
   directions tested. `gw_decode` exits 3 with one line when it finds no
-  preamble, no frame, no accepted codeword, or no packet, and refuses a file
-  from an earlier build. The default audio bitrate follows the mode, and a
+  preamble, no frame, no accepted codeword, or no packet. The default audio bitrate follows the mode, and a
   `-b` the mode cannot carry is refused. `gw_modem` sends and receives
   through the same carrier, and places its test slip by frame count.
-- **Configuration files are version 4**: `device`, and `carriers` holding one
-  or two carriers, each with its numerology or a band plan. Version 2 and 3
-  files still load. A carrier saved with a band plan is derived again on
+- **Configuration files are version 5**: `device`, and `carriers` holding one
+  or two carriers, each with its numerology or a band plan. Files of versions
+  2 to 4 still load. A carrier saved with a band plan is derived again on
   load, and a plan that is refused fails the load with its reason. The JSON
   reader refuses cut-off input, trailing text, duplicate keys, and a field of
   the wrong type, with the position or the field's name, and applies a file
@@ -675,12 +680,6 @@ tools share both.
   35 dB loses nothing at 5 Hz/s. The rate is used only when it stands
   clear of its own noise, and a carrier that does not drift is received
   exactly as before. `CarrierLinkConfig::follow_drift_rate` turns it off.
-- **The preamble check threshold depends on the FFT size** (0.30 from 256,
-  0.25 at 128, 0.20 at 64 and below). The fixed 0.30 read 10 % of real
-  preambles as absent at FFT 64 and 2 % at 128 at the lowest mode's
-  threshold SNR. At FFT 64 the lower threshold lets a third to two thirds
-  of payload positions pass as a preamble, so a slipped frame is caught by
-  one check in two or three there.
 - **Two I/Q carriers on different pairs run.** The filter request counted
   a carrier on another I/Q pair as a neighbor and refused the pair.
 - **An I/Q carrier and the DC blocker.** With the blocker on, a cutoff
@@ -705,18 +704,13 @@ tools share both.
   preamble-and-frame lengths, at least 0.5 s. Every frame the transmitter
   makes in a burst decodes, first and last included, with the squelch on
   and off, on one carrier and on two (64-QAM 2/3 and 3/4, noise 30 dB
-  under the carrier, 30 bursts with the squelch off). Between bursts a
-  receiver still counts one or two failed frames: decodes of noise whose
-  PLS is not accepted.
+  under the carrier, 30 bursts with the squelch off).
 - **The loader, the saver, and the GUI refuse the carrier pairs the engine
   refuses.** They now count the receiver's carrier-offset pull-in range when
   two carriers are checked; without it they accepted pairs that the engine
   then refused at Start.
-- **`gw_decode` no longer refuses a file by its length.** Every file goes
-  through the current receiver, and the older `gw_encode` layout is named
-  only when nothing decoded. A recording that begins with a lead-in or with
-  silence, and happened to match the older layout's length, used to be
-  refused.
+- **`gw_decode` does not refuse a file by its length.** A file that is not a
+  whole number of frames is decoded as far as it goes, with a warning.
 - **The device rate can follow the device.** With the automatic setting and
   a hardware device pair, the engine takes the highest rate both devices
   list. When they share none it takes the higher of the two, lets the audio
@@ -730,8 +724,8 @@ tools share both.
 - **The engine and the command-line tools are tested against each other
   through files.** The engine's passband is decoded by `gw_decode`, and a
   file from `gw_encode` is decoded by the engine, at QPSK 1/2 with FFT 256,
-  16-QAM 3/4 with FFT 512, and 64-QAM 2/3 with FFT 1024. The engine uses
-  the same 0.1 s frame target and 1 s preamble cadence as the tools. The
+  16-QAM 3/4 with FFT 512, and 64-QAM 2/3 with FFT 1024. The engine and the
+  tools build a carrier by the same frame and preamble rules. The
   `preamble_interval` setting is no longer used by the link layer, and a
   configuration file that carries another value loads with a note.
 - **An automatic bandwidth is the same number everywhere.** The engine, the
@@ -740,14 +734,12 @@ tools share both.
   at a 12 kHz center and 48 kHz sampling). The TX panel used to take up to
   98 %, and the engine run without the GUI passed the unresolved zero on.
   An explicit bandwidth is unchanged.
-- **A locked receiver checks where each periodic preamble falls.** When the
-  preamble is missing or displaced the receiver drops its lock there and
-  searches again, so a transmitter restart or an unreported clock slip
-  costs about one preamble period (2 to 9 frames measured at a cadence of
-  10) where it used to cost the whole no-frame limit of 4.4 to 5.6 s. The
-  check passes a preamble whose metric is 0.30 or more: true preambles of
-  the most robust mode all pass down to −6.5 dB Es/N0, and a stream
-  displaced by a symbol or by 150 samples never measured above 0.243.
+- **A locked receiver checks where each periodic preamble falls.** A
+  preamble found elsewhere ends the lock and the search starts again from
+  there, so a transmitter restart or an unreported clock slip costs about one
+  preamble interval and not the whole no-frame limit. One preamble that
+  cannot be read is passed over and the channel estimate stays; two in a row
+  end the lock.
 - **Acquisition no longer locks on a sidelobe or on the later of two
   preambles.** A search window that opened inside the short training block
   could lock at the same wrong position on every attempt and never recover;
@@ -794,6 +786,11 @@ tools share both.
   next codeword, so a packet no longer has to fit one codeword. A lost
   codeword loses the packets that touch it and the pointer picks up at the
   next one.
+- **Bit order per mode.** The order of a full codeword's bits is chosen from
+  two measured on every mode of 256-QAM and above: a seeded permutation, and
+  the `BitInterleaver` default order, which modes 26, 29, 38, 39, 41, 42, and
+  43 use (256-QAM 2/3 and 5/6, and 4096-QAM at every rate but 4/5), where it
+  measured better by 0.05 to 0.42 dB. `link_modes_test` pins the choice.
 - **Scrambler.** Container bytes and filler cells are scrambled with a PRBS
   seeded from the frame counter and the codeword index, so a mostly padded
   frame no longer piles its energy at the start of the symbol.
@@ -875,8 +872,9 @@ version.**
   long-body reference over a grid of whole-subcarrier offsets, with a
   threshold that counts the K bodies and the grid at a false-alarm
   probability of 1e-6. A side-lobe check, an edge alignment, and a
-  confirmation on the short block follow, then a provisional lock that is
-  dropped if the first frame's PLS fails. A block whose following symbols
+  confirmation on the short block follow, then a lock that stays provisional
+  while the receiver is Acquiring and is undone if the pilots do not give the
+  mode and the frame counter. A block whose following symbols
   keep correlating is not confirmed. Noise, and payload at −4.37 and 30 dB,
   acquire in 0 of 60 streams on each of three plans. At FFT 8192 the search
   takes 5.8 to 6.3 % of real time with a preamble in the window and 7.0 to
@@ -1014,8 +1012,8 @@ Known limits of this round:
   plan at −4.37 dB, and in 300 of 300 at 10 and 30 dB, and real preambles
   are refused in none. The case first fails when the probability is lowered
   to 1e-8 (3 of 289 FFT 64 windows not refused), so three decades of margin
-  remain. The new `carrier_link_test` group 14r3 (`testStartSweep`) sweeps
-  257 start positions at −4.37 dB and at 30 dB and fails with the old
+  remain. `testStartSweep` in `carrier_link_acquire_test`
+  sweeps 257 start positions at −4.37 dB and at 30 dB and fails with the old
   setting (3 missed).
 - **The one-symbol displacement test has an edge margin of 4.6.** At
   acquisition and in the periodic preamble check, a body one symbol outside
@@ -1027,11 +1025,9 @@ Known limits of this round:
   bursts of three frames a cell (a burst fails with other than one
   acquisition, a dropped provisional lock, or a frame not cut), at −3.37,
   −4.37, and −5.37 dB: SSB plan 1, 1, 3 and 0, 0, 0. FFT 64 1, 5, 19 and 0,
-  2, 7. FFT 128 none before or after. Of the two left on FFT 64 at −4.37 dB,
-  one is a third frame still incomplete when the stream ends and one is a
-  first header word error at the floor.
+  2, 7. FFT 128 none before or after.
 - **The accept limit of the carrier offset is tested at its edge.** In
-  `carrier_link_test` group 14v2 (`testAcceptEdge`) a preamble 0.1
+  `testAcceptEdge` of `carrier_link_acquire_test` a preamble 0.1
   subcarrier inside the limit locks and one 0.1 outside is refused, with
   the refusal counted and nothing locked, on FFT 64 and the SSB plan, with
   and without an acquisition range of 24, at 30 and −1.37 dB. A lock whose
@@ -1045,7 +1041,7 @@ Known limits of this round:
   its own estimate was not zero in 25 of 11,996 SSB locks and 5 of 11,993
   FFT 64 locks over the three low levels (none of 12,000 on FFT 128). On the
   SSB plan at −5.37 dB it applied 5.93 Hz to a preamble the search had read
-  at −0.023 subcarrier, and the first header failed. That burst now
+  at −0.023 subcarrier, and the first frame failed. That burst now
   acquires and cuts its frame. Callers that do not come from a search keep
   the estimate.
 - **A drift retune clears the channel estimator's rotation sums.** They had
@@ -1104,8 +1100,8 @@ Known limits of this round:
   The router keeps no running figure of the imbalance's slope or of the
   rejection reached, so the notice states both cases.
 - **A load never keeps what the session held.** A configuration file always
-  sets a carrier's pinned frame shape from the file: a missing
-  `frame_profile`, or a missing key in it, means automatic. A carrier entry
+  sets a carrier's pinned preamble from the file: a missing `frame_profile`,
+  or a missing key in it, means automatic. A carrier entry
   is optional in every key, for carrier 1 as for carrier 2: a key it lacks
   takes the default of its field (16-QAM, CP 1/8, no window, no reserve,
   FEC 1/2, preamble every 50, FFT 256, 48 kHz, automatic guards, and the
@@ -1114,32 +1110,29 @@ Known limits of this round:
   pins, which they reset. `config_v4_test` covers it ("A load never keeps a
   pin the session held", "Every key of a carrier entry is optional").
 - **Pins stay with the carrier, not the preset.** A preset never stores a
-  pinned frame shape, applying one keeps the carrier's pins, and a preset
-  whose modes need more than a kept pin allows is not applied, with the
-  reason ("Preset N not applied: ..." in the status bar, a red line in the
-  preset dialog). This holds in every caller of `AppState::applyPreset` and
-  `saveToPreset`, and New Config gives automatic pins. The information
-  panel shows carrier 2's frame shape in a read-only "Frame shape" row
-  ("automatic", or "pinned: long_syms K, symbols N"), set in the
-  configuration file. `gui_test` `test_pins_stay_with_the_carrier` has 9
-  checks.
+  pinned preamble, applying one keeps the carrier's pin, and a preset whose
+  modes need more than a kept pin allows is not applied, with the reason
+  ("Preset N not applied: ..." in the status bar, a red line in the preset
+  dialog). This holds in every caller of `AppState::applyPreset` and
+  `saveToPreset`, and New Config gives an automatic pin. The information panel
+  shows carrier 2's pin in a read-only "Preamble" row ("automatic", or
+  "pinned: long_syms K"), set in the configuration file. `gui_test`
+  `test_pins_stay_with_the_carrier` has 9 checks.
 - **A pinned K cannot sit below what automatic would pick.** The floor of a
   pinned `long_syms` is the K derived for the declared modes (never below 2),
   so with BPSK 1/4 declared a pin of 2 is refused on FFT 64 at 12 kHz, where
   automatic picks 5, and the sentence names the 5. In the TX panel one step
-  up from automatic (0 to 1) lands on the derived K. A pinned `symbols`
-  keeps the longest declared mode's need.
-- **`gw_encode`, `gw_decode`, and `gw_modem` take the frame shape.**
-  `--long-syms N`, `--frame-symbols N`, `--declare m:r,m:r`, and `--plan
-  file` with `--carrier N` build and decode the frame of a GUI carrier that
-  pins its shape, runs VCM slots, or adapts its modulation. `--plan` reads
-  carrier N's pinned shape and mode from a configuration file, and the
-  numerology still comes from `-F`, `-s`, `-c`, and `--bw`. A file holds no
-  VCM slots or adaptive ladder, so `--declare` names them, and options on
-  the line win over the plan. `cli_roundtrip_test` section 6 (15 checks,
-  87 passed in all) encodes a frame built for QPSK 1/2 with BPSK 1/4
-  declared and a pinned K and length, decodes every frame, and decodes none
-  when the declaration or the pin is left out.
+  up from automatic (0 to 1) lands on the derived K.
+- **`gw_encode`, `gw_decode`, and `gw_modem` take the preamble length.**
+  `--long-syms N`, `--declare m:r,m:r`, and `--plan file` with `--carrier N`
+  build and decode the carrier of a GUI setup that pins its preamble, runs VCM
+  slots, or adapts its modulation. `--plan` reads carrier N's pinned preamble
+  and mode from a configuration file, and the numerology still comes from
+  `-F`, `-s`, `-c`, and `--bw`. A file holds no VCM slots or adaptive ladder,
+  so `--declare` names them, and options on the line win over the plan.
+  `cli_roundtrip_test` section 6 (15 checks) encodes with a declared mode or a
+  pinned preamble, decodes with the same settings, and gets nothing when a
+  setting that changes the preamble is left out.
 - **A radio audio device that will not open is tried three times and
   reported once.** A listed device that is busy, refuses exclusive control,
   or fails with a driver error or no answer is tried at once and then
@@ -1186,8 +1179,8 @@ Known limits of this round:
   reports over 200 acquisitions on FFT 64 and 68 on the SSB plan). A far end
   two long symbols longer or shorter is reported with the right count in 190
   to 200 of 200 bursts at −4.37 dB, against 3 to 8 of 200 on FFT 64. On FFT 64
-  at that level 6 to 8 of 200 reports are off by one. `carrier_link_test`
-  `--far` gates the matching pair and both mismatches at −4.37 dB on the three
+  at that level 6 to 8 of 200 reports are off by one.
+  `carrier_link_frontend_test --far` gates the matching pair and both mismatches at −4.37 dB on the three
   plans.
 
 ### Receiver hardening, strict input, and new-timing recovery (third pass)
@@ -1204,7 +1197,7 @@ Known limits of this round:
   lock and searches again, whatever the cause. The counters are
   `samples_rejected`, `state_resets`, and `stall_drops` in `CarrierRxStats`.
   `CarrierRxFrame::power` and `clockPpm()` never return a value that is not a
-  number. `carrier_link_test --guards` runs each layer alone, the three
+  number. `carrier_link_frontend_test --guards` runs each layer alone, the three
   samples that caused the fault, and 200 bursts of random garbage.
 - **The receiver does not depend on input scale, and says when it drops
   samples.** The same bursts deliver the same packets at their normal level
@@ -1217,21 +1210,12 @@ Known limits of this round:
   that stayed locked after one transmission cut its frames blind, and a new
   transmission whose timing did not continue the old one (a pause that is not
   a whole number of frames, or a transmitter restart) had its preamble
-  swallowed by one of them. On the default plan, after a first transmission
-  of one or three frames, the second was missed entirely. When a frame now
-  fails its header and no codeword of it is accepted, the receiver searches
-  the samples it has just cut for a preamble that the periodic cadence does
-  not account for, steps back to it, drops the lock, and acquires the new
-  transmission from the samples it already holds. Over 5,376 runs on four
-  plans the packets of the second transmission missed fell from 26,169 to 27
-  of 142,965. The 27 are restarts whose pause lies within a few samples of a
-  whole frame, where the cadence explains the preamble and the first frame is
-  refused once by the frame-counter rule. The search runs only after a failed
-  frame (3.6 ms becomes 6.7 ms per failed frame on the default plan) and
-  caused no false relock in 4,000 bursts a plan at the loss point and 1 dB
-  below it, nor in about 5,700 failed headers 4 to 6 dB below it.
-  `CarrierRxStats::lookback_relocks` counts the events, and
-  `carrier_link_test --newtiming` gates four cases.
+  swallowed by one of them. When a frame now decodes nothing and its pilots
+  do not read as the declared word, the receiver searches the samples it has
+  just cut for a preamble that the periodic cadence does not account for,
+  steps back to it, drops the lock, and acquires the new transmission from the
+  samples it already holds. `CarrierRxStats::lookback_relocks` counts the
+  events, and `carrier_rx_loss_test timing` checks it.
 - **Resetting the receiver forgets a far-end length seen once,** so a look
   before a reset no longer pairs with a look after it.
 - **A device that gave up opening gets its tries again.** Choosing the device
@@ -1296,9 +1280,9 @@ Known limits of this round:
 
 - Configuration files: hardened JSON parser (depth, size and non-finite
   limits), every field range-checked and clamped with a message, saved
-  atomically. Files are written as version 3; version-2 files are migrated
+  atomically. Files are written as version 5; version-2 files are migrated
   (their old fixed filter lengths become automatic).
-- Version 4 files can name each carrier's transmit and receive route, its
+- Files of version 4 and later can name each carrier's transmit and receive route, its
   injection in percent, the device's channel counts, pass-through entries
   with a delay, and the calibration settings. A file without these keys
   loads as before: one mixed channel, no pass-through, level from the TX
@@ -1312,8 +1296,7 @@ Known limits of this round:
   keeps the rate it carries.
 - Presets round-trip every modem field and carry a real bandwidth that fits
   their center frequency.
-- Frame header version is checked; streams are scheduled fairly when a frame
-  is oversubscribed, with deferral instead of starvation.
+- Streams are scheduled fairly when a frame is oversubscribed, with deferral instead of starvation.
 - AMC seeds its SNR average from the first measurement and, when the channel
   falls below every threshold, drops to the most robust mode instead of
   holding the current one.
@@ -1386,8 +1369,8 @@ Known limits of this round:
 - A new Engine section in the Info panel shows the outer code, decoder,
   hierarchy, converter filters, TX queue, device xruns, per-stream protection
   and the last engine notice.
-- The received constellation shows the data cells of the decoded codewords,
-  without the PLS and filler cells.
+- The received constellation shows the data cells of the last frame that
+  completed a decoded codeword.
 - GUI: light theme fixes, status colors via properties, layout reset and
   Operate mode fixes, preset-menu leaks, spectrum axis and autorange checks.
 
@@ -1454,7 +1437,7 @@ the loopback tests never had: a fractional-sample delay at every tenth of a
 sample across eighteen FFT, guard, and cyclic-prefix geometries, a ±100 ppm
 clock offset, and carrier offsets from 0.05 Hz to 20 Hz, with the Wiener
 estimator and the phase PLL each on and off. The engine suite adds a
-modcod change that the receiver learns only from the PLS, a key-off and
+modcod change that the receiver learns only from the pilots, a key-off and
 key-on, and the device-rate decision.
 
 The engine itself now runs through its real-IF front end in test. A loopback
@@ -1471,7 +1454,7 @@ built and checked carrier by carrier, and every refusal checked for its
 reason), `run_alloc_test` (explicit run lists, the short block, transmit
 level, and timing on notched allocations at every tenth of a sample),
 `wide_cfo_test`, and `ldpc_lowrate_test`. `carrier_tx_test` and
-`carrier_link_test` cover the carrier classes, the second with the
+the `carrier_link_*_test` programs cover the carrier classes, the latter with the
 impairments a real link adds, a signal that goes away and comes back,
 dropped samples, and a transmitter restart. The test loopback channel can
 add a synthetic FM composite (audio, pilot, stereo subcarrier, and an
@@ -1527,7 +1510,7 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
   / 48 kHz) are acquired only on a plan that states an acquisition range.
   The engine does not yet widen its receive filter by that range, so in the
   engine the range is limited by the converter filter.- The most robust modes still give up some margin in the receiver. BPSK 1/2
-  sent four times loses 1 % of its codewords at −7.25 dB Es/N0 at the frame
+  sent four times loses 1 % of its codewords at −7.25 dB Es/N0 at the
   codec and at −6.30 dB through the whole receiver; BPSK on the rate-1/4
   code at −4.79 dB and −4.37 dB. About 0.5 % of streams at −6 to −5 dB miss
   their first preamble.
