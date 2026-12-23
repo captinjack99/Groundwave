@@ -55,6 +55,8 @@
 #include "../include/iq_io.hpp"
 #include "../include/link_rate.hpp"
 #include "../include/routing.hpp"
+#include "../include/air_status.hpp"
+#include "../include/rx_status.hpp"
 #include "../include/calibration.hpp"
 #include "data_bridge.hpp"
 
@@ -171,6 +173,10 @@ struct AudioEngineConfig {
     /// rate in real time, plays nowhere, and captures silence. Needs an
     /// explicit device rate. Never set by the GUI.
     bool   test_null_device = false;
+    /// TEST SEAM. True: the receivers' input screen is off and their estimator
+    /// check stays on (CarrierRx::setGuardsForTest), so an input sample that is
+    /// not a number reaches the estimators. Never set by the GUI.
+    bool   test_rx_unscreened = false;
     /// TEST SEAM. Non-empty: the receiver's real passband comes from this
     /// file (headerless float32 at the device rate) instead of the device or
     /// the loopback, at the device rate on the engine's clock (simulated time
@@ -413,6 +419,12 @@ public:
     /// released, so a test can see a carrier between a rebuild and its new
     /// figure. Release it before shutdown (shutdown releases it too).
     void holdUnitPeaksForTest(bool hold) { peak_hold_.store(hold); }
+
+    /** TEST SEAM. Stops the radio's device as if it had been unplugged; the
+     *  engine sees it on its next tick. */
+    void stopRadioForTest() {
+        onEngineThread([this]() { if (hw_audio_) hw_audio_->stop(); });
+    }
     /// The spectrum check's bands (segments, guards, reference bands) as the
     /// last build set them. Read it only while the engine thread is idle
     /// (between simulated ticks, or after a run).
@@ -594,6 +606,10 @@ public:
     /// a report read at input position `at` is kept back while it can be of the preamble first
     /// seen at `from` (`open`), which is less than half a preamble interval before it.
     static bool farReportWaits(bool& open, uint64_t& from, uint64_t at, uint64_t interval);
+
+    /** The notice for `resets` estimator resets and `stalls` stall drops of
+     *  carrier `carrier` (1 or 2), one sentence for each that is not 0. */
+    static QString receiverRestartNotice(size_t carrier, uint64_t resets, uint64_t stalls);
     /// Observation (tests): carrier `carrier`'s transmitter statistics and feed plan, read on the
     /// engine thread like linkConfigSnapshot; default while the carrier has no link.
     CarrierTxStats carrierTxStatsSnapshot(size_t carrier) const;
@@ -773,6 +789,17 @@ private:
         CarrierRxState   rx_state_prev = CarrierRxState::Searching;
         uint64_t         rx_acq_seen  = 0;
         uint64_t         rx_gone_seen = 0;
+        uint64_t         rx_moves_seen    = 0;   ///< CarrierRxStats::lock_moves already looked at
+        uint64_t         rx_followed_seen = 0;   ///< CarrierRxStats::changes_followed already looked at
+        bool             rx_moved = false;       ///< one of them rose: lockMoved() is due
+        uint64_t         rx_rule_acq_seen = 0;   ///< CarrierRxStats::acquisitions the status rule has seen
+        /// "Signal found, too weak" or the mode, while locked; made with the link.
+        std::optional<AirStatusRule> status_rule;
+        // Times the receiver dropped its lock over its own state (state_resets,
+        // stall_drops) that the last notice counted, and when it was said.
+        uint64_t         resets_said = 0;
+        uint64_t         stalls_said = 0;
+        std::chrono::steady_clock::time_point restarts_at{};
         // What the receiver has said about a far end with another plan (see
         // reportFarEnd): the event count already looked at, the value last
         // put in a notice, and when. The said value goes back to 0 when a far
@@ -1334,6 +1361,14 @@ private:
      *  last notice, and again no sooner than REJECTED_INPUT_NOTICE_INTERVAL_S later if more
      *  were removed. Called from syncRxState, on the engine thread like every other notice. */
     void reportRejectedInput(Carrier& c);
+    /** Notices for CarrierRxStats::state_resets and stall_drops, as often as
+     *  reportRejectedInput() says its own. Called from syncRxState. */
+    void reportReceiverRestarts(Carrier& c);
+    /** The lock went on in another place or mode without a gap: the frames that
+     *  failed before say nothing about those to come. */
+    void lockMoved(Carrier& c);
+    /** Carrier `c`'s status line, and no readouts without a lock. Every tick. */
+    void publishRxStatus(Carrier& c);
     /** Wide-offset handover for a carrier whose filter plan has an
      *  acquisition range (called from syncRxState on a state change and each
      *  call while locked). Moves the receive oscillator by `delta_hz` and

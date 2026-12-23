@@ -117,6 +117,8 @@ center frequency):</p>
 <h3 style="color:#0099FF;">3. Reading the Status</h3>
 <p>The <b>Status</b> dock on the right shows live RX measurements:</p>
 <ul>
+  <li><b>Status line</b>: Searching..., Signal found, acquiring..., the mode,
+      or Signal found, too weak (see Concepts).</li>
   <li><b>SNR / EVM / BER</b> — signal quality from best to most
       revealing of trouble.</li>
   <li><b>Active / Data / Pilot subcarriers</b> — derived from your
@@ -281,11 +283,22 @@ them with kernel-shifted tones that null large time-domain peaks.</p>
       cannot wind up on the idle noise floor.</li>
 </ul>
 
-<h3 style="color:#0099FF;">Sync FSM</h3>
-<p>The receiver progresses through <b>Searching</b> →
-<b>Acquiring</b> → <b>Locked</b> → <b>Tracking</b> → <b>Lost</b>
-based on Zadoff-Chu preamble correlation, pilot quality, and
-decoded codewords. The status bar shows the current state.</p>
+<h3 style="color:#0099FF;">Receive status line</h3>
+<p>The status bar, the RX panel, and the Info panel (carrier 2) show one of
+four lines:</p>
+<ul>
+  <li><b>Searching...</b> no signal has been recognized yet.</li>
+  <li><b>Signal found, acquiring...</b> a station's preamble and pilots have
+      been read and the receiver is tuning in. Wait.</li>
+  <li>The mode, for example <b>QPSK 1/2</b> (constellation and code rate): the
+      station is being received.</li>
+  <li><b>Signal found, too weak</b>: the receiver is locked on the station,
+      but too few codewords decode to hear it. Improve the antenna or the
+      level.</li>
+</ul>
+<p>SNR, EVM, MER, and the frequency and clock offsets show a dash while the
+receiver has no lock. The EVM also shows a dash until the first codeword of a
+lock has decoded.</p>
 )HTML";
 }
 
@@ -357,11 +370,11 @@ QString HelpDialog::troubleshootingHtml() const {
 <h2 style="color:#F2F2F7; font-weight:300; margin-bottom:0;">Troubleshooting</h2>
 <p style="color:#8E8E93;">Common problems and the fix for each.</p>
 
-<h3 style="color:#0099FF;">"No SNR / Sync Lost" right after enabling TX</h3>
-<p>Wait 1–2 seconds. In software loopback the receiver needs a Zadoff-Chu
-preamble to lock; preambles are sent every 50 frames by default. The
-SyncFSM transitions Searching → Acquiring → Locked over a few hundred
-milliseconds.</p>
+<h3 style="color:#0099FF;">"Searching..." right after enabling TX</h3>
+<p>Wait a few seconds. The receiver tunes in at a preamble, which the plan
+sends at a regular interval, and then reads the mode from the pilots. The line
+goes from <b>Searching...</b> to <b>Signal found, acquiring...</b> to the mode.
+Narrow plans take longer.</p>
 <p>If it persists: open Tuning panel and check <b>AFC enabled</b>. If
 you're in HW audio mode, verify the playback and capture devices
 actually carry signal — try setting both to the same loopback device.</p>

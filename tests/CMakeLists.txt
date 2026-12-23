@@ -440,11 +440,12 @@ if(TARGET gw_gui)
     set(GW_ENGINE_amc_cap amc-cap)
 
     # The engine on the stream air interface.
-    set(GW_ENGINE_stream_ENTRIES stream)
+    set(GW_ENGINE_stream_ENTRIES stream stream_status)
     set(GW_ENGINE_stream
         feed-plan start-audio pause-resume robust-fft64 own-codec two-carriers
         mode-change refusals front-end front-end-iq front-end-tuner held-burst
         latency far-end)
+    set(GW_ENGINE_stream_status status-text status-move status-noise status-device status-restart)
 
     # What a listener hears and reads on it.
     set(GW_ENGINE_monitor_ENTRIES monitor live_edits capture_hole device_queue device_health readouts)

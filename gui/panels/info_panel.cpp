@@ -2,6 +2,7 @@
  * @file info_panel.cpp
  */
 #include "info_panel.hpp"
+#include "rx_status.hpp"
 #include "../../include/link_rate.hpp"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -302,17 +303,6 @@ void InfoPanel::refreshLive() {
     }
 }
 
-static const char* c2SyncName(SyncState s) {
-    switch (s) {
-        case SyncState::Searching: return "Searching";
-        case SyncState::Acquiring: return "Acquiring";
-        case SyncState::Locked:    return "Locked";
-        case SyncState::Tracking:  return "Tracking";
-        case SyncState::Lost:      return "SYNC LOST";
-        default: return "—";
-    }
-}
-
 void InfoPanel::refreshCarrier2(const CarrierReadout& c2) {
     c2_box_->setVisible(c2.enabled);
     if (!c2.enabled) return;
@@ -338,7 +328,8 @@ void InfoPanel::refreshCarrier2(const CarrierReadout& c2) {
     c2_shape_->setText(pin_k == 0 ? QString("automatic")
                                   : QString("pinned: long_syms %1").arg(static_cast<int>(pin_k)));
 
-    c2_sync_->setText(c2SyncName(c2.stats.sync_state));
+    c2_sync_->setText(c2.running ? QString::fromStdString(rxStatusText(c2.stats))
+                                 : QStringLiteral("—"));
     c2_snr_->setText(std::isfinite(c2.stats.snr_db)
         ? QString("%1 dB").arg(c2.stats.snr_db, 0, 'f', 1) : QString("—"));
     if (!std::isfinite(c2.stats.ber_estimate))

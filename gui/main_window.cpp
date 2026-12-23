@@ -2,6 +2,7 @@
  * @file main_window.cpp
  */
 #include "main_window.hpp"
+#include "rx_status.hpp"
 
 #include "widgets/spectrum_widget.hpp"
 #include "widgets/constellation_widget.hpp"
@@ -189,18 +190,14 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
             alarm_panel_, &AlarmPanel::onAlarmsUpdated);
     connect(&bridge_, &DataBridge::statsUpdated,
             [this](gw::ModemStats s) {
-        // Update status bar — full FSM state name (Searching/Acquiring/Locked/
-        // Tracking/Lost) instead of just locked/unlocked, so the user can see
-        // intermediate transitions during acquisition or lock loss.
-        status_snr_->setText(QString("SNR  %1 dB").arg(s.snr_db, 0, 'f', 1));
-        const char* name = gw::syncStateName(s.sync_state);
-        bool good = (s.sync_state == SyncState::Locked ||
-                     s.sync_state == SyncState::Tracking);
-        bool bad  = (s.sync_state == SyncState::Lost);
-        // The receiver tunes in over seconds: say that it is at work.
-        const bool tuning = s.sync_state == SyncState::Acquiring;
+        // Status bar: the receive status line and the SNR, a dash without one.
+        status_snr_->setText(std::isfinite(s.snr_db)
+            ? QString("SNR  %1 dB").arg(s.snr_db, 0, 'f', 1)
+            : QStringLiteral("SNR  —"));
+        const bool good = (s.rx_status == RxStatus::Receiving);
+        const bool bad  = (s.rx_status == RxStatus::TooWeak);
         status_sync_->setText(QString(good ? "● %1" : (bad ? "✗ %1" : "○ %1"))
-                                  .arg(tuning ? QString("%1...").arg(name) : QString(name)));
+                                  .arg(QString::fromStdString(rxStatusText(s))));
         status_sync_->setStyleSheet(
             QString("color:%1;font-size:11px;")
                 .arg((good ? style::textOk()
@@ -1390,15 +1387,15 @@ void MainWindow::buildMenuBar() {
 // =========================================================================
 
 void MainWindow::buildStatusBar() {
-    status_sync_ = new QLabel("○ UNLOCKED");
+    status_sync_ = new QLabel("○ Searching...");
     status_sync_->setStyleSheet("color:#FF9F0A;font-size:11px;");
     status_sync_->setMinimumWidth(90);
     status_sync_->setToolTip(
-        "Receive synchronization state: Searching, Acquiring, Locked, "
-        "Tracking, or Lost. Green = locked; amber = transitioning; "
-        "red = lost.");
+        "What is being received: Searching..., Signal found, acquiring..., "
+        "the mode (modulation and code rate), or Signal found, too weak. "
+        "Green = receiving; amber = no lock yet; red = too weak.");
 
-    status_snr_ = new QLabel("SNR  0.0 dB");
+    status_snr_ = new QLabel("SNR  —");
     status_snr_->setStyleSheet("color:#8E8E93;font-size:11px;"
                                "font-family:'SF Mono',Menlo,'DejaVu Sans Mono',monospace;");
     status_snr_->setMinimumWidth(90);

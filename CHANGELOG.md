@@ -48,6 +48,22 @@ one.
   The frames that pass while it does so are kept and decoded afterward, so the
   packets in them are not lost. The receive gain is held from the moment a
   preamble is found.
+- **A lock lasts through a weak spell and a mode change.** When nothing
+  decodes, the receiver keeps its place and reads the mode and the counter
+  again from the samples it holds, first soon and then at most 10 s apart. If
+  either is new it goes on from there, without tuning in again. The clock
+  correction rests while the pilots do not read as that mode and counter.
+- **A mode change can be told ahead.** A transmitter built on the library can
+  announce the new mode and the superframe it starts in, and the receiver
+  changes over with no packet lost. Off by default; the application does not
+  use it yet, and there a listener finds a new mode by itself within seconds.
+- **The status line says what a listener can do.** It reads "Searching...",
+  "Signal found, acquiring...", the mode as constellation and code rate, or
+  "Signal found, too weak", in the status bar, the RX panel, and for carrier 2
+  in the Info panel. SNR, EVM, MER, and the offsets show a dash without a lock,
+  also after a stop or a lost device, and no alarm is raised on a figure that
+  is not there. The receiver's own estimator resets and stall drops are said as
+  notices, as rejected input samples are.
 - **Dropouts and noise bursts are recognized.** A detector marks the symbols a
   burst or a hole has hit, and the decoder gives them little or no weight.
 - **The format fixes the frame length.** Plan files are version 5. Files of

@@ -2058,9 +2058,12 @@ int main() {
 #include "widgets/spectrum_widget.hpp"
 #include "panels/info_panel.hpp"
 #include "panels/param_edit.hpp"
+#include "panels/rx_panel.hpp"
+#include "panels/tuning_panel.hpp"
 #include "panels/tx_panel.hpp"
 
 #include "hw_audio.hpp"
+#include "rx_status.hpp"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -2645,6 +2648,84 @@ void test_panel_uses_device_rate() {
     }
 }
 
+// The texts of all labels of `w`.
+QStringList labelTexts(const QWidget& w) {
+    QStringList out;
+    for (const QLabel* l : w.findChildren<QLabel*>()) out << l->text();
+    return out;
+}
+
+// The receive status line: its four texts, a dash for a figure that is not
+// there, and no alarm on one.
+void test_receive_status_line() {
+    gw::ModemStats none;
+    REQUIRE("status_default_is_searching", gw::rxStatusText(none) == "Searching...");
+    REQUIRE("status_default_has_no_figure",
+            std::isnan(none.snr_db) && std::isnan(none.evm_percent) && std::isnan(none.cfo_total_hz) &&
+            std::isnan(none.clock_ppm));
+
+    gw::ModemStats got;
+    got.rx_status    = gw::RxStatus::Receiving;
+    for (uint8_t i = 0; gw::linkMode(i); ++i)
+        if (gw::linkMode(i)->mod == gw::Modulation::QPSK && gw::linkMode(i)->rate == gw::FECRate::Rate_1_2)
+            got.rx_mode = i;
+    got.snr_db       = 21.4f;
+    got.evm_percent  = 7.25f;
+    got.cfo_total_hz = 12.3f;
+    got.clock_ppm    = 4.56f;
+    got.sync_state   = gw::SyncState::Locked;
+    got.frames_rx    = 100;
+    got.frames_ok    = 99;
+    got.ber_estimate = 0.f;
+    REQUIRE("status_receiving_is_the_mode", gw::rxStatusText(got) == "QPSK 1/2");
+    gw::ModemStats weak = got;
+    weak.rx_status = gw::RxStatus::TooWeak;
+    REQUIRE("status_too_weak", gw::rxStatusText(weak) == "Signal found, too weak");
+    gw::ModemStats acq = none;
+    acq.rx_status = gw::RxStatus::Acquiring;
+    REQUIRE("status_acquiring", gw::rxStatusText(acq) == "Signal found, acquiring...");
+    gw::ModemStats gone = got;
+    gw::clearRxReadouts(gone);
+    REQUIRE("status_cleared_keeps_counts",
+            gw::rxStatusText(gone) == "Searching..." && std::isnan(gone.snr_db) && std::isnan(gone.evm_percent) &&
+            std::isnan(gone.cfo_total_hz) && std::isnan(gone.clock_ppm) && gone.frames_rx == 100 &&
+            gone.frames_ok == 99);
+
+    gw::AppState state;
+    gw::RxPanel rx(state);
+    gw::TuningPanel tuning(state);
+    rx.onStatsUpdated(got);
+    tuning.onStatsUpdated(got);
+    const QStringList with = labelTexts(rx), tuned = labelTexts(tuning);
+    REQUIRE("rx_panel_shows_mode_and_figures",
+            with.contains("QPSK 1/2") && with.contains("21.4 dB") && with.contains("7.25 %") &&
+            with.contains("22.79 dB") && with.contains("12.3 Hz"));
+    REQUIRE("tuning_panel_shows_figures", tuned.contains("Clock: 4.56 ppm"));
+    rx.onStatsUpdated(gone);
+    tuning.onStatsUpdated(gone);
+    const QStringList without = labelTexts(rx), untuned = labelTexts(tuning);
+    REQUIRE("rx_panel_shows_dashes",
+            without.contains("Searching...") && without.count(QStringLiteral("—")) - with.count(QStringLiteral("—")) == 4);
+    REQUIRE("tuning_panel_shows_dashes",
+            untuned.contains(QStringLiteral("CFO: — Hz")) && untuned.contains(QStringLiteral("Clock: — ppm")));
+    bool nan_text = false;
+    for (const QString& t : without + untuned) nan_text = nan_text || t.contains("nan", Qt::CaseInsensitive);
+    REQUIRE("no_label_says_nan", !nan_text);
+
+    state.stats = gone;
+    state.updateAlarms();
+    REQUIRE("no_alarm_on_a_missing_figure", !state.alarm_status.snr_low && !state.alarm_status.evm_high);
+    // Frame after frame fails under a standing lock: weak, not lost.
+    state.stats = weak;
+    state.stats.sync_state = gw::SyncState::Lost;
+    state.updateAlarms();
+    REQUIRE("too_weak_is_not_sync_lost", !state.alarm_status.sync_lost);
+    state.stats = gone;
+    state.stats.sync_state = gw::SyncState::Lost;
+    state.updateAlarms();
+    REQUIRE("a_lost_lock_is_sync_lost", state.alarm_status.sync_lost);
+}
+
 // Every rate the Rate list offers passes the edit check, whatever the devices
 // report, and choosing it sets the device rate, the flag, and the axis;
 // choosing Automatic again keeps the rates and sets the flag.
@@ -2979,6 +3060,7 @@ int main(int argc, char** argv) {
         test_preset_with_automatic_rate();
         test_spectrum_axis_matches_data();
         test_panel_uses_device_rate();
+        test_receive_status_line();
         test_rate_list_walk();
         test_unsaveable_session_is_reported();
         test_refused_copies_are_numbered();

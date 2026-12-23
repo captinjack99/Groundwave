@@ -27,6 +27,14 @@
  *                  none counted as lost
  *   latency        the latency shown against the packets really on their way
  *   far-end        another end's preamble: said for a stream of them, not for one
+ *   status-text    the status line and the readouts on a signal, on a new mode,
+ *                  on the signal 6 dB under the mode's loss point, and after it
+ *                  has gone; two carriers have a line each
+ *   status-move    a new mode that the receiver takes by moving its lock: nothing
+ *                  says after it that the lock was lost or is new
+ *   status-noise   60 s of noise: "Searching..." and nothing else
+ *   status-device  a radio device that stops takes the lock and the figures
+ *   status-restart the receiver's own resets are said
  */
 #include "engine_test_common.hpp"
 
@@ -1124,6 +1132,364 @@ void testFarEnd(QCoreApplication& app) {
     std::remove(in.c_str());
 }
 
+// ---- The receive status line -----------------------------------------------
+
+struct LineSample {
+    double     t = 0.0;
+    ModemStats s;
+};
+
+// Carrier 1's published line and figures every 0.1 s from 0.1 s to `until`.
+void sampleLine(std::vector<Step>& steps, std::vector<LineSample>& out, double until) {
+    for (int i = 1; 0.1 * i < until; ++i)
+        steps.push_back({0.1 * i, [&out, i](AudioEngine&, AppState& st) {
+                             std::lock_guard<std::mutex> lk(st.mtx);
+                             out.push_back({0.1 * i, st.stats});
+                         }});
+}
+
+// The lines in the order shown, each once, with the time it came up.
+std::vector<std::pair<std::string, double>> linesOf(const std::vector<LineSample>& v) {
+    std::vector<std::pair<std::string, double>> out;
+    for (const LineSample& p : v) {
+        const std::string text = rxStatusText(p.s);
+        if (out.empty() || out.back().first != text) out.push_back({text, p.t});
+    }
+    return out;
+}
+
+void printLines(const std::vector<std::pair<std::string, double>>& lines) {
+    for (const auto& l : lines) std::printf("    %6.1f s  %s\n", l.second, l.first.c_str());
+}
+
+size_t lineAt(const std::vector<std::pair<std::string, double>>& lines, const std::string& text) {
+    for (size_t i = 0; i < lines.size(); ++i)
+        if (lines[i].first == text) return i;
+    return lines.size();
+}
+
+// A figure with no lock, or none with one. The EVM may be missing for a while
+// after a lock (no codeword yet); it is never there without one.
+size_t wrongFigures(const std::vector<LineSample>& v) {
+    size_t wrong = 0;
+    for (const LineSample& p : v) {
+        const bool lock = p.s.rx_status == RxStatus::Receiving || p.s.rx_status == RxStatus::TooWeak;
+        const bool any  = std::isfinite(p.s.snr_db) || std::isfinite(p.s.cfo_total_hz) ||
+                          std::isfinite(p.s.clock_ppm) || std::isfinite(p.s.evm_percent);
+        const bool all  = std::isfinite(p.s.snr_db) && std::isfinite(p.s.cfo_total_hz) &&
+                          std::isfinite(p.s.clock_ppm);
+        if (lock ? !all : any) ++wrong;
+    }
+    return wrong;
+}
+
+const char* const kSearching = "Searching...";
+const char* const kAcquiring = "Signal found, acquiring...";
+const char* const kTooWeak   = "Signal found, too weak";
+
+void testStatusText(QCoreApplication& app) {
+    std::printf("\n--- status-text: the line and the readouts ---\n");
+    char m[360];
+    const auto setup = [](AppState& st, AudioEngineConfig& ec) {
+        ec.loopback_real_if = true;
+        ec.loopback_channel.snr_db = 30.0;
+        st.stream_configs[0].enabled = true;
+        setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+        toneStreams(st);
+    };
+    // A good signal, then another mode, then nothing but the noise.
+    {
+        std::vector<LineSample> v;
+        std::vector<Step> steps;
+        sampleLine(steps, v, 50.0);
+        steps.push_back({12.05, [](AudioEngine& e, AppState& st) {
+                             changeMode(e, st, 0, Modulation::QAM16, FECRate::Rate_3_4);
+                         }});
+        steps.push_back({30.05, [](AudioEngine&, AppState& st) {
+                             std::lock_guard<std::mutex> lk(st.mtx);
+                             st.tx_enabled = false;
+                         }});
+        std::stable_sort(steps.begin(), steps.end(),
+                         [](const Step& a, const Step& b) { return a.seconds < b.seconds; });
+        // The complex loopback: the real one brings no samples while the
+        // transmitter is off.
+        (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                            setup(st, ec);
+                            ec.loopback_real_if = false;
+                            ec.loopback_snr = 30.f;
+                        },
+                        50.0, steps);
+        const auto lines = linesOf(v);
+        printLines(lines);
+        const size_t acq = lineAt(lines, kAcquiring), first = lineAt(lines, "QPSK 1/2"),
+                     second = lineAt(lines, "16-QAM 3/4");
+        check(!lines.empty() && lines[0].first == kSearching && acq < first && first < second && second < lines.size(),
+              "a signal is searched for, acquired, and named by its mode, and a new mode by its own");
+        std::snprintf(m, sizeof(m), "the mode's name is only a mode sent: %zu line(s) of another kind",
+                      static_cast<size_t>(std::count_if(lines.begin(), lines.end(), [](const auto& l) {
+                          return l.first != kSearching && l.first != kAcquiring && l.first != "QPSK 1/2" &&
+                                 l.first != "16-QAM 3/4";
+                      })));
+        check(std::all_of(lines.begin(), lines.end(), [](const auto& l) {
+                  return l.first == kSearching || l.first == kAcquiring || l.first == "QPSK 1/2" ||
+                         l.first == "16-QAM 3/4";
+              }), m);
+        check(!lines.empty() && lines.back().first == kSearching && lines.back().second > 30.0 &&
+                  lines.back().second < 40.0,
+              "with the signal gone the line is back at Searching... within 10 s");
+        std::snprintf(m, sizeof(m), "figures with a lock and none without: %zu of %zu samples are wrong",
+                      wrongFigures(v), v.size());
+        check(wrongFigures(v) == 0, m);
+        check(std::any_of(v.begin(), v.end(), [](const LineSample& p) { return std::isfinite(p.s.evm_percent); }),
+              "an EVM is shown once a codeword has decoded");
+    }
+    // The same signal 6 dB under the mode's loss point. The channel's SNR is over
+    // half the device rate, the loss point over the occupied band.
+    {
+        CarrierLinkConfig cfg;
+        (void)runEngine(app, setup, 0.1, {}, [&](AudioEngine& e) { cfg = e.linkConfigSnapshot(0); });
+        const SubcarrierAllocation a = computeAllocation(cfg.ofdm);
+        const double band = static_cast<double>(a.dataCount() + a.pilotCount()) * cfg.ofdm.sample_rate /
+                            static_cast<double>(cfg.ofdm.fft_size);
+        const double loss = linkModeLossPointDb(cfg.tx_mode);
+        const double snr  = loss - 6.0 - 10.0 * std::log10(24000.0 / band);
+        std::printf("  mode %u: loss point %.1f dB, sent at %.1f dB in the band\n", cfg.tx_mode, loss, loss - 6.0);
+        std::vector<LineSample> v;
+        std::vector<Step> steps;
+        sampleLine(steps, v, 90.0);
+        CarrierRxStats rx;
+        (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                            setup(st, ec);
+                            ec.loopback_channel.snr_db = snr;
+                        },
+                        90.0, steps, [&](AudioEngine& e) { rx = e.carrierRxStatsSnapshot(0); });
+        const auto lines = linesOf(v);
+        printLines(lines);
+        std::printf("    %llu locks, %llu lost, %llu of %llu codewords decoded\n",
+                    static_cast<unsigned long long>(rx.acquisitions), static_cast<unsigned long long>(rx.locks_lost),
+                    static_cast<unsigned long long>(rx.codewords_ok), static_cast<unsigned long long>(rx.codewords));
+        check(lineAt(lines, kTooWeak) < lines.size() && !v.empty() && rxStatusText(v.back().s) == kTooWeak,
+              "a signal too weak to decode is said to be, and still is at the end");
+        check(wrongFigures(v) == 0, "with it, the figures of the lock");
+    }
+    // Two carriers: a line each.
+    {
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) { twoCarrierSetup(st); }, 20.0, {});
+        const ModemStats one = r.end.stats, two = r.end.status.carrier2.stats;
+        check(rxStatusText(one) == "64-QAM 3/4" && rxStatusText(two) == "256-QAM 2/3",
+              "two carriers: '" + rxStatusText(one) + "' and '" + rxStatusText(two) + "'");
+    }
+    // After a stop there is no tick: the last one's line and figures go.
+    {
+        AppState st;
+        for (auto& s : st.stream_configs) s.tone_amplitude = 0.f;
+        AudioEngineConfig ec;
+        ec.tone_amplitude = 0.f;
+        setup(st, ec);
+        st.tx_enabled = true;
+        DataBridge bridge(st);
+        ModemStats before;
+        {
+            AudioEngine eng(st, bridge);
+            eng.setEngineConfig(ec);
+            if (startSimulated(eng)) driveSim(eng, 8.0, {});
+            before = snapshot(st).stats;
+            eng.shutdown();
+        }
+        QCoreApplication::processEvents();
+        const ModemStats after = snapshot(st).stats;
+        check(before.rx_status == RxStatus::Receiving && std::isfinite(before.snr_db),
+              "before the stop the signal was received");
+        check(after.rx_status == RxStatus::Searching && std::isnan(after.snr_db) && std::isnan(after.evm_percent) &&
+                  std::isnan(after.cfo_total_hz) && std::isnan(after.clock_ppm) && after.frames_rx == before.frames_rx,
+              "after it: Searching..., no figure, and the counts as they were");
+    }
+}
+
+// Carrier 1's frames last 1 s: the receiver finds the new mode under its
+// standing lock and moves the lock, while the frames before that have failed.
+void testStatusMove(QCoreApplication& app) {
+    std::printf("\n--- status-move: a new mode under a standing lock ---\n");
+    struct Look { double t; uint64_t moves; ModemStats s; };
+    std::vector<Look> looks;
+    std::vector<Step> steps;
+    for (int i = 1; i < 450; ++i)
+        steps.push_back({0.1 * i, [&looks, i](AudioEngine& e, AppState& st) {
+                             looks.push_back({0.1 * i, e.carrierRxStatsSnapshot(0).lock_moves, snapshot(st).stats});
+                             if (i == 60) changeMode(e, st, 0, Modulation::QAM16, FECRate::Rate_1_2);
+                         }});
+    CarrierRxStats rx;
+    (void)runEngine(app, [](AppState& st, AudioEngineConfig&) {
+                        twoCarrierSetup(st);
+                        for (OFDMParams* o : {&st.ofdm, &st.carrier2.ofdm}) {
+                            o->pilot_spacing = 4;
+                            o->fft_size = 512;
+                        }
+                        setModcod(st, Modulation::QAM16, FECRate::Rate_3_4);
+                    },
+                    45.0, steps, [&](AudioEngine& e) { rx = e.carrierRxStatsSnapshot(0); });
+    for (size_t i = 1; i < looks.size(); ++i)
+        if (looks[i].s.sync_state != looks[i - 1].s.sync_state || looks[i].moves != looks[i - 1].moves ||
+            rxStatusText(looks[i].s) != rxStatusText(looks[i - 1].s))
+            std::printf("    %6.1f s  %s, %s, moved %llu, frames good %llu bad %llu\n", looks[i].t,
+                        rxStatusText(looks[i].s).c_str(), syncStateName(looks[i].s.sync_state),
+                        static_cast<unsigned long long>(looks[i].moves),
+                        static_cast<unsigned long long>(looks[i].s.frames_ok),
+                        static_cast<unsigned long long>(looks[i].s.frames_bad));
+    double moved = -1.0;
+    size_t not_locked = 0, other_line = 0, after = 0;
+    uint64_t bad_before = 0;
+    for (const Look& l : looks) {
+        if (l.moves == 0) { bad_before = l.s.frames_bad; continue; }
+        if (moved < 0.0) moved = l.t;
+        ++after;
+        if (l.s.sync_state != SyncState::Locked && l.s.sync_state != SyncState::Tracking) ++not_locked;
+        if (rxStatusText(l.s) != "16-QAM 1/2") ++other_line;
+    }
+    char m[360];
+    std::snprintf(m, sizeof(m), "%llu lock, moved %llu time(s), %.1f s after the change; %llu frames had failed before it",
+                  static_cast<unsigned long long>(rx.acquisitions), static_cast<unsigned long long>(rx.lock_moves),
+                  moved - 6.0, static_cast<unsigned long long>(bad_before));
+    check(rx.acquisitions == 1 && rx.lock_moves == 1 && bad_before > 0, m);
+    std::snprintf(m, sizeof(m), "after it: %zu of %zu samples not locked, %zu with another line than the mode", not_locked,
+                  after, other_line);
+    check(after > 50 && not_locked == 0 && other_line == 0, m);
+}
+
+// A passband file of `seconds` of white noise at 48 kHz.
+bool writeNoise(const std::string& path, double seconds, double rms) {
+    std::mt19937 g(5);
+    std::normal_distribution<float> d(0.f, static_cast<float>(rms));
+    std::vector<float> z(static_cast<size_t>(seconds * 48000.0));
+    for (float& q : z) q = d(g);
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fwrite(z.data(), 4, z.size(), f);
+    std::fclose(f);
+    return true;
+}
+
+void testStatusNoise(QCoreApplication& app) {
+    std::printf("\n--- status-noise: 60 s of noise ---\n");
+    const std::string in = outDir() + "/engine_stream_status_noise.f32";
+    check(writeNoise(in, 61.0, 0.05), "the noise file is written");
+    std::vector<LineSample> v;
+    std::vector<Step> steps;
+    sampleLine(steps, v, 60.0);
+    CarrierRxStats rx;
+    (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                        ec.rx_passband_source_path = in;
+                        setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+                    },
+                    60.0, steps, [&](AudioEngine& e) { rx = e.carrierRxStatsSnapshot(0); }, false);
+    const auto lines = linesOf(v);
+    printLines(lines);
+    char m[240];
+    std::snprintf(m, sizeof(m), "%.1f s of samples, %llu attempts: only Searching...",
+                  static_cast<double>(rx.samples_in) / 48000.0, static_cast<unsigned long long>(rx.acq_attempts));
+    check(v.size() >= 590 && lines.size() == 1 && lines[0].first == kSearching && rx.samples_in > 0, m);
+    check(wrongFigures(v) == 0, "and no figure");
+    std::remove(in.c_str());
+}
+
+// The passband of a QPSK 1/2 transmission of `seconds`, as the engine sends it.
+std::vector<float> stationPassband(QCoreApplication& app, double seconds) {
+    const std::string tap = outDir() + "/engine_stream_status_tap.f32";
+    (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                        ec.tx_passband_tap_path = tap;
+                        setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+                    },
+                    seconds, {});
+    std::vector<float> x;
+    if (std::FILE* f = std::fopen(tap.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        x.resize(static_cast<size_t>(std::ftell(f)) / 4);
+        std::fseek(f, 0, SEEK_SET);
+        x.resize(std::fread(x.data(), 4, x.size(), f));
+        std::fclose(f);
+    }
+    std::remove(tap.c_str());
+    return x;
+}
+
+bool writeFloats(const std::string& path, const std::vector<float>& x) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fwrite(x.data(), 4, x.size(), f);
+    std::fclose(f);
+    return true;
+}
+
+// The signal comes from a file, so it goes on while the radio's device (miniaudio's
+// null one) is stopped: only the engine's own action can take the lock away.
+void testStatusDevice(QCoreApplication& app) {
+    std::printf("\n--- status-device: the radio's device stops ---\n");
+    const std::string in = outDir() + "/engine_stream_status_dev.f32";
+    check(writeFloats(in, stationPassband(app, 20.0)), "the station's file is written");
+    ModemStats before, after;
+    CarrierRxStats a, b;
+    int state = 0;
+    std::vector<Step> steps;
+    steps.push_back({8.0, [&](AudioEngine& e, AppState& st) {
+                         before = snapshot(st).stats;
+                         a = e.carrierRxStatsSnapshot(0);
+                         e.stopRadioForTest();
+                     }});
+    steps.push_back({8.01, [&](AudioEngine& e, AppState& st) {
+                         const Snapshot s = snapshot(st);
+                         after = s.stats;
+                         state = s.status.radio_audio_state;
+                         b = e.carrierRxStatsSnapshot(0);
+                     }});
+    (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                        st.device_rate_automatic = false;
+                        st.modem.sample_rate = 48000;
+                        ec.use_hw_audio = true;
+                        ec.test_null_device = true;
+                        ec.rx_passband_source_path = in;
+                        setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+                    },
+                    8.02, steps, nullptr, false);
+    check(before.rx_status == RxStatus::Receiving && std::isfinite(before.snr_db), "the station is received");
+    char m[240];
+    std::snprintf(m, sizeof(m), "the tick after the stop: radio state %d, locks lost %llu then %llu, '%s'", state,
+                  static_cast<unsigned long long>(a.locks_lost), static_cast<unsigned long long>(b.locks_lost),
+                  rxStatusText(after).c_str());
+    check(state == 2 && b.locks_lost == a.locks_lost + 1, m);
+    check(after.rx_status == RxStatus::Searching && std::isnan(after.snr_db) && std::isnan(after.evm_percent) &&
+              std::isnan(after.cfo_total_hz), "Searching... and no figure");
+    std::remove(in.c_str());
+}
+
+void testStatusRestart(QCoreApplication& app) {
+    std::printf("\n--- status-restart: the receiver's own resets are said ---\n");
+    const QString both = AudioEngine::receiverRestartNotice(2, 1, 3);
+    check(both.startsWith("Carrier 2: ") && both.contains("not a valid number") && both.contains("(1 time)") &&
+              both.contains("without cutting a frame") && both.contains("(3 times)") &&
+              AudioEngine::receiverRestartNotice(1, 0, 0).isEmpty() &&
+              !AudioEngine::receiverRestartNotice(1, 0, 1).contains("valid number"),
+          "one sentence for the resets and one for the stalls: " + both.toStdString());
+    const std::string in = outDir() + "/engine_stream_status_nan.f32";
+    std::vector<float> x = stationPassband(app, 14.0);
+    check(x.size() > 500000, "the station sends");
+    if (x.size() <= 500000) return;
+    x[8 * 48000] = std::numeric_limits<float>::quiet_NaN();
+    check(writeFloats(in, x), "the file with one sample that is no number is written");
+    CarrierRxStats rx;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                                ec.rx_passband_source_path = in;
+                                ec.test_rx_unscreened = true;
+                                setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+                            },
+                            12.0, {}, [&](AudioEngine& e) { rx = e.carrierRxStatsSnapshot(0); }, false);
+    printNotices(r);
+    char m[200];
+    std::snprintf(m, sizeof(m), "%llu reset(s): said %zu time(s)", static_cast<unsigned long long>(rx.state_resets),
+                  countNotices(r, "not a valid number, so they were reset"));
+    check(rx.state_resets > 0 && countNotices(r, "not a valid number, so they were reset") == 1, m);
+    std::remove(in.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1143,6 +1509,11 @@ int main(int argc, char** argv) {
             {"held-burst", testHeldBurst},
             {"latency", testLatency},
             {"far-end", testFarEnd},
+            {"status-text", testStatusText},
+            {"status-move", testStatusMove},
+            {"status-noise", testStatusNoise},
+            {"status-device", testStatusDevice},
+            {"status-restart", testStatusRestart},
         },
         {}};
     return runProgram(program, argc, argv);

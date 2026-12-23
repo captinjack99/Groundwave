@@ -15,21 +15,20 @@
 namespace gw {
 
 namespace {
-const char* syncStr(SyncState s) {
+// The receive status line (rx_status.hpp) in the space there is.
+const char* syncStr(RxStatus s) {
     switch (s) {
-        case SyncState::Searching: return "SEARCH";
-        case SyncState::Acquiring: return "ACQ";
-        case SyncState::Locked:    return "LOCK";
-        case SyncState::Tracking:  return "TRACK";
-        case SyncState::Lost:      return "LOST";
+        case RxStatus::Searching: return "SEARCH";
+        case RxStatus::Acquiring: return "ACQ";
+        case RxStatus::Receiving: return "LOCK";
+        case RxStatus::TooWeak:   return "WEAK";
     }
     return "?";
 }
-QColor syncCol(SyncState s) {
+QColor syncCol(RxStatus s) {
     switch (s) {
-        case SyncState::Locked:
-        case SyncState::Tracking: return style::C_OK;
-        case SyncState::Lost:     return style::C_ERROR;
+        case RxStatus::Receiving: return style::C_OK;
+        case RxStatus::TooWeak:   return style::C_ERROR;
         default:                  return style::C_WARNING;
     }
 }
@@ -213,20 +212,26 @@ void ConstellationWidget::drawSidePanel(QPainter& p, const QRectF& plot) {
     };
 
     // Sync state (color-coded)
-    drawRow("SYNC", QString::fromLatin1(syncStr(stats.sync_state)),
-            syncCol(stats.sync_state));
+    drawRow("SYNC", QString::fromLatin1(syncStr(stats.rx_status)),
+            syncCol(stats.rx_status));
 
     // SNR with traffic-light coloring
-    QColor snr_col = (stats.snr_db >= 18.f) ? style::C_OK
+    const bool has_snr = std::isfinite(stats.snr_db);
+    QColor snr_col = !has_snr                ? style::C_WARNING
+                    : (stats.snr_db >= 18.f) ? style::C_OK
                     : (stats.snr_db >= 8.f)  ? style::C_WARNING
                                               : style::C_ERROR;
-    drawRow("SNR", QString::number(stats.snr_db, 'f', 1) + " dB", snr_col);
+    drawRow("SNR", has_snr ? QString::number(stats.snr_db, 'f', 1) + " dB"
+                           : QStringLiteral("—"), snr_col);
 
     // EVM
-    QColor evm_col = (stats.evm_percent < 5.f) ? style::C_OK
+    const bool has_evm = std::isfinite(stats.evm_percent);
+    QColor evm_col = !has_evm                   ? style::C_WARNING
+                    : (stats.evm_percent < 5.f) ? style::C_OK
                     : (stats.evm_percent < 15.f) ? style::C_WARNING
                                                   : style::C_ERROR;
-    drawRow("EVM", QString::number(stats.evm_percent, 'f', 1) + " %", evm_col);
+    drawRow("EVM", has_evm ? QString::number(stats.evm_percent, 'f', 1) + " %"
+                           : QStringLiteral("—"), evm_col);
 
     // BER
     QString ber_str = (stats.ber_estimate <= 0.f)
@@ -299,7 +304,8 @@ void ConstellationWidget::drawReceivedPoints(QPainter& p,
     // Color by EVM: good = signal blue, bad = warm orange
     float evm = stats_snap_.evm_percent;
     QColor dot_color;
-    if (evm < 5.f)       dot_color = style::C_SIGNAL;
+    // No EVM (NaN): the cells last received, in the signal color.
+    if (std::isnan(evm) || evm < 5.f) dot_color = style::C_SIGNAL;
     else if (evm < 15.f) dot_color = style::C_WARNING;
     else                 dot_color = style::C_ERROR;
     dot_color.setAlpha(140);

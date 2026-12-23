@@ -773,8 +773,12 @@ struct AppState {
         alarm_status.ber_high = stats.ber_estimate > alarm_thresh.ber_high
                                  && stats.frames_rx > 10;
         alarm_status.evm_high = stats.evm_percent > alarm_thresh.evm_high_pct;
+        // A lock on a signal too weak to decode is not lost; the BER alarm
+        // says that.
         alarm_status.sync_lost = alarm_thresh.alarm_sync_loss
-                                  && stats.sync_state == SyncState::Lost;
+                                  && stats.sync_state == SyncState::Lost
+                                  && stats.rx_status != RxStatus::Receiving
+                                  && stats.rx_status != RxStatus::TooWeak;
         alarm_status.level_low  = rx_meter.rms_db < alarm_thresh.level_low_db;
         // level_high now compares against the configured "Level high (dBFS)"
         // threshold (previously it ignored level_high_db entirely and was

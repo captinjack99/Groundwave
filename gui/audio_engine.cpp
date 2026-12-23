@@ -358,6 +358,13 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.alloc_modes.clear();
     c.rx_acq_seen  = 0;   // a new link counts from zero
     c.rx_gone_seen = 0;
+    c.rx_moves_seen    = 0;
+    c.rx_followed_seen = 0;
+    c.rx_moved         = false;
+    c.rx_rule_acq_seen = 0;
+    c.resets_said = 0;
+    c.stalls_said = 0;
+    c.status_rule.reset();
     c.far_long_events_seen = 0;
     c.far_long_open   = false;
     c.sent_log.clear();
@@ -1840,6 +1847,9 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     preamble_syms_[c.index].store(static_cast<uint8_t>(lc.air.preamble_long_syms),
                                   std::memory_order_relaxed);
     c.plan_modes = vcm ? modes : std::vector<uint8_t>{static_cast<uint8_t>(base)};
+    c.status_rule.emplace(static_cast<double>(carrierFrameSamples(c.link_cfg)) /
+                          static_cast<double>(c.link_cfg.ofdm.sample_rate));
+    if (ecfg_.test_rx_unscreened) c.link->rx().setGuardsForTest(false, true);
     c.link_ready = true;
 
     // Adaptive modulation recommends only what this link can run, ranked by
@@ -2271,12 +2281,16 @@ void AudioEngine::teardownDSP() {
         audio_monitor_.reset();
     }
     status_.monitor_state = 0;
+    clearRxReadouts(live_stats_);
+    for (auto& c : carriers_) clearRxReadouts(c.stats);
     {
         // Published here as well as on the next tick: after a Stop there is
-        // no next tick, and the status bar would keep showing a monitor that
-        // no longer exists.
+        // no next tick, and the window would keep showing a monitor that no
+        // longer exists, and the signal that was last received.
         std::lock_guard<std::mutex> lock(state_.mtx);
         state_.engine_status.monitor_state = 0;
+        clearRxReadouts(state_.stats);
+        clearRxReadouts(state_.engine_status.carrier2.stats);
     }
     // Tear down all per-device mic captures.
     for (auto& kv : mic_captures_) {
@@ -3434,6 +3448,7 @@ void AudioEngine::processTick() {
     live_stats_.tick_avg_ms = t_sum / static_cast<float>(TICK_LATENCY_WINDOW);
     status_.tx_short_writes = tx_short_writes_;
     publishCalibration();
+    for (Carrier& c : carriers_) publishRxStatus(c);
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
         status_.stream_dropped_packets[i] = streams_.droppedPackets(i);
     }
@@ -4469,6 +4484,9 @@ void AudioEngine::deviceHealth() {
         // restart). Nothing reaches the air or the receiver until it is
         // back; recoverAudioDevicesIfNeeded() reopens it.
         status_.radio_audio_state = 2;
+        // No samples come, so a lock would stand for as long as the device
+        // is gone.
+        for (Carrier& c : carriers_) (void)samplesLost(c);
         if (!radio_lost_reported_) {
             radio_lost_reported_ = true;
             notify(QString("The radio audio device stopped (unplugged, or the "
@@ -6476,6 +6494,8 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
             frame_decoded = f.stream.decoded > 0;
             from_hold = from_hold || f.from_hold;
         }
+        // The frame that came with the move is the old lock's last one.
+        if (c.rx_moved) lockMoved(c);
         // Constellation of the frame just decoded: its codewords' own cells
         // (filler cells are not in it).
         if (c.index == 0 && frame_decoded && !rx.lastCells().empty()) {
@@ -6543,9 +6563,11 @@ void AudioEngine::syncRxState(Carrier& c) {
         c.rx_acq_seen = st.acquisitions;
         c.acquisitions += d;
         if (c.index == 0) acquisitions_.fetch_add(d, std::memory_order_relaxed);
-        // A new lock episode: the frame-error windows restart.
+        // A new lock episode: the frame-error windows restart, and no EVM
+        // until a codeword of this lock has decoded.
         c.fer_display.reset();
         c.fer_sync.reset();
+        statsOf(c).evm_percent = std::numeric_limits<float>::quiet_NaN();
         std::fprintf(stderr,
             "[engine] carrier %zu acquired: SNR %.1f dB, window %.1f samples into the CP\n",
             c.index + 1,
@@ -6560,6 +6582,15 @@ void AudioEngine::syncRxState(Carrier& c) {
         c.rx_gone_seen = st.signal_gone;
     }
     const CarrierRxState now = rx.state();
+    if (st.lock_moves != c.rx_moves_seen || st.changes_followed != c.rx_followed_seen)
+        c.rx_moved = true;
+    // The status rule starts again with every new lock and every loss, and in
+    // lockMoved().
+    if (c.status_rule && (st.acquisitions != c.rx_rule_acq_seen || now != CarrierRxState::Locked))
+        c.status_rule->reset();
+    c.rx_rule_acq_seen = st.acquisitions;
+    c.rx_moves_seen    = st.lock_moves;
+    c.rx_followed_seen = st.changes_followed;
     if (now != c.rx_state_prev) {
         // The AGC holds its gain for as long as a frame stream is acquired:
         // it is level control, not a per-symbol normaliser. The samples held
@@ -6639,6 +6670,64 @@ void AudioEngine::syncRxState(Carrier& c) {
     }
     reportFarEnd(c);
     reportRejectedInput(c);
+    reportReceiverRestarts(c);
+}
+
+void AudioEngine::lockMoved(Carrier& c) {
+    c.rx_moved = false;
+    if (c.link->rx().state() != CarrierRxState::Locked) return;
+    c.fer_display.reset();
+    c.fer_sync.reset();
+    if (c.status_rule) c.status_rule->reset();
+    c.sync_fsm.lock();
+    statsOf(c).sync_state = SyncState::Locked;
+    std::fprintf(stderr, "[engine] carrier %zu lock moved: SNR %.1f dB\n", c.index + 1,
+                 static_cast<double>(c.link->rx().snrDb()));
+    std::fflush(stderr);
+}
+
+void AudioEngine::publishRxStatus(Carrier& c) {
+    ModemStats& s = statsOf(c);
+    const CarrierRxState state = c.link ? c.link->rx().state() : CarrierRxState::Searching;
+    if (state != CarrierRxState::Locked) {
+        clearRxReadouts(s);
+        if (state == CarrierRxState::Acquiring && c.link->rx().acquisition().word_known)
+            s.rx_status = RxStatus::Acquiring;
+        return;
+    }
+    s.rx_mode   = c.link->rx().lastMode().mode;
+    s.rx_status = c.status_rule && c.status_rule->tooWeak() ? RxStatus::TooWeak : RxStatus::Receiving;
+}
+
+QString AudioEngine::receiverRestartNotice(size_t carrier, uint64_t resets, uint64_t stalls) {
+    QStringList said;
+    if (resets > 0)
+        said << QString("the receiver's estimates held a value that is not a valid number, so they "
+                        "were reset and the lock was dropped (%1 %2)")
+                    .arg(static_cast<qulonglong>(resets))
+                    .arg(resets == 1 ? "time" : "times");
+    if (stalls > 0)
+        said << QString("the receiver took %1 frame lengths of samples without cutting a frame, so "
+                        "the lock was dropped (%2 %3)")
+                    .arg(static_cast<qulonglong>(kCarrierRxStallFrames))
+                    .arg(static_cast<qulonglong>(stalls))
+                    .arg(stalls == 1 ? "time" : "times");
+    if (said.isEmpty()) return {};
+    return QString("Carrier %1: %2.").arg(static_cast<qulonglong>(carrier)).arg(said.join("; "));
+}
+
+void AudioEngine::reportReceiverRestarts(Carrier& c) {
+    const CarrierRxStats& st = c.link->rx().stats();
+    if (st.state_resets == c.resets_said && st.stall_drops == c.stalls_said) return;
+    const auto now = engineNow();
+    const auto again = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(REJECTED_INPUT_NOTICE_INTERVAL_S));
+    if (c.restarts_at != std::chrono::steady_clock::time_point{} && now - c.restarts_at < again) return;
+    notify(receiverRestartNotice(c.index + 1, st.state_resets - c.resets_said,
+                                 st.stall_drops - c.stalls_said));
+    c.resets_said = st.state_resets;
+    c.stalls_said = st.stall_drops;
+    c.restarts_at = now;
 }
 
 bool AudioEngine::farReportWaits(bool& open, uint64_t& from, uint64_t at, uint64_t interval) {
@@ -6902,6 +6991,7 @@ void AudioEngine::handleStreamFrame(Carrier& c, const CarrierRxFrame& f) {
     c.last_frame_s = frame_s;
     statsOf(c).frames_rx++;
     statsOf(c).hier_active = false;
+    if (c.status_rule) (void)c.status_rule->feed(airPayloadResult(s));
     // Codewords run across frames: a frame is judged by the codewords it
     // completes, and one that completes none is neither good nor bad.
     const uint32_t bad = s.failed + s.lost;

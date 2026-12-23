@@ -494,8 +494,9 @@ void quiet(size_t pi) {
     const std::string tag = std::string(plans()[pi].name) + ", a minute at 3 dB under the loss point";
     std::printf("  %s: %zu codewords decoded in it, the first after it %zu frames on, %s\n", tag.c_str(), decoded,
                 first - (lead + dead), r.figures().c_str());
-    // Kept in 137 of 144 such minutes over the four plans, 2 to 4 dB under the
-    // loss point (section survive). Else a missed preamble is found elsewhere.
+    // Kept in 209 of 216 such minutes on FFT 64, SSB, and FFT 128, 2 to 4 dB
+    // under the loss point (section survive). Else a missed preamble is found
+    // elsewhere.
     check(r.rx.stats().locks_lost == 0 || (r.rx.stats().locks_lost == 1 && r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost),
           tag + ": the lock is kept, or lost once over a preamble");
     check(r.rx.stats().lock_moves == 0 && wrong == 0, tag + ": with its word and its counter");

@@ -612,10 +612,22 @@ inline uint32_t crc32(const uint8_t* data, size_t len) {
 // Status / Statistics
 // =========================================================================
 
+/** What the receive status line says (rxStatusText(), rx_status.hpp). */
+enum class RxStatus : uint8_t {
+    Searching,   ///< no lock, and no attempt whose pilot word is known
+    Acquiring,   ///< an attempt has read the pilot word; no lock yet
+    Receiving,   ///< locked: the line is the mode, rx_mode
+    TooWeak      ///< locked, and too few codewords decode (AirStatusRule)
+};
+
 struct ModemStats {
     SyncState  sync_state    = SyncState::Searching;
-    float      snr_db        = 0.f;
-    float      evm_percent   = 100.f;
+    RxStatus   rx_status     = RxStatus::Searching;
+    uint8_t    rx_mode       = 0;   ///< link mode index of the lock, for Receiving
+    // snr_db, evm_percent, cfo_total_hz, and clock_ppm are NaN while there is
+    // no figure: without a lock, and for the EVM until a codeword has decoded.
+    float      snr_db        = std::numeric_limits<float>::quiet_NaN();
+    float      evm_percent   = std::numeric_limits<float>::quiet_NaN();
     float      freq_offset   = 0.f;       ///< Fractional CFO from preamble (Hz)
     float      ber_estimate  = 1.f;       ///< Post-FEC frame error rate
     uint64_t   frames_tx     = 0;
@@ -626,7 +638,7 @@ struct ModemStats {
     uint64_t   bit_errors    = 0;
 
     // Extended diagnostics (RF/DSP engineer view)
-    float      cfo_total_hz    = 0.f;     ///< Carrier offset being corrected: preamble derotation + PLL residual (Hz)
+    float      cfo_total_hz    = std::numeric_limits<float>::quiet_NaN();  ///< Carrier offset being corrected: preamble derotation + PLL residual (Hz)
     int        integer_cfo_bins = 0;      ///< Integer-CFO diagnostic (0 unless enabled; never applied)
     /// Sample-rate offset between the two clocks, in true parts per million.
     /// Populate from the SFO control loop's running rate estimate
@@ -635,7 +647,7 @@ struct ModemStats {
     /// position error OFDMDemodulator::timingSlopeNorm()/clockPpm(), which is
     /// a normalised FFT-window POSITION and reads ~0 once the loop is locked
     /// no matter how large the real clock offset is.
-    float      clock_ppm       = 0.f;
+    float      clock_ppm       = std::numeric_limits<float>::quiet_NaN();
     float      pre_fec_ber     = std::numeric_limits<float>::quiet_NaN();  ///< Uncoded BER; NaN = not available (the link layer does not measure it)
     float      papr_tx_db      = 0.f;     ///< Last computed TX PAPR
     float      agc_ripple_db   = 0.f;     ///< AGC pumping detector (peak-to-peak); NaN during IQ file playback

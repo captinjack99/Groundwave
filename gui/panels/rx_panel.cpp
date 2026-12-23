@@ -2,6 +2,7 @@
  * @file rx_panel.cpp
  */
 #include "rx_panel.hpp"
+#include "rx_status.hpp"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
@@ -10,17 +11,6 @@
 #include <cmath>
 
 namespace gw {
-
-static const char* syncStateName(SyncState s) {
-    switch (s) {
-        case SyncState::Searching: return "Searching";
-        case SyncState::Acquiring: return "Acquiring";
-        case SyncState::Locked:    return "Locked";
-        case SyncState::Tracking:  return "Tracking";
-        case SyncState::Lost:      return "SYNC LOST";
-        default: return "—";
-    }
-}
 
 RxPanel::RxPanel(AppState& state, QWidget* parent)
     : QWidget(parent), state_(state)
@@ -80,8 +70,9 @@ void RxPanel::buildUi() {
         sync_indicator_ = new QLabel("●");
         sync_indicator_->setFixedWidth(16);
         sync_indicator_->setAlignment(Qt::AlignCenter);
-        sync_label_ = new QLabel("Searching");
+        sync_label_ = new QLabel("Searching...");
         sync_label_->setObjectName("valueLabel");
+        sync_label_->setWordWrap(true);
         row->addWidget(sync_indicator_);
         row->addWidget(sync_label_, 1);
         root->addLayout(row);
@@ -148,41 +139,51 @@ void RxPanel::applyStatusColor(QLabel* lbl, float value, float good, float warn_
 }
 
 void RxPanel::onStatsUpdated(gw::ModemStats stats) {
-    // Sync
-    bool locked = (stats.sync_state == SyncState::Locked ||
-                   stats.sync_state == SyncState::Tracking);
-    bool acquiring = (stats.sync_state == SyncState::Acquiring);
-
-    sync_label_->setText(syncStateName(stats.sync_state));
+    // Status line
+    sync_label_->setText(QString::fromStdString(rxStatusText(stats)));
     sync_indicator_->setText("●");
-    const QColor sync_c = locked    ? style::textOk()
-                        : acquiring ? style::textWarn()
-                                    : style::textError();
+    const QColor sync_c = stats.rx_status == RxStatus::Receiving ? style::textOk()
+                        : stats.rx_status == RxStatus::TooWeak   ? style::textError()
+                                                                 : style::textWarn();
     sync_indicator_->setStyleSheet(QString("color: %1;").arg(sync_c.name()));
 
+    // A figure that is not there (NaN) is a dash, in no color.
+    const auto dash = [this](QLabel* lbl) {
+        lbl->setText(QStringLiteral("—"));
+        setStatus(lbl, "");
+    };
+
     // SNR (big readout)
-    snr_value_->setText(QString("%1 dB").arg(stats.snr_db, 0, 'f', 1));
-    applyStatusColor(snr_value_, stats.snr_db,
-                     state_.alarm_thresh.snr_low_db + 6.f,
-                     state_.alarm_thresh.snr_low_db);
+    if (std::isfinite(stats.snr_db)) {
+        snr_value_->setText(QString("%1 dB").arg(stats.snr_db, 0, 'f', 1));
+        applyStatusColor(snr_value_, stats.snr_db,
+                         state_.alarm_thresh.snr_low_db + 6.f,
+                         state_.alarm_thresh.snr_low_db);
+    } else {
+        dash(snr_value_);
+    }
 
-    // EVM
-    evm_value_->setText(QString("%1 %").arg(stats.evm_percent, 0, 'f', 2));
-    applyStatusColor(evm_value_,
-                     state_.alarm_thresh.evm_high_pct - stats.evm_percent,
-                     10.f, 0.f);
-
-    // MER
-    float mer = (stats.evm_percent > 0.01f)
-        ? -20.f * std::log10(stats.evm_percent / 100.f)
-        : 60.f;
-    mer_value_->setText(QString("%1 dB").arg(mer, 0, 'f', 2));
-    setStatus(mer_value_, mer > 25.f ? "good" : mer > 12.f ? "warn" : "error");
+    // EVM and MER
+    if (std::isfinite(stats.evm_percent)) {
+        evm_value_->setText(QString("%1 %").arg(stats.evm_percent, 0, 'f', 2));
+        applyStatusColor(evm_value_,
+                         state_.alarm_thresh.evm_high_pct - stats.evm_percent,
+                         10.f, 0.f);
+        const float mer = (stats.evm_percent > 0.01f)
+            ? -20.f * std::log10(stats.evm_percent / 100.f)
+            : 60.f;
+        mer_value_->setText(QString("%1 dB").arg(mer, 0, 'f', 2));
+        setStatus(mer_value_, mer > 25.f ? "good" : mer > 12.f ? "warn" : "error");
+    } else {
+        dash(evm_value_);
+        dash(mer_value_);
+    }
 
     // Carrier frequency offset being corrected (preamble derotation plus
     // the PLL residual), matching the Tuning panel's CFO readout.
-    freq_offset_value_->setText(
-        QString("%1 Hz").arg(stats.cfo_total_hz, 0, 'f', 1));
+    freq_offset_value_->setText(std::isfinite(stats.cfo_total_hz)
+        ? QString("%1 Hz").arg(stats.cfo_total_hz, 0, 'f', 1)
+        : QStringLiteral("—"));
 
     // Counters
     frames_tx_->setText(QString::number(static_cast<long long>(stats.frames_tx)));
