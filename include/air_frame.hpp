@@ -104,6 +104,8 @@ struct AirPlan {
 /** The plan of an OFDM parameter set: `D` from its subcarrier allocation (so
  *  it throws what computeAllocation throws for an invalid plan). */
 AirPlan airPlanFromOfdm(const OFDMParams& ofdm);
+/** The same for a caller that has the data carrier count already. */
+AirPlan airPlanFromOfdm(const OFDMParams& ofdm, size_t data_cells);
 
 /** The frame of a plan. When `ok` is false `reason` is a sentence for the user
  *  and the other fields still hold the rule's values. */
@@ -182,6 +184,11 @@ AirRestart airRestart(const AirFrame& frame, uint32_t f, bool preamble_restarts,
                       uint32_t P_pre);
 
 enum class AirTail { None, Shortened, Repeat, Filler };
+
+/** The air interface of a carrier that nobody has set: false = frames with a
+ *  header, true = the stream air interface. AudioEngineConfig::stream_air and the
+ *  checks of a configuration start from it. */
+inline constexpr bool kStreamAirDefault = true;
 
 /** The grid of a period of `N` cells for one mode. */
 struct AirPeriod {

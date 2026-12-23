@@ -214,7 +214,10 @@ endforeach()
 # demodulator and allocation that match it.
 add_executable(band_plan_test band_plan_test.cpp)
 target_link_libraries(band_plan_test gw_core)
-add_test(NAME band_plan_test COMMAND band_plan_test)
+# One entry per section, each under a minute.
+foreach(part plans carriers filters modes link)
+    add_test(NAME band_plan_test_${part} COMMAND band_plan_test ${part})
+endforeach()
 
 # Configuration file version 4 (carriers, plans), the strict JSON parser, and
 # session persistence (loadSessionState / saveSessionState). Qt-free.

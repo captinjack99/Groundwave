@@ -199,7 +199,11 @@ size_t preambleSearchHypotheses(double r) {
 
 size_t preambleSearchHypothesesFor(const OFDMParams& p, double r) {
     const SubcarrierAllocation a = computeAllocation(p);   // throws on an invalid plan
-    return preambleSearchHypotheses(searchRangeOf(a.data_indices.size() + a.pilot_indices.size(), p.fft_size, r));
+    return preambleSearchHypothesesFor(a.data_indices.size() + a.pilot_indices.size(), p.fft_size, r);
+}
+
+size_t preambleSearchHypothesesFor(size_t active_carriers, size_t fft_size, double r) {
+    return preambleSearchHypotheses(searchRangeOf(active_carriers, fft_size, r));
 }
 
 double preambleSearchThresholdA(size_t long_syms, size_t hypotheses, double pfa) {

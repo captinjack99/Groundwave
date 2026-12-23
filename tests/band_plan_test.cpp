@@ -10,6 +10,7 @@
 #include "ofdm.hpp"
 #include "snr_calculator.hpp"
 #include "link_frame.hpp"
+#include "carrier_link.hpp"
 #include "types.hpp"
 
 #include <cmath>
@@ -127,9 +128,79 @@ CarrierSpec tenNarrowSegments() {
     return s;
 }
 
+// A fixed pseudo-random family of plans of all kinds: real and I/Q, one and two
+// segments, narrow to wide, at the common device rates.
+struct SweepPlan { uint32_t dev; CarrierSpec spec; };
+std::vector<SweepPlan> sweepPlans(size_t n) {
+    uint32_t x = 2463534242u;
+    auto pick = [&](auto const& a) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        return a[x % (sizeof(a) / sizeof(a[0]))];
+    };
+    const uint32_t rates[] = {44100, 48000, 48000, 96000, 192000, 192000};
+    const double spacings[] = {11.71875, 23.4375, 46.875, 46.875, 93.75, 93.75, 187.5, 187.5,
+                               375.0, 750.0, 1500.0};
+    const double widths[] = {400, 700, 1000, 1500, 2000, 2500, 3000, 3500, 4500, 6000, 7500,
+                             9000, 12000, 18000, 30000, 60000};
+    const double cps[] = {0.0005, 0.001, 0.0025, 0.004, 0.008};
+    const size_t pilots[] = {2, 4, 8, 8, 8, 16};
+    const double where[] = {0.1, 0.3, 0.5, 0.7};
+    const int shape[] = {0, 0, 0, 1, 2, 3};   // real, notched, I/Q around 0 Hz, I/Q one side
+    std::vector<SweepPlan> out;
+    while (out.size() < n) {
+        SweepPlan p;
+        p.dev = pick(rates);
+        CarrierSpec& s = p.spec;
+        s.subcarrier_spacing_hz = pick(spacings);
+        s.cp_duration_s = pick(cps);
+        s.pilot_spacing = static_cast<uint8_t>(pick(pilots));
+        const double w = pick(widths);
+        const double at = pick(where);
+        const int kind = pick(shape);
+        const double half = 0.5 * p.dev;
+        if (w > 0.8 * half) continue;
+        const double lo = 500.0 + at * (half - w - 1000.0);
+        if (kind == 0) s.segments.push_back({lo, lo + w});
+        if (kind == 1) { s.segments.push_back({lo, lo + 0.4 * w}); s.segments.push_back({lo + 0.6 * w, lo + w}); }
+        if (kind >= 2) s.route = CarrierRoute::IQPair;
+        if (kind == 2) s.segments.push_back({-0.5 * w, 0.5 * w});
+        if (kind == 3) s.segments.push_back({lo, lo + w});
+        out.push_back(p);
+    }
+    return out;
+}
+
+// Empty when makeCarrierLinkConfig builds a link on `o` with some mode of the
+// table; otherwise what it says for the first. This builds, it does not ask
+// carrierLinkProblem().
+std::string builderRefusal(const OFDMParams& o) {
+    std::string first;
+    for (unsigned m = 0; m < 256; ++m) {
+        if (!linkMode(static_cast<uint8_t>(m))) continue;
+        try {
+            (void)makeCarrierLinkConfig(o, CarrierModes{{static_cast<uint8_t>(m)}});
+            return std::string();
+        } catch (const std::invalid_argument& e) {
+            if (first.empty()) first = e.what();
+        }
+    }
+    return first;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // No argument runs every section; one argument runs that section alone
+    // (tests/CMakeLists.txt gives each its own entry).
+    const std::string only = argc > 1 ? argv[1] : "";
+    bool known = only.empty();
+    const auto section = [&](const char* name) {
+        const bool run = only.empty() || only == name;
+        if (run && !only.empty()) known = true;
+        return run;
+    };
+
+    if (section("plans")) {
     // ---- 1. SCA slot, 192 kHz device ------------------------------------
     // Segment 63250..70750 Hz, spacing 93.75, CP 2.5 ms.
     // Center = 67000. Edge = 3750 Hz, so the OFDM rate must be >= 9375 Hz.
@@ -420,6 +491,9 @@ int main() {
         }
     }
 
+    } // plans
+
+    if (section("carriers")) {
     // ---- 7. validateCarriers --------------------------------------------
     {
         const CarrierSpec a = makeSpec(63250, 70750, 93.75, 0.0025);
@@ -469,7 +543,7 @@ int main() {
             // 0, M = 1, the OFDM rate the device rate, FFT the power of two nearest
             // 48000 / spacing) against new, for the test plans.
             struct Case { double lo, hi, sp, cp; uint32_t m; uint16_t fft; };
-            const Case cases[] = {{2000, 8000, 187.5, 0.00267, 4, 64}, {-8000, -2000, 187.5, 0.00267, 4, 64},
+            const Case cases[] = {{2000, 8000, 93.75, 0.00267, 4, 128}, {-8000, -2000, 93.75, 0.00267, 4, 128},
                                   {-9000, -3000, 93.75, 0.001, 4, 128}, {7000, 13000, 93.75, 0.001, 4, 128},
                                   {3000, 9000, 93.75, 0.001, 4, 128}, {2000, 4400, 31.25, 0.004, 12, 128}};
             for (const Case& cs : cases) {
@@ -493,7 +567,7 @@ int main() {
             check(st.ok && st.center_hz == 0.0 && st.decimation == 2 && st.ofdm.fft_size == 256,
                   "a straddling I/Q band keeps center 0 and decimates to M = 2");
             // center_hz is honored for a one-sided band, ignored for a straddling one.
-            CarrierSpec sc = makeSpec(2000, 8000, 187.5, 0.00267, CarrierRoute::IQPair);
+            CarrierSpec sc = makeSpec(2000, 8000, 93.75, 0.00267, CarrierRoute::IQPair);
             sc.center_hz = 5100.0;
             check(derivePlan(48000, sc).center_hz == 5100.0, "center_hz is used by a one-sided I/Q band");
             CarrierSpec ss = makeSpec(-9000, 9000, 93.75, 0.001, CarrierRoute::IQPair);
@@ -507,21 +581,18 @@ int main() {
         }
         {
             // Two carriers on one pair, mirrored about 0 Hz (2000 to 8000 and -8000 to
-            // -2000 Hz, spacing 187.5 Hz). Old: refused at every gap and cyclic prefix
-            // ("share one I/Q pair"). New: judged by the neighbor rule and by the
-            // receive filter's removal of the pair's DC leak.
-            // Old at 2.67 ms: refused naming the 30 dB keep-out at 0 Hz (the filter needed
-            // 14 OFDM samples where the budget has 8). New: accepted. The tracker's stated
+            // -2000 Hz, spacing 93.75 Hz), judged by the neighbor rule and by the receive
+            // filter's removal of the pair's DC leak. At 2.67 ms the tracker's stated
             // residual at d = 2000 Hz is -60.4 dB (with its 6 dB margin), under every mode's
             // interference limit (4096-QAM 9/10 needs 54.5 dB), so no filter is asked for.
-            const CarrierPlan short_cp = derivePlan(48000, makeSpec(2000, 8000, 187.5, 0.00267,
+            const CarrierPlan short_cp = derivePlan(48000, makeSpec(2000, 8000, 93.75, 0.00267,
                                                                      CarrierRoute::IQPair));
             const std::string dc = validateCarriers({short_cp}, {0});
             std::printf("  C1 DC leak, cp 2.67 ms: [%s]\n", dc.c_str());
             check(dc.empty(), "a one-sided I/Q band at 2000 Hz is accepted at 2.67 ms: the tracker's residual is below the 30 dB floor");
             for (const int m : {linkModeFor(Modulation::QPSK, FECRate::Rate_1_2), linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9),
                                 linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10)}) {
-                CarrierSpec ms = makeSpec(2000, 8000, 187.5, 0.00267, CarrierRoute::IQPair);
+                CarrierSpec ms = makeSpec(2000, 8000, 93.75, 0.00267, CarrierRoute::IQPair);
                 ms.modes = {m};
                 const CarrierPlan mp = derivePlan(48000, ms);
                 check(mp.ok && validateCarriers({mp}, {0}).empty(),
@@ -570,16 +641,16 @@ int main() {
         }
         {
             // A one-sided band 100 to 2000 Hz at 48 kHz, 4 ms prefix, d = 100 Hz: the tracker's
-            // stated residual is -38.4 dB at d = 159 Hz, the nearest used subcarrier (with its 6 dB margin; was a flat 30 dB keep-out that
-            // refused the band naming 0 Hz). With no mode stated the planner's 30 dB floor is
+            // stated residual is -35.4 dB at d = 112 Hz, the nearest used subcarrier (with its 6 dB margin).
+            // With no mode stated the planner's 30 dB floor is
             // met (accepted); with 4096-QAM 9/10 stated, 54.5 dB is owed and the filter cannot
             // deliver it inside the prefix, so the refusal names 0 Hz and the level.
-            const CarrierPlan lo = derivePlan(48000, makeSpec(100, 2000, 46.875, 0.004, CarrierRoute::IQPair));
+            const CarrierPlan lo = derivePlan(48000, makeSpec(100, 2000, 23.4375, 0.004, CarrierRoute::IQPair));
             check(lo.ok, "band 100 to 2000 Hz derives");
             const std::string r = validateCarriers({lo}, {0});
             std::printf("  C1 band 100 to 2000 Hz, no mode stated: [%s]\n", r.c_str());
             check(r.empty(), "band 100 to 2000 Hz with no mode stated is accepted: the stated residual is under 30 dB");
-            CarrierSpec hs = makeSpec(100, 2000, 46.875, 0.004, CarrierRoute::IQPair);
+            CarrierSpec hs = makeSpec(100, 2000, 23.4375, 0.004, CarrierRoute::IQPair);
             hs.modes = {linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10)};
             const CarrierPlan hi = derivePlan(48000, hs);
             const std::string rh = validateCarriers({hi}, {0});
@@ -668,6 +739,9 @@ int main() {
         check(route.find("different routes") != std::string::npos, "mixed routes refused");
     }
 
+    } // carriers
+
+    if (section("filters")) {
     // ---- 7b. receive filter against neighbors and keep-outs ------------------
     {
         // The engine's own carrier plans: FFT 256 at 48 kHz, cyclic prefix 1/8, a 5 kHz
@@ -897,6 +971,9 @@ int main() {
         checkRefused("keep-out just above a notched carrier", 48000, notched, "cyclic prefix");
     }
 
+    } // filters
+
+    if (section("modes")) {
     // ---- 8. occupiedBandEdgesHz -----------------------------------------
     {
         // Guard-derived defaults: edge to edge is occupiedBandwidthHz() plus
@@ -1265,7 +1342,7 @@ int main() {
             const std::vector<CarrierPlan> sv{derivePlan(48000, ts)};
             check(std::fabs(iqImageSourcePowerRel(sv, {0}, {}, 0, &src) - 1.0) < 1e-12 && src == "its own band across 0 Hz",
                   "image geometry: a carrier across 0 Hz images onto itself");
-            CarrierSpec tm = makeSpec(3000, 6000, 93.75, 0.004, CarrierRoute::IQPair);
+            CarrierSpec tm = makeSpec(3000, 6000, 46.875, 0.004, CarrierRoute::IQPair);
             tm.modes = {m1024};
             const std::vector<CarrierPlan> sm{sv[0], derivePlan(48000, tm)};
             check(std::fabs(iqImageSourcePowerRel(sm, {0, 0}, {}, 0, &src) - 2.0) < 1e-12 &&
@@ -1554,6 +1631,115 @@ int main() {
         }
     }
 
+    } // modes
+
+    if (section("link")) {
+    // ---- 12. A plan the link cannot be built on is refused here ---------
+    // 63250..70750 Hz at 187.5 Hz: 39 carriers, 8 pilots, and a frame of 85
+    // symbols against the 81 the pilot word covers. Half the spacing works.
+    {
+        CarrierSpec s = makeSpec(63250, 70750, 187.5, 0.0025);
+        checkRefused("narrow plan, link", 192000, s, "85 symbols");
+        const CarrierPlan p = derivePlan(192000, s);
+        check(p.refusal.find("Set the subcarrier spacing to 93.75 Hz.") != std::string::npos,
+              "the refusal names the spacing that works");
+        const CarrierPlan h = derivePlan(192000, s, false);
+        check(h.ok, "the same plan is accepted for the header frame format");
+        check(!builderRefusal(h.ofdm).empty(), "and the stream air interface does not build on it");
+
+        s.subcarrier_spacing_hz = 93.75;
+        const CarrierPlan q = derivePlan(192000, s);
+        checkAccepted("narrow plan at the named spacing", q, s);
+        try {
+            (void)makeCarrierLinkConfig(q.ofdm, CarrierModes{{27, 48}});
+        } catch (const std::exception& e) {
+            std::printf("    exception: %s\n", e.what());
+            check(false, "the link builds at the named spacing");
+        }
+    }
+    // Neither half nor a quarter helps here: at one pilot in 32 carriers (the
+    // widest allowed), 31 carriers hold 4 pilots and four times as many hold 6.
+    // The refusal names a band that works.
+    {
+        CarrierSpec s = makeSpec(65500, 68500, 93.75, 0.0025);
+        s.pilot_spacing = 32;
+        checkRefused("no spacing remedy", 192000, s, "the band has to be wider: ");
+        const CarrierPlan p = derivePlan(192000, s);
+        check(p.refusal.find("Set the subcarrier spacing") == std::string::npos,
+              "no spacing is named where none works");
+        for (const double divisor : {2.0, 4.0}) {
+            CarrierSpec f = s;
+            f.subcarrier_spacing_hz /= divisor;
+            check(!derivePlan(192000, f).ok, "a finer spacing is refused too", divisor);
+        }
+        double lo = 0.0, hi = 0.0;
+        const size_t at = p.refusal.find("wider: ");
+        check(at != std::string::npos &&
+                  std::sscanf(p.refusal.c_str() + at, "wider: %lf to %lf Hz is accepted.", &lo, &hi) == 2 &&
+                  lo < 65500.0 && hi > 68500.0,
+              "the wider band is named", hi - lo);
+        s.segments.front() = {lo, hi};
+        const CarrierPlan w = derivePlan(192000, s);
+        check(w.ok && builderRefusal(w.ofdm).empty(), "the named band is accepted and builds");
+
+        // Two segments: no band is worked out, the refusal only says wider.
+        CarrierSpec two = makeSpec(65450, 66950, 93.75, 0.0025);
+        two.segments.push_back({67050, 68550});
+        two.pilot_spacing = 32;
+        checkRefused("no spacing remedy, two segments", 192000, two,
+                     "do not help; the band has to be wider.");
+
+        // 1 to 4 kHz: about this middle nothing wider than 0 to 5 kHz exists,
+        // and that holds 6 pilots too, so the refusal claims no band.
+        s = makeSpec(1000, 4000, 93.75, 0.0025);
+        s.pilot_spacing = 32;
+        checkRefused("no remedy at all", 48000, s, "no wider band about the same middle was found");
+    }
+    // derivePlan() accepts exactly the plans a link can be built on.
+    {
+        size_t accepted = 0, refused_by_link = 0, disagree = 0, other_words = 0;
+        size_t named = 0, named_refused = 0;
+        const std::string lead = "Set the subcarrier spacing to ";
+        for (const SweepPlan& p : sweepPlans(500)) {
+            const CarrierPlan h = derivePlan(p.dev, p.spec, false);
+            const CarrierPlan c = derivePlan(p.dev, p.spec);
+            // The numerology rules alone: a plan the header format refuses is
+            // one the stream format refuses too.
+            if (!h.ok) {
+                if (c.ok) ++disagree;
+                continue;
+            }
+            const std::string why = builderRefusal(h.ofdm);
+            if (c.ok != why.empty()) ++disagree;
+            if (c.ok) {
+                ++accepted;
+            } else {
+                ++refused_by_link;
+                if (c.refusal.compare(0, why.size(), why) != 0) ++other_words;
+                const size_t at = c.refusal.find(lead);
+                if (at != std::string::npos) {
+                    ++named;
+                    CarrierSpec s = p.spec;
+                    s.subcarrier_spacing_hz = std::strtod(c.refusal.c_str() + at + lead.size(), nullptr);
+                    if (!derivePlan(p.dev, s).ok) ++named_refused;
+                }
+            }
+        }
+        std::printf("  sweep: %zu accepted, %zu refused by the link, %zu of them named a spacing\n",
+                    accepted, refused_by_link, named);
+        check(named > 0 && named_refused == 0, "every spacing a refusal names is accepted",
+              double(named_refused));
+        check(disagree == 0, "derivePlan accepts exactly what the link builds on", double(disagree));
+        check(other_words == 0, "a link refusal is in the builder's words", double(other_words));
+        check(accepted >= 100 && refused_by_link >= 20, "the sweep holds both kinds",
+              double(refused_by_link));
+    }
+    } // link
+
+    if (!known) {
+        std::printf("band_plan_test: no section named %s\n", only.c_str());
+        return 1;
+    }
     if (g_fail) {
         std::printf("band_plan_test: %d check(s) FAILED\n", g_fail);
         return 1;

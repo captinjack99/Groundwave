@@ -119,6 +119,8 @@ int airPilotPolarity(uint32_t seed, uint32_t s, uint32_t k);
  *  and the cells of the reference frame divided by the data cells a symbol,
  *  both rounded up, in integer arithmetic. */
 size_t airFrameSymbols(const OFDMParams& p, const SubcarrierAllocation& alloc);
+/** The same from the data carrier count. */
+size_t airFrameSymbols(const OFDMParams& p, size_t n_data);
 
 /** Groups of the word: the largest power of two with (S - 1) G <= 80 and at
  *  least kMinPilotsPerGroup non-steady pilots a group. */
@@ -140,6 +142,12 @@ bool airKnownPlanSeeds(uint32_t h, uint32_t c, uint32_t& seed_p, uint32_t& seed_
 /** Number of entries in the table of known plans, and the entry's keys. */
 size_t airKnownPlanCount();
 void airKnownPlanKeys(size_t index, uint32_t& h, uint32_t& c, uint32_t& seed_p, uint32_t& seed_r);
+
+/** The two count rules of a pilot plan on their own, without building one:
+ *  empty, or the sentence makeAirPilotPlan() refuses `p` with (too few pilots,
+ *  or more symbols a frame than the pilot word covers), from `p`'s counts of
+ *  data carriers (at least 1) and pilots. */
+std::string airPilotPlanLimits(const OFDMParams& p, size_t n_data, size_t n_pilots);
 
 /** Build the signs of a plan. Returns false and sets `refusal` (a sentence)
  *  when a rule refuses the plan: fewer than 8 pilots, a frame with more than

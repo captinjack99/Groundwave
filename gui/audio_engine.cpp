@@ -1928,7 +1928,8 @@ CarrierPlan AudioEngine::enginePlanBase(const Carrier& c) const {
     // The receiver's real pull-in, read from the plan's own numerology
     // (which is the carrier's: the loader and the GUI set the carrier's
     // numerology from its plan).
-    return withReceiverPullIn(limitOfdmRate(derivePlan(modem_p_.sample_rate, spec), c.index));
+    return withReceiverPullIn(limitOfdmRate(derivePlan(modem_p_.sample_rate, spec, ecfg_.stream_air),
+                                              c.index));
 }
 
 void AudioEngine::modeSetOf(const Carrier& c, std::vector<int>& modes, bool& cap) const {
@@ -2556,7 +2557,7 @@ void AudioEngine::syncConfig() {
     // on 0 Hz), not to the tuned frequency.
     for (Carrier& c : carriers_) {
         if (!c.plan.has_value() || c.plan->route != CarrierRoute::IQPair) continue;
-        const CarrierPlan dp = derivePlan(modem_p_.sample_rate, *c.plan);
+        const CarrierPlan dp = derivePlan(modem_p_.sample_rate, *c.plan, ecfg_.stream_air);
         if (dp.ok) c.center_hz = dp.center_hz;
     }
     // Microphone capture runs at the audio rate and the engine reads it by
@@ -5072,8 +5073,8 @@ double AudioEngine::iqDcCutoffOf(uint32_t rate, const std::optional<CarrierSpec>
         if (plan.has_value()) {
             if (plan->route != CarrierRoute::IQPair) return 0.0;
             CarrierSpec spec = *plan;
-            spec.modes.clear();   // the cutoff is a matter of the band alone
-            p = derivePlan(rate, spec);
+            spec.modes.clear();   // the cutoff is a matter of the band alone,
+            p = derivePlan(rate, spec, false);   // not of what the link needs
         } else {
             // No band plan: the band is the carrier's own allocation around 0 Hz.
             p.ok = true;

@@ -55,11 +55,15 @@ AirCell cellAt(uint64_t S, uint64_t D, uint64_t u, uint64_t f_r) {
 // =========================================================================
 
 AirPlan airPlanFromOfdm(const OFDMParams& ofdm) {
+    return airPlanFromOfdm(ofdm, computeAllocation(ofdm).dataCount());
+}
+
+AirPlan airPlanFromOfdm(const OFDMParams& ofdm, size_t data_cells) {
     AirPlan p;
     p.fft_size    = ofdm.fft_size;
     p.cp_samples  = static_cast<uint32_t>(ofdm.cpLength());
     p.sample_rate = ofdm.sample_rate;
-    p.data_cells  = static_cast<uint32_t>(computeAllocation(ofdm).dataCount());
+    p.data_cells  = static_cast<uint32_t>(data_cells);
     return p;
 }
 

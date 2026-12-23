@@ -52,6 +52,25 @@ std::string differs(const char* what, unsigned long long have, unsigned long lon
            ": rebuild the configuration with makeCarrierLinkConfig.";
 }
 
+// What the shortest attempt to tune in holds: its frames, from the first one
+// after a preamble, and the preambles among them.
+std::string tuneInHoldProblem(const OFDMParams& o, size_t frame_symbols, uint32_t preamble_every_frames,
+                              unsigned long_syms) {
+    const size_t sym = o.symbolLength();
+    const size_t frame = frame_symbols * sym;
+    const size_t preambles = (kAirAcquireMinFrames - 1) / preamble_every_frames;
+    const size_t held = kAirAcquireMinFrames * frame +
+        preambles * (static_cast<size_t>(kAirPreambleShortSymbols) + long_syms) * sym;
+    if (held <= kAirHoldMaxBytes / sizeof(ComplexSample)) return {};
+    const double rate = static_cast<double>(o.sample_rate ? o.sample_rate : 48000u);
+    char text[240];
+    std::snprintf(text, sizeof text,
+                  "A receiver could not tune in: it needs %u frames, %.0f s of samples at %.0f kHz, more than "
+                  "it can hold. Lower the carrier's sample rate, widen the carrier, or use a smaller FFT.",
+                  static_cast<unsigned>(kAirAcquireMinFrames), static_cast<double>(held) / rate, rate / 1000.0);
+    return text;
+}
+
 // Every derived field of cfg.air and the copies of it in the older fields,
 // against the rules. Empty when they all agree.
 std::string airFieldProblem(const CarrierLinkConfig& cfg, const SubcarrierAllocation& alloc) {
@@ -337,6 +356,47 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierMod
     return cfg;
 }
 
+std::string carrierLinkProblem(const OFDMParams& o, bool stream_air) {
+    SubcarrierAllocation alloc;
+    try {
+        alloc = computeAllocation(o);
+    } catch (const std::exception&) {
+        return std::string();   // the plan's own refusal names it
+    }
+    return carrierLinkProblemOfCounts(o, alloc.dataCount(), alloc.pilotCount(), stream_air);
+}
+
+std::string carrierLinkProblemOfCounts(const OFDMParams& o, size_t n_data, size_t n_pilots, bool stream_air) {
+    if (n_data == 0) return std::string();
+    // The counts are tested from the functions the builder uses, without
+    // building a link: this runs inside plan searches.
+    const uint8_t k_min = linkPreambleMinLongSymsOfCounts(n_data, n_data + n_pilots, o.fft_size);
+    if (o.cpLength() > o.fft_size / 2 || k_min == 0) {
+        // Either format refuses it; the builder states the refusal, and any
+        // table mode serves to ask it.
+        for (unsigned m = 0; m < 256; ++m) {
+            if (!linkMode(static_cast<uint8_t>(m))) continue;
+            try {
+                (void)makeCarrierLinkConfig(o, CarrierModes{{static_cast<uint8_t>(m)}});
+            } catch (const std::invalid_argument& e) {
+                return e.what();
+            }
+            break;
+        }
+        return std::string();
+    }
+    if (!stream_air) return std::string();
+    // In the builder's order, so that the sentence is the one it would give.
+    const AirPlan plan = airPlanFromOfdm(o, n_data);
+    const AirFrame frame = airFrame(plan);
+    if (!frame.ok) return frame.reason;
+    const AirPreamble pre = airPreamble(plan, k_min);
+    if (!pre.ok) return pre.reason;
+    const std::string pilots = airPilotPlanLimits(o, n_data, n_pilots);
+    if (!pilots.empty()) return pilotRefusal(pilots);
+    return tuneInHoldProblem(o, static_cast<size_t>(frame.symbols), pre.P_pre, k_min);
+}
+
 std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode) {
     const std::string name = "Mode " + std::to_string(mode);
     if (!linkMode(mode)) return name + " is not defined in the link mode table: choose a mode from the table.";
@@ -425,22 +485,9 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
     if (cfg.air.on) {
         const std::string why = airFieldProblem(cfg, alloc);
         if (!why.empty()) return why;
-        // What the shortest attempt to tune in holds: its frames, from the
-        // first one after a preamble, and the preambles among them.
-        const size_t sym = cfg.ofdm.symbolLength();
-        const size_t frame = static_cast<size_t>(cfg.air.frame.symbols) * sym;
-        const size_t preambles = (kAirAcquireMinFrames - 1) / cfg.air.preamble_every_frames;
-        const size_t held = kAirAcquireMinFrames * frame +
-            preambles * (static_cast<size_t>(kAirPreambleShortSymbols) + cfg.air.preamble_long_syms) * sym;
-        if (held > kAirHoldMaxBytes / sizeof(ComplexSample)) {
-            const double rate = static_cast<double>(cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u);
-            char text[240];
-            std::snprintf(text, sizeof text,
-                          "A receiver could not tune in: it needs %u frames, %.0f s of samples at %.0f kHz, more than "
-                          "it can hold. Lower the carrier's sample rate, widen the carrier, or use a smaller FFT.",
-                          static_cast<unsigned>(kAirAcquireMinFrames), static_cast<double>(held) / rate, rate / 1000.0);
-            return text;
-        }
+        const std::string hold = tuneInHoldProblem(cfg.ofdm, static_cast<size_t>(cfg.air.frame.symbols),
+                                                   cfg.air.preamble_every_frames, cfg.air.preamble_long_syms);
+        if (!hold.empty()) return hold;
     } else {
         const std::string why = frameTooLong(cfg, alloc.dataCount());
         if (!why.empty()) return why;

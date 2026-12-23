@@ -1644,7 +1644,8 @@ inline void writeCarrier(JsonWriter& w, const OFDMParams& o, const FrameParams& 
     w.key("injection_percent"); w.valueDouble(injection_percent);
     if (plan.has_value()) {
         w.key("plan");
-        const CarrierPlan derived = derivePlan(device_rate, *plan);
+        // The stamp is the numerology alone, so the link is not asked.
+        const CarrierPlan derived = derivePlan(device_rate, *plan, false);
         writePlanSpec(w, *plan, &derived);
     } else {
         w.key("center_hz"); w.valueDouble(center_hz);
@@ -1819,45 +1820,6 @@ inline CarrierPlan unplannedCarrierPlan(uint32_t device_rate, double center,
     return withReceiverPullIn(limitOfdmRate(std::move(p), index));
 }
 
-/** The air interface of a carrier that nobody has set: false = frames with a
- *  header, true = the stream air interface. AudioEngineConfig::stream_air and the
- *  checks of a configuration start from it. */
-inline constexpr bool kStreamAirDefault = true;
-
-/** Empty when the link layer can be built on numerology `o`; otherwise the
- *  sentence the link builder gives for it: a cyclic prefix longer than half
- *  the FFT, too few data carriers for a preamble the receiver can acquire even
- *  with 16 long symbols, or, on the stream air interface (`stream_air`), a frame
- *  or pilots that cannot carry it (fewer than 8 pilots, more than 81 symbols a
- *  frame). Anything else the link build can refuse is left
- *  to the engine. None of these refusals depends on the carrier's modes. */
-inline std::string carrierLinkProblem(const OFDMParams& o, bool stream_air = kStreamAirDefault) {
-    SubcarrierAllocation alloc;
-    try {
-        alloc = computeAllocation(o);
-    } catch (const std::exception&) {
-        return std::string();   // the plan's own refusal names it
-    }
-    if (alloc.dataCount() == 0) return std::string();
-    const bool buildable = o.cpLength() <= o.fft_size / 2 && linkPreambleMinLongSyms(o) != 0;
-    if (buildable && !stream_air) return std::string();
-    // The builder states the refusal; any table mode serves to ask it. Where only
-    // the stream air interface can refuse, one mode it builds with is enough:
-    // what stops a single mode is not this check's to say.
-    std::string first;
-    for (unsigned m = 0; m < 256; ++m) {
-        if (!linkMode(static_cast<uint8_t>(m))) continue;
-        try {
-            (void)makeCarrierLinkConfig(o, CarrierModes{{static_cast<uint8_t>(m)}});
-            return std::string();
-        } catch (const std::invalid_argument& e) {
-            if (first.empty()) first = e.what();
-        }
-        if (!buildable) break;
-    }
-    return first;
-}
-
 /** The long symbols (K) of a carrier's preamble, from the modes it declares and
  *  the pin in `frame` (FrameParams::profile_long_syms). With the pin at 0 it is
  *  the largest linkPreambleLongSymsFor() over the declared modes. A pin is used
@@ -1914,7 +1876,8 @@ inline LinkFrameProfile frameProfileOfPlan(const OFDMParams& o,
  *  carrier that cannot be described comes back with ok == false and a
  *  sentence in `refusal`. */
 inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
-                                 const CarrierModeSet* modes = nullptr) {
+                                 const CarrierModeSet* modes = nullptr,
+                                 bool stream_air = kStreamAirDefault) {
     const bool first = (index == 0);
     const std::optional<CarrierSpec>& spec = first ? state.plan1 : state.carrier2.plan;
     const uint32_t device_rate = state.modem.sample_rate;
@@ -1923,7 +1886,7 @@ inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
         CarrierSpec sp = *spec;
         sp.modes = set.modes;
         sp.cap_modes = set.cap_modes;
-        return withReceiverPullIn(limitOfdmRate(derivePlan(device_rate, sp), index));
+        return withReceiverPullIn(limitOfdmRate(derivePlan(device_rate, sp, stream_air), index));
     }
 
     return unplannedCarrierPlan(device_rate,
@@ -2038,7 +2001,7 @@ inline std::string carriersProblem(const AppState& state,
     }
     std::vector<CarrierPlan> plans;
     for (size_t i = 0; i < n; ++i)
-        plans.push_back(carrierPlanOf(state, i, sets ? &(*sets)[i] : nullptr));
+        plans.push_back(carrierPlanOf(state, i, sets ? &(*sets)[i] : nullptr, stream_air));
     // Carrier 1's transmit filter length set by hand is judged as the engine
     // builds it, as in the engine's own plan.
     if (!plans.empty()) plans[0].forced_tx_taps = state.modem.tx_lpf_taps;

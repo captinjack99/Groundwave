@@ -1488,6 +1488,8 @@ size_t preambleSearchHypotheses(double search_half_subcarriers);
  *  length rule (linkPreambleMinLongSyms), and of the plan validation.
  *  Throws what computeAllocation throws for a plan with an invalid allocation. */
 size_t preambleSearchHypothesesFor(const OFDMParams& p, double search_half_subcarriers);
+/** The same from the plan's counts: its active carriers and its FFT size. */
+size_t preambleSearchHypothesesFor(size_t active_carriers, size_t fft_size, double search_half_subcarriers);
 
 /** Search threshold ln(4 K H / pfa): K long bodies, H offset hypotheses. A
  *  union bound over the 4K phase cells and H offsets of an exponential-tailed

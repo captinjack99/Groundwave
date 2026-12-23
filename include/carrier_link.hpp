@@ -236,6 +236,21 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm,
  *  cannot be sent is not an error here: ask carrierModeProblem. */
 CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierModes& modes);
 
+/** Empty when the link layer can be built on numerology `o`; otherwise the
+ *  sentence the link builder gives for it: a cyclic prefix longer than half
+ *  the FFT, too few data carriers for a preamble the receiver can acquire even
+ *  with 16 long symbols, or, on the stream air interface (`stream_air`), a frame
+ *  or pilots that cannot carry it (fewer than 8 pilots, more than 81 symbols a
+ *  frame). Anything else the link build can refuse is left
+ *  to the engine. None of these refusals depends on the carrier's modes. */
+std::string carrierLinkProblem(const OFDMParams& o, bool stream_air = kStreamAirDefault);
+
+/** carrierLinkProblem() for a caller that has `o`'s counts of data carriers and
+ *  pilots already (a band plan): no allocation is computed, so it costs little
+ *  where the plan is accepted. */
+std::string carrierLinkProblemOfCounts(const OFDMParams& o, size_t n_data, size_t n_pilots,
+                                       bool stream_air = kStreamAirDefault);
+
 /** Empty when `mode` can be sent on this configuration; otherwise one sentence
  *  saying why not (undefined, its outer code does not fit, its interleaver is
  *  refused on this plan, it needs more long symbols in the preamble than the

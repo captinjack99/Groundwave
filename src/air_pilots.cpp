@@ -150,7 +150,11 @@ int airPilotPolarity(uint32_t seed, uint32_t s, uint32_t k) {
 }
 
 size_t airFrameSymbols(const OFDMParams& p, const SubcarrierAllocation& alloc) {
-    const uint64_t d = alloc.dataCount();
+    return airFrameSymbols(p, alloc.dataCount());
+}
+
+size_t airFrameSymbols(const OFDMParams& p, size_t n_data) {
+    const uint64_t d = n_data;
     if (d == 0) throw std::invalid_argument("airFrameSymbols: the plan has no data cells");
     const uint64_t ls = p.symbolLength();
     const uint64_t t = (static_cast<uint64_t>(kIdFrameMinMs) * p.sample_rate + 1000ull * ls - 1) / (1000ull * ls);
@@ -322,22 +326,25 @@ CounterFamily buildCounterFamily(uint64_t seed, size_t pilots) {
 // The plan
 // ---------------------------------------------------------------------------
 
+std::string airPilotPlanLimits(const OFDMParams& p, size_t n_data, size_t P) {
+    if (P < kMinPilotsPerPlan)
+        return "this plan has " + std::to_string(P) + " pilots; the frame counter pattern needs at least " +
+               std::to_string(kMinPilotsPerPlan) + " (with 4 to 7 pilots two counters cannot be told apart)";
+    const size_t S = airFrameSymbols(p, n_data);
+    if (S - 1 > kMaxWordPositions)
+        return "this plan's frame has " + std::to_string(S) + " symbols; the pilot word code has " +
+               std::to_string(kMaxWordPositions) + " positions and covers at most " +
+               std::to_string(kMaxWordPositions + 1) + " symbols a frame";
+    return {};
+}
+
 bool makeAirPilotPlan(const OFDMParams& p, AirPilotPlan& out, std::string& refusal, uint32_t interleaver_seed) {
     refusal.clear();
     const SubcarrierAllocation alloc = computeAllocation(p);
     const size_t P = alloc.pilotCount();
-    if (P < kMinPilotsPerPlan) {
-        refusal = "this plan has " + std::to_string(P) + " pilots; the frame counter pattern needs at least " +
-                  std::to_string(kMinPilotsPerPlan) + " (with 4 to 7 pilots two counters cannot be told apart)";
-        return false;
-    }
+    refusal = airPilotPlanLimits(p, alloc.dataCount(), P);
+    if (!refusal.empty()) return false;
     const size_t S = airFrameSymbols(p, alloc);
-    if (S - 1 > kMaxWordPositions) {
-        refusal = "this plan's frame has " + std::to_string(S) + " symbols; the pilot word code has " +
-                  std::to_string(kMaxWordPositions) + " positions and covers at most " +
-                  std::to_string(kMaxWordPositions + 1) + " symbols a frame";
-        return false;
-    }
     std::vector<int> g1;
     airPilotGroups(alloc, 1, g1);
     size_t pns = 0;

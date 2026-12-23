@@ -567,8 +567,15 @@ uint8_t linkPreambleMinLongSyms(size_t n_data, double accept_range_subcarriers) 
 }
 
 uint8_t linkPreambleMinLongSyms(const OFDMParams& ofdm, double accept_range_subcarriers) {
-    return minLongSymsFor(computeAllocation(ofdm).dataCount(),
-                          preambleSearchHypothesesFor(ofdm, accept_range_subcarriers + kSearchGuardSubcarriers));
+    const SubcarrierAllocation a = computeAllocation(ofdm);
+    return linkPreambleMinLongSymsOfCounts(a.dataCount(), a.dataCount() + a.pilotCount(), ofdm.fft_size,
+                                           accept_range_subcarriers);
+}
+
+uint8_t linkPreambleMinLongSymsOfCounts(size_t n_data, size_t n_active, size_t fft_size,
+                                        double accept_range_subcarriers) {
+    return minLongSymsFor(n_data, preambleSearchHypothesesFor(
+                                      n_active, fft_size, accept_range_subcarriers + kSearchGuardSubcarriers));
 }
 
 uint8_t linkPreambleLongSymsFor(uint8_t floor_mode, size_t n_data) {

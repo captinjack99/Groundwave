@@ -190,6 +190,11 @@ uint8_t linkPreambleMinLongSyms(size_t n_data,
 uint8_t linkPreambleMinLongSyms(const OFDMParams& ofdm,
                                 double accept_range_subcarriers = kLinkDefaultAcceptRangeSubcarriers);
 
+/** The `ofdm` form from the plan's counts, for a caller that has them already:
+ *  data carriers, active carriers (data and pilots), and the FFT size. */
+uint8_t linkPreambleMinLongSymsOfCounts(size_t n_data, size_t n_active, size_t fft_size,
+                                        double accept_range_subcarriers = kLinkDefaultAcceptRangeSubcarriers);
+
 /** Identical long symbols (2 to 16) a preamble needs so that its energy on the
  *  `n_data` data carriers reaches kLinkPreambleEnergyTarget at the loss point
  *  of `floor_mode`, the most robust mode the carrier can transmit, and so that
