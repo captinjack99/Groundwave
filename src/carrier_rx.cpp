@@ -12,12 +12,14 @@
 #include "carrier_link.hpp"
 #include "air_control.hpp"
 #include "air_pilot_reader.hpp"
+#include "far_count.hpp"
 #include "fft_engine.hpp"
 
 #include "sfo_resampler.hpp"
 #include "symbol_mapper.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -27,6 +29,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -44,44 +47,11 @@ namespace {
 /// (S = carrierPreambleCheckSearch) it searches.
 constexpr double kCheckPfa   = 1e-4;
 
-/// Far-end body count (diagnoseFarBodies): the hit must hold a body that
-/// reaches the single-body statistic ln(4 K / kFarBodyPfa) (a body of noise or
-/// payload reads an exponential of mean about 1, a payload's constant pilots a
-/// few), then the run is counted jointly (kFarMarginLlr). A run longer than
-/// kFarMaxBodies is not a preamble (the largest K a plan can have is 16) and is
-/// not reported.
-constexpr double kFarBodyPfa   = 1e-4;
-constexpr long   kFarMaxBodies = 32;
-
-/// Log-likelihood ratio of one body statistic: a body of the run (a noncentral
-/// chi-square on 2 degrees of freedom, excess level lam over the noise mean of
-/// 1) against a body of noise or payload (exponential, mean 1).
-inline double farBodyLlr(double s, double lam) {
-    const double x = 2.0 * std::sqrt(lam * s);
-    double lni0;
-    if (x < 20.0) {
-        double t = 1.0, sum = 1.0;
-        for (int k = 1; t > 1e-17 * sum; ++k) { t *= 0.25 * x * x / (static_cast<double>(k) * k); sum += t; }
-        lni0 = std::log(sum);
-    } else {
-        lni0 = x - 0.5 * std::log(2.0 * 3.14159265358979323846 * x) + std::log(1.0 + 1.0 / (8.0 * x) + 9.0 / (128.0 * x * x));
-    }
-    return lni0 - lam;
-}
-
-/// A run of bodies other than the K the search found is counted when its
-/// summed log-likelihood ratio beats the K-body run's by kFarMarginLlr. At the
-/// design floor (-4.37 dB) a real body on FFT 64 reads 12.8 on average (spread
-/// 3.0, lowest 3.2 in 600) and a body of noise or payload about 1 (highest
-/// 7), so no single-body threshold separates them but the sum over the run
-/// does: a matching far end was reported in 0 of 1800 bursts (3 plans, 3 levels,
-/// 200 each), and a K mismatch at the floor in 178 to 200 of 200 on FFT 64 and
-/// 198 to 200 on the other plans. A side is scanned outward until the running
-/// sum falls kFarStopLlr under its best (one body that reads like noise at the
-/// level of the run: about -6 at the floor), so the scan needs no more samples
-/// past the run than the first body after it.
-constexpr double kFarMarginLlr = 6.0;
-constexpr double kFarStopLlr   = 5.0;
+/// Far-end count (farLook): a look is taken when the padded short part before
+/// the run's first body reaches ln((16 + K)(2T + 1) / kFarShortPfa), and its
+/// first two bodies (bodies under every count) sum to kFarBodyGate.
+constexpr double kFarShortPfa = 1e-5;
+constexpr double kFarBodyGate = 6.0;
 
 /// Signal gone: SIGNAL_GONE_FRAMES consecutive frames that failed AND whose
 /// samples carry less than SIGNAL_GONE_DB of the power the last accepted
@@ -290,7 +260,18 @@ struct CarrierRx::Impl {
             // The buffer is given its size once: what is unconsumed (the cap),
             // what is kept before it, and one part of a call to process().
             call_part  = two_s / 2;
-            buf.reserve(cap + acq_window + 2 * hist_keep + call_part);
+            buf.reserve(cap + acq_window + 2 * hist_keep + farHistory() + call_part);
+            for (FarWait& w : far_wait) w.x.reserve(farSpan());
+        }
+        {
+            // One preamble seen again lies within the longest run of itself;
+            // two preambles are a preamble interval of frames apart at least.
+            const uint64_t between = static_cast<uint64_t>(cfg.air.preamble_every_frames) * frame_len;
+            const uint64_t span = std::min<uint64_t>((kAirPreambleShortSymbols + kFarCountMaxK) * sym,
+                                                     between + (kAirPreambleShortSymbols + 1) * sym);
+            const uint64_t fs = cfg.ofdm.sample_rate ? cfg.ofdm.sample_rate : 48000u;
+            far_same = span;
+            far_count.emplace(K, span, std::max<uint64_t>(20 * fs, 6 * (between + pre_len)));
         }
         build();
     }
@@ -557,8 +538,9 @@ struct CarrierRx::Impl {
         air_word = 0; air_Z = 0; air_f = 0;
         tune_info = CarrierAcquireInfo();
         tune_held = 0; hold_frames = 0;
-        acq_hold = 0;
-        far_len_seen = 0;
+        far_count->reset();
+        far_waiting = 0;
+        prov_offset_sc = 0.0;
         st = CarrierRxStats();
         frames.clear();
         last_cells.clear();
@@ -724,6 +706,8 @@ struct CarrierRx::Impl {
         // up to hist_keep samples back and the history before the read position
         // must still be hist_keep long (frontEndRetuned reaches that far).
         size_t keep = std::min(rd, 2 * hist_keep);
+        // A far-end look reaches back from a hit; it runs only before a lock.
+        if (state != CarrierRxState::Locked) keep = std::max(keep, std::min(rd, farHistory()));
         // The frames of a failing run are searched for a preamble: what the
         // search may still need is not dropped.
         // makeRoom() may have dropped a part of it: the rest still stays.
@@ -809,6 +793,7 @@ struct CarrierRx::Impl {
             blocks.push_back({buf_abs0 + before, raw_abs0 + raw_rd, sfo});
         }
         sfo.process(raw.data() + raw_rd, kSfoBlock, buf);
+        farFeed(before);
         rotateAppended(before);
         raw_rd += kSfoBlock;
         const size_t spent = static_cast<size_t>(blocks.front().in - raw_abs0);
@@ -836,6 +821,7 @@ struct CarrierRx::Impl {
         const ResampledBlock b = blocks[k];
         blocks.erase(blocks.begin() + static_cast<ptrdiff_t>(k), blocks.end());
         buf.resize(static_cast<size_t>(b.out - buf_abs0));
+        farCut(b.out);
         raw_rd = static_cast<size_t>(b.in - raw_abs0);
         sfo = b.before;
         if (!keep_loop) sfo.clearLoop();
@@ -865,6 +851,7 @@ struct CarrierRx::Impl {
                     makeRoom(take);
                     const size_t before = buf.size();
                     buf.insert(buf.end(), s + done, s + done + take);
+                    farFeed(before);
                     rotateAppended(before);
                     done += take;
                 }
@@ -1070,105 +1057,134 @@ struct CarrierRx::Impl {
         if (air_stream) air_stream->reset();
     }
 
-    /// Far-end diagnosis, bodies. The preamble the search found carries K
-    /// bodies by this end's plan; another end may send more or fewer. The
-    /// single-body statistic (at the hit's offset) is read for the K bodies and
-    /// outward on both sides, and the best run of 2 or more bodies is chosen by
-    /// its summed log-likelihood ratio (farBodyLlr) at the level its own bodies
-    /// show. A run whose length is not K is taken only when it beats the K
-    /// bodies by kFarMarginLlr, and is reported when the next look finds the same
-    /// length: far_long_syms is the length, far_long_events counts the reports,
-    /// and a look that finds K clears the pending length and far_long_syms. A
-    /// side that reaches the start of the window is not counted (the samples
-    /// before it are gone); one that reaches the end of the buffered samples
-    /// returns true, with acq_hold set to the samples that settle it, and
-    /// acquire() waits for them.
-    bool diagnoseFarBodies(const PreambleHit& h) {
-        const ComplexSample* x = buf.data() + rd;
-        const size_t n = avail();
+    /// The far end's long symbol count (far_count.hpp). The hit is a body of a
+    /// run that may be longer or shorter than this end's K, and the search may
+    /// have placed it several symbols into the run or before it. The run's first
+    /// body is found by the padded short part, the one thing next to the run
+    /// that does not depend on the count; kFarCountPositions body statistics are
+    /// read from there and go to the accumulator. Samples before rd are read as
+    /// far as they are held (farHistory()).
+    ///
+    /// One run gives several hits. The first can come from a window that holds
+    /// only a part of it and read the offset a fifth of a subcarrier wrong: over
+    /// the short part that is a whole turn, and the place comes out a symbol
+    /// early. So a look waits until the read position has passed the last body
+    /// position (farDue), and another look at the same run takes its place when its
+    /// short part is found more clearly. It waits with a copy of the run's
+    /// samples as they came in (farFeed). The search does not wait, so that no
+    /// lock is later for it, and what a lock does to the buffer does not reach the
+    /// copy: a station of another count can be locked on for a while, and its
+    /// preambles have to count all the same. At a large FFT the next preamble can
+    /// come before a look is due: they wait in order.
+    void farLook(const PreambleHit& h) {
+        const ComplexSample* x = buf.data();
+        const size_t n = buf.size();
         const long L = static_cast<long>(sym);
-        const long d = h.body_start;
+        const long hit = static_cast<long>(rd) + h.body_start;
         const double m = h.offset_sc;
-        const double thr = std::log(4.0 * static_cast<double>(K) / kFarBodyPfa);
-        // Body statistics from before the first body to past the last, as far
-        // as they read like bodies: each side is scanned outward until the
-        // running log-likelihood ratio falls kFarStopLlr under its best.
-        std::vector<double> sv;
-        long first = 0;                        // position of sv[0], in bodies from body_start
-        double sb = 0.0;
-        for (size_t k = 0; k < K; ++k) {
-            sv.push_back(psearch->bodyStat(x, n, d + static_cast<long>(k) * L, m));
-            sb = std::max(sb, sv.back());
+        long start = -1, back = 0;
+        double best = -1.0;
+        // A window that holds one body only, the first or the last, gives a hit
+        // K - 1 symbols before the run or on its last body.
+        for (long a = -(static_cast<long>(K) - 1); a <= kFarCountMaxK; ++a) {
+            const double v = psearch->shortPartStat(x, n, hit - a * L, m, long_off);
+            if (v > best) { best = v; start = hit - a * L; back = a; }
         }
-        if (sb < thr) return false;
-        const long Kl = static_cast<long>(K);
-        const double lam0 = std::max(std::accumulate(sv.begin(), sv.end(), 0.0) / static_cast<double>(K) - 1.0, 1.0);
-        {
-            double cum = 0.0, best = 0.0;
-            for (long j = -1;; --j) {
-                const long pos = d + j * L;
-                if (pos < 0 || -j > kFarMaxBodies) return false;
-                const double s = psearch->bodyStat(x, n, pos, m);
-                sv.insert(sv.begin(), s);
-                first = j;
-                cum += farBodyLlr(s, lam0);
-                best = std::max(best, cum);
-                if (cum < best - kFarStopLlr) break;
-            }
-            cum = 0.0; best = 0.0;
-            for (long j = Kl;; ++j) {
-                const long pos = d + j * L;
-                if (static_cast<size_t>(pos) + N > n) {
-                    const size_t need = static_cast<size_t>(pos) + N;
-                    if (need > cap / 2) return false;
-                    acq_hold = need;
-                    return true;
-                }
-                if (j - Kl > kFarMaxBodies) return false;
-                const double s = psearch->bodyStat(x, n, pos, m);
-                sv.push_back(s);
-                cum += farBodyLlr(s, lam0);
-                best = std::max(best, cum);
-                if (cum < best - kFarStopLlr) break;
-            }
-        }
-        // The best run of two or more bodies at the level its own bodies show
-        // (the level is read once from the first choice), against the run the
-        // search found: the count differs only when the likelihood gains kFarMarginLlr.
-        const long nb = static_cast<long>(sv.size());
-        auto bestRun = [&](double lam, long& blo, long& bhi) {
-            double bsum = -1e300;
-            for (long lo = 0; lo + 1 < nb; ++lo) {
-                double t = farBodyLlr(sv[static_cast<size_t>(lo)], lam);
-                for (long hi = lo + 1; hi < nb; ++hi) {
-                    t += farBodyLlr(sv[static_cast<size_t>(hi)], lam);
-                    if (t > bsum) { bsum = t; blo = lo; bhi = hi; }
-                }
-            }
-            return bsum;
-        };
-        long blo = 0, bhi = 0;
-        bestRun(lam0, blo, bhi);
-        double msum = 0.0;
-        for (long i = blo; i <= bhi; ++i) msum += sv[static_cast<size_t>(i)];
-        const double lam = std::max(msum / static_cast<double>(bhi - blo + 1) - 1.0, 1.0);
-        const double best = bestRun(lam, blo, bhi);
-        double core = 0.0;
-        for (long i = -first; i < -first + Kl; ++i) core += farBodyLlr(sv[static_cast<size_t>(i)], lam);
-        long cnt = bhi - blo + 1;
-        if (best - core < kFarMarginLlr) cnt = Kl;
-        if (cnt == Kl) {
-            far_len_seen = 0;
-            st.far_long_syms = 0;
-        } else if (cnt == far_len_seen) {
-            st.far_long_syms = static_cast<int>(cnt);
-            ++st.far_long_events;
-        } else {
-            far_len_seen = cnt;
-        }
-        return false;
+        const double thr = std::log(static_cast<double>(kFarCountMaxK + K) *
+                                    static_cast<double>(2 * psearch->tolerance() + 1) / kFarShortPfa);
+        // A best place with nothing to compare it to one symbol earlier may be
+        // a symbol late: the samples before it are gone.
+        if (best < thr || back >= kFarCountMaxK || psearch->shortPartStat(x, n, start - L, m, long_off) < 0.0)
+            return;
+        const uint64_t at = buf_abs0 + static_cast<uint64_t>(start);
+        size_t i = 0;
+        while (i < far_waiting && !((at > far_wait[i].start ? at - far_wait[i].start : far_wait[i].start - at) <= far_same &&
+                                    std::fabs(m - far_wait[i].offset_sc) <= kFarCountSameRunTol)) ++i;
+        if (i == far_wait.size() || (i < far_waiting && best <= far_wait[i].stat)) return;
+        far_waiting = std::max(far_waiting, i + 1);
+        FarWait& w = far_wait[i];
+        w.start = at;
+        w.offset_sc = m;
+        w.stat = best;
+        w.x.assign(x + start, x + std::min(n, static_cast<size_t>(start) + farSpan()));
     }
-    long far_len_seen = 0;         ///< run length the last look found when it was not K (0 none): reported when the next look finds the same
+
+    /// Samples from a run's first body to the end of the last position read,
+    /// with the drift of the fastest clock rate.
+    size_t farSpan() const { return (kFarCountPositions - 1) * sym + N + cp; }
+
+    /// The look at a run whose first body is x[0], sample `at` of the stream.
+    void farTake(const ComplexSample* x, size_t n, uint64_t at, double offset_sc) {
+        FarCountLook look;
+        look.start = at;
+        look.offset_sc = offset_sc;
+        psearch->bodyRun(x, n, 0, offset_sc, look.body.size(), look.body.data());
+        if (look.body[0] + look.body[1] < kFarBodyGate) return;
+        if (far_count->add(look) == FarCount::Result::Reported) ++st.far_long_events;
+        st.far_long_syms = far_count->report();
+    }
+
+    /// Samples have been added to buf at `from` and not been turned yet: they go
+    /// to the looks that wait.
+    void farFeed(size_t from) {
+        for (size_t i = 0; i < far_waiting; ++i) {
+            ComplexBuf& x = far_wait[i].x;
+            const size_t n = std::min(farSpan() - x.size(), buf.size() - from);
+            x.insert(x.end(), buf.begin() + static_cast<ptrdiff_t>(from), buf.begin() + static_cast<ptrdiff_t>(from + n));
+        }
+    }
+
+    /// Take the looks whose run the read position has passed.
+    void farDue() {
+        while (far_waiting > 0 && far_wait.front().start + farSpan() <= buf_abs0 + rd) {
+            const FarWait& w = far_wait.front();
+            farTake(w.x.data(), w.x.size(), w.start, w.offset_sc);
+            std::rotate(far_wait.begin(), far_wait.begin() + 1, far_wait.end());
+            --far_waiting;
+        }
+    }
+
+    /// buf ends at stream position `end` now, and what followed is made again.
+    void farCut(uint64_t end) {
+        while (far_waiting > 0 && far_wait[far_waiting - 1].start >= end) --far_waiting;
+        for (size_t i = 0; i < far_waiting; ++i) {
+            FarWait& w = far_wait[i];
+            if (w.start + w.x.size() > end) w.x.resize(static_cast<size_t>(end - w.start));
+        }
+    }
+
+    /// Samples before the read position a look may reach back over: a hit on
+    /// the last body of the longest run, its padded short part, and one symbol
+    /// more to compare the place with.
+    size_t farHistory() const { return (kFarCountMaxK + K + 1) * sym + long_off + 2 * cp; }
+
+    /// Forget the slots whose signal is gone and keep the stats in step.
+    void farExpire() {
+        far_count->expire(buf_abs0 + rd);
+        st.far_long_syms = far_count->report();
+    }
+
+    /// A frame behind a further preamble of this lock has been read: the
+    /// preamble is as long as this end's, so that transmitter has this end's
+    /// plan. The lock alone does not say so. The word and the counter come from
+    /// the pilots, and a run one symbol longer or shorter can be locked on too;
+    /// the frames behind its next preamble are then a symbol out of place.
+    void farMatched() {
+        far_count->matched(prov_offset_sc);
+        st.far_long_syms = far_count->report();
+    }
+
+    struct FarWait {
+        uint64_t start = 0;       ///< stream position of the run's first body
+        double offset_sc = 0.0;
+        double stat = 0.0;        ///< of the short part before it
+        ComplexBuf x;             ///< its samples from there on, as they came in
+    };
+    std::array<FarWait, 3> far_wait;   ///< the first far_waiting of them, oldest first
+    size_t far_waiting = 0;
+    uint64_t far_same = 0;             ///< two looks closer than this are at one run
+    std::optional<FarCount> far_count;
+    double prov_offset_sc = 0.0;   ///< carrier offset of the preamble lockFrom() used, subcarriers
 
     // ---- stream air interface ----
     std::unique_ptr<AirPilotSigns>    air_signs;    ///< the demodulator reads its pilot signs here
@@ -1184,7 +1200,6 @@ struct CarrierRx::Impl {
 
     LookForTest look_for_test = LookForTest::AsNeeded;
 
-    size_t acq_hold = 0;           ///< samples (from rd) the search waits for before it looks again, 0 = the window
 
     /// One acquisition step on a fixed window: one PreambleSearch::search over
     /// the whole window. A confirmed hit is locked on (or refused when its
@@ -1193,7 +1208,6 @@ struct CarrierRx::Impl {
     /// preamble whole inside some window and never decides on a block whose
     /// bodies have not all arrived. True when something was consumed or locked.
     bool acquire() {
-        acq_hold = 0;
         win.assign(buf.begin() + static_cast<ptrdiff_t>(rd),
                    buf.begin() + static_cast<ptrdiff_t>(rd + acq_window));
         const size_t W = win.size();
@@ -1213,10 +1227,10 @@ struct CarrierRx::Impl {
             h = e;
         }
         // A stage-A hit, confirmed or not, may be another end's preamble with
-        // another number of long symbols: count the bodies really there. When
-        // the run of bodies reaches the end of what is buffered, nothing is
-        // decided yet: wait for the samples that settle it.
-        if (h.found && !h.side_lobe && h.body_start >= 0 && diagnoseFarBodies(h)) return false;
+        // another number of long symbols: take a look at it.
+        farExpire();
+        farDue();
+        if (h.found && !h.side_lobe && h.body_start >= 0) farLook(h);
         if (!h.confirmed) { consume(advance); return true; }
 
         const double spacing = sampleRate() / static_cast<double>(N);
@@ -1354,6 +1368,7 @@ struct CarrierRx::Impl {
         // that follows is front-aligned for the frame loop.
         const size_t used = static_cast<size_t>(long_start) + K * sym;
         if (ok) {
+            prov_offset_sc = offset_hz * static_cast<double>(N) / sampleRate();
             // Where the search resumes if the attempt fails: one
             // sample after the first body.
             const size_t rd_win = rd;
@@ -2074,10 +2089,10 @@ struct CarrierRx::Impl {
         }
         if (state == CarrierRxState::Acquiring) failTuneIn(CarrierAcquireFail::SamplesLost);
         loseLock(CarrierLockLoss::SamplesLost);
+        far_waiting = 0;   // the rest of those runs is on the other side of the hole
         consume(avail());
         raw_abs0 += raw.size();
         raw.clear(); raw_rd = 0; forgetBlocks();
-        acq_hold = 0;
     }
 
     /// One step of the attempt: a preamble among its frames, or one symbol.
@@ -2465,6 +2480,7 @@ struct CarrierRx::Impl {
         }
         lb_hold_on = true;
         lb_hold_abs = std::min(miss_from_abs, frame_prev_abs);
+        farDue();
 
         bool refreshed = false;
         if (every) {
@@ -2559,6 +2575,7 @@ struct CarrierRx::Impl {
         }
         const uint32_t failed_now = rep.stream.failed;
         const bool read = rep.word_ok;
+        if (every && refreshed && read && decoded) farMatched();
         report(std::move(rep));
 
         if (guard_state && (!std::isfinite(power) || !estimatorsFinite())) {
@@ -2612,7 +2629,7 @@ struct CarrierRx::Impl {
                 if (stalled()) dropStalled();
                 if (state == CarrierRxState::Searching) {
                     if (looked >= look_limit) break;
-                    if (!fill(std::max(acq_window, acq_hold))) break;
+                    if (!fill(acq_window)) break;
                     const uint64_t before = buf_abs0 + rd;
                     acquire();
                     const uint64_t after = buf_abs0 + rd;
@@ -2648,6 +2665,7 @@ struct CarrierRx::Impl {
                 if (excess > 0) { raw_rd += excess; forgetBlocks(); }
             }
         } while (at < n);
+        farExpire();
         return done;
     }
 };
@@ -2757,6 +2775,12 @@ void CarrierRx::frontEndRetuned(double delta_hz, uint64_t from_sample, double ea
         }
     }
     m.fe_hz += delta_hz;
+    // The carrier offsets the far-end looks were told apart by have moved.
+    if (delta_hz != 0.0) {
+        m.far_count->reset();
+        m.far_waiting = 0;
+        m.st.far_long_syms = 0;
+    }
 }
 double CarrierRx::driftLimitHz() const { return impl_->driftLimitHz(); }
 double CarrierRx::driftRateHzPerS() const { return impl_->dr_applied; }

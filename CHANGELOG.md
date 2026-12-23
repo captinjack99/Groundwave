@@ -116,7 +116,8 @@ are not compatible where noted.
 - **The receiver reports a far end with another preamble length.** It counts
   the long preamble symbols the far end sends. When the count differs from its
   own, the engine says so once per change, again after 60 s if it persists,
-  naming both counts and what to change.
+  naming both counts and what to change. The count takes at least 10 of the
+  far end's preambles (4 for a far end of 16).
 - **The receiver refuses what it cannot decode.** A preamble whose measured
   offset is past the correction limit is refused instead of locked on. The
   timing estimate no longer jumps by a pilot-grid alias period at low signal
@@ -1189,20 +1190,18 @@ Known limits of this round:
   reference 0.7 dB better than the pair's fails the gate (+0.72 dB on
   carrier 1 and +0.64 dB on carrier 2), and a separate check reads +0.63 to
   +0.64 dB for 0.7 dB less SNR against its limit of at least 0.5.
-- **The far end's preamble length is counted over the whole run of bodies.**
-  A real body at the design floor reads 12.8 on average against a per-body
-  threshold of 12.2, so judging each body alone cut the run short about half
-  the time. The receiver now scores the run of bodies together against noise
-  and reports a count different from its own only after two looks in a row
-  agree, which can delay the far-end notice by one preamble period. A matching
-  far end at −4.37 dB is reported as another length in none of 1800 bursts
-  over FFT 64, FFT 128, and the SSB plan at −4.37, 10, and 30 dB (it was 216
-  reports over 200 acquisitions on FFT 64 and 68 on the SSB plan). A far end
-  two long symbols longer or shorter is reported with the right count in 190
-  to 200 of 200 bursts at −4.37 dB, against 3 to 8 of 200 on FFT 64. On FFT 64
-  at that level 6 to 8 of 200 reports are off by one.
-  `carrier_link_frontend_test --far` gates the matching pair and both mismatches at −4.37 dB on the three
-  plans.
+- **The far end's preamble length is counted over several preambles.** The
+  receiver places the first long symbol of the other station's preamble by the
+  padded short part ahead of it, reads the 17 symbols from there, and adds the
+  evidence for 2 to 16 long symbols over distinct preambles, one total for each
+  of two transmitters. A count is reported when one leads every other by a
+  fixed margin, so it takes at least 10 preambles (4 for a far end of 16), and
+  a matching far end ends on this end's own count and reports nothing. A
+  station of another count can be locked on for a few frames, and its preambles
+  count all the same: one that sends all the time was reported after 10 to 26 of
+  them. The report is withdrawn when a frame behind a further preamble of the
+  lock decodes, when the station is not heard for 20 s or 6 preamble intervals,
+  or when the front end retunes.
 
 ### Receiver hardening, strict input, and new-timing recovery (third pass)
 

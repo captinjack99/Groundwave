@@ -81,8 +81,9 @@
  *  14n. drift_limit: a ramp past the limit drops the lock.
  *  14j. handover_8k, handover_16k, handover_16k_shift: the handover through a
  *       real RxChannelizer.
- *  14y. far_end_*: a far end whose preamble has another number of long symbols
- *       is reported; a matching one, noise, and payload report nothing.
+ *  14y. far_end_*: the long symbol count of a far end is reported when it is not
+ *       this end's, from distinct preambles; a matching one, noise, and payload
+ *       report nothing.
  *  14o. guards: samples that are not numbers or are absurdly large.
  *  14o2. guards_garbage: short bursts damaged at random, 200 times.
  *  14o3. guards_scale: the result does not depend on the input's scale.

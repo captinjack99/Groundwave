@@ -602,11 +602,6 @@ public:
     /// Observation (tests): carrier `carrier` holds the I/Q balance of its receive pair, read on
     /// the engine thread like linkConfigSnapshot.
     bool iqBalanceFrozenSnapshot(size_t carrier) const;
-    /// The far-end preamble notice on the stream air interface waits for a second preamble:
-    /// a report read at input position `at` is kept back while it can be of the preamble first
-    /// seen at `from` (`open`), which is less than half a preamble interval before it.
-    static bool farReportWaits(bool& open, uint64_t& from, uint64_t at, uint64_t interval);
-
     /** The notice for `resets` estimator resets and `stalls` stall drops of
      *  carrier `carrier` (1 or 2), one sentence for each that is not 0. */
     static QString receiverRestartNotice(size_t carrier, uint64_t resets, uint64_t stalls);
@@ -780,8 +775,6 @@ private:
         /// kAudioSampleRate, without the held frames: 150 ms and twice the longest time
         /// between two bursts of audio (a frame, or a container).
         size_t   monitor_limit = 12000;
-        bool     far_long_open = false;  ///< another end's preamble was counted once, at far_long_from
-        uint64_t far_long_from = 0;
         std::atomic<size_t>   tx_queue_peak_bytes{0};   ///< largest CarrierTx::queuedBytes() after a frame
         std::array<std::atomic<uint64_t>, MAX_STREAMS> sent_packets{};      ///< pushed to CarrierTx, per stream
         std::array<std::atomic<uint64_t>, MAX_STREAMS> received_packets{};  ///< popped from CarrierRx, per stream

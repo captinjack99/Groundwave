@@ -174,6 +174,7 @@ add_library(gw_core STATIC
     src/hierarchical_mod.cpp
     src/pls.cpp
     src/link_modes.cpp
+    src/far_count.cpp
     src/air_detector.cpp
     src/air_frame.cpp
     src/air_pilots.cpp

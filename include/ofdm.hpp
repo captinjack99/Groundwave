@@ -1555,6 +1555,19 @@ public:
      *  N |c|^2 / (E' e), n_data for a noiseless body. 0 outside x. */
     double bodyStat(const ComplexSample* x, size_t n, long d, double m = 0.0) const;
 
+    /** `count` single-body statistics at start + j symbols, j < count, with the
+     *  offset m removed, read at the clock rate (a grid over +-100 ppm) whose
+     *  statistics sum highest: the rate moves body j by j symbols x rate, taken
+     *  as a phase ramp within the cyclic prefix. A body outside x reads 0. */
+    void bodyRun(const ComplexSample* x, size_t n, long start, double m, size_t count, double* stats) const;
+
+    /** The correlation with the whole short part of a padded preamble: `len`
+     *  samples (the short block, continued backward by its own period) that end
+     *  one cyclic prefix before the first long body at d, offset m removed, best
+     *  of the placements within +-tolerance(), in-band power normalized (noise
+     *  reads 1). Negative when less than half of the part is in x. */
+    double shortPartStat(const ComplexSample* x, size_t n, long d, double m, size_t len) const;
+
     double thresholdA(double pfa) const;
     double thresholdS(double pfa) const;
     double thresholdCheck(double pfa, double positions) const;

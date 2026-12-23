@@ -1054,14 +1054,6 @@ void testFarEnd(QCoreApplication& app) {
     std::printf("\n--- far-end: another end's preamble ---\n");
     const std::string tap = outDir() + "/engine_stream_far_tap.f32", in = outDir() + "/engine_stream_far_in.f32";
     const char* const kLong = "long preamble symbols";
-    // The rule by itself: the runs below bring every report of one preamble at once.
-    bool open = false;
-    uint64_t from = 0;
-    const auto waits = [&](uint64_t at) { return AudioEngine::farReportWaits(open, from, at, 1000); };
-    const bool first = waits(5000), again = waits(5000), inside = waits(5499), second = !waits(5500);
-    check(first && again && inside && second, "a report waits until one comes half an interval later");
-    const bool earlier = waits(100), from_it = waits(599) && !waits(600);
-    check(earlier && from_it, "an earlier position starts the wait again");
     CarrierLinkConfig far_cfg;
     uint8_t K = 0;
     const auto setup = [](AppState& st, AudioEngineConfig& ec) {
@@ -1074,7 +1066,7 @@ void testFarEnd(QCoreApplication& app) {
                                   st.frame.profile_long_syms = static_cast<uint8_t>(K + 2);
                                   ec.tx_passband_tap_path = tap;
                               },
-                              12.0, {}, [&](AudioEngine& e) { far_cfg = e.linkConfigSnapshot(0); });
+                              18.0, {}, [&](AudioEngine& e) { far_cfg = e.linkConfigSnapshot(0); });
     printNotices(far);
     std::vector<float> x;
     if (std::FILE* f = std::fopen(tap.c_str(), "rb")) {
@@ -1108,21 +1100,20 @@ void testFarEnd(QCoreApplication& app) {
                          static_cast<double>(z.size()) / 48000.0, {},
                          [&](AudioEngine& e) { events = e.carrierRxStatsSnapshot(0).far_long_events; }, false);
     };
-    size_t counted = 0, said = 0;
+    size_t said = 0;
     uint64_t most = 0;
     const std::vector<float> one(x.begin() + static_cast<ptrdiff_t>(start),
                                  x.begin() + static_cast<ptrdiff_t>(start + static_cast<size_t>(one_s * 48000.0)));
-    for (uint32_t seed = 1; seed <= 12; ++seed) {
+    for (uint32_t seed = 1; seed <= 3; ++seed) {
         uint64_t events = 0;
         const Run r = listen(one, 0.003, seed, events);
-        if (events > 0) ++counted;
         most = std::max(most, events);
         said += countNotices(r, kLong);
     }
     char m[300];
-    std::snprintf(m, sizeof(m), "one preamble, 12 times: the receiver reported it %zu times (up to %llu reports of one), and the engine said so %zu times",
-                  counted, static_cast<unsigned long long>(most), said);
-    check(counted > 0 && said == 0, m);
+    std::snprintf(m, sizeof(m), "one preamble, 3 times: the receiver reported it up to %llu times, and the engine said so %zu times",
+                  static_cast<unsigned long long>(most), said);
+    check(most == 0 && said == 0, m);
     uint64_t events = 0;
     const Run r = listen(x, 0.003, 1, events);
     printNotices(r);

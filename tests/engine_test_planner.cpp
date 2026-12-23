@@ -18,6 +18,14 @@ std::vector<int> everyUnrepeatedLinkMode() {
     return m;
 }
 
+/// Time in which the notice on another end's preamble length must have come: the
+/// receiver needs at least 10 of its preambles, and here it has 16.
+double farNoticeSeconds(const CarrierLinkConfig& c) {
+    const double samples = static_cast<double>(c.air.preamble_every_frames) * static_cast<double>(carrierFrameSamples(c)) +
+                           static_cast<double>(carrierPreambleSamples(c));
+    return 16.0 * samples / c.ofdm.sample_rate + 1.0;
+}
+
 std::string linkModeLabel(int mode) {
     const LinkMode* lm = linkMode(static_cast<uint8_t>(mode));
     return lm ? std::string(modulationName(lm->mod)) + " " + fecRateName(lm->rate) : std::string("?");
@@ -258,13 +266,15 @@ void testFrameProfilePins(QCoreApplication& app) {
 
     const std::string dir = outDir();
     const char* kNeedleK = "do not share a plan";
+    const double far_s = farNoticeSeconds(probe);
+    std::printf("  %.1f s for the far-end notice\n", far_s);
 
     // A pinned pair: both ends build the pinned count, and the receiver decodes.
     {
         const std::string tap = dir + "/engine_tap_17e_pin.f32";
         CarrierLinkConfig tx_cfg, rx_cfg;
-        sendTo(pin_k, tap, 16.0, &tx_cfg);
-        const Run r = listen(pin_k, tap, 17.0, &rx_cfg);
+        sendTo(pin_k, tap, far_s, &tx_cfg);
+        const Run r = listen(pin_k, tap, far_s + 1.0, &rx_cfg);
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         show("pinned sender", tx_cfg);
         show("pinned receiver", rx_cfg);
@@ -279,7 +289,7 @@ void testFrameProfilePins(QCoreApplication& app) {
 
         // Pinned at the sender only: a different plan. K differs, so the receiver
         // on automatic says so once and names the field to set.
-        const Run ro = listen(0, tap, 17.0, nullptr);
+        const Run ro = listen(0, tap, far_s + 1.0, nullptr);
         for (const auto& n : ro.notices) std::printf("    notice: %s\n", n.c_str());
         const std::string says = "sends " + std::to_string(pin_k) + " long preamble symbols and this end expects " +
                                  std::to_string(static_cast<int>(probe.air.preamble_long_syms));
@@ -501,14 +511,16 @@ void testFarEndNotices(QCoreApplication& app) {
     };
     const std::string dir = outDir();
     const char* kNeedleK = "do not share a plan";
+    const double far_s = farNoticeSeconds(probe);
+    std::printf("  %.1f s for the far-end notice\n", far_s);
 
     {
         // The far end's K is larger or smaller than this end's: the sender is
         // k_a (the larger K is the far end's mode set), the receiver k_b.
         const std::string tap = dir + "/engine_tap_17f_k.f32";
-        sendTo(k_a, tap, 8.0);
+        sendTo(k_a, tap, far_s);
         CarrierLinkConfig rx_cfg;
-        const Run r = listen(k_b, tap, 9.0, &rx_cfg);
+        const Run r = listen(k_b, tap, far_s + 1.0, &rx_cfg);
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         const std::string says = "sends " + std::to_string(far_k) + " long preamble symbols and this end expects " +
                                  std::to_string(static_cast<int>(rx_cfg.air.preamble_long_syms));
@@ -522,19 +534,19 @@ void testFarEndNotices(QCoreApplication& app) {
 
         // The reverse: the far end sends the smaller K.
         const std::string tap2 = dir + "/engine_tap_17f_k2.f32";
-        sendTo(k_b, tap2, 8.0);
+        sendTo(k_b, tap2, far_s);
         CarrierLinkConfig rx2;
-        const Run r2 = listen(k_a, tap2, 9.0, &rx2);
+        const Run r2 = listen(k_a, tap2, far_s + 1.0, &rx2);
         for (const auto& n : r2.notices) std::printf("    notice: %s\n", n.c_str());
-        check(countNotices(r2, kNeedleK) <= 1,
-              "the reverse pair: at most one notice (" + std::to_string(countNotices(r2, kNeedleK)) + ")");
+        check(countNotices(r2, kNeedleK) == 1,
+              "the reverse pair: one notice (" + std::to_string(countNotices(r2, kNeedleK)) + ")");
 
         // Different, matching, different again: said, silent, said again.
         const std::string match = dir + "/engine_tap_17f_match.f32";
         sendTo(k_b, match, 8.0);
         const std::string mix = dir + "/engine_tap_17f_mix.f32";
         check(join({tap, match, tap}, mix), "the three tap files were joined");
-        const Run rm = listen(k_b, mix, 26.0, nullptr);
+        const Run rm = listen(k_b, mix, 2.0 * far_s + 10.0, nullptr);
         for (const auto& n : rm.notices) std::printf("    notice: %s\n", n.c_str());
         check(countNotices(rm, kNeedleK) == 2,
               "different, matching, different: said once for each stretch, not per frame (" +

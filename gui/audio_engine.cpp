@@ -366,7 +366,6 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.stalls_said = 0;
     c.status_rule.reset();
     c.far_long_events_seen = 0;
-    c.far_long_open   = false;
     c.sent_log.clear();
     c.sent_first = 1;
     c.sent_next.fill(0);
@@ -6730,13 +6729,6 @@ void AudioEngine::reportReceiverRestarts(Carrier& c) {
     c.restarts_at = now;
 }
 
-bool AudioEngine::farReportWaits(bool& open, uint64_t& from, uint64_t at, uint64_t interval) {
-    if (open && at >= from && at - from >= interval / 2) return false;
-    if (!open || at < from) from = at;
-    open = true;
-    return true;
-}
-
 void AudioEngine::reportFarEnd(Carrier& c) {
     const CarrierRxStats& st = c.link->rx().stats();
     const auto now = engineNow();
@@ -6758,23 +6750,12 @@ void AudioEngine::reportFarEnd(Carrier& c) {
 
     // A receiver built after the link (an adaptive rebuild) counts from zero.
     if (st.far_long_events < c.far_long_events_seen) c.far_long_events_seen = st.far_long_events;
-    bool long_rose = st.far_long_events > c.far_long_events_seen;
+    const bool long_rose = st.far_long_events > c.far_long_events_seen;
     c.far_long_events_seen = st.far_long_events;
 
-    // A preamble with this end's count clears the receiver's figure; the next
-    // difference is then said at once.
+    // The receiver withdraws its figure when the station matches, is locked on,
+    // or has gone; a difference that comes back is then said at once.
     if (st.far_long_syms == 0) c.far_long_said = 0;
-
-    // One preamble can be searched more than once and be counted each time.
-    // The place the receiver reads at says whether this is another one: two
-    // preambles are a preamble interval apart.
-    if (st.far_long_syms == 0) c.far_long_open = false;
-    const uint64_t held = c.link->rx().buffered();
-    const uint64_t at   = st.samples_in - std::min(st.samples_in, held);
-    const uint64_t interval = static_cast<uint64_t>(c.link_cfg.air.preamble_every_frames) *
-                              carrierFrameSamples(c.link_cfg);
-    if (long_rose && farReportWaits(c.far_long_open, c.far_long_from, at, interval))
-        long_rose = false;
 
     if (long_rose && st.far_long_syms != 0 &&
         (st.far_long_syms != c.far_long_said || due(c.far_long_at))) {

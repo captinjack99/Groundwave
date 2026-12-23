@@ -487,8 +487,8 @@ struct CarrierRxStats {
     // Far-end diagnosis. These say what the transmitter heard from is doing
     // when it does not match this end's plan; they are never needed for
     // decoding. 0 / -1 mean "nothing seen".
-    int      far_long_syms  = 0;   ///< long symbols (bodies) in the last preamble counted whose count was not this end's K, 2 or more; 0 = none seen, or the last count equalled K (a counted preamble that matches clears it)
-    uint64_t far_long_events = 0;  ///< counts that differed from K (the engine reports on a rise)
+    int      far_long_syms  = 0;   ///< long symbols another station's preambles have, decided over several of them (far_count.hpp), 2 to 16; 0 = none decided, or withdrawn (the station matches, has gone, or the front end retuned; a lock alone withdraws nothing)
+    uint64_t far_long_events = 0;  ///< decisions on a count other than K (the engine reports on a rise)
 
     // Tune-in.
     uint64_t acq_attempts     = 0; ///< attempts to read the word and the counter after a preamble

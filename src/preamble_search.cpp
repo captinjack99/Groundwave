@@ -680,11 +680,18 @@ struct PreambleSearch::Impl {
     /** Short-block confirmation at the place and offset f the long block
      *  implies. Returns false when the samples are not all in x. */
     bool confirm(const ComplexSample* x, size_t n, long d, double f, double& stat) const {
+        return correlateShort(x, n, d, f, sref, esref, stat);
+    }
+
+    /** confirm() with any reference that repeats with the short block's period
+     *  and ends where the short block does. */
+    bool correlateShort(const ComplexSample* x, size_t n, long d, double f,
+                        const std::vector<cplx>& ref_block, double ref_energy, double& stat) const {
         // A burst that starts at (or just before) the first sample of the
         // stream has part of its short block missing: the correlation then
         // uses the samples there are, which only lowers the statistic. At
         // least half of the short block must be present.
-        const long sl = static_cast<long>(sref.size());
+        const long sl = static_cast<long>(ref_block.size());
         const long Tl = static_cast<long>(T);
         const long s0 = d - static_cast<long>(cp) - sl;
         if (s0 < -sl / 2 || s0 + sl / 2 > static_cast<long>(n)) return false;
@@ -743,7 +750,7 @@ struct PreambleSearch::Impl {
             }
             sref_re.resize(per);
             sref_im.resize(per);
-            for (size_t i = 0; i < per; ++i) { sref_re[i] = sref[i].real(); sref_im[i] = sref[i].imag(); }
+            for (size_t i = 0; i < per; ++i) { sref_re[i] = ref_block[i].real(); sref_im[i] = ref_block[i].imag(); }
             for (size_t t = 0; t <= 2 * T; ++t) {
                 const double* pr = fold_re.data() + t;
                 const double* pi = fold_im.data() + t;
@@ -759,8 +766,16 @@ struct PreambleSearch::Impl {
                     r0 += pr[i] * sref_re[i] + pi[i] * sref_im[i];
                     i0 += pi[i] * sref_re[i] - pr[i] * sref_im[i];
                 }
-                const double a = r0 + r1, b = i0 + i1;
-                bestS = std::max(bestS, (a * a + b * b) / (esref * pw));
+                double a = r0 + r1, b = i0 + i1;
+                // The part of a period after the last whole one.
+                for (size_t q = reps * per; q < static_cast<size_t>(sl); ++q) {
+                    const long k = static_cast<long>(q + t) - off;
+                    if (k < 0 || k >= static_cast<long>(cnt)) continue;
+                    const cplx v = z[static_cast<size_t>(k)] * std::conj(ref_block[q]);
+                    a += v.real();
+                    b += v.imag();
+                }
+                bestS = std::max(bestS, (a * a + b * b) / (ref_energy * pw));
             }
             stat = bestS;
             return true;
@@ -770,11 +785,83 @@ struct PreambleSearch::Impl {
             const long st0 = s0 + t;
             const long i0 = std::max(0L, lo - st0);
             const long i1 = std::min(sl, hi - st0);
-            for (long i = i0; i < i1; ++i) s += z[static_cast<size_t>(st0 + i - lo)] * std::conj(sref[static_cast<size_t>(i)]);
-            bestS = std::max(bestS, std::norm(s) / (esref * pw));
+            for (long i = i0; i < i1; ++i) s += z[static_cast<size_t>(st0 + i - lo)] * std::conj(ref_block[static_cast<size_t>(i)]);
+            bestS = std::max(bestS, std::norm(s) / (ref_energy * pw));
         }
         stat = bestS;
         return true;
+    }
+
+    /** The padded short part of `len` samples (see shortPartStat). */
+    mutable std::vector<cplx> pref;
+    mutable double epref = 0.0;
+    double shortPart(const ComplexSample* x, size_t n, long d, double m, size_t len) const {
+        if (len < sref.size()) return -1.0;
+        if (pref.size() != len) {
+            const size_t per = short_period ? short_period : N / 4;
+            const size_t pad = len - sref.size();
+            pref.resize(len);
+            for (size_t i = 0; i < pad; ++i) pref[i] = sref[(per - (pad - i) % per) % per];
+            std::copy(sref.begin(), sref.end(), pref.begin() + static_cast<long>(pad));
+            epref = 0.0;
+            for (const cplx& v : pref) epref += std::norm(v);
+        }
+        double stat = 0.0;
+        return correlateShort(x, n, d, m, pref, epref, stat) ? stat : -1.0;
+    }
+
+    void bodyRunImpl(const ComplexSample* x, size_t n, long start, double m, size_t count, double* stats) const {
+        // Each body's spectrum is taken once, at its nominal place; a clock
+        // rate is a phase ramp across the bins.
+        std::vector<cplx> prod(count * data.size()), z(N);
+        std::vector<double> en(count, 0.0);
+        yin.resize(N);
+        for (size_t i = 0; i < N; ++i) yin[i] = ComplexSample(static_cast<float>(ref[i].real()), static_cast<float>(ref[i].imag()));
+        fftN.forward(yin, yout);
+        std::vector<cplx> R(data.size());
+        for (size_t q = 0; q < data.size(); ++q) R[q] = cplx(yout[data[q]]);
+        for (size_t j = 0; j < count; ++j) {
+            const long d = start + static_cast<long>(j * L);
+            if (d < 0 || static_cast<size_t>(d) + N > n) continue;
+            derotate(x + d, N, m, N, 0.0, z.data());
+            for (size_t i = 0; i < N; ++i)
+                yin[i] = ComplexSample(static_cast<float>(z[i].real()), static_cast<float>(z[i].imag()));
+            fftN.forward(yin, yout);
+            for (size_t q = 0; q < data.size(); ++q) {
+                const cplx y(yout[data[q]]);
+                en[j] += std::norm(y);
+                prod[j * data.size() + q] = y * std::conj(R[q]);
+            }
+            en[j] /= static_cast<double>(data.size());
+        }
+        // Steps that leave at most 0.1 sample at the last body.
+        constexpr double kRate = 100e-6;
+        const double span = static_cast<double>((count > 0 ? count - 1 : 0) * L);
+        const size_t half = static_cast<size_t>(std::ceil(kRate * span / 0.2));
+        std::vector<double> cur(count);
+        double best = -1.0;
+        for (size_t r = 0; r <= 2 * half; ++r) {
+            const double rate = half ? kRate * (static_cast<double>(r) / static_cast<double>(half) - 1.0) : 0.0;
+            double sum = 0.0;
+            for (size_t j = 0; j < count; ++j) {
+                const double delay = static_cast<double>(j * L) * rate;
+                const cplx step = std::polar(1.0, kTwoPi * delay / static_cast<double>(N));
+                cplx c(0.0, 0.0), w(1.0, 0.0);
+                size_t at = 0;
+                for (size_t q = 0; q < data.size(); ++q) {
+                    const size_t b = data[q];   // ascending bins
+                    const long k = b < N / 2 ? static_cast<long>(b) : static_cast<long>(b) - static_cast<long>(N);
+                    if (q == 0 || b != at + 1 || b == N / 2) w = std::polar(1.0, kTwoPi * delay * static_cast<double>(k) / static_cast<double>(N));
+                    else w *= step;
+                    at = b;
+                    c += prod[j * data.size() + q] * w;
+                }
+                c /= static_cast<double>(N);
+                cur[j] = en[j] > 0.0 ? static_cast<double>(N) * std::norm(c) / (eref * en[j]) : 0.0;
+                sum += cur[j];
+            }
+            if (sum > best) { best = sum; std::copy(cur.begin(), cur.end(), stats); }
+        }
     }
 };
 
@@ -800,6 +887,12 @@ double PreambleSearch::thresholdCheck(double pfa, double positions) const {
 
 double PreambleSearch::bodyStat(const ComplexSample* x, size_t n, long d, double m) const {
     return impl_->bodyStatImpl(x, n, d, m);
+}
+void PreambleSearch::bodyRun(const ComplexSample* x, size_t n, long start, double m, size_t count, double* stats) const {
+    impl_->bodyRunImpl(x, n, start, m, count, stats);
+}
+double PreambleSearch::shortPartStat(const ComplexSample* x, size_t n, long d, double m, size_t len) const {
+    return impl_->shortPart(x, n, d, m, len);
 }
 
 PreambleHit PreambleSearch::search(const ComplexSample* x, size_t n, double pfa_a, double pfa_s) const {

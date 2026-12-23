@@ -8,11 +8,11 @@
 namespace cltest {
 namespace {
 
-// 14y: far-end diagnosis. The transmitter of one plan, the receiver of another
-// whose preamble has another number of long symbols (K). The burst holds four
-// preambles; the receiver must report the far end's K
-// (CarrierRxStats::far_long_syms) within the first 3 preamble periods, and a
-// matching far end, noise alone, and payload alone must report nothing.
+// 14y: the far end's long symbol count. The transmitter of one plan, the
+// receiver of another whose preamble has another number of long symbols (K).
+// The receiver adds the evidence of distinct preambles and reports the far
+// end's K (CarrierRxStats::far_long_syms); a matching far end, noise alone,
+// and payload alone must report nothing.
 CarrierLinkConfig farConfig(const OFDMParams& o, size_t K) {
     CarrierModes m;
     m.declared = {kLinkModeLowRateFrom};
@@ -24,268 +24,393 @@ CarrierLinkConfig farConfig(const OFDMParams& o, size_t K) {
     return c;
 }
 
-struct FarRun {
-    bool long_seen = false;   // reported within the limit
-    size_t long_at = 0, limit = 0;
-    int far_long = 0;
-    uint64_t long_events = 0, acq = 0;
-};
+struct FarPlan { const char* name; OFDMParams o; };
+FarPlan farPlan(int i) {
+    switch (i) {
+    case 0: return {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)};
+    case 1: return {"SSB FFT 256 at 8 kHz", ssbOfdm()};
+    case 2: return {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)};
+    default: return {"FFT 256 at 48 kHz, CP 32", smallFftParams(256, 48000, 32)};
+    }
+}
+size_t farOwnK(const OFDMParams& o) {
+    return makeCfg(o, kLinkModeLowRateFrom, kLinkModeLowRateFrom).air.preamble_long_syms;
+}
 
-FarRun runFarEnd(const CarrierLinkConfig& tx_cfg, const CarrierLinkConfig& rx_cfg, double esn0_db, uint32_t seed) {
-    FarRun r;
-    CarrierTx tx(tx_cfg);
-    Packets pk(0xFA700000u + seed);
-    ComplexBuf x;
-    const size_t pad = 37 + (seed * 2654435761u) % (3 * tx_cfg.ofdm.symbolLength());
-    x.assign(pad, ComplexSample(0.f, 0.f));
-    const size_t P = tx_cfg.air.preamble_every_frames;
-    // The matching pair also has to lock, which takes 5 frames or more.
-    const size_t lock_frames = tx_cfg.air.preamble_long_syms == rx_cfg.air.preamble_long_syms ? 16 : 0;
-    for (size_t f = 0; f < std::max(3 * P + 1, lock_frames); ++f) {
+// `count` preambles of one station, each followed by one frame and silence, so
+// that no receiver locks: every preamble is at least 48 symbols after the last.
+struct FarStream { ComplexBuf x; std::vector<size_t> starts; };
+FarStream farStream(const CarrierLinkConfig& cfg, size_t count, uint32_t seed) {
+    FarStream f;
+    std::mt19937 rng(0xFA600000u + seed);
+    const size_t L = cfg.ofdm.symbolLength();
+    f.x.assign(3 * L + rng() % (3 * L), ComplexSample(0.f, 0.f));
+    for (size_t i = 0; i < count; ++i) {
+        const size_t at = f.x.size();
+        f.starts.push_back(at);
+        CarrierTx tx(cfg);
+        Packets pk(0xFA700000u + seed * 64 + static_cast<uint32_t>(i));
         pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
-        tx.emitFrame(x);
+        tx.emitFrame(f.x);
+        f.x.resize(at + std::max(f.x.size() - at, 48 * L) + rng() % (8 * L), ComplexSample(0.f, 0.f));
     }
-    addNoise(x, sigma2For(tx_cfg, esn0_db), 0xFA800000u + seed);
-    r.limit = pad + 3 * (carrierPreambleSamples(tx_cfg) + P * carrierFrameSamples(tx_cfg));
-    CarrierRx rx(rx_cfg);
-    size_t fed = 0;
-    for (size_t i = 0; i < x.size(); i += 2048) {
-        const size_t n = std::min<size_t>(2048, x.size() - i);
-        rx.process(x.data() + i, n);
-        fed = i + n;
+    f.x.resize(f.x.size() + 40 * L, ComplexSample(0.f, 0.f));
+    return f;
+}
+
+// The stream as a far clock `ppm` fast would have sent it (cubic interpolation).
+void farClock(FarStream& f, double ppm) {
+    const double step = 1.0 + ppm * 1e-6;
+    const long n = static_cast<long>(f.x.size());
+    auto at = [&](long k) { return std::complex<double>(k >= 0 && k < n ? f.x[static_cast<size_t>(k)] : ComplexSample()); };
+    ComplexBuf y;
+    for (double t = 0.0; t < static_cast<double>(n); t += step) {
+        const long k = static_cast<long>(t);
+        const double u = t - static_cast<double>(k);
+        const auto p0 = at(k - 1), p1 = at(k), p2 = at(k + 1), p3 = at(k + 2);
+        const auto v = p1 + 0.5 * u * (p2 - p0 + u * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + u * (3.0 * (p1 - p2) + p3 - p0)));
+        y.emplace_back(static_cast<float>(v.real()), static_cast<float>(v.imag()));
+    }
+    f.x = std::move(y);
+    for (size_t& s : f.starts) s = static_cast<size_t>(static_cast<double>(s) / step);
+}
+
+void farImpair(FarStream& f, const CarrierLinkConfig& cfg, double esn0_db, uint32_t seed) {
+    const double fs = static_cast<double>(cfg.ofdm.sample_rate);
+    std::mt19937 rng(0xFA800000u + seed);
+    const double sc = std::uniform_real_distribution<double>(-2.0, 2.0)(rng);
+    rotateCarrier(f.x, sc * fs / static_cast<double>(cfg.ofdm.fft_size), fs);
+    addNoise(f.x, sigma2For(cfg, esn0_db), 0xFA900000u + seed);
+}
+
+struct FarRun {
+    size_t preambles = 0;   // preambles begun when the first report came, 0: none
+    int first = 0;          // the count it named
+    size_t wrong = 0;       // reports of a count other than `truth`
+    uint64_t events = 0;
+};
+// Feed the stream and watch for reports. `truth` 0: every report is wrong and
+// the whole stream is read; else reading stops at the first report.
+FarRun runFar(CarrierRx& rx, const FarStream& f, int truth) {
+    FarRun r;
+    const uint64_t before = rx.stats().far_long_events;
+    uint64_t seen = before;
+    size_t begun = 0;
+    for (size_t i = 0; i < f.x.size(); i += 512) {
+        const size_t n = std::min<size_t>(512, f.x.size() - i);
+        rx.process(f.x.data() + i, n);
+        while (begun < f.starts.size() && f.starts[begun] < i + n) ++begun;
         const CarrierRxStats& s = rx.stats();
-        if (!r.long_seen && s.far_long_events > 0) { r.long_seen = fed <= r.limit; r.long_at = fed; r.far_long = s.far_long_syms; }
+        if (s.far_long_events <= seen) continue;
+        seen = s.far_long_events;
+        if (s.far_long_syms != truth) ++r.wrong;
+        if (r.preambles == 0) { r.preambles = begun; r.first = s.far_long_syms; }
+        if (truth != 0) break;
     }
-    const CarrierRxStats& s = rx.stats();
-    r.long_events = s.far_long_events; r.acq = s.acquisitions;
-    if (!r.long_seen) r.far_long = s.far_long_syms;
+    r.events = seen - before;
     return r;
 }
 
-// `only`: -1 all of it, 0 to 2 one plan, 3 the two looks across a reset().
-// `part`: 0 all of a plan, 1 the floor cells, 2 the rest.
-void testFarEnd(size_t seeds, int only = -1, int part = 0, int floor_cell = -1) {
-    std::printf("=== 14y: far-end diagnosis (%zu seeds a cell) ===\n", seeds);
-    struct P { const char* name; OFDMParams o; };
-    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
-                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
-                     {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
-    for (int pi = 0; pi < 3; ++pi) {
-        if (only >= 0 && only != pi) continue;
-        const P& p = ps[pi];
-        const size_t K0 = makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom).air.preamble_long_syms;
-        const CarrierLinkConfig base = farConfig(p.o, K0);
-        // At mode 48's loss point a real body reads about 13 on FFT 64 (mean of
-        // 5 bodies, spread 3, lowest 3) against about 1 on noise or payload, so a
-        // body count that tests each body alone calls a matching far end another
-        // K (216 reports over 200 acquisitions on FFT 64, 68 on SSB before the
-        // count was decided jointly over the run). The floor cells below gate
-        // the matching pair on every plan; `--farfloor` measures the rest.
-        for (double esn0 : {kLoss1.lowrate_bpsk_14, 10.0, 30.0}) {
-            if (part != 0 && (esn0 < 0.0) != (part == 1)) continue;
-            if (esn0 < 0.0) {
-                // 60 bursts each, one acquisition a burst: none may report.
-                const size_t floor_seeds = std::max<size_t>(seeds, 60);
-                if (floor_cell < 0 || floor_cell == 0) {
-                    uint64_t events = 0, acq = 0;
-                    size_t locked = 0;
-                    for (size_t s = 0; s < floor_seeds; ++s) {
-                        const FarRun r = runFarEnd(base, base, esn0, static_cast<uint32_t>(s + 1));
-                        events += r.long_events; acq += r.acq;
-                        if (r.acq >= 1) ++locked;
-                    }
-                    char msg[300];
-                    std::snprintf(msg, sizeof msg, "%s, matching far end (K %zu), %.2f dB: %llu far-end reports over %llu acquisitions in %zu bursts (need none), %zu bursts locked",
-                                  p.name, K0, esn0, static_cast<unsigned long long>(events), static_cast<unsigned long long>(acq), floor_seeds, locked);
-                    std::printf("  %s\n", msg);
-                    check(events == 0 && locked * 10 >= floor_seeds * 9, msg);
-                }
-                // A K mismatch at the floor: reported within 3 periods in at
-                // least 80 % of the bursts (`--farfloor 200` measured FFT 64
-                // 196 and 178 of 200, FFT 128 200 and 200, SSB 199 and 198;
-                // 3 and 8 of 200 on FFT 64 with the per-body count), and
-                // another count in at most 10 % (measured 3 and 7, 0, 1 and 1).
-                struct FCell { const char* what; size_t far_k, near_k; };
-                const FCell fcells[] = { {"far end K+2, this end K", K0 + 2, K0}, {"far end K, this end K+2", K0, K0 + 2} };
-                for (const FCell& c : fcells) {
-                    if (floor_cell >= 0 && &c != fcells + floor_cell - 1) continue;
-                    const CarrierLinkConfig tx_cfg = farConfig(p.o, c.far_k), rx_cfg = farConfig(p.o, c.near_k);
-                    size_t ok = 0, wrong = 0;
-                    for (size_t s = 0; s < floor_seeds; ++s) {
-                        const FarRun r = runFarEnd(tx_cfg, rx_cfg, esn0, static_cast<uint32_t>(s + 1));
-                        if (r.long_seen && r.far_long == static_cast<int>(c.far_k)) ++ok;
-                        if (r.long_events > 0 && r.far_long != static_cast<int>(c.far_k)) ++wrong;
-                    }
-                    char fmsg[300];
-                    std::snprintf(fmsg, sizeof fmsg, "%s, %s (K %zu), %.2f dB: %zu of %zu bursts reported K = %zu within 3 preamble periods, %zu reported another count",
-                                  p.name, c.what, c.far_k, esn0, ok, floor_seeds, c.far_k, wrong);
-                    std::printf("  %s\n", fmsg);
-                    check(ok * 10 >= floor_seeds * 8 && wrong * 10 <= floor_seeds, fmsg);
-                }
-                continue;
-            }
-            const size_t n_seeds = seeds;
-            struct Cell { const char* what; size_t far_k, near_k; };
-            const Cell cells[] = { {"far end K+2, this end K", K0 + 2, K0}, {"far end K, this end K+2", K0, K0 + 2} };
-            for (const Cell& c : cells) {
-                const CarrierLinkConfig tx_cfg = farConfig(p.o, c.far_k), rx_cfg = farConfig(p.o, c.near_k);
-                size_t ok = 0, wrong = 0;
-                for (size_t s = 0; s < seeds; ++s) {
-                    const FarRun r = runFarEnd(tx_cfg, rx_cfg, esn0, static_cast<uint32_t>(s + 1));
-                    if (r.long_seen && r.far_long == static_cast<int>(c.far_k)) ++ok;
-                    if (r.long_events > 0 && r.far_long != static_cast<int>(c.far_k)) ++wrong;
-                }
-                char msg[300];
-                std::snprintf(msg, sizeof msg, "%s, %s (K %zu), %.0f dB: %zu of %zu bursts reported K = %zu within 3 preamble periods, %zu reported another count",
-                              p.name, c.what, c.far_k, esn0, ok, seeds, c.far_k, wrong);
-                std::printf("  %s\n", msg);
-                check(ok * 10 >= seeds * 9 && wrong == 0, msg);
-            }
-            // A matching far end reports nothing, and decodes.
-            {
-                size_t quiet = 0, locked = 0;
-                for (size_t s = 0; s < n_seeds; ++s) {
-                    const FarRun r = runFarEnd(base, base, esn0, static_cast<uint32_t>(s + 1));
-                    if (r.long_events == 0 && r.far_long == 0) ++quiet;
-                    if (r.acq == 1) ++locked;
-                }
-                char msg[300];
-                std::snprintf(msg, sizeof msg, "%s, matching far end (K %zu), %.2f dB: %zu of %zu bursts reported nothing, %zu locked once",
-                              p.name, K0, esn0, quiet, n_seeds, locked);
-                std::printf("  %s\n", msg);
-                check(quiet == n_seeds && locked == n_seeds, msg);
-            }
+// Preambles a count needs at least: the evidence against the count one higher
+// gains at most 2 a preamble (the margin is 20), and 16 has no higher one, its
+// nearest rival gaining at most 6 a preamble behind it.
+size_t farNeeded(size_t far_k) { return far_k == 16 ? 4 : 10; }
+
+// One plan at one level: far K+1, K-1, K+2, and 16 against this end's K, and a
+// matching pair.
+void testFarCells(int plan, double esn0, uint32_t seeds) {
+    const FarPlan p = farPlan(plan);
+    const size_t K0 = farOwnK(p.o);
+    const CarrierLinkConfig rx_cfg = farConfig(p.o, K0);
+    std::printf("=== 14y: far-end count, %s, K %zu, %.2f dB, %u seeds a cell ===\n", p.name, K0, esn0, seeds);
+    for (const size_t far_k : {K0 + 1, K0 - 1, K0 + 2, size_t{16}}) {
+        if (far_k < 2 || far_k > 16 || far_k == K0) continue;
+        const CarrierLinkConfig tx_cfg = farConfig(p.o, far_k);
+        size_t reports = 0, wrong = 0, sum = 0, most = 0, least = 1000;
+        for (uint32_t seed = 1; seed <= seeds; ++seed) {
+            FarStream f = farStream(tx_cfg, 40, seed + 100 * static_cast<uint32_t>(far_k));
+            farImpair(f, tx_cfg, esn0, seed + 100 * static_cast<uint32_t>(far_k));
+            CarrierRx rx(rx_cfg);
+            const FarRun r = runFar(rx, f, static_cast<int>(far_k));
+            wrong += r.wrong;
+            if (r.preambles == 0) continue;
+            ++reports;
+            sum += r.preambles;
+            most = std::max(most, r.preambles);
+            least = std::min(least, r.preambles);
         }
-        // Noise alone and payload alone (30 dB, turned by up to 12 subcarriers), whole receiver.
-        if (part != 1) {
-            const double fs = static_cast<double>(base.ofdm.sample_rate);
-            const double spacing = fs / static_cast<double>(base.ofdm.fft_size);
-            const size_t advance = std::max<size_t>(carrierPreambleSamples(base) / 2, 1);
-            struct Src { const char* name; bool payload; double esn0; };
-            const Src srcs[] = { {"noise alone", false, 0.0}, {"payload alone at 30 dB", true, 30.0} };
-            for (const Src& s : srcs) {
-                uint64_t events = 0;
-                size_t windows = 0;
-                for (size_t t = 0; t < 2; ++t) {
-                    CarrierTx tx(base);
-                    Packets pk(0xFA900000u + static_cast<uint32_t>(t));
-                    ComplexBuf x;
-                    for (int f = 0; f < 60; ++f) {   // the frames without their preambles
-                        pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
-                        const bool pre = tx.nextFrameHasPreamble();
-                        const size_t at = x.size();
-                        tx.emitFrame(x);
-                        if (pre) x.erase(x.begin() + static_cast<ptrdiff_t>(at),
-                                         x.begin() + static_cast<ptrdiff_t>(at + carrierPreambleSamples(base)));
-                    }
-                    if (!s.payload) std::fill(x.begin(), x.end(), ComplexSample(0.f, 0.f));
-                    else rotateCarrier(x, (static_cast<double>(t) - 0.5) * 20.0 * spacing, fs);
-                    addNoise(x, sigma2For(base, s.payload ? s.esn0 : 0.0), 0xFAA00000u + static_cast<uint32_t>(t));
-                    CarrierRx rx(base);
-                    for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
-                    events += rx.stats().far_long_events;
-                    windows += x.size() / advance;
-                }
-                char msg[300];
-                std::snprintf(msg, sizeof msg, "%s, %s: %llu reports over about %zu search windows (need none, at least 200 windows)",
-                              p.name, s.name, static_cast<unsigned long long>(events), windows);
-                std::printf("  %s\n", msg);
-                check(events == 0 && windows >= 200, msg);
-            }
-        }
+        const double mean = reports ? static_cast<double>(sum) / static_cast<double>(reports) : 0.0;
+        char msg[300];
+        std::snprintf(msg, sizeof msg,
+                      "%s, far K %zu, this end %zu, %.2f dB: %zu of %u reported, %zu wrong, preambles fewest %zu mean %.1f most %zu",
+                      p.name, far_k, K0, esn0, reports, seeds, wrong, reports ? least : 0, mean, most);
+        std::printf("  %s\n", msg);
+        // Fewer than farNeeded() means a preamble counted twice.
+        check(reports == seeds && wrong == 0 && least >= farNeeded(far_k), msg);
+        if (esn0 > 0.0) check(most <= farNeeded(far_k) + 4, msg);
     }
-    // A look at another body count waits for the next look to agree. After
-    // reset() the receiver is as new, so a look before it must not pair with
-    // one after it. One burst of a single frame holds one preamble. Some bursts
-    // are looked at twice and report by themselves, so the pair used is found
-    // first: two bursts that each report nothing alone, and report together.
-    if (only < 0 || only == 3) {
-        const OFDMParams o = smallFftParams(64, 12000, 8);
-        const size_t K0 = makeCfg(o, kLinkModeLowRateFrom, kLinkModeLowRateFrom).air.preamble_long_syms;
-        const CarrierLinkConfig tx_cfg = farConfig(o, K0 + 2), rx_cfg = farConfig(o, K0);
-        auto burst = [&](uint32_t seed) {
-            CarrierTx tx(tx_cfg);
-            Packets pk(0xFB100000u + seed);
-            ComplexBuf x(61 + seed * 7, ComplexSample(0.f, 0.f));
+    size_t wrong = 0;
+    for (uint32_t seed = 1; seed <= seeds; ++seed) {
+        FarStream f = farStream(rx_cfg, 24, seed);
+        farImpair(f, rx_cfg, esn0, seed);
+        CarrierRx rx(rx_cfg);
+        wrong += runFar(rx, f, 0).events;
+    }
+    char msg[300];
+    std::snprintf(msg, sizeof msg, "%s, matching far end (K %zu), %.2f dB: %zu reports over %u x 24 preambles (need none)",
+                  p.name, K0, esn0, wrong, seeds);
+    std::printf("  %s\n", msg);
+    check(wrong == 0, msg);
+}
+
+// A far clock 70 ppm off on FFT 256, where the drift over the longest run is
+// the largest of the small plans.
+void testFarClock() {
+    const FarPlan p = farPlan(3);
+    const size_t K0 = farOwnK(p.o);
+    const CarrierLinkConfig rx_cfg = farConfig(p.o, K0);
+    std::printf("=== 14y: far-end count, far clock 70 ppm off ===\n");
+    for (const double esn0 : {10.0, kLoss1.lowrate_bpsk_14})
+        for (const size_t far_k : {K0 + 1, size_t{16}})
+            for (const double ppm : {70.0, -70.0}) {
+                const CarrierLinkConfig tx_cfg = farConfig(p.o, far_k);
+                const uint32_t seed = 7 + static_cast<uint32_t>(far_k) + (ppm > 0 ? 1u : 0u);
+                FarStream f = farStream(tx_cfg, 40, seed);
+                farClock(f, ppm);
+                farImpair(f, tx_cfg, esn0, seed);
+                CarrierRx rx(rx_cfg);
+                const FarRun r = runFar(rx, f, static_cast<int>(far_k));
+                char msg[300];
+                std::snprintf(msg, sizeof msg, "%s, far K %zu, %+.0f ppm, %.2f dB: reported %d after %zu preambles, %zu wrong",
+                              p.name, far_k, ppm, esn0, r.first, r.preambles, r.wrong);
+                std::printf("  %s\n", msg);
+                check(r.first == static_cast<int>(far_k) && r.wrong == 0 && r.preambles >= farNeeded(far_k), msg);
+            }
+}
+
+// What the receiver keeps and forgets, on FFT 64 at 30 dB, where each preamble
+// of K + 2 counts in full and the tenth decides.
+void testFarState() {
+    const FarPlan p = farPlan(0);
+    const size_t K0 = farOwnK(p.o);
+    const CarrierLinkConfig tx_cfg = farConfig(p.o, K0 + 2), rx_cfg = farConfig(p.o, K0);
+    std::printf("=== 14y: far-end count, what is kept and forgotten ===\n");
+    FarStream nine = farStream(tx_cfg, 9, 3), tenth = farStream(tx_cfg, 1, 4);
+    addNoise(nine.x, sigma2For(tx_cfg, 30.0), 0xFAB00001u);
+    addNoise(tenth.x, sigma2For(tx_cfg, 30.0), 0xFAB00002u);
+    for (int how = 0; how < 3; ++how) {
+        CarrierRx rx(rx_cfg);
+        const uint64_t before = runFar(rx, nine, 0).events;
+        if (how == 1) rx.reset();
+        if (how == 2) rx.frontEndRetuned(10.0, rx.stats().samples_in);
+        const uint64_t after = runFar(rx, tenth, static_cast<int>(K0 + 2)).events;
+        const char* what = how == 0 ? "nine preambles, then one" : how == 1 ? "nine, reset(), then one" : "nine, a front-end retune, then one";
+        char msg[300];
+        std::snprintf(msg, sizeof msg, "%s: %llu reports on nine, %llu on the tenth (need 0 and %d)", what,
+                      static_cast<unsigned long long>(before), static_cast<unsigned long long>(after), how == 0 ? 1 : 0);
+        std::printf("  %s\n", msg);
+        check(before == 0 && after == (how == 0 ? 1u : 0u), msg);
+    }
+    // The station takes this end's plan: the lock withdraws the report.
+    {
+        const CarrierLinkConfig far16 = farConfig(p.o, 16);
+        FarStream f = farStream(far16, 6, 5);
+        addNoise(f.x, sigma2For(far16, 30.0), 0xFAB00003u);
+        CarrierRx rx(rx_cfg);
+        runFar(rx, f, 0);
+        const int told = rx.stats().far_long_syms;
+        CarrierTx tx(rx_cfg);
+        Packets pk(0xFAB10000u);
+        ComplexBuf x;
+        for (int k = 0; k < 16; ++k) {
             pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
             tx.emitFrame(x);
-            addNoise(x, sigma2For(tx_cfg, 30.0), 0xFB200000u + seed);
-            x.insert(x.end(), 4 * carrierFrameSamples(tx_cfg), ComplexSample(0.f, 0.f));
-            return x;
-        };
-        auto feed = [](CarrierRx& rx, const ComplexBuf& x) {
-            for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
-        };
-        std::vector<uint32_t> quiet;
-        for (uint32_t seed = 1; seed <= 12; ++seed) {
-            CarrierRx one(rx_cfg);
-            feed(one, burst(seed));
-            if (one.stats().far_long_events == 0) quiet.push_back(seed);
         }
-        uint32_t first = 0, second = 0;
-        uint64_t after_one = 0, paired = 0;
-        for (size_t i = 0; i < quiet.size() && paired == 0; ++i)
-            for (size_t j = i + 1; j < quiet.size() && paired == 0; ++j) {
-                first = quiet[i];
-                second = quiet[j];
-                CarrierRx rx(rx_cfg);
-                feed(rx, burst(first));
-                after_one = rx.stats().far_long_events;
-                feed(rx, burst(second));
-                paired = rx.stats().far_long_events;
-            }
+        addNoise(x, sigma2For(rx_cfg, 30.0), 0xFAB00004u);
+        for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
+        const CarrierRxStats& s = rx.stats();
         char msg[300];
-        std::snprintf(msg, sizeof msg, "far end K+2: one look reports nothing (%llu), a second look at the same length without a reset reports (%llu, need at least 1)",
-                      static_cast<unsigned long long>(after_one), static_cast<unsigned long long>(paired));
+        std::snprintf(msg, sizeof msg, "far K 16 reported as %d, then a lock on this plan: %llu acquisitions, the report now %d (need 0)",
+                      told, static_cast<unsigned long long>(s.acquisitions), s.far_long_syms);
         std::printf("  %s\n", msg);
-        check(after_one == 0 && paired >= 1, msg);
-
-        CarrierRx rr(rx_cfg);
-        feed(rr, burst(first));
-        rr.reset();
-        feed(rr, burst(second));
-        const uint64_t across = rr.stats().far_long_events;
-        std::snprintf(msg, sizeof msg, "far end K+2: a look, reset(), one more look: %llu reports (need none)", static_cast<unsigned long long>(across));
+        check(told == 16 && s.acquisitions >= 1 && s.far_long_syms == 0, msg);
+    }
+    // A matching station's own stream: locked once, nothing reported.
+    for (const double esn0 : {kLoss1.lowrate_bpsk_14, 30.0}) {
+        uint64_t events = 0;
+        size_t locked = 0;
+        const size_t seeds = 8;
+        for (uint32_t seed = 1; seed <= seeds; ++seed) {
+            CarrierTx tx(rx_cfg);
+            Packets pk(0xFAB20000u + seed);
+            ComplexBuf x(37 + seed * 11, ComplexSample(0.f, 0.f));
+            for (int k = 0; k < 16; ++k) {
+                pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+                tx.emitFrame(x);
+            }
+            addNoise(x, sigma2For(rx_cfg, esn0), 0xFAB30000u + seed);
+            CarrierRx rx(rx_cfg);
+            for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
+            events += rx.stats().far_long_events;
+            if (rx.stats().acquisitions >= 1) ++locked;
+        }
+        char msg[300];
+        std::snprintf(msg, sizeof msg, "a matching station's stream at %.2f dB: %llu reports, %zu of %zu locked",
+                      esn0, static_cast<unsigned long long>(events), locked, seeds);
         std::printf("  %s\n", msg);
-        check(across == 0, msg);
+        check(events == 0 && locked * 10 >= seeds * 9, msg);
     }
 }
 
-// `--farfloor [seeds]`: far-end body counts at the floor, a matching pair and the
-// two K mismatches at -4.37, 10, and 30 dB, one line a cell.
-void measureFarFloor(size_t seeds, int only_plan = -1) {
-    struct P { const char* name; OFDMParams o; };
-    const P ps[] = { {"FFT 64 at 12 kHz, CP 8", smallFftParams(64, 12000, 8)},
-                     {"FFT 128 at 24 kHz, CP 16", smallFftParams(128, 24000, 16)},
-                     {"SSB FFT 256 at 8 kHz", ssbOfdm()} };
-    int plan_i = -1;
-    for (const P& p : ps) {
-        if (only_plan >= 0 && ++plan_i != only_plan) continue;
-        const size_t K0 = makeCfg(p.o, kLinkModeLowRateFrom, kLinkModeLowRateFrom).air.preamble_long_syms;
-        const CarrierLinkConfig base = farConfig(p.o, K0);
-        for (double esn0 : {kLoss1.lowrate_bpsk_14, 10.0, 30.0}) {
-            uint64_t events = 0, acq = 0;
-            size_t quiet = 0;
-            for (size_t s = 0; s < seeds; ++s) {
-                const FarRun r = runFarEnd(base, base, esn0, static_cast<uint32_t>(s + 1));
-                events += r.long_events; acq += r.acq;
-                if (r.long_events == 0) ++quiet;
-            }
-            std::printf("%-26s %6.2f dB matching K %zu: far_long_events %llu over %llu acquisitions, %zu of %zu bursts quiet\n",
-                        p.name, esn0, K0, static_cast<unsigned long long>(events), static_cast<unsigned long long>(acq), quiet, seeds);
-            const size_t far_ks[2] = { K0 + 2, K0 };
-            const size_t near_ks[2] = { K0, K0 + 2 };
-            for (int c = 0; c < 2; ++c) {
-                size_t ok = 0, wrong = 0;
-                for (size_t s = 0; s < seeds; ++s) {
-                    const FarRun r = runFarEnd(farConfig(p.o, far_ks[c]), farConfig(p.o, near_ks[c]), esn0, static_cast<uint32_t>(s + 1));
-                    if (r.long_seen && r.far_long == static_cast<int>(far_ks[c])) ++ok;
-                    if (r.long_events > 0 && r.far_long != static_cast<int>(far_ks[c])) ++wrong;
-                }
-                std::printf("%-26s %6.2f dB far K %zu, this end K %zu: reported K within 3 periods %zu of %zu, another count %zu\n",
-                            p.name, esn0, far_ks[c], near_ks[c], ok, seeds, wrong);
-            }
+// A station on the air all the time, with another number of long symbols. The
+// receiver locks on it now and then, since the word and the counter come from
+// the pilots: such a lock must not pass for a matching far end. The report has
+// to come, name the right count, and stand to the end of the stream.
+// Ten looks decide, and a lock on such a station gives one look for the few
+// preambles it covers. The cells below took 10 to 26 preambles.
+constexpr size_t kFarLiveWithin = 30;
+struct FarLivePlan { const char* name; int fft, rate, cp; size_t own_k, far_k; };
+void testFarLive(const FarLivePlan& p, double esn0, uint32_t seeds) {
+    const OFDMParams o = smallFftParams(p.fft, p.rate, p.cp);
+    const CarrierLinkConfig tx_cfg = farConfig(o, p.far_k), rx_cfg = farConfig(o, p.own_k);
+    const size_t interval = carrierPreambleSamples(tx_cfg) + tx_cfg.air.preamble_every_frames * carrierFrameSamples(tx_cfg);
+    const size_t frames = 40 * tx_cfg.air.preamble_every_frames;
+    for (uint32_t seed = 1; seed <= seeds; ++seed) {
+        CarrierTx tx(tx_cfg);
+        Packets pk(0xFAE00000u + seed);
+        FarStream f;
+        f.x.assign(37 + seed * 101, ComplexSample(0.f, 0.f));
+        for (size_t k = 0; k < frames; ++k) {
+            pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+            tx.emitFrame(f.x);
         }
+        farImpair(f, tx_cfg, esn0, 0x500u + seed);
+        CarrierRx rx(rx_cfg);
+        size_t first = 0, shown = 0, wrong = 0, steps = 0;
+        for (size_t i = 0; i < f.x.size(); i += 512) {
+            const size_t n = std::min<size_t>(512, f.x.size() - i);
+            rx.process(f.x.data() + i, n);
+            const int k = rx.stats().far_long_syms;
+            if (k != 0 && k != static_cast<int>(p.far_k)) ++wrong;
+            if (k == static_cast<int>(p.far_k) && first == 0) first = (i + n) / interval + 1;
+            if (first == 0) continue;
+            ++steps;
+            if (k == static_cast<int>(p.far_k)) ++shown;
+        }
+        const CarrierRxStats& s = rx.stats();
+        char msg[320];
+        if (p.own_k == p.far_k) {
+            std::snprintf(msg, sizeof msg, "%s, live, matching K %zu, %.2f dB, seed %u: %llu reports, %llu locks (need no report and one lock)",
+                          p.name, p.own_k, esn0, seed, static_cast<unsigned long long>(s.far_long_events),
+                          static_cast<unsigned long long>(s.acquisitions));
+            std::printf("  %s\n", msg);
+            check(s.far_long_events == 0 && wrong == 0 && s.acquisitions == 1, msg);
+            continue;
+        }
+        std::snprintf(msg, sizeof msg,
+                      "%s, live, far K %zu, this end %zu, %.2f dB, seed %u: reported at preamble %zu of 40, shown in %zu of %zu steps after, "
+                      "%zu steps wrong, %llu locks (need a report by preamble %zu that stands)",
+                      p.name, p.far_k, p.own_k, esn0, seed, first, shown, steps, wrong,
+                      static_cast<unsigned long long>(s.acquisitions), kFarLiveWithin);
+        std::printf("  %s\n", msg);
+        check(first != 0 && first <= kFarLiveWithin && shown == steps && wrong == 0, msg);
+    }
+}
+void testFarLiveCells(int part) {
+    std::printf("=== 14y: far-end count, a station on the air all the time ===\n");
+    const double low = kLoss1.lowrate_bpsk_14;
+    static const FarLivePlan quarter[] = {
+        {"FFT 256, prefix 1/4", 256, 48000, 64, 2, 3}, {"FFT 256, prefix 1/4", 256, 48000, 64, 4, 3},
+        {"FFT 256, prefix 1/4", 256, 48000, 64, 4, 5}, {"FFT 256, prefix 1/4", 256, 48000, 64, 2, 4},
+        {"FFT 256, prefix 1/4", 256, 48000, 64, 3, 3},
+    };
+    static const FarLivePlan wide[] = {
+        {"FFT 1024, prefix 1/4", 1024, 48000, 256, 2, 3}, {"FFT 1024, prefix 1/4", 1024, 48000, 256, 4, 3},
+        {"FFT 1024 at 8 kHz, prefix 1/8", 1024, 8000, 128, 4, 2}, {"FFT 1024, prefix 1/4", 1024, 48000, 256, 2, 2},
+    };
+    static const FarLivePlan large[] = {
+        {"FFT 4096, prefix 1/8", 4096, 48000, 512, 2, 4}, {"FFT 4096, prefix 1/8", 4096, 48000, 512, 2, 6},
+        {"FFT 4096, prefix 1/8", 4096, 48000, 512, 2, 2},
+    };
+    if (part == 0) for (const FarLivePlan& p : quarter) for (const double e : {10.0, low}) testFarLive(p, e, 2);
+    if (part == 1) for (const FarLivePlan& p : wide) for (const double e : {10.0, low}) testFarLive(p, e, 1);
+    if (part == 2) for (const FarLivePlan& p : large) testFarLive(p, 10.0, 2);
+}
+
+// A quarter prefix repeats the short part closely enough that a look one symbol
+// early passes: the true place has to be among those tried. Single frames, as
+// farStream() sends them, in small calls and in one.
+void testFarQuarterPrefix() {
+    std::printf("=== 14y: far-end count, prefix 1/4 ===\n");
+    const OFDMParams o = smallFftParams(256, 48000, 64);
+    for (const auto& kk : {std::pair<size_t, size_t>{2, 2}, {3, 3}, {4, 4}, {2, 3}, {2, 4}, {3, 5}})
+        for (const double esn0 : {10.0, kLoss1.lowrate_bpsk_14})
+            for (uint32_t seed = 1; seed <= 2; ++seed) {
+                const CarrierLinkConfig rx_cfg = farConfig(o, kk.first), tx_cfg = farConfig(o, kk.second);
+                FarStream f = farStream(tx_cfg, 24, seed);
+                farImpair(f, tx_cfg, esn0, seed);
+                CarrierRx rx(rx_cfg), whole(rx_cfg);
+                for (size_t i = 0; i < f.x.size(); i += 512) rx.process(f.x.data() + i, std::min<size_t>(512, f.x.size() - i));
+                whole.process(f.x.data(), f.x.size());
+                const int a = rx.stats().far_long_syms, b = whole.stats().far_long_syms;
+                const int need = kk.first == kk.second ? 0 : static_cast<int>(kk.second);
+                char msg[300];
+                std::snprintf(msg, sizeof msg, "FFT 256, prefix 1/4, far K %zu, this end %zu, %.2f dB, seed %u: %d in calls of 512, %d in one call (need %d)",
+                              kk.second, kk.first, esn0, seed, a, b, need);
+                std::printf("  %s\n", msg);
+                check(a == need && b == need && (need != 0 || rx.stats().far_long_events + whole.stats().far_long_events == 0), msg);
+            }
+}
+
+// Noise alone and payload alone (30 dB, turned by up to 12 subcarriers), whole receiver.
+void testFarQuiet() {
+    std::printf("=== 14y: far-end count, noise and payload ===\n");
+    for (int pi = 0; pi < 3; ++pi) {
+        const FarPlan p = farPlan(pi);
+        const CarrierLinkConfig base = farConfig(p.o, farOwnK(p.o));
+        const double fs = static_cast<double>(base.ofdm.sample_rate);
+        const double spacing = fs / static_cast<double>(base.ofdm.fft_size);
+        const size_t advance = std::max<size_t>(carrierPreambleSamples(base) / 2, 1);
+        struct Src { const char* name; bool payload; double esn0; };
+        const Src srcs[] = { {"noise alone", false, 0.0}, {"payload alone at 30 dB", true, 30.0} };
+        for (const Src& s : srcs) {
+            uint64_t events = 0;
+            size_t windows = 0;
+            for (size_t t = 0; t < 2; ++t) {
+                CarrierTx tx(base);
+                Packets pk(0xFAC00000u + static_cast<uint32_t>(t));
+                ComplexBuf x;
+                for (int f = 0; f < 60; ++f) {   // the frames without their preambles
+                    pk.topUp(tx, 2 * tx.framePayloadBytes() + 64);
+                    const bool pre = tx.nextFrameHasPreamble();
+                    const size_t at = x.size();
+                    tx.emitFrame(x);
+                    if (pre) x.erase(x.begin() + static_cast<ptrdiff_t>(at),
+                                     x.begin() + static_cast<ptrdiff_t>(at + carrierPreambleSamples(base)));
+                }
+                if (!s.payload) std::fill(x.begin(), x.end(), ComplexSample(0.f, 0.f));
+                else rotateCarrier(x, (static_cast<double>(t) - 0.5) * 20.0 * spacing, fs);
+                addNoise(x, sigma2For(base, s.payload ? s.esn0 : 0.0), 0xFAD00000u + static_cast<uint32_t>(t));
+                CarrierRx rx(base);
+                for (size_t i = 0; i < x.size(); i += 2048) rx.process(x.data() + i, std::min<size_t>(2048, x.size() - i));
+                events += rx.stats().far_long_events;
+                windows += x.size() / advance;
+            }
+            char msg[300];
+            std::snprintf(msg, sizeof msg, "%s, %s: %llu reports over about %zu search windows (need none, at least 200 windows)",
+                          p.name, s.name, static_cast<unsigned long long>(events), windows);
+            std::printf("  %s\n", msg);
+            check(events == 0 && windows >= 200, msg);
+        }
+    }
+}
+
+// `--far [seeds]`: all of it. `--farfloor [seeds] [plan]`: the cells of each
+// plan at -4.37 and 10 dB, more seeds.
+void testFarEnd(uint32_t seeds, int only_plan = -1) {
+    for (int plan = 0; plan < 4; ++plan) {
+        if (only_plan >= 0 && plan != only_plan) continue;
+        for (const double esn0 : {kLoss1.lowrate_bpsk_14, 10.0}) testFarCells(plan, esn0, seeds);
     }
 }
 
@@ -1128,17 +1253,21 @@ const Section kSections[] = {
     {"handover_8k", true, [](const Modes&) { testHandover(0); }},
     {"handover_16k", true, [](const Modes&) { testHandover(1); }},
     {"handover_16k_shift", true, [](const Modes&) { testHandover(2); }},
-    {"far_end_fft64_floor", true, [](const Modes&) { testFarEnd(8, 0, 1, 0); }},
-    {"far_end_fft64_floor_far_up", true, [](const Modes&) { testFarEnd(8, 0, 1, 1); }},
-    {"far_end_fft64_floor_near_up", true, [](const Modes&) { testFarEnd(8, 0, 1, 2); }},
-    {"far_end_fft64", true, [](const Modes&) { testFarEnd(8, 0, 2); }},
-    {"far_end_fft128_floor", true, [](const Modes&) { testFarEnd(8, 1, 1, 0); }},
-    {"far_end_fft128_floor_far_up", true, [](const Modes&) { testFarEnd(8, 1, 1, 1); }},
-    {"far_end_fft128_floor_near_up", true, [](const Modes&) { testFarEnd(8, 1, 1, 2); }},
-    {"far_end_fft128", true, [](const Modes&) { testFarEnd(8, 1, 2); }},
-    {"far_end_ssb_floor", true, [](const Modes&) { testFarEnd(8, 2, 1); }},
-    {"far_end_ssb", true, [](const Modes&) { testFarEnd(8, 2, 2); }},
-    {"far_end_reset", true, [](const Modes&) { testFarEnd(8, 3); }},
+    {"far_end_fft64_floor", true, [](const Modes&) { testFarCells(0, kLoss1.lowrate_bpsk_14, 4); }},
+    {"far_end_fft64", true, [](const Modes&) { testFarCells(0, 10.0, 4); }},
+    {"far_end_ssb_floor", true, [](const Modes&) { testFarCells(1, kLoss1.lowrate_bpsk_14, 4); }},
+    {"far_end_ssb", true, [](const Modes&) { testFarCells(1, 10.0, 4); }},
+    {"far_end_fft128_floor", true, [](const Modes&) { testFarCells(2, kLoss1.lowrate_bpsk_14, 4); }},
+    {"far_end_fft128", true, [](const Modes&) { testFarCells(2, 10.0, 4); }},
+    {"far_end_fft256_floor", true, [](const Modes&) { testFarCells(3, kLoss1.lowrate_bpsk_14, 4); }},
+    {"far_end_fft256", true, [](const Modes&) { testFarCells(3, 10.0, 4); }},
+    {"far_end_clock", true, [](const Modes&) { testFarClock(); }},
+    {"far_end_state", true, [](const Modes&) { testFarState(); }},
+    {"far_end_quiet", true, [](const Modes&) { testFarQuiet(); }},
+    {"far_end_live_quarter", true, [](const Modes&) { testFarLiveCells(0); }},
+    {"far_end_live_1024", true, [](const Modes&) { testFarLiveCells(1); }},
+    {"far_end_live_4096", true, [](const Modes&) { testFarLiveCells(2); }},
+    {"far_end_quarter", true, [](const Modes&) { testFarQuarterPrefix(); }},
     {"guards", false, [](const Modes&) { testGuards(); }},
     {"guards_garbage", false, [](const Modes&) { testGuardsGarbage(200); }},
     {"guards_scale", false, [](const Modes&) { testGuardsScale(); }},
@@ -1151,9 +1280,9 @@ using namespace cltest;
 
 int main(int argc, char** argv) {
     try {
-        if (argc >= 2 && std::string(argv[1]) == "--far") { testFarEnd(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 8u); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
+        if (argc >= 2 && std::string(argv[1]) == "--far") { testFarEnd(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 4u); testFarClock(); testFarState(); testFarQuiet(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc == 2 && std::string(argv[1]) == "--retune") { testRetuneWindow(); testUndoLeavesHistory(); testDriftLimit(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
-        if (argc >= 2 && std::string(argv[1]) == "--farfloor") { measureFarFloor(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200u, argc > 3 ? std::atoi(argv[3]) : -1); return 0; }
+        if (argc >= 2 && std::string(argv[1]) == "--farfloor") { testFarEnd(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 50u, argc > 3 ? std::atoi(argv[3]) : -1); return 0; }
         if (argc == 2 && std::string(argv[1]) == "--handover") { testHandover(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         if (argc >= 2 && std::string(argv[1]) == "--guards") { testGuards(); testGuardsGarbage(argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 200u); testGuardsScale(); std::printf("\n%d checks, %d failed\n", g_checks, g_failures); return g_failures == 0 ? 0 : 1; }
         return runProgram(argc, argv, "carrier_link_frontend_test", "|--far|--retune|--farfloor|--handover|--guards",
