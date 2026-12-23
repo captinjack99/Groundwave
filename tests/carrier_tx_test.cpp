@@ -579,15 +579,15 @@ void testPreambleLength() {
         std::printf("  default FFT 256 plan, 3 frames: %zu samples, hash %016llx\n", out.size(),
                     static_cast<unsigned long long>(h));
         // The pin is the fingerprint (above) of the samples measured with MSVC;
-        // the bit hash is printed for reference only (MSVC and g++ on glibc both
-        // give 1bd30cd2540252b0). 16128 samples: (3 + 2) x 288 of preamble and
+        // the bit hash is printed for reference only (MSVC gives
+        // 5194028ce4629831). 16128 samples: (3 + 2) x 288 of preamble and
         // 3 x 17 x 288 of frames.
         constexpr size_t kPinFloats = 32256;
         constexpr double kPinProj[kProjections] = {
-            -2.6171208779, -4.33442115091, 2.93632757879, 1.99623430631,
-            -11.0547615172, -0.92645067518, 0.195429505953, 3.2006067817,
-            4.0804025394, 6.30483995756, 0.8044002541, -12.0111198659,
-            -5.68352838694, 2.08083007666, -15.9898718341, 0.100605762264
+            -1.84244609688, -2.83293604077, 5.81730515295, 1.31245077932,
+            -11.8430690242, 0.466163413074, 0.958640629947, 4.1302343937,
+            3.79128820652, 6.8551731208, -1.22579813906, -10.5941177153,
+            -7.01609512611, 0.40694721969, -13.6109397284, 0.153512630428
         };
         constexpr double kRelTol = 1e-6;   // of the L2 norm
         const Fingerprint fp = fingerprint(out);

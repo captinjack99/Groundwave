@@ -460,8 +460,9 @@ namespace {
 int fullSign(const AirPilotPlan& plan, const std::vector<int8_t>& w, uint32_t f, uint32_t s, size_t k) {
     if (s >= plan.symbols) throw std::out_of_range("pilot symbol index is past the end of the frame");
     if (k >= plan.pilots) throw std::out_of_range("pilot index is past the last pilot");
-    const size_t q = plan.group[k] < 0 ? 0 : static_cast<size_t>(plan.group[k]);
-    return plan.patternSign(s, k) * w[s * plan.groups + q] * plan.counterSign(f % kPilotSuperframeFrames, k);
+    const int fixed = plan.patternSign(s, k) * plan.counterSign(f % kPilotSuperframeFrames, k);
+    if (plan.group[k] < 0) return fixed;   // a steady pilot carries no word
+    return fixed * w[s * plan.groups + static_cast<size_t>(plan.group[k])];
 }
 } // namespace
 
@@ -509,7 +510,7 @@ PilotSignSource AirPilotSigns::source() const {
 // ---------------------------------------------------------------------------
 
 void airWordAccumulate(const AirPilotPlan& plan, uint32_t s, const PilotValues& q_now,
-                       const PilotValues& q_prev, PilotValues& x, bool with_steady) {
+                       const PilotValues& q_prev, PilotValues& x) {
     if (s == 0 || s >= plan.symbols) throw std::out_of_range("airWordAccumulate: s must be 1 .. S - 1");
     if (q_now.size() != plan.pilots || q_prev.size() != plan.pilots)
         throw std::invalid_argument("airWordAccumulate: wrong number of pilot values");
@@ -517,8 +518,8 @@ void airWordAccumulate(const AirPilotPlan& plan, uint32_t s, const PilotValues& 
         throw std::invalid_argument("airWordAccumulate: the soft vector must have (S - 1) G entries");
     std::complex<double>* xp = &x[(static_cast<size_t>(s) - 1) * plan.groups];
     for (size_t k = 0; k < plan.pilots; ++k) {
-        if (plan.group[k] < 0 && !with_steady) continue;
-        const size_t q = plan.group[k] < 0 ? 0 : static_cast<size_t>(plan.group[k]);
+        if (plan.group[k] < 0) continue;
+        const size_t q = static_cast<size_t>(plan.group[k]);
         const double b = static_cast<double>(plan.patternSign(s, k) * plan.patternSign(s - 1, k));
         xp[q] += b * (q_now[k] * std::conj(q_prev[k]));
     }

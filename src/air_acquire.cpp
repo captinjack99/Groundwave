@@ -49,8 +49,8 @@ void AirAcquire::WordAccumulator::clear(size_t symbols, size_t groups) {
 }
 
 void AirAcquire::WordAccumulator::add(const AirPilotPlan& plan, uint32_t s, const PilotValues& now,
-                                      const PilotValues& prev, bool with_steady) {
-    airWordAccumulate(plan, s, now, prev, x, with_steady);
+                                      const PilotValues& prev) {
+    airWordAccumulate(plan, s, now, prev, x);
     if (seen[s]++ == 0) --missing;
 }
 
@@ -162,11 +162,9 @@ AirAcquire::Status AirAcquire::push(const PilotValues& q) {
     // The word. The pair that starts a frame is not used.
     if (s != 0) {
         const PilotValues& prev = stored(m - 1);
-        first_word_.add(*plan_, s, q, prev, true);
+        first_word_.add(*plan_, s, q, prev);
         // Fresh symbols: both symbols of the pair come after the declaration.
-        // The steady pilots are left out: their pairs read the word of any plan
-        // on these bins, so they would be no second proof of this one.
-        if (info_.word_known && m >= word_symbol_ + 2) fresh_word_.add(*plan_, s, q, prev, false);
+        if (info_.word_known && m >= word_symbol_ + 2) fresh_word_.add(*plan_, s, q, prev);
     }
     if (!info_.word_known) {
         if (first_word_.missing == 0) {

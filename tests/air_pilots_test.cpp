@@ -300,16 +300,16 @@ void testWordNoise() {
 }
 
 // -------------------------------------------------------------------------
-// The accumulator without the steady pilots
+// The steady pilots carry no word
 // -------------------------------------------------------------------------
 void testWordWithoutSteady() {
-    std::printf("=== word soft vector without the steady pilots ===\n");
+    std::printf("=== the steady pilots carry no word ===\n");
     std::mt19937_64 rng(0x57EAu);
     std::normal_distribution<double> g(0.0, 1.0);
     for (const Named& np : refPlans()) {
         const auto plan = planOf(np.p);
         const size_t n = (plan->symbols - 1) * plan->groups;
-        PilotValues now(plan->pilots), prev(plan->pilots), with(n), without(n);
+        PilotValues now(plan->pilots), prev(plan->pilots), x(n), x2(n);
         size_t steady = 0;
         for (size_t k = 0; k < plan->pilots; ++k) {
             now[k] = {g(rng), g(rng)};
@@ -317,14 +317,29 @@ void testWordWithoutSteady() {
             steady += plan->group[k] < 0;
         }
         const uint32_t s = 2;
-        airWordAccumulate(*plan, s, now, prev, with);
-        airWordAccumulate(*plan, s, now, prev, without, false);
-        PilotValues fixed(n);
+        airWordAccumulate(*plan, s, now, prev, x);
+        PilotValues want(n);
         for (size_t k = 0; k < plan->pilots; ++k)
-            if (plan->group[k] < 0) fixed[(s - 1) * plan->groups] += now[k] * std::conj(prev[k]);
+            if (plan->group[k] >= 0)
+                want[(s - 1) * plan->groups + static_cast<size_t>(plan->group[k])] +=
+                    static_cast<double>(plan->patternSign(s, k) * plan->patternSign(s - 1, k)) * now[k] * std::conj(prev[k]);
         double worst = 0.0;
-        for (size_t i = 0; i < n; ++i) worst = std::max(worst, std::abs(with[i] - without[i] - fixed[i]));
-        check(steady > 0 && worst < 1e-12, std::string(np.name) + ": exactly the steady pilots' pairs are left out");
+        for (size_t i = 0; i < n; ++i) worst = std::max(worst, std::abs(x[i] - want[i]));
+        check(worst < 1e-12, std::string(np.name) + ": the soft vector holds the pairs of the other pilots");
+        for (size_t k = 0; k < plan->pilots; ++k)
+            if (plan->group[k] < 0) now[k] = {1e3 * g(rng), 1e3 * g(rng)};
+        airWordAccumulate(*plan, s, now, prev, x2);
+        check(steady > 0 && x2 == x, std::string(np.name) + ": what stands on the steady pilots does not reach it");
+        // One sign through a whole frame, whatever the word: what a DC tracker
+        // takes from these pilots is then a fixed gain.
+        bool held = true;
+        for (int m = 0; m < 256; ++m) {
+            const AirPilotSigns signs(plan, static_cast<uint8_t>(m), 1);
+            for (size_t k = 0; k < plan->pilots; ++k)
+                for (uint32_t t = 0; plan->group[k] < 0 && t < plan->symbols; ++t)
+                    held = held && signs.sign(t, k) == plan->counterSign(1, k);
+        }
+        check(held, std::string(np.name) + ": a steady pilot keeps the counter's sign through a frame, for every word");
         // The steady pilots' signs are the same in every plan.
         bool fixed_sign = true;
         for (size_t t = 0; t < plan->symbols; ++t)
@@ -345,7 +360,7 @@ void testCounterAndSigns() {
     const uint32_t rcrc[4] = {0x759C3DA1u, 0xE37CE385u, 0xD42381DBu, 0x7B62410Fu};
     const uint32_t want_w[4] = {0xF9B3435Fu, 0x96DE1D64u, 0xD9E0225Du, 0x64A0A667u};   // also computed independently from the code columns
     const uint32_t want_rows[4] = {0x07466123u, 0x3DA3AFD4u, 0x8CA55D06u, 0x5641DB55u};   // pinned: computed with air_pilots
-    const uint32_t want_x[4] = {0xDC545E3Bu, 0, 0, 0xBC151BA5u};   // FFT 64 and FFT 256 only; pinned: computed with air_pilots
+    const uint32_t want_x[4] = {0xDDA7B3FBu, 0, 0, 0x76872F1Eu};   // FFT 64 and FFT 256 only; pinned: computed with air_pilots
     const size_t G[4] = {1, 2, 2, 4};
     for (size_t i = 0; i < plans.size(); ++i) {
         const char* nm = plans[i].name;
@@ -399,11 +414,11 @@ void testCounterAndSigns() {
             for (uint32_t s = 0; s < plan->symbols; ++s)
                 for (size_t k = 0; k < plan->pilots; ++k) {
                     const int sg = airPilotSign(*plan, 11, f, s, k);
-                    const size_t q = plan->group[k] < 0 ? 0 : static_cast<size_t>(plan->group[k]);
-                    if (sg != plan->patternSign(s, k) * w[s * plan->groups + q] * plan->counterSign(f, k)) compose = false;
+                    const int W = plan->group[k] < 0 ? 1 : w[s * plan->groups + static_cast<size_t>(plan->group[k])];
+                    if (sg != plan->patternSign(s, k) * W * plan->counterSign(f, k)) compose = false;
                     xs.push_back(sg * (alloc.pilot_values[k].real() < 0 ? -1 : 1));
                 }
-        check(compose, std::string(nm) + " the full sign is p x W x r");
+        check(compose, std::string(nm) + " the full sign is p x W x r, and p x r on a steady pilot");
         if (i == 0 || i == 3) {
             const uint32_t hx = crcInts(xs);
             std::printf("  %s X(f, s, k) for f = 0, 1, 63, message 11: hash %08X\n", nm, hx);

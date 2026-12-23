@@ -185,8 +185,7 @@ private:
         std::vector<uint32_t> seen;    ///< pairs added at in-frame index s
         size_t missing = 0;            ///< in-frame indices still without one
         void clear(size_t symbols, size_t groups);
-        void add(const AirPilotPlan& plan, uint32_t s, const PilotValues& now, const PilotValues& prev,
-                 bool with_steady);
+        void add(const AirPilotPlan& plan, uint32_t s, const PilotValues& now, const PilotValues& prev);
     };
     struct Read {
         bool passes = false;

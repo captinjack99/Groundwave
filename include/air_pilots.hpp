@@ -91,7 +91,7 @@ struct AirPilotPlan {
     size_t reserved_cells = 0;
     size_t symbols = 0;               ///< S, symbols a frame
     size_t groups = 0;                ///< G, word groups
-    std::vector<int> group;           ///< g(k); -1 for a steady pilot
+    std::vector<int> group;           ///< g(k); -1 for a steady pilot, which carries no word
     std::vector<int> stream_bin;      ///< signed stream bin of pilot k
     AirPlanIdentity identity;
     uint32_t seed_p = 0;
@@ -167,8 +167,17 @@ int airWordCodeBit(uint8_t message, size_t j);
 std::vector<int8_t> airWordSigns(const AirPilotPlan& plan, uint8_t message);
 
 /** The full sign of pilot k at frame f (any value, taken mod 64) and symbol s
- *  (0 .. S - 1) when the word is `message`: p x W x r. Throws
- *  std::out_of_range for s >= S or k >= P. */
+ *  (0 .. S - 1) when the word is `message`: p x W x r, and p x r (that is r) on
+ *  a steady pilot. Throws std::out_of_range for s >= S or k >= P.
+ *
+ *  A steady pilot (see pilotPolarities) keeps one sign through a frame because
+ *  the DC tracker of an I/Q route takes part of the pilots beside 0 Hz, with a
+ *  memory of about two symbols: a fixed gain on a constant pilot, a new error
+ *  every symbol on one whose sign changes, which the channel estimate spreads
+ *  over the band. FFT 256 at 8000 Hz, 4096-QAM 9/10 at 52 dB, offset half a
+ *  subcarrier: with the word on them the error vector is 7 dB higher and 245
+ *  of 1386 codewords are lost, without it none. The counter sign, which can
+ *  change once a frame, costs 0.3 dB at most. */
 int airPilotSign(const AirPilotPlan& plan, uint8_t message, uint32_t f, uint32_t s, size_t k);
 
 /** A sign source for one plan, word, and frame counter, for OFDMModulator and
@@ -201,14 +210,10 @@ private:
 /** Add the pair product of symbol s (in-frame index, 1 .. S - 1) to the word
  *  soft vector x (size (S - 1) G, zero-filled by the caller before the first
  *  call): for every pilot k of group q, x[(s - 1) G + q]
- *  += p(s, k) p(s - 1, k) q_now[k] conj(q_prev[k]). The steady pilots count in
- *  group 0.
- *
- *  A steady pilot's sign p is +1 in every plan, so its pairs read the word of
- *  any plan on the same bins. With `with_steady` false they are left out, and
- *  what is read depends on this plan's signs alone. */
+ *  += p(s, k) p(s - 1, k) q_now[k] conj(q_prev[k]). The steady pilots carry no
+ *  word and are left out, so what is read depends on this plan's signs alone. */
 void airWordAccumulate(const AirPilotPlan& plan, uint32_t s, const PilotValues& q_now,
-                       const PilotValues& q_prev, PilotValues& x, bool with_steady = true);
+                       const PilotValues& q_prev, PilotValues& x);
 
 struct AirWordDecision {
     uint8_t message = 0;      ///< the best of the 256 messages
