@@ -174,7 +174,7 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierMod
     uint8_t K = modes.preamble_long_syms;
     uint8_t copies = 1;
     for (const uint8_t m : modes.declared) {
-        copies = std::max(copies, linkPlsCopiesFor(m));
+        copies = std::max(copies, linkModeRefHeaderCopies(m));
         if (modes.preamble_long_syms == 0) K = std::max(K, linkPreambleLongSymsFor(m, ofdm));
     }
     if (modes.preamble_long_syms == 0 &&

@@ -45,7 +45,7 @@ inline constexpr uint32_t kAirSuperframeFrames = 64;
 inline constexpr uint32_t kAirFrameMinMs = 100;
 
 /** The frame holds at least this many cells (one mode 48 codeword of 2112
- *  cells plus four 128-cell copies of the old header). */
+ *  cells plus four 128-cell copies of the reference header). */
 inline constexpr uint32_t kAirFrameRefCells = 2624;
 
 /** A frame lasts at most this many seconds. */
@@ -67,7 +67,7 @@ inline constexpr uint32_t kAirMaxCodewordsPerSuperframe = 65535;
  *  12 a cell). */
 inline constexpr uint32_t kAirMinCodewordCells = 180;
 
-/** Cells of one copy of the old header; sizes the reference frame of the
+/** Cells of one copy of the reference header; sizes the reference frame of the
  *  convolutional interleaver together with the copy count `c_m`. */
 inline constexpr uint32_t kAirRefHeaderCellsPerCopy = 128;
 
@@ -154,7 +154,7 @@ struct AirModeInfo {
     uint64_t U = 0;             ///< cells of one copy, ceil(n_tx / bps)
     uint64_t C = 0;             ///< cells a codeword, U r
     uint64_t B_full = 0;        ///< payload bytes of a full codeword
-    uint32_t c_m = 0;           ///< the old header's copy count
+    uint32_t c_m = 0;           ///< copies of the reference header (linkModeRefHeaderCopies)
     bool     rs_outer = false;  ///< the mode has an outer code
 };
 

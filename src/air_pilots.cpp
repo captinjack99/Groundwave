@@ -204,7 +204,7 @@ AirPlanIdentity airPlanIdentity(const OFDMParams& p, const SubcarrierAllocation&
     put16(b, static_cast<uint16_t>(alloc.dataCount()));
     put16(b, static_cast<uint16_t>(alloc.reservedCount()));
     put16(b, static_cast<uint16_t>(groups));
-    for (int m = 0; m < 64; ++m) put8(b, linkPlsCopiesFor(static_cast<uint8_t>(m)));
+    for (int m = 0; m < 64; ++m) put8(b, linkModeRefHeaderCopies(static_cast<uint8_t>(m)));
     for (size_t x : alloc.pilot_indices) put16(b, static_cast<uint16_t>(x));
     for (size_t x : alloc.data_indices) put16(b, static_cast<uint16_t>(x));
     for (size_t x : alloc.reserved_indices) put16(b, static_cast<uint16_t>(x));

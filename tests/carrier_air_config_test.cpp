@@ -154,7 +154,7 @@ void testModesAndSeed() {
     checkEq(a.tx_mode, 48, "tx_mode is the lowest loss point");
     checkEq(b.tx_mode, 48, "tx_mode does not depend on order");
     checkEq(a.air.preamble_long_syms, 5, "K is the largest over the declared modes");
-    checkEq(a.frame.pls_copies, linkPlsCopiesFor(48), "the header copy count is filled for unmigrated readers");
+    checkEq(a.frame.pls_copies, linkModeRefHeaderCopies(48), "the header copy count is filled for unmigrated readers");
     checkEq(makeCarrierLinkConfig(fft64(), modesOf({12})).air.preamble_long_syms,
             linkPreambleLongSymsFor(12, fft64()), "K of mode 12 alone");
     const CarrierLinkConfig forced = makeCarrierLinkConfig(fft64(), modesOf({48}, 9));

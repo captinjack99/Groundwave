@@ -147,7 +147,7 @@ AirModeInfo airModeInfo(uint8_t mode) {
     i.U = ceilDiv(i.n_tx, i.bps);
     i.C = i.U * i.r;
     i.B_full = rs.data_bytes - kAirContainerOverheadBytes;
-    i.c_m = linkPlsCopiesFor(mode);
+    i.c_m = linkModeRefHeaderCopies(mode);
     i.rs_outer = m->rs_outer;
     i.defined = true;
     return i;
