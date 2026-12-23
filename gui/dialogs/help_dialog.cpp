@@ -385,8 +385,6 @@ bar and in the Info panel's last engine notice.</p>
 whenever a tick's TX and RX work together exceed 25 ms. If you're seeing this constantly with
 QAM-256 or higher at FFT ≥ 1024:</p>
 <ul>
-  <li>Verify the <b>PWL LLR Demapper</b> is enabled (Engine menu).
-      Default is on.</li>
   <li>Drop FFT size to 512 if you don't need the spectral efficiency.</li>
   <li>Leave ORBGRAND and BICM-ID off (Engine menu): both add decoding
       work on top of the layered min-sum decoder, which already stops at

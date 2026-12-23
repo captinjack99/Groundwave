@@ -248,7 +248,7 @@ void printLinkConfig(const char* who, const CarrierLinkConfig& c) {
     std::printf("  %s: fft %u, sr %u, cp %zu, target_bw %.1f, guards %u/%u, runs %zu, "
                 "symbols/frame %zu, cells/frame %zu, preamble long symbols %u, "
                 "preamble every %u frames, tx_mode %u, mmse %d, phase_tracker %d, "
-                "fine_timing %d, afc %d, pwl %d\n",
+                "fine_timing %d, afc %d\n",
                 who, static_cast<unsigned>(c.ofdm.fft_size),
                 static_cast<unsigned>(c.ofdm.sample_rate),
                 static_cast<size_t>(c.ofdm.symbolLength() - c.ofdm.fft_size),
@@ -260,7 +260,7 @@ void printLinkConfig(const char* who, const CarrierLinkConfig& c) {
                 static_cast<unsigned>(c.air.preamble_long_syms),
                 static_cast<unsigned>(c.air.preamble_every_frames),
                 static_cast<unsigned>(c.tx_mode), c.use_mmse, c.phase_tracker,
-                c.fine_timing, c.afc, c.use_pwl_demap);
+                c.fine_timing, c.afc);
 }
 
 void testPassbandFileSeam(QCoreApplication& app) {

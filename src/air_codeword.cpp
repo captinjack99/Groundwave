@@ -201,8 +201,7 @@ AirCwDecodeResult AirCodewordCodec::decode(const AirCwShape& shape, const Comple
         dem_cells_[i] = y;
         dem_nv_[i] = nv;
     }
-    if (use_pwl_) mapper_->demapSoftPWL(dem_cells_, dem_nv_, llrs_);
-    else          mapper_->demapSoft(dem_cells_, dem_nv_, llrs_);
+    mapper_->demapSoftPWL(dem_cells_, dem_nv_, llrs_);
     const size_t stride = U * bps_;
     acc_.resize(n_t);
     for (size_t j = 0; j < n_t; ++j) {
@@ -226,8 +225,7 @@ AirCwDecodeResult AirCodewordCodec::decode(const AirCwShape& shape, const Comple
             dem_cells_[i] = y;
             dem_nv_[i] = nv;
         }
-        if (use_pwl_) mapper_->demapSoftPWL(dem_cells_, dem_nv_, rep_llrs_);
-        else          mapper_->demapSoft(dem_cells_, dem_nv_, rep_llrs_);
+        mapper_->demapSoftPWL(dem_cells_, dem_nv_, rep_llrs_);
         const size_t nb = rep_count * bps_;
         for (size_t i = 0; i < nb; ++i) llr_tx_[delta + (k_t + i) % n_t] += rep_llrs_[i];
     }

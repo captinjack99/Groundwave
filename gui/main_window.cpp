@@ -454,7 +454,6 @@ void MainWindow::restoreUiPrefs() {
         {"act_orbgrand", "engine/orbgrand"},
         {"act_awgn20",   "engine/awgn20"},
         {"act_mmse",     "engine/mmse"},
-        {"act_pwl",      "engine/pwl"},
         {"act_dd",       "engine/dd"},
         {"act_bicm",     "engine/bicm"},
         {"act_papr",     "engine/papr"},
@@ -557,7 +556,6 @@ void MainWindow::saveUiPrefs() {
         {"act_orbgrand", "engine/orbgrand"},
         {"act_awgn20",   "engine/awgn20"},
         {"act_mmse",     "engine/mmse"},
-        {"act_pwl",      "engine/pwl"},
         {"act_dd",       "engine/dd"},
         {"act_bicm",     "engine/bicm"},
         {"act_papr",     "engine/papr"},
@@ -1249,19 +1247,6 @@ void MainWindow::buildMenuBar() {
         statusBar()->showMessage(
             on ? "Channel Est: Wiener or local, chosen per preamble"
                : "Channel Est: LS + pilot interpolation", 3000);
-    });
-
-    auto* pwl_action = engine_menu->addAction("PWL LLR Demapper");
-    pwl_action->setObjectName("act_pwl");
-    pwl_action->setCheckable(true);
-    pwl_action->setChecked(true);
-    connect(pwl_action, &QAction::toggled, [this](bool on) {
-        auto cfg = engine_.engineConfig();
-        cfg.use_pwl_llr = on;
-        engine_.setEngineConfig(cfg);
-        statusBar()->showMessage(
-            on ? "Soft Demap: Piecewise-Linear"
-               : "Soft Demap: Max-Log MAP", 3000);
     });
 
     auto* dd_action = engine_menu->addAction("Decision-Directed Channel Est.");
@@ -1963,7 +1948,7 @@ void MainWindow::showAboutDialog() {
         "Features:\n"
         "  BPSK → 4096-QAM  ·  LDPC FEC 1/4 → 9/10\n"
         "  Layered min-sum BP (ORBGRAND opt-in)  ·  MMSE + Wiener\n"
-        "  PWL LLR  ·  PAPR tone reservation\n"
+        "  PAPR tone reservation\n"
         "  Hierarchical modulation  ·  VCM superframe\n"
         "  Opus audio codec\n"
         "  SNR/link budget  ·  FM SCA channel model")

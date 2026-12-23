@@ -100,7 +100,6 @@ struct AudioEngineConfig {
                                      ///< vs -8.2 dB); local wins on short
                                      ///< echoes at high SNR (4 samples,
                                      ///< 35 dB: -34.6 vs -29.2 dB).
-    bool   use_pwl_llr    = true;    ///< Use piecewise-linear LLR (faster soft demap)
     bool   use_dd_chest   = false;   ///< Not used on the link layer (it estimates from
                                      ///< the preamble and pilots). Reported once when
                                      ///< asked for; the field stays for the files

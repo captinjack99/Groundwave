@@ -136,10 +136,6 @@ public:
                              const float* rep_noise_var, size_t rep_count,
                              uint8_t f_r, uint16_t w, uint8_t* container_out);
 
-    /** Demap with the piecewise-linear demapper (the default, as the frame
-     *  codec) or the exact one. */
-    void setUsePWL(bool on) { use_pwl_ = on; }
-
 private:
     struct Tables {
         std::vector<uint32_t> perm;   ///< sent bit i = word bit perm[i], n_t entries
@@ -151,7 +147,6 @@ private:
     bool ok_ = false;
     uint8_t mode_ = 0;
     uint32_t seed_ = 0;
-    bool use_pwl_ = true;
     AirModeInfo info_;
     LinkMode lm_;
     size_t n_ = 0, k_ = 0, p0_ = 0, bps_ = 0, info_bytes_ = 0, n_bytes_ = 0;

@@ -1813,7 +1813,6 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     lc.afc            = modem_p_.enable_afc;
     lc.phase_tracker  = modem_p_.enable_afc;   // the tracker ran with AFC only
     lc.fine_timing    = true;
-    lc.use_pwl_demap  = ecfg_.use_pwl_llr;
     // The receiver searches as far either side as the band plan asks for (the
     // converter's wide filter is built for the same range). A carrier without
     // a plan has the fine estimator's own pull-in only, range 0 here.

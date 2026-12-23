@@ -93,7 +93,6 @@ struct CarrierLinkConfig {
     bool  phase_tracker = true;
     bool  fine_timing   = true;
     bool  afc           = false;  ///< sample-rate tracking through the SFO resampler
-    bool  use_pwl_demap = true;
 
     /** Carrier-offset range the receiver acquires, in Hz either side of the
      *  nominal position. 0 (default) = off: acquisition is exactly what it is
