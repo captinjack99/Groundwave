@@ -511,7 +511,7 @@ uint8_t linkPlsCopiesFor(uint8_t mode_index) {
 float linkModeLossPointDb(uint8_t mode_index) {
     const LinkMode* m = linkMode(mode_index);
     if (!m) return std::numeric_limits<float>::quiet_NaN();
-    // Through CarrierTx, noise, and CarrierRx (carrier_link_test --losspoints).
+    // Through CarrierTx, noise, and CarrierRx (carrier_link_basic_test --losspoints).
     if (mode_index == 0) return -6.30f;
     if (mode_index == 48) return -4.37f;
     const int qpsk_half = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);

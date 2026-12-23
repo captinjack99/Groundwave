@@ -978,7 +978,7 @@ DcLink dcLink(double fc_hz, Modulation m, FECRate r, double esn0_db, DcScn scn,
             }
             tx.emitFrame(x);
         }
-        // Noise for a data-cell Es/N0, the convention of carrier_link_test.
+        // Noise for a data-cell Es/N0, the convention of carrier_link_test_common.hpp.
         const SubcarrierAllocation al = computeAllocation(cfg.ofdm);
         const double g = std::pow(10.0, cfg.ofdm.pilot_boost_db / 10.0);
         const double carriers = static_cast<double>(al.dataCount()) + g * static_cast<double>(al.pilotCount());

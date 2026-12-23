@@ -1060,10 +1060,10 @@ void testChannelImpairments() {
 // be detected) -> CarrierRx, one burst of three frames after a random stretch
 // of idle noise, repeated. The noise is the Es/N0 per data cell of the mode's
 // 1 % codeword-loss point through OFDM plus 3 dB; those points
-// (carrier_link_test, kLoss1: --ofdmloss, 400 codewords or 60 frames a point,
+// (carrier_link_test_common.hpp, kLoss1: --ofdmloss, 400 codewords or 60 frames a point,
 // 0.5 dB steps, default receiver) are 2.38 dB for QPSK 1/2 and 14.93 dB for
 // 64-QAM 2/3. The conversion to the noise of the real passband stream follows
-// carrier_link_test's sigma2For: baseband noise variance
+// carrier_link_test_common.hpp's sigma2For: baseband noise variance
 // P N / (carriers Es/N0), and the real stream carries a quarter of it
 // (the mixer pair keeps a tone's amplitude and the real signal has half the
 // baseband power).

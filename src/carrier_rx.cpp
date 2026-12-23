@@ -184,7 +184,7 @@ constexpr double kDriftRateDeadbandSigmas = 3.0;
 // carrier with an offset to lock: 38 of 40 locked against 24 of 40 at 0.25, 1
 // dB under the 1 % point, 40 trials, random offset within the range (that
 // run's noise was 0.28 dB low on this plan; see sigma2For in
-// tests/carrier_link_test.cpp). At the new level 0.25, 0.20, 0.15, and 0.12
+// tests/carrier_link_test_common.hpp). At the new level 0.25, 0.20, 0.15, and 0.12
 // give the same table (QPSK 1/2, SSB plan, 40 trials a cell, random offset:
 // 36 of 40 locked at 1 dB under the 1 % point, 40 of 40 from the 1 % point up,
 // none at 2 dB under), so a lower trigger buys nothing and only raises the

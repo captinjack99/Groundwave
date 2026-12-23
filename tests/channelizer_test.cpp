@@ -1756,7 +1756,7 @@ ComplexBuf rxBaseband(const Case& c, const CarrierLinkConfig& cfg, const std::ve
     return bb;
 }
 
-// Time-domain noise variance for a data-cell Es/N0, the convention of carrier_link_test.
+// Time-domain noise variance for a data-cell Es/N0, the convention of carrier_link_test_common.hpp.
 double noiseSigma2(const CarrierLinkConfig& cfg, double payload_power, double esn0_db) {
     const SubcarrierAllocation a = computeAllocation(cfg.ofdm);
     const double g = std::pow(10.0, cfg.ofdm.pilot_boost_db / 10.0);
@@ -1914,7 +1914,7 @@ void testNeighbor() {
     const uint8_t mode = modeQpsk12();
     // Threshold figure (Es/N0, dB) of the most demanding mode this test covers:
     // 64-QAM 2/3 at 1 % codeword loss through CarrierTx and CarrierRx, kLoss1 in
-    // tests/carrier_link_test.cpp. A neighbor that adds interference I to the noise
+    // tests/carrier_link_test_common.hpp. A neighbor that adds interference I to the noise
     // N at the threshold costs 10 log10(1 + I/N) dB; 0.2 dB is I/N = 0.047, so the
     // interference must stay at least threshold + 13.3 dB below the signal.
     const double snr_th = 14.93;

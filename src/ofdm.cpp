@@ -1953,7 +1953,7 @@ void OFDMDemodulator::windowSearchRange(bool acquire, int& lo, int& hi) const {
 // Consecutive symbols a reading beyond the jump limit must repeat before the
 // tracked delay follows it when the pilots give no evidence about the old
 // delay. 6 holds the window delay through the pilot grid's low-SNR hops
-// (carrier_link_test 14r at -4.37 dB: window moved back 12 times to 0 at FFT 64,
+// (carrier_link_acquire_test 14r at -4.37 dB: window moved back 12 times to 0 at FFT 64,
 // 3 to 0 on the SSB plan). The hold applies only while the pilots carry signal
 // (kWindowPeakFloor): kept through the noise after a burst it left the next
 // burst's first frame undecoded (frontend_test 7a at the 1 % point + 3 dB: 58
@@ -1973,7 +1973,7 @@ static constexpr float kWindowAliveFraction = 0.8f;
 static constexpr int   kWindowEvidenceReadings = 2;
 // Share of the running mean match below which the pilots carry no signal.
 // Measured (noise after a burst: matches 0.1 to 0.65, mean 0.24, against 0.97
-// in the burst). Window moved back at -4.37 dB in carrier_link_test 14r, FFT 64
+// in the burst). Window moved back at -4.37 dB in carrier_link_acquire_test 14r, FFT 64
 // / FFT 128 / SSB FFT 256, by floor: 1e9 (no hold) 12/0/3; 0.6 9/0/4; 0.5 9/0/1;
 // 0.4 5/0/0; 0.35 2/0/0; 0.30 and every floor down to 0.1 0/0/0. First frame
 // after key-up in frontend_test 7a (QPSK 1/2, 60 bursts): 58 of 60 from 0.30 up,

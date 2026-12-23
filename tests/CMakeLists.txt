@@ -486,10 +486,45 @@ add_test(NAME low_snr_estimate_test COMMAND low_snr_estimate_test)
 
 # CarrierRx behind CarrierTx: loopback, impairments, chunking, lock loss and
 # recovery, noise, mode changes.
-add_executable(carrier_link_test carrier_link_test.cpp)
-target_link_libraries(carrier_link_test gw_core)
-add_test(NAME carrier_link_test COMMAND carrier_link_test)
-set_tests_properties(carrier_link_test PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})
+set(GW_CARRIER_LINK_GROUPS basic recovery acquire frontend)
+foreach(group ${GW_CARRIER_LINK_GROUPS})
+    add_executable(carrier_link_${group}_test carrier_link_${group}_test.cpp)
+    target_link_libraries(carrier_link_${group}_test gw_core)
+endforeach()
+# The default runs as several entries that can run at the same time. Every
+# section of every program belongs to exactly one of them;
+# carrier_link_test_covered fails when one is left out.
+set(GW_CARRIER_LINK_SECTIONS "")
+function(gw_carrier_link_entry entry group)
+    list(JOIN ARGN "," names)
+    add_test(NAME carrier_link_test_${entry} COMMAND carrier_link_${group}_test --run ${names})
+    set_tests_properties(carrier_link_test_${entry} PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})
+    set(GW_CARRIER_LINK_SECTIONS ${GW_CARRIER_LINK_SECTIONS} ${ARGN} PARENT_SCOPE)
+endfunction()
+gw_carrier_link_entry(basic basic clean impairments noise_modes chunking controls many_packets)
+gw_carrier_link_entry(recovery recovery signal_removed samples_dropped slip_recovery big_configs
+                      tx_restart new_timing mode_change)
+gw_carrier_link_entry(window acquire window_tracking)
+gw_carrier_link_entry(grid acquire acq_grid accept_edge check_scan_exact start_sweep lock_latency)
+gw_carrier_link_entry(false_lock acquire false_lock_gate payload_known_false)
+gw_carrier_link_entry(wide acquire noise wide_validation wide_search_range wide_lock wide_outside
+                      wide_drift drift_rate pcheck_small_fft small_fft_acq first_frame_pls
+                      wide_zero_offset wide_noise)
+gw_carrier_link_entry(frontend frontend frontend_retuned drift_frontend retune_window undo_history
+                      wide_earliest drift_limit handover stepped_frame guards guards_garbage
+                      guards_scale)
+gw_carrier_link_entry(far_ssb frontend far_end_ssb)
+gw_carrier_link_entry(far_fft frontend far_end_fft64 far_end_fft128 far_end_reset)
+list(JOIN GW_CARRIER_LINK_SECTIONS "," GW_CARRIER_LINK_ALL)
+set(GW_CARRIER_LINK_PROGRAMS "")
+foreach(group ${GW_CARRIER_LINK_GROUPS})
+    list(APPEND GW_CARRIER_LINK_PROGRAMS $<TARGET_FILE:carrier_link_${group}_test>)
+endforeach()
+list(JOIN GW_CARRIER_LINK_PROGRAMS "," GW_CARRIER_LINK_PROGRAMS)
+add_test(NAME carrier_link_test_covered
+         COMMAND ${CMAKE_COMMAND} -DPROGRAMS=${GW_CARRIER_LINK_PROGRAMS}
+                 -DREGISTERED=${GW_CARRIER_LINK_ALL}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/carrier_link_covered.cmake)
 
 # Routing layer: route text, validation, deinterleave, pass-through bit
 # exactness, summing, I/Q routes, full-scale report, software loopback, and the
