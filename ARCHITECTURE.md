@@ -71,53 +71,79 @@ confuse the architecture.
 5. **MSVC-portable** — No GCC builtins. Use `<bit>` header (C++20) or
    portable fallbacks.
 
-6. **Single frame format** — Unambiguous byte layout, documented in one
-   place, used identically by TX and RX.
+6. **Single air format** — Unambiguous packet and container layout,
+   documented in one place, used identically by TX and RX.
 
 ---
 
 ## Signal Chain (as built today)
 
 ```
-TX: Audio → Opus (per stream) → FrameBuilder → packet queue
-    → codeword containers (header, CRC-32, scrambler) → Reed-Solomon outer code
-    (optional; ceil(payload/255) byte-interleaved codewords)
-    → QC-LDPC encode → bit permutation → QAM map
-    → cell interleaver over the stream of frames
-    → fixed-length frames without a header (mode and frame counter are signs
-      on the pilots), a preamble before every P_pre-th frame
-    → OFDM mod (IFFT + CP, optional overlap-add CP windowing)
-    → I/Q upconvert (automatic converter lowpass) → Soundcard
+TX: Audio → Opus (per stream) → packets (CarrierTx::push)
+    → codeword containers (pointer and sequence header, CRC-32)
+    → scrambler → Reed-Solomon outer code (the modes that have one)
+    → QC-LDPC encode → bit permutation → QAM map (with the mode's repetitions)
+    → cell interleaver over the codeword stream
+    → data cells of a fixed-length frame; mode and frame counter as signs on
+      the pilots; a preamble before frames with f mod P_pre = 0
+    → OFDM mod (IFFT + CP, optional PAPR reduction and overlap-add CP
+      windowing) → TX channelizer (level, ramps, interpolation to the device
+      rate, mixer) → Soundcard
 
-RX: Soundcard → squelch (on the pre-AGC input) → AGC (symbol-sized
-    blocks, locked on acquisition) → I/Q downconvert → preamble detect
-    (short-preamble trigger, matched filter, fineSync) → CP remove → FFT
-    → channel estimate (per-run pilots, delay-compensated; Wiener or local
-    interpolation, chosen per preamble) → equalize → soft demap (per-carrier noise variance)
-    → deinterleave → layered min-sum BP (ORBGRAND / BICM-ID opt-in)
-    → Reed-Solomon → container CRC-32 → packets → FrameParser → Opus → Audio
+RX: Soundcard → DC blocker (optional, real input) → RX channelizer (mixer,
+    channel lowpass down to the OFDM rate, squelch, AGC)
+    → sample-rate tracking resampler (when AFC is on)
+    → preamble search on the long block, carrier offset check
+    → CP remove → FFT
+    → channel estimate (from the preamble and the pilots; Wiener or local
+      interpolation, chosen per preamble) → mode and frame counter read from
+      the pilots → equalize (noise variance per cell)
+    → cell deinterleaver → impulse detector (robust modes) → codeword assembly
+    → soft demap (piecewise-linear, exact max-log values) → sum of the
+      repeated copies → bit deinterleave
+    → layered min-sum BP (25 iterations) → Reed-Solomon → descrambler
+    → container CRC-32 → packets (CRC-16 each) → Opus → Audio
 ```
 
-## Frame Structure (bytes)
+## What Is Sent
+
+**Packet.** The unit the application hands to a carrier.
 
 ```
-[Sync Word: 8B] [Header: 12B] [Payload: variable] [Padding] [CRC32: 4B]
-
-Header (12 bytes):
-  [0]    version(4b, FRAME_HEADER_VERSION = 2) | num_packets(4b, max 15)
-  [1-4]  frame_number (uint32 big-endian)
-  [5]    fec_rate(4b) | modulation(4b)
-  [6]    stream_bitmap (bit per stream)
-  [7-11] reserved (zero)
-
-Payload packets:
-  [stream_id: 1B] [length: 2B big-endian] [data: length bytes]
+[stream: 3 bits][length: 11 bits][flags: 2 bits, zero] [data: length bytes] [CRC-16: 2B]
 ```
 
-The frame fills the LDPC payload, `payloadBytes()` = floor(k/8) bytes (less
-16 bytes per RS codeword when the outer code is on); `infoBytes()` =
-ceil(k/8) is only the encoder's buffer size. `include/frame.hpp` is the
-authoritative definition.
+**Container.** The information bytes of one codeword. Packets run across
+containers.
+
+```
+[pointer: 11 bits][sequence: 5 bits] [data: C - 6 bytes] [CRC-32: 4B]
+```
+
+The pointer gives the first packet header that starts in the container
+(0x7FF: none). A packet that fails its CRC-16 and a container that fails its
+CRC-32 are dropped. `include/link_modes.hpp` is the authoritative definition.
+
+**Codeword stream.** The mode table fixes constellation, code rate, outer code,
+and repetition. Containers are scrambled, coded, and mapped into a continuous
+stream of codewords that runs across frame boundaries. Codeword numbering and
+the cell interleaver (convolutional for the robust broadcast modes, block for
+the dense ones) are laid out over superframes of 64 frames; the last codeword
+of a period is shortened, repeated, or followed by filler so that the period
+ends on it (`include/air_frame.hpp`, `include/air_codeword.hpp`,
+`include/air_stream.hpp`).
+
+**Frame.** A fixed number of OFDM symbols, at least 100 ms, with no header.
+
+**Pilot word.** The signs on the pilots are the product of the pilot value, a
+plan-seeded pattern, a static 8-bit word that carries the mode, and the pattern
+of the frame counter (0 to 63). A receiver that tunes in reads the mode and the
+counter from them (`include/air_pilots.hpp`).
+
+**Preamble.** A short training block and K identical long symbols (K = 2 to
+16, fixed by the modes the carrier declares or pinned in its plan), sent before
+frames with f mod P_pre = 0, where P_pre is a power of two that puts the
+preambles about 1 s apart.
 
 ## Build Phases
 
