@@ -264,21 +264,47 @@ int findMode(Modulation m, FECRate r, uint8_t repeat, bool lowrate = false) {
 
 uint8_t modeQpsk12() { return static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1)); }
 uint8_t modeQam64_23() { return static_cast<uint8_t>(findMode(Modulation::QAM64, FECRate::Rate_2_3, 1)); }
-uint8_t modeBpsk12x4() { return static_cast<uint8_t>(findMode(Modulation::BPSK, FECRate::Rate_1_2, 4)); }
 
-CarrierLinkConfig linkCfg(const OFDMParams& o, uint8_t mode) {
-    CarrierLinkConfig c = makeCarrierLinkConfig(o, modeBpsk12x4(), 0.100, 1.0);
-    c.tx_mode = mode;
-    // A narrow carrier needs a longer preamble to be acquirable at all.
-    while (c.frame.preamble_long_syms < 16 &&
-           validateCarrierLinkConfig(c).compare(0, 33, "The preamble cannot be acquired: ") == 0)
-        ++c.frame.preamble_long_syms;
-    const std::string why = validateCarrierLinkConfig(c);
-    if (!why.empty()) {
-        std::printf("link configuration refused: %s\n", why.c_str());
-        std::exit(2);
+// The stream format needs at least 8 pilots and 33 data cells a symbol, which
+// the narrow carriers here do not have. The sections that decode use the same
+// carrier with a finer spacing: the FFT is doubled, the runs with it, until the
+// configuration is accepted. The rates, the occupied band, and the prefix in
+// samples, which are what the channel filters are designed from, stay. The
+// sections that only measure filters keep the narrow carrier (plainBurst).
+CarrierLinkConfig linkCfg(const OFDMParams& narrow, uint8_t mode) {
+    CarrierModes m;
+    m.declared = {mode};
+    OFDMParams p = narrow;
+    p.cp_samples = static_cast<uint32_t>(narrow.cpLength());
+    for (;;) {
+        try {
+            const CarrierLinkConfig c = makeCarrierLinkConfig(p, m);
+            const std::string why = validateCarrierLinkConfig(c);
+            if (!why.empty()) throw std::invalid_argument(why);
+            return c;
+        } catch (const std::invalid_argument& e) {
+            if (p.fft_size >= 1024) {
+                std::printf("link configuration refused: %s\n", e.what());
+                std::exit(2);
+            }
+        }
+        p.fft_size = static_cast<uint16_t>(2 * p.fft_size);
+        for (CarrierRun& r : p.explicit_runs) {
+            r.first_freq = static_cast<decltype(r.first_freq)>(2 * r.first_freq);
+            r.count = static_cast<decltype(r.count)>(2 * r.count - 1);
+        }
     }
-    return c;
+}
+
+// Frames a burst has when the test decodes it: the receiver tunes in within 20,
+// then decodes the frames it held.
+constexpr size_t kDecodeFrames = 24;
+
+// Stream frames that last as long as `tenths` tenths of a second, and no fewer
+// than kDecodeFrames.
+size_t framesFor(const CarrierLinkConfig& cfg, size_t tenths) {
+    const double frame_s = static_cast<double>(carrierFrameSamples(cfg)) / cfg.ofdm.sample_rate;
+    return std::max(kDecodeFrames, static_cast<size_t>(std::ceil(0.1 * static_cast<double>(tenths) / frame_s)));
 }
 
 // Fill the queue of `tx` with random packets.
@@ -303,34 +329,94 @@ ComplexBuf makeFrames(const CarrierLinkConfig& cfg, size_t nframes, uint32_t see
 
 struct LinkResult {
     bool locked = false;
-    uint64_t frames = 0, codewords = 0, ok = 0, pls_failed = 0;
-    double evm_lin = 0.0;   // mean over decoded frames
+    uint64_t acquisitions = 0, locks_lost = 0;
+    uint64_t frames = 0, codewords = 0, ok = 0;
+    // Mean over decoded frames, the first frame of the burst left out: the receiver
+    // reads it at about -31 dB even from a clean baseband signal with no channel
+    // filter (every later frame there reads under -100 dB), and in a linear mean
+    // that one frame would hide what the filters do.
+    double evm_lin = 0.0;
     size_t evm_n = 0;
     double evmDb() const { return evm_n ? db10(evm_lin / static_cast<double>(evm_n)) : 0.0; }
+    // One lock made, none lost, and every codeword decoded.
+    bool clean() const { return acquisitions == 1 && locks_lost == 0 && codewords > 0 && ok == codewords; }
 };
 
-LinkResult decode(const CarrierLinkConfig& cfg, const ComplexBuf& bb) {
-    CarrierRx rx(cfg);
-    const size_t chunk = 1000;
-    for (size_t i = 0; i < bb.size(); i += chunk)
-        rx.process(bb.data() + i, std::min(chunk, bb.size() - i));
+// A receiver fed in pieces. `sent` is the number of frames in the burst. Only
+// those are counted: past the end of the burst the receiver reads frames of
+// silence or noise, whose codewords were never transmitted.
+struct Decoder {
+    CarrierRx rx;
+    size_t sent;
     LinkResult r;
-    const CarrierRxStats st = rx.stats();
-    r.locked = st.acquisitions > 0;
-    r.frames = st.frames;
-    r.codewords = st.codewords;
-    r.ok = st.codewords_ok;
-    r.pls_failed = st.pls_failed;
-    for (const CarrierRxFrame& f : rx.takeFrames()) {
-        if (std::isfinite(f.evm_db)) { r.evm_lin += std::pow(10.0, f.evm_db / 10.0); ++r.evm_n; }
+    Decoder(const CarrierLinkConfig& cfg, size_t frames_sent) : rx(cfg), sent(frames_sent) {}
+    void feed(const ComplexBuf& bb) {
+        const size_t chunk = 1000;
+        for (size_t i = 0; i < bb.size(); i += chunk) {
+            rx.process(bb.data() + i, std::min(chunk, bb.size() - i));
+            for (const CarrierRxFrame& f : rx.takeFrames()) {
+                const uint64_t index = f.superframe * kAirSuperframeFrames + f.counter;
+                if (index >= sent) continue;
+                ++r.frames;
+                r.codewords += f.stream.completed;
+                r.ok += f.stream.decoded;
+                if (index > 0 && std::isfinite(f.evm_db)) { r.evm_lin += std::pow(10.0, f.evm_db / 10.0); ++r.evm_n; }
+            }
+        }
     }
-    return r;
+    LinkResult result() {
+        const CarrierRxStats st = rx.stats();
+        r.acquisitions = st.acquisitions;
+        r.locks_lost = st.locks_lost;
+        r.locked = st.acquisitions > 0;
+        return r;
+    }
+};
+
+LinkResult decode(const CarrierLinkConfig& cfg, const ComplexBuf& bb, size_t sent) {
+    Decoder d(cfg, sent);
+    d.feed(bb);
+    return d.result();
+}
+
+// `c` for a receiver of `cfg`: the channelizer's AGC steps once a symbol, so it
+// has to know the symbol of the carrier it receives (linkCfg may have made it longer).
+Case onCarrier(const Case& c, const CarrierLinkConfig& cfg) {
+    Case d = c;
+    d.ofdm = cfg.ofdm;
+    return d;
+}
+
+// The signal of the sections that only measure filters: `tenths` blocks of
+// about 100 ms of OFDM symbols with random QPSK cells, a preamble before every
+// tenth block. No link format, so any carrier can be measured.
+ComplexBuf plainBurst(const OFDMParams& o, size_t tenths, uint32_t seed) {
+    OFDMModulator mod(o);
+    std::mt19937 rng(seed);
+    const size_t D = mod.dataSubcarriers();
+    const size_t symbols = static_cast<size_t>(std::ceil(0.1 * o.sample_rate / static_cast<double>(o.symbolLength())));
+    const float a = static_cast<float>(std::sqrt(0.5));
+    ComplexBuf x, part, cells(D * symbols);
+    for (size_t f = 0; f < tenths; ++f) {
+        if (f % 10 == 0) {
+            const ComplexBuf pre = mod.generatePreamble(2);
+            x.insert(x.end(), pre.begin(), pre.end());
+        }
+        for (ComplexSample& c : cells) {
+            const uint32_t v = rng();
+            c = ComplexSample((v & 1u) ? a : -a, (v & 2u) ? a : -a);
+        }
+        mod.beginFrame();
+        part.clear();
+        mod.modulateSymbols(cells.data(), cells.size(), part);
+        x.insert(x.end(), part.begin(), part.end());
+    }
+    return x;
 }
 
 // Real device-rate samples of one burst of `nframes` frames.
-std::vector<float> txDevice(const Case& c, const CarrierLinkConfig& cfg, size_t nframes,
-                            uint32_t seed, bool ramp, double center_hz,
-                            ChannelFilterPlan* plan_out = nullptr, double tx_image_floor_db = 0.0) {
+std::vector<float> txBurst(const Case& c, const ComplexBuf& frames, uint16_t fft, bool ramp,
+                           double center_hz, ChannelFilterPlan* plan_out, double tx_image_floor_db) {
     ChannelFilterRequest txq = requestOf(c, false);
     txq.tx_image_required_rejection_db = tx_image_floor_db;
     const ChannelFilterPlan p = planChannelFilters(txq);
@@ -339,11 +425,10 @@ std::vector<float> txDevice(const Case& c, const CarrierLinkConfig& cfg, size_t 
     TxChannelizerConfig t;
     t.filters = p;
     t.center_hz = center_hz;
-    t.short_period_samples = c.ofdm.fft_size / 4;
-    t.fft_size = c.ofdm.fft_size;
+    t.short_period_samples = fft / 4;
+    t.fft_size = fft;
     t.ramp_s = ramp ? channelizer::kDefaultRampSeconds : 0.0;
     TxChannelizer tx(t);
-    const ComplexBuf frames = makeFrames(cfg, nframes, seed);
     std::vector<float> out;
     // One allocation: a burst of 80 frames of the narrow numerologies is 200 MB, and a vector that
     // grows by doubling holds up to three times that while it copies.
@@ -358,6 +443,21 @@ std::vector<float> txDevice(const Case& c, const CarrierLinkConfig& cfg, size_t 
     if (tx.leadInMismatches() != 0) std::printf("  note: lead-in mismatches %llu\n",
         static_cast<unsigned long long>(tx.leadInMismatches()));
     return out;
+}
+
+// A burst of `nframes` stream frames of `cfg`.
+std::vector<float> txDevice(const Case& c, const CarrierLinkConfig& cfg, size_t nframes,
+                            uint32_t seed, bool ramp, double center_hz,
+                            ChannelFilterPlan* plan_out = nullptr, double tx_image_floor_db = 0.0) {
+    return txBurst(c, makeFrames(cfg, nframes, seed), cfg.ofdm.fft_size, ramp, center_hz, plan_out,
+                   tx_image_floor_db);
+}
+
+// A plainBurst of the carrier of `o`.
+std::vector<float> txDevice(const Case& c, const OFDMParams& o, size_t tenths, uint32_t seed, bool ramp,
+                            double center_hz, ChannelFilterPlan* plan_out = nullptr,
+                            double tx_image_floor_db = 0.0) {
+    return txBurst(c, plainBurst(o, tenths, seed), o.fft_size, ramp, center_hz, plan_out, tx_image_floor_db);
 }
 
 // Everything `rx` makes of `dev` followed by `pad` samples of silence, fed in chunks of 4096
@@ -390,15 +490,37 @@ std::vector<float> withNeighbor(std::vector<float>&& a, const std::vector<float>
     return sum;
 }
 
-LinkResult rxDecode(const Case& c, const CarrierLinkConfig& cfg, const std::vector<float>& dev,
-                    const ChannelFilterPlan& rxplan, double center_hz) {
-    RxChannelizerConfig rc = rxCfg(c, rxplan, false);
+// The channelizer's output for `dev` with `d` listening, as the engine does it:
+// the gain stands still while the receiver reads the pilot word or is locked.
+ComplexBuf rxGainHeld(const Case& c, const CarrierLinkConfig& cfg, const std::vector<float>& dev,
+                      const ChannelFilterPlan& rxplan, double center_hz, Decoder& d) {
+    RxChannelizerConfig rc = rxCfg(onCarrier(c, cfg), rxplan, false);
     rc.center_hz = center_hz;
     rc.agc = ChannelAgcConfig();
     RxChannelizer rx(rc);
-    ComplexBuf bb = feedPadded(rx, dev, static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
-                                                            static_cast<double>(c.fd) / static_cast<double>(c.fo)));
-    return decode(cfg, bb);
+    const size_t pad = static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
+                                           static_cast<double>(c.fd) / static_cast<double>(c.fo));
+    const size_t total = dev.size() + pad, chunk = 1024;
+    std::vector<float> in;
+    ComplexBuf bb, out;
+    for (size_t i = 0; i < total; i += chunk) {
+        in.assign(std::min(chunk, total - i), 0.f);
+        if (i < dev.size())
+            std::copy(dev.begin() + static_cast<std::ptrdiff_t>(i),
+                      dev.begin() + static_cast<std::ptrdiff_t>(std::min(dev.size(), i + in.size())), in.begin());
+        rx.process(in.data(), in.size(), out);
+        d.feed(out);
+        rx.lockAgc(d.rx.gainShouldHold());
+        bb.insert(bb.end(), out.begin(), out.end());
+    }
+    return bb;
+}
+
+LinkResult rxDecode(const Case& c, const CarrierLinkConfig& cfg, const std::vector<float>& dev,
+                    const ChannelFilterPlan& rxplan, double center_hz, size_t sent) {
+    Decoder d(cfg, sent);
+    (void)rxGainHeld(c, cfg, dev, rxplan, center_hz, d);
+    return d.result();
 }
 
 // ---------------------------------------------------------------------------
@@ -1241,7 +1363,6 @@ void testRetune() {
 void testTx() {
     std::printf("=== 16: transmit lead-in and lead-out ===\n");
     for (const Case& c : {caseA(), caseE()}) {
-        const CarrierLinkConfig lc = linkCfg(c.ofdm, modeQpsk12());
         const ChannelFilterPlan p = planOf(c, false);
         if (!p.ok) { check(false, c.name + ": plan"); continue; }
         TxChannelizerConfig tc;
@@ -1255,7 +1376,7 @@ void testTx() {
                                               num(" vs %.0f", static_cast<double>(want_in)));
         check(tx.leadOutSamples() == static_cast<size_t>(std::llround(channelizer::kDefaultRampSeconds * c.fo)),
               c.name + ": lead-out length");
-        const ComplexBuf frames = makeFrames(lc, 2, 9);
+        const ComplexBuf frames = plainBurst(c.ofdm, 2, 9);
         std::vector<float> burst, hard;
         tx.keyUp();
         check(tx.inBurst(), "inBurst after keyUp");
@@ -1463,13 +1584,13 @@ void testRefuse() {
 // ---------------------------------------------------------------------------
 
 // Mean EVM of the SoundcardModem pair on the same frames.
-double evmThroughModem(const Case& c, const CarrierLinkConfig& cfg, const ComplexBuf& frames) {
+double evmThroughModem(const Case& c, const CarrierLinkConfig& cfg, const ComplexBuf& frames, size_t sent) {
     ModemConfig m;
     m.sample_rate = c.fd;
     m.center_freq = static_cast<float>(c.fc);
     m.loopback = true;
     if (c.fd != c.fo) { m.enable_resampler = true; m.ofdm_sample_rate = c.fo; }
-    SoundcardModem modem(m, c.ofdm);
+    SoundcardModem modem(m, cfg.ofdm);
     ComplexBuf bb, part;
     const size_t chunk = 2000;
     for (size_t i = 0; i < frames.size(); i += chunk) {
@@ -1486,7 +1607,7 @@ double evmThroughModem(const Case& c, const CarrierLinkConfig& cfg, const Comple
         part = modem.receive(1u << 20);
         bb.insert(bb.end(), part.begin(), part.end());
     }
-    const LinkResult r = decode(cfg, bb);
+    const LinkResult r = decode(cfg, bb, sent);
     return r.evmDb();
 }
 
@@ -1500,19 +1621,20 @@ void testLoop() {
         for (int mi = 0; mi < 2; ++mi) {
             const CarrierLinkConfig lc = linkCfg(c.ofdm, modes[mi]);
             ChannelFilterPlan p;
-            const std::vector<float> dev = txDevice(c, lc, 12, 17, true, c.fc, &p);
-            const LinkResult r = rxDecode(c, lc, dev, p, c.fc);
-            std::printf("  %-22s %-10s frames %llu codewords %llu ok %llu pls_failed %llu EVM %.1f dB\n",
+            const std::vector<float> dev = txDevice(c, lc, kDecodeFrames, 17, true, c.fc, &p);
+            const LinkResult r = rxDecode(c, lc, dev, p, c.fc, kDecodeFrames);
+            std::printf("  %-22s %-10s frames %llu codewords %llu ok %llu locks %llu lost %llu EVM %.1f dB\n",
                         c.name.c_str(), mnames[mi], static_cast<unsigned long long>(r.frames),
                         static_cast<unsigned long long>(r.codewords), static_cast<unsigned long long>(r.ok),
-                        static_cast<unsigned long long>(r.pls_failed), r.evmDb());
-            check(r.locked && r.frames >= 8, c.name + ": locked and decoded frames");
-            check(r.codewords == r.ok && r.pls_failed == 0, c.name + " " + mnames[mi] + ": zero failed codewords");
+                        static_cast<unsigned long long>(r.acquisitions), static_cast<unsigned long long>(r.locks_lost),
+                        r.evmDb());
+            check(r.locked && r.frames == kDecodeFrames, c.name + ": locked and decoded every frame");
+            check(r.clean(), c.name + " " + mnames[mi] + ": one lock, none lost, zero failed codewords");
             if (mi == 0) {
                 const bool legacy = (c.fd == c.fo && c.name[0] != 'B') || c.name[0] == 'C' || c.name[0] == 'D';
                 if (c.name[0] == 'A' || c.name[0] == 'E') {
-                    const ComplexBuf frames = makeFrames(lc, 12, 17);
-                    const double old = evmThroughModem(c, lc, frames);
+                    const ComplexBuf frames = makeFrames(lc, kDecodeFrames, 17);
+                    const double old = evmThroughModem(c, lc, frames, kDecodeFrames);
                     std::printf("  %-22s EVM through SoundcardModem %.1f dB, through the channelizers %.1f dB\n",
                                 c.name.c_str(), old, r.evmDb());
                     check(r.evmDb() <= old + 0.5, c.name + ": EVM no worse than SoundcardModem + 0.5 dB");
@@ -1522,9 +1644,9 @@ void testLoop() {
                 (void)legacy;
             }
             if (c.name[0] == 'F' && c.name[1] != '0') {
-                // Measured -42.6 dB (QPSK 1/2) and -39.7 dB (64-QAM 2/3); the same numerology
-                // at M = 6 without the exact stage is the reference row above. 64-QAM 2/3
-                // needs about -15 dB.
+                // Measured -59.9 dB (QPSK 1/2) and -59.7 dB (64-QAM 2/3) with the gain held;
+                // the same numerology at M = 6 without the exact stage is the reference row
+                // above. 64-QAM 2/3 needs about -15 dB.
                 const double gate = mi == 0 ? -39.0 : -36.0;
                 check(r.evmDb() <= gate, c.name + " " + mnames[mi] + num(": EVM %.1f dB through the exact stage", r.evmDb()) + num(" is at most %.0f dB", gate));
             }
@@ -1686,13 +1808,14 @@ NeighborPoint neighborPoint(const NeighborSetup& s, double gap_hz, uint8_t mode,
     np.rx_taps = prx.rx_narrow.taps.size();
     np.rej_db = prx.rx_foreign_rejection_db;
     const CarrierLinkConfig lc = linkCfg(s.ofdm, mode);
+    const size_t nf = framesFor(lc, nframes);
     // Both carriers use the plan without a foreign edge on the transmit side.
-    std::vector<float> a = txDevice(ca, lc, nframes, 21, true, s.fcA);
-    const std::vector<float> b = txDevice(cb, lc, nframes + 3, 22, true, fcB);
-    const LinkResult alone = rxDecode(ca, lc, a, prx, s.fcA);
+    std::vector<float> a = txDevice(ca, lc, nf, 21, true, s.fcA);
+    const std::vector<float> b = txDevice(cb, lc, nf + 3, 22, true, fcB);
+    const LinkResult alone = rxDecode(ca, lc, a, prx, s.fcA, nf);
     // B starts a little before A and at an unrelated sample offset.
     const std::vector<float> sum = withNeighbor(std::move(a), b);
-    const LinkResult with = rxDecode(ca, lc, sum, prx, s.fcA);
+    const LinkResult with = rxDecode(ca, lc, sum, prx, s.fcA, nf);
     np.evm_alone_db = alone.evmDb();
     np.evm_with_db = with.evmDb();
     const double ea = std::pow(10.0, np.evm_alone_db / 10.0), ew = std::pow(10.0, np.evm_with_db / 10.0);
@@ -1745,15 +1868,28 @@ std::vector<int> gapGrid(int kmin) {
 }
 
 // Baseband output of a receive channelizer for `dev`, padded the way rxDecode pads.
-ComplexBuf rxBaseband(const Case& c, const CarrierLinkConfig& cfg, const std::vector<float>& dev,
-                      const ChannelFilterPlan& rxplan, double center_hz) {
+ComplexBuf rxBasebandPadded(const Case& c, size_t pad_ofdm, const std::vector<float>& dev,
+                            const ChannelFilterPlan& rxplan, double center_hz) {
     RxChannelizerConfig rc = rxCfg(c, rxplan, false);
     rc.center_hz = center_hz;
     rc.agc = ChannelAgcConfig();
     RxChannelizer rx(rc);
-    ComplexBuf bb = feedPadded(rx, dev, static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(cfg)) *
-                                                            static_cast<double>(c.fd) / static_cast<double>(c.fo)));
-    return bb;
+    return feedPadded(rx, dev, static_cast<size_t>(static_cast<double>(pad_ofdm) *
+                                                   static_cast<double>(c.fd) / static_cast<double>(c.fo)));
+}
+
+// For a receiver of `cfg`: padded, and the gain held as rxGainHeld does it.
+ComplexBuf rxBaseband(const Case& c, const CarrierLinkConfig& cfg, const std::vector<float>& dev,
+                      const ChannelFilterPlan& rxplan, double center_hz) {
+    Decoder d(cfg, 0);
+    return rxGainHeld(c, cfg, dev, rxplan, center_hz, d);
+}
+
+// Padded as much, for the sections that only measure filters.
+ComplexBuf rxBaseband(const Case& c, const OFDMParams& o, const std::vector<float>& dev,
+                      const ChannelFilterPlan& rxplan, double center_hz) {
+    return rxBasebandPadded(c, 5 * (10 * static_cast<size_t>(o.fft_size) / 4 + 2 * o.symbolLength()), dev, rxplan,
+                            center_hz);
 }
 
 // Time-domain noise variance for a data-cell Es/N0, the convention of carrier_link_test_common.hpp.
@@ -1767,7 +1903,7 @@ double noiseSigma2(const CarrierLinkConfig& cfg, double payload_power, double es
 // Codeword loss with the neighbor at the 64-QAM 2/3 1 % point plus 0.2 dB against
 // without it at the 1 % point, the same noise realization scaled (paired).
 void ferCheck(const NeighborSetup& s, int k, size_t nframes) {
-    const double th = 14.93;
+    const double th = static_cast<double>(linkModeLossPointDb(modeQam64_23()));
     const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
     bool fits = true;
     const ChannelFilterRequest q = neighborRequest(s, k * sp, &fits);
@@ -1787,7 +1923,8 @@ void ferCheck(const NeighborSetup& s, int k, size_t nframes) {
     // and noise realization (the same one for the pair, so the comparison stays paired).
     LinkResult alone, with;
     for (size_t done = 0, j = 0; done < nframes; done += 40, ++j) {
-        const size_t nb = std::min<size_t>(40, nframes - done);
+        const size_t tenths = std::min<size_t>(40, nframes - done);
+        const size_t nb = framesFor(lc, tenths);
         std::vector<float> a = txDevice(ca, lc, nb, 41 + static_cast<uint32_t>(100 * j), true, s.fcA);
         const ComplexBuf bb_alone = rxBaseband(ca, lc, a, prx, s.fcA);
         ComplexBuf bb_with;
@@ -1807,12 +1944,14 @@ void ferCheck(const NeighborSetup& s, int k, size_t nframes) {
             for (auto& v : x) v += ComplexSample(static_cast<float>(sg * nd(rng)), static_cast<float>(sg * nd(rng)));
             return x;
         };
-        const LinkResult ra = decode(lc, noisy(bb_alone, th, 77 + static_cast<uint32_t>(j)));
-        const LinkResult rw = decode(lc, noisy(bb_with, th + 0.2, 77 + static_cast<uint32_t>(j)));
+        const LinkResult ra = decode(lc, noisy(bb_alone, th, 77 + static_cast<uint32_t>(j)), nb);
+        const LinkResult rw = decode(lc, noisy(bb_with, th + 0.2, 77 + static_cast<uint32_t>(j)), nb);
         alone.codewords += ra.codewords; alone.ok += ra.ok;
         with.codewords += rw.codewords; with.ok += rw.ok;
     }
-    const double bad_a = static_cast<double>(alone.codewords - alone.ok), bad_w = static_cast<double>(with.codewords - with.ok);
+    // A codeword the receiver never came to (no lock) is lost as well.
+    const uint64_t sent_cw = std::max(alone.codewords, with.codewords);
+    const double bad_a = static_cast<double>(sent_cw - alone.ok), bad_w = static_cast<double>(sent_cw - with.ok);
     std::printf("  %s, gap %d spacings (%.1f Hz): 64-QAM 2/3, %zu frames: alone at %.2f dB lost %.0f of %llu codewords; "
                 "with the neighbor at %.2f dB lost %.0f of %llu%s",
                 s.name.c_str(), k, k * sp, nframes, th, bad_a, static_cast<unsigned long long>(alone.codewords),
@@ -1852,12 +1991,13 @@ DecodeCost decodeCost(const NeighborSetup& s, Modulation m, FECRate r, int k, si
     const double fcB = s.fcA + 2.0 * half_band + k * sp;
     Case cb = ca; cb.fc = fcB;
     const CarrierLinkConfig lc = linkCfg(s.ofdm, idx);
-    std::vector<float> a = txDevice(ca, lc, nframes, 41 + g_seed, true, s.fcA);
+    const size_t nf = framesFor(lc, nframes);
+    std::vector<float> a = txDevice(ca, lc, nf, 41 + g_seed, true, s.fcA);
     const ComplexBuf bb_alone = rxBaseband(ca, lc, a, prx, s.fcA);
     ComplexBuf bb_with;
     {
         const CarrierLinkConfig lcb = idx_b >= 0 ? linkCfg(s.ofdm, static_cast<uint8_t>(idx_b)) : lc;
-        const std::vector<float> b = txDevice(cb, lcb, nframes + 3, 42 + g_seed, true, fcB, nullptr, tx_floor_db);
+        const std::vector<float> b = txDevice(cb, lcb, nf + 3, 42 + g_seed, true, fcB, nullptr, tx_floor_db);
         const std::vector<float> sum = withNeighbor(std::move(a), b, static_cast<float>(std::pow(10.0, boost_db / 20.0)));
         bb_with = rxBaseband(ca, lc, sum, prx, s.fcA);
     }
@@ -1877,14 +2017,14 @@ DecodeCost decodeCost(const NeighborSetup& s, Modulation m, FECRate r, int k, si
     // noise (the table's figure is the through-receiver convention and loses none here):
     // stepped 0.5 dB from the table's figure to the 1 % crossing.
     double pt = out.th;
-    LinkResult alone = decode(lc, noisy(bb_alone, pt, 77 + g_seed));
+    LinkResult alone = decode(lc, noisy(bb_alone, pt, 77 + g_seed), nf);
     auto lossy = [](const LinkResult& x) { return 100 * (x.codewords - x.ok) >= x.codewords; };
     if (lossy(alone)) {
         // Already losing 1 % or more at the table's figure (a narrow carrier has more
         // implementation loss): step up to the last point that still loses 1 %.
         out.floor_hit = true;
         for (int i = 0; i < 40; ++i) {
-            const LinkResult up = decode(lc, noisy(bb_alone, pt + 0.5, 77 + g_seed));
+            const LinkResult up = decode(lc, noisy(bb_alone, pt + 0.5, 77 + g_seed), nf);
             if (up.codewords == 0 || !lossy(up)) { out.floor_hit = false; break; }
             pt += 0.5;
             alone = up;
@@ -1892,12 +2032,12 @@ DecodeCost decodeCost(const NeighborSetup& s, Modulation m, FECRate r, int k, si
     } else {
         for (int i = 0; i < 40 && alone.codewords > 0 && !lossy(alone); ++i) {
             pt -= 0.5;
-            alone = decode(lc, noisy(bb_alone, pt, 77 + g_seed));
+            alone = decode(lc, noisy(bb_alone, pt, 77 + g_seed), nf);
         }
     }
     out.th = pt;
-    const LinkResult with = decode(lc, noisy(bb_with, pt + 0.1, 77 + g_seed));
-    const LinkResult alone_up = decode(lc, noisy(bb_alone, pt + 0.1, 77 + g_seed));
+    const LinkResult with = decode(lc, noisy(bb_with, pt + 0.1, 77 + g_seed), nf);
+    const LinkResult alone_up = decode(lc, noisy(bb_alone, pt + 0.1, 77 + g_seed), nf);
     out.bad_alone_up = static_cast<double>(std::max(alone_up.codewords, alone.codewords) - alone_up.ok);
     out.codewords = alone.codewords;
     out.bad_alone = static_cast<double>(alone.codewords - alone.ok);
@@ -1949,7 +2089,7 @@ void testNeighbor() {
         // count is raised where a frame carries fewer codewords so every run decodes
         // above the 1,000 the check asks for); the allowance scales with the lost count.
         const auto t_fer = std::chrono::steady_clock::now();
-        if (kg >= 0) ferCheck(s, kg, g_full ? 200 : 45);
+        if (kg >= 0) ferCheck(s, kg, g_full ? 800 : 240);
         std::printf("    [codeword-loss check %.1f s]\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fer).count());
         if (kmin >= 0) {
             // The interference rule alone, with no one-spacing margin (spacing 0), against
@@ -2028,6 +2168,8 @@ double occupiedBandPower(const ComplexBuf& v, size_t lo, size_t hi, double fs, d
 double neighborLeakDb(const NeighborSetup& s, double gap_hz, uint8_t mode, size_t nframes,
                       double required_db, const NeighborSetup* nb = nullptr, int mode_b = -1,
                       size_t delay = 37, double boost_db = 0.0, double tx_floor_db = 0.0) {
+    // The bursts are plain OFDM: the leak does not depend on a link mode.
+    (void)mode; (void)mode_b;
     Case ca;
     ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
     const double half_band = nearEdgeHz(s.ofdm, !g_nb_below);
@@ -2050,14 +2192,12 @@ double neighborLeakDb(const NeighborSetup& s, double gap_hz, uint8_t mode, size_
         std::printf("      plan: rx taps %zu, foreign rejection %.1f dB, tx image %.1f dB, edge %.1f Hz\n",
                     prx.rx_narrow.taps.size(), prx.rx_foreign_rejection_db, prx.tx_image_rejection_db,
                     q.foreign_edge_hz);
-    const CarrierLinkConfig lc = linkCfg(s.ofdm, mode);
-    std::vector<float> a = txDevice(ca, lc, nframes, 21, !std::getenv("GW_NORAMP"), s.fcA);
-    const CarrierLinkConfig lcb = nb ? linkCfg(nb->ofdm, static_cast<uint8_t>(mode_b >= 0 ? mode_b : mode))
-                                     : (mode_b >= 0 ? linkCfg(s.ofdm, static_cast<uint8_t>(mode_b)) : lc);
-    const std::vector<float> b = txDevice(cb, lcb, nframes + 3, 22, !std::getenv("GW_NORAMP"), fcB, nullptr, tx_floor_db);
-    const ComplexBuf x = rxBaseband(ca, lc, a, prx, s.fcA);
+    std::vector<float> a = txDevice(ca, s.ofdm, nframes, 21, !std::getenv("GW_NORAMP"), s.fcA);
+    const OFDMParams ob = nb ? nb->ofdm : s.ofdm;
+    const std::vector<float> b = txDevice(cb, ob, nframes + 3, 22, !std::getenv("GW_NORAMP"), fcB, nullptr, tx_floor_db);
+    const ComplexBuf x = rxBaseband(ca, s.ofdm, a, prx, s.fcA);
     const std::vector<float> sum = withNeighbor(std::move(a), b, static_cast<float>(std::pow(10.0, boost_db / 20.0)), delay);
-    const ComplexBuf y = rxBaseband(ca, lc, sum, prx, s.fcA);
+    const ComplexBuf y = rxBaseband(ca, s.ofdm, sum, prx, s.fcA);
     const size_t n = std::min(x.size(), y.size());
     // Skip the filters' start-up, stop before the tail where A has ended. Only the power
     // inside A's occupied band counts: that is what A's subcarriers see. Whatever the
@@ -2115,6 +2255,8 @@ double measuredSkirtDb(const std::vector<double>& psd, size_t nfft, double fd, d
 
 // Where B alone lands in A's receive baseband: power per 1/8-band slice, dB below A's own.
 void leakSpectrum(const NeighborSetup& s, int k, uint8_t mode, size_t nframes, double required_db) {
+    // The bursts are plain OFDM: the leak does not depend on a link mode.
+    (void)mode;
     Case ca;
     ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
     const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
@@ -2129,12 +2271,11 @@ void leakSpectrum(const NeighborSetup& s, int k, uint8_t mode, size_t nframes, d
     q.wide_required_rejection_db = requiredWideRejectionDb(0.0);
     q.image_required_rejection_db = required_db;
     const ChannelFilterPlan prx = planChannelFilters(q);
-    const CarrierLinkConfig lc = linkCfg(s.ofdm, mode);
-    std::vector<float> a = txDevice(ca, lc, nframes, 21, !std::getenv("GW_NORAMP"), s.fcA);
-    const std::vector<float> b = txDevice(cb, lc, nframes + 3, 22, !std::getenv("GW_NORAMP"), fcB);
-    const ComplexBuf x = rxBaseband(ca, lc, a, prx, s.fcA);
+    std::vector<float> a = txDevice(ca, s.ofdm, nframes, 21, !std::getenv("GW_NORAMP"), s.fcA);
+    const std::vector<float> b = txDevice(cb, s.ofdm, nframes + 3, 22, !std::getenv("GW_NORAMP"), fcB);
+    const ComplexBuf x = rxBaseband(ca, s.ofdm, a, prx, s.fcA);
     const std::vector<float> sum = withNeighbor(std::move(a), b);
-    ComplexBuf y = rxBaseband(ca, lc, sum, prx, s.fcA);
+    ComplexBuf y = rxBaseband(ca, s.ofdm, sum, prx, s.fcA);
     for (size_t i = 0; i < std::min(x.size(), y.size()); ++i) y[i] -= x[i];
     const size_t nfft = 1024;
     FFTEngine fft(nfft);
@@ -2180,13 +2321,12 @@ void testSkirt() {
         NeighborSetup s = withCp(nbA(), cp);
         const double sp = static_cast<double>(s.fo) / s.ofdm.fft_size;
         const double hb = occupiedBandEdgesHz(s.ofdm).high_hz;
-        const CarrierLinkConfig lc = linkCfg(s.ofdm, modeQpsk12());
         std::printf("  %s: spacing %.2f Hz\n    gap_spacings  tx_taps  skirt_dB (B's power in an A-sized band that far below B, over B's in-band)\n", s.name.c_str(), sp);
         for (int k : {8, 20, 26, 30, 36}) {
             Case cb; cb.fd = s.fd; cb.fo = s.fo; cb.ofdm = s.ofdm;
             cb.fc = s.fcA + 2.0 * hb + k * sp;
             ChannelFilterPlan ptx;
-            const std::vector<float> b = txDevice(cb, lc, 16, 22, true, cb.fc, &ptx);
+            const std::vector<float> b = txDevice(cb, s.ofdm, 16, 22, true, cb.fc, &ptx);
             const std::vector<double> psd = welchPsd(b, 8192);
             bool fits = true;
             const double rule = neighborSkirtDb(neighborRequest(s, k * sp, &fits), sp);
@@ -2197,7 +2337,11 @@ void testSkirt() {
     }
 }
 
-void modeFloorPicks(bool controls);
+// What a run of modeFloorPicks covers: every point without controls, or the one
+// point that has them, with the control at the cost the gate must catch or with
+// the far stronger neighbors.
+enum class FloorPart { Points, Control, Bounds };
+void modeFloorPicks(FloorPart part);
 
 void testModeFloor() {
     std::printf("=== 9b: rejection floor of a mode ===\n");
@@ -2294,18 +2438,23 @@ void testModeFloor() {
         }
     }
 
-    modeFloorPicks(false);
+    modeFloorPicks(FloorPart::Points);
 }
 
-// The one point that also runs the controls of the decode measurement. It is a section of its own
-// because it takes about as long as all the other points together.
+// The one point that also runs the controls of the decode measurement, in two sections of their
+// own: together they take about as long as all the other points and a half.
 void testModeFloorControls() {
     std::printf("=== 9b: the neighbor at the floor's gap, with the controls ===\n");
-    modeFloorPicks(true);
+    modeFloorPicks(FloorPart::Control);
 }
 
-// Each point stands alone: `controls` picks the one with the controls, or all the others.
-void modeFloorPicks(bool controls) {
+void testModeFloorBounds() {
+    std::printf("=== 9b: the neighbor at the floor's gap, far stronger ===\n");
+    modeFloorPicks(FloorPart::Bounds);
+}
+
+// Each point stands alone: `part` picks the one with the controls, or all the others.
+void modeFloorPicks(FloorPart part) {
     // Cost of a neighbor at the smallest gap the floor accepts: the interference
     // measured through the whole link (EVM with the neighbor against alone), turned
     // into the loss of the mode's 1 % point, 10 log10(1 + I/N) with I/N = I/S x S/N
@@ -2330,7 +2479,7 @@ void modeFloorPicks(bool controls) {
     for (const Pick& pk : picks) {
         if (only && (pk.s.name + " " + pk.name).find(only) == std::string::npos) continue;
         const bool has_controls = pk.m == Modulation::QAM1024 && pk.s.ofdm.cp_samples == 128;
-        if (has_controls != controls) continue;
+        if (has_controls != (part != FloorPart::Points)) continue;
         const int idx = modeIndexOf(pk.m, pk.r);
         const double R = requiredRejectionDb(idx, std::nan(""), false);
         const double sp = static_cast<double>(pk.s.fo) / pk.s.ofdm.fft_size;
@@ -2366,7 +2515,7 @@ void modeFloorPicks(bool controls) {
         check(cost <= 0.1, pk.s.name + ", " + pk.name + ": the neighbor at the floor's minimum gap costs at most 0.1 dB");
         {
             // The same claim through the decoder (the figure above is computed from the leak).
-            const size_t nf = (pk.m == Modulation::QPSK ? 160 : 40) * (g_full ? 2 : 1);
+            const size_t nf = (pk.m == Modulation::QPSK ? 4000 : 900) * (g_full ? 2 : 1);   // tenths of a second: 1300 codewords or more
             const int nseeds = std::getenv("GW_MODEFLOOR_SEEDS") ? std::atoi(std::getenv("GW_MODEFLOOR_SEEDS")) : 1;
             DecodeCost dc;
             double sum_alone = 0.0, sum_with = 0.0;
@@ -2400,7 +2549,7 @@ void modeFloorPicks(bool controls) {
             auto allowedLoss = [](double alone) { return alone + 1.0 + 2.5 * std::sqrt(alone + 1.0); };
             check(measured_seeds == 0 || sum_with <= allowedLoss(sum_alone),
                   pk.s.name + ", " + pk.name + ": decoded, the neighbor at the floor's minimum gap costs at most 0.1 dB at the 1 % point (within the count's spread)");
-            if (has_controls && measured_seeds > 0 && np.i_over_s_db > -190.0) {
+            if (has_controls && part == FloorPart::Control && measured_seeds > 0 && np.i_over_s_db > -190.0) {
                 // The gate can fail: the same neighbor raised until it alone costs 0.5 dB (I/N = 10^0.05 - 1
                 // at the 1 % point) must lose more codewords than the spread allows.
                 const double boost = 10.0 * std::log10(std::pow(10.0, 0.05) - 1.0) - (np.i_over_s_db + dc.th);
@@ -2415,7 +2564,7 @@ void modeFloorPicks(bool controls) {
                             boost, bad_boost, bad_ref, allowedLoss(bad_ref), 10);
                 check(bad_boost > allowedLoss(bad_ref), "the decode gate fails on a neighbor that costs 0.5 dB (it can fail)");
             }
-            if (has_controls) {
+            if (has_controls && part == FloorPart::Bounds) {
                 // Control: the same neighbor 50 dB stronger must show up in the decode.
                 const DecodeCost ct = decodeCost(pk.s, pk.m, pk.r, kmin, nf, 50.0);
                 std::printf("    control, neighbor 50 dB stronger: lost %.0f of %zu (alone %.0f)%c", ct.bad_with, ct.codewords, ct.bad_alone, 10);
@@ -2486,16 +2635,16 @@ int unlikeMinGap(const NeighborSetup& s, const NeighborSetup& sb, double R, doub
 // skirt and image terms stand for.
 double unlikeTxLeakDb(const NeighborSetup& s, const NeighborSetup& sb, double gap_hz, uint8_t mode, int mode_b,
                       double tx_floor_db) {
+    // The bursts are plain OFDM: the leak does not depend on a link mode.
+    (void)mode; (void)mode_b;
     Case ca;
     ca.fd = s.fd; ca.fo = s.fo; ca.ofdm = s.ofdm; ca.fc = s.fcA;
     const double hb = nearEdgeHz(s.ofdm, !g_nb_below), hbb = nearEdgeHz(sb.ofdm, g_nb_below);
     const double fcB = s.fcA + (g_nb_below ? -1.0 : 1.0) * (hb + hbb + gap_hz);
     Case cb = ca; cb.fc = fcB; cb.ofdm = sb.ofdm;
     const double half_band = occupiedBandEdgesHz(s.ofdm).high_hz;
-    const CarrierLinkConfig lc = linkCfg(s.ofdm, mode);
-    const CarrierLinkConfig lcb = linkCfg(sb.ofdm, static_cast<uint8_t>(mode_b));
-    const std::vector<float> a = txDevice(ca, lc, 6, 21, true, s.fcA);
-    const std::vector<float> b = txDevice(cb, lcb, 6, 22, true, fcB, nullptr, tx_floor_db);
+    const std::vector<float> a = txDevice(ca, s.ofdm, 6, 21, true, s.fcA);
+    const std::vector<float> b = txDevice(cb, sb.ofdm, 6, 22, true, fcB, nullptr, tx_floor_db);
     const size_t nfft = 8192;
     const std::vector<double> pa = welchPsd(a, nfft), pb = welchPsd(b, nfft);
     double ea = 0.0, eb = 0.0;
@@ -2733,7 +2882,7 @@ void testRxCalibration() {
                         if (std::getenv("GW_CALIB_ONLY") && k == kmin) {
                             leakSpectrum(s, k, static_cast<uint8_t>(iv), 6, R);
                             ChannelFilterPlan ptx;
-                            const std::vector<float> bb = txDevice(cb, linkCfg(s.ofdm, static_cast<uint8_t>(iv)), 16, 22, true, cb.fc, &ptx, floor_db);
+                            const std::vector<float> bb = txDevice(cb, s.ofdm, 16, 22, true, cb.fc, &ptx, floor_db);
                             const double hbs = occupiedBandEdgesHz(s.ofdm).high_hz;
                             bool fits2 = true;
                             std::printf("    transmitted skirt at %d spacings (%zu tx taps, built to %.1f dB): measured %.1f dB, rule (own numerology, 30 dB) %.1f dB, "
@@ -2793,7 +2942,7 @@ void testMixedModes() {
         }
         if (kmin < 0) { std::printf("  %s: no gap below the device Nyquist frequency\n", pr.name); continue; }
         if (const char* ek = std::getenv("GW_MIXED_K")) kmin = std::atoi(ek);
-        const size_t nf = pr.mv == Modulation::QPSK ? 120 : 40;
+        const size_t nf = pr.mv == Modulation::QPSK ? 5000 : 1700;   // tenths of a second: 960 codewords or more
         const int nseeds = std::getenv("GW_MIXED_SEEDS") ? std::atoi(std::getenv("GW_MIXED_SEEDS")) : 1;
         DecodeCost with_floor, plain;
         for (int sd = 0; sd < nseeds; ++sd) {
@@ -2884,7 +3033,7 @@ void testMixedModes() {
 // receiver searches), padded the way rxDecode pads.
 ComplexBuf rxBasebandWide(const Case& c, const CarrierLinkConfig& cfg, const std::vector<float>& dev,
                           const ChannelFilterPlan& rxplan, double center_hz, bool agc_on = true) {
-    RxChannelizerConfig rc = rxCfg(c, rxplan, false);
+    RxChannelizerConfig rc = rxCfg(onCarrier(c, cfg), rxplan, false);
     rc.center_hz = center_hz;
     if (agc_on) rc.agc = ChannelAgcConfig();   // else the gain stays pinned at 0 dB (rxCfg)
     rc.start_wide = true;
@@ -2893,6 +3042,10 @@ ComplexBuf rxBasebandWide(const Case& c, const CarrierLinkConfig& cfg, const std
                                                             static_cast<double>(c.fd) / static_cast<double>(c.fo)));
     return bb;
 }
+
+// Frames of one burst of the wide-acquisition grid: enough to tune in next to
+// the neighbor and then decode.
+constexpr size_t kWideFrames = 12;
 
 struct WideTally {
     int trials = 0;
@@ -2949,12 +3102,12 @@ WideResult widePoint(const NeighborSetup& s, int k, double R, uint8_t mode, doub
     auto tally = [&](WideTally& t, const LinkResult& r) {
         ++t.trials;
         if (r.locked) ++t.locked;
-        if (r.frames >= 1 && r.codewords > 0 && r.ok == r.codewords) ++t.framed;
+        if (r.clean()) ++t.framed;
     };
     for (int t = 0; t < trials; ++t) {
         const uint32_t sa = 500 + 2 * static_cast<uint32_t>(t), sb = 501 + 2 * static_cast<uint32_t>(t);
-        const std::vector<float> a = txDevice(ca, lc, 2, sa, true, s.fcA + 0.8 * R);
-        const std::vector<float> b = txDevice(cb, lc, 2, sb, true, fcB - 0.8 * R);
+        const std::vector<float> a = txDevice(ca, lc, kWideFrames, sa, true, s.fcA + 0.8 * R);
+        const std::vector<float> b = txDevice(cb, lc, kWideFrames, sb, true, fcB - 0.8 * R);
         std::mt19937 orng(900 + static_cast<uint32_t>(t));
         const size_t off_b = orng() % 4000;
         auto mix = [&](bool with_a, double gb) {
@@ -2980,9 +3133,9 @@ WideResult widePoint(const NeighborSetup& s, int k, double R, uint8_t mode, doub
             return x;
         };
         const uint32_t ns = 3000 + static_cast<uint32_t>(t);
-        tally(res.alone, decode(lr, noisy(bb_alone, ns)));
-        tally(res.with_eq, decode(lr, noisy(rxBasebandWide(ca, lr, mix(true, 1.0), prx, s.fcA), ns)));
-        tally(res.with_hi, decode(lr, noisy(rxBasebandWide(ca, lr, mix(true, 3.1623), prx, s.fcA), ns)));
+        tally(res.alone, decode(lr, noisy(bb_alone, ns), kWideFrames));
+        tally(res.with_eq, decode(lr, noisy(rxBasebandWide(ca, lr, mix(true, 1.0), prx, s.fcA), ns), kWideFrames));
+        tally(res.with_hi, decode(lr, noisy(rxBasebandWide(ca, lr, mix(true, 3.1623), prx, s.fcA), ns), kWideFrames));
         // A silent: anything the receiver acquires is the neighbor. The gain stays pinned at 0 dB
         // here, with the noise level taken from the wanted carrier at the same gain: the noise is
         // added after the filter, and an AGC working on the filter output alone would lift the
@@ -2999,7 +3152,7 @@ WideResult widePoint(const NeighborSetup& s, int k, double R, uint8_t mode, doub
             std::mt19937 rng(ns);
             std::normal_distribution<double> nd(0.0, 1.0);
             for (auto& v : x) v += ComplexSample(static_cast<float>(sgp * nd(rng)), static_cast<float>(sgp * nd(rng)));
-            const LinkResult r = decode(lr, x);
+            const LinkResult r = decode(lr, x, kWideFrames);
             ++tt.trials;
             if (r.locked) ++tt.locked;
             if (r.frames >= 1) ++tt.framed;
@@ -3057,8 +3210,8 @@ void testWideLockDiag() {
     std::printf("  preamble long symbols %u\n", static_cast<unsigned>(lc.frame.preamble_long_syms));
     for (int t = 0; t < trials; ++t) {
         const uint32_t sa = 500 + 2 * static_cast<uint32_t>(t), sb = 501 + 2 * static_cast<uint32_t>(t);
-        const std::vector<float> a = txDevice(ca, lc, 2, sa, true, s.fcA + 0.8 * R);
-        const std::vector<float> b = txDevice(cb, lc, 2, sb, true, fcB - 0.8 * R);
+        const std::vector<float> a = txDevice(ca, lc, kWideFrames, sa, true, s.fcA + 0.8 * R);
+        const std::vector<float> b = txDevice(cb, lc, kWideFrames, sb, true, fcB - 0.8 * R);
         std::mt19937 orng(900 + static_cast<uint32_t>(t));
         const size_t off_b = orng() % 4000;
         std::vector<float> sumA(a.size() + 4000 + off_b, 0.f), sumB(sumA.size(), 0.f);
@@ -3106,7 +3259,7 @@ void testWideLockDiag() {
 void testWideAcquire() {
     std::printf("=== 9b: acquisition next to a neighbor, wide filter ===\n");
     const uint8_t mode = modeQpsk12();
-    const double esn0 = 2.38 + 3.0;
+    const double esn0 = static_cast<double>(linkModeLossPointDb(mode)) + 3.0;
     // 65 carriers: the offset search needs at least 16 comb tones in the short block.
     NeighborSetup w;
     w.name = "FFT 128 at 24 kHz, M=8 (device 192 kHz)";
@@ -3187,8 +3340,7 @@ void testComposite() {
         check(false, "composite plan refused: " + p.refusal);
         return;
     }
-    const CarrierLinkConfig lc = linkCfg(c.ofdm, modeQpsk12());
-    const std::vector<float> dev = txDevice(c, lc, g_full ? 80 : 24, 31, true, c.fc);
+    const std::vector<float> dev = txDevice(c, c.ofdm, g_full ? 80 : 24, 31, true, c.fc);
     // Carrier RMS (over the non-zero part).
     double e = 0.0;
     for (float v : dev) e += static_cast<double>(v) * v;
@@ -3691,7 +3843,7 @@ void testStraddle() {
             const uint8_t sm[] = {modeQpsk12(), modeQam64_23()};
             for (int mi = 0; mi < 2; ++mi) {
                 const CarrierLinkConfig lc = linkCfg(c.ofdm, sm[mi]);
-                const ComplexBuf frames = makeFrames(lc, 12, 17);
+                const ComplexBuf frames = makeFrames(lc, kDecodeFrames, 17);
                 TxChannelizerConfig tc;
                 tc.filters = p; tc.center_hz = 0.0; tc.complex_output = true;
                 tc.short_period_samples = c.ofdm.fft_size / 4; tc.fft_size = c.ofdm.fft_size;
@@ -3703,7 +3855,7 @@ void testStraddle() {
                     tx.process(frames.data() + i, std::min<size_t>(3000, frames.size() - i), dev);
                 tx.keyDown(dev);
                 dev.resize(dev.size() + static_cast<size_t>(5.0 * static_cast<double>(carrierPreambleSamples(lc)) * 48000.0 / v.fo), ComplexSample(0.f, 0.f));
-                RxChannelizerConfig rc = rxCfg(c, p, true);
+                RxChannelizerConfig rc = rxCfg(onCarrier(c, lc), p, true);
                 rc.center_hz = 0.0; rc.agc = ChannelAgcConfig();
                 RxChannelizer rx(rc);
                 ComplexBuf bb, rxo;
@@ -3711,11 +3863,11 @@ void testStraddle() {
                     rx.process(dev.data() + i, std::min<size_t>(4096, dev.size() - i), rxo);
                     bb.insert(bb.end(), rxo.begin(), rxo.end());
                 }
-                const LinkResult r = decode(lc, bb);
+                const LinkResult r = decode(lc, bb, kDecodeFrames);
                 std::printf("    loopback %s: frames %llu codewords %llu ok %llu EVM %.1f dB%c", mi == 0 ? "QPSK 1/2" : "64-QAM 2/3",
                             static_cast<unsigned long long>(r.frames), static_cast<unsigned long long>(r.codewords),
                             static_cast<unsigned long long>(r.ok), r.evmDb(), 10);
-                check(r.locked && r.frames >= 8 && r.codewords == r.ok && r.pls_failed == 0,
+                check(r.locked && r.frames == kDecodeFrames && r.clean(),
                       num("straddle loopback, M=%u", 48000u / v.fo) + (mi == 0 ? " QPSK 1/2" : " 64-QAM 2/3") + num(" cp %.2f ms: decodes", cp_ms));
             }
         }
@@ -3944,14 +4096,14 @@ void testNbBAlone() {
                 CarrierRx rx(lc);
                 for (size_t i = 0; i < y.size(); i += 1000) rx.process(y.data() + i, std::min<size_t>(1000, y.size() - i));
                 const CarrierRxStats st = rx.stats();
-                std::printf("    %s %-6s Es/N0 %6.1f: acq %llu lost %llu frames %llu pls_failed %llu cw %llu ok %llu retunes %llu realigned %llu\n",
+                std::printf("    %s %-6s Es/N0 %6.1f: acq %llu lost %llu frames %llu missed %llu cw %llu ok %llu retunes %llu realigned %llu\n",
                             md.n, which ? "direct" : "chain", lv, (unsigned long long)st.acquisitions, (unsigned long long)st.locks_lost,
-                            (unsigned long long)st.frames, (unsigned long long)st.pls_failed, (unsigned long long)st.codewords,
+                            (unsigned long long)st.frames, (unsigned long long)st.preambles_missed, (unsigned long long)st.codewords,
                             (unsigned long long)st.codewords_ok, (unsigned long long)st.drift_retunes, (unsigned long long)st.window_realigned);
                 if (std::getenv("GW_NBB_FRAMEDETAIL")) {
                     for (const CarrierRxFrame& f : rx.takeFrames())
-                        std::printf("      frame: preamble %d pls_ok %d cw %zu ok %zu evm %.1f snr %.1f samples %zu\n",
-                                    f.had_preamble ? 1 : 0, f.link.pls_ok ? 1 : 0, f.link.codewords, f.link.codewords_ok,
+                        std::printf("      frame: preamble %d word_ok %d cw %u ok %u evm %.1f snr %.1f samples %zu\n",
+                                    f.had_preamble ? 1 : 0, f.word_ok ? 1 : 0, f.stream.completed, f.stream.decoded,
                                     static_cast<double>(f.evm_db), static_cast<double>(f.snr_db), f.samples);
                 }
                 std::fflush(stdout);
@@ -3991,6 +4143,7 @@ const Section kSections[] = {
     {"neighbor", testNeighbor, true},
     {"modefloor", testModeFloor, true},
     {"modefloorcontrols", testModeFloorControls, true},
+    {"modefloorbounds", testModeFloorBounds, true},
     {"mixed", testMixedModes, true},
     {"calib", testRxCalibration, true},
     {"unlike", testUnlike, true},
@@ -4049,7 +4202,7 @@ int main(int argc, char** argv) {
     //   full1: rate capture exact plan plancache foreign pass stop delay block agc wide widefloor retune
     //          tx refuse loop composite skirt   (about 1 minute)
     //   full2: neighbor                          (2 to 4 minutes)
-    //   full3: modefloor modefloorcontrols mixed calib unlike   (about 4 minutes)
+    //   full3: modefloor modefloorcontrols modefloorbounds mixed calib unlike   (about 4 minutes)
     //   full4: wideacq sweep                     (3 to 4 minutes)
     {
         std::vector<std::string> expanded;
@@ -4061,7 +4214,7 @@ int main(int argc, char** argv) {
                 full = true;
             } else if (w == "full2") { expanded.emplace_back("neighbor"); full = true; }
             else if (w == "full3") {
-                for (const char* n : {"modefloor", "modefloorcontrols", "mixed", "calib", "unlike"}) expanded.emplace_back(n);
+                for (const char* n : {"modefloor", "modefloorcontrols", "modefloorbounds", "mixed", "calib", "unlike"}) expanded.emplace_back(n);
                 full = true;
             } else if (w == "full4") { expanded.emplace_back("wideacq"); expanded.emplace_back("sweep"); full = true; }
             else expanded.push_back(w);

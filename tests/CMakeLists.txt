@@ -261,6 +261,7 @@ target_link_libraries(channelizer_test gw_core)
 # fails when the program has a section that none of the lists below names.
 set(GW_CHANNELIZER_modefloor modefloor)
 set(GW_CHANNELIZER_modefloorcontrols modefloorcontrols)
+set(GW_CHANNELIZER_modefloorbounds modefloorbounds)
 set(GW_CHANNELIZER_mixed mixed)
 set(GW_CHANNELIZER_neighbor neighbor)
 set(GW_CHANNELIZER_rest rate capture exact plan plancache foreign pass stop
@@ -268,7 +269,7 @@ set(GW_CHANNELIZER_rest rate capture exact plan plancache foreign pass stop
     mix skirt wideacq)
 set(GW_CHANNELIZER_TESTS "")
 set(GW_CHANNELIZER_COVERED "")
-foreach(P modefloor modefloorcontrols mixed neighbor rest)
+foreach(P modefloor modefloorcontrols modefloorbounds mixed neighbor rest)
     add_test(NAME channelizer_test_${P}
              COMMAND channelizer_test ${GW_CHANNELIZER_${P}})
     list(APPEND GW_CHANNELIZER_TESTS channelizer_test_${P})
@@ -291,9 +292,16 @@ foreach(T loopback_test frame_test fec_test codec_test modem_test
           pls_test dred_test computed_params_test rs_chain_test fuzz_test
           labeling_test passband_loopback_test window_offset_test
           passband_floor_test passband_snr_test narrowband_test
-          hier_contract_test frontend_test multipath_estimate_test
+          hier_contract_test multipath_estimate_test
           link_impairment_test)
     add_test(NAME ${T} COMMAND ${T})
+endforeach()
+
+# The front-end regressions run as several entries that can run side by side:
+# the burst-start series take most of the time.
+foreach(P front burst first_qpsk first_qpsk_held first_qam first_qam_held
+          first_qam_margin)
+    add_test(NAME frontend_test_${P} COMMAND frontend_test ${P})
 endforeach()
 
 # The command-line tools, end to end: gw_encode then gw_decode on a generated
@@ -569,16 +577,22 @@ gw_carrier_link_entry(basic basic clean impairments noise_modes chunking control
 gw_carrier_link_entry(recovery recovery signal_removed samples_dropped slip_recovery big_configs
                       tx_restart mode_change)
 gw_carrier_link_entry(window acquire window_tracking)
-gw_carrier_link_entry(grid acquire acq_grid accept_edge check_scan_exact start_sweep lock_latency)
-gw_carrier_link_entry(false_lock acquire false_lock_gate payload_known_false)
+gw_carrier_link_entry(grid acquire acq_grid)
+gw_carrier_link_entry(edge acquire accept_edge check_scan_exact start_sweep lock_latency)
+gw_carrier_link_entry(false_lock acquire false_lock_gate)
+gw_carrier_link_entry(payload_false acquire payload_known_false)
 gw_carrier_link_entry(wide acquire noise wide_validation wide_search_range wide_lock wide_outside
-                      wide_drift drift_rate pcheck_small_fft small_fft_acq first_frame_pls
-                      wide_zero_offset wide_noise)
+                      wide_drift drift_rate wide_zero_offset wide_noise)
+gw_carrier_link_entry(small_fft acquire pcheck_small_fft first_frame_pls)
+gw_carrier_link_entry(small_fft_acq acquire small_fft_acq)
 gw_carrier_link_entry(frontend frontend frontend_retuned drift_frontend retune_window undo_history
-                      wide_earliest drift_limit handover stepped_frame guards guards_garbage
+                      drift_limit guards guards_garbage
                       guards_scale)
+gw_carrier_link_entry(handover frontend handover)
 gw_carrier_link_entry(far_ssb frontend far_end_ssb)
+gw_carrier_link_entry(far_ssb_floor frontend far_end_ssb_floor)
 gw_carrier_link_entry(far_fft frontend far_end_fft64 far_end_fft128 far_end_reset)
+gw_carrier_link_entry(far_fft_floor frontend far_end_fft64_floor)
 list(JOIN GW_CARRIER_LINK_SECTIONS "," GW_CARRIER_LINK_ALL)
 set(GW_CARRIER_LINK_PROGRAMS "")
 foreach(group ${GW_CARRIER_LINK_GROUPS})

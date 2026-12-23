@@ -147,7 +147,13 @@ struct CarrierLinkConfig {
      *  builds since the last preamble. The estimate is variance weighted,
      *  bounded, and ignored while it is within three of its own standard
      *  deviations of zero, so a carrier that does not drift is received
-     *  exactly as with this off. Off only for measuring what it buys. */
+     *  exactly as with this off. Off only for measuring what it buys.
+     *
+     *  Limits, which the preamble interval of the plan sets: on the SSB plan of
+     *  77 carriers the receiver tunes in under a drift of up to 4 Hz/s (not at
+     *  4.5); FFT 64 loses nothing up to 25 Hz/s and 1 to 8 percent at 40. A
+     *  drift that reverses must not turn by more than half a subcarrier spacing
+     *  between two preambles. */
     bool follow_drift_rate = true;
 
     /** Preamble SNR in dB (as the receiver's SNR reading takes it) below which

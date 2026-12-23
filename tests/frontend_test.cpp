@@ -1055,10 +1055,14 @@ void testChannelImpairments() {
 // ---------------------------------------------------------------------------
 //
 // CarrierTx -> SoundcardModem (key-up on) -> white noise on the real stream ->
-// SoundcardModem (AGC on, locked and released by the receiver's state as the
+// SoundcardModem (AGC on, held and released by the receiver's gainShouldHold() as the
 // engine does; squelch armed where the burst is far enough above the noise to
-// be detected) -> CarrierRx, one burst of three frames after a random stretch
-// of idle noise, repeated. The noise is the Es/N0 per data cell of the mode's
+// be detected) -> CarrierRx, one burst of 24 frames of the stream air
+// interface after a random stretch of idle noise, repeated (the receiver needs
+// five frames at the least to tune in; it holds them and decodes them after).
+// Each burst is a transmission of its own (CarrierTx::reset), and a frame counts
+// as decoded when it completes a codeword and none of its codewords fails or
+// is lost. The noise is the Es/N0 per data cell of the mode's
 // 1 % codeword-loss point through OFDM plus 3 dB; those points
 // (carrier_link_test_common.hpp, kLoss1: --ofdmloss, 400 codewords or 60 frames a point,
 // 0.5 dB steps, default receiver) are 2.38 dB for QPSK 1/2 and 14.93 dB for
@@ -1073,8 +1077,9 @@ namespace {
 struct BurstMode { const char* name; Modulation mod; FECRate rate; double loss1_db; };
 
 constexpr double kBurstMarginDb = 3.0;
-constexpr size_t kBurstFrames   = 3;
+constexpr size_t kBurstFrames   = 24;
 constexpr size_t kBurstTrailing = 6500;   // noise after the burst (> squelch hold)
+constexpr size_t kBurstChunk    = 8192;   // samples handed to a modem between reads
 constexpr double kBurstTxRms    = 0.031622777;   // real passband RMS: -30 dBFS
 constexpr double kBurstSqMinDb  = 10.0;   // least burst-over-floor the gate follows reliably
 constexpr size_t kBurstCount    = 60;
@@ -1115,12 +1120,14 @@ struct BurstBench {
         ofdm.target_bw_hz = 19200.f;
         const int mode = linkModeIndex(m.mod, m.rate, 1);
         if (mode < 0) throw std::runtime_error("burst test: mode not in the table");
-        lc = makeCarrierLinkConfig(ofdm, static_cast<uint8_t>(mode), 0.100, 1.0);
+        CarrierModes modes;
+        modes.declared = {static_cast<uint8_t>(mode)};
+        lc = makeCarrierLinkConfig(ofdm, modes);
         lc.tx_mode = static_cast<uint8_t>(mode);
         const std::string why = validateCarrierLinkConfig(lc);
         if (!why.empty()) throw std::runtime_error("burst test: " + why);
 
-        // Power of three frames and a preamble, for the level and the noise.
+        // Power of a burst's frames and preambles, for the level and the noise.
         CarrierTx ref(lc);
         topUp(ref);
         ComplexBuf x;
@@ -1177,11 +1184,12 @@ struct BurstBench {
 
     /// Frames of one burst, scaled, as emitFrame() hands them to transmit().
     std::vector<ComplexBuf> burstFrames() {
-        tx->markDiscontinuity();
+        tx->reset();
         topUp(*tx);
         std::vector<ComplexBuf> out;
         for (size_t f = 0; f < kBurstFrames; ++f) {
             ComplexBuf b;
+            topUp(*tx);
             tx->emitFrame(b);
             for (ComplexSample& s : b) s *= static_cast<float>(gain);
             out.push_back(std::move(b));
@@ -1191,21 +1199,34 @@ struct BurstBench {
 
     /// Transmit one burst (key-up to key-off) and return the real passband it made.
     std::vector<float> keyedBurst(SoundcardModem& m, const std::vector<ComplexBuf>& frames) {
-        for (const ComplexBuf& f : frames) m.transmit(f);
+        std::vector<float> sent;
+        for (const ComplexBuf& f : frames) { m.transmit(f); drainRaw(m, sent); }
         m.endTransmission();
-        std::vector<float> sent(m.loopbackRingAvailable());
-        sent.resize(m.receiveRaw(sent.data(), sent.size()));
+        drainRaw(m, sent);
         return sent;
     }
 
+    // The loopback ring holds 2 s, less than a burst: it is read after every
+    // frame.
+    static void drainRaw(SoundcardModem& m, std::vector<float>& out) {
+        const size_t have = out.size();
+        out.resize(have + m.loopbackRingAvailable());
+        out.resize(have + m.receiveRaw(out.data() + have, out.size() - have));
+    }
+
     /// The burst after `idle` samples of noise and before kBurstTrailing more,
-    /// handed to the receiving modem.
-    size_t airBurst(const std::vector<float>& sent, size_t idle) {
+    /// handed to the receiving modem a chunk at a time; `read` takes what the
+    /// modem has after each chunk.
+    template <class Read>
+    void airBurst(const std::vector<float>& sent, size_t idle, Read read) {
         std::normal_distribution<float> nd(0.f, static_cast<float>(sigma_r));
         std::vector<float> air(idle + sent.size() + kBurstTrailing);
         for (float& v : air) v = nd(rng);
         for (size_t i = 0; i < sent.size(); ++i) air[idle + i] += sent[i];
-        return rxm->transmitRaw(air.data(), air.size());
+        for (size_t a = 0; a < air.size(); a += kBurstChunk) {
+            rxm->transmitRaw(air.data() + a, std::min(kBurstChunk, air.size() - a));
+            read();
+        }
     }
 };
 
@@ -1226,22 +1247,28 @@ BurstOutcome runBurst(BurstBench& b, size_t idle) {
     b.rx->takeFrames();
 
     const std::vector<float> sent = b.keyedBurst(*b.txm, b.burstFrames());
-    b.airBurst(sent, idle);
-
     BurstOutcome o;
-    for (;;) {
-        ComplexBuf bb = b.rxm->receive(1024);
-        if (bb.empty()) break;
-        b.rx->process(bb.data(), bb.size());
-        const bool locked = b.rx->state() == CarrierRxState::Locked;
-        if (locked && !o.locked) { o.locked = true; o.window_delay = b.rx->windowDelaySamples(); }
-        if (!b.arm.agc_fixed && locked != b.agc_on) { b.rxm->agcLock(locked); b.agc_on = locked; }
-    }
+    b.airBurst(sent, idle, [&] {
+        for (;;) {
+            ComplexBuf bb = b.rxm->receive(1024);
+            if (bb.empty()) break;
+            b.rx->process(bb.data(), bb.size());
+            const bool locked = b.rx->state() == CarrierRxState::Locked;
+            if (locked && !o.locked) { o.locked = true; o.window_delay = b.rx->windowDelaySamples(); }
+            const bool hold = b.rx->gainShouldHold();   // from the first sign of a signal
+            if (!b.arm.agc_fixed && hold != b.agc_on) { b.rxm->agcLock(hold); b.agc_on = hold; }
+        }
+    });
     const std::vector<CarrierRxFrame> fr = b.rx->takeFrames();
-    for (size_t i = 0; i < fr.size() && i < kBurstFrames; ++i) {
-        const LinkFrameResult& l = fr[i].link;
-        const bool ok = l.decoded && l.codewords > 0 && l.codewords_ok == l.codewords;
-        if (i == 0) o.first_ok = ok && fr[i].had_preamble;
+    // Counter 0 is the burst's first frame; a frame received twice counts once.
+    std::vector<bool> seen(kBurstFrames, false);
+    for (const CarrierRxFrame& f : fr) {
+        const size_t i = f.counter;
+        if (i >= kBurstFrames || seen[i]) continue;
+        seen[i] = true;
+        const AirStreamFrameReport& r = f.stream;
+        const bool ok = r.accepted && r.completed > 0 && r.decoded == r.completed;
+        if (i == 0) o.first_ok = ok && f.had_preamble;
         else if (ok) ++o.later_ok;
         if (ok) ++o.frames_ok;
     }
@@ -1292,81 +1319,86 @@ double rmsOf(const std::vector<float>& v, size_t a, size_t b) {
     return std::sqrt(e / static_cast<double>(std::max<size_t>(1, b - a)));
 }
 
-void testBurstFirstFrame() {
-    const BurstMode modes[] = {
-        {"QPSK 1/2",   Modulation::QPSK,  FECRate::Rate_1_2, 2.38},
-        {"64-QAM 2/3", Modulation::QAM64, FECRate::Rate_2_3, 14.93},
-    };
-    for (const BurstMode& m : modes) {
-        BurstArm before;                                    // no ramp, no squelch, AGC as the engine runs it
-        BurstArm held;  held.agc_fixed = true;              // the same, the AGC never moves
-        BurstArm rig;   rig.ramp = true; rig.squelch = true;  // lead-in, squelch delay, AGC seed and hold
-        bool sq = false; double bdb = 0.0;
-        const BurstStats a = burstSeries(m, before, kBurstMarginDb, kBurstCountFirst, 0xFE05u);
-        const BurstStats h = burstSeries(m, held,   kBurstMarginDb, kBurstCountFirst, 0xFE05u);
-        const BurstStats r = burstSeries(m, rig,    kBurstMarginDb, kBurstCountFirst, 0xFE05u, &sq, &bdb);
-        std::printf("  %s at its 1 %% point + %.0f dB, %zu bursts (frames after the first decode in %.0f %%; "
-                    "burst %.1f dB over the idle noise, squelch %s):\n"
-                    "    first frame after key-up: engine AGC, no ramp, no squelch %zu/%zu | AGC held %zu/%zu | "
-                    "lead-in%s, AGC seed and hold %zu/%zu\n",
-                    m.name, kBurstMarginDb, r.bursts, 100.0 * r.laterShare(), bdb,
-                    sq ? "armed" : "not usable (burst below the detection floor)",
-                    a.first_ok, a.bursts, h.first_ok, h.bursts, sq ? ", squelch" : "", r.first_ok, r.bursts);
-        char msg[240];
-        std::snprintf(msg, sizeof(msg),
-                      "7a %s: with the lead-in and AGC seed and hold the first frame after key-up decodes as often as the later frames (%zu of %zu against %.0f %%)",
-                      m.name, r.first_ok, r.bursts, 100.0 * r.laterShare());
-        CHECK(firstAsGoodAsLater(r), msg);
-        // The share check compares the first frame with the later ones of the
-        // same run, and a burst that is lost whole (a lock in the wrong place)
-        // takes the later frames with it, so a 4 % loss of bursts passed it
-        // (287 of 300 first frames, later frames 96 %). At 3 dB over the 1 %
-        // point every arm decodes every first frame, 300 of 300 for both orders
-        // (measured), so the gate is a floor: at most 1 % of the bursts lose
-        // their first frame, and the later frames decode in at least 99 %.
-        std::snprintf(msg, sizeof(msg),
-                      "7a %s: at the 1 %% point + 3 dB the lead-in arm decodes the first frame in at least 99 %% of the bursts (%zu of %zu) and the later frames in at least 99 %% (%.1f %%)",
-                      m.name, r.first_ok, r.bursts, 100.0 * r.laterShare());
-        CHECK(r.first_ok * 100 >= r.bursts * 99 && r.laterShare() >= 0.99, msg);
-        // The QPSK arms all decode 60 of 60 at the 1 % point + 3 dB, and at every
-        // margin from + 1 dB to - 1 dB (60/60/60 at +1 and 0 dB; 45, 46, and 47 of 60 at
-        // - 1 dB, the same share as the later frames; none at - 2 dB, measured with
-        // 60 bursts each): QPSK 1/2 is not sensitive to the first-frame measures, so
-        // the share check above cannot fail for it on a regression of the lead-in or
-        // the AGC seed. What can fail for every order is a key-up that decodes fewer
-        // first frames than no key-up measures at all, and (64-QAM, 37 of 60 without
-        // the measures against 60 with them) the bench losing the power to tell the
-        // two apart.
-        std::snprintf(msg, sizeof(msg),
-                      "7a %s: the key-up measures never decode fewer first frames than none at all (%zu against %zu of %zu)",
-                      m.name, r.first_ok, a.first_ok, a.bursts);
-        CHECK(r.first_ok + 2 >= a.first_ok, msg);
-        if (m.mod == Modulation::QAM64) {
-            // The bench must be able to tell the arms apart. At the 1 % point
-            // + 3 dB the arms were 37 of 60 against 60 of 60 while the search
-            // window was three preambles (the lock came late, the first frame
-            // passed through a moving gain); with the window of one and a half
-            // preambles every arm decodes 300 of 300, so the comparison is
-            // made at a lower margin where the first frame is at risk.
-            // At -0.5 dB the later frames decode at 86.3 % without the key-up measures
-            // and 84.2 % with them (300 bursts each), so the arms are equal away from
-            // the first frame and the first-frame gap (24 against 230 of 300) is the
-            // measures', not the level.
-            constexpr double kDiscMarginDb = -0.5;
-            const BurstStats a0 = burstSeries(m, before, kDiscMarginDb, kBurstCountFirst, 0xFE05u);
-            const BurstStats r0 = burstSeries(m, rig,    kDiscMarginDb, kBurstCountFirst, 0xFE05u);
-            std::printf("    at %.1f dB: first frame engine AGC, no ramp %zu/%zu (later frames %.1f %%) | lead-in, squelch, AGC seed and hold %zu/%zu (later frames %.1f %%)\n",
-                        kDiscMarginDb, a0.first_ok, a0.bursts, 100.0 * a0.laterShare(), r0.first_ok, r0.bursts, 100.0 * r0.laterShare());
-            std::snprintf(msg, sizeof(msg),
-                          "7a %s: the bench tells the arms apart (first frame %zu of %zu with no key-up measures, %zu with them, at %.1f dB)",
-                          m.name, a0.first_ok, a0.bursts, r0.first_ok, kDiscMarginDb);
-            CHECK(r0.first_ok >= a0.first_ok + 10, msg);
-        }
+// Cases 7a and 7b for one mode, each part an entry of its own: 7a, 7b (the AGC
+// held), and the pair of series at the lower margin that shows the bench can
+// tell the arms apart.
+enum class FirstPart { KeyUp, AgcHeld, Discriminate };
+
+void testBurstFirstFrame(const BurstMode& m, FirstPart part) {
+    BurstArm before;                                    // no ramp, no squelch, AGC as the engine runs it
+    BurstArm rig;   rig.ramp = true; rig.squelch = true;  // lead-in, squelch delay, AGC seed and hold
+    char msg[240];
+    if (part == FirstPart::AgcHeld) {
+        BurstArm held;  held.agc_fixed = true;          // no key-up measures, the AGC never moves
+        const BurstStats h = burstSeries(m, held, kBurstMarginDb, kBurstCountFirst, 0xFE05u);
+        std::printf("  %s at its 1 %% point + %.0f dB, AGC held: first frame %zu/%zu, later frames %.1f %%\n",
+                    m.name, kBurstMarginDb, h.first_ok, h.bursts, 100.0 * h.laterShare());
         std::snprintf(msg, sizeof(msg),
                       "7b %s: with the AGC held fixed the first frame decodes as often as the later frames with no key-up measures at all (%zu of %zu against %.0f %%)",
                       m.name, h.first_ok, h.bursts, 100.0 * h.laterShare());
         CHECK(firstAsGoodAsLater(h), msg);
+        return;
     }
+    if (part == FirstPart::Discriminate) {
+        // The bench must be able to tell the arms apart. At the 1 % point
+        // + 3 dB the arms were 37 of 60 against 60 of 60 while the search
+        // window was three preambles (the lock came late, the first frame
+        // passed through a moving gain); with the window of one and a half
+        // preambles every arm decodes 300 of 300, so the comparison is
+        // made at a lower margin where the first frame is at risk.
+        // At -0.5 dB the first-frame gap is 0 against 175 of 300 while the later
+        // frames are alike (52.6 and 56.9 %), so the gap is the measures', not
+        // the level. 100 bursts each are enough for a gap of that size, and the
+        // gate keeps its ten bursts.
+        constexpr double kDiscMarginDb = -0.5;
+        const BurstStats a0 = burstSeries(m, before, kDiscMarginDb, kBurstCount * 100 / 60, 0xFE05u);
+        const BurstStats r0 = burstSeries(m, rig,    kDiscMarginDb, kBurstCount * 100 / 60, 0xFE05u);
+        std::printf("    at %.1f dB: first frame engine AGC, no ramp %zu/%zu (later frames %.1f %%) | lead-in, squelch, AGC seed and hold %zu/%zu (later frames %.1f %%)\n",
+                    kDiscMarginDb, a0.first_ok, a0.bursts, 100.0 * a0.laterShare(), r0.first_ok, r0.bursts, 100.0 * r0.laterShare());
+        std::snprintf(msg, sizeof(msg),
+                      "7a %s: the bench tells the arms apart (first frame %zu of %zu with no key-up measures, %zu with them, at %.1f dB)",
+                      m.name, a0.first_ok, a0.bursts, r0.first_ok, kDiscMarginDb);
+        CHECK(r0.first_ok >= a0.first_ok + 10, msg);
+        return;
+    }
+        bool sq = false; double bdb = 0.0;
+    const BurstStats a = burstSeries(m, before, kBurstMarginDb, kBurstCountFirst, 0xFE05u);
+    const BurstStats r = burstSeries(m, rig,    kBurstMarginDb, kBurstCountFirst, 0xFE05u, &sq, &bdb);
+    std::printf("  %s at its 1 %% point + %.0f dB, %zu bursts (frames after the first decode in %.0f %%; "
+                "burst %.1f dB over the idle noise, squelch %s):\n"
+                "    first frame after key-up: engine AGC, no ramp, no squelch %zu/%zu | "
+                "lead-in%s, AGC seed and hold %zu/%zu\n",
+                m.name, kBurstMarginDb, r.bursts, 100.0 * r.laterShare(), bdb,
+                sq ? "armed" : "not usable (burst below the detection floor)",
+                a.first_ok, a.bursts, sq ? ", squelch" : "", r.first_ok, r.bursts);
+    std::snprintf(msg, sizeof(msg),
+                  "7a %s: with the lead-in and AGC seed and hold the first frame after key-up decodes as often as the later frames (%zu of %zu against %.0f %%)",
+                  m.name, r.first_ok, r.bursts, 100.0 * r.laterShare());
+    CHECK(firstAsGoodAsLater(r), msg);
+    // The share check compares the first frame with the later ones of the
+    // same run, and a burst that is lost whole (a lock in the wrong place)
+    // takes the later frames with it, so a 4 % loss of bursts passed it
+    // (287 of 300 first frames, later frames 96 %). At 3 dB over the 1 %
+    // point every arm decodes every first frame, 300 of 300 for both orders
+    // (measured), so the gate is a floor: at most 1 % of the bursts lose
+    // their first frame, and the later frames decode in at least 99 %.
+    std::snprintf(msg, sizeof(msg),
+                  "7a %s: at the 1 %% point + 3 dB the lead-in arm decodes the first frame in at least 99 %% of the bursts (%zu of %zu) and the later frames in at least 99 %% (%.1f %%)",
+                  m.name, r.first_ok, r.bursts, 100.0 * r.laterShare());
+    CHECK(r.first_ok * 100 >= r.bursts * 99 && r.laterShare() >= 0.99, msg);
+    // The QPSK arms all decode 60 of 60 at the 1 % point + 3 dB, and at every
+    // margin from + 1 dB to - 1 dB (60/60/60 at +1 and 0 dB; 45, 46, and 47 of 60 at
+    // - 1 dB, the same share as the later frames; none at - 2 dB, measured with
+    // 60 bursts each): QPSK 1/2 is not sensitive to the first-frame measures, so
+    // the share check above cannot fail for it on a regression of the lead-in or
+    // the AGC seed. What can fail for every order is a key-up that decodes fewer
+    // first frames than no key-up measures at all, and (64-QAM, 37 of 60 without
+    // the measures against 60 with them) the bench losing the power to tell the
+    // two apart.
+    std::snprintf(msg, sizeof(msg),
+                  "7a %s: the key-up measures never decode fewer first frames than none at all (%zu against %zu of %zu)",
+                  m.name, r.first_ok, a.first_ok, a.bursts);
+    CHECK(r.first_ok + 2 >= a.first_ok, msg);
 }
 
 // The passband a key-up and key-off make carries every frame sample at the
@@ -1383,9 +1415,8 @@ void testBurstKeying() {
     ModemConfig refc = b.txc;
     refc.enable_tx_ramp = false;
     SoundcardModem refm(refc, b.lc.ofdm);
-    for (const ComplexBuf& f : frames) refm.transmit(f);
-    std::vector<float> ref(refm.loopbackRingAvailable());
-    ref.resize(refm.receiveRaw(ref.data(), ref.size()));
+    std::vector<float> ref;
+    for (const ComplexBuf& f : frames) { refm.transmit(f); BurstBench::drainRaw(refm, ref); }
 
     const size_t lead = b.txm->txLeadInSamples();
     const size_t out  = b.txm->txLeadOutSamples();
@@ -1442,12 +1473,14 @@ double burstWindowSpreadDb(bool lead_in, size_t* pre_len_out) {
     b.rxm->agcLock(true);
     std::vector<float> air(idle + sent.size() + 4000, 0.f);
     for (size_t i = 0; i < sent.size(); ++i) air[idle + i] = sent[i];
-    b.rxm->transmitRaw(air.data(), air.size());
     ComplexBuf rx;
-    for (;;) {
-        ComplexBuf bb = b.rxm->receive(1024);
-        if (bb.empty()) break;
-        rx.insert(rx.end(), bb.begin(), bb.end());
+    for (size_t a = 0; a < air.size(); a += kBurstChunk) {
+        b.rxm->transmitRaw(air.data() + a, std::min(kBurstChunk, air.size() - a));
+        for (;;) {
+            ComplexBuf bb = b.rxm->receive(1024);
+            if (bb.empty()) break;
+            rx.insert(rx.end(), bb.begin(), bb.end());
+        }
     }
     // Where the preamble sits in what the receiver delivers: the lag that
     // lines the first 1024 reference samples up with the output.
@@ -1488,7 +1521,10 @@ void testBurstPreambleLevel() {
 
 // Squelch armed, the AGC seeded when the gate opens and held until the gate
 // closes: one seed a burst, and the gain does not move from the seed to the
-// end of the burst, which covers the first long training symbol and the frames.
+// end of the hold. The hold lasts SoundcardModem::kBurstHoldSeconds (2 s) at
+// the most, and the burst here is longer (4.7 s), so the hold covers the first
+// preamble and the frames of the first 2 s; after that the gain is the AGC's
+// (the engine holds it from the receiver's lock).
 void testBurstAgcHold() {
     const BurstMode m{"64-QAM 2/3", Modulation::QAM64, FECRate::Rate_2_3, 14.93};
     BurstArm arm; arm.ramp = true; arm.squelch = true;
@@ -1504,28 +1540,34 @@ void testBurstAgcHold() {
         const std::vector<float> sent = b.keyedBurst(*b.txm, b.burstFrames());
         const uint64_t seeds0 = b.rxm->burstSeeds();
         b.rxm->agcLock(false);
-        b.airBurst(sent, idle);
         size_t i = 0, first_hold = 0, last_hold = 0;
         bool any = false;
         float gmin = 1e9f, gmax = -1e9f;
-        for (;; ++i) {
-            ComplexBuf bb = b.rxm->receive(block);
-            if (bb.empty()) break;
-            if (b.rxm->agcBurstHold()) {
-                if (!any) { any = true; first_hold = i; }
-                last_hold = i;
-                gmin = std::min(gmin, b.rxm->agcGainDB());
-                gmax = std::max(gmax, b.rxm->agcGainDB());
+        static_assert(kBurstChunk % 256 == 0, "every block read is a whole one");
+        b.airBurst(sent, idle, [&] {
+            for (;; ++i) {
+                ComplexBuf bb = b.rxm->receive(block);
+                if (bb.empty()) break;
+                if (b.rxm->agcBurstHold()) {
+                    if (!any) { any = true; first_hold = i; }
+                    last_hold = i;
+                    gmin = std::min(gmin, b.rxm->agcGainDB());
+                    gmax = std::max(gmax, b.rxm->agcGainDB());
+                }
             }
-        }
+        });
         if (b.rxm->burstSeeds() == seeds0 + 1) ++bursts_seeded;
         if (any) {
             worst_spread = std::max(worst_spread, static_cast<double>(gmax - gmin));
             // Hold in place before the burst's first long training symbol (a
             // lead-in and a short block after the burst's first sample) ...
             if (first_hold * block <= idle + b.txm->txLeadInSamples()) ++early;
-            // ... and to the end of the burst.
-            if ((last_hold + 1) * block >= idle + sent.size()) ++covered;
+            // ... and for the whole of the hold's time (a burst of this length
+            // outlasts it), or to the end of a burst shorter than that.
+            const size_t held = (last_hold + 1 - first_hold) * block;
+            const size_t full = static_cast<size_t>(SoundcardModem::kBurstHoldSeconds * 48000.0);
+            if ((last_hold + 1) * block >= idle + sent.size() || (held >= full && held < full + 2 * block))
+                ++covered;
         }
     }
     char msg[240];
@@ -1533,7 +1575,7 @@ void testBurstAgcHold() {
     CHECK(bursts_seeded == n, msg);
     std::snprintf(msg, sizeof(msg), "7g the AGC gain does not move while the burst hold is on: largest spread %.4f dB", worst_spread);
     CHECK(worst_spread < 0.001, msg);
-    std::snprintf(msg, sizeof(msg), "7g the hold is on before the first long training symbol (%zu of %zu bursts) and to the end of the burst (%zu of %zu)", early, n, covered, n);
+    std::snprintf(msg, sizeof(msg), "7g the hold is on before the first long training symbol (%zu of %zu bursts) and lasts its 2 s or to the end of the burst (%zu of %zu)", early, n, covered, n);
     CHECK(early == n && covered == n, msg);
 }
 
@@ -1603,9 +1645,13 @@ void testBurstLeadInThreshold() {
     CHECK(w.first_ok + 2 >= o.first_ok, msg);
 }
 
+const BurstMode kBurstModes[] = {
+    {"QPSK 1/2",   Modulation::QPSK,  FECRate::Rate_1_2, 2.38},
+    {"64-QAM 2/3", Modulation::QAM64, FECRate::Rate_2_3, 14.93},
+};
+
 void testBurstStart() {
     std::printf("\n=== 7. Burst start ===\n");
-    testBurstFirstFrame();
     testBurstKeying();
     testBurstPreambleLevel();
     testBurstAgcHold();
@@ -1615,15 +1661,34 @@ void testBurstStart() {
 
 } // namespace
 
-int main() {
+// The sections, each a ctest entry. With no name all of them run.
+int main(int argc, char** argv) {
+    const std::string only = argc > 1 ? argv[1] : "";
+    bool ran = false;
+    auto on = [&](const char* name) {
+        const bool r = only.empty() || only == name;
+        ran = ran || r;
+        return r;
+    };
     std::printf("=== Front-end regressions ===\n");
-    testIQPlayer();
-    testResamplerCarrierPlacement();
-    testAgcBlocks();
-    testAgcSquelchOpen();
-    testConverterFilterPlan();
-    testChannelImpairments();
-    testBurstStart();
+    if (on("front")) {
+        testIQPlayer();
+        testResamplerCarrierPlacement();
+        testAgcBlocks();
+        testAgcSquelchOpen();
+        testConverterFilterPlan();
+        testChannelImpairments();
+    }
+    if (on("burst")) testBurstStart();
+    if (on("first_qpsk"))      testBurstFirstFrame(kBurstModes[0], FirstPart::KeyUp);
+    if (on("first_qpsk_held")) testBurstFirstFrame(kBurstModes[0], FirstPart::AgcHeld);
+    if (on("first_qam"))       testBurstFirstFrame(kBurstModes[1], FirstPart::KeyUp);
+    if (on("first_qam_held"))  testBurstFirstFrame(kBurstModes[1], FirstPart::AgcHeld);
+    if (on("first_qam_margin")) testBurstFirstFrame(kBurstModes[1], FirstPart::Discriminate);
+    if (!ran) {
+        std::printf("frontend_test: no section named %s\n", only.c_str());
+        return 2;
+    }
     std::printf("\n=== Results: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -955,15 +955,16 @@ DcLink dcLink(double fc_hz, Modulation m, FECRate r, double esn0_db, DcScn scn,
               uint32_t rate, size_t nframes, uint32_t seeds, double off_sc = 0.3, int null_index = 0) {
     DcLink res;
     const int qm = linkMode(m, r);
-    const int q = linkMode(Modulation::QPSK, FECRate::Rate_1_2);
-    if (qm < 0 || q < 0) { std::printf("    link mode missing\n"); ++g_failed; return res; }
+    if (qm < 0) { std::printf("    link mode missing\n"); ++g_failed; return res; }
     for (uint32_t sd = 1; sd <= seeds; ++sd) {
         OFDMParams o;
         o.fft_size = 256; o.sample_rate = rate; o.cp_samples = 32;
         CarrierRun a; a.first_freq = null_index - 38; a.count = 38;
         CarrierRun b; b.first_freq = null_index + 1; b.count = 38;
         o.explicit_runs = {a, b};
-        CarrierLinkConfig cfg = makeCarrierLinkConfig(o, static_cast<uint8_t>(q), 0.100, 1.0);
+        CarrierModes modes;
+        modes.declared = {static_cast<uint8_t>(qm)};
+        CarrierLinkConfig cfg = makeCarrierLinkConfig(o, modes);
         cfg.tx_mode = static_cast<uint8_t>(qm);
         const std::string why = validateCarrierLinkConfig(cfg);
         if (!why.empty()) { std::printf("    config refused: %s\n", why.c_str()); ++g_failed; return res; }
@@ -1033,9 +1034,14 @@ DcLink dcLink(double fc_hz, Modulation m, FECRate r, double esn0_db, DcScn scn,
                 out[k] = ComplexSample(static_cast<float>(v.real()), static_cast<float>(v.imag()));
             }
             rx.process(out.data(), F);
+            // Only the frames that were sent count; past the end the receiver
+            // would read frames of nothing.
+            for (const CarrierRxFrame& f : rx.takeFrames()) {
+                if (f.superframe * kAirSuperframeFrames + f.counter >= nframes) continue;
+                res.cw += f.stream.completed;
+                res.ok += f.stream.decoded;
+            }
         }
-        res.cw += rx.stats().codewords;
-        res.ok += rx.stats().codewords_ok;
     }
     return res;
 }

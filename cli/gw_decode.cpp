@@ -12,7 +12,8 @@
  * its first preamble to its last whole codeword.
  *
  * Exit status: 0 when every codeword after lock was accepted and lock was
- * never lost; 5 when the WAV was written but some codewords failed or lock was
+ * never lost, or was lost once because the signal ended before the file did;
+ * 5 when the WAV was written but some codewords failed or lock was
  * lost (the counts are on stderr); 3 when no lock was made, no frame
  * was decoded, no codeword was accepted, or the file ended with zero packets
  * delivered (one line on stderr says which); 1 for a usage or configuration
@@ -55,9 +56,10 @@ void usage() {
         "follows from -m/-f, --declare, and --long-syms. The mode sent is read from\n"
         "the signal. Decoding starts at the first preamble in the file.\n"
         "Exit status: 0 every codeword after lock was accepted and lock was\n"
-        "  never lost; 5 the WAV was written but some codewords failed or lock\n"
-        "  was lost (counts on stderr); 3 nothing decoded (no lock, no frame,\n"
-        "  no accepted codeword, or no packet); 1 usage or configuration error;\n"
+        "  not lost before the signal's end; 5 the WAV was written but some\n"
+        "  codewords failed or lock was lost (counts on stderr); 3 nothing\n"
+        "  decoded (no lock, no frame, no accepted codeword, or no packet);\n"
+        "  1 usage or configuration error;\n"
         "  2 unreadable input; 4 WAV not written.\n%s", cli::frameOptionUsage());
 }
 
@@ -271,10 +273,17 @@ static int run(int argc, char** argv) {
                 ++opus_failed;
         }
     };
+    // Codewords that failed in silent frames (20 dB under the loudest) with no
+    // louder frame after them: the signal ended before the file does.
+    uint64_t failed_at_end = 0;
+    float loudest = 0.f;
     constexpr size_t kBlock = 4096;
     for (size_t pos = 0; pos < bb.size(); pos += kBlock) {
         rx.process(bb.data() + pos, std::min(kBlock, bb.size() - pos));
-        (void)rx.takeFrames();   // the per-frame reports are not used
+        for (const CarrierRxFrame& f : rx.takeFrames()) {
+            loudest = std::max(loudest, f.power);
+            failed_at_end = f.power < 0.01f * loudest ? failed_at_end + f.stream.failed + f.stream.lost : 0;
+        }
         drain();
     }
     drain();
@@ -342,6 +351,13 @@ static int run(int argc, char** argv) {
         return 4;
     }
     std::fprintf(stderr, "Decoded %zu samples -> %s\n", all_pcm.size(), out_path.c_str());
+    // The signal went away once, for good, and nothing failed before that: the
+    // transmission is whole and the file goes on after it.
+    if (st.locks_lost == 1 && st.signal_gone == 1 && rx.state() == CarrierRxState::Searching &&
+        st.codewords - st.codewords_ok == failed_at_end) {
+        std::fprintf(stderr, "Note: the signal ends before %s does.\n", in_path.c_str());
+        return 0;
+    }
     // Some codewords after lock failed, or lock was lost: the WAV is written
     // but has gaps. Say how many, and exit with a code of its own.
     if (st.codewords_ok < st.codewords || st.locks_lost > 0) {

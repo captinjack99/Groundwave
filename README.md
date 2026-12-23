@@ -68,8 +68,9 @@ you can watch it decode end-to-end before it ever touches a transmitter.
   DRED only on its SILK path, enabling it sets the voice signal hint on that
   stream. The UI reports which protection is actually active for each
   stream.
-- **Adaptive link**: VCM/AMC ModCod scheduling, in-band PLS signalling,
-  AFC/AGC, and sample-rate-offset (SFO) correction for clock drift.
+- **Adaptive link**: the receiver reads the mode and its place in the stream
+  from the pilots, with no header in the frames; AFC/AGC and
+  sample-rate-offset (SFO) correction for clock drift.
 - **Qt6 GUI**: live spectrum + waterfall, constellation, eye diagram,
   time-domain scope, channel response, link budget, per-stream mixer,
   alarms, and a preset system with JSON config persistence.
@@ -201,13 +202,16 @@ See [`vcpkg-overlay/README.md`](vcpkg-overlay/README.md).
 - **GUI**: launch `groundwave`. Pick a preset (Ctrl+1–Ctrl+8), press **TX** (F5), and the
   built-in software loopback runs the full TX→RX chain; the diagnostics
   panels show the live constellation, spectrum, eye, and sync state.
-- **CLI**: `gw_encode` / `gw_decode` move audio ↔ the carrier's frames as
-  files (the same frames the GUI sends; `-m`, `-f`, `-F`, `-s`, and `-c` pick
-  the mode, FFT size, sample rate, and center frequency, and both ends need the
-  same values); `gw_modem` runs a live session: software loopback (with
-  optional AWGN and a test clock slip), TX/RX against real audio devices, or a
-  virtual-cable end-to-end loop. `gw_decode` exits 3 when it finds nothing to
-  decode. Run any tool with `--help` for options.
+- **CLI**: `gw_encode` / `gw_decode` move audio to and from the carrier's
+  stream as files (the same signal the GUI sends). `-F`, `-s`, and `-c` pick the
+  FFT size, sample rate, and center frequency, and must match at both ends. So
+  must the preamble's length, which follows from `-m`, `-f`, `--declare`, or
+  `--long-syms`; the decoder reads the mode itself from the signal. A file that
+  starts or ends part way through a transmission decodes from its first
+  preamble to its last whole codeword. `gw_modem` runs a live session: software
+  loopback (with optional AWGN and a test clock slip), TX/RX against real audio
+  devices, or a virtual-cable end-to-end loop. `gw_decode` exits 3 when it finds
+  nothing to decode. Run any tool with `--help` for options.
 
 ## Tests
 

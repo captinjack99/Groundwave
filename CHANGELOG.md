@@ -11,10 +11,10 @@ the `.raw` file format of the command-line tools differ from 0.1.0.
 
 The first part of the placement layer is in the library as well: a band plan
 stated in Hz, carrier allocations given as explicit run lists, a carrier-offset
-estimate wide enough for SSB tuning errors, and the frame codec of the next air
-interface (`link_frame`). The engine and the command-line tools now send and
-receive through it, so the GUI, `gw_modem`, `gw_encode`, and `gw_decode` all
-put the same frames on the air.
+estimate wide enough for SSB tuning errors, and a new air interface (next
+section). The engine and the command-line tools send and receive through it,
+so the GUI, `gw_modem`, `gw_encode`, and `gw_decode` all put the same signal on
+the air.
 
 The front end for several carriers is in the library too: a channelizer per
 carrier, a routing layer for real and I/Q channels with pass-through, and
@@ -23,6 +23,46 @@ through the channelizers whenever two carriers share a device or a carrier's
 OFDM rate differs from the device rate, and routes them to device channels
 when the configuration gives channel counts, and sets their level by
 injection when a pilot or a calibration tone gives it a reference.
+
+### Stream air interface
+
+The broadcast carrier has a new air interface. Nothing made by an earlier
+build, whether a transmission, a capture, or a `.raw` file, decodes with this
+one.
+
+- **No header in the frames.** The mode, the frame counter, and the check of
+  the plan travel as signs on the pilots, which the receiver removes once it
+  knows them, so every data cell carries payload. The frame header with its
+  copies and the filler behind the last whole codeword of a frame are gone.
+- **Codewords run across frames.** The data cells of all frames form one
+  stream, cut into codewords from fixed restart points in a superframe of 64
+  frames. The robust modes pass a convolutional interleaver and the dense
+  modes a block interleaver, so a short fade or a burst of noise is spread
+  over many codewords.
+- **Preambles only where a receiver tunes in.** One stands before every frame
+  whose counter is a multiple of the plan's interval. It is padded, so its
+  start does not run into the symbol before it.
+- **The frame counter follows the clock.** A transmitter that restarts comes
+  back on the counter it would have had, and a listener keeps its place.
+- **Tuning in is a state of its own.** The receiver reads the mode and the
+  counter from the pilots, confirms them, and shows "Acquiring..." meanwhile.
+  The frames that pass while it does so are kept and decoded afterward, so the
+  packets in them are not lost. The receive gain is held from the moment a
+  preamble is found.
+- **Dropouts and noise bursts are recognized.** A detector marks the symbols a
+  burst or a hole has hit, and the decoder gives them little or no weight.
+- **The frame length is no longer a setting.** The format fixes it. Plan files
+  are version 5. A version 4 file still loads, and a pinned length is dropped
+  with a note. `gw_encode`, `gw_decode`, and `gw_modem` refuse
+  `--frame-symbols`.
+- **The command-line tools use it too.** A `.raw` file decodes from its first
+  preamble to its last whole codeword. A file made with another set of declared
+  modes decodes when both sets give the same preamble length. `gw_decode`
+  passes the outer carriers flat, exits 0 with a note when a file goes on after
+  its signal has ended, and still exits 5 when there is a gap in the audio.
+- **Carriers need eight pilots.** A plan with fewer is refused with a sentence.
+  The tools' automatic pilot spacing gives FFT 64 only six, so they do not run
+  at that size.
 
 ### Device rates, preamble, and carrier planning
 

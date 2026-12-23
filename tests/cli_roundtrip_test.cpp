@@ -727,6 +727,35 @@ int main(int argc, char** argv) {
               "a file with silence before and after it decodes whole");
         std::remove(padded.c_str());
     }
+    {
+        // Silence long enough after the transmission for the receiver to give
+        // the signal up: the audio is whole, and so is the exit status. With the
+        // transmission sent again after that silence there is a gap to report.
+        const size_t quiet = 30 * carrierFrameSamples(qcfg);
+        for (const bool again : {false, true}) {
+            std::vector<float> v(good_pb.begin(), good_pb.end());
+            v.insert(v.end(), quiet, 0.f);
+            if (again) v.insert(v.end(), good_pb.begin(), good_pb.end());
+            const std::string longer = pre + (again ? "_twice.raw" : "_longer.raw");
+            writeFloats(longer, v.data(), v.size());
+            std::remove(out.c_str());
+            const int rc = run(quote(dec) + " -i " + quote(longer) + " -o " + quote(out) +
+                               " -m qpsk -f 1/2 2> " + quote(dlog));
+            const std::string log = slurp(dlog);
+            std::vector<float> pcm;
+            wav::WavInfo info{};
+            std::string err;
+            const bool read = wav::readFloat(out, pcm, info, &err);
+            std::printf("    decoder said: %s", log.c_str());
+            if (again)
+                CHECK(rc == 5 && read && contains(log, "the audio has gaps"),
+                      "two transmissions with a long silence between them: exit 5, the gap reported");
+            else
+                CHECK(rc == 0 && read && pcm.size() == opus_frames2 * kFrameSamps && contains(log, "the signal ends before"),
+                      "a file that goes on long after its signal: exit 0, all of the audio, and a note");
+            std::remove(longer.c_str());
+        }
+    }
 
     // ---------------------------------------------------------------- 3
     std::printf("\n=== 3. interop: the tools add nothing to the format ===\n");
