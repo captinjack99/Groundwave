@@ -197,7 +197,10 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
         bool good = (s.sync_state == SyncState::Locked ||
                      s.sync_state == SyncState::Tracking);
         bool bad  = (s.sync_state == SyncState::Lost);
-        status_sync_->setText(QString(good ? "● %1" : (bad ? "✗ %1" : "○ %1")).arg(name));
+        // The stream air interface tunes in over seconds: say that it is at work.
+        const bool tuning = s.sync_state == SyncState::Acquiring && engine_.engineConfig().stream_air;
+        status_sync_->setText(QString(good ? "● %1" : (bad ? "✗ %1" : "○ %1"))
+                                  .arg(tuning ? QString("%1...").arg(name) : QString(name)));
         status_sync_->setStyleSheet(
             QString("color:%1;font-size:11px;")
                 .arg((good ? style::textOk()

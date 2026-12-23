@@ -412,7 +412,8 @@ if(TARGET gw_gui)
     # The engine on the stream air interface.
     set(GW_ENGINE_stream_ENTRIES stream)
     set(GW_ENGINE_stream
-        feed-plan start-audio pause-resume robust-fft64 own-codec two-carriers)
+        feed-plan start-audio pause-resume robust-fft64 own-codec two-carriers
+        mode-change refusals front-end held-burst latency far-end)
 
     set(GW_ENGINE_TARGETS)
     set(GW_ENGINE_TESTS)

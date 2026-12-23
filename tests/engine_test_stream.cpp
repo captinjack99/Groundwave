@@ -14,6 +14,17 @@
  *                  only, and the delay stays within the feed plan
  *   own-codec      the engine's own codec, no stream enabled, nothing dropped
  *   two-carriers   two carriers at once, each on its own frame clock
+ *   mode-change    the user changes modulation and code rate on the air: the
+ *                  transmitter starts again in the new mode at a preamble slot,
+ *                  the receiver stays and tunes in again within the bound, and
+ *                  a second carrier notices nothing; a mode with another
+ *                  preamble, and a mode sent by the test override
+ *   refusals       VCM and adaptive modulation: one sentence each a start
+ *   front-end      gain and tuner stand still while Acquiring (1024-QAM 8/9)
+ *   held-burst     the frames held while Acquiring: in order, none dropped,
+ *                  none counted as lost
+ *   latency        the latency shown against the packets really on their way
+ *   far-end        another end's preamble: said for a stream of them, not for one
  */
 #include "engine_test_common.hpp"
 
@@ -224,6 +235,28 @@ void testStartAudio(QCoreApplication& app) {
                   100.0 * padding);
     check(padding < 0.05, m);
     check(countNotices(r, "do not fit") == 0, "the streams fit the link: no notice");
+
+    // How unevenly the frames take their containers depends on the mode: the
+    // same with others, and one count of what was dropped.
+    uint64_t dropped = 0;
+    std::string each;
+    const std::pair<Modulation, FECRate> others[] = {
+        {Modulation::QPSK, FECRate::Rate_1_2}, {Modulation::QPSK, FECRate::Rate_3_4},
+        {Modulation::QAM16, FECRate::Rate_3_4}, {Modulation::QAM64, FECRate::Rate_3_4},
+        {Modulation::QAM256, FECRate::Rate_2_3}};
+    for (const auto& o : others) {
+        (void)runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                            ec.stream_air = true;
+                            st.stream_configs[0].enabled = true;
+                            st.stream_configs[0].frame_ms = 10;
+                            setModcod(st, o.first, o.second);
+                            toneStreams(st);
+                        },
+                        20.0, {}, [&](AudioEngine& e) { end = countsOf(e, 0, 0); });
+        dropped += end.p.dropped;
+        each += " " + std::to_string(end.p.sent) + "/" + std::to_string(end.p.dropped);
+    }
+    check(dropped == 0, "five other modes, sent/dropped:" + each);
 }
 
 void testPauseResume(QCoreApplication& app) {
@@ -433,6 +466,563 @@ void testTwoCarriers(QCoreApplication& app) {
     }
 }
 
+double fsOf(const CarrierLinkConfig& cfg) { return static_cast<double>(cfg.ofdm.sample_rate); }
+double frameSeconds(const CarrierLinkConfig& cfg) {
+    return (carrierFrameSamples(cfg) +
+            static_cast<double>(carrierPreambleSamples(cfg)) / cfg.air.preamble_every_frames) / fsOf(cfg);
+}
+
+// Seconds after a restart in another mode until packets come again, at the
+// most: 8 frames without a codeword and the frame in progress until the old
+// lock is given up, a preamble interval, the 20 frames an attempt may take, and
+// the way through the link in the new mode.
+double comeBackSeconds(const CarrierLinkConfig& cfg, const TxFeedPlan& plan) {
+    return (9.0 + cfg.air.preamble_every_frames + 20.0) * frameSeconds(cfg) + pipelineSeconds(cfg, plan);
+}
+
+void changeMode(AudioEngine& e, AppState& st, size_t carrier, Modulation m, FECRate r) {
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        (carrier == 0 ? st.ofdm : st.carrier2.ofdm).modulation = m;
+        (carrier == 0 ? st.frame : st.carrier2.frame).fec_rate = r;
+    }
+    e.onConfigChanged();
+}
+
+void testModeChange(QCoreApplication& app) {
+    std::printf("\n--- mode-change: a new modulation and code rate on the air ---\n");
+    char m[360];
+    // By the user, and by the transmitter's test override: one path.
+    for (const bool user : {true, false}) {
+        const double T = 6.0;
+        CarrierLinkConfig cfg;
+        TxFeedPlan plan;
+        std::vector<AudioEngine::TxFrameRecord> log;
+        CarrierRxStats rx0, rx1;
+        Counts at_change, end;
+        double back = -1.0;
+        uint64_t received_then = 0;
+        std::vector<Step> steps;
+        steps.push_back({T, [&](AudioEngine& e, AppState& st) {
+                             rx0 = e.carrierRxStatsSnapshot(0);
+                             at_change = countsOf(e, 0, 0);
+                             if (user) changeMode(e, st, 0, Modulation::QAM16, FECRate::Rate_3_4);
+                             else      e.setTxModcodOverride(Modulation::QAM16, FECRate::Rate_3_4);
+                         }});
+        // The packets of the old mode still in the receiver come within two
+        // frames; from there on a packet is one of the new mode.
+        steps.push_back({T + 0.3, [&](AudioEngine& e, AppState&) {
+                             log = e.txFrameLog();
+                             received_then = countsOf(e, 0, 0).p.received;
+                         }});
+        for (int i = 1; i < 900; ++i)
+            steps.push_back({T + 0.3 + 0.01 * i, [&, i](AudioEngine& e, AppState&) {
+                                 if (back < 0.0 && countsOf(e, 0, 0).p.received > received_then) back = 0.3 + 0.01 * i;
+                             }});
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+                                    ec.stream_air = true;
+                                    st.stream_configs[0].enabled = true;
+                                    setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+                                    toneStreams(st);
+                                },
+                                20.0, steps, [&](AudioEngine& e) {
+                                    cfg  = e.linkConfigSnapshot(0);
+                                    plan = e.txFeedPlanSnapshot(0);
+                                    end  = countsOf(e, 0, 0);
+                                    rx1  = e.carrierRxStatsSnapshot(0);
+                                });
+        printNotices(r);
+        const int want = modeOf(Modulation::QAM16, FECRate::Rate_3_4);
+        size_t k = 0;
+        while (k < log.size() && log[k].modulation == Modulation::QPSK) ++k;
+        check(k > 0 && k < log.size(), std::string(user ? "the user's change" : "the override") + " shows in the frames sent");
+        if (k == 0 || k >= log.size()) continue;
+        const uint64_t a = absoluteFrame(log[k]), b = absoluteFrame(log[k - 1]);
+        const uint64_t P = cfg.air.preamble_every_frames;
+        std::snprintf(m, sizeof(m), "%s: the new mode starts at frame %llu, %llu after the last one, with a preamble; "
+                      "the preamble slot after it is %llu", user ? "user" : "override",
+                      static_cast<unsigned long long>(a % kAirSuperframeFrames), static_cast<unsigned long long>(a - b),
+                      static_cast<unsigned long long>((b + P) / P * P % kAirSuperframeFrames));
+        check(log[k].preamble && a % P == 0 && a > b && a - b <= P && log[k].fec == FECRate::Rate_3_4, m);
+        std::snprintf(m, sizeof(m), "the receiver was not built again: %llu locks, %llu lost, %.2f s of samples",
+                      static_cast<unsigned long long>(rx1.acquisitions), static_cast<unsigned long long>(rx1.locks_lost),
+                      static_cast<double>(rx1.samples_in) / fsOf(cfg));
+        check(rx0.acquisitions == 1 && rx1.acquisitions >= 2 && rx1.acquisitions <= 3 &&
+                  rx1.samples_in > static_cast<uint64_t>(19.0 * fsOf(cfg)), m);
+        CarrierLinkConfig in_new = cfg;
+        in_new.tx_mode = static_cast<uint8_t>(want);
+        const double bound = comeBackSeconds(in_new, plan);
+        std::snprintf(m, sizeof(m), "packets of the new mode come %.2f s after the change (at most %.2f s)", back, bound);
+        check(back > 0.0 && back <= bound, m);
+        // Nothing wrong comes out: every packet is one that was sent, and after
+        // the lock every codeword decodes.
+        const double pps = static_cast<double>(end.p.sent) / 20.0;
+        std::snprintf(m, sizeof(m), "no wrong data: %llu packets sent, %llu received, %llu lost over the change "
+                      "(at most %.0f)", static_cast<unsigned long long>(end.p.sent),
+                      static_cast<unsigned long long>(end.p.received),
+                      static_cast<unsigned long long>(end.p.sent - end.p.received), (bound + 1.0) * pps);
+        check(end.p.received <= end.p.sent && end.p.received > at_change.p.received + 5.0 * pps &&
+                  static_cast<double>(end.p.sent - end.p.received) <= (bound + 1.0) * pps && end.p.dropped == 0, m);
+        check(r.notices.empty(), "no notice");
+    }
+
+    // Two carriers: the second one's stream goes on without a gap.
+    {
+        CarrierRxStats a, b, before;
+        CarrierLinkConfig cfg;
+        TxFeedPlan plan;
+        std::vector<Step> steps;
+        steps.push_back({6.0, [&](AudioEngine& e, AppState& st) {
+                             before = e.carrierRxStatsSnapshot(0);
+                             changeMode(e, st, 0, Modulation::QAM16, FECRate::Rate_1_2);
+                         }});
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+                                    ec.stream_air = true;
+                                    twoCarrierSetup(st);
+                                    for (OFDMParams* o : {&st.ofdm, &st.carrier2.ofdm}) {
+                                        o->pilot_spacing = 4;
+                                        o->fft_size = 512;
+                                    }
+                                    setModcod(st, Modulation::QAM16, FECRate::Rate_3_4);
+                                },
+                                45.0, steps, [&](AudioEngine& e) {
+                                    cfg  = e.linkConfigSnapshot(0);
+                                    plan = e.txFeedPlanSnapshot(0);
+                                    a = e.carrierRxStatsSnapshot(0);
+                                    b = e.carrierRxStatsSnapshot(1);
+                                });
+        printNotices(r);
+        std::snprintf(m, sizeof(m), "carrier 1 decodes the new mode: %llu codewords by 6 s, %llu by 45 s (back within %.1f s, frames of %.2f s)",
+                      static_cast<unsigned long long>(before.codewords_ok), static_cast<unsigned long long>(a.codewords_ok),
+                      comeBackSeconds(cfg, plan), frameSeconds(cfg));
+        check(comeBackSeconds(cfg, plan) < 36.0 && a.codewords_ok > before.codewords_ok + 10 &&
+                  cfg.tx_mode == modeOf(Modulation::QAM16, FECRate::Rate_1_2), m);
+        std::snprintf(m, sizeof(m), "two carriers: carrier 1 locked %llu times, carrier 2 %llu time(s), %llu of its %llu codewords decoded",
+                      static_cast<unsigned long long>(a.acquisitions), static_cast<unsigned long long>(b.acquisitions),
+                      static_cast<unsigned long long>(b.codewords_ok), static_cast<unsigned long long>(b.codewords));
+        check(a.acquisitions == 2 && b.acquisitions == 1 && b.locks_lost == 0 && b.codewords > 0 &&
+                  b.codewords_ok == b.codewords, m);
+    }
+
+    // A mode whose preamble has another number of long symbols: the carrier is
+    // built again, and comes back in that mode.
+    {
+        const LinkMode* lm = linkMode(48);
+        check(lm != nullptr, "mode 48 exists");
+        if (!lm) return;
+        CarrierLinkConfig was, now;
+        CarrierRxStats rx;
+        std::vector<Step> steps;
+        steps.push_back({5.0, [&](AudioEngine& e, AppState& st) {
+                             was = e.linkConfigSnapshot(0);
+                             changeMode(e, st, 0, lm->mod, lm->rate);
+                         }});
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+                                    ec.stream_air = true;
+                                    setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+                                },
+                                30.0, steps, [&](AudioEngine& e) {
+                                    now = e.linkConfigSnapshot(0);
+                                    rx  = e.carrierRxStatsSnapshot(0);
+                                });
+        std::snprintf(m, sizeof(m), "to mode %u: %u long symbols instead of %u, %llu lock, %llu of %llu codewords decoded",
+                      now.tx_mode, now.air.preamble_long_syms, was.air.preamble_long_syms,
+                      static_cast<unsigned long long>(rx.acquisitions), static_cast<unsigned long long>(rx.codewords_ok),
+                      static_cast<unsigned long long>(rx.codewords));
+        check(now.tx_mode == 48 && now.air.preamble_long_syms > was.air.preamble_long_syms &&
+                  rx.acquisitions == 1 && rx.codewords_ok > 0 && rx.codewords_ok == rx.codewords, m);
+    }
+}
+
+void testRefusals(QCoreApplication& app) {
+    std::printf("\n--- refusals: VCM and adaptive modulation ---\n");
+    const char* const kVcm = "VCM is not available";
+    const char* const kAmc = "Adaptive modulation is not available";
+    const auto schedules = [](AudioEngineConfig& ec) {
+        ec.use_amc = true;
+        ec.vcm.enabled = true;
+        ec.vcm.num_slots = 2;
+        ec.vcm.entries[0].modulation = Modulation::QPSK;
+        ec.vcm.entries[0].fec_rate   = FECRate::Rate_1_2;
+        ec.vcm.entries[1].modulation = Modulation::QAM64;
+        ec.vcm.entries[1].fec_rate   = FECRate::Rate_3_4;
+    };
+    for (const bool live : {false, true}) {
+        std::vector<AudioEngine::TxFrameRecord> log;
+        CarrierLinkConfig cfg;
+        Counts end;
+        std::vector<Step> steps;
+        // On from the start, or switched on while running; then set again, and a
+        // rebuild: nothing is said twice.
+        for (const double t : {2.0, 3.0})
+            steps.push_back({t, [&](AudioEngine& e, AppState&) {
+                                 AudioEngineConfig ec = e.engineConfig();
+                                 schedules(ec);
+                                 e.setEngineConfig(ec);
+                             }});
+        steps.push_back({4.0, [&](AudioEngine& e, AppState&) { e.onConfigChanged(); }});
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                                    ec.stream_air = true;
+                                    if (!live) schedules(ec);
+                                    st.stream_configs[0].enabled = true;
+                                    setModcod(st, Modulation::QPSK, FECRate::Rate_3_4);
+                                    toneStreams(st);
+                                },
+                                12.0, steps, [&](AudioEngine& e) {
+                                    log = e.txFrameLog();
+                                    cfg = e.linkConfigSnapshot(0);
+                                    end = countsOf(e, 0, 0);
+                                });
+        printNotices(r);
+        const std::string when = live ? "switched on while running" : "on at the start";
+        check(countNotices(r, kVcm) == 1 && countNotices(r, kAmc) == 1 && r.notices.size() == 2,
+              when + ": one sentence for each, once");
+        size_t other = 0;
+        for (const auto& f : log)
+            if (f.modulation != Modulation::QPSK || f.fec != FECRate::Rate_3_4) ++other;
+        check(!log.empty() && other == 0 && end.p.received > 100,
+              when + ": the carrier runs in its configured mode (" + std::to_string(end.p.received) + " packets)");
+        CarrierLinkConfig alone;
+        try {
+            alone = makeCarrierLinkConfig(cfg.ofdm, CarrierModes{{cfg.tx_mode}});
+        } catch (const std::exception& e) { check(false, e.what()); }
+        check(alone.air.preamble_long_syms == cfg.air.preamble_long_syms,
+              when + ": the refused modes do not shape the preamble");
+    }
+}
+
+// The receive state every tick, from a key-up at 1 s.
+struct Tick {
+    double t;
+    ModemStats s;
+    CarrierRxStats rx;
+    AudioEngine::StreamPacketCounts p;
+    size_t backlog;
+    uint64_t dropped;
+    float agc_db;
+};
+std::vector<Step> everyTick(std::vector<Tick>& out, double from, double to) {
+    std::vector<Step> steps;
+    steps.push_back({1.0, [](AudioEngine&, AppState& st) {
+                         std::lock_guard<std::mutex> lk(st.mtx);
+                         st.tx_enabled = true;
+                     }});
+    const int n = static_cast<int>(std::lround((to - from) / 0.01));
+    for (int i = 0; i < n; ++i) {
+        const double t = from + 0.01 * i;
+        steps.push_back({t, [&out, t](AudioEngine& e, AppState& st) {
+                             float agc = 0.f;
+                             {
+                                 std::lock_guard<std::mutex> lk(st.mtx);
+                                 agc = st.agc_gain_db;
+                             }
+                             out.push_back({t, snapshot(st).stats, e.carrierRxStatsSnapshot(0),
+                                            e.streamPacketCounts(0, 0), e.monitorBacklog(), e.monitorDropped(), agc});
+                         }});
+    }
+    return steps;
+}
+
+void testFrontEnd(QCoreApplication& app) {
+    std::printf("\n--- front-end: nothing moves while Acquiring ---\n");
+    const std::string tap = outDir() + "/engine_stream_front_end.f32";
+    std::vector<Tick> v;
+    CarrierLinkConfig cfg;
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                                ec.stream_air = true;
+                                ec.loopback_real_if = true;
+                                ec.loopback_channel.snr_db = 45.f;
+                                ec.tx_passband_tap_path = tap;   // the route with converters
+                                st.stream_configs[0].enabled = true;
+                                setModcod(st, Modulation::QAM1024, FECRate::Rate_8_9);
+                                // Quick enough to follow the signal's own level.
+                                st.modem.agc.attack_ms  = 1.f;
+                                st.modem.agc.release_ms = 5.f;
+                                toneStreams(st);
+                            },
+                            8.0, everyTick(v, 1.0, 7.9), [&](AudioEngine& e) { cfg = e.linkConfigSnapshot(0); }, false);
+    std::remove(tap.c_str());
+    printNotices(r);
+    size_t acquiring = 0, first_lock = v.size();
+    float lo = 1e9f, hi = -1e9f;
+    for (size_t i = 0; i < v.size() && first_lock == v.size(); ++i) {
+        if (v[i].rx.acquisitions > 0) { first_lock = i; break; }
+        if (v[i].s.sync_state != SyncState::Acquiring) continue;
+        ++acquiring;
+        lo = std::min(lo, v[i].agc_db);
+        hi = std::max(hi, v[i].agc_db);
+    }
+    char m[300];
+    std::snprintf(m, sizeof(m), "the status says Acquiring for %.2f s before the first lock", 0.01 * acquiring);
+    check(acquiring >= 10 && first_lock < v.size(), m);
+    if (first_lock >= v.size() || acquiring == 0) return;
+    std::snprintf(m, sizeof(m), "the gain while Acquiring: %.4f to %.4f dB", static_cast<double>(lo), static_cast<double>(hi));
+    check(hi - lo < 0.001f, m);
+    // The first frame still sees the gain settle; the others are as clean as
+    // live ones.
+    const CarrierRxStats& e = v.back().rx;
+    const double per_frame = static_cast<double>(cfg.air.frame.cells_per_frame) /
+                             static_cast<double>(airModeInfo(cfg.tx_mode).C);
+    const uint64_t bad = e.codewords - e.codewords_ok;
+    std::snprintf(m, sizeof(m), "%llu frames held; %llu of %llu codewords did not decode (at most the first frame's %.1f)",
+                  static_cast<unsigned long long>(e.frames_from_hold), static_cast<unsigned long long>(bad),
+                  static_cast<unsigned long long>(e.codewords), std::ceil(per_frame));
+    check(e.frames_from_hold >= 5 && e.acquisitions == 1 && e.codewords > 50 &&
+              static_cast<double>(bad) <= std::ceil(per_frame), m);
+}
+
+// `fft64`: a plan whose frames are long, so that the burst is more audio than a
+// stream's ring holds (1 s).
+void heldBurst(QCoreApplication& app, bool fft64) {
+    std::printf("  %s:\n", fft64 ? "FFT 64 at 12 kHz" : "the default carrier");
+    CarrierSpec spec;
+    spec.segments.push_back({5000.0, 14000.0});
+    spec.subcarrier_spacing_hz = 187.5;
+    spec.cp_duration_s = 8.0 / 12000.0;
+    const CarrierPlan plan64 = derivePlan(48000, spec);
+    if (!plan64.ok) { check(false, "the plan is accepted: " + plan64.refusal); return; }
+    const double T = fft64 ? 12.0 : 7.0;
+    // The source's pitch goes up 100 Hz every half second, so the order of what
+    // is played, and a piece that is missing, show in it.
+    const std::string src = outDir() + "/engine_stream_steps.wav", rec = outDir() + "/engine_stream_heard.wav";
+    constexpr size_t STEP = 24000;
+    constexpr int STEPS = 24;
+    const auto put = [](std::FILE* f, uint32_t x, int n) { for (int i = 0; i < n; ++i) std::fputc((x >> (8 * i)) & 0xFF, f); };
+    if (std::FILE* f = std::fopen(src.c_str(), "wb")) {
+        const uint32_t bytes = static_cast<uint32_t>(2 * STEP * STEPS);
+        std::fwrite("RIFF", 1, 4, f); put(f, 36 + bytes, 4); std::fwrite("WAVEfmt ", 1, 8, f);
+        put(f, 16, 4); put(f, 1, 2); put(f, 1, 2); put(f, 48000, 4); put(f, 96000, 4); put(f, 2, 2); put(f, 16, 2);
+        std::fwrite("data", 1, 4, f); put(f, bytes, 4);
+        double phase = 0.0;
+        for (size_t i = 0; i < STEP * STEPS; ++i) {
+            phase += 2.0 * 3.14159265358979 * (400.0 + 100.0 * static_cast<double>(i / STEP)) / 48000.0;
+            put(f, static_cast<uint16_t>(static_cast<int16_t>(std::lround(9830.0 * std::sin(phase)))), 2);
+        }
+        std::fclose(f);
+    }
+    std::vector<Tick> v;
+    CarrierLinkConfig cfg;
+    TxFeedPlan plan;
+    std::vector<Step> steps = everyTick(v, 1.0, T - 0.1);
+    steps.insert(steps.begin(), Step{0.5, [&](AudioEngine& e, AppState&) {
+                                         check(e.startStreamRecording(0, rec), "the decoded audio is recorded");
+                                     }});
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                                ec.stream_air = true;
+                                st.stream_configs[0].enabled = true;
+                                st.stream_configs[0].source = StreamAudioSource::File;
+                                std::snprintf(st.stream_configs[0].file_path, sizeof(st.stream_configs[0].file_path), "%s", src.c_str());
+                                setModcod(st, Modulation::QAM16, FECRate::Rate_1_2);
+                                if (!fft64) return;
+                                st.modem.sample_rate = 48000;
+                                detail::applyPlanNumerology(st.ofdm, plan64.ofdm);
+                                st.modem.center_freq = static_cast<float>(plan64.center_hz);
+                                st.ofdm.target_bw_hz = st.modem.signal_bw;
+                                st.plan1 = spec;
+                            },
+                            T, steps, [&](AudioEngine& e) {
+                                cfg  = e.linkConfigSnapshot(0);
+                                plan = e.txFeedPlanSnapshot(0);
+                                e.stopStreamRecording(0);
+                            }, false);
+    printNotices(r);
+    size_t k = 0;
+    while (k < v.size() && v[k].rx.frames_from_hold == 0) ++k;
+    // All of them are decoded a few ticks after the lock.
+    size_t j = k;
+    while (j + 1 < v.size() && v[j + 1].rx.frames_from_hold > v[j].rx.frames_from_hold) ++j;
+    j = std::min(j + 3, v.size() - 1);
+    if (k == 0 || k >= v.size()) { check(false, "a lock with held frames"); return; }
+    char m[320];
+    const double held_s = static_cast<double>(v[j].rx.frames_from_hold) * frameSeconds(cfg);
+    const double burst_s = static_cast<double>(v[j].p.received) * 0.02;
+    const double link_s = pipelineSeconds(cfg, plan);
+    std::snprintf(m, sizeof(m), "%llu frames held, %.2f s: %.2f s of audio came out within %.2f s of the lock (the link itself keeps up to %.2f s)",
+                  static_cast<unsigned long long>(v[j].rx.frames_from_hold), held_s, burst_s, v[j].t - v[k].t, link_s);
+    check(v[j].rx.frames_from_hold >= 4 && burst_s > held_s - link_s && burst_s > (fft64 ? 1.2 : 0.5), m);
+    std::snprintf(m, sizeof(m), "%.2f s of it wait for the monitor, %llu samples dropped",
+                  static_cast<double>(v[j].backlog) / 48000.0, static_cast<unsigned long long>(v[j].dropped));
+    check(v[j].dropped == 0 && static_cast<double>(v[j].backlog) / 48000.0 > burst_s - 0.1, m);
+    std::snprintf(m, sizeof(m), "no frame counts as bad: %llu good, %llu bad, %llu of %llu codewords decoded",
+                  static_cast<unsigned long long>(v.back().s.frames_ok), static_cast<unsigned long long>(v.back().s.frames_bad),
+                  static_cast<unsigned long long>(v.back().rx.codewords_ok), static_cast<unsigned long long>(v.back().rx.codewords));
+    check(v.back().s.frames_bad == 0 && v.back().s.frames_ok > 10 && v.back().rx.codewords_ok == v.back().rx.codewords, m);
+    std::snprintf(m, sizeof(m), "the packets sent and not received are on their way: %lld, %.2f s (at most %.2f s)",
+                  static_cast<long long>(v.back().p.sent - v.back().p.received),
+                  0.02 * static_cast<double>(v.back().p.sent - v.back().p.received), link_s);
+    check(v.back().p.received <= v.back().p.sent &&
+              0.02 * static_cast<double>(v.back().p.sent - v.back().p.received) <= link_s, m);
+
+    double first_ms = 0.0;
+    for (size_t i = 0; i < v.size() && first_ms == 0.0; ++i) first_ms = static_cast<double>(v[i].s.rt_latency_ms);
+    const double last_ms = static_cast<double>(v.back().s.rt_latency_ms);
+    std::snprintf(m, sizeof(m), "the latency shown starts at %.0f ms and ends at %.0f ms: the wait for the lock is not in it", first_ms, last_ms);
+    check(first_ms > 0.0 && std::fabs(first_ms - last_ms) <= 0.35 * last_ms, m);
+
+    // What was heard: the pitch in 50 ms pieces, from the zero crossings, in
+    // steps of the source.
+    std::vector<double> pitch;
+    if (std::FILE* f = std::fopen(rec.c_str(), "rb")) {
+        std::fseek(f, 44, SEEK_SET);
+        std::vector<int16_t> x(2400);
+        while (std::fread(x.data(), 2, x.size(), f) == x.size()) {
+            size_t z = 0;
+            for (size_t i = 1; i < x.size(); ++i) z += (x[i] >= 0) != (x[i - 1] >= 0);
+            pitch.push_back((static_cast<double>(z) / 0.1 - 400.0) / 100.0);
+        }
+        std::fclose(f);
+    }
+    std::remove(src.c_str());
+    std::remove(rec.c_str());
+    size_t back = 0, skips = 0, longest = 0, run = 0;
+    int last = -1;
+    for (size_t i = 2; i < pitch.size(); ++i) {   // the codec settles
+        const int n = static_cast<int>(std::lround(pitch[i]));
+        if (std::fabs(pitch[i] - n) > 0.25) continue;   // a piece with a step in it
+        if (last >= 0 && n < last) ++back;
+        if (last >= 0 && n > last + 1) ++skips;
+        run = n == last ? run + 1 : 1;
+        longest = std::max(longest, run);
+        last = n;
+    }
+    const double audio_s = 0.05 * static_cast<double>(pitch.size());
+    std::snprintf(m, sizeof(m), "the audio heard, %.2f s: %zu steps back, %zu steps missing, none longer than %.2f s (0.5 s each), up to step %d",
+                  audio_s, back, skips, 0.05 * longest, last);
+    if (back + skips > 0) {
+        std::printf("    pitch, in steps:");
+        for (const double q : pitch) std::printf(" %.1f", q);
+        std::printf("\n");
+    }
+    check(pitch.size() > 60 && back == 0 && skips == 0 && longest <= 11 && last >= 9, m);
+    std::snprintf(m, sizeof(m), "%.2f s of audio for %.2f s of packets: nothing was filled in", audio_s, 0.02 * static_cast<double>(v.back().p.received));
+    check(std::fabs(audio_s - 0.02 * static_cast<double>(v.back().p.received)) < 0.2, m);
+}
+
+void testHeldBurst(QCoreApplication& app) {
+    std::printf("\n--- held-burst: the frames held while Acquiring ---\n");
+    heldBurst(app, false);
+    heldBurst(app, true);
+}
+
+void testLatency(QCoreApplication& app) {
+    std::printf("\n--- latency: push to packet out ---\n");
+    struct Case { Modulation m; FECRate r; uint16_t opus_ms; };
+    for (const Case& c : {Case{Modulation::QPSK, FECRate::Rate_1_2, 20}, Case{Modulation::QAM16, FECRate::Rate_1_2, 10},
+                          Case{Modulation::QAM256, FECRate::Rate_2_3, 20}}) {
+        CarrierLinkConfig cfg;
+        double inside = 0.0, shown = 0.0;
+        size_t n = 0;
+        Counts end;
+        std::vector<Step> steps;
+        for (int i = 0; i < 700; ++i)
+            steps.push_back({10.0 + 0.03 * i, [&](AudioEngine& e, AppState& st) {
+                                 const AudioEngine::StreamPacketCounts p = e.streamPacketCounts(0, 0);
+                                 inside += static_cast<double>(p.sent - p.received);
+                                 shown  += static_cast<double>(snapshot(st).stats.rt_latency_ms);
+                                 ++n;
+                             }});
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                                    ec.stream_air = true;
+                                    st.stream_configs[0].enabled = true;
+                                    st.stream_configs[0].frame_ms = c.opus_ms;
+                                    setModcod(st, c.m, c.r);
+                                    toneStreams(st);
+                                },
+                                31.0, steps, [&](AudioEngine& e) {
+                                    cfg = e.linkConfigSnapshot(0);
+                                    end = countsOf(e, 0, 0);
+                                });
+        // The packets on their way, over the packets a second: the mean time
+        // each of them takes, whatever the engine says about it. A packet lost
+        // at the lock would count for good.
+        const double pps = 1000.0 / c.opus_ms;
+        const double truth = 1000.0 * inside / static_cast<double>(n) / pps;
+        const double said = shown / static_cast<double>(n);
+        const AirInterleaver il = airInterleaver(cfg.air.plan, airModeInfo(cfg.tx_mode), AirFraming::Broadcast);
+        char m[300];
+        std::snprintf(m, sizeof(m), "mode %u: %.0f ms shown, %.0f ms true (the interleaver %.0f ms, a frame %.0f ms)", cfg.tx_mode,
+                      said, truth, 1000.0 * airCellsToSeconds(cfg.air.plan, il.delay_cells), 1000.0 * frameSeconds(cfg));
+        // A frame reaches the loopback whole, so up to one frame less.
+        check(truth > 1000.0 * (airCellsToSeconds(cfg.air.plan, il.delay_cells) - frameSeconds(cfg)) && std::fabs(said - truth) <= 0.1 * truth, m);
+    }
+}
+
+void testFarEnd(QCoreApplication& app) {
+    std::printf("\n--- far-end: another end's preamble ---\n");
+    const std::string tap = outDir() + "/engine_stream_far_tap.f32", in = outDir() + "/engine_stream_far_in.f32";
+    const char* const kLong = "long preamble symbols";
+    CarrierLinkConfig far_cfg;
+    uint8_t K = 0;
+    const auto setup = [](AppState& st, AudioEngineConfig& ec) {
+        ec.stream_air = true;
+        ec.loopback_real_if = true;
+        setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+    };
+    (void)runEngine(app, setup, 0.1, {}, [&](AudioEngine& e) { K = e.linkConfigSnapshot(0).air.preamble_long_syms; });
+    const Run far = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                                  setup(st, ec);
+                                  st.frame.profile_long_syms = static_cast<uint8_t>(K + 2);
+                                  ec.tx_passband_tap_path = tap;
+                              },
+                              12.0, {}, [&](AudioEngine& e) { far_cfg = e.linkConfigSnapshot(0); });
+    printNotices(far);
+    std::vector<float> x;
+    if (std::FILE* f = std::fopen(tap.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        x.resize(static_cast<size_t>(std::ftell(f)) / 4);
+        std::fseek(f, 0, SEEK_SET);
+        x.resize(std::fread(x.data(), 4, x.size(), f));
+        std::fclose(f);
+    }
+    check(far_cfg.air.preamble_long_syms == K + 2 && x.size() > 400000, "the far end sends 2 long symbols more");
+    if (x.size() <= 400000) return;
+    size_t start = 0;
+    while (start < x.size() && std::fabs(x[start]) < 1e-4f) ++start;
+    const double one_s = (carrierPreambleSamples(far_cfg) + 1.3 * carrierFrameSamples(far_cfg)) / fsOf(far_cfg);
+
+    const auto listen = [&](const std::vector<float>& y, double noise, uint32_t seed, uint64_t& events) {
+        std::mt19937 g(seed);
+        std::normal_distribution<float> d(0.f, static_cast<float>(noise));
+        std::vector<float> z(y);
+        z.insert(z.begin(), 9600 + 131 * seed, 0.f);
+        z.insert(z.end(), 4 * 48000, 0.f);
+        for (float& q : z) q += d(g);
+        if (std::FILE* f = std::fopen(in.c_str(), "wb")) {
+            std::fwrite(z.data(), 4, z.size(), f);
+            std::fclose(f);
+        }
+        return runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+                             setup(st, ec);
+                             ec.rx_passband_source_path = in;
+                         },
+                         static_cast<double>(z.size()) / 48000.0, {},
+                         [&](AudioEngine& e) { events = e.carrierRxStatsSnapshot(0).far_long_events; }, false);
+    };
+    size_t counted = 0, said = 0;
+    uint64_t most = 0;
+    const std::vector<float> one(x.begin() + static_cast<ptrdiff_t>(start),
+                                 x.begin() + static_cast<ptrdiff_t>(start + static_cast<size_t>(one_s * 48000.0)));
+    for (uint32_t seed = 1; seed <= 12; ++seed) {
+        uint64_t events = 0;
+        const Run r = listen(one, 0.003, seed, events);
+        if (events > 0) ++counted;
+        most = std::max(most, events);
+        said += countNotices(r, kLong);
+    }
+    char m[300];
+    std::snprintf(m, sizeof(m), "one preamble, 12 times: the receiver reported it %zu times (up to %llu reports of one), and the engine said so %zu times",
+                  counted, static_cast<unsigned long long>(most), said);
+    check(counted > 0 && said == 0, m);
+    uint64_t events = 0;
+    const Run r = listen(x, 0.003, 1, events);
+    printNotices(r);
+    std::snprintf(m, sizeof(m), "a stream of them, %llu counted: said %zu time(s)", static_cast<unsigned long long>(events), countNotices(r, kLong));
+    check(countNotices(r, kLong) == 1, m);
+    check(countNotices(r, "plan check") == 0, "no notice about the plan check");
+    std::remove(tap.c_str());
+    std::remove(in.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -444,6 +1034,12 @@ int main(int argc, char** argv) {
             {"robust-fft64", testRobustFft64},
             {"own-codec", testOwnCodec},
             {"two-carriers", testTwoCarriers},
+            {"mode-change", testModeChange},
+            {"refusals", testRefusals},
+            {"front-end", testFrontEnd},
+            {"held-burst", testHeldBurst},
+            {"latency", testLatency},
+            {"far-end", testFarEnd},
         },
         {}};
     return runProgram(program, argc, argv);

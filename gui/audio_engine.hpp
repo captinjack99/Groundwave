@@ -63,6 +63,7 @@
 #include <QTimer>
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -231,6 +232,9 @@ struct TxFeedPlan {
     std::array<uint32_t, kAirSuperframeFrames> taken{};    ///< packet bytes frame f takes
     std::array<uint32_t, kAirSuperframeFrames> allowed{};  ///< packet bytes that may wait before frame f
     double   bytes_per_second = 0.0;    ///< the link's rate, preambles included
+    std::array<uint32_t, kAirSuperframeFrames> first_word{};   ///< codeword of the superframe that starts first in frame f
+    std::array<uint32_t, kAirSuperframeFrames> words{};        ///< codewords that take their containers in frame f
+    uint32_t word_count       = 0;      ///< codewords a superframe
     uint32_t empty_frames     = 0;      ///< the longest run of frames that take nothing
     double   longest_wait_s   = 0.0;    ///< longest time between the starts of two frames that take something
 };
@@ -594,6 +598,10 @@ public:
     /// engine thread like linkConfigSnapshot; default while the carrier has no link.
     CarrierTxStats carrierTxStatsSnapshot(size_t carrier) const;
     TxFeedPlan     txFeedPlanSnapshot(size_t carrier) const;
+    /// Observation (tests), stream air interface: decoded samples a channel that wait for the
+    /// monitor device, and those dropped because too many waited.
+    size_t   monitorBacklog() const { return monitor_backlog_now_.load(std::memory_order_relaxed); }
+    uint64_t monitorDropped() const { return monitor_dropped_.load(std::memory_order_relaxed); }
 
     /// TEST SEAM. Changes the mode of the TRANSMITTER only (CarrierTx::setMode),
     /// from the next frame on, without a rebuild: the receiver is not told and
@@ -726,6 +734,20 @@ private:
         bool     tx_stall_said = false;         ///< "the mix has not taken its samples" was said (loopback)
         float    level_db = 0.f;                ///< carrier level on the summed route (0 on the modem route)
         std::array<std::chrono::steady_clock::time_point, PENDING_RING> pending_tx_times{};
+        // Latency on the stream air interface: the packets in the transmitter's
+        // queue (time of the push, bytes with their overhead), and for every
+        // codeword of the superframe the push times of the packets that end in it.
+        struct PushRecord { double at_s; size_t bytes; };
+        struct PushStamp  { double sum_s = 0.0; uint32_t n = 0; };
+        std::deque<PushRecord> push_log;
+        size_t                 push_log_used = 0;   ///< bytes of the first one already on their way
+        std::vector<PushStamp> push_stamps;
+        // Stream air interface, receive: how much audio comes at once.
+        double   hold_run_s   = 0.0;     ///< frames held while Acquiring, of the lock now being decoded
+        int      rx_wait_mode = -1;
+        double   rx_wait_s    = 0.0;     ///< longest time between two containers of the mode received
+        bool     far_long_open = false;  ///< another end's preamble was counted once, at far_long_from
+        uint64_t far_long_from = 0;
         std::atomic<size_t>   tx_queue_peak_bytes{0};   ///< largest CarrierTx::queuedBytes() after a frame
         std::array<std::atomic<uint64_t>, MAX_STREAMS> sent_packets{};      ///< pushed to CarrierTx, per stream
         std::array<std::atomic<uint64_t>, MAX_STREAMS> received_packets{};  ///< popped from CarrierRx, per stream
@@ -1218,6 +1240,28 @@ private:
      *  pulled is lost with the stream, and packets left behind it would delay
      *  all the audio that follows. */
     void   placeTxStream(Carrier& c);
+    /** Stream air interface: the user changed the modulation or code rate of
+     *  running carriers and nothing else. Their transmitters start again in the
+     *  new mode at the clock's position; the receivers, the converters, and the
+     *  other carrier keep running, and a receiver of the changed signal tunes in
+     *  again. False, with nothing on the air changed, when more than that
+     *  changed or the new mode needs another preamble, another channel filter,
+     *  or a refusal: a rebuild follows. */
+    bool   restartInNewModes();
+    std::string configWithoutModes();   ///< the configuration as text without the carriers' modes; state_.mtx held
+    void   describeTxChain(const CarrierLinkConfig& lc);
+    /** Stream air interface: `pulled` bytes left the packet queue into the
+     *  containers of frame `counter`; keep the push times of the packets that
+     *  end in each of them. */
+    void   stampContainers(Carrier& c, uint8_t counter, size_t pulled);
+    /** The latency of the packets of the codewords frame f completed: from the
+     *  push of the packet to now. Frames held while Acquiring are left out: they
+     *  waited for the lock, not for the link. */
+    void   measureLatency(Carrier& c, const CarrierRxFrame& f);
+    void   handleStreamFrame(Carrier& c, const CarrierRxFrame& f);
+    std::string built_config_;          ///< configWithoutModes() as syncConfig() read it (stream air interface)
+    uint64_t    built_gen_ = 0;         ///< config_gen_ at the last rebuild
+    bool        ecfg_since_build_ = false;   ///< setEngineConfig() ran since the last build
     /** engineNow() as nanoseconds since the Unix epoch, for the frame counter:
      *  the system clock at start-up plus the engine's own clock since. */
     uint64_t airNowUnixNs() const;
@@ -1246,6 +1290,13 @@ private:
      *  event count rises and it is new, or it was last said FAR_END_NOTICE_INTERVAL_S
      *  ago; a far end that matches clears what was said. */
     void reportFarEnd(Carrier& c);
+    /** VCM and adaptive modulation run on the frame format that tells the
+     *  receiver the mode in every frame. The stream air interface does not, so
+     *  there both are refused (refuseModeSchedules) and the carrier keeps its
+     *  configured mode. */
+    bool vcmRuns() const { return !ecfg_.stream_air && ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1; }
+    bool amcRuns() const { return !ecfg_.stream_air && ecfg_.use_amc; }
+    void refuseModeSchedules();         ///< says so, one sentence each, once a start
     /** Tell the user when the carrier receiver removed input samples that were not valid
      *  numbers (or were impossibly large): one notice with the carrier and the count since the
      *  last notice, and again no sooner than REJECTED_INPUT_NOTICE_INTERVAL_S later if more
@@ -1513,6 +1564,15 @@ private:
     /// Longest the decoded-audio monitor may run behind, in samples: two
     /// frame periods plus 150 ms (see drainPlayback). Updated per frame.
     size_t monitor_backlog_limit_ = 12000;
+    /// Stream air interface: decoded audio that waits for room in the playback
+    /// rings, left and right, so that the burst at a lock is played whole. The
+    /// bound (monitor_backlog_limit_ plus the longest hold) is queueMonitor()'s.
+    std::array<std::vector<float>, 2> monitor_wait_;
+    double              monitor_hold_s_ = 0.0;
+    std::atomic<size_t>   monitor_backlog_now_{0};
+    std::atomic<uint64_t> monitor_dropped_{0};
+    void queueMonitor(const float* left, const float* right, size_t n);
+    void pumpMonitor();
 
     // ---- Loopback channel model ----
     std::mt19937 awgn_rng_{0x9E3779B9u};
