@@ -211,7 +211,7 @@ void TxPanel::buildUi() {
     connect(fec_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &TxPanel::onFecChanged);
 
-    // Frame shape. Automatic (0) derives it from the plan; a pinned value must
+    // Preamble length. Automatic (0) derives it from the plan; a pinned value must
     // be the same at both ends of a link.
     long_syms_spin_ = new QSpinBox;
     long_syms_spin_->setRange(0, 16);
@@ -223,21 +223,10 @@ void TxPanel::buildUi() {
         "and not below the count its most robust mode needs to acquire its "
         "preamble (shown below).");
     addRow("Pre", long_syms_spin_);
-    symbols_spin_ = new QSpinBox;
-    symbols_spin_->setRange(0, 4096);
-    symbols_spin_->setSpecialValueText("automatic");
-    symbols_spin_->setKeyboardTracking(false);
-    symbols_spin_->setToolTip(
-        "Frame length in OFDM symbols. Automatic derives it from the plan's "
-        "modes; a pinned length must be the same at both ends of a link, enough "
-        "for one codeword of the longest mode, and no longer than a 12 s frame.");
-    addRow("Syms", symbols_spin_);
     profile_label_ = makeValueLabel("");
     profile_label_->setWordWrap(true);
     root->addWidget(profile_label_);
     connect(long_syms_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
-            this, [this](int) { onFrameProfileChanged(); });
-    connect(symbols_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
             this, [this](int) { onFrameProfileChanged(); });
 
     // --- OFDM ---
@@ -577,7 +566,6 @@ void TxPanel::refreshFromState() {
     mod_combo_->blockSignals(blocked);
     fec_combo_->blockSignals(blocked);
     long_syms_spin_->blockSignals(blocked);
-    symbols_spin_->blockSignals(blocked);
     cp_combo_->blockSignals(blocked);
     fft_combo_->blockSignals(blocked);
     sr_combo_->blockSignals(blocked);
@@ -593,9 +581,8 @@ void TxPanel::refreshFromState() {
     cp_combo_->setCurrentIndex(static_cast<int>(s_cp));
 
     long_syms_spin_->setValue(static_cast<int>(s_frame.profile_long_syms));
-    symbols_spin_->setValue(static_cast<int>(s_frame.profile_symbols));
     {
-        // The derived shape beside the fields (for the configured mode alone;
+        // The derived count beside the field (for the configured mode alone;
         // VCM slots and adaptive modulation can lengthen it), or the sentence
         // that refuses a pinned value.
         const FrameProfileNote note = frameProfileNote(s_ofdm, s_frame);
@@ -661,7 +648,6 @@ void TxPanel::refreshFromState() {
     mod_combo_->blockSignals(false);
     fec_combo_->blockSignals(false);
     long_syms_spin_->blockSignals(false);
-    symbols_spin_->blockSignals(false);
     cp_combo_->blockSignals(false);
     fft_combo_->blockSignals(false);
     sr_combo_->blockSignals(false);
@@ -815,7 +801,6 @@ void TxPanel::onFecChanged(int idx) {
 void TxPanel::onFrameProfileChanged() {
     if (updating_) return;
     int k = long_syms_spin_->value();
-    const int n = symbols_spin_->value();
     if (k == 1) {
         // One step up from automatic lands on the lowest count the plan accepts,
         // not on a value below it.
@@ -829,9 +814,8 @@ void TxPanel::onFrameProfileChanged() {
         const unsigned lo = derivedLongSyms(o, f);
         if (f.profile_long_syms == 0 && lo >= 2) k = static_cast<int>(lo);
     }
-    const bool ok = applyEdit("Frame shape", [k, n](AppState& s) {
+    const bool ok = applyEdit("Frame shape", [k](AppState& s) {
         s.frame.profile_long_syms = static_cast<uint8_t>(k);
-        s.frame.profile_symbols   = static_cast<uint32_t>(n);
         s.preset_modified = true;
     });
     refreshFromState();

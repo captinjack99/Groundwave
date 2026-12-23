@@ -22,9 +22,11 @@
  *     applied or none of it (loadConfigDocument),
  *   - a configuration file never keys the transmitter.
  *
- * Version 4 (kConfigVersion) groups the device rates ("device"), lists one or
- * two carriers ("carriers", each with its numerology or a band "plan"), and
- * keeps the rest of version 3. Versions 2 and 3 still load, into carrier 1.
+ * Version 4 groups the device rates ("device"), lists one or two carriers
+ * ("carriers", each with its numerology or a band "plan"), and keeps the rest
+ * of version 3. Version 5 (kConfigVersion) is version 4 without the frame
+ * length in "frame_profile". Version 4 files still load, and versions 2 and 3
+ * load into carrier 1.
  *
  * Wiring and calibration (all keys optional): each carrier's "tx_route",
  * "rx_route" ("real(<channel>)" or "iq(<I>,<Q>)", 0-based) and
@@ -45,13 +47,14 @@
  * FrameParams (16-QAM, cyclic prefix 1/8, no CP window, no PAPR reserve, FEC rate
  * 1/2, a preamble every 50 frames, and without a plan FFT 256 at 48 kHz with
  * automatic guards) and a version 4 file carries no other state of the carrier.
- * Frame shape (optional): a carrier's "frame_profile" object, {"long_syms": K,
- * "symbols": N}, pins the number of long preamble bodies (0 or 2 to 16) and the
- * frame length in OFDM symbols (0 or 1 to 4096). 0 means derive it from the
- * modes the plan declares; both ends of a link must carry the same values. It
- * is written only when one of the two is not 0, so a file without it loads and
+ * Preamble (optional): a carrier's "frame_profile" object, {"long_syms": K},
+ * pins the number of long preamble bodies (0 or 2 to 16). 0 means derive it
+ * from the modes the plan declares; both ends of a link must carry the same
+ * value. It is written only when it is not 0, so a file without it loads and
  * saves unchanged, and it is not part of a preset. A value out of range or not
- * a whole number refuses the file.
+ * a whole number refuses the file. The frame length is fixed by the air format:
+ * a "symbols" key from a version 4 file is dropped, with a note when it pinned
+ * a length.
  * Session persistence for the application is loadSessionState() and
  * saveSessionState() at the end of this file.
  */
@@ -167,8 +170,9 @@ private:
 /// Version this build writes. Versions 2 and 3 are still read, into carrier 1
 /// with no plan (version 2 differs from 3 in the meaning of the converter-
 /// filter tap counts, which the reader translates, see
-/// detail::readModemRestFields). Version 4 adds "device" and "carriers".
-constexpr int kConfigVersion = 4;
+/// detail::readModemRestFields). Version 4 adds "device" and "carriers",
+/// and version 5 drops "symbols" from a carrier's "frame_profile".
+constexpr int kConfigVersion = 5;
 
 // =========================================================================
 // Reader limits
@@ -1454,13 +1458,13 @@ inline bool readProfileCount(const JsonValue& obj, const char* key, unsigned lo,
     return true;
 }
 
-/** A carrier's optional "frame_profile" object into the frame fields. Both
- *  fields start at 0 (automatic) whatever they held, so a file without the
- *  object, or with one key of it, never keeps a shape the session had pinned. */
+/** A carrier's optional "frame_profile" object into the frame fields. The
+ *  field starts at 0 (automatic) whatever it held, so a file without the
+ *  object never keeps a preamble the session had pinned. The "symbols" key of
+ *  a version 4 file is read and dropped. */
 inline void readFrameProfile(const JsonValue& cv, FrameParams& f, const std::string& ctx,
                              std::vector<std::string>& errors) {
     f.profile_long_syms = 0;
-    f.profile_symbols = 0;
     if (!cv.has("frame_profile")) return;
     const JsonValue& pv = cv.at("frame_profile");
     const std::string path = ctx + "frame_profile ";
@@ -1468,11 +1472,16 @@ inline void readFrameProfile(const JsonValue& cv, FrameParams& f, const std::str
         cfgErr(errors, ctx + "frame_profile: not an object");
         return;
     }
-    uint32_t k = 0, n = 0;
-    const bool ok_k = readProfileCount(pv, "long_syms", 2, 16, path, k, errors);
-    const bool ok_n = readProfileCount(pv, "symbols", 1, 4096, path, n, errors);
-    if (ok_k) f.profile_long_syms = static_cast<uint8_t>(k);
-    if (ok_n) f.profile_symbols = n;
+    uint32_t k = 0;
+    if (readProfileCount(pv, "long_syms", 2, 16, path, k, errors))
+        f.profile_long_syms = static_cast<uint8_t>(k);
+    if (pv.has("symbols")) {
+        const JsonValue& sv = pv.at("symbols");
+        if (!(sv.isFiniteNumber() && sv.n == 0.0))
+            cfgErr(errors, ctx + "frame_profile symbols: the frame length is no longer a setting "
+                           "(the air format fixes it), so your pinned length was dropped and your "
+                           "other settings were kept");
+    }
 }
 
 inline void readModemResamplerFields(const JsonValue& v, ModemConfig& m,
@@ -1622,11 +1631,10 @@ inline void writeCarrier(JsonWriter& w, const OFDMParams& o, const FrameParams& 
     writeOFDMUserFields(w, o);
     w.key("normalize_level"); w.valueBool(o.normalize_level);
     writeFrameFields(w, f);
-    if (f.profile_long_syms != 0 || f.profile_symbols != 0) {
+    if (f.profile_long_syms != 0) {
         w.key("frame_profile");
         w.beginObject();
         w.key("long_syms"); w.valueInt(f.profile_long_syms);
-        w.key("symbols");   w.valueInt(f.profile_symbols);
         w.endObject();
     }
     const std::string tx_text = formatRoute(tx_route);
@@ -1812,11 +1820,10 @@ inline CarrierPlan unplannedCarrierPlan(uint32_t device_rate, double center,
 }
 
 /** Empty when the link layer can be built on numerology `o`; otherwise the
- *  sentence the engine gives at start for it: a cyclic prefix longer than half
+ *  sentence the link builder gives for it: a cyclic prefix longer than half
  *  the FFT, or too few data carriers for a preamble the receiver can acquire
- *  even with 16 long symbols (the sentence linkFrameProfileFor throws).
- *  Anything else the link build can refuse is left to the engine. Neither
- *  refusal depends on the carrier's modes. */
+ *  even with 16 long symbols. Anything else the link build can refuse is left
+ *  to the engine. Neither refusal depends on the carrier's modes. */
 inline std::string carrierLinkProblem(const OFDMParams& o) {
     SubcarrierAllocation alloc;
     try {
@@ -1825,110 +1832,62 @@ inline std::string carrierLinkProblem(const OFDMParams& o) {
         return std::string();   // the plan's own refusal names it
     }
     if (alloc.dataCount() == 0) return std::string();
-    if (o.cpLength() > o.fft_size / 2) {
-        CarrierLinkConfig cfg;
-        cfg.ofdm = o;
-        cfg.frame.data_cells_per_symbol = alloc.dataCount();
-        cfg.frame.symbols_per_frame = 1;
-        cfg.frame.pls_copies = 1;
-        cfg.frame.preamble_long_syms = 16;
-        return validateCarrierLinkConfig(cfg);
-    }
-    if (linkPreambleMinLongSyms(o) == 0) {
-        // The builder states the refusal; any table mode serves to ask it.
-        for (unsigned m = 0; m < 256; ++m) {
-            if (!linkMode(static_cast<uint8_t>(m))) continue;
-            try {
-                (void)makeCarrierLinkConfig(
-                    o, linkFrameProfileFor(o, {static_cast<uint8_t>(m)}, 0.100), 1.0);
-            } catch (const std::invalid_argument& e) {
-                return e.what();
-            }
-            break;
+    if (o.cpLength() <= o.fft_size / 2 && linkPreambleMinLongSyms(o) != 0) return std::string();
+    // The builder states the refusal; any table mode serves to ask it.
+    for (unsigned m = 0; m < 256; ++m) {
+        if (!linkMode(static_cast<uint8_t>(m))) continue;
+        try {
+            (void)makeCarrierLinkConfig(o, CarrierModes{{static_cast<uint8_t>(m)}});
+        } catch (const std::invalid_argument& e) {
+            return e.what();
         }
+        break;
     }
     return std::string();
 }
 
-/** The most OFDM symbols a frame of numerology `o` may hold: what
- *  kCarrierMaxFrameSeconds allows, and at most 4096. */
-inline size_t maxFrameSymbolsOf(const OFDMParams& o) {
-    const size_t len = o.symbolLength();
-    if (len == 0) return 0;
-    const double rate = static_cast<double>(o.sample_rate ? o.sample_rate : 48000u);
-    const double n = std::floor(kCarrierMaxFrameSeconds * rate / static_cast<double>(len));
-    return n >= 4096.0 ? size_t{4096} : static_cast<size_t>(n);
+/** The long symbols (K) of a carrier's preamble, from the modes it declares and
+ *  the pin in `frame` (FrameParams::profile_long_syms). With the pin at 0 it is
+ *  the largest linkPreambleLongSymsFor() over the declared modes. A pin is used
+ *  as it is, after it has been held against that count (never below
+ *  linkPreambleMinLongSyms) and against 16. A value outside is refused, never
+ *  raised or lowered: throws std::invalid_argument with a sentence that names
+ *  the field, its value, and the limit. Also throws for a carrier too narrow
+ *  for any preamble. Both ends of a link must carry the same value. */
+inline unsigned preambleLongSymsOfPlan(const OFDMParams& o,
+                                       const std::vector<uint8_t>& declared,
+                                       const FrameParams& frame) {
+    if (declared.empty())
+        throw std::invalid_argument("The carrier declares no mode: give at least one.");
+    if (linkPreambleMinLongSyms(o) == 0) throw std::invalid_argument(carrierLinkProblem(o));
+    unsigned derived = 2;
+    for (const uint8_t m : declared)
+        derived = std::max<unsigned>(derived, linkPreambleLongSymsFor(m, o));
+    const unsigned k = frame.profile_long_syms;
+    if (k == 0) return derived;
+    const std::string fix = " Set it to 0 for automatic.";
+    const unsigned lo = std::max<unsigned>(derived, linkPreambleMinLongSyms(o));
+    if (k > 16u)
+        throw std::invalid_argument("Frame profile long_syms is " + std::to_string(k) +
+                                    ", above the 16 a preamble can hold. Lower it." + fix);
+    if (k < lo)
+        throw std::invalid_argument(
+            "Frame profile long_syms is " + std::to_string(k) + ", below the " +
+            std::to_string(lo) + " this plan's most robust mode needs to acquire its preamble on " +
+            std::to_string(computeAllocation(o).dataCount()) + " data carriers. Raise it." + fix);
+    return k;
 }
 
-/** The frame profile of a carrier from the modes it declares and the frame
- *  shape pinned in `frame` (FrameParams::profile_long_syms and
- *  profile_symbols). A field at 0 is derived from the plan
- *  (linkFrameProfileFor); a nonzero field is used as it is, after it has been
- *  held against what the plan needs: long_syms at least the count automatic
- *  would pick for the declared modes (the one that gives the most robust mode
- *  its preamble energy; never below linkPreambleMinLongSyms) and at most 16;
- *  symbols at least the smallest
- *  frame that holds a codeword of each declared mode (linkMinFrameSymbols) and
- *  at most what kCarrierMaxFrameSeconds allows. A value outside that is refused,
- *  never raised or lowered: throws std::invalid_argument with a sentence that
- *  names the field, its value, and the limit. The PLS copy count is always
- *  derived. Both ends of a link must carry the same values. */
+/** The frame profile of a carrier on the header frame format: the profile the
+ *  plan derives (linkFrameProfileFor), with K pinned as
+ *  preambleLongSymsOfPlan() allows. */
 inline LinkFrameProfile frameProfileOfPlan(const OFDMParams& o,
                                            const std::vector<uint8_t>& declared,
                                            const FrameParams& frame,
                                            double frame_target_s = 0.100) {
-    const LinkFrameProfile derived = linkFrameProfileFor(o, declared, frame_target_s);
-    if (frame.profile_long_syms == 0 && frame.profile_symbols == 0) return derived;
-    const size_t n_data = computeAllocation(o).dataCount();
-    const std::string fix = " Set it to 0 for automatic.";
-    unsigned k = derived.K;
-    if (frame.profile_long_syms != 0) {
-        k = frame.profile_long_syms;
-        const unsigned lo = std::max<unsigned>(
-            {2u, static_cast<unsigned>(linkPreambleMinLongSyms(o)),
-             static_cast<unsigned>(derived.K)});
-        if (k > 16u)
-            throw std::invalid_argument(
-                "Frame profile long_syms is " + std::to_string(k) +
-                ", above the 16 a preamble can hold. Lower it." + fix);
-        if (k < lo)
-            throw std::invalid_argument(
-                "Frame profile long_syms is " + std::to_string(k) + ", below the " +
-                std::to_string(lo) + " this plan's most robust mode needs to acquire its preamble on " +
-                std::to_string(n_data) + " data carriers. Raise it." + fix);
-    }
-    if (frame.profile_symbols != 0) {
-        LinkFrameConfig fc;
-        fc.data_cells_per_symbol = n_data;
-        fc.pls_copies = derived.pls_copies;
-        fc.preamble_long_syms = static_cast<uint8_t>(k);
-        std::vector<uint8_t> modes = declared;
-        std::sort(modes.begin(), modes.end());
-        modes.erase(std::unique(modes.begin(), modes.end()), modes.end());
-        size_t need = 0;
-        for (const uint8_t m : modes) {
-            std::string why;
-            const size_t sy = linkMinFrameSymbols(fc, m, 1, &why);
-            if (sy == 0)
-                throw std::invalid_argument("No frame of up to 4096 OFDM symbols holds a codeword of mode " +
-                                            std::to_string(m) + " (" + why + ").");
-            need = std::max(need, sy);
-        }
-        const size_t hi = maxFrameSymbolsOf(o);
-        if (frame.profile_symbols < need)
-            throw std::invalid_argument(
-                "Frame profile symbols is " + std::to_string(frame.profile_symbols) +
-                ", below the " + std::to_string(need) +
-                " OFDM symbols the plan's longest mode needs. Raise it." + fix);
-        if (frame.profile_symbols > hi)
-            throw std::invalid_argument(
-                "Frame profile symbols is " + std::to_string(frame.profile_symbols) +
-                ", above the " + std::to_string(hi) + " that a " +
-                std::to_string(static_cast<int>(kCarrierMaxFrameSeconds)) +
-                " s frame holds on this carrier. Lower it." + fix);
-    }
-    return linkFrameProfileFor(o, declared, frame_target_s,
-                               frame.profile_long_syms, frame.profile_symbols);
+    if (frame.profile_long_syms == 0) return linkFrameProfileFor(o, declared, frame_target_s);
+    const unsigned k = preambleLongSymsOfPlan(o, declared, frame);
+    return linkFrameProfileFor(o, declared, frame_target_s, static_cast<uint8_t>(k));
 }
 
 /** The plan of carrier `index` (0 = carrier 1, 1 = carrier 2) as
@@ -2076,17 +2035,17 @@ inline std::string carriersProblem(const AppState& state,
         const std::string why = carrierLinkProblem(p.ofdm);
         if (!why.empty()) return why;
     }
-    // A frame shape pinned in the plan is held against what the carrier's
+    // A preamble pinned in the plan is held against what the carrier's
     // modes need, with the sentence the engine gives at start.
     for (size_t i = 0; i < n; ++i) {
         const FrameParams& fr = (i == 0) ? state.frame : state.carrier2.frame;
-        if (!plans[i].ok || (fr.profile_long_syms == 0 && fr.profile_symbols == 0)) continue;
+        if (!plans[i].ok || fr.profile_long_syms == 0) continue;
         const CarrierModeSet set = sets ? (*sets)[i] : fixedModeSetOf(state, i);
         std::vector<uint8_t> declared;
         for (const int m : set.modes) declared.push_back(static_cast<uint8_t>(m));
         if (declared.empty()) continue;   // the mode's own refusal comes first
         try {
-            (void)frameProfileOfPlan(plans[i].ofdm, declared, fr);
+            (void)preambleLongSymsOfPlan(plans[i].ofdm, declared, fr);
         } catch (const std::invalid_argument& e) {
             return "Carrier " + std::to_string(i + 1) + ": " + e.what();
         }
@@ -2267,7 +2226,7 @@ inline std::string configSaveProblem(const AppState& state) {
 // Serialize AppState config → JSON string
 // =========================================================================
 
-/** Write the configuration as a version-4 document.
+/** Write the configuration as a version-5 document.
  *
  *  tx_enabled is NOT written: the transmitter is never keyed by a file. */
 inline std::string serializeConfig(const AppState& state) {
@@ -2814,7 +2773,8 @@ inline void collectUnreadKeys(const JsonValue& v, const std::string& path,
  * gives the same state and the same file. Also noted: keys no reader asked
  * for, and a file that asked for transmit on.
  *
- * Versions: 4 is what is written. 2 and 3 are read as one carrier with no
+ * Versions: 5 is what is written. 4 is read like 5, except that a pinned frame
+ * length is dropped with a note. 2 and 3 are read as one carrier with no
  * plan in carrier 1 (the guard-based compatibility fill); version-2 filter
  * tap counts are translated as before.
  */
@@ -2835,7 +2795,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         }
 
         // Version check: this build writes kConfigVersion and still reads 2
-        // and 3. A file with no version key is a version-2 file.
+        // to 4. A file with no version key is a version-2 file.
         int file_version = 2;
         if (root.has("version")) {
             const JsonValue& vv = root.at("version");
@@ -2843,9 +2803,10 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                 refusal = "version: not a whole number.";
                 return false;
             }
-            if (vv.n != 2.0 && vv.n != 3.0 && vv.n != static_cast<double>(kConfigVersion)) {
+            if (vv.n != 2.0 && vv.n != 3.0 && vv.n != 4.0 &&
+                vv.n != static_cast<double>(kConfigVersion)) {
                 refusal = "Configuration version " + numToStr(vv.n) +
-                          " is not supported (this build reads versions 2, 3, and " +
+                          " is not supported (this build reads versions 2, 3, 4, and " +
                           std::to_string(kConfigVersion) + ").";
                 return false;
             }
@@ -2895,7 +2856,6 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             if (const JsonValue* o = section("ofdm"))
                 detail::readOFDMFields(*o, st.ofdm, "", errs);
             st.frame.profile_long_syms = 0;
-            st.frame.profile_symbols = 0;
             if (const JsonValue* f = section("frame"))
                 detail::readFrameFields(*f, st.frame, "", errs);
             if (const JsonValue* m = section("modem"))
@@ -2976,7 +2936,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             }
 
             if (!root.has("carriers")) {
-                refusal = "carriers: missing (a version 4 file lists one or two carriers).";
+                refusal = "carriers: missing (a file of this version lists one or two carriers).";
                 return false;
             }
             const JsonValue& ca = root.at("carriers");

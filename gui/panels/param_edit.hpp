@@ -13,11 +13,11 @@
 namespace gw {
 
 /**
- * What the editor shows beside a carrier's frame-shape fields (FrameParams::
- * profile_long_syms and profile_symbols), for the configured mode alone:
- * `derived` is the shape the plan gives with both at 0 (empty when the carrier
- * has no mode or no frame to show); `problem` is the sentence frameProfileOfPlan
- * refuses a pinned value with, empty when nothing is pinned or the pin is fine.
+ * What the editor shows beside a carrier's preamble field (FrameParams::
+ * profile_long_syms), for the configured mode alone: `derived` is the count the
+ * plan gives with the field at 0 (empty when the carrier has no mode); `problem`
+ * is the sentence preambleLongSymsOfPlan refuses a pinned value with, empty when
+ * nothing is pinned or the pin is fine.
  */
 struct FrameProfileNote {
     std::string derived;
@@ -30,18 +30,18 @@ inline FrameProfileNote frameProfileNote(const OFDMParams& o, const FrameParams&
     if (base < 0) return n;
     const std::vector<uint8_t> declared{static_cast<uint8_t>(base)};
     try {
-        const LinkFrameProfile p = linkFrameProfileFor(o, declared, 0.100);
-        n.derived = std::to_string(static_cast<int>(p.K)) + " long symbols, " +
-                    std::to_string(p.symbols) + " symbols";
+        FrameParams unpinned = f;
+        unpinned.profile_long_syms = 0;
+        n.derived = std::to_string(preambleLongSymsOfPlan(o, declared, unpinned)) + " long symbols";
     } catch (const std::invalid_argument& e) {
         // The carrier cannot be framed at all; the sentence says why, and a
         // pin cannot help it.
         n.derived = e.what();
         return n;
     }
-    if (f.profile_long_syms != 0 || f.profile_symbols != 0) {
+    if (f.profile_long_syms != 0) {
         try {
-            (void)frameProfileOfPlan(o, declared, f, 0.100);
+            (void)preambleLongSymsOfPlan(o, declared, f);
         } catch (const std::invalid_argument& e) {
             n.problem = e.what();
         }
@@ -54,16 +54,18 @@ inline FrameProfileNote frameProfileNote(const OFDMParams& o, const FrameParams&
 inline unsigned derivedLongSyms(const OFDMParams& o, const FrameParams& f) {
     const int base = linkModeFor(o.modulation, f.fec_rate);
     if (base < 0) return 0;
+    FrameParams unpinned = f;
+    unpinned.profile_long_syms = 0;
     try {
-        return linkFrameProfileFor(o, {static_cast<uint8_t>(base)}, 0.100).K;
+        return preambleLongSymsOfPlan(o, {static_cast<uint8_t>(base)}, unpinned);
     } catch (const std::invalid_argument&) {
         return 0;
     }
 }
 
 /**
- * Pinned frame shapes belong to the carrier, not to a modem preset. A preset
- * never stores them, and applying one leaves the carrier's pins as they are.
+ * A pinned preamble belongs to the carrier, not to a modem preset. A preset
+ * never stores it, and applying one leaves the carrier's pin as it is.
  * A preset whose modes need more than a kept pin allows is refused instead:
  * the sentence is the one the TX panel shows for the same pin. Empty when the
  * preset can be applied. The caller holds the state lock.
@@ -72,10 +74,9 @@ inline std::string presetPinProblem(const AppState& s, int slot) {
     if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return {};
     const PresetConfig& pc = s.presets[static_cast<size_t>(slot)];
     if (!pc.valid) return {};
-    if (s.frame.profile_long_syms == 0 && s.frame.profile_symbols == 0) return {};
+    if (s.frame.profile_long_syms == 0) return {};
     FrameParams f = pc.frame;
     f.profile_long_syms = s.frame.profile_long_syms;
-    f.profile_symbols = s.frame.profile_symbols;
     return frameProfileNote(pc.ofdm, f).problem;
 }
 
@@ -113,12 +114,11 @@ inline std::string paramEditProblem(const OFDMParams& o0, const FrameParams& f0,
         for (const auto& b : before) if (a == b) { known = true; break; }
         if (!known) return a;
     }
-    // A frame shape pinned by this edit is held against what the configured
+    // A preamble pinned by this edit is held against what the configured
     // mode needs (VCM slots and the adaptive ladder add modes the engine
-    // judges at start). A shape the carrier cannot be framed in at all, with
+    // judges at start). A carrier that cannot be framed at all, with
     // or without the pin, is not this edit's doing.
-    if (f1.profile_long_syms != f0.profile_long_syms ||
-        f1.profile_symbols != f0.profile_symbols) {
+    if (f1.profile_long_syms != f0.profile_long_syms) {
         const std::string pin = frameProfileNote(o1, f1).problem;
         if (!pin.empty()) return pin;
     }

@@ -151,10 +151,10 @@ void InfoPanel::buildUi() {
     c2_streams_ = addRow(c2, "Streams");
     c2_shape_   = addRow(c2, "Frame shape");
     c2_shape_->setToolTip(
-        "Carrier 2's preamble long symbols and frame length, read only. "
+        "Carrier 2's preamble long symbols, read only. "
         "Carrier 2 has no editor: change them with the carrier's "
         "\"frame_profile\" entry in the configuration file, then load the "
-        "file. Both ends of a link must carry the same values.");
+        "file. Both ends of a link must carry the same value.");
     c2_sync_    = addRow(c2, "Sync");
     c2_snr_     = addRow(c2, "SNR");
     c2_fer_     = addRow(c2, "FER");
@@ -300,19 +300,12 @@ void InfoPanel::refreshCarrier2(const CarrierReadout& c2) {
     c2_streams_->setText(sl.isEmpty() ? QString("—") : sl.join(", "));
 
     uint8_t pin_k = 0;
-    uint32_t pin_n = 0;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         pin_k = state_.carrier2.frame.profile_long_syms;
-        pin_n = state_.carrier2.frame.profile_symbols;
     }
-    if (pin_k == 0 && pin_n == 0) {
-        c2_shape_->setText("automatic");
-    } else {
-        c2_shape_->setText(QString("pinned: long_syms %1, symbols %2")
-            .arg(pin_k == 0 ? QString("automatic") : QString::number(pin_k))
-            .arg(pin_n == 0 ? QString("automatic") : QString::number(pin_n)));
-    }
+    c2_shape_->setText(pin_k == 0 ? QString("automatic")
+                                  : QString("pinned: long_syms %1").arg(static_cast<int>(pin_k)));
 
     c2_sync_->setText(c2SyncName(c2.stats.sync_state));
     c2_snr_->setText(std::isfinite(c2.stats.snr_db)

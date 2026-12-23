@@ -123,8 +123,7 @@ private:
     QLabel*      hier_status_    = nullptr;  // shows current hier mode summary
     QComboBox*   fec_combo_;
     QSpinBox*    long_syms_spin_ = nullptr;  // pinned long preamble bodies, 0 = automatic
-    QSpinBox*    symbols_spin_   = nullptr;  // pinned frame length in symbols, 0 = automatic
-    QLabel*      profile_label_  = nullptr;  // the derived shape, or why a pin is refused
+    QLabel*      profile_label_  = nullptr;  // the derived count, or why a pin is refused
     QComboBox*   cp_combo_;
     QComboBox*   fft_combo_;
     QComboBox*   sr_combo_;

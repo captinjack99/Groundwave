@@ -198,18 +198,17 @@ void testPreambleFloorMode(QCoreApplication& app) {
     }
 }
 
-// 17e (pinned shape). A carrier's frame shape can be pinned in its plan
-// (FrameParams::profile_long_syms and profile_symbols). Two ends that pin the
-// same shape build it and decode each other; one end pinned is a different plan
+// 17e (pinned preamble). A carrier's preamble length can be pinned in its plan
+// (FrameParams::profile_long_syms). Two ends that pin the
+// same count build it and decode each other; one end pinned is a different plan
 // and the receiver says so, naming the override; a pin below what the plan needs
 // is refused at start with the sentence and nothing is built.
 void testFrameProfilePins(QCoreApplication& app) {
-    std::printf("\n=== 17e. A pinned frame shape ===\n");
+    std::printf("\n=== 17e. A pinned preamble ===\n");
     const CarrierSpec spec = realBand(8000.0, 11000.0);
     const CarrierPlan plan = derivePlan(48000, spec);
     check(plan.ok, "the plan derives (" + plan.refusal + ")");
-    const int mode = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
-    const auto endOf = [=](uint8_t k, uint32_t n, const std::string& tx_tap, const std::string& rx_src) {
+    const auto endOf = [=](uint8_t k, const std::string& tx_tap, const std::string& rx_src) {
         return [=](AppState& st, AudioEngineConfig& ec) {
             defaultSeamSetup(st);
             st.device_rate_automatic = false;
@@ -221,7 +220,6 @@ void testFrameProfilePins(QCoreApplication& app) {
             st.plan1 = spec;
             setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
             st.frame.profile_long_syms = k;
-            st.frame.profile_symbols = n;
             toneStreams(st);
             ec.loopback_real_if = true;
             ec.use_amc = false;
@@ -236,60 +234,51 @@ void testFrameProfilePins(QCoreApplication& app) {
                     static_cast<unsigned>(c.frame.pls_copies),
                     static_cast<unsigned>(linkPlanCheck(c.frame)));
     };
-    const auto sendTo = [&](uint8_t k, uint32_t n, const std::string& tap, double seconds, CarrierLinkConfig* cfg) {
+    const auto sendTo = [&](uint8_t k, const std::string& tap, double seconds, CarrierLinkConfig* cfg) {
         std::remove(tap.c_str());
-        runEngine(app, endOf(k, n, tap, ""), seconds, {},
+        runEngine(app, endOf(k, tap, ""), seconds, {},
                   [&](AudioEngine& e) { if (cfg) *cfg = e.linkConfigSnapshot(0); });
     };
-    const auto listen = [&](uint8_t k, uint32_t n, const std::string& src, double seconds, CarrierLinkConfig* cfg) {
-        return runEngine(app, endOf(k, n, "", src), seconds, {},
+    const auto listen = [&](uint8_t k, const std::string& src, double seconds, CarrierLinkConfig* cfg) {
+        return runEngine(app, endOf(k, "", src), seconds, {},
                          [&](AudioEngine& e) { if (cfg) *cfg = e.linkConfigSnapshot(0); }, false);
     };
 
     // The derived shape of this carrier, and what a pin has to stay above.
     CarrierLinkConfig probe;
-    runEngine(app, endOf(0, 0, "", ""), 0.5, {}, [&](AudioEngine& e) { probe = e.linkConfigSnapshot(0); });
+    runEngine(app, endOf(0, "", ""), 0.5, {}, [&](AudioEngine& e) { probe = e.linkConfigSnapshot(0); });
     show("automatic", probe);
     check(probe.frame.symbols_per_frame > 0, "the automatic carrier was built");
     const uint8_t pin_k = static_cast<uint8_t>(probe.frame.preamble_long_syms + 1);
-    const uint32_t pin_n = static_cast<uint32_t>(probe.frame.symbols_per_frame + 4);
-    check(pin_k <= 16 && pin_n <= maxFrameSymbolsOf(probe.ofdm), "the pinned shape is within the limits");
+    check(pin_k <= 16, "the pinned count is within the limits");
     const size_t n_data = computeAllocation(probe.ofdm).dataCount();
-    LinkFrameConfig fc;
-    fc.data_cells_per_symbol = n_data;
-    fc.pls_copies = probe.frame.pls_copies;
-    fc.preamble_long_syms = probe.frame.preamble_long_syms;
-    const size_t need = linkMinFrameSymbols(fc, static_cast<uint8_t>(mode), 1);
-    check(need > 1, "the mode needs more than one symbol on this carrier (" + std::to_string(need) + ")");
 
     const std::string dir = outDir();
     const char* kNeedleK = "do not share a plan";
     const char* kNeedlePlan = "its plan differs";
 
-    // A pinned pair: both ends build the pinned shape, and the receiver decodes.
+    // A pinned pair: both ends build the pinned count, and the receiver decodes.
     {
         const std::string tap = dir + "/engine_tap_17e_pin.f32";
         CarrierLinkConfig tx_cfg, rx_cfg;
-        sendTo(pin_k, pin_n, tap, 8.0, &tx_cfg);
-        const Run r = listen(pin_k, pin_n, tap, 9.0, &rx_cfg);
+        sendTo(pin_k, tap, 8.0, &tx_cfg);
+        const Run r = listen(pin_k, tap, 9.0, &rx_cfg);
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         show("pinned sender", tx_cfg);
         show("pinned receiver", rx_cfg);
-        check(tx_cfg.frame.preamble_long_syms == pin_k && tx_cfg.frame.symbols_per_frame == pin_n &&
-                  rx_cfg.frame.preamble_long_syms == pin_k && rx_cfg.frame.symbols_per_frame == pin_n,
-              "both snapshots show the pinned shape (K " + std::to_string(pin_k) + ", " +
-                  std::to_string(pin_n) + " symbols)");
+        check(tx_cfg.frame.preamble_long_syms == pin_k && rx_cfg.frame.preamble_long_syms == pin_k &&
+                  tx_cfg.frame.symbols_per_frame == rx_cfg.frame.symbols_per_frame,
+              "both snapshots show the pinned preamble (K " + std::to_string(pin_k) + ")");
         check(tx_cfg.frame.pls_copies == probe.frame.pls_copies &&
-                  linkPlanCheck(tx_cfg.frame) == linkPlanCheck(rx_cfg.frame) &&
-                  linkPlanCheck(tx_cfg.frame) != linkPlanCheck(probe.frame),
-              "the PLS copies stay derived, the plan check agrees at both ends and differs from the automatic one");
+                  linkPlanCheck(tx_cfg.frame) == linkPlanCheck(rx_cfg.frame),
+              "the PLS copies stay derived, the plan check agrees at both ends");
         check(r.end.stats.frames_ok >= 10 && r.end.stats.frames_bad == 0 &&
                   countNotices(r, kNeedleK) == 0 && countNotices(r, kNeedlePlan) == 0,
               "the pinned pair decodes with no far-end notice (" + counts(r.end.stats) + ")");
 
         // Pinned at the sender only: a different plan. K differs, so the receiver
         // on automatic says so once and names the override.
-        const Run ro = listen(0, 0, tap, 9.0, nullptr);
+        const Run ro = listen(0, tap, 9.0, nullptr);
         for (const auto& n : ro.notices) std::printf("    notice: %s\n", n.c_str());
         const std::string says = "sends " + std::to_string(pin_k) + " long preamble symbols and this end expects " +
                                  std::to_string(static_cast<int>(probe.frame.preamble_long_syms));
@@ -297,41 +286,29 @@ void testFrameProfilePins(QCoreApplication& app) {
               "pinned at one end only: one notice, with the far end's " + std::to_string(pin_k) +
                   " and this end's " + std::to_string(static_cast<int>(probe.frame.preamble_long_syms)) +
                   " (" + std::to_string(countNotices(ro, kNeedleK)) + " seen)");
-        check(countNotices(ro, "pin the same long_syms and symbols in frame_profile at both ends") == 1,
+        check(countNotices(ro, "pin the same long_syms in frame_profile at both ends") == 1,
               "the notice names the override");
-        check(ro.end.stats.frames_ok == 0, "the automatic receiver decodes nothing of the pinned sender (" +
-                                               counts(ro.end.stats) + ")");
+        // The frames are the same at both counts, so this receiver reads some of
+        // them between lock losses, never as many as a matched pair.
+        check(ro.end.stats.frames_ok < r.end.stats.frames_ok,
+              "the automatic receiver decodes less of the pinned sender than a matched one (" +
+                  counts(ro.end.stats) + ")");
 
         // The reverse: the receiver is the pinned end and says the far end must match it.
         const std::string tap_auto = dir + "/engine_tap_17e_auto.f32";
-        sendTo(0, 0, tap_auto, 8.0, nullptr);
-        const Run rp = listen(pin_k, pin_n, tap_auto, 9.0, nullptr);
+        sendTo(0, tap_auto, 8.0, nullptr);
+        const Run rp = listen(pin_k, tap_auto, 9.0, nullptr);
         for (const auto& n : rp.notices) std::printf("    notice: %s\n", n.c_str());
-        // Both the long-symbol notice and the plan notice (the plan check differs too) carry it.
         check(countNotices(rp, kNeedleK) == 1 &&
-                  countNotices(rp, ("This end's frame shape is pinned (long_syms " + std::to_string(pin_k) +
-                                    ", symbols " + std::to_string(pin_n) + ")").c_str()) == 2,
-              "a pinned receiver names its own pin in each notice (" +
-                  std::to_string(countNotices(rp, kNeedleK)) + " seen)");
-    }
-
-    // Only the length pinned: the same K, another frame length, a plan notice.
-    {
-        const std::string tap = dir + "/engine_tap_17e_len.f32";
-        sendTo(0, pin_n, tap, 6.0, nullptr);
-        const Run r = listen(0, 0, tap, 7.0, nullptr);
-        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
-        check(countNotices(r, kNeedleK) == 0 && countNotices(r, kNeedlePlan) == 1 &&
-                  countNotices(r, "pin the same long_syms and symbols in frame_profile") == 1,
-              "length pinned at one end: one plan notice naming the override (" +
-                  std::to_string(countNotices(r, kNeedlePlan)) + " seen)");
+                  countNotices(rp, ("This end's preamble is pinned (long_syms " + std::to_string(pin_k) + ")").c_str()) >= 1,
+              "a pinned receiver names its own pin (" + std::to_string(countNotices(rp, kNeedleK)) + " seen)");
     }
 
     // A pin below what the plan needs is refused at start, with the sentence, and
     // nothing is built.
     {
         const size_t min_k = probe.frame.preamble_long_syms;   // what automatic derives
-        const Run rk = runEngine(app, endOf(1, 0, "", ""), 2.0, {});
+        const Run rk = runEngine(app, endOf(1, "", ""), 2.0, {});
         for (const auto& n : rk.notices) std::printf("    notice: %s\n", n.c_str());
         const std::string want_k = "Frame profile long_syms is 1, below the " + std::to_string(min_k) +
                                    " this plan's most robust mode needs to acquire its preamble on " + std::to_string(n_data) +
@@ -343,26 +320,13 @@ void testFrameProfilePins(QCoreApplication& app) {
         check(rk.end.stats.frames_tx == 0 && rk.end.stats.frames_rx == 0, "nothing is sent or received (" +
                                                                               counts(rk.end.stats) + ")");
 
-        CarrierLinkConfig none;
-        const Run rn = runEngine(app, endOf(0, static_cast<uint32_t>(need - 1), "", ""), 2.0, {},
-                                 [&](AudioEngine& e) { none = e.linkConfigSnapshot(0); });
-        for (const auto& n : rn.notices) std::printf("    notice: %s\n", n.c_str());
-        const std::string want_n = "Frame profile symbols is " + std::to_string(need - 1) + ", below the " +
-                                   std::to_string(need) +
-                                   " OFDM symbols the plan's longest mode needs. Raise it. Set it to 0 for automatic.";
-        check(countNotices(rn, want_n.c_str()) == 1,
-              "symbols below the minimum are refused at start with the sentence (" +
-                  std::to_string(countNotices(rn, "Frame profile symbols is")) + " seen)");
-        check(none.frame.symbols_per_frame == 0 && rn.end.stats.frames_tx == 0,
-              "no link was built for the refused shape (" + counts(rn.end.stats) + ")");
-
-        // A pin of exactly the minimum is accepted and sent.
+        // A pin of exactly the derived count is accepted and sent.
         CarrierLinkConfig at_min;
-        const Run ra = runEngine(app, endOf(0, static_cast<uint32_t>(need), "", ""), 3.0, {},
+        const Run ra = runEngine(app, endOf(static_cast<uint8_t>(min_k), "", ""), 3.0, {},
                                  [&](AudioEngine& e) { at_min = e.linkConfigSnapshot(0); });
-        check(at_min.frame.symbols_per_frame == need && countNotices(ra, "Frame profile") == 0 &&
+        check(at_min.frame.preamble_long_syms == min_k && countNotices(ra, "Frame profile") == 0 &&
                   ra.end.stats.frames_tx > 0,
-              "a length of exactly the minimum builds and sends (" + counts(ra.end.stats) + ")");
+              "a preamble of exactly the derived count builds and sends (" + counts(ra.end.stats) + ")");
     }
 }
 

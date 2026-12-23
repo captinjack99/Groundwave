@@ -2010,9 +2010,9 @@ LinkFrameProfile AudioEngine::frameProfileOf(const Carrier& c) const {
         throw std::invalid_argument(
             "The configured modulation and code rate are not a mode of this air "
             "interface; choose another pair (for example QPSK 1/2).");
-    // A frame shape pinned in the plan (FrameParams::profile_long_syms and
-    // profile_symbols) is held against what the declared modes need; a pin
-    // below it is refused with a sentence, never raised.
+    // A preamble pinned in the plan (FrameParams::profile_long_syms) is held
+    // against what the declared modes need; a pin below it is refused with a
+    // sentence, never raised.
     return frameProfileOfPlan(c.ofdm, declared, c.frame, 0.100);
 }
 
@@ -6130,15 +6130,14 @@ void AudioEngine::reportFarEnd(Carrier& c) {
     };
     const LinkFrameConfig& own = c.link_cfg.frame;
     // On automatic, the override is a way out when the plans cannot be made to
-    // match; with a shape pinned here, the far end has to carry the same one.
-    const bool automatic = (c.frame.profile_long_syms == 0 && c.frame.profile_symbols == 0);
+    // match; with a preamble pinned here, the far end has to carry the same one.
+    const bool automatic = (c.frame.profile_long_syms == 0);
     const QString remedy = automatic
-        ? QString(" If the plans cannot match, pin the same long_syms and symbols in "
+        ? QString(" If the plans cannot match, pin the same long_syms in "
                   "frame_profile at both ends.")
-        : QString(" This end's frame shape is pinned (long_syms %1, symbols %2); pin the "
+        : QString(" This end's preamble is pinned (long_syms %1); pin the "
                   "same at the far end.")
-              .arg(static_cast<int>(own.preamble_long_syms))
-              .arg(static_cast<qulonglong>(own.symbols_per_frame));
+              .arg(static_cast<int>(own.preamble_long_syms));
 
     // A receiver built after the link (an adaptive rebuild) counts from zero.
     if (st.far_long_events < c.far_long_events_seen) c.far_long_events_seen = st.far_long_events;

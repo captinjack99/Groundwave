@@ -2897,7 +2897,7 @@ void test_refused_copies_are_numbered() {
     }
 }
 
-// A frame shape pinned in the plan belongs to the carrier: a preset never
+// A preamble pinned in the plan belongs to the carrier: a preset never
 // stores it (AppState::saveToPreset), applying a preset keeps it (AppState::applyPreset), and a preset whose modes need more
 // than the kept pin allows is refused with the validator's sentence. Carrier 2
 // shows its pins, read only, in the information panel.
@@ -2915,19 +2915,14 @@ void test_pins_stay_with_the_carrier() {
     // A preset saved from a pinned carrier carries no pin, and applying it
     // leaves the pin where it was.
     st.frame.profile_long_syms = 16;
-    st.frame.profile_symbols = 700;
     st.saveToPreset(7);   // AppState itself drops the pins
     REQUIRE("pins_saved_preset_holds_none",
-            st.presets[7].valid && st.presets[7].frame.profile_long_syms == 0 &&
-            st.presets[7].frame.profile_symbols == 0);
-    REQUIRE("pins_save_keeps_the_carriers_pins",
-            st.frame.profile_long_syms == 16 && st.frame.profile_symbols == 700);
+            st.presets[7].valid && st.presets[7].frame.profile_long_syms == 0);
+    REQUIRE("pins_save_keeps_the_carriers_pins", st.frame.profile_long_syms == 16);
     st.frame.profile_long_syms = 9;
-    st.frame.profile_symbols = 0;
     REQUIRE("pins_nothing_refuses_a_roomy_pin", gw::presetPinProblem(st, 7).empty());
     st.applyPreset(7);   // AppState itself keeps the carrier's pins
-    REQUIRE("pins_apply_keeps_the_carriers_pins",
-            st.frame.profile_long_syms == 9 && st.frame.profile_symbols == 0);
+    REQUIRE("pins_apply_keeps_the_carriers_pins", st.frame.profile_long_syms == 9);
 
     // A pin below what the preset's modes need: refused, with the sentence.
     st.frame.profile_long_syms = 2;
@@ -2944,7 +2939,6 @@ void test_pins_stay_with_the_carrier() {
         two.carrier2.enabled = true;
         two.engine_status.carrier2.enabled = true;
         two.carrier2.frame.profile_long_syms = 5;
-        two.carrier2.frame.profile_symbols = 0;
     }
     gw::InfoPanel info(two);
     info.refreshLive();
@@ -2953,14 +2947,14 @@ void test_pins_stay_with_the_carrier() {
             if (l->text() == text) return true;
         return false;
     };
-    REQUIRE("pins_carrier2_pin_is_shown", shown(QStringLiteral("pinned: long_syms 5, symbols automatic")));
+    REQUIRE("pins_carrier2_pin_is_shown", shown(QStringLiteral("pinned: long_syms 5")));
     {
         std::lock_guard<std::mutex> lock(two.mtx);
         two.carrier2.frame.profile_long_syms = 0;
     }
     info.refreshLive();
     REQUIRE("pins_carrier2_cleared_pin_is_not_shown",
-            !shown(QStringLiteral("pinned: long_syms 5, symbols automatic")));
+            !shown(QStringLiteral("pinned: long_syms 5")));
 }
 
 } // namespace

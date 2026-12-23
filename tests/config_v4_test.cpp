@@ -299,7 +299,7 @@ void testRoundTripNoPlans() {
     std::printf("\n=== round trip, two carriers, no plans ===\n");
     auto a = twoCarriersNoPlans();
     const std::string json = serializeConfig(*a);
-    check(contains(json, "\"version\":4"), "writes version 4");
+    check(contains(json, "\"version\":5"), "writes version 5");
 
     AppState b;
     std::vector<std::string> notes;
@@ -954,23 +954,19 @@ void testPersistence() {
         a->applyPreset(2);
         check(!a->plan1.has_value(), "applyPreset clears carrier 1's plan");
     }
-    // A pinned frame shape belongs to the carrier: applying a preset keeps it, and
+    // A pinned preamble belongs to the carrier: applying a preset keeps it, and
     // saving a preset stores none.
     {
         AppState s;
         s.frame.profile_long_syms = 9;
-        s.frame.profile_symbols = 321;
         s.applyPreset(2);
-        check(s.frame.profile_long_syms == 9 && s.frame.profile_symbols == 321,
-              "applyPreset keeps the carrier's pinned frame shape");
+        check(s.frame.profile_long_syms == 9, "applyPreset keeps the carrier's pinned preamble");
         check(s.frame.fec_rate == s.presets[2].frame.fec_rate,
               "applyPreset still takes the preset's FEC rate");
         s.saveToPreset(6);
-        check(s.presets[6].valid && s.presets[6].frame.profile_long_syms == 0 &&
-                  s.presets[6].frame.profile_symbols == 0,
-              "saveToPreset stores the preset with no pinned frame shape");
-        check(s.frame.profile_long_syms == 9 && s.frame.profile_symbols == 321,
-              "and leaves the carrier's pins as they were");
+        check(s.presets[6].valid && s.presets[6].frame.profile_long_syms == 0,
+              "saveToPreset stores the preset with no pinned preamble");
+        check(s.frame.profile_long_syms == 9, "and leaves the carrier's pin as it was");
     }
 }
 
@@ -1039,6 +1035,7 @@ void testStrictParser() {
         refused("{\"version\":\"4\"}", "version", "version as a string");
         refused("{\"version\":4.5}", "version", "version not whole");
         refused("{\"version\":99}", "not supported", "version 99");
+        refused("{\"version\":6}", "this build reads versions 2, 3, 4, and 5", "the next version");
         refused("{\"version\":1}", "not supported", "version 1");
         refused("[1,2]", "top level", "a top level that is not an object");
         refused("{\"version\":3,\"ofdm\":7}", "ofdm: not an object", "v3 section type");
@@ -1258,7 +1255,7 @@ void testRoutingDefaults() {
         const std::string v = "{\"version\":" + std::to_string(ver) + ",\"tx_gain_db\":-3}";
         check(loadC(v, e, notes, refusal), "version " + std::to_string(ver) + " loads: " + refusal);
         check(defaultWiring(e) && e.tx_gain_db == -3.f, "version " + std::to_string(ver) + " file loads to the default wiring");
-        // The rewritten file is version 4 and carries the defaults.
+        // The rewritten file is version 5 and carries the defaults.
         AppState f;
         check(loadC(serializeConfig(e), f, notes, refusal) && defaultWiring(f),
               "version " + std::to_string(ver) + " file rewrites and reloads");
@@ -2102,7 +2099,7 @@ void testLinkRefusals() {
     checkContains(why, "Widen the carrier", "the sentence says what to do");
     std::string built;
     try {
-        (void)makeCarrierLinkConfig(st.ofdm, linkFrameProfileFor(st.ofdm, {0}, 0.100), 1.0);
+        (void)makeCarrierLinkConfig(st.ofdm, CarrierModes{{0}});
     } catch (const std::invalid_argument& e) { built = e.what(); }
     check(!built.empty() && why == built, "the sentence is the link builder's: " + why);
     st.ofdm.explicit_runs = {CarrierRun{0, 40, 8, 0, 0}};
@@ -2136,12 +2133,12 @@ void testLinkRefusals() {
 }
 
 // ---------------------------------------------------------------------------
-// A carrier's pinned frame shape ("frame_profile"): written only when pinned,
+// A carrier's pinned preamble ("frame_profile"): written only when pinned,
 // read back, refused when malformed, and held against what the plan needs.
 // ---------------------------------------------------------------------------
 
 void testFrameProfile() {
-    std::printf("\n=== frame_profile: pinned frame shape ===\n");
+    std::printf("\n=== frame_profile: pinned preamble ===\n");
     std::vector<std::string> notes;
     std::string refusal;
 
@@ -2153,60 +2150,70 @@ void testFrameProfile() {
               "a state with two carriers and no pins writes no frame_profile");
         AppState b;
         check(loadC(serializeConfig(d), b, notes, refusal), "the plain document loads: " + refusal);
-        check(b.frame.profile_long_syms == 0 && b.frame.profile_symbols == 0 &&
-              b.carrier2.frame.profile_long_syms == 0 && b.carrier2.frame.profile_symbols == 0,
-              "a file without the key loads both fields at 0");
+        check(b.frame.profile_long_syms == 0 && b.carrier2.frame.profile_long_syms == 0,
+              "a file without the key loads both carriers at 0");
     }
 
-    // The shape the plan gives for a default carrier, to pin values around it.
+    // The count the plan gives for a default carrier, to pin values around it.
     AppState base;
     check(loadC(serializeConfig(base), base, notes, refusal), "default state loads: " + refusal);
-    const int mode = linkModeFor(base.ofdm.modulation, base.frame.fec_rate);
-    check(mode >= 0, "the default carrier's modulation and code rate are a link mode");
-    const LinkFrameProfile der = linkFrameProfileFor(base.ofdm, {static_cast<uint8_t>(mode)}, 0.100);
-    const size_t hi_syms = maxFrameSymbolsOf(base.ofdm);
-    check(hi_syms > der.symbols + 8 && der.K < 14, "the default shape leaves room above it to pin");
+    const auto derivedOf = [](const OFDMParams& o, const FrameParams& f) {
+        const int m = linkModeFor(o.modulation, f.fec_rate);
+        check(m >= 0, "the carrier's modulation and code rate are a link mode");
+        return preambleLongSymsOfPlan(o, {static_cast<uint8_t>(m)}, FrameParams{});
+    };
 
-    // Round trip: pinned on both carriers, different values.
+    // A version 5 round trip: pinned on carrier 1, automatic on carrier 2.
     {
         auto a = twoCarriersNoPlans();
-        const int m1 = linkModeFor(a->ofdm.modulation, a->frame.fec_rate);
-        const int m2 = linkModeFor(a->carrier2.ofdm.modulation, a->carrier2.frame.fec_rate);
-        check(m1 >= 0 && m2 >= 0, "both test carriers run link modes");
-        const LinkFrameProfile d1 = linkFrameProfileFor(a->ofdm, {static_cast<uint8_t>(m1)}, 0.100);
-        const LinkFrameProfile d2 = linkFrameProfileFor(a->carrier2.ofdm, {static_cast<uint8_t>(m2)}, 0.100);
-        const size_t top2 = maxFrameSymbolsOf(a->carrier2.ofdm);
-        check(d1.K < 16 && d1.symbols + 5 <= maxFrameSymbolsOf(a->ofdm) && d2.symbols + 9 <= top2 && top2 < 4096,
-              "the test carriers leave room to pin above the derived shape");
-        a->frame.profile_long_syms = static_cast<uint8_t>(d1.K + 1);
-        a->frame.profile_symbols = static_cast<uint32_t>(d1.symbols + 5);
-        a->carrier2.frame.profile_long_syms = 0;
-        a->carrier2.frame.profile_symbols = static_cast<uint32_t>(top2 + 1);
+        const unsigned d1 = derivedOf(a->ofdm, a->frame);
+        check(d1 < 16, "the test carrier leaves room to pin above the derived count");
+        a->frame.profile_long_syms = static_cast<uint8_t>(d1 + 1);
         const std::string json = serializeConfig(*a);
-        checkContains(json, "\"frame_profile\":{\"long_syms\":" + std::to_string(d1.K + 1) +
-                            ",\"symbols\":" + std::to_string(d1.symbols + 5) + "}",
-                      "carrier 1 writes both pinned values");
-        checkContains(json, "\"frame_profile\":{\"long_syms\":0,\"symbols\":" + std::to_string(top2 + 1) + "}",
-                      "carrier 2 writes its own pin, a 0 meaning automatic");
+        checkContains(json, "\"version\":5", "a pinned state writes version 5");
+        checkContains(json, "\"frame_profile\":{\"long_syms\":" + std::to_string(d1 + 1) + "}",
+                      "carrier 1 writes the pinned count and nothing else");
+        check(!contains(json, "\"symbols\":"), "no frame length is written");
         const JsonValue root = JsonReader::parse(json);
         check(root.at("carriers").arr.at(0).has("frame_profile") &&
+              !root.at("carriers").arr.at(1).has("frame_profile") &&
               !root.at("presets").arr.at(0).has("frame_profile"),
-              "the pin is in the carrier entry, not in a preset");
-        AppState b;
-        const bool two_ok = loadC(json, b, notes, refusal);
-        // Carrier 2's 4000 symbols is a frame over 12 s on this numerology, so the
-        // pair is refused whole, with the sentence.
-        check(!two_ok && contains(refusal, "Carrier 2:") &&
-              contains(refusal, "Frame profile symbols is " + std::to_string(top2 + 1)),
-              "a pinned length past 12 s is refused at load: " + refusal);
-        a->carrier2.frame.profile_symbols = static_cast<uint32_t>(d2.symbols + 9);
-        const std::string json2 = serializeConfig(*a);
+              "the pin is in its carrier's entry, not in a preset");
         AppState c;
-        check(loadC(json2, c, notes, refusal), "the pinned pair loads: " + refusal);
-        check(c.frame.profile_long_syms == d1.K + 1 && c.frame.profile_symbols == d1.symbols + 5 &&
-              c.carrier2.frame.profile_long_syms == 0 && c.carrier2.frame.profile_symbols == d2.symbols + 9,
-              "both pins and the zero come back");
-        check(serializeConfig(c) == json2, "re-saved document equals the first");
+        check(loadC(json, c, notes, refusal), "the pinned pair loads: " + refusal);
+        check(c.frame.profile_long_syms == d1 + 1 && c.carrier2.frame.profile_long_syms == 0,
+              "the pin and the zero come back");
+        check(!anyNote(notes, "frame_profile"), "no note about frame_profile");
+        check(serializeConfig(c) == json, "re-saved document equals the first");
+    }
+
+    // A version 4 file with a frame length: loaded, the length dropped with one
+    // note, every other setting kept, and saved as version 5.
+    {
+        const auto held = twoCarriersNoPlans();
+        AppState& s = *held;
+        const std::string v = "{\"version\":4,\"tx_gain_db\":-3,\"device\":{\"sample_rate\":48000},"
+                              "\"carriers\":[{\"modulation\":\"QPSK\",\"frame_profile\":"
+                              "{\"long_syms\":0,\"symbols\":150}},{\"center_hz\":18000,\"fft_size\":512,"
+                              "\"sample_rate\":48000,\"signal_bw\":8000,"
+                              "\"frame_profile\":{\"long_syms\":9,\"symbols\":0}}]}";
+        check(loadC(v, s, notes, refusal), "a version 4 file with a frame length loads: " + refusal);
+        size_t said = 0;
+        for (const auto& n : notes) if (contains(n, "frame_profile")) ++said;
+        check(said == 1 && anyNote(notes, "carrier 1 frame_profile symbols: the frame length is no longer a "
+                                          "setting (the air format fixes it), so your pinned length was dropped "
+                                          "and your other settings were kept"),
+              "one note, for the carrier that pinned a length (" + std::to_string(said) + " seen)");
+        check(!anyNote(notes, "ignored a key"), "the old key is not reported as unknown");
+        check(s.ofdm.modulation == Modulation::QPSK && s.tx_gain_db == -3.f &&
+              s.frame.profile_long_syms == 0 && s.carrier2.frame.profile_long_syms == 9,
+              "the other settings are kept");
+        const std::string saved = serializeConfig(s);
+        checkContains(saved, "\"version\":5", "it saves as version 5");
+        check(!contains(saved, "\"symbols\":"), "without the frame length");
+        AppState t;
+        check(loadC(saved, t, notes, refusal) && !anyNote(notes, "frame_profile"),
+              "and reloads with no note: " + refusal);
     }
 
     // A load never keeps a pin the session held: an absent key is 0, for both
@@ -2215,9 +2222,7 @@ void testFrameProfile() {
         const auto pinned = [&]() {
             auto a = twoCarriersNoPlans();
             a->frame.profile_long_syms = 6;
-            a->frame.profile_symbols = 150;
             a->carrier2.frame.profile_long_syms = 5;
-            a->carrier2.frame.profile_symbols = 200;
             std::string why;
             check(carriersProblem(*a).empty(), "the pinned test pair is valid: " + carriersProblem(*a));
             return a;
@@ -2227,37 +2232,32 @@ void testFrameProfile() {
                                "\"signal_bw\":8000") + (extra.empty() ? "" : "," + extra) + "}";
         };
         const auto zero = [](const AppState& s) {
-            return s.frame.profile_long_syms == 0 && s.frame.profile_symbols == 0 &&
-                   s.carrier2.frame.profile_long_syms == 0 && s.carrier2.frame.profile_symbols == 0;
+            return s.frame.profile_long_syms == 0 && s.carrier2.frame.profile_long_syms == 0;
         };
         {
             auto s = pinned();
             check(!zero(*s), "setup: the session holds pins");
             check(loadC(serializeConfig(AppState{}), *s, notes, refusal), "plain file over pins: " + refusal);
-            check(zero(*s), "a file without frame_profile loads both pins of both carriers at 0");
+            check(zero(*s), "a file without frame_profile loads the pins of both carriers at 0");
         }
         {
             auto s = pinned();
             check(loadC(v4("{\"frame_profile\":{\"symbols\":120}}"), *s, notes, refusal),
                   "symbols-only file over pins: " + refusal);
-            check(s->frame.profile_symbols == 120 && s->frame.profile_long_syms == 0,
-                  "a file with only symbols leaves long_syms at 0, not the session's 6");
-            check(s->carrier2.frame.profile_long_syms == 0 && s->carrier2.frame.profile_symbols == 0,
-                  "a one-carrier file leaves carrier 2 with no pins");
+            check(zero(*s), "a file with only the old length leaves long_syms at 0, not the session's 6");
         }
         {
             auto s = pinned();
             check(loadC(v4("{\"frame_profile\":{\"long_syms\":4}}"), *s, notes, refusal),
                   "long_syms-only file over pins: " + refusal);
-            check(s->frame.profile_long_syms == 4 && s->frame.profile_symbols == 0,
-                  "a file with only long_syms leaves symbols at 0, not the session's 150");
+            check(s->frame.profile_long_syms == 4 && s->carrier2.frame.profile_long_syms == 0,
+                  "a file with long_syms takes it, and carrier 2 has no pin");
         }
         {
             auto s = pinned();
             check(loadC(v4("{}," + c2entry("\"frame_profile\":{\"long_syms\":4}")), *s, notes, refusal),
                   "two-carrier file over pins: " + refusal);
-            check(s->frame.profile_long_syms == 0 && s->frame.profile_symbols == 0 &&
-                  s->carrier2.frame.profile_long_syms == 4 && s->carrier2.frame.profile_symbols == 0,
+            check(s->frame.profile_long_syms == 0 && s->carrier2.frame.profile_long_syms == 4,
                   "each carrier takes only its own entry's keys");
         }
         for (int ver = 2; ver <= 3; ++ver) {
@@ -2332,7 +2332,6 @@ void testFrameProfile() {
     {
         const auto fp = [](const std::string& body) { return v4("{\"frame_profile\":{" + body + "}}"); };
         const std::string lo = "carrier 1 frame_profile long_syms: not allowed (it is ";
-        const std::string hi = "carrier 1 frame_profile symbols: not allowed (it is ";
         refused(fp("\"long_syms\":40"), lo + "40); use 0 for 'from the plan' or a whole number from 2 to 16",
                 "long_syms past 16");
         refused(fp("\"long_syms\":17"), lo + "17)", "long_syms 17");
@@ -2341,36 +2340,19 @@ void testFrameProfile() {
         refused(fp("\"long_syms\":2.5"), lo + "2.5)", "long_syms not whole");
         refused(fp("\"long_syms\":\"6\""), "carrier 1 frame_profile long_syms: not a finite number", "long_syms as text");
         refused(fp("\"long_syms\":null"), "carrier 1 frame_profile long_syms: not a finite number", "long_syms null");
-        refused(fp("\"symbols\":4097"), hi + "4097); use 0 for 'from the plan' or a whole number from 1 to 4096",
-                "symbols past 4096");
-        refused(fp("\"symbols\":-1"), hi + "-1)", "symbols negative");
-        refused(fp("\"symbols\":10.5"), hi + "10.5)", "symbols not whole");
-        refused(fp("\"symbols\":1e30"), hi + "1e+30)", "symbols huge");
-        refused(fp("\"symbols\":true"), "carrier 1 frame_profile symbols: not a finite number", "symbols boolean");
         refused(v4("{\"frame_profile\":[2,3]}"), "carrier 1 frame_profile: not an object", "frame_profile as array");
         refused("{\"version\":4,\"device\":{\"sample_rate\":48000},\"carriers\":[{},{\"frame_profile\":{\"long_syms\":99}}]}",
                 "carrier 2 frame_profile long_syms: not allowed (it is 99)", "the path names carrier 2");
-        // A pinned value in range loads, and 0 is accepted for each field.
+        // 0 is accepted, and whatever a version 4 file holds under "symbols" is dropped.
         AppState s;
         check(loadC(fp("\"long_syms\":0,\"symbols\":0"), s, notes, refusal) &&
-              s.frame.profile_long_syms == 0 && s.frame.profile_symbols == 0,
-              "zeros load as automatic: " + refusal);
-        check(loadC(fp("\"symbols\":" + std::to_string(der.symbols + 3)), s, notes, refusal) &&
-              s.frame.profile_long_syms == 0 && s.frame.profile_symbols == der.symbols + 3,
-              "one field pinned, the other left automatic: " + refusal);
-    }
-
-    // A value in range but below what the plan needs: refused with the sentence.
-    {
-        AppState st;
-        check(loadC(serializeConfig(st), st, notes, refusal), "setup loads: " + refusal);
-        st.frame.profile_symbols = 1;
-        const std::string why = carriersProblem(st);
-        checkContains(why, "Carrier 1: Frame profile symbols is 1, below the ", "one symbol is below the need");
-        checkContains(why, " OFDM symbols the plan's longest mode needs. Raise it. Set it to 0 for automatic.",
-                      "the sentence names the need and the way out");
-        refused(v4("{\"frame_profile\":{\"symbols\":1}}"), "Frame profile symbols is 1, below the ",
-                "a file with one symbol is not loaded");
+              s.frame.profile_long_syms == 0 && !anyNote(notes, "frame_profile"),
+              "zeros load as automatic with no note: " + refusal);
+        for (const char* odd : {"1", "4097", "-1", "10.5", "1e30", "true"}) {
+            check(loadC(fp(std::string("\"symbols\":") + odd), s, notes, refusal) &&
+                  anyNote(notes, "your pinned length was dropped"),
+                  std::string("a dropped length of ") + odd + " refuses nothing: " + refusal);
+        }
     }
 
     // A pin between the acquisition minimum and the derived K costs the robust
@@ -2381,21 +2363,27 @@ void testFrameProfile() {
         const auto refusedK = [&](const OFDMParams& o, unsigned k) {
             FrameParams f;
             f.profile_long_syms = static_cast<uint8_t>(k);
-            try { (void)frameProfileOfPlan(o, robust, f); } catch (const std::invalid_argument& e) { return std::string(e.what()); }
+            try { (void)preambleLongSymsOfPlan(o, robust, f); } catch (const std::invalid_argument& e) { return std::string(e.what()); }
             return std::string();
         };
         OFDMParams d = base.ofdm;
-        const unsigned dk = linkFrameProfileFor(d, robust, 0.100).K;
+        const unsigned dk = preambleLongSymsOfPlan(d, robust, FrameParams{});
         const unsigned dmin = std::max<unsigned>(2u, linkPreambleMinLongSyms(d));
         check(dk > dmin, "default numerology: the derived K (" + std::to_string(dk) +
                          ") is above the acquisition minimum (" + std::to_string(dmin) + ")");
         checkContains(refusedK(d, dmin), "below the " + std::to_string(dk) + " this plan's most robust mode needs",
                       "default numerology: a pin at the acquisition minimum is refused");
         check(refusedK(d, dk).empty(), "default numerology: a pin at the derived K is accepted");
+        CarrierModes forced{robust};
+        check(makeCarrierLinkConfig(d, forced).air.preamble_long_syms == dk,
+              "the plan check and the link builder derive the same K");
+        forced.preamble_long_syms = static_cast<uint8_t>(dk + 1);
+        check(makeCarrierLinkConfig(d, forced).air.preamble_long_syms == dk + 1,
+              "the link configuration carries the pinned count");
         OFDMParams n;
         n.fft_size = 64;
         n.sample_rate = 12000;
-        const unsigned nk = linkFrameProfileFor(n, robust, 0.100).K;
+        const unsigned nk = preambleLongSymsOfPlan(n, robust, FrameParams{});
         const unsigned nmin = std::max<unsigned>(2u, linkPreambleMinLongSyms(n));
         check(nk > nmin, "FFT 64 at 12 kHz: the derived K (" + std::to_string(nk) +
                          ") is above the acquisition minimum (" + std::to_string(nmin) + ")");
@@ -2420,60 +2408,32 @@ void testFrameProfile() {
         if (n_pick == 0) return;
         o.explicit_runs = {CarrierRun{0, static_cast<uint32_t>(n_pick), 8, 0, 0}};
         const std::vector<uint8_t> modes{static_cast<uint8_t>(linkModeFor(Modulation::QPSK, FECRate::Rate_1_2))};
-        const auto sentence = [&](uint8_t k, uint32_t sy) {
+        const auto sentence = [&](uint8_t k) {
             FrameParams f;
             f.profile_long_syms = k;
-            f.profile_symbols = sy;
-            try { (void)frameProfileOfPlan(o, modes, f); } catch (const std::invalid_argument& e) { return std::string(e.what()); }
+            try { (void)preambleLongSymsOfPlan(o, modes, f); } catch (const std::invalid_argument& e) { return std::string(e.what()); }
             return std::string();
         };
         // The floor is the K automatic derives for the declared modes, which is
         // at least what the receiver needs to acquire at all.
         const unsigned acq_min = min_k;
-        min_k = linkFrameProfileFor(o, modes, 0.100).K;
+        min_k = preambleLongSymsOfPlan(o, modes, FrameParams{});
+        check(min_k == linkFrameProfileFor(o, modes, 0.100).K, "the plan check and the frame profile derive the same K");
         check(min_k >= acq_min, "the derived K is not below the acquisition minimum");
-        const std::string low_k = sentence(static_cast<uint8_t>(min_k - 1), 0);
+        const std::string low_k = sentence(static_cast<uint8_t>(min_k - 1));
         checkContains(low_k, "Frame profile long_syms is " + std::to_string(min_k - 1) + ", below the " +
                              std::to_string(min_k) + " this plan's most robust mode needs to acquire its preamble",
                       "K below the derived K is refused, naming value and the derived K");
         checkContains(low_k, "Set it to 0 for automatic.", "the K sentence names the way out");
-        check(sentence(static_cast<uint8_t>(min_k), 0).empty(), "K at the minimum is accepted");
-        checkContains(sentence(17, 0), "above the 16", "K 17 is refused");
+        check(sentence(static_cast<uint8_t>(min_k)).empty(), "K at the minimum is accepted");
+        checkContains(sentence(17), "above the 16", "K 17 is refused");
         FrameParams f;
-        f.profile_long_syms = static_cast<uint8_t>(min_k);
+        f.profile_long_syms = static_cast<uint8_t>(min_k + 1);
         const LinkFrameProfile p = frameProfileOfPlan(o, modes, f);
-        check(p.K == min_k && p.symbols == linkFrameProfileFor(o, modes, 0.100, static_cast<uint8_t>(min_k)).symbols,
-              "a pinned K is used as given, the frame length stays derived");
-        check(p.pls_copies == linkFrameProfileFor(o, modes, 0.100).pls_copies, "the PLS copies stay derived");
-        // The smallest frame the mode fits is the lower bound, and the 12 s frame the upper.
-        LinkFrameConfig fc;
-        fc.data_cells_per_symbol = computeAllocation(o).dataCount();
-        fc.pls_copies = p.pls_copies;
-        fc.preamble_long_syms = static_cast<uint8_t>(min_k);
-        const size_t need = linkMinFrameSymbols(fc, modes[0], 1);
-        check(need > 1, "the mode needs more than one symbol on this carrier");
-        const std::string low_n = sentence(static_cast<uint8_t>(min_k), static_cast<uint32_t>(need - 1));
-        checkContains(low_n, "Frame profile symbols is " + std::to_string(need - 1) + ", below the " +
-                             std::to_string(need) + " OFDM symbols", "symbols below the need are refused");
-        check(sentence(static_cast<uint8_t>(min_k), static_cast<uint32_t>(need)).empty(), "symbols at the need are accepted");
-        const size_t top = maxFrameSymbolsOf(o);
-        check(top >= need && static_cast<double>(top * o.symbolLength()) / 48000.0 <= kCarrierMaxFrameSeconds &&
-              static_cast<double>((top + 1) * o.symbolLength()) / 48000.0 > kCarrierMaxFrameSeconds,
-              "maxFrameSymbolsOf is the longest frame within 12 s");
-        check(sentence(static_cast<uint8_t>(min_k), static_cast<uint32_t>(top)).empty(), "the longest frame is accepted");
-        checkContains(sentence(static_cast<uint8_t>(min_k), static_cast<uint32_t>(top + 1)),
-                      "Frame profile symbols is " + std::to_string(top + 1) + ", above the " + std::to_string(top) +
-                      " that a 12 s frame holds", "one symbol past 12 s is refused");
-        FrameParams both;
-        both.profile_long_syms = static_cast<uint8_t>(min_k + 1);
-        both.profile_symbols = static_cast<uint32_t>(need + 4);
-        const LinkFrameProfile q = frameProfileOfPlan(o, modes, both);
-        check(q.K == min_k + 1 && q.symbols == need + 4, "both pinned: both used");
-        const CarrierLinkConfig cfg = makeCarrierLinkConfig(o, q, 1.0);
-        check(cfg.frame.preamble_long_syms == min_k + 1 && cfg.frame.symbols_per_frame == need + 4,
-              "the link configuration carries the pinned shape");
-        check(linkPlanCheck(cfg.frame) != linkPlanCheck(makeCarrierLinkConfig(o, linkFrameProfileFor(o, modes, 0.100), 1.0).frame),
-              "a pinned shape changes the plan check");
+        check(p.K == min_k + 1 &&
+              p.symbols == linkFrameProfileFor(o, modes, 0.100, static_cast<uint8_t>(min_k + 1)).symbols &&
+              p.pls_copies == linkFrameProfileFor(o, modes, 0.100).pls_copies,
+              "a pinned K is used as given, the frame length and PLS copies stay derived");
     }
 }
 

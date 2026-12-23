@@ -263,7 +263,7 @@ inline int requireCliLinkMode(Modulation mod, FECRate rate) {
  *  else `mode` alone, which is what -m and -f state. Throws
  *  std::invalid_argument (a sentence a user can act on) when `ofdm` and the
  *  modes cannot make a carrier. `frame` carries a pinned frame shape
- *  (profile_long_syms, profile_symbols) the way a plan's carrier does: 0 derives
+ *  (profile_long_syms) the way a plan's carrier does: 0 derives
  *  it, a nonzero value is held against what the modes need and refused when
  *  below it (frameProfileOfPlan). Both ends of a link must carry the same. */
 inline CarrierLinkConfig makeCliLinkConfig(const OFDMParams& ofdm, int mode,
@@ -285,12 +285,11 @@ inline CarrierLinkConfig makeCliLinkConfig(const OFDMParams& ofdm, int mode,
  *  a different frame than one mode alone gives, and a tool end decodes it only
  *  when it states the same. */
 struct FrameOptions {
-    FrameParams frame;                 ///< profile_long_syms, profile_symbols
+    FrameParams frame;                 ///< profile_long_syms
     std::vector<uint8_t> declared;     ///< modes declared besides -m/-f
     std::string plan_path;             ///< --plan
     unsigned plan_carrier = 1;         ///< --carrier
     bool long_syms_given = false;
-    bool symbols_given = false;
 };
 
 inline bool isFrameOption(const std::string& a) {
@@ -331,9 +330,9 @@ inline bool parseFrameOption(const std::string& a, const std::string& v, FrameOp
         fo.frame.profile_long_syms = static_cast<uint8_t>(x);
         fo.long_syms_given = true;
     } else if (a == "--frame-symbols") {
-        if (!whole(1, 4096, x)) return false;
-        fo.frame.profile_symbols = static_cast<uint32_t>(x);
-        fo.symbols_given = true;
+        err = "--frame-symbols is no longer a setting: the frame length is fixed by the "
+              "format. Remove it.";
+        return false;
     } else if (a == "--carrier") {
         if (!whole(1, 2, x)) return false;
         fo.plan_carrier = static_cast<unsigned>(x);
@@ -380,7 +379,6 @@ inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
     const OFDMParams& o = fo.plan_carrier == 2 ? st.carrier2.ofdm : st.ofdm;
     const FrameParams& f = fo.plan_carrier == 2 ? st.carrier2.frame : st.frame;
     if (!fo.long_syms_given) fo.frame.profile_long_syms = f.profile_long_syms;
-    if (!fo.symbols_given) fo.frame.profile_symbols = f.profile_symbols;
     const int m = cliLinkMode(o.modulation, f.fec_rate);
     if (m >= 0) fo.declared.push_back(static_cast<uint8_t>(m));
     return true;

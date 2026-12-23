@@ -775,18 +775,16 @@ struct AppState {
 
     // ---- Preset operations ----
 
-    /// A pinned frame shape (frame.profile_long_syms and profile_symbols) belongs to the
-    /// carrier, not to a preset: applyPreset() keeps the carrier's pins, and saveToPreset()
-    /// stores a preset without any (0 = automatic).
+    /// A pinned preamble (frame.profile_long_syms) belongs to the carrier, not to a
+    /// preset: applyPreset() keeps the carrier's pin, and saveToPreset() stores a preset
+    /// without one (0 = automatic).
     void applyPreset(int slot) {
         if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return;
         if (!presets[slot].valid) return;
         const uint8_t  pin_long_syms = frame.profile_long_syms;
-        const uint32_t pin_symbols   = frame.profile_symbols;
         ofdm               = presets[slot].ofdm;
         frame              = presets[slot].frame;
         frame.profile_long_syms = pin_long_syms;
-        frame.profile_symbols   = pin_symbols;
         modem              = presets[slot].modem;
         plan1.reset();
         active_preset_slot = slot;
@@ -799,7 +797,6 @@ struct AppState {
         presets[slot].ofdm  = ofdm;
         presets[slot].frame = frame;
         presets[slot].frame.profile_long_syms = 0;
-        presets[slot].frame.profile_symbols   = 0;
         presets[slot].modem = modem;
         presets[slot].valid = true;
         active_preset_slot  = slot;

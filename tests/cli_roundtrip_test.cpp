@@ -601,67 +601,57 @@ int main(int argc, char** argv) {
     }
 
     // ---------------------------------------------------------------- pinned shape
-    std::printf("\n=== A pinned frame shape through cli::makeCliLinkConfig ===\n");
+    std::printf("\n=== A pinned preamble through cli::makeCliLinkConfig ===\n");
     {
         const CarrierLinkConfig plain = toolConfig(kQpskHalf);
         const OFDMParams& ofdm = plain.ofdm;
         FrameParams pin;
         pin.profile_long_syms = static_cast<uint8_t>(plain.frame.preamble_long_syms + 1);
-        pin.profile_symbols = static_cast<uint32_t>(plain.frame.symbols_per_frame + 3);
-        CHECK(pin.profile_long_syms <= 16 && pin.profile_symbols <= maxFrameSymbolsOf(ofdm),
-              "the pinned shape is within the limits");
+        CHECK(pin.profile_long_syms <= 16, "the pinned count is within the limits");
         const CarrierLinkConfig pinned = cli::makeCliLinkConfig(ofdm, kQpskHalf, true, {}, pin);
         CHECK(pinned.frame.preamble_long_syms == pin.profile_long_syms &&
-              pinned.frame.symbols_per_frame == pin.profile_symbols &&
+              pinned.frame.symbols_per_frame == plain.frame.symbols_per_frame &&
               pinned.frame.pls_copies == plain.frame.pls_copies,
-              "a pinned shape is the carrier's shape, the PLS copies stay derived");
+              "a pinned preamble is the carrier's, the frame length and PLS copies stay derived");
         const CarrierLinkConfig same = cli::makeCliLinkConfig(ofdm, kQpskHalf, true, {}, FrameParams{});
         CHECK(same.frame.preamble_long_syms == plain.frame.preamble_long_syms &&
               same.frame.symbols_per_frame == plain.frame.symbols_per_frame &&
               linkPlanCheck(same.frame) == linkPlanCheck(plain.frame),
-              "both fields at 0 give the shape the tools always built");
-        FrameParams len_only;
-        len_only.profile_symbols = pin.profile_symbols;
-        const CarrierLinkConfig by_len = cli::makeCliLinkConfig(ofdm, kQpskHalf, true, {}, len_only);
-        CHECK(by_len.frame.preamble_long_syms == plain.frame.preamble_long_syms &&
-              by_len.frame.symbols_per_frame == pin.profile_symbols,
-              "one field pinned leaves the other derived");
+              "the field at 0 gives the frame the tools always built");
         FrameParams low;
-        low.profile_symbols = 1;
+        low.profile_long_syms = 1;
         std::string said;
         try {
             (void)cli::makeCliLinkConfig(ofdm, kQpskHalf, true, {}, low);
         } catch (const std::invalid_argument& e) {
             said = e.what();
         }
-        CHECK(contains(said, "Frame profile symbols is 1, below the ") &&
+        CHECK(contains(said, "Frame profile long_syms is 1, below the ") &&
               contains(said, "Set it to 0 for automatic."),
-              "a length below the need is refused with the sentence");
+              "a count below the need is refused with the sentence");
     }
 
     // ---------------------------------------------------------------- 6
-    std::printf("\n=== 6. a declared mode set and a pinned frame shape through the tools ===\n");
+    std::printf("\n=== 6. a declared mode set and a pinned preamble through the tools ===\n");
     {
-        // A GUI carrier that runs QPSK 1/2 and can fall back to BPSK 1/4 builds
+        // A GUI carrier that runs QPSK 1/2 and can fall back to BPSK 1/2 builds
         // one frame for both, longer than QPSK 1/2 alone gives, and may pin
-        // the shape on top. The tools state the same with --declare,
-        // --long-syms, --frame-symbols, or --plan.
-        const int bpsk14 = linkModeFor(Modulation::BPSK, FECRate::Rate_1_4);
-        CHECK(bpsk14 >= 0, "BPSK 1/4 is in the mode table");
+        // the preamble on top. The tools state the same with --declare,
+        // --long-syms, or --plan.
+        const int bpsk12 = linkModeFor(Modulation::BPSK, FECRate::Rate_1_2);
+        CHECK(bpsk12 >= 0, "BPSK 1/2 is in the mode table");
         OFDMParams o;
         o.fft_size = 256;
         o.modulation = Modulation::QPSK;
         o.sample_rate = kRate;
         o.target_bw_hz = 2.f * 0.8f * std::min(kCenter, static_cast<float>(kRate) / 2.f - kCenter);
-        const std::vector<uint8_t> two{static_cast<uint8_t>(kQpskHalf), static_cast<uint8_t>(bpsk14)};
+        const std::vector<uint8_t> two{static_cast<uint8_t>(kQpskHalf), static_cast<uint8_t>(bpsk12)};
         const LinkFrameProfile one_mode = linkFrameProfileFor(o, {static_cast<uint8_t>(kQpskHalf)}, cli::kFrameTargetS);
         const LinkFrameProfile both = linkFrameProfileFor(o, two, cli::kFrameTargetS);
         CHECK(both.symbols > one_mode.symbols || both.K != one_mode.K,
               "the declared pair gives another frame than QPSK 1/2 alone");
         const unsigned pin_k = both.K + 1;
-        const unsigned pin_n = static_cast<unsigned>(both.symbols) + 4;
-        const std::string flags = " --declare bpsk:1/4 --long-syms " + std::to_string(pin_k) +
-                                  " --frame-symbols " + std::to_string(pin_n);
+        const std::string flags = " --declare bpsk:1/2 --long-syms " + std::to_string(pin_k);
         const std::string wav3 = dir + "/cli_rt_tone3.wav";
         const std::string raw3 = dir + "/cli_rt_declared.raw";
         const std::string out3 = dir + "/cli_rt_declared.wav";
@@ -683,8 +673,8 @@ int main(int argc, char** argv) {
         CHECK(rc_e == 0 && fileExists(raw3), "gw_encode builds the declared, pinned carrier");
         CHECK(decodes(flags), "gw_decode with the same declared modes and pins decodes every frame");
         CHECK(!decodes(""), "gw_decode with no declaration builds another frame and decodes nothing");
-        CHECK(!decodes(" --declare bpsk:1/4"), "declared modes without the pin do not decode a pinned sender");
-        CHECK(!decodes(" --long-syms " + std::to_string(pin_k) + " --frame-symbols " + std::to_string(pin_n)),
+        CHECK(!decodes(" --declare bpsk:1/2"), "declared modes without the pin do not decode a pinned sender");
+        CHECK(!decodes(" --long-syms " + std::to_string(pin_k)),
               "the pin without the declared mode does not decode");
 
         // The same carrier from a configuration file: the pins are read by the
@@ -693,7 +683,6 @@ int main(int argc, char** argv) {
         st.ofdm.modulation = Modulation::QPSK;
         st.frame.fec_rate = FECRate::Rate_1_2;
         st.frame.profile_long_syms = static_cast<uint8_t>(pin_k);
-        st.frame.profile_symbols = pin_n;
         std::string why;
         {
             std::ofstream f(plan, std::ios::binary);
@@ -701,15 +690,15 @@ int main(int argc, char** argv) {
         }
         std::remove(raw3.c_str());
         const int rc_p = run(quote(enc) + " -i " + quote(wav3) + " -o " + quote(raw3) +
-                             " -m qpsk -f 1/2 --declare bpsk:1/4 --plan " + quote(plan) +
+                             " -m qpsk -f 1/2 --declare bpsk:1/2 --plan " + quote(plan) +
                              " --headless 2> " + quote(elog));
         if (rc_p != 0) std::printf("    encoder said: %s", slurp(elog).c_str());
         CHECK(rc_p == 0 && decodes(flags),
               "a frame built from --plan carries the pins the explicit options carry");
-        CHECK(decodes(" --declare bpsk:1/4 --plan " + quote(plan)),
+        CHECK(decodes(" --declare bpsk:1/2 --plan " + quote(plan)),
               "gw_decode with --plan decodes it too");
         // A flag on the line wins over the file.
-        CHECK(!decodes(" --declare bpsk:1/4 --plan " + quote(plan) + " --long-syms " + std::to_string(pin_k + 1)),
+        CHECK(!decodes(" --declare bpsk:1/2 --plan " + quote(plan) + " --long-syms " + std::to_string(pin_k + 1)),
               "--long-syms on the line wins over the plan's");
 
         // Refusals.
@@ -724,8 +713,8 @@ int main(int argc, char** argv) {
         CHECK(r3 != 0 && contains(slurp(elog), "cannot read the plan file"), "a missing plan file is refused");
         const int r4 = run(quote(enc) + " -i " + quote(wav3) + " -o " + quote(raw3) +
                            " -m qpsk -f 1/2 --frame-symbols 2 --headless 2> " + quote(elog));
-        CHECK(r4 != 0 && contains(slurp(elog), "Frame profile symbols is 2, below the "),
-              "a length below the need is refused with the validator's sentence");
+        CHECK(r4 != 0 && contains(slurp(elog), "--frame-symbols is no longer a setting"),
+              "--frame-symbols is refused, saying the length is fixed");
         for (const auto& f : {wav3, raw3, out3, plan}) std::remove(f.c_str());
     }
 
