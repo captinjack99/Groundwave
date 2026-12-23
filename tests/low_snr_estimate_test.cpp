@@ -644,19 +644,15 @@ std::string fmt(const char* f, double a, double b = 0.0, double c = 0.0) {
 
 double okPct(const Tally& t) { return 100.0 - t.loss_pct(); }
 
-// Gates. Mode 48, Es/N0 -4.37 dB, 12 frames a burst, real receiver, pooling
-// off -> default, in the cells run here (pooled ok: at least 99). The figures
-// are those of a stream decoder that hands equalized cells to the codes
-// unchanged (AirStreamDecoder::setDetectorEnabled(false)):
-//   ok %        FFT 64 89.64 -> 99.76, FFT 128 98.33 -> 100.00,
-//               SSB 93.21 -> 99.74, default 99.41 -> 100.00
+// Gates. Mode 48, Es/N0 -4.37 dB, 12 frames a burst, the receiver as it runs
+// (cell detector on), pooling off -> default, in the cells run here (pooled ok:
+// at least 99):
+//   ok %        FFT 64 91.43 -> 99.68, FFT 128 97.61 -> 99.39,
+//               SSB 94.23 -> 99.27, default 99.06 -> 99.53
 //   refused %   stationary frames, genie receiver: 0.05, 0, 0, 0 (limit 2)
 //   step        a 4 sample step at the start of frame 3: 100 % refused
-//   fading      default plan, walking echo at -2 dB: 76.91 -> 94.56
-//   high order  1024-QAM 8/9 at 30 dB: 1084/1248 codewords both ways
-// With the detector on, as CarrierRx runs it, it rescales or erases cells of a
-// stationary channel at this level: the pooled ok gates of plans 0 to 2
-// (93.81, 98.81, 95.77 %) and the worse-than-per-symbol gate (29 frames) fail.
+//   fading      default plan, walking echo at -2 dB: 100 % both ways
+//   high order  1024-QAM 8/9 at 30 dB: 1236/1248 codewords both ways
 // `on_thr` is the threshold the pooled arm runs with; the test is run with
 // kOff to show that the gates fail when the pooled estimate does nothing.
 //
@@ -665,9 +661,10 @@ double okPct(const Tally& t) { return 100.0 - t.loss_pct(); }
 // per-symbol cells counts one. A frame the pooled estimate took can still lose
 // a codeword the per-symbol estimate would have kept (the two see the same
 // noise and are not independent draws, but each is a noisy estimate), so the
-// gate does not demand none: 2 to 14 of 7678 accepted frames did over eight
-// noise batches (67 of 61,330; the pooled estimate decoded 73,752 codewords on
-// them, the per-symbol one 71,017), and kWorseMax = 20 are allowed.
+// gate does not demand none: 2 to 8 of about 7670 accepted frames did over eight
+// noise batches (49 of 61,326; the pooled estimate decoded 73,764 codewords on
+// them, the per-symbol one 71,136), 9 of 7678 do here, and kWorseMax = 20 are
+// allowed.
 constexpr size_t kGenieBursts = 160;
 constexpr uint64_t kWorseMax = 20;
 

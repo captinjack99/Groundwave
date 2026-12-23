@@ -52,6 +52,16 @@ namespace {
 
 double uniform(std::mt19937& r) { return static_cast<double>(r()) / 4294967296.0; }
 
+/// White noise of `sigma2` a sample, the same with every compiler (the library's
+/// normal distribution is not): one draw can move the figures here by points.
+void addWhite(ComplexBuf& x, double sigma2, uint32_t seed) {
+    std::mt19937 r(seed);
+    for (ComplexSample& v : x) {
+        const double u = uniform(r), turn = uniform(r);
+        v += ComplexSample(std::polar(std::sqrt(-sigma2 * std::log(1.0 - u)), 2.0 * kPi * turn));
+    }
+}
+
 /// A path of unit mean power that fades: 16 waves over the Doppler spectrum.
 struct Fader {
     static constexpr int kWaves = 16;
@@ -170,7 +180,7 @@ double decodedPct(const OFDMParams& ofdm, const Echo& e, double over_db, double 
         for (size_t n = static_cast<size_t>(e.tone_s * fs); n < x.size(); ++n)
             x[n] += ComplexSample(std::polar(level, 2.0 * kPi * std::fmod(phase + turns * static_cast<double>(n), 1.0)));
     }
-    addNoise(x, sigma2For(cfg, static_cast<double>(linkModeLossPointDb(mode)) + over_db), 1000 + seed);
+    addWhite(x, sigma2For(cfg, static_cast<double>(linkModeLossPointDb(mode)) + over_db), 1000 + seed);
 
     CarrierRx rx(cfg);
     for (size_t i = 0; i < x.size(); i += 4096) {
@@ -268,9 +278,9 @@ void drift() {
     e.samples = 1;
     e.turn_hz = 0.05;
     e.ppm     = 250.0;
-    // Measured 86.1, and 77.5 with the zero taken off after the scaling. A draw
+    // Measured 86.0, and 80.9 with the zero taken off after the scaling. A draw
     // moves by up to 40 points with the phase between the paths, so many of them.
-    hold(fft256, "256-QAM 2/3, echo 1 sample away, 250 ppm", e, 8.0, 82.0, 24, 26);
+    hold(fft256, "256-QAM 2/3, echo 1 sample away, 250 ppm", e, 8.0, 83.5, 24, 26);
 }
 
 void slips() {
@@ -281,7 +291,7 @@ void slips() {
     e.slip_s = 0.9;
     hold(fft128, "256-QAM 2/3, 3 samples every 0.9 s", e, 6.0, 98.0, 4, 26);
     // Some of these fall inside a symbol, which is then no path's at all (89.8,
-    // and 83.7 when that symbol decides).
+    // and 82.6 when that symbol decides).
     const EchoPlan fft256{airtest::measuredPlans()[3], 8.0};
     e.slip_s = 0.5;
     hold(fft256, "1024-QAM, 3 samples every 0.5 s", e, 3.0, 86.5, 6, 32);
@@ -304,7 +314,7 @@ void tones() {
     e.tone_db = -3.0;
     hold(fft64, "1024-QAM, 3 dB under a carrier", e, 6.0, 90.0, 4, 32);
     // On a data carrier it is the same error in both interpolators' scores and
-    // must not decide between them (98.6, and 39.0 with the local one taken
+    // must not decide between them (98.7, and 39.0 with the local one taken
     // when it is worse by up to 1 dB).
     const EchoPlan fft256{airtest::measuredPlans()[3], 8.0};
     e.single  = false;
@@ -341,7 +351,7 @@ void takeOver() {
             y[i] = s[i] * (late ? 0.2f : 1.f);
             if (late) y[i] += s[i - echo];
         }
-        addNoise(y, meanPower(data) * 1e-3, 9);
+        addWhite(y, meanPower(data) * 1e-3, 9);
 
         OFDMDemodulator rx(p);
         rx.enableMMSE();
