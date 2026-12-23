@@ -199,11 +199,13 @@ public:
     const AirFrame& frame() const;
 
     /** The mode of every superframe from `Z_from` on (until another call says
-     *  otherwise). The mode of the first superframe is the configuration's. Tell
-     *  the decoder before the superframe before `Z_from` starts: a robust
-     *  mode's last period before a change is shortened by the flush, so a late
-     *  call leaves the decoder with the wrong grid for that period (its
-     *  codewords fail and are reported lost). Allocates the mode's tables.
+     *  otherwise). The mode of the first superframe is the configuration's. A
+     *  robust mode's last period before a change is shortened by the flush, so
+     *  the call may come any time before the last codeword of that period
+     *  begins, also inside the superframe before `Z_from`; the running period
+     *  is then laid out again. A later call leaves the decoder with the wrong
+     *  grid for the end of that period (its codewords fail or are reported
+     *  lost). Allocates the mode's tables.
      *  False for a refused mode, or a `Z_from` below one already given. */
     bool setMode(uint64_t Z_from, uint8_t mode);
 
@@ -231,8 +233,9 @@ public:
     AirStreamFrameReport feedFrame(uint64_t Z, uint32_t f, const ComplexSample* cells,
                                    const float* noise_var, LinkDepacketizer& sink);
 
-    /** Forget the stream: the next `feedFrame` is a tune-in. Nothing is
-     *  reported to a depacketizer. */
+    /** Forget the stream and every mode change told: the next `feedFrame` is a
+     *  tune-in in the configuration's mode. Nothing is reported to a
+     *  depacketizer. */
     void reset();
 
     /** The detector's causal result for stream symbol `symbol` (absolute frame

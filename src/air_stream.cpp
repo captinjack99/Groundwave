@@ -663,6 +663,7 @@ struct AirStreamDecoder::Impl {
     ModeCtx* ap_mode = nullptr;
     const Layout* ap_lay = nullptr;
     uint64_t ap_Q_r = 0, ap_end_Q = 0;
+    uint64_t ap_seen = 0;           ///< period cells [0, ap_seen) have reached the assembler
     int64_t a_unit = -1;
     bool a_ok = false;
     uint64_t a_start_Q = 0, a_bad = 0;
@@ -757,6 +758,7 @@ struct AirStreamDecoder::Impl {
             ++rep->lost; ++rep->completed; ++st.lost; ++st.completed;
         }
         a_unit = -1;
+        ap_seen = 0;
         ap = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, Q / SD);
         if (!ap.ok) return false;
         ap_lay = layoutOf(ap, ap_mode);
@@ -772,6 +774,7 @@ struct AirStreamDecoder::Impl {
             if (!beginAsmPeriod(Q)) { ap_valid = false; return; }
         }
         const uint64_t u = Q - ap_Q_r;
+        ap_seen = u + 1;
         if (u >= ap_lay->Ng) { a_unit = -1; return; }
         const uint64_t i = ap_lay->unitIndexAt(u);
         const uint64_t start = i * ap_lay->C;
@@ -865,6 +868,21 @@ struct AirStreamDecoder::Impl {
             ++rep->failed;
             ++st.failed;
         }
+    }
+
+    /** The schedule changed: lay out the period being assembled again, which
+     *  moves the end of a superframe's last period when a flush comes or goes.
+     *  Every codeword before the last one is the same in both layouts, so this
+     *  holds as long as the last codeword of neither has begun; later than
+     *  that, the period keeps the layout it has. */
+    void relayPeriod() {
+        if (!ap_valid) return;
+        ModeCtx* mode = nullptr;
+        const Layout* l = layoutOf(ap, mode);
+        if (!l || mode != ap_mode || l == ap_lay) return;
+        const uint64_t last_old = (ap_lay->units - 1) * ap_lay->C;
+        const uint64_t last_new = (l->units - 1) * l->C;
+        if (ap_seen <= std::min(last_old, last_new)) ap_lay = l;
     }
 
     // ---------------------------------------------------------------------
@@ -1002,13 +1020,15 @@ bool AirStreamDecoder::setMode(uint64_t Z_from, uint8_t mode) {
     ModeCtx* nm = m.addMode(mode, why);
     if (!nm) { m.why = why; return false; }
     // Build the flush layout of the last period before the change, off the real-time path.
-    ModeCtx* old = m.sched.back().second;
+    const bool replace = Z_from == m.sched.back().first && m.sched.size() > 1;
+    ModeCtx* old = m.sched[m.sched.size() - (replace ? 2 : 1)].second;
     if (needsFlush(*old, *nm)) {
         const PeriodInfo last = periodOf(m.fr, m.cfg.preamble_restarts, m.cfg.P_pre, kAirSuperframeFrames - 1);
         if (!old->layout(last.N, old->il.conv.D_il, why)) { m.why = why; return false; }
     }
-    if (Z_from == m.sched.back().first && m.sched.size() > 1) m.sched.back().second = nm;
+    if (replace) m.sched.back().second = nm;
     else m.sched.emplace_back(Z_from, nm);
+    m.relayPeriod();
     return true;
 }
 
@@ -1020,6 +1040,9 @@ void AirStreamDecoder::reset() {
     m.a_unit = -1;
     m.cp_conv = nullptr;
     m.pend_lost = 0;
+    // The superframe count starts again with the next tune-in, so an old entry
+    // would change the mode a second time.
+    m.sched.erase(m.sched.begin() + 1, m.sched.end());
     for (auto& c : m.modes) { c->det_next = -1; if (c->det) c->det->reset(); }
     std::fill(m.recv.begin(), m.recv.end(), uint8_t(0));
 }

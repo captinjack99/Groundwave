@@ -1571,6 +1571,115 @@ void testToldControl(const std::vector<RefPlan>& plans) {
 }
 
 // =========================================================================
+// A decoder told of a change inside the superframe that announces it
+// =========================================================================
+struct Sent {
+    std::vector<ComplexBuf> fr;
+    uint64_t Z_e = 0;
+};
+
+// Frames of cells from mode m0, with a change to m1 asked for after the first
+// superframe.
+Sent encodeChange(const RefPlan& rp, uint8_t m0, uint8_t m1, bool pre, uint64_t n_sf = 4) {
+    Sent t;
+    Pipe pp(mkCfg(rp, m0, pre));
+    pp.queueBytes(static_cast<size_t>(std::max(sfPayload(rp, m0, pre), sfPayload(rp, m1, pre)) * (n_sf + 1)));
+    pp.enc->start(0, 0);
+    for (uint64_t k = 0; k < n_sf * kAirSuperframeFrames; ++k) {
+        if (k == kAirSuperframeFrames) check(pp.enc->scheduleModeChange(m1, t.Z_e), "change scheduled");
+        if (!pp.emit()) { check(false, "emit refused"); break; }
+        t.fr.push_back(pp.frame);
+        pp.advance();
+    }
+    return t;
+}
+
+struct ToldRun {
+    AirStreamDecoderStats st;
+    std::vector<uint32_t> ids;
+};
+
+// Decode, telling the decoder of the change before it takes absolute frame `tell_at`.
+ToldRun decodeTold(const RefPlan& rp, uint8_t m0, uint8_t m1, bool pre, const Sent& t, uint64_t tell_at) {
+    AirStreamDecoder dec(mkCfg(rp, m0, pre));
+    LinkDepacketizer rx;
+    std::vector<float> var(t.fr.empty() ? 0 : t.fr[0].size(), 0.01f);
+    for (uint64_t A = 0; A < t.fr.size(); ++A) {
+        if (A == tell_at) check(dec.setMode(t.Z_e, m1), "setMode accepted");
+        dec.feedFrame(A / kAirSuperframeFrames, static_cast<uint32_t>(A % kAirSuperframeFrames),
+                      t.fr[static_cast<size_t>(A)].data(), var.data(), rx);
+    }
+    ToldRun r;
+    r.st = dec.stats();
+    r.ids = idsOf(drain(rx));
+    return r;
+}
+
+void testToldInside(const std::vector<RefPlan>& plans) {
+    std::printf("[inside: a decoder told of the change inside the announcing superframe]\n");
+    struct Row { const char* plan; uint8_t m0, m1; bool pre; std::vector<uint64_t> frames; };
+    const std::vector<uint64_t> at = {1, 8, 32, 48};
+    const Row rows[] = {
+        {"FFT 64", 48, 12, false, at},
+        {"FFT 64", 12, 48, false, at},
+        {"default", 48, 12, false, at},
+        {"default", 12, 48, false, at},
+        {"default", 12, 8, false, at},
+        // Restarts at the preambles: inside the last period of the superframe too.
+        {"FFT 64", 48, 12, true, {48, 61, 62}},
+        {"default", 48, 12, true, {48, 57, 60}},
+    };
+    for (const Row& row : rows) {
+        const RefPlan& rp = planNamed(plans, row.plan);
+        const std::string tag = std::string(rp.name) + " mode " + std::to_string(row.m0) + " to " + std::to_string(row.m1) +
+                                (row.pre ? ", preamble restarts" : "");
+        const Sent t = encodeChange(rp, row.m0, row.m1, row.pre);
+        checkEq(t.Z_e, 2, tag + ": the superframe of the change");
+        if (t.Z_e != 2) continue;
+        // Told before the announcing superframe starts: the reference.
+        const ToldRun on = decodeTold(rp, row.m0, row.m1, row.pre, t, (t.Z_e - 1) * kAirSuperframeFrames);
+        checkEq(on.st.failed + on.st.lost, 0, tag + ": told ahead, codewords failed or lost");
+        check(!on.ids.empty(), tag + ": packets delivered");
+        for (uint64_t f : row.frames) {
+            const std::string w = tag + ", told at frame " + std::to_string(f);
+            const ToldRun r = decodeTold(rp, row.m0, row.m1, row.pre, t, (t.Z_e - 1) * kAirSuperframeFrames + f);
+            checkEq(r.st.failed, 0, w + ": codewords failed");
+            checkEq(r.st.lost, 0, w + ": codewords lost");
+            checkEq(r.st.decoded, on.st.decoded, w + ": codewords decoded");
+            check(r.ids == on.ids, w + ": the packets are those of the decoder told ahead");
+            std::printf("  %-72s decoded %" PRIu64 " (ahead %" PRIu64 "), failed %" PRIu64 ", lost %" PRIu64 ", packets %zu (ahead %zu)\n",
+                        w.c_str(), r.st.decoded, on.st.decoded, r.st.failed, r.st.lost, r.ids.size(), on.ids.size());
+        }
+    }
+}
+
+// reset() forgets the changes told: the superframe count starts again with the
+// next tune-in, and the mode is the configuration's.
+void testResetSchedule(const std::vector<RefPlan>& plans) {
+    std::printf("[reset: the mode schedule after reset()]\n");
+    struct Row { const char* plan; uint8_t m0, m1; };
+    const Row rows[] = {{"FFT 64", 48, 12}, {"default", 12, 48}};
+    for (const Row& row : rows) {
+        const RefPlan& rp = planNamed(plans, row.plan);
+        const std::string tag = std::string(rp.name) + " mode " + std::to_string(row.m0) + " after reset";
+        Pipe pp(mkCfg(rp, row.m0));
+        pp.queueBytes(static_cast<size_t>(sfPayload(rp, row.m0, false)) * 4);
+        check(pp.dec->setMode(1, row.m1), tag + ": setMode accepted");
+        pp.dec->reset();
+        pp.enc->start(0, 0);
+        for (uint64_t k = 0; k < 3 * kAirSuperframeFrames; ++k) {
+            if (!pp.emit()) { check(false, "emit refused"); break; }
+            pp.feed(pp.Zt, pp.ft);
+            pp.advance();
+        }
+        checkEq(pp.dec->stats().failed + pp.dec->stats().lost, 0, tag + ": codewords failed or lost");
+        check(pp.dec->stats().decoded > 0, tag + ": codewords decoded");
+        std::printf("  %-50s decoded %" PRIu64 ", failed %" PRIu64 ", lost %" PRIu64 "\n", tag.c_str(),
+                    pp.dec->stats().decoded, pp.dec->stats().failed, pp.dec->stats().lost);
+    }
+}
+
+// =========================================================================
 // White noise, and symbols hit on the channel with the detector on and off
 // =========================================================================
 enum class Hit { None, Zeroed, Impulse };
@@ -1720,6 +1829,8 @@ int main(int argc, char** argv) {
     if (want("late")) testLateChange(plans);
     if (want("untold")) testUntold(plans);
     if (want("toldctl")) testToldControl(plans);
+    if (want("inside")) testToldInside(plans);
+    if (want("reset")) testResetSchedule(plans);
     if (want("noise")) testNoise(plans);
     if (want("hits")) testHits(plans);
     if (g_failures == 0) std::printf("air_stream_test: all checks passed\n");
