@@ -4,13 +4,14 @@
  *        on fixed seeded inputs for 45 and 197 cells, BPSK and 16-QAM, window
  *        order, look-ahead, applying a result, and mutants that must fail.
  *
- * Every symbol has noise variance 0.5 on every cell (unit signal power). The
- * noise source is a fixed mt19937 stream through Box-Muller, so the cells are
+ * In the pinned streams every cell has noise variance 0.5 (unit signal power);
+ * the later parts state their own. The noise source is a fixed mt19937 stream through Box-Muller, so the cells are
  * the same on every toolchain. `--dump` prints the pinned tables.
  */
 #include "air_detector.hpp"
 #include "symbol_mapper.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -131,25 +132,25 @@ struct Golden { const char* states; std::vector<Pin> pins; };
 const Golden kGolden[4][4] = {
     {
         {"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", {}},   // D=45 BPSK clean
-        {"CCCCCCCCCCCCCCCCCICCCCCCCCCCCCCCCC", {{17, 1, 49.0645065}}},   // D=45 BPSK noise+20dB
-        {"CCCCCCCCCCCCCCCEEEECCCCCCCCCCCCCCC", {{11, 0.490286459, 0.5}, {12, 0.490286459, 0.5}, {13, 0.446462527, 0.5}, {14, 0.404325746, 0.5}, {15, -0.12352083, -1}, {16, 0.000481385365, -1}, {17, -0.0345839502, -1}, {18, 0.0185955543, -1}, {19, 0.404589679, 0.5}, {20, 0.404716766, 0.5}, {21, 0.418274701, 0.5}, {22, 0.421929831, 0.5}}},   // D=45 BPSK dropout4
-        {"CCCCCCCCCCCCCCCCCRCCCCCCCCCCCCCCCC", {{17, 0.14671812, 3.40789557}}}   // D=45 BPSK scaled0.5
+        {"CCCCCCCCCCCCCCCCCICCCCCCCCCCCCCCCC", {{17, 1, 51.6922989}}},   // D=45 BPSK noise+20dB
+        {"CCCCCCCCCCCCCCCEEEECRCCRCCCCCCCCCC", {{11, 0.43259184, 0.5}, {12, 0.43259184, 0.5}, {13, 0.444737237, 0.5}, {14, 0.470647127, 0.5}, {15, -0.0808467528, -1}, {16, -0.0627881646, -1}, {17, -0.0540090981, -1}, {18, -0.061065293, -1}, {19, 0.45342864, 0.5}, {20, 0.3756312, 1.33109272}, {21, 0.397177623, 0.5}, {22, 0.388576894, 0.5}, {23, 0.489812243, 1.02079928}}},   // D=45 BPSK dropout4
+        {"CCCCCCCCCCCCCCCCCRCCCCCCCCCCCCCCCC", {{17, 0.168923674, 2.95991659}}}   // D=45 BPSK scaled0.5
     },
     {
         {"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", {}},   // D=45 16QAM clean
-        {"CCCCCCCCCCCCCCCCCICCCCCCCCCCCCCCCC", {{17, 1, 32.5447006}}},   // D=45 16QAM noise+20dB
+        {"CCCCCCCCCCCCCCCCCICCCCCCCCCCCCCCCC", {{17, 1, 34.6997223}}},   // D=45 16QAM noise+20dB
         {"CCCCCCCCCCCCCRCEEEERCCRCCCCCCCCCCC", {{11, 0.421243407, 0.5}, {12, 0.421243407, 0.5}, {13, 0.365700745, 1.36723804}, {14, 0.365700745, 0.5}, {15, -0.0800167389, -1}, {16, -0.161724514, -1}, {17, -0.162580997, -1}, {18, 0.0448085508, -1}, {19, 0.360947131, 1.38524425}, {20, 0.376822462, 0.5}, {21, 0.413777925, 0.5}, {22, 0.370884279, 1.34812927}}},   // D=45 16QAM dropout4
         {"CCCCCCCCCCCCCCCCCRCCCCCCCCCCCCCCCC", {{17, 0.23406006, 2.13620377}}}   // D=45 16QAM scaled0.5
     },
     {
         {"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", {}},   // D=197 BPSK clean
-        {"CCCCCCCCCCCCCCCCCICCCCCCCCCCCCCCCC", {{17, 1, 51.6169548}}},   // D=197 BPSK noise+20dB
-        {"CCCCCCCCCCCCCCCEEEECCCCCCCCCCCCCCC", {{13, 0.462946212, 0.5}, {14, 0.476454956, 0.5}, {15, 0.0349935656, -1}, {16, -0.0307325696, -1}, {17, -0.033723807, -1}, {18, -0.0730418764, -1}, {19, 0.42171089, 0.5}, {20, 0.446397348, 0.5}}},   // D=197 BPSK dropout4
-        {"CCCCCCCCCCCCCCCCCRCCCCCCCCCCCCCCCC", {{17, 0.294559411, 1.69745052}}}   // D=197 BPSK scaled0.5
+        {"CCCCCCCCCCCCCCCCCICCCCCCCCCCCCCCCC", {{17, 1, 49.2242966}}},   // D=197 BPSK noise+20dB
+        {"CCCCCCCCCCCCCCCEEEECCCCCCCCCCCCCCC", {{13, 0.445061698, 0.5}, {14, 0.443818249, 0.5}, {15, -0.00899833371, -1}, {16, 0.0282913834, -1}, {17, -0.00197954954, -1}, {18, -0.0214195796, -1}, {19, 0.446619207, 0.5}, {20, 0.468249557, 0.5}}},   // D=197 BPSK dropout4
+        {"CCCCCCCCCCCCCCCCCRCCCCCCCCCCCCCCCC", {{17, 0.313184434, 1.59650338}}}   // D=197 BPSK scaled0.5
     },
     {
         {"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", {}},   // D=197 16QAM clean
-        {"CCCCCCCCCCCCCCCCCICCCCCCCCCCCCCCCC", {{17, 1, 46.275135}}},   // D=197 16QAM noise+20dB
+        {"CCCCCCCCCCCCCCCCCICCCCCCCCCCCCCCCC", {{17, 1, 49.7760696}}},   // D=197 16QAM noise+20dB
         {"CCCCCCCCCCCCCCCEEEECCCCCCCCCCCCCCC", {{13, 0.406568748, 0.5}, {14, 0.497871402, 0.5}, {15, -0.0260101614, -1}, {16, -0.0213459007, -1}, {17, -0.0462585794, -1}, {18, -0.0274501773, -1}, {19, 0.234132402, 0.5}, {20, 0.438374317, 0.5}}},   // D=197 16QAM dropout4
         {"CCCCCCCCCCCCCCCCCRCCCCCCCCCCCCCCCC", {{17, 0.336973398, 1.4837966}}}   // D=197 16QAM scaled0.5
     }
@@ -217,6 +218,10 @@ int runSemantics(Mutant m) {
                 double P = 0;
                 for (const auto& v : y) P += std::norm(v);
                 P /= static_cast<double>(c.D);
+                double Q = 0;   // twice the quadrature power: the noise on BPSK
+                for (const auto& v : y) Q += 2.0 * static_cast<double>(v.imag()) * v.imag();
+                Q /= static_cast<double>(c.D);
+                const double S = c.qam ? P - kNv : P - Q;
                 const Out o = decide(det, s, det.pushed() - 1, m, y);
                 const bool zero = sc == 2 && s >= 15 && s <= 18;
                 const std::string base = std::string(tag) + " symbol " + std::to_string(s);
@@ -228,20 +233,21 @@ int runSemantics(Mutant m) {
                     if (o.r.state != AirDetState::Clean || o.var != kNv)
                         check(false, (base + ": untouched symbol changed").c_str());
                 } else if (sc == 1) {
-                    // an impulse is kept and its variance raised by the excess power
+                    // an impulse is kept and its variance is the noise in it
                     check(o.r.state == AirDetState::Impulse, (base + ": impulse flagged").c_str());
-                    check(near(o.var, kNv + (P - 1.0 - kNv), 2e-4 * P), (base + ": impulse variance").c_str());
+                    // (16-QAM: read from the points' spread, near the power less the signal's)
+                    check(near(o.var, c.qam ? P - 1.0 : Q, c.qam ? 0.2 * P : 2e-4 * P), (base + ": impulse variance").c_str());
                 } else if (zero) {
-                    // zero amplitude: the window mean is the symbol's own S = P - nv, below the floor
+                    // zero amplitude: the window mean is the symbol's own S, below the floor
                     check(o.r.state == AirDetState::Erased, (base + ": dropout erased").c_str());
                     check(!std::isfinite(o.var), (base + ": erased variance not finite").c_str());
-                    check(near(o.r.m_low, P - kNv, 1e-5), (base + ": m_low is own S").c_str());
+                    check(near(o.r.m_low, S, 1e-5), (base + ": m_low is own S").c_str());
                 } else {
                     // a half-amplitude symbol: S = 0.25 on BPSK; weak evidence on 16-QAM with 45 cells
                     if (!c.qam || c.D == 197) {
                         check(o.r.state == AirDetState::Rescaled, (base + ": scaled symbol rescaled").c_str());
-                        check(near(o.r.m_low, P - kNv, 1e-5), (base + ": m_low is own S").c_str());
-                        const double a2 = std::min(1.0, P - kNv);
+                        check(near(o.r.m_low, S, 1e-5), (base + ": m_low is own S").c_str());
+                        const double a2 = std::min(1.0, S);
                         check(near(o.var, kNv / a2, 2e-5 * (kNv / a2)), (base + ": variance divided by a^2").c_str());
                     }
                 }
@@ -253,10 +259,13 @@ int runSemantics(Mutant m) {
 
 // ---- Exact cells (no noise) for the window rules.
 std::vector<ComplexSample> exactSymbol(size_t D, double S, double impI = 0.0) {
-    const double a = std::sqrt(S + static_cast<double>(kNv));   // P = a^2, S = P - nv
+    // Half of the noise power in each part: S = Re^2 - Im^2. `impI` other than 0
+    // is the quadrature amplitude of an impulse.
+    const double h = 0.5 * static_cast<double>(kNv);
+    const double a = std::sqrt(S + h), b = impI != 0.0 ? impI : std::sqrt(h);
     std::vector<ComplexSample> y(D);
     for (size_t k = 0; k < D; ++k)
-        y[k] = ComplexSample(static_cast<float>((k & 1) ? -a : a), static_cast<float>(impI));
+        y[k] = ComplexSample(static_cast<float>((k & 1) ? -a : a), static_cast<float>(b));
     return y;
 }
 
@@ -359,17 +368,16 @@ void testRules() {
         const AirDetResult r = det.judge(3, 3);
         check(r.state == AirDetState::Rescaled && near(r.m_low, 0.45, 1e-5), "impulse symbol left out: mean of the other three");
     }
-    {   // an impulse keeps its values and raises the variance by P - 1 - nv
+    {   // an impulse keeps its values and its variance becomes the noise measured, twice the quadrature power
         AirDetector det(points(false), D);
-        std::vector<ComplexSample> y = exactSymbol(D, 0.0, 3.0);   // P = 0.5 + 9
+        std::vector<ComplexSample> y = exactSymbol(D, 0.0, 3.0);
         pushAll(det, {y});
         const AirDetResult r = det.judge(0, 0);
         std::vector<float> nv(D, kNv);
         const std::vector<ComplexSample> y0 = y;
         AirDetector::apply(r, y.data(), nv.data(), D);
-        const double P = 0.5 + 9.0;
         check(r.state == AirDetState::Impulse && y == y0, "impulse keeps its values");
-        check(near(nv[0], kNv + (P - 1.0 - kNv), 1e-4) && near(nv[D - 1], nv[0], 0), "impulse variance P - 1");
+        check(near(nv[0], 18.0, 1e-4) && near(nv[D - 1], nv[0], 0), "impulse variance: twice the quadrature power");
     }
     {   // apply: rescale divides values by a and variances by a^2; erase is not finite
         AirDetResult r; r.state = AirDetState::Rescaled; r.scale = 0.5f;
@@ -443,6 +451,196 @@ void testFalseAlarms() {
     }
 }
 
+// Signals that carry no damage, seen through a receiver that is a little wrong.
+void testHonestReceiver() {
+    std::printf("a receiver whose estimates are off\n");
+    char what[160];
+    // BPSK at the loss point of the lowest mode, the noise estimate 10 % off: no
+    // symbol is low. (A level that is the power less that estimate moves by 0.27.)
+    for (const size_t D : {size_t(45), size_t(197)})
+        for (const double off : {0.9, 1.1}) {
+            const double noise = 2.73;
+            Src src(900u + static_cast<uint32_t>(D) + (off > 1.0 ? 1u : 0u));
+            AirDetector det(points(false), D);
+            const std::vector<float> nv(D, static_cast<float>(off * noise));
+            const int N = 4000;
+            for (int s = 0; s < N; ++s) det.push(makeSymbol(src, false, D, 1.0, noise).data(), nv.data());
+            int low = 0;
+            for (int s = 0; s + 20 < N; ++s) {
+                const AirDetState st = det.judge(s, s + 20).state;
+                if (st == AirDetState::Rescaled || st == AirDetState::Erased) ++low;
+            }
+            std::snprintf(what, sizeof(what), "D=%zu BPSK, noise estimate %.0f %%: %d of %d symbols low, at most 4", D, 100.0 * off, low, N - 20);
+            check(low <= 4, what);
+        }
+    // 16-QAM with five cells in a notch whose gain estimate is three times too
+    // small: the other cells keep a variance near their own, but for a few symbols
+    // in which chance and the five cells together look like a stronger burst.
+    {
+        const size_t D = 45;
+        Src src(77);
+        AirDetector det(points(true), D);
+        int bad = 0;
+        for (int s = 0; s < 200; ++s) {
+            std::vector<ComplexSample> y = makeSymbol(src, true, D, 1.0, 0.02);
+            const std::vector<ComplexSample> weak = makeSymbol(src, true, D, 1.0, 2.0);
+            std::vector<float> nv(D, 0.02f);
+            for (size_t k = 20; k < 25; ++k) { y[k] = weak[k] * 3.f; nv[k] = 2.f; }
+            const int64_t i = det.push(y.data(), nv.data());
+            const AirDetResult r = det.judge(i, i);
+            AirDetector::apply(r, y.data(), nv.data(), D);
+            if (!(nv[0] < 0.1f)) ++bad;
+        }
+        std::snprintf(what, sizeof(what), "16-QAM with a notch: %d of 200 symbols lose their good cells, at most 10", bad);
+        check(bad <= 10, what);
+    }
+    // 1024-QAM whose noise is a little over twice what the receiver holds: the
+    // variance follows the noise, not the power of the points that were sent. The
+    // few symbols flagged are those whose cells look most like noise alone, and
+    // their noise is measured high.
+    {
+        const size_t D = 50;
+        const ComplexBuf pts = SymbolMapper(Modulation::QAM1024).constellation();
+        Src src(78);
+        AirDetector det(pts, D);
+        int bad = 0, flagged = 0;
+        for (int s = 0; s < 500; ++s) {
+            std::vector<ComplexSample> y(D);
+            const double sd = std::sqrt(0.5 * 1.1e-3);
+            for (auto& v : y) {
+                double a, b;
+                src.gauss2(a, b);
+                v = pts[src.u32() % pts.size()] + ComplexSample(static_cast<float>(sd * a), static_cast<float>(sd * b));
+            }
+            std::vector<float> nv(D, 5e-4f);
+            const int64_t i = det.push(y.data(), nv.data());
+            const AirDetResult r = det.judge(i, i);
+            if (r.state == AirDetState::Impulse) ++flagged;
+            AirDetector::apply(r, y.data(), nv.data(), D);
+            if (!(nv[0] < 2.5e-3f)) ++bad;
+        }
+        std::snprintf(what, sizeof(what), "1024-QAM, noise 2.2 times the estimate: %d of 500 symbols drowned (%d flagged), at most 5", bad, flagged);
+        check(bad <= 5 && flagged > 0, what);
+    }
+}
+
+// One symbol whose noise is `burst` times what the receiver holds, or whose gain
+// has moved, on every order: is it flagged, and what noise does the demapper get.
+struct BurstRow { Modulation mod; double nv; size_t D; bool notch; double db; double least; };
+
+// Power gains of D carriers with 20 dB between peak and notch, mean 1.
+std::vector<double> notchGains(size_t D) {
+    const double g = 9.0 / 11.0;
+    std::vector<double> h(D);
+    double sum = 0.0;
+    for (size_t k = 0; k < D; ++k) {
+        h[k] = 1.0 + g * g + 2.0 * g * std::cos(2.0 * 3.14159265358979323846 * 1.3 * (static_cast<double>(k) + 0.5) / static_cast<double>(D) + 0.4);
+        sum += h[k];
+    }
+    for (double& v : h) v *= static_cast<double>(D) / sum;
+    return h;
+}
+
+void testBurstNoise() {
+    std::printf("the noise of a burst\n");
+    char what[200];
+    // `least`: the share of the symbols that must be flagged. The noise given is
+    // the true one within 25 % in the middle and within a factor of two in nine
+    // of ten. The middle rows are bursts too strong for the decisions to be right
+    // and too weak to show in the power of 45 cells.
+    const BurstRow rows[] = {
+        {Modulation::BPSK,    2.73,    45,  false, 6.0,  0.95},
+        {Modulation::BPSK,    2.73,    45,  true,  6.0,  0.95},
+        {Modulation::QAM16,   0.15,    45,  false, 12.0, 0.95},
+        {Modulation::QAM16,   0.15,    197, true,  6.0,  0.60},
+        {Modulation::QAM16,   0.15,    45,  true,  10.0, 0.90},
+        {Modulation::QAM64,   0.032,   197, false, 12.0, 0.90},
+        {Modulation::QAM64,   0.032,   65,  false, 15.0, 0.80},
+        {Modulation::QAM64,   0.032,   65,  true,  12.0, 0.80},
+        {Modulation::QAM256,  0.0042,  65,  false, 20.0, 0.90},
+        {Modulation::QAM256,  0.0042,  197, true,  20.0, 0.95},
+        {Modulation::QAM1024, 0.00116, 65,  false, 20.0, 0.80},
+        {Modulation::QAM1024, 0.00116, 197, false, 25.0, 0.95},
+        {Modulation::QAM1024, 0.00116, 65,  false, 30.0, 0.90},
+    };
+    for (const BurstRow& c : rows) {
+        const ComplexBuf pts = SymbolMapper(c.mod).constellation();
+        const std::vector<double> h = c.notch ? notchGains(c.D) : std::vector<double>(c.D, 1.0);
+        const double burst = std::pow(10.0, c.db / 10.0);
+        Src src(500u + static_cast<uint32_t>(c.D + 10.0 * c.db) + (c.notch ? 1u : 0u));
+        AirDetector det(pts, c.D);
+        std::vector<double> ratio;
+        const int N = 200;
+        for (int s = 0; s < N; ++s) {
+            std::vector<ComplexSample> y(c.D);
+            std::vector<float> nv(c.D);
+            for (size_t k = 0; k < c.D; ++k) {
+                double a, b;
+                src.gauss2(a, b);
+                const double sd = std::sqrt(0.5 * burst * c.nv / h[k]);
+                y[k] = pts[src.u32() % pts.size()] + ComplexSample(static_cast<float>(sd * a), static_cast<float>(sd * b));
+                nv[k] = static_cast<float>(c.nv / h[k]);
+            }
+            const int64_t i = det.push(y.data(), nv.data());
+            const AirDetResult r = det.judge(i, i);
+            if (r.state == AirDetState::Impulse) ratio.push_back(static_cast<double>(r.var_scale) / burst);
+        }
+        std::sort(ratio.begin(), ratio.end());
+        const auto at = [&](double f) { return ratio.empty() ? 0.0 : ratio[static_cast<size_t>(f * static_cast<double>(ratio.size() - 1))]; };
+        const double share = static_cast<double>(ratio.size()) / N;
+        std::snprintf(what, sizeof(what), "%zu points, %zu cells%s, burst of %.0f dB: %.2f flagged, noise given over true %.2f / %.2f / %.2f",
+                      pts.size(), c.D, c.notch ? ", notch" : "", c.db, share, at(0.05), at(0.5), at(0.95));
+        if (g_dump) std::printf("  %s\n", what);
+        check(share >= c.least && at(0.5) > 0.8 && at(0.5) < 1.25 && at(0.05) > 0.5 && at(0.95) < 2.0, what);
+    }
+    // A gain that has moved by 2 dB is no burst: 16-QAM fits its own level. That
+    // level wanders with the points sent, so a few symbols are still flagged.
+    {
+        const size_t D = 65;
+        Src src(79);
+        AirDetector det(points(true), D);
+        const std::vector<float> nv(D, 0.02f);
+        int flagged = 0;
+        for (int s = 0; s < 300; ++s) {
+            const int64_t i = det.push(makeSymbol(src, true, D, s % 2 ? 1.259 : 0.794, 0.02).data(), nv.data());
+            if (det.judge(i, i).state != AirDetState::Clean) ++flagged;
+        }
+        std::snprintf(what, sizeof(what), "16-QAM, gain 2 dB up and down: %d of 300 symbols flagged, at most 20", flagged);
+        if (g_dump) std::printf("  %s\n", what);
+        check(flagged <= 20, what);
+    }
+    // 256-QAM whose gain has moved by 1 dB, with noise as held: the symbols that are
+    // flagged keep most of their worth, because the noise is measured at their own level.
+    {
+        const size_t D = 65;
+        const ComplexBuf pts = SymbolMapper(Modulation::QAM256).constellation();
+        Src src(80);
+        AirDetector det(pts, D);
+        const std::vector<float> nv(D, 0.0021f);
+        const double sd = std::sqrt(0.5 * 0.0021);
+        int flagged = 0, high = 0;
+        for (int s = 0; s < 1000; ++s) {
+            std::vector<ComplexSample> y(D);
+            for (auto& v : y) {
+                double a, b;
+                src.gauss2(a, b);
+                v = pts[src.u32() % pts.size()] * 1.122f + ComplexSample(static_cast<float>(sd * a), static_cast<float>(sd * b));
+            }
+            const int64_t i = det.push(y.data(), nv.data());
+            const AirDetResult r = det.judge(i, i);
+            if (r.state != AirDetState::Impulse) continue;
+            ++flagged;
+            if (r.var_scale > 4.f) ++high;
+        }
+        std::snprintf(what, sizeof(what), "256-QAM, gain 1 dB up: %d of 1000 symbols flagged, %d with more than 4 times the noise", flagged, high);
+        if (g_dump) std::printf("  %s\n", what);
+        check(flagged > 0 && 4 * high <= 3 * flagged, what);
+    }
+    bool threw = false;
+    try { AirDetector(ComplexBuf{{1.f, 0.f}, {-0.5f, 0.866f}, {-0.5f, -0.866f}}, 45); } catch (const std::invalid_argument&) { threw = true; }
+    check(threw, "a constellation that is not a grid is refused");
+}
+
 // Prints the cells of the sixteen seeded streams, one symbol a line (re im re im ...),
 // so another program can run the same cells through its own detector.
 void printCells() {
@@ -467,6 +665,8 @@ int main(int argc, char** argv) {
     if (g_dump) {
         runVectors(Mutant::None);
         testFalseAlarms();
+        testHonestReceiver();
+        testBurstNoise();
         return 0;
     }
 
@@ -477,6 +677,8 @@ int main(int argc, char** argv) {
     testLookAhead();
     testRules();
     testFalseAlarms();
+    testHonestReceiver();
+    testBurstNoise();
 
     // A detector that never flags, one that always flags, and one that leaves
     // the variance as it was must each fail the vectors and the semantics.

@@ -5,7 +5,14 @@
  * The detector works on the equalized data cells of one OFDM symbol and the
  * noise variance the receiver holds for each cell. It acts only through the
  * per-cell value and noise variance the demapper already takes: a symbol is
- * clean, an impulse (variance raised), low (rescaled), or erased.
+ * clean, an impulse (variances raised), low (rescaled), or erased.
+ *
+ * The mean powers over a symbol's cells are weighted by what each cell is worth,
+ * so the few cells of a notch, whose equalized values are mostly noise, do not
+ * speak for the symbol. The residual is a plain mean of each cell's noise over
+ * the variance held for it, and one cell whose variance is held far too low
+ * shows in it. An impulse raises every variance by one factor, never by one
+ * amount: an amount that is right for the weak cells would drown the strong ones.
  *
  * Use: feed symbols one at a time in order with push(); read a symbol's
  * result with judge(s, last) once the symbols up to `last` have been pushed;
@@ -30,6 +37,11 @@ inline constexpr double kImpSigma = 5.0;
 inline constexpr double kImpRatioDD = 2.0;
 /** Non-BPSK impulse test: residual bar when the power excess is also significant. */
 inline constexpr double kImpRatioDDLow = 1.2;
+/** Non-BPSK: cells of a flagged symbol its noise is measured on, evenly spread. */
+inline constexpr size_t kImpFitCells = 256;
+/** Non-BPSK: log likelihood by which a fitted gain must beat the gain expected
+ *  before the noise of a flagged symbol is measured with it. */
+inline constexpr double kImpGainEvidence = 3.0;
 /** Low-signal window mean, fraction of the expected signal power. */
 inline constexpr double kDropFrac = 0.5;
 /** Low-signal deficit, standard deviations of the window mean. */
@@ -55,8 +67,9 @@ struct AirDetResult {
     double m_low = 1.0;
     /** Rescaled: amplitude the cells are divided by, sqrt(min(1, m_low)); else 1. */
     float scale = 1.f;
-    /** Impulse: added to every cell's noise variance, max(0, P - 1 - nv); else 0. */
-    float var_add = 0.f;
+    /** Impulse: every cell's noise variance is multiplied by this, the noise
+     *  measured in the symbol over the noise the receiver holds; at least 1. */
+    float var_scale = 1.f;
 };
 
 class AirDetector {
@@ -107,16 +120,23 @@ public:
 
 private:
     struct Stat {
-        double nv = 0, P = 0, S = 0, v = 0;
+        double S = 0;       ///< signal power
+        double v = 0;       ///< variance of S
+        double noise = 1;   ///< measured noise over the receiver's, at least 1
         bool imp = false, usable = false;
     };
     const Stat& stat(int64_t s) const { return stats_[static_cast<size_t>(s - first_)]; }
+    double likelihood(const ComplexSample* y, const float* nv, double level, double f, size_t step) const;
+    double likelyNoise(const ComplexSample* y, const float* nv, double level, double from, double to,
+                       double& best) const;
 
     size_t cells_, w_;
     bool bpsk_;
     double kappa_;
     ComplexBuf pts_;
+    std::vector<double> re_, im_;   ///< not BPSK: the points are every pairing of these, ascending
     std::vector<size_t> lens_;
+    ComplexBuf near_;   ///< push(): the point nearest each cell
     std::deque<Stat> stats_;
     int64_t first_ = 0, next_ = 0;
 };
