@@ -905,7 +905,9 @@ void heldBurst(QCoreApplication& app, bool fft64) {
     for (size_t i = 0; i < v.size() && first_ms == 0.0; ++i) first_ms = static_cast<double>(v[i].s.rt_latency_ms);
     const double last_ms = static_cast<double>(v.back().s.rt_latency_ms);
     std::snprintf(m, sizeof(m), "the latency shown starts at %.0f ms and ends at %.0f ms: the wait for the lock is not in it", first_ms, last_ms);
-    check(first_ms > 0.0 && std::fabs(first_ms - last_ms) <= 0.35 * last_ms, m);
+    // The wait would be on top. The first reading may well lie lower: it is that of
+    // one frame's packets, the last one a mean over many.
+    check(first_ms > 0.0 && first_ms <= 1.35 * last_ms, m);
 
     // What was heard: the pitch in 50 ms pieces, from the zero crossings, in
     // steps of the source.
