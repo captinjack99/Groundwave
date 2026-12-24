@@ -17,6 +17,7 @@
  *                    queue without a gap, and short frames wait no longer
  *   level            the receive level is the converter's, and its overload alone is said
  *   other-station    no latency is shown for a signal that is not this end's
+ *   card-clock       a monitor device whose clock runs fast never runs dry
  *   squelch-lock     the gain stands still while locked, also after the squelch closed
  *   live-edits       a mode change of one carrier after an edit that needs no
  *                    rebuild leaves the other carrier alone
@@ -282,6 +283,55 @@ void testCatchUp(QCoreApplication& app) {
                   "%zu sounds, the shortest %.2f s of 0.70 s; %llu samples dropped",
                   early, b.held, late, runs.size(), 0.02 * static_cast<double>(shortest), static_cast<unsigned long long>(h.dropped.back()));
     check(late < 0.25 && late < early && runs.size() >= 30 && shortest >= 33 && h.dropped.back() == 0, m);
+}
+
+// The monitor device runs 450 ppm fast. The pauses of the first seconds take the
+// lane down to the 0.1 s a late tick may need, and 0.45 ms of that is used up
+// every second of the sound after them.
+void testCardClock(QCoreApplication& app) {
+    std::printf("\n--- card-clock: a monitor device 450 ppm fast ---\n");
+    const double T = 330.0, kSteady = 20.0;
+    const std::string src = outDir() + "/engine_monitor_steady.wav";
+    {
+        std::vector<float> x(static_cast<size_t>(T + 10.0) * 48000);
+        for (size_t i = 0; i < x.size(); ++i)
+            x[i] = i > static_cast<size_t>(kSteady * 48000.0) || i % 48000 < 33600
+                       ? 0.3f * static_cast<float>(std::sin(2.0 * kPi * 500.0 * static_cast<double>(i % 48000) / 48000.0)) : 0.f;
+        const std::string why = writeMono16(src, x);
+        check(why.empty(), "the source file was written" + why);
+    }
+    double due = 0.0, least = 1e9;
+    size_t missing = 0;
+    std::vector<Step> steps;
+    for (int i = 1; i < static_cast<int>(T * 100.0); ++i)
+        steps.push_back({0.01 * i, [&, i](AudioEngine& e, AppState&) {
+            due += 480.0 * (1.0 + 450e-6);
+            const size_t want = static_cast<size_t>(due);
+            due -= static_cast<double>(want);
+            float b[512];
+            const size_t got = e.readMonitor(b, want);
+            if (0.01 * i < kSteady + 5.0) return;
+            missing += want - got;
+            least = std::min(least, static_cast<double>(e.monitorBacklog()) / 48000.0);
+        }});
+    const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig&) {
+                                st.stream_configs[0].enabled = true;
+                                st.stream_configs[0].source = StreamAudioSource::File;
+                                std::snprintf(st.stream_configs[0].file_path, sizeof(st.stream_configs[0].file_path), "%s", src.c_str());
+                                setModcod(st, Modulation::QAM16, FECRate::Rate_1_2);
+                            },
+                            T, steps);
+    std::remove(src.c_str());
+    printNotices(r);
+    char m[200];
+    std::snprintf(m, sizeof(m), "%.3f s of the sound missing after the first %.0f s; the least that waited %.3f s",
+                  static_cast<double>(missing) / 48000.0, kSteady + 5.0, least);
+    check(missing == 0 && least > 0.02, m);
+
+    const auto pace = [](double low, double limit) { return AudioEngine::monitorPacePpm(low, limit); };
+    check(pace(0.0, 0.8) == -500.0 && pace(0.08, 0.8) < -100.0 && pace(0.2, 0.8) == 0.0 && pace(0.5, 0.8) > 50.0 &&
+              pace(0.8, 0.8) == 500.0 && pace(1.3, 4.0) == 500.0,
+          "a lane near empty is played slower and one near its limit faster, by 500 ppm at most");
 }
 
 std::vector<float> readFloats(const std::string& path) {
@@ -1203,6 +1253,7 @@ int main(int argc, char** argv) {
             {"same-carrier", testSameCarrier},
             {"rates", testRates},
             {"catch-up", testCatchUp},
+            {"card-clock", testCardClock},
             {"late-lock", testLateLock},
             {"tx-queue", testTxQueue},
             {"level", testLevel},

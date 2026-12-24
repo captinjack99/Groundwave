@@ -1918,7 +1918,7 @@ bool OFDMDemodulator::demodulateSoftDD(const ComplexBuf& samples,
         conf[i] = 1.f / (1.f + err2 / std::max(noise_variance, 1e-6f));
     }
 
-    // Phase-frame consistency (#36): demodulate() already rotated data_syms
+    // Phase-frame consistency: demodulate() already rotated data_syms
     // (hence refs) by e^{-jφ} via the phase tracker. The raw fft_out_ is NOT
     // in that frame, so forming Y/X̂ from raw fft_out_ would bake φ into the
     // refined channel estimate, and re-applying the tracker afterwards
@@ -1930,7 +1930,7 @@ bool OFDMDemodulator::demodulateSoftDD(const ComplexBuf& samples,
 
     if (persistent_dd_) {
         // -------------------------------------------------------------------
-        // PERSISTENT (cross-symbol) decision-directed tracking. (#29)
+        // PERSISTENT (cross-symbol) decision-directed tracking.
         //
         // DESIGN — track the RESIDUAL, leash it to the pilots.
         //   The per-symbol pilot estimate h_pilot (ch_est_, fresh every symbol)
@@ -2054,7 +2054,7 @@ void OFDMDemodulator::updatePilotLS(const ComplexBuf& freq) {
         // against its own output instead of the previous pilot measurement
         // (fine on a static channel, unpredictable on a time-varying one).
         // Seeded from the preamble in processPreamble(), so on a static
-        // channel this reproduces the preamble estimate exactly. (#37)
+        // channel this reproduces the preamble estimate exactly.
         pilot_ls_prev_[i] = restart_now_ ? h_ls : 0.7f * h_ls + 0.3f * pilot_ls_prev_[i];
     }
 }

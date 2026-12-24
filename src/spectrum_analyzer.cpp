@@ -209,7 +209,7 @@ bool SpectrumAnalyzer::update(SpectrumData& out_data) {
     // Advance the waterfall-row counter. The SpectrumWidget owns the actual
     // scrolling waterfall image and builds each row from `power_db`, so we no
     // longer maintain a separate full history buffer here — that was 256 KB of
-    // never-rendered dead work refilled every frame (#49). The counter alone
+    // never-rendered dead work refilled every frame. The counter alone
     // tells consumers a fresh row is available.
     out_data.waterfall_write_row = (out_data.waterfall_write_row + 1) % WATERFALL_ROWS;
 

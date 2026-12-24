@@ -15,7 +15,7 @@ jobs:
     # windows-2022, not -latest: -latest (windows-2025) has no VS instance
     # the "Visual Studio 17 2022" generator can find. Matches build.yml.
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -42,7 +42,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest -C Release --output-on-failure
+        run: ctest -C Release --output-on-failure --parallel 4
 
       - name: Package
         shell: pwsh

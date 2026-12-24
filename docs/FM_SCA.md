@@ -3,8 +3,8 @@
 *What the subsidiary carrier is, why you'd put a digital waveform on it, and
 how to drive it with Groundwave.*
 
-This is the use case Groundwave was built for — the **SCA** in the old name
-(DSCA-NG = *Digital SCA, Next Generation*). If you operate or experiment with
+This is the use case Groundwave was built for, and the **SCA** in its old name
+(DSCA-NG, *Digital SCA, Next Generation*). If you operate or experiment with
 an FM broadcast signal and want to carry digital audio in its spare subcarrier
 space, start here.
 
@@ -12,23 +12,23 @@ space, start here.
 
 ## 1. Where SCA lives in the FM signal
 
-An FM station doesn't transmit one audio signal — it transmits a **composite
+An FM station doesn't transmit one audio signal. It transmits a **composite
 baseband** (the "MPX") that the exciter frequency-modulates onto the carrier.
 Stacked up by frequency, that baseband looks like this:
 
 | Region | What's there |
 |---|---|
-| 0 – 15 kHz | Main channel — mono (L+R) audio |
+| 0 to 15 kHz | Main channel: mono (L+R) audio |
 | 19 kHz | Stereo pilot tone |
 | 23 – 53 kHz | Stereo subcarrier (L−R, double-sideband around 38 kHz) |
 | 57 kHz | RDS / RBDS data subcarrier |
-| **~60 – 96 kHz** | **SCA — the subsidiary-carrier region** |
+| **~60 – 96 kHz** | **SCA, the subsidiary-carrier region** |
 
 The **SCA** (Subsidiary Communications Authority, US; SCA subcarriers
 generally) is the room above RDS. Two center frequencies are classic:
 **67 kHz** and **92 kHz**. That's the spare capacity Groundwave targets.
 
-In the US, SCA operation is governed by **FCC §73.319** — the same emission
+In the US, SCA operation is governed by **FCC §73.319**, the same emission
 mask Groundwave overlays on its spectrum display. The practical constraints:
 SCA injection is limited (roughly **≤10%** of total modulation for a single
 SCA, with caps on the combined total), and the SCA must not degrade the main
@@ -37,7 +37,7 @@ are the same.
 
 ## 2. Analog SCA vs. digital SCA
 
-Analog SCA has been in use for decades — it's how radio reading services for
+Analog SCA has been in use for decades. It is how radio reading services for
 the blind, foreign-language and ethnic programming, in-store background music,
 and assorted data services reach dedicated receivers. But analog SCA is
 narrowband FM on the subcarrier: **one mono channel, ~5 kHz of audio
@@ -48,120 +48,140 @@ Putting a **coded OFDM** waveform on the same subcarrier changes what fits:
 
 | | Analog SCA | Groundwave (digital SCA) |
 |---|---|---|
-| Channels | one mono | **several** Opus stereo (or mono) streams |
-| Audio | band-limited (~5 kHz) | full-band Opus |
-| Errors | none — noise is audible | **LDPC + Reed-Solomon FEC**, plus Opus loss protection (inband FEC on voice streams, DRED where enabled, concealment everywhere) |
-| Behavior in fades | hiss, then unusable | graceful — adaptive modcod, concealment |
-| Licensing | (codec-dependent) | royalty-free: open OFDM + open Opus |
+| Channels | one mono | up to seven Opus streams, each mono |
+| Audio | narrow, about 5 kHz | Opus, at the bit rate the mode allows |
+| Errors | none; noise is heard | **LDPC and Reed-Solomon FEC**, plus Opus loss protection (inband FEC on voice streams, DRED where enabled, concealment) |
+| Weak signal | hiss, then unusable | the receiver reports "too weak" when too few codewords decode |
+| Licensing | (depends on the codec) | royalty-free: open OFDM and open Opus |
 
-The same space that carried one reading service can carry, say, an English
-program, a Spanish program, and a music feed — each with cleaner audio than
-the analog original.
+The space that carried one reading service can carry, for example, an English
+program, a Spanish program, and a music feed.
 
 ## 3. How Groundwave maps onto a subcarrier
 
-Groundwave produces a complex-baseband OFDM signal, then upconverts it to a
-**center frequency** and shapes it to a **signal bandwidth**. Those two
-controls *are* the SCA placement:
+Groundwave produces a complex-baseband OFDM signal, moves it to a **center
+frequency**, and limits it to a **signal bandwidth**. Those two controls are the
+SCA placement. This layout has been run in software loopback:
 
-- **Center Frequency = the subcarrier.** Set it to 67 000 or 92 000 Hz.
-- **Signal Bandwidth = how wide the digital signal sits** around the
-  subcarrier. A realistic digital SCA occupies roughly **25–36 kHz**.
-- **Sample rate must reach the subcarrier.** To place energy at 67 kHz you
-  need a Nyquist above 67 kHz, i.e. a **≥ 150 kHz** sample rate — which is why
-  the built-in **"SCA 67 kHz" channel preset runs at 192 kHz**. (At the
-  default 48 kHz sample rate, Nyquist is only 24 kHz — fine for soundcard
-  loopback, not for a real 67 kHz subcarrier.)
-- **The emission mask.** The mask comes mainly from the guard carriers and
-  the optional CP windowing (overlap-add; `cp_window_pct`, 0-25 % of the
-  cyclic prefix, in the `ofdm` block of a saved configuration): the TX
-  converter low-pass is sized automatically for image rejection with its
-  passband flat to the outermost carrier, and short enough to stay within the
-  cyclic prefix. A mask-critical deployment can raise `cp_window_pct` and, if
-  it needs more, force a longer TX filter (`tx_lpf_taps` in the `modem`
-  block) at a stated EVM cost.
-  The spectrum widget's **View → FCC §73.319 mask** overlay shows the limit
+| Setting | Value |
+|---|---|
+| Sample rate | 192,000 Hz |
+| FFT size | 1024 |
+| Center frequency | 78,500 Hz |
+| Signal bandwidth | 34,300 Hz |
+
+The carriers then occupy about 61.3 to 95.5 kHz, above RDS and below 96 kHz.
+Check the edges against your own license and injection limits. A signal as wide
+as this does not fit around 67 kHz: centered there it would cover RDS and the
+top of the stereo subcarrier.
+
+- **The sample rate must reach the subcarrier.** The band has to stay below half
+  the sample rate, so this layout needs a 192 kHz sound card or interface. The
+  default 48 kHz stops at 24 kHz, which is enough for soundcard loopback and not
+  for an SCA.
+- **The emission mask.** The mask comes mainly from the guard carriers and the
+  optional CP windowing (overlap-add; `cp_window_pct`, 0 to 25 % of the cyclic
+  prefix, in the `ofdm` block of a saved configuration). The transmit converter's
+  low-pass is sized automatically for image rejection, with its passband flat to
+  the outermost carrier, and short enough to stay within the cyclic prefix. A
+  mask-critical deployment can raise `cp_window_pct` and, if it needs more, force
+  a longer transmit filter (`tx_lpf_taps` in the `modem` block) at some cost in
+  EVM. **View → Show FCC §73.319 mask** draws the limit on the spectrum display
   against your live signal.
-
-The subcarrier allocation is DC-centered with guard bands at the physical band
-edges, so the occupied bandwidth you set is the bandwidth the carriers
-actually use — what you see on the mask overlay is what goes out.
 
 ## 4. Putting it on the air
 
-The honest signal path, transmit side:
+The signal path, transmit side:
 
 ```
-Groundwave TX  →  passband OFDM at Fc (e.g. 67 kHz)  →  your FM exciter's
-                                                         SCA / subcarrier input
-                                                         (or summed into the MPX
-                                                          ahead of the exciter)
+Groundwave TX  →  passband OFDM at the center frequency  →  your FM exciter's
+                                                             SCA / subcarrier input
+                                                             (or summed into the MPX
+                                                              ahead of the exciter)
 ```
 
 And receive side:
 
 ```
 FM receiver tuned to the station  →  composite/MPX or wideband-FM output
-                                  →  Groundwave RX (downconvert from Fc, decode)
+                                  →  Groundwave RX (same settings, decode)
                                   →  audio out
 ```
 
-A sane bring-up order — **prove each stage before the next**:
+Prove each stage before the next:
 
-1. **Software loopback first.** Launch the app, pick the **SCA 67 kHz**
-   preset, press **TX**. The TX→RX chain runs entirely in software: watch the
-   waterfall fill, the constellation lock, and the InfoPanel report a live
-   bitrate. Drag the band lines on the spectrum to see Fc/BW move under the
-   §73.319 mask. Nothing is on the air yet.
-2. **Virtual cable.** Route the app's output to its input through a virtual
-   audio cable (`gw_modem --mode vcable`) to exercise the real soundcard path
-   end-to-end.
-3. **Bench loop.** Exciter SCA input → off-air or sample receiver → back into
-   Groundwave, at low power into a dummy load.
+1. **Software loopback first.** Start the program and, in the TX panel, set
+   **FFT** to 1024, **Rate** to 192 kHz, **Fc** to 78500, and **BW** to 34300, in
+   that order. Press **F5**. The transmitter and receiver run entirely in
+   software: the waterfall fills, the constellation locks, and the Info panel
+   shows the bit rate. Nothing is on the air yet.
+
+   The **Channel** list of the TX panel sets a whole carrier in one step, with a
+   smaller rate and FFT size for the same band. These five are for FM:
+
+   | Channel | Band | Center | Width |
+   |---|---|---|---|
+   | SCA 67 kHz (narrow, 7.5 kHz) | 63.25 to 70.75 kHz | 67,000 | 7,500 |
+   | SCA 67 kHz (wide, 10 kHz) | 62 to 72 kHz | 67,000 | 10,000 |
+   | SCA 92 kHz (narrow, 7 kHz) | 88.5 to 95.5 kHz | 92,000 | 7,000 |
+   | SCA 90.5 kHz (wide, 10 kHz) | 85.5 to 95.5 kHz | 90,500 | 10,000 |
+   | SCA Super-Wide 61–95.5 kHz | 61 to 95.5 kHz | 78,250 | 34,500 |
+
+   They need a device rate of 192 kHz. The mode changes only when the one in use
+   cannot carry a voice stream on that channel.
+
+   The command-line tool runs the same layout:
+
+   ```
+   gw_modem --mode internal -s 192000 -c 78500 --bw 34300 -F 1024
+   ```
+
+2. **Virtual cable.** Set a virtual audio cable to 192 kHz, find its device
+   numbers, and run the real sound path through it:
+
+   ```
+   gw_modem --list
+   gw_modem --mode vcable --pb <playback number> --cap <capture number> -s 192000 -c 78500 --bw 34300 -F 1024
+   ```
+
+3. **Bench loop.** Exciter SCA input, then an off-air or sample receiver, then
+   back into Groundwave, at low power into a dummy load.
 4. **On the air**, within your license and the injection limits.
 
 ## 5. What rate to expect
 
-The SCA subcarrier is not a friendly channel — it sits where the FM
-demodulator's noise is worst and injection is capped — so the **realistic
-operating window is the robust end of the modcod ladder**:
+An SCA subcarrier is a hard channel. It sits where the FM demodulator's noise is
+worst, and its injection is limited, so expect to work at the robust end of the
+modes. For the layout above, the net bit rate and the signal-to-noise ratio each
+mode needs (Es/N0 at the demodulator, from the modem's threshold model) are:
 
-- **QPSK to 16-QAM, ~18–36 kbps** for solid coverage. That's enough for one to
-  a few Opus stereo programs that already sound better than analog SCA or
-  HD2/HD3 at the same rate.
-- **64-QAM (~76 kbps)** only on strong local signals.
-- The **256-QAM / 1024-QAM** rows the modem *can* do are strong-signal
-  headroom, not a real SCA operating point — treat them as a ceiling, not a
-  target.
+| Mode | Net bit rate | Es/N0 |
+|---|---|---|
+| QPSK 1/2 | 20.8 kbit/s | 3.3 dB |
+| QPSK 3/4 | 33.2 kbit/s | 5.6 dB |
+| 16-QAM 1/2 | 41.7 kbit/s | 8.4 dB |
+| 16-QAM 3/4 | 66.4 kbit/s | 11.6 dB |
+| 64-QAM 2/3 | 87.4 kbit/s | 15.9 dB |
 
-Groundwave's adaptive modcod (AMC/VCM) picks the densest mode the channel will
-carry and steps down gracefully as conditions change, so you don't have to
-pin one rate.
+QPSK carries one to a few Opus streams. Treat 64-QAM and above as something for
+strong signals only. You choose the mode at the transmitter; the receiver reads
+it from the signal.
 
-For the full throughput-vs-SNR ladder and a measured comparison against HD
-Radio in the same spectrum, see
-[`HD_RADIO_COMPARISON.md`](HD_RADIO_COMPARISON.md). Regenerate the numbers
-yourself:
+For the throughput and SNR ladder and a comparison with HD Radio, see
+[`HD_RADIO_COMPARISON.md`](HD_RADIO_COMPARISON.md). To regenerate the numbers:
 
 ```
 cmake --build build --config Release --target scorecard benchmark_waterfall
-./build/Release/scorecard.exe           # throughput / SNR ladder
-./build/Release/benchmark_waterfall.exe # BER/FER waterfalls (AWGN + Watterson-HF)
+./build/Release/scorecard.exe           # throughput and SNR ladder
+./build/Release/benchmark_waterfall.exe # BER/FER waterfalls (AWGN and Watterson HF)
 ```
 
-## 6. Honest status
+## 6. Status
 
-Everything here is validated in **software loopback and Monte-Carlo
-simulation** — the waveform decodes bit-exact in loopback and over AWGN, and
-the threshold model the link budget uses agrees with the measured AWGN
-waterfall to within 0.5 dB from BPSK 1/2 to 256-QAM 3/4. What is **not** yet
-tested: a real exciter's SCA injection and mask behavior, FM multipath, the
-high-baseband noise penalty on an actual demodulator, and a real receiver.
-Those are exactly the unknowns that decide whether a bench result becomes an
-on-air one.
-
-In other words: the modem and codec are modern and measured; the deployment is
-unproven. This is a beta and an engineering project, not a turnkey broadcast
-product — but the SCA subcarrier is a real, underused slice of spectrum, and
-putting clean, royalty-free digital audio there is a genuinely useful thing to
-build toward.
+Everything here has been checked in **software loopback and simulation**. In the
+AWGN waterfall test, from BPSK 1/2 to 256-QAM 3/4, the codec closes between 0 and
+1 dB below the Es/N0 the threshold model gives. **Not** yet tested: a real
+exciter's SCA injection and mask behavior, FM multipath, the noise of a real
+demodulator high in the baseband, and a real receiver. Those decide whether a
+bench result becomes an on-air one. This is a beta and an engineering project,
+and it is not a finished broadcast product.

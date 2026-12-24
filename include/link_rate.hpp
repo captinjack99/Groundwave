@@ -26,15 +26,18 @@ namespace gw {
 // readouts share)
 // =========================================================================
 
-/** Seconds of audio the engine keeps queued ahead of the device. */
+/** Seconds of audio the engine keeps queued ahead of the device, and the most it goes up to when it
+ *  takes longer to come back to the queue (two carriers whose frames are built at once, a busy or
+ *  slow computer). */
 inline constexpr double kTxLeadSeconds = 0.10;
+inline constexpr double kTxLeadMaxSeconds = 0.50;
 /** Longest transmit queue the engine asks of the audio device, in seconds. */
 inline constexpr double kTxRingMaxSeconds = 40.0;
 
 /** Seconds the transmit queue needs for one frame of `cfg` with its preamble. */
 inline double carrierTxRingSeconds(const CarrierLinkConfig& cfg) {
     const double fs = static_cast<double>(cfg.ofdm.sample_rate);
-    return kTxLeadSeconds + 0.05 +
+    return kTxLeadMaxSeconds + 0.05 +
            static_cast<double>(carrierPreambleSamples(cfg) + carrierFrameSamples(cfg) +
                                3 * cfg.ofdm.symbolLength()) / fs;
 }
@@ -52,6 +55,12 @@ inline std::string carrierTxRingProblem(const CarrierLinkConfig& cfg) {
 // =========================================================================
 // The rate
 // =========================================================================
+
+/** The one sentence that refuses hierarchical modulation: the engine says it
+ *  and every readout gives it. */
+inline constexpr const char* kHierRefusalText =
+    "Hierarchical modulation is not available on this air interface "
+    "yet; turn it off in the TX panel to transmit and receive.";
 
 /** What a carrier delivers, and where the rest of its gross rate goes.
  *  gross_bps is data carriers x bits / symbol duration (the cyclic prefix and
@@ -71,6 +80,7 @@ struct LinkRate {
     double  net_bps = 0.0;        ///< carrierNetBitrate()
     double  occupied_hz = 0.0;    ///< active subcarriers x spacing
     double  spectral_eff = 0.0;   ///< net_bps / occupied_hz
+    double  frame_s = 0.0;        ///< air time of one frame with its preamble
 };
 
 /** The settings the rate depends on, copied out of AppState so that the figure
@@ -86,6 +96,7 @@ struct LinkRateInputs {
     uint32_t carrier1_streams = 0;
     uint32_t enabled_streams = 0;
     float    papr_reserve_fraction = 0.f;
+    bool     hier_enabled = false;
 };
 
 /** Caller holds state.mtx. */
@@ -103,6 +114,7 @@ inline LinkRateInputs linkRateInputs(const AppState& s) {
     for (size_t i = 0; i < MAX_STREAMS; ++i)
         if (s.stream_configs[i].enabled) in.enabled_streams |= (1u << i);
     in.papr_reserve_fraction = s.papr_reserve_fraction;
+    in.hier_enabled = s.hier.enabled;
     return in;
 }
 
@@ -118,6 +130,7 @@ inline LinkRateInputs presetRateInputs(const AppState& s, const PresetConfig& p)
     in.modem = p.modem;
     in.plan1.reset();
     in.carrier2.enabled = false;
+    in.hier_enabled = false;   // judged apart from what the session has switched on
     return in;
 }
 
@@ -155,6 +168,10 @@ inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index) {
     const bool two = in.carrier2.enabled;
     if (index > 1 || (index == 1 && !two)) {
         r.refusal = "Carrier 2 is off.";
+        return r;
+    }
+    if (in.hier_enabled) {
+        r.refusal = kHierRefusalText;
         return r;
     }
     try {
@@ -239,12 +256,22 @@ inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index) {
         r.occupied_hz = static_cast<double>(carrierCounts(cfg.ofdm).active) *
                         cfg.ofdm.subcarrierSpacing();
         r.spectral_eff = r.occupied_hz > 0.0 ? r.net_bps / r.occupied_hz : 0.0;
+        r.frame_s = static_cast<double>(carrierPreambleSamples(cfg) + carrierFrameSamples(cfg)) /
+                    static_cast<double>(cfg.ofdm.sample_rate);
         r.ok = true;
     } catch (const std::exception& e) {
         r = LinkRate{};
         r.refusal = e.what();
     }
     return r;
+}
+
+/** What the running engine refused overrides a rate that looks fine from the
+ *  settings alone (a device rate, or the routing). */
+inline void applyEngineRefusal(LinkRate& r, const std::string& refusal) {
+    if (!r.ok || refusal.empty()) return;
+    r = LinkRate{};
+    r.refusal = refusal;
 }
 
 } // namespace gw

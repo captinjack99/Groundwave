@@ -380,7 +380,7 @@ void HierarchicalMapper::demapSoftHP(const ComplexBuf& symbols,
             // LLR = log P(b=0|r) / P(b=1|r) ≈ (min_d1² - min_d0²) / σ²
             // Clamp to ±20 to match SymbolMapper's cap — mixing capped and
             // uncapped LLR scales into the same LDPC decoder skews the BP
-            // (one layer's confident bits would dominate). (#42)
+            // (one layer's confident bits would dominate).
             float llr_hp = (min_dist_1 - min_dist_0) * inv_var;
             llrs[i * hp_bps + b] = std::max(-20.f, std::min(20.f, llr_hp));
         }
@@ -420,7 +420,7 @@ void HierarchicalMapper::demapSoftLP(const ComplexBuf& symbols,
             }
 
             // Convention: positive LLR ⇒ bit=0 more likely. Clamp to ±20
-            // to match SymbolMapper (see demapSoftHP note). (#42)
+            // to match SymbolMapper (see demapSoftHP note).
             float llr_lp = (min_dist_1 - min_dist_0) * inv_var;
             llrs[i * lp_bps + b] = std::max(-20.f, std::min(20.f, llr_lp));
         }

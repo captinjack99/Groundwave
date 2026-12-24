@@ -150,7 +150,7 @@ private:
     QImage     waterfall_img_;
 
     // Reused across paints (cleared, not reallocated) to avoid churning a
-    // ~SPECTRUM_BINS-point path allocation every frame. (#48)
+    // ~SPECTRUM_BINS-point path allocation every frame.
     QPainterPath trace_path_;
     QPainterPath fill_path_;
 

@@ -30,6 +30,7 @@ void filterGeometry(const CarrierPlan& p, double* at, double* pass_edge) {
 // planner takes (narrow floor, wide floor, mixing image floor). All 0 = today's.
 struct Floors {
     double fg = 0.0, wide = 0.0, img = 0.0;
+    std::vector<KeepOutFloor> keep;      // and every keep-out beside the carrier
 };
 
 } // anonymous
@@ -91,6 +92,37 @@ double requiredWideRejectionDb(double interferer_rel_db) {
     return std::max(static_cast<double>(channelizer::kMinWideForeignRejectionDb), 10.0 + l);
 }
 
+std::vector<KeepOutFloor> keepOutFloors(const CarrierPlan& plan, int mode, std::optional<double> dc_leak_rel_db) {
+    std::vector<KeepOutFloor> out;
+    auto add = [&](double lo, double hi, double level) {
+        KeepOutFloor f;
+        f.low_hz = lo;
+        f.high_hz = hi;
+        f.floor_db = mode < 0 ? static_cast<double>(channelizer::kMinForeignRejectionDb)
+                              : requiredRejectionDb(mode, level, true);
+        f.wide_floor_db = mode < 0 ? static_cast<double>(channelizer::kMinWideForeignRejectionDb)
+                                   : requiredWideRejectionDb(level);
+        out.push_back(f);
+    };
+    for (size_t i = 0; i < plan.keep_out.size(); ++i)
+        add(plan.keep_out[i].f_low_hz, plan.keep_out[i].f_high_hz,
+            i < plan.keep_out_level_db.size() ? plan.keep_out_level_db[i] : std::nan(""));
+    if (dc_leak_rel_db && plan.route == CarrierRoute::IQPair &&
+        !(plan.occupied_low_hz <= 0.0 && plan.occupied_high_hz >= 0.0)) {
+        const double borne = mode < 0 ? static_cast<double>(channelizer::kMinForeignRejectionDb)
+                                      : linkModeRequiredEsN0DbByIndex(mode) +
+                                            static_cast<double>(channelizer::kInterferenceMarginDb);
+        if (!(std::isfinite(*dc_leak_rel_db) && borne + *dc_leak_rel_db <= 0.0)) {
+            // Judged as dcLeakProblem() judges it: the mean over twice the passband from 0 Hz on.
+            double at = 0.0, pass = 0.0;
+            filterGeometry(plan, &at, &pass);
+            if (at > 0.0) add(-2.0 * pass, 0.0, *dc_leak_rel_db);
+            else          add(0.0, 2.0 * pass, *dc_leak_rel_db);
+        }
+    }
+    return out;
+}
+
 namespace {
 
 Floors floorsFor(int mode, double rel_db, bool keep_out) {
@@ -106,6 +138,7 @@ void applyFloors(ChannelFilterRequest& q, const Floors& f) {
     q.required_rejection_db = f.fg;
     q.wide_required_rejection_db = f.wide;
     q.image_required_rejection_db = f.img;
+    q.keep_out = f.keep;
 }
 
 // The distinct required rejections the carrier can be held to, highest first: one
@@ -572,6 +605,8 @@ CarrierPlan numerologyPlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
             bands.push_back({k.f_low_hz, k.f_high_hz, StopEdgeSource::KeepOut});
             band_level.push_back(ki < spec.keep_out_level_db.size() ? spec.keep_out_level_db[ki]
                                                                     : std::nan(""));
+            plan.keep_out.push_back(k);
+            plan.keep_out_level_db.push_back(band_level.back());
         }
         double at = 0.0, pass_edge = 0.0;
         filterGeometry(plan, &at, &pass_edge);
@@ -590,35 +625,31 @@ CarrierPlan numerologyPlan(uint32_t device_rate_hz, const CarrierSpec& spec) {
                 // No mode stated: today's floors against the nearest keep-out.
                 q.foreign_edge_hz = nf.edge_hz;
                 q.foreign_source = nf.source;
+                q.keep_out = keepOutFloors(plan, -1);
                 const ChannelFilterPlan fp = planChannelFilters(q);
                 if (!fp.ok) return refused(plan, fp.refusal);
             } else {
-                // The engine builds one filter for the nearest keep-out edge, and it has to keep
-                // every keep-out out: a farther one with a stronger signal sets the floor of the
-                // filter. So the nearest edge is planned at the strictest floor over all of them
-                // (each at its own stated level). The highest mode first; with cap_modes the next
-                // lower mode is tried when a floor is not met.
+                // The engine builds one filter, for the nearest keep-out edge at that keep-out's own
+                // floor; every keep-out is then measured on it at its own stated level. The highest
+                // mode first; with cap_modes the next lower mode is tried when a floor is not met.
+                double nearest_level = std::nan("");
+                for (size_t bi = 0; bi < bands.size(); ++bi) {
+                    if (nearestForeignEdgeHz(at, {bands[bi]}).edge_hz != nf.edge_hz) continue;
+                    nearest_level = band_level[bi];
+                    break;
+                }
                 bool placed = false;
                 for (size_t ci = 0; ci < candidates.size() && !placed; ++ci) {
                     const int mode = candidates[ci];
-                    std::string why;
-                    double worst_db = 0.0;
-                    Floors strict;
-                    for (size_t bi = 0; bi < bands.size(); ++bi) {
-                        const Floors f = floorsFor(mode, band_level[bi], true);
-                        strict.fg = std::max(strict.fg, f.fg);
-                        strict.wide = std::max(strict.wide, f.wide);
-                        strict.img = std::max(strict.img, f.img);
-                    }
-                    {
-                        ChannelFilterRequest qb = q;
-                        qb.foreign_edge_hz = nf.edge_hz;
-                        qb.foreign_source = nf.source;
-                        applyFloors(qb, strict);
-                        const ChannelFilterPlan fp = planChannelFilters(qb);
-                        if (!fp.ok) why = fp.refusal;
-                        else worst_db = -fp.rx_foreign_rejection_db;
-                    }
+                    ChannelFilterRequest qb = q;
+                    qb.foreign_edge_hz = nf.edge_hz;
+                    qb.foreign_source = nf.source;
+                    Floors fl = floorsFor(mode, nearest_level, true);
+                    fl.keep = keepOutFloors(plan, mode);
+                    applyFloors(qb, fl);
+                    const ChannelFilterPlan fp = planChannelFilters(qb);
+                    const std::string why = fp.ok ? std::string() : fp.refusal;
+                    const double worst_db = fp.ok ? -fp.rx_foreign_rejection_db : 0.0;
                     if (why.empty()) {
                         placed = true;
                         plan.max_mode_supported = mode;
@@ -991,6 +1022,7 @@ CarrierPlan mirroredPlan(const CarrierPlan& p) {
     m.center_hz = -p.center_hz;
     m.occupied_low_hz = -p.occupied_high_hz;
     m.occupied_high_hz = -p.occupied_low_hz;
+    for (BandSegment& k : m.keep_out) k = {-k.f_high_hz, -k.f_low_hz};
     return m;
 }
 
@@ -1122,6 +1154,16 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
         if (plans[i].route != CarrierRoute::IQPair) return true;
         return pairOf(i) >= 0 && pairOf(i) == pairOf(j);
     };
+    // What carrier i's receive filter owes beside a neighbor at a level: the neighbor's floors, and those
+    // of every keep-out of its own plan and of its pair's DC leak, which the one filter meets as well.
+    auto floorsBeside = [&](size_t i, int mode, double rel_db) {
+        Floors f = floorsFor(mode, rel_db, false);
+        std::optional<double> dc;
+        if (plans[i].route == CarrierRoute::IQPair)
+            dc = iqDcLeakRelDb(plans, iq_pair, level_db, i);
+        f.keep = keepOutFloors(plans[i], mode, dc);
+        return f;
+    };
     // The neighbor's level against this carrier's, when both are given.
     auto relDb = [&](size_t from, size_t to) {
         return (from < level_db.size() && to < level_db.size())
@@ -1243,11 +1285,11 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
             NeighborNeed need;
             bool met_top = true;
             if (cand.empty()) {
-                need = neighborNeed(a, edge - gap, gap, above, hi_b - lo_b, Floors(), &nbi);
+                need = neighborNeed(a, edge - gap, gap, above, hi_b - lo_b, floorsBeside(i, -1, 0.0), &nbi);
             } else {
                 for (size_t ci = 0; ci < cand.size(); ++ci) {
                     need = neighborNeed(a, edge - gap, gap, above, hi_b - lo_b,
-                                        floorsFor(cand[ci], relDb(j, i), false), &nbi);
+                                        floorsBeside(i, cand[ci], relDb(j, i)), &nbi);
                     if (need.ok) {
                         if (ci > 0 && cap && a.cap_modes) {
                             const int lower = lowerMode(cap->supported[i], cand[ci]);
@@ -1269,7 +1311,7 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
                                 qa.cp_samples = a.ofdm.cpLength();
                                 qa.subcarrier_spacing_hz = a.spacing_hz;
                                 qa.foreign_symbol_s = carrierSymbolSeconds(b);
-                                applyFloors(qa, floorsFor(cand[ci], relDb(j, i), false));
+                                applyFloors(qa, floorsBeside(i, cand[ci], relDb(j, i)));
                                 const ChannelFilterPlan fa = planChannelFilters(qa);
                                 cap->achieved_db[i] = fa.ok ? -fa.rx_foreign_rejection_db : 0.0;
                             }
@@ -1385,7 +1427,7 @@ std::string validateImpl(const std::vector<CarrierPlan>& plans, const std::vecto
                 q.foreign_symbol_s = carrierSymbolSeconds(seenFrom(i, v[nearest].j));
                 q.foreign_edge_hz = v[nearest].edge;
                 q.foreign_source = StopEdgeSource::Neighbor;
-                applyFloors(q, floorsFor(mode, v[nearest].rel, false));
+                applyFloors(q, floorsBeside(i, mode, v[nearest].rel));
                 const ChannelFilterPlan fp = planChannelFilters(q);
                 if (!fp.ok) break;                       // the pair rule already spoke for this filter
                 double sum = 0.0;

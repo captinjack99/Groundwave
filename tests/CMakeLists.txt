@@ -62,13 +62,13 @@ target_link_libraries(ofdm_chain_test gw_core)
 # Reed-Solomon outer-code integrity over the FULL chain (info -> RS ->
 # LDPC -> OFDM -> demod -> LDPC -> RS) + RS capacity (<=8 byte errors
 # corrected, 9+ flagged uncorrectable) + VCM per-slot FEC coverage. Guards
-# the RS-capacity / per-slot-rebuild logic audio_engine.cpp mirrors. (#24)
+# the RS-capacity / per-slot-rebuild logic audio_engine.cpp mirrors.
 add_executable(rs_chain_test rs_chain_test.cpp)
 target_link_libraries(rs_chain_test gw_core)
 
 # Malformed-input fuzz suite: deserializeConfig, FrameParser::parse,
 # RingBuffer, and the WAV loader — "no crash, no UB, error/empty, never
-# NaN/garbage". Needs cli/ on the include path for wav_io.hpp. (#25)
+# NaN/garbage". Needs cli/ on the include path for wav_io.hpp.
 add_executable(fuzz_test fuzz_test.cpp)
 target_link_libraries(fuzz_test gw_core)
 target_include_directories(fuzz_test PRIVATE ${PROJECT_SOURCE_DIR}/cli)
@@ -82,7 +82,7 @@ target_link_libraries(passband_loopback_test gw_core)
 
 # BER/FER vs Es/N0 waterfall benchmark over AWGN + a Watterson HF channel
 # (2-tap independent Rayleigh fading, configurable Doppler). Full mode
-# prints tables; --smoke runs a fast finite+monotonic gate for ctest. (#27)
+# prints tables; --smoke runs a fast finite+monotonic gate for ctest.
 add_executable(benchmark_waterfall benchmark_waterfall.cpp)
 target_link_libraries(benchmark_waterfall gw_core)
 
@@ -106,21 +106,21 @@ target_link_libraries(hierarchical_test gw_core)
 
 # QC-LDPC protograph (girth-conditioned) vs legacy base matrices:
 # encoder validity, 4-cycle (girth) count, and marginal-SNR AWGN BER
-# A/B at the high rates (#11 / SOTA-1).
+# A/B at the high rates.
 add_executable(ldpc_protograph_test ldpc_protograph_test.cpp)
 target_link_libraries(ldpc_protograph_test gw_core)
 
 # Sample-rate-offset (SFO) loop: arbitrary-ratio resampler + the SRO
-# control loop holding lock under an injected clock offset (SOTA-2).
+# control loop holding lock under an injected clock offset.
 add_executable(sfo_test sfo_test.cpp)
 target_link_libraries(sfo_test gw_core)
 
 # PLS bootstrap robustness: Reed-Muller FEC + soft-combine vs the legacy
-# CRC + repetition, over an AWGN BPSK channel (#26).
+# CRC + repetition, over an AWGN BPSK channel.
 add_executable(pls_test pls_test.cpp)
 target_link_libraries(pls_test gw_core)
 
-# DRED decoder-side burst recovery vs PLC (SOTA-5). Skips cleanly if the
+# DRED decoder-side burst recovery vs PLC. Skips cleanly if the
 # linked libopus lacks DRED.
 add_executable(dred_test dred_test.cpp)
 target_link_libraries(dred_test gw_core)
@@ -215,7 +215,7 @@ endforeach()
 add_executable(band_plan_test band_plan_test.cpp)
 target_link_libraries(band_plan_test gw_core)
 # One entry per section, each under a minute.
-foreach(part plans carriers filters modes link)
+foreach(part plans carriers filters modes link keepout)
     add_test(NAME band_plan_test_${part} COMMAND band_plan_test ${part})
 endforeach()
 
@@ -348,6 +348,18 @@ if(TARGET gw_encode AND TARGET gw_decode)
     endforeach()
 endif()
 
+# The tools and the file readers on files: names outside ASCII, stereo, cut-off
+# and self-overwriting input, and sparse files over 2 GB.
+if(TARGET gw_encode AND TARGET gw_decode AND TARGET gw_modem)
+    add_executable(cli_files_test cli_files_test.cpp)
+    target_link_libraries(cli_files_test gw_core)
+    add_dependencies(cli_files_test gw_encode gw_decode gw_modem)
+    add_test(NAME cli_files_test
+             COMMAND cli_files_test $<TARGET_FILE:gw_encode>
+                     $<TARGET_FILE:gw_decode> $<TARGET_FILE:gw_modem>
+                     ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
 # gw_modem across a clock slip, end to end through the real executable. The
 # receiver is CarrierRx on the stream air interface (FFT 256, QPSK 1/2: frames
 # of 186 ms, a preamble every 4 frames). The slip is dropped at the first pass
@@ -397,13 +409,13 @@ set(GW_TEST_MONITOR_DEVICE "none" CACHE STRING "Playback device the engine's aud
 # "Run the GUI"), so on Windows the test runs with Qt's bin directory — which
 # in a vcpkg tree also holds Qt's own dependencies — at the front of PATH.
 if(TARGET gw_gui)
-    # The engine's cases are six programs that share engine_test_common.hpp.
+    # The engine's cases are seven programs that share engine_test_common.hpp.
     # Each runs as one or more entries naming the sections it runs
     # ("<program> --list" names them all), so that they can run side by side.
     # The longest single sections have an entry each. A new section goes into
     # one of its program's lists: the program's engine_test_sections_ entry
-    # fails until it does. The target "engine_test" builds all six.
-    set(GW_ENGINE_PROGRAMS link carriers repairs planner stream monitor)
+    # fails until it does. The target "engine_test" builds all seven.
+    set(GW_ENGINE_PROGRAMS link carriers repairs planner stream monitor files)
 
     set(GW_ENGINE_link_ENTRIES link)
     set(GW_ENGINE_link
@@ -454,13 +466,20 @@ if(TARGET gw_gui)
     set(GW_ENGINE_stream_status status-text status-move status-noise status-device status-restart)
 
     # What a listener hears and reads on it.
-    set(GW_ENGINE_monitor_ENTRIES monitor live_edits capture_hole device_queue device_health readouts)
+    set(GW_ENGINE_monitor_ENTRIES monitor card_clock live_edits capture_hole device_queue device_health readouts)
     set(GW_ENGINE_monitor two-carriers same-carrier rates catch-up late-lock no-streams)
+    set(GW_ENGINE_card_clock card-clock)
     set(GW_ENGINE_live_edits live-edits)
     set(GW_ENGINE_capture_hole capture-hole)
     set(GW_ENGINE_device_queue tx-queue)
     set(GW_ENGINE_device_health counters-reset overrun-notice pass-long-frame)
     set(GW_ENGINE_readouts level other-station squelch-lock status-line)
+
+    # Recordings, replay, and the devices.
+    set(GW_ENGINE_files_ENTRIES files)
+    set(GW_ENGINE_files
+        replay-pace record-close record-limits start-change iq-rate replay-load
+        input-silent)
 
     set(GW_ENGINE_TARGETS)
     set(GW_ENGINE_TESTS)
@@ -484,12 +503,17 @@ if(TARGET gw_gui)
     add_test(NAME gui_rate_test COMMAND gui_rate_test)
     list(APPEND GW_ENGINE_TARGETS gui_rate_test)
     list(APPEND GW_ENGINE_TESTS gui_rate_test)
+    add_executable(gui_repair_test gui_repair_test.cpp)
+    target_link_libraries(gui_repair_test gw_gui)
+    add_test(NAME gui_repair_test COMMAND gui_repair_test)
+    list(APPEND GW_ENGINE_TARGETS gui_repair_test)
+    list(APPEND GW_ENGINE_TESTS gui_repair_test)
     add_custom_target(engine_test)
     add_dependencies(engine_test ${GW_ENGINE_TARGETS})
     foreach(T ${GW_ENGINE_TESTS})
         set_property(TEST ${T} APPEND PROPERTY ENVIRONMENT "GW_MONITOR_DEVICE=${GW_TEST_MONITOR_DEVICE}")
     endforeach()
-    set_property(TEST gui_rate_test APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    set_property(TEST gui_rate_test gui_repair_test APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     # Some cases write files, and 9e runs the tools: the output directory and
     # the tool paths.
     foreach(T ${GW_ENGINE_TARGETS})
@@ -529,15 +553,30 @@ if(TARGET gw_gui)
     target_link_libraries(gui_session_test gw_gui)
     add_test(NAME gui_session_test COMMAND gui_session_test)
     set_property(TEST gui_session_test APPEND PROPERTY ENVIRONMENT "GW_MONITOR_DEVICE=${GW_TEST_MONITOR_DEVICE}")
+    set_property(TEST gui_session_test APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
         set_tests_properties(gui_session_test PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=set:$<TARGET_FILE_DIR:Qt6::Core>/../Qt6/plugins;QT_QPA_PLATFORM=set:offscreen")
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=set:$<TARGET_FILE_DIR:Qt6::Core>/../Qt6/plugins")
+    endif()
+    # The same program again from a folder named with letters outside ASCII: the
+    # settings and every saved file must still be written and found.
+    if(WIN32)
+        add_test(NAME gui_session_utf8_path_test
+                 COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:gui_session_test>
+                         -DWORK=${CMAKE_CURRENT_BINARY_DIR}
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/utf8_path_run.cmake)
+        set_property(TEST gui_session_utf8_path_test APPEND PROPERTY
+                     ENVIRONMENT "GW_MONITOR_DEVICE=${GW_TEST_MONITOR_DEVICE}")
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+            set_tests_properties(gui_session_utf8_path_test PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_PLUGIN_PATH=set:$<TARGET_FILE_DIR:Qt6::Core>/../Qt6/plugins;QT_QPA_PLATFORM=set:offscreen")
+        endif()
     endif()
 endif()
 
 # The waterfall benchmark's default mode is a long sweep; register only its
 # FAST --smoke variant (a few SNR points) as the ctest gate, asserting the
-# BER/FER waterfall is finite and monotone-non-increasing. (#27)
+# BER/FER waterfall is finite and monotone-non-increasing.
 add_test(NAME benchmark_waterfall_smoke
          COMMAND benchmark_waterfall --smoke)
 
@@ -557,18 +596,11 @@ if(TARGET exit_chart)
 endif()
 
 # --- Per-test timeouts ---
-# Without these, a deadlock in any suite hangs until the job-level CI timeout
-# (45 minutes on the Linux and macOS jobs, 75 on the Windows legs) kills the
-# whole run, with no indication of which suite hung or whether the rest
-# passed. For scale, measured on one Windows machine whose load varied:
-#   - MSVC Release, serial: most suites under a second; cli_roundtrip_test
-#     1.1-1.6 s; engine_test, all its entries together, about 500 s (it runs the engine on simulated time);
-#     computed_params_test 14-33 s; benchmark_waterfall_awgn_gate 18-57 s.
-#   - MSVC Debug, --parallel 4 (the Windows Debug leg): computed_params_test
-#     344 s and benchmark_waterfall_awgn_gate 483 s, 2.5x to 3.5x inside the
-#     long budget below.
-# The long budget cannot grow much without outliving the 45-minute jobs,
-# where a hang would again end as a job kill instead of a named failure.
+# Without these, a deadlock in any suite hangs until the job-level time limit of
+# the hosted builds kills the whole run, with no indication of which suite hung
+# or whether the rest passed. In a Release build most tests take a few seconds;
+# the slow ones are in long_tests.txt (see the end of this file). A Debug build
+# takes three to ten times as long.
 set(GW_TEST_TIMEOUT_DEFAULT 300)   # seconds
 set(GW_TEST_TIMEOUT_LONG    1200)  # Monte-Carlo / sweep suites
 
@@ -829,7 +861,7 @@ add_test(NAME carrier_air_alloc_test COMMAND carrier_air_alloc_test)
 # The stream receiver losing an attempt or a lock, and what it decodes after that.
 add_executable(carrier_rx_loss_test carrier_rx_loss_test.cpp)
 target_link_libraries(carrier_rx_loss_test gw_core)
-foreach(section noise otherplan timing clockloop missed slip holes notnumber lowest limits early wrong noisy)
+foreach(section noise otherplan timing clockloop missed slip holes notnumber lowest limits tiny early wrong noisy)
     add_test(NAME carrier_rx_loss_test_${section} COMMAND carrier_rx_loss_test ${section})
 endforeach()
 
@@ -859,7 +891,7 @@ endforeach()
 # What the locked receiver follows: a clock error and a carrier drift.
 add_executable(carrier_rx_track_test carrier_rx_track_test.cpp)
 target_link_libraries(carrier_rx_track_test gw_core)
-foreach(section drift preambles still tone aliases rate held)
+foreach(section drift preambles still tone aliases rate held loop)
     add_test(NAME carrier_rx_track_test_${section} COMMAND carrier_rx_track_test ${section})
 endforeach()
 foreach(plan 0 1 2 3 4 5)
@@ -884,3 +916,29 @@ add_test(NAME carrier_rx_recover_test_held COMMAND carrier_rx_recover_test held)
 add_executable(air_status_test air_status_test.cpp)
 target_link_libraries(air_status_test gw_core)
 add_test(NAME air_status_test COMMAND air_status_test)
+
+# --- The slow tests ---
+# long_tests.txt names the tests that take more than 4 s in a Release build.
+# They carry the label "long": `ctest -LE long` runs the others in a minute.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS long_tests.txt)
+file(STRINGS long_tests.txt GW_LONG_TESTS)
+get_property(GW_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)
+foreach(T ${GW_LONG_TESTS})
+    if(T IN_LIST GW_REGISTERED_TESTS)
+        set_property(TEST ${T} APPEND PROPERTY LABELS long)
+    endif()
+endforeach()
+# A test's own TIMEOUT wins over `ctest --timeout`, so a build that runs many
+# times slower (the sanitizers) stretches the limits here.
+set(GW_TEST_TIMEOUT_SCALE 1 CACHE STRING "Whole number the time limit of every test is multiplied by")
+if(GW_TEST_TIMEOUT_SCALE GREATER 1)
+    foreach(T ${GW_REGISTERED_TESTS})
+        get_test_property(${T} TIMEOUT GW_LIMIT)
+        if(GW_LIMIT)
+            math(EXPR GW_LIMIT "${GW_LIMIT} * ${GW_TEST_TIMEOUT_SCALE}")
+            set_tests_properties(${T} PROPERTIES TIMEOUT ${GW_LIMIT})
+        endif()
+    endforeach()
+endif()
+# The test programs too get the UTF-8 code page on Windows.
+gw_utf8_programs()

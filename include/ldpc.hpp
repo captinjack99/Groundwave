@@ -54,7 +54,7 @@ enum class LDPCBlockSize : uint8_t {
 //             high rates (8/9, 9/10) the base has only m_base=3 check rows,
 //             so every info column connects all 3 rows — a dense,
 //             repetition-like protograph riddled with unavoidable lifted
-//             4-cycles → high error floor (audit #11 / SOTA-1).
+//             4-cycles → high error floor.
 //
 // Protograph: a girth-conditioned QC-LDPC construction. For the degenerate
 //             high rates it uses a TALLER base (more check rows, smaller
@@ -366,7 +366,7 @@ private:
     // Runs the decoder; leaves the full-length hard decision in hard_bits_
     // and the posteriors in posterior_.
     LDPCDecodeResult decodeCore(const float* llr_in);
-    bool checkParity(const std::vector<uint8_t>& hard) const;
+    bool checkParity() const;   ///< every check satisfied by the signs of posterior_
     size_t countUnsatisfied(const std::vector<uint8_t>& hard) const;
     void hardDecision(const std::vector<float>& llr,
                       std::vector<uint8_t>& hard) const;
@@ -377,8 +377,14 @@ private:
     bool   known_zero_tail_ = false;
 
     // Working storage (pre-allocated)
-    std::vector<float>         posterior_;      // n
-    std::vector<std::vector<float>> msg_c2v_;   // per check → variables
+    static constexpr float kNoEffectLLR = 1e30f;   // posterior of the variable that fills up the rows
+    std::vector<float>         posterior_;      // n, and one of no effect
+    std::vector<size_t>        edge_start_;     // m + 1: first edge of each check
+    std::vector<uint32_t>      edge_var_;       // variable of each edge, row by row
+    std::vector<uint32_t>      row_blocks_;     // edges of each check, in eights
+    bool                       vector_rows_ = false;
+    std::vector<float>         edge_msg_;       // last check-to-variable message of each edge
+    std::vector<float>         v2c_;            // the row at hand
     std::vector<uint8_t>       hard_bits_;      // n packed bytes
 };
 

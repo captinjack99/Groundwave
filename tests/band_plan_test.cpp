@@ -12,12 +12,15 @@
 #include "link_modes.hpp"
 #include "carrier_link.hpp"
 #include "types.hpp"
+#include "config_json.hpp"
+#include "keep_out_cases.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <exception>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1173,39 +1176,37 @@ int main(int argc, char** argv) {
                   linkModeRequiredEsN0DbByIndex(q4096), "the cap is below the highest mode");
         check(!ko({999}, -20.0, false).ok, "an undefined mode index is refused");
 
-        // Two keep-outs, a weak one near and a strong one farther: the engine builds one filter for the
-        // nearest edge, so the plan judges that edge at the strictest floor of the two, as if the strong
-        // one stood at the near edge. A level of +25 dB makes the floor of QPSK 1/2 more than the cyclic
-        // prefix of 2.5 ms allows at this distance, which a plan that judged the far band alone at its
-        // own, longer distance accepted.
+        // Two keep-outs, a weak one near and a strong one farther. Each is judged at its own distance and
+        // level: the filter that keeps the near one out removes the far one by more. The same level at the
+        // near edge is refused from 0 dB on. What the plan accepts, the built filter keeps.
         {
-            auto two = [&](double near_level, double far_level) {
+            int accepted = 0, refused_near = 0;
+            double worst = -999.0;
+            const double levels[] = {-20.0, 0.0, 10.0, 20.0, 30.0, 40.0};
+            for (double far_level : levels) {
+                keepout::Case c;
+                c.rate = 48000;
+                c.spec = makeSpec(500, 6500, 46.875, 0.0025);
+                c.spec.keep_out = {{6700, 7500}, {9000, 9800}};
+                c.spec.keep_out_level_db = {-20.0, far_level};
+                c.mode = q12;
+                const std::string why = keepout::plan(c);
                 CarrierSpec k = makeSpec(500, 6500, 46.875, 0.0025);
                 k.keep_out.push_back({6700, 7500});
-                k.keep_out.push_back({9000, 9800});
-                k.keep_out_level_db = {near_level, far_level};
+                k.keep_out_level_db = {far_level};
                 k.modes = {q12};
                 k.cap_modes = false;
-                return derivePlan(48000, k);
-            };
-            auto strongAtNear = [&](double level) {
-                CarrierSpec k = makeSpec(500, 6500, 46.875, 0.0025);
-                k.keep_out.push_back({6700, 7500});
-                k.keep_out_level_db = {level};
-                k.modes = {q12};
-                k.cap_modes = false;
-                return derivePlan(48000, k);
-            };
-            int agree = 0, total = 0;
-            for (double far_level : {-20.0, 0.0, 10.0, 20.0, 30.0, 40.0}) {
-                const CarrierPlan both = two(-20.0, far_level);
-                const CarrierPlan ref = strongAtNear(std::max(-20.0, far_level));
-                std::printf("  keep-outs -20 dB near, %+.0f dB far: %s; the strongest at the near edge alone: %s\n",
-                            far_level, both.ok ? "planned" : "refused", ref.ok ? "planned" : "refused");
-                ++total;
-                if (both.ok == ref.ok) ++agree;
+                const bool near_ok = derivePlan(48000, k).ok;
+                std::printf("  keep-outs -20 dB near, %+.0f dB far: %s; that level at the near edge: %s\n",
+                            far_level, why.empty() ? "planned" : why.c_str(), near_ok ? "planned" : "refused");
+                if (!near_ok) ++refused_near;
+                if (!why.empty()) continue;
+                ++accepted;
+                for (size_t i = 0; i < c.spec.keep_out.size(); ++i) worst = std::max(worst, keepout::shortfallDb(c, i));
             }
-            check(agree == total, "two keep-outs: the nearest edge is judged at the strictest floor of both");
+            check(accepted == 6, "a strong keep-out farther away is judged at its own distance", double(accepted));
+            check(refused_near == 5, "the same level at the near edge is refused", double(refused_near));
+            check(worst <= 0.25, "the built filter keeps both floors", worst);
         }
 
         // Two real-IF carriers: the gap each mode needs.
@@ -1735,6 +1736,140 @@ int main(int argc, char** argv) {
               double(refused_by_link));
     }
     } // link
+
+    if (section("keepout")) {
+    // ---- a keep-out beyond the image or the alias edge ------------------
+    {
+        struct Fixed { uint32_t rate; double spacing, cp; int mode; BandSegment band, ko; double level; };
+        const Fixed fixed[] = {
+            {48000, 229.69, 0.001365, 22, {1154, 20296}, {22953, 24000}, 30.5},
+            {384000, 51.72, 0.001582, 9, {1268, 13678}, {16354, 29497}, 37.9},
+            {176400, 347.53, 0.000475, 0, {14300, 44511}, {58555, 65734}, 32.6},
+        };
+        for (const Fixed& f : fixed) {
+            keepout::Case c;
+            c.rate = f.rate;
+            c.spec = makeSpec(f.band.f_low_hz, f.band.f_high_hz, f.spacing, f.cp);
+            c.spec.keep_out = {f.ko};
+            c.spec.keep_out_level_db = {f.level};
+            c.mode = f.mode;
+            const std::string why = keepout::plan(c);
+            if (!why.empty()) {
+                std::printf("  %u Hz keep-out %.0f Hz: refused: %s\n", f.rate, f.ko.f_low_hz, why.c_str());
+                check(why.find("keeps the keep-out") != std::string::npos &&
+                      why.find("dB short") != std::string::npos, "the refusal names the keep-out and the shortfall");
+                continue;
+            }
+            const double s = keepout::shortfallDb(c, 0);
+            uint64_t total = 0;
+            const uint64_t ok = keepout::receiveBeside(c, 2.0, total);
+            std::printf("  %u Hz keep-out %.0f Hz: accepted, %.1f dB short, codewords %llu/%llu\n", f.rate,
+                        f.ko.f_low_hz, s, (unsigned long long)ok, (unsigned long long)total);
+            check(s <= 0.25, "an accepted plan meets the keep-out's floor", s);
+            check(total > 0 && ok >= total * 97 / 100, "and decodes beside the keep-out", double(total - ok));
+        }
+    }
+    // 61 to 95.5 kHz above a station's own multiplex (mono, pilot, stereo, and RDS as keep-outs at their
+    // levels): the image of the band sets the filters' length. Every mode is planned, the low ones too.
+    {
+        size_t planned = 0;
+        double worst = -999.0;
+        for (int mode = 0; mode < 44; ++mode) {
+            keepout::Case c;
+            c.rate = 192000;
+            c.spec = makeSpec(61000, 95500, 93.75, 0.00133333);
+            c.spec.keep_out = {{30, 15000}, {18900, 19100}, {23000, 53000}, {54600, 59400}};
+            c.spec.keep_out_level_db = {13, -1, 7, -6};
+            c.mode = mode;
+            const std::string why = keepout::plan(c);
+            if (!why.empty()) { std::printf("  above the multiplex, mode %d refused: %s\n", mode, why.c_str()); continue; }
+            ++planned;
+            for (size_t k = 0; k < c.spec.keep_out.size(); ++k) worst = std::max(worst, keepout::shortfallDb(c, k));
+            if (mode == 0 || mode == 4 || mode == 11) {
+                uint64_t total = 0;
+                const uint64_t ok = keepout::receiveBeside(c, 2.0, total);
+                std::printf("  above the multiplex, mode %d: %zu taps, codewords %llu/%llu\n", mode, c.filt.rx_narrow.taps.size(),
+                            (unsigned long long)ok, (unsigned long long)total);
+                check(total > 0 && ok == total, "a low mode decodes above the multiplex", double(total - ok));
+            }
+        }
+        std::printf("  above the multiplex: %zu of 44 modes planned, worst %.2f dB\n", planned, worst);
+        check(planned == 44, "every mode is planned above the multiplex", double(planned));
+        const double most = requiredRejectionDb(43, 0.0, false);
+        check(channelizer::kMostImageFloorDb >= most && channelizer::kMostImageFloorDb < most + 0.1, "the planner's highest image floor is the table's", most);
+        check(worst <= 0.25, "and keeps each keep-out's own floor", worst);
+    }
+    // Two carriers with a loud keep-out behind the other one, or before it. The engine used to ask its
+    // filter for the nearer signal's floor only (3 to 13 dB short of the keep-out's here).
+    {
+        struct Pair { uint32_t rate; double spacing, cp; int mode[2]; BandSegment band[2], ko[2]; double level[2]; };
+        const Pair pairs[] = {
+            {768000, 129.118, 0.00230282, {35, 7}, {{116482.4, 128617.9}, {90432.5, 108326.7}},
+             {{153540.9, 172385.7}, {176187.5, 188732.1}}, {39.47, 10.31}},
+            {1000000, 109.616, 0.0007473, {36, 34}, {{325893.1, 349248.7}, {364127.9, 386623.8}},
+             {{254512.5, 266141.1}, {273669.0, 282069.2}}, {38.86, 20.69}},
+        };
+        for (const Pair& p : pairs) {
+            keepout::Case c[2];
+            std::vector<CarrierPlan> plans;
+            for (int i = 0; i < 2; ++i) {
+                c[i].rate = p.rate;
+                c[i].spec = makeSpec(p.band[i].f_low_hz, p.band[i].f_high_hz, p.spacing, p.cp);
+                c[i].spec.keep_out = {p.ko[0], p.ko[1]};
+                c[i].spec.keep_out_level_db = {p.level[0], p.level[1]};
+                c[i].spec.modes = {c[i].mode = p.mode[i]};
+                plans.push_back(withReceiverPullIn(derivePlan(p.rate, c[i].spec)));
+                check(plans.back().ok, "each carrier alone is planned");
+            }
+            const std::string why = validateCarriersCapped(plans, {}, {});
+            if (!why.empty()) {
+                std::printf("  %u Hz, two carriers: refused: %s\n", p.rate, why.c_str());
+                // The two bands themselves may stand too close for this numerology; anything else names the keep-out.
+                check((why.find("of the keep-out") != std::string::npos && why.find("dB short") != std::string::npos) ||
+                          why.find("Hz between their bands") != std::string::npos,
+                      "a refused pair names the keep-out and the shortfall");
+                continue;
+            }
+            for (int i = 0; i < 2; ++i) {
+                c[i].plan = plans[i];
+                c[i].filt = planChannelFilters(keepout::engineRequestBeside(c[i], plans[1 - i]));
+                check(c[i].filt.ok, "the engine's filter of an accepted pair is planned");
+                double s = -999.0;
+                for (size_t k = 0; k < 2; ++k) s = std::max(s, keepout::shortfallDb(c[i], k));
+                std::printf("  %u Hz, two carriers, carrier %d: accepted, %.1f dB short, %zu taps\n", p.rate, i + 1, s,
+                            c[i].filt.rx_narrow.taps.size());
+                check(s <= 0.25, "beside another carrier the filter meets every keep-out's floor", s);
+            }
+        }
+    }
+    // Random plans: no accepted one whose built filter falls short of any keep-out's floor. The
+    // second argument of the program sets the number of accepted plans.
+    {
+        const size_t want = argc > 2 ? static_cast<size_t>(std::atoi(argv[2])) : 250;
+        std::mt19937_64 rng(1);
+        size_t accepted = 0, refused = 0, short_plans = 0, tried = 0;
+        double worst = -999.0;
+        while (accepted < want) {
+            keepout::Case c = keepout::randomCase(rng);
+            ++tried;
+            if (!keepout::plan(c).empty()) { ++refused; continue; }
+            ++accepted;
+            double s = -999.0;
+            for (size_t k = 0; k < c.spec.keep_out.size(); ++k)
+                if (keepout::outsideBand(c.plan, c.spec.keep_out[k])) s = std::max(s, keepout::shortfallDb(c, k));
+            worst = std::max(worst, s);
+            if (s > 0.25) {
+                ++short_plans;
+                if (short_plans <= 8)
+                    std::printf("  short by %.1f dB: try %zu, %u Hz, band %.0f to %.0f, mode %d, stop %.0f (%d), taps %zu\n",
+                                s, tried, c.rate, c.spec.segments[0].f_low_hz, c.spec.segments[0].f_high_hz, c.mode,
+                                c.filt.rx_stop_edge_hz, int(c.filt.rx_stop_source), c.filt.rx_narrow.taps.size());
+            }
+        }
+        std::printf("  scan: %zu accepted, %zu refused, %zu short, worst %.2f dB\n", accepted, refused, short_plans, worst);
+        check(short_plans == 0, "no accepted plan falls short of a keep-out's floor", double(short_plans));
+    }
+    } // keepout
 
     if (!known) {
         std::printf("band_plan_test: no section named %s\n", only.c_str());

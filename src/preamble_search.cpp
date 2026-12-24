@@ -276,6 +276,13 @@ struct PreambleSearch::Impl {
         gw.resize(G);
         for (size_t q = 0; q < G; ++q)
             gw[q] = std::polar(1.0, -kTwoPi * static_cast<double>(q) / static_cast<double>(G));
+        rampCos.resize((G / 2 + 1) * K);
+        rampSin.resize((G / 2 + 1) * K);
+        for (size_t q = 0; q <= G / 2; ++q)
+            for (size_t k = 0; k < K; ++k) {
+                rampCos[q * K + k] = static_cast<float>(gw[(q * k) % G].real());
+                rampSin[q * K + k] = static_cast<float>(-gw[(q * k) % G].imag());
+            }
         zero_index = static_cast<size_t>(half);
     }
 
@@ -291,6 +298,7 @@ struct PreambleSearch::Impl {
     ComplexBuf refF;
     double eref = 0.0, esref = 0.0;
     std::vector<double> grid;
+    std::vector<float> rampCos, rampSin;   // cos and sin of 2 pi q k / G at [q K + k], q = 0..G/2
     size_t zero_index = 0;
 
     mutable FFTEngine fftN;
@@ -584,9 +592,22 @@ struct PreambleSearch::Impl {
             // No start can enter the list when even the largest bound is at
             // or below the list's floor (which only moves on an insertion).
             if (static_cast<double>(std::max(std::max(bmax0, bmax1), std::max(bmax2, bmax3))) <= floorT() * 0.9999) continue;
+            // The bound rejects little of plain noise when K is large: there it
+            // is near K, and the list's floor is a dozen or so. The starts that pass
+            // it are screened by the ramps themselves, eight at a time in
+            // float, and only what passes that too is worked out exactly.
+            const float ramp_scale = static_cast<float>(1.0 / static_cast<double>(K));
+            float peak[8];
+            size_t peak_at = npos;   // the start peak[0] belongs to
             for (size_t j = 0; j < npos; ++j) {
                 if (static_cast<double>(bound[j]) <= floorT() * 0.9999) continue;
                 if (!(es[j] > 0.0)) continue;
+                if (peak_at > j || j - peak_at >= 8) {
+                    peak_at = j;
+                    simd::rampPeak(corR.data() + j, corI.data() + j, L, K, G, rampCos.data(), rampSin.data(),
+                                   peak, std::min<size_t>(8, npos - j));
+                }
+                if (static_cast<double>(peak[j - peak_at] * boundScale[j] * ramp_scale) <= floorT() * 0.999) continue;
                 double best = 0.0;
                 for (size_t q = 0; q < G; ++q) {
                     cplx sum(0.0, 0.0);

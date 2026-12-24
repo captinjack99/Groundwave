@@ -299,6 +299,11 @@ struct FrameOptions {
     std::string plan_path;             ///< --plan
     unsigned plan_carrier = 1;         ///< --carrier
     bool long_syms_given = false;
+    bool mod_given = false;            ///< -m on the line
+    bool fec_given = false;            ///< -f on the line
+    bool has_plan_mode = false;        ///< set by resolveFrameOptions
+    Modulation plan_mod = Modulation::QPSK;
+    FECRate plan_fec = FECRate::Rate_1_2;
 };
 
 inline bool isFrameOption(const std::string& a) {
@@ -389,8 +394,24 @@ inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
     const FrameParams& f = fo.plan_carrier == 2 ? st.carrier2.frame : st.frame;
     if (!fo.long_syms_given) fo.frame.profile_long_syms = f.profile_long_syms;
     const int m = cliLinkMode(o.modulation, f.fec_rate);
-    if (m >= 0) fo.declared.push_back(static_cast<uint8_t>(m));
+    if (m < 0) {
+        err = std::string("the plan file's carrier uses ") + modToken(o.modulation) + " " +
+              fecToken(f.fec_rate) + ", which is not a mode of this air interface. Choose "
+              "another pair in the file. The modes: " + cliLinkModeList();
+        return false;
+    }
+    fo.declared.push_back(static_cast<uint8_t>(m));
+    fo.has_plan_mode = true;
+    fo.plan_mod = o.modulation;
+    fo.plan_fec = f.fec_rate;
     return true;
+}
+
+/** The mode a tool runs: the plan file's, where -m or -f does not say. */
+inline void applyPlanMode(const FrameOptions& fo, Modulation& mod, FECRate& fec) {
+    if (!fo.has_plan_mode) return;
+    if (!fo.mod_given) mod = fo.plan_mod;
+    if (!fo.fec_given) fec = fo.plan_fec;
 }
 
 /** The option lines the three tools add to their usage text. */
@@ -401,8 +422,9 @@ inline const char* frameOptionUsage() {
         "  --declare m:r,m:r: modes the far end declares besides -m/-f, each as\n"
         "      modulation:rate, for example qpsk:1/2,bpsk:1/4\n"
         "  --plan file [--carrier N]: take carrier N's (default 1) pinned preamble and\n"
-        "      mode from a configuration file; --long-syms wins over it. Nothing else\n"
-        "      is read from the file: give -F, -s, -c, -m, and -f on the line\n"
+        "      mode from a configuration file; --long-syms, -m, and -f on the line win\n"
+        "      over it. Nothing else is read from the file: give -F, -s, and -c on the\n"
+        "      line\n"
         "  The declared modes and the pin set the preamble's length, which both ends\n"
         "  must share. The frame's length follows from the plan.\n";
 }

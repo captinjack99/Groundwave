@@ -69,7 +69,7 @@ tests: configure with `-DBUILD_GUI=OFF` (see *Tests-only build* below).
 the Qt online installer (https://www.qt.io/download-qt-installer-oss), you
 can skip the vcpkg Qt6 install. Set `CMAKE_PREFIX_PATH` to your Qt install:
 ```powershell
-$env:CMAKE_PREFIX_PATH = "C:\Qt\6.7.0\msvc2022_64"
+$env:CMAKE_PREFIX_PATH = "C:\Qt\6.7.0\msvc2019_64"
 ```
 
 ---
@@ -108,7 +108,7 @@ If you're using the Qt Online Installer instead of vcpkg Qt6:
 ```powershell
 cmake -B build -G "Visual Studio 17 2022" -A x64 `
     -DCMAKE_TOOLCHAIN_FILE="C:\vcpkg\scripts\buildsystems\vcpkg.cmake" `
-    -DCMAKE_PREFIX_PATH="C:\Qt\6.7.0\msvc2022_64" `
+    -DCMAKE_PREFIX_PATH="C:\Qt\6.7.0\msvc2019_64" `
     -DCMAKE_BUILD_TYPE=Release
 ```
 
@@ -122,8 +122,11 @@ cmake --build build --config Release --parallel
 
 ```powershell
 cd build
-ctest -C Release --output-on-failure
+ctest -C Release --output-on-failure -j 8
 ```
+
+The full suite takes about an hour and a half one test at a time on a recent
+desktop PC; `-j 8` runs eight at once.
 
 Expected output ends with every registered suite passing:
 ```
@@ -155,7 +158,7 @@ per build directory:
 # Find windeployqt (vcpkg or Qt installer)
 C:\vcpkg\installed\x64-windows\tools\Qt6\bin\windeployqt.exe .\Release\groundwave.exe
 # OR from Qt installer:
-C:\Qt\6.7.0\msvc2022_64\bin\windeployqt.exe .\Release\groundwave.exe
+C:\Qt\6.7.0\msvc2019_64\bin\windeployqt.exe .\Release\groundwave.exe
 ```
 or, for a vcpkg Qt, put its `bin` directory on `PATH` and copy the platform
 plugin beside the executable:
@@ -248,8 +251,9 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 `
 `-DBUILD_GUI=OFF` needs no Qt at all: the Qt lookup and the `gw_gui` library
 both live inside the `if(BUILD_GUI)` block, and every ctest suite — `gui_test`
 included, which is compiled with `GW_HEADLESS` — links `gw_core` only. The
-exception is the `engine_test_*` programs, which run the Qt-based `AudioEngine`
-headless and are therefore registered only in a GUI build.
+exceptions are the `engine_test_*` programs, `gui_rate_test`, and
+`gui_session_test`, which run the Qt-based engine or main window and are
+therefore registered only in a GUI build.
 
 ```powershell
 cmake -B build -G "Visual Studio 17 2022" -A x64 `

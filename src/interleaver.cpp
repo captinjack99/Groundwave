@@ -68,7 +68,7 @@ BitInterleaver::BitInterleaver(size_t num_bits, size_t num_cols) : n_(num_bits) 
     // sizes (n_base·q) so this is unreachable today, but it's a latent
     // trap for a future block size. Fall back to a coprime-stride
     // permutation perm[i] = (i·step) mod n_, which is bijective for any
-    // step coprime to n_ and spreads neighbors apart. (#41)
+    // step coprime to n_ and spreads neighbors apart.
     if (C <= 1 && n_ > 1) {
         auto gcd = [](size_t a, size_t b) {
             while (b) { size_t t = a % b; a = b; b = t; }

@@ -77,7 +77,7 @@ struct Case {
     size_t  chunk = 4096;
     bool    told = true;        ///< word and counter given; false: the receiver tunes in by itself
     float   pool_db = kPooledEstimateDefaultThresholdDb;
-    bool    cubic = false;      ///< the clock error taken out by SFOResampler ahead of the receiver
+    bool    ahead = false;      ///< the clock error taken out by SFOResampler ahead of the receiver
     double  tone_hz = 0.0, tone_db = 0.0;       ///< a tone at tone_hz, tone_db over the signal (0 Hz: none)
     double  tone_from = 0.0, tone_to = 0.0;     ///< seconds
 };
@@ -159,7 +159,7 @@ Out runCase(const Case& c, uint32_t seed, Harm harm = Harm::None, size_t hurt = 
     }
     x.resize(x.size() + 4 * cfg.ofdm.symbolLength());
     addNoise(x, sigma2For(cfg, static_cast<double>(linkModeLossPointDb(c.mode)) + c.over_db), 1000 + seed);
-    if (c.cubic) {
+    if (c.ahead) {
         SFOResampler rs;
         rs.setStep(1.0 / (1.0 + c.ppm * 1e-6));
         ComplexBuf y;
@@ -395,6 +395,20 @@ void held() {
         }
 }
 
+// The clock loop on: its resampler takes the clock error out and leaves the
+// signal as it was, out to the edges of the band and at every place between two
+// samples. With a 4-tap interpolator 64-QAM 2/3 lost 3 to 18 of 100 codewords here.
+void loop() {
+    for (const size_t pi : {size_t{3}, size_t{4}})
+        for (const double ppm : {5.0, -100.0}) {
+            Case c;
+            c.ofdm = plans()[pi].p; c.mode = 20; c.ppm = ppm; c.afc = true; c.told = false; c.chunk = 480;
+            c.over_db = 38.0 - static_cast<double>(linkModeLossPointDb(20));
+            c.seconds = 25.0;
+            allDecode(plans()[pi], c, 1, 500);
+        }
+}
+
 int measure(int argc, char** argv) {
     if (argc < 10) { std::printf("measure PLAN MODE OVER_DB PPM DRIFT AFC RUNS SECONDS [SEED]\n"); return 2; }
     Case c;
@@ -409,7 +423,7 @@ int measure(int argc, char** argv) {
     c.seconds = std::atof(argv[9]);
     const uint32_t seed0 = argc > 10 ? static_cast<uint32_t>(std::atoi(argv[10])) : 1u;
     if (argc > 11) c.pool_db = static_cast<float>(std::atof(argv[11]));
-    if (argc > 12) c.cubic = std::atoi(argv[12]) != 0;
+    if (argc > 12) c.ahead = std::atoi(argv[12]) != 0;
     const CarrierLinkConfig cfg = configOf(c);
     const size_t S = carrierFrameSamples(cfg) / cfg.ofdm.symbolLength();
     size_t ok = 0, tried = 0, sent = 0, lost = 0, missed = 0, retunes = 0, realigned = 0;
@@ -460,6 +474,7 @@ int main(int argc, char** argv) {
     else if (what == "aliases") aliases();
     else if (what == "rate") rate();
     else if (what == "held") held();
+    else if (what == "loop") loop();
     else { std::printf("no section '%s'\n", what.c_str()); return 2; }
     std::printf("%s: %d checks, %d failed\n", what.c_str(), g_checks, g_failures);
     return g_failures ? 1 : 0;

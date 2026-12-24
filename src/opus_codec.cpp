@@ -81,7 +81,7 @@ OpusAudioEncoder::OpusAudioEncoder(const OpusConfig& cfg) : cfg_(cfg) {
     // Configure encoder. Check the correctness-critical ctls (the ones
     // whose silent failure would change the on-air behavior — bitrate and
     // the FEC settings) and warn rather than claiming "proper error
-    // handling" while ignoring every return. (#70)
+    // handling" while ignoring every return.
     int cerr = OPUS_OK, e;
     e = opus_encoder_ctl(enc_, OPUS_SET_BITRATE(static_cast<opus_int32>(cfg_.bitrate))); if (e != OPUS_OK) cerr = e;
     opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(cfg_.complexity));
@@ -262,7 +262,7 @@ OpusAudioDecoder::OpusAudioDecoder(const OpusConfig& cfg) : cfg_(cfg) {
 
     // Allocate Deep REDundancy decode state (Opus 1.5+). On a libopus built
     // without deep-PLC these return null/unimplemented — we just leave the
-    // pointers null and decodeFromDRED() becomes a no-op. (SOTA-5)
+    // pointers null and decodeFromDRED() becomes a no-op.
 #ifdef OPUS_SET_DRED_DURATION_REQUEST
     int dred_err = 0;
     dred_dec_ = opus_dred_decoder_create(&dred_err);

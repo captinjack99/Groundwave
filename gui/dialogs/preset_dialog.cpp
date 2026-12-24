@@ -107,14 +107,20 @@ void PresetDialog::buildUi() {
 
     auto* slot_lbl = new QLabel("Slot:");
     slot_spin_ = new QSpinBox;
-    slot_spin_->setRange(0, static_cast<int>(NUM_PRESETS) - 1);
-    slot_spin_->setValue(7);
+    slot_spin_->setRange(1, static_cast<int>(NUM_PRESETS));   // as the table counts
+    slot_spin_->setValue(static_cast<int>(NUM_PRESETS));
     slot_spin_->setFixedWidth(52);
 
     auto* name_lbl = new QLabel("Name:");
     name_edit_ = new QLineEdit;
     name_edit_->setPlaceholderText("Preset name…");
-    name_edit_->setMaxLength(63);
+    // A preset holds 63 bytes of UTF-8, not 63 letters.
+    connect(name_edit_, &QLineEdit::textChanged, this, [this](const QString& text) {
+        QString cut = text;
+        while (cut.toUtf8().size() > 63)
+            cut.chop(cut.size() > 1 && cut.at(cut.size() - 1).isLowSurrogate() ? 2 : 1);
+        if (cut != text) name_edit_->setText(cut);
+    });
 
     auto* save_btn   = new QPushButton("Save Here");
     auto* rename_btn = new QPushButton("Rename");
@@ -161,7 +167,7 @@ void PresetDialog::refreshTable() {
             return item;
         };
 
-        table_->setItem(i, 0, mkItem(QString::number(i)));
+        table_->setItem(i, 0, mkItem(QString::number(i + 1)));
         table_->setItem(i, 1, mkItem(p.valid ? p.name : "(empty)"));
 
         if (p.valid) {
@@ -219,7 +225,7 @@ void PresetDialog::onSelectionChanged() {
     auto rows = table_->selectionModel()->selectedRows();
     if (rows.isEmpty()) return;
     int row = rows.first().row();
-    slot_spin_->setValue(row);
+    slot_spin_->setValue(row + 1);
     if (state_.presets[static_cast<size_t>(row)].valid)
         name_edit_->setText(state_.presets[static_cast<size_t>(row)].name);
 }
@@ -241,7 +247,7 @@ void PresetDialog::onLoad() {
 }
 
 void PresetDialog::onSave() {
-    int slot = slot_spin_->value();
+    int slot = slot_spin_->value() - 1;
     if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return;
     QString name = name_edit_->text().trimmed();
     {
@@ -257,7 +263,7 @@ void PresetDialog::onSave() {
 }
 
 void PresetDialog::onRename() {
-    int slot = slot_spin_->value();
+    int slot = slot_spin_->value() - 1;
     if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return;
     QString name = name_edit_->text().trimmed();
     {

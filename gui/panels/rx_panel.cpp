@@ -194,7 +194,9 @@ void RxPanel::onStatsUpdated(gw::ModemStats stats) {
     setStatus(frames_err_, stats.frames_bad == 0 ? "good" : "error");
 
     // FER (post-FEC frame error rate)
-    if (stats.ber_estimate < 1e-9f)
+    if (!std::isfinite(stats.ber_estimate))
+        ber_value_->setText(QStringLiteral("—"));
+    else if (stats.ber_estimate < 1e-9f)
         ber_value_->setText("< 1e-9");
     else
         ber_value_->setText(QString("%1").arg(stats.ber_estimate, 0, 'e', 2));

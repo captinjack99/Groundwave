@@ -1,6 +1,6 @@
 /**
  * @file fuzz_test.cpp
- * @brief Malformed-input fuzz suite (#25).
+ * @brief Malformed-input fuzz suite.
  *
  * Hammers the modem's input-parsing surfaces with degenerate / hostile inputs
  * and asserts the universal property: "no crash, no UB, returns an error or an
@@ -207,7 +207,7 @@ void test_config_fuzz() {
         bool ret = false;
         // The contract: never throw, never crash, never HANG. (deserializeConfig
         // has a catch-all; the truncated-input cases below also guard against the
-        // parser-hang DoS the #25 audit fixed in config_json.hpp.)
+        // parser-hang DoS that config_json.hpp guards against.)
         try {
             ret = deserializeConfig(c.json, state);
         } catch (...) {

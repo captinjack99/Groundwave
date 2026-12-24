@@ -258,7 +258,7 @@ public:
         // encoder budget (e.g. 6000 total → 6000+6000 = 12000 actual),
         // overshooting the frame and tripping FrameBuilder's full-frame
         // `break` that halts every remaining stream. So fall back to mono
-        // (Mid only, full rate) for such low-rate streams. (#71)
+        // (Mid only, full rate) for such low-rate streams.
         mid_only_[id] = false;
         const bool stereo = (cfg.channels == 2) && (cfg.bitrate_bps >= 12000u);
         const float beta  = std::clamp(cfg.mid_side_split, 0.10f, 0.90f);
@@ -649,7 +649,7 @@ public:
             // neural-FEC data; otherwise inband FEC recovers the most recent
             // frame and PLC covers the older ones. Recovered frames have no
             // Side packet, so the Side ring is kept locked with matching
-            // silence. (SOTA-5)
+            // silence.
             if (lost_run_[id] > 0) {
                 const int lost = lost_run_[id];
                 int remaining = lost;

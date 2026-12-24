@@ -66,6 +66,7 @@ struct Run {
 struct Damage {
     size_t payload_for_preamble = 0;  ///< frame (not 0) whose preamble is overwritten with the samples before it
     size_t silent_from = 0;           ///< frame (not 0) from which on nothing is received
+    std::vector<size_t> silent_preambles;   ///< frames (not 0) whose preamble alone is not received
 };
 
 void popAll(LinkDepacketizer& d, std::vector<uint32_t>& ids) {
@@ -128,6 +129,11 @@ Run run(const OFDMParams& ofdm, uint8_t mode, const Variant& v,
                                 samples.begin() + static_cast<std::ptrdiff_t>(at));
         std::copy(before.begin(), before.end(), samples.begin() + static_cast<std::ptrdiff_t>(at));
     }
+    for (const size_t f : damage.silent_preambles) {
+        const size_t at = static_cast<size_t>(sig.rxPosition(static_cast<double>(sig.frames()[f].tx_start)));
+        std::fill(samples.begin() + static_cast<std::ptrdiff_t>(at - pre_len),
+                  samples.begin() + static_cast<std::ptrdiff_t>(at), ComplexSample(0.f, 0.f));
+    }
     if (damage.silent_from > 0) {
         const size_t at = static_cast<size_t>(
             sig.rxPosition(static_cast<double>(sig.frames()[damage.silent_from].tx_start)));
@@ -174,6 +180,7 @@ void section(const char* name, const OFDMParams& ofdm, uint8_t mode) {
             if (r.got[i] != r.got[i - 1] + 1) in_order = false;
 
         uint32_t failed = 0, completed = 0, words = 0;
+        double snr = 0.0;
         bool counted = r.frames.size() >= kFrames;
         for (size_t i = 0; i < r.frames.size() && i < kFrames; ++i) {
             const CarrierRxFrame& f = r.frames[i];
@@ -182,7 +189,11 @@ void section(const char* name, const OFDMParams& ofdm, uint8_t mode) {
             failed += f.stream.failed + f.stream.lost;
             completed += f.stream.completed;
             words += f.word_ok ? 1 : 0;
+            snr += static_cast<double>(f.snr_db) / static_cast<double>(kFrames);
         }
+        const double sent_snr = static_cast<double>(linkModeLossPointDb(mode)) + 3.0;
+        std::printf("  %s: SNR read %.2f dB, sent %.2f dB\n", tag.c_str(), snr, sent_snr);
+        check(std::fabs(snr - sent_snr) <= 1.5, tag + ": the SNR reading is the level sent");
         std::printf("  %s: packets expected %zu, received %zu (%zu in place); codewords %u, not decoded %u; "
                     "word read in %u of %zu frames\n",
                     tag.c_str(), n, r.got.size(), same, completed, failed, words, kFrames);
@@ -221,6 +232,19 @@ void losses(const std::vector<airtest::Plan>& plans) {
                   std::equal(a.expected.begin(), a.expected.end(), a.got.begin()),
               name + ": no packet lost with the preamble");
 
+        // Short dropouts that fall on three preambles in a row, 4 frames or 1 apart.
+        Damage s;
+        s.silent_preambles = {16, 16 + a.preamble_every, 16 + 2 * a.preamble_every};
+        const Run c = run(plans[pi].p, 48, plain, 0, 0, s);
+        std::printf("  %s, three preambles in a row silent: packets expected %zu, received %zu, missed %llu, lost %llu\n",
+                    name.c_str(), c.expected.size(), c.got.size(),
+                    static_cast<unsigned long long>(c.stats.preambles_missed),
+                    static_cast<unsigned long long>(c.stats.locks_lost));
+        check(c.stats.preambles_missed == 3 && c.stats.locks_lost == 0,
+              name + ": the lock is kept while the frames between decode");
+        check(c.got.size() >= c.expected.size() && std::equal(c.expected.begin(), c.expected.end(), c.got.begin()),
+              name + ": and no packet is lost");
+
         Damage q;
         q.silent_from = 30;
         const Run b = run(plans[pi].p, 48, plain, 0, 0, q);
@@ -230,6 +254,27 @@ void losses(const std::vector<airtest::Plan>& plans) {
                   b.frames.size() <= 30 + 3,
               name + ": the lock ends as signal gone within 3 frames");
     }
+
+    // Silence right after a preamble, on the plans whose next one is 7 frames
+    // away: only the rule of silent frames can end the lock in time. The first
+    // silent frame can still complete a codeword that began before it.
+    size_t tried = 0;
+    for (const airtest::Plan& p : plans) {
+        CarrierModes modes;
+        modes.declared = {48};
+        const size_t every = makeCarrierLinkConfig(p.p, modes).air.preamble_every_frames;
+        if (every < 8) continue;
+        ++tried;
+        Damage q;
+        q.silent_from = 32 / every * every + 1;
+        const Run b = run(p.p, 48, plain, 0, 0, q);
+        std::printf("  %s, silence right after a preamble, from frame %zu: frames %zu, loss reason %d\n", p.name,
+                    q.silent_from, b.frames.size(), static_cast<int>(b.loss));
+        check(b.loss == CarrierLockLoss::SignalGone && b.state == CarrierRxState::Searching &&
+                  b.frames.size() <= q.silent_from + 4,
+              std::string(p.name) + ": silence between two preambles ends the lock within 4 frames");
+    }
+    check(tried > 0, "a plan with 8 frames or more between preambles");
 }
 
 void controls(const std::vector<airtest::Plan>& plans) {

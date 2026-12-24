@@ -21,6 +21,7 @@
 #include "hierarchical_mod.hpp"
 #include "ldpc.hpp"
 #include "reed_solomon.hpp"
+#include <algorithm>
 #include <array>
 #include <string>
 #include <vector>
@@ -47,8 +48,14 @@ struct PresetConfig {
     ModemConfig modem;
 
     void setName(const char* n) {
-        std::strncpy(name, n, sizeof(name) - 1);
-        name[sizeof(name)-1] = '\0';
+        // UTF-8: a name too long is cut between letters, never inside one.
+        size_t len = std::strlen(n);
+        if (len > sizeof(name) - 1) {
+            len = sizeof(name) - 1;
+            while (len > 0 && (static_cast<unsigned char>(n[len]) & 0xC0) == 0x80) --len;
+        }
+        std::memcpy(name, n, len);
+        name[len] = '\0';
     }
     std::string getName() const { return std::string(name); }
 };
@@ -326,7 +333,7 @@ struct SpectrumData {
     // SpectrumWidget owns the actual scrolling waterfall image and builds each
     // row from `power_db`, so no full history buffer is kept here — the old
     // SPECTRUM_BINS×WATERFALL_ROWS array was 256 KB of never-rendered dead
-    // state refilled every frame (#49). This counter is the one signal
+    // state refilled every frame. This counter is the one signal
     // consumers (and tests) need: that fresh spectrum frames are arriving.
     size_t  waterfall_write_row = 0;
     float   peak_db      = -80.f;
@@ -564,6 +571,12 @@ struct EngineStatus {
     bool        hier_ms     = false;        ///< two-codeword Mid/Side mode
     std::string hier_note;                  ///< reconciliation / refusal message
 
+    // ---- Why carrier 1 is not on the air ----
+    /// The sentence that refused carrier 1's link, or that holds it off the
+    /// air ("" = nothing does). Kept apart from last_notice, which any later
+    /// notice replaces.
+    std::string link_refusal;
+
     // ---- Audio loss protection actually embedded, per stream ----
     std::array<std::string, MAX_STREAMS> stream_protection{};
     /// Opus frames of transmit audio discarded per stream since the last
@@ -775,10 +788,21 @@ struct AppState {
         alarm_status.evm_high = stats.evm_percent > alarm_thresh.evm_high_pct;
         // A lock on a signal too weak to decode is not lost; the BER alarm
         // says that.
-        alarm_status.sync_lost = alarm_thresh.alarm_sync_loss
-                                  && stats.sync_state == SyncState::Lost
-                                  && stats.rx_status != RxStatus::Receiving
-                                  && stats.rx_status != RxStatus::TooWeak;
+        // Lit by a lost lock, and then it stays until reception is back or the
+        // alarm is acknowledged. The receiver is soon Searching again, so a
+        // loss that no call saw as Lost is told by the frame count of the run
+        // that was receiving (a rebuild starts the count again).
+        const bool received = stats.rx_status == RxStatus::Receiving ||
+                              stats.rx_status == RxStatus::TooWeak;
+        if (stats.frames_rx < heard_frames_) heard_frames_ = 0;
+        if (received) heard_frames_ = std::max<uint64_t>(stats.frames_rx, 1);
+        const bool gone = !received &&
+            (prev.sync_lost || stats.sync_state == SyncState::Lost ||
+             (heard_frames_ != 0 && stats.sync_state == SyncState::Searching));
+        alarm_status.sync_lost = alarm_thresh.alarm_sync_loss && gone
+                                  && !sync_loss_acknowledged_;
+        if (received || stats.sync_state != SyncState::Lost)
+            sync_loss_acknowledged_ = false;
         alarm_status.level_low  = rx_meter.rms_db < alarm_thresh.level_low_db;
         // level_high now compares against the configured "Level high (dBFS)"
         // threshold (previously it ignored level_high_db entirely and was
@@ -830,7 +854,14 @@ struct AppState {
 
     void acknowledgeAlarms() {
         alarm_status.muted = true;
+        // The loss that is showing is taken note of; the next one lights again.
+        if (alarm_status.sync_lost) {
+            sync_loss_acknowledged_ = true;
+            heard_frames_ = 0;
+        }
     }
+    bool     sync_loss_acknowledged_ = false;
+    uint64_t heard_frames_ = 0;   ///< frames_rx when last receiving, 0 = not since
     void clearAlarmMute() {
         alarm_status.muted = false;
     }

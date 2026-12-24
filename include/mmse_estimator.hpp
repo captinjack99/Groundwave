@@ -422,7 +422,7 @@ private:
     // Noise estimation (from pilot residuals)
     float noise_accum_   = 0.f;
 
-    // Live-SNR adaptation of the Wiener regularization (#46). The weights are
+    // Live-SNR adaptation of the Wiener regularization. The weights are
     // expensive to rebuild (a Cholesky per target subcarrier), so they are
     // recomputed only on a slow cadence and only when the tracked SNR has
     // drifted materially from the SNR the current weights assume. Seeded from

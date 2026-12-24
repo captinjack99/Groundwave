@@ -2456,19 +2456,19 @@ void test_preset_with_automatic_rate() {
         QComboBox* combo = nullptr;
         for (QComboBox* c : panel.findChildren<QComboBox*>())
             if (c->count() == 9 && c->itemText(0) == QStringLiteral("Custom") &&
-                c->itemText(8) == QStringLiteral("Wide 24 kHz @ 12k"))
+                c->itemText(8).startsWith(QStringLiteral("Wide ")))
                 combo = c;
         REQUIRE((tag + "combo_found").c_str(), combo != nullptr);
         if (!combo) return;
         int rebuilt = 0;
         QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
-        combo->setCurrentIndex(7);   // HF Narrowband: 48000 Hz, center 12000 Hz, 3000 Hz wide
+        combo->setCurrentIndex(7);   // HF Narrowband: 6000 Hz, center 12000 Hz, 3000 Hz wide
         REQUIRE((tag + "rebuilt").c_str(), rebuilt == 1);
         std::lock_guard<std::mutex> lock(state.mtx);
-        REQUIRE((tag + "ofdm_rate_is_presets").c_str(), state.ofdm.sample_rate == 48000u);
+        REQUIRE((tag + "ofdm_rate_is_presets").c_str(), state.ofdm.sample_rate == 6000u);
         REQUIRE((tag + "flag_unchanged").c_str(), state.device_rate_automatic == automatic);
-        REQUIRE((tag + "device_rate").c_str(),
-                state.modem.sample_rate == (automatic ? 192000u : 48000u));
+        // A device rate that holds the channel stays, chosen or automatic.
+        REQUIRE((tag + "device_rate").c_str(), state.modem.sample_rate == 192000u);
         REQUIRE_NEAR((tag + "center").c_str(), state.modem.center_freq, 12000.f, 0.5f);
         REQUIRE_NEAR((tag + "bandwidth").c_str(), state.modem.signal_bw, 3000.f, 0.5f);
         // The analyzer runs at the OFDM rate, so the axis takes that rate
@@ -2498,16 +2498,16 @@ void test_spectrum_axis_matches_data() {
         if (c->count() == 9 && c->itemText(0) == QStringLiteral("Custom")) combo = c;
     REQUIRE("axis_data_combo_found", combo != nullptr);
     if (!combo) return;
-    combo->setCurrentIndex(7);   // HF Narrowband: OFDM 48000 Hz
+    combo->setCurrentIndex(7);   // HF Narrowband: OFDM 6000 Hz
     uint32_t ofdm_rate;
     {
         std::lock_guard<std::mutex> lock(state.mtx);
         ofdm_rate = state.ofdm.sample_rate;
     }
-    REQUIRE("axis_data_ofdm_rate_is_presets", ofdm_rate == 48000u);
+    REQUIRE("axis_data_ofdm_rate_is_presets", ofdm_rate == 6000u);
 
     gw::DataBridge bridge(state);
-    const double tone_hz = 6000.0;
+    const double tone_hz = 1500.0;
     std::vector<float> x(gw::SPECTRUM_BINS * 2 * 4);
     for (size_t n = 0; n < x.size(); ++n)
         x[n] = 0.5f * static_cast<float>(
@@ -2705,7 +2705,7 @@ void test_receive_status_line() {
     tuning.onStatsUpdated(gone);
     const QStringList without = labelTexts(rx), untuned = labelTexts(tuning);
     REQUIRE("rx_panel_shows_dashes",
-            without.contains("Searching...") && without.count(QStringLiteral("—")) - with.count(QStringLiteral("—")) == 4);
+            without.contains("Searching...") && without.count(QStringLiteral("—")) - with.count(QStringLiteral("—")) == 5);
     REQUIRE("tuning_panel_shows_dashes",
             untuned.contains(QStringLiteral("CFO: — Hz")) && untuned.contains(QStringLiteral("Clock: — ppm")));
     bool nan_text = false;

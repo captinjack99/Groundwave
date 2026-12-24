@@ -407,14 +407,18 @@ enum class CarrierLockLoss : uint8_t {
     None,
     SignalGone,      ///< failed frames far below the power of accepted ones
     SamplesLost,     ///< a hole in the stream: reported by the caller, or found by the receiver when
-                     ///< the periodic preamble is not where the frame count says (an unreported
+                     ///< the periodic preamble stands elsewhere than the frame count says (an unreported
                      ///< slip, a transmit discontinuity or restart off the cadence), or when a frame
                      ///< that decoded nothing has a preamble the cadence does not explain among the
                      ///< frames just cut (counted in CarrierRxStats::lookback_relocks)
     Requested,       ///< dropLock() or reset()
     DriftLimit,      ///< the carrier drifted until the receiver's own correction would pass driftLimitHz()
     StateInvalid,    ///< an estimator held a value that is not a number
-    Stalled          ///< samples consumed with no frame cut
+    Stalled,         ///< samples consumed with no frame cut
+    PreamblesMissed  ///< kAirPreamblesMissedLimit periodic preambles in a row, with no frame that read as the
+                     ///< declared word and decoded between them, were heard neither in their
+                     ///< place nor elsewhere, with the power not far enough down for SignalGone: a
+                     ///< signal lost in the noise, or a hole that left no preamble to find
 };
 
 /** With no acquisition range, the most the receiver's own carrier correction

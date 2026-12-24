@@ -137,7 +137,7 @@ public:
         // JSON has no nan/inf literal; "%.8g" would emit "nan"/"inf" which
         // our reader rejects and silently drops the field. Emit 0
         // for any non-finite value so the document stays valid and the
-        // field round-trips to a sane default. (#59)
+        // field round-trips to a sane default.
         if (!std::isfinite(v)) v = 0.0;
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%.8g", v);
@@ -3366,6 +3366,16 @@ inline bool saveConfigToFile(const AppState& state, const std::string& path,
 
     const std::string problem = configSaveProblem(state);
     if (!problem.empty()) return fail(problem);
+
+    // Moving a new file into place would replace a protected one.
+    {
+        std::error_code ec;
+        const auto st = std::filesystem::status(std::filesystem::path(path), ec);
+        if (!ec && std::filesystem::is_regular_file(st) &&
+            (st.permissions() & std::filesystem::perms::owner_write) == std::filesystem::perms::none)
+            return fail("the file is write-protected. Clear its read-only setting, or save "
+                        "under another name.");
+    }
 
     const std::string json = serializeConfig(state);
     const std::string tmp  = path + ".tmp";

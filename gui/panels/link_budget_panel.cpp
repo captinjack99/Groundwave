@@ -466,14 +466,21 @@ void LinkBudgetPanel::recompute() {
     float margin_1km = pl_budget - pl_1km;
     out_margin_at_1km_->setText(QString("%1 dB").arg(margin_1km, 0, 'f', 1));
 
-    // Binary search for max range that exhausts the budget
+    // Binary search for max range that exhausts the budget, and say so where
+    // the answer lies outside what is searched.
     float lo = 0.05f, hi = 500.f;
-    for (int i = 0; i < 40; ++i) {
-        float mid = 0.5f * (lo + hi);
-        if (pathLoss(mid) <= pl_budget) lo = mid;
-        else                            hi = mid;
+    if (pathLoss(lo) > pl_budget) {
+        out_max_range_->setText("under 0.05 km");
+    } else if (pathLoss(hi) <= pl_budget) {
+        out_max_range_->setText("over 500 km");
+    } else {
+        for (int i = 0; i < 40; ++i) {
+            const float mid = 0.5f * (lo + hi);
+            if (pathLoss(mid) <= pl_budget) lo = mid;
+            else                            hi = mid;
+        }
+        out_max_range_->setText(QString("%1 km").arg(lo, 0, 'f', 1));
     }
-    out_max_range_->setText(QString("%1 km").arg(lo, 0, 'f', 1));
 
     // Net bitrate: carrier 1's, from the same function as the Info panel.
     LinkRateInputs in;
@@ -481,7 +488,11 @@ void LinkBudgetPanel::recompute() {
         std::lock_guard<std::mutex> lock(state_.mtx);
         in = linkRateInputs(state_);
     }
-    const LinkRate rate = carrierLinkRate(in, 0);
+    LinkRate rate = carrierLinkRate(in, 0);
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        applyEngineRefusal(rate, state_.engine_status.link_refusal);
+    }
     QString bps_str = "—";
     if (rate.ok)
         bps_str = (rate.net_bps >= 1.0e6)

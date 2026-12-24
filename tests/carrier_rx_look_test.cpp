@@ -278,6 +278,11 @@ size_t missing(const std::vector<uint32_t>& ids) {
     for (size_t i = 1; i < ids.size(); ++i) n += ids[i] > ids[i - 1] + 1 ? ids[i] - ids[i - 1] - 1 : 0;
     return n;
 }
+/// A lock that ended over its preambles: one found elsewhere, or two not heard.
+bool preambleLoss(CarrierLockLoss l) {
+    return l == CarrierLockLoss::SamplesLost || l == CarrierLockLoss::PreamblesMissed;
+}
+
 bool rising(const std::vector<uint32_t>& ids) {
     for (size_t i = 1; i < ids.size(); ++i)
         if (ids[i] <= ids[i - 1]) return false;
@@ -369,7 +374,7 @@ void counter(size_t pi) {
         // Pilot signs of the wrong frames can carry the window off its place in
         // the noise. The preambles are then missed and the lock ends before a look.
         const CarrierRxStats& st = r.rx.stats();
-        const bool ended = esn0 < 10.0 && st.locks_lost == 1 && st.lock_moves == 0 && r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost;
+        const bool ended = esn0 < 10.0 && st.locks_lost == 1 && st.lock_moves == 0 && preambleLoss(r.rx.lastLockLoss());
         check((st.locks_lost == 0 && st.lock_moves == 1) || ended, std::string(tag) + ": by moving the lock");
         check(!r.ids.empty() && r.corrupt == 0, std::string(tag) + ": it decodes, and nothing wrong");
     }
@@ -497,7 +502,7 @@ void quiet(size_t pi) {
     // Kept in 209 of 216 such minutes on FFT 64, SSB, and FFT 128, 2 to 4 dB
     // under the loss point (section survive). Else a missed preamble is found
     // elsewhere.
-    check(r.rx.stats().locks_lost == 0 || (r.rx.stats().locks_lost == 1 && r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost),
+    check(r.rx.stats().locks_lost == 0 || (r.rx.stats().locks_lost == 1 && preambleLoss(r.rx.lastLockLoss())),
           tag + ": the lock is kept, or lost once over a preamble");
     check(r.rx.stats().lock_moves == 0 && wrong == 0, tag + ": with its word and its counter");
     check(r.rx.stats().looks >= 1, tag + ": looks were made");
@@ -567,7 +572,7 @@ void unread(size_t pi) {
                 seconds, first - (lead + dead), r.figures().c_str());
     // The noise in place of the pilots can carry the window off its place. The
     // preamble is then missed, and that ends the lock.
-    check(st.lock_moves == 0 && (st.locks_lost == 0 || r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost),
+    check(st.lock_moves == 0 && (st.locks_lost == 0 || preambleLoss(r.rx.lastLockLoss())),
           tag + ": no look moves the lock");
     check(st.looks_failed >= 3, tag + ": looks were made and gave nothing");
     // Without the longer waits a look runs all the time (1.0 to 1.2, SSB 2.1). A

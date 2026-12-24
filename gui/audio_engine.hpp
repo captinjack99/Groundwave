@@ -53,6 +53,7 @@
 #include "../include/amc.hpp"
 #include "../include/multi_stream.hpp"
 #include "../include/iq_io.hpp"
+#include "../include/sfo_resampler.hpp"
 #include "../include/link_rate.hpp"
 #include "../include/routing.hpp"
 #include "../include/air_status.hpp"
@@ -336,6 +337,8 @@ public:
 
     /// Check if currently running
     bool isRunning() const { return running_.load(); }
+    /// Between startup() and running: the devices are being opened.
+    bool isStarting() const { return thread_.isRunning() && !running_.load(); }
 
     /// The engine configuration most recently handed to setEngineConfig()
     /// (or the default), as a COPY under ecfg_mtx_. While the engine runs,
@@ -536,17 +539,17 @@ public:
         return carrier < 2 ? rx_max_block_[carrier].load(std::memory_order_relaxed) : 0;
     }
     /// Observation (tests): what the receive filter of `carrier` was asked at the last
-    /// filter plan: the rejection owed what it keeps out (dB), the distance from the
-    /// filter's center to that nearest foreign edge (Hz), and whether it is a keep-out
-    /// (including the DC point) rather than a neighbor.
+    /// filter plan: the rejection owed the nearest foreign edge (dB; the other carrier's when
+    /// there is one), the distance from the filter's center to it (Hz), and the highest
+    /// rejection owed a keep-out, the DC point included (dB, 0 = the plan has none).
     double rxRequiredRejectionDb(size_t carrier) const {
         return carrier < 2 ? rx_required_db_[carrier].load(std::memory_order_relaxed) : 0.0;
     }
     double rxForeignEdgeHz(size_t carrier) const {
         return carrier < 2 ? rx_foreign_edge_hz_[carrier].load(std::memory_order_relaxed) : 0.0;
     }
-    bool rxForeignIsKeepOut(size_t carrier) const {
-        return carrier < 2 && rx_foreign_keep_out_[carrier].load(std::memory_order_relaxed);
+    double rxKeepOutRejectionDb(size_t carrier) const {
+        return carrier < 2 ? rx_keep_out_db_[carrier].load(std::memory_order_relaxed) : 0.0;
     }
     /// The router's I/Q balance estimate, as measured through it: the planner's
     /// gw::iqBalanceReachedDb(). A step function of the measured seconds: 0 under two
@@ -685,6 +688,19 @@ public slots:
     void stopIQRecording();
     bool isIQRecording() const { return iq_recorder_.isOpen(); }
 
+    /// Why the last recording or replay was refused or ended early; empty
+    /// after one that started. The same sentence is given as a notice.
+    std::string lastFileError() const;
+
+    /// TEST SEAM. The disk takes `disk_bytes` of sound per stream recording,
+    /// and a WAV file, also one of an IQ recording, holds `wav_bytes` (0 = no such limit).
+    void setRecordingLimitsForTest(uint64_t disk_bytes, uint64_t wav_bytes) {
+        test_disk_bytes_.store(disk_bytes);
+        test_wav_bytes_.store(wav_bytes);
+    }
+    /// TEST SEAM. True: the radio's input runs and delivers nothing.
+    void setInputSilentForTest(bool silent) { test_input_silent_.store(silent); }
+
     /// IQ playback: load a recorded WAV and feed it as the RX input on
     /// the next ticks. Use to replay captures for offline debugging.
     bool startIQPlayback(const std::string& path);
@@ -814,6 +830,7 @@ private:
         std::unique_ptr<TxChannelizer> tx_chan;   ///< baseband -> device-rate real passband
         std::unique_ptr<RxChannelizer> rx_chan;   ///< device-rate real passband -> baseband
         ChannelFilterPlan  filter_plan;           ///< what buildChannelizers() chose
+        ChannelFilterRequest filter_asked;        ///< and what it was asked for
         std::vector<float> tx_pending;            ///< passband made and not yet mixed
         ComplexBuf         tx_pending_iq;         ///< the same for an I/Q transmit route
         size_t             tx_pending_head = 0;   ///< first unmixed sample of tx_pending (or tx_pending_iq)
@@ -929,7 +946,7 @@ private:
     std::atomic<double> tx_image_asked_db_[2] = {0.0, 0.0};   ///< transmit filter image rejection asked of the planner (0 = its default)
     std::atomic<double> rx_required_db_[2] = {0.0, 0.0};       ///< receive filter rejection asked for what it keeps out
     std::atomic<double> rx_foreign_edge_hz_[2] = {0.0, 0.0};   ///< distance to that nearest foreign edge
-    std::atomic<bool>   rx_foreign_keep_out_[2] = {false, false};
+    std::atomic<double> rx_keep_out_db_[2] = {0.0, 0.0};       ///< highest rejection asked for a keep-out
     std::atomic<double> filter_spacing_hz_[2] = {0.0, 0.0};   ///< subcarrier spacing the filter plan was asked with
     std::atomic<size_t> rx_max_block_[2] = {0, 0};            ///< largest capture block the receive channelizer was sized for
     std::atomic<double> tx_image_built_db_[2] = {0.0, 0.0};   ///< what the planned transmit filter gives
@@ -1153,6 +1170,7 @@ private:
     /** True while a carrier with an injection has no level to send at; says
      *  why once. */
     bool   injectionBlocked(Carrier& c);
+    std::string injection_refusal_;   ///< why carrier 1 is held off the air
     /** Gain in dB of a carrier's frames: its injection level alone when it
      *  has one, else the TX gain plus its level. */
     float  carrierGainDb(const Carrier& c) const {
@@ -1414,6 +1432,8 @@ private:
     void  setAgcLock(Carrier& c, bool on);
     /** Show a message to the user (engineError) and keep it in the status. */
     void  notify(const QString& msg);
+    /// notify() for a sentence that leaves carrier 1 without a link.
+    void refuseLink(const QString& msg);
 
     // ---- Config sync ----
     void syncConfig();
@@ -1584,6 +1604,11 @@ private:
     bool     tx_streaming_      = false;
     uint64_t tx_seen_underruns_ = 0;   ///< device underrun count at the last TX tick
     size_t   tx_lead_samples_   = 0;    ///< bounded device-queue lead (TX rate)
+    /// The longest time from one look at the device queue to the end of the next tick's frames, seconds;
+    /// halves in a minute. The lead is twice that, from kTxLeadSeconds to kTxLeadMaxSeconds.
+    double   tx_service_s_      = 0.0;
+    bool     tx_gap_said_       = false;   ///< the notice of a hole in the transmitted signal
+    std::chrono::steady_clock::time_point tx_gap_last_{};
     uint64_t tx_short_writes_   = 0;    ///< transmit() calls that could not take a burst
     /// Frames one tick may emit. A tick that has fallen behind catches up over
     /// several ticks instead of dumping an unbounded burst into the ring.
@@ -1633,7 +1658,9 @@ private:
     // audio at hand is heard once, as a gap, and is covered from then on. The
     // audio of the frames held at a lock comes in one burst and is played whole,
     // so the lane runs behind by that much more until a pause in the audio lets
-    // it catch up (queueMonitor).
+    // it catch up (queueMonitor). The far end's clock and the monitor device's
+    // differ by some tens of ppm, and over hours the lane would run dry or fill
+    // up: it is played that much slower or faster (monitorPacePpm).
     static constexpr size_t MONITOR_RING_SIZE = 48000;   ///< 1 s: what a late engine tick may take
     struct MonitorLane {
         std::unique_ptr<RingBuffer> ring;   ///< read by the device
@@ -1643,6 +1670,9 @@ private:
         double low_from = 0.0;              ///< engine time, s
         size_t spare  = 0;                  ///< samples that wait without need: a pause may lose them
         bool   quiet  = false;              ///< the last block was quiet and was kept
+        bool   fed    = false;              ///< audio came since low_from
+        bool   paced  = false;              ///< the audio goes through `pace`
+        SFOResampler pace;
         size_t waiting() const { return (ring ? ring->available() : 0) + wait.size(); }
     };
     std::array<MonitorLane, MAX_STREAMS> monitor_;
@@ -1652,8 +1682,17 @@ private:
     const Carrier& carrierOfStream(size_t id) const;   ///< carrier 1 for a stream on none, as lane 0 without streams
     /** Append decoded audio to a stream's lane, up to its bound. */
     void queueMonitor(size_t id, const float* pcm, size_t n);
+    /** The most a lane may hold, in samples. */
+    size_t monitorLimit(size_t id) const;
     /** Move what waits into the rings, as far as they have room. */
     void pumpMonitor();
+public:
+    /** How much faster than recorded a monitor lane is played, in ppm, when the
+     *  least that waited in it lately is `low_s` and it may hold `limit_s`, both
+     *  in seconds: 0 while that is in the middle, at most 500 either way, which
+     *  is a hundredth of a semitone. */
+    static double monitorPacePpm(double low_s, double limit_s);
+private:
 
     // ---- Loopback channel model ----
     std::mt19937 awgn_rng_{0x9E3779B9u};
@@ -1700,8 +1739,22 @@ private:
         uint32_t   sample_rate = 48000;
         uint16_t   channels    = 1;
         uint64_t   frames_written = 0;
+        uint64_t   frames_in_header = 0;   ///< what the header on disk states
         std::string path;
+        ~WavRecorder() { (void)finish(); }
+        /// Appends mono samples. False on a failed write.
+        bool write(const int16_t* samples, size_t n);
+        /// Brings the header up to what has been written. False on a failed write.
+        bool flushHeader();
+        /// Header and close. False if the file could not be completed.
+        bool finish();
     };
+    /// Gives a sentence about a recording or a replay, from either thread.
+    void reportFile(const QString& msg);
+    mutable std::mutex file_error_mtx_;
+    std::string        file_error_;
+    std::atomic<uint64_t> test_disk_bytes_{0};
+    std::atomic<uint64_t> test_wav_bytes_{0};
     std::array<std::unique_ptr<WavRecorder>, MAX_STREAMS> stream_recorders_{};
 
     // ---- AMC selector (drives ModCod adaptation from measured SNR) ----
@@ -1732,6 +1785,24 @@ private:
     IQRecorder         iq_recorder_;
     IQPlayer           iq_player_;
     std::atomic<bool>  iq_player_active_{false};
+    std::atomic<bool>  iq_player_restart_{false};   ///< a new file: its clock starts over
+    bool               iq_clock_on_ = false;        ///< engine thread
+    std::chrono::steady_clock::time_point iq_last_{};
+    double             iq_credit_ = 0.0;            ///< samples of the file that are due
+    /// The OFDM rate of the last build (0 before one), and the rate in the
+    /// header of the IQ file being written.
+    std::atomic<uint32_t> built_ofdm_rate_{0};
+    std::atomic<uint32_t> iq_record_rate_{0};
+    /// The rate IQ files are written and replayed at.
+    uint32_t iqRate() const;
+
+    // ---- An input that runs and delivers nothing ----
+    /// `got` samples came from the radio's input on this tick (wall time:
+    /// the device keeps its own clock).
+    void watchInput(size_t got);
+    std::atomic<bool> test_input_silent_{false};
+    std::chrono::steady_clock::time_point input_seen_{}, input_looked_{};
+    bool input_silent_said_ = false;
 
     // Guards the file-I/O resources (per-stream WAV recorders + the IQ player)
     // that are toggled from the GUI thread (startStreamRecording / IQ playback

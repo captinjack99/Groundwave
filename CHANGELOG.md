@@ -26,10 +26,30 @@ injection when a pilot or a calibration tone gives it a reference.
 
 ### Stream air interface
 
+- **The eight channels of the transmit panel work.** Each now sets the whole
+  carrier (rate, FFT size, prefix, pilots, center, and width), changes the
+  mode only when the one in use cannot carry a voice stream there, and is
+  refused with the needed device rate when the device cannot do it.
+- **After the signal goes,** Sync Lost stays lit until reception is back or you
+  press Mute, BER High goes out, and the FER reading shows a dash.
+- **The window says what a keyed transmitter is doing.** With the engine
+  stopped or the configuration refused, the button reads "TX ON · NOT SENT"
+  and gives the reason.
+- **The alarm log shows the time of day** of each event.
+- **A recording that cannot start says why.**
+- **Saving and loading a configuration no longer holds up the transmitter.**
+
 The broadcast carrier has a new air interface. Nothing made by an earlier
 build, whether a transmission, a capture, or a `.raw` file, decodes with this
 one.
 
+- **The documents and the help describe what the program does.** Features that
+  cannot be turned on are no longer listed as working, the FM SCA guide gives a
+  layout that runs (center 78,500 Hz, bandwidth 34,300 Hz, 192 kHz, FFT 1024),
+  and the help states configuration file versions 2 to 5.
+- **Keep-outs far from the carrier are now kept out.** The receive filter also
+  meets the floor of a keep-out that lies beyond the mixing image or the alias
+  edge, or the plan is refused and says by how many dB it misses.
 - **No header in the frames.** The mode, the frame counter, and the check of
   the plan travel as signs on the pilots, which the receiver removes once it
   knows them, so every data cell carries payload.
@@ -65,7 +85,14 @@ one.
   is not there. The receiver's own estimator resets and stall drops are said as
   notices, as rejected input samples are.
 - **Dropouts and noise bursts are recognized.** A detector marks the symbols a
-  burst or a hole has hit, and the decoder gives them little or no weight.
+  burst or a hole has hit, and the decoder gives them little or no weight. A
+  short dropout on a preamble costs no more than one between preambles.
+- **The clock correction (AFC) no longer dulls the band's edges.** Its
+  resampler kept the level of the outer carriers only on whole samples, and
+  the dense modes lost up to a fifth of their codewords with it on.
+- **A receiver keeps up on slower computers.** The search for a signal with
+  long preambles and the codeword decoder take a fraction of the time they
+  took, with the same results.
 - **The format fixes the frame length.** Plan files are version 5. Files of
   versions 2 to 4 still load.
 - **The command-line tools use it too.** A `.raw` file decodes from its first
@@ -73,9 +100,32 @@ one.
   modes decodes when both sets give the same preamble length. `gw_decode`
   passes the outer carriers flat, exits 0 with a note when a file goes on after
   its signal has ended, and still exits 5 when there is a gap in the audio.
+- **Names with any letters work on Windows.** The programs run with the UTF-8
+  code page, so a user folder or a file named in any script opens, saves, and
+  prints correctly. This needs Windows 10 version 1903 or later.
+- **A stereo stream decodes to a stereo WAV.** `gw_decode` wrote mono whatever
+  was sent. It now says how many channels it wrote, and `gw_encode` warns when
+  the bitrate is so low that Opus codes a stereo input as mono, as it does at
+  the default mode.
+- **The tools say what is wrong with a file.** `gw_encode` warns about a cut-off
+  WAV, refuses to write over its input, and lists its exit codes in `--help`.
+  WAV files and I/Q recordings over 2 GB are read, where they were called too
+  short or refused.
 - **Carriers need eight pilots.** A plan with fewer is refused with a sentence.
   The tools' automatic pilot spacing gives FFT 64 only six, so they do not run
   at that size.
+- **Replay IQ from WAV runs at the file's own speed**, and a long file no
+  longer stops the engine while it loads.
+- **Recordings survive.** A stream recording states its length while it runs
+  and when the program closes, and ends with a sentence on a full disk or at
+  4 GB. An IQ recording ends with a sentence when the sample rate changes, and
+  a file at another rate than the receiver's is not replayed.
+- **No holes after hours of listening.** The sound card's clock and the
+  transmitter's differ a little, and the buffer between them ran dry or filled
+  up in time. The sound is now played up to 0.05 % slower or faster to keep it.
+- **A setting changed while the engine starts is applied.**
+- **An input device that delivers nothing is reported** after 1 s, and the
+  last mode and SNR are not left on show.
 
 ### Device rates, preamble, and carrier planning
 
@@ -1526,12 +1576,16 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
   bit exact only where the device carries float32 untouched, the pilot
   calibration has not been compared with a modulation monitor, and nothing
   has been run at 92 kHz on a 192 kHz converter.
-- Hierarchical modulation, ORBGRAND, and BICM-ID are not available on the new
-  link layer.
+- Hierarchical modulation, ORBGRAND, BICM-ID, decision-directed channel
+  estimation, VCM, and adaptive modulation are not available on the new link
+  layer.
+- The GUI sends every stream as one channel: a stereo source is mixed to mono.
+  It carries seven streams; the eighth is reserved.
 - Carrier offsets beyond ±N/(2·symbol length) subcarriers (±83 Hz at FFT 256
   / 48 kHz) are acquired only on a plan that states an acquisition range.
   The engine does not yet widen its receive filter by that range, so in the
-  engine the range is limited by the converter filter.- The most robust modes still give up some margin in the receiver. BPSK 1/2
+  engine the range is limited by the converter filter.
+- The most robust modes still give up some margin in the receiver. BPSK 1/2
   sent four times loses 1 % of its codewords at −7.25 dB Es/N0 at the
   codec and at −6.30 dB through the whole receiver; BPSK on the rate-1/4
   code at −4.79 dB and −4.37 dB. About 0.5 % of streams at −6 to −5 dB miss
@@ -1540,5 +1594,4 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
   smoothing lag: at ±100 ppm the worst symbol measures −26.8 dB at FFT 512
   and −21.6 dB at FFT 1024 / 40 kHz.
 - The factory presets carry little audio at their most robust settings
-  (Emergency and Robust cannot sustain 6 kb/s Opus in real time); the
-  use-case preset set comes next.
+  (Emergency and Robust cannot sustain 6 kb/s Opus in real time).

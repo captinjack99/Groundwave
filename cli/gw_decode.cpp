@@ -5,7 +5,8 @@
  * Inverse of gw_encode. Reads the real float32 passband, down-converts it to
  * complex baseband and feeds a gw::CarrierRx, which finds a preamble, reads
  * the mode and the frame counter from the pilots, and returns packets;
- * stream-0 packets go to the Opus decoder and the audio is written as a WAV.
+ * stream-0 packets go to the Opus decoder and the audio is written as a WAV,
+ * in stereo when the stream's first packet is coded in stereo, else in mono.
  * Any file or signal made by a gw::CarrierTx on the stream air interface at
  * the same -F/-s/-c and preamble length decodes here, whichever program wrote
  * it. A file that starts or ends part way through a transmission decodes from
@@ -17,13 +18,15 @@
  * lost (the counts are on stderr); 3 when no lock was made, no frame
  * was decoded, no codeword was accepted, or the file ended with zero packets
  * delivered (one line on stderr says which); 1 for a usage or configuration
- * error, 2 for an unreadable input file, 4 when the WAV cannot be written.
+ * error, 2 for an input file that cannot be read or does not fit in memory, 4
+ * when the WAV cannot be written.
  *
  * Usage:
  *   gw_decode -i input.raw -o output.wav [options]
  */
 #include "wav_io.hpp"
 #include "cli_link.hpp"
+#include "cli_text.hpp"
 #include "types.hpp"
 #include "ofdm.hpp"
 #include "carrier_link.hpp"
@@ -32,9 +35,15 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 using namespace gw;
@@ -42,7 +51,7 @@ using namespace gw;
 namespace {
 
 void usage() {
-    std::fprintf(stderr,
+    cli::say(stderr,
         "gw_decode -i in.raw -o out.wav [-m mod] [-f rate] [-F fft] [-s sr] [-c freq]\n"
         "          [--no-mmse]\n"
         "  -m: bpsk|qpsk|qam16|qam64|qam256|qam1024|qam4096 (default: qpsk)\n"
@@ -55,12 +64,15 @@ void usage() {
         "-F/-s/-c must match the encoder, and so must the preamble's length, which\n"
         "follows from -m/-f, --declare, and --long-syms. The mode sent is read from\n"
         "the signal. Decoding starts at the first preamble in the file.\n"
+        "The WAV is 16-bit at 48 kHz, stereo when the stream is coded in stereo and\n"
+        "mono otherwise.\n"
         "Exit status: 0 every codeword after lock was accepted and lock was\n"
         "  not lost before the signal's end; 5 the WAV was written but some\n"
         "  codewords failed or lock was lost (counts on stderr); 3 nothing\n"
         "  decoded (no lock, no frame, no accepted codeword, or no packet);\n"
         "  1 usage or configuration error;\n"
-        "  2 unreadable input; 4 WAV not written.\n%s", cli::frameOptionUsage());
+        "  2 the input cannot be read or does not fit in memory; 4 WAV not\n"
+        "  written.\n%s", cli::frameOptionUsage());
 }
 
 using cli::parseMod;
@@ -110,12 +122,12 @@ static int run(int argc, char** argv) {
              a == "-F" || a == "-s" || a == "-c" ||
              cli::isFrameOption(a));
         if (!takes_value) {
-            std::fprintf(stderr, "Error: unknown option '%s'.\n", a.c_str());
+            cli::say(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
             return 1;
         }
         if (i + 1 >= argc) {
-            std::fprintf(stderr, "Error: option '%s' requires a value.\n", a.c_str());
+            cli::say(stderr, "Error: option '%s' requires a value.\n", a.c_str());
             usage();
             return 1;
         }
@@ -123,7 +135,7 @@ static int run(int argc, char** argv) {
         if (cli::isFrameOption(a)) {
             std::string e;
             if (!cli::parseFrameOption(a, v, fo, e)) {
-                std::fprintf(stderr, "Error: %s\n", e.c_str());
+                cli::say(stderr, "Error: %s\n", e.c_str());
                 return 1;
             }
             continue;
@@ -133,41 +145,49 @@ static int run(int argc, char** argv) {
         if      (a == "-i") in_path = v;
         else if (a == "-o") out_path = v;
         else if (a == "-m") {
-            mod = parseMod(v, ok);
-            if (!ok) { std::fprintf(stderr, "Error: unknown modulation '%s'\n", v.c_str()); return 1; }
+            mod = parseMod(v, ok); fo.mod_given = true;
+            if (!ok) { cli::say(stderr, "Error: unknown modulation '%s'\n", v.c_str()); return 1; }
         }
         else if (a == "-f") {
-            fec = parseFec(v, ok);
-            if (!ok) { std::fprintf(stderr, "Error: unknown FEC rate '%s'\n", v.c_str()); return 1; }
+            fec = parseFec(v, ok); fo.fec_given = true;
+            if (!ok) { cli::say(stderr, "Error: unknown FEC rate '%s'\n", v.c_str()); return 1; }
         }
         else if (a == "-F") ok = cli::takeU32(a, v, fft_size, perr);
         else if (a == "-s") ok = cli::takeU32(a, v, sample_rate, perr);
         else if (a == "-c") ok = cli::takeFloat(a, v, 0.0, false, cli::kFloatMax, center_hz, perr);
         if (!ok) {
             if (!perr.empty())
-                std::fprintf(stderr, "Error: %s\n", perr.c_str());
+                cli::say(stderr, "Error: %s\n", perr.c_str());
             else
-                std::fprintf(stderr, "Error: '%s' is not a valid value for %s.\n",
+                cli::say(stderr, "Error: '%s' is not a valid value for %s.\n",
                              v.c_str(), a.c_str());
             return 1;
         }
     }
     if (in_path.empty() || out_path.empty()) { usage(); return 1; }
+    // Writing the output would destroy the input, however either is spelled.
+    std::error_code same_ec;
+    if (std::filesystem::equivalent(in_path, out_path, same_ec)) {
+        cli::say(stderr, "Error: -o %s is the input file itself; name another file "
+                 "for the output.\n", out_path.c_str());
+        return 1;
+    }
     {
         std::string e;
         if (!cli::resolveFrameOptions(fo, e)) {
-            std::fprintf(stderr, "Error: %s\n", e.c_str());
+            cli::say(stderr, "Error: %s\n", e.c_str());
             return 1;
         }
+        cli::applyPlanMode(fo, mod, fec);
     }
 
     if (!isPow2InRange(fft_size)) {
-        std::fprintf(stderr, "Error: FFT size %u must be a power of two in [64, 16384].\n",
+        cli::say(stderr, "Error: FFT size %u must be a power of two in [64, 16384].\n",
                      fft_size);
         return 1;
     }
     if (sample_rate < 8000 || sample_rate > 768000) {
-        std::fprintf(stderr, "Error: sample rate %u Hz out of range [8000, 768000].\n",
+        cli::say(stderr, "Error: sample rate %u Hz out of range [8000, 768000].\n",
                      sample_rate);
         return 1;
     }
@@ -175,7 +195,7 @@ static int run(int argc, char** argv) {
     // ctor throws otherwise.
     const float nyquist = static_cast<float>(sample_rate) / 2.f;
     if (!(center_hz > 0.f && center_hz < nyquist)) {
-        std::fprintf(stderr, "Error: center freq %.0f Hz must be inside "
+        cli::say(stderr, "Error: center freq %.0f Hz must be inside "
                      "(0, %.0f) at this sample rate.\n",
                      static_cast<double>(center_hz),
                      static_cast<double>(nyquist));
@@ -186,7 +206,10 @@ static int run(int argc, char** argv) {
 
     // Slurp passband file (64-bit safe; check ftell and the short-read).
     FILE* fin = std::fopen(in_path.c_str(), "rb");
-    if (!fin) { std::fprintf(stderr, "Cannot open %s\n", in_path.c_str()); return 2; }
+    if (!fin) {
+        cli::say(stderr, "Error: cannot open %s: %s\n", in_path.c_str(), std::strerror(errno));
+        return 2;
+    }
     std::fseek(fin, 0, SEEK_END);
     long long fsize = static_cast<long long>(
 #ifdef _WIN32
@@ -197,15 +220,19 @@ static int run(int argc, char** argv) {
     );
     std::fseek(fin, 0, SEEK_SET);
     if (fsize < 0) {
-        std::fprintf(stderr, "Error: cannot determine size of %s\n", in_path.c_str());
+        cli::say(stderr, "Error: cannot determine size of %s\n", in_path.c_str());
         std::fclose(fin);
         return 2;
     }
-    std::vector<float> passband(static_cast<size_t>(fsize) / sizeof(float));
+    // Room for the filter's tail too, so it is not added by copying the file.
+    const size_t file_samples = static_cast<size_t>(fsize) / sizeof(float);
+    std::vector<float> passband;
+    passband.reserve(file_samples + (cli::kCliDownTaps - 1) / 2);
+    passband.resize(file_samples);
     const size_t got = std::fread(passband.data(), sizeof(float), passband.size(), fin);
     std::fclose(fin);
     if (got != passband.size()) {
-        std::fprintf(stderr, "Error: read %zu of %zu samples from %s.\n",
+        cli::say(stderr, "Error: read %zu of %zu samples from %s.\n",
                      got, passband.size(), in_path.c_str());
         return 2;
     }
@@ -225,12 +252,12 @@ static int run(int argc, char** argv) {
     // closing silence. Anything else is decoded as far as it goes, and said.
     if (!fitsCarrierLayout(passband.size(), carrierPreambleSamples(cfg), carrierFrameSamples(cfg),
                            cfg.air.preamble_every_frames, cli::cliTailSamples(cfg)))
-        std::fprintf(stderr,
+        cli::say(stderr,
             "Warning: %s is not a whole number of frames of this carrier (cut, or "
             "-F/-s/-c or the preamble's length differ from the encoder's); "
             "decoding what is there.\n", in_path.c_str());
     if (fsize % static_cast<long long>(sizeof(float)) != 0)
-        std::fprintf(stderr, "Warning: %lld trailing bytes are not a whole "
+        cli::say(stderr, "Warning: %lld trailing bytes are not a whole "
                      "float32 sample and were ignored.\n",
                      fsize % static_cast<long long>(sizeof(float)));
 
@@ -255,7 +282,7 @@ static int run(int argc, char** argv) {
     oc.channels    = 1;
     oc.bitrate     = 32000;
     oc.frame_ms    = 20.f;
-    OpusAudioDecoder dec(oc);
+    std::unique_ptr<OpusAudioDecoder> dec;   // made for the first packet's channels
 
     // Feed in blocks well under CarrierRx's two-second buffer; the result does
     // not depend on the block size.
@@ -266,8 +293,14 @@ static int run(int argc, char** argv) {
         while (rx.pop(pkt)) {
             if (pkt.stream != 0) { ++other_streams; continue; }
             ++packets;
+            if (!dec) {
+                // Bit 2 of a packet's first byte says it is coded in stereo
+                // (RFC 6716).
+                if (!pkt.data.empty() && (pkt.data[0] & 0x04) != 0) oc.channels = 2;
+                dec = std::make_unique<OpusAudioDecoder>(oc);
+            }
             std::vector<float> pcm;
-            if (dec.decode(pkt.data.data(), pkt.data.size(), pcm) > 0)
+            if (dec->decode(pkt.data.data(), pkt.data.size(), pcm) > 0)
                 all_pcm.insert(all_pcm.end(), pcm.begin(), pcm.end());
             else
                 ++opus_failed;
@@ -292,7 +325,7 @@ static int run(int argc, char** argv) {
     CarrierRxStats st = rx.stats();
     st.frames    -= st.frames_again;
     st.codewords -= st.codewords_again;
-    std::fprintf(stderr, "Frames: %llu, codewords accepted %llu of %llu, "
+    cli::say(stderr, "Frames: %llu, codewords accepted %llu of %llu, "
                  "packets %llu, lock losses %llu\n",
                  static_cast<unsigned long long>(st.frames),
                  static_cast<unsigned long long>(st.codewords_ok),
@@ -300,16 +333,16 @@ static int run(int argc, char** argv) {
                  static_cast<unsigned long long>(packets),
                  static_cast<unsigned long long>(st.locks_lost));
     if (other_streams > 0)
-        std::fprintf(stderr, "Note: %llu packets on streams other than 0 were "
+        cli::say(stderr, "Note: %llu packets on streams other than 0 were "
                      "not decoded.\n", static_cast<unsigned long long>(other_streams));
     if (opus_failed > 0)
-        std::fprintf(stderr, "Warning: Opus rejected %llu packets.\n",
+        cli::say(stderr, "Warning: Opus rejected %llu packets.\n",
                      static_cast<unsigned long long>(opus_failed));
     if (st.samples_rejected == 1)
-        std::fprintf(stderr, "Warning: 1 input sample was not a valid number (or was impossibly "
+        cli::say(stderr, "Warning: 1 input sample was not a valid number (or was impossibly "
                      "large) and was ignored. Check the input file.\n");
     else if (st.samples_rejected > 1)
-        std::fprintf(stderr, "Warning: %llu input samples were not valid numbers (or were "
+        cli::say(stderr, "Warning: %llu input samples were not valid numbers (or were "
                      "impossibly large) and were ignored. Check the input file.\n",
                      static_cast<unsigned long long>(st.samples_rejected));
 
@@ -317,54 +350,56 @@ static int run(int argc, char** argv) {
         uint64_t failed = 0;
         for (const uint64_t n : st.acq_failed) failed += n;
         if (failed == 0 && rx.state() == CarrierRxState::Acquiring)
-            std::fprintf(stderr, "Error: a preamble was found, but %s ended before the "
+            cli::say(stderr, "Error: a preamble was found, but %s ended before the "
                          "receiver could tune in (it needs at least %u whole frames after "
                          "a preamble).\n", in_path.c_str(),
                          static_cast<unsigned>(kAirAcquireMinFrames));
         else if (st.acq_attempts > 0)
-            std::fprintf(stderr, "Error: a preamble was found in %s, but the receiver could "
+            cli::say(stderr, "Error: a preamble was found in %s, but the receiver could "
                          "not tune in (damaged, or -F/-s/-c or the preamble's length differ "
                          "from the encoder's).\n", in_path.c_str());
         else
-            std::fprintf(stderr, "Error: no preamble was acquired in %s (written "
+            cli::say(stderr, "Error: no preamble was acquired in %s (written "
                          "by gw_encode with the same -F/-s/-c and preamble length?).\n",
                          in_path.c_str());
         return 3;
     }
     if (st.frames == 0) {
-        std::fprintf(stderr, "Error: no frame was decoded: %s ends right after "
+        cli::say(stderr, "Error: no frame was decoded: %s ends right after "
                      "the preamble (truncated?).\n", in_path.c_str());
         return 3;
     }
     if (st.codewords_ok == 0) {
-        std::fprintf(stderr, "Error: no frame was decoded: none of %llu "
+        cli::say(stderr, "Error: no frame was decoded: none of %llu "
                      "codewords was accepted.\n",
                      static_cast<unsigned long long>(st.codewords));
         return 3;
     }
     if (packets == 0 || all_pcm.empty()) {
-        std::fprintf(stderr, "Error: the file ended with zero packets "
+        cli::say(stderr, "Error: the file ended with zero packets "
                      "delivered.\n");
         return 3;
     }
     std::string wav_err;
     if (!wav::writeFloat16(out_path, all_pcm.data(), all_pcm.size(),
-                           AUDIO_RATE, 1, &wav_err)) {
-        std::fprintf(stderr, "Failed to write WAV: %s\n", wav_err.c_str());
+                           AUDIO_RATE, oc.channels, &wav_err)) {
+        cli::say(stderr, "Failed to write WAV: %s\n", wav_err.c_str());
         return 4;
     }
-    std::fprintf(stderr, "Decoded %zu samples -> %s\n", all_pcm.size(), out_path.c_str());
+    cli::say(stderr, "Decoded %zu samples%s -> %s (%s)\n", all_pcm.size() / oc.channels,
+             oc.channels == 2 ? " per channel" : "", out_path.c_str(),
+             oc.channels == 2 ? "2 channels, stereo" : "1 channel, mono");
     // The signal went away once, for good, and nothing failed before that: the
     // transmission is whole and the file goes on after it.
     if (st.locks_lost == 1 && st.signal_gone == 1 && rx.state() == CarrierRxState::Searching &&
         st.codewords - st.codewords_ok == failed_at_end) {
-        std::fprintf(stderr, "Note: the signal ends before %s does.\n", in_path.c_str());
+        cli::say(stderr, "Note: the signal ends before %s does.\n", in_path.c_str());
         return 0;
     }
     // Some codewords after lock failed, or lock was lost: the WAV is written
     // but has gaps. Say how many, and exit with a code of its own.
     if (st.codewords_ok < st.codewords || st.locks_lost > 0) {
-        std::fprintf(stderr, "Warning: incomplete decode: %llu of %llu codewords "
+        cli::say(stderr, "Warning: incomplete decode: %llu of %llu codewords "
                      "failed, %llu lock losses; the audio has gaps (exit status 5).\n",
                      static_cast<unsigned long long>(st.codewords - st.codewords_ok),
                      static_cast<unsigned long long>(st.codewords),
@@ -381,8 +416,12 @@ static int run(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         return run(argc, argv);
+    } catch (const std::bad_alloc&) {
+        cli::say(stderr, "Error: not enough memory. gw_decode holds the whole input "
+                 "file and its audio in memory; decode a shorter file.\n");
+        return 2;
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "Error: %s\n", e.what());
+        cli::say(stderr, "Error: %s\n", e.what());
         return 1;
     }
 }

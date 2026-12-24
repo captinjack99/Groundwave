@@ -236,10 +236,11 @@ void ConstellationWidget::drawSidePanel(QPainter& p, const QRectF& plot) {
     // BER
     QString ber_str = (stats.ber_estimate <= 0.f)
         ? "0"
-        : (stats.ber_estimate >= 1.0f
+        : (!(stats.ber_estimate < 1.0f)
             ? "—"
             : QString::number(stats.ber_estimate, 'g', 2));
-    QColor ber_col = (stats.ber_estimate < 1e-4f) ? style::C_OK
+    QColor ber_col = !std::isfinite(stats.ber_estimate) ? style::C_WARNING
+                    : (stats.ber_estimate < 1e-4f) ? style::C_OK
                     : (stats.ber_estimate < 1e-2f) ? style::C_WARNING
                                                     : style::C_ERROR;
     drawRow("BER", ber_str, ber_col);
@@ -325,7 +326,7 @@ void ConstellationWidget::drawReceivedPoints(QPainter& p,
     float ref_norm = ref_mapper.normalization();
     float spacing  = (ref_norm > 0.f) ? 2.f * ref_norm : 1.f;
     float evm_thresh = 0.15f * spacing;
-    float evm_thresh_sq = evm_thresh * evm_thresh;   // compare in squared space (#48)
+    float evm_thresh_sq = evm_thresh * evm_thresh;   // compare in squared space
 
     // EVM-detail does a nearest-reference search per received point: O(n*|ref|).
     // For high-order constellations (|ref| = 256/1024/4096) that is up to ~2M
@@ -357,7 +358,7 @@ void ConstellationWidget::drawReceivedPoints(QPainter& p,
         if (evm_detail_active) {
             // Squared distance to nearest reference point — the result is only
             // thresholded (not displayed), so the per-point sqrt of hypot is
-            // wasted; compare against the squared threshold instead. (#48)
+            // wasted; compare against the squared threshold instead.
             float best = std::numeric_limits<float>::max();
             for (const auto& s : ref_pts) {
                 float dr = ix - s.real();

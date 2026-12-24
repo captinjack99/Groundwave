@@ -202,7 +202,11 @@ void InfoPanel::refresh() {
     data_sc_->setText(QString::number(cp.data_subcarriers));
     pilot_sc_->setText(QString::number(cp.pilot_subcarriers));
 
-    const LinkRate rate = carrierLinkRate(in, 0);
+    LinkRate rate = carrierLinkRate(in, 0);
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        applyEngineRefusal(rate, state_.engine_status.link_refusal);
+    }
     throughput_title_->setText(in.carrier2.enabled ? "THROUGHPUT (CARRIER 1)" : "THROUGHPUT");
     gross_br_->setText(fmtBitrate(cp.gross_bitrate_bps));
     const QString why = QString::fromStdString(rate.refusal);

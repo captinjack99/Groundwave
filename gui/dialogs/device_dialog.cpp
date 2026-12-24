@@ -210,7 +210,7 @@ void DeviceDialog::onAccept() {
     // Only emit (which triggers a DSP rebuild) when something actually
     // changed. Previously the dialog always opened "disabled" and Apply
     // unconditionally emitted (-1,-1,false), silently turning OFF whatever
-    // HW audio the user already had running. (#29)
+    // HW audio the user already had running.
     if (hw_enabled_ != init_enabled_ ||
         pb_device_  != init_pb_      ||
         cap_device_ != init_cap_) {

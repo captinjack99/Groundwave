@@ -82,7 +82,7 @@ void packRaw(const PLSBlock& pls, uint8_t raw[4]) {
     uint8_t slot    = pls.vcm_slot & 0x1F;
     uint8_t total_in = (pls.vcm_total > 0 ? pls.vcm_total : 1);
     if (total_in > 32) total_in = 32;
-    uint8_t total   = static_cast<uint8_t>((total_in - 1) & 0x1F);  // bias-1 (#31)
+    uint8_t total   = static_cast<uint8_t>((total_in - 1) & 0x1F);  // bias-1
 
     raw[0] = static_cast<uint8_t>((mod_val << 5) | (fec_val << 1) | vcm_act);
     raw[1] = static_cast<uint8_t>((slot << 3) | ((total >> 2) & 0x07));
@@ -214,7 +214,7 @@ bool decodePLS(const std::vector<uint8_t>& bits_in, PLSBlock& pls) {
         // the result (with only two copies we can't majority-vote, but we
         // can detect a CRC-8 collision / disagreement and reject). The two
         // serialized copies are byte-identical by construction, so any
-        // mismatch means at least one copy is corrupt-but-CRC-valid. (#33)
+        // mismatch means at least one copy is corrupt-but-CRC-valid.
         if (std::memcmp(bits_in.data(), bits_in.data() + 4, 4) != 0) {
             pls.valid = false;
             return false;

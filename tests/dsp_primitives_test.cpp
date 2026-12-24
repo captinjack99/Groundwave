@@ -33,10 +33,12 @@
 
 #include <algorithm>
 #include <array>
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -546,6 +548,107 @@ void test_phase_tracker() {
         pt.update(err);
     }
     CHECK(std::fabs(pt.phaseRad() - target) < 0.05f, "PLL converges toward target phase");
+
+    // Thrown by errors of half a turn, again and again, the loop reads a rate
+    // no pilot can tell from one within half a turn a symbol: it reads that one.
+    ComplexBuf one(4, ComplexSample(1.f, 0.f));
+    PhaseTracker hit(cfg);
+    hit.detectResidual(one, one);
+    double exact = 0.0;   // the same loop, never wrapped
+    float worst = 0.f, before = 0.f;
+    for (int i = 0; i < 200; ++i) {
+        const float f0 = hit.freqRadPerSym();
+        hit.update(3.f);
+        const float moved = hit.freqRadPerSym() - f0;
+        if (i == 0) before = moved;
+        exact += before;
+        worst = std::max(worst, std::fabs(hit.freqRadPerSym()));
+    }
+    const double off = std::remainder(exact - hit.freqRadPerSym(), 2.0 * M_PI);
+    CHECK(exact > 8.0 && worst <= static_cast<float>(M_PI) + 1e-5f && std::fabs(off) < 1e-2,
+          "the PLL's rate stays within half a turn a symbol, the same rate for the pilots");
+}
+
+// The search's ramps and the decoder's row pass, on whichever path the
+// dispatch takes, against the plain formulas.
+void test_search_and_decoder_kernels() {
+    std::printf("[search_and_decoder_kernels]\n");
+    std::mt19937 rng(0x7A3Bu);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    double worst = 0.0;
+    for (const size_t K : {size_t{2}, size_t{7}, size_t{16}}) {
+        const size_t G = 4 * K, stride = 37, n = 29;
+        std::vector<float> cr(stride * K + n), ci(cr.size()), cosT((G / 2 + 1) * K), sinT(cosT.size()), best(n, -1.f);
+        for (float& v : cr) v = nd(rng);
+        for (float& v : ci) v = nd(rng);
+        for (size_t q = 0; q <= G / 2; ++q)
+            for (size_t k = 0; k < K; ++k) {
+                const double a = 2.0 * M_PI * static_cast<double>(q * k) / static_cast<double>(G);
+                cosT[q * K + k] = static_cast<float>(std::cos(a));
+                sinT[q * K + k] = static_cast<float>(std::sin(a));
+            }
+        simd::rampPeak(cr.data(), ci.data(), stride, K, G, cosT.data(), sinT.data(), best.data(), n);
+        for (size_t j = 0; j < n; ++j) {
+            double most = 0.0;
+            for (size_t q = 0; q < G; ++q) {
+                std::complex<double> sum(0.0, 0.0);
+                for (size_t k = 0; k < K; ++k)
+                    sum += std::complex<double>(cr[j + k * stride], ci[j + k * stride]) *
+                           std::polar(1.0, -2.0 * M_PI * static_cast<double>(q * k) / static_cast<double>(G));
+                most = std::max(most, std::norm(sum));
+            }
+            worst = std::max(worst, std::fabs(best[j] - most) / most);
+        }
+    }
+    char label[160];
+    std::snprintf(label, sizeof label, "rampPeak gives the largest ramp (worst relative error %.1e, the search allows 1e-3)", worst);
+    CHECK(worst < 2e-5, label);
+
+    // Rows of 1 to 40 edges, filled up to eights with the place at the end.
+    const size_t vars = 200, rows = 60;
+    int differ = 0, taken = 0;
+    for (int round = 0; round < 20; ++round) {
+        std::vector<uint32_t> var, blocks;
+        std::vector<size_t> first, degree;
+        std::vector<uint32_t> order(vars);
+        for (size_t v = 0; v < vars; ++v) order[v] = static_cast<uint32_t>(v);
+        for (size_t c = 0; c < rows; ++c) {
+            std::shuffle(order.begin(), order.end(), rng);
+            const size_t d = 1 + rng() % 40;
+            first.push_back(var.size());
+            degree.push_back(d);
+            var.insert(var.end(), order.begin(), order.begin() + static_cast<std::ptrdiff_t>(d));
+            var.resize((var.size() + 7) / 8 * 8, static_cast<uint32_t>(vars));
+            blocks.push_back(static_cast<uint32_t>((var.size() - first.back()) / 8));
+        }
+        std::vector<float> msg(var.size()), post(vars + 1);
+        for (float& v : msg) v = nd(rng);
+        for (float& v : post) v = round % 4 == 3 ? static_cast<float>(static_cast<int>(rng() % 7) - 3) : 9.f * nd(rng);   // whole values: many ties
+        post[vars] = 1e30f;
+        std::vector<float> msg2 = msg, post2 = post;
+        const float norm = 0.75f;
+        if (!simd::minSumLayer(var.data(), msg.data(), blocks.data(), rows, post.data(), norm)) break;
+        ++taken;
+        for (size_t c = 0; c < rows; ++c) {
+            std::vector<float> x(degree[c]);
+            for (size_t e = 0; e < degree[c]; ++e) x[e] = post2[var[first[c] + e]] - msg2[first[c] + e];
+            for (size_t e = 0; e < degree[c]; ++e) {
+                float least = degree[c] == 1 ? 1e30f : std::numeric_limits<float>::max();
+                bool minus = false;
+                for (size_t o = 0; o < degree[c]; ++o)
+                    if (o != e) { least = std::min(least, std::fabs(x[o])); minus ^= x[o] < 0.f; }
+                least = std::min(norm * least, 50.f);
+                const float next = minus ? -least : least;
+                post2[var[first[c] + e]] += next - msg2[first[c] + e];
+                msg2[first[c] + e] = next;
+            }
+        }
+        for (size_t v = 0; v < vars; ++v) differ += post[v] != post2[v];
+        for (size_t c = 0; c < rows; ++c)
+            for (size_t e = 0; e < degree[c]; ++e) differ += msg[first[c] + e] != msg2[first[c] + e];
+    }
+    std::snprintf(label, sizeof label, "minSumLayer gives the plain formula's values exactly (%d rounds, %d values differ)", taken, differ);
+    CHECK(differ == 0 && taken == (simd::avx2Available() ? 20 : 0), label);
 }
 
 void test_sro() {
@@ -691,7 +794,7 @@ void test_amc() {
 }
 
 // Recovery tests for the MIMO detectors that previously had ZERO coverage
-// (#64/#65): 2×2 Alamouti STBC, MRC, ZF and MMSE spatial-mux detectors.
+// 2×2 Alamouti STBC, MRC, ZF and MMSE spatial-mux detectors.
 void test_mimo_detectors() {
     std::printf("[mimo_detectors]\n");
     auto close = [](ComplexSample a, ComplexSample b, float tol) {
@@ -1244,6 +1347,7 @@ int main() {
     test_integer_cfo_diagnostic();
     test_simd_dispatch();
     test_phase_tracker();
+    test_search_and_decoder_kernels();
     test_sro();
     test_sync_fsm();
     test_amc();

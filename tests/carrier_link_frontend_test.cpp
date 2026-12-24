@@ -414,7 +414,7 @@ void testFarEnd(uint32_t seeds, int only_plan = -1) {
     }
 }
 
-// A-06: the receiver's own correction follows drift without limit unless it is
+// The receiver's own correction follows drift without limit unless it is
 // bounded. Past the limit (the acquisition range plus a spacing, or 16 spacings
 // without one) the lock is dropped as DriftLimit and counted; the ramps of 14d,
 // which reach about 277 Hz of correction at range 0 and 146 Hz with the range,
@@ -650,7 +650,7 @@ void testRetuneWindow() {
           "the stream still decodes in full after the accepted reports");
 }
 
-// A-08: a front-end retune while locked at range 0 (no ramp yet) rotates the
+// A front-end retune while locked at range 0 (no ramp yet) rotates the
 // input only from the reported sample on. Dropping the lock undoes the ramp:
 // the history before that sample, never rotated, must be left alone, and the
 // receiver must lock again on the rest of the stream. The history itself

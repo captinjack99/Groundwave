@@ -24,6 +24,11 @@ void stockhamPassAvx2(const float* cr, const float* ci, float* dr, float* di,
 void conjMulAvx2(const float* ar, const float* ai, const float* rr, const float* ri,
                  float* pr, float* pi, std::size_t n);
 void addPowerAvx2(const float* cr, const float* ci, float* acc, std::size_t n);
+std::size_t rampPeakAvx2(const float* cr, const float* ci, std::size_t stride, std::size_t K,
+                         std::size_t G, const float* cosT, const float* sinT, float* best,
+                         std::size_t n);
+void minSumLayerAvx2(const std::uint32_t* var, float* msg, const std::uint32_t* blocks,
+                     std::size_t rows, float* post, float norm);
 }  // namespace detail
 #endif
 
@@ -89,6 +94,48 @@ void addPower(const float* cr, const float* ci, float* acc, std::size_t n) {
     }
 #endif
     for (std::size_t j = 0; j < n; ++j) acc[j] += cr[j] * cr[j] + ci[j] * ci[j];
+}
+
+void rampPeak(const float* cr, const float* ci, std::size_t stride, std::size_t K,
+              std::size_t G, const float* cosT, const float* sinT, float* best,
+              std::size_t n) {
+    std::size_t j = 0;
+#if defined(GW_ENABLE_SIMD)
+    if (avx2Available()) j = detail::rampPeakAvx2(cr, ci, stride, K, G, cosT, sinT, best, n);
+#endif
+    for (; j < n; ++j) {
+        float top = 0.f;
+        for (std::size_t q = 0; q <= G / 2; ++q) {
+            const float* c = cosT + q * K;
+            const float* s = sinT + q * K;
+            float rc = 0.f, rs = 0.f, ic = 0.f, is = 0.f;
+            for (std::size_t k = 0; k < K; ++k) {
+                const float r = cr[j + k * stride], i = ci[j + k * stride];
+                rc += r * c[k];
+                rs += r * s[k];
+                ic += i * c[k];
+                is += i * s[k];
+            }
+            const float ar = rc + is, ai = ic - rs;   // ramp q
+            const float br = rc - is, bi = ic + rs;   // ramp G - q
+            const float a = ar * ar + ai * ai, b = br * br + bi * bi;
+            top = a > top ? a : top;
+            top = b > top ? b : top;
+        }
+        best[j] = top;
+    }
+}
+
+bool minSumLayer(const std::uint32_t* var, float* msg, const std::uint32_t* blocks,
+                 std::size_t rows, float* post, float norm) {
+#if defined(GW_ENABLE_SIMD)
+    if (avx2Available()) {
+        detail::minSumLayerAvx2(var, msg, blocks, rows, post, norm);
+        return true;
+    }
+#endif
+    (void)var; (void)msg; (void)blocks; (void)rows; (void)post; (void)norm;
+    return false;
 }
 
 }  // namespace simd

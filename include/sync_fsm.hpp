@@ -73,7 +73,7 @@ public:
                     // Promote to Tracking once the lock has been stable for
                     // track_frames_required consecutive good frames. (Was
                     // unreachable — the enum/docs/GUI referenced Tracking
-                    // but no transition ever set it.) (#44)
+                    // but no transition ever set it.)
                     if (consecutive_good_ >= cfg_.track_frames_required) {
                         state_ = SyncState::Tracking;
                     }

@@ -53,8 +53,13 @@ signals:
     /** Emitted when any stream config changes. AudioEngine consumes this
      *  to rebuild encoders and reallocate budget. */
     void streamConfigChanged();
+    /** A sentence for the status bar. */
+    void notice(const QString& text);
 
 public:
+    /** Record stream `id`'s received audio into `path`; false, with notice(),
+     *  when the recording cannot start. */
+    bool recordStreamTo(int id, const QString& path);
     /** Connect to AudioEngine so the recording buttons can call into it. */
     void setEngine(class AudioEngine* engine) { engine_ = engine; }
 

@@ -2,7 +2,7 @@
  * @file hierarchical_test.cpp
  * @brief Round-trip tests for asymmetric hierarchical modulation.
  *
- * Covers two real bugs the audit found that had NO test coverage:
+ * Covers two real bugs that had no test coverage:
  *
  *   #2 — Asymmetric TX/RX bit-misalignment: the engine splits one codeword
  *        into a contiguous HP partition (bits [0, hp_total_bits)) followed

@@ -78,7 +78,7 @@ void ScopeWidget::paintEvent(QPaintEvent*) {
     // Trigger search: first rising edge with hysteresis. A bare zero-crossing
     // (snap[i] <= 0 && snap[i+1] > 0) chatters on noise near zero, jittering
     // the trace frame-to-frame. Require the signal to first fall below -H, then
-    // trigger when it rises above +H — a stable Schmitt-trigger edge. (#48)
+    // trigger when it rises above +H — a stable Schmitt-trigger edge.
     if (triggered_) {
         constexpr float H = 0.05f;   // hysteresis band (signal clamped to ±1.5)
         bool armed = false;

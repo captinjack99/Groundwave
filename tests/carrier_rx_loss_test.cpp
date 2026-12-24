@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <functional>
 #include <limits>
 #include <random>
@@ -353,7 +354,23 @@ void missedPreambles() {
         std::vector<size_t> pre;
         for (size_t i = 0; i < s.frames.size(); ++i) if (s.frames[i].preamble) pre.push_back(i);
         const size_t from = pi == 1 ? 12 : 4;
-        for (const size_t n : {size_t{1}, size_t{2}}) {
+        // The same place silent, on a signal so strong that silence is far
+        // below it: a dropout there costs what one on a frame does.
+        {
+            ComplexBuf x = s.x;
+            const size_t a = s.at(pre[from]) - s.preLen();
+            std::fill(x.begin() + static_cast<ptrdiff_t>(a), x.begin() + static_cast<ptrdiff_t>(a + s.preLen()), ComplexSample());
+            addNoise(x, 0, x.size(), s.power * std::pow(10.0, -2.8), 62);
+            Run r(s.cfg);
+            r.feed(x);
+            const std::string tag = std::string(plans()[pi].name) + ", a preamble silent at 28 dB";
+            const Ids want = packetsFrom(s, 0, s.frames.size() - 1);
+            std::printf("  %s: %zu of %zu packets missing, %s\n", tag.c_str(), missing(want, r.ids), want.size(), r.figures().c_str());
+            check(r.rx.stats().locks_lost == 0 && r.rx.stats().preambles_missed == 1, tag + ": the lock is kept");
+            check(hasAll(want, r.ids), tag + ": it costs nothing");
+        }
+        // Preambles in a row that cannot be read, the frames between them whole.
+        for (const size_t n : {size_t{1}, size_t{2}, size_t{4}}) {
             ComplexBuf x = s.x;
             for (size_t k = 0; k < n; ++k) overwrite(x, s.at(pre[from + k]) - s.preLen(), s.preLen(), s.power, 60 + k);
             addNoise(x, 0, x.size(), s.sigma2, 61);
@@ -364,13 +381,21 @@ void missedPreambles() {
             std::printf("  %s: %zu of %zu packets missing, %s\n", tag.c_str(), missing(want, r.ids), want.size(), r.figures().c_str());
             check(r.rx.stats().preambles_missed == n, tag + ": counted");
             check(r.locked() && r.capacity_kept, tag + ": locked at the end, the buffer's size kept");
-            if (n == 1) {
-                check(r.rx.stats().locks_lost == 0 && r.rx.stats().acquisitions == 1, tag + ": the lock is kept");
-                check(hasAll(want, r.ids) && r.rx.stats().codewords == r.rx.stats().codewords_ok, tag + ": it costs nothing");
-            } else {
-                check(r.rx.stats().locks_lost == 1 && r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost, tag + ": the lock is lost");
-                check(r.rx.stats().acquisitions == 2, tag + ": and made again");
-            }
+            check(r.rx.stats().locks_lost == 0 && r.rx.stats().acquisitions == 1, tag + ": the lock is kept");
+            check(hasAll(want, r.ids) && r.rx.stats().codewords == r.rx.stats().codewords_ok, tag + ": it costs nothing");
+        }
+        // Two of them and all between them: nothing says that the lock still stands.
+        {
+            ComplexBuf x = s.x;
+            const size_t a = s.at(pre[from]) - s.preLen();
+            overwrite(x, a, s.at(pre[from + 1]) - a, s.power, 63);
+            addNoise(x, 0, x.size(), s.sigma2, 61);
+            Run r(s.cfg);
+            r.feed(x);
+            const std::string tag = std::string(plans()[pi].name) + ", two preambles and all between them overwritten";
+            std::printf("  %s: %s\n", tag.c_str(), r.figures().c_str());
+            check(r.rx.stats().locks_lost == 1 && r.rx.lastLockLoss() == CarrierLockLoss::PreamblesMissed, tag + ": the lock is lost");
+            check(r.locked() && r.rx.stats().acquisitions == 2, tag + ": and made again");
         }
     }
 }
@@ -550,6 +575,34 @@ void lowestMode() {
 // The limits on what an attempt holds
 // ---------------------------------------------------------------------------
 
+// Input that is all but silent, as a filter leaves it on its way to zero: a
+// processor takes a hundred times as long over numbers that small unless it is
+// told to take them as zero.
+void tiny() {
+    const Stream s = makeStream(plans()[3].p, 48, 4, 20.0);
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const auto spent = [&](float level) {
+        ComplexBuf x(static_cast<size_t>(s.cfg.ofdm.sample_rate));
+        for (ComplexSample& v : x) v = ComplexSample(level * nd(rng), level * nd(rng));
+        double least = 1e9;
+        for (int k = 0; k < 3; ++k) {
+            CarrierRx rx(s.cfg);
+            const std::clock_t t0 = std::clock();
+            for (size_t at = 0; at < x.size(); at += 4800) rx.process(x.data() + at, std::min<size_t>(4800, x.size() - at));
+            least = std::min(least, static_cast<double>(std::clock() - t0) / CLOCKS_PER_SEC);
+        }
+        return least;
+    };
+    const double noise = spent(0.1f), small = spent(1e-39f);
+    std::printf("  a second of noise takes %.3f s, one of numbers near 1e-39 %.3f s\n", noise, small);
+    check(small < 4.0 * noise + 0.05, "very small numbers take no longer");
+    // The caller's own arithmetic keeps them.
+    volatile float half = 1e-39f;
+    half = half * 0.5f;
+    check(half > 0.f, "the caller's setting is put back");
+}
+
 void limits() {
     {   // Preambles where they belong and nothing between them, on frames so
         // long that an attempt may hold six of them and not eight.
@@ -683,7 +736,8 @@ void wrongCounter() {
             // Ten seconds without a codeword, then a look of at most 20 frames.
             const double limit = 10.0 + 20.0 * s.seconds(s.frameLen());
             check(decoded == 0 && r.rx.stats().locks_lost + r.rx.stats().lock_moves == 1, tag + ": decodes nothing and ends");
-            check(r.rx.stats().lock_moves == 1 || r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost,
+            check(r.rx.stats().lock_moves == 1 || r.rx.lastLockLoss() == CarrierLockLoss::SamplesLost ||
+                      r.rx.lastLockLoss() == CarrierLockLoss::PreamblesMissed,
                   tag + ": by a look, or by a preamble");
             check(sec < limit, tag + ": within the limit of " + std::to_string(limit) + " s");
             r.feed(y, ended, y.size());
@@ -795,6 +849,7 @@ int main(int argc, char** argv) {
     else if (what == "notnumber") notNumber();
     else if (what == "lowest") lowestMode();
     else if (what == "limits") limits();
+    else if (what == "tiny") tiny();
     else if (what == "early") earlyPreamble();
     else if (what == "wrong") wrongCounter();
     else if (what == "noisy") noisyStretch();

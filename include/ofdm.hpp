@@ -1108,7 +1108,7 @@ private:
     // the first data symbol after every preamble came out ~32 % high in
     // amplitude and around -10 dB EVM. On a static channel the per-symbol
     // pilot LS equals the preamble estimate, so a seeded IIR reproduces it
-    // exactly and the blend is lossless. (#37)
+    // exactly and the blend is lossless.
     ComplexBuf pilot_ls_prev_;
 
     // Pilots in ASCENDING-FREQUENCY order, precomputed once. pf_pos_[k] is the
@@ -1134,7 +1134,7 @@ private:
     // accumulator (trusted where confidence has been consistently high) and the
     // per-symbol pilot-interpolated estimate (trusted elsewhere). dd_seeded_
     // gates the seed-from-preamble in processPreamble(). All inert unless
-    // persistent_dd_ is set, so the default path is byte-identical. (#29)
+    // persistent_dd_ is set, so the default path is byte-identical.
     ComplexBuf         dd_persist_;
     std::vector<float> dd_conf_;
     bool               persistent_dd_ = false;

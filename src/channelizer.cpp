@@ -597,7 +597,7 @@ std::vector<float> deltaTaps(size_t n) {
 
 namespace {
 
-using PlanKey = std::array<uint64_t, 17>;
+using PlanKey = std::vector<uint64_t>;
 
 uint64_t bitsOf(double v) {
     uint64_t b;
@@ -606,12 +606,15 @@ uint64_t bitsOf(double v) {
 }
 
 PlanKey planKeyOf(const ChannelFilterRequest& q) {
-    return {q.device_rate_hz, q.ofdm_rate_hz, bitsOf(q.center_hz), q.complex_input ? 1u : 0u,
+    PlanKey k = {q.device_rate_hz, q.ofdm_rate_hz, bitsOf(q.center_hz), q.complex_input ? 1u : 0u,
             bitsOf(q.pass_edge_hz), bitsOf(q.acquisition_range_hz), bitsOf(q.foreign_edge_hz),
             static_cast<uint64_t>(q.foreign_source), q.cp_samples, q.forced_rx_taps, q.forced_tx_taps,
             bitsOf(q.required_rejection_db), bitsOf(q.wide_required_rejection_db),
             bitsOf(q.image_required_rejection_db), bitsOf(q.tx_image_required_rejection_db),
             bitsOf(q.subcarrier_spacing_hz), bitsOf(q.foreign_symbol_s)};
+    for (const KeepOutFloor& f : q.keep_out)
+        k.insert(k.end(), {bitsOf(f.low_hz), bitsOf(f.high_hz), bitsOf(f.floor_db), bitsOf(f.wide_floor_db)});
+    return k;
 }
 
 struct PlanCache {
@@ -663,6 +666,29 @@ void clearChannelFilterPlanCache() {
     c.plans.clear(); c.order.clear(); c.hits = 0; c.misses = 0;
 }
 
+namespace {
+
+// What a receive filter removes of a keep-out, dB: the least over all of the band, its nearest part
+// of twice the passband, and for a real IF the same of its copy at the other sign of frequency.
+double keepOutRemovedDb(const IQFilterDesign& d, double center_hz, bool complex_input, double pass_hz,
+                        const KeepOutFloor& k) {
+    double got = std::numeric_limits<double>::infinity();
+    for (const double sign : {1.0, -1.0}) {
+        if (sign < 0.0 && complex_input) break;
+        const double a = std::min(sign * k.low_hz, sign * k.high_hz) - center_hz;
+        const double b = std::max(sign * k.low_hz, sign * k.high_hz) - center_hz;
+        const double w = std::min(b - a, 2.0 * pass_hz);
+        const bool above = std::fabs(a) < std::fabs(b);
+        const auto removed = [&](double lo, double hi) {
+            return -static_cast<double>(iqFilterMeanGainDb(d, static_cast<float>(lo), static_cast<float>(hi)));
+        };
+        got = std::min({got, removed(a, b), above ? removed(a, a + w) : removed(b - w, b)});
+    }
+    return got;
+}
+
+} // anonymous
+
 ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     using namespace channelizer;
     ChannelFilterPlan p;
@@ -699,6 +725,21 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     if (q.required_rejection_db > 0.0) atten0 = std::max(atten0, q.required_rejection_db + 6.0);
     if (q.wide_required_rejection_db > 0.0) atten0 = std::max(atten0, q.wide_required_rejection_db + 6.0);
     if (q.image_required_rejection_db > 0.0) atten0 = std::max(atten0, q.image_required_rejection_db + 6.0);
+    // The nearest keep-out of the list, when the foreign edge is another carrier: one that lies nearer
+    // than that carrier is where the filter has to stop, at the keep-out's own floors.
+    double keep_edge_hz = 0.0, keep_fg = 0.0, keep_wide = 0.0;
+    if (q.foreign_source == StopEdgeSource::Neighbor) {
+        for (const KeepOutFloor& k : q.keep_out) {
+            const NearestForeign nf = nearestForeignEdgeHz(q.center_hz, {{k.low_hz, k.high_hz, StopEdgeSource::KeepOut}});
+            if (keep_fg > 0.0 && nf.edge_hz > keep_edge_hz) continue;
+            const bool same = keep_fg > 0.0 && nf.edge_hz == keep_edge_hz;
+            keep_edge_hz = nf.edge_hz;
+            keep_fg = same ? std::max(keep_fg, k.floor_db) : k.floor_db;
+            keep_wide = same ? std::max(keep_wide, k.wide_floor_db) : k.wide_floor_db;
+        }
+    }
+    const bool keep_nearer = keep_fg > 0.0 && keep_edge_hz < q.foreign_edge_hz;
+    if (keep_nearer) atten0 = std::max({atten0, keep_fg + 6.0, keep_wide + 6.0});
     const double A  = atten0;
 
     if (!(P > 0.0) || !std::isfinite(P))
@@ -767,6 +808,7 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     consider(rx_edge, img_edge);
     consider(rx_edge, alias_edge);
     consider(rx_edge, fgn);
+    if (keep_nearer) consider(rx_edge, Edge{keep_edge_hz, StopEdgeSource::KeepOut});
     // Transmit: the nearer of the interpolation image and the mixing image.
     Edge tx_edge{0.0, StopEdgeSource::None};
     consider(tx_edge, img_edge);
@@ -952,6 +994,10 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     if (!forced_tx && tx_span_val > half + 1e-9) over_for_image = true;
 
     // ---- RX: the foreign floor -------------------------------------------
+    // The floors of the edge the filter stops at: the foreign one's, or those of a keep-out before it.
+    const bool stop_is_keep = keep_nearer && rx_edge.src == StopEdgeSource::KeepOut;
+    const double stop_fg   = stop_is_keep ? keep_fg : req_fg;
+    const double stop_wide = stop_is_keep ? keep_wide : req_wide;
     const bool rx_foreign_stop = rx_edge.src == StopEdgeSource::KeepOut ||
                                  rx_edge.src == StopEdgeSource::Neighbor;
     if (!forced_rx && rx_foreign_stop) {
@@ -971,8 +1017,8 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
         rx_n = n;
         const IQFilterDesign d = design(P, S, rx_n);
         const double rej = meanDb(d, S);
-        if (rej > -req_fg) {
-            const size_t n30 = smallestMeeting(rx_n, cappedNeed(S, rx_n), S, req_fg, P);
+        if (rej > -stop_fg) {
+            const size_t n30 = smallestMeeting(rx_n, cappedNeed(S, rx_n), S, stop_fg, P);
             const double need_span = static_cast<double>(n30 - 1) / r + rx_rat_span;
             p.refusal = std::string("The receive filter that keeps ") + edgeName(rx_edge.src) +
                 fmtStr(" %.6g Hz from the carrier center out of the band needs %.3g OFDM "
@@ -980,7 +1026,7 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
                        "(it would remove %.1f dB, at least ",
                        S, need_span, allowed, p.cp_samples, -rej) +
                 fmtStr("%.3g dB is needed); lengthen the cyclic prefix, or move the band "
-                       "away from it.", req_fg);
+                       "away from it.", stop_fg);
             return p;
         }
         // The wide filter (passband to P + R, same length) removes less of the
@@ -988,7 +1034,7 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
         // kMinWideForeignRejectionDb; a longer filter within the same budget is
         // tried before the plan is refused.
         if (R > 0.0 && rx_n >= 3) {
-            const double wide_floor = req_wide;
+            const double wide_floor = stop_wide;
             const double wide_rej = meanDb(design(P + R, S, rx_n), S);
             if (wide_rej > -wide_floor) {
                 size_t hi = iqLowpassLength(fd, S - P - R, A);
@@ -1009,6 +1055,133 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
                                "from it.", need_span, allowed, p.cp_samples, -wide_rej, wide_floor);
                     return p;
                 }
+            }
+        }
+    }
+
+    // ---- RX: a foreign signal beyond the stop edge -------------------------
+    // A keep-out beyond the image or the alias edge, or a carrier behind a keep-out.
+    // The stop edge is then the nearer image or alias, and the filter designed for it owes that
+    // edge only the image's floor. A keep-out farther out still needs its own: it is measured on
+    // the filter as built, and the filter is lengthened inside the cyclic prefix budget until the
+    // floor is reached. Keep-outs still farther out, and every keep-out's copy at the other sign of
+    // frequency, lie deeper in the stop band, so the nearest one covers them.
+    const bool rx_foreign_beyond = stop_is_keep || (!rx_foreign_stop && fgn.src == StopEdgeSource::KeepOut);
+    if (!forced_rx && rx_foreign_beyond) {
+        const double S = fgn.hz;
+        if (!(S > P)) {
+            p.refusal = std::string("The receive filter cannot keep ") + edgeName(fgn.src) +
+                fmtStr(" out of the band: it starts %.6g Hz from the carrier center, inside the "
+                       "occupied band (%.6g Hz); move the band away from it.", S, P);
+            return p;
+        }
+        const double allowed = std::max(budget - tx_span_val, 0.0);
+        const size_t cap = std::min<size_t>(oddTapsForSpan(std::max(allowed - rx_rat_span, 0.0) * r), kMaxTaps);
+        // The narrow filter, and while the receiver searches the wide one, at S.
+        auto rejects = [&](size_t n, bool wide) {
+            return -meanDb(design(wide ? P + R : P, rx_S_design, n), S);
+        };
+        for (const bool wide : {false, true}) {
+            if (wide && !(R > 0.0 && rx_n >= 3)) break;
+            const double floor_db = wide ? req_wide : req_fg;
+            const double got = rejects(rx_n, wide);
+            if (got >= floor_db) continue;
+            size_t lo = rx_n, hi = kMaxTaps;
+            const bool reachable = rejects(hi, wide) >= floor_db;
+            while (reachable && hi > lo + 2) {
+                size_t mid = lo + (hi - lo) / 2;
+                if (mid % 2 == 0) ++mid;
+                if (mid >= hi) break;
+                if (rejects(mid, wide) >= floor_db) hi = mid; else lo = mid;
+            }
+            if (reachable && hi <= cap) { rx_n = hi; continue; }
+            const double best = std::max(got, cap > rx_n ? rejects(cap, wide) : got);
+            p.refusal = std::string(wide ? "The wide receive filter" : "The receive filter") +
+                " that keeps " + edgeName(fgn.src) +
+                fmtStr(" %.6g Hz from the carrier center out of the band", S) +
+                (wide ? fmtStr(" while the receiver searches its acquisition range of %.6g Hz", R)
+                      : std::string()) +
+                (reachable ? fmtStr(" needs %.3g OFDM samples, more than the %.3g that the cyclic prefix "
+                                    "of %.3g samples leaves beside the transmit filter",
+                                    static_cast<double>(hi - 1) / r + rx_rat_span, allowed, p.cp_samples)
+                           : std::string(" cannot reach the rejection at any length")) +
+                fmtStr(" (it would remove %.1f dB, at least %.3g dB is needed, %.1f dB short); ",
+                       best, floor_db, floor_db - best) +
+                (wide ? "lengthen the cyclic prefix, reduce the acquisition range, or move the band "
+                        "away from it."
+                      : "lengthen the cyclic prefix, or move the band away from it.");
+            return p;
+        }
+    }
+
+    // ---- RX: every keep-out on the filter as built ------------------------
+    // The edges above are judged by the mean over twice the passband from the nearest foreign edge.
+    // A keep-out narrower than that at the stop edge is removed less than the mean says, and one behind
+    // another carrier was not judged at all.
+    if (!forced_rx && !q.keep_out.empty()) {
+        const double allowed = std::max(budget - tx_span_val, 0.0);
+        size_t cap = std::max(rx_n, std::min<size_t>(oddTapsForSpan(std::max(allowed - rx_rat_span, 0.0) * r), kMaxTaps));
+        double top_floor = 0.0;
+        for (const KeepOutFloor& k : q.keep_out)
+            top_floor = std::max({top_floor, k.floor_db, R > 0.0 ? k.wide_floor_db : 0.0});
+        // The band's own image may take the filters past the span budget, by more for a higher mode. Where it
+        // is what the filter stops at, a keep-out may take the length that an image of its floor would.
+        if (rx_image_stop && rx_edge.hz > P)
+            cap = std::max(cap, smallestMeeting(rx_n, cappedNeed(rx_edge.hz, rx_n), rx_edge.hz,
+                                                std::min(top_floor, kMostImageFloorDb), P));
+        struct Missed { double db = -1e9, got = 0.0; const KeepOutFloor* k = nullptr; bool wide = false; };
+        struct Judged { Missed keep; double edges = -1e9; };   // edges: the nearest edge's own floors
+        auto judge = [&](size_t n, double a) {
+            Judged j;
+            for (const bool wide : {false, true}) {
+                if (wide && !(R > 0.0 && n >= 3)) break;
+                const IQFilterDesign d = designA(wide ? P + R : P, rx_S_design, n, a);
+                if (rx_foreign_stop || rx_foreign_beyond)
+                    j.edges = std::max(j.edges, (wide ? req_wide : req_fg) + meanDb(d, fgn.hz));
+                if (!wide && rx_image_stop && rx_edge.hz > P)
+                    j.edges = std::max(j.edges, rx_image_floor + meanDb(d, rx_edge.hz));
+                for (const KeepOutFloor& k : q.keep_out) {
+                    const double floor_db = wide ? k.wide_floor_db : k.floor_db;
+                    if (!(floor_db > 1.0)) continue;      // 1 dB is the least a floor is stated as: nothing to remove
+                    const double got = keepOutRemovedDb(d, q.center_hz, q.complex_input, P, k);
+                    if (floor_db - got > j.keep.db) j.keep = {floor_db - got, got, &k, wide};
+                }
+            }
+            return j;
+        };
+        constexpr double kShort = 0.1;                    // dB
+        const Judged first = judge(rx_n, atten0);
+        if (first.keep.db > kShort) {
+            const double edges = std::max(first.edges, 0.0) + 1e-9;
+            Missed least = first.keep;
+            bool met = false;
+            for (const double a : {atten0, std::max(atten0, top_floor + 6.0)}) {
+                auto ok = [&](size_t n) {
+                    const Judged j = judge(n, a);
+                    if (j.edges <= edges && j.keep.db < least.db) least = j.keep;
+                    return j.edges <= edges && j.keep.db <= kShort;
+                };
+                size_t lo = rx_n, hi = cap;
+                if (!ok(hi)) continue;
+                while (hi > lo + 2) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (mid % 2 == 0) ++mid;
+                    if (mid >= hi) break;
+                    if (ok(mid)) hi = mid; else lo = mid;
+                }
+                rx_n = hi;
+                atten0 = a;
+                met = true;
+                break;
+            }
+            if (!met) {
+                p.refusal = (least.wide ? fmtStr("While the receiver searches, its wide filter removes %.1f dB", least.got)
+                                        : fmtStr("The receive filter removes %.1f dB", least.got)) +
+                    fmtStr(" of the keep-out %.6g to %.6g Hz, %.1f dB short of the %.1f dB needed; ",
+                           least.k->low_hz, least.k->high_hz, least.db, least.db + least.got) +
+                    (least.wide ? "lengthen the cyclic prefix, reduce the acquisition range, or move the band away from it."
+                                : "lengthen the cyclic prefix, choose a lower mode, or move the band away from it.");
+                return p;
             }
         }
     }
@@ -1051,11 +1224,12 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     (void)have_img; (void)have_alias;
     // The floors the request stated, against what the final taps measure.
     p.floor_met = true;
-    if (rx_foreign_stop && !forced_rx) {
+    if ((rx_foreign_stop || rx_foreign_beyond) && !forced_rx) {
         if (-p.rx_foreign_rejection_db < req_fg - 1e-6 ||
             (R > 0.0 && -p.rx_wide_foreign_rejection_db < req_wide - 1e-6))
             p.floor_met = false;
-    } else if (rx_edge.src == StopEdgeSource::Image && !forced_rx && rx_edge.hz > P &&
+    }
+    if (!rx_foreign_stop && rx_edge.src == StopEdgeSource::Image && !forced_rx && rx_edge.hz > P &&
                -p.rx_image_rejection_db < req_img - 1e-6) {
         p.floor_met = false;
     }

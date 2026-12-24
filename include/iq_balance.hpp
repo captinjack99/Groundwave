@@ -117,7 +117,7 @@ private:
         // Q' = β·I + γ·Q, driving β down by the measured correlation
         // pushes E[I'Q'] → 0. The previous code adjusted γ instead, which
         // only rescales Q amplitude and can NEVER decorrelate I and Q —
-        // so pure phase skew was uncorrectable and β stayed 0. (#18)
+        // so pure phase skew was uncorrectable and β stayed 0.
         beta_  -= step * sin_phi;
         // Amplitude balance: shrink the hotter rail, grow the colder one.
         alpha_ -= step * epsilon * 0.5f;

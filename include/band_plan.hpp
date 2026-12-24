@@ -169,6 +169,12 @@ struct CarrierPlan {
 
     std::vector<std::string> notes;      ///< non-fatal remarks
 
+    /** The keep-outs of the CarrierSpec the receive filter has to remove (all but those that
+     *  lie in a gap between the carrier's own segments), at the device as stated, and the level of
+     *  each relative to the carrier, dB (NaN = not stated). */
+    std::vector<BandSegment> keep_out;
+    std::vector<double> keep_out_level_db;
+
     /** Copied from CarrierSpec::modes and cap_modes. */
     std::vector<int> modes;
     bool cap_modes = false;
@@ -227,6 +233,24 @@ double requiredRejectionDb(int mode, double interferer_rel_db, bool keep_out);
 /** The wide filter's floor, dB: max(20, 20 + L - 10) for an interferer L dB above
  *  the carrier (NaN = 0), at least 20. */
 double requiredWideRejectionDb(double interferer_rel_db);
+
+/** What a receive filter owes one keep-out band, wherever the band lies. Measured on the built
+ *  filter over all of the band and over its nearest part of twice the carrier's passband, and for a
+ *  real IF over the band's copy at the other sign of frequency too. */
+struct KeepOutFloor {
+    double low_hz  = 0.0;                ///< at the device, as stated
+    double high_hz = 0.0;
+    double floor_db = 0.0;               ///< removed by the filter of a locked receiver, dB (1 or less = nothing asked)
+    double wide_floor_db = 0.0;          ///< and by the wide one, while the receiver searches
+};
+
+/** The floors of every keep-out of `plan` for link mode `mode` (table index; -1 = none stated, the
+ *  planner's own 30 dB). `dc_leak_rel_db` states the level of the pair's DC leak at 0 Hz (NaN = not
+ *  known); it is added for an I/Q band wholly on one side of 0 Hz, unless it already lies under what
+ *  the mode bears. Without it no leak is counted. The band plan and the engine both state them as
+ *  ChannelFilterRequest::keep_out. */
+std::vector<KeepOutFloor> keepOutFloors(const CarrierPlan& plan, int mode,
+                                        std::optional<double> dc_leak_rel_db = std::nullopt);
 
 /** What is left at 0 Hz of an I/Q pair's DC offset after the router's DC tracker
  *  running at an eighth of `nearest_used_hz` (the distance from 0 Hz to the carrier's

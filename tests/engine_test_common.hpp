@@ -324,7 +324,7 @@ void twoCarrierSetup(AppState& st) {
 
     st.stream_configs[1]         = st.stream_configs[0];
     st.stream_configs[1].enabled = true;
-    toneStreams(st);   // a tone on both: with silence, DTX makes the packets tiny (review B-03)
+    toneStreams(st);   // a tone on both: with silence, DTX makes the packets tiny
     std::snprintf(st.stream_configs[1].name, sizeof(st.stream_configs[1].name),
                   "Stream 1");
     st.carrier2.stream_mask = 1u << 1;

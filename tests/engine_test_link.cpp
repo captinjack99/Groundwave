@@ -382,7 +382,8 @@ void testKeyOffKeyOn(QCoreApplication& app) {
                             [&](AudioEngine& e) { lost = e.signalLostCount(); });
     std::printf("  after 6 s of noise alone: %s, signal-gone drops %llu\n", counts(n.end.stats).c_str(),
                 static_cast<unsigned long long>(lost));
-    check(locked.stats.sync_state >= SyncState::Locked && n.end.stats.sync_state == SyncState::Searching,
+    check(locked.stats.sync_state >= SyncState::Locked && locked.stats.sync_state != SyncState::Lost &&
+              n.end.stats.sync_state == SyncState::Searching,
           "noise alone after the key-off: the lock is no longer shown (" +
               std::string(syncStateName(n.end.stats.sync_state)) + ")");
 }
@@ -828,7 +829,7 @@ void testPacketPlanning(QCoreApplication& app) {
                          a = e.streamPacketCounts(0, 0);
                      }});
     // A tone, not silence: with DTX a silent stream makes packets of a few
-    // bytes, so nothing here could fail (review B-03).
+    // bytes, so nothing here could fail.
     const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) { toneStreams(st); },
                             46.0, steps,
                             [&](AudioEngine& e) {
@@ -865,7 +866,7 @@ void testPacketPlanning(QCoreApplication& app) {
 
 // Case 8b: what the plan accepts is never dropped, what it cannot fit is
 // reported by the plan. All with a tone, 30 s of simulated time after a 6 s
-// start. Measured before the fix (review B-03, QPSK 1/2: 113 bytes per 108.5
+// start. Measured before the fix (QPSK 1/2: 113 bytes per 108.5
 // ms frame, net 8.3 kb/s): three streams of 20, 40, and 60 ms at weights 1,
 // 2, and 3 dropped 1,141, 461, and 193 packets with one "do not fit" notice,
 // because three Opus minimums of 6 kb/s are more than 8.3 kb/s: the plan was
@@ -909,7 +910,7 @@ void testPacketPlanningMulti(QCoreApplication& app) {
                     static_cast<unsigned long long>(d[1].dropped));
         check(countNotices(r, "do not fit") == 0,
               "two streams that fit 64-QAM 2/3: no 'do not fit' notice (a small weighted "
-              "share is not a failure; review B-04)");
+              "share is not a failure)");
         check(d[0].dropped == 0 && d[1].dropped == 0,
               "what the plan accepts drops nothing with a tone (30 s)");
     }

@@ -153,7 +153,7 @@ public:
         // (e.g. QPSK 3/4 out-throughputs QAM16 2/5 at a *lower* threshold),
         // so taking the highest-threshold feasible entry — the old
         // break-on-first-from-rbegin — could select a LOWER-throughput
-        // mode. Scan all feasible entries and maximize spectral efficiency. (#27)
+        // mode. Scan all feasible entries and maximize spectral efficiency.
         bool found = false;
         for (const auto& e : table_) {
             if (e.threshold_db + cfg_.up_margin_db <= snr_eff) {

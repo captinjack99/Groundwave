@@ -20,6 +20,7 @@
  */
 
 #include "ldpc.hpp"
+#include "simd_helpers.hpp"
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -99,7 +100,7 @@ BaseMatrixDef generateBaseMatrix(size_t m_base, size_t k_base, uint32_t seed,
     // Circulant shifts are drawn from [0, q) so the full lifting space is
     // used. Previously they were drawn from a hardcoded [0, 90), so for the
     // Normal block (q=360) only 1/4 of the shift range was exercised,
-    // reducing girth/cycle diversity for the n=8640 code. (#74)
+    // reducing girth/cycle diversity for the n=8640 code.
     const uint32_t shift_mod = static_cast<uint32_t>(q > 0 ? q : 90);
 
     // Target column weight for info columns: ~3-4 connections per column
@@ -1016,28 +1017,32 @@ void LDPCDecoder::init() {
     const size_t n = H_->n;
     const size_t m = H_->m;
 
-    posterior_.resize(n);
-
-    // c2v message store for the layered min-sum schedule (read each
-    // iteration to back out the extrinsic v2c value).
-    msg_c2v_.resize(m);
+    // The edges of H row by row in one piece, each row filled up to a multiple
+    // of 8 with edges to a variable of no effect (see simd::minSumLayer()), and
+    // the last c2v message of each edge.
+    posterior_.resize(n + 1);
+    edge_start_.assign(1, 0);
+    edge_var_.clear();
+    row_blocks_.clear();
+    size_t max_deg = 0;
     for (size_t c = 0; c < m; ++c) {
-        msg_c2v_[c].resize(H_->rows[c].size(), 0.f);
+        const auto& row = H_->rows[c];
+        edge_var_.insert(edge_var_.end(), row.begin(), row.end());
+        edge_var_.resize((edge_var_.size() + 7) / 8 * 8, static_cast<uint32_t>(n));
+        row_blocks_.push_back(static_cast<uint32_t>((edge_var_.size() - edge_start_.back()) / 8));
+        edge_start_.push_back(edge_var_.size());
+        max_deg = std::max(max_deg, row.size());
     }
-
-    // NOTE: the former msg_v2c_ / c2v_pos_ / v2c_pos_ edge-index maps were
-    // removed — the layered decodeFull() schedule indexes rows/cols and
-    // posterior_ directly and never read them (the header even noted
-    // "msg_v2c_ is unused in this schedule"). They cost ~250 KB of dead
-    // vectors plus an O(edges×deg) build at Rate_9_10 Normal for nothing,
-    // and the header's "halves wall-clock decode time" claim was false.
+    vector_rows_ = max_deg <= 8 * 32;   // what simd::minSumLayer() can hold
+    edge_msg_.assign(edge_var_.size(), 0.f);
+    v2c_.assign(max_deg, 0.f);
 
     hard_bits_.resize((n + 7) / 8, 0);
 }
 
 void LDPCDecoder::hardDecision(const std::vector<float>& llr,
                                 std::vector<uint8_t>& hard) const {
-    size_t n = llr.size();
+    const size_t n = H_->n;
     hard.assign((n + 7) / 8, 0);
     for (size_t i = 0; i < n; ++i) {
         if (llr[i] < 0.f) {
@@ -1046,12 +1051,11 @@ void LDPCDecoder::hardDecision(const std::vector<float>& llr,
     }
 }
 
-bool LDPCDecoder::checkParity(const std::vector<uint8_t>& hard) const {
-    for (size_t c = 0; c < H_->m; ++c) {
-        uint8_t parity = 0;
-        for (uint32_t v : H_->rows[c]) {
-            parity ^= getBit(hard.data(), v) ? 1 : 0;
-        }
+bool LDPCDecoder::checkParity() const {
+    for (size_t c = 0; c + 1 < edge_start_.size(); ++c) {
+        unsigned parity = 0;
+        for (size_t e = edge_start_[c]; e < edge_start_[c + 1]; ++e)   // the filled-up places are positive
+            parity ^= static_cast<unsigned>(posterior_[edge_var_[e]] < 0.f);
         if (parity) return false;
     }
     return true;
@@ -1083,9 +1087,9 @@ LDPCDecodeResult LDPCDecoder::decodeCore(const float* llr_in) {
     // typically converges in ~half the iterations of the flooding
     // schedule, with identical fixed-point output.
     //
-    // Storage: msg_c2v_[c][i] stores the LAST c2v sent from check c on
-    // edge i. v2c is derived implicitly as (posterior[v] - last_c2v), so
-    // no separate v2c store is needed.
+    // Storage: edge_msg_ holds the LAST c2v message of every edge, row by
+    // row. v2c is derived implicitly as (posterior[v] - last_c2v), so only
+    // the values of the row at hand are kept.
     // Punctured positions [0, p) carry no channel observation.
     for (size_t v = 0; v < p; ++v) posterior_[v] = 0.f;
     for (size_t v = p; v < n; ++v) posterior_[v] = llr_in[v - p];
@@ -1094,77 +1098,60 @@ LDPCDecodeResult LDPCDecoder::decodeCore(const float* llr_in) {
         const size_t k = H_->k;
         for (size_t v = k - (k % 8); v < k; ++v) posterior_[v] = kKnownBitLLR;
     }
-    for (size_t c = 0; c < m; ++c) {
-        std::fill(msg_c2v_[c].begin(), msg_c2v_[c].end(), 0.f);
-    }
+    std::fill(edge_msg_.begin(), edge_msg_.end(), 0.f);
 
-    // Per-row scratch for the gathered v2c values. Allocated once
-    // outside the iteration loop so we don't churn the allocator.
-    std::vector<float> v2c_scratch;
-    v2c_scratch.reserve(32);
-
+    float* const post = posterior_.data();
+    float* const v2c  = v2c_.data();
+    const float  norm = norm_factor_;
+    posterior_[n] = kNoEffectLLR;
     for (size_t iter = 0; iter < max_iter_; ++iter) {
-        for (size_t c = 0; c < m; ++c) {
-            const auto& row = H_->rows[c];
-            size_t deg = row.size();
-            if (deg == 0) continue;
-            v2c_scratch.resize(deg);
+        const bool done = vector_rows_ && simd::minSumLayer(edge_var_.data(), edge_msg_.data(), row_blocks_.data(), m, post, norm);
+        for (size_t c = done ? m : 0; c < m; ++c) {
+            const size_t    first = edge_start_[c];
+            const size_t    deg   = H_->rows[c].size();
+            const uint32_t* var   = edge_var_.data() + first;
+            float*          msg   = edge_msg_.data() + first;
 
-            // Single pass: compute v2c[i] = posterior[row[i]] − old_c2v,
-            // track sign product and the two smallest magnitudes.
-            float min1 = std::numeric_limits<float>::max();
-            float min2 = std::numeric_limits<float>::max();
-            size_t min1_idx = 0;
-            int total_sign = 1;
-            float* old_c2v = msg_c2v_[c].data();
+            // First pass: v2c[i] = posterior[var[i]] - old c2v, the sign
+            // product, and the two smallest magnitudes.
+            float    min1 = std::numeric_limits<float>::max();
+            float    min2 = std::numeric_limits<float>::max();
+            size_t   min1_idx = 0;
+            unsigned negative = 0;   // parity of the number of negative values
             for (size_t i = 0; i < deg; ++i) {
-                uint32_t v = row[i];
-                float v2c = posterior_[v] - old_c2v[i];
-                v2c_scratch[i] = v2c;
-                int s = (v2c >= 0.f) ? 1 : -1;
-                total_sign *= s;
-                float mag = std::abs(v2c);
-                if (mag < min1) {
-                    min2 = min1;
-                    min1 = mag;
-                    min1_idx = i;
-                } else if (mag < min2) {
-                    min2 = mag;
-                }
+                const float x = post[var[i]] - msg[i];
+                v2c[i] = x;
+                negative ^= static_cast<unsigned>(!(x >= 0.f));
+                const float mag   = std::abs(x);
+                const bool  least = mag < min1;
+                const float other = least ? min1 : mag;
+                min1     = least ? mag : min1;
+                min1_idx = least ? i : min1_idx;
+                min2     = other < min2 ? other : min2;
             }
 
-            // Output pass: compute new c2v[i] and apply the delta to
-            // posterior[row[i]] in one step. The delta replaces the old
-            // contribution of this check on variable row[i].
+            // Second pass: the new c2v, and the difference to the old one
+            // goes onto the posterior at once.
+            const float out1 = std::min(norm * min1, 50.f);
+            const float out2 = std::min(norm * min2, 50.f);
             for (size_t i = 0; i < deg; ++i) {
-                float v2c = v2c_scratch[i];
-                int in_sign = (v2c >= 0.f) ? 1 : -1;
-                int out_sign = total_sign * in_sign;
-                float out_mag = (i == min1_idx) ? min2 : min1;
-                float new_c2v = norm_factor_ *
-                                static_cast<float>(out_sign) * out_mag;
-                if (new_c2v >  50.f) new_c2v =  50.f;
-                if (new_c2v < -50.f) new_c2v = -50.f;
-
-                uint32_t v = row[i];
-                posterior_[v] += (new_c2v - old_c2v[i]);
-                old_c2v[i] = new_c2v;
+                const float mag  = i == min1_idx ? out2 : out1;
+                const bool  neg  = (negative ^ static_cast<unsigned>(!(v2c[i] >= 0.f))) != 0;
+                const float next = neg ? -mag : mag;
+                post[var[i]] += next - msg[i];
+                msg[i] = next;
             }
         }
 
         // ---- Early termination check ----
-        // Layered LDPC converges much faster than flooding (often in
-        // 2-3 iterations on clean channels), so we check every iteration
-        // instead of every 5. The parity check is O(m·avg_deg) which is
-        // small relative to a full iteration's work and pays back
-        // immediately when easy cases converge fast.
-        hardDecision(posterior_, hard_bits_);
-        if (checkParity(hard_bits_)) {
+        // Checked after every iteration: easy cases need two or three, and
+        // the check stops at the first wrong row, so it costs next to
+        // nothing while the codeword is still wrong.
+        result.iterations = iter + 1;
+        if (checkParity()) {
             result.converged = true;
-            result.iterations = iter + 1;
             break;
         }
-        result.iterations = iter + 1;
     }
 
     // Final hard decision (full length, punctured positions included)
@@ -1232,7 +1219,7 @@ LDPCDecodeResult LDPCDecoder::decodePosterior(const float* llr_in,
     // the transmitted positions are returned.
     auto result = decodeCore(llr_in);
     post_out.assign(posterior_.begin() + static_cast<std::ptrdiff_t>(H_->punctured),
-                    posterior_.end());
+                    posterior_.begin() + static_cast<std::ptrdiff_t>(H_->n));
     return result;
 }
 

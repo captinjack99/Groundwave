@@ -55,7 +55,7 @@ public:
         // Gate on the coherent-sum magnitude. During a deep fade / very low
         // SNR, acc → 0 and std::arg(acc) is dominated by noise; feeding that
         // raw angle into the loop winds up the unbounded integrator. Flag
-        // it so update() coasts instead. (#45)
+        // it so update() coasts instead.
         last_valid_ = (std::abs(acc) >= cfg_.min_pilot_mag * static_cast<float>(n));
         return std::arg(acc);
     }
@@ -86,14 +86,14 @@ public:
         } else {
             // Coast: hold the integrator frozen and advance phase by the
             // current frequency only, so a noise-dominated frame can't
-            // wind up the loop. (#45)
+            // wind up the loop.
             phase_ += freq_;
         }
-        // Wrap into [-π, π]
-        if (phase_ > static_cast<float>(M_PI))
-            phase_ -= 2.f * static_cast<float>(M_PI);
-        else if (phase_ < -static_cast<float>(M_PI))
-            phase_ += 2.f * static_cast<float>(M_PI);
+        // Wrap both into [-π, π]. A whole turn a symbol changes nothing the
+        // pilots can show, but a loop thrown there by a strong tone would stay
+        // and read the carrier offset wrong by it.
+        freq_  = wrapped(freq_);
+        phase_ = wrapped(phase_);
         return phase_;
     }
 
@@ -123,6 +123,11 @@ public:
     float freqRadPerSym() const { return freq_; }
 
 private:
+    static float wrapped(float a) {
+        const float pi = static_cast<float>(M_PI);
+        return (a > pi || a < -pi) ? std::remainder(a, 2.f * pi) : a;
+    }
+
     void recomputeGains() {
         // Standard 2nd-order PLL closed-loop coefficients
         float wn = 2.f * static_cast<float>(M_PI) * cfg_.loop_bw_hz / cfg_.symbol_rate;

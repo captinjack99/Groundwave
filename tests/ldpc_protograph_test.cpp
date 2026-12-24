@@ -1,7 +1,7 @@
 /**
  * @file ldpc_protograph_test.cpp
  * @brief A/B validation of the girth-conditioned QC-LDPC protograph
- *        construction vs the legacy LCG-random base matrices (#11 / SOTA-1).
+ *        construction vs the legacy LCG-random base matrices.
  *
  * Three things are checked, for the Short block size:
  *

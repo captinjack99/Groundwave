@@ -28,6 +28,7 @@
  */
 #include "types.hpp"
 #include "cli_link.hpp"
+#include "cli_text.hpp"
 #include "soundcard_modem.hpp"
 #include "ofdm.hpp"
 #include "carrier_link.hpp"
@@ -65,7 +66,7 @@ extern "C" void gwOnInterrupt(int) { g_interrupted = 1; }
 namespace {
 
 void usage() {
-    std::fprintf(stderr,
+    cli::say(stderr,
         "gw_modem [--mode internal|tx|rx|vcable] [options]\n"
         "  --list             List available audio devices and exit\n"
         "  --mode <mode>      internal | tx | rx | vcable  (default: internal)\n"
@@ -104,8 +105,9 @@ void usage() {
         "                     with a local transmitter)\n"
         "Exit status: 0 the run met its limits; 3 nothing decoded (no preamble,\n"
         "or no accepted codeword); 5 too few codewords accepted; 6 too many lock\n"
-        "losses; 7 too few of the transmitted frames received; 1 usage, configuration, or encoder error; 130 interrupted. A tx\n"
-        "run has no receiver and exits 0 when it completes.\n"
+        "losses; 7 too few of the transmitted frames received; 1 usage,\n"
+        "configuration, audio device, or encoder error; 130 interrupted. A tx run\n"
+        "has no receiver and exits 0 when it completes.\n"
         "Ctrl-C stops the run cleanly and still prints the summary.\n%s", cli::frameOptionUsage());
 }
 
@@ -116,7 +118,7 @@ void listDevices() {
 #ifdef GW_ENABLE_AUDIO
     HWAudioDevice dev;
     if (!dev.init()) {
-        std::fprintf(stderr, "Failed to init audio context\n");
+        cli::say(stderr, "Failed to init audio context\n");
         return;
     }
     // Per device and direction: the rates the device takes in exclusive mode
@@ -138,39 +140,39 @@ void listDevices() {
         dev.queryCaps(sel, caps, capture ? CapsAsk::CaptureOnly : CapsAsk::PlaybackOnly);
         const DeviceDirectionCaps& dc = capture ? caps.capture : caps.playback;
         if (!dc.queried) {
-            std::printf("        not asked: %s\n", dc.error.empty() ? "the device was not found" : dc.error.c_str());
+            cli::say(stdout, "        not asked: %s\n", dc.error.empty() ? "the device was not found" : dc.error.c_str());
             return;
         }
         if (dc.exclusive_capable && dc.exclusive_refused) {
-            std::printf("        exclusive mode: %s\n", dc.error.c_str());
-            std::printf("        mix format (shared): %u Hz, %u channels\n", dc.mix_rate, dc.mix_channels);
+            cli::say(stdout, "        exclusive mode: %s\n", dc.error.c_str());
+            cli::say(stdout, "        mix format (shared): %u Hz, %u channels\n", dc.mix_rate, dc.mix_channels);
         } else if (dc.exclusive_capable) {
-            std::printf("        exclusive, 1 channel: %s\n", ratesText(exclusiveRatesFor(dc, 1)).c_str());
-            std::printf("        exclusive, 2 channels: %s\n", ratesText(exclusiveRatesFor(dc, 2)).c_str());
-            std::printf("        mix format (shared): %u Hz, %u channels\n", dc.mix_rate, dc.mix_channels);
+            cli::say(stdout, "        exclusive, 1 channel: %s\n", ratesText(exclusiveRatesFor(dc, 1)).c_str());
+            cli::say(stdout, "        exclusive, 2 channels: %s\n", ratesText(exclusiveRatesFor(dc, 2)).c_str());
+            cli::say(stdout, "        mix format (shared): %u Hz, %u channels\n", dc.mix_rate, dc.mix_channels);
         } else {
-            std::printf("        native rates: %s\n", ratesText(dc.shared_rates).c_str());
+            cli::say(stdout, "        native rates: %s\n", ratesText(dc.shared_rates).c_str());
         }
     };
-    std::printf("\nPlayback devices (use with --pb):\n");
+    cli::say(stdout, "\nPlayback devices (use with --pb):\n");
     for (size_t i = 0; i < dev.playbackDevices().size(); ++i) {
         const auto& d = dev.playbackDevices()[i];
-        std::printf("  [%zu] %s%s\n", i, d.name.c_str(),
+        cli::say(stdout, "  [%zu] %s%s\n", i, d.name.c_str(),
                     d.is_default ? " (default)" : "");
         describe(d, false);
     }
-    std::printf("\nCapture devices (use with --cap):\n");
+    cli::say(stdout, "\nCapture devices (use with --cap):\n");
     for (size_t i = 0; i < dev.captureDevices().size(); ++i) {
         const auto& d = dev.captureDevices()[i];
-        std::printf("  [%zu] %s%s\n", i, d.name.c_str(),
+        cli::say(stdout, "  [%zu] %s%s\n", i, d.name.c_str(),
                     d.is_default ? " (default)" : "");
         describe(d, true);
     }
-    std::printf("\nFor a virtual-cable test, install VB-CABLE (Windows) or\n"
+    cli::say(stdout, "\nFor a virtual-cable test, install VB-CABLE (Windows) or\n"
                 "create a 'pcm.loopback' alsa-loopback device (Linux), then\n"
                 "use the same cable as both pb and cap.\n");
 #else
-    std::fprintf(stderr,
+    cli::say(stderr,
         "Hardware audio support not built in.\n"
         "Re-configure with -DGW_ENABLE_AUDIO=ON.\n");
 #endif
@@ -231,12 +233,12 @@ static int run(int argc, char** argv) {
              a == "--min-accepted" || a == "--max-lock-losses" ||
              a == "--min-received" || cli::isFrameOption(a));
         if (!takes_value) {
-            std::fprintf(stderr, "Error: unknown option '%s'.\n", a.c_str());
+            cli::say(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
             return 1;
         }
         if (i + 1 >= argc) {
-            std::fprintf(stderr, "Error: option '%s' requires a value.\n", a.c_str());
+            cli::say(stderr, "Error: option '%s' requires a value.\n", a.c_str());
             usage();
             return 1;
         }
@@ -244,7 +246,7 @@ static int run(int argc, char** argv) {
         if (cli::isFrameOption(a)) {
             std::string e;
             if (!cli::parseFrameOption(a, v, fo, e)) {
-                std::fprintf(stderr, "Error: %s\n", e.c_str());
+                cli::say(stderr, "Error: %s\n", e.c_str());
                 return 1;
             }
             continue;
@@ -276,18 +278,18 @@ static int run(int argc, char** argv) {
         else if (a == "-s")     ok = cli::takeU32(a, v, sample_rate, perr);
         else if (a == "-F")     ok = cli::takeU32(a, v, fft_size, perr);
         else if (a == "-m") {
-            mod = parseMod(v, ok);
-            if (!ok) { std::fprintf(stderr, "Error: unknown modulation '%s'\n", v.c_str()); return 1; }
+            mod = parseMod(v, ok); fo.mod_given = true;
+            if (!ok) { cli::say(stderr, "Error: unknown modulation '%s'\n", v.c_str()); return 1; }
         }
         else if (a == "-f") {
-            fec = parseFec(v, ok);
-            if (!ok) { std::fprintf(stderr, "Error: unknown FEC rate '%s'\n", v.c_str()); return 1; }
+            fec = parseFec(v, ok); fo.fec_given = true;
+            if (!ok) { cli::say(stderr, "Error: unknown FEC rate '%s'\n", v.c_str()); return 1; }
         }
         if (!ok) {
             if (!perr.empty())
-                std::fprintf(stderr, "Error: %s\n", perr.c_str());
+                cli::say(stderr, "Error: %s\n", perr.c_str());
             else
-                std::fprintf(stderr, "Error: '%s' is not a valid value for %s.\n",
+                cli::say(stderr, "Error: '%s' is not a valid value for %s.\n",
                              v.c_str(), a.c_str());
             return 1;
         }
@@ -296,9 +298,10 @@ static int run(int argc, char** argv) {
     {
         std::string e;
         if (!cli::resolveFrameOptions(fo, e)) {
-            std::fprintf(stderr, "Error: %s\n", e.c_str());
+            cli::say(stderr, "Error: %s\n", e.c_str());
             return 1;
         }
+        cli::applyPlanMode(fo, mod, fec);
     }
     if (list_only) {
         listDevices();
@@ -308,7 +311,7 @@ static int run(int argc, char** argv) {
     // Validate the mode before doing anything: an unknown mode otherwise
     // falls through every branch and prints a bogus "RX OK 0 (0.0%)".
     if (mode != "internal" && mode != "tx" && mode != "rx" && mode != "vcable") {
-        std::fprintf(stderr, "Error: unknown --mode '%s' "
+        cli::say(stderr, "Error: unknown --mode '%s' "
                      "(expected internal|tx|rx|vcable)\n", mode.c_str());
         usage();
         return 1;
@@ -319,27 +322,27 @@ static int run(int argc, char** argv) {
     // wrongly coupled, which rejected exactly the 96/192 kHz rates an FM
     // composite or a wideband SDR link needs.
     if (!(fft_size >= 64 && fft_size <= 16384 && (fft_size & (fft_size - 1)) == 0)) {
-        std::fprintf(stderr, "Error: FFT size %u must be a power of two in [64, 16384].\n",
+        cli::say(stderr, "Error: FFT size %u must be a power of two in [64, 16384].\n",
                      fft_size);
         return 1;
     }
     if (sample_rate < 8000 || sample_rate > 768000) {
-        std::fprintf(stderr, "Error: RF sample rate %u Hz out of range "
+        cli::say(stderr, "Error: RF sample rate %u Hz out of range "
                      "[8000, 768000].\n", sample_rate);
         return 1;
     }
     if (slip_samples > 0 && mode != "internal") {
-        std::fprintf(stderr, "Error: --slip applies to --mode internal only.\n");
+        cli::say(stderr, "Error: --slip applies to --mode internal only.\n");
         return 1;
     }
     if (slip_notify && slip_samples == 0) {
-        std::fprintf(stderr, "Error: --slip-notify needs --slip.\n");
+        cli::say(stderr, "Error: --slip-notify needs --slip.\n");
         return 1;
     }
     const int link_mode = cli::requireCliLinkMode(mod, fec);
     if (link_mode < 0) return 1;
     if (duration_sec <= 0) {
-        std::fprintf(stderr, "Error: duration %d s must be positive.\n", duration_sec);
+        cli::say(stderr, "Error: duration %d s must be positive.\n", duration_sec);
         return 1;
     }
 
@@ -352,7 +355,7 @@ static int run(int argc, char** argv) {
     // the loopback LPF destroys the signal — 0% decode on a clean channel.
     const float nyquist = static_cast<float>(sample_rate) / 2.f;
     if (!(center_hz > 0.f && center_hz < nyquist)) {
-        std::fprintf(stderr, "Error: center freq %.0f Hz must be inside "
+        cli::say(stderr, "Error: center freq %.0f Hz must be inside "
                      "(0, %.0f) at this sample rate.\n",
                      static_cast<double>(center_hz),
                      static_cast<double>(nyquist));
@@ -363,7 +366,7 @@ static int run(int argc, char** argv) {
     }
     if (center_hz - signal_bw_hz * 0.5f <= 0.f ||
         center_hz + signal_bw_hz * 0.5f >= nyquist) {
-        std::fprintf(stderr, "Error: bandwidth %.0f Hz does not fit in "
+        cli::say(stderr, "Error: bandwidth %.0f Hz does not fit in "
                      "(0, %.0f) around center %.0f Hz.\n",
                      static_cast<double>(signal_bw_hz),
                      static_cast<double>(nyquist),
@@ -390,7 +393,7 @@ static int run(int argc, char** argv) {
     const CarrierLinkConfig ccfg = cli::makeCliStreamConfig(ofdm, link_mode, use_mmse, fo.declared, fo.frame);
     const std::string mode_problem = carrierModeProblem(ccfg, static_cast<uint8_t>(link_mode));
     if (!mode_problem.empty()) {
-        std::fprintf(stderr, "Error: %s\n", mode_problem.c_str());
+        cli::say(stderr, "Error: %s\n", mode_problem.c_str());
         return 1;
     }
     CarrierTx ctx(ccfg);
@@ -400,7 +403,7 @@ static int run(int argc, char** argv) {
     const uint32_t cadence   = ccfg.air.preamble_every_frames;   // P_pre of the plan
     const double   net_bps   = carrierNetBitrate(ccfg, static_cast<uint8_t>(link_mode));
     if (net_bps <= 0.0) {
-        std::fprintf(stderr, "Error: %s %s carries nothing on this plan.\n",
+        cli::say(stderr, "Error: %s %s carries nothing on this plan.\n",
                      modulationName(mod), fecRateName(fec));
         return 1;
     }
@@ -420,7 +423,7 @@ static int run(int argc, char** argv) {
     oc.inband_fec = false;   // LBRR does not exist outside SILK
     const uint32_t fitted_bps = cli::fitOpusBps(net_bps);
     if (fitted_bps < 6000) {
-        std::fprintf(stderr,
+        cli::say(stderr,
             "Error: %s %s carries %.0f bit/s at -F %u, -s %u: too little for "
             "Opus at its 6000 bps minimum.\n"
             "       Use a weaker-protection -f (higher rate) or a larger FFT.\n",
@@ -436,7 +439,7 @@ static int run(int argc, char** argv) {
     bool hw_started = false;
     if (mode == "tx" || mode == "rx" || mode == "vcable") {
         if (!hw.init()) {
-            std::fprintf(stderr, "Failed to init audio (run with --list)\n");
+            cli::say(stderr, "Failed to init audio (run with --list)\n");
             return 1;
         }
         HWAudioConfig hcfg;
@@ -445,11 +448,11 @@ static int run(int argc, char** argv) {
         hcfg.playback_device = pb_dev;
         hcfg.capture_device  = cap_dev;
         if (!hw.start(modem.txRing(), modem.rxRing(), hcfg)) {
-            std::fprintf(stderr, "Failed to start audio device\n");
+            cli::say(stderr, "Failed to start audio device\n");
             return 1;
         }
         hw_started = true;
-        std::fprintf(stderr,
+        cli::say(stderr,
             "HW audio: pb=%s cap=%s @ %u Hz, buffer=%u frames\n",
             pb_dev < 0 ? "default" : std::to_string(pb_dev).c_str(),
             cap_dev < 0 ? "default" : std::to_string(cap_dev).c_str(),
@@ -457,7 +460,7 @@ static int run(int argc, char** argv) {
     }
 #else
     if (mode != "internal") {
-        std::fprintf(stderr,
+        cli::say(stderr,
             "Mode '%s' requires hardware audio. Re-build with -DGW_ENABLE_AUDIO=ON.\n",
             mode.c_str());
         return 1;
@@ -465,7 +468,7 @@ static int run(int argc, char** argv) {
 #endif
 
     const BandEdges band = occupiedBandEdgesHz(ofdm);
-    std::fprintf(stderr,
+    cli::say(stderr,
         "Groundwave modem CLI\n"
         "  mode      : %s\n"
         "  duration  : %d s\n"
@@ -650,7 +653,7 @@ static int run(int argc, char** argv) {
 
         // Status line
         if ((passes & 7) == 0) {
-            std::fprintf(stderr,
+            cli::say(stderr,
                 "\r[%3llds] TX=%llu RX=%llu OK=%llu  SNR=%.1f dB  AGC=%.1f dB  %-12s",
                 static_cast<long long>(elapsed_s),
                 static_cast<unsigned long long>(frames_tx),
@@ -668,16 +671,16 @@ static int run(int argc, char** argv) {
 #endif
 
     if (interrupted)
-        std::fprintf(stderr, "\nInterrupted before the requested %d s; "
+        cli::say(stderr, "\nInterrupted before the requested %d s; "
                      "stopped cleanly.\n", duration_sec);
 
     if (tx_opus_error) {
-        std::fprintf(stderr, "\nError: Opus encode failed at packet %llu.\n",
+        cli::say(stderr, "\nError: Opus encode failed at packet %llu.\n",
                      static_cast<unsigned long long>(packets_tx));
         return 1;
     }
     if (tx_push_error) {
-        std::fprintf(stderr, "\nError: the link refused an Opus packet.\n");
+        cli::say(stderr, "\nError: the link refused an Opus packet.\n");
         return 1;
     }
 
@@ -692,7 +695,7 @@ static int run(int argc, char** argv) {
         return of > 0 ? 100.0 * static_cast<double>(n) / static_cast<double>(of)
                       : 0.0;
     };
-    std::fprintf(stderr,
+    cli::say(stderr,
         "\n--- Summary ---\n"
         "  TX frames    : %llu (%llu packets)\n"
         "  RX frames    : %llu\n"
@@ -708,39 +711,39 @@ static int run(int argc, char** argv) {
         static_cast<unsigned long long>(packets_rx));
     // Only a run that transmitted locally knows what was sent.
     if (mode == "rx")
-        std::fprintf(stderr, "  Payload match: n/a (rx mode has no local transmitter)\n");
+        cli::say(stderr, "  Payload match: n/a (rx mode has no local transmitter)\n");
     else
-        std::fprintf(stderr, "  Payload match: %llu (%.1f%%)\n",
+        cli::say(stderr, "  Payload match: %llu (%.1f%%)\n",
                      static_cast<unsigned long long>(payload_match),
                      pct(payload_match, packets_rx));
     if (mode != "tx") {
-        std::fprintf(stderr, "  Acquisitions : %llu\n",
+        cli::say(stderr, "  Acquisitions : %llu\n",
                      static_cast<unsigned long long>(st.acquisitions));
-        std::fprintf(stderr, "  Lock losses  : %llu (each followed by a new preamble search)\n",
+        cli::say(stderr, "  Lock losses  : %llu (each followed by a new preamble search)\n",
                      static_cast<unsigned long long>(st.locks_lost));
         if (st.samples_rejected == 1)
-            std::fprintf(stderr, "  Warning      : 1 input sample was not a valid number (or was "
+            cli::say(stderr, "  Warning      : 1 input sample was not a valid number (or was "
                          "impossibly large) and was ignored. Check the input device.\n");
         else if (st.samples_rejected > 1)
-            std::fprintf(stderr, "  Warning      : %llu input samples were not valid numbers (or "
+            cli::say(stderr, "  Warning      : %llu input samples were not valid numbers (or "
                          "were impossibly large) and were ignored. Check the input device.\n",
                          static_cast<unsigned long long>(st.samples_rejected));
         if (slip_samples > 0)
-            std::fprintf(stderr, "  Slip         : %d samples dropped %s, receiver %s\n",
+            cli::say(stderr, "  Slip         : %d samples dropped %s, receiver %s\n",
                          slip_samples, slip_done ? "once" : "never (the run ended first)",
                          slip_notify ? "notified" : "not told");
         if (crx.state() == CarrierRxState::Locked)
-            std::fprintf(stderr, "  Final SNR    : %.1f dB\n",
+            cli::say(stderr, "  Final SNR    : %.1f dB\n",
                          static_cast<double>(crx.snrDb()));
         else
-            std::fprintf(stderr, "  Final SNR    : n/a (not locked at the end)\n");
+            cli::say(stderr, "  Final SNR    : n/a (not locked at the end)\n");
     }
 #ifdef GW_ENABLE_AUDIO
     // Dropped capture blocks or starved playback break the sample stream the
     // statistics above describe; report them rather than leave a reader to
     // guess why frames failed.
     if (hw_started)
-        std::fprintf(stderr, "  Device xruns : capture overrun %llu frames, "
+        cli::say(stderr, "  Device xruns : capture overrun %llu frames, "
                      "playback underrun %llu frames\n",
                      static_cast<unsigned long long>(hw.captureOverrunFrames()),
                      static_cast<unsigned long long>(hw.playbackUnderrunFrames()));
@@ -754,19 +757,19 @@ static int run(int argc, char** argv) {
     // A transmit-only run has no receiver to judge.
     if (mode == "tx") return 0;
     if (st.acquisitions == 0) {
-        std::fprintf(stderr, st.acq_attempts > 0
+        cli::say(stderr, st.acq_attempts > 0
             ? "Error: a preamble was found, but the receiver did not tune in (exit status 3).\n"
             : "Error: no preamble was acquired (exit status 3).\n");
         return 3;
     }
     if (st.codewords_ok == 0) {
-        std::fprintf(stderr, "Error: none of %llu codewords was accepted "
+        cli::say(stderr, "Error: none of %llu codewords was accepted "
                      "(exit status 3).\n",
                      static_cast<unsigned long long>(st.codewords));
         return 3;
     }
     if (pct(st.codewords_ok, st.codewords) < static_cast<double>(min_accepted_pct)) {
-        std::fprintf(stderr, "Error: %llu of %llu codewords failed; %.1f%% accepted "
+        cli::say(stderr, "Error: %llu of %llu codewords failed; %.1f%% accepted "
                      "is below --min-accepted %.1f (exit status 5).\n",
                      static_cast<unsigned long long>(st.codewords - st.codewords_ok),
                      static_cast<unsigned long long>(st.codewords),
@@ -775,7 +778,7 @@ static int run(int argc, char** argv) {
         return 5;
     }
     if (st.locks_lost > static_cast<uint64_t>(max_lock_losses)) {
-        std::fprintf(stderr, "Error: %llu lock losses is above --max-lock-losses %d "
+        cli::say(stderr, "Error: %llu lock losses is above --max-lock-losses %d "
                      "(exit status 6).\n",
                      static_cast<unsigned long long>(st.locks_lost), max_lock_losses);
         return 6;
@@ -784,7 +787,7 @@ static int run(int argc, char** argv) {
     // machine where fewer frames fit in the same wall-clock time.
     if (mode != "rx" && min_received_pct > 0.f &&
         pct(st.frames, frames_tx) < static_cast<double>(min_received_pct)) {
-        std::fprintf(stderr, "Error: %llu of %llu transmitted frames were received; "
+        cli::say(stderr, "Error: %llu of %llu transmitted frames were received; "
                      "%.1f%% is below --min-received %.1f (exit status 7).\n",
                      static_cast<unsigned long long>(st.frames),
                      static_cast<unsigned long long>(frames_tx),
@@ -803,7 +806,7 @@ int main(int argc, char** argv) {
     try {
         return run(argc, argv);
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "Error: %s\n", e.what());
+        cli::say(stderr, "Error: %s\n", e.what());
         return 1;
     }
 }

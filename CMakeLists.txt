@@ -79,7 +79,7 @@ elseif(MSVC)
     # globally anymore — those are the exact narrowing classes we want
     # flagged in the DSP core. They are scoped PRIVATE to the Qt GUI target
     # (gw_gui) below, where Qt's int-sized APIs make them unavoidable
-    # noise. (#25)
+    # noise.
     add_compile_options(/W4 /WX /permissive- /wd4127 /wd4458 /wd4505)
     add_definitions(-D_CRT_SECURE_NO_WARNINGS -DNOMINMAX -D_USE_MATH_DEFINES)
 endif()
@@ -149,6 +149,24 @@ else()
     set(OPUS_TARGET "")  # Will use OPUS_LIBRARIES / OPUS_INCLUDE_DIRS instead
     message(STATUS "Found Opus via pkg-config: ${OPUS_LIBRARIES}")
 endif()
+
+# --- Windows: paths in any script ------------------------------------------
+# Every program carries a manifest that sets its code page to UTF-8, so that
+# argv and the narrow file functions take UTF-8 (assets/windows/utf8.manifest).
+# Called once in each directory that adds executables, after the last one.
+function(gw_utf8_programs)
+    if(NOT MSVC)
+        return()
+    endif()
+    get_property(_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_t ${_targets})
+        get_target_property(_type ${_t} TYPE)
+        if(_type STREQUAL "EXECUTABLE")
+            target_sources(${_t} PRIVATE
+                ${PROJECT_SOURCE_DIR}/assets/windows/utf8.manifest)
+        endif()
+    endforeach()
+endfunction()
 
 # --- Core DSP (no Qt) ---
 add_library(gw_core STATIC
@@ -318,7 +336,7 @@ if(BUILD_GUI)
     # narrowings are unavoidable noise in GUI/MOC code. Scope those two
     # suppressions to the GUI target only — the DSP core (gw_core) and CLI
     # now compile WITHOUT them so genuine narrowing bugs there are caught
-    # by /WX. (#25)
+    # by /WX.
     if(MSVC)
         target_compile_options(gw_gui PRIVATE /wd4244 /wd4267)
     endif()
@@ -386,6 +404,8 @@ if(BUILD_CLI)
     target_include_directories(cfo_demo PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
 endif()
+
+gw_utf8_programs()
 
 # --- Installation ---
 # `cmake --install <builddir>` lays out the runnable tools plus the licence

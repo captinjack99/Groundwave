@@ -157,7 +157,7 @@ private:
 
     uint32_t fs_;
     float    fc_;
-    // Table-based NCO replaces per-sample libm sin/cos in the hot loop (#67).
+    // Table-based NCO replaces per-sample libm sin/cos in the hot loop.
     // <1e-4 peak error → ~80 dBc, far above the IQ round-trip SNR thresholds.
     TableNCO nco_;
 
@@ -216,7 +216,7 @@ private:
 
     uint32_t fs_;
     float    fc_;
-    TableNCO nco_;   // table-based oscillator (#67)
+    TableNCO nco_;   // table-based oscillator
 
     // Lowpass FIR filter
     std::vector<float> lpf_taps_;

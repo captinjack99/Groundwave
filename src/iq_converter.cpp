@@ -225,7 +225,7 @@ void IQUpconverter::upconvert(const ComplexBuf& baseband,
         }
 
         float cos_val, sin_val;
-        nco_.stepRealImag(cos_val, sin_val);   // table NCO; advances phase (#67)
+        nco_.stepRealImag(cos_val, sin_val);   // table NCO; advances phase
 
         // y[n] = I[n]*cos(ωn) - Q[n]*sin(ωn)
         passband[n] = i_in * cos_val - q_in * sin_val;
@@ -378,7 +378,7 @@ void IQDownconverter::downconvert(const float* passband, size_t num_samples,
 
     for (size_t n = 0; n < num_samples; ++n) {
         float cos_val, sin_val;
-        nco_.stepRealImag(cos_val, sin_val);   // table NCO; advances phase (#67)
+        nco_.stepRealImag(cos_val, sin_val);   // table NCO; advances phase
 
         // Mix down: multiply by 2*cos and -2*sin
         float mix_i =  2.0f * passband[n] * cos_val;

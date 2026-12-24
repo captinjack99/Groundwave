@@ -164,7 +164,7 @@ void AlarmConfigDialog::onReset() {
         // Preserve the AGC-pumping fields, which this dialog has no widgets
         // for — a blanket AlarmThresholds{} would silently re-enable
         // alarm_agc_pump and reset agc_ripple_db behind the user's back. Reset
-        // only what's actually editable here. (#55)
+        // only what's actually editable here.
         std::lock_guard<std::mutex> lock(state_.mtx);
         AlarmThresholds def{};
         def.agc_ripple_db  = state_.alarm_thresh.agc_ripple_db;

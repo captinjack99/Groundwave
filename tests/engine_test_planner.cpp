@@ -1249,33 +1249,48 @@ void testImageDcAndKeepOutLevels(QCoreApplication& app) {
         }
         check(gap > 0.0, "a keep-out distance exists where a keep-out 20 dB under the carrier is accepted");
         if (gap > 0.0) {
-            const auto ask = [&](double level, double& required, double& edge, bool& keep_out) {
+            const auto ask = [&](double level, double& keep_out) {
                 const Run r = runEngine(app, [&](AppState& s, AudioEngineConfig& ec) {
                     build(s, gap, level);
                     ec.loopback_channel.snr_db = 45.0;
-                }, 2.0, {}, [&](AudioEngine& e) {
-                    required = e.rxRequiredRejectionDb(0);
-                    edge = e.rxForeignEdgeHz(0);
-                    keep_out = e.rxForeignIsKeepOut(0);
-                });
+                }, 2.0, {}, [&](AudioEngine& e) { keep_out = e.rxKeepOutRejectionDb(0); });
                 for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
                 return countNotices(r, "Neither carrier") == 0;
             };
-            double req = 0.0, edge = 0.0;
-            bool ko = false;
-            const bool started = ask(-20.0, req, edge, ko);
-            std::printf("  keep-out %.0f Hz above carrier 1's band, stated 20 dB under it: filter asked %.2f dB, edge %.0f Hz\n",
-                        gap, req, edge);
-            check(started && ko, "carrier 1 starts and its filter keeps the keep-out out");
+            double req = 0.0;
+            const bool started = ask(-20.0, req);
+            std::printf("  keep-out %.0f Hz above carrier 1's band, stated 20 dB under it: filter asked %.2f dB\n", gap, req);
+            check(started && req > 0.0, "carrier 1 starts and its filter keeps the keep-out out");
             check(std::fabs(req - requiredRejectionDb(top, -20.0, true)) < 1e-9,
                   "the filter is asked the highest mode's rejection plus the stated level (no 30 dB floor)");
-            double req0 = 0.0, edge0 = 0.0;
-            bool ko0 = false;
+            // A mode change while running: the other carrier is 40 dB down and asks next to nothing in either
+            // mode, the keep-out asks more in the new one, so the filters are planned again.
+            {
+                double before = 0.0, after = 0.0;
+                (void)runEngine(app, [&](AppState& s, AudioEngineConfig& ec) {
+                    build(s, gap, -5.0);
+                    setModcod(s, Modulation::QPSK, FECRate::Rate_1_2);
+                    s.carrier1_injection_percent = 100.0;
+                    s.carrier2.injection_percent = 1.0;
+                    ec.loopback_channel.snr_db = 45.0;
+                }, 4.0, {{2.0, [&](AudioEngine& e, AppState& s) {
+                    before = e.rxKeepOutRejectionDb(0);
+                    { std::lock_guard<std::mutex> lk(s.mtx); setModcod(s, Modulation::QAM16, FECRate::Rate_3_4); }
+                    e.onConfigChanged();
+                }}}, [&](AudioEngine& e) { after = e.rxKeepOutRejectionDb(0); });
+                const int lo = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+                const int hi = linkModeFor(Modulation::QAM16, FECRate::Rate_3_4);
+                std::printf("  keep-out asked %.2f dB in QPSK 1/2, %.2f dB after the change to 16-QAM 3/4\n", before, after);
+                check(std::fabs(before - requiredRejectionDb(lo, -5.0, true)) < 1e-9 &&
+                          std::fabs(after - requiredRejectionDb(hi, -5.0, true)) < 1e-9 && after > before + 1.0,
+                      "a mode change plans the filters again when only the keep-out asks more");
+            }
+            double req0 = 0.0;
             AppState pr;
             build(pr, gap, std::nan(""));
             if (carriersProblem(pr).empty()) {
-                const bool started0 = ask(std::nan(""), req0, edge0, ko0);
-                check(started0 && ko0 && std::fabs(req0 - requiredRejectionDb(top, std::nan(""), true)) < 1e-9 &&
+                const bool started0 = ask(std::nan(""), req0);
+                check(started0 && std::fabs(req0 - requiredRejectionDb(top, std::nan(""), true)) < 1e-9 &&
                           req0 > req + 1.0,
                       "unstated: the filter is asked the highest mode's rejection and not below 30 dB, more than at -20 dB");
             } else {

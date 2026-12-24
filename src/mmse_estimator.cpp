@@ -261,7 +261,7 @@ void MMSEChannelEstimator::computeWienerWeights() {
     if (tau_sec <= 0.f) tau_sec = 1e-6f;
 
     // Regularize with the SNR the weights currently assume (active_snr_db_),
-    // which tracks the live estimate on a slow cadence (#46). Clamp to a sane
+    // which tracks the live estimate on a slow cadence. Clamp to a sane
     // band so a transient SNR spike/crash can't produce degenerate weights.
     const float snr_clamped = clampWienerSnrDb(active_snr_db_);
     const float snr_lin = std::pow(10.f, snr_clamped / 10.f);
@@ -882,7 +882,7 @@ void MMSEChannelEstimator::update(const ComplexBuf& freq_data) {
     wienerInterpolate();
     updateNoiseEstimate();
 
-    // Adapt the Wiener regularization to the live SNR on a slow cadence (#46).
+    // Adapt the Wiener regularization to the live SNR on a slow cadence.
     // Rebuilding the weights costs a Cholesky per target subcarrier, so only
     // every ~64 symbols, and only when the tracked SNR has drifted ≥ 3 dB from
     // what the current weights assume (otherwise the filter stays tuned to a
@@ -1170,7 +1170,7 @@ void MMSEChannelEstimator::reset() {
 
     // Return the Wiener regularization to the configured baseline on a fresh
     // acquisition; the next preamble retunes it to the measured SNR
-    // (initFromPreamble), and update() keeps tracking it in the burst. (#46)
+    // (initFromPreamble), and update() keeps tracking it in the burst.
     weight_adapt_ctr_ = 0;
     const float base = clampWienerSnrDb(cfg_.pilot_snr_db);
     if (active_snr_db_ != base || profile_new_) {

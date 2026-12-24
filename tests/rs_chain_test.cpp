@@ -1,7 +1,7 @@
 /**
  * @file rs_chain_test.cpp
  * @brief Reed-Solomon outer-code integrity over the full chain + VCM per-slot
- *        FEC coverage. (#24 / #25 part — the RS-capacity + VCM-rebuild guard.)
+ *        FEC coverage. (The RS-capacity and VCM-rebuild guard.)
  *
  * The live engine (gui/audio_engine.cpp) wraps the LDPC payload in a
  * Reed-Solomon(+16 parity per codeword) outer code so the rare residual byte
@@ -295,7 +295,7 @@ void test_rs_capacity() {
     // 9+ byte errors must be flagged uncorrectable (n_corrected < 0), never a
     // silent spurious "correction" into a different valid-looking codeword.
     // (Inherent RS behavior CAN land on a wrong valid codeword for >t errors,
-    //  but the post-correction syndrome recheck in reed_solomon.cpp (#40) makes
+    //  but the post-correction syndrome recheck in reed_solomon.cpp makes
     //  the decoder REPORT failure; we assert that report fires.)
     for (int n_err : {9, 10, 12}) {
         int flagged = 0, trials = 0;

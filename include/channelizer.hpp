@@ -152,6 +152,9 @@ constexpr float kMaxRxLeakageReliefDb = 40.f;
 /// Longest receive or transmit filter, in device samples.
 constexpr size_t kMaxTaps = 1023;
 
+/** The image floor of the highest mode of the table, dB: requiredRejectionDb(43, 0, false), rounded up. */
+constexpr double kMostImageFloorDb = 54.5;
+
 /// Largest whole-number device-to-OFDM rate factor (derivePlan's range).
 constexpr uint32_t kMaxDecimation = 64;
 
@@ -313,6 +316,11 @@ struct ChannelFilterRequest {
     /// (each subcarrier is a tone cut into pieces of one symbol, its random phase jumping
     /// at every boundary), so rxLeakageReliefDb() gives that much less relief.
     double   foreign_symbol_s = 0.0;
+    /// Every keep-out the carrier's plan states, with the rejection each is owed (keepOutFloors()).
+    /// foreign_edge_hz is only the nearest foreign signal, which may be another carrier; these are
+    /// measured on the filter as built, and the filter is lengthened inside the cyclic prefix budget,
+    /// or designed for more rejection, until each floor is met. A plan that cannot is refused.
+    std::vector<KeepOutFloor> keep_out;
 };
 
 /// The duration of one symbol of a numerology, seconds, for foreign_symbol_s:
@@ -388,9 +396,10 @@ struct ChannelFilterPlan {
     bool   over_budget     = false;      ///< rx_span + tx_span > span_budget (an image floor forced it)
     /// The receive filter removes what the request asked of it: the foreign
     /// edge's required rejection (narrow and wide) when that edge sets the stop
-    /// edge, or the image's when the image does. Always true for a plan the
-    /// planner accepted with a foreign stop edge and no forced taps; false when
-    /// an image floor hit the longest filter, or the taps were forced short.
+    /// edge, a keep-out's also when the image or the alias is nearer than it,
+    /// and the image's when the image sets the stop edge. Always true for a plan
+    /// the planner accepted with a foreign edge as above and no forced taps;
+    /// false when an image floor hit the longest filter.
     bool   floor_met       = true;
     /// The transmit filter reaches the image floor the request stated above the standard one
     /// (tx_image_required_rejection_db) at both the interpolation image and the mixing image.

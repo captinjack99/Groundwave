@@ -100,7 +100,7 @@ CycleResult runCycle(Modulation mod, FECRate fec, uint16_t fft_size,
 
     OFDMModulator   tx_mod(ofdm);
     OFDMDemodulator rx_demod(ofdm);
-    // Exercise the sync-hardening paths (MMSE Wiener #46, phase-tracker #36)
+    // Exercise the sync-hardening paths (MMSE Wiener, phase-tracker)
     // that the default path doesn't, so those fixes have test coverage.
     if (use_mmse)          rx_demod.enableMMSE();
     if (use_phase_tracker) rx_demod.enablePhaseTracker();
@@ -128,7 +128,7 @@ CycleResult runCycle(Modulation mod, FECRate fec, uint16_t fft_size,
     auto tx_start = std::chrono::steady_clock::now();
 
     // Random info payload + channel noise (seed varied by callers that
-    // average a marginal-SNR gate over several realizations, #73).
+    // average a marginal-SNR gate over several realizations).
     std::mt19937 rng(seed);
     std::vector<uint8_t> info(k_bytes);
     for (auto& b : info) b = static_cast<uint8_t>(rng() & 0xFF);
@@ -188,7 +188,7 @@ CycleResult runCycle(Modulation mod, FECRate fec, uint16_t fft_size,
 
     if (cfo_hz != 0.f) {
         // A small carrier offset → a per-symbol common-phase drift the phase
-        // tracker must follow. Exercises the DD phase-frame fix (#36).
+        // tracker must follow. Exercises the DD phase-frame fix.
         const float w = 2.f * static_cast<float>(M_PI) * cfo_hz /
                         static_cast<float>(sample_rate);
         for (size_t n = 0; n < channel.size(); ++n)
@@ -617,7 +617,7 @@ void test_ldpc_iter_cap_25_vs_50() {
     };
     // Average over several noise realizations so the gate doesn't hinge on a
     // single std::normal_distribution draw, which differs across stdlibs and
-    // made a 1-bit margin non-deterministic across CI platforms (#73).
+    // made a 1-bit margin non-deterministic across CI platforms.
     constexpr int N_SEEDS = 8;
     for (auto& c : configs) {
         long e25 = 0, e50 = 0;
@@ -658,7 +658,7 @@ void test_decision_directed_chest() {
         { Modulation::QAM64, FECRate::Rate_2_3,  16.f }, // marginal
     };
     // Clean channel is deterministic (0 errors). Marginal cases are averaged
-    // over several seeds so the gate is robust to the noise realization (#73).
+    // over several seeds so the gate is robust to the noise realization.
     constexpr int N_SEEDS = 8;
     for (auto& c : configs) {
         bool ok;
@@ -835,7 +835,7 @@ void test_bicm_id() {
     // to actually run — on a clean channel iteration 0 converges and the
     // re-demap is never reached. At a marginal SNR the 3-iteration BICM-ID
     // must not do WORSE than a single non-iterative pass (the iterative
-    // demap is the point of #10; we assert non-regression, which also
+    // demap is the point; we assert non-regression, which also
     // exercises the new code path end-to-end).
     //
     // Recalibrated. OLD: one codeword (seed 0xB1C0FFEE) at 14 dB,
@@ -1047,8 +1047,8 @@ void test_bicm_id() {
 
 // =========================================================================
 // =========================================================================
-// Test 10: sync-hardening paths — MMSE Wiener (#46) and the phase-tracker
-// decision-directed phase frame (#36). The default RX path enables neither,
+// Test 10: sync-hardening paths — MMSE Wiener and the phase-tracker
+// decision-directed phase frame. The default RX path enables neither,
 // so without this these fixes would ship untested. A small injected CFO
 // gives the phase tracker a real per-symbol drift to follow.
 // =========================================================================

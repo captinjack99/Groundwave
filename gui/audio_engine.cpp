@@ -14,14 +14,17 @@
  */
 
 #include "audio_engine.hpp"
+#include "../include/float_env.hpp"
 #include "../include/polyphase.hpp"
 #include "../include/reed_solomon.hpp"
 #include "../include/snr_calculator.hpp"
 #include "../include/config_json.hpp"
 #include <QCoreApplication>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <system_error>
+#include <filesystem>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -64,12 +67,24 @@ const char* lockLossName(CarrierLockLoss l) {
         case CarrierLockLoss::DriftLimit:  return "the carrier drifted past the receiver's limit";
         case CarrierLockLoss::StateInvalid: return "a receiver estimate was not a number";
         case CarrierLockLoss::Stalled:     return "samples passed with no frame cut";
+        case CarrierLockLoss::PreamblesMissed: return "its preambles were not heard";
         case CarrierLockLoss::None:        break;
     }
     return "no lock yet";
 }
 
 float powerDb(float p) { return (p > 1e-20f) ? 10.f * std::log10(p) : -60.f; }
+
+/// Length of an open file, or -1; leaves it at its end. In 64 bits: Windows'
+/// `long`, and so std::ftell, stops at 2 GiB.
+long long fileBytes(std::FILE* f) {
+    if (std::fseek(f, 0, SEEK_END) != 0) return -1;
+#ifdef _WIN32
+    return _ftelli64(f);
+#else
+    return static_cast<long long>(ftello(f));
+#endif
+}
 
 /// What GW_MONITOR_DEVICE asks of the audio monitor, read once: unset or
 /// empty = the system default, "none" (any case) = no device, anything else =
@@ -196,6 +211,7 @@ void AudioEngine::startup() {
     // running_ check and double-init / create a second timer.
     if (running_.load() || thread_.isRunning()) return;
     shutdown_requested_.store(false);
+    built_ofdm_rate_.store(0);
 
     // CRITICAL: move this AudioEngine onto the engine thread BEFORE starting
     // it, so the QTimer (created with `this` as parent) and processTick
@@ -261,9 +277,6 @@ void AudioEngine::startup() {
         air_clock_unix_ns_ = airClockNowNs();
         if (!sim_ticks_) timer_->start(static_cast<int>(ecfg_.process_interval_ms));
         running_.store(true);
-        // A full rebuild asked for during the first build (a rate that did not
-        // open) was not queued while the engine was not yet running.
-        if (force_full_rebuild_) onConfigChanged();
         emit engineStarted();
     });
 
@@ -336,6 +349,11 @@ void AudioEngine::notify(const QString& msg) {
     status_.last_notice = msg.toStdString();
     ++status_.notice_seq;
     emit engineError(msg);
+}
+
+void AudioEngine::refuseLink(const QString& msg) {
+    status_.link_refusal = msg.toStdString();
+    notify(msg);
 }
 
 void AudioEngine::resetCarrierRuntime(Carrier& c) {
@@ -441,6 +459,9 @@ void AudioEngine::initDSP(bool soft) {
     // Read initial config from AppState (also configures the streams, opens
     // microphone captures and loads file sources).
     syncConfig();
+    built_ofdm_rate_.store(c1().ofdm.sample_rate);
+    input_seen_ = input_looked_ = {};
+    input_silent_said_ = false;
 
     // False until the device layer is up: an exception before that leaves
     // nothing running (the catch below), after it the router keeps passing
@@ -655,6 +676,8 @@ void AudioEngine::initDSP(bool soft) {
         tx_short_writes_    = 0;
         tx_lead_samples_    = static_cast<size_t>(
             TX_LEAD_SECONDS * static_cast<double>(modem_->txRate()));
+        tx_service_s_       = 0.0;
+        tx_gap_said_        = false;
         pump_frac_.fill(0.0);
         for (auto& kv : mic_captures_) kv.second.pump_frac = 0.0;
         legacy_pcm_.clear();
@@ -976,12 +999,12 @@ void AudioEngine::buildCarriers(bool soft) {
             }
         }
         if (!problem.empty()) {
-            notify(QString::fromStdString(problem) +
+            refuseLink(QString::fromStdString(problem) +
                    " Neither carrier transmits or decodes until it is "
                    "corrected." + passNote());
             status_.carrier2.note = problem;
         } else if (!rate_problem.empty()) {
-            notify(QString::fromStdString(rate_problem) + passNote());
+            refuseLink(QString::fromStdString(rate_problem) + passNote());
             status_.carrier2.note = rate_problem;
         } else {
             buildCarrierLink(c1());
@@ -993,6 +1016,7 @@ void AudioEngine::buildCarriers(bool soft) {
                     status_.carrier2.note =
                         "Carrier 2 could not be built; neither carrier "
                         "transmits or decodes.";
+                    status_.link_refusal = status_.carrier2.note;
                 }
             }
             // A carrier whose OFDM rate is not the device rate takes the
@@ -1012,7 +1036,7 @@ void AudioEngine::buildCarriers(bool soft) {
                     why = rp + " Nothing is transmitted or decoded." +
                           passNote().toStdString();
                 }
-                if (!why.empty()) notify(QString::fromStdString(why));
+                if (!why.empty()) refuseLink(QString::fromStdString(why));
                 if (!router_ || !why.empty() || !buildChannelizers()) {
                     for (auto& c : carriers_) {
                         c.link.reset();
@@ -1744,11 +1768,8 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     // Hierarchical modulation is not on the link layer yet: refuse it, with
     // one message, instead of falling back to uniform modulation.
     if (first && ecfg_.hier.enabled) {
-        const QString msg =
-            "Hierarchical modulation is not available on this air interface "
-            "yet; turn it off in the TX panel to transmit and receive.";
-        status_.hier_note = msg.toStdString();
-        notify(msg);
+        status_.hier_note = kHierRefusalText;
+        refuseLink(QString::fromUtf8(kHierRefusalText));
         return;
     }
 
@@ -1761,7 +1782,7 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     // slots. A pair the mode table does not have is refused, never replaced.
     const int base = linkModeFor(c.ofdm.modulation, c.frame.fec_rate);
     if (base < 0) {
-        notify(QString("%1 is not a mode of this air interface; choose another "
+        refuseLink(QString("%1 is not a mode of this air interface; choose another "
                        "modulation and code rate (for example QPSK 1/2). "
                        "Nothing is transmitted or decoded until then.")
                    .arg(pairName(c.ofdm.modulation, c.frame.fec_rate)));
@@ -1775,7 +1796,7 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
             const auto& s = ecfg_.vcm.entries[i];
             const int mi = linkModeFor(s.modulation, s.fec_rate);
             if (mi < 0) {
-                notify(QString("VCM slot %1: %2 is not a mode of this air "
+                refuseLink(QString("VCM slot %1: %2 is not a mode of this air "
                                "interface; choose another modulation and code "
                                "rate. Nothing is transmitted or decoded until "
                                "then.")
@@ -1796,7 +1817,7 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         const std::string queue = txRingProblem(lc);
         if (!queue.empty()) throw std::invalid_argument(queue);
     } catch (const std::invalid_argument& e) {
-        notify(QString::fromStdString(e.what()) +
+        refuseLink(QString::fromStdString(e.what()) +
                " Nothing is transmitted or decoded until it is corrected.");
         return;
     }
@@ -1816,13 +1837,13 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
 
     const std::string why = validateCarrierLinkConfig(lc);
     if (!why.empty()) {
-        notify(QString::fromStdString(why));
+        refuseLink(QString::fromStdString(why));
         return;
     }
     for (uint8_t m : modes) {
         const std::string bad = carrierModeProblem(lc, m);
         if (!bad.empty()) {
-            notify(QString("A VCM mode does not fit the frame: %1")
+            refuseLink(QString("A VCM mode does not fit the frame: %1")
                        .arg(QString::fromStdString(bad)));
             return;
         }
@@ -1831,7 +1852,7 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     try {
         c.link = std::make_unique<CarrierLink>(lc);
     } catch (const std::exception& e) {
-        notify(QString("The carrier link could not be built: %1").arg(e.what()));
+        refuseLink(QString("The carrier link could not be built: %1").arg(e.what()));
         return;
     }
     c.link_cfg = lc;
@@ -2392,6 +2413,26 @@ std::string AudioEngine::configWithoutModes() const {
     return serializeConfig(s);
 }
 
+namespace {
+// Whether filters built for `built` also serve `q`: the same edges, and no floor higher than it had.
+bool asksNoMore(const ChannelFilterRequest& q, const ChannelFilterRequest& built) {
+    if (q.foreign_edge_hz != built.foreign_edge_hz || q.foreign_source != built.foreign_source ||
+        q.keep_out.size() != built.keep_out.size() ||
+        q.required_rejection_db > built.required_rejection_db ||
+        q.wide_required_rejection_db > built.wide_required_rejection_db ||
+        q.image_required_rejection_db > built.image_required_rejection_db ||
+        q.tx_image_required_rejection_db > built.tx_image_required_rejection_db)
+        return false;
+    for (size_t i = 0; i < q.keep_out.size(); ++i) {
+        const KeepOutFloor &a = q.keep_out[i], &b = built.keep_out[i];
+        if (a.low_hz != b.low_hz || a.high_hz != b.high_hz || a.floor_db > b.floor_db ||
+            a.wide_floor_db > b.wide_floor_db)
+            return false;
+    }
+    return true;
+}
+}  // namespace
+
 bool AudioEngine::restartInNewModes() {
     if (ecfg_since_build_) return false;
     std::array<std::pair<Modulation, FECRate>, kMaxCarriers> want;
@@ -2435,12 +2476,8 @@ bool AudioEngine::restartInNewModes() {
     if (route_ == PassbandRoute::Summed) {
         for (const Carrier& c : carriers_) {
             if (!c.link) continue;
-            const ChannelFilterRequest q = filterRequestOf(c);
             // The filters built serve every mode that asks no more of them.
-            if (q.required_rejection_db > rx_required_db_[c.index].load(std::memory_order_relaxed) ||
-                q.foreign_edge_hz != rx_foreign_edge_hz_[c.index].load(std::memory_order_relaxed) ||
-                q.tx_image_required_rejection_db > tx_image_asked_db_[c.index].load(std::memory_order_relaxed))
-                return false;
+            if (!asksNoMore(filterRequestOf(c), c.filter_asked)) return false;
         }
     }
     for (Carrier& c : carriers_) {
@@ -2675,8 +2712,7 @@ void AudioEngine::syncConfig() {
         // count — collapsed to mono by averaging).
         std::FILE* f = std::fopen(p.c_str(), "rb");
         if (!f) { refuse("could not be opened"); continue; }
-        std::fseek(f, 0, SEEK_END);
-        long fsize = std::ftell(f);
+        const long long fsize = fileBytes(f);
         std::fseek(f, 0, SEEK_SET);
         if (fsize < 44) { std::fclose(f); refuse("is too short to be a WAV file"); continue; }
         std::vector<uint8_t> buf;
@@ -2834,7 +2870,9 @@ void AudioEngine::syncConfig() {
 void AudioEngine::onConfigChanged() {
     // Called from GUI thread via signal — will be processed in engine thread
     // Full DSP re-init on config change (modcod change requires new encoder/decoder)
-    if (!running_.load()) return;  // Not running — nothing to reinit
+    // By the thread, not by running_: a change made while the engine is still
+    // opening its device is queued, and runs once the start is through.
+    if (!thread_.isRunning()) return;
     // COALESCE queued rebuilds: each one is expensive (~1+ s with HW audio:
     // device close + reopen), and a burst of GUI changes (slider drag,
     // preset hopping) queues one PER change. Only the LAST queued rebuild
@@ -2903,7 +2941,7 @@ void AudioEngine::setEngineConfig(const AudioEngineConfig& cfg) {
         ecfg_req_ = cfg;
     }
     ++select_serial_;
-    if (running_.load()) {
+    if (thread_.isRunning()) {
         AudioEngineConfig copy = cfg;
         QMetaObject::invokeMethod(this, [this, copy]() {
             {
@@ -3320,6 +3358,7 @@ QString AudioEngine::micLabel(const StreamConfig& sc) {
 // =========================================================================
 
 void AudioEngine::processTick() {
+    const FlushTinyFloats flush;
     auto tick_start = std::chrono::steady_clock::now();
     if (!modem_) {
         // The automatic rate resolved to 0 at the build: look again every
@@ -3553,6 +3592,7 @@ void AudioEngine::processTX() {
     // Audio sources are fed per EMITTED frame (pumpAudioSources), so they
     // run at exactly real time on that clock whatever the modcod is.
     const auto t = engineNow();
+    const bool keyed_before = pace_started_;
     if (!pace_started_) {
         pace_started_ = true;
         pace_last_ = t;
@@ -3650,6 +3690,18 @@ void AudioEngine::processTX() {
             if (tx_streaming_ && ur > tx_seen_underruns_) {
                 requestTxPreamble();
                 tx_streaming_ = false;
+                if (!tx_gap_said_ && !passPaced()) {
+                    tx_gap_said_ = true;
+                    notify(QString("The transmitted signal had a hole of %1 ms: the computer was too "
+                                   "busy to deliver the next frame in time. Listeners lose what fell "
+                                   "into it. Close other programs, or use a shorter frame.")
+                               .arg(1000.0 * static_cast<double>(ur - tx_seen_underruns_) /
+                                        static_cast<double>(std::max<uint32_t>(1u, modem_->txRate())),
+                                    0, 'f', 0));
+                }
+                tx_gap_last_ = t;
+            } else if (tx_gap_said_ && t - tx_gap_last_ >= std::chrono::seconds(60)) {
+                tx_gap_said_ = false;   // said again after a minute without one
             }
             tx_seen_underruns_ = ur;
         }
@@ -3727,6 +3779,16 @@ void AudioEngine::processTX() {
             }
         }
         if (summed) mixCarriers(false);
+        // The queue has to last from this look at it to the end of the next tick's frames. How long
+        // that takes depends on the computer, on what else runs there, and on how many frames
+        // one tick builds, so it is measured and the lead follows it.
+        if (keyed_before) {
+            const double took = dt + std::chrono::duration<double>(engineNow() - t).count();
+            tx_service_s_ = std::max(took, tx_service_s_ * std::exp2(-dt / 60.0));
+            tx_lead_samples_ = static_cast<size_t>(
+                std::clamp(2.0 * tx_service_s_, TX_LEAD_SECONDS, kTxLeadMaxSeconds) *
+                static_cast<double>(modem_->txRate()));
+        }
         tx_ring_level_ = ring.available() / rch;
         status_.tx_queue_ms = 1000.f * static_cast<float>(tx_ring_level_) /
                               static_cast<float>(std::max<uint32_t>(1u, modem_->txRate()));
@@ -4401,20 +4463,61 @@ void AudioEngine::pumpMonitor() {
         if (now - lane.low_from >= std::max(1.0, 2.0 * std::max(c.last_frame_s, c.rx_wait_s))) {
             const size_t keep = static_cast<size_t>(kLate * static_cast<double>(kAudioSampleRate));
             lane.spare    = lane.low > keep ? lane.low - keep : 0;
+            const double rate = static_cast<double>(kAudioSampleRate);
+            const double ppm = lane.fed ? monitorPacePpm(static_cast<double>(lane.low) / rate,
+                                                         static_cast<double>(monitorLimit(id)) / rate)
+                                        : 0.0;
+            if (ppm != 0.0) lane.paced = true;   // from here on: its output joins without a break
+            lane.pace.setStep(1.0 + ppm * 1e-6);
+            lane.fed      = false;
             lane.low      = waiting;
             lane.low_from = now;
         }
     }
 }
 
+double AudioEngine::monitorPacePpm(double low_s, double limit_s) {
+    constexpr double kGain = 10000.0;   // ppm per second of audio out of place
+    constexpr double kMost = 500.0;
+    const double least = std::min(0.1, 0.4 * limit_s);
+    const double most  = std::max(least, std::min(1.0, 0.6 * limit_s));
+    const double off   = low_s < least ? low_s - least : low_s > most ? low_s - most : 0.0;
+    return std::clamp(kGain * off, -kMost, kMost);
+}
+
+size_t AudioEngine::monitorLimit(size_t id) const {
+    return carrierOfStream(id).monitor_limit +
+           static_cast<size_t>(monitor_[id].hold_s * static_cast<double>(kAudioSampleRate));
+}
+
 void AudioEngine::queueMonitor(size_t id, const float* pcm, size_t n) {
     MonitorLane& lane = monitor_[id];
     if (!lane.ring) return;
-    const size_t limit = carrierOfStream(id).monitor_limit +
-                         static_cast<size_t>(lane.hold_s * static_cast<double>(kAudioSampleRate));
+    lane.fed = lane.fed || n > 0;
+    std::vector<float> paced;
+    if (lane.paced) {
+        ComplexBuf in(n), out;
+        for (size_t i = 0; i < n; ++i) in[i] = ComplexSample(pcm[i], 0.f);
+        lane.pace.process(in, out);
+        paced.resize(out.size());
+        for (size_t i = 0; i < out.size(); ++i) paced[i] = out[i].real();
+        pcm = paced.data();
+        n   = paced.size();
+    }
+    const size_t limit = monitorLimit(id);
     constexpr size_t kBlock = 480;             // 10 ms
     constexpr float  kQuiet = 1e-5f;           // mean square, -50 dBFS
     const size_t before = lane.waiting();
+    // Sound that begins after a gap rises over 5 ms: it starts anywhere in a word or a note, and
+    // a step from silence is heard as a click.
+    std::vector<float> faded;
+    if (before == 0 && n > 0) {
+        const size_t rise = std::min<size_t>(n, kAudioSampleRate / 200);
+        faded.assign(pcm, pcm + n);
+        for (size_t i = 0; i < rise; ++i)
+            faded[i] *= static_cast<float>(i) / static_cast<float>(kAudioSampleRate / 200);
+        pcm = faded.data();
+    }
     size_t taken = 0, cut = 0;
     for (size_t at = 0; at < n; at += kBlock) {
         const size_t len = std::min(kBlock, n - at);
@@ -4573,6 +4676,33 @@ size_t AudioEngine::captureLimit(size_t want) const {
     return holes_ahead_.empty() ? want : std::min(want, holes_ahead_.front());
 }
 
+void AudioEngine::watchInput(size_t got) {
+    // A stopped device is deviceHealth()'s to report.
+    if (!hw_audio_ || !hw_audio_->isRunning()) return;
+    const auto t = std::chrono::steady_clock::now();
+    // A first look, or one after a rebuild or a stall of our own: nothing is
+    // known about the time in between.
+    if (input_looked_ == std::chrono::steady_clock::time_point{} ||
+        t - input_looked_ > std::chrono::milliseconds(500))
+        input_seen_ = t;
+    input_looked_ = t;
+    if (got > 0) {
+        input_seen_ = t;
+        if (input_silent_said_) {
+            input_silent_said_ = false;
+            notify("The input device is delivering sound again.");
+        }
+        return;
+    }
+    if (t - input_seen_ < std::chrono::seconds(1)) return;
+    // No samples come, so a lock and its readouts would stand for as long.
+    for (Carrier& c : carriers_) (void)samplesLost(c);
+    if (input_silent_said_) return;
+    input_silent_said_ = true;
+    notify("The input device has delivered nothing for 1 s, so nothing is received. "
+           "Check the device, or choose another.");
+}
+
 bool AudioEngine::samplesLost(Carrier& c) {
     if (!c.link || c.link->rx().state() == CarrierRxState::Searching) return false;
     c.link->rx().notifySamplesLost();
@@ -4650,33 +4780,54 @@ void AudioEngine::processRX() {
 
     // ---- Input: live capture, or a recorded file replacing it ----
     const size_t want = c1().ofdm.sample_rate / 10;
-    const size_t ask  = captureLimit(want);
+    const size_t ask  = test_input_silent_.load() ? 0 : captureLimit(want);
     const size_t held = hw_audio_ ? modem_->rxRing().available() : 0;
     ComplexBuf rx_new = modem_->receive(ask);
     captureTaken(std::min(ask, held));
+    if (hw_audio_ && !iq_player_active_.load() && (ask > 0 || test_input_silent_.load()))
+        watchInput(std::min(ask, held));
     // IQ playback REPLACES the live input before anything looks at it, so
     // the level meter, the level alarms and a simultaneous IQ recording all
     // describe what the demodulator really processes.
     bool from_file = false;
     if (iq_player_active_.load()) {
-        bool ended = false;
+        QString ended;
         {
             std::lock_guard<std::mutex> lk(io_mtx_);
             if (iq_player_active_.load()) {
-                if (iq_player_.atEnd()) {
-                    iq_player_active_.store(false);
-                    ended = true;
+                const uint32_t rate = c1().ofdm.sample_rate;
+                if (iq_player_.sampleRate() != rate) {
+                    ended = QString("IQ replay stopped: the file was recorded at %1 samples per "
+                                    "second and the receiver now runs at %2.")
+                                .arg(iq_player_.sampleRate()).arg(rate);
+                } else if (iq_player_.atEnd()) {
+                    ended = "IQ playback reached the end of the file. Back to live input.";
                 } else {
-                    ComplexBuf playback(want);
-                    const size_t got = iq_player_.read(playback.data(), want);
-                    playback.resize(got);
+                    // The file is read at its rate on the engine's clock, as the
+                    // passband source file is.
+                    const auto t = engineNow();
+                    if (iq_player_restart_.exchange(false) || !iq_clock_on_) {
+                        iq_clock_on_ = true;
+                        iq_last_     = t;
+                        iq_credit_   = 0.0;
+                    }
+                    double dt = std::chrono::duration<double>(t - iq_last_).count();
+                    iq_last_ = t;
+                    if (dt < 0.0) dt = 0.0;
+                    if (dt > 0.25) dt = 0.25;   // a stall must not bank a burst
+                    iq_credit_ += dt * static_cast<double>(rate);
+                    ComplexBuf playback(static_cast<size_t>(iq_credit_));
+                    iq_credit_ -= static_cast<double>(playback.size());
+                    playback.resize(iq_player_.read(playback.data(), playback.size()));
                     rx_new.swap(playback);
                     from_file = true;
                 }
+                if (!ended.isEmpty()) iq_player_active_.store(false);
             }
         }
-        if (ended) notify("IQ playback reached the end of the file — back to live input.");
+        if (!ended.isEmpty()) notify(ended);
     }
+    if (!iq_player_active_.load()) iq_clock_on_ = false;
     // The recording already went through a receiver's AGC; the live modem's
     // AGC, still running on the discarded device input, is not in this path.
     // Its gain and ripple are therefore not shown (NaN = "not in the path")
@@ -4731,7 +4882,7 @@ void AudioEngine::rxDiagnostics(const ComplexBuf& rx_new) {
         agc_history_[agc_history_pos_] = g;
         agc_history_pos_ = (agc_history_pos_ + 1) % AGC_WINDOW;
         if (agc_history_filled_ < AGC_WINDOW) ++agc_history_filled_;
-        // Scan only the entries actually written (#51).
+        // Scan only the entries actually written.
         float gmin = agc_history_[0], gmax = agc_history_[0];
         for (size_t i = 1; i < agc_history_filled_; ++i) {
             if (agc_history_[i] < gmin) gmin = agc_history_[i];
@@ -4742,7 +4893,28 @@ void AudioEngine::rxDiagnostics(const ComplexBuf& rx_new) {
 
     // Record exactly what the demod sees.
     if (iq_recorder_.isOpen()) {
-        iq_recorder_.write(rx_new.data(), rx_new.size());
+        const uint32_t rate = c1().ofdm.sample_rate, header = iq_record_rate_.load();
+        if (rate != header) {
+            iq_recorder_.close();
+            reportFile(QString("IQ recording stopped: the sample rate changed from %1 to %2. "
+                               "The file holds what came before. Start a new recording to go on.")
+                           .arg(header).arg(rate));
+        } else {
+            uint64_t most = IQRecorder::kMaxFrames;
+            if (const uint64_t t = test_wav_bytes_.load()) most = t / 8;
+            const size_t fits = static_cast<size_t>(std::min<uint64_t>(
+                rx_new.size(), most - std::min(iq_recorder_.frameCount(), most)));
+            iq_recorder_.write(rx_new.data(), fits);
+            if (iq_recorder_.writeFailed()) {
+                iq_recorder_.close();
+                reportFile("IQ recording stopped: the file could not be written. "
+                           "Check that the disk is not full.");
+            } else if (fits < rx_new.size()) {
+                iq_recorder_.close();
+                reportFile("IQ recording stopped at 4 GB, the most a WAV file can hold. "
+                           "Start a new recording to go on.");
+            }
+        }
     }
 
     // Eye-diagram feed, throttled to 1 tick in 5.
@@ -4783,11 +4955,13 @@ bool AudioEngine::buildChannelizers() {
         try {
             const ChannelFilterRequest freq = filterRequestOf(c);
             c.filter_plan = planChannelFilters(freq);
+            c.filter_asked = freq;
             filter_spacing_hz_[c.index].store(freq.subcarrier_spacing_hz, std::memory_order_relaxed);
             rx_required_db_[c.index].store(freq.required_rejection_db, std::memory_order_relaxed);
             rx_foreign_edge_hz_[c.index].store(freq.foreign_edge_hz, std::memory_order_relaxed);
-            rx_foreign_keep_out_[c.index].store(freq.foreign_source == StopEdgeSource::KeepOut,
-                                                std::memory_order_relaxed);
+            double keep_db = 0.0;
+            for (const KeepOutFloor& k : freq.keep_out) keep_db = std::max(keep_db, k.floor_db);
+            rx_keep_out_db_[c.index].store(keep_db, std::memory_order_relaxed);
             tx_image_asked_db_[c.index].store(freq.tx_image_required_rejection_db,
                                               std::memory_order_relaxed);
             tx_image_built_db_[c.index].store(-c.filter_plan.tx_image_rejection_db,
@@ -4880,67 +5054,33 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     r.pass_edge_hz   = geo.pass_edge_hz;
     // The same pull-in range validateCarriers() checked the pair with.
     r.acquisition_range_hz = enginePlanOf(c).cfo_acquisition_range_hz;
-    std::vector<ForeignBand> bands;
-    // The stated level of each keep-out band in `bands` (dB relative to the
-    // carrier; NaN = not stated), in step with it.
-    std::vector<double> band_level;
-    // The symbol duration of each neighbor band (0 for a keep-out), in step too.
-    std::vector<double> band_symbol_s;
+    r.cp_samples     = c.ofdm.cpLength();
     const CarrierPlan self = judgedPlanOf(c);
-    if (c.plan.has_value()) {
-        for (size_t ki = 0; ki < c.plan->keep_out.size(); ++ki) {
-            const BandSegment& k = c.plan->keep_out[ki];
-            // A keep-out inside the carrier's own hull lies in a gap between its
-            // segments: the filter does not stop it (the band plan notes the
-            // receiver relies on those subcarriers being unused).
-            if (self.ok && k.f_low_hz >= self.occupied_low_hz - 1e-6 &&
-                k.f_high_hz <= self.occupied_high_hz + 1e-6)
-                continue;
-            bands.push_back({k.f_low_hz, k.f_high_hz, StopEdgeSource::KeepOut});
-            band_level.push_back(ki < c.plan->keep_out_level_db.size()
-                                     ? c.plan->keep_out_level_db[ki] : std::nan(""));
-            band_symbol_s.push_back(0.0);
-        }
-    }
-    // An I/Q band wholly on one side of 0 Hz has the pair's DC leak at 0 Hz
-    // outside it: the filter keeps that point out like a keep-out band (the
-    // same point validateCarriers() judges).
-    const ForeignBand dc_point{0.0, 0.0, StopEdgeSource::KeepOut};
     const int top = self.max_mode_supported >= 0 ? self.max_mode_supported : self.highest_mode;
-    bool dc_leak = self.ok && self.route == CarrierRoute::IQPair && rx_iq(c) &&
-                   !(self.occupied_low_hz <= 0.0 && self.occupied_high_hz >= 0.0);
-    // What the router's tracker leaves of that leak is a stated level; a band
-    // far enough from 0 Hz that it stays under the mode's limit needs no filter
-    // for it (the same test the band plan applies).
-    // The point is judged at the cutoff the router runs on the carrier's pair (the
-    // smallest any carrier on it asks) and at the strongest carrier's level: the
-    // plans, pair keys, and levels are the ones judgePlans() gives the start check.
-    double dc_level = std::nan("");
-    if (dc_leak) {
-        std::vector<CarrierPlan> pl;
-        std::vector<int> keys;
-        std::vector<double> inj;
-        size_t me = 0;
-        for (const Carrier& o : carriers_) {
-            if (o.index != 0 && !o.enabled) continue;
-            if (&o == &c) me = pl.size();
-            pl.push_back(enginePlanOf(o));
-            keys.push_back(rxPairKey(o));
-            inj.push_back(injection_pct_[o.index]);
-        }
-        dc_level = iqDcLeakRelDb(pl, keys, carrierTxLevelsDb(inj), me);
+    // Every keep-out of the plan at its own level, and for an I/Q band wholly on one side of 0 Hz what
+    // the router's tracker leaves of the pair's DC leak: judged at the cutoff the router runs on the pair
+    // (the smallest any carrier on it asks) and at the strongest carrier's level. The plans, pair keys,
+    // and levels are the ones judgePlans() gives the start check.
+    std::vector<CarrierPlan> pl;
+    std::vector<int> keys;
+    std::vector<double> inj;
+    std::vector<size_t> who;
+    size_t me = 0;
+    for (const Carrier& o : carriers_) {
+        if (o.index != 0 && !o.enabled) continue;
+        if (&o == &c) me = pl.size();
+        pl.push_back(enginePlanOf(o));
+        keys.push_back(rxPairKey(o));
+        inj.push_back(injection_pct_[o.index]);
+        who.push_back(o.index);
     }
-    if (dc_leak && std::isfinite(dc_level)) {
-        const double limit = top >= 0 ? linkModeRequiredEsN0DbByIndex(top) +
-                                            static_cast<double>(channelizer::kInterferenceMarginDb)
-                                      : static_cast<double>(channelizer::kMinForeignRejectionDb);
-        if (limit + dc_level <= 0.0) dc_leak = false;
-    }
-    if (dc_leak) {
-        bands.push_back(dc_point);
-        band_level.push_back(dc_level);
-        band_symbol_s.push_back(0.0);
-    }
+    const std::vector<double> level = carrierTxLevelsDb(inj);
+    std::optional<double> dc_level;
+    if (self.ok && self.route == CarrierRoute::IQPair && rx_iq(c)) dc_level = iqDcLeakRelDb(pl, keys, level, me);
+    if (self.ok) r.keep_out = keepOutFloors(self, top, dc_level);
+    // The other carrier, when there is one: the foreign edge, whether a keep-out lies nearer or not
+    // (the planner stops at the nearer of the two and meets both floors).
+    double rel = std::nan("");
     for (const Carrier& o : carriers_) {
         if (&o == &c || !o.link) continue;
         // Two I/Q carriers on different pairs each have a baseband of their
@@ -4953,44 +5093,41 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
             continue;
         const CarrierPlan p = enginePlanOf(o);
         if (!p.ok) continue;
-        bands.push_back({p.occupied_low_hz - p.cfo_acquisition_range_hz,
-                         p.occupied_high_hz + p.cfo_acquisition_range_hz,
-                         StopEdgeSource::Neighbor});
-        band_level.push_back(std::nan(""));
-        band_symbol_s.push_back(carrierSymbolSeconds(p));
+        const NearestForeign nf = nearestForeignEdgeHz(
+            geo.center_hz, {{p.occupied_low_hz - p.cfo_acquisition_range_hz,
+                             p.occupied_high_hz + p.cfo_acquisition_range_hz, StopEdgeSource::Neighbor}});
+        if (r.foreign_source == StopEdgeSource::Neighbor && nf.edge_hz >= r.foreign_edge_hz) continue;
+        r.foreign_edge_hz = nf.edge_hz;
+        r.foreign_source  = nf.source;
+        // A shorter symbol takes relief off, as the plan judged it.
+        r.foreign_symbol_s = carrierSymbolSeconds(p);
+        rel = 0.0;
+        for (size_t k = 0; k < who.size() && k < level.size() && me < level.size(); ++k)
+            if (who[k] == o.index) rel = level[k] - level[me];
     }
-    const NearestForeign nf = nearestForeignEdgeHz(geo.center_hz, bands);
-    // Which band set that edge: the first, in list order, at the nearest distance
-    // (the rule nearestForeignEdgeHz applies). A keep-out band's stated level and
-    // the DC point's residual then say what the filter owes it.
-    double nearest_level = std::nan("");
-    double strictest_db = 0.0;   // the strictest floor over every keep-out, each at its own level
-    for (size_t bi = 0; bi < bands.size(); ++bi) {
-        const NearestForeign one = nearestForeignEdgeHz(geo.center_hz, {bands[bi]});
-        if (nf.source == StopEdgeSource::KeepOut && bands[bi].source == StopEdgeSource::KeepOut) {
-            if (std::isnan(nearest_level) && one.edge_hz == nf.edge_hz) nearest_level = band_level[bi];
-            if (top >= 0) strictest_db = std::max(strictest_db, requiredRejectionDb(top, band_level[bi], true));
+    if (r.foreign_source == StopEdgeSource::None && !r.keep_out.empty()) {
+        // Alone: the nearest keep-out (the first in list order at the nearest distance) at its own floor.
+        for (const KeepOutFloor& k : r.keep_out) {
+            const NearestForeign nf =
+                nearestForeignEdgeHz(geo.center_hz, {{k.low_hz, k.high_hz, StopEdgeSource::KeepOut}});
+            if (r.foreign_source != StopEdgeSource::None && nf.edge_hz >= r.foreign_edge_hz) continue;
+            r.foreign_edge_hz = nf.edge_hz;
+            r.foreign_source  = nf.source;
+            r.required_rejection_db = k.floor_db;
+            r.wide_required_rejection_db = k.wide_floor_db;
         }
-        // The neighbor that owns the nearest edge states its symbol length: a
-        // shorter symbol takes relief off, as the plan judged it.
-        if (nf.source == StopEdgeSource::Neighbor && bands[bi].source == StopEdgeSource::Neighbor &&
-            r.foreign_symbol_s == 0.0 && one.edge_hz == nf.edge_hz)
-            r.foreign_symbol_s = band_symbol_s[bi];
     }
-    r.foreign_edge_hz = nf.edge_hz;
-    r.foreign_source  = nf.source;
-    r.cp_samples      = c.ofdm.cpLength();
     // The rejection the filter owes what it keeps out is the highest mode the
     // carrier can run needs (for adaptive modulation, the highest the plan
     // found the filter can give), the figures band_plan.cpp judged it by.
     if (top >= 0) {
-        const double unstated = std::nan("");
-        const double rel = nearest_level;
-        r.required_rejection_db = requiredRejectionDb(top, rel, nf.source == StopEdgeSource::KeepOut);
-        if (nf.source == StopEdgeSource::KeepOut)
-            r.required_rejection_db = std::max(r.required_rejection_db, strictest_db);
-        r.wide_required_rejection_db = requiredWideRejectionDb(unstated);
+        if (r.foreign_source != StopEdgeSource::KeepOut) {
+            r.required_rejection_db = requiredRejectionDb(top, rel, false);
+            r.wide_required_rejection_db = requiredWideRejectionDb(rel);
+        }
         r.image_required_rejection_db = requiredRejectionDb(top, 0.0, false);
+    } else {
+        r.required_rejection_db = r.wide_required_rejection_db = 0.0;   // the planner's own
     }
     // The transmit filter owes the strictest receiver beside it what the
     // joint plan found (the plan's own floor for this carrier's image).
@@ -5461,9 +5598,16 @@ size_t AudioEngine::playbackTick(size_t frames) {
         sum_clip_clear_samples_ = 0;
         if (!sum_clip_reported_) {
             sum_clip_reported_ = true;
+            // A carrier with a stated injection is sent at that level, whatever the TX gain.
+            bool by_injection = false, by_gain = false;
+            for (const Carrier& c : carriers_) {
+                if (!c.link) continue;
+                (injection_pct_[c.index] > 0.0 ? by_injection : by_gain) = true;
+            }
             notify(QString("The carriers together reach %1 dBFS at the output "
-                           "(above full scale); lower the TX gain. The engine "
-                           "does not limit.").arg(peak_db, 0, 'f', 1));
+                           "(above full scale); lower %2. The engine "
+                           "does not limit.").arg(peak_db, 0, 'f', 1)
+                       .arg(!by_injection ? "the TX gain" : by_gain ? "the injection or the TX gain" : "the injection"));
         }
     } else if (sum_clip_reported_) {
         sum_clip_clear_samples_ += frames;
@@ -5523,6 +5667,7 @@ void AudioEngine::captureTick() {
             frames = modem_->receiveRaw(cap_frames_.data(), captureLimit(want));
         }
         captureTaken(frames);
+        if (hw_audio_) watchInput(frames);
     } else {
         // The source file replaces the device and the loopback: the loopback
         // ring is drained and discarded, and the file is read at the device
@@ -6227,6 +6372,7 @@ void AudioEngine::applyInjectionAll() {
 
 bool AudioEngine::injectionBlocked(Carrier& c) {
     const double pct = injection_pct_[c.index];
+    if (c.index == 0) status_.link_refusal.clear();   // set again below while it holds
     if (!(pct > 0.0) || c.inj_ready) return false;
     // The unit peak is being measured and there is no earlier figure to go on:
     // waiting, not a fault.
@@ -6252,12 +6398,15 @@ bool AudioEngine::injectionBlocked(Carrier& c) {
                      "for the calibration tone";
         }
         c.inj_reported = true;
-        notify(QString("Carrier %1 has an injection of %2 % but no reference yet: %3. "
+        const QString msg = QString("Carrier %1 has an injection of %2 % but no reference yet: %3. "
                        "It is not keyed until the pilot is measured or the tone is "
                        "calibrated.")
                    .arg(c.index + 1).arg(pct, 0, 'g', 6)
-                   .arg(QString::fromStdString(reason)));
+                   .arg(QString::fromStdString(reason));
+        if (c.index == 0) injection_refusal_ = msg.toStdString();
+        notify(msg);
     }
+    if (c.index == 0 && c.inj_reported) status_.link_refusal = injection_refusal_;
     return true;
 }
 
@@ -7113,6 +7262,7 @@ void AudioEngine::drainPlayback() {
         while (const size_t got = streams_.pullRX(id, pcm.data(), std::min(pcm.size(), streams_.rxAvailable(id)))) {
             // Tee: per-stream WAV recorder (Mid PCM — recorders are mono).
             // Guarded against a concurrent start/stopStreamRecording().
+            QString ended;
             {
                 std::lock_guard<std::mutex> lk(io_mtx_);
                 if (stream_recorders_[id] && stream_recorders_[id]->f) {
@@ -7120,10 +7270,30 @@ void AudioEngine::drainPlayback() {
                     std::vector<int16_t> i16(got);
                     for (size_t k = 0; k < got; ++k)
                         i16[k] = static_cast<int16_t>(std::clamp(pcm[k], -1.f, 1.f) * 32767.f);
-                    std::fwrite(i16.data(), sizeof(int16_t), got, r.f);
-                    r.frames_written += got;
+                    // The most a WAV header can state, in whole samples.
+                    uint64_t most = (0xFFFFFFFFull - 36ull) & ~1ull;
+                    if (const uint64_t t = test_wav_bytes_.load()) most = t;
+                    const uint64_t done = r.frames_written * 2;
+                    const size_t fits = static_cast<size_t>(
+                        std::min<uint64_t>(got, done < most ? (most - done) / 2 : 0));
+                    const uint64_t disk = test_disk_bytes_.load();
+                    bool ok = !(disk && done + fits * 2 > disk) && r.write(i16.data(), fits);
+                    // Every 2 s of sound, so a crash costs little.
+                    if (ok && r.frames_written - r.frames_in_header >= 2ull * r.sample_rate)
+                        ok = r.flushHeader();
+                    if (!ok)
+                        ended = QString("Recording of stream %1 stopped: the file could not be "
+                                        "written. Check that the disk is not full.").arg(id);
+                    else if (fits < got)
+                        ended = QString("Recording of stream %1 stopped at 4 GB, the most a WAV "
+                                        "file can hold. Start a new recording to go on.").arg(id);
+                    if (!ended.isEmpty()) {
+                        (void)r.finish();
+                        stream_recorders_[id].reset();
+                    }
                 }
             }
+            if (!ended.isEmpty()) reportFile(ended);
             queueMonitor(id, pcm.data(), got);
         }
     }
@@ -7162,17 +7332,91 @@ void writeWavHeader(std::FILE* f, uint32_t sr, uint16_t ch,
 }
 } // anonymous
 
+bool AudioEngine::WavRecorder::write(const int16_t* samples, size_t n) {
+    if (!f) return false;
+    if (std::fwrite(samples, sizeof(int16_t), n, f) != n) return false;
+    frames_written += n;
+    return true;
+}
+
+bool AudioEngine::WavRecorder::flushHeader() {
+    if (!f || std::fflush(f) != 0) return false;
+    writeWavHeader(f, sample_rate, channels,
+                   static_cast<uint32_t>(frames_written * channels * 2));
+    if (std::fflush(f) != 0 || std::ferror(f) || std::fseek(f, 0, SEEK_END) != 0) return false;
+    frames_in_header = frames_written;
+    return true;
+}
+
+bool AudioEngine::WavRecorder::finish() {
+    if (!f) return true;
+    bool ok = std::fflush(f) == 0 && !std::ferror(f);
+    uint64_t bytes = frames_written * channels * 2;
+    // After a failed write the header states no more than the file holds.
+    const long long end = fileBytes(f);
+    if (end >= 44) bytes = std::min<uint64_t>(bytes, static_cast<uint64_t>(end - 44) & ~1ull);
+    std::clearerr(f);
+    writeWavHeader(f, sample_rate, channels, static_cast<uint32_t>(bytes));
+    ok = !std::ferror(f) && ok;
+    ok = std::fclose(f) == 0 && ok;
+    f = nullptr;
+    return ok;
+}
+
+void AudioEngine::reportFile(const QString& msg) {
+    {
+        std::lock_guard<std::mutex> lk(file_error_mtx_);
+        file_error_ = msg.toStdString();
+    }
+    // notify() belongs to the engine thread.
+    if (QThread::currentThread() == thread() && thread_.isRunning()) notify(msg);
+    else if (thread_.isRunning())
+        QMetaObject::invokeMethod(this, [this, msg]() { notify(msg); }, Qt::QueuedConnection);
+    else emit engineError(msg);
+}
+
+std::string AudioEngine::lastFileError() const {
+    std::lock_guard<std::mutex> lk(file_error_mtx_);
+    return file_error_;
+}
+
 bool AudioEngine::startStreamRecording(size_t id, const std::string& path) {
     if (id >= MAX_STREAMS) return false;
     stopStreamRecording(id);
+    {
+        std::unique_lock<std::mutex> lk(io_mtx_);
+        for (size_t o = 0; o < MAX_STREAMS; ++o) {
+            std::error_code ec;
+            if (!stream_recorders_[o] || !stream_recorders_[o]->f ||
+                !std::filesystem::equivalent(stream_recorders_[o]->path, path, ec))
+                continue;
+            lk.unlock();
+            reportFile(QString("Stream %1 is not being recorded: stream %2 is being recorded into %3. "
+                               "Choose another name.").arg(id).arg(o).arg(QString::fromStdString(path)));
+            return false;
+        }
+    }
     auto rec = std::make_unique<WavRecorder>();
-    rec->f = std::fopen(path.c_str(), "wb");
-    if (!rec->f) return false;
-    rec->path        = path;
     // Decoded stream PCM is at the fixed audio rate, NOT the RF rate.
     rec->sample_rate = kAudioSampleRate;
     rec->channels    = 1;
-    writeWavHeader(rec->f, rec->sample_rate, rec->channels, 0);
+    rec->path        = path;
+    errno = 0;
+    rec->f = std::fopen(path.c_str(), "wb");
+    if (rec->f) writeWavHeader(rec->f, rec->sample_rate, rec->channels, 0);
+    if (!rec->f || std::fflush(rec->f) != 0 || std::ferror(rec->f)) {
+        const int err = errno;
+        reportFile(QString("Stream %1 is not being recorded: %2 could not be written%3. "
+                           "Choose another folder or name.")
+                       .arg(id)
+                       .arg(QString::fromStdString(path),
+                            err != 0 ? QString(" (%1)").arg(std::strerror(err)) : QString()));
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(file_error_mtx_);
+        file_error_.clear();
+    }
     std::lock_guard<std::mutex> lk(io_mtx_);   // engine thread reads this slot
     stream_recorders_[id] = std::move(rec);
     return true;
@@ -7180,17 +7424,14 @@ bool AudioEngine::startStreamRecording(size_t id, const std::string& path) {
 
 void AudioEngine::stopStreamRecording(size_t id) {
     if (id >= MAX_STREAMS) return;
-    std::lock_guard<std::mutex> lk(io_mtx_);
-    if (!stream_recorders_[id]) return;
-    auto& r = *stream_recorders_[id];
-    if (r.f) {
-        uint32_t data_bytes = static_cast<uint32_t>(r.frames_written
-                                * r.channels * 2);
-        writeWavHeader(r.f, r.sample_rate, r.channels, data_bytes);
-        std::fclose(r.f);
-        r.f = nullptr;
+    std::unique_ptr<WavRecorder> rec;
+    {
+        std::lock_guard<std::mutex> lk(io_mtx_);
+        rec = std::move(stream_recorders_[id]);
     }
-    stream_recorders_[id].reset();
+    if (rec && !rec->finish())
+        reportFile(QString("The recording of stream %1 could not be completed. Check that "
+                           "the disk is not full.").arg(id));
 }
 
 bool AudioEngine::isStreamRecording(size_t id) const {
@@ -7203,22 +7444,61 @@ bool AudioEngine::isStreamRecording(size_t id) const {
 // IQ record / playback
 // =========================================================================
 
+uint32_t AudioEngine::iqRate() const {
+    // The rate of the last build while the engine runs; else the one it will
+    // be built from.
+    if (thread_.isRunning())
+        if (const uint32_t built = built_ofdm_rate_.load()) return built;
+    std::lock_guard<std::mutex> lock(state_.mtx);
+    return state_.ofdm.sample_rate ? state_.ofdm.sample_rate : 48000u;
+}
+
 bool AudioEngine::startIQRecording(const std::string& path) {
-    return iq_recorder_.open(path,
-        c1().ofdm.sample_rate ? c1().ofdm.sample_rate : 48000u);
+    iq_recorder_.close();
+    const uint32_t rate = iqRate();
+    iq_record_rate_.store(rate);
+    if (!iq_recorder_.open(path, rate)) {
+        reportFile("IQ recording did not start: the file could not be written. "
+                   "Choose another folder.");
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(file_error_mtx_);
+    file_error_.clear();
+    return true;
 }
 
 void AudioEngine::stopIQRecording() {
-    iq_recorder_.close();
+    if (!iq_recorder_.close())
+        reportFile("The IQ recording could not be completed. Check that the disk is not full.");
 }
 
 bool AudioEngine::startIQPlayback(const std::string& path) {
-    // open() reallocates the sample buffer + resets pos_; the engine thread
-    // reads iq_player_ in processRX, so this must be serialized (IQPlayer has
-    // no internal locking).
-    std::lock_guard<std::mutex> lk(io_mtx_);
-    if (!iq_player_.open(path)) return false;
-    iq_player_active_.store(true);
+    // The file is loaded without the lock: the engine takes it on every tick
+    // that has audio to play or a file to read.
+    IQPlayer loaded;
+    std::string why;
+    if (!loaded.open(path, &why)) {
+        reportFile("IQ replay did not start: " + QString::fromStdString(why) + ".");
+        return false;
+    }
+    const uint32_t rate = iqRate();
+    if (loaded.sampleRate() != rate) {
+        reportFile(QString("IQ replay refused: the file was recorded at %1 samples per second "
+                           "and the receiver runs at %2. Choose a setting that runs at %1, "
+                           "then replay it.").arg(loaded.sampleRate()).arg(rate));
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(file_error_mtx_);
+        file_error_.clear();
+    }
+    {
+        // The old samples are freed after the lock, with `loaded`.
+        std::lock_guard<std::mutex> lk(io_mtx_);
+        std::swap(iq_player_, loaded);
+        iq_player_restart_.store(true);
+        iq_player_active_.store(true);
+    }
     return true;
 }
 

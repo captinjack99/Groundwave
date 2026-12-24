@@ -166,7 +166,7 @@ void testOverlapRefused(QCoreApplication& app) {
                   counts(before.status.carrier2.stats) + ")");
     }
     // No frame may be bad after the correction, from the first one on (with
-    // the channelizers on the summed route: 5 of 5 runs, see the handoff).
+    // the channelizers on the summed route: 5 of 5 runs).
     const Snapshot& mid = r.before_step[2];
     const CarrierReadout& c2 = r.end.status.carrier2;
     const CarrierReadout& m2 = mid.status.carrier2;
@@ -545,10 +545,10 @@ void testTwoCarrierNotices(QCoreApplication& app) {
 
 
 // ---------------------------------------------------------------------------
-// Case 10: engine fixes of the Phase 2 review (B-05 and B-07 to B-17).
+// Case 10: engine fixes.
 // ---------------------------------------------------------------------------
 
-// B-08: with the table restricted to the link's modes, every recommendation is
+// With the table restricted to the link's modes, every recommendation is
 // a link mode, the table rises in net rate and required SNR together, and a
 // mode the SNR no longer supports is left at once.
 void testAmcLinkModes(QCoreApplication& app) {
@@ -662,7 +662,7 @@ void testAmcKeepsCarrier2(QCoreApplication& app) {
           "carrier 1 decodes with no bad frame (" + counts(r.end.stats) + ")");
 }
 
-// B-09, B-14: a stereo stream and the reserved eighth stream are each said
+// A stereo stream and the reserved eighth stream are each said
 // once, however many rebuilds follow; the stereo stream is planned as mono at
 // its whole share and nothing is dropped.
 void testNoticesOnce(QCoreApplication& app) {
@@ -692,7 +692,7 @@ void testNoticesOnce(QCoreApplication& app) {
               std::to_string(d.dropped) + ")");
 }
 
-// B-16, B-13: refusals with one notice each, nothing transmitted.
+// Refusals with one notice each, nothing transmitted.
 void testStartRefusals(QCoreApplication& app) {
     std::printf("\n=== 10d. Carrier 1 without a stream, and equal tap and source paths ===\n");
     {
@@ -720,7 +720,7 @@ void testStartRefusals(QCoreApplication& app) {
     }
 }
 
-// B-05: carrier 2 at another OFDM rate decodes (its frame length is its own).
+// Carrier 2 at another OFDM rate decodes (its frame length is its own).
 void testCarrier2Rate(QCoreApplication& app) {
     std::printf("\n=== 10e. Carrier 2 at a 24 kHz OFDM rate ===\n");
     AirTimes times[2];

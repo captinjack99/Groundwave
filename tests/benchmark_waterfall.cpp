@@ -1,7 +1,7 @@
 /**
  * @file benchmark_waterfall.cpp
  * @brief BER / FER vs Es/N0 waterfall benchmark over AWGN and a Watterson HF
- *        channel model (#27).
+ *        channel model.
  *
  * Sweeps Es/N0 per modcod and reports BER (bit error rate) and FER (frame
  * error rate, = fraction of codewords with ANY residual info-bit error after

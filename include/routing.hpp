@@ -33,9 +33,7 @@
  * at index k x channels + c), which is what the device rings carry. Inside,
  * the layer works planar.
  *
- * What hw_audio must provide for this (additions to include/hw_audio.hpp,
- * owned and written by the routing implementer; listed in the design
- * handoff):
+ * What hw_audio must provide for this (additions to include/hw_audio.hpp):
  *   - HWAudioConfig::capture_channels and playback_channels (0 = today's
  *     behavior: one mixed capture channel, mono duplicated on playback);
  *   - a duplex start whose rings carry whole interleaved frames of exactly

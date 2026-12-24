@@ -2,6 +2,7 @@
  * @file tx_panel.cpp
  */
 #include "tx_panel.hpp"
+#include "../../include/link_rate.hpp"
 
 #include <algorithm>  // std::min
 #include <cmath>      // std::ceil / std::lround (not transitive under libc++)
@@ -18,7 +19,7 @@ namespace gw {
 
 namespace {
 // Format a sample rate as "48 kHz" / "44.1 kHz". Integer r/1000 mislabeled
-// non-1000-multiple HW-probe rates (44100 → "44 kHz"). (#19-low)
+// non-1000-multiple HW-probe rates (44100 → "44 kHz").
 QString srLabel(uint32_t r) {
     if (r % 1000u == 0u) return QString("%1 kHz").arg(r / 1000u);
     return QString("%1 kHz").arg(r / 1000.0, 0, 'f', 1);
@@ -200,7 +201,7 @@ void TxPanel::buildUi() {
     // No "None" entry: the engine has no uncoded transport path
     // (buildLDPCMatrix/encoder have no FECRate::None case — it fell through
     // to Rate_1_2), so offering it was a setting the engine could not
-    // honor. Every listed rate maps 1:1 to a real LDPC code. (#16)
+    // honor. Every listed rate maps 1:1 to a real LDPC code.
     for (const char* s : {"1/4","1/3","2/5","1/2","3/5","2/3","3/4","4/5","5/6","8/9","9/10"})
         fec_combo_->addItem(s);
     fec_combo_->setToolTip(
@@ -317,24 +318,34 @@ void TxPanel::buildUi() {
         channel_preset_->setToolTip(
             "Common channel allocations. 67/92 kHz SCA: FM-broadcast "
             "subsidiary channels above L–R DSB (53 kHz) and RDS (57 kHz). "
-            "Super-Wide 35 kHz: a wide 35 kHz channel centered for "
-            "max-throughput SCA work. HF narrowband: 12 kHz channels "
-            "typical of long-distance HF data.");
+            "Super-Wide: 61 to 95.5 kHz for the most data above RDS. HF "
+            "narrowband: a 3 kHz channel at 12 kHz. A channel sets the "
+            "rate, FFT size, prefix, and pilots, and the mode only when "
+            "the one in use cannot carry a voice stream there.");
         channel_preset_->addItem("Custom",                 QVariant());          // 0
-        channel_preset_->addItem("SCA 67 kHz (narrow)",   QVariant());          // 1
-        channel_preset_->addItem("SCA 67 kHz (wide)",     QVariant());          // 2
-        channel_preset_->addItem("SCA 92 kHz (narrow)",   QVariant());          // 3
-        channel_preset_->addItem("SCA 92 kHz (wide)",     QVariant());          // 4
-        channel_preset_->addItem("SCA Super-Wide 35 kHz", QVariant());          // 5
-        channel_preset_->addItem("L+R Mono (0–15 kHz)",   QVariant());          // 6
-        channel_preset_->addItem("HF Narrowband 12 kHz", QVariant());           // 7
-        channel_preset_->addItem("Wide 24 kHz @ 12k",    QVariant());           // 8
+        channel_preset_->addItem("SCA 67 kHz (narrow, 7.5 kHz)",   QVariant());          // 1
+        channel_preset_->addItem("SCA 67 kHz (wide, 10 kHz)",     QVariant());          // 2
+        channel_preset_->addItem("SCA 92 kHz (narrow, 7 kHz)",   QVariant());          // 3
+        channel_preset_->addItem("SCA 90.5 kHz (wide, 10 kHz)",     QVariant());          // 4
+        channel_preset_->addItem("SCA Super-Wide 61–95.5 kHz", QVariant());          // 5
+        channel_preset_->addItem("L+R Mono (0.3–15 kHz)",   QVariant());          // 6
+        channel_preset_->addItem("HF Narrowband (12 kHz, 3 kHz)", QVariant());           // 7
+        channel_preset_->addItem("Wide 0.3–23.7 kHz",    QVariant());           // 8
         row->addWidget(lbl);
         row->addWidget(channel_preset_, 1);
         root->addLayout(row);
         connect(channel_preset_,
                 QOverload<int>::of(&QComboBox::currentIndexChanged),
                 this, &TxPanel::onChannelPresetSelected);
+    // Picking the entry already shown changes no index, only activates it:
+    // that sets the channel again too.
+    connect(channel_preset_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { channel_index_moved_ = true; });
+    connect(channel_preset_, QOverload<int>::of(&QComboBox::activated), this, [this](int idx) {
+        if (!channel_index_moved_) onChannelPresetSelected(idx);
+        channel_index_moved_ = false;
+    });
+    connect(this, &TxPanel::configChanged, this, &TxPanel::syncChannelList);
     }
 
     // Fc row: slider (coarse drag) + spinbox (1-Hz precision typing).
@@ -517,6 +528,7 @@ void TxPanel::refreshBandLabel() {
 }
 
 void TxPanel::refreshFromState() {
+    syncChannelList();
     updating_ = true;
 
     // Snapshot engine-shared config under the lock. The engine's AMC loop
@@ -659,10 +671,7 @@ void TxPanel::refreshFromState() {
 
     // TX button state
     bool on = s_tx_on;
-    tx_btn_->setText(on ? "TX   ON" : "TX  OFF");
-    tx_btn_->setProperty("active", on);
-    tx_btn_->style()->unpolish(tx_btn_);
-    tx_btn_->style()->polish(tx_btn_);
+    showTxButton(on);
 
     // Hierarchical-modulation reflection. When ON, disable the plain
     // Modulation combo (hier owns the constellation) and show the
@@ -755,6 +764,30 @@ bool TxPanel::applyEdit(const char* what, const std::function<void(AppState&)>& 
 // crashes the GUI on Windows. Pattern: scope the lock to state mutations only,
 // then emit and refresh outside.
 
+void TxPanel::showTxButton(bool on) {
+    const bool blocked = on && !tx_blocked_.isEmpty();
+    tx_btn_->setText(blocked ? "TX ON  ·  NOT SENT" : on ? "TX   ON" : "TX  OFF");
+    tx_btn_->setProperty("active", on && !blocked);
+    tx_btn_->setStyleSheet(blocked
+        ? "QPushButton { background:#3A2A08; color:#FF9F0A; border:1px solid #FF9F0A; }"
+        : "");
+    if (tx_btn_tip_.isEmpty()) tx_btn_tip_ = tx_btn_->toolTip();
+    tx_btn_->setToolTip(blocked ? "Keyed, but nothing is sent: " + tx_blocked_ : tx_btn_tip_);
+    tx_btn_->style()->unpolish(tx_btn_);
+    tx_btn_->style()->polish(tx_btn_);
+}
+
+void TxPanel::setTxBlocked(const QString& reason) {
+    if (reason == tx_blocked_) return;
+    tx_blocked_ = reason;
+    bool on;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        on = state_.tx_enabled;
+    }
+    showTxButton(on);
+}
+
 void TxPanel::onTxToggle() {
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
@@ -786,7 +819,7 @@ void TxPanel::onModChanged(int idx) {
 void TxPanel::onFecChanged(int idx) {
     // The combo now has exactly 11 entries (0..10 = the real LDPC rates);
     // the bogus "None" entry was removed since the engine has no uncoded
-    // path. idx maps 1:1 to FECRate 0..10. (#16)
+    // path. idx maps 1:1 to FECRate 0..10.
     if (idx < 0 || idx > 10) return;
     FECRate r = static_cast<FECRate>(idx);
     const bool ok = applyEdit("Code rate", [r](AppState& s) {
@@ -1102,6 +1135,8 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& reported, boo
     // says nothing.
     auto_rate_hint_ = 0;
     auto_rate_note_.clear();
+    device_rates_   = rates;
+    hardware_rates_ = hardware;
     for (uint32_t r : rates) auto_rate_hint_ = std::max(auto_rate_hint_, r);
     sr_combo_->blockSignals(true);
     sr_combo_->clear();
@@ -1162,58 +1197,212 @@ void TxPanel::setAutomaticRate(uint32_t rate, const QString& resample_note) {
     }
 }
 
+namespace {
+
+/** The rate inputs for judging a channel: whether it fits, whatever else the
+ *  session has switched on. */
+LinkRateInputs numerologyInputs(const AppState& s) {
+    LinkRateInputs in = linkRateInputs(s);
+    in.hier_enabled = false;
+    return in;
+}
+
+// A preset is a complete carrier: device rate needed, OFDM rate, FFT size,
+// prefix, pilot spacing, center, and width. The OFDM rate divides 192000
+// (and 48000 where the channel fits there), the carrier spacing is between
+// 40 and 100 Hz, and the band lies between 0.3 and 95.5 kHz.
+struct ChannelPreset {
+    uint32_t     device_rate;   ///< the lowest common rate that holds the band
+    uint32_t     ofdm_rate;
+    uint16_t     fft_size;
+    CyclicPrefix prefix;
+    uint8_t      pilot_spacing;
+    float        fc_hz;
+    float        bw_hz;
+};
+const ChannelPreset kChannels[] = {
+    { 0,      0,     0,    CyclicPrefix::CP_1_8,  0, 0.f,     0.f },      // Custom
+    { 192000, 12000, 128,  CyclicPrefix::CP_1_8,  8, 67000.f, 7500.f },   // SCA 67 narrow
+    { 192000, 16000, 256,  CyclicPrefix::CP_1_16, 8, 67000.f, 10000.f },  // SCA 67 wide
+    { 192000, 12000, 128,  CyclicPrefix::CP_1_8,  8, 92000.f, 7000.f },   // SCA 92 narrow
+    { 192000, 16000, 256,  CyclicPrefix::CP_1_16, 8, 90500.f, 10000.f },  // SCA 90.5 wide
+    { 192000, 48000, 512,  CyclicPrefix::CP_1_8,  8, 78250.f, 34500.f },  // SCA Super-Wide
+    { 48000,  24000, 256,  CyclicPrefix::CP_1_8,  8, 7650.f,  14700.f },  // L+R Mono
+    { 48000,  6000,  128,  CyclicPrefix::CP_1_8,  8, 12000.f, 3000.f },   // HF Narrowband
+    { 48000,  48000, 1024, CyclicPrefix::CP_1_8,  8, 12000.f, 23400.f },  // Wide
+};
+} // namespace
+
+/** "Custom" as soon as the carrier is no longer the channel the list names. */
+void TxPanel::syncChannelList() {
+    if (channel_applied_ <= 0) return;
+    const ChannelPreset& p = kChannels[channel_applied_];
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        const OFDMParams& o = state_.ofdm;
+        if (o.sample_rate == p.ofdm_rate && o.fft_size == p.fft_size && o.cyclic_prefix == p.prefix &&
+            o.cp_samples == 0 && o.pilot_spacing == p.pilot_spacing &&
+            state_.modem.center_freq == p.fc_hz && state_.modem.signal_bw == p.bw_hz)
+            return;
+    }
+    channel_applied_ = 0;
+    channel_preset_->blockSignals(true);
+    channel_preset_->setCurrentIndex(0);
+    channel_preset_->blockSignals(false);
+}
+
 void TxPanel::onChannelPresetSelected(int idx) {
     if (updating_) return;
 
-    // Each preset sets {Fc, BW, sample_rate (if not already high enough)}.
-    // After applying state, we call refreshFromState to re-bound the GUI
-    // sliders, then emit configChanged so the engine re-inits.
-    struct Preset {
-        const char* name;
-        uint32_t    sample_rate;
-        int         fc_hz;
-        int         bw_hz;
-    };
-    static const Preset table[] = {
-        { "Custom",                  0,       0,     0 },         // 0
-        { "SCA 67 kHz (narrow)",     192000,  67000, 7500 },      // 1
-        { "SCA 67 kHz (wide)",       192000,  67000, 10000 },     // 2
-        { "SCA 92 kHz (narrow)",     192000,  92000, 8000 },      // 3
-        { "SCA 92 kHz (wide)",       192000,  92000, 11000 },     // 4
-        // Super-wide spans the entire usable SCA region between RDS and the
-        // 192 kHz Nyquist limit. Lower edge 61 kHz (1 kHz guard above RDS at
-        // 60 kHz), upper edge 96 kHz (= Nyquist; the soundcard physically
-        // can't represent anything beyond it). Fc=78.5k, BW=35k.
-        { "SCA Super-Wide 35 kHz",   192000,  78500, 35000 },     // 5
-        { "L+R Mono (0–15 kHz)",     48000,   7500,  15000 },     // 6
-        { "HF Narrowband 12 kHz",    48000,   12000, 3000 },      // 7
-        { "Wide 24 kHz @ 12k",       96000,   12000, 24000 },     // 8
-    };
-    if (idx <= 0 || idx >= static_cast<int>(sizeof(table)/sizeof(table[0]))) {
+    if (idx <= 0 || idx >= static_cast<int>(sizeof(kChannels)/sizeof(kChannels[0]))) {
+        channel_applied_ = 0;
         return; // "Custom" or out-of-range — leave settings as-is
     }
-    const Preset& p = table[idx];
-    const bool ok = applyEdit("Channel preset", [&p](AppState& s) {
-        s.ofdm.sample_rate  = p.sample_rate;
-        // With Automatic on the device rate is the device's own and is not the
-        // preset's to set: writing it here would be undone when the rate is
-        // resolved, leaving the preset's OFDM rate above it.
-        if (!s.device_rate_automatic) s.modem.sample_rate = p.sample_rate;
-        s.modem.center_freq = static_cast<float>(p.fc_hz);
-        s.modem.signal_bw   = static_cast<float>(p.bw_hz);
-        s.ofdm.target_bw_hz = static_cast<float>(p.bw_hz);
-        s.preset_modified   = true;
-    });
-    if (ok) {
-        // Same reason as onSampleRateChanged: every channel preset sets the
-        // OFDM rate, which is the rate the spectrum analyzer runs at, so it
-        // is the rate of the axis whether or not Automatic kept the device
-        // rate.
+    const ChannelPreset& p = kChannels[idx];
+
+    std::string problem;
+    QString note;
+    {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.spectrum.initFreqs(static_cast<float>(state_.ofdm.sample_rate));
+        const OFDMParams  o0 = state_.ofdm;
+        const FrameParams f0 = state_.frame;
+        const ModemConfig m0 = state_.modem;
+        const bool modified0 = state_.preset_modified;
+        const bool automatic = state_.device_rate_automatic;
+
+        // The band has to lie inside what the device rate can carry.
+        const auto holds = [&p](uint32_t rate) {
+            const float nyq = 0.5f * static_cast<float>(rate);
+            return rate >= p.ofdm_rate && p.fc_hz + 0.5f * p.bw_hz < nyq &&
+                   0.5f * p.bw_hz <= 0.98f * (nyq - p.fc_hz);
+        };
+        // With a device, Automatic decides the rate. Otherwise a rate that is
+        // too low is raised, when the device offers the one that is needed.
+        const uint32_t have = (automatic && hardware_rates_ && auto_rate_hint_ != 0)
+                                  ? auto_rate_hint_
+                                  : state_.modem.sample_rate;
+        if (!holds(have)) {
+            const bool offered = !hardware_rates_ ||
+                (!automatic && std::find(device_rates_.begin(), device_rates_.end(),
+                                         p.device_rate) != device_rates_.end());
+            if (offered) {
+                state_.modem.sample_rate = p.device_rate;
+            } else {
+                problem = "it needs a device rate of " + std::to_string(p.device_rate) +
+                          " Hz, and the device rate here is " + std::to_string(have) +
+                          " Hz. Choose a device or a sample rate that gives " +
+                          std::to_string(p.device_rate) + " Hz, or another channel.";
+            }
+        }
+        if (problem.empty()) {
+            state_.ofdm.sample_rate   = p.ofdm_rate;
+            state_.ofdm.fft_size      = p.fft_size;
+            state_.ofdm.cyclic_prefix = p.prefix;
+            state_.ofdm.cp_samples    = 0;
+            state_.ofdm.pilot_spacing = p.pilot_spacing;
+            state_.ofdm.target_bw_hz  = p.bw_hz;
+            state_.modem.center_freq  = p.fc_hz;
+            state_.modem.signal_bw    = p.bw_hz;
+
+            // What the Opus voice streams of carrier 1 take of the net rate,
+            // as the engine fits them: for each the codec's 6 kb/s, the bytes
+            // each packet adds, and 1 % of margin, at its frame length. With
+            // no stream in use, the engine's own codec counts as one.
+            const auto voice = [](uint32_t frame_ms) {
+                const double packet = 6000.0 * frame_ms / 8000.0 + 2.0 + kLinkPacketCrcBytes;
+                return packet * 8000.0 / frame_ms * 1.01;
+            };
+            double one_bps = 0.0, all_bps = 0.0;
+            int streams = 0;
+            for (size_t i = 0; i < MAX_STREAMS; ++i)
+                if (((state_.carrier1StreamMask() >> i) & 1u) != 0) {
+                    const double v = voice(std::max(1u, state_.stream_configs[i].frame_ms));
+                    one_bps = std::max(one_bps, v);
+                    all_bps += v;
+                    ++streams;
+                }
+            if (streams == 0) {
+                one_bps = all_bps = voice(20);
+                streams = 1;
+            }
+
+            // The mode stays, unless it cannot carry that here: then the mode
+            // with the lowest net rate that can.
+            const LinkRate now = carrierLinkRate(numerologyInputs(state_), 0);
+            if (!now.ok || now.net_bps < all_bps) {
+                const Modulation mod0  = state_.ofdm.modulation;
+                const FECRate    rate0 = state_.frame.fec_rate;
+                const auto lowest = [this](double need) {
+                    const LinkMode* best = nullptr;
+                    double best_bps = 0.0;
+                    for (size_t i = 0; i < kLinkModeStandardCount; ++i) {
+                        const LinkMode* m = linkMode(static_cast<uint8_t>(i));
+                        if (!m) continue;
+                        state_.ofdm.modulation = m->mod;
+                        state_.frame.fec_rate  = m->rate;
+                        const LinkRate r = carrierLinkRate(numerologyInputs(state_), 0);
+                        if (r.ok && r.net_bps >= need && (!best || r.net_bps < best_bps)) {
+                            best = m;
+                            best_bps = r.net_bps;
+                        }
+                    }
+                    return best;
+                };
+                const LinkMode* best = lowest(all_bps);
+                const bool all = best != nullptr;
+                // No mode for all: at least one stream has to get through.
+                if (!all && (!now.ok || now.net_bps < one_bps)) best = lowest(one_bps);
+                state_.ofdm.modulation = best ? best->mod : mod0;
+                state_.frame.fec_rate  = best ? best->rate : rate0;
+                if (!all) {
+                    note = QString("No mode on this channel carries all %1 streams (%2 kb/s with "
+                                   "their packets), so audio will be dropped. Turn a stream off "
+                                   "or choose a wider channel.")
+                               .arg(streams)
+                               .arg(all_bps / 1000.0, 0, 'f', 1);
+                } else {
+                    note = QString("Mode set to %1 %2: %3 (%4 kb/s with %5 packets), more than "
+                                   "the mode before carries on this channel.")
+                               .arg(QString::fromUtf8(modulationName(best->mod)),
+                                    QString::fromUtf8(fecRateName(best->rate)),
+                                    streams == 1 ? QString("an Opus voice stream needs 6 kb/s")
+                                                 : QString("%1 Opus voice streams need 6 kb/s each")
+                                                       .arg(streams))
+                               .arg(all_bps / 1000.0, 0, 'f', 1)
+                               .arg(streams == 1 ? "its" : "their");
+                }
+            }
+            problem = paramEditProblem(o0, f0, m0, state_.plan1.has_value(),
+                                       state_.ofdm, state_.frame, state_.modem);
+            if (problem.empty()) {
+                const LinkRate r = carrierLinkRate(numerologyInputs(state_), 0);
+                if (!r.ok) problem = r.refusal;
+            }
+        }
+        if (problem.empty()) {
+            state_.preset_modified = true;
+            // The analyzer runs at the OFDM rate, so the axis takes it.
+            state_.spectrum.initFreqs(static_cast<float>(state_.ofdm.sample_rate));
+        } else {
+            state_.ofdm  = o0;
+            state_.frame = f0;
+            state_.modem = m0;
+            state_.preset_modified = modified0;
+        }
     }
+    if (!problem.empty()) {
+        // The list goes back to what it showed: nothing has changed.
+        channel_preset_->blockSignals(true);
+        channel_preset_->setCurrentIndex(channel_applied_);
+        channel_preset_->blockSignals(false);
+        emit editRejected(QString("Channel not changed: %1")
+                              .arg(QString::fromStdString(problem)));
+        refreshFromState();
+        return;
+    }
+    channel_applied_ = idx;
     refreshFromState();
-    if (!ok) return;
+    if (!note.isEmpty()) emit editNote(note);
     emit configChanged();
 }
 

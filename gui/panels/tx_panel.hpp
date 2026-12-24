@@ -46,6 +46,9 @@ public:
      *  mark the preset modified, and emits no signal. Call it after
      *  setAvailableSampleRates(), which resets it. */
     void setAutomaticRate(uint32_t rate, const QString& resample_note);
+    /** Why nothing goes out although transmit is keyed; empty when it does.
+     *  The button has a third state for it, with the reason as its tip. */
+    void setTxBlocked(const QString& reason);
 
     /** The rate the Automatic entry currently names; 0 when none. */
     uint32_t automaticRate() const { return auto_rate_hint_; }
@@ -96,6 +99,7 @@ private slots:
     void onCenterInBandToggled(bool on);
     void onAutoBandwidth();              ///< Snap BW to OFDM occupied bandwidth
     void onChannelPresetSelected(int idx);
+    void syncChannelList();
 
 private:
     void buildUi();
@@ -117,6 +121,10 @@ private:
 
     AppState& state_;
 
+    QString      tx_blocked_;   ///< see setTxBlocked()
+    QString      tx_btn_tip_;
+    void         showTxButton(bool on);
+
     QPushButton* tx_btn_;
     QComboBox*   mod_combo_;
     QPushButton* hier_btn_       = nullptr;  // inline "Hier" toggle
@@ -131,6 +139,13 @@ private:
     /// setAutomaticRate() (or, until then, the top of the list given to
     /// setAvailableSampleRates()); 0 when unknown.
     uint32_t     auto_rate_hint_ = 0;
+    /// The list given to setAvailableSampleRates(), and whether it is a
+    /// device's (false: software loopback, any rate).
+    std::vector<uint32_t> device_rates_;
+    bool         hardware_rates_ = false;
+    /// The entry of the channel list in force; a refused one goes back to it.
+    int          channel_applied_ = 0;
+    bool         channel_index_moved_ = false;
     /// The resampled-direction sentence shown in the Automatic entry's tooltip.
     QString      auto_rate_note_;
     QSlider*     gain_slider_;

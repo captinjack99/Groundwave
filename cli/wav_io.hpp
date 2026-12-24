@@ -13,13 +13,19 @@
  * from "missing file" or "truncated chunk".
  *
  * Write support: 16-bit PCM.
+ *
+ * A RIFF file states its sizes in 32 bits, so a WAV holds at most 4 GiB;
+ * larger files are refused (RF64 is neither read nor written). Offsets are
+ * 64-bit: Windows' `long`, and so std::ftell, stops at 2 GiB.
  */
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -35,6 +41,10 @@ struct WavInfo {
     /// True when the file used WAVE_FORMAT_EXTENSIBLE and `bits`/`is_float`
     /// were taken from its SubFormat GUID rather than from wFormatTag.
     bool     extensible  = false;
+    /// Frames the `data` chunk says it holds. More than `num_frames` means the
+    /// file is cut off. 0 when the header does not say (a size of 0xFFFFFFFF,
+    /// which programs that write to a pipe leave behind).
+    uint32_t declared_frames = 0;
 };
 
 inline uint32_t le32(const uint8_t* p) {
@@ -72,6 +82,33 @@ inline int32_t s24(const uint8_t* p) {
     return static_cast<int32_t>(u);
 }
 
+/// The largest RIFF file: its 8-byte header and the 32-bit size it states.
+inline constexpr uint64_t kMaxRiffBytes = 8ull + 0xFFFFFFFFull;
+
+inline bool seek64(std::FILE* f, uint64_t pos) {
+#ifdef _WIN32
+    return _fseeki64(f, static_cast<long long>(pos), SEEK_SET) == 0;
+#else
+    return fseeko(f, static_cast<off_t>(pos), SEEK_SET) == 0;
+#endif
+}
+
+/// Length of an open file in bytes, or -1.
+inline long long size64(std::FILE* f) {
+#ifdef _WIN32
+    if (_fseeki64(f, 0, SEEK_END) != 0) return -1;
+    return _ftelli64(f);
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) return -1;
+    return static_cast<long long>(ftello(f));
+#endif
+}
+
+struct FileCloser {
+    std::FILE* f;
+    ~FileCloser() { if (f) std::fclose(f); }
+};
+
 } // namespace detail
 
 /** Read a WAV file as interleaved float samples in [-1, 1].
@@ -85,43 +122,50 @@ inline bool readFloat(const std::string& path, std::vector<float>& out,
     using detail::fail;
     if (error) error->clear();
 
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return fail(error, "cannot open '" + path + "'");
-    std::fseek(f, 0, SEEK_END);
-    long fsize = std::ftell(f);
-    std::fseek(f, 0, SEEK_SET);
-    if (fsize < 44) {
-        std::fclose(f);
-        return fail(error, "'" + path + "' is too short to be a WAV file");
-    }
-    std::vector<uint8_t> buf(static_cast<size_t>(fsize));
-    if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) {
-        std::fclose(f);
-        return fail(error, "short read on '" + path + "'");
-    }
-    std::fclose(f);
-    if (std::memcmp(buf.data(), "RIFF", 4) != 0 ||
-        std::memcmp(buf.data() + 8, "WAVE", 4) != 0) {
-        return fail(error, "'" + path + "' is not a RIFF/WAVE file");
-    }
+    detail::FileCloser file{std::fopen(path.c_str(), "rb")};
+    std::FILE* f = file.f;
+    if (!f) return fail(error, "cannot open '" + path + "': " + std::strerror(errno));
+    const long long end = detail::size64(f);
+    if (end < 0) return fail(error, "cannot find out the size of '" + path + "'");
+    const uint64_t fsize = static_cast<uint64_t>(end);
+    if (fsize < 44) return fail(error, "'" + path + "' is too short to be a WAV file");
+    if (fsize > detail::kMaxRiffBytes)
+        return fail(error, "'" + path + "' is larger than 4 GB, more than a WAV file can "
+                           "describe (RF64 is not read); split it");
 
-    size_t pos = 12;
+    // Reads n bytes at `at`; only what is needed is ever held in memory.
+    auto readAt = [f](uint64_t at, void* dst, size_t n) {
+        return detail::seek64(f, at) && std::fread(dst, 1, n, f) == n;
+    };
+    const std::string read_error = "cannot read all of '" + path + "'";
+
+    uint8_t riff[12];
+    if (!readAt(0, riff, sizeof(riff))) return fail(error, read_error);
+    if (std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0)
+        return fail(error, "'" + path + "' is not a RIFF/WAVE file");
+
+    uint64_t pos = 12;
     bool fmt_seen = false;
     uint16_t fmt_code = 0;      // wFormatTag as written in the file
     uint16_t eff_code = 0;      // effective tag (unwrapped from EXTENSIBLE)
-    size_t data_off = 0, data_len = 0;
-    while (pos + 8 <= buf.size()) {
-        uint32_t cklen = le32(&buf[pos + 4]);
-        if (std::memcmp(&buf[pos], "fmt ", 4) == 0) {
+    uint64_t data_off = 0, data_len = 0;
+    uint32_t data_declared = 0;
+    info.declared_frames = 0;
+    while (pos + 8 <= fsize) {
+        // The chunk header and, for 'fmt ', as far as the SubFormat tag.
+        uint8_t ck[34] = {};
+        const size_t have = static_cast<size_t>(std::min<uint64_t>(sizeof(ck), fsize - pos));
+        if (!readAt(pos, ck, have)) return fail(error, read_error);
+        const uint32_t cklen = le32(ck + 4);
+        if (std::memcmp(ck, "fmt ", 4) == 0) {
             // Need at least 24 bytes from `pos` to read through the
-            // bits-per-sample field; bail on a truncated fmt chunk rather
-            // than reading past the buffer.
-            if (pos + 24 > buf.size())
+            // bits-per-sample field; bail on a truncated fmt chunk.
+            if (have < 24)
                 return fail(error, "truncated 'fmt ' chunk in '" + path + "'");
-            fmt_code      = le16(&buf[pos + 8]);
-            info.channels = le16(&buf[pos + 10]);
-            info.sample_rate = le32(&buf[pos + 12]);
-            info.bits     = le16(&buf[pos + 22]);
+            fmt_code      = le16(ck + 8);
+            info.channels = le16(ck + 10);
+            info.sample_rate = le32(ck + 12);
+            info.bits     = le16(ck + 22);
             eff_code      = fmt_code;
             if (fmt_code == 0xFFFEu) {
                 // WAVE_FORMAT_EXTENSIBLE: cbSize (2B) then
@@ -129,35 +173,29 @@ inline bool readFloat(const std::string& path, std::vector<float>& out,
                 // 16-byte SubFormat GUID whose leading uint16 is the plain
                 // format tag. That places the tag at fmt-data offset 24,
                 // i.e. `pos + 32`.
-                const uint16_t cb_size =
-                    (pos + 26 <= buf.size()) ? le16(&buf[pos + 24]) : 0;
-                if (cklen < 40 || cb_size < 22 || pos + 34 > buf.size())
+                const uint16_t cb_size = have >= 26 ? le16(ck + 24) : 0;
+                if (cklen < 40 || cb_size < 22 || have < 34)
                     return fail(error,
                         "'" + path + "' declares WAVE_FORMAT_EXTENSIBLE but "
                         "its 'fmt ' chunk has no SubFormat GUID");
-                eff_code = le16(&buf[pos + 32]);
+                eff_code = le16(ck + 32);
                 info.extensible = true;
             }
             info.is_float = (eff_code == 3);
             fmt_seen = true;
-        } else if (std::memcmp(&buf[pos], "data", 4) == 0) {
+        } else if (std::memcmp(ck, "data", 4) == 0) {
             data_off = pos + 8;
+            data_declared = cklen;
             // CRITICAL: clamp the chunk-declared length to what the file
             // actually contains. A malformed/truncated WAV can declare a
-            // huge `data` length; trusting it drives an out-of-bounds heap
-            // read in the sample-conversion loop below.
-            size_t avail = (data_off <= buf.size()) ? buf.size() - data_off : 0;
-            data_len = std::min<size_t>(cklen, avail);
+            // huge `data` length.
+            data_len = std::min<uint64_t>(cklen, fsize - data_off);
             break;
         }
-        // Advance by the chunk — RIFF chunks are WORD-aligned, so an
+        // Advance by the chunk; RIFF chunks are WORD-aligned, so an
         // odd-sized chunk is followed by one pad byte (legal WAVs with an
         // odd-length LIST/bext chunk before `data` misparsed without it).
-        // Guard against an overflowing/garbage cklen that would wrap or
-        // stall the walk.
-        size_t next = pos + 8 + static_cast<size_t>(cklen) + (cklen & 1u);
-        if (next <= pos) break;           // overflow / zero-progress guard
-        pos = next;
+        pos += 8ull + cklen + (cklen & 1u);
     }
     if (!fmt_seen) return fail(error, "no 'fmt ' chunk in '" + path + "'");
     if (data_off == 0) return fail(error, "no 'data' chunk in '" + path + "'");
@@ -181,35 +219,56 @@ inline bool readFloat(const std::string& path, std::vector<float>& out,
         return fail(error, msg);
     }
 
-    const size_t total_samples = data_len / bytes_per_sample;
+    const uint64_t frame_bytes =
+        static_cast<uint64_t>(bytes_per_sample) * std::max<uint16_t>(1, info.channels);
+    if (data_declared != 0xFFFFFFFFu)
+        info.declared_frames = static_cast<uint32_t>(data_declared / frame_bytes);
+
+    const uint64_t total = data_len / bytes_per_sample;
+    const std::string too_large = "'" + path + "' is too large to load into memory (" +
+        std::to_string(data_len >> 20) + " MB of audio); use a shorter file";
+    if (total > static_cast<uint64_t>(SIZE_MAX / sizeof(float))) return fail(error, too_large);
+    const size_t total_samples = static_cast<size_t>(total);
     info.num_frames = static_cast<uint32_t>(
         total_samples / std::max<uint16_t>(1, info.channels));
-    out.resize(total_samples);
+    std::vector<uint8_t> block;
+    try {
+        out.resize(total_samples);
+        block.resize((size_t(1) << 16) * bytes_per_sample);
+    } catch (const std::bad_alloc&) {
+        return fail(error, too_large);
+    }
 
-    // Sample bytes are copied, never aliased: `data_off` is only guaranteed
-    // to be 2-byte aligned, so a reinterpret_cast to int32_t/float would be
-    // an unaligned access.
-    const uint8_t* src = buf.data() + data_off;
-    if (eff_code == 1 && info.bits == 16) {
-        const float scale = 1.0f / 32768.0f;
-        for (size_t i = 0; i < total_samples; ++i) {
-            int16_t v;
-            std::memcpy(&v, src + i * 2, sizeof(v));
-            out[i] = static_cast<float>(v) * scale;
+    // Sample bytes are copied, never aliased.
+    if (!detail::seek64(f, data_off)) return fail(error, read_error);
+    for (size_t done = 0; done < total_samples;) {
+        const size_t n = std::min(size_t(1) << 16, total_samples - done);
+        if (std::fread(block.data(), bytes_per_sample, n, f) != n)
+            return fail(error, read_error);
+        const uint8_t* src = block.data();
+        float* dst = out.data() + done;
+        if (eff_code == 1 && info.bits == 16) {
+            const float scale = 1.0f / 32768.0f;
+            for (size_t i = 0; i < n; ++i) {
+                int16_t v;
+                std::memcpy(&v, src + i * 2, sizeof(v));
+                dst[i] = static_cast<float>(v) * scale;
+            }
+        } else if (eff_code == 1 && info.bits == 24) {
+            const float scale = 1.0f / 8388608.0f;   // 2^23
+            for (size_t i = 0; i < n; ++i)
+                dst[i] = static_cast<float>(detail::s24(src + i * 3)) * scale;
+        } else if (eff_code == 1 && info.bits == 32) {
+            const float scale = 1.0f / 2147483648.0f;   // 2^31
+            for (size_t i = 0; i < n; ++i) {
+                int32_t v;
+                std::memcpy(&v, src + i * 4, sizeof(v));
+                dst[i] = static_cast<float>(v) * scale;
+            }
+        } else {   // eff_code == 3, 32-bit float
+            std::memcpy(dst, src, n * sizeof(float));
         }
-    } else if (eff_code == 1 && info.bits == 24) {
-        const float scale = 1.0f / 8388608.0f;   // 2^23
-        for (size_t i = 0; i < total_samples; ++i)
-            out[i] = static_cast<float>(detail::s24(src + i * 3)) * scale;
-    } else if (eff_code == 1 && info.bits == 32) {
-        const float scale = 1.0f / 2147483648.0f;   // 2^31
-        for (size_t i = 0; i < total_samples; ++i) {
-            int32_t v;
-            std::memcpy(&v, src + i * 4, sizeof(v));
-            out[i] = static_cast<float>(v) * scale;
-        }
-    } else {   // eff_code == 3, 32-bit float
-        std::memcpy(out.data(), src, total_samples * sizeof(float));
+        done += n;
     }
     return true;
 }
@@ -226,6 +285,11 @@ inline bool writeFloat16(const std::string& path, const float* pcm,
     using detail::fail;
     if (error) error->clear();
     if (channels == 0) return fail(error, "channel count must be non-zero");
+
+    // The RIFF size is 36 + the data bytes, in 32 bits.
+    if (num_samples > (0xFFFFFFFFull - 36ull) / sizeof(int16_t))
+        return fail(error, "the audio is too long for a WAV file (more than 4 GB); "
+                           "'" + path + "' was not written");
 
     std::vector<uint8_t> hdr;
     hdr.reserve(44);
@@ -248,7 +312,7 @@ inline bool writeFloat16(const std::string& path, const float* pcm,
     put32(hdr, data_bytes);
 
     FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return fail(error, "cannot create '" + path + "'");
+    if (!f) return fail(error, "cannot create '" + path + "': " + std::strerror(errno));
 
     auto abort_write = [&](const char* what) {
         std::fclose(f);
@@ -259,14 +323,17 @@ inline bool writeFloat16(const std::string& path, const float* pcm,
     if (std::fwrite(hdr.data(), 1, hdr.size(), f) != hdr.size())
         return abort_write("short write of the WAV header");
 
-    std::vector<int16_t> i16(num_samples);
-    for (size_t i = 0; i < num_samples; ++i) {
-        float v = std::max(-1.f, std::min(1.f, pcm[i]));
-        i16[i] = static_cast<int16_t>(v * 32767.f);
+    int16_t i16[4096];
+    for (size_t done = 0; done < num_samples;) {
+        const size_t n = std::min<size_t>(4096, num_samples - done);
+        for (size_t i = 0; i < n; ++i) {
+            float v = std::max(-1.f, std::min(1.f, pcm[done + i]));
+            i16[i] = static_cast<int16_t>(v * 32767.f);
+        }
+        if (std::fwrite(i16, sizeof(int16_t), n, f) != n)
+            return abort_write("short write of the sample data");
+        done += n;
     }
-    if (num_samples > 0 &&
-        std::fwrite(i16.data(), sizeof(int16_t), num_samples, f) != num_samples)
-        return abort_write("short write of the sample data");
 
     if (std::fclose(f) != 0) {
         std::remove(path.c_str());

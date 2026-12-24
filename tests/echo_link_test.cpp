@@ -322,7 +322,7 @@ void tones() {
     e.tone_at = 8.0;
     e.tone_db = 20.0;
     e.tone_s  = 1.5;
-    hold(fft256, "16-QAM, 20 dB over a data carrier, two paths", e, 3.0, 80.0, 5);
+    hold(fft256, "16-QAM, 20 dB over a data carrier, two paths", e, 3.0, 95.0, 5);
 }
 
 /// Error of the cells of symbols [from, to) in dB, and the allocations made there.

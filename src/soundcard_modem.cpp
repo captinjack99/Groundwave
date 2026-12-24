@@ -324,7 +324,7 @@ SoundcardModem::SoundcardModem(const ModemConfig& cfg,
         // polyphase filter and an n_in·L intermediate per call — an OOM /
         // stall. Approximate the ratio with a continued-fraction rational
         // whose terms are capped, logging the residual rate error. (The
-        // GUI file-load path already guards this; the modem ctor did not.) (#17)
+        // GUI file-load path already guards this; the modem ctor did not.)
         constexpr uint32_t LM_CAP = 2048;
         auto boundRatio = [](uint32_t num, uint32_t den,
                              uint32_t cap) -> std::pair<uint32_t,uint32_t> {

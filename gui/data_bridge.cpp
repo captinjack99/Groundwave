@@ -109,7 +109,7 @@ void DataBridge::onTimer() {
 
     // Take a coherent snapshot of all state under the lock, then emit
     // signals OUTSIDE the lock so slot handlers can't deadlock by
-    // re-entering AppState. (Audit found the prior ordering reacquired
+    // re-entering AppState. (The prior ordering reacquired
     // mtx via getStats() between unlock and emit, which left a small
     // window where stats could differ from what alarms saw.)
     ModemStats   stats_snap;

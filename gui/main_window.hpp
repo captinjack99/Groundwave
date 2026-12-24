@@ -16,9 +16,11 @@
 
 #include <QMainWindow>
 #include <QDockWidget>
+#include <QElapsedTimer>
 #include <QLabel>
 #include <QPointer>
 #include <QByteArray>
+#include <functional>
 
 namespace gw {
 
@@ -47,6 +49,14 @@ public:
 
     DataBridge& bridge() { return bridge_; }
 
+    /** Write the configuration to `path`, or read it from there, as Save and
+     *  Load do after their file dialogs. The disk is used with the state lock
+     *  free. */
+    bool saveConfigTo(const QString& path);
+    bool loadConfigFrom(const QString& path);
+    /** TEST SEAM. Called right before the disk is used by the two above. */
+    std::function<void()> test_before_disk_;
+
 protected:
     void closeEvent(QCloseEvent* e) override;
 
@@ -55,6 +65,18 @@ private:
     void buildMenuBar();
     void buildStatusBar();
     void buildKeyboardShortcuts();
+
+    // What a keyed transmitter is doing: announceTx() after the key is
+    // pressed, watchTx() a few times a second.
+    enum class TxSaid { Nothing, Quiet, Sending, Blocked, Off };
+    void announceTx();
+    void watchTx();
+    TxSaid        tx_said_ = TxSaid::Off;
+    QString       tx_why_;
+    uint64_t      tx_frames_seen_ = 0;
+    QElapsedTimer tx_progress_;
+    bool    tx_refused_ = false;   ///< a refusal or a stop was seen at the last look
+    QString link_refusal_seen_;    ///< the engine's, as the readouts last had it
     void exportSpectrumPNG();
     void showAboutDialog();
     void showDeviceDialog();

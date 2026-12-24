@@ -2,6 +2,7 @@
  * @file stream_panel.cpp
  */
 #include "stream_panel.hpp"
+#include <QDir>
 #include "../audio_engine.hpp"
 #include "../style.hpp"
 #include <QHBoxLayout>
@@ -274,6 +275,12 @@ void StreamPanel::onStreamLevels(const std::array<float, MAX_STREAMS>& rms_db) {
         if (v < -60) v = -60;
         if (v > 0)   v = 0;
         rows_[i].level->setValue(v);
+        // The engine ends a recording by itself, on a full disk for one.
+        QToolButton* rec = rows_[i].record_btn;
+        if (engine_ && rec->isChecked() && !engine_->isStreamRecording(i)) {
+            const QSignalBlocker quiet(rec);
+            rec->setChecked(false);
+        }
     }
 }
 
@@ -472,13 +479,19 @@ void StreamPanel::onToggleRecord(int id) {
             btn->setChecked(false);
             return;
         }
-        if (!engine_->startStreamRecording(static_cast<size_t>(id),
-                                            path.toStdString())) {
-            btn->setChecked(false);
-        }
+        if (!recordStreamTo(id, path)) btn->setChecked(false);
     } else {
         engine_->stopStreamRecording(static_cast<size_t>(id));
     }
+}
+
+bool StreamPanel::recordStreamTo(int id, const QString& path) {
+    if (!engine_) return false;
+    if (engine_->startStreamRecording(static_cast<size_t>(id),
+                                      QDir::toNativeSeparators(path).toStdString()))
+        return true;
+    emit notice(QString::fromStdString(engine_->lastFileError()));
+    return false;
 }
 
 void StreamPanel::onToneFreqChanged(int id, int hz) {

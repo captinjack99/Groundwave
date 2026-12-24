@@ -14,6 +14,7 @@
 #include "air_pilot_reader.hpp"
 #include "far_count.hpp"
 #include "fft_engine.hpp"
+#include "float_env.hpp"
 
 #include "sfo_resampler.hpp"
 #include "symbol_mapper.hpp"
@@ -332,7 +333,7 @@ struct CarrierRx::Impl {
     // The run also starts at a missed preamble.
     uint64_t   miss_from_abs = 0;     ///< end of the last preamble found
     uint64_t   frame_prev_abs = 0;    ///< start of the frame before the present one
-    uint32_t   miss_run = 0;          ///< periodic preambles missed in a row
+    uint32_t   miss_run = 0;          ///< periodic preambles missed in a row, no frame read and decoded between
     uint32_t   tune_miss_run = 0;     ///< the same count inside an attempt
 
     // ---- receive state ----
@@ -1842,7 +1843,8 @@ struct CarrierRx::Impl {
     /// The input index of buf[idx]: samples of process() before it. With AFC
     /// the resampler has made the samples and the index is good to its ratio.
     uint64_t inputIndex(size_t idx) const {
-        return st.samples_in - rawAvail() - (buf.size() - idx);
+        const uint64_t at = st.samples_in - rawAvail() - (buf.size() - idx);
+        return sfo_active ? at - std::min<uint64_t>(at, SFOResampler::kDelay) : at;
     }
 
     /// The decoder of a mode; its tables are made at the first call.
@@ -2492,7 +2494,9 @@ struct CarrierRx::Impl {
                 miss_run = 0;
                 miss_from_abs = frame_prev_abs = buf_abs0 + rd;
                 lb_run = 0; lb_pre.clear();
-            } else if (ep.silent) {
+            } else if (ep.silent && ++silent_fails >= SIGNAL_GONE_FRAMES) {
+                // A silent preamble counts as a silent frame that failed does,
+                // no more: one short dropout can fall on a preamble as well as on a frame.
                 loseLock(CarrierLockLoss::SignalGone);
                 return true;
             } else {
@@ -2513,7 +2517,7 @@ struct CarrierRx::Impl {
                 // stays.
                 ++st.preambles_missed;
                 if (miss_run >= kAirPreamblesMissedLimit) {
-                    loseLock(CarrierLockLoss::SamplesLost);
+                    loseLock(CarrierLockLoss::PreamblesMissed);
                     return true;
                 }
                 consume(pre_len);
@@ -2597,6 +2601,14 @@ struct CarrierRx::Impl {
         } else {
             lb_run = 0;
         }
+        // A frame that reads as the declared word and decodes stands where the
+        // lock says: the preambles missed before it were dropouts, and samples
+        // that go missing now did so after it.
+        if (read && decoded && miss_run > 0) {
+            miss_run = 0;
+            miss_from_abs = frame_abs + pre_taken;
+            lb_pre.clear();
+        }
         frame_prev_abs = frame_abs;
         air_f = (air_f + 1) % kAirSuperframeFrames;
         if (air_f == 0) ++air_Z;
@@ -2678,6 +2690,7 @@ CarrierRx::CarrierRx(const CarrierLinkConfig& cfg) : impl_(std::make_unique<Impl
 CarrierRx::~CarrierRx() = default;
 
 size_t CarrierRx::process(const ComplexSample* samples, size_t n, size_t max_frames) {
+    const FlushTinyFloats flush;
     return impl_->process(samples, n, max_frames);
 }
 

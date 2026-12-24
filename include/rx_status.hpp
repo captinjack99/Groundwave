@@ -37,6 +37,7 @@ inline void clearRxReadouts(ModemStats& s) {
     s.evm_percent      = none;
     s.cfo_total_hz     = none;
     s.clock_ppm        = none;
+    s.ber_estimate     = none;
     s.integer_cfo_bins = 0;
 }
 

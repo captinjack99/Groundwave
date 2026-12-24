@@ -19,6 +19,7 @@
  * without the check.
  */
 #include <cstddef>
+#include <cstdint>
 #include <immintrin.h>
 
 namespace gw {
@@ -164,6 +165,99 @@ void addPowerAvx2(const float* cr, const float* ci, float* acc, std::size_t n) {
         _mm256_storeu_ps(acc + j, _mm256_fmadd_ps(r, r, _mm256_fmadd_ps(i, i, a)));
     }
     for (; j < n; ++j) acc[j] += cr[j] * cr[j] + ci[j] * ci[j];
+    _mm256_zeroupper();
+}
+
+std::size_t rampPeakAvx2(const float* cr, const float* ci, std::size_t stride, std::size_t K,
+                         std::size_t G, const float* cosT, const float* sinT, float* best,
+                         std::size_t n) {
+    std::size_t j = 0;
+    for (; j + 8 <= n; j += 8) {
+        __m256 top = _mm256_setzero_ps();
+        for (std::size_t q = 0; q <= G / 2; ++q) {
+            const float* c = cosT + q * K;
+            const float* s = sinT + q * K;
+            __m256 rc = _mm256_setzero_ps(), rs = rc, ic = rc, is = rc;
+            for (std::size_t k = 0; k < K; ++k) {
+                const __m256 r = _mm256_loadu_ps(cr + j + k * stride);
+                const __m256 i = _mm256_loadu_ps(ci + j + k * stride);
+                const __m256 cc = _mm256_broadcast_ss(c + k), ss = _mm256_broadcast_ss(s + k);
+                rc = _mm256_fmadd_ps(r, cc, rc);
+                rs = _mm256_fmadd_ps(r, ss, rs);
+                ic = _mm256_fmadd_ps(i, cc, ic);
+                is = _mm256_fmadd_ps(i, ss, is);
+            }
+            const __m256 ar = _mm256_add_ps(rc, is), ai = _mm256_sub_ps(ic, rs);
+            const __m256 br = _mm256_sub_ps(rc, is), bi = _mm256_add_ps(ic, rs);
+            top = _mm256_max_ps(top, _mm256_fmadd_ps(ar, ar, _mm256_mul_ps(ai, ai)));
+            top = _mm256_max_ps(top, _mm256_fmadd_ps(br, br, _mm256_mul_ps(bi, bi)));
+        }
+        _mm256_storeu_ps(best + j, top);
+    }
+    _mm256_zeroupper();
+    return j;
+}
+
+namespace {
+
+/// (a1, a2) and (b1, b2) hold the smallest and the second smallest of two sets, place by place: those of the union.
+inline void mergeLeastTwo(__m256& a1, __m256& a2, __m256 b1, __m256 b2) {
+    const __m256 high = _mm256_max_ps(a1, b1);
+    a1 = _mm256_min_ps(a1, b1);
+    a2 = _mm256_min_ps(high, _mm256_min_ps(a2, b2));
+}
+
+}  // namespace
+
+void minSumLayerAvx2(const std::uint32_t* var, float* msg, const std::uint32_t* blocks,
+                     std::size_t rows, float* post, float norm) {
+    const __m256 sign = _mm256_set1_ps(-0.f), zero = _mm256_setzero_ps();
+    const __m256 limit = _mm256_set1_ps(50.f), nf = _mm256_set1_ps(norm);
+    constexpr std::size_t kMost = 32;   // blocks whose values are kept between the passes
+    __m256 keep[kMost];
+    for (std::size_t c = 0; c < rows; ++c) {
+        const std::size_t nb = blocks[c];
+        __m256 min1 = _mm256_set1_ps(3.402823466e+38f), min2 = min1, flips = zero;
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint32_t* v = var + 8 * b;
+            const __m256 p = _mm256_set_ps(post[v[7]], post[v[6]], post[v[5]], post[v[4]],
+                                           post[v[3]], post[v[2]], post[v[1]], post[v[0]]);
+            const __m256 x = _mm256_sub_ps(p, _mm256_loadu_ps(msg + 8 * b));
+            const __m256 neg = _mm256_and_ps(_mm256_cmp_ps(x, zero, _CMP_NGE_UQ), sign);
+            const __m256 mag = _mm256_andnot_ps(sign, x);
+            flips = _mm256_xor_ps(flips, neg);
+            keep[b] = _mm256_or_ps(mag, neg);
+            // Operand order: a value that is not a number changes neither.
+            const __m256 other = _mm256_max_ps(min1, mag);
+            min1 = _mm256_min_ps(mag, min1);
+            min2 = _mm256_min_ps(other, min2);
+        }
+        // The two smallest of all eight places, in every place.
+        mergeLeastTwo(min1, min2, _mm256_permute2f128_ps(min1, min1, 1), _mm256_permute2f128_ps(min2, min2, 1));
+        mergeLeastTwo(min1, min2, _mm256_permute_ps(min1, 0x4E), _mm256_permute_ps(min2, 0x4E));
+        mergeLeastTwo(min1, min2, _mm256_permute_ps(min1, 0xB1), _mm256_permute_ps(min2, 0xB1));
+        const int odd = _mm256_movemask_ps(flips);
+        int parity = odd ^ (odd >> 4);
+        parity ^= parity >> 2;
+        parity ^= parity >> 1;
+        const __m256 all = (parity & 1) ? sign : zero;
+        const __m256 out1 = _mm256_min_ps(_mm256_mul_ps(nf, min1), limit);
+        const __m256 out2 = _mm256_min_ps(_mm256_mul_ps(nf, min2), limit);
+        for (std::size_t b = 0; b < nb; ++b) {
+            const std::uint32_t* v = var + 8 * b;
+            const __m256 mag = _mm256_andnot_ps(sign, keep[b]);
+            const __m256 neg = _mm256_xor_ps(_mm256_and_ps(keep[b], sign), all);
+            // Two equal smallest values make min2 = min1, so it does not matter which of them counts.
+            const __m256 out = _mm256_blendv_ps(out1, out2, _mm256_cmp_ps(mag, min1, _CMP_EQ_OQ));
+            const __m256 next = _mm256_or_ps(out, neg);
+            alignas(32) float d[8];
+            _mm256_store_ps(d, _mm256_sub_ps(next, _mm256_loadu_ps(msg + 8 * b)));
+            _mm256_storeu_ps(msg + 8 * b, next);
+            for (int i = 0; i < 8; ++i) post[v[i]] += d[i];
+        }
+        var += 8 * nb;
+        msg += 8 * nb;
+    }
     _mm256_zeroupper();
 }
 

@@ -1,0 +1,554 @@
+/**
+ * @file gui_repair_test.cpp
+ * @brief The transmit, alarm, and file controls of the window, driven as a
+ *        user drives them, with the engine in software loopback.
+ *
+ * Every channel of the channel list is picked on the real panel and has to
+ * deliver audio; a channel the device cannot carry is refused; the alarms after
+ * the signal goes; what the window says when transmit is keyed; the times of
+ * the alarm log; a recording that cannot start; and configuration files, which
+ * are written and read with the state lock free.
+ */
+#include "audio_engine.hpp"
+#include "data_bridge.hpp"
+#include "main_window.hpp"
+#include "dialogs/preset_dialog.hpp"
+#include "panels/alarm_panel.hpp"
+#include "panels/link_budget_panel.hpp"
+#include "panels/rx_panel.hpp"
+#include "panels/stream_panel.hpp"
+#include "panels/tx_panel.hpp"
+#include "link_rate.hpp"
+
+#include <QAction>
+#include <QApplication>
+#include <QComboBox>
+#include <QDir>
+#include <QDoubleSpinBox>
+#include <QElapsedTimer>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QSpinBox>
+#include <QStatusBar>
+#include <QTableWidget>
+
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <thread>
+
+namespace gw {
+struct EngineLinkPeer {
+    static uint64_t received(AudioEngine& e) {
+        return e.carriers_[0].received_packets[0].load();
+    }
+};
+} // namespace gw
+
+using namespace gw;
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool ok, const std::string& what) {
+    std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what.c_str());
+    if (!ok) ++g_fail;
+    std::fflush(stdout);
+}
+
+void spin(int ms) {
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < ms) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+}
+
+bool waitFor(int ms, const std::function<bool()>& done) {
+    QElapsedTimer t;
+    t.start();
+    while (!done()) {
+        if (t.elapsed() > ms) return false;
+        spin(20);
+    }
+    return true;
+}
+
+QComboBox* comboWith(QWidget& w, const QString& prefix) {
+    for (QComboBox* c : w.findChildren<QComboBox*>())
+        for (int i = 0; i < c->count(); ++i)
+            if (c->itemText(i).startsWith(prefix)) return c;
+    return nullptr;
+}
+
+/** A transmit panel and an engine in loopback, wired as the window wires them. */
+struct Rig {
+    AppState state;
+    DataBridge bridge{state};
+    AudioEngine engine{state, bridge};
+    TxPanel panel{state};
+    QString refusal, note;
+
+    explicit Rig(float snr = -1.f) {
+        if (snr >= 0.f) {
+            AudioEngineConfig cfg = engine.engineConfig();
+            cfg.loopback_snr = snr;
+            engine.setEngineConfig(cfg);
+        }
+        panel.refreshFromState();
+        QObject::connect(&panel, &TxPanel::configChanged, &engine, &AudioEngine::onConfigChanged);
+        QObject::connect(&panel, &TxPanel::editRejected, [this](const QString& w) { refusal = w; });
+        QObject::connect(&panel, &TxPanel::editNote, [this](const QString& n) { note = n; });
+    }
+    ~Rig() { engine.shutdown(); bridge.stop(); }
+    bool start() {
+        bool up = false;
+        auto c = QObject::connect(&engine, &AudioEngine::engineStarted, [&up]() { up = true; });
+        bridge.start();
+        engine.startup();
+        const bool ok = waitFor(30000, [&up]() { return up; });
+        QObject::disconnect(c);
+        return ok;
+    }
+    void key() { panel.findChild<QPushButton*>("txBtn")->click(); }
+};
+
+void channels() {
+    std::printf("\n--- every channel from a fresh start ---\n");
+    for (int k = 1; k <= 8; ++k) {
+        Rig r;
+        QComboBox* list = comboWith(r.panel, "SCA 67");
+        if (!list || !r.start()) { check(false, "panel and engine"); return; }
+        const std::string name = list->itemText(k).toStdString();
+        list->setCurrentIndex(k);
+        r.key();
+        const bool heard = waitFor(20000, [&r]() { return EngineLinkPeer::received(r.engine) >= 50; });
+        std::lock_guard<std::mutex> lock(r.state.mtx);
+        const LinkRate rate = carrierLinkRate(linkRateInputs(r.state), 0);
+        const float fc = r.state.modem.center_freq, bw = r.state.modem.signal_bw;
+        uint64_t dropped = r.state.engine_status.audio_dropped_packets;
+        for (uint64_t d : r.state.engine_status.stream_dropped_packets) dropped += d;
+        std::printf("  %d %-32s dev %u ofdm %u fft %u cp 1/%d ps %u fc %.0f bw %.0f %s %s net %.0f\n", k,
+                    name.c_str(), r.state.modem.sample_rate, r.state.ofdm.sample_rate,
+                    r.state.ofdm.fft_size, static_cast<int>(1.f / cpRatio(r.state.ofdm.cyclic_prefix) + 0.5f),
+                    static_cast<unsigned>(r.state.ofdm.pilot_spacing), fc, bw,
+                    modulationName(r.state.ofdm.modulation), fecRateName(r.state.frame.fec_rate),
+                    rate.ok ? rate.net_bps : -1.0);
+        check(heard, name + ": the receiver delivers audio (refusal: '" + r.refusal.toStdString() +
+                         "', notice: " + r.state.engine_status.last_notice.substr(0, 90) + ")");
+        constexpr float kCenter[] = {0.f, 67000.f, 67000.f, 92000.f, 90500.f, 78250.f, 7650.f, 12000.f, 12000.f};
+        check(r.refusal.isEmpty() && fc == kCenter[k], name + ": the channel is in force");
+        check(dropped == 0, name + ": no audio is dropped at the transmitter (" +
+                                std::to_string(dropped) + " packets)");
+        check(r.state.engine_status.last_notice.find("do not fit") == std::string::npos,
+              name + ": the stream fits the channel");
+        check(fc - 0.5f * bw >= 299.f && fc + 0.5f * bw <= 95501.f, name + ": the band is inside 0.3 to 95.5 kHz");
+    }
+}
+
+void refusedChannel() {
+    std::printf("\n--- a 48 kHz device ---\n");
+    Rig r;
+    r.panel.setAvailableSampleRates({48000}, true);
+    QComboBox* list = comboWith(r.panel, "SCA 67");
+    for (const bool automatic : {true, false}) {
+        r.state.device_rate_automatic = automatic;
+        r.refusal.clear();
+        list->setCurrentIndex(1);
+        check(r.refusal.contains("192000"), "SCA 67 is refused and the rate is named: " + r.refusal.toStdString());
+        check(list->currentIndex() == 0, "the list goes back to the entry before");
+        check(r.state.ofdm.sample_rate == 48000 && r.state.modem.center_freq == 12000.f &&
+              r.state.ofdm.fft_size == 256, "nothing changes");
+    }
+    list->setCurrentIndex(7);
+    check(r.state.ofdm.sample_rate == 6000 && r.state.modem.sample_rate == 48000, "HF narrowband fits it");
+}
+
+void alarms() {
+    std::printf("\n--- the signal goes ---\n");
+    Rig r(20.f);
+    RxPanel rx(r.state);
+    if (!r.start()) { check(false, "engine"); return; }
+    r.key();
+    auto receiving = [&r]() {
+        std::lock_guard<std::mutex> lock(r.state.mtx);
+        return r.state.stats.rx_status == RxStatus::Receiving && r.state.stats.frames_ok > 20;
+    };
+    check(waitFor(20000, receiving), "receiving");
+    spin(1000);
+    r.key();
+    spin(5000);
+    auto look = [&r](const char* what, bool lost) {
+        std::lock_guard<std::mutex> lock(r.state.mtx);
+        check(r.state.alarm_status.sync_lost == lost, std::string("Sync Lost is ") + (lost ? "lit " : "out ") + what);
+        check(!r.state.alarm_status.ber_high, std::string("BER High is out ") + what);
+    };
+    look("5 s after the signal", true);
+    {
+        std::lock_guard<std::mutex> lock(r.state.mtx);
+        check(!std::isfinite(r.state.stats.ber_estimate), "the frame error rate has no value");
+        check(!std::isfinite(r.state.stats.snr_db), "the SNR has no value");
+    }
+    r.key();
+    check(waitFor(20000, receiving), "receiving again");
+    spin(2000);
+    look("after reception is back", false);
+    r.key();
+    spin(5000);
+    { std::lock_guard<std::mutex> lock(r.state.mtx); r.state.acknowledgeAlarms(); }
+    spin(1000);
+    look("after Mute", false);
+}
+
+/** The alarm rule alone, on the states the engine publishes. */
+void lossRule() {
+    std::printf("\n--- which silences are a loss ---\n");
+    AppState s;
+    auto look = [&s](RxStatus rx, SyncState sync, uint64_t frames) {
+        s.stats.rx_status = rx;
+        s.stats.sync_state = sync;
+        s.stats.frames_rx = frames;
+        s.updateAlarms();
+        return s.alarm_status.sync_lost;
+    };
+    check(!look(RxStatus::Searching, SyncState::Searching, 0), "nothing received yet: out");
+    look(RxStatus::Receiving, SyncState::Locked, 40);
+    check(look(RxStatus::Searching, SyncState::Searching, 44), "lost between two looks: lit");
+    check(look(RxStatus::Acquiring, SyncState::Acquiring, 44), "while locking again: stays lit");
+    check(!look(RxStatus::Receiving, SyncState::Locked, 50), "received again: out");
+    look(RxStatus::Searching, SyncState::Locked, 50);   // Stop, or a rebuild taking the link down
+    check(!look(RxStatus::Searching, SyncState::Searching, 0), "a rebuild is no loss");
+}
+
+void txSentence() {
+    std::printf("\n--- what the window says when keyed ---\n");
+    AppState state;
+    MainWindow w(state);
+    w.show();
+    spin(2500);
+    QPushButton* tx = w.findChild<QPushButton*>("txBtn");
+    auto action = [&w](const QString& name) {
+        for (QAction* a : w.findChildren<QAction*>())
+            if (a->text() == name) { a->trigger(); return; }
+        check(false, "action " + name.toStdString());
+    };
+    auto said = [&w]() { return w.statusBar()->currentMessage(); };
+    action("Stop engine");
+    spin(800);
+    tx->click();
+    spin(800);
+    check(said().contains("stopped") && !said().contains("transmitting"),
+          "engine stopped: " + said().toStdString());
+    check(tx->text().contains("NOT SENT"), "engine stopped: the button reads " + tx->text().toStdString());
+    check(tx->toolTip().contains("stopped"), "engine stopped: the button's tip gives the reason");
+    action("Start engine");
+    bool ok = waitFor(20000, [&]() { return said().contains("transmitting") && tx->text() == "TX   ON"; });
+    check(ok, "engine running: " + said().toStdString() + " / " + tx->text().toStdString());
+    QComboBox* fec = comboWith(w, "2/5");
+    if (!fec) { check(false, "code rate list"); return; }
+    fec->setCurrentIndex(fec->findText("2/5", Qt::MatchStartsWith));
+    ok = waitFor(8000, [&]() { return tx->text().contains("NOT SENT") && said().contains("nothing is sent"); });
+    check(ok, "a pair that is no mode: " + said().toStdString() + " / " + tx->text().toStdString());
+    tx->click();
+    spin(500);
+    check(tx->text() == "TX  OFF" && said().contains("TX OFF"), "unkeyed: " + said().toStdString());
+    w.close();
+}
+
+void logTimes() {
+    std::printf("\n--- alarm log times ---\n");
+    AppState state;
+    AlarmPanel panel(state);
+    state.alarm_log.push_back({AlarmEvent::Type::SYNC_LOST, 0.f,
+                               AlarmEvent::Clock::now() - std::chrono::hours(2), true});
+    ++state.alarm_log_revision;
+    panel.onAlarmsUpdated(AlarmStatus{});
+    QListWidget* list = panel.findChild<QListWidget*>();
+    const QString text = list->count() > 0 ? list->item(0)->text() : QString();
+    const QRegularExpressionMatch m = QRegularExpression("^(\\d\\d:\\d\\d:\\d\\d) ").match(text);
+    const int ago = m.hasMatch()
+        ? (QTime::fromString(m.captured(1), "HH:mm:ss").secsTo(QTime::currentTime()) + 86400) % 86400 : -1;
+    check(ago >= 7199 && ago <= 7203, "the entry gives the time of day: " + text.toStdString());
+}
+
+void recording() {
+    std::printf("\n--- a recording that cannot start ---\n");
+    AppState state;
+    DataBridge bridge(state);
+    AudioEngine engine(state, bridge);
+    StreamPanel panel(state);
+    panel.setEngine(&engine);
+    QString said;
+    QObject::connect(&panel, &StreamPanel::notice, [&said](const QString& s) { said = s; });
+    const QString bad = QDir::currentPath() + "/no_such_folder/a.wav";
+    check(!panel.recordStreamTo(0, bad), "a file in a folder that is not there is not recorded");
+    check(said.contains("not being recorded") && said.contains("a.wav"), "and the window says why: " + said.toStdString());
+}
+
+void channelList() {
+    std::printf("\n--- the list and the carrier ---\n");
+    Rig r;
+    QComboBox* list = comboWith(r.panel, "SCA 67");
+    QComboBox* cp = comboWith(r.panel, "1/32");
+    if (!list || !cp) { check(false, "lists"); return; }
+    auto center = [&r]() {
+        std::lock_guard<std::mutex> lock(r.state.mtx);
+        return r.state.modem.center_freq;
+    };
+    list->setCurrentIndex(1);
+    emit list->activated(1);
+    check(list->currentIndex() == 1 && center() == 67000.f, "a channel is picked");
+    {
+        std::lock_guard<std::mutex> lock(r.state.mtx);
+        r.state.ofdm.modulation = Modulation::BPSK;
+        r.state.frame.fec_rate = FECRate::Rate_1_4;
+    }
+    r.panel.refreshFromState();
+    check(list->currentIndex() == 1, "another mode leaves the channel named");
+    emit list->activated(1);
+    {
+        std::lock_guard<std::mutex> lock(r.state.mtx);
+        check(r.state.ofdm.modulation != Modulation::BPSK, "picking the channel shown sets it again");
+    }
+    {
+        std::lock_guard<std::mutex> lock(r.state.mtx);
+        r.state.modem.center_freq = 12000.f;
+    }
+    r.panel.refreshFromState();
+    check(list->currentIndex() == 0, "a carrier moved elsewhere reads Custom: " + list->currentText().toStdString());
+    list->setCurrentIndex(1);
+    emit list->activated(1);
+    check(center() == 67000.f, "and picking the channel again sets it");
+    cp->setCurrentIndex(cp->findText("1/32", Qt::MatchStartsWith));
+    check(list->currentIndex() == 0, "a prefix changed on the panel reads Custom: " + list->currentText().toStdString());
+}
+
+void twoStreams() {
+    std::printf("\n--- a channel and its streams ---\n");
+    for (const int streams : {2, 4}) {
+        Rig r;
+        QComboBox* list = comboWith(r.panel, "SCA 67");
+        if (!list) { check(false, "list"); return; }
+        {
+            std::lock_guard<std::mutex> lock(r.state.mtx);
+            for (int i = 0; i < streams; ++i) r.state.stream_configs[i].enabled = true;
+        }
+        const int k = streams == 2 ? 3 : 7;   // SCA 92 narrow, HF narrowband
+        list->setCurrentIndex(k);
+        std::lock_guard<std::mutex> lock(r.state.mtx);
+        const LinkRate rate = carrierLinkRate(linkRateInputs(r.state), 0);
+        if (streams == 2)
+            check(rate.ok && rate.net_bps >= 12000.0,
+                  "the mode carries both streams: " + std::to_string(rate.net_bps));
+        else
+            check(r.note.contains("No mode") && r.note.contains("4 streams"),
+                  "no mode carries four, and the note says so: " + r.note.toStdString());
+    }
+}
+
+void txReasons() {
+    std::printf("\n--- the reason given ---\n");
+    AppState state;
+    MainWindow w(state);
+    w.show();
+    spin(2500);
+    QPushButton* tx = w.findChild<QPushButton*>("txBtn");
+    auto action = [&w](const QString& name) {
+        for (QAction* a : w.findChildren<QAction*>())
+            if (a->text() == name) { a->trigger(); return; }
+        check(false, "action " + name.toStdString());
+    };
+    auto said = [&w]() { return w.statusBar()->currentMessage(); };
+    action("Stop engine");
+    spin(800);
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.ofdm.modulation = Modulation::QPSK;   // whatever the last session left
+        state.frame.fec_rate = FECRate::Rate_1_2;
+        state.hier.enabled = true;
+    }
+    action("Start engine");
+    tx->click();
+    // With no device to open the engine can be up already: then the true refusal.
+    check((said().contains("starting") || said().contains("Hierarchical")) && !said().contains("stopped"),
+          "while it starts: " + said().toStdString());
+    const bool told = waitFor(5000, [&]() {
+        return said().contains("Hierarchical") && tx->text().contains("NOT SENT") &&
+               tx->toolTip().contains("Hierarchical");
+    });
+    check(told, "hierarchical on: " + said().toStdString() + " / " + tx->toolTip().toStdString());
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        const LinkRate rate = carrierLinkRate(linkRateInputs(state), 0);
+        check(!rate.ok && rate.refusal.find("Hierarchical") != std::string::npos,
+              "the readouts' rate refuses it too: " + rate.refusal);
+    }
+    action("Stop engine");
+    spin(800);
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.hier.enabled = false;
+        // Frames of more than 10 s.
+        state.ofdm.fft_size = 8192;
+        state.ofdm.target_bw_hz = 330.f;
+        state.modem.signal_bw = 330.f;
+        const LinkRate rate = carrierLinkRate(linkRateInputs(state), 0);
+        check(rate.ok, "the long frames can run: " + rate.refusal);
+    }
+    action("Start engine");
+    const bool on_air = waitFor(40000, [&]() { return tx->text() == "TX   ON" && said().contains("transmitting"); });
+    check(on_air, "long frames are sent: " + said().toStdString());
+    bool clean = true;
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < 26000) {
+        spin(100);
+        if (tx->text().contains("NOT SENT")) clean = false;
+    }
+    check(clean, "no NOT SENT between long frames");
+    w.close();
+}
+
+void presetNames() {
+    std::printf("\n--- preset names and numbers ---\n");
+    const auto times = [](const char* c, int n) {
+        std::string s;
+        for (int i = 0; i < n; ++i) s += c;
+        return s;
+    };
+    PresetConfig p;
+    p.setName(times("\xD0\xAF", 40).c_str());
+    check(p.getName() == times("\xD0\xAF", 31), "two-byte letters are cut between letters");
+    p.setName(times("\xE2\x82\xAC", 31).c_str());
+    check(p.getName() == times("\xE2\x82\xAC", 21), "three-byte letters are cut between letters");
+    AppState state;
+    PresetDialog d(state);
+    QLineEdit* name = nullptr;
+    QSpinBox* slot = d.findChild<QSpinBox*>();
+    for (QLineEdit* e : d.findChildren<QLineEdit*>())
+        if (!e->placeholderText().isEmpty()) name = e;
+    QTableWidget* table = d.findChild<QTableWidget*>();
+    if (!name || !slot || !table) { check(false, "dialog widgets"); return; }
+    name->setText(QString::fromUtf8(times("\xD0\xAF", 40).c_str()));
+    check(name->text().toUtf8().size() == 62, "the field is limited by bytes: " +
+                                                  std::to_string(name->text().toUtf8().size()));
+    check(table->item(0, 0)->text() == "1", "the table counts from 1");
+    check(slot->minimum() == 1 && slot->maximum() == static_cast<int>(NUM_PRESETS), "so does the slot field");
+    slot->setValue(3);
+    name->setText("third");
+    for (QPushButton* b : d.findChildren<QPushButton*>())
+        if (b->text() == "Save Here") b->click();
+    check(state.presets[2].valid && state.presets[2].getName() == "third", "slot 3 is the third row");
+}
+
+void range() {
+    std::printf("\n--- a range there is none of ---\n");
+    AppState state;
+    LinkBudgetPanel panel(state);
+    const auto spins = panel.findChildren<QDoubleSpinBox*>();
+    QComboBox* terrain = comboWith(panel, "Free Space");
+    if (spins.size() < 4 || !terrain) { check(false, "panel widgets"); return; }
+    auto shown = [&panel]() {
+        for (QLabel* l : panel.findChildren<QLabel*>())
+            if (l->text().endsWith(" km") && !l->text().contains("@")) return l->text();
+        return QString();
+    };
+    spins[0]->setValue(0.001);
+    spins[1]->setValue(-30.0);
+    spins[2]->setValue(-30.0);
+    spins[3]->setValue(20.0);
+    terrain->setCurrentIndex(4);
+    panel.recompute();
+    check(shown() == "under 0.05 km", "no budget: " + shown().toStdString());
+    spins[0]->setValue(100000.0);
+    spins[1]->setValue(30.0);
+    spins[2]->setValue(30.0);
+    spins[3]->setValue(0.0);
+    terrain->setCurrentIndex(0);
+    panel.recompute();
+    check(shown() == "over 500 km", "beyond the search: " + shown().toStdString());
+}
+
+void protectedFile() {
+    std::printf("\n--- a write-protected file ---\n");
+    const QString dir = QDir::currentPath() + "/gui_repair_readonly";
+    QDir().mkpath(dir);
+    const QString path = dir + "/ro.json";
+    QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
+    QFile::remove(path);
+    AppState state;
+    std::string err;
+    check(saveConfigToFile(state, path.toStdString(), &err), "written: " + err);
+    auto bytes = [&path]() {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    };
+    const QByteArray before = bytes();
+    QFile::setPermissions(path, QFile::ReadOwner);
+    state.modem.rx_gain_db = 3.f;
+    check(!saveConfigToFile(state, path.toStdString(), &err), "the save fails");
+    check(err.find("write-protected") != std::string::npos, "with a sentence: " + err);
+    check(bytes() == before, "the file is unchanged");
+    check(QDir(dir).entryList(QDir::Files).size() == 1, "no extra file stays behind");
+    QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner);
+    QDir(dir).removeRecursively();
+}
+
+void configFiles() {
+    std::printf("\n--- configuration files and the state lock ---\n");
+    AppState state;
+    MainWindow w(state);
+    spin(500);
+    int io = 0, free_lock = 0;
+    w.test_before_disk_ = [&]() {
+        ++io;
+        std::thread other([&]() {
+            if (state.mtx.try_lock()) { ++free_lock; state.mtx.unlock(); }
+        });
+        other.join();
+    };
+    const QString path = QDir::currentPath() + "/gui_repair_config.json";
+    { std::lock_guard<std::mutex> lock(state.mtx); state.modem.rx_gain_db = 7.5f; }
+    check(w.saveConfigTo(path), "saved");
+    { std::lock_guard<std::mutex> lock(state.mtx); state.modem.rx_gain_db = 1.f; state.tx_enabled = true; }
+    check(w.loadConfigFrom(path), "loaded");
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        check(state.modem.rx_gain_db == 7.5f && !state.tx_enabled, "the file's values are in force, transmit off");
+    }
+    check(io == 2 && free_lock == 2, "the state lock is free while the disk is used");
+    QFile::remove(path);
+    w.close();
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    QApplication app(argc, argv);
+    app.setApplicationName("Groundwave");
+    app.setOrganizationName("Groundwave");
+    // A scratch settings store beside the working directory, never the user's.
+    const QString root = QDir::currentPath() + "/gui_repair_settings";
+    QDir(root).removeRecursively();
+    QDir().mkpath(root);
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, root);
+
+    const std::string only = argc > 1 ? argv[1] : "";
+    const std::pair<const char*, void (*)()> cases[] = {
+        {"channels", channels}, {"refused", refusedChannel}, {"alarms", alarms}, {"loss", lossRule}, {"tx", txSentence},
+        {"log", logTimes}, {"record", recording}, {"config", configFiles},
+        {"list", channelList}, {"streams", twoStreams}, {"why", txReasons}, {"names", presetNames},
+        {"range", range}, {"readonly", protectedFile}};
+    for (const auto& c : cases)
+        if (only.empty() || only == c.first) c.second();
+
+    QDir(root).removeRecursively();
+    std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

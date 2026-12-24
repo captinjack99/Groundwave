@@ -341,7 +341,7 @@ void SpectrumWidget::animTick() {
 void SpectrumWidget::setDbRange(float min_db, float max_db) {
     // Enforce a minimum non-zero span. dbToY / the waterfall colormap
     // divide by (max_db_ - min_db_); a degenerate min==max range would
-    // produce NaN/inf through std::clamp and paint garbage. (#50)
+    // produce NaN/inf through std::clamp and paint garbage.
     if (max_db <= min_db) max_db = min_db + 1.f;
     min_db_ = min_db;
     max_db_ = max_db;

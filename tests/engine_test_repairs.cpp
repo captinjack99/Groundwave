@@ -1032,7 +1032,7 @@ void testWideOffset(QCoreApplication& app) {
     }
     // Range 0, no shift: the handover does not run, so the run is the same as
     // before it existed (the same two figures printed by the run at the
-    // commit before; see the handoff).
+    // commit before).
     const WideRun z = runWide(app, 0.0, 0.0, 20.0);
     const ModemStats& s = z.run.end.stats;
     std::printf("  range 0, no shift: %s, SNR %.2f dB, wide %d, handovers %llu\n", counts(s).c_str(),
@@ -1889,7 +1889,7 @@ void fb2PilotSetup(AppState& st, AudioEngineConfig& ec, const std::string& src,
     ec.tx_passband_tap_path = tap;
 }
 
-// 15j. The tone reference's lifetime (B-08).
+// 15j. The tone reference's lifetime.
 void testFixB2ToneRef(QCoreApplication& app) {
     std::printf("\n=== 15j. The calibration tone's reference: lifetime and the pilot ===\n");
     const double fs = 192000.0;
@@ -2006,7 +2006,7 @@ void testFixB2ToneRef(QCoreApplication& app) {
     }
 }
 
-// 15k. One spectrum policy and the checked entry (B-12).
+// 15k. One spectrum policy and the checked entry.
 void testFixB2CheckedEntry(QCoreApplication& app) {
     std::printf("\n=== 15k. The checked entry and the spectrum policy ===\n");
     // Run 1: carrier 1 on the second entry's channel; the pilot is read on its capture channel.
@@ -2098,7 +2098,7 @@ void testFixB2CheckedEntry(QCoreApplication& app) {
     }
 }
 
-// 15l. An automatic rate of 0 at the start is retried (B-09).
+// 15l. An automatic rate of 0 at the start is retried.
 void testFixB2RateRetry(QCoreApplication& app) {
     std::printf("\n=== 15l. An automatic rate of 0 at the start is retried ===\n");
     uint64_t builds = 0;

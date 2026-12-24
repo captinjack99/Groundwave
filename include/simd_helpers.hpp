@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace gw {
 namespace simd {
@@ -45,6 +46,24 @@ void conjMul(const float* ar, const float* ai, const float* rr, const float* ri,
 
 /** acc[j] += c_re[j]^2 + c_im[j]^2. */
 void addPower(const float* cr, const float* ci, float* acc, std::size_t n);
+
+/** For j = 0..n-1: the largest |sum over k < K of c[j + k stride] w^(q k)|^2 over
+ *  the ramps q = 0..G-1, w = exp(-j 2 pi / G). `cosT` and `sinT` hold
+ *  cos and sin of 2 pi q k / G at [q K + k] for q = 0..G/2; G is even. The
+ *  ramps q and G - q share their products. */
+void rampPeak(const float* cr, const float* ci, std::size_t stride, std::size_t K,
+              std::size_t G, const float* cosT, const float* sinT, float* best,
+              std::size_t n);
+
+/** One iteration of layered normalized min-sum over `rows` parity checks,
+ *  check by check in order. Check c owns the 8 blocks[c] edges from 8 first
+ *  (first = the blocks before it): `var` is the variable of an edge, `msg` its
+ *  last check-to-variable message. Unused places of the last block point at a
+ *  variable whose posterior is so large that it never is a smallest magnitude.
+ *  Messages are limited to +/-50. False when no vector code can run: then
+ *  nothing was changed, and the caller does it itself. */
+bool minSumLayer(const std::uint32_t* var, float* msg, const std::uint32_t* blocks,
+                 std::size_t rows, float* post, float norm);
 
 }  // namespace simd
 }  // namespace gw

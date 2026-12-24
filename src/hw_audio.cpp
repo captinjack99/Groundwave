@@ -15,7 +15,7 @@
 #define MINIAUDIO_IMPLEMENTATION
 // Vendored single-header: suppress the int/size_t narrowing warnings it
 // trips under /W4 (we removed those from the global suppression set so the
-// DSP core gets them — see CMakeLists #25 — but we can't fix third-party
+// DSP core gets them — see CMakeLists — but we can't fix third-party
 // source). Scoped to just this include via pragma push/pop so our own code
 // below is still checked.
 #ifdef _MSC_VER
@@ -63,7 +63,7 @@ struct HWAudioDevice::Impl {
 
     // Scratch of that mix (the sum, and one ring's samples). Lives here, not
     // on the realtime callback's stack; miniaudio invokes the data callback
-    // non-reentrantly per device, so a shared member is safe. (#47)
+    // non-reentrantly per device, so a shared member is safe.
     static constexpr size_t CB_SCRATCH = 4096;
     std::array<std::array<float, CB_SCRATCH>, 2> cb_scratch;
 

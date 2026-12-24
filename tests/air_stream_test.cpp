@@ -1664,7 +1664,10 @@ void testResetSchedule(const std::vector<RefPlan>& plans) {
         const std::string tag = std::string(rp.name) + " mode " + std::to_string(row.m0) + " after reset";
         Pipe pp(mkCfg(rp, row.m0));
         pp.queueBytes(static_cast<size_t>(sfPayload(rp, row.m0, false)) * 4);
-        check(pp.dec->setMode(1, row.m1), tag + ": setMode accepted");
+        check(pp.dec->setMode(3, row.m1), tag + ": setMode accepted");
+        check(!pp.dec->setMode(2, row.m0), tag + ": a change ahead of one already told is refused");
+        pp.dec->reset();
+        check(pp.dec->setMode(1, row.m1), tag + ": setMode accepted after reset");
         pp.dec->reset();
         pp.enc->start(0, 0);
         for (uint64_t k = 0; k < 3 * kAirSuperframeFrames; ++k) {

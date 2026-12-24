@@ -1,6 +1,6 @@
 /**
  * @file pls_test.cpp
- * @brief PLS bootstrap robustness (#26): the Reed-Muller + soft-combine
+ * @brief PLS bootstrap robustness: the Reed-Muller + soft-combine
  *        codec must (a) round-trip every ModCod and (b) decode at SNRs where
  *        the legacy CRC-8 + 2x-repetition scheme fails outright.
  */

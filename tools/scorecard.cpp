@@ -3,7 +3,7 @@
  * @brief Throughput + link-budget table generator for the Groundwave vs HD Radio
  *        comparison. For each modcod it prints the modem's OWN required Es/N0
  *        (computeThreshold, held within [-1, +2] dB of the measured AWGN closing by
- *        benchmark_waterfall --awgn-gate; currently within 0.5 dB) and the
+ *        benchmark_waterfall --awgn-gate; currently within 1 dB) and the
  *        net info bitrate delivered when the OFDM signal occupies each scenario
  *        bandwidth (carrierNetBitrate of the link built on that numerology: the
  *        mode table's outer code, preambles, auto guard bands, default

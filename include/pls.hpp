@@ -110,7 +110,7 @@ uint8_t plsCRC8(const uint8_t* data, size_t bytes);
 // repeated to fill the symbol's data subcarriers; the receiver soft-combines
 // the repeats (LLR sum) before decoding, so coding gain AND combining gain
 // both apply. Replaces the previous "CRC-8 + 2x hard repetition" which had
-// neither (audit #26).
+// neither.
 // =========================================================================
 
 /// Number of RM(1,4) blocks and total coded bits for one PLS codeword.

@@ -10,14 +10,22 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     # A job that can't be scheduled (retired runner label) or hangs used to
-    # pin the run open until GitHub's 24-hour kill — cap it hard.
-    timeout-minutes: 45
+    # pin the run open until GitHub's 24-hour kill — cap it hard. The tests are
+    # about 50 minutes of processor time in Release on a fast machine, and
+    # the hosted runners have four processors: every leg runs four at a time.
+    timeout-minutes: 120
     strategy:
       # Release and Debug are independent signals; don't cancel one
       # because the other failed.
       fail-fast: false
       matrix:
-        build_type: [Release, Debug]
+        # Debug: the container checks of the library and its own asserts, at -O1,
+        # because unoptimised the signal processing takes hours.
+        include:
+          - build_type: Release
+            flags: ""
+          - build_type: Debug
+            flags: "-O1 -D_GLIBCXX_ASSERTIONS"
     steps:
       - uses: actions/checkout@v4
 
@@ -31,6 +39,7 @@ jobs:
       - name: Configure
         run: cmake -B build -G Ninja
                    -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+                   -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
                    -DBUILD_GUI=ON -DBUILD_TESTS=ON -DBUILD_CLI=ON
 
       - name: Build
@@ -38,7 +47,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest --output-on-failure
+        run: ctest --output-on-failure --parallel 4
 
   # AddressSanitizer + UndefinedBehaviorSanitizer over the whole ctest suite.
   # The DSP core has no assert()s and does ~1200 raw operator[] index
@@ -48,9 +57,10 @@ jobs:
   # something. BUILD_GUI=OFF keeps Qt (and Qt's allocation patterns) out of
   # the picture entirely — every ctest suite in that configuration links
   # gw_core only (the engine_test_* programs, which need Qt, exist only in GUI builds).
+  # RelWithDebInfo: unoptimised, with the checks on top, the suites take hours.
   sanitize-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -62,8 +72,9 @@ jobs:
 
       - name: Configure
         run: cmake -B build-asan -G Ninja
-                   -DCMAKE_BUILD_TYPE=Debug
+                   -DCMAKE_BUILD_TYPE=RelWithDebInfo
                    -DBUILD_GUI=OFF -DBUILD_TESTS=ON -DBUILD_CLI=ON
+                   -DGW_TEST_TIMEOUT_SCALE=10
                    -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g"
                    -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
 
@@ -82,7 +93,7 @@ jobs:
           # job exists for — are unaffected. Turning it on is a separate
           # clean-up pass.
           ASAN_OPTIONS: detect_leaks=0
-        run: ctest --output-on-failure
+        run: ctest --output-on-failure --parallel 4 --timeout 3600
 
   # ThreadSanitizer over the suites that exercise real concurrency: the
   # lock-free RingBuffer producer/consumer test (modem_test 5b) and the
@@ -130,11 +141,10 @@ jobs:
     # windows-2025, where CMake's "Visual Studio 17 2022" generator finds
     # no VS instance. windows-2022 is the image that builds green.
     runs-on: windows-2022
-    # The Debug leg builds the GUI with iterator debugging and runs the
-    # Monte-Carlo suites unoptimised (measured on the development machine,
-    # run 4-wide: computed_params_test 344 s, benchmark_waterfall_awgn_gate
-    # 483 s, the whole suite 8 minutes), so it gets more room than Release.
-    timeout-minutes: 75
+    # The Debug leg builds the GUI with iterator debugging and runs
+    # unoptimised, many times slower than Release: it leaves out the suites
+    # labeled "long" (tests/CMakeLists.txt), which every other leg runs.
+    timeout-minutes: 150
     strategy:
       # Release and Debug are independent signals, as on Linux.
       fail-fast: false
@@ -145,7 +155,11 @@ jobs:
         # iterator is bounds- and validity-checked). ASan/UBSan cover gw_core
         # on Linux; this covers the MSVC STL, the Windows-only code paths and
         # the GUI library.
-        build_type: [Release, Debug]
+        include:
+          - build_type: Release
+            leave_out: "^$"
+          - build_type: Debug
+            leave_out: "^long$"
     steps:
       - uses: actions/checkout@v4
 
@@ -173,7 +187,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest -C ${{ matrix.build_type }} --output-on-failure --parallel 4
+        run: ctest -C ${{ matrix.build_type }} --output-on-failure --parallel 4 --label-exclude "${{ matrix.leave_out }}"
 
   build-macos:
     # macos-13 was retired by GitHub: jobs requesting it were never
@@ -184,7 +198,7 @@ jobs:
     # so it is non-blocking: it reports a signal without failing the run.
     # Remove continue-on-error once macOS is confirmed green.
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     continue-on-error: true
     # arm64 brew prefix. CPATH/LIBRARY_PATH put opus (and any other brew
     # lib) on the compiler's own search path, so <opus/opus.h> resolves
@@ -213,4 +227,4 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest --output-on-failure
+        run: ctest --output-on-failure --parallel 3
