@@ -788,7 +788,7 @@ public:
      *  delay profile, offset, and the pooled estimate's start from them. Off
      *  by default; nothing changes while it is off. Starts from nothing. */
     void setPilotTracking(bool on) {
-        pr_unseen_ = 0; pr_fade_ = -1.0;
+        pr_unseen_ = 0; pr_fade_ = 0.0; pr_fade_err_ = -1.0;
         pr_on_ = on; pr_rows_ = pr_kept_ = 0; pr_t_ = 0.0; pr_shift_ = 0;
         pr_drift_ = pr_dvar_ = pr_rvar_ = 0.0; pr_drift_have_ = false;
         pr_noise_ = pr_noise_w_ = pr_signal_ = pr_fine_ = pr_read_ = 0.0;
@@ -1250,7 +1250,8 @@ private:
     double pr_t_ = 0.0;             ///< symbol durations since the start
     long   pr_shift_ = 0;           ///< window moves so far
     double pr_drift_ = 0.0, pr_dvar_ = 0.0, pr_rvar_ = 0.0;
-    double pr_fade_ = -1.0;         ///< what two neighboring symbols' channels do not have in common, of their power; below 0: not known
+    double pr_fade_ = 0.0;          ///< what two neighboring symbols' channels do not have in common, of their power, less what noise parts
+    double pr_fade_err_ = -1.0;     ///< its error; below 0: not known
     int    pr_unseen_ = 0;          ///< frames in a row whose pilots said no more than noise
     bool   pr_drift_have_ = false;
     std::vector<double> pr_pow_;               ///< PilotHold::power

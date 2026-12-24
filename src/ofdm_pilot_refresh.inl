@@ -133,7 +133,8 @@ void OFDMDemodulator::dropPilotRows(size_t n) {
 }
 
 double OFDMDemodulator::fadeTurnHz(size_t pairs) const {
-    if (!(pr_fade_ > 0.0) || pairs == 0) return 0.0;
+    // Not clear of its own error, it is noise and not a turning channel.
+    if (!(pr_fade_ > 2.0 * pr_fade_err_) || pr_fade_err_ < 0.0 || pairs == 0) return 0.0;
     // Two symbols of a channel spread by a Doppler of f T turns a symbol have
     // (pi f T)^2 of their power apart, and it holds together for 1 / (2 f T).
     const double n = static_cast<double>(pairs), fT = std::sqrt(pr_fade_) / M_PI;
@@ -741,7 +742,7 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
         if (pr_time_[s + 1] - pr_time_[s] > 1.5) continue;
         for (size_t k = 0; k < np; ++k) {
             const cd a = h[s * np + k] - r[s * np + k], b = h[(s + 1) * np + k] - r[(s + 1) * np + k];
-            turn += std::conj(a) * b; p1 += std::norm(a);
+            turn += std::conj(a) * b; p1 += 0.5 * (std::norm(a) + std::norm(b));
         }
         ++pairs; times_sum += 0.5 * (pr_time_[s] + pr_time_[s + 1]);
     }
@@ -752,11 +753,16 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
         out.offset_age = pr_t_ - times_sum / static_cast<double>(pairs);
         // Neighboring pairs share a symbol, so the noise sum telescopes. What a
         // moving channel turns does not: it goes one way for as long as the
-        // channel holds together, which the coherence of the pairs tells.
-        const double coh = std::min(1.0, std::abs(turn) / p1);
+        // channel holds together, which the coherence of the pairs tells. It is
+        // held against the power of both symbols of each pair: against that of
+        // the first alone, the noise of the frame's first and last symbols would
+        // pass for a turning channel, and an offset too small to be told from
+        // that would stay in the lock for good.
+        const double coh = std::abs(turn) / p1;
         const double sn2 = static_cast<double>(L) * var / std::max(p1 / static_cast<double>(pairs), 1e-30);
-        const double lost = std::max(0.0, 1.0 - coh - sn2);
-        pr_fade_ = pr_fade_ < 0.0 ? lost : pr_fade_ + 0.25 * (lost - pr_fade_);
+        const double lost = 1.0 - coh - sn2, err = sn2 * std::sqrt(1.5 / static_cast<double>(pairs));
+        pr_fade_ = pr_fade_err_ < 0.0 ? lost : pr_fade_ + 0.25 * (lost - pr_fade_);
+        pr_fade_err_ = pr_fade_err_ < 0.0 ? err : std::hypot(0.75 * pr_fade_err_, 0.25 * err);
         const double noise_turn = 1.5 * std::sqrt(sn2) / static_cast<double>(pairs) / (2.0 * M_PI * T);
         out.offset_sigma = std::hypot(noise_turn, fadeTurnHz(pairs));
     }

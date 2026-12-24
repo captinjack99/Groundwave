@@ -4,16 +4,20 @@
 //   pilot_refresh_test held      symbols held at the end of a frame, or all of
 //                                it, do not set the delay back
 //   pilot_refresh_test offset    the offset is read with two symbols a frame
+//   pilot_refresh_test certain   the error it claims for the offset is the one it has
 
 #include "fft_engine.hpp"
 #include "ofdm.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstdio>
 #include <memory>
 #include <random>
 #include <string>
+#include <utility>
+#include <vector>
 
 using namespace gw;
 using cd = std::complex<double>;
@@ -41,7 +45,8 @@ OFDMParams plan(uint16_t fft, int carriers) {
     return p;
 }
 
-/// One path whose delay drifts, with an offset, at 20 dB.
+/// One path whose delay drifts, with an offset, at 20 dB unless `noise` says otherwise,
+/// and fading when `doppler`, in turns a symbol, is not 0.
 struct Source {
     OFDMParams p;
     OFDMDemodulator rx;
@@ -50,6 +55,9 @@ struct Source {
     std::normal_distribution<double> g{0.0, std::sqrt(0.5)};
     double delay = 0.0, drift = 0.0, offset_sc = 0.0;
     double symbols = 0.0;
+    double noise = 0.1, doppler = 0.0;
+    cd gain{1.0, 0.0};
+    std::vector<std::pair<double, double>> waves;   ///< turns a symbol and phase
 
     Source(const OFDMParams& q, uint32_t seed) : p(q), rx(q), fft(q.fft_size), rng(seed) {
         const size_t np = rx.allocation().pilotCount();
@@ -60,6 +68,14 @@ struct Source {
     double delayNow() const { return delay + drift * symbols; }
     ComplexBuf symbol() {
         symbols += 1.0;
+        if (doppler > 0.0) {
+            if (waves.empty()) {
+                std::uniform_real_distribution<double> turn(0.0, 2.0 * kPi);
+                for (int i = 0; i < 24; ++i) { const double a = turn(rng); waves.push_back({doppler * std::cos(a), turn(rng)}); }
+            }
+            gain = 0.0;
+            for (const auto& w : waves) gain += std::polar(1.0 / std::sqrt(24.0), 2.0 * kPi * w.first * symbols + w.second);
+        }
         const size_t N = p.fft_size, cp = p.cpLength();
         const auto& al = rx.allocation();
         ComplexBuf bins(N, ComplexSample(0.f, 0.f)), x(N);
@@ -67,7 +83,7 @@ struct Source {
             const double f = b < N / 2 ? static_cast<double>(b) : static_cast<double>(b) - static_cast<double>(N);
             v *= std::polar(1.0, 0.3 + 2.0 * kPi / static_cast<double>(N) *
                                      (offset_sc * symbols * static_cast<double>(p.symbolLength()) - f * delayNow()));
-            bins[b] = ComplexSample(v + 0.1 * cd(g(rng), g(rng)));
+            bins[b] = ComplexSample(v * gain + noise * cd(g(rng), g(rng)));
         };
         for (const size_t b : al.data_indices) {
             const uint32_t r = static_cast<uint32_t>(rng());
@@ -136,12 +152,46 @@ void offset() {
     }
 }
 
+/// The correction leaves an offset alone while it could be an error of the
+/// reading. So an error claimed too large leaves offsets standing for good, and
+/// one claimed too small makes the correction follow noise and fades.
+void certain() {
+    struct C { uint16_t fft; int carriers; double db, doppler; const char* name; };
+    for (const C& c : {C{512, 42, 32.0, 0.0, "few pilots, 32 dB, still"}, C{512, 42, 12.0, 0.0, "few pilots, 12 dB, still"},
+                       C{1024, 800, 32.0, 0.0, "many pilots, 32 dB, still"}, C{1024, 800, 12.0, 0.0, "many pilots, 12 dB, still"},
+                       C{512, 42, 32.0, 0.01, "few pilots, 32 dB, fading"}, C{512, 42, 12.0, 0.05, "few pilots, 12 dB, faster fading"},
+                       C{1024, 800, 32.0, 0.01, "many pilots, 32 dB, fading"}}) {
+        std::vector<double> claimed;
+        double sum = 0.0;
+        for (uint32_t lock = 0; lock < 30; ++lock) {
+            Source s(plan(c.fft, c.carriers), 100 + lock);
+            s.noise = std::pow(10.0, -0.05 * c.db); s.doppler = c.doppler;
+            s.offset_sc = 0.001;
+            const double truth = s.offset_sc * 48000.0 / static_cast<double>(c.fft);
+            for (int f = 0; f < 8; ++f) {
+                const OFDMDemodulator::PilotRefresh r = s.frame(70, kNone, kNone);
+                if (!r.ok || r.offset_pairs == 0) continue;
+                claimed.push_back(r.offset_sigma);
+                sum += (r.offset_hz - truth) * (r.offset_hz - truth);
+            }
+        }
+        if (claimed.empty()) { check(false, std::string(c.name) + ": the offset is read"); continue; }
+        const double real = std::sqrt(sum / static_cast<double>(claimed.size()));
+        std::sort(claimed.begin(), claimed.end());
+        const double mid = claimed[claimed.size() / 2], high = claimed[claimed.size() * 9 / 10];
+        std::printf("  %s: error %.4f Hz, claimed %.4f in the middle, %.4f at 90 %%\n", c.name, real, mid, high);
+        if (c.doppler == 0.0) check(high < 4.0 * real, std::string(c.name) + ": the claimed error is not far above the real one");
+        check(mid > 0.5 * real, std::string(c.name) + ": nor below it");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const std::string what = argc > 1 ? argv[1] : "";
     if (what == "held") held();
     else if (what == "offset") offset();
+    else if (what == "certain") certain();
     else { std::printf("no such section\n"); return 2; }
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

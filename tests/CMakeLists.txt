@@ -955,7 +955,7 @@ target_compile_definitions(cell_noise_plain_test PRIVATE GW_CELL_NOISE_PLAIN)
 # The pilots' tracker, driven directly.
 add_executable(pilot_refresh_test pilot_refresh_test.cpp)
 target_link_libraries(pilot_refresh_test gw_core)
-foreach(section held offset)
+foreach(section held offset certain)
     add_test(NAME pilot_refresh_test_${section} COMMAND pilot_refresh_test ${section})
 endforeach()
 
