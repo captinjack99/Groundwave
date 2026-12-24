@@ -6910,7 +6910,11 @@ void AudioEngine::publishTxChange(Carrier& c) {
     ModemStats& s = statsOf(c);
     s.tx_change_mode = c.link && tx_enabled_ ? c.link->tx().pendingMode() : -1;
     if (s.tx_change_mode < 0) return;
-    s.tx_mode_now       = c.link->tx().mode();
+    s.tx_mode_now = c.link->tx().mode();
+    if (s.tx_mode_now == s.tx_change_mode) {   // the next frame is the first in the new mode
+        s.tx_change_mode = -1;
+        return;
+    }
     s.tx_change_seconds = static_cast<float>(c.link->tx().secondsUntilModeChange());
 }
 

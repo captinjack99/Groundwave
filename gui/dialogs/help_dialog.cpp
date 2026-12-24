@@ -79,7 +79,7 @@ QString HelpDialog::guideHtml() const {
 
 <p>Groundwave carries digital audio in the <b>SCA subcarrier</b> space of
 an FM broadcast signal, the room above the stereo and RDS subcarriers
-(classically 67 and 92 kHz), as up to seven Opus streams, each mono. You
+(classically 67 and 92 kHz), as up to seven Opus streams, mono or stereo. You
 set up the signal here and watch it decode in loopback before feeding it
 to a transmitter. The waveform is band-agnostic, so it also drives a
 soundcard or any audio-bandwidth link. See the <b>RF / DSP Concepts</b>
@@ -132,10 +132,11 @@ center frequency):</p>
 configures one audio stream. Enable a stream, set its bitrate, pick a
 source (Test Tone / Silence / Mic / File), and the engine starts carrying
 it over the modem. Up to seven streams can run; the eighth is reserved.
-Each stream is sent as one channel, so a stereo source arrives as
-mono.</p>
+Set a stream to <b>Mono</b> or <b>Stereo</b>. The line under a stereo stream
+says what is sent: it goes out as mono when its bit rate is too low (see
+<b>Stereo</b> under Concepts).</p>
 <p>The decoded streams are mixed together and played on the system's
-default output, in the center of the stereo picture. The record button
+default output, each with its left and right. The record button
 (●) writes one stream's decoded audio to a WAV file.</p>
 
 <h3 style="color:#0099FF;">5. Going Live: Hardware Audio</h3>
@@ -221,10 +222,27 @@ split into two byte-interleaved codewords. The Info panel's <b>Engine</b>
 section shows the outer code of the mode on the air.</p>
 <p>The receive decoder is <b>layered min-sum belief propagation</b>.</p>
 
+<h3 style="color:#0099FF;">Stereo</h3>
+<p>Music goes as Opus stereo from 24 kb/s a stream (28 with 10 ms packets).
+Voice goes as <b>Mid</b> (left plus right) and <b>Side</b> (left minus right)
+from 16 kb/s. Below that a stream is sent as mono.</p>
+<p><b>Stereo on two layers:</b> the <b>Stereo…</b> button beside the
+Modulation box puts Mid on a strong QPSK layer and Side on a weak one. A
+listener with a weak signal keeps the whole program in mono, with a width made
+from the Mid, and a listener with a stronger signal hears the true stereo. The
+change is a crossfade, without a gap. There are twelve such modes, with a
+choice of code rate for each layer and a ratio of 1 or 2 between the layers.
+At ratio 2 the second layer costs a mono listener 0.8 to 2.0 dB. Voice needs
+at least 7.7 kb/s in each layer, so a 2.3 kHz SSB channel cannot carry stereo
+this way.</p>
+<p>A stream reads <b>Stereo</b>, <b>Part stereo</b>, or <b>Mono (width
+synthesized)</b> at the receiver. A change of mode is announced on the screen
+only, with the time left, and takes effect after one to two superframes (14 to
+28 s on the default plan). Nothing is added to the sound.</p>
+
 <h3 style="color:#0099FF;">Controls that are not available</h3>
-<p>Hierarchical Modulation, ORBGRAND, BICM-ID, and Decision-Directed
-Channel Estimation do not run on the present air interface. The program says so when one is turned on. With
-hierarchical modulation on, nothing is sent until it is turned off again.
+<p>ORBGRAND, BICM-ID, and Decision-Directed
+Channel Estimation do not run on the present air interface. The program says so when one is turned on.
 You choose the mode at the transmitter, and the receiver reads it from the
 signal.</p>
 
@@ -311,7 +329,7 @@ QString HelpDialog::shortcutsHtml() const {
 <p style="color:#8E8E93;">Theme (Light / Dark), spectrum display options,
 and <b>Operate mode</b> (hides the engineering panels) are on the
 <b>View</b> menu; Operate mode is also on the toolbar. Device and
-hierarchical configuration open as floating palettes, and the app keeps
+stereo layer settings open as floating palettes, and the app keeps
 running while they're up.</p>
 
 <h3 style="color:#0099FF;">Spectrum Widget</h3>
@@ -404,7 +422,7 @@ QString HelpDialog::aboutHtml() const {
 <p style="color:#C7C7CC; font-size:13px;">
 <b>Groundwave: digital voice, down to earth</b><br/>
 A software-defined modem for carrying digital audio on an FM station's
-<b>SCA subcarrier</b>, up to seven Opus streams, each mono, in the
+<b>SCA subcarrier</b>, up to seven Opus streams, mono or stereo, in the
 subsidiary-carrier space above stereo and RDS, with the same waveform
 driving a soundcard or any audio-bandwidth link. Built end-to-end in
 C++17 with Qt 6 for the GUI and miniaudio + Opus for I/O.</p>
@@ -415,7 +433,8 @@ C++17 with Qt 6 for the GUI and miniaudio + Opus for I/O.</p>
   <li>Modulations BPSK through QAM-4096</li>
   <li>LDPC FEC at 11 rates from 1/4 to 9/10 with layered min-sum decoding</li>
   <li>Reed-Solomon outer code on the modes the mode table gives one (16 parity bytes per codeword, interleaved codewords)</li>
-  <li>Up to 7 simultaneous Opus-coded mono audio streams; voice streams carry inband FEC, and the UI shows the protection each stream actually embeds</li>
+  <li>Up to 7 simultaneous Opus-coded audio streams, mono or stereo; voice streams carry inband FEC, and the UI shows the protection each stream actually embeds</li>
+  <li>Stereo on two layers: Mid on a strong QPSK layer and Side on a weak one, so a weak signal keeps the program in mono</li>
   <li>Channel estimation per carrier run, delay-compensated: Wiener (MMSE) or local pilot interpolation, chosen at every preamble</li>
   <li>PAPR reduction via tone reservation</li>
   <li>Spectral mask from guard carriers and optional CP windowing, with real-IF converter filters sized per allocation (image rejection, bounded delay spread)</li>

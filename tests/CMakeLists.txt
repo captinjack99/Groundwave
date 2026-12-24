@@ -365,6 +365,18 @@ if(TARGET gw_encode AND TARGET gw_decode AND TARGET gw_modem)
                      ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
+# Stereo through the tools: one-layer and layered modes, noise between the two
+# layers, and the refusals.
+if(TARGET gw_encode AND TARGET gw_decode AND TARGET gw_modem)
+    add_executable(cli_stereo_test cli_stereo_test.cpp)
+    target_link_libraries(cli_stereo_test gw_core)
+    add_dependencies(cli_stereo_test gw_encode gw_decode gw_modem)
+    add_test(NAME cli_stereo_test
+             COMMAND cli_stereo_test $<TARGET_FILE:gw_encode>
+                     $<TARGET_FILE:gw_decode> $<TARGET_FILE:gw_modem>
+                     ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
 # gw_modem across a clock slip, end to end through the real executable. The
 # receiver is CarrierRx on the stream air interface (FFT 256, QPSK 1/2: frames
 # of 186 ms, a preamble every 4 frames). The slip is dropped at the first pass

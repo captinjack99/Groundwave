@@ -11,7 +11,7 @@ Groundwave is a software-defined modem that carries digital audio in the
 the stereo and RDS subcarriers where analog SCA services have long sat at 67
 and 92 kHz. A traditional SCA is one mono channel with about 5 kHz of audio.
 Groundwave puts a coded **OFDM** signal there that carries up to seven Opus
-audio streams at once, each one mono, with forward error correction.
+audio streams at once, each in mono or stereo, with forward error correction.
 
 The waveform is **band-agnostic**, so the same modem also drives a soundcard, a
 virtual cable, or any other audio-bandwidth link. FM SCA is the use it was built
@@ -47,13 +47,20 @@ transmitter.
   outer code on the modes the mode table gives one (16 parity bytes per RS
   codeword, two byte-interleaved codewords when the payload is longer than one
   255-byte codeword). Data is accepted only when it passes its CRC.
-- **Audio**: up to seven **Opus** streams. The GUI sends each as one channel,
-  so a stereo source is mixed to mono. Each stream is set to voice or music: voice streams
+- **Audio**: up to seven **Opus** streams, each mono or stereo. Music goes as
+  Opus stereo, and voice as a Mid and a Side packet. Each stream is set to voice or music: voice streams
   run Opus's VoIP application with **inband FEC**, and music streams run the
   audio application and rely on packet loss concealment. A stream can also carry
   **DRED** (Opus Deep REDundancy) when libopus was built with it (see below) and
   the configuration file asks for it. The program shows which protection each
   stream has.
+- **Stereo on two layers**: twelve modes put the Mid of a stereo program on a
+  strong QPSK layer and the Side on a weak one. A listener with a weak signal
+  keeps the whole program in mono, with a width made from the Mid, and a
+  listener with a stronger signal hears the true stereo. The change is a
+  crossfade, without a gap. See
+  [`docs/ARCHITECTURE_MS_HIER.md`](docs/ARCHITECTURE_MS_HIER.md) for the rates,
+  the signal each layer needs, and the limits.
 - **Receiver**: reads the mode and its place in the stream from the pilots, with
   no header in the frames, and corrects carrier and sample-rate offsets (AFC,
   AGC, SFO tracking). The operator chooses the mode at the transmitter.
@@ -73,8 +80,10 @@ reading services for the visually impaired, second-language and ethnic
 programming, niche music, background-music feeds, and simple data. Groundwave
 brings that space up to date:
 
-- **More programs in the same slot.** Several Opus mono streams where analog SCA
-  carried one channel.
+- **More programs in the same slot.** Several Opus streams where analog SCA
+  carried one mono channel, in stereo where the bit rate allows: from 16 kb/s a
+  stream for voice and 24 kb/s for music. Stereo on two layers needs a wider
+  channel than SSB: a 2.3 kHz channel cannot carry it.
 - **Better audio.** Opus in place of a narrow analog subcarrier.
 - **Protection against errors.** LDPC and Reed-Solomon coding, with Opus's own
   loss protection behind them, cover short fades that an analog channel would
@@ -204,8 +213,11 @@ See [`vcpkg-overlay/README.md`](vcpkg-overlay/README.md).
   from its first preamble to its last whole codeword. `gw_modem` runs a live
   session: software loopback (with optional noise and a test clock slip),
   transmit or receive on real audio devices, or a loop through a virtual cable.
-  `gw_decode` exits 3 when it finds nothing to decode. Run any tool with
-  `--help` for its options.
+  `gw_decode` exits 3 when it finds nothing to decode. For stereo, `gw_encode`
+  and `gw_modem` take `--stereo auto|mono|opus|ms`, `--layers <mid
+  rate>+<side rate>`, `--alpha 1|2`, `--mid-bps`, and `--side-bps`, and
+  `gw_decode` takes `--side received|blend`. Run any tool with `--help` for its
+  options.
 
 ## Tests
 

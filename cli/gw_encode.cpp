@@ -2,7 +2,8 @@
  * @file gw_encode.cpp
  * @brief CLI: WAV audio -> Groundwave real passband file (float32).
  *
- * Reads a WAV input, encodes it with Opus, pushes the packets to a
+ * Reads a WAV input, encodes it with Opus (a two-channel program in stereo,
+ * cli_stereo.hpp), pushes the packets to a
  * gw::CarrierTx (stream 0) and writes the frames it emits, up-converted to a
  * real passband at the center frequency, as float32 samples. The file is the
  * carrier's on-air layout from superframe 0, frame 0:
@@ -25,19 +26,20 @@
  *   -F <fft_size>
  *   -s <sample_rate>
  *   -b <opus bitrate bps>
+ *   --stereo <auto|mono|opus|ms>, --content <music|voice>
+ *   --layers <strong+weak> [--alpha 1|2] [--mid-bps bps] [--side-bps bps]
  *   -c <center freq Hz>
  *   --headless  : do not print progress
  */
 #include "wav_io.hpp"
 #include "cli_link.hpp"
+#include "cli_stereo.hpp"
 #include "cli_text.hpp"
 #include "types.hpp"
 #include "ofdm.hpp"
 #include "carrier_link.hpp"
 #include "opus_codec.hpp"
-#include "stereo_form.hpp"
 #include "iq_converter.hpp"
-#include "snr_calculator.hpp"   // modulationName / fecRateName
 
 #include <algorithm>
 #include <cmath>
@@ -65,11 +67,11 @@ void usage() {
         "  -F: fft size, power of two (default: 256)\n"
         "  -s: sample rate Hz (default: 48000)\n"
         "  -b: opus bitrate bps (default: 24000, or the most the mode carries\n"
-        "      when that is less; at least 6000)\n"
+        "      when that is less; at least 6000). Not with --layers\n"
         "  -c: center frequency Hz for IQ upconvert (default: 12000)\n"
         "  --headless: suppress progress output on stderr (errors and warnings still\n"
         "      print)\n"
-        "%s"
+        "%s%s"
         "The output is the carrier's stream (a preamble first; the plan sets the\n"
         "frame's length and how often a preamble recurs) as real float32 passband,\n"
         "followed by one OFDM symbol of silence. Decode it with gw_decode or any\n"
@@ -84,7 +86,7 @@ void usage() {
         "    holds no audio, or does not fit in memory\n"
         "  3 the output file cannot be created\n"
         "  4 the Opus encoder failed, or the link refused a packet\n"
-        "  5 writing the output failed (disk full or device removed)\n", cli::frameOptionUsage());
+        "  5 writing the output failed (disk full or device removed)\n", cli::stereoOptionUsage(), cli::frameOptionUsage());
 }
 
 using cli::parseMod;
@@ -115,6 +117,7 @@ static int run(int argc, char** argv) {
     bool       headless = false;
 
     cli::FrameOptions fo;
+    cli::StereoOptions so;
 
     // Every token must be recognised and every value-taking option must have
     // its value: silently ignoring "-M qam16" encoded at the default QPSK and
@@ -128,7 +131,7 @@ static int run(int argc, char** argv) {
         const bool takes_value =
             (a == "-i" || a == "-o" || a == "-m" || a == "-f" ||
              a == "-F" || a == "-s" || a == "-b" || a == "-c" ||
-             cli::isFrameOption(a));
+             cli::isFrameOption(a) || cli::isStereoOption(a));
         if (!takes_value) {
             cli::say(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
@@ -143,6 +146,14 @@ static int run(int argc, char** argv) {
         if (cli::isFrameOption(a)) {
             std::string e;
             if (!cli::parseFrameOption(a, v, fo, e)) {
+                cli::say(stderr, "Error: %s\n", e.c_str());
+                return 1;
+            }
+            continue;
+        }
+        if (cli::isStereoOption(a)) {
+            std::string e;
+            if (!cli::parseStereoOption(a, v, so, e)) {
                 cli::say(stderr, "Error: %s\n", e.c_str());
                 return 1;
             }
@@ -217,8 +228,14 @@ static int run(int argc, char** argv) {
                      static_cast<double>(nyquist));
         return 1;
     }
-    const int mode = cli::requireCliLinkMode(mod, fec);
+    const int mode = cli::requireToolMode(fo, mod, fec);
     if (mode < 0) return 1;
+    const std::string mode_name = cli::toolModeName(fo, mod, fec);
+    if (fo.layered_mode != 0 && bps_given) {
+        cli::say(stderr, "Error: -b does not go with --layers: give --mid-bps and "
+                 "--side-bps.\n");
+        return 1;
+    }
 
     // Read WAV
     std::vector<float> pcm;
@@ -274,19 +291,18 @@ static int run(int argc, char** argv) {
     // Net payload rate of the mode, preamble cost included.
     const double net_bps = carrierNetBitrate(cfg, static_cast<uint8_t>(mode));
     if (net_bps <= 0.0) {
-        cli::say(stderr, "Error: %s %s carries nothing on this plan.\n",
-                     modulationName(mod), fecRateName(fec));
+        cli::say(stderr, "Error: %s carries nothing on this plan.\n", mode_name.c_str());
         return 1;
     }
     // Without -b the Opus bitrate is fitted to it (never above 24 kbps).
-    if (!bps_given) {
+    if (!bps_given && fo.layered_mode == 0) {
         opus_bps = cli::fitOpusBps(net_bps);
         if (opus_bps < 6000) {
             cli::say(stderr,
-                "Error: %s %s carries %.0f bit/s at -F %u, -s %u: too little "
+                "Error: %s carries %.0f bit/s at -F %u, -s %u: too little "
                 "for Opus at its 6000 bps minimum.\n"
                 "       Pick a weaker-protection -f (higher rate) or a larger FFT.\n",
-                modulationName(mod), fecRateName(fec), net_bps, fft_size, sample_rate);
+                mode_name.c_str(), net_bps, fft_size, sample_rate);
             return 1;
         }
         if (!headless)
@@ -301,55 +317,43 @@ static int run(int argc, char** argv) {
     oc.sample_rate = info.sample_rate;
     oc.channels    = static_cast<uint8_t>(info.channels);
     oc.bitrate     = opus_bps;
-    oc.frame_ms    = 20.f;
+    oc.frame_ms    = cli::kCliFrameMs;
     oc.vbr         = false;
-    // A WAV/tone payload is music, not speech: inband FEC (LBRR) exists
-    // only on the SILK path, so asking for it on a music stream produces
-    // nothing but a warning.
-    oc.content     = OpusContentType::Music;
-    oc.inband_fec  = false;
-    OpusAudioEncoder enc(oc);
-    // Stereo or mono by the rate, as the modem application decides it. A
-    // stereo input sent as mono is the mean of left and right on both
-    // channels, coded as one.
-    bool send_mono = false;
-    if (info.channels == 2) {
-        const StereoForm form = chooseStereoForm(false, oc.frame_ms, opus_bps);
-        send_mono = form == StereoForm::Mono;
-        enc.forceChannels(send_mono ? 1 : 2);
-        if (send_mono) {
-            const uint32_t need = stereoNeededBps(false, oc.frame_ms);
-            if (bps_given)
-                cli::say(stderr, "Warning: at %u bps this stereo input is sent as mono; stereo "
-                                 "needs %u bps. To keep both channels, raise -b to %u (a faster "
-                                 "mode, -m/-f, may be needed to carry it).\n", opus_bps, need, need);
-            else
-                cli::say(stderr, "Warning: at %u bps this stereo input is sent as mono; stereo "
-                                 "needs %u bps. To keep both channels, pick a faster mode with "
-                                 "-m/-f, for example -m qam64.\n", opus_bps, need);
-        }
-    }
-    const size_t opus_frame_samples = oc.frameSamplesTotal();
-
-    // The stream against the link: what one Opus stream costs with its packet
-    // header and CRC, against the net rate. A stream the link cannot carry in
-    // real time would still encode to a file (the queue just drains) but not
-    // play back at its own speed; refuse it up front.
-    const double frame_s = static_cast<double>(oc.frame_ms) / 1000.0;
-    const size_t nominal_opus_bytes = static_cast<size_t>(
-        (static_cast<double>(opus_bps) * frame_s) / 8.0 + 0.5);
-    const double need_bps =
-        static_cast<double>(nominal_opus_bytes + cli::kPacketOverheadBytes) * 8.0 / frame_s;
-    if (net_bps < need_bps) {
-        cli::say(stderr,
-            "Error: Opus at %u bps needs %.0f bit/s on the link (%zu bytes per "
-            "%.0f ms packet plus %zu bytes of header and CRC) but %s %s carries "
-            "%.0f bit/s at -F %u, -s %u.\n"
-            "       Lower -b, or pick a weaker-protection -f (higher rate).\n",
-            opus_bps, need_bps, nominal_opus_bytes, static_cast<double>(oc.frame_ms),
-            cli::kPacketOverheadBytes, modulationName(mod), fecRateName(fec),
-            net_bps, fft_size, sample_rate);
+    // Inband FEC (LBRR) exists only on the SILK path, so asking for it on a
+    // music stream produces nothing but a warning.
+    oc.content     = so.voice ? OpusContentType::Voice : OpusContentType::Music;
+    oc.application = so.voice ? OpusApplication::VoIP : OpusApplication::Audio;
+    oc.inband_fec  = so.voice;
+    // Stereo or mono by the content and the rate, as the modem application
+    // decides it, unless --stereo says.
+    cli::SendPlan plan;
+    std::string plan_err;
+    if (!cli::planSend(so, cfg, static_cast<uint8_t>(mode), mode_name, info.channels,
+                       info.sample_rate, opus_bps, plan, plan_err)) {
+        cli::say(stderr, "Error: %s\n", plan_err.c_str());
         return 1;
+    }
+    if (info.channels == 2 && plan.form == StereoForm::Mono &&
+        so.choice == cli::StereoChoice::Auto) {
+        const uint32_t need = stereoNeededBps(so.voice, oc.frame_ms);
+        if (bps_given)
+            cli::say(stderr, "Warning: at %u bps this stereo input is sent as mono; stereo "
+                             "needs %u bps. To keep both channels, raise -b to %u (a faster "
+                             "mode, -m/-f, may be needed to carry it).\n", opus_bps, need, need);
+        else
+            cli::say(stderr, "Warning: at %u bps this stereo input is sent as mono; stereo "
+                             "needs %u bps. To keep both channels, pick a faster mode with "
+                             "-m/-f, for example -m qam64.\n", opus_bps, need);
+    }
+    cli::AudioSender sender(oc, plan);
+    const size_t opus_frame_samples = oc.frameSamplesTotal();
+    if (!headless && plan.layered) {
+        if (plan.form == StereoForm::MidSide)
+            cli::say(stderr, "Mid at %u bps on the strong layer, Side at %u bps on the weak "
+                     "one.\n", plan.bps, plan.side_bps);
+        else
+            cli::say(stderr, "%s at %u bps on the strong layer.\n",
+                     cli::stereoFormName(plan.form), plan.bps);
     }
 
     // Up-convert real passband at center_hz
@@ -375,11 +379,13 @@ static int run(int argc, char** argv) {
     bool capacity_error = false, opus_error = false;
 
     // Emit one frame (with its preamble when due) to the file.
+    uint64_t air_samples = 0;
     auto write_frame = [&]() -> bool {
         ComplexBuf bb;
         tx.emitFrame(bb);
         std::vector<float> passband;
         upconv.upconvert(bb, passband);
+        air_samples += passband.size();
         if (std::fwrite(passband.data(), sizeof(float), passband.size(), fout)
             != passband.size()) {
             io_error = true;
@@ -389,27 +395,24 @@ static int run(int argc, char** argv) {
     };
 
     // Encode one Opus frame worth of PCM (already zero-padded to a whole
-    // frame by the caller), queue it, and send every frame the queue fills.
-    std::vector<float> mean_pair;
+    // frame by the caller), queue it, and send every frame that is due. In one
+    // layer a frame is due when the queue fills it. A layered mode goes at the
+    // program's own pace, so that a Side stays within the receiver's hold of
+    // its Mid.
     auto encode_one = [&](const float* samples) -> bool {
-        std::vector<uint8_t> opus_packet;
-        if (send_mono) {
-            mean_pair.resize(opus_frame_samples);
-            for (size_t i = 0; i + 1 < opus_frame_samples; i += 2)
-                mean_pair[i] = mean_pair[i + 1] = 0.5f * (samples[i] + samples[i + 1]);
-            samples = mean_pair.data();
-        }
-        if (!enc.encode(samples, opus_packet)) {
-            opus_error = true;
+        const cli::AudioSender::Result r = sender.send(tx, samples);
+        last_packet_bytes = sender.lastBytes();
+        if (r != cli::AudioSender::Result::Sent) {
+            (r == cli::AudioSender::Result::OpusFailed ? opus_error : capacity_error) = true;
             return false;
         }
-        last_packet_bytes = opus_packet.size();
-        if (!tx.push(0, opus_packet.data(), opus_packet.size())) {
-            capacity_error = true;
-            return false;
-        }
-        ++packets;
-        while (tx.queuedBytes() >= tx.framePayloadBytes())
+        packets += static_cast<uint32_t>(sender.sent().size());
+        const auto due = [&]() {
+            if (!plan.layered) return tx.queuedBytes() >= tx.framePayloadBytes();
+            return sender.audioSeconds() * static_cast<double>(sample_rate) >=
+                   static_cast<double>(air_samples + tx.nextFrameSamples());
+        };
+        while (due())
             if (!write_frame()) return false;
         return true;
     };
@@ -438,6 +441,7 @@ static int run(int argc, char** argv) {
     // ends the file.
     if (!io_error && !capacity_error && !opus_error) {
         while (tx.queuedBytes() > 0 || tx.framesUntilSent() > 0 ||
+               (plan.layered && (tx.queuedBytes(1) > 0 || tx.framesUntilSent(1) > 0)) ||
                tx.stats().frames < kMinFileFrames)
             if (!write_frame()) break;
         const std::vector<float> silence(cli::cliTailSamples(cfg), 0.f);
@@ -474,10 +478,10 @@ static int run(int argc, char** argv) {
     if (!headless) {
         const CarrierTxStats& st = tx.stats();
         cli::say(stderr, "Encoded %u Opus packets in %llu frames (%llu "
-                     "preambles, %s %s) -> %s",
+                     "preambles, %s, %s) -> %s",
                      packets, static_cast<unsigned long long>(st.frames),
                      static_cast<unsigned long long>(st.preambles),
-                     modulationName(mod), fecRateName(fec), out_path.c_str());
+                     mode_name.c_str(), cli::stereoFormName(plan.form), out_path.c_str());
         if (padded_samples > 0)
             cli::say(stderr, " (last audio frame zero-padded by %zu samples)",
                          padded_samples);

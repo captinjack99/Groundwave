@@ -21,6 +21,7 @@
 #include "link_modes.hpp"
 #include "carrier_link.hpp"
 #include "config_json.hpp"
+#include "snr_calculator.hpp"   // modulationName / fecRateName
 
 #include <algorithm>
 #include <cmath>
@@ -304,11 +305,15 @@ struct FrameOptions {
     bool has_plan_mode = false;        ///< set by resolveFrameOptions
     Modulation plan_mod = Modulation::QPSK;
     FECRate plan_fec = FECRate::Rate_1_2;
+    std::string layers;                ///< --layers, as written
+    FECRate strong = FECRate::Rate_1_2, weak = FECRate::Rate_1_2;
+    int alpha = 0;                     ///< --alpha; 0 = not given
+    uint8_t layered_mode = 0;          ///< set by resolveFrameOptions; 0 = one layer
 };
 
 inline bool isFrameOption(const std::string& a) {
     return a == "--long-syms" || a == "--frame-symbols" || a == "--declare" ||
-           a == "--plan" || a == "--carrier";
+           a == "--plan" || a == "--carrier" || a == "--layers" || a == "--alpha";
 }
 
 /** One "mod:rate" token ("qpsk:1/2") into a mode index; false with `err` set. */
@@ -352,6 +357,22 @@ inline bool parseFrameOption(const std::string& a, const std::string& v, FrameOp
         fo.plan_carrier = static_cast<unsigned>(x);
     } else if (a == "--plan") {
         fo.plan_path = v;
+    } else if (a == "--layers") {
+        const size_t plus = v.find('+');
+        bool ok_s = false, ok_w = false;
+        if (plus != std::string::npos) {
+            fo.strong = parseFec(v.substr(0, plus), ok_s);
+            fo.weak = parseFec(v.substr(plus + 1), ok_w);
+        }
+        if (!ok_s || !ok_w) {
+            err = "'" + v + "' is not a valid value for --layers (the code rates of the strong "
+                  "and the weak layer, for example 2/3+1/2).";
+            return false;
+        }
+        fo.layers = v;
+    } else if (a == "--alpha") {
+        if (!whole(1, 2, x)) return false;
+        fo.alpha = static_cast<int>(x);
     } else if (a == "--declare") {
         std::stringstream ss(v);
         std::string tok;
@@ -370,6 +391,23 @@ inline bool parseFrameOption(const std::string& a, const std::string& v, FrameOp
  *  the configuration reader, so a pin means what it means in the GUI. A file
  *  holds one mode per carrier: state further modes with --declare. False with `err` set when the file or its carrier cannot be used. */
 inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
+    if (!fo.layers.empty()) {
+        if (fo.mod_given || fo.fec_given) {
+            err = "--layers takes the place of -m and -f: give one or the other.";
+            return false;
+        }
+        const int alpha = fo.alpha != 0 ? fo.alpha : 2;
+        const int m = linkModeForLayers(fo.strong, fo.weak, alpha);
+        if (m < 0) {
+            err = "the link mode table has no layered mode " + fo.layers + " with ratio " +
+                  std::to_string(alpha) + ".";
+            return false;
+        }
+        fo.layered_mode = static_cast<uint8_t>(m);
+    } else if (fo.alpha != 0) {
+        err = "--alpha goes with --layers.";
+        return false;
+    }
     if (fo.plan_path.empty()) return true;
     std::ifstream in(fo.plan_path, std::ios::binary);
     if (!in) {
@@ -392,7 +430,7 @@ inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
     const OFDMParams& o = fo.plan_carrier == 2 ? st.carrier2.ofdm : st.ofdm;
     const FrameParams& f = fo.plan_carrier == 2 ? st.carrier2.frame : st.frame;
     if (!fo.long_syms_given) fo.frame.profile_long_syms = f.profile_long_syms;
-    const int m = cliLinkMode(o.modulation, f.fec_rate);
+    const int m = linkModeOf(o, f);
     if (m < 0) {
         err = std::string("the plan file's carrier uses ") + modToken(o.modulation) + " " +
               fecToken(f.fec_rate) + ", which is not a mode of this air interface. Choose "
@@ -401,6 +439,8 @@ inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
     }
     fo.declared.push_back(static_cast<uint8_t>(m));
     fo.has_plan_mode = true;
+    if (f.layered_mode != 0 && fo.layers.empty() && !fo.mod_given && !fo.fec_given)
+        fo.layered_mode = static_cast<uint8_t>(m);
     fo.plan_mod = o.modulation;
     fo.plan_fec = f.fec_rate;
     return true;
@@ -413,9 +453,25 @@ inline void applyPlanMode(const FrameOptions& fo, Modulation& mod, FECRate& fec)
     if (!fo.fec_given) fec = fo.plan_fec;
 }
 
+/** The mode a tool runs: the layered one when there is one, otherwise the pair
+ *  -m and -f name; -1 after printing the refusal. */
+inline int requireToolMode(const FrameOptions& fo, Modulation mod, FECRate rate) {
+    return fo.layered_mode != 0 ? static_cast<int>(fo.layered_mode) : requireCliLinkMode(mod, rate);
+}
+
+/** "QPSK 1/2", or the layered mode's name. */
+inline std::string toolModeName(const FrameOptions& fo, Modulation mod, FECRate rate) {
+    if (fo.layered_mode != 0) return linkModeName(fo.layered_mode);
+    return std::string(modulationName(mod)) + " " + fecRateName(rate);
+}
+
 /** The option lines the three tools add to their usage text. */
 inline const char* frameOptionUsage() {
     return
+        "  --layers s+w: send a layered mode in place of -m/-f: the code rates of the\n"
+        "      strong and the weak layer, for example 2/3+1/2. A receiver needs it only\n"
+        "      where the preamble's length depends on it\n"
+        "  --alpha 1|2: the layer ratio with --layers (default 2)\n"
         "  --long-syms N: pin the preamble's long symbols (2 to 16); absent derives them\n"
         "      from the declared modes\n"
         "  --declare m:r,m:r: modes the far end declares besides -m/-f, each as\n"

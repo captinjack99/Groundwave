@@ -24,6 +24,38 @@ OFDM rate differs from the device rate, and routes them to device channels
 when the configuration gives channel counts, and sets their level by
 injection when a pilot or a calibration tone gives it a reference.
 
+### Stereo
+
+- **A stereo stream is left and right from the source to the monitor.** A
+  capture device opens with two channels, a WAV source keeps left and right,
+  the test tone differs between them, and the monitor and the stream recording
+  keep both.
+- **Ordinary modes carry stereo.** Music goes as Opus stereo from 24 kb/s (28
+  with 10 ms packets). Voice goes as a Mid and a Side packet from 16 kb/s,
+  because Opus stereo with in-band FEC keeps two people who talk at once only 1
+  to 3 dB apart up to 48 kb/s, and the pair 27 to 30 dB. Below
+  these rates a stream is sent as mono, and the Streams panel says so.
+- **Twelve two-layer modes** put Mid on a strong QPSK layer and Side on a weak
+  one, with code rates of 1/4 to 3/4 and a ratio of 1 or 2 between the layers.
+  No other constellations are offered on two layers. A listener with a weak
+  signal keeps the whole program in mono, with a width made from the Mid, and a
+  listener with a stronger signal hears the true stereo. The change is a
+  crossfade, without a gap. At ratio 2 the second layer costs a mono listener
+  0.8 to 2.0 dB. Voice in stereo needs 7.7 kb/s in each layer, so a 2.3 kHz
+  SSB channel cannot carry stereo this way.
+- **The receiver shows what it hears:** Mono, Stereo, Part stereo, or Mono
+  (width synthesized), and says when the signal is too weak for stereo.
+- **A mode change is announced to listeners** on the screen only, with the time
+  left, and takes effect after one to two superframes (14 to 28 s on the
+  default plan).
+- **Controls.** The **Stereo…** button beside the Modulation box opens the
+  two-layer settings. `gw_encode` and `gw_modem` take `--stereo`, `--layers`,
+  `--alpha`, `--mid-bps`, and `--side-bps`, `gw_decode` takes `--side`, and a
+  configuration file holds the layers in its frame object.
+- **Measured** through two engines in software: voice at 11.6 + 11.6 kb/s on
+  the default channel keeps 27 to 30 dB between left and right, and music at
+  32.4 + 32.4 kb/s in a 40 kHz channel keeps 42 dB.
+
 ### Stream air interface
 
 - **The eight channels of the transmit panel work.** Each now sets the whole
@@ -105,8 +137,7 @@ one.
   prints correctly. This needs Windows 10 version 1903 or later.
 - **A stereo stream decodes to a stereo WAV.** `gw_decode` wrote mono whatever
   was sent. It now says how many channels it wrote, and `gw_encode` warns when
-  the bitrate is so low that Opus codes a stereo input as mono, as it does at
-  the default mode.
+  the bit rate is too low to send a stereo input in stereo.
 - **The tools say what is wrong with a file.** `gw_encode` warns about a cut-off
   WAV, refuses to write over its input, and lists its exit codes in `--help`.
   WAV files and I/Q recordings over 2 GB are read, where they were called too
@@ -561,7 +592,7 @@ tools share both.
   limit and the per-tick frame caps are gone.
 - **Settings the air interface cannot carry are refused, not replaced.** A
   modulation and code-rate pair with no mode in the table (QPSK 2/5, for
-  one) and hierarchical modulation each give one message and nothing is
+  one) gives one message and nothing is
   transmitted until the setting is changed; no restart is needed after that.
   ORBGRAND, BICM-ID, and decision-directed estimation are reported once as
   not available and decoding carries on with BP. An eighth stream is
@@ -593,8 +624,7 @@ tools share both.
   sizes each stream to the bytes the link carries per second. The default
   configuration (QPSK 1/2, 20 ms Opus frames) no longer reports that its
   stream does not fit.
-- **The Info panel shows why hierarchical modulation or a requested decoder
-  is not in use.**
+- **The Info panel shows why a requested decoder is not in use.**
 - **The engine runs a second carrier.** With carrier 2 enabled in the
   configuration, each carrier has its own converter and its own streams,
   the two real passbands are summed to the device with each carrier 6 dB
@@ -833,8 +863,7 @@ tools share both.
   net link rate. With two carriers a step rebuilds carrier 1's link alone,
   and carrier 2 keeps its lock.
 - **Bitrate planning with unequal stream weights** gives a starved stream
-  the 6 kb/s minimum and splits the rest by weight. A stereo stream is sent
-  as mono and the engine says so once.
+  the 6 kb/s minimum and splits the rest by weight.
 - **A center frequency or bandwidth edit on a carrier that follows a band
   plan is refused,** from the spectrum display and the TX panel alike.
 - **A session that cannot be saved at exit is not lost.** The previous
@@ -846,7 +875,8 @@ tools share both.
   `GW_TEST_MONITOR_DEVICE` names a device at configure time.
 
 - **Mode table.** A 6-bit index selects modulation, code, block size, outer
-  code, repetition, and hierarchy. The table (id 4) defines 48 modes: BPSK
+  code, repetition, and, in a two-layer mode, the two layers' modes and their
+  ratio. The table (id 5) defines 60 modes, twelve of them on two layers: BPSK
   and QPSK 1/2 sent four times and twice, BPSK through 4096-QAM on the
   existing Short codes with Reed-Solomon, and BPSK and QPSK on the new rate
   1/4 and 1/3 codes without it. BPSK 1/4 loses 1 % of its codewords at
@@ -1341,9 +1371,6 @@ Known limits of this round:
 - Symbol mappers keep their packed constellation per instance (no shared
   cache that a recycled address could alias).
 - Per-carrier noise-variance demapping enforces its size contract.
-- Hierarchical modulation validates its split (no overflow at large splits),
-  reports the realized HP/LP distance ratio, and shares one TX/RX
-  symbol-count contract.
 - The Side reconstructor is stable at every sample rate from 8 to 96 kHz.
 - The 2×N MIMO pipeline's modulator now uses the space-time Alamouti layout
   its demodulator decodes.
@@ -1382,7 +1409,6 @@ Known limits of this round:
 - FM SCA channel model rebuilt as a proper FM-on-FM model (triangular noise
   after the main discriminator, the subcarrier's own FM improvement), so
   deviation and subcarrier frequency now move the result the right way.
-- Hierarchical thresholds use the realised distance ratio.
 
 ### Audio
 
@@ -1435,8 +1461,8 @@ Known limits of this round:
   is not in the signal path instead of the live input's AGC.
 - Loopback AWGN is the design Es/N0 (data-carrier symbol energy over the
   in-band noise density).
-- The audio monitor is a stereo mix (mono streams centered, Mid/Side decoded to
-  left/right) with bounded latency; its state drives the status-bar
+- The audio monitor is a stereo mix (mono streams centered, stereo streams with
+  their left and right) with bounded latency; its state drives the status-bar
   indicator.
 - A new Engine section in the Info panel shows the outer code, decoder,
   hierarchy, converter filters, TX queue, device xruns, per-stream protection
@@ -1576,11 +1602,11 @@ rate-1/2 references moved with the decoder: BPSK 0.4 to −0.2 dB, QPSK 3.2 to
   bit exact only where the device carries float32 untouched, the pilot
   calibration has not been compared with a modulation monitor, and nothing
   has been run at 92 kHz on a 192 kHz converter.
-- Hierarchical modulation, ORBGRAND, BICM-ID, decision-directed channel
-  estimation, VCM, and adaptive modulation are not available on the new link
-  layer.
-- The GUI sends every stream as one channel: a stereo source is mixed to mono.
-  It carries seven streams; the eighth is reserved.
+- ORBGRAND, BICM-ID, decision-directed channel estimation, VCM, and adaptive
+  modulation are not available on the new link layer.
+- The GUI carries seven streams; the eighth is reserved.
+- Stereo has been measured in software only, and no listening test has been
+  made.
 - Carrier offsets beyond ±N/(2·symbol length) subcarriers (±83 Hz at FFT 256
   / 48 kHz) are acquired only on a plan that states an acquisition range.
   The engine does not yet widen its receive filter by that range, so in the

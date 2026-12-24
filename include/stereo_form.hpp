@@ -27,7 +27,8 @@ constexpr uint32_t kStereoMusicBps      = 24000;
 constexpr uint32_t kStereoMusicShortBps = 28000;
 /// Lowest stream rate at which voice goes on the air as Mid and Side in one
 /// layer, half of the rate each. There is no highest one: Opus stereo with
-/// in-band loss protection, which voice has, keeps almost no width at any rate.
+/// in-band loss protection, which voice has, keeps two people who talk at once
+/// 1 to 3 dB apart up to 48 kb/s, and a pair 27 to 30 dB.
 constexpr uint32_t kStereoVoiceBps      = 16000;
 /// A stream already in stereo stays there down to this far below its limit.
 constexpr uint32_t kStereoHysteresisBps = 2000;

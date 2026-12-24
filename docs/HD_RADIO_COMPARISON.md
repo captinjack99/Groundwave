@@ -70,7 +70,7 @@ on strong local signals.
 Next to what shares this space today:
 
 - **Analog SCA** is one mono channel of about 5 kHz. In the same slot Groundwave carries one
-  or several Opus mono streams with error correction.
+  or several Opus streams, mono or stereo, with error correction.
 - **HD2/HD3 multicast** runs HDC at about 24 to 48 kbps. Groundwave runs Opus at rates in the
   same range. The two codecs have not been compared by listening here.
 
@@ -94,9 +94,13 @@ measured side by side.
 | | HD Radio | Groundwave |
 |---|---|---|
 | Codec | HDC (proprietary, HE-AAC-derived) | **Opus** (open, royalty-free) |
-| Primary program | about 96 kbps, stereo | up to seven Opus streams, each mono |
+| Primary program | about 96 kbps, stereo | up to seven Opus streams, mono or stereo |
 | Multicast rate | about 24 to 48 kbps | set per stream |
 | Loss behavior | blend to analog (hybrid) or dropout | Opus concealment; inband FEC on voice streams; **DRED** recovery of up to about 1 s with a DRED-enabled libopus, set in the configuration file |
+
+A Groundwave stream is in stereo from 16 kbps for voice and 24 kbps for music. In the
+two-layer modes a listener with a weak signal keeps the program in mono, and a listener with
+a stronger signal hears it in stereo ([`ARCHITECTURE_MS_HIER.md`](ARCHITECTURE_MS_HIER.md)).
 
 ## Side by side
 
@@ -104,7 +108,7 @@ measured side by side.
 |---|---|---|
 | **Spectral use** | about 0.7 to 1.1 net bits/Hz | 0.28 to 3.54 net bits/Hz, by mode |
 | **FEC** | convolutional (2002) | QC-LDPC and Reed-Solomon, layered min-sum decoding |
-| **Audio** | HDC, licensed, stereo | Opus, open, mono streams |
+| **Audio** | HDC, licensed, stereo | Opus, open, mono or stereo |
 | **Modes** | fixed service modes | chosen by the operator |
 | **Licensing** | Xperi royalties (broadcaster and receiver) | royalty-free |
 

@@ -64,6 +64,15 @@ inline std::string streamHeardText(const StreamImage& i) {
     return std::string();
 }
 
+/** What a stream has brought since its decoder was made. */
+struct StereoTotals {
+    uint64_t pairs = 0;          ///< Mids played
+    uint64_t sides_lost = 0;     ///< of them, played without their Side
+    uint64_t sides_late = 0;     ///< Sides that came after their Mid had played
+    uint64_t rejected = 0;       ///< Mids and ordinary packets Opus would not decode
+    double   side_share = 0.0;   ///< mean weight of the received Side over the pairs' audio, 0 to 1
+};
+
 class StereoDecoder {
 public:
     /** Most lost packets concealed before the next one. */
@@ -119,6 +128,11 @@ public:
     size_t drainOne(std::vector<float>& lr);
     size_t held() const { return queue_->size(); }
 
+    /** Play the received Side alone: nothing is synthesized or crossfaded, and
+     *  a pair without its Side plays as Mid on both sides. For measuring. */
+    void setReceivedSideOnly(bool on) { received_only_ = on; }
+
+    StereoTotals totals() const;
     /** Over the last second of audio. */
     StreamImage image() const;
     /** Duration of the stream's packets, from the last packet's first byte. */
@@ -178,6 +192,10 @@ private:
     size_t    mono_run_ = SIZE_MAX; ///< frames since the last two-channel packet
     size_t    dred_packets_ = 0;
     uint64_t  sides_refused_ = 0;
+    bool      received_only_ = false;
+    StereoTotals totals_;                ///< sides_late: of the queues given up
+    double    weight_sum_ = 0.0;         ///< frames times weight, all pairs
+    uint64_t  weight_frames_ = 0;
 
     std::vector<float> pcm_, side_pcm_;   ///< decoder output
     std::vector<float> l_, r_;

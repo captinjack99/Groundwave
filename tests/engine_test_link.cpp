@@ -228,6 +228,9 @@ void testAnnouncedChange(QCoreApplication& app) {
         if (s.tx_change_mode >= 0) {
             if (sender_from < 0.0) sender_from = t;
             sender_to    = t;
+            if (sender_named && (s.tx_change_mode != to || s.tx_mode_now != from))
+                std::printf("  at %.1f s the sender's line names %d to %d, sent %d to %d\n", t, s.tx_mode_now,
+                            s.tx_change_mode, from, to);
             sender_named = sender_named && s.tx_change_mode == to && s.tx_mode_now == from;
         }
         if (now >= 0.0 && s.change_mode < 0 && gone < 0.0) gone = t;

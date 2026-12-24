@@ -48,7 +48,7 @@ Putting a **coded OFDM** waveform on the same subcarrier changes what fits:
 
 | | Analog SCA | Groundwave (digital SCA) |
 |---|---|---|
-| Channels | one mono | up to seven Opus streams, each mono |
+| Channels | one mono | up to seven Opus streams, each mono or stereo |
 | Audio | narrow, about 5 kHz | Opus, at the bit rate the mode allows |
 | Errors | none; noise is heard | **LDPC and Reed-Solomon FEC**, plus Opus loss protection (inband FEC on voice streams, DRED where enabled, concealment) |
 | Weak signal | hiss, then unusable | the receiver reports "too weak" when too few codewords decode |
@@ -163,9 +163,21 @@ mode needs (Es/N0 at the demodulator, from the modem's threshold model) are:
 | 16-QAM 3/4 | 66.4 kbit/s | 11.6 dB |
 | 64-QAM 2/3 | 87.4 kbit/s | 15.9 dB |
 
-QPSK carries one to a few Opus streams. Treat 64-QAM and above as something for
+QPSK carries one to a few Opus streams. A voice stream is in stereo from 16
+kb/s and a music stream from 24 kb/s. Treat 64-QAM and above as something for
 strong signals only. You choose the mode at the transmitter; the receiver reads
 it from the signal.
+
+### Stereo for weak and strong listeners
+
+A two-layer mode puts the Mid of a stereo program on a strong layer and the Side
+on a weak one. A receiver with a weak signal keeps the program in mono, with a
+width made from the Mid, and a receiver with a stronger signal hears the true
+stereo. Voice in stereo needs 7.7 kb/s in each layer. The Super-Wide channel
+gives that in all twelve two-layer modes, a 10 kHz SCA channel only in the
+fastest four (2/3 + 2/3 and 3/4 + 2/3), and the 7 and 7.5 kHz channels in none.
+Rates and required signal are in
+[`ARCHITECTURE_MS_HIER.md`](ARCHITECTURE_MS_HIER.md).
 
 For the throughput and SNR ladder and a comparison with HD Radio, see
 [`HD_RADIO_COMPARISON.md`](HD_RADIO_COMPARISON.md). To regenerate the numbers:

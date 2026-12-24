@@ -26,6 +26,7 @@
  */
 #include "wav_io.hpp"
 #include "cli_link.hpp"
+#include "cli_stereo.hpp"
 #include "cli_text.hpp"
 #include "types.hpp"
 #include "ofdm.hpp"
@@ -53,7 +54,7 @@ namespace {
 void usage() {
     cli::say(stderr,
         "gw_decode -i in.raw -o out.wav [-m mod] [-f rate] [-F fft] [-s sr] [-c freq]\n"
-        "          [--no-mmse]\n"
+        "          [--no-mmse] [--side received|blend]\n"
         "  -m: bpsk|qpsk|qam16|qam64|qam256|qam1024|qam4096 (default: qpsk)\n"
         "  -f: 1/4 1/3 2/5 1/2 3/5 2/3 3/4 4/5 5/6 8/9 9/10 (default: 1/2)\n"
         "  -F: fft size, power of two (default: 256)\n"
@@ -61,11 +62,14 @@ void usage() {
         "  -c: center frequency Hz (default: 12000)\n"
         "  --no-mmse: local pilot interpolation only (default: the Wiener\n"
         "             estimator, chosen per preamble against it)\n"
+        "  --side received|blend: what stands for the Side of a Mid and Side stream:\n"
+        "             the received one alone, or (default) a blend with one made\n"
+        "             from Mid where it is weak or missing\n"
         "-F/-s/-c must match the encoder, and so must the preamble's length, which\n"
         "follows from -m/-f, --declare, and --long-syms. The mode sent is read from\n"
         "the signal. Decoding starts at the first preamble in the file.\n"
-        "The WAV is 16-bit at 48 kHz, stereo when the stream is coded in stereo and\n"
-        "mono otherwise.\n"
+        "The WAV is 16-bit at 48 kHz, two channels when the stream has a two-channel\n"
+        "packet or a Mid and Side pair, one channel otherwise.\n"
         "Exit status: 0 every codeword after lock was accepted and lock was\n"
         "  not lost before the signal's end; 5 the WAV was written but some\n"
         "  codewords failed or lock was lost (counts on stderr); 3 nothing\n"
@@ -112,6 +116,7 @@ static int run(int argc, char** argv) {
     // and failed every frame, with nothing to say which side was wrong --
     // the worst outcome for a tool whose parameters must match the encoder.
     cli::FrameOptions fo;
+    bool received_side_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -119,7 +124,7 @@ static int run(int argc, char** argv) {
 
         const bool takes_value =
             (a == "-i" || a == "-o" || a == "-m" || a == "-f" ||
-             a == "-F" || a == "-s" || a == "-c" ||
+             a == "-F" || a == "-s" || a == "-c" || a == "--side" ||
              cli::isFrameOption(a));
         if (!takes_value) {
             cli::say(stderr, "Error: unknown option '%s'.\n", a.c_str());
@@ -152,6 +157,7 @@ static int run(int argc, char** argv) {
             fec = parseFec(v, ok); fo.fec_given = true;
             if (!ok) { cli::say(stderr, "Error: unknown FEC rate '%s'\n", v.c_str()); return 1; }
         }
+        else if (a == "--side") ok = cli::parseSideOption(v, received_side_only, perr);
         else if (a == "-F") ok = cli::takeU32(a, v, fft_size, perr);
         else if (a == "-s") ok = cli::takeU32(a, v, sample_rate, perr);
         else if (a == "-c") ok = cli::takeFloat(a, v, 0.0, false, cli::kFloatMax, center_hz, perr);
@@ -201,7 +207,7 @@ static int run(int argc, char** argv) {
                      static_cast<double>(nyquist));
         return 1;
     }
-    const int mode = cli::requireCliLinkMode(mod, fec);
+    const int mode = cli::requireToolMode(fo, mod, fec);
     if (mode < 0) return 1;
 
     // Slurp passband file (64-bit safe; check ftell and the short-read).
@@ -277,34 +283,26 @@ static int run(int argc, char** argv) {
     // rate; use 48 kHz so the output WAV is always well-formed (the RF sample
     // rate is unrelated to the audio rate).
     constexpr uint32_t AUDIO_RATE = 48000;
-    OpusConfig oc;
-    oc.sample_rate = AUDIO_RATE;
-    oc.channels    = 1;
-    oc.bitrate     = 32000;
-    oc.frame_ms    = 20.f;
-    std::unique_ptr<OpusAudioDecoder> dec;   // made for the first packet's channels
+    std::vector<uint8_t> declared = fo.declared;
+    declared.push_back(static_cast<uint8_t>(mode));
+    cli::AudioReceiver audio(cfg, std::any_of(declared.begin(), declared.end(), [](uint8_t m) {
+        const LinkMode* lm = linkMode(m);
+        return lm && lm->hierarchy != 0;
+    }), received_side_only);
 
     // Feed in blocks well under CarrierRx's two-second buffer; the result does
     // not depend on the block size.
-    std::vector<float> all_pcm;
-    uint64_t packets = 0, other_streams = 0, opus_failed = 0;
+    std::vector<float> all_pcm;   // interleaved left and right
+    std::vector<LinkPacket> batch;
+    uint64_t packets = 0, other_streams = 0;
     auto drain = [&]() {
         LinkPacket pkt;
         while (rx.pop(pkt)) {
             if (pkt.stream != 0) { ++other_streams; continue; }
             ++packets;
-            if (!dec) {
-                // Bit 2 of a packet's first byte says it is coded in stereo
-                // (RFC 6716).
-                if (!pkt.data.empty() && (pkt.data[0] & 0x04) != 0) oc.channels = 2;
-                dec = std::make_unique<OpusAudioDecoder>(oc);
-            }
-            std::vector<float> pcm;
-            if (dec->decode(pkt.data.data(), pkt.data.size(), pcm) > 0)
-                all_pcm.insert(all_pcm.end(), pcm.begin(), pcm.end());
-            else
-                ++opus_failed;
+            batch.push_back(std::move(pkt));
         }
+        audio.take(rx, batch, all_pcm);
     };
     // Codewords that failed in silent frames (20 dB under the loudest) with no
     // louder frame after them: the signal ended before the file does.
@@ -320,6 +318,8 @@ static int run(int argc, char** argv) {
         drain();
     }
     drain();
+    audio.finish(all_pcm);
+    const StereoTotals totals = audio.decoder().totals();
 
     // Frames that were cut again after the receiver found a mode change count once.
     CarrierRxStats st = rx.stats();
@@ -335,9 +335,12 @@ static int run(int argc, char** argv) {
     if (other_streams > 0)
         cli::say(stderr, "Note: %llu packets on streams other than 0 were "
                      "not decoded.\n", static_cast<unsigned long long>(other_streams));
-    if (opus_failed > 0)
+    if (totals.rejected > 0)
         cli::say(stderr, "Warning: Opus rejected %llu packets.\n",
-                     static_cast<unsigned long long>(opus_failed));
+                     static_cast<unsigned long long>(totals.rejected));
+    if (audio.decoder().sidesRefused() > 0)
+        cli::say(stderr, "Warning: %llu Sides could not be used.\n",
+                     static_cast<unsigned long long>(audio.decoder().sidesRefused()));
     if (st.samples_rejected == 1)
         cli::say(stderr, "Warning: 1 input sample was not a valid number (or was impossibly "
                      "large) and was ignored. Check the input file.\n");
@@ -380,15 +383,29 @@ static int run(int argc, char** argv) {
                      "delivered.\n");
         return 3;
     }
+    // Left and right are the same in a mono program, bit for bit: one of them
+    // is the program.
+    const unsigned channels = audio.wide() ? 2u : 1u;
+    if (channels == 1) {
+        for (size_t i = 0; 2 * i < all_pcm.size(); ++i) all_pcm[i] = all_pcm[2 * i];
+        all_pcm.resize(all_pcm.size() / 2);
+    }
     std::string wav_err;
     if (!wav::writeFloat16(out_path, all_pcm.data(), all_pcm.size(),
-                           AUDIO_RATE, oc.channels, &wav_err)) {
+                           AUDIO_RATE, static_cast<uint16_t>(channels), &wav_err)) {
         cli::say(stderr, "Failed to write WAV: %s\n", wav_err.c_str());
         return 4;
     }
-    cli::say(stderr, "Decoded %zu samples%s -> %s (%s)\n", all_pcm.size() / oc.channels,
-             oc.channels == 2 ? " per channel" : "", out_path.c_str(),
-             oc.channels == 2 ? "2 channels, stereo" : "1 channel, mono");
+    cli::say(stderr, "Decoded %zu samples%s -> %s (%s)\n", all_pcm.size() / channels,
+             channels == 2 ? " per channel" : "", out_path.c_str(),
+             channels == 2 ? "2 channels, stereo" : "1 channel, mono");
+    if (totals.pairs > 0)
+        cli::say(stderr, "Mid and Side: %llu pairs, %llu Sides lost, %llu Sides late, "
+                     "true Side %.0f %%\n",
+                     static_cast<unsigned long long>(totals.pairs),
+                     static_cast<unsigned long long>(totals.sides_lost),
+                     static_cast<unsigned long long>(totals.sides_late),
+                     100.0 * totals.side_share);
     // The signal went away once, for good, and nothing failed before that: the
     // transmission is whole and the file goes on after it.
     if (st.locks_lost == 1 && st.signal_gone == 1 && rx.state() == CarrierRxState::Searching &&

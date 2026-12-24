@@ -109,7 +109,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
         r.channels->setToolTip(
             "Stereo keeps left and right from the source to the air. A stream "
             "goes out in stereo from 24 kb/s for music (28 with 10 ms frames) "
-            "and from 21.5 kb/s for voice (26 with 10 ms frames); below that "
+            "and from 16 kb/s for voice (18 with 10 ms frames); below that "
             "it is sent as mono. The line under the stream says what is sent.");
         r.mode = new QComboBox();
         r.mode->addItem("Audio",    static_cast<int>(OpusApplication::Audio));

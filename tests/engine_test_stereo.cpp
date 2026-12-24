@@ -261,9 +261,13 @@ std::string sendFile(const std::string& wav, const std::string& air, OpusApplica
     if (!startSimulated(eng)) return std::string();
     std::vector<SimEvent> events;
     for (const ModeAt& c : changes)
-        events.push_back({c.t, [&st, c](double) {
-            std::lock_guard<std::mutex> lk(st.mtx);
-            setMode(st, c.mode);
+        events.push_back({c.t, [&st, &eng, c](double) {
+            {
+                std::lock_guard<std::mutex> lk(st.mtx);
+                setMode(st, c.mode);
+                st.preset_modified = true;
+            }
+            eng.onConfigChanged();
         }});
     driveSim(eng, seconds, events);
     std::string sent;
@@ -496,7 +500,8 @@ void lossesOnTheAir(QCoreApplication&, const CarrierLinkConfig& link) {
         check(step < 2.0 * clean_step, m);
         std::snprintf(m, sizeof(m), "no sound for %.0f ms of %.0f s in %zu places, %.0f ms at most", static_cast<double>(dry) / 48.0,
                       seconds, runs, static_cast<double>(longest) / 48.0);
-        check(share == 0.0 ? dry == 0 : static_cast<double>(dry) / 48000.0 < 0.03 * seconds, m);
+        // A loss is heard as a break only as far as nothing waited to be played meanwhile.
+        check(share == 0.0 ? dry == 0 : static_cast<double>(dry) / 48000.0 < 0.3 * lost * seconds, m);
     }
     std::remove(air.c_str());
 }

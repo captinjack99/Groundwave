@@ -28,6 +28,8 @@
  */
 #include "types.hpp"
 #include "cli_link.hpp"
+#include "cli_stereo.hpp"
+#include "rx_status.hpp"
 #include "cli_text.hpp"
 #include "soundcard_modem.hpp"
 #include "ofdm.hpp"
@@ -85,7 +87,9 @@ void usage() {
         "                     to what the mode carries (at most 24 kbps).\n"
         "  --bw hz           Occupied signal bandwidth (default: auto-fit to\n"
         "                     80%% of the passband around the center freq)\n"
-        "  --tone hz          TX test-tone frequency (default 1000)\n"
+        "  --tone hz          TX test-tone frequency (default 1000). With --stereo\n"
+        "                     auto, opus, or ms, or with --layers, the program has two\n"
+        "                     channels: this tone left, one half again as high right\n"
         "  --no-mmse          Local pilot interpolation only (default: the\n"
         "                     Wiener estimator, chosen per preamble against it)\n"
         "  --snr db           Add AWGN to internal loopback (default: clean);\n"
@@ -108,7 +112,8 @@ void usage() {
         "losses; 7 too few of the transmitted frames received; 1 usage,\n"
         "configuration, audio device, or encoder error; 130 interrupted. A tx run\n"
         "has no receiver and exits 0 when it completes.\n"
-        "Ctrl-C stops the run cleanly and still prints the summary.\n%s", cli::frameOptionUsage());
+        "Ctrl-C stops the run cleanly and still prints the summary.\n%s%s",
+        cli::stereoOptionUsage(), cli::frameOptionUsage());
 }
 
 using cli::parseMod;
@@ -178,12 +183,43 @@ void listDevices() {
 #endif
 }
 
-// Generate a steady test tone on the TX side (mono float)
-void fillTone(float* pcm, size_t n, float freq_hz, float fs, float& phase) {
+/** The lines about a coming mode change, and one for a change that has taken
+ *  effect. Text only: nothing is put into the audio. */
+class ChangeNotes {
+public:
+    void note(const CarrierTx& tx, const CarrierRx& rx) {
+        ModemStats s;
+        const PendingChange coming = rx.pendingChange();
+        s.change_mode = coming.on ? coming.mode : heard_;
+        s.change_now = !coming.on;
+        // A change that stops being awaited without lock was not seen to happen.
+        if (!coming.on && rx.state() != CarrierRxState::Locked) return;
+        s.change_seconds = static_cast<float>(coming.seconds_left);
+        if (coming.on ? coming.mode != heard_ : heard_ >= 0) say(modeChangeText(s));
+        heard_ = coming.on ? coming.mode : -1;
+        s.tx_change_mode = tx.pendingMode();
+        s.tx_mode_now = tx.mode();
+        s.tx_change_seconds = static_cast<float>(tx.secondsUntilModeChange());
+        if (s.tx_change_mode != sent_) say(txChangeText(s));
+        sent_ = s.tx_change_mode;
+    }
+
+private:
+    static void say(const std::string& line) {
+        if (!line.empty()) cli::say(stderr, "\n%s\n", line.c_str());
+    }
+    int heard_ = -1;   // the change the receiver is waiting for
+    int sent_ = -1;    // the change the transmitter has scheduled
+};
+
+// Generate a steady test tone on the TX side into one channel of `channels`
+// interleaved ones
+void fillTone(float* pcm, size_t n, float freq_hz, float fs, float& phase,
+              size_t channels = 1) {
     const float two_pi = 2.f * static_cast<float>(M_PI);
     const float dphi = two_pi * freq_hz / fs;
     for (size_t i = 0; i < n; ++i) {
-        pcm[i] = 0.5f * std::sin(phase);
+        pcm[i * channels] = 0.5f * std::sin(phase);
         phase += dphi;
         if (phase > two_pi) phase -= two_pi;
     }
@@ -215,6 +251,7 @@ static int run(int argc, char** argv) {
     bool list_only = false;
     bool use_mmse = true;       // Wiener channel estimation, as the GUI engine
     cli::FrameOptions fo;
+    cli::StereoOptions so;
 
     // Every token must be recognised and every value-taking option must have
     // its value: a silently-dropped flag configures a different link than the
@@ -231,7 +268,7 @@ static int run(int argc, char** argv) {
              a == "--tone" || a == "--snr" || a == "--slip" || a == "-d" || a == "-c" ||
              a == "-s" || a == "-F" || a == "-m" || a == "-f" ||
              a == "--min-accepted" || a == "--max-lock-losses" ||
-             a == "--min-received" || cli::isFrameOption(a));
+             a == "--min-received" || cli::isFrameOption(a) || cli::isStereoOption(a));
         if (!takes_value) {
             cli::say(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
@@ -246,6 +283,14 @@ static int run(int argc, char** argv) {
         if (cli::isFrameOption(a)) {
             std::string e;
             if (!cli::parseFrameOption(a, v, fo, e)) {
+                cli::say(stderr, "Error: %s\n", e.c_str());
+                return 1;
+            }
+            continue;
+        }
+        if (cli::isStereoOption(a)) {
+            std::string e;
+            if (!cli::parseStereoOption(a, v, so, e)) {
                 cli::say(stderr, "Error: %s\n", e.c_str());
                 return 1;
             }
@@ -339,8 +384,9 @@ static int run(int argc, char** argv) {
         cli::say(stderr, "Error: --slip-notify needs --slip.\n");
         return 1;
     }
-    const int link_mode = cli::requireCliLinkMode(mod, fec);
+    const int link_mode = cli::requireToolMode(fo, mod, fec);
     if (link_mode < 0) return 1;
+    const std::string mode_name = cli::toolModeName(fo, mod, fec);
     if (duration_sec <= 0) {
         cli::say(stderr, "Error: duration %d s must be positive.\n", duration_sec);
         return 1;
@@ -403,35 +449,57 @@ static int run(int argc, char** argv) {
     const uint32_t cadence   = ccfg.air.preamble_every_frames;   // P_pre of the plan
     const double   net_bps   = carrierNetBitrate(ccfg, static_cast<uint8_t>(link_mode));
     if (net_bps <= 0.0) {
-        cli::say(stderr, "Error: %s %s carries nothing on this plan.\n",
-                     modulationName(mod), fecRateName(fec));
+        cli::say(stderr, "Error: %s carries nothing on this plan.\n", mode_name.c_str());
         return 1;
     }
 
     // Opus is pinned at 48 kHz: it accepts only 8/12/16/24/48 kHz, and the
     // audio rate has nothing to do with the RF sample rate.
     constexpr uint32_t kOpusRate = 48000;
+    // The test program: one tone, or for stereo a different one on each side.
+    const bool two_tones = so.choice != cli::StereoChoice::Mono &&
+                           (so.choice_given || fo.layered_mode != 0);
     OpusConfig oc;
     oc.sample_rate = kOpusRate;
-    oc.channels = 1;
-    oc.frame_ms = 20.f;
+    oc.channels = two_tones ? 2 : 1;
+    oc.frame_ms = cli::kCliFrameMs;
     // CBR so the packet size is the size the capacity arithmetic predicts,
     // and the bitrate fitted to what the selected mode carries (a strong FEC
     // rate leaves less room than the nominal 24 kbps needs).
     oc.vbr = false;
-    oc.content = OpusContentType::Music;
-    oc.inband_fec = false;   // LBRR does not exist outside SILK
+    oc.content = so.voice ? OpusContentType::Voice : OpusContentType::Music;
+    oc.application = so.voice ? OpusApplication::VoIP : OpusApplication::Audio;
+    oc.inband_fec = so.voice;   // LBRR does not exist outside SILK
     const uint32_t fitted_bps = cli::fitOpusBps(net_bps);
-    if (fitted_bps < 6000) {
+    if (fo.layered_mode == 0 && fitted_bps < 6000) {
         cli::say(stderr,
-            "Error: %s %s carries %.0f bit/s at -F %u, -s %u: too little for "
+            "Error: %s carries %.0f bit/s at -F %u, -s %u: too little for "
             "Opus at its 6000 bps minimum.\n"
             "       Use a weaker-protection -f (higher rate) or a larger FFT.\n",
-            modulationName(mod), fecRateName(fec), net_bps, fft_size, sample_rate);
+            mode_name.c_str(), net_bps, fft_size, sample_rate);
         return 1;
     }
-    oc.bitrate = fitted_bps;
-    OpusAudioEncoder opus_enc(oc);
+    cli::SendPlan plan;
+    std::string plan_err;
+    if (!cli::planSend(so, ccfg, static_cast<uint8_t>(link_mode), mode_name, oc.channels,
+                       kOpusRate, fitted_bps, plan, plan_err)) {
+        cli::say(stderr, "Error: %s\n", plan_err.c_str());
+        return 1;
+    }
+    if (two_tones && plan.form == StereoForm::Mono)
+        cli::say(stderr, "Warning: at %u bps this stereo program is sent as mono; stereo needs "
+                         "%u bps: pick a faster mode with -m/-f.\n",
+                 plan.bps, stereoNeededBps(so.voice, oc.frame_ms));
+    cli::AudioSender sender(oc, plan);
+    std::vector<uint8_t> declared = fo.declared;
+    declared.push_back(static_cast<uint8_t>(link_mode));
+    cli::AudioReceiver audio(ccfg, std::any_of(declared.begin(), declared.end(), [](uint8_t m) {
+        const LinkMode* lm = linkMode(m);
+        return lm && lm->hierarchy != 0;
+    }), false);
+    std::vector<float> heard_pcm;
+    std::vector<LinkPacket> batch;
+    ChangeNotes changes;
 
     // Hardware audio: needed for tx, rx, vcable modes
 #ifdef GW_ENABLE_AUDIO
@@ -468,32 +536,39 @@ static int run(int argc, char** argv) {
 #endif
 
     const BandEdges band = occupiedBandEdgesHz(ofdm);
+    const std::string mode_text = plan.layered
+        ? "layers    : " + mode_name
+        : std::string("modulation: ") + modulationName(mod) + "\n  fec       : " + fecRateName(fec);
+    std::string rate_text = std::to_string(plan.bps);
+    if (plan.form == StereoForm::MidSide) rate_text += " + " + std::to_string(plan.side_bps);
     cli::say(stderr,
         "Groundwave modem CLI\n"
         "  mode      : %s\n"
         "  duration  : %d s\n"
-        "  modulation: %s\n"
-        "  fec       : %s\n"
+        "  %s\n"
         "  fft size  : %u\n"
         "  center    : %.0f Hz @ %u Hz RF sample rate\n"
         "  bandwidth : %.0f Hz declared, %.0f Hz occupied by the carriers "
         "(%+.0f to %+.0f Hz from the center)\n"
         "  filters   : TX %zu / RX %zu taps%s\n"
-        "  audio     : Opus %u Hz mono, %.0f ms frames, %u bps CBR\n"
+        "  audio     : Opus %u Hz %s, %.0f ms frames, %s bps CBR\n"
         "  frame     : %zu symbols, %.1f ms; preamble %.1f ms every %u frames\n"
-        "  net rate  : %.0f bit/s in %s %s\n",
-        mode.c_str(), duration_sec, modulationName(mod), fecRateName(fec),
+        "  net rate  : %.0f bit/s in %s\n",
+        mode.c_str(), duration_sec, mode_text.c_str(),
         fft_size, static_cast<double>(center_hz), sample_rate,
         static_cast<double>(signal_bw_hz), band.high_hz - band.low_hz,
         band.low_hz, band.high_hz,
         modem.filterPlan().txTaps(), modem.filterPlan().rxTaps(),
         modem.filterPlan().over_budget
             ? " (span exceeds its share of the cyclic prefix)" : "",
-        kOpusRate, static_cast<double>(oc.frame_ms), oc.bitrate,
+        kOpusRate,
+        plan.form == StereoForm::OpusStereo ? "stereo" : cli::stereoFormName(plan.form),
+        static_cast<double>(oc.frame_ms),
+        rate_text.c_str(),
         static_cast<size_t>(ccfg.air.frame.symbols),
         1000.0 * static_cast<double>(frame_len) / static_cast<double>(sample_rate),
         1000.0 * static_cast<double>(pre_len) / static_cast<double>(sample_rate),
-        cadence, net_bps, modulationName(mod), fecRateName(fec));
+        cadence, net_bps, mode_name.c_str());
 
     // Ctrl-C must reach the normal exit path so the audio device is stopped
     // and the summary printed; the default action tears the process down
@@ -514,16 +589,18 @@ static int run(int argc, char** argv) {
     bool tx_push_error = false;
     bool agc_on = false;
     uint64_t passes = 0;
-    float tone_phase = 0.f;
-    const size_t opus_frame_samples = oc.frameSamples();
+    float tone_phase = 0.f, right_phase = 0.f;
+    const float right_hz = tone_hz * 1.5f < 24000.f ? tone_hz * 1.5f : tone_hz / 1.5f;
+    const size_t opus_frame_samples = sender.frameSamples();
     // Transmitted Opus packets, oldest first, so the receiver can check the
     // recovered bytes rather than trust a CRC alone. Bounded so a long run
     // cannot grow it without limit. A received packet matches when it equals
     // a sent one later than the last match (order is kept; a lost packet is
     // simply skipped over).
-    std::deque<std::vector<uint8_t>> sent;
-    uint64_t sent_base = 0;     // index of sent.front()
-    uint64_t next_match = 0;    // first index a match may use
+    // Each layer has its own order of arrival.
+    std::deque<std::vector<uint8_t>> sent[2];
+    uint64_t sent_base[2] = {0, 0};   // index of sent[layer].front()
+    uint64_t next_match[2] = {0, 0};  // first index a match may use
     constexpr size_t kSentHistory = 65536;   // covers the interleaver and the tune-in hold
     // Hardware TX keeps at most this much queued ahead of the playback
     // device: one frame with its preamble plus 250 ms.
@@ -535,31 +612,42 @@ static int run(int argc, char** argv) {
     auto last_underrun = hw_started ? hw.playbackUnderrunFrames() : 0;
 #endif
 
-    // One test-tone packet through Opus into stream 0.
+    // One frame of the test program through Opus into stream 0.
     auto queueTone = [&]() -> bool {
-        std::vector<float> pcm(opus_frame_samples);
-        fillTone(pcm.data(), pcm.size(), tone_hz,
-                 static_cast<float>(kOpusRate), tone_phase);
-        std::vector<uint8_t> opus_pkt;
-        if (!opus_enc.encode(pcm.data(), opus_pkt)) {
-            tx_opus_error = true;
+        std::vector<float> pcm(opus_frame_samples * oc.channels);
+        fillTone(pcm.data(), opus_frame_samples, tone_hz,
+                 static_cast<float>(kOpusRate), tone_phase, oc.channels);
+        if (oc.channels == 2)
+            fillTone(pcm.data() + 1, opus_frame_samples, right_hz,
+                     static_cast<float>(kOpusRate), right_phase, 2);
+        const cli::AudioSender::Result r = sender.send(ctx, pcm.data());
+        if (r != cli::AudioSender::Result::Sent) {
+            (r == cli::AudioSender::Result::OpusFailed ? tx_opus_error : tx_push_error) = true;
             return false;
         }
-        if (!ctx.push(0, opus_pkt.data(), opus_pkt.size())) {
-            tx_push_error = true;
-            return false;
+        for (const cli::AudioSender::Packet& p : sender.sent()) {
+            std::deque<std::vector<uint8_t>>& q = sent[p.layer];
+            q.push_back(p.data);
+            while (q.size() > kSentHistory) { q.pop_front(); ++sent_base[p.layer]; }
+            ++packets_tx;
         }
-        sent.push_back(std::move(opus_pkt));
-        while (sent.size() > kSentHistory) { sent.pop_front(); ++sent_base; }
-        ++packets_tx;
         return true;
     };
     // One frame (with its preamble when due): packets are queued until they
     // fill what the frame takes, which is nothing for some frames of a robust
-    // mode, then the frame is handed to the modem.
+    // mode, then the frame is handed to the modem. A layered mode goes at the
+    // program's own pace, so that a Side stays within the receiver's hold.
+    uint64_t air_samples = 0;
     auto sendFrame = [&]() -> bool {
-        while (ctx.queuedBytes() < ctx.framePayloadBytes())
-            if (!queueTone()) return false;
+        if (plan.layered) {
+            air_samples += ctx.nextFrameSamples();
+            while (sender.audioSeconds() * static_cast<double>(sample_rate) <
+                   static_cast<double>(air_samples))
+                if (!queueTone()) return false;
+        } else {
+            while (ctx.queuedBytes() < ctx.framePayloadBytes())
+                if (!queueTone()) return false;
+        }
         ComplexBuf bb;
         ctx.emitFrame(bb);
         modem.transmit(bb);
@@ -634,15 +722,20 @@ static int run(int argc, char** argv) {
                 while (crx.pop(pkt)) {
                     if (pkt.stream != 0) continue;
                     ++packets_rx;
-                    const uint64_t from = std::max(next_match, sent_base);
-                    for (uint64_t k = from; k < sent_base + sent.size(); ++k) {
-                        if (sent[static_cast<size_t>(k - sent_base)] == pkt.data) {
+                    const int layer = pkt.layer != 0 ? 1 : 0;
+                    const uint64_t from = std::max(next_match[layer], sent_base[layer]);
+                    for (uint64_t k = from; k < sent_base[layer] + sent[layer].size(); ++k) {
+                        if (sent[layer][static_cast<size_t>(k - sent_base[layer])] == pkt.data) {
                             ++payload_match;
-                            next_match = k + 1;
+                            next_match[layer] = k + 1;
                             break;
                         }
                     }
+                    batch.push_back(std::move(pkt));
                 }
+                audio.take(crx, batch, heard_pcm);
+                heard_pcm.clear();   // this tool plays nothing
+                changes.note(ctx, crx);
                 // The per-frame reports are not used here; drop them so they
                 // do not pile up over a long run.
                 (void)crx.takeFrames();
@@ -654,14 +747,15 @@ static int run(int argc, char** argv) {
         // Status line
         if ((passes & 7) == 0) {
             cli::say(stderr,
-                "\r[%3llds] TX=%llu RX=%llu OK=%llu  SNR=%.1f dB  AGC=%.1f dB  %-12s",
+                "\r[%3llds] TX=%llu RX=%llu OK=%llu  SNR=%.1f dB  AGC=%.1f dB  %-26s",
                 static_cast<long long>(elapsed_s),
                 static_cast<unsigned long long>(frames_tx),
                 static_cast<unsigned long long>(crx.stats().frames - crx.stats().frames_again),
                 static_cast<unsigned long long>(crx.stats().codewords_ok),
                 static_cast<double>(crx.snrDb()),
                 static_cast<double>(modem.agcGainDB()),
-                crx.state() == CarrierRxState::Acquiring ? "Acquiring..." : "");
+                crx.state() == CarrierRxState::Acquiring ? "Acquiring..."
+                    : streamHeardText(audio.decoder().image()).c_str());
             std::fflush(stderr);
         }
     }
@@ -717,6 +811,17 @@ static int run(int argc, char** argv) {
                      static_cast<unsigned long long>(payload_match),
                      pct(payload_match, packets_rx));
     if (mode != "tx") {
+        audio.finish(heard_pcm);
+        const std::string heard = streamHeardText(audio.decoder().image());
+        cli::say(stderr, "  Audio heard  : %s\n", heard.empty() ? "nothing" : heard.c_str());
+        const StereoTotals totals = audio.decoder().totals();
+        if (totals.pairs > 0)
+            cli::say(stderr, "  Mid and Side : %llu pairs, %llu Sides lost, %llu Sides late, "
+                         "true Side %.0f %%\n",
+                         static_cast<unsigned long long>(totals.pairs),
+                         static_cast<unsigned long long>(totals.sides_lost),
+                         static_cast<unsigned long long>(totals.sides_late),
+                         100.0 * totals.side_share);
         cli::say(stderr, "  Acquisitions : %llu\n",
                      static_cast<unsigned long long>(st.acquisitions));
         cli::say(stderr, "  Lock losses  : %llu (each followed by a new preamble search)\n",

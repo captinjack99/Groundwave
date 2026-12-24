@@ -49,6 +49,7 @@ void StereoDecoder::updateHold(std::vector<float>& lr) {
     if (want == have) return;
     if (want > capacity_) {
         while (drainOne(lr) > 0) {}
+        totals_.sides_late += queue_->sideLate();
         queue_ = std::make_unique<PairQueue>(want);
         lost_before_.clear();
         capacity_ = want;
@@ -74,26 +75,32 @@ size_t StereoDecoder::receive(const LinkPacket& packet, std::vector<float>& lr) 
     p.pair       = packet.pair;
     if (std::exchange(new_link_, false)) {
         while (drainOne(lr) > 0) {}
+        totals_.sides_late += queue_->sideLate();
         queue_->reset();
         have_pair_ = false;
     }
     // Numbers that begin again are a new pair stream.
     if (p.pair_known && have_pair_ && p.pair < last_pair_ && queue_->size() == 0 &&
         queue_->hold() == 0) {
+        totals_.sides_late += queue_->sideLate();
         queue_->reset();
         have_pair_ = false;
     }
-    if (p.role == PacketRole::Side) {
-        (void)queue_->pushSide(p, data, len, packet.confidence);
-        return 0;
-    }
-    arriving_bytes_ = len;
-    const float ms = packetMs(data, len);
-    if (hold_changed_ || (ms > 0.f && ms != arriving_ms_)) {
+    const bool side = p.role == PacketRole::Side;
+    // The queue is made for the hold by the first packet that states a
+    // duration, a Side too: the Sides of a frame come before its Mids, and have
+    // to find their room. A Side's 1-byte marker states none.
+    const float ms = side && len == 1 ? 0.f : packetMs(data, len);
+    if ((hold_changed_ && !side) || (ms > 0.f && (hold_changed_ || ms != arriving_ms_))) {
         if (ms > 0.f) arriving_ms_ = ms;
         hold_changed_ = false;
         updateHold(lr);
     }
+    if (side) {
+        (void)queue_->pushSide(p, data, len, packet.confidence);
+        return (lr.size() - before) / 2;
+    }
+    arriving_bytes_ = len;
     if (!queue_->pushMain(p, data, len)) return (lr.size() - before) / 2;
     if (p.role == PacketRole::Mid && p.pair_known) {
         have_pair_ = true;
@@ -127,7 +134,10 @@ size_t StereoDecoder::play(const PairQueue::Out& out, std::vector<float>& lr) {
     readDuration(out.data, out.len);
     current().setFrameMs(frame_ms_);
     const size_t n = current().decode(out.data, out.len, pcm_);
-    if (n == 0) return (lr.size() - before) / 2;
+    if (n == 0) {
+        ++totals_.rejected;
+        return (lr.size() - before) / 2;
+    }
     used_ = true;
     if (mid && program_ != Program::Pair) {
         weights_.clear();
@@ -138,6 +148,7 @@ size_t StereoDecoder::play(const PairQueue::Out& out, std::vector<float>& lr) {
     }
     program_ = mid ? Program::Pair : use_two_ ? Program::Wide : Program::Mono;
     if (mid) {
+        ++totals_.pairs;
         float confidence = 0.f;
         const float* s = side(out, n, confidence);
         putPair(pcm_.data(), s, confidence, n, lr);
@@ -230,6 +241,7 @@ const float* StereoDecoder::side(const PairQueue::Out& out, size_t n, float& con
         }
         ++sides_refused_;
     }
+    ++totals_.sides_lost;
     return lostSide(n);
 }
 
@@ -278,6 +290,23 @@ void StereoDecoder::putPair(const float* mid, const float* side, float confidenc
     if (!mix_) mix_ = std::make_unique<SideMixer>();
     l_.resize(n);
     r_.resize(n);
+    if (received_only_) {
+        const bool got = side != nullptr && confidence > 0.f;
+        for (size_t i = 0; i < n; ++i) {
+            const float s = got ? side[i] : 0.f;
+            l_[i] = mid[i] + s;
+            r_[i] = mid[i] - s;
+        }
+        noteWeight(n, got ? 1.f : 0.f);
+        const size_t at = lr.size();
+        lr.resize(at + 2 * n);
+        for (size_t i = 0; i < n; ++i) {
+            lr[at + 2 * i]     = l_[i];
+            lr[at + 2 * i + 1] = r_[i];
+        }
+        fade(at, lr);
+        return;
+    }
     const float w0 = mix_->weight();
     mix_->processPair(mid, side, confidence, n, l_.data(), r_.data());
     const float w1 = mix_->weight();
@@ -302,7 +331,16 @@ void StereoDecoder::fade(size_t from, std::vector<float>& lr) {
     }
 }
 
+StereoTotals StereoDecoder::totals() const {
+    StereoTotals t = totals_;
+    t.sides_late += queue_->sideLate();
+    t.side_share = weight_frames_ > 0 ? weight_sum_ / static_cast<double>(weight_frames_) : 0.0;
+    return t;
+}
+
 void StereoDecoder::noteWeight(size_t frames, float weight) {
+    weight_sum_ += static_cast<double>(frames) * static_cast<double>(weight);
+    weight_frames_ += frames;
     weights_.emplace_back(frames, weight);
     weighed_ += frames;
     while (weighed_ - weights_.front().first >= cfg_.sample_rate) {

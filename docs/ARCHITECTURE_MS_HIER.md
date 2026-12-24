@@ -1,218 +1,150 @@
-# Per-Stream M/S over Hierarchical Modulation — Architecture
+# Stereo on Two Layers: Architecture
 
-## Design rationale
+## Idea
 
-The previous implementation carried only stream 1's audio on the Side
-(LP) codeword, duplicating it on the Mid (HP) codeword as well. This
-was a half-measure: only one of the eight possible streams could benefit
-from graceful stereo→mono degradation, and the Side copy was a mono mix
-rather than the proper `(L − R)/2` stereo-difference signal.
+A stereo program is split into Mid = (L + R)/2 and Side = (L − R)/2. In a
+layered mode the Mid goes on a strong layer and the Side on a weak layer of the
+same cells. A listener with a weak signal keeps the whole program in mono, with a
+width made from the Mid. A listener with a stronger signal hears the true stereo.
+The change between the two is a crossfade without a gap.
 
-The corrected design treats hierarchical modulation as a system-wide
-unequal-error-protection (UEP) scheme: **every enabled stereo stream
-splits into Mid = (L + R)/2 and Side = (L − R)/2 components; all Mid
-components are coded onto the HP layer; all Side components are coded
-onto the LP layer**. When LP fails, every stereo stream collapses to
-mono simultaneously. Mono streams (channels=1) ride Mid only and are
-not affected by LP failures at all.
+Stereo does not depend on layers. In an ordinary mode, music goes as Opus stereo
+and voice as a Mid and a Side packet.
 
-This matches the canonical layered audio + UEP pattern from DVB-T2 /
-broadcast literature (Hong & Vetterli 2020+, on rotated-constellation
-UEP) and is the design that makes the "predictive Side reconstruction"
-feature (`SideReconstructor`, `include/side_reconstructor.hpp`, covered by
-`tests/side_reconstructor_test.cpp`) operate on real per-stream audio rather
-than synthesized test tones.
+## How a stream is sent
 
-## Signal flow (TX)
+| Mode | Content | Form |
+|---|---|---|
+| Ordinary | music | Opus stereo from 24 kb/s (28 kb/s with 10 ms packets), mono below |
+| Ordinary | voice | Mid and Side, half of the rate each, from 16 kb/s, mono below |
+| Layered | either | Mid on the strong layer, Side on the weak one, from 6 kb/s of Side rate |
 
-```
-For each enabled stream i:
-  If channels[i] == 2 (stereo):
-      input PCM = L0 R0 L1 R1 … (interleaved)
-      Mid_i  = (L + R) / 2  ──►  OpusEncoder mid_[i]   ──► opus_packet_mid_i
-      Side_i = (L − R) / 2  ──►  OpusEncoder side_[i]  ──► opus_packet_side_i
-  Else (channels[i] == 1, mono):
-      input PCM = M0 M1 M2 …
-      Mid_i  = input         ──►  OpusEncoder mid_[i]   ──► opus_packet_mid_i
-      Side_i = (none — mono streams contribute no LP payload)
+A stream already in stereo stays there down to 2 kb/s under its limit. Voice
+uses the pair because Opus stereo with in-band FEC keeps two people who talk at
+once only 1 to 3 dB apart up to 48 kb/s, where the pair keeps 27 to 30 dB. `include/stereo_form.hpp` holds the rule.
 
-Mid Frame  := [SYNC | HDR | mid packets for all enabled streams  | CRC]
-Side Frame := [SYNC | HDR | side packets for stereo streams only | CRC]
+The Mid encoder is the one a mono stream has. The Side has the same packet
+duration and content type, constant bit rate, DTX, and no FEC or DRED. A silent
+Side is sent as a one-byte marker.
 
-Mid Frame  ──► RS-16 ──► LDPC(rate r) ──► BitInterleaver M ──► HP bits
-Side Frame ──► RS-16 ──► LDPC(rate r) ──► BitInterleaver S ──► LP bits
+In a layered mode, all enabled streams share the strong layer by weight (mono
+streams whole, stereo streams as their Mid), and the stereo streams' Sides share
+the weak layer by the same weights.
 
-HierarchicalMapper(α): combines (HP, LP) bit groups → QAM constellation
-                       point with α-controlled HP/LP energy split.
+## Layers
 
-OFDM modulate → IQ upconvert → soundcard / RF chain.
-```
+Each layer is an ordinary QPSK codeword stream with its own code, interleaving,
+and CRCs. The two are joined cell by cell into 16 points (`layer_cells.hpp`).
+The ratio alpha, 1 or 2, sets how much of the power the strong layer gets. The
+receiver takes max-log soft values for each layer from the same cell and decodes
+the two independently.
 
-When hierarchical mod is **off** (uniform constellation), only the Mid
-frame is sent and stereo streams degrade to Mid-only (mono). This is
-the correct default: users without hier mod still hear something
-sensible on stereo streams.
+There are twelve layered modes. Each pair of code rates exists with alpha 2 (even
+mode number) and alpha 1 (odd). The needed signal is the Es/N0 in white noise at
+which a layer loses 1 % of its codewords.
 
-## Signal flow (RX)
+| Modes | Code rate, Mid + Side | Mid needs, alpha 2 / 1 | Side needs, alpha 2 / 1 |
+|---|---|---|---|
+| 52, 53 | 1/4 + 1/4 | −1.0 / 0.0 dB | 8.2 / 5.4 dB |
+| 54, 55 | 1/3 + 1/3 | 0.3 / 1.4 dB | 9.4 / 6.5 dB |
+| 56, 57 | 1/2 + 1/3 | 2.9 / 4.5 dB | 9.5 / 6.7 dB |
+| 58, 59 | 2/3 + 1/2 | 5.2 / 7.6 dB | 11.7 / 8.7 dB |
+| 60, 61 | 2/3 + 2/3 | 5.2 / 7.6 dB | 13.7 / 10.6 dB |
+| 62, 63 | 3/4 + 2/3 | 6.6 / 9.3 dB | 13.7 / 10.6 dB |
 
-```
-Soundcard / RF → IQ downconvert → OFDM demodulate → per-subcarrier
-                                                     equalized symbols.
+Against a uniform QPSK mode at the Mid's code rate, the second layer costs a mono
+listener 0.8 to 2.0 dB at alpha 2 and 1.8 to 4.7 dB at alpha 1. Alpha 1 brings
+the Side in about 3 dB earlier.
 
-For each codeword's worth of symbols:
-  HP LLRs := HierarchicalMapper::demapSoftHP(symbols, σ²)
-  LP LLRs := HierarchicalMapper::demapSoftLP(symbols, σ²)
+Net rates in kb/s, Mid + Side, packet headers included, for the setting the
+program starts with, a wide one, and the TX panel's channel list:
 
-HP LLRs  ──► Deinterleave M ──► LDPC decode ──► RS decode ──► Mid Frame
-LP LLRs  ──► Deinterleave S ──► LDPC decode ──► RS decode ──► Side Frame
+| Channel | 52, 53 | 54, 55 | 56, 57 | 58, 59 | 60, 61 | 62, 63 |
+|---|---|---|---|---|---|---|
+| Start setting, 4 to 20 kHz on a 48 kHz card | (5.2 + 5.2) | (7.1 + 7.1) | (9.6 + 7.1) | 13.4 + 9.6 | 13.4 + 13.4 | 15.2 + 13.4 |
+| 40 kHz wide on a 96 kHz card | 13.2 + 13.2 | 18.1 + 18.1 | 24.3 + 18.1 | 34.0 + 24.3 | 34.0 + 34.0 | 38.8 + 34.0 |
+| SCA Super-Wide | 11.3 + 11.3 | 15.5 + 15.5 | 20.8 + 15.5 | 29.1 + 20.8 | 29.1 + 29.1 | 33.1 + 29.1 |
+| Wide 0.3 to 23.7 kHz | (7.5 + 7.5) | 10.3 + 10.3 | 13.9 + 10.3 | 19.4 + 13.9 | 19.4 + 19.4 | 22.1 + 19.4 |
+| L+R Mono | (4.7 + 4.7) | (6.5 + 6.5) | (8.7 + 6.5) | 12.2 + 8.7 | 12.2 + 12.2 | 13.9 + 12.2 |
+| SCA 67 or 90.5 kHz, 10 kHz wide | (3.4 + 3.4) | (4.7 + 4.7) | (6.3 + 4.7) | (8.9 + 6.3) | 8.9 + 8.9 | 10.1 + 8.9 |
+| SCA 67 kHz, 7.5 kHz wide | (2.4 + 2.4) | (3.3 + 3.3) | (4.4 + 3.3) | (6.1 + 4.4) | (6.1 + 6.1) | (7.0 + 6.1) |
+| SCA 92 kHz, 7 kHz wide | (2.2 + 2.2) | (3.0 + 3.0) | (4.0 + 3.0) | (5.6 + 4.0) | (5.6 + 5.6) | (6.4 + 5.6) |
+| HF Narrowband, 3 kHz | (0.9 + 0.9) | (1.2 + 1.2) | (1.7 + 1.2) | (2.3 + 1.7) | (2.3 + 2.3) | (2.7 + 2.3) |
 
-Parse Mid Frame:  for each packet, decode Mid_i via OpusDecoder mid_[i]
-Parse Side Frame: for each packet, decode Side_i via OpusDecoder side_[i]
+Voice in stereo needs at least 7.7 kb/s in each layer. Rates in parentheses fall
+short of that. A 2.3 kHz SSB channel cannot carry stereo on two layers.
 
-For each stream i:
-  If LP decoded AND LP-LLR confidence high:
-      L_i  = Mid_i + Side_i_decoded
-      R_i  = Mid_i − Side_i_decoded
-  Else if LP decoded AND LP-LLR confidence marginal:
-      Side_i := α · Side_i_decoded + (1 − α) · SideReconstructor(Mid_i)
-      L_i = Mid_i + Side_i ;  R_i = Mid_i − Side_i
-  Else (LP failed):
-      Side_i := SideReconstructor(Mid_i)   ← predictive synthesis
-      L_i = Mid_i + Side_i ;  R_i = Mid_i − Side_i
+## Pairing
 
-Write {L, R} to per-stream RX output rings.
-Multi-channel audio_monitor routes ring i → output channel i.
-```
+Every packet header has two flag bits. In an ordinary mode they name the packet:
+ordinary, Mid, or Side. The Side of a frame is sent just before its Mid, so the
+receiver waits for nothing. In a layered mode both layers carry, for pair number
+n, entry n mod 64 of a fixed sequence (`packet_role.hpp`). Three packets in a row
+fix n mod 64, and the container count settles the rest (`layer_pairing.hpp`). A
+Side whose number is not certain is not used. A stream whose flags stay zero is
+an ordinary stream.
 
-## Bitrate budgeting
+## The hold
 
-For a stream with total bitrate `T` and channels=2, the budget splits:
+The weak layer's Side can complete after its Mid. A receiver on a plan that
+declares a layered mode therefore holds every stream back, from its first packet,
+by one interleaving unit of the plan in whole frames, plus one packet
+(`pairHoldPackets()`). The figure is the same for all twelve modes, so a change
+between them does not move the audio. A plan without layered modes holds nothing.
+A receiver that meets a layered mode its plan did not declare starts the hold
+then, with one concealed gap. A Side that comes after its Mid has played is
+counted and dropped.
 
-```
-B_mid_i  = T_i × β_i        where β_i ∈ [0.55, 0.70] for music,
-B_side_i = T_i × (1 − β_i)                  ≈ 0.50      for talk,
-                                            ≈ 0.40      for mostly-mono
-```
+## Confidence and crossfade
 
-Default β = 0.62 (slightly Mid-heavy, matching perceptual stereo width
-information density). Configurable per-stream via a new
-`mid_side_split` field in `StreamConfig`.
+The receiver makes a second Side from the Mid (`SideReconstructor`), matched in
+level to the received one, and mixes the two with equal power:
 
-For mono streams: `B_mid_i = T_i`, no Side.
+    S = sin(w π/2) · S_received + g · cos(w π/2) · S_synthesized
+    L = M + S,  R = M − S
 
-The coordinator's `allocateForFrame(frame_payload_bytes, frame_seconds)`
-turns the frame's payload capacity into per-stream bitrates: it takes off
-the per-packet headers of every packet a frame must carry, then splits the
-rest among enabled streams by `weight`. After that, each stream further
-splits its allocation into Mid and Side encoders by `β`.
+The weight w follows the confidence in the received Side, which comes from the
+weak layer decoder's mean posterior magnitude over its last eight codewords,
+scaled for each code rate. It falls in at most 20 ms and rises in at most 50 ms
+from one end to the other. A Side that passed its CRC is exact. Confidence says
+how close the weak layer is to failing. An ordinary mono program is never
+widened.
 
-## Frame format
+Each stream reads as Mono, Stereo, Part stereo, or Mono (width synthesized).
 
-**Mid Frame** carries packets with `stream_id` 0–7 for all enabled
-streams (channels=1 OR channels=2). The existing `FrameBuilder` and
-`FrameParser` work unchanged.
+## Loss, weak signal, and mode changes
 
-**Side Frame** carries packets with `stream_id` 0–7 for stereo streams
-only. Same format, different content. The two frames are independent
-codewords carried on independent FEC chains, mapped to the HP/LP layers
-of the same hierarchical OFDM symbol.
+- Lock, "Signal found, too weak", and mode tracking follow the strong layer only.
+- When fewer than half of the weak layer's codewords of the last 2 s decode, the
+  receiver reports that the signal is too weak for stereo. The report clears when
+  9 in 10 decode over 8 s. The program plays on.
+- A lost Mid is concealed by Opus, from its in-band FEC or DRED where it has
+  some. A lost Side is replaced by the synthesized one.
+- A change of mode is announced to listeners on the screen, with the time left,
+  and takes effect after one to two superframes (14 to 28 s on the default plan).
+  Nothing is added to the sound. No Mid is lost. A sender changing to a slower
+  weak layer drops the Sides that would arrive too late. A listener who misses
+  the announcement loses about as much as at a change between ordinary modes.
 
-When hier mod is OFF, no Side Frame is built; the OFDM modulator emits
-a uniform constellation carrying only the Mid codeword.
+## Setting it up
 
-## Graceful degradation modes
+- **Window:** the **Stereo…** button beside the Modulation box opens **Stereo on
+  Two Layers**. The **Mid layer** and **Side layer** readouts show the two
+  layers. Each stream is set to Mono or Stereo in the Streams panel.
+- **Command line:** `gw_encode` and `gw_modem` take `--stereo auto|mono|opus|ms`,
+  `--layers <mid rate>+<side rate>`, `--alpha 1|2`, `--mid-bps`, and
+  `--side-bps`. `gw_decode` takes `--side received|blend`.
+- **Configuration file:** a frame object holds
+  `"layers": {"mid_rate": "2/3", "side_rate": "1/2", "ratio": 2}`.
 
-The system has four discrete states:
+## Measured
 
-| HP locked | LP locked | LP-LLR confidence | Output                  |
-|-----------|-----------|-------------------|-------------------------|
-| ✓         | ✓         | high (≥ 8 dB)     | Full stereo (M+S, M−S) |
-| ✓         | ✓         | marginal (2–8 dB) | Crossfaded stereo       |
-| ✓         | ✗         | n/a               | Synthesized stereo      |
-| ✗         | —         | —                 | No output, sync alarm   |
+Through two engines, voice at 11.6 + 11.6 kb/s on the default channel keeps 27 to
+30 dB between left and right, and music at 32.4 + 32.4 kb/s in a 40 kHz channel
+keeps 42 dB (rates of the audio alone). All figures on this page are from simulation and software loopback.
 
-The "synthesized stereo" mode uses the cascaded-all-pass decorrelator in
-`SideReconstructor` to produce a plausible Side from the decoded Mid.
-This is the distinctive part of the design — its value is unlocked by
-the per-stream M/S architecture because every stereo stream gets predictive
-recovery, not just stream 1.
+## Where the code is
 
-## Implementation phases
-
-1. **`MultiStreamCoordinator` API extension**: add `tx_side_[]` and
-   `rx_side_[]` encoder/decoder arrays. New `encodeIntoFrames(mid_fb,
-   side_fb)` method that produces packets for both frames. New
-   `onParsedFrames(mid_pf, side_pf)` method that recombines L/R per
-   stream and writes to stereo RX outputs.
-
-2. **Engine TX path**: build two `FrameBuilder`s, two LDPC codewords,
-   pass both to the hierarchical mapper. When hier OFF, drop the side
-   frame.
-
-3. **Engine RX path**: parse both ParsedFrames after the M/S branch's
-   parallel LDPC decode. Pass both to coordinator's onParsedFrames.
-
-4. **RX output**: per-stream rings become stereo (L + R) when the
-   stream is configured channels=2. Audio_monitor's channel routing
-   needs to know to interleave L,R per stream. Or — simpler — channel i
-   carries L of stream i, channel i+8 carries R of stream i. (Limited
-   by device channel count.)
-
-5. **Bitrate allocator**: split each stream's allocation into Mid and
-   Side bps according to β.
-
-6. **GUI**: stream panel shows two bitrate readouts per stereo stream
-   (Mid kbps, Side kbps). Status bar shows the global "stereo lock"
-   state.
-
-## Non-goals
-
-- **Per-stream independent LP-LLR confidence**: the LP layer is a
-  single LDPC codeword shared across all stereo streams' Side data.
-  When LP fails, all stereo streams fall back together. Per-stream LLR
-  weighting would require splitting the Side payload across multiple
-  LDPC codewords, which is more complex than the perceptual benefit.
-
-- **Different α per stream**: α is a constellation-level parameter,
-  not a per-stream knob. The whole system runs at one α.
-
-- **Adaptive Mid/Side split based on channel quality**: the user can
-  configure β per stream offline, but no closed-loop adaptation. (In
-  broadcast there's no feedback channel anyway.)
-
-## State-of-the-art context
-
-Synthesis from the 2020+ literature audit:
-
-- **Audio**: Opus 1.5 (with optional DRED redundancy) remains the
-  right codec choice for the 32–128 kbps stereo budget. Neural codecs
-  (Lyra v2, EnCodec) win only at sub-12 kbps where we're not
-  operating. xHE-AAC is patent-encumbered.
-
-- **FEC**: Layered min-sum LDPC is the default decoder; on the n = 2160
-  Short block its measured AWGN closing (FER 1e-2) sits 2.2-3.6 dB above
-  the BICM capacity limit across BPSK 1/2 .. 256-QAM 3/4. **BICM-ID** (iterative
-  demap↔decode) is implemented and wired into the receive path
-  (`include/bicm.hpp`, driven from the engine, covered by `labeling_test`
-  and `exit_chart --selftest`); it buys 1–2 dB at marginal SNR over a
-  BICM-ID-friendly anti-Gray labeling, at the cost of the extra outer
-  iterations. ORBGRAND is available as an opt-in inner decoder where its
-  query budget can cover the codeword's redundancy.
-
-- **OFDM waveform**: Plain CP-OFDM with **windowed CP** is sufficient
-  for soundcard passband. f-OFDM/UFMC/GFDM were proposed for 5G and
-  largely abandoned. OTFS only matters if we ever go mobile/Doppler.
-
-- **Channel estimation**: delay-compensated, per-run MMSE/Wiener
-  interpolation (current; the earlier DFT denoiser was removed) is at
-  the floor for AWGN+slow-phase channels. **Decision-directed
-  refinement** is implemented as an opt-in (Engine menu, off by default).
-
-- **Synchronization**: Zadoff-Chu (current) is still SOTA. Sub-0-dB
-  acquisition is hard regardless of preamble design.
-
-The per-stream M/S over hier-mod design with predictive Side recovery
-is the genuinely novel contribution in this codebase (no published
-prior art combines LDPC-posterior-LLR-driven crossfade between
-transmitted and synthesized Side as a hierarchical-mod failure-recovery
-mechanism).
+`link_modes.hpp` (modes), `air_stream.hpp` (layered streams), `carrier_link.hpp`
+(rates and the hold), `stereo_encoder.hpp`, `stereo_decoder.hpp`, and
+`stereo_pair.hpp` (audio).

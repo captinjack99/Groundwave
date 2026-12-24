@@ -49,13 +49,21 @@ RX: Soundcard → DC blocker (optional, real input) → RX channelizer (mixer,
 ## What is sent
 
 **Streams.** The application sends up to seven audio streams, each coded as one
-Opus channel (a stereo source is mixed to mono). Stream number 7 is reserved.
+Opus channel, or in stereo as an Opus stereo packet or a Mid and a Side packet.
+Stream number 7 is reserved.
 
 **Packet.** The unit the application hands to a carrier.
 
 ```
-[stream: 3 bits][length: 11 bits][flags: 2 bits, zero] [data: length bytes] [CRC-16: 2B]
+[stream: 3 bits][length: 11 bits][flags: 2 bits] [data: length bytes] [CRC-16: 2B]
 ```
+
+The flags name an ordinary, Mid, or Side packet in an ordinary mode, and number
+a stereo pair in a two-layer mode.
+
+**Two layers.** Twelve modes send two QPSK codeword streams on the same cells,
+joined into 16 points: the Mid on the strong layer and the Side on the weak one
+([`docs/ARCHITECTURE_MS_HIER.md`](docs/ARCHITECTURE_MS_HIER.md)).
 
 **Container.** The information bytes of one codeword. Packets run across
 containers.
@@ -92,8 +100,7 @@ preambles about 1 s apart.
 ## In the library and out of reach of a user
 
 The source tree holds code that no part of the program or the command-line tools
-uses on the air: hierarchical modulation with its Mid/Side coder and Side
-reconstruction, the ORBGRAND decoder, iterative demapping (BICM-ID), the
+uses on the air: the ORBGRAND decoder, iterative demapping (BICM-ID), the
 PLS signaling block, and the MIMO pipeline. Some of these still have menu items or configuration keys. The program says they are
 not available when one is turned on.
 
