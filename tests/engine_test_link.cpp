@@ -300,41 +300,6 @@ void testRefusedPair(QCoreApplication& app) {
           "restart (" + counts(c) + ")");
 }
 
-// Hierarchical modulation is refused the same way and recovers the same way.
-void testHierarchicalRefused(QCoreApplication& app) {
-    std::printf("\n=== 3c. Hierarchical setting refused ===\n");
-    const std::vector<Step> steps = {
-        {2.0, [](AudioEngine& e, AppState& st) {
-             {
-                 std::lock_guard<std::mutex> lk(st.mtx);
-                 st.hier.enabled = false;
-                 st.preset_modified = true;
-             }
-             e.onConfigChanged();
-         }},
-    };
-    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
-        st.hier.enabled = true;
-    }, 5.0, steps);
-    if (r.before_step.size() != steps.size()) {
-        check(false, "the scheduled change ran");
-        return;
-    }
-    const ModemStats& a = r.before_step[0].stats;
-    const ModemStats& c = r.end.stats;
-    check(!r.notices.empty() && r.notices[0].find("turn it off") != std::string::npos &&
-              countNotices(r, "turn it off") == 1 &&
-              r.notices.size() == 1 + countNotices(r, "do not fit"),
-          "hierarchical modulation is refused with one notice that says what to "
-          "turn off (" + std::to_string(r.notices.size()) + " notices in all)");
-    for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
-    check(a.frames_tx == 0 && a.frames_rx == 0,
-          "nothing is transmitted or received while it is on (" + counts(a) + ")");
-    check(c.frames_ok >= kMinFramesPerWindow && c.frames_bad == 0,
-          "after it is turned off the engine transmits and decodes, no restart (" +
-              counts(c) + ")");
-}
-
 void testTransmitterOnlyModcodChange(QCoreApplication& app) {
     std::printf("\n=== 4. Modcod changed by the transmitter alone ===\n");
     struct Case {
@@ -972,7 +937,6 @@ int main(int argc, char** argv) {
             {"gui-rebuilds", testGuiChanges},
             {"announced-change", testAnnouncedChange},
             {"refused-pair", testRefusedPair},
-            {"hierarchical", testHierarchicalRefused},
             {"tx-modcod", testTransmitterOnlyModcodChange},
             {"key-off-on", testKeyOffKeyOn},
             {"packet-plan", testPacketPlanning},

@@ -32,11 +32,15 @@ struct PairResult {
 };
 
 /** The full pair count of one stream against the container count, shared by the
- *  numberers of its two layers so that both take the same multiple of 64. */
+ *  numberers of its two layers so that both take the same multiple of 64. When
+ *  the sender's count starts again, one layer sees it first, and the other still
+ *  runs on in the old count for a while: only the layer that fixed its numbers
+ *  last moves the clock. */
 struct PairClock {
-    bool   set = false;
-    double offset = 0.0;      ///< pair number minus position, in packets
-    void reset() { set = false; offset = 0.0; }
+    bool     set = false;
+    double   offset = 0.0;    ///< pair number minus position, in packets
+    uint64_t term = 0;        ///< goes up each time a layer fixes its numbers
+    void reset() { set = false; offset = 0.0; ++term; }
 };
 
 /**
@@ -111,6 +115,7 @@ private:
     bool     run_nonzero_ = false;
     bool     numbered_ = false;   // the run's numbers are fixed
     uint32_t last_ = 0;           // number of the last packet of a numbered run
+    uint64_t term_ = 0;           // the clock's when this run was fixed
 
     bool     anchored_ = false;   // this layer has numbered a packet before
     uint32_t anchor_n_ = 0;

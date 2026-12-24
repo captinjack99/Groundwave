@@ -190,7 +190,6 @@ add_library(gw_core STATIC
     src/wasapi_duplex.cpp
     src/routing.cpp
     src/papr_reducer.cpp
-    src/hierarchical_mod.cpp
     src/pls.cpp
     src/link_modes.cpp
     src/far_count.cpp
@@ -313,15 +312,15 @@ if(BUILD_GUI)
         gui/panels/info_panel.cpp
         gui/panels/stream_panel.cpp
         gui/panels/link_budget_panel.cpp
+        gui/widgets/hier_flow_widget.cpp
         gui/panels/tuning_panel.cpp
         gui/widgets/channel_response_widget.cpp
         gui/widgets/eye_diagram_widget.cpp
-        gui/widgets/hier_flow_widget.cpp
         gui/dialogs/preset_dialog.cpp
         gui/dialogs/alarm_config_dialog.cpp
         gui/dialogs/device_dialog.cpp
-        gui/dialogs/hierarchical_dialog.cpp
         gui/dialogs/help_dialog.cpp
+        gui/dialogs/stereo_dialog.cpp
         gui/main_window.cpp
     )
     # AUTOMOC is a target property, not a global one: only the Qt targets

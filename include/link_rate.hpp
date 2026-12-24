@@ -56,12 +56,6 @@ inline std::string carrierTxRingProblem(const CarrierLinkConfig& cfg) {
 // The rate
 // =========================================================================
 
-/** The one sentence that refuses hierarchical modulation: the engine says it
- *  and every readout gives it. */
-inline constexpr const char* kHierRefusalText =
-    "Hierarchical modulation is not available on this air interface "
-    "yet; turn it off in the TX panel to transmit and receive.";
-
 /** What a carrier delivers, and where the rest of its gross rate goes.
  *  gross_bps is data carriers x bits / symbol duration (the cyclic prefix and
  *  the pilots are already outside it), and
@@ -97,7 +91,6 @@ struct LinkRateInputs {
     uint32_t carrier1_streams = 0;
     uint32_t enabled_streams = 0;
     float    papr_reserve_fraction = 0.f;
-    bool     hier_enabled = false;
 };
 
 /** Caller holds state.mtx. */
@@ -115,7 +108,6 @@ inline LinkRateInputs linkRateInputs(const AppState& s) {
     for (size_t i = 0; i < MAX_STREAMS; ++i)
         if (s.stream_configs[i].enabled) in.enabled_streams |= (1u << i);
     in.papr_reserve_fraction = s.papr_reserve_fraction;
-    in.hier_enabled = s.hier.enabled;
     return in;
 }
 
@@ -131,7 +123,6 @@ inline LinkRateInputs presetRateInputs(const AppState& s, const PresetConfig& p)
     in.modem = p.modem;
     in.plan1.reset();
     in.carrier2.enabled = false;
-    in.hier_enabled = false;   // judged apart from what the session has switched on
     return in;
 }
 
@@ -163,16 +154,14 @@ inline std::string rateLinkConfig(const OFDMParams& o, const FrameParams& frame,
 
 /** The rate of carrier `index` (0 = carrier 1, 1 = carrier 2). Two carriers
  *  start together or not at all, so a refusal of either refuses both. Never
- *  throws. */
-inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index) {
+ *  throws. `built`, when given, receives the carrier's link configuration of a
+ *  rate that runs. */
+inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index,
+                                CarrierLinkConfig* built = nullptr) {
     LinkRate r;
     const bool two = in.carrier2.enabled;
     if (index > 1 || (index == 1 && !two)) {
         r.refusal = "Carrier 2 is off.";
-        return r;
-    }
-    if (in.hier_enabled) {
-        r.refusal = kHierRefusalText;
         return r;
     }
     try {
@@ -231,6 +220,7 @@ inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index) {
             }
         }
 
+        if (built) *built = cfg;
         const uint8_t mode = static_cast<uint8_t>(modes[index]);
         const AirFrame frame = airFrame(cfg.air.plan);
         r.mode = mode;

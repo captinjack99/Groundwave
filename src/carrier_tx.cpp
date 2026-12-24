@@ -328,6 +328,18 @@ struct StreamTx {
         return side_unit > mid_unit && static_cast<double>(side_unit - mid_unit) * lp.seconds > reach_s + 1e-9;
     }
 
+    // Whether a Side that ends `side_end` bytes into the weak queue comes after a Mid that is
+    // pushed `plays_s` from now. That Mid goes with the next frame then, in a unit that starts
+    // with it or later; and the units of both layers start at the same cells, the first of them
+    // up to one unit from now.
+    bool sideAfter(size_t side_end, double plays_s) const {
+        constexpr double kTick = 0.01;   // s: what the audio may come early
+        const LayerUnit lp = layerUnit(cfg.air.plan, linkMode(enc.currentMode())->lp_mode);
+        const double frame_s = static_cast<double>(carrierFrameSamples(cfg)) / cfg.ofdm.sample_rate;
+        const double next_s = std::ceil((plays_s - kTick) / frame_s) * frame_s;
+        return static_cast<double>((side_end - 1) / lp.bytes) * lp.seconds >= next_s;
+    }
+
     // Pairs queued while the mode was uniform lie in one queue. In a layered mode
     // the Sides among them that have not started go to the weak layer.
     void splitPairs() {
@@ -456,7 +468,8 @@ bool CarrierTx::push(uint8_t stream, const uint8_t* data, size_t len, uint8_t fl
 }
 
 CarrierPairPush CarrierTx::pushPair(uint8_t stream, const uint8_t* mid, size_t mid_len,
-                                    const uint8_t* side, size_t side_len, uint64_t n, double opus_frame_s) {
+                                    const uint8_t* side, size_t side_len, uint64_t n, double opus_frame_s,
+                                    double waiting_s) {
     Impl& s = *impl_;
     if (stream > 6 || !mid || !side || !(opus_frame_s > 0.0)) return CarrierPairPush::Refused;
     s.air.splitPairs();
@@ -471,7 +484,9 @@ CarrierPairPush CarrierTx::pushPair(uint8_t stream, const uint8_t* mid, size_t m
     if (!Impl::fits(s.pk, mid_len) || !Impl::fits(s.weak, side_len) || !Impl::fits(s.weak, 1))
         return CarrierPairPush::Refused;
     s.pk.pushPair(stream, mid, mid_len, PacketRole::Mid, n);
-    const bool late = s.air.sideLate(s.weak.queuedBytes() + side_len + 2 + kLinkPacketCrcBytes, s.pk.queuedBytes());
+    const size_t side_end = s.weak.queuedBytes() + side_len + 2 + kLinkPacketCrcBytes;
+    const double plays_s = static_cast<double>(pairHoldPackets(s.cfg, opus_frame_s)) * opus_frame_s - waiting_s;
+    const bool late = s.air.sideLate(side_end, s.pk.queuedBytes()) && s.air.sideAfter(side_end, plays_s);
     s.weak.pushPair(stream, late ? &kCarrierSideNotSent : side, late ? 1 : side_len, PacketRole::Side, n);
     return late ? CarrierPairPush::SideMarked : CarrierPairPush::Both;
 }

@@ -156,12 +156,9 @@ void TxPanel::buildUi() {
     mod_combo_->setToolTip(
         "Constellation per subcarrier. Higher order = more bits/symbol but "
         "needs higher SNR. Rough thresholds (uncoded): BPSK ~3 dB, QPSK ~6 dB, "
-        "16-QAM ~12 dB, 64-QAM ~18 dB, 256-QAM ~24 dB, 1024-QAM ~30 dB.\n\n"
-        "When Hierarchical mod is enabled (Hier button below), this combo "
-        "is disabled — the hierarchical configuration owns the "
-        "constellation choice instead.");
+        "16-QAM ~12 dB, 64-QAM ~18 dB, 256-QAM ~24 dB, 1024-QAM ~30 dB.");
 
-    // Modulation row: combo + inline Hier button.
+    // Modulation row.
     {
         auto* row = new QHBoxLayout;
         row->setSpacing(style::dim::ITEM_SPACING);
@@ -169,36 +166,22 @@ void TxPanel::buildUi() {
         lbl->setFixedWidth(44);
         row->addWidget(lbl);
         row->addWidget(mod_combo_, 1);
-        hier_btn_ = new QPushButton("Hier…");
-        // Deliberately NOT checkable: every click opens the configuration
-        // dialog, so a checkable button would flip its own appearance on
-        // click while hier.enabled stayed put — showing the opposite of the
-        // real state until the dialog was accepted or rejected. The lit
-        // state is carried by the "active" property instead, which only
-        // refreshFromState() sets, from AppState.
-        hier_btn_->setCheckable(false);
-        hier_btn_->setFixedWidth(60);
-        hier_btn_->setToolTip(
-            "Open the hierarchical-modulation dialog. It is the only place "
-            "hierarchy is switched on or off — this button reports the "
-            "state, it does not toggle it. While hierarchy is ON the "
-            "button is lit, the Modulation combo above is disabled, and "
-            "the constellation comes from the HP/LP split and α set in the "
-            "dialog.");
-        row->addWidget(hier_btn_);
+        stereo_btn_ = new QPushButton("Stereo…");
+        stereo_btn_->setObjectName("stereoBtn");
+        // Not checkable: a click opens the dialog, and the lit state says
+        // what is set (refreshStereo).
+        stereo_btn_->setToolTip(
+            "Send the program as Mid on a strong layer and Side on a weak one. "
+            "While this is on, the button is lit and the modulation and code "
+            "rate come from the chosen stereo mode.");
+        connect(stereo_btn_, &QPushButton::clicked, this, [this]() { emit stereoRequested(); });
+        row->addWidget(stereo_btn_);
         root->addLayout(row);
-        connect(hier_btn_, &QPushButton::clicked, this, [this]() {
-            emit hierarchicalRequested();
-        });
     }
-    // Hier status sub-line below the Mod row. Indented to align under
-    // the Mod combo (44 px label width + 6 px spacing = 50 px).
-    hier_status_ = makeValueLabel("Hier: off");
-    hier_status_->setStyleSheet(
-        "QLabel#valueLabel { color: #8E8E93; font-size: 11px; "
-        "font-family: 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace; "
-        "padding-left: 50px; }");
-    root->addWidget(hier_status_);
+    stereo_status_ = makeValueLabel("Stereo: off");
+    stereo_status_->setObjectName("stereo_status");
+    stereo_status_->setWordWrap(true);
+    root->addWidget(stereo_status_);
 
     connect(mod_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &TxPanel::onModChanged);
@@ -553,7 +536,6 @@ void TxPanel::refreshFromState() {
     bool               s_sr_auto;
     float              s_gain, s_fc, s_bw;
     bool               s_tx_on;
-    HierarchicalConfig s_hier;
     int                s_preset_slot;
     bool               s_preset_mod;
     std::string        s_preset_name;
@@ -571,7 +553,6 @@ void TxPanel::refreshFromState() {
         s_fc          = state_.modem.center_freq;
         s_bw          = state_.modem.signal_bw;
         s_tx_on       = state_.tx_enabled;
-        s_hier        = state_.hier;
         s_preset_slot = state_.active_preset_slot;
         s_preset_mod  = state_.preset_modified;
         if (s_preset_slot >= 0)
@@ -678,42 +659,7 @@ void TxPanel::refreshFromState() {
     bool on = s_tx_on;
     showTxButton(on);
 
-    // Hierarchical-modulation reflection. When ON, disable the plain
-    // Modulation combo (hier owns the constellation) and show the
-    // resolved HP/LP layer summary below the combo.
-    const auto& h = s_hier;
-    if (hier_btn_) {
-        hier_btn_->setProperty("active", h.enabled);
-        hier_btn_->style()->unpolish(hier_btn_);
-        hier_btn_->style()->polish(hier_btn_);
-    }
-    if (hier_status_) {
-        if (h.enabled) {
-            uint8_t hp = h.effectiveHP();
-            uint8_t lp = h.effectiveLP();
-            hier_status_->setText(QString("Hier: %1   ·   HP=%2 / LP=%3 bps   ·   α=%4")
-                                      .arg(QString::fromUtf8(hierarchicalModeName(h.mode)))
-                                      .arg(hp).arg(lp)
-                                      .arg(h.alpha, 0, 'f', 2));
-            hier_status_->setStyleSheet(
-                "QLabel#valueLabel { color: #0099FF; font-size: 11px; "
-                "font-family: 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace; "
-                "padding-left: 64px; }");
-        } else {
-            hier_status_->setText("Hier: off  (uniform modulation)");
-            hier_status_->setStyleSheet(
-                "QLabel#valueLabel { color: #48484E; font-size: 11px; "
-                "font-family: 'SF Mono', Menlo, 'DejaVu Sans Mono', monospace; "
-                "padding-left: 64px; }");
-        }
-    }
-    mod_combo_->setEnabled(!h.enabled);
-    if (h.enabled) {
-        mod_combo_->setStyleSheet(
-            "QComboBox { color: #48484E; }");
-    } else {
-        mod_combo_->setStyleSheet(QString());  // revert to global style
-    }
+    refreshStereo();
 
     gain_label_->setText(QString("%1 dB").arg(s_gain, 0, 'f', 1));
     freq_label_->setText(QString("%1 kHz").arg(fc / 1000.f, 0, 'f', 2));
@@ -819,6 +765,46 @@ void TxPanel::onTxToggle() {
     // "click TX, nothing happens for a second or two." Use the lighter
     // uiOnlyChange signal instead.
     emit uiOnlyChange();
+}
+
+void TxPanel::refreshStereo() {
+    LinkRateInputs in;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        in = linkRateInputs(state_);
+    }
+    const bool on = in.frame.layered_mode != 0;
+    mod_combo_->setEnabled(!on);
+    fec_combo_->setEnabled(!on);
+    stereo_btn_->setProperty("active", on);
+    stereo_btn_->style()->unpolish(stereo_btn_);
+    stereo_btn_->style()->polish(stereo_btn_);
+    QString text = "Stereo: off";
+    QString why;
+    if (on) {
+        const LinkRate rate = carrierLinkRate(in, 0);
+        if (rate.ok) {
+            text = QString("Stereo: Mid %1 + Side %2 kb/s")
+                       .arg(rate.layer_bps[0] / 1000.0, 0, 'f', 1)
+                       .arg(rate.layer_bps[1] / 1000.0, 0, 'f', 1);
+        } else {
+            text = "Stereo: on, but this carrier cannot run it";
+            why  = QString::fromStdString(rate.refusal);
+        }
+    }
+    stereo_status_->setText(text);
+    stereo_status_->setToolTip(why);
+}
+
+void TxPanel::setStereoMode(uint8_t mode) {
+    const bool ok = applyEdit("Stereo", [mode](AppState& s) {
+        s.frame.layered_mode = mode;
+        if (mode != 0) s.carrier1StreamsToStereo();
+        s.preset_modified = true;
+    });
+    refreshFromState();
+    if (!ok) return;
+    emit configChanged();
 }
 
 void TxPanel::onModChanged(int idx) {
@@ -1215,14 +1201,6 @@ void TxPanel::setAutomaticRate(uint32_t rate, const QString& resample_note) {
 
 namespace {
 
-/** The rate inputs for judging a channel: whether it fits, whatever else the
- *  session has switched on. */
-LinkRateInputs numerologyInputs(const AppState& s) {
-    LinkRateInputs in = linkRateInputs(s);
-    in.hier_enabled = false;
-    return in;
-}
-
 // A preset is a complete carrier: device rate needed, OFDM rate, FFT size,
 // prefix, pilot spacing, center, and width. The OFDM rate divides 192000
 // (and 48000 where the channel fits there), the carrier spacing is between
@@ -1344,8 +1322,17 @@ void TxPanel::onChannelPresetSelected(int idx) {
 
             // The mode stays, unless it cannot carry that here: then the mode
             // with the lowest net rate that can.
-            const LinkRate now = carrierLinkRate(numerologyInputs(state_), 0);
-            if (!now.ok || now.net_bps < all_bps) {
+            LinkRate now = carrierLinkRate(linkRateInputs(state_), 0);
+            // Stereo stays only where the channel has room for both layers.
+            bool stereo_off = false;
+            if (state_.frame.layered_mode != 0 &&
+                (!now.ok || now.layer_bps[0] < kCarrierLayerVoiceBitsPerS ||
+                 now.layer_bps[1] < kCarrierLayerVoiceBitsPerS)) {
+                state_.frame.layered_mode = 0;
+                stereo_off = true;
+                now = carrierLinkRate(linkRateInputs(state_), 0);
+            }
+            if (state_.frame.layered_mode == 0 && (!now.ok || now.net_bps < all_bps)) {
                 const Modulation mod0  = state_.ofdm.modulation;
                 const FECRate    rate0 = state_.frame.fec_rate;
                 const auto lowest = [this](double need) {
@@ -1356,7 +1343,7 @@ void TxPanel::onChannelPresetSelected(int idx) {
                         if (!m) continue;
                         state_.ofdm.modulation = m->mod;
                         state_.frame.fec_rate  = m->rate;
-                        const LinkRate r = carrierLinkRate(numerologyInputs(state_), 0);
+                        const LinkRate r = carrierLinkRate(linkRateInputs(state_), 0);
                         if (r.ok && r.net_bps >= need && (!best || r.net_bps < best_bps)) {
                             best = m;
                             best_bps = r.net_bps;
@@ -1388,10 +1375,13 @@ void TxPanel::onChannelPresetSelected(int idx) {
                                .arg(streams == 1 ? "its" : "their");
                 }
             }
+            if (stereo_off)
+                note = "Stereo was turned off: this channel has no room for both layers." +
+                       (note.isEmpty() ? QString() : " " + note);
             problem = paramEditProblem(o0, f0, m0, state_.plan1.has_value(),
                                        state_.ofdm, state_.frame, state_.modem);
             if (problem.empty()) {
-                const LinkRate r = carrierLinkRate(numerologyInputs(state_), 0);
+                const LinkRate r = carrierLinkRate(linkRateInputs(state_), 0);
                 if (!r.ok) problem = r.refusal;
             }
         }

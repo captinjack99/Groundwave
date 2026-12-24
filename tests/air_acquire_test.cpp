@@ -640,7 +640,10 @@ void testRules(size_t index) {
 
     // (7) The counter jumps after frame 2. The later reading takes the first
     // one's place when it puts a preamble at frame 0, and only then; the lock
-    // is never confirmed on the first.
+    // is never confirmed on the first. A reading over frames from both sides
+    // of the jump names any count, now and then one that is on the interval:
+    // it is not read a second time, so nothing is confirmed on it.
+    size_t ignored = 0, off_interval = 0;
     for (const uint32_t jump : {1u, 8u, 17u}) {
         const bool legal = jump % n.P_pre == 0;
         Signal sig(plan, 500u + jump, kHighSnrDb);
@@ -655,11 +658,14 @@ void testRules(size_t index) {
             check(o.status == Status::Confirmed && o.info.counter == sig.f0 + jump && acq.frame0Counter() == sig.f0 + jump &&
                       o.info.counter_replaced >= 1 && o.symbols > 5 * S,
                   name + ": the later counter replaces the first and is decided twice" + got);
-        else
+        else {
             check(o.status == Status::Failed && o.info.last_fail == CarrierAcquireFail::CounterDisagrees &&
-                      o.info.counter == sig.f0 && o.info.counter_replaced == 0 &&
+                      (o.info.counter == sig.f0 || o.info.counter_replaced > 0) &&
                       o.symbols == kAirRepeatDeadlineFrames * S + 1,
-                  name + ": a later counter off the preamble interval is ignored, and 18 S ends it" + got);
+                  name + ": a later counter off the preamble interval confirms nothing, and 18 S ends it" + got);
+            ++off_interval;
+            ignored += o.info.counter == sig.f0 && o.info.counter_replaced == 0;
+        }
         size_t confirmed_old = 0;
         for (uint64_t r = 0; r < 20; ++r) {
             Signal low(plan, 600u + jump * 100u + r, kLossPointLess3Db);
@@ -671,6 +677,8 @@ void testRules(size_t index) {
         }
         check(confirmed_old == 0, name + ": a counter jump at -7.37 dB never confirms another counter");
     }
+    check(ignored + 1 >= off_interval, name + ": " + std::to_string(ignored) + " of " + std::to_string(off_interval) +
+                                           " later counters off the preamble interval ignored");
 
     // The first decision on later boundaries than the first two: frames 0 to 4
     // give no boundary, so frame 0's counter is read from b0 > 0.

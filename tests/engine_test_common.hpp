@@ -17,8 +17,8 @@
  *   4. a mode change made by the TRANSMITTER ALONE (setTxModcodOverride):
  *      QPSK 1/2 -> 16-QAM 1/2 -> QPSK 1/2, and QPSK 1/2 -> QPSK 1/3. The
  *      receiver is not told and tunes in again;
- *   3b/3c. a modulation and rate the mode table does not have (QPSK 2/5), and
- *      a hierarchical setting, are refused with one notice and nothing is
+ *   3b. a modulation and rate the mode table does not have (QPSK 2/5) is
+ *      refused with one notice and nothing is
  *      transmitted; correcting the setting makes the engine transmit and
  *      decode again without a restart.
  *   5. the transmitter keyed off for a second and on again: the first frame

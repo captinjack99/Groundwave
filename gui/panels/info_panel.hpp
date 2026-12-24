@@ -19,12 +19,13 @@ public slots:
     /** Full refresh: computed parameters (after a config change), then
      *  refreshLive(). */
     void refresh();
-    /** Live part only — hierarchical-layer status and the engine's own
+    /** Live part only: the engine's own
      *  report (EngineStatus). Cheap; connected to every stats tick. */
     void refreshLive();
 
 private:
     void buildUi();
+    void refreshLayers(const ModemStats& st);
     void refreshEngine(const EngineStatus& es);
     void refreshCarrier2(const CarrierReadout& c2);
     QLabel* addRow(QLayout* layout, const QString& field);
@@ -45,24 +46,17 @@ private:
     QLabel* configured_bw_;   ///< modem.signal_bw (allocation bandwidth target)
     QLabel* overheads_;       ///< CP, pilots, and the parts from gross to net
 
-    // Hierarchical-modulation layer status. The whole block is hidden when
-    // the engine isn't running in hierarchical mode (hier_active == false
-    // in ModemStats); when active, it shows HP and LP frame counters and
-    // a colored badge summarizing graceful-degradation state.
-    QLabel* hier_section_title_;
-    QLabel* hier_badge_;       // colored status: stereo / mono / lost
-    QLabel* hp_status_;
-    QLabel* lp_status_;
-    QLabel* hp_frames_;
-    QLabel* lp_frames_;
-    int     hier_badge_state_ = -1;   ///< last badge drawn, -1 = none yet
+    // The layers of a stereo mode (ModemStats::layered), hidden otherwise.
+    QWidget* layer_box_   = nullptr;
+    QLabel*  layer_badge_ = nullptr;  ///< what is heard
+    QLabel*  mid_layer_   = nullptr;
+    QLabel*  side_layer_  = nullptr;
 
     // Engine report (EngineStatus): what the running engine built, which
     // can differ from what was configured.
     QLabel* eng_outer_        = nullptr;  ///< RS codewords / parity, or off
     QLabel* eng_payload_      = nullptr;  ///< audio bytes / LDPC payload bytes
     QLabel* eng_decoder_      = nullptr;  ///< BP / ORBGRAND (+ refusal note)
-    QLabel* eng_hier_         = nullptr;  ///< hierarchy as built (+ note)
     QLabel* eng_filters_      = nullptr;  ///< converter taps, over-budget flag
     QLabel* eng_queue_        = nullptr;  ///< TX lead, short writes
     QLabel* eng_xruns_        = nullptr;  ///< capture / playback xruns, resyncs

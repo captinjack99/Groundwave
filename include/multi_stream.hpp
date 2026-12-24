@@ -419,6 +419,8 @@ public:
                         tap_(id, scratch_.data(), frame_samples, 2, pair_.mid.data(),
                              pair_.mid.size(), PacketRole::Mid);
                     }
+                    pair_.waiting_s = static_cast<double>(tx_input_[id]->available()) /
+                                      static_cast<double>(cfg_[id].channels) / static_cast<double>(oc.sample_rate);
                     taken = add_pair(id, static_cast<const StereoFrame&>(pair_),
                                      static_cast<double>(oc.frame_ms) / 1000.0);
                 } else {
@@ -504,15 +506,23 @@ public:
             if (((stream_mask >> id) & 1u) && rx_[id]) rx_[id]->newLink();
     }
 
-    /** The hold of the streams in the mask (StereoDecoder::setHold). It stays
+    /** The hold of the streams in the mask (StereoDecoder::setHold). Nothing is
+     *  concealed for it: the player has a reserve and asks conceal(). It stays
      *  with a stream that is configured anew. */
     void setHold(uint32_t stream_mask, const StereoDecoder::Hold& hold) {
         std::lock_guard<std::mutex> lk(mtx_);
         for (size_t id = 0; id < MAX_STREAMS; ++id) {
             if (!((stream_mask >> id) & 1u)) continue;
             hold_[id] = hold;
-            if (rx_[id]) rx_[id]->setHold(hold);
+            if (rx_[id]) rx_[id]->setHold(hold, false);
         }
+    }
+
+    /** The sound of a stream goes on for about `ms` without a packet
+     *  (StereoDecoder::conceal). Appended to `lr`, not to the stream's ring. */
+    size_t conceal(size_t id, double ms, std::vector<float>& lr) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return id < MAX_STREAMS && rx_[id] ? rx_[id]->conceal(ms, lr) : 0;
     }
 
     /** Play one held packet of every stream in the mask, for a layer that
@@ -720,6 +730,16 @@ public:
         return true;
     }
 
+    /** Whether a stream in `stream_mask` is sent with a Side at the rates of now. */
+    bool sendsStereo(uint32_t stream_mask) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (size_t id = 0; id < MAX_STREAMS; ++id)
+            if (((stream_mask >> id) & 1u) && cfg_[id].enabled && cfg_[id].channels == 2 &&
+                planLocked(id).form != StereoForm::Mono)
+                return true;
+        return false;
+    }
+
     /** Consecutive frames this stream has missed because its packet did not
      *  fit. Streams with the largest backlog are served first. */
     uint32_t backlog(size_t id) const {
@@ -899,7 +919,7 @@ private:
         cfg.bitrate     = 24000;
         cfg.frame_ms    = frame_ms;
         auto dec = std::make_unique<StereoDecoder>(cfg);
-        dec->setHold(hold_[id]);
+        dec->setHold(hold_[id], false);
         return dec;
     }
 

@@ -17,6 +17,7 @@ struct StereoFrame {
     uint32_t             pair = 0;    ///< Opus frames before this one
     std::vector<uint8_t> mid;         ///< role PacketRole::Mid
     std::vector<uint8_t> side;        ///< role PacketRole::Side
+    double               waiting_s = 0.0;  ///< audio of the stream that waits behind this frame
 };
 
 /** The flag bits of a pair packet: the role in a uniform mode, the flag

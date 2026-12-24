@@ -45,7 +45,7 @@ std::vector<uint8_t> packetOf(uint32_t n) {
 // converters at the device rate. The receiver starts listening 1.5 frames into
 // the transmission.
 void decode(const AppState& st, const CarrierPlan& plan, const std::string& what) {
-    const int mode = linkModeFor(st.ofdm.modulation, st.frame.fec_rate);
+    const int mode = linkModeOf(st.ofdm, st.frame);
     check(mode >= 0, what + ": the preset's mode is a link mode");
     if (mode < 0) return;
     CarrierLinkConfig cfg;
@@ -56,6 +56,15 @@ void decode(const AppState& st, const CarrierPlan& plan, const std::string& what
         return;
     }
     cfg.tx_mode = static_cast<uint8_t>(mode);
+
+    // A stereo preset: both layers carry voice, and the Side has 12 kb/s or more.
+    if (st.frame.layered_mode != 0) {
+        const uint8_t layered = static_cast<uint8_t>(mode);
+        const CarrierLayeredVoice voice = carrierLayeredVoice(cfg, layered);
+        check(voice.fit == CarrierVoiceFit::Fits, what + ": voice fits: " + voice.why);
+        check(layerNetBitrate(cfg, layered, 1) >= 12000.0, what + ": the Side has 12 kb/s");
+        check(st.stream_configs[0].channels == 2, what + ": the stream has two channels");
+    }
 
     ChannelFilterRequest q;
     q.device_rate_hz        = st.modem.sample_rate;
@@ -138,6 +147,10 @@ void decode(const AppState& st, const CarrierPlan& plan, const std::string& what
 int main() {
     std::printf("=== factory presets on a noiseless link ===\n");
     const auto base = std::make_unique<AppState>();
+    int stereo = 0;
+    for (const PresetConfig& p : base->presets) stereo += p.valid && p.frame.layered_mode != 0;
+    check(stereo == 3, "three presets of stereo on two layers");
+    check(!base->presets[static_cast<size_t>(kCustomPresetSlot)].valid, "the Custom slot is empty");
     for (int slot = 0; slot < static_cast<int>(NUM_PRESETS); ++slot) {
         if (!base->presets[static_cast<size_t>(slot)].valid) continue;
         const std::string name = base->presets[static_cast<size_t>(slot)].getName();

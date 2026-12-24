@@ -4,7 +4,7 @@
 #include "constellation_widget.hpp"
 #include "../../include/snr_calculator.hpp"   // modulationName / fecRateName
 #include "../../include/sync_fsm.hpp"          // syncStateName
-#include "../../include/hierarchical_mod.hpp"  // hierLayerName
+#include "../../include/layer_cells.hpp"
 #include <QPainter>
 #include <QPainterPath>
 #include <QMouseEvent>
@@ -50,7 +50,6 @@ void ConstellationWidget::snapshotState() {
     stats_snap_ = state_.stats;
     mod_snap_   = state_.ofdm.modulation;
     fec_snap_   = state_.frame.fec_rate;
-    hier_snap_  = state_.hier;
 }
 
 void ConstellationWidget::onConstellationReady() {
@@ -126,8 +125,23 @@ void ConstellationWidget::paintEvent(QPaintEvent*) {
     float norm = m.normalization();
     float extent = (norm > 0.f) ? 1.2f / norm : 1.5f;
 
-    drawDecisionGrid(p, plot, extent, m);
-    drawReferencePoints(p, plot, extent, m);
+    // While a stereo mode is received, the ideal points are its 16, whose
+    // levels are not those of a uniform constellation: no decision grid.
+    const LinkMode* layered = stats_snap_.layered ? linkMode(stats_snap_.rx_mode) : nullptr;
+    if (layered && layered->hierarchy == 0) layered = nullptr;
+    ComplexBuf points;
+    if (layered) {
+        points = layerConstellation(layered->hierarchy);
+        float outer = 0.f;
+        for (const auto& s : points) outer = std::max({outer, std::abs(s.real()), std::abs(s.imag())});
+        if (outer > 0.f) extent = 1.2f * outer;
+        p.setPen(QPen(style::plotTextFaint(), 0.5));
+        p.setBrush(Qt::NoBrush);
+        for (const auto& s : points) p.drawEllipse(toPlot(s.real(), s.imag(), plot, extent), 3.5, 3.5);
+    } else {
+        drawDecisionGrid(p, plot, extent, m);
+        drawReferencePoints(p, plot, extent, m);
+    }
     drawReceivedPoints(p, plot, extent, m);
 
     // drawReceivedPoints leaves the last point's brush set; without
@@ -142,36 +156,6 @@ void ConstellationWidget::paintEvent(QPaintEvent*) {
     float cy = plot.top()  + plot.height() * 0.5f;
     p.drawLine(QPointF(plot.left(), cy), QPointF(plot.right(), cy));
     p.drawLine(QPointF(cx, plot.top()), QPointF(cx, plot.bottom()));
-
-    // When hierarchical mod is active, overlay the HP quadrant boundaries
-    // as bright green dashed lines so the user sees which lines are the
-    // robust (HP) decision boundaries vs the within-quadrant LP grid.
-    const auto& h = hier_snap_;
-    if (h.enabled && h.effectiveHP() > 0 && h.effectiveLP() > 0) {
-        // HP boundary is the axis cross at scale = α (separator between
-        // HP quadrants). For α = 1 this is just the existing crosshairs;
-        // for α > 1 the HP groups are pulled inward.
-        QPen hp_pen(QColor(48, 209, 88, 200), 1.2, Qt::DashLine);
-        p.setPen(hp_pen);
-        p.drawLine(QPointF(plot.left(), cy),
-                   QPointF(plot.right(), cy));
-        p.drawLine(QPointF(cx, plot.top()),
-                   QPointF(cx, plot.bottom()));
-
-        // Mode label in the corner so the user knows hier is on.
-        QFont f = p.font();
-        f.setPixelSize(10);
-        f.setBold(true);
-        p.setFont(f);
-        p.setPen(style::textOk());
-        QString label = QString("HIER  HP=%1 / LP=%2  α=%3")
-                            .arg(QString::fromUtf8(hierLayerName(h.effectiveHP())))
-                            .arg(QString::fromUtf8(hierLayerName(h.effectiveLP())))
-                            .arg(h.alpha, 0, 'f', 2);
-        p.drawText(QRectF(plot.left() + 6.f, plot.top() + 4.f,
-                          plot.width() - 12.f, 14.f),
-                   Qt::AlignLeft | Qt::AlignTop, label);
-    }
 
     if (side_panel) drawSidePanel(p, plot);
 }
@@ -248,6 +232,11 @@ void ConstellationWidget::drawSidePanel(QPainter& p, const QRectF& plot) {
     // ModCod
     QString modcod = QString("%1 / %2")
         .arg(modulationName(mod)).arg(fecRateName(fec));
+    const LinkMode* layered = stats.layered ? linkMode(stats.rx_mode) : nullptr;
+    if (layered && layered->hierarchy != 0)
+        modcod = QString("Stereo %1 + %2")
+                     .arg(fecRateName(linkMode(layered->hp_mode)->rate))
+                     .arg(fecRateName(linkMode(layered->lp_mode)->rate));
     drawRow("MODCOD", modcod, style::plotText());
 
     // Frame counters

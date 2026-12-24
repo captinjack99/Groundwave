@@ -4,7 +4,6 @@
 #pragma once
 #include "../../include/app_state.hpp"
 #include "../../include/symbol_mapper.hpp"
-#include "../../include/hierarchical_mod.hpp"
 #include "../style.hpp"
 #include <QWidget>
 #include <memory>
@@ -79,7 +78,6 @@ private:
     ModemStats         stats_snap_;
     Modulation         mod_snap_  = Modulation::QPSK;
     FECRate            fec_snap_  = FECRate::Rate_1_2;
-    HierarchicalConfig hier_snap_;
 
     std::unique_ptr<SymbolMapper> mapper_;
     Modulation                    mapper_mod_ = Modulation::QPSK;

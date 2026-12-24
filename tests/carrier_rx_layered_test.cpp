@@ -201,7 +201,9 @@ struct Sender {
         while (tx.pendingMode() >= 0) {
             const double left = tx.secondsUntilModeChange();
             if (last_copy_only && tx.framesUntilModeChange() == kCarrierAnnounceEveryFrames) tx.setAnnounce(true);
-            if (queue == Queue::Empty && left < 3.0) pushing = false;
+            // Shorter than half a cycle of the flags: a longer pause opens the numbers again, for the frames
+            // of a live program are counted through it, and those here are not.
+            if (queue == Queue::Empty && left < 20.0 * frame_s) pushing = false;
             if (burst && left < 1.0) {
                 due -= 60 * frame_s;
                 burst = false;

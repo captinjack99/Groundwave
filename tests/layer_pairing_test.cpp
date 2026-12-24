@@ -120,6 +120,53 @@ void testChange() {
           "an Opus stereo packet makes the stream ordinary at once");
 }
 
+// The sender's count starts again inside one lock, at once or after a stretch of ordinary packets. The
+// layers see it at different packets, the weak one up to eight later or earlier, and both have to come
+// out at the same number, not a multiple of 64 apart.
+void testCountAgain() {
+    std::printf("\n=== The count starts again ===\n");
+    std::mt19937 rng(77);
+    int runs = 0, apart = 0, unnumbered = 0;
+    for (const double ppc : {2.35, 4.7, 9.4}) {
+        for (const int ordinary : {0, 0, 0, 25, 200}) {
+            for (int k = 0; k < 200; ++k) {
+                const uint32_t old = 100 + rng() % 300, last = old + static_cast<uint32_t>(ordinary) + 150;
+                const int lag = static_cast<int>(rng() % 17) - 8;
+                PairClock clock;
+                PairNumberer strong(clock, kStrong, ppc), weak(clock, kWeak, ppc);
+                std::vector<PairPacket> mids(last), sides(last);
+                int next_mid = 0, next_side = 0;
+                const auto flags = [&](int i) {
+                    const uint32_t n = static_cast<uint32_t>(i);
+                    if (n < old) return S(n);
+                    return n < old + static_cast<uint32_t>(ordinary) ? uint8_t{0} : S(n - old - static_cast<uint32_t>(ordinary));
+                };
+                for (int c = 0; next_mid < static_cast<int>(last) || next_side < static_cast<int>(last); ++c) {
+                    const int to = static_cast<int>(std::floor((c + 1) * ppc));
+                    strong.container();
+                    for (; next_mid < std::min(to, static_cast<int>(last)); ++next_mid)
+                        record(mids, strong.push(flags(next_mid), false, static_cast<uint64_t>(next_mid)));
+                    weak.container();
+                    for (; next_side < std::min(to - lag, static_cast<int>(last)); ++next_side) {
+                        const bool none = next_side >= static_cast<int>(old) && next_side < static_cast<int>(old) + ordinary;
+                        if (!none) record(sides, weak.push(flags(next_side), false, static_cast<uint64_t>(next_side)));
+                    }
+                }
+                bool same = true, known = true;
+                for (uint32_t i = old + static_cast<uint32_t>(ordinary) + 30; i < last; ++i) {
+                    known = known && mids[i].pair_known && sides[i].pair_known;
+                    same = same && mids[i].pair == sides[i].pair;
+                }
+                ++runs;
+                apart += known && !same;
+                unnumbered += !known;
+            }
+        }
+    }
+    std::printf("  %d runs: %d with the layers apart, %d not numbered\n", runs, apart, unnumbered);
+    CHECK(apart == 0 && unnumbered == 0, "30 packets after the count starts again both layers agree on every number");
+}
+
 void testSlack() {
     std::printf("\n=== Position, where the caller bounds it ===\n");
     for (unsigned slack : {0u, 2u}) {
@@ -303,6 +350,7 @@ int main(int argc, char** argv) {
         testRecognition();
         testMono();
         testChange();
+        testCountAgain();
         testSlack();
         testUniform();
     }

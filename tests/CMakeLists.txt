@@ -99,11 +99,6 @@ target_link_libraries(side_reconstructor_test gw_core)
 add_executable(cp_window_test cp_window_test.cpp)
 target_link_libraries(cp_window_test gw_core)
 
-# Asymmetric hierarchical modulation round-trip — bit alignment +
-# wide-layer (>8 bit) index handling.
-add_executable(hierarchical_test hierarchical_test.cpp)
-target_link_libraries(hierarchical_test gw_core)
-
 # QC-LDPC protograph (girth-conditioned) vs legacy base matrices:
 # encoder validity, 4-cycle (girth) count, and marginal-SNR AWGN BER
 # A/B at the high rates.
@@ -183,12 +178,6 @@ target_link_libraries(passband_snr_test gw_core)
 # FFT 256 / 2.4 kHz, every codeword on a clean channel.
 add_executable(narrowband_test narrowband_test.cpp)
 target_link_libraries(narrowband_test gw_core)
-
-# Hierarchical modulation TX/RX contract: symbol counts and HP/LP LLR
-# offsets agree for every preset and every Short codeword length, in
-# bit-split and parallel M/S mode; unbuildable splits are refused.
-add_executable(hier_contract_test hier_contract_test.cpp)
-target_link_libraries(hier_contract_test gw_core)
 
 # Front-end regressions: IQPlayer against hostile / non-canonical headers,
 # carrier placement with the resampler on, AGC per-block gain and step limit.
@@ -319,11 +308,11 @@ add_test(NAME calibration_test COMMAND calibration_test)
 foreach(T loopback_test frame_test fec_test codec_test modem_test
           gui_test dsp_primitives_test integration_test ldpc_encoder_test
           ofdm_chain_test reed_solomon_test side_reconstructor_test
-          cp_window_test hierarchical_test ldpc_protograph_test sfo_test
+          cp_window_test ldpc_protograph_test sfo_test
           pls_test dred_test computed_params_test rs_chain_test fuzz_test
           labeling_test passband_loopback_test window_offset_test
           passband_floor_test passband_snr_test narrowband_test
-          hier_contract_test multipath_estimate_test
+          multipath_estimate_test
           link_impairment_test)
     add_test(NAME ${T} COMMAND ${T})
 endforeach()
@@ -436,7 +425,7 @@ if(TARGET gw_gui)
 
     set(GW_ENGINE_link_ENTRIES link)
     set(GW_ENGINE_link
-        steady settings-live gui-rebuilds announced-change refused-pair hierarchical tx-modcod key-off-on
+        steady settings-live gui-rebuilds announced-change refused-pair tx-modcod key-off-on
         packet-plan packet-plan-multi rate-check real-if)
 
     set(GW_ENGINE_carriers_ENTRIES
@@ -504,7 +493,7 @@ if(TARGET gw_gui)
     add_executable(engine_test_stereo engine_test_stereo.cpp)
     target_link_libraries(engine_test_stereo gw_gui)
     list(APPEND GW_ENGINE_TARGETS engine_test_stereo)
-    foreach(E reception voice losses layers-music layers-voice changes)
+    foreach(E reception voice losses layers-music layers-voice layers-presets changes upward sending)
         add_test(NAME engine_test_stereo_${E} COMMAND engine_test_stereo ${E})
         list(APPEND GW_ENGINE_TESTS engine_test_stereo_${E})
     endforeach()

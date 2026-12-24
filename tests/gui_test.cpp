@@ -17,7 +17,6 @@
 #include "symbol_mapper.hpp"
 #include "mmse_estimator.hpp"
 #include "papr_reducer.hpp"
-#include "hierarchical_mod.hpp"
 #include "pls.hpp"
 #include "ldpc.hpp"
 #include "interleaver.hpp"
@@ -992,157 +991,6 @@ static void test_papr_compute_static() {
 }
 
 // =========================================================================
-// Phase 5 — Hierarchical Modulation Tests
-// =========================================================================
-
-static void test_hier_construction() {
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-
-    REQUIRE("hier_enabled", mapper.isEnabled());
-    REQUIRE("hier_hp_bps", mapper.hpBPS() == 2);
-    REQUIRE("hier_lp_bps", mapper.lpBPS() == 2);
-    REQUIRE("hier_total_bps", mapper.totalBPS() == 4);
-}
-
-static void test_hier_map_demap_hp() {
-    // Map HP+LP, then demap HP — should recover HP bits perfectly (no noise)
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-
-    // HP: 2 bits per symbol, LP: 2 bits per symbol
-    // Generate 4 symbols → 8 HP bits (1 byte), 8 LP bits (1 byte)
-    uint8_t hp_data[] = { 0b11001010 };  // 4 symbols: 11, 00, 10, 10
-    uint8_t lp_data[] = { 0b01110001 };  // 4 symbols: 01, 11, 00, 01
-
-    gw::ComplexBuf symbols;
-    mapper.map(hp_data, 8, lp_data, 8, symbols);
-    REQUIRE("hier_map_count", symbols.size() == 4);
-
-    // Demap HP (should match hp_data at noiseless)
-    std::vector<uint8_t> hp_out;
-    mapper.demapHP(symbols, hp_out);
-    REQUIRE("hier_demap_hp_size", hp_out.size() >= 1);
-    REQUIRE("hier_demap_hp_match", hp_out[0] == hp_data[0]);
-}
-
-static void test_hier_map_demap_lp() {
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-
-    uint8_t hp_data[] = { 0b11001010 };
-    uint8_t lp_data[] = { 0b01110001 };
-
-    gw::ComplexBuf symbols;
-    mapper.map(hp_data, 8, lp_data, 8, symbols);
-
-    // Demap LP (should match lp_data at noiseless)
-    std::vector<uint8_t> lp_out;
-    mapper.demapLP(symbols, lp_out);
-    REQUIRE("hier_demap_lp_size", lp_out.size() >= 1);
-    REQUIRE("hier_demap_lp_match", lp_out[0] == lp_data[0]);
-}
-
-static void test_hier_soft_demap() {
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-
-    uint8_t hp_data[] = { 0b11000000 };
-    uint8_t lp_data[] = { 0b01000000 };
-
-    gw::ComplexBuf symbols;
-    mapper.map(hp_data, 4, lp_data, 4, symbols);  // 2 symbols
-
-    // Soft demap HP
-    std::vector<float> hp_llrs;
-    mapper.demapSoftHP(symbols, 0.01f, hp_llrs);
-    REQUIRE("hier_soft_hp_count", hp_llrs.size() == 4); // 2 syms × 2 bits
-
-    // Soft demap LP
-    std::vector<float> lp_llrs;
-    mapper.demapSoftLP(symbols, 0.01f, lp_llrs);
-    REQUIRE("hier_soft_lp_count", lp_llrs.size() == 4);
-
-    // At low noise, LLRs should have large magnitude
-    bool hp_strong = true;
-    for (auto l : hp_llrs) if (std::abs(l) < 1.0f) hp_strong = false;
-    REQUIRE("hier_soft_hp_strong", hp_strong);
-}
-
-static void test_hier_alpha_effect() {
-    // Higher alpha → HP quadrants more separated → easier HP decode
-    // Verify that constellation points move with alpha
-    gw::HierarchicalConfig cfg1;
-    cfg1.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg1.alpha = 1.0f;  // Uniform 16-QAM
-    cfg1.enabled = true;
-    gw::HierarchicalMapper m1(cfg1);
-
-    gw::HierarchicalConfig cfg2;
-    cfg2.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg2.alpha = 4.0f;  // Very separated quadrants
-    cfg2.enabled = true;
-    gw::HierarchicalMapper m2(cfg2);
-
-    uint8_t hp[] = { 0b11000000 }; // HP=11 (one symbol)
-    uint8_t lp[] = { 0b00000000 }; // LP=00
-
-    gw::ComplexBuf s1, s2;
-    m1.map(hp, 2, lp, 2, s1);
-    m2.map(hp, 2, lp, 2, s2);
-
-    // With higher alpha, the point should be farther from origin in the quadrant direction
-    // Both are normalized to unit power, but the ratio of HP spacing to LP spacing differs
-    // Just verify they produce different constellations
-    REQUIRE("hier_alpha_differs",
-            std::abs(s1[0] - s2[0]) > 0.01f);
-}
-
-static void test_hier_qpsk_qam64() {
-    // Test the QPSK/QAM64 mode (HP: 2 bits, LP: 4 bits = 6 total)
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM64;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-    REQUIRE("hier64_hp_bps", mapper.hpBPS() == 2);
-    REQUIRE("hier64_lp_bps", mapper.lpBPS() == 4);
-    REQUIRE("hier64_total", mapper.totalBPS() == 6);
-
-    // Map and demap roundtrip
-    uint8_t hp_data[] = { 0b10000000 }; // 1 symbol: HP=10
-    uint8_t lp_data[] = { 0b01010000 }; // 1 symbol: LP=0101
-
-    gw::ComplexBuf symbols;
-    mapper.map(hp_data, 2, lp_data, 4, symbols);
-    REQUIRE("hier64_map_count", symbols.size() == 1);
-
-    std::vector<uint8_t> hp_out;
-    mapper.demapHP(symbols, hp_out);
-    // Extract first 2 bits of output
-    uint8_t hp_recovered = (hp_out[0] >> 6) & 0x03;
-    uint8_t hp_expected = 0x02; // 10
-    REQUIRE("hier64_hp_roundtrip", hp_recovered == hp_expected);
-}
-
-// =========================================================================
 // Phase 5 — PLS / VCM Tests
 // =========================================================================
 
@@ -1398,39 +1246,6 @@ static void test_version_defines() {
     REQUIRE("build_date_set", date != nullptr && std::strlen(date) > 0);
 }
 
-// --- Hierarchical TX symbol count: verify mapping produces correct output size ---
-static void test_hier_tx_symbol_count() {
-    gw::HierarchicalConfig cfg;
-    cfg.mode    = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha   = 2.0f;
-    cfg.enabled = true;
-    gw::HierarchicalMapper mapper(cfg);
-
-    REQUIRE("hier_tx_hp_bps", mapper.hpBPS() == 2);
-    REQUIRE("hier_tx_lp_bps", mapper.lpBPS() == 2);
-
-    // For QPSK_QAM16: 4 bps total, so 200 bits → 50 symbols
-    // HP: 50 syms × 2 bits = 100 bits = 13 bytes
-    // LP: 50 syms × 2 bits = 100 bits = 13 bytes
-    uint8_t hp_data[13] = {};
-    uint8_t lp_data[13] = {};
-    // Fill with some pattern
-    for (int i = 0; i < 13; ++i) {
-        hp_data[i] = static_cast<uint8_t>(i * 17);
-        lp_data[i] = static_cast<uint8_t>(i * 37);
-    }
-
-    gw::ComplexBuf out;
-    mapper.map(hp_data, 100, lp_data, 100, out);
-    REQUIRE("hier_tx_sym_count", out.size() == 50);
-
-    // All symbols should have unit-ish power (normalized constellation)
-    float total_power = 0.f;
-    for (const auto& s : out) total_power += std::norm(s);
-    float avg_power = total_power / static_cast<float>(out.size());
-    REQUIRE_NEAR("hier_tx_unit_power", avg_power, 1.0f, 0.3f);
-}
-
 // --- Rebuild FEC: verify LDPC sizes change between rates ---
 static void test_rebuild_fec_sizes() {
     auto blk = gw::LDPCBlockSize::Short;
@@ -1478,198 +1293,6 @@ static void test_threads_portability() {
     // Verify atomic operations
     counter.fetch_add(1);
     REQUIRE("threads_atomic_ok", counter.load() == 43);
-}
-
-// =========================================================================
-// Phase 6b — Generic Hierarchical Modulation Tests
-// =========================================================================
-
-// --- Valid splits helper ---
-static void test_hier_valid_splits() {
-    // BPSK (1 bps): no valid splits
-    auto bpsk_splits = gw::validHierSplits(gw::Modulation::BPSK);
-    REQUIRE("splits_bpsk_none", bpsk_splits.empty());
-
-    // QPSK (2 bps): only 1+1
-    auto qpsk_splits = gw::validHierSplits(gw::Modulation::QPSK);
-    REQUIRE("splits_qpsk_count", qpsk_splits.size() == 1);
-    REQUIRE("splits_qpsk_11", qpsk_splits[0].first == 1 && qpsk_splits[0].second == 1);
-
-    // QAM16 (4 bps): 1+3, 2+2, 3+1
-    auto q16_splits = gw::validHierSplits(gw::Modulation::QAM16);
-    REQUIRE("splits_qam16_count", q16_splits.size() == 3);
-
-    // QAM256 (8 bps): 7 valid splits (1+7 through 7+1)
-    auto q256_splits = gw::validHierSplits(gw::Modulation::QAM256);
-    REQUIRE("splits_qam256_count", q256_splits.size() == 7);
-
-    // QAM4096 (12 bps): 11 valid splits
-    auto q4096_splits = gw::validHierSplits(gw::Modulation::QAM4096);
-    REQUIRE("splits_qam4096_count", q4096_splits.size() == 11);
-
-    // Validation function
-    REQUIRE("valid_hp2_lp6", gw::isValidHierSplit(gw::Modulation::QAM256, 2, 6));
-    REQUIRE("invalid_hp0", !gw::isValidHierSplit(gw::Modulation::QAM256, 0, 8));
-    REQUIRE("invalid_sum", !gw::isValidHierSplit(gw::Modulation::QAM256, 3, 3));
-}
-
-// --- Custom QAM256: HP=2, LP=6 (QPSK-like robust + QAM64 enhance) ---
-static void test_hier_custom_qam256() {
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM256, 2, 2.5f);
-    REQUIRE("q256_custom_enabled", cfg.enabled);
-    REQUIRE("q256_custom_hp", cfg.hp_bits == 2);
-    REQUIRE("q256_custom_lp", cfg.lp_bits == 6);
-
-    gw::HierarchicalMapper mapper(cfg);
-    REQUIRE("q256_hp_bps", mapper.hpBPS() == 2);
-    REQUIRE("q256_lp_bps", mapper.lpBPS() == 6);
-    REQUIRE("q256_total", mapper.totalBPS() == 8);
-
-    // Map and demap roundtrip
-    uint8_t hp_data[4] = {0xA5, 0x3C, 0x55, 0xF0};  // 32 HP bits = 16 symbols
-    uint8_t lp_data[12] = {};
-    for (int i = 0; i < 12; ++i) lp_data[i] = static_cast<uint8_t>(i * 19);
-
-    gw::ComplexBuf syms;
-    mapper.map(hp_data, 32, lp_data, 96, syms);
-    REQUIRE("q256_map_count", syms.size() == 16);
-
-    // All symbols should have reasonable power
-    float total_pow = 0.f;
-    for (const auto& s : syms) total_pow += std::norm(s);
-    float avg_pow = total_pow / static_cast<float>(syms.size());
-    REQUIRE_NEAR("q256_unit_power", avg_pow, 1.0f, 0.3f);
-
-    // HP demap should recover HP bits
-    std::vector<uint8_t> hp_out;
-    mapper.demapHP(syms, hp_out);
-    bool hp_match = true;
-    // Check first 2 bytes (16 HP bits = 16 symbols × 1 HP bit per sym... wait, 2 HP bits)
-    // 16 symbols × 2 HP bps = 32 bits = 4 bytes
-    for (int i = 0; i < 4 && i < static_cast<int>(hp_out.size()); ++i) {
-        if (hp_out[i] != hp_data[i]) { hp_match = false; break; }
-    }
-    REQUIRE("q256_hp_roundtrip", hp_match);
-}
-
-// --- Custom QAM4096: HP=4, LP=8 ---
-static void test_hier_custom_qam4096() {
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM4096, 4, 3.0f);
-    REQUIRE("q4096_enabled", cfg.enabled);
-    REQUIRE("q4096_hp", cfg.hp_bits == 4);
-    REQUIRE("q4096_lp", cfg.lp_bits == 8);
-
-    gw::HierarchicalMapper mapper(cfg);
-    REQUIRE("q4096_total", mapper.totalBPS() == 12);
-
-    // Constellation should have 2^4 × 2^8 = 4096 points
-    // Map a few symbols and check they produce output
-    uint8_t hp_data[2] = {0xAB, 0xCD};
-    uint8_t lp_data[4] = {0x12, 0x34, 0x56, 0x78};
-
-    gw::ComplexBuf syms;
-    mapper.map(hp_data, 16, lp_data, 32, syms);
-    // 16 HP bits / 4 = 4 syms, 32 LP bits / 8 = 4 syms → 4 symbols
-    REQUIRE("q4096_map_count", syms.size() == 4);
-
-    // Check power normalization
-    float pow = 0.f;
-    for (const auto& s : syms) pow += std::norm(s);
-    REQUIRE("q4096_power_finite", pow > 0.f && pow < 100.f);
-}
-
-// --- α=1 should produce uniform constellation (no hierarchy benefit) ---
-static void test_hier_alpha1_uniform() {
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM16, 2, 1.0f);
-    gw::HierarchicalMapper mapper(cfg);
-
-    // At α=1, all constellation points should be at standard QAM16 positions
-    // (normalized). There should be 16 unique points.
-    // Map all 4 HP values × 4 LP values
-    std::vector<gw::ComplexSample> all_points;
-    for (uint8_t hp = 0; hp < 4; ++hp) {
-        for (uint8_t lp = 0; lp < 4; ++lp) {
-            uint8_t hp_byte = static_cast<uint8_t>(hp << 6);
-            uint8_t lp_byte = static_cast<uint8_t>(lp << 6);
-            gw::ComplexBuf out;
-            mapper.map(&hp_byte, 2, &lp_byte, 2, out);
-            if (!out.empty()) all_points.push_back(out[0]);
-        }
-    }
-    REQUIRE("alpha1_16points", all_points.size() == 16);
-
-    // Check that we have 16 distinct points (allow small tolerance)
-    int unique_count = 0;
-    for (size_t i = 0; i < all_points.size(); ++i) {
-        bool is_unique = true;
-        for (size_t j = 0; j < i; ++j) {
-            float d = std::abs(all_points[i] - all_points[j]);
-            if (d < 0.01f) { is_unique = false; break; }
-        }
-        if (is_unique) unique_count++;
-    }
-    REQUIRE("alpha1_all_distinct", unique_count == 16);
-}
-
-// --- Custom roundtrip: map→demap HP and LP for various splits ---
-static void test_hier_custom_roundtrip() {
-    // QAM64 with HP=3, LP=3 (symmetric)
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM64, 3, 2.0f);
-    gw::HierarchicalMapper mapper(cfg);
-
-    // 8 symbols worth: HP = 24 bits = 3 bytes, LP = 24 bits = 3 bytes
-    uint8_t hp_data[3] = {0x55, 0xAA, 0x0F};
-    uint8_t lp_data[3] = {0x33, 0xCC, 0xF0};
-
-    gw::ComplexBuf syms;
-    mapper.map(hp_data, 24, lp_data, 24, syms);
-    REQUIRE("rt_q64_33_count", syms.size() == 8);
-
-    // HP roundtrip
-    std::vector<uint8_t> hp_out;
-    mapper.demapHP(syms, hp_out);
-    bool hp_ok = (hp_out.size() >= 3);
-    for (int i = 0; i < 3 && hp_ok; ++i) {
-        if (hp_out[i] != hp_data[i]) hp_ok = false;
-    }
-    REQUIRE("rt_q64_33_hp", hp_ok);
-
-    // LP roundtrip
-    std::vector<uint8_t> lp_out;
-    mapper.demapLP(syms, lp_out);
-    bool lp_ok = (lp_out.size() >= 3);
-    for (int i = 0; i < 3 && lp_ok; ++i) {
-        if (lp_out[i] != lp_data[i]) lp_ok = false;
-    }
-    REQUIRE("rt_q64_33_lp", lp_ok);
-}
-
-// --- Soft demap for custom mode: LLRs should have correct sign ---
-static void test_hier_soft_custom() {
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM64, 2, 2.0f);
-    gw::HierarchicalMapper mapper(cfg);
-
-    // Map known data
-    uint8_t hp_data[1] = {0xC0};  // 2 HP bits = 1 symbol: bits "11"
-    uint8_t lp_data[1] = {0x50};  // 4 LP bits = 1 symbol: bits "0101"
-
-    gw::ComplexBuf syms;
-    mapper.map(hp_data, 2, lp_data, 4, syms);
-    REQUIRE("soft_custom_count", syms.size() == 1);
-
-    // Soft demap at high SNR → LLRs should be strong
-    std::vector<float> hp_llrs, lp_llrs;
-    mapper.demapSoftHP(syms, 0.001f, hp_llrs);
-    mapper.demapSoftLP(syms, 0.001f, lp_llrs);
-
-    REQUIRE("soft_hp_llr_count", hp_llrs.size() == 2);
-    REQUIRE("soft_lp_llr_count", lp_llrs.size() == 4);
-
-    // At high SNR, all LLRs should have large magnitude
-    bool all_strong = true;
-    for (auto l : hp_llrs) { if (std::fabs(l) < 1.0f) all_strong = false; }
-    for (auto l : lp_llrs) { if (std::fabs(l) < 1.0f) all_strong = false; }
-    REQUIRE("soft_custom_strong", all_strong);
 }
 
 // =========================================================================
@@ -1833,42 +1456,6 @@ static void test_link_budget() {
     REQUIRE("lb_range_decreasing", range_decreasing);
 }
 
-// --- Hierarchical SNR thresholds ---
-static void test_hier_snr_thresholds() {
-    // QAM64 HP=2 LP=4, α=2: HP should need less SNR than LP
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM64, 2, 2.0f);
-    auto ht = gw::computeHierThreshold(cfg,
-                                          gw::FECRate::Rate_1_2,
-                                          gw::FECRate::Rate_3_4);
-
-    REQUIRE("hier_hp_less_lp", ht.hp_threshold_db < ht.lp_threshold_db);
-    REQUIRE("hier_hp_eff_pos", ht.hp_spectral_eff > 0.f);
-    REQUIRE("hier_lp_eff_pos", ht.lp_spectral_eff > 0.f);
-    REQUIRE("hier_coverage_gain", ht.coverage_gain_db > 0.f);
-
-    // Higher α → more HP coverage gain
-    auto cfg_a4 = gw::makeHierConfig(gw::Modulation::QAM64, 2, 4.0f);
-    auto ht_a4 = gw::computeHierThreshold(cfg_a4,
-                                              gw::FECRate::Rate_1_2,
-                                              gw::FECRate::Rate_3_4);
-    REQUIRE("hier_a4_more_gain", ht_a4.coverage_gain_db > ht.coverage_gain_db);
-    REQUIRE("hier_a4_hp_lower", ht_a4.hp_threshold_db < ht.hp_threshold_db);
-
-    // Link budget with hierarchical
-    gw::PropagationParams prop;
-    prop.erp_watts = 1000.0f;
-    prop.freq_mhz = 98.0f;
-    prop.tx_height_m = 100.0f;
-    prop.terrain = gw::TerrainType::Suburban;
-
-    gw::SCAChannelParams sca;
-    auto lb = gw::computeLinkBudget(prop, sca, 10.0f,
-                                       &cfg, gw::FECRate::Rate_1_2,
-                                       gw::FECRate::Rate_3_4);
-    REQUIRE("lb_has_hier", lb.has_hier);
-    REQUIRE("lb_hp_range_gt_lp", lb.hier_hp_range_km >= lb.hier_lp_range_km);
-}
-
 // =========================================================================
 // Main
 // =========================================================================
@@ -1909,14 +1496,6 @@ int main() {
         test_papr_disabled();
         test_papr_compute_static();
 
-        // Phase 5 — Hierarchical modulation
-        test_hier_construction();
-        test_hier_map_demap_hp();
-        test_hier_map_demap_lp();
-        test_hier_soft_demap();
-        test_hier_alpha_effect();
-        test_hier_qpsk_qam64();
-
         // Phase 5 — PLS / VCM
         test_pls_encode_decode();
         test_pls_all_modcods();
@@ -1928,17 +1507,8 @@ int main() {
         test_pls_bpsk_roundtrip();
         test_playback_ringbuffer();
         test_version_defines();
-        test_hier_tx_symbol_count();
         test_rebuild_fec_sizes();
         test_threads_portability();
-
-        // Phase 6b — Generic Hierarchical Modulation
-        test_hier_valid_splits();
-        test_hier_custom_qam256();
-        test_hier_custom_qam4096();
-        test_hier_alpha1_uniform();
-        test_hier_custom_roundtrip();
-        test_hier_soft_custom();
 
         // Phase 6c — SNR Calculator & Link Budget
         test_snr_thresholds();
@@ -1946,7 +1516,6 @@ int main() {
         test_sca_channel_model();
         test_propagation_models();
         test_link_budget();
-        test_hier_snr_thresholds();
 
         print_preset_info();
     } catch (const std::exception& e) {

@@ -94,34 +94,39 @@ void InfoPanel::buildUi() {
     // FEC rate / CP / FFT changes and shadowed the proper LinkBudgetPanel
     // below it. The dedicated LinkBudgetPanel now owns this readout.
 
-    // ---- Hierarchical modulation layer status ----
-    sep();
-    hier_section_title_ = new QLabel("HIERARCHICAL LAYERS");
-    hier_section_title_->setObjectName("sectionTitle");
-    root->addWidget(hier_section_title_);
-
-    hier_badge_ = new QLabel("—");
-    hier_badge_->setAlignment(Qt::AlignCenter);
-    hier_badge_->setStyleSheet(
-        "QLabel { padding:6px; border-radius:4px; background:#2C2C36; "
-        "color:#8E8E93; font-weight:bold; }");
-    hier_badge_->setToolTip(
-        "Graceful-degradation status. STEREO = HP and LP both decoded; "
-        "MONO FALLBACK = HP locked but LP failed (stream 1 dropped); "
-        "LOSS = HP also failed.");
-    root->addWidget(hier_badge_);
-
-    hp_status_   = addRow(root, "HP (Mid) layer");
-    lp_status_   = addRow(root, "LP (Side) layer");
-    hp_frames_   = addRow(root, "HP frames OK/bad");
-    lp_frames_   = addRow(root, "LP frames OK/bad");
+    // ---- The two layers of a stereo mode, while one is received ----
+    layer_box_ = new QWidget;
+    layer_box_->setObjectName("layer_box");
+    {
+        auto* box = new QVBoxLayout(layer_box_);
+        box->setContentsMargins(0, 0, 0, 0);
+        box->setSpacing(style::dim::ITEM_SPACING);
+        auto* title = new QLabel("STEREO LAYERS");
+        title->setObjectName("sectionTitle");
+        box->addWidget(title);
+        layer_badge_ = new QLabel("—");
+        layer_badge_->setObjectName("layer_badge");
+        layer_badge_->setAlignment(Qt::AlignCenter);
+        layer_badge_->setWordWrap(true);
+        box->addWidget(layer_badge_);
+        mid_layer_  = addRow(box, "Mid layer");
+        side_layer_ = addRow(box, "Side layer");
+        mid_layer_->setObjectName("mid_layer");
+        side_layer_->setObjectName("side_layer");
+        for (QLabel* row : {mid_layer_, side_layer_}) {
+            row->setWordWrap(true);
+            row->setToolTip("Codewords received, the share of them lost, and how far the signal "
+                            "is over the layer's limit (negative: under it).");
+        }
+    }
+    root->addWidget(layer_box_);
+    layer_box_->setVisible(false);
 
     // ---- What the running engine actually does ----
     // Configuration says what was asked for; these rows say what the engine
     // built from it (EngineStatus), because the two can differ: ORBGRAND is
-    // refused where its query budget cannot cover the code, a hierarchical
-    // split can be reconciled or refused, Opus protection depends on the
-    // stream's content type, and a missing device leaves the engine in
+    // refused where its query budget cannot cover the code, Opus protection
+    // depends on the stream's content type, and a missing device leaves the engine in
     // loopback.
     sep();
     sec("Engine");
@@ -130,7 +135,6 @@ void InfoPanel::buildUi() {
     eng_outer_    = addRow(root, "Outer code");
     eng_payload_  = addRow(root, "Frame payload");
     eng_decoder_  = addRow(root, "Inner decoder");
-    eng_hier_     = addRow(root, "Hierarchy");
     eng_filters_  = addRow(root, "Converter filters");
     eng_queue_    = addRow(root, "TX queue");
     eng_xruns_    = addRow(root, "Device xruns");
@@ -210,7 +214,11 @@ void InfoPanel::refresh() {
         applyEngineRefusal(rate, state_.engine_status.link_refusal);
     }
     throughput_title_->setText(in.carrier2.enabled ? "THROUGHPUT (CARRIER 1)" : "THROUGHPUT");
-    gross_br_->setText(fmtBitrate(cp.gross_bitrate_bps));
+    // A stereo mode replaces the configured modulation, so its gross rate is
+    // the two layers' and not the one worked out from the Modulation box.
+    gross_br_->setText(in.frame.layered_mode == 0 ? fmtBitrate(cp.gross_bitrate_bps)
+                       : rate.ok                  ? fmtBitrate(rate.gross_bps)
+                                                  : QString("—"));
     const QString why = QString::fromStdString(rate.refusal);
     fec_br_->setText(rate.ok ? fmtBitrate(rate.gross_bps - rate.repeat_bps - rate.code_bps)
                              : QString("—"));
@@ -250,11 +258,53 @@ void InfoPanel::refresh() {
     refreshLive();
 }
 
+void InfoPanel::refreshLayers(const ModemStats& st) {
+    layer_box_->setVisible(st.layered);
+    if (!st.layered) return;
+
+    // What the listener hears, from the stream that has audio.
+    StreamImage heard{};
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        for (const StreamImage& i : state_.stream_audio)
+            if (i.kind != StreamAudio::None) {
+                heard = i;
+                if (i.kind != StreamAudio::Mono) break;   // a stereo stream counts before a mono one
+            }
+    }
+    QString text = QString::fromStdString(streamHeardText(heard));
+    if (text.isEmpty()) text = st.stereo_too_weak ? "Mono" : "—";
+    if (st.stereo_too_weak) text += "  ·  signal too weak for stereo";
+    const bool stereo = heard.kind == StreamAudio::Stereo && !st.stereo_too_weak;
+    const bool reduced = st.stereo_too_weak || heard.kind == StreamAudio::PartStereo ||
+                         heard.kind == StreamAudio::MonoSynthesized;
+    const char* style = stereo ? "QLabel { padding:6px; border-radius:4px; background:#0A4F1E; "
+                                 "color:#30D158; font-weight:bold; }"
+                      : reduced ? "QLabel { padding:6px; border-radius:4px; background:#4F3D0A; "
+                                  "color:#FF9F0A; font-weight:bold; }"
+                                : "QLabel { padding:6px; border-radius:4px; background:#2C2C36; "
+                                  "color:#8E8E93; font-weight:bold; }";
+    layer_badge_->setText(text);
+    // Only on a change: setStyleSheet re-resolves the style every call.
+    if (layer_badge_->styleSheet() != QLatin1String(style))
+        layer_badge_->setStyleSheet(QLatin1String(style));
+
+    QLabel* const rows[2] = {mid_layer_, side_layer_};
+    for (int i = 0; i < 2; ++i) {
+        const uint64_t n = st.layer_codewords[i], bad = st.layer_codewords_bad[i];
+        QString line = QString("%1 codewords").arg(static_cast<qulonglong>(n));
+        if (n > 0)
+            line += QString("  ·  %1 % lost").arg(100.0 * static_cast<double>(bad) / static_cast<double>(n), 0, 'f', 1);
+        const float over = st.layer_margin_db[i];
+        if (std::isfinite(over))
+            line += QString("  ·  %1%2 dB").arg(over >= 0.f ? "+" : "").arg(over, 0, 'f', 1);
+        rows[i]->setText(line);
+    }
+}
+
 void InfoPanel::refreshLive() {
     // Runs on every stats tick (30 Hz) as well as after a config change:
-    // the hierarchical-layer block and the engine block describe the
-    // running receiver, and they used to be refreshed only when the
-    // configuration changed, so the layer badge never followed the signal.
+    // the engine block describes the running receiver, not the configuration.
     ModemStats   st;
     EngineStatus es;
     {
@@ -262,53 +312,12 @@ void InfoPanel::refreshLive() {
         st = state_.stats;
         es = state_.engine_status;
     }
+    refreshLayers(st);
     refreshEngine(es);
     refreshCarrier2(es.carrier2);
     const std::string coming = modeChangeLines(st, es.carrier2.enabled ? &es.carrier2.stats : nullptr);
     eng_change_->setText(coming.empty() ? QString("—") : QString::fromStdString(coming));
 
-    // ---- Hierarchical-layer status ----
-    // Badge: 0 = disabled, 1 = stereo, 2 = mono fallback, 3 = loss. Its
-    // stylesheet is only rewritten when the state changes — setStyleSheet
-    // re-resolves the style every call, which is wasted work at 30 Hz.
-    const int badge = !st.hier_active                 ? 0
-                    : (st.hp_locked && st.lp_locked)  ? 1
-                    : st.hp_locked                    ? 2
-                                                      : 3;
-    if (badge != hier_badge_state_) {
-        hier_badge_state_ = badge;
-        static const char* const kText[] = {
-            "disabled", "STEREO  (HP + LP)", "MONO FALLBACK  (HP only)",
-            "LOSS  (HP failed)" };
-        static const char* const kStyle[] = {
-            "QLabel { padding:6px; border-radius:4px; background:#2C2C36; "
-            "color:#8E8E93; font-weight:bold; }",
-            "QLabel { padding:6px; border-radius:4px; "
-            "background:#0A4F1E; color:#30D158; font-weight:bold; }",
-            "QLabel { padding:6px; border-radius:4px; "
-            "background:#4F3D0A; color:#FF9F0A; font-weight:bold; }",
-            "QLabel { padding:6px; border-radius:4px; "
-            "background:#4F0A0A; color:#FF453A; font-weight:bold; }" };
-        hier_badge_->setText(QString::fromLatin1(kText[badge]));
-        hier_badge_->setStyleSheet(QString::fromLatin1(kStyle[badge]));
-    }
-    if (!st.hier_active) {
-        hp_status_->setText("—");
-        lp_status_->setText("—");
-        hp_frames_->setText("—");
-        lp_frames_->setText("—");
-    } else {
-        hp_status_->setText(QString("%1   ·   |LLR| = %2")
-            .arg(st.hp_locked ? "LOCKED" : "FAIL")
-            .arg(st.hp_avg_llr_mag, 0, 'f', 2));
-        lp_status_->setText(QString("%1   ·   |LLR| = %2")
-            .arg(st.lp_locked ? "LOCKED" : "FAIL")
-            .arg(st.lp_avg_llr_mag, 0, 'f', 2));
-        hp_frames_->setText(QString("%1 / %2")
-            .arg(st.hp_frames_ok).arg(st.hp_frames_bad));
-        lp_frames_->setText(QString("%1 / %2")
-            .arg(st.lp_frames_ok).arg(st.lp_frames_bad));
-    }
 }
 
 void InfoPanel::refreshCarrier2(const CarrierReadout& c2) {
@@ -317,11 +326,9 @@ void InfoPanel::refreshCarrier2(const CarrierReadout& c2) {
 
     c2_state_->setText(c2.running ? "Running" : "Not running (refused)");
 
-    const LinkMode* lm = linkMode(c2.tx_mode);
-    c2_mode_->setText(lm ? QString("%1  ·  rate %2")
-                               .arg(modulationName(lm->mod))
-                               .arg(fecRateName(lm->rate))
-                         : QString("—"));
+    c2_mode_->setText(linkMode(c2.tx_mode)
+                          ? QString::fromStdString(linkModeName(c2.tx_mode))
+                          : QString("—"));
 
     QStringList sl;
     for (int i = 0; i < 32; ++i)
@@ -394,18 +401,6 @@ void InfoPanel::refreshEngine(const EngineStatus& es) {
     eng_decoder_->setToolTip(es.decoder_note.empty()
         ? QString("The decoder the receive chain is running.")
         : QString::fromStdString(es.decoder_note));
-
-    QString hier = !es.hier_active ? QString("off")
-                 : es.hier_ms      ? QString("on  ·  Mid/Side, two codewords")
-                                   : QString("on  ·  HP/LP bit split");
-    if (!es.hier_note.empty()) {
-        hier += "\n" + QString::fromStdString(es.hier_note);
-    }
-    eng_hier_->setWordWrap(true);
-    eng_hier_->setText(hier);
-    eng_hier_->setToolTip(es.hier_note.empty()
-        ? QString("Hierarchical modulation as the engine built it.")
-        : QString::fromStdString(es.hier_note));
 
     if (es.tx_lpf_taps == 0 && es.rx_lpf_taps == 0) {
         eng_filters_->setText("none  (complex baseband)");

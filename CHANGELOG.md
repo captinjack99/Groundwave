@@ -52,6 +52,11 @@ injection when a pilot or a calibration tone gives it a reference.
   two-layer settings. `gw_encode` and `gw_modem` take `--stereo`, `--layers`,
   `--alpha`, `--mid-bps`, and `--side-bps`, `gw_decode` takes `--side`, and a
   configuration file holds the layers in its frame object.
+- **Three stereo presets.** **Stereo Voice** (13.4 + 13.4 kb/s, 16 kHz on a
+  48 kHz card), **Stereo Music** (34 + 34 kb/s, 40 kHz on a 96 kHz card), and
+  **Stereo FM Super-Wide** (29 + 29 kb/s, 61 to 95.5 kHz on a 192 kHz card)
+  also set the stream to Stereo. The **Custom** slot stays where it was, and
+  Ctrl+9 and Ctrl+0 load the first two of them.
 - **Measured** through two engines in software: voice at 11.6 + 11.6 kb/s on
   the default channel keeps 27 to 30 dB between left and right, and music at
   32.4 + 32.4 kb/s in a 40 kHz channel keeps 42 dB.
@@ -1465,7 +1470,7 @@ Known limits of this round:
   their left and right) with bounded latency; its state drives the status-bar
   indicator.
 - A new Engine section in the Info panel shows the outer code, decoder,
-  hierarchy, converter filters, TX queue, device xruns, per-stream protection
+  converter filters, TX queue, device xruns, per-stream protection
   and the last engine notice.
 - The received constellation shows the data cells of the last frame that
   completed a decoded codeword.
@@ -1519,7 +1524,7 @@ Known limits of this round:
 
 New suites: FFT-window tolerance across the whole CP, real-IF EVM floor with
 the AGC locked, Es/N0-calibrated decoding gates (QPSK 1/2 at 4.5 dB, 64-QAM
-2/3 at 16 dB), narrow bands, the hierarchical TX/RX contract, front-end
+2/3 at 16 dB), narrow bands, front-end
 regressions (IQ files, resampler placement, AGC blocks, converter-filter
 plan, AGC seeding when the squelch opens), a `gw_encode` → `gw_decode` round
 trip at every mode the tools accept, an AWGN waterfall gate against the threshold model,

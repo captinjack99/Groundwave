@@ -1250,47 +1250,6 @@ inline bool validateAppState(AppState& state, std::vector<std::string>& errors) 
         state.tx_gain_db = 0.f;
     }
 
-    // hier.mode: anything that isn't a known enum value (or Custom)
-    // disables hierarchy rather than feeding the mapper garbage.
-    {
-        const int hm = static_cast<int>(state.hier.mode);
-        if (hm != static_cast<int>(HierarchicalMode::Custom) && (hm < 0 || hm > 15)) {
-            cfgErr(errors, "hier.mode is not a known mode — hierarchy disabled");
-            state.hier.mode = HierarchicalMode::None;
-            state.hier.enabled = false;
-        }
-        // hier.alpha is the HP/LP distance ratio (>= 1 physically; the
-        // dialog clamps to [1,4]). A non-physical value (<= 0, NaN, or
-        // absurdly large) feeds 20*log10(alpha) in the link-budget HP/LP
-        // threshold math and yields inf/NaN readouts.
-        if (!(state.hier.alpha >= 1.0f && state.hier.alpha <= 8.0f)) {
-            cfgErr(errors, "hier.alpha is outside [1, 8] — using 2");
-            state.hier.alpha = 2.0f;
-        }
-        // hp_bits / lp_bits are 0 when the split comes from `mode`; a custom
-        // split must fit a constellation the mapper can actually build
-        // (2^hp x 2^lp points), so bound the raw fields first.
-        if (state.hier.hp_bits > kMaxHierTotalBits) {
-            cfgErr(errors, "hier.hp_bits exceeds " +
-                   std::to_string(kMaxHierTotalBits) + " — using 2");
-            state.hier.hp_bits = 2;
-        }
-        if (state.hier.lp_bits > kMaxHierTotalBits) {
-            cfgErr(errors, "hier.lp_bits exceeds " +
-                   std::to_string(kMaxHierTotalBits) + " — using 2");
-            state.hier.lp_bits = 2;
-        }
-        // Then apply the mapper's own admission test, so a file that would
-        // produce a dead hierarchical chain is refused with the mapper's
-        // reason instead of silently building one.
-        if (const char* why = hierConfigError(state.hier)) {
-            cfgErr(errors, std::string("hier: ") + why +
-                   " — hierarchical modulation disabled");
-            state.hier.enabled = false;
-            state.hier.mode    = HierarchicalMode::None;
-        }
-    }
-
     // Link-budget terrain index selects one of 5 combo entries
     // (FreeSpace..DenseUrban); a stale/corrupt value would crash the combo
     // setCurrentIndex / mis-map the propagation model.
@@ -1344,6 +1303,16 @@ inline void writeOFDMFields(JsonWriter& w, const OFDMParams& o) {
 inline void writeFrameFields(JsonWriter& w, const FrameParams& f) {
     w.key("fec_rate");          w.valueStr(fecRateToStr(f.fec_rate));
     w.key("preamble_interval"); w.valueInt(f.preamble_interval);
+    // The layered (stereo) mode by what it is made of; absent when there is none.
+    const LinkMode* m = f.layered_mode != 0 ? linkMode(f.layered_mode) : nullptr;
+    if (m && m->hierarchy != 0) {
+        w.key("layers");
+        w.beginObject();
+        w.key("mid_rate");  w.valueStr(fecRateToStr(linkMode(m->hp_mode)->rate));
+        w.key("side_rate"); w.valueStr(fecRateToStr(linkMode(m->lp_mode)->rate));
+        w.key("ratio");     w.valueInt(m->hierarchy);
+        w.endObject();
+    }
 }
 
 /** Sample-rate adaptation fields of the modem. */
@@ -1457,10 +1426,48 @@ inline void readOFDMFields(const JsonValue& v, OFDMParams& o,
     readOFDMUserFields(v, o, ctx, errors);
 }
 
+/** The optional "layers" object of a carrier or a preset into the layered
+ *  mode. Without the object the carrier has none, whatever the field held. A
+ *  combination the mode table does not have is refused by name. */
+inline void readLayers(const JsonValue& v, FrameParams& f,
+                       const char* ctx, std::vector<std::string>& errors) {
+    f.layered_mode = 0;
+    if (!v.has("layers")) return;
+    const JsonValue& lv = v.at("layers");
+    if (lv.type != JsonValue::Object) {
+        cfgErr(errors, std::string(ctx) + "layers: not an object");
+        return;
+    }
+    const std::string path = std::string(ctx) + "layers ";
+    bool complete = true;
+    for (const char* key : {"mid_rate", "side_rate", "ratio"}) {
+        if (!lv.has(key)) {
+            cfgErr(errors, path + key + ": missing");
+            complete = false;
+        }
+    }
+    const size_t before = errors.size();
+    FECRate mid = FECRate::Rate_1_2, side = FECRate::Rate_1_2;
+    int ratio = 2;
+    readEnum(lv, "mid_rate",  mid,  strToFECRateChecked, path.c_str(), errors);
+    readEnum(lv, "side_rate", side, strToFECRateChecked, path.c_str(), errors);
+    readInt(lv, "ratio", 1, 2, ratio, path.c_str(), errors);
+    if (!complete || errors.size() != before) return;
+    const int mode = linkModeForLayers(mid, side, ratio);
+    if (mode < 0) {
+        cfgErr(errors, std::string(ctx) + "layers: not allowed (there is no stereo mode with Mid " +
+                       fecRateToStr(mid) + ", Side " + fecRateToStr(side) + ", and ratio " +
+                       std::to_string(ratio) + ")");
+        return;
+    }
+    f.layered_mode = static_cast<uint8_t>(mode);
+}
+
 inline void readFrameFields(const JsonValue& v, FrameParams& f,
                             const char* ctx, std::vector<std::string>& errors) {
     readEnum(v, "fec_rate", f.fec_rate, strToFECRateChecked, ctx, errors);
     readInt(v, "preamble_interval", 0, 65535, f.preamble_interval, ctx, errors);
+    readLayers(v, f, ctx, errors);
 }
 
 /** One count of a carrier's "frame_profile": 0 (derive it from the plan) or a
@@ -2259,15 +2266,6 @@ inline std::string serializeConfig(const AppState& state) {
     detail::writeModemRestFields(w, state.modem);
     w.endObject();
 
-    // ---- Hierarchical modulation config ----
-    w.key("hier"); w.beginObject();
-    w.key("enabled"); w.valueBool(state.hier.enabled);
-    w.key("mode");    w.valueInt(static_cast<int>(state.hier.mode));
-    w.key("alpha");   w.valueFloat(state.hier.alpha);
-    w.key("hp_bits"); w.valueInt(state.hier.hp_bits);
-    w.key("lp_bits"); w.valueInt(state.hier.lp_bits);
-    w.endObject();
-
     // ---- Link-budget panel inputs ----
     w.key("link_budget"); w.beginObject();
     w.key("tx_power_w");  w.valueFloat(state.link_budget.tx_power_w);
@@ -2391,7 +2389,6 @@ inline void copyConfigFields(AppState& d, const AppState& s) {
     d.tx_enabled   = s.tx_enabled;
     d.tx_gain_db   = s.tx_gain_db;
     d.stream_configs = s.stream_configs;
-    d.hier = s.hier;
     d.link_budget = s.link_budget;
     // The spectrum analyzer runs at carrier 1's OFDM rate, so the axis does too
     // (a planned carrier's OFDM rate can be below the device rate).
@@ -2824,6 +2821,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         // does not give is never what the session held. None of them names a
         // device: the audio and monitor devices are not part of ModemConfig.
         st.modem = ModemConfig{};
+        st.frame.layered_mode = st.carrier2.frame.layered_mode = 0;
         if (!root.has("modem"))
             cfgErr(errs, "the file has no modem section: using the default modem settings");
 
@@ -3061,20 +3059,23 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             }
         }
 
-        // ---- Hierarchical modulation config ----
-        if (const JsonValue* h = section("hier")) {
-            readBool(*h, "enabled", st.hier.enabled, "hier.", errs);
-            int mode = static_cast<int>(st.hier.mode);
-            readInt(*h, "mode", 0, 255, mode, "hier.", errs);
-            if (mode > 15 && mode != static_cast<int>(HierarchicalMode::Custom))
-                cfgErr(errs, "hier.mode: must be a whole number from 0 to 15, or " +
-                             std::to_string(static_cast<int>(HierarchicalMode::Custom)) +
-                             " for a custom split (the file has " + std::to_string(mode) + ")");
-            else
-                st.hier.mode = static_cast<HierarchicalMode>(mode);
-            readFloat(*h, "alpha", 0.0, 1000.0, st.hier.alpha, "hier.", errs);
-            readInt(*h, "hp_bits", 0, 255, st.hier.hp_bits, "hier.", errs);
-            readInt(*h, "lp_bits", 0, 255, st.hier.lp_bits, "hier.", errs);
+        // The "hier" block of earlier files named constellation splits the air
+        // interface does not have. It is read and dropped, with a note when it
+        // was switched on.
+        if (root.has("hier")) {
+            const JsonValue& h = root.at("hier");
+            if (h.type == JsonValue::Object) {
+                bool was_on = false;
+                if (h.has("enabled")) {
+                    const JsonValue& e = h.at("enabled");
+                    was_on = e.type == JsonValue::Bool && e.b;
+                }
+                for (const char* k : {"mode", "alpha", "hp_bits", "lp_bits"})
+                    if (h.has(k)) (void)h.at(k);
+                if (was_on)
+                    cfgErr(notes, "hier: this setting no longer exists and was dropped; choose "
+                                  "stereo on two layers in the transmit panel");
+            }
         }
 
         // ---- Link-budget panel inputs ----

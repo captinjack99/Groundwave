@@ -18,7 +18,6 @@
 #include "routing.hpp"
 #include "soundcard_modem.hpp"
 #include "multi_stream.hpp"
-#include "hierarchical_mod.hpp"
 #include "ldpc.hpp"
 #include "reed_solomon.hpp"
 #include <algorithm>
@@ -38,9 +37,11 @@ namespace gw {
 // Preset Configuration
 // =========================================================================
 
-static constexpr size_t NUM_PRESETS = 8;
+static constexpr size_t NUM_PRESETS = 11;
+/** The empty slot a user saves their own setting to. */
+static constexpr int kCustomPresetSlot = 7;
 
-/** What a received stream has been in the last second. */
+/** A modem setting a user can load by name. */
 struct PresetConfig {
     char        name[64]     = "Untitled";
     bool        valid        = false;
@@ -183,6 +184,29 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         // moment the user saves over this slot.
         setPresetBandwidth(p, 16000.f);
     }
+    // 8 to 10: stereo on two layers (link mode 60, Mid 2/3 + Side 2/3). A
+    // weak signal gives the program in mono, a stronger one gives stereo.
+    // The pair below is what switching stereo off leaves.
+    const auto stereo = [&presets](int slot, const char* name, uint32_t device_rate,
+                                   uint32_t ofdm_rate, uint16_t fft, float center_hz,
+                                   float bw_hz) {
+        auto& p = presets[static_cast<size_t>(slot)];
+        p.setName(name);
+        p.valid = true;
+        p.ofdm.fft_size       = fft;
+        p.ofdm.modulation     = Modulation::QPSK;
+        p.ofdm.cyclic_prefix  = CyclicPrefix::CP_1_8;
+        p.ofdm.sample_rate    = ofdm_rate;
+        p.frame.fec_rate      = FECRate::Rate_1_2;
+        p.frame.layered_mode  = 60;
+        p.modem.sample_rate   = device_rate;
+        p.modem.center_freq   = center_hz;
+        setPresetBandwidth(p, bw_hz);
+    };
+    // Mid and Side kb/s: 13.4 each, 34 each, and 29 each.
+    stereo(8,  "Stereo Voice",         48000,  48000, 256, 12000.f, 16000.f);
+    stereo(9,  "Stereo Music",         96000,  96000, 512, 24000.f, 40000.f);
+    stereo(10, "Stereo FM Super-Wide", 192000, 48000, 512, 78250.f, 34500.f);
 }
 
 // =========================================================================
@@ -567,11 +591,6 @@ struct EngineStatus {
     bool        orbgrand_active    = false;  ///< false when refused for this code
     std::string decoder_note;               ///< why a request was refused ("" = none)
 
-    // ---- Hierarchical modulation ----
-    bool        hier_active = false;
-    bool        hier_ms     = false;        ///< two-codeword Mid/Side mode
-    std::string hier_note;                  ///< reconciliation / refusal message
-
     // ---- Why carrier 1 is not on the air ----
     /// The sentence that refused carrier 1's link, or that holds it off the
     /// air ("" = nothing does). Kept apart from last_notice, which any later
@@ -698,12 +717,6 @@ struct AppState {
     std::array<float,        MAX_STREAMS> stream_rms_right_db{};
     std::array<StreamImage,  MAX_STREAMS> stream_audio{};    // what arrived in the last second
 
-    // ---- Hierarchical modulation (shadows AudioEngineConfig::hier) ----
-    // Owned by AppState so GUI panels (TX, LinkBudget) can read it
-    // directly without coupling to AudioEngine. MainWindow syncs this
-    // with the engine's config on apply.
-    HierarchicalConfig hier;
-
     // ---- Link-budget panel inputs (persisted across restarts) ----
     LinkBudgetInputs link_budget;
 
@@ -751,7 +764,15 @@ struct AppState {
         plan1.reset();
         active_preset_slot = slot;
         preset_modified    = false;
+        if (frame.layered_mode != 0) carrier1StreamsToStereo();
         spectrum.initFreqs(static_cast<float>(ofdm.sample_rate));
+    }
+
+    /** Two channels for every stream on carrier 1: a mono stream has no Side
+     *  to put on the weak layer. */
+    void carrier1StreamsToStereo() {
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if ((carrier1StreamMask() >> i) & 1u) stream_configs[i].channels = 2;
     }
 
     void saveToPreset(int slot) {

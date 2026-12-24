@@ -19,7 +19,6 @@
 #include "ofdm.hpp"
 #include "types.hpp"
 #include "snr_calculator.hpp"
-#include "hierarchical_mod.hpp"
 
 #include <cstdio>
 #include <cmath>
@@ -139,37 +138,6 @@ int main() {
         chk(std::isfinite(eb_n0) && eb_n0 > -30.f && eb_n0 < 70.f, "eb_n0", eb_n0);
     }
     std::printf("Swept %ld computeThreshold configurations.\n", thr_cases);
-
-    // ---- Hierarchical HP/LP thresholds: computeHierThreshold(...) ----
-    // alpha sweep INCLUDING out-of-UI-range values, because a loaded/hand-edited
-    // config is not range-checked: alpha <= 0 would feed 20*log10(alpha) and
-    // produce NaN/-inf in the displayed HP/LP thresholds.
-    const float alphas[] = {-1.0f, 0.0f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 8.0f, 100.0f};
-    // Custom HP/LP splits across the supported constellation orders.
-    const int hp_lp[][2] = {{1,1},{2,2},{2,4},{4,2},{4,4},{2,6},{6,2},{4,6},
-                            {2,8},{8,2},{6,6}};
-    long hier_cases = 0;
-    for (auto& sp : hp_lp)
-    for (FECRate hp_fec : all_fecs)
-    for (FECRate lp_fec : all_fecs)
-    for (float a : alphas) {
-        HierarchicalConfig hc;
-        hc.enabled = true;
-        hc.mode    = HierarchicalMode::Custom;
-        hc.hp_bits = static_cast<uint8_t>(sp[0]);
-        hc.lp_bits = static_cast<uint8_t>(sp[1]);
-        hc.alpha   = a;
-        HierThreshold h = computeHierThreshold(hc, hp_fec, lp_fec);
-        ++hier_cases;
-        chk(std::isfinite(h.hp_threshold_db), "hier.hp_threshold_db", h.hp_threshold_db);
-        chk(std::isfinite(h.lp_threshold_db), "hier.lp_threshold_db", h.lp_threshold_db);
-        chk(std::isfinite(h.hp_spectral_eff) && h.hp_spectral_eff >= 0.f,
-            "hier.hp_spectral_eff", h.hp_spectral_eff);
-        chk(std::isfinite(h.lp_spectral_eff) && h.lp_spectral_eff >= 0.f,
-            "hier.lp_spectral_eff", h.lp_spectral_eff);
-        chk(std::isfinite(h.coverage_gain_db), "hier.coverage_gain_db", h.coverage_gain_db);
-    }
-    std::printf("Swept %ld computeHierThreshold configurations.\n", hier_cases);
 
     std::printf("\n%s (%d failure%s)\n",
                 g_fail == 0 ? "ALL PASS" : "FAILURES",

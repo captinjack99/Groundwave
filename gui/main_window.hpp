@@ -39,7 +39,7 @@ class TuningPanel;
 class ChannelResponseWidget;
 class EyeDiagramWidget;
 class DeviceDialog;
-class HierarchicalDialog;
+class StereoDialog;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -148,11 +148,8 @@ private:
     int  audio_monitor_state_ = 0;
 
 public:
-    /** Open the hierarchical-modulation configuration dialog. Public
-     *  because the TX panel invokes it from its inline "Hier" button.
-     *  After accept, writes the new config to both `engine_` (live
-     *  effect) and `state_.hier` (so panels can read it). */
-    void openHierarchicalDialog();
+    /** Open the stereo-on-two-layers dialog (menu and TX panel button). */
+    void openStereoDialog();
 
 private:
     QDockWidget* makeDock(const QString& title, QWidget* widget,
@@ -191,7 +188,7 @@ private:
     // the current engine/app state. QPointer nulls itself on close
     // (WA_DeleteOnClose).
     QPointer<DeviceDialog>       device_dlg_;
-    QPointer<HierarchicalDialog> hier_dlg_;
+    QPointer<StereoDialog>       stereo_dlg_;
 
     /** Operate mode: progressive disclosure. ON hides the three
      *  engineering docks — "Tuning", "Streams + Scope" and

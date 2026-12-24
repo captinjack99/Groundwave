@@ -217,6 +217,13 @@ void wideChannel(AppState& st) {
 
 using Channel = void (*)(AppState&);
 
+// The same with a device at twice the rate the carrier needs.
+void fastDevice(AppState& st) {
+    wideChannel(st);
+    st.modem.sample_rate = 192000;
+    st.device_rate_automatic = false;
+}
+
 // The transmit panel's setting for a link mode of either kind.
 void setMode(AppState& st, uint8_t mode) {
     const LinkMode& lm = *linkMode(mode);
@@ -224,7 +231,8 @@ void setMode(AppState& st, uint8_t mode) {
     if (lm.hierarchy == 0) setModcod(st, lm.mod, lm.rate);
 }
 
-struct ModeAt { double t; uint8_t mode; };
+// `first`, when it is not 0, is picked and left again before the engine comes to it.
+struct ModeAt { double t; uint8_t mode; uint8_t first = 0; };
 
 // The file `wav`, repeated for `seconds`, as the samples `air` of a transmitter's passband, in link
 // mode `mode`. A weight
@@ -232,7 +240,7 @@ struct ModeAt { double t; uint8_t mode; };
 // panel says of the stream.
 std::string sendFile(const std::string& wav, const std::string& air, OpusApplication content,
                      uint8_t mode, double seconds, float beside = 0.f, Channel channel = nullptr,
-                     const std::vector<ModeAt>& changes = {}) {
+                     const std::vector<ModeAt>& changes = {}, uint64_t* dropped = nullptr) {
     std::remove(air.c_str());
     AppState st;
     if (channel) channel(st);
@@ -262,18 +270,27 @@ std::string sendFile(const std::string& wav, const std::string& air, OpusApplica
     std::vector<SimEvent> events;
     for (const ModeAt& c : changes)
         events.push_back({c.t, [&st, &eng, c](double) {
-            {
-                std::lock_guard<std::mutex> lk(st.mtx);
-                setMode(st, c.mode);
-                st.preset_modified = true;
+            const auto pick = [&](uint8_t m) {
+                {
+                    std::lock_guard<std::mutex> lk(st.mtx);
+                    setMode(st, m);
+                    st.preset_modified = true;
+                }
+                eng.onConfigChanged();
+            };
+            if (c.first != 0) {
+                QMetaObject::invokeMethod(&eng, [] { std::this_thread::sleep_for(std::chrono::milliseconds(100)); },
+                                          Qt::QueuedConnection);
+                pick(c.first);
             }
-            eng.onConfigChanged();
+            pick(c.mode);
         }});
     driveSim(eng, seconds, events);
     std::string sent;
     {
         std::lock_guard<std::mutex> lk(st.mtx);
         sent = st.engine_status.stream_sent[0];
+        if (dropped) *dropped = st.engine_status.stream_dropped_packets[0];
     }
     eng.shutdown();
     return sent;
@@ -286,6 +303,8 @@ struct Heard {
     double part = 0.0;                // share of the true Side since then, over time
     double containers = 0.0, lost = 0.0;
     double longest_wait_s = 0.0;      // between two good containers, once Stereo was shown
+    double made_up_s = 0.0;           // audio concealed because the packets came late
+    std::string made_up_at;           // and when, s
     bool recorded = false;
     Wav file;
     struct Look { double t; StreamImage image; ModemStats s; };
@@ -328,6 +347,12 @@ Heard hearFile(const std::string& air, const std::string& rec, double seconds, C
         if (h.stereo_s < 0.0 && image.kind == StreamAudio::Stereo)
             h.stereo_s = static_cast<double>(h.lr.size() / 2) / 48000.0;
         const double now = static_cast<double>(h.lr.size() / 2) / 48000.0;
+        if (const double s = static_cast<double>(eng.monitorMadeUp()) / 48000.0; s > h.made_up_s) {
+            char at[32];
+            std::snprintf(at, sizeof(at), " %.2f", now);
+            h.made_up_at += at;
+            h.made_up_s = s;
+        }
         if (eng.codewordsOkCount() != good || h.stereo_s < 0.0) {
             good = eng.codewordsOkCount();
             good_at = now;
@@ -498,6 +523,7 @@ void lossesOnTheAir(QCoreApplication&, const CarrierLinkConfig& link) {
         check(h.containers > 1000.0 && (share > 0.0) == (h.lost > 0.0) && h.part > 0.99 - 1.5 * lost, m);
         std::snprintf(m, sizeof(m), "largest step %.3f, without loss %.3f: no click", step, clean_step);
         check(step < 2.0 * clean_step, m);
+        std::printf("  %.0f ms made up where the packets came late\n", 1000.0 * h.made_up_s);
         std::snprintf(m, sizeof(m), "no sound for %.0f ms of %.0f s in %zu places, %.0f ms at most", static_cast<double>(dry) / 48.0,
                       seconds, runs, static_cast<double>(longest) / 48.0);
         // A loss is heard as a break only as far as nothing waited to be played meanwhile.
@@ -631,6 +657,36 @@ void layersOnTheAir(QCoreApplication&, const CarrierLinkConfig& link, uint8_t mo
     }
 }
 
+// A factory preset of stereo on two layers, as sender or listener loads it. The stream panel goes
+// back to Mono, as a listener keeps it; sendFile() sets the sender's program.
+template <int Slot>
+void stereoPreset(AppState& st) {
+    st.applyPreset(Slot);
+    check(st.stream_configs[0].channels == 2, "the preset sets the stream to two channels");
+    st.stream_configs[0].channels = 1;
+}
+
+// Each stereo preset, the whole way: what is sent and heard is a Mid and a Side on two layers.
+void presetOnTheAir(int slot, Channel channel) {
+    const AppState base;
+    const PresetConfig& p = base.presets[static_cast<size_t>(slot)];
+    const uint8_t mode = p.frame.layered_mode;
+    std::printf("\n--- preset %s ---\n", p.name);
+    const std::string name = "stereo_preset_" + std::to_string(slot);
+    const std::string wav = name + "_in.wav", air = name + ".f32", rec = name + "_heard.wav";
+    check(writeProgram(wav), "a two-channel program");
+    const std::string sent = sendFile(wav, air, OpusApplication::Audio, mode, 10.0, 0.f, channel);
+    check(sent.rfind("Mid ", 0) == 0, "the sender says " + sent);
+    const Heard h = hearFile(air, rec, 9.0, channel);
+    std::remove(air.c_str());
+    check(h.stereo_s > 0.0, "the listener is shown Stereo");
+    const bool looked = !h.looks.empty();
+    check(looked && h.looks.back().s.layered && h.looks.back().s.rx_mode == mode &&
+              h.looks.back().s.layer_codewords[0] > 0 && h.looks.back().s.layer_codewords[1] > 0 &&
+              h.looks.back().s.layer_codewords_bad[1] == 0,
+          "both layers are received");
+}
+
 // The station goes from an ordinary mode to one of two layers and back while a listener hears stereo
 // voice. The listener reads of each change before it comes and hears nothing of it.
 void changesOnTheAir(QCoreApplication&) {
@@ -640,7 +696,9 @@ void changesOnTheAir(QCoreApplication&) {
     const std::vector<float> lr = talkersByTurns(12.0, 1.5);
     check(writeFrames(wav, lr), "a two-channel program of 12 s");
     const double seconds = 80.0;
-    (void)sendFile(wav, air, OpusApplication::VoIP, one, seconds, 0.f, nullptr, {{8.0, two}, {42.0, one}});
+    uint64_t dropped = 1;
+    (void)sendFile(wav, air, OpusApplication::VoIP, one, seconds, 0.f, nullptr, {{8.0, two}, {42.0, one}}, &dropped);
+    check(dropped == 0, "the sender drops no audio");
     const Heard h = hearFile(air, rec, seconds - 1.0);
     std::remove(air.c_str());
 
@@ -681,6 +739,9 @@ void changesOnTheAir(QCoreApplication&) {
     }
     std::snprintf(m, sizeof(m), "no sound for %.1f ms at most (%s )", static_cast<double>(longest) / 48.0, where.c_str());
     check(longest < 480, m);
+    std::printf("  made up at%s s\n", h.made_up_at.c_str());
+    std::snprintf(m, sizeof(m), "%.0f ms made up where the packets came late", 1000.0 * h.made_up_s);
+    check(h.made_up_s < 0.1, m);
     const double from[] = {first / 48000.0 + 1.0, turns[0].t + 1.5, turns[1].t + 1.5};
     const double to[]   = {turns[0].t, turns[1].t, static_cast<double>(total) / 48000.0};
     for (int i = 0; i < 3; ++i) {
@@ -697,6 +758,153 @@ void changesOnTheAir(QCoreApplication&) {
     }
     std::snprintf(m, sizeof(m), "without the Side for %.2f s at most", narrow);
     check(h.stereo_s >= 0.0 && narrow < 1.5, m);
+}
+
+// From two layers to an ordinary mode that carries more than the strong layer and less than both: until
+// the change is on the air the audio has to fit the two of them.
+void changeOfRate(QCoreApplication&) {
+    const uint8_t from = 60, to = 12;
+    std::printf("\n--- stereo music from %s to %s ---\n", linkModeName(from).c_str(), linkModeName(to).c_str());
+    const std::string wav = "stereo_rate_in.wav", air = "stereo_rate.f32", rec = "stereo_rate_heard.wav";
+    check(writeProgram(wav), "a two-channel program");
+    const double seconds = 45.0;
+    uint64_t dropped = 1;
+    const std::string sent = sendFile(wav, air, OpusApplication::Audio, from, seconds, 0.f, wideChannel, {{8.0, to}}, &dropped);
+    const Heard h = hearFile(air, rec, seconds - 1.0, wideChannel);
+    std::remove(air.c_str());
+    char m[200];
+    std::snprintf(m, sizeof(m), "the sender drops no audio (%llu frames)", static_cast<unsigned long long>(dropped));
+    check(dropped == 0, m);
+    std::printf("  sent at the end: %s\n", sent.c_str());
+    int mode = -1;
+    double at = -1.0;
+    for (const Heard::Look& l : h.looks) {
+        if (l.s.rx_status != RxStatus::Receiving || l.s.rx_mode == mode) continue;
+        if (mode == from && l.s.rx_mode == to) at = l.t;
+        mode = l.s.rx_mode;
+    }
+    std::snprintf(m, sizeof(m), "the listener follows the change (at %.2f s)", at);
+    check(at > 9.0 && mode == to, m);
+    size_t first = 0, run = 0, longest = 0;
+    const size_t total = std::min(h.lr.size() / 2, static_cast<size_t>((seconds - 2.0) * 48000.0));
+    while (first < total && std::abs(h.lr[2 * first]) < 0.01f) ++first;
+    for (size_t i = first; i < total; ++i) {
+        run = h.lr[2 * i] == 0.f && h.lr[2 * i + 1] == 0.f ? run + 1 : 0;
+        longest = std::max(longest, run);
+    }
+    std::snprintf(m, sizeof(m), "no sound for %.1f ms at most, %.0f ms made up", static_cast<double>(longest) / 48.0, 1000.0 * h.made_up_s);
+    check(longest < 480, m);
+}
+
+// The longest silence of a recording between its first sound and `to_s`, in samples.
+size_t longestSilence(const std::vector<float>& lr, double to_s) {
+    const size_t total = std::min(lr.size() / 2, static_cast<size_t>(to_s * 48000.0));
+    size_t i = 0, run = 0, longest = 0;
+    while (i < total && std::max(std::abs(lr[2 * i]), std::abs(lr[2 * i + 1])) < 0.01f) ++i;
+    if (i == total) return total;
+    for (; i < total; ++i) {
+        run = lr[2 * i] == 0.f && lr[2 * i + 1] == 0.f ? run + 1 : 0;
+        longest = std::max(longest, run);
+    }
+    return longest;
+}
+
+// Left and right in opposite phase: the Mid is silent and takes next to nothing of the strong layer, and
+// the weak one is full of Sides. Every one of them is sent.
+void oppositePhase(QCoreApplication&) {
+    std::printf("\n--- a program in opposite phase, in layered mode 60 ---\n");
+    const std::string wav = "stereo_opposite_in.wav", air = "stereo_opposite.f32", rec = "stereo_opposite_heard.wav";
+    std::vector<float> lr = talkersByTurns(12.0, 1.5);
+    for (size_t i = 0; i < lr.size(); i += 2) {
+        lr[i] += lr[i + 1];
+        lr[i + 1] = -lr[i];
+    }
+    check(writeFrames(wav, lr), "a program of 12 s");
+    for (const OpusApplication content : {OpusApplication::Audio, OpusApplication::VoIP}) {
+        uint64_t dropped = 1;
+        const std::string sent = sendFile(wav, air, content, 60, 24.0, 0.f, wideChannel, {}, &dropped);
+        const Heard h = hearFile(air, rec, 23.0, wideChannel);
+        std::remove(air.c_str());
+        char m[200];
+        std::snprintf(m, sizeof(m), "%s, %s: the true Side is heard %.1f %% of the time",
+                      content == OpusApplication::Audio ? "music" : "voice", sent.c_str(), 100.0 * h.part);
+        check(h.part > 0.995, m);
+        std::snprintf(m, sizeof(m), "the sender drops no audio (%llu frames)", static_cast<unsigned long long>(dropped));
+        check(dropped == 0, m);
+    }
+}
+
+// Two modes picked before the engine comes to the first: one change to the last of them is announced.
+// Its rate has no room for the layered mode's Mid and a Side beside it, and the program stays stereo.
+void twoPicks(QCoreApplication&) {
+    std::printf("\n--- stereo voice from %s to %s, past %s ---\n", linkModeName(62).c_str(), linkModeName(12).c_str(),
+                linkModeName(14).c_str());
+    const std::string wav = "stereo_picks_in.wav", air = "stereo_picks.f32", rec = "stereo_picks_heard.wav";
+    check(writeFrames(wav, talkersByTurns(12.0, 1.5)), "a two-channel program of 12 s");
+    const double seconds = 50.0;
+    uint64_t dropped = 1;
+    const std::string sent = sendFile(wav, air, OpusApplication::VoIP, 62, seconds, 0.f, nullptr, {{8.0, 12, 14}}, &dropped);
+    const Heard h = hearFile(air, rec, seconds - 1.0);
+    std::remove(air.c_str());
+    std::string modes;
+    int mode = -1;
+    double told_from = -1.0, told_s = 0.0;
+    for (const Heard::Look& l : h.looks) {
+        if (l.s.rx_status == RxStatus::Receiving && l.s.rx_mode != mode) {
+            if (mode >= 0 && told_from >= 0.0) told_s = l.t - told_from;
+            mode = l.s.rx_mode;
+            modes += " " + std::to_string(mode);
+        }
+        if (mode == 62 && told_from < 0.0 && !modeChangeText(l.s).empty()) told_from = l.t;
+    }
+    char m[200];
+    std::snprintf(m, sizeof(m), "the listener receives modes%s, told for %.1f s before", modes.c_str(), told_s);
+    check(modes == " 62 12" && told_s > 5.0, m);
+    std::snprintf(m, sizeof(m), "stereo all the time: the true Side is heard %.1f %% of it, at the end %s", 100.0 * h.part, sent.c_str());
+    check(h.part > 0.98 && sent.rfind("Mid ", 0) == 0, m);
+    std::snprintf(m, sizeof(m), "no sound for %.1f ms at most, %.0f ms made up; the sender drops %llu frames",
+                  static_cast<double>(longestSilence(h.lr, seconds - 2.0)) / 48.0, 1000.0 * h.made_up_s,
+                  static_cast<unsigned long long>(dropped));
+    check(longestSilence(h.lr, seconds - 2.0) < 480 && dropped == 0, m);
+}
+
+// A change from the least mode to a high one: the listener's filter is that of the mode it hears, and has
+// to serve the new one from its first frame.
+void changeUp(QCoreApplication&, const char* what, Channel channel) {
+    const uint8_t from = static_cast<uint8_t>(linkModeFor(Modulation::QPSK, FECRate::Rate_1_2));
+    const uint8_t to = static_cast<uint8_t>(linkModeFor(Modulation::QAM64, FECRate::Rate_2_3));
+    std::printf("\n--- %s, from %s to %s ---\n", what, linkModeName(from).c_str(), linkModeName(to).c_str());
+    const std::string wav = "stereo_up_in.wav", air = "stereo_up.f32", rec = "stereo_up_heard.wav";
+    check(writeFrames(wav, talkersByTurns(12.0, 1.5)), "a two-channel program of 12 s");
+    const double seconds = 60.0;
+    uint64_t dropped = 1;
+    (void)sendFile(wav, air, OpusApplication::VoIP, from, seconds, 0.f, channel, {{6.0, to}}, &dropped);
+    const Heard h = hearFile(air, rec, seconds - 1.0, channel);
+    std::remove(air.c_str());
+    std::string modes;
+    int mode = -1;
+    double at = -1.0, away = 0.0, last = 0.0;
+    bool locked = false;
+    for (const Heard::Look& l : h.looks) {
+        const bool now = l.s.rx_status == RxStatus::Receiving;
+        if (locked && !now) away += l.t - last;
+        locked = locked || now;
+        last = l.t;
+        if (!now || l.s.rx_mode == mode) continue;
+        if (mode >= 0) at = l.t;
+        mode = l.s.rx_mode;
+        modes += " " + std::to_string(mode);
+    }
+    char m[200];
+    std::snprintf(m, sizeof(m), "the listener receives modes%s, the second from %.2f s on", modes.c_str(), at);
+    check(modes == " " + std::to_string(from) + " " + std::to_string(to) && at > 7.0, m);
+    std::snprintf(m, sizeof(m), "%.0f of %.0f containers lost, %.2f s without the station after the first lock; the sender drops %llu frames",
+                  h.lost, h.containers, away, static_cast<unsigned long long>(dropped));
+    check(h.lost == 0.0 && h.containers > 50.0 && away == 0.0 && dropped == 0, m);
+    std::snprintf(m, sizeof(m), "no sound for %.1f ms at most, %.0f ms made up", static_cast<double>(longestSilence(h.lr, seconds - 2.0)) / 48.0,
+                  1000.0 * h.made_up_s);
+    // At the least mode's rate the codec gives zeros between two syllables. A gap in the playing takes 250 ms.
+    check(longestSilence(h.lr, seconds - 2.0) < 1920, m);
 }
 
 // The link of a station with the default settings, or on another channel.
@@ -785,9 +993,26 @@ int main(int argc, char** argv) {
         ran = true;
         layersOnTheAir(app, link, 60, OpusApplication::VoIP);
     }
+    if (runs("layers-presets")) {
+        ran = true;
+        presetOnTheAir(8, stereoPreset<8>);
+        presetOnTheAir(9, stereoPreset<9>);
+        presetOnTheAir(10, stereoPreset<10>);
+    }
     if (runs("changes")) {
         ran = true;
         changesOnTheAir(app);
+        changeOfRate(app);
+    }
+    if (runs("upward")) {
+        ran = true;
+        changeUp(app, "default plan", nullptr);
+        changeUp(app, "40 kHz wide, device at 192 kHz", fastDevice);
+    }
+    if (runs("sending")) {
+        ran = true;
+        oppositePhase(app);
+        twoPicks(app);
     }
     check(ran, "a part of that name");
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);

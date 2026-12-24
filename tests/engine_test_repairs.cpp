@@ -1223,6 +1223,7 @@ void testFixB1Rebuild(QCoreApplication& app) {
                  {
                      std::lock_guard<std::mutex> lk(st.mtx);
                      setModcod(st, Modulation::QAM16, FECRate::Rate_1_2);
+                     st.modem.center_freq += 500.f;   // a mode alone changes without a rebuild
                  }
                  e.onConfigChanged();
              }},

@@ -1285,6 +1285,40 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     return p;
 }
 
+namespace {
+
+// Zeros on both sides up to `want` taps; returns how many were added on each. No taps is a delta.
+size_t fillOut(std::vector<float>& taps, size_t want) {
+    const size_t have = std::max<size_t>(taps.size(), 1);
+    if (want <= have) return 0;
+    const size_t side = (want - have + 1) / 2;
+    if (taps.empty()) taps.assign(1, 1.f);
+    taps.insert(taps.begin(), side, 0.f);
+    taps.insert(taps.end(), side, 0.f);
+    return side;
+}
+
+// Whether a converter running on `now` can go on with `f`.
+bool canExchange(const ChannelFilterPlan& f, const ChannelFilterPlan& now) {
+    return f.ok && f.rate.device_rate_hz == now.rate.device_rate_hz && f.rate.ofdm_rate_hz == now.rate.ofdm_rate_hz &&
+           f.pass_edge_hz == now.pass_edge_hz && f.wide_pass_edge_hz == now.wide_pass_edge_hz;
+}
+
+} // anonymous
+
+ChannelFilterPlan holdFilterDelay(ChannelFilterPlan p, size_t rx_taps, size_t tx_taps) {
+    if (!p.ok) return p;
+    const double r = static_cast<double>(p.rate.device_rate_hz) / static_cast<double>(p.rate.ofdm_rate_hz);
+    const double rx_side = static_cast<double>(fillOut(p.rx_narrow.taps, rx_taps)) / r;
+    fillOut(p.rx_wide.taps, rx_taps);
+    const double tx_side = static_cast<double>(fillOut(p.tx.taps, tx_taps)) / r;
+    p.rx_span += 2.0 * rx_side;
+    p.rx_group_delay += rx_side;
+    p.tx_span += 2.0 * tx_side;
+    p.tx_group_delay += tx_side;
+    return p;
+}
+
 // =========================================================================
 // Squelch and AGC configuration helpers
 // =========================================================================
@@ -1393,6 +1427,11 @@ public:
         for (size_t i = 0; i < h.size(); ++i)
             coef_[(i % L_) * P_ + i / L_] = h[i] * static_cast<float>(L_);
         reset();
+    }
+    // Other taps of the same length, the samples held kept.
+    void exchange(const std::vector<float>& h) {
+        for (size_t i = 0; i < h.size(); ++i)
+            coef_[(i % L_) * P_ + i / L_] = h[i] * static_cast<float>(L_);
     }
     void reset() {
         pos_ = 0;
@@ -1830,6 +1869,18 @@ double RxChannelizer::centerHz() const { return impl_->center_hz; }
 void RxChannelizer::setWide(bool wide) {
     impl_->wide = wide && impl_->have_range;
 }
+bool RxChannelizer::setFilters(const ChannelFilterPlan& f) {
+    Impl& s = *impl_;
+    if (!canExchange(f, s.cfg.filters) || f.rx_narrow.taps.size() != s.narrow_store.size() ||
+        f.rx_wide.taps.size() != s.wide_store.size())
+        return false;
+    s.narrow_store = f.rx_narrow.taps;
+    s.wide_store = f.rx_wide.taps;
+    s.taps_narrow = s.narrow_store.data();
+    s.taps_wide = s.wide_store.data();
+    s.cfg.filters = f;
+    return true;
+}
 bool RxChannelizer::isWide() const { return impl_->wide; }
 
 void RxChannelizer::lockAgc(bool on) {
@@ -2098,6 +2149,14 @@ void TxChannelizer::setCenterHz(double center_hz) {
     impl_->nco.setFrequency(center_hz, impl_->fd);
 }
 double TxChannelizer::centerHz() const { return impl_->center_hz; }
+
+bool TxChannelizer::setFilters(const ChannelFilterPlan& f) {
+    Impl& s = *impl_;
+    if (!canExchange(f, s.cfg.filters) || f.tx.taps.size() != s.cfg.filters.tx.taps.size()) return false;
+    if (!f.tx.taps.empty()) s.ifir.exchange(f.tx.taps);
+    s.cfg.filters = f;
+    return true;
+}
 
 void TxChannelizer::setLevelDb(float db) {
     impl_->level_db = db;

@@ -680,21 +680,6 @@ struct ModemStats {
     // Engine health
     float      tick_max_ms     = 0.f;     ///< Worst tick wall-clock over recent window
     float      tick_avg_ms     = 0.f;     ///< Mean tick wall-clock over recent window
-
-    // Hierarchical-modulation layer status. Populated only when the engine
-    // is running in M/S hierarchical mode (`ms_mode_active`). Allows the
-    // GUI to show graceful-degradation state: HP locked + LP locked =
-    // stereo; HP locked + LP failed = mono fallback; HP failed = no
-    // useful audio.
-    bool       hier_active        = false; ///< true when M/S hierarchical chain is wired
-    uint64_t   hp_frames_ok       = 0;     ///< HP-layer (Mid) frames passing CRC
-    uint64_t   hp_frames_bad      = 0;     ///< HP-layer frames failing CRC
-    uint64_t   lp_frames_ok       = 0;     ///< LP-layer (Side) frames passing CRC
-    uint64_t   lp_frames_bad      = 0;     ///< LP-layer frames failing CRC
-    float      hp_avg_llr_mag     = 0.f;   ///< Mean |posterior LLR| from HP LDPC decoder
-    float      lp_avg_llr_mag     = 0.f;   ///< Mean |posterior LLR| from LP LDPC decoder
-    bool       hp_locked          = false; ///< Recent HP frame succeeded
-    bool       lp_locked          = false; ///< Recent LP frame succeeded
 };
 
 } // namespace gw

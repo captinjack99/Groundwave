@@ -43,7 +43,7 @@ PresetDialog::PresetDialog(AppState& state, QWidget* parent)
     : QDialog(parent), state_(state)
 {
     setWindowTitle("Preset Manager");
-    setMinimumSize(560, 400);
+    setMinimumSize(640, 500);
     buildUi();
     refreshTable();
 }
@@ -64,7 +64,7 @@ void PresetDialog::buildUi() {
     table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
     table_->setColumnWidth(0, 28);
     table_->setColumnWidth(2, 72);
-    table_->setColumnWidth(3, 52);
+    table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     table_->setColumnWidth(4, 90);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -108,7 +108,7 @@ void PresetDialog::buildUi() {
     auto* slot_lbl = new QLabel("Slot:");
     slot_spin_ = new QSpinBox;
     slot_spin_->setRange(1, static_cast<int>(NUM_PRESETS));   // as the table counts
-    slot_spin_->setValue(static_cast<int>(NUM_PRESETS));
+    slot_spin_->setValue(kCustomPresetSlot + 1);
     slot_spin_->setFixedWidth(52);
 
     auto* name_lbl = new QLabel("Name:");
@@ -171,8 +171,13 @@ void PresetDialog::refreshTable() {
         table_->setItem(i, 1, mkItem(p.valid ? p.name : "(empty)"));
 
         if (p.valid) {
-            table_->setItem(i, 2, mkItem(modName(p.ofdm.modulation)));
-            table_->setItem(i, 3, mkItem(fecName(p.frame.fec_rate)));
+            // A stereo preset replaces the pair with its two layers.
+            const bool stereo = p.frame.layered_mode != 0;
+            table_->setItem(i, 2, mkItem(stereo ? QString("Stereo") : QString(modName(p.ofdm.modulation))));
+            table_->setItem(i, 3, mkItem(stereo ? QString::fromStdString(linkModeName(p.frame.layered_mode))
+                                                : QString(fecName(p.frame.fec_rate))));
+            if (stereo)
+                table_->item(i, 3)->setToolTip(table_->item(i, 3)->text());
             // The rate of this preset's carrier once loaded.
             LinkRateInputs in;
             {

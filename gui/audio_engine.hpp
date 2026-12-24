@@ -16,7 +16,7 @@
  *   - Constellation points (equalized data symbols)
  *   - ModemStats (SNR, EVM, FER, frame counters, sync state)
  *   - EngineStatus (what the chain is actually doing: outer code, decoder,
- *     hierarchy, Opus protection, TX queue and device health)
+ *     Opus protection, TX queue and device health)
  *
  * Framing, FEC, acquisition and equalization are CarrierLink's
  * (carrier_link.hpp); the engine owns the audio devices, the pacing, the
@@ -47,7 +47,6 @@
 #include "../include/dc_blocker.hpp"
 #include "../include/hw_audio.hpp"
 #include "../include/papr_reducer.hpp"
-#include "../include/hierarchical_mod.hpp"
 #include "../include/sync_fsm.hpp"
 #include "../include/multi_stream.hpp"
 #include "../include/iq_io.hpp"
@@ -87,7 +86,6 @@ namespace gw {
 // =========================================================================
 
 struct AudioEngineConfig {
-    HierarchicalConfig  hier;        ///< the old dialog's, not read by the engine
     bool   use_orbgrand   = false;   ///< Not used on the link layer, whose decoder is
                                      ///< fixed (layered min-sum). Asking for it is
                                      ///< reported once (a message and
@@ -563,6 +561,13 @@ public:
     static std::vector<std::string> iqBalanceStartNotices(const std::vector<CarrierPlan>& plans,
                                                           const std::vector<int>& pair,
                                                           const std::vector<double>& level_db);
+    /// Observation (tests): audio made up where a listener's lane ran out, in frames at 48 kHz.
+    uint64_t monitorMadeUp() const { return monitor_made_up_.load(std::memory_order_relaxed); }
+    /// Observation (tests): the mode heard that the receive filter in use was planned for, -1 while
+    /// it is the strongest the plan has.
+    int rxFilterMode(size_t carrier) const {
+        return carrier < 2 ? rx_filter_mode_[carrier].load(std::memory_order_relaxed) : -1;
+    }
     double txImageBuiltDb(size_t carrier) const {
         return carrier < 2 ? tx_image_built_db_[carrier].load(std::memory_order_relaxed) : 0.0;
     }
@@ -711,7 +716,7 @@ signals:
     void engineStopped();
 
     /// Emitted on an error or a user-visible notice (device fallback, a
-    /// refused decoder or hierarchical configuration, IQ playback end).
+    /// refused decoder or mode, IQ playback end).
     /// The latest one is also kept in EngineStatus::last_notice.
     void engineError(const QString& message);
 
@@ -740,6 +745,13 @@ private:
         bool                iq   = false;
         size_t              index = 0;
         const std::atomic<bool>* hold = nullptr;   ///< test seam: wait while true
+    };
+
+    /** Filters being planned on another thread. */
+    struct FilterAside {
+        int mode = -1;
+        ChannelFilterRequest asked;
+        std::future<ChannelFilterPlan> plan;
     };
 
     /** What the engine keeps for one carrier. Carrier 1 (index 0) is
@@ -809,7 +821,9 @@ private:
         int              change_told = -1;       ///< receive: the coming mode the last look saw, -1 none
         int              change_done = -1;       ///< receive: the mode to show as "Now", -1 none
         double           change_done_s = 0.0;    ///< receive: air time that line has left
+        double           lane_grow_s = 0.0;       ///< receive: reserve asked for before the last announced change
         int              announced_mode = -1;    ///< transmit: the announced change not yet on the air, -1 none
+        int              leaving_mode = -1;      ///< transmit: the mode on the air until then, -1 none
         uint64_t         rx_rule_acq_seen = 0;   ///< CarrierRxStats::acquisitions the status rule has seen
         /// "Signal found, too weak" or the mode, while locked; made with the link.
         std::optional<AirStatusRule> status_rule;
@@ -838,8 +852,17 @@ private:
         // ---- summed route (null on the modem route) ----
         std::unique_ptr<TxChannelizer> tx_chan;   ///< baseband -> device-rate real passband
         std::unique_ptr<RxChannelizer> rx_chan;   ///< device-rate real passband -> baseband
-        ChannelFilterPlan  filter_plan;           ///< what buildChannelizers() chose
-        ChannelFilterRequest filter_asked;        ///< and what it was asked for
+        ChannelFilterPlan  filter_plan;           ///< for the mode sent, and one it is leaving: tx_chan runs its filter
+        ChannelFilterPlan  rx_plan;               ///< for the mode heard: rx_chan runs its filters
+        ChannelFilterRequest rx_plan_asked;       ///< and what it was asked for
+        int                rx_plan_mode = -1;     ///< the mode heard it is for, -1 = rx_best
+        ChannelFilterPlan  rx_best;               ///< for the highest mode the plan's filters can serve: while searching
+        ChannelFilterRequest rx_best_asked;
+        int                rx_best_mode = -1;
+        size_t             held_rx_taps = 0;      ///< the lengths both converters hold their delay at
+        size_t             held_tx_taps = 0;
+        FilterAside        tx_filter_next;        ///< the filter to go to when the mode left is off the air
+        FilterAside        rx_filter_next;        ///< the filter for the mode heard, being planned
         std::vector<float> tx_pending;            ///< passband made and not yet mixed
         ComplexBuf         tx_pending_iq;         ///< the same for an I/Q transmit route
         size_t             tx_pending_head = 0;   ///< first unmixed sample of tx_pending (or tx_pending_iq)
@@ -941,6 +964,7 @@ private:
     std::vector<CarrierPlan> judged_plans_;
     std::atomic<double> tx_image_asked_db_[2] = {0.0, 0.0};   ///< transmit filter image rejection asked of the planner (0 = its default)
     std::atomic<double> rx_required_db_[2] = {0.0, 0.0};       ///< receive filter rejection asked for what it keeps out
+    std::atomic<int>    rx_filter_mode_[2] = {-1, -1};         ///< the mode heard the receive filter is for
     std::atomic<double> rx_foreign_edge_hz_[2] = {0.0, 0.0};   ///< distance to that nearest foreign edge
     std::atomic<double> rx_keep_out_db_[2] = {0.0, 0.0};       ///< highest rejection asked for a keep-out
     std::atomic<double> filter_spacing_hz_[2] = {0.0, 0.0};   ///< subcarrier spacing the filter plan was asked with
@@ -951,7 +975,22 @@ private:
     /** The filter request for carrier c: its pass edge, acquisition range,
      *  keep-outs and the other running carrier as foreign bands, its CP, and
      *  carrier 1's forced lengths (modem_p_.lpf_taps / tx_lpf_taps). */
-    ChannelFilterRequest filterRequestOf(const Carrier& c) const;
+    ChannelFilterRequest filterRequestOf(const Carrier& c, int heard = -1) const;
+    /** No filters. */
+    static void clearFilters(Carrier& c);
+    /** With filter_plan made from `own`: the filters of the highest mode the plan can serve, which
+     *  the receiver searches with, and the lengths that hold every mode's filters at one delay. */
+    void planHeldFilters(Carrier& c, const ChannelFilterRequest& own);
+    /** Start planning the filters for `mode` on another thread (a long filter takes a quarter of a second). */
+    FilterAside planFilterAside(const Carrier& c, int mode) const;
+    static bool filterReady(const FilterAside& f);
+    /** Exchange the transmit filter in place. False, and nothing changed, when it does not fit. */
+    bool setTxFilter(Carrier& c, const ChannelFilterRequest& asked, const ChannelFilterPlan& p);
+    void noteTxFilter(const Carrier& c, const ChannelFilterRequest& asked);
+    void noteRxFilter(const Carrier& c);
+    /** The receive filter follows the mode heard, and one announced to it that asks more; without a
+     *  lock it is the strongest the plan has. The operator's own mode does not enter. */
+    void serveHeardMode(Carrier& c);
     /** Build tx_chan and rx_chan for every carrier with a link (summed
      *  route). False = refused with one notice; the caller resets every link. */
     bool buildChannelizers();
@@ -1222,8 +1261,8 @@ private:
     void teardownDSP();
     /** Build the carrier link (Carrier::link) from the engine configuration. A
      *  configuration the link layer cannot run (a modulation and code rate
-     *  that are not in its mode table, a failed validateCarrierLinkConfig, a
-     *  hierarchical setting) is refused with
+     *  that are not in its mode table, a failed validateCarrierLinkConfig) is
+     *  refused with
      *  one notify() message and the carrier's link stays null: the engine then neither
      *  transmits nor decodes with it. Nothing is substituted. */
     void buildCarrierLink(Carrier& c);
@@ -1298,9 +1337,9 @@ private:
      *  running carriers and nothing else. Their transmitters start again in the
      *  new mode at the clock's position; the receivers, the converters, and the
      *  other carrier keep running, and a receiver of the changed signal tunes in
-     *  again. False, with nothing on the air changed, when more than that
-     *  changed or the new mode needs another preamble, another channel filter,
-     *  or a refusal: a rebuild follows. */
+     *  again. The transmit filters exchange in place. False, with nothing on the
+     *  air changed, when more than that changed or the new mode needs another
+     *  preamble or is refused: a rebuild follows. */
     bool   restartInNewModes();
     /** The configuration as text without what restartInNewModes() or the running
      *  engine takes over by itself, and without what the engine never reads: two
@@ -1317,7 +1356,7 @@ private:
      *  sync FSM, EVM, concealment for the audio that was lost. */
     void   handleStreamFrame(Carrier& c, const CarrierRxFrame& f);
     std::string built_config_;          ///< configWithoutModes() as syncConfig() read it
-    uint64_t    built_gen_ = 0;         ///< config_gen_ at the last rebuild
+    uint64_t    built_others_ = 0;      ///< other_requests_ at the last rebuild
     bool        ecfg_since_build_ = false;   ///< setEngineConfig() ran since the last build
     /** engineNow() as nanoseconds since the Unix epoch, for the frame counter:
      *  the system clock at start-up plus the engine's own clock since. */
@@ -1389,8 +1428,10 @@ private:
     void playOwn(size_t frames, const std::vector<float>& lr);
     /** Play what the streams of a carrier still hold for their Sides. */
     void drainHeldPackets(Carrier& c);
-    /** The streams whose loss and hold follow this carrier: its own, and on
-     *  carrier 1 also those that no carrier claims. */
+    void drainOwn();
+    /** The streams whose loss and hold follow this carrier: those that came on
+     *  it last, and of the ones not heard yet its own, and on carrier 1 also
+     *  those that no carrier claims. */
     uint32_t streamsHeardOn(const Carrier& c) const;
     /** Account for a gap of `lost_s` seconds ahead of the next packet. */
     void audioLost(Carrier& c, double lost_s);
@@ -1446,6 +1487,13 @@ private:
     /// rebuilds check this and skip (a burst of config clicks otherwise
     /// serializes seconds of teardown/init ahead of everything else).
     std::atomic<uint64_t> config_gen_{0};
+    /** The modes the panels ask for: modulation, code rate, and layered mode of
+     *  each carrier. state_.mtx held. */
+    std::array<int, 3 * kMaxCarriers> modesAsked() const;
+    std::array<int, 3 * kMaxCarriers> asked_modes_{};   ///< at the last request; under state_.mtx
+    /** Requests that changed no mode. What they are for may be in no setting (a
+     *  file chosen again), so one since the last build asks for a rebuild. */
+    std::atomic<uint64_t> other_requests_{0};
 
     // ---- Engine config ----
     AudioEngineConfig ecfg_;       ///< applied copy, engine thread only
@@ -1664,6 +1712,8 @@ private:
         double start_by = 0.0;              ///< engine time by which a lane that stands still starts; 0: nothing waits
         size_t spare  = 0;                  ///< samples that wait without need: a pause may lose them
         bool   quiet  = false;              ///< the last block was quiet and was kept
+        size_t grow   = 0;                  ///< frames of pause to put in before the mode changes
+        double may_make_up_s = 0.0;         ///< what may still be concealed before the next real audio
         bool   fed    = false;              ///< audio came since low_from
         bool   paced  = false;              ///< the audio goes through `pace`
         SFOResampler pace;
@@ -1673,6 +1723,7 @@ private:
     std::array<std::atomic<size_t>, MAX_STREAMS> monitor_waiting_{};
     std::atomic<uint64_t> monitor_dropped_{0};
     std::vector<RingBuffer*> monitorRings() const;
+    const Carrier& carrierHeard(size_t id) const;      ///< the one its packets come on, or its own before the first
     const Carrier& carrierOfStream(size_t id) const;   ///< carrier 1 for a stream on none, as lane 0 without streams
     /** Append decoded audio to a stream's lane, up to its bound. */
     void queueMonitor(size_t id, const float* lr, size_t n);   ///< n frames of L, R
@@ -1686,12 +1737,20 @@ private:
     };
     std::array<StreamMeter, MAX_STREAMS> meters_{};
     bool heard_other_ = false;   ///< a stream other than 0 has arrived
+    std::array<int, MAX_STREAMS> heard_on_ = [] { std::array<int, MAX_STREAMS> a{}; a.fill(-1); return a; }();   ///< the carrier a stream came on last
     void noteAudio(size_t id, const float* lr, size_t frames, const StreamImage& image);
     void publishStreamAudio();
     /** The most a lane may hold, in samples. */
     size_t monitorLimit(size_t id) const;
     /** Move what waits into the rings, as far as they have room. */
     void pumpMonitor();
+    /** A lane that is about to run out while the receiver is locked: its sound goes on, concealed, for
+     *  as long as is missing (half a second at most). What was made up stays as reserve. */
+    void bridgeLane(size_t id, const Carrier& c);
+    /** The mode heard is about to change to `mode`: what a listener will need in addition then is
+     *  put in now, by drawing out the pauses of the program. */
+    void growLanes(Carrier& c, int mode);
+    std::atomic<uint64_t> monitor_made_up_{0};
 public:
     /** How much faster than recorded a monitor lane is played, in ppm, when the
      *  least that waited in it lately is `low_s` and it may hold `limit_s`, both

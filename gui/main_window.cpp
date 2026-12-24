@@ -21,8 +21,8 @@
 #include "dialogs/preset_dialog.hpp"
 #include "dialogs/alarm_config_dialog.hpp"
 #include "dialogs/device_dialog.hpp"
-#include "dialogs/hierarchical_dialog.hpp"
 #include "dialogs/help_dialog.hpp"
+#include "dialogs/stereo_dialog.hpp"
 #include "../include/config_json.hpp"
 
 #include <QMenuBar>
@@ -303,21 +303,25 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
         watch->start(250);
     }
 
-    // Inline Hier button on TX panel opens the same dialog the Engine
-    // menu does — keeps the configuration single-sourced.
-    connect(tx_panel_, &TxPanel::hierarchicalRequested,
-            this, &MainWindow::openHierarchicalDialog);
+    connect(tx_panel_, &TxPanel::stereoRequested, this, &MainWindow::openStereoDialog);
+    connect(tx_panel_, &TxPanel::configChanged, this, [this]() {
+        if (!stereo_dlg_) return;
+        LinkRateInputs in;
+        {
+            std::lock_guard<std::mutex> lock(state_.mtx);
+            in = linkRateInputs(state_);
+        }
+        stereo_dlg_->setCarrier(in);
+    });
 
     // ---- Wire AudioEngine status ----
     // engineError carries errors AND notices (device fallback, a refused
-    // decoder or hierarchical split, IQ playback end). The status bar shows
+    // decoder, IQ playback end). The status bar shows
     // it transiently; the Info panel keeps the last one (EngineStatus).
     connect(&engine_, &AudioEngine::engineError, this, [this](const QString& msg) {
         statusBar()->showMessage("Engine: " + msg, 8000);
         // A notice can mean the engine rewrote AppState while building the
-        // DSP: it sets the base modulation to match a hierarchical split,
-        // or writes the split back as disabled when it refuses it. Re-read
-        // so the TX panel and link budget show what is running.
+        // DSP. Re-read so the TX panel and link budget show what is running.
         if (tx_panel_)          tx_panel_->refreshFromState();
         // The same notice carries the engine's write of the resolved device
         // rate (the Automatic entry names it).
@@ -355,7 +359,7 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
                 eye_widget_->pushSamples(s.data(), s.size(), sps);
             });
 
-    // Engine report: the Info panel's hierarchical/engine blocks and the
+    // Engine report: the Info panel's layer and engine blocks and the
     // per-stream protection column follow the running engine every tick.
     connect(&bridge_, &DataBridge::statsUpdated,
             info_panel_, [this](gw::ModemStats) { info_panel_->refreshLive(); });
@@ -415,6 +419,13 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
         }
     }
 }
+
+namespace {
+/** Ctrl+1 to Ctrl+9, then Ctrl+0; "" for a slot beyond the number row. */
+QString presetShortcut(int slot) {
+    return slot < 10 ? QString("Ctrl+%1").arg((slot + 1) % 10) : QString();
+}
+} // namespace
 
 // =========================================================================
 // UI preference persistence
@@ -656,7 +667,8 @@ void MainWindow::refreshEvmDetailAction() {
     Modulation mod;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        mod = state_.ofdm.modulation;
+        // A stereo mode sends 16 points whatever the Modulation box holds.
+        mod = state_.frame.layered_mode != 0 ? Modulation::QAM16 : state_.ofdm.modulation;
     }
     // The classification is a nearest-reference search per received point:
     // O(points x constellation size). ConstellationWidget caps it at 64
@@ -935,6 +947,7 @@ void MainWindow::buildMenuBar() {
         PresetDialog dlg(state_, this);
         connect(&dlg, &PresetDialog::presetLoaded, [this]() {
             tx_panel_->refreshFromState();
+            stream_panel_->refreshFromState();
             info_panel_->refresh();
             // The dialog applied a new preset to AppState; the running
             // engine must rebuild DSP for the new FFT/modcod/FEC.
@@ -947,7 +960,7 @@ void MainWindow::buildMenuBar() {
     // Slot list is rebuilt on every menu open so renames and newly-saved
     // slots appear without a restart (it used to be built once at startup,
     // so "Save Here" into an empty slot never showed up). Labels are
-    // 1-based to match the Ctrl+1..8 shortcuts.
+    // 1-based to match the Ctrl+number shortcuts.
     connect(preset_menu, &QMenu::aboutToShow,
             [this, preset_menu, preset_list_anchor]() {
         // Drop everything after the anchor separator.
@@ -969,9 +982,10 @@ void MainWindow::buildMenuBar() {
             std::lock_guard<std::mutex> lock(state_.mtx);
             for (size_t i = 0; i < NUM_PRESETS; ++i) {
                 if (!state_.presets[i].valid) continue;
-                rows.push_back({i, QString("%1: %2\tCtrl+%1")
-                                       .arg(i + 1)
-                                       .arg(state_.presets[i].name)});
+                QString label = QString("%1: %2").arg(i + 1).arg(state_.presets[i].name);
+                const QString key = presetShortcut(static_cast<int>(i));
+                if (!key.isEmpty()) label += "\t" + key;
+                rows.push_back({i, label});
             }
         }
         for (const auto& row : rows) {
@@ -989,6 +1003,7 @@ void MainWindow::buildMenuBar() {
                     state_.applyPreset(static_cast<int>(i));
                 }
                 tx_panel_->refreshFromState();
+                stream_panel_->refreshFromState();   // a stereo preset sets the channels
                 info_panel_->refresh();
                 engine_.onConfigChanged();
                 refreshPresetLabel();
@@ -1294,13 +1309,11 @@ void MainWindow::buildMenuBar() {
                : "PAPR: Disabled", 3000);
     });
 
-    auto* hier_action = engine_menu->addAction("Hierarchical Modulation…");
-    hier_action->setToolTip(
-        "Two layers in one constellation, one for near and one for far "
-        "receivers. Not available on this air interface yet: with it on, "
-        "nothing is sent or received.");
-    connect(hier_action, &QAction::triggered,
-            this, &MainWindow::openHierarchicalDialog);
+    auto* stereo_action = engine_menu->addAction("Stereo on Two Layers…");
+    stereo_action->setToolTip(
+        "Mid on a strong layer and Side on a weak one: weak signals keep the "
+        "program in mono, stronger ones get stereo.");
+    connect(stereo_action, &QAction::triggered, this, &MainWindow::openStereoDialog);
 
     (void)start_action;
     (void)stop_action;
@@ -1592,16 +1605,17 @@ void MainWindow::buildKeyboardShortcuts() {
         announceTx();
     });
 
-    // Ctrl+1..Ctrl+8 — Preset recall. Slot N maps to Ctrl+(N+1) so all 8
-    // presets are reachable AND the toast label matches the key (previously
+    // Ctrl+1..Ctrl+9 and Ctrl+0 — Preset recall, the first ten slots, so they
+    // are reachable AND the toast label matches the key (previously
     // the F1+i scheme collided with F1=Help / F5=TX, leaving presets 0 and 4
-    // unreachable, and the label index didn't match the key). Ctrl+1..8 don't
+    // unreachable, and the label index didn't match the key). Ctrl+numbers don't
     // collide with Help/TX/engine (F-keys) or save/load (Ctrl+S/O). Preset
     // apply mutates ofdm/frame/modem under the state mutex, then the GUI
     // thread refreshes panels OUTSIDE the lock (info panel takes the lock
     // itself, so we must not hold it during refresh).
     for (int i = 0; i < static_cast<int>(NUM_PRESETS); ++i) {
-        auto* sc = new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i + 1)), this);
+        if (presetShortcut(i).isEmpty()) continue;
+        auto* sc = new QShortcut(QKeySequence(presetShortcut(i)), this);
         connect(sc, &QShortcut::activated, [this, i]() {
             QString preset_name;
             {
@@ -1619,6 +1633,7 @@ void MainWindow::buildKeyboardShortcuts() {
             }
             // Outside the lock: refresh widgets and notify engine.
             tx_panel_->refreshFromState();
+            stream_panel_->refreshFromState();
             info_panel_->refresh();
             engine_.onConfigChanged();
             refreshPresetLabel();
@@ -1681,9 +1696,11 @@ void MainWindow::watchTx() {
         frames = state_.stats.frames_tx;
         radio  = state_.engine_status.radio_audio_state;
         engine_refusal = QString::fromStdString(state_.engine_status.link_refusal);
-        mode = QString("%1 / %2").arg(
-            QString::fromUtf8(modulationName(state_.ofdm.modulation)),
-            QString::fromUtf8(fecRateName(state_.frame.fec_rate)));
+        mode = state_.frame.layered_mode != 0
+            ? QString::fromStdString(linkModeName(state_.frame.layered_mode))
+            : QString("%1 / %2").arg(
+                  QString::fromUtf8(modulationName(state_.ofdm.modulation)),
+                  QString::fromUtf8(fecRateName(state_.frame.fec_rate)));
         in = linkRateInputs(state_);
     }
     // The readouts are redrawn when what the engine refuses changes.
@@ -1907,52 +1924,28 @@ void MainWindow::exportSpectrumPNG() {
 // Enhanced About Dialog
 // =========================================================================
 
-void MainWindow::openHierarchicalDialog() {
-    // Non-modal tool palette (see showDeviceDialog): configure layers
-    // while watching the constellation/hier-flow react.
-    if (hier_dlg_) {
-        hier_dlg_->raise();
-        hier_dlg_->activateWindow();
-        // Re-sync the TX panel's Hier indicator with AppState on this path
-        // too — accepted/rejected are not the only ways back here.
-        if (tx_panel_) tx_panel_->refreshFromState();
+void MainWindow::openStereoDialog() {
+    // Non-modal tool palette (see showDeviceDialog).
+    if (stereo_dlg_) {
+        stereo_dlg_->raise();
+        stereo_dlg_->activateWindow();
         return;
     }
-    // Seed the dialog from the engine's current hier config (the engine
-    // is authoritative for what's actually running).
-    auto* dlg = new gw::HierarchicalDialog(engine_.engineConfig(), this);
-    hier_dlg_ = dlg;
+    LinkRateInputs in;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        in = linkRateInputs(state_);
+    }
+    auto* dlg = new StereoDialog(in, this);
+    stereo_dlg_ = dlg;
     dlg->setWindowFlag(Qt::Tool);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     connect(dlg, &QDialog::accepted, this, [this, dlg]() {
-        auto cfg = dlg->engineConfig();
-        // Push to engine (triggers initDSP rebuild on next sync).
-        engine_.setEngineConfig(cfg);
-        // Mirror into AppState so panels (TX, LinkBudget) see the new
-        // config. Done under the state mutex.
-        {
-            std::lock_guard<std::mutex> lock(state_.mtx);
-            state_.hier = cfg.hier;
-        }
-        engine_.onConfigChanged();
-        if (tx_panel_)         tx_panel_->refreshFromState();
-        if (link_budget_panel_) link_budget_panel_->recompute();
-        if (info_panel_)        info_panel_->refresh();
-        QString summary;
-        if (!cfg.hier.enabled) {
-            summary = "Hierarchical: Disabled";
-        } else {
-            summary = QString("Hierarchical: %1 (α=%2)")
-                          .arg(QString::fromUtf8(
-                                   gw::hierarchicalModeName(cfg.hier.mode)))
-                          .arg(cfg.hier.alpha, 0, 'f', 2);
-        }
-        statusBar()->showMessage(summary, 4000);
-    });
-    // On Cancel re-read the unchanged state, so the TX panel's Hier
-    // indicator and status line match what is configured.
-    connect(dlg, &QDialog::rejected, this, [this]() {
-        if (tx_panel_) tx_panel_->refreshFromState();
+        const uint8_t mode = dlg->selectedMode();
+        tx_panel_->setStereoMode(mode);
+        stream_panel_->refreshFromState();   // a stereo mode sets the channels
+        statusBar()->showMessage(mode != 0 ? "Stereo on two layers: on" : "Stereo on two layers: off",
+                                 4000);
     });
     dlg->show();
 }
@@ -2008,7 +2001,7 @@ void MainWindow::showAboutDialog() {
 
     // Shortcuts reference
     auto* shortcuts = new QLabel(
-        "Shortcuts:  Ctrl+1-8 Presets · F5 TX · F9/F10 Engine · Ctrl+S/O Config · Ctrl+E Export");
+        "Shortcuts:  Ctrl+1-9, 0 Presets · F5 TX · F9/F10 Engine · Ctrl+S/O Config · Ctrl+E Export");
     shortcuts->setStyleSheet(QString("color: %1; font-size: 10px;")
                                  .arg(style::textFaint().name()));
     shortcuts->setWordWrap(true);
@@ -2232,7 +2225,7 @@ void MainWindow::showWelcomeTour() {
         "<ul>"
         "<li><b>Transmit:</b> press <b>TX</b> on the Controls panel (or "
         "<b>F5</b>). The built-in loopback runs the full TX→RX chain — no "
-        "hardware needed. Presets load with <b>Ctrl+1…8</b>.</li>"
+        "hardware needed. Presets load with <b>Ctrl+1</b> to <b>Ctrl+9</b> and <b>Ctrl+0</b>.</li>"
         "<li><b>Tune by hand:</b> drag the blue band lines on the spectrum "
         "— the center line moves Fc, the edges set the bandwidth.</li>"
         "<li><b>Look around:</b> right-drag zooms the frequency axis, "

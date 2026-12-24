@@ -349,16 +349,21 @@ public:
     /** Queue the Mid and the Side packet of Opus frame number `n` of a pair
      *  stream, both or neither. In a layered mode the Mid goes to the strong
      *  layer and the Side to the weak one, both with the flags
-     *  kPairFlagSequence[n mod 64]; a Side that would finish more than
-     *  pairHoldPackets() frames after its Mid is replaced by the marker
-     *  kCarrierSideNotSent. In a uniform mode the Side goes first with the
+     *  kPairFlagSequence[n mod 64]; a Side that would come too late for its Mid
+     *  is replaced by the marker kCarrierSideNotSent. A listener plays the Mid
+     *  of frame n when that of frame n + pairHoldPackets() comes, which cannot be
+     *  pushed before its audio is there: `waiting_s` is the audio of the stream
+     *  that waits behind this frame already. Without it only the places of the
+     *  two packets in their queues count, which is too strict for a Mid of next
+     *  to nothing. In a uniform mode the Side goes first with the
      *  flags of PacketRole::Side, then the Mid with those of PacketRole::Mid.
      *  A change between uniform and layered while pairs wait: their flags follow
      *  the mode their header is sent in. Into a layered mode, Sides that have
      *  not started move to the weak layer; out of one, they are dropped with
      *  the weak queue (CarrierTxStats::weak_packets_dropped). */
     CarrierPairPush pushPair(uint8_t stream, const uint8_t* mid, size_t mid_len,
-                             const uint8_t* side, size_t side_len, uint64_t n, double opus_frame_s);
+                             const uint8_t* side, size_t side_len, uint64_t n, double opus_frame_s,
+                             double waiting_s = 1e9);
 
     /** Bytes (with packet headers) of the queued packets of `layer` still to be
      *  sent. The link-control message is not counted. */

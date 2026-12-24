@@ -96,8 +96,8 @@ transmission. The waterfall fills with a colored signal, the
 constellation widget populates, and the InfoPanel shows live bitrate.</p>
 
 <h3 style="color:#0099FF;">2. Picking a Preset</h3>
-<p>The <b>Ctrl+1</b>–<b>Ctrl+8</b> keys load the 8 built-in presets
-(preset slot <i>N</i> = <b>Ctrl+(N+1)</b>). Each preset chooses a
+<p>The <b>Ctrl+1</b> to <b>Ctrl+9</b> keys and <b>Ctrl+0</b> load the first
+ten preset slots. The Presets menu lists all of them. Each preset chooses a
 complete modem configuration (modulation, FEC, FFT, sample rate,
 center frequency):</p>
 <ul>
@@ -112,7 +112,15 @@ center frequency):</p>
       It carries about 830 bit/s of data, too little for live audio, and a
       receiver takes about 4.4 s on average to tune in to a clean signal</li>
   <li><b>Ctrl+8, Custom:</b> empty slot, save your own via Presets → Manage Presets…</li>
+  <li><b>Ctrl+9, Stereo Voice:</b> stereo on two layers in the 16 kHz channel
+      on a 48 kHz card, 13.4 + 13.4 kbit/s. A weak signal gives the program in
+      mono, a stronger one gives stereo</li>
+  <li><b>Ctrl+0, Stereo Music:</b> the same over 40 kHz on a 96 kHz card,
+      34 + 34 kbit/s</li>
+  <li><b>Stereo FM Super-Wide</b> (Presets menu): the same on an FM
+      subcarrier from 61 to 95.5 kHz, 29 + 29 kbit/s, on a 192 kHz card</li>
 </ul>
+<p>A stereo preset also sets the stream to <b>Stereo</b>.</p>
 
 <h3 style="color:#0099FF;">3. Reading the Status</h3>
 <p>The <b>Status</b> dock on the right shows live RX measurements:</p>
@@ -227,7 +235,9 @@ section shows the outer code of the mode on the air.</p>
 Voice goes as <b>Mid</b> (left plus right) and <b>Side</b> (left minus right)
 from 16 kb/s. Below that a stream is sent as mono.</p>
 <p><b>Stereo on two layers:</b> the <b>Stereo…</b> button beside the
-Modulation box puts Mid on a strong QPSK layer and Side on a weak one. A
+Modulation box, or <b>Stereo on Two Layers…</b> in the Engine menu, puts Mid
+on a strong QPSK layer and Side on a weak one, and sets the streams of
+carrier 1 to <b>Stereo</b>. A stream set back to Mono has no Side to send. A
 listener with a weak signal keeps the whole program in mono, with a width made
 from the Mid, and a listener with a stronger signal hears the true stereo. The
 change is a crossfade, without a gap. There are twelve such modes, with a
@@ -296,7 +306,7 @@ QString HelpDialog::shortcutsHtml() const {
 <p style="color:#8E8E93;">All single-key and Ctrl-combination shortcuts.</p>
 
 <h3 style="color:#0099FF;">Preset Selection</h3>
-<p style="color:#8E8E93;">Preset slot <i>N</i> = <b>Ctrl+(N+1)</b>.</p>
+<p style="color:#8E8E93;">Ctrl and the number of the preset slot; Ctrl+0 is slot 10.</p>
 <table cellpadding="6">
 <tr><td><code style="color:#0099FF;">Ctrl+1</code></td><td>Robust (BPSK, 1/4)</td></tr>
 <tr><td><code style="color:#0099FF;">Ctrl+2</code></td><td>Standard (QPSK, 1/2)</td></tr>
@@ -306,6 +316,8 @@ QString HelpDialog::shortcutsHtml() const {
 <tr><td><code style="color:#0099FF;">Ctrl+6</code></td><td>Broadcast Studio (1024-QAM, 9/10)</td></tr>
 <tr><td><code style="color:#0099FF;">Ctrl+7</code></td><td>Emergency (BPSK, 1/4)</td></tr>
 <tr><td><code style="color:#0099FF;">Ctrl+8</code></td><td>Custom (user-defined; empty by default)</td></tr>
+<tr><td><code style="color:#0099FF;">Ctrl+9</code></td><td>Stereo Voice (two layers, 16 kHz)</td></tr>
+<tr><td><code style="color:#0099FF;">Ctrl+0</code></td><td>Stereo Music (two layers, 40 kHz)</td></tr>
 </table>
 
 <h3 style="color:#0099FF;">Transmit / Receive Control</h3>

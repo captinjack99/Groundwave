@@ -86,6 +86,10 @@ void SideReconstructor::process(const float* mid_pcm, size_t n_samples,
         x = lp_.process(x);
         side_out[i] = x;
     }
+    // In silence the states would run on in denormal numbers, at many times the work.
+    for (auto& ap : ap_stages_) ap.settle();
+    hp_.settle();
+    lp_.settle();
 }
 
 void SideReconstructor::reset() {

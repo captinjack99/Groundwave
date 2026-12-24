@@ -43,24 +43,45 @@ void StereoDecoder::loseGap(double seconds, double link_bytes_per_second) {
     lose(seconds * 1000.0 / frameMs());
 }
 
-void StereoDecoder::updateHold(std::vector<float>& lr) {
+void StereoDecoder::updateHold(std::vector<float>& lr, bool other_duration) {
     const size_t want = hold_ ? hold_(static_cast<double>(arriving_ms_) / 1000.0) : 0;
     const size_t have = queue_->hold();
-    if (want == have) return;
+    if (want == have && (want == 0 || !other_duration)) return;
+    const double per_ms = static_cast<double>(cfg_.sample_rate) / 1000.0;
+    double late_ms;
+    if (want > capacity_ || other_duration) {
+        // A hold is a time, and the packets held are of the old duration: they
+        // play now.
+        const size_t before = lr.size();
+        while (queue_->size() > 0) (void)drainOne(lr);
+        late_ms = static_cast<double>(want) * arriving_ms_ - static_cast<double>((lr.size() - before) / 2) / per_ms;
+    } else {
+        late_ms = (static_cast<double>(want) - static_cast<double>(have)) * arriving_ms_;
+    }
     if (want > capacity_) {
-        while (drainOne(lr) > 0) {}
         totals_.sides_late += queue_->sideLate();
         queue_ = std::make_unique<PairQueue>(want);
         lost_before_.clear();
         capacity_ = want;
     }
     queue_->setHold(want);
-    // What plays now is late by the packets held in addition.
-    for (size_t k = have; used_ && k < want; ++k) {
-        current().setFrameMs(frame_ms_);
+    // What plays from now on is late by that much. Never more of it than the
+    // stream has played lately, however often its packets change.
+    if (!fill_) return;
+    may_conceal_ms_ -= static_cast<double>(conceal(std::min(late_ms, may_conceal_ms_), lr)) / per_ms;
+}
+
+size_t StereoDecoder::conceal(double ms, std::vector<float>& lr) {
+    if (!used_) return 0;
+    const size_t before = lr.size();
+    const float step = std::min(frame_ms_, 20.f);
+    for (; ms > 0.5 * static_cast<double>(step); ms -= static_cast<double>(step)) {
+        current().setFrameMs(step);
         const size_t n = current().decodePLC(pcm_);
-        if (n > 0) put(n, true, lr);
+        if (n == 0) break;
+        put(n, true, lr);
     }
+    return (lr.size() - before) / 2;
 }
 
 size_t StereoDecoder::receive(const LinkPacket& packet, std::vector<float>& lr) {
@@ -74,9 +95,10 @@ size_t StereoDecoder::receive(const LinkPacket& packet, std::vector<float>& lr) 
     p.pair_known = packet.pair_known;
     p.pair       = packet.pair;
     if (std::exchange(new_link_, false)) {
-        while (drainOne(lr) > 0) {}
+        while (queue_->size() > 0) (void)drainOne(lr);   // one that is refused does not end it
         totals_.sides_late += queue_->sideLate();
         queue_->reset();
+        lost_before_.clear();
         have_pair_ = false;
     }
     // Numbers that begin again are a new pair stream.
@@ -89,12 +111,15 @@ size_t StereoDecoder::receive(const LinkPacket& packet, std::vector<float>& lr) 
     const bool side = p.role == PacketRole::Side;
     // The queue is made for the hold by the first packet that states a
     // duration, a Side too: the Sides of a frame come before its Mids, and have
-    // to find their room. A Side's 1-byte marker states none.
-    const float ms = side && len == 1 ? 0.f : packetMs(data, len);
+    // to find their room. A Side's 1-byte marker states none. Later only what is
+    // played states a new one: the Sides of another duration come while the last
+    // Mids of the old one still do, and the hold would go back and forth.
+    const float ms = side && (len == 1 || arriving_ms_ > 0.f) ? 0.f : packetMs(data, len);
     if ((hold_changed_ && !side) || (ms > 0.f && (hold_changed_ || ms != arriving_ms_))) {
+        const bool other = ms > 0.f && ms != arriving_ms_;
         if (ms > 0.f) arriving_ms_ = ms;
         hold_changed_ = false;
-        updateHold(lr);
+        updateHold(lr, other);
     }
     if (side) {
         (void)queue_->pushSide(p, data, len, packet.confidence);
@@ -139,6 +164,7 @@ size_t StereoDecoder::play(const PairQueue::Out& out, std::vector<float>& lr) {
         return (lr.size() - before) / 2;
     }
     used_ = true;
+    may_conceal_ms_ = std::min(may_conceal_ms_ + static_cast<double>(n) * 1000.0 / cfg_.sample_rate, kMostConcealedMs);
     if (mid && program_ != Program::Pair) {
         weights_.clear();
         weighed_ = 0;
@@ -209,8 +235,7 @@ void StereoDecoder::change(bool two) {
     side_state_ = SideState::Rest;
     if (two) {
         OpusConfig wide_cfg = cfg_;
-        wide_cfg.channels = 2;
-        wide_cfg.frame_ms = frame_ms_;
+        wide_cfg.channels = 2;   // at the configured duration: a packet may have one that no encoder is given
         two_ = std::make_unique<OpusAudioDecoder>(wide_cfg);
     } else {
         one_->reset();

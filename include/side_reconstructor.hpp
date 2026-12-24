@@ -103,6 +103,11 @@ private:
             return y;
         }
         void reset() { z1 = 0.f; z2 = 0.f; }
+        /** States 300 dB under full scale are silence. */
+        void settle() {
+            if (z1 < 1e-15f && z1 > -1e-15f) z1 = 0.f;
+            if (z2 < 1e-15f && z2 > -1e-15f) z2 = 0.f;
+        }
     };
 
     /** Design a 2nd-order all-pass biquad at the given center frequency

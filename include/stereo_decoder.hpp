@@ -77,6 +77,8 @@ class StereoDecoder {
 public:
     /** Most lost packets concealed before the next one. */
     static constexpr int MAX_RECOVER_PACKETS = 16;
+    /** Most audio concealed at once for a hold that grows, ms. */
+    static constexpr double kMostConcealedMs = 1000.0;
     /** Packets a stream holds back for its Sides, for a packet duration in s. */
     using Hold = std::function<size_t(double opus_frame_s)>;
 
@@ -92,11 +94,20 @@ public:
 
     /** The hold from the next packet on. An empty function holds nothing (the
      *  default). A hold that grows while the stream plays is filled with
-     *  concealed audio, once. */
-    void setHold(Hold hold) {
+     *  concealed audio, once, and never with more than the stream has played
+     *  since the last time. When the packets change their duration, those held
+     *  play at once.
+     *  @param fill false: nothing is concealed for the hold. For a player that
+     *  has a reserve and calls conceal() when it runs out. */
+    void setHold(Hold hold, bool fill = true) {
         hold_ = std::move(hold);
+        fill_ = fill;
         hold_changed_ = true;
     }
+
+    /** The sound goes on for about `ms` without a packet, fading as it is made
+     *  up. Returns the frames appended, 0 before the first packet has played. */
+    size_t conceal(double ms, std::vector<float>& lr);
 
     /** This many packets of audio were lost before the next Mid or ordinary
      *  packet. Fractions add up. The loss is concealed when that packet plays,
@@ -148,7 +159,7 @@ private:
 
     OpusAudioDecoder& current() const { return use_two_ ? *two_ : *one_; }
     void readDuration(const uint8_t* packet, size_t len);
-    void updateHold(std::vector<float>& lr);
+    void updateHold(std::vector<float>& lr, bool other_duration);
     size_t play(const PairQueue::Out& out, std::vector<float>& lr);
     void recover(const PairQueue::Out& out, int lost, bool from_packet, std::vector<float>& lr);
     void change(bool two);
@@ -168,12 +179,14 @@ private:
     std::unique_ptr<OpusAudioDecoder> side_;
     bool    use_two_ = false;
     bool    used_ = false;          ///< audio has been made
+    double  may_conceal_ms_ = 0.0;  ///< for a hold: grows with the audio played
     Program program_ = Program::None;
 
     std::unique_ptr<PairQueue> queue_;
     size_t   capacity_ = 0;         ///< the most queue_ can hold
     Hold     hold_;
     bool     hold_changed_ = false;
+    bool     fill_ = true;          ///< conceal what a hold that grows leaves open
     float    arriving_ms_ = 0.f;    ///< duration of the packets that come in
     size_t   arriving_bytes_ = 0;   ///< of the last Mid or ordinary packet
     bool     new_link_ = false;

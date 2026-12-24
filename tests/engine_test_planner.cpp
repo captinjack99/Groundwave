@@ -1159,50 +1159,65 @@ void testImageDcAndKeepOutLevels(QCoreApplication& app) {
         }
         check(gap > 0.0, "a keep-out distance exists where a keep-out 20 dB under the carrier is accepted");
         if (gap > 0.0) {
-            const auto ask = [&](double level, double& keep_out) {
+            // What the receive filter is asked of the keep-out while it searches, and once it hears a mode
+            // (4 s after the start here, in frames of 1 s).
+            struct Asked { bool started = false; double searching = 0.0, heard = 0.0; int mode = -1; };
+            const auto ask = [&](double level) {
+                Asked a;
                 const Run r = runEngine(app, [&](AppState& s, AudioEngineConfig& ec) {
                     build(s, gap, level);
                     ec.loopback_channel.snr_db = 45.0;
-                }, 2.0, {}, [&](AudioEngine& e) { keep_out = e.rxKeepOutRejectionDb(0); });
+                }, 10.0, {{0.05, [&](AudioEngine& e, AppState&) { a.searching = e.rxKeepOutRejectionDb(0); }}},
+                [&](AudioEngine& e) { a.heard = e.rxKeepOutRejectionDb(0); a.mode = e.rxFilterMode(0); });
                 for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
-                return countNotices(r, "Neither carrier") == 0;
+                a.started = countNotices(r, "Neither carrier") == 0;
+                return a;
             };
-            double req = 0.0;
-            const bool started = ask(-20.0, req);
-            std::printf("  keep-out %.0f Hz above carrier 1's band, stated 20 dB under it: filter asked %.2f dB\n", gap, req);
-            check(started && req > 0.0, "carrier 1 starts and its filter keeps the keep-out out");
-            check(std::fabs(req - requiredRejectionDb(top, -20.0, true)) < 1e-9,
-                  "the filter is asked the highest mode's rejection plus the stated level (no 30 dB floor)");
-            // A mode change while running: the other carrier is 40 dB down and asks next to nothing in either
-            // mode, the keep-out asks more in the new one, so the filters are planned again.
+            const Asked req = ask(-20.0);
+            std::printf("  keep-out %.0f Hz above carrier 1's band, stated 20 dB under it: filter asked %.2f dB while "
+                        "searching, %.2f dB for mode %d\n", gap, req.searching, req.heard, req.mode);
+            check(req.started && req.searching > 0.0, "carrier 1 starts and its filter keeps the keep-out out");
+            check(req.searching >= requiredRejectionDb(top, -20.0, true) - 1e-9,
+                  "while searching the filter is asked at least what the mode sent needs");
+            check(req.mode == top && std::fabs(req.heard - requiredRejectionDb(top, -20.0, true)) < 1e-9,
+                  "locked, it is asked the rejection of the mode heard plus the stated level (no 30 dB floor)");
+            // A mode change while running. What the operator chose does not count, only what the listener
+            // hears: the old mode, then the announcement (about 41 s after the choice), a minute ahead.
             {
-                double before = 0.0, after = 0.0;
+                struct { double db = 0.0; int mode = -1; } before, chosen, told;
+                const auto note = [](AudioEngine& e, auto& n) {
+                    n.db   = e.rxKeepOutRejectionDb(0);
+                    n.mode = e.rxFilterMode(0);
+                };
                 (void)runEngine(app, [&](AppState& s, AudioEngineConfig& ec) {
                     build(s, gap, -5.0);
                     setModcod(s, Modulation::QPSK, FECRate::Rate_1_2);
-                    s.carrier1_injection_percent = 100.0;
-                    s.carrier2.injection_percent = 1.0;
                     ec.loopback_channel.snr_db = 45.0;
-                }, 4.0, {{2.0, [&](AudioEngine& e, AppState& s) {
-                    before = e.rxKeepOutRejectionDb(0);
+                }, 70.0, {{15.0, [&](AudioEngine& e, AppState& s) {
+                    note(e, before);
                     { std::lock_guard<std::mutex> lk(s.mtx); setModcod(s, Modulation::QAM16, FECRate::Rate_3_4); }
                     e.onConfigChanged();
-                }}}, [&](AudioEngine& e) { after = e.rxKeepOutRejectionDb(0); });
+                }}, {20.0, [&](AudioEngine& e, AppState&) { note(e, chosen); }}},
+                [&](AudioEngine& e) { note(e, told); });
                 const int lo = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
                 const int hi = linkModeFor(Modulation::QAM16, FECRate::Rate_3_4);
-                std::printf("  keep-out asked %.2f dB in QPSK 1/2, %.2f dB after the change to 16-QAM 3/4\n", before, after);
-                check(std::fabs(before - requiredRejectionDb(lo, -5.0, true)) < 1e-9 &&
-                          std::fabs(after - requiredRejectionDb(hi, -5.0, true)) < 1e-9 && after > before + 1.0,
-                      "a mode change plans the filters again when only the keep-out asks more");
+                std::printf("  keep-out asked %.2f dB in QPSK 1/2, %.2f dB with 16-QAM 3/4 chosen, %.2f dB with it announced\n",
+                            before.db, chosen.db, told.db);
+                check(before.mode == lo && std::fabs(before.db - requiredRejectionDb(lo, -5.0, true)) < 1e-9,
+                      "the filter serves the mode heard");
+                check(chosen.mode == lo && chosen.db == before.db, "a mode chosen here does not change it");
+                check(told.mode == hi && std::fabs(told.db - requiredRejectionDb(hi, -5.0, true)) < 1e-9 &&
+                          told.db > before.db + 1.0,
+                      "a mode that asks more is served from its announcement on");
             }
-            double req0 = 0.0;
             AppState pr;
             build(pr, gap, std::nan(""));
             if (carriersProblem(pr).empty()) {
-                const bool started0 = ask(std::nan(""), req0);
-                check(started0 && std::fabs(req0 - requiredRejectionDb(top, std::nan(""), true)) < 1e-9 &&
-                          req0 > req + 1.0,
-                      "unstated: the filter is asked the highest mode's rejection and not below 30 dB, more than at -20 dB");
+                const Asked req0 = ask(std::nan(""));
+                check(req0.started && req0.mode == top &&
+                          std::fabs(req0.heard - requiredRejectionDb(top, std::nan(""), true)) < 1e-9 &&
+                          req0.heard > req.heard + 1.0,
+                      "unstated: the filter is asked the rejection of the mode heard and not below 30 dB, more than at -20 dB");
             } else {
                 std::printf("  the same keep-out unstated is refused by the plan, so the unstated request is not observed\n");
             }

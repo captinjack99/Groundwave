@@ -482,8 +482,8 @@ void testOldVersions() {
           "v3 file: the removed outer-code switch is reported");
     check(s.active_preset_slot == 3 && s.tx_gain_db == -6.5f, "v3 active preset and gain");
     check(!s.tx_enabled, "v3 file asking for transmit on does not key the transmitter");
-    check(s.hier.alpha == 2.5f && s.link_budget.freq_mhz == 146.f && s.link_budget.terrain_idx == 1 &&
-          s.alarm_thresh.snr_low_db == 9.f && !s.alarm_thresh.alarm_sync_loss, "v3 hier, link budget, alarms");
+    check(s.link_budget.freq_mhz == 146.f && s.link_budget.terrain_idx == 1 &&
+          s.alarm_thresh.snr_low_db == 9.f && !s.alarm_thresh.alarm_sync_loss, "v3 link budget, alarms");
     check(s.stream_configs[0].enabled && std::string(s.stream_configs[0].name) == "Voice" &&
           s.stream_configs[0].source == StreamAudioSource::File &&
           s.stream_configs[0].weight == 2.f && s.stream_configs[0].input_device == 2 &&
@@ -1046,7 +1046,7 @@ void testStrictParser() {
         refused(v4("{}", "\"streams\":5"), "streams: not an array", "streams not an array");
         refused(v4("{}", "\"streams\":[1]"), "stream 0: not an object", "a stream that is not an object");
         refused(v4("{}", "\"presets\":[{\"valid\":true,\"fft_size\":[]}]"), "preset 0 fft_size", "preset field type");
-        refused(v4("{}", "\"hier\":5"), "hier: not an object", "a section that is not an object");
+        refused(v4("{}", "\"alarms\":5"), "alarms: not an object", "a section that is not an object");
         refused(v4("{}", "\"alarms\":{\"ber_high\":false}"), "alarms.ber_high", "alarm field type");
         refused(v4("{}", "\"link_budget\":[1]"), "link_budget: not an object", "link budget shape");
         refused("{\"version\":\"4\"}", "version", "version as a string");
@@ -2207,6 +2207,81 @@ void testLinkRefusals() {
 // read back, refused when malformed, and held against what the plan needs.
 // ---------------------------------------------------------------------------
 
+// The layered (stereo) mode of each carrier and preset: written by its two code
+// rates and ratio, absent when there is none.
+void testLayers() {
+    std::printf("\n=== layers: the stereo mode of a carrier or preset ===\n");
+    std::vector<std::string> notes;
+    std::string refusal;
+    {
+        // The factory's stereo presets come back as they went out.
+        AppState d, back;
+        check(loadC(serializeConfig(d), back, notes, refusal) && back.presets[8].frame.layered_mode == 60 &&
+                  back.presets[9].frame.layered_mode == 60 && back.presets[10].frame.layered_mode == 60,
+              "the stereo presets round trip: " + refusal);
+        check(!contains(serializeConfig(d), "\"hier\""), "no hier block is written");
+        for (auto& p : d.presets)
+            if (p.frame.layered_mode != 0) p.valid = false;
+        check(!contains(serializeConfig(d), "\"layers\""), "no stereo mode: no layers key is written");
+    }
+
+    // Every mode of the table goes out and comes back.
+    for (int m = kLinkModeLayeredFrom; m < kLinkModeLayeredFrom + static_cast<int>(kLinkModeLayeredCount); ++m) {
+        AppState a;
+        a.presets[2].frame.layered_mode = static_cast<uint8_t>(m);
+        a.presets[2].valid = true;
+        AppState b;
+        check(loadC(serializeConfig(a), b, notes, refusal) && b.presets[2].frame.layered_mode == m &&
+                  b.frame.layered_mode == 0,
+              "preset mode " + std::to_string(m) + " round trips");
+    }
+
+    const uint8_t mid1 = static_cast<uint8_t>(linkModeForLayers(FECRate::Rate_2_3, FECRate::Rate_1_2, 2));
+    const uint8_t mid2 = static_cast<uint8_t>(linkModeForLayers(FECRate::Rate_1_2, FECRate::Rate_1_3, 2));
+    check(mid1 != 255 && mid2 != 255, "the two test modes are in the table");
+    {
+        auto a = twoCarriersNoPlans();
+        a->frame.layered_mode = mid1;
+        a->carrier2.frame.layered_mode = mid2;
+        const std::string json = serializeConfig(*a);
+        checkContains(json, "\"layers\":{\"mid_rate\":\"2/3\",\"side_rate\":\"1/2\",\"ratio\":2}",
+                      "carrier 1's stereo mode is written by its rates and ratio");
+        AppState b;
+        check(loadC(json, b, notes, refusal), "two carriers with stereo modes load: " + refusal);
+        check(b.frame.layered_mode == mid1 && b.carrier2.frame.layered_mode == mid2,
+              "both carriers keep their stereo mode");
+        check(!anyNote(notes, "layers"), "no note about layers");
+    }
+    {
+        AppState s;
+        s.frame.layered_mode = s.carrier2.frame.layered_mode = mid1;
+        check(loadC(v4("{\"fft_size\":512}"), s, notes, refusal) && s.frame.layered_mode == 0 &&
+                  s.carrier2.frame.layered_mode == 0,
+              "a file without the key loads both carriers with none");
+    }
+    const auto layers = [](const std::string& body) { return v4("{\"layers\":{" + body + "}}"); };
+    refused(layers("\"mid_rate\":\"1/2\",\"side_rate\":\"9/10\",\"ratio\":2"),
+            "carrier 1 layers: not allowed (there is no stereo mode with Mid 1/2, Side 9/10, and ratio 2)",
+            "a combination the table does not have");
+    refused(layers("\"mid_rate\":\"1/2\",\"side_rate\":\"1/2\",\"ratio\":4"), "carrier 1 layers ratio",
+            "a ratio the table does not have");
+    refused(layers("\"mid_rate\":\"1/7\",\"side_rate\":\"1/2\",\"ratio\":2"),
+            "carrier 1 layers mid_rate: unknown value '1/7'", "an unknown code rate");
+    refused(layers("\"mid_rate\":\"1/2\",\"ratio\":2"), "carrier 1 layers side_rate: missing", "a missing rate");
+    refused(v4("{\"layers\":52}"), "carrier 1 layers: not an object", "layers as a number");
+
+    // The block of earlier files is read and dropped; only a switched-on one is told.
+    {
+        AppState s;
+        check(loadC(v4("{}", "\"hier\":{\"enabled\":false,\"mode\":3,\"alpha\":2}"), s, notes, refusal) &&
+                  !anyNote(notes, "hier"),
+              "an old hier block that was off is dropped in silence");
+        check(loadC(v4("{}", "\"hier\":{\"enabled\":true,\"mode\":3,\"alpha\":2}"), s, notes, refusal) &&
+                  anyNote(notes, "hier: this setting no longer exists"),
+              "an old hier block that was on is dropped with a note");
+    }
+}
+
 void testFrameProfile() {
     std::printf("\n=== frame_profile: pinned preamble ===\n");
     std::vector<std::string> notes;
@@ -2984,16 +3059,6 @@ void testWholeNumbers() {
     check(loadSaveLoad(base, why_default) == Fate::Stable,
           "the default file is a fixed point: " + why_default);
 
-    for (const char* m : {"-1", "256", "0.5", "16", "100", "1e30"})
-        checkWholeRefused(withNumber(base, "\"hier\":", "mode", m), "hier.mode",
-                          std::string("hier.mode ") + m);
-    for (const char* m : {"0", "1", "15", "255", "3.0"}) {
-        AppState s;
-        std::vector<std::string> notes;
-        std::string refusal;
-        const bool ok = loadConfigDocument(withNumber(base, "\"hier\":", "mode", m), s, notes, refusal);
-        check(ok, std::string("hier.mode ") + m + " is accepted (" + refusal + ")");
-    }
     for (const char* a : {"-1", "3", "256", "0.5", "1e30"})
         checkWholeRefused(withNumber(base, "\"streams\":", "app", a), "app",
                           std::string("stream app ") + a);
@@ -3016,8 +3081,7 @@ void testWholeNumbers() {
         {"\"streams\":", "input_device", "-2"},  {"\"streams\":", "bitrate_bps", "24000.5"},
         {"\"streams\":", "frame_ms", "19.9"},    {"\"streams\":", "sample_rate", "48000.5"},
         {"", "active_preset", "0.5"},            {"", "active_preset", "99"},
-        {"", "active_preset", "-2"},             {"\"hier\":", "hp_bits", "0.5"},
-        {"\"hier\":", "lp_bits", "256"},         {"\"carriers\":", "sample_rate", "48000.5"},
+        {"", "active_preset", "-2"},             {"\"carriers\":", "sample_rate", "48000.5"},
         {"\"carriers\":", "fft_size", "256.5"},  {"\"carriers\":", "guard_left", "-1"},
         {"\"carriers\":", "pilot_spacing", "8.25"}, {"\"carriers\":", "preamble_interval", "70000"},
         {"\"device\":", "sample_rate", "-1"},    {"\"device\":", "sample_rate", "48000.5"},
@@ -3311,6 +3375,7 @@ int main(int argc, char** argv) {
     testFoldRule();
     testLinkRefusals();
     testFrameProfile();
+    testLayers();
     testImageDcAndKeepOutLevels();
     testModemDefaultsNotSession();
     testStableLoad();

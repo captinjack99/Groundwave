@@ -490,6 +490,13 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& req);
 /** Requests kept by planChannelFilters(). */
 constexpr size_t kPlanCacheEntries = 128;
 
+/** The plan with its receive filters filled out to `rx_taps` and its transmit filter to `tx_taps`
+ *  with zeros on both sides (a longer filter stays as it is). The responses are the same; the group
+ *  delays, and rx_span and tx_span, become those of the held length. Filters of different modes held
+ *  to one length can take each other's place in a running converter. For the converters only: what a
+ *  mode's filter takes of the cyclic prefix is in the plan before this. */
+ChannelFilterPlan holdFilterDelay(ChannelFilterPlan p, size_t rx_taps, size_t tx_taps);
+
 struct ChannelFilterPlanCacheStats {
     uint64_t hits = 0;     ///< requests answered from the cache since the last clear
     uint64_t misses = 0;   ///< requests designed since the last clear
@@ -793,6 +800,12 @@ public:
 
     // ---- acquisition range ----
 
+    /** Exchange the filters from the next input sample, for another mode of the same plan. The
+     *  plan must have the rates, the acquisition range, and the lengths of the one in use
+     *  (holdFilterDelay() gives them all one length), so nothing moves in time: the delay, the
+     *  mixer, the squelch, and the gain go on. False, and nothing changed, when it has not. */
+    bool setFilters(const ChannelFilterPlan& f);
+
     /** Switch between rx_wide (true) and rx_narrow (false) from the next
      *  input sample. Both have the same length, so the group delay does not
      *  change; the outputs for ceil(rx_span) OFDM samples after the switch mix
@@ -919,6 +932,9 @@ public:
     void   setCenterHz(double center_hz);
     double centerHz() const;
 
+    /** Exchange the filter from the next input sample, also inside a burst: the rule and the
+     *  answer of RxChannelizer::setFilters(). */
+    bool   setFilters(const ChannelFilterPlan& f);
     void   setLevelDb(float db);           ///< from the next input sample
     float  levelDb() const;
 

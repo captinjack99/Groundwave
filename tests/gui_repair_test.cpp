@@ -13,7 +13,10 @@
 #include "data_bridge.hpp"
 #include "main_window.hpp"
 #include "dialogs/preset_dialog.hpp"
+#include "dialogs/stereo_dialog.hpp"
 #include "panels/alarm_panel.hpp"
+#include "panels/info_panel.hpp"
+#include "widgets/constellation_widget.hpp"
 #include "panels/link_budget_panel.hpp"
 #include "panels/rx_panel.hpp"
 #include "panels/stream_panel.hpp"
@@ -22,6 +25,8 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QCheckBox>
+#include <QTreeWidget>
 #include <QComboBox>
 #include <QDir>
 #include <QDoubleSpinBox>
@@ -370,29 +375,29 @@ void txReasons() {
         std::lock_guard<std::mutex> lock(state.mtx);
         state.ofdm.modulation = Modulation::QPSK;   // whatever the last session left
         state.frame.fec_rate = FECRate::Rate_1_2;
-        state.hier.enabled = true;
+        state.frame.layered_mode = 5;   // names no layered mode: refused
     }
     action("Start engine");
     tx->click();
     // With no device to open the engine can be up already: then the true refusal.
-    check((said().contains("starting") || said().contains("Hierarchical")) && !said().contains("stopped"),
+    check((said().contains("starting") || said().contains("not a mode")) && !said().contains("stopped"),
           "while it starts: " + said().toStdString());
     const bool told = waitFor(5000, [&]() {
-        return said().contains("Hierarchical") && tx->text().contains("NOT SENT") &&
-               tx->toolTip().contains("Hierarchical");
+        return said().contains("not a mode") && tx->text().contains("NOT SENT") &&
+               tx->toolTip().contains("not a mode");
     });
-    check(told, "hierarchical on: " + said().toStdString() + " / " + tx->toolTip().toStdString());
+    check(told, "a mode the table lacks: " + said().toStdString() + " / " + tx->toolTip().toStdString());
     {
         std::lock_guard<std::mutex> lock(state.mtx);
         const LinkRate rate = carrierLinkRate(linkRateInputs(state), 0);
-        check(!rate.ok && rate.refusal.find("Hierarchical") != std::string::npos,
+        check(!rate.ok && rate.refusal.find("not a mode") != std::string::npos,
               "the readouts' rate refuses it too: " + rate.refusal);
     }
     action("Stop engine");
     spin(800);
     {
         std::lock_guard<std::mutex> lock(state.mtx);
-        state.hier.enabled = false;
+        state.frame.layered_mode = 0;
         // Frames of more than 10 s.
         state.ofdm.fft_size = 8192;
         state.ofdm.target_bw_hz = 330.f;
@@ -528,6 +533,164 @@ void configFiles() {
 
 } // namespace
 
+void stereo() {
+    std::printf("\n--- stereo on two layers ---\n");
+    AppState state;
+    MainWindow w(state);
+    w.show();
+    spin(500);
+    for (QAction* a : w.findChildren<QAction*>())
+        if (a->text() == "Stop engine") a->trigger();
+    spin(800);
+    TxPanel* tx = w.findChild<TxPanel*>();
+    check(tx != nullptr, "the transmit panel");
+    if (!tx) return;
+    const auto plain = [&state]() {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.ofdm = OFDMParams{};
+        state.frame = FrameParams{};
+        state.modem.center_freq = ModemConfig{}.center_freq;
+        state.modem.signal_bw = ModemConfig{}.signal_bw;
+        state.plan1.reset();
+        state.carrier2.enabled = false;
+    };
+    plain();
+    tx->refreshFromState();
+    QPushButton* button = tx->findChild<QPushButton*>("stereoBtn");
+    QLabel* status = tx->findChild<QLabel*>("stereo_status");
+    QComboBox* mod = comboWith(*tx, "QPSK");
+    check(button && status && mod, "the button, its line, and the Modulation box");
+    if (!button || !status || !mod) return;
+    check(status->text() == "Stereo: off" && mod->isEnabled(), "off at first: " + status->text().toStdString());
+
+    const auto open = [&w, button]() -> StereoDialog* {
+        button->click();
+        spin(100);
+        for (StereoDialog* d : w.findChildren<StereoDialog*>())
+            if (d->isVisible()) return d;
+        return nullptr;
+    };
+    StereoDialog* d = open();
+    check(d != nullptr, "the button opens the dialog");
+    if (!d) return;
+    QTreeWidget* list = d->findChild<QTreeWidget*>("stereo_modes");
+    QCheckBox* on = d->findChild<QCheckBox*>("stereo_enable");
+    check(list && list->topLevelItemCount() == 12, "twelve modes are listed");
+    if (!list || !on) return;
+    check(!on->isChecked() && d->selectedMode() == 0, "off is what is set");
+    on->setChecked(true);
+    const uint8_t chosen = d->selectedMode();
+    check(chosen >= kLinkModeLayeredFrom && list->currentItem() && !list->currentItem()->isDisabled(),
+          "a mode that fits is proposed: " + std::to_string(chosen));
+    d->accept();
+    spin(200);
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        check(state.frame.layered_mode == chosen, "OK sets carrier 1's stereo mode");
+        check(state.stream_configs[0].channels == 2, "and its stream to two channels");
+    }
+    LinkBudgetPanel* budget = w.findChild<LinkBudgetPanel*>();
+    check(budget != nullptr, "the link budget");
+    if (!budget) return;
+    budget->recompute();
+    QWidget* layers = budget->findChild<QWidget*>("budget_layers");
+    QLabel* reach = budget->findChild<QLabel*>("budget_reach");
+    check(layers && reach && !layers->isHidden() && reach->text().startsWith("Stereo to ") &&
+              reach->text().contains(", mono to "),
+          "two ranges: " + (reach ? reach->text().toStdString() : std::string()));
+    // The constellation draws the received mode's points.
+    if (ConstellationWidget* view = w.findChild<ConstellationWidget*>()) {
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.stats.layered = true;
+            state.stats.rx_mode = chosen;
+        }
+        check(!view->grab().isNull(), "the constellation paints a stereo mode");
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.stats.layered = false;
+    }
+    check(!mod->isEnabled() && button->property("active").toBool(), "the button is lit and Modulation is off");
+    check(status->text().startsWith("Stereo: Mid ") && status->text().contains(" + Side ") &&
+              status->text().endsWith(" kb/s"),
+          "the line gives both rates: " + status->text().toStdString());
+    d = open();
+    check(d != nullptr, "it opens again");
+    if (!d) return;
+    d->findChild<QCheckBox*>("stereo_enable")->setChecked(false);
+    d->accept();
+    spin(200);
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        check(state.frame.layered_mode == 0, "switching off clears it");
+    }
+    check(mod->isEnabled() && status->text() == "Stereo: off", "Modulation is back");
+
+    // A channel too narrow for any of the twelve: each is shown with the reason.
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.ofdm.fft_size = 512;
+        state.ofdm.target_bw_hz = 2300.f;
+        state.modem.signal_bw = 2300.f;
+        state.modem.center_freq = 1650.f;
+    }
+    tx->refreshFromState();
+    d = open();
+    check(d != nullptr, "the dialog opens on a narrow channel");
+    if (!d) return;
+    list = d->findChild<QTreeWidget*>("stereo_modes");
+    int usable = 0, with_reason = 0;
+    for (int i = 0; i < list->topLevelItemCount(); ++i) {
+        usable += list->topLevelItem(i)->isDisabled() ? 0 : 1;
+        with_reason += list->topLevelItem(i)->toolTip(0).isEmpty() ? 0 : 1;
+    }
+    QLabel* none = d->findChild<QLabel*>("stereo_none");
+    check(usable == 0 && with_reason == 12, "no mode fits, and each says why");
+    check(none && !none->text().isEmpty() && !d->findChild<QCheckBox*>("stereo_enable")->isEnabled(),
+          "one line says why, and stereo cannot be switched on: " + none->text().toStdString());
+    d->reject();
+    spin(100);
+
+    // The Info panel's layer block follows what is received.
+    InfoPanel* info = w.findChild<InfoPanel*>();
+    check(info != nullptr, "the Info panel");
+    if (!info) return;
+    QWidget* box = info->findChild<QWidget*>("layer_box");
+    QLabel* badge = info->findChild<QLabel*>("layer_badge");
+    QLabel* mid = info->findChild<QLabel*>("mid_layer");
+    QLabel* side = info->findChild<QLabel*>("side_layer");
+    check(box && badge && mid && side, "the layer block");
+    if (!box || !badge || !mid || !side) return;
+    info->refreshLive();
+    check(box->isHidden(), "hidden while no layered mode is received");
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.stats.layered = true;
+        state.stats.layer_codewords[0] = 200;
+        state.stats.layer_codewords_bad[0] = 1;
+        state.stats.layer_margin_db[0] = 6.3f;
+        state.stats.layer_codewords[1] = 100;
+        state.stats.layer_codewords_bad[1] = 25;
+        state.stats.layer_margin_db[1] = -1.5f;
+        state.stream_audio[0] = StreamImage{};
+        state.stream_audio[0].kind = StreamAudio::Stereo;
+    }
+    info->refreshLive();
+    check(!box->isHidden() && badge->text() == "Stereo", "shown, and it says Stereo: " + badge->text().toStdString());
+    check(mid->text().contains("200 codewords") && mid->text().contains("0.5 % lost") &&
+              mid->text().contains("+6.3 dB"),
+          "Mid's figures: " + mid->text().toStdString());
+    check(side->text().contains("25.0 % lost") && side->text().contains("-1.5 dB"),
+          "Side's figures: " + side->text().toStdString());
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.stats.stereo_too_weak = true;
+        state.stream_audio[0].kind = StreamAudio::MonoSynthesized;
+    }
+    info->refreshLive();
+    check(badge->text().startsWith("Mono (width synthesized)") && badge->text().contains("too weak"),
+          "a weak Side is told: " + badge->text().toStdString());
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("Groundwave");
@@ -544,7 +707,7 @@ int main(int argc, char** argv) {
         {"channels", channels}, {"refused", refusedChannel}, {"alarms", alarms}, {"loss", lossRule}, {"tx", txSentence},
         {"log", logTimes}, {"record", recording}, {"config", configFiles},
         {"list", channelList}, {"streams", twoStreams}, {"why", txReasons}, {"names", presetNames},
-        {"range", range}, {"readonly", protectedFile}};
+        {"range", range}, {"readonly", protectedFile}, {"stereo", stereo}};
     for (const auto& c : cases)
         if (only.empty() || only == c.first) c.second();
 

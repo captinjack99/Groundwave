@@ -160,6 +160,16 @@ void test_low_rate_stability() {
                       "silence %.1e (< 1e-6)", fs, static_cast<double>(peak),
                       static_cast<double>(tail_peak));
         CHECK(finite && peak < 1.5f && tail_peak < 1e-6f, msg);
+        // Packet by packet the silence comes to exact zeros: denormal numbers cost many times the work.
+        r.process(in.data(), in.size(), out);
+        size_t blocks = 0;
+        bool zero = false;
+        for (; blocks < 100 && !zero; ++blocks) {
+            r.process(quiet.data(), fs / 50, tail);
+            zero = std::all_of(tail.begin(), tail.end(), [](float v) { return v == 0.f; });
+        }
+        std::snprintf(msg, sizeof(msg), "%6u Hz: exact zeros after %zu packets of silence", fs, blocks);
+        CHECK(zero && blocks < 50, msg);
     }
 }
 

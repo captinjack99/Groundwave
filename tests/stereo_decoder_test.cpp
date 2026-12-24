@@ -6,6 +6,8 @@
 #include "../include/stereo_decoder.hpp"
 #include "../include/stereo_encoder.hpp"
 
+#include <opus/opus.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -233,6 +235,137 @@ void unlisted() {
     check(streams.rxAvailable(5) == 3 * 960 && streams.rxImage(5).kind == StreamAudio::Stereo,
           "a stream that is not enabled here is heard, in stereo");
 }
+// A packet of `ms`, joined from packets of 2.5, 10, or 20 ms.
+std::vector<uint8_t> packetOf(float ms, uint8_t channels = 1) {
+    OpusConfig c = config(channels, 64000u);
+    c.frame_ms = ms < 10.f ? 2.5f : ms < 20.f || ms == 30.f ? 10.f : 20.f;
+    OpusAudioEncoder enc(c);
+    const size_t n = static_cast<size_t>(48.f * c.frame_ms) * channels;
+    const int count = static_cast<int>(ms / c.frame_ms + 0.5f);
+    std::vector<std::vector<uint8_t>> parts;
+    for (int k = 0; k < count; ++k) {
+        std::vector<float> pcm(n);
+        for (size_t i = 0; i < n; ++i) pcm[i] = static_cast<float>(0.3 * std::sin(0.09 * static_cast<double>(i)));
+        std::vector<uint8_t> p;
+        if (enc.encode(pcm.data(), p)) parts.push_back(std::move(p));
+    }
+    if (parts.size() == 1) return parts[0];
+    OpusRepacketizer* rp = opus_repacketizer_create();
+    bool ok = rp != nullptr && parts.size() == static_cast<size_t>(count);
+    for (const auto& p : parts) ok = ok && opus_repacketizer_cat(rp, p.data(), static_cast<opus_int32>(p.size())) == OPUS_OK;
+    std::vector<uint8_t> out(4000);
+    const opus_int32 got = ok ? opus_repacketizer_out(rp, out.data(), static_cast<opus_int32>(out.size())) : 0;
+    if (rp) opus_repacketizer_destroy(rp);
+    out.resize(static_cast<size_t>(std::max<opus_int32>(got, 0)));
+    return out;
+}
+
+// Every duration a packet can have, before the stream turns to two channels: some of them are no
+// setting of an encoder here.
+void durations() {
+    bool ok = true;
+    std::string which;
+    for (const float ms : {2.5f, 5.f, 10.f, 20.f, 30.f, 40.f, 60.f, 80.f, 100.f, 120.f}) {
+        const std::vector<uint8_t> one = packetOf(ms), two = packetOf(20.f, 2);
+        std::vector<float> lr;
+        bool fine = !one.empty() && !two.empty();
+        try {
+            StereoDecoder dec(config(1, 32000));
+            (void)dec.receive(packet(packetOf(20.f)), lr);
+            (void)dec.receive(packet(one), lr);
+            (void)dec.receive(packet(two), lr);
+        } catch (const std::exception&) {
+            fine = false;
+        }
+        fine = fine && lr.size() / 2 == 1920 + static_cast<size_t>(48.f * ms);
+        if (!fine) which += " " + std::to_string(ms);
+        ok = ok && fine;
+    }
+    check(ok, "a two-channel packet after one of any duration plays" + (which.empty() ? std::string() : ", but not after" + which));
+}
+
+// The stream's packets change their duration while it is held back 280 ms: the hold stays the same time,
+// and no more is made up than it grows by.
+void otherDuration() {
+    const auto hold = [](double s) { return static_cast<size_t>(std::ceil(0.28 / s - 1e-9)); };
+    for (const auto& [from, to] : {std::pair{60.f, 10.f}, {60.f, 20.f}, {40.f, 20.f}, {20.f, 10.f}, {10.f, 60.f}, {20.f, 60.f}}) {
+        const std::vector<uint8_t> a = packetOf(from), b = packetOf(to);
+        StereoDecoder dec(config(1, 32000));
+        dec.setHold(hold);
+        std::vector<float> lr;
+        double sent_ms = 0.0;
+        for (; sent_ms < 3000.0; sent_ms += static_cast<double>(from)) (void)dec.receive(packet(a), lr);
+        const double middle = sent_ms;
+        for (; sent_ms < middle + 3000.0; sent_ms += static_cast<double>(to)) (void)dec.receive(packet(b), lr);
+        const double late = sent_ms - static_cast<double>(lr.size() / 2) / 48.0;
+        const double want = std::max(static_cast<double>(hold(from / 1000.0)) * from, static_cast<double>(hold(to / 1000.0)) * to);
+        char m[160];
+        std::snprintf(m, sizeof m, "packets of %.0f ms become %.0f ms: %.0f ms are held back after it, for %.0f", static_cast<double>(from),
+                      static_cast<double>(to), late, want);
+        check(std::abs(late - want) <= 20.0, m);
+    }
+    // Pairs whose Sides come 100 ms ahead of their Mids: the Sides of the new duration meet the last Mids
+    // of the old one.
+    for (const auto& [from, to] : {std::pair{60.f, 20.f}, {40.f, 20.f}, {20.f, 40.f}, {20.f, 60.f}}) {
+        const std::vector<uint8_t> a = packetOf(from), b = packetOf(to);
+        StereoDecoder dec(config(1, 32000));
+        dec.setHold(hold);
+        std::vector<float> lr;
+        struct Part { double at; bool side; uint32_t n; const std::vector<uint8_t>* data; };
+        std::vector<Part> parts;
+        double sent_ms = 0.0;
+        for (uint32_t n = 0; sent_ms < 6000.0; ++n) {
+            const bool old = sent_ms < 3000.0;
+            parts.push_back({sent_ms - 100.0, true, n, old ? &a : &b});
+            parts.push_back({sent_ms, false, n, old ? &a : &b});
+            sent_ms += static_cast<double>(old ? from : to);
+        }
+        std::stable_sort(parts.begin(), parts.end(), [](const Part& x, const Part& y) { return x.at < y.at; });
+        for (const Part& p : parts) (void)dec.receive(packet(*p.data, p.side ? PacketRole::Side : PacketRole::Mid, p.n), lr);
+        const double late = sent_ms - static_cast<double>(lr.size() / 2) / 48.0;
+        const double want = std::max(static_cast<double>(hold(from / 1000.0)) * from, static_cast<double>(hold(to / 1000.0)) * to);
+        char m[160];
+        std::snprintf(m, sizeof m, "pairs of %.0f ms become %.0f ms: %.0f ms are held back after it, for %.0f", static_cast<double>(from),
+                      static_cast<double>(to), late, want);
+        check(std::abs(late - want) <= 20.0, m);
+    }
+    // Packets of the shortest and the longest duration by turns.
+    const std::vector<uint8_t> a = packetOf(2.5f), b = packetOf(120.f);
+    StereoDecoder dec(config(1, 32000));
+    dec.setHold(hold);
+    std::vector<float> lr;
+    size_t most = 0;
+    for (int k = 0; k < 200; ++k) most = std::max(most, dec.receive(packet(k % 2 ? b : a), lr));
+    const double made = static_cast<double>(lr.size() / 2) / 48.0;
+    char m[160];
+    std::snprintf(m, sizeof m, "200 packets of 2.5 and 120 ms by turns, 12250 ms, play %.0f ms, %.0f at most with one", made,
+                  static_cast<double>(most) / 48.0);
+    check(made <= 2.0 * 12250.0 && static_cast<double>(most) / 48.0 <= 600.0, m);
+}
+
+// A player with a reserve of its own: a hold that starts adds nothing, and conceal() goes on from the last
+// sample without a step.
+void playerConceals() {
+    const auto pk = packets(1, 0, 60, 700.0, 0.0);
+    StereoDecoder dec(config(1, 32000));
+    std::vector<float> lr;
+    check(dec.conceal(20.0, lr) == 0 && lr.empty(), "nothing is concealed before the first packet");
+    for (size_t i = 0; i < 20; ++i) (void)dec.receive(packet(pk[i]), lr);
+    dec.setHold([](double) { return size_t{14}; }, false);
+    size_t held = 0;
+    for (size_t i = 20; i < 34; ++i) held += dec.receive(packet(pk[i]), lr);
+    check(held == 0 && lr.size() / 2 == 20 * 960, "a hold that starts gives nothing until it is full");
+    const size_t from = lr.size() / 2;
+    check(dec.conceal(40.0, lr) == 1920, "40 ms are concealed on request");
+    for (size_t i = 34; i < 60; ++i) (void)dec.receive(packet(pk[i]), lr);
+    double step = 0.0, usual = 0.0;
+    for (size_t i = 9600; i < lr.size() / 2; ++i) {
+        double& most = i + 1 >= from && i < from + 1920 + 960 ? step : usual;
+        most = std::max(most, std::abs(static_cast<double>(lr[2 * i]) - lr[2 * i - 2]));
+    }
+    check(step < 1.5 * usual, "without a step where it begins and ends");
+}
+
 } // namespace
 
 int main() {
@@ -240,6 +373,9 @@ int main() {
     monoExact(true);
     markers();
     change();
+    durations();
+    otherDuration();
+    playerConceals();
     device();
     unlisted();
     std::printf("%s\n", g_failed ? "FAILED" : "all passed");

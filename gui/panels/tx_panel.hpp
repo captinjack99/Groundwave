@@ -27,6 +27,9 @@ class TxPanel : public QWidget {
     Q_OBJECT
 public:
     explicit TxPanel(AppState& state, QWidget* parent = nullptr);
+    /** Carrier 1's layered (stereo) mode, 0 = off: applied, shown, and sent on
+     *  to the engine like any other edit of the panel. */
+    void setStereoMode(uint8_t mode);
     void refreshFromState();
     /** The line about a mode that is scheduled and not on the air yet. */
     void onStatsUpdated(gw::ModemStats stats);
@@ -70,12 +73,8 @@ signals:
      *  teardown/init cycle that would briefly blank the engine. */
     void uiOnlyChange();
 
-    /** Emitted when the user clicks the inline "Hier" button on the
-     *  Modulation row. MainWindow connects this to openHierarchicalDialog().
-     *  Putting the toggle in the modulation field (rather than a separate
-     *  submenu) makes the relationship between Modulation and Hier
-     *  visually obvious — hier mod IS a constellation choice. */
-    void hierarchicalRequested();
+    /** The "Stereo…" button beside the Modulation box. */
+    void stereoRequested();
 
     /** A widget edit was refused because it would leave the modem or OFDM
      *  parameters invalid. `reason` is the validator's sentence; the widget
@@ -107,6 +106,9 @@ private:
     void buildUi();
     QLabel* makeSectionLabel(const QString& text);
     QLabel* makeValueLabel(const QString& text);
+    void refreshStereo();
+    QPushButton* stereo_btn_    = nullptr;
+    QLabel*      stereo_status_ = nullptr;  ///< the layers' rates, or "off"
 
     /** Refresh slider/spinbox ranges from the current sample rate so the
      *  Nyquist constraint (BW ≤ SR/2, Fc ± BW/2 within [0, SR/2]) is
@@ -129,8 +131,6 @@ private:
 
     QPushButton* tx_btn_;
     QComboBox*   mod_combo_;
-    QPushButton* hier_btn_       = nullptr;  // inline "Hier" toggle
-    QLabel*      hier_status_    = nullptr;  // shows current hier mode summary
     QComboBox*   fec_combo_;
     QSpinBox*    long_syms_spin_ = nullptr;  // pinned long preamble bodies, 0 = automatic
     QLabel*      change_label_   = nullptr;  // a scheduled change of mode; hidden when there is none

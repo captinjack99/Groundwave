@@ -212,6 +212,10 @@ void AudioEngine::startup() {
     if (running_.load() || thread_.isRunning()) return;
     shutdown_requested_.store(false);
     built_ofdm_rate_.store(0);
+    {
+        std::lock_guard<std::mutex> lk(state_.mtx);
+        asked_modes_ = modesAsked();
+    }
 
     // CRITICAL: move this AudioEngine onto the engine thread BEFORE starting
     // it, so the QTimer (created with `this` as parent) and processTick
@@ -381,6 +385,8 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.change_told      = -1;
     c.change_done      = -1;
     c.announced_mode   = -1;
+    c.leaving_mode     = -1;
+    c.lane_grow_s      = 0.0;
     c.rx_rule_acq_seen = 0;
     c.resets_said = 0;
     c.stalls_said = 0;
@@ -419,6 +425,7 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
 }
 
 void AudioEngine::initDSP(bool soft) {
+    heard_on_.fill(-1);
     {
         const uint64_t seq = status_.notice_seq;
         const std::string last = status_.last_notice;
@@ -572,8 +579,9 @@ void AudioEngine::initDSP(bool soft) {
                 // link was refused and no plan was made).
                 const ChannelFilterPlan& cp = c1().filter_plan;
                 status_.tx_lpf_taps     = cp.ok ? cp.tx.length() : 0;
-                status_.rx_lpf_taps     = cp.ok ? cp.rx_narrow.length() : 0;
+                status_.rx_lpf_taps     = 0;
                 status_.lpf_over_budget = cp.ok && cp.over_budget;
+                if (c1().rx_plan.ok) noteRxFilter(c1());
             } else {
                 const ConverterFilterPlan& fp = modem_->filterPlan();
                 status_.tx_lpf_taps     = fp.active ? fp.txTaps() : 0;
@@ -703,7 +711,7 @@ void AudioEngine::initDSP(bool soft) {
                 c.link_ready = false;
                 c.tx_chan.reset();
                 c.rx_chan.reset();
-                c.filter_plan = ChannelFilterPlan{};
+                clearFilters(c);
                 c.tx_pending.clear();
                 c.tx_pending_iq.clear();
                 c.tx_pending_head = 0;
@@ -726,7 +734,7 @@ void AudioEngine::initDSP(bool soft) {
                 c.link_ready = false;
                 c.tx_chan.reset();
                 c.rx_chan.reset();
-                c.filter_plan = ChannelFilterPlan{};
+                clearFilters(c);
                 c.rx_out.clear();
                 c.key_up_pending = true;
             }
@@ -1665,11 +1673,8 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     c.plan_modes.clear();
     c.link_ready = false;
     preamble_syms_[c.index].store(0, std::memory_order_relaxed);
-    const bool first = (c.index == 0);   // decoder note, hierarchy, and status are carrier 1's
+    const bool first = (c.index == 0);   // decoder note and status are carrier 1's
     if (first) {
-        status_.hier_active = false;
-        status_.hier_ms     = false;
-        status_.hier_note.clear();
         status_.orbgrand_requested = ecfg_.use_orbgrand;
         status_.orbgrand_active    = false;
     }
@@ -1835,6 +1840,7 @@ void AudioEngine::modeSetOf(const Carrier& c, std::vector<int>& modes) const {
     modes.clear();
     const int base = linkModeOf(c.ofdm, c.frame);
     if (base >= 0) modes.push_back(base);
+    if (base >= 0 && c.leaving_mode >= 0 && c.leaving_mode != base) modes.push_back(c.leaving_mode);
 }
 
 std::string AudioEngine::judgePlans(std::vector<CarrierPlan>& by_index) const {
@@ -1952,10 +1958,10 @@ void AudioEngine::allocateAudio(Carrier& c) {
     // Every mode the transmitter will use.
     c.alloc_modes = c.plan_modes;
 
-    // The most constraining mode: fewest frame payload bytes per second of
-    // air time. The frame duration is averaged over the preamble cadence (a
-    // frame with a preamble is longer and carries no more; the muxer defers
-    // what does not fit into the frames that follow).
+    // The most constraining mode: fewest strong layer bytes per second of air
+    // time (a uniform mode has only that layer). The frame duration is averaged
+    // over the preamble cadence (a frame with a preamble is longer and carries
+    // no more; the muxer defers what does not fit into the frames that follow).
     // The bytes are the average over a superframe: a frame takes none, or one
     // container, or several.
     const double T = averageFrameSeconds(cfg);
@@ -1964,7 +1970,7 @@ void AudioEngine::allocateAudio(Carrier& c) {
     uint8_t best_mode = c.alloc_modes.empty() ? cfg.tx_mode : c.alloc_modes.front();
     for (uint8_t m : c.alloc_modes) {
         const size_t cap = averageFramePayload(cfg, m);
-        const double rate = carrierNetBitrate(cfg, m) / 8.0;
+        const double rate = layerNetBitrate(cfg, m, 0) / 8.0;
         if (!(T > 0.0) || !(rate > 0.0)) continue;
         if (rate < best_rate) { best_rate = rate; best_cap = cap; best_mode = m; }
     }
@@ -1972,11 +1978,40 @@ void AudioEngine::allocateAudio(Carrier& c) {
     const double best_T = T;
     // Packets may continue in the next frame (LinkPacketizer), so the plan is
     // the average byte rate the link carries, not a packet count per frame.
-    const double net_bps = carrierNetBitrate(cfg, best_mode);
+    const double net_bps = layerNetBitrate(cfg, best_mode, 0);
     // Packet bytes per second of each layer, with a 1 % margin. A uniform mode
-    // has one.
-    const double bps_link = layerNetBitrate(cfg, best_mode, 0) / 8.0 / 1.01;
-    const double bps_weak = layerNetBitrate(cfg, best_mode, 1) / 8.0 / 1.01;
+    // has one. While a change between the two kinds is counted down the audio
+    // has to fit both: a uniform mode carries the Sides in what the strong
+    // layer's rate leaves of its own.
+    double bps_link = best_rate / 1.01;
+    double bps_weak = 0.0;
+    if (std::any_of(c.alloc_modes.begin(), c.alloc_modes.end(), isLayered)) {
+        bps_weak = std::numeric_limits<double>::infinity();
+        for (uint8_t m : c.alloc_modes)
+            bps_weak = std::min(bps_weak, isLayered(m) ? layerNetBitrate(cfg, m, 1) / 8.0
+                                                       : layerNetBitrate(cfg, m, 0) / 8.0 - best_rate);
+        bps_weak /= 1.01;
+        // Too little for one Side beside a full strong layer. Where the uniform mode sends stereo by
+        // itself, the Mids give way until the change is made: half of its rate each, as it will send
+        // them. Otherwise the streams are sent as in a uniform mode.
+        if (bps_weak < 6000.0 / 8.0 + static_cast<double>(kLinkPacketOverheadBytes) * 50.0) {
+            bps_weak = 0.0;
+            double uniform = std::numeric_limits<double>::infinity(), weak = uniform;
+            for (uint8_t m : c.alloc_modes)
+                (isLayered(m) ? weak : uniform) = std::min(isLayered(m) ? weak : uniform,
+                                                           layerNetBitrate(cfg, m, isLayered(m) ? 1 : 0) / 8.0 / 1.01);
+            const double half = 0.5 * uniform;
+            if (std::isfinite(half) && c.stream_mask != 0 &&
+                streams_.allocateForByteRate(uniform, kLinkPacketOverheadBytes, c.stream_mask) &&
+                streams_.sendsStereo(c.stream_mask) &&
+                streams_.allocateForByteRate(std::min(bps_link, half), kLinkPacketOverheadBytes, c.stream_mask,
+                                             nullptr, std::min(weak, half)) &&
+                streams_.sendsStereo(c.stream_mask)) {
+                bps_link = std::min(bps_link, half);
+                bps_weak = std::min(weak, half);
+            }
+        }
+    }
 
     FrameAllocation fa;
     if (streams_.activeCount() > 0 && c.stream_mask != 0 &&
@@ -2065,7 +2100,7 @@ void AudioEngine::allocateAudio(Carrier& c) {
         meters_ = {};
         heard_other_ = false;
     }
-    opus_dec_->setHold(hold);
+    opus_dec_->setHold(hold, false);
 }
 
 void AudioEngine::teardownDSP() {
@@ -2118,7 +2153,7 @@ void AudioEngine::teardownDSP() {
         c.link_ready = false;
         c.tx_chan.reset();
         c.rx_chan.reset();
-        c.filter_plan = ChannelFilterPlan{};
+        clearFilters(c);
         c.tx_pending.clear();
         c.tx_pending_iq.clear();
         c.tx_pending_head = 0;
@@ -2138,6 +2173,7 @@ void AudioEngine::teardownDSP() {
     for (auto& lane : monitor_) lane = MonitorLane{};
     for (auto& w : monitor_waiting_) w.store(0, std::memory_order_relaxed);
     monitor_dropped_.store(0, std::memory_order_relaxed);
+    monitor_made_up_.store(0, std::memory_order_relaxed);
 }
 
 void AudioEngine::endCarrierBurst(Carrier& c) {
@@ -2157,7 +2193,7 @@ void AudioEngine::teardownCarriers() {
         c.link_ready = false;
         c.tx_chan.reset();
         c.rx_chan.reset();
-        c.filter_plan = ChannelFilterPlan{};
+        clearFilters(c);
         c.rx_out.clear();
     }
     opus_enc_.reset();
@@ -2197,25 +2233,12 @@ std::string AudioEngine::configWithoutModes() const {
     return serializeConfig(s);
 }
 
-namespace {
-// Whether filters built for `built` also serve `q`: the same edges, and no floor higher than it had.
-bool asksNoMore(const ChannelFilterRequest& q, const ChannelFilterRequest& built) {
-    if (q.foreign_edge_hz != built.foreign_edge_hz || q.foreign_source != built.foreign_source ||
-        q.keep_out.size() != built.keep_out.size() ||
-        q.required_rejection_db > built.required_rejection_db ||
-        q.wide_required_rejection_db > built.wide_required_rejection_db ||
-        q.image_required_rejection_db > built.image_required_rejection_db ||
-        q.tx_image_required_rejection_db > built.tx_image_required_rejection_db)
-        return false;
-    for (size_t i = 0; i < q.keep_out.size(); ++i) {
-        const KeepOutFloor &a = q.keep_out[i], &b = built.keep_out[i];
-        if (a.low_hz != b.low_hz || a.high_hz != b.high_hz || a.floor_db > b.floor_db ||
-            a.wide_floor_db > b.wide_floor_db)
-            return false;
-    }
-    return true;
+auto AudioEngine::modesAsked() const -> std::array<int, 3 * kMaxCarriers> {
+    return {static_cast<int>(state_.ofdm.modulation), static_cast<int>(state_.frame.fec_rate),
+            state_.frame.layered_mode,
+            static_cast<int>(state_.carrier2.ofdm.modulation), static_cast<int>(state_.carrier2.frame.fec_rate),
+            state_.carrier2.frame.layered_mode};
 }
-}  // namespace
 
 bool AudioEngine::restartInNewModes() {
     if (ecfg_since_build_) return false;
@@ -2242,13 +2265,20 @@ bool AudioEngine::restartInNewModes() {
         f.layered_mode = w.layered;
         const int m = linkModeOf(o, f);
         if (m < 0 || !carrierModeProblem(c.link_cfg, static_cast<uint8_t>(m)).empty()) return false;
+        // A start refuses a layered mode too slow for voice, with its reason.
+        if (isLayered(m) && carrierLayeredVoice(c.link_cfg, static_cast<uint8_t>(m)).fit != CarrierVoiceFit::Fits)
+            return false;
         mode[c.index] = m;
         any = true;
     }
-    if (!any) return false;
+    if (!any) return true;     // chosen and taken back before the engine came to it
     // From here on the carriers hold the new modes; a rebuild reads them again.
     for (Carrier& c : carriers_) {
         if (mode[c.index] < 0) continue;
+        // On the air the mode of now goes on until the superframe the change is announced for: the
+        // plan and the transmit filters serve both until then.
+        const CarrierTx& tx = c.link->tx();
+        if (!c.tx_place_due && tx.stats().frames > 0) c.leaving_mode = tx.mode();
         c.ofdm.modulation    = want[c.index].mod;
         c.frame.fec_rate     = want[c.index].rate;
         c.frame.layered_mode = want[c.index].layered;
@@ -2265,11 +2295,18 @@ bool AudioEngine::restartInNewModes() {
     if (!problem.empty() || !judged_plans_[0].ok) return false;
     if (hw_audio_ && deviceRateVerdict().verdict == RateVerdict::Refuse) return false;
     if (route_ == PassbandRoute::Summed) {
+        // The transmit filters of all carriers, for one may owe the other's new mode more. They
+        // exchange in place, so what is on the air goes on.
+        std::array<ChannelFilterRequest, kMaxCarriers> asked;
+        std::array<ChannelFilterPlan, kMaxCarriers> plan;
         for (const Carrier& c : carriers_) {
             if (!c.link) continue;
-            // The filters built serve every mode that asks no more of them.
-            if (!asksNoMore(filterRequestOf(c), c.filter_asked)) return false;
+            asked[c.index] = filterRequestOf(c);
+            plan[c.index]  = planChannelFilters(asked[c.index]);
+            if (!plan[c.index].ok || plan[c.index].tx.length() > c.held_tx_taps) return false;
         }
+        for (Carrier& c : carriers_)
+            if (c.link && !setTxFilter(c, asked[c.index], plan[c.index])) return false;
     }
     for (Carrier& c : carriers_) {
         if (mode[c.index] < 0) continue;
@@ -2288,8 +2325,11 @@ bool AudioEngine::restartInNewModes() {
             c.announced_mode = mode[c.index];
             c.plan_modes.push_back(tx.mode());
             if (tx.pendingMode() >= 0) c.plan_modes.push_back(static_cast<uint8_t>(tx.pendingMode()));
+            // The filter of the new mode alone, for when the old one has left the air.
+            if (route_ == PassbandRoute::Summed) c.tx_filter_next = planFilterAside(c, mode[c.index]);
         } else {
             c.tx_place_due = true;          // placeTxStream() restarts in link_cfg.tx_mode
+            c.leaving_mode = -1;
         }
         c.tx_mode_refusal_reported = false;
         allocateAudio(c);
@@ -2300,6 +2340,7 @@ bool AudioEngine::restartInNewModes() {
 }
 
 void AudioEngine::syncConfig() {
+    for (Carrier& c : carriers_) c.leaving_mode = -1;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         built_config_     = configWithoutModes();
@@ -2703,6 +2744,12 @@ void AudioEngine::onConfigChanged() {
     // By the thread, not by running_: a change made while the engine is still
     // opening its device is queued, and runs once the start is through.
     if (!thread_.isRunning()) return;
+    {
+        std::lock_guard<std::mutex> lk(state_.mtx);
+        const auto now = modesAsked();
+        if (now == asked_modes_) ++other_requests_;
+        asked_modes_ = now;
+    }
     // COALESCE queued rebuilds: each one is expensive (~1+ s with HW audio:
     // device close + reopen), and a burst of GUI changes (slider drag,
     // preset hopping) queues one PER change. Only the LAST queued rebuild
@@ -2734,14 +2781,13 @@ void AudioEngine::rebuildDSP() {
                       ecfg_.use_hw_audio == (hw_audio_ != nullptr) &&
                       (!hw_audio_ || hw_audio_->isRunning()) &&
                       deviceKeyDifference(device_key_, want).empty();
-    // A change no file holds shows only as a second request: exactly one since
-    // the last build, and that one is the mode.
-    const uint64_t gen    = config_gen_.load();
-    const bool     single = gen == built_gen_ + 1;
-    built_gen_ = gen;
+    // Several modes may have been picked since the last build; the last one counts.
+    const uint64_t others     = other_requests_.load();
+    const bool     modes_only = others == built_others_;
+    built_others_ = others;
     // The device layer stays whatever kind of rebuild would follow: nothing it
     // is built from is in that one change.
-    if (!forced && single && modem_ &&
+    if (!forced && modes_only && modem_ &&
         ecfg_.use_hw_audio == (hw_audio_ != nullptr) && (!hw_audio_ || hw_audio_->isRunning()) &&
         restartInNewModes())
         return;
@@ -2838,7 +2884,9 @@ void AudioEngine::placeTxStream(Carrier& c) {
     const uint64_t next = tx.superframe() * kAirSuperframeFrames + tx.frameCounter();
     const uint64_t at   = std::max(clock.superframe * kAirSuperframeFrames + clock.frame,
                                    (next + P - 1) / P * P);
-    tx.reset();
+    // While a change is announced the transmitter keeps what it told the
+    // listeners, and restart() holds to it.
+    if (c.announced_mode < 0) tx.reset();
     if (!tx.restart({at / kAirSuperframeFrames, static_cast<uint32_t>(at % kAirSuperframeFrames)}, mode))
         throw std::logic_error("The transmitter refused a preamble slot as its start.");
 }
@@ -3905,7 +3953,7 @@ void AudioEngine::queueTxPackets(Carrier& c) {
     // The Side goes ahead of its Mid in one layer, or into the weak layer.
     const auto takePair = [&](uint8_t stream, const StereoFrame& f, double opus_frame_s) {
         const CarrierPairPush got = tx.pushPair(stream, f.mid.data(), f.mid.size(), f.side.data(),
-                                                f.side.size(), f.pair, opus_frame_s);
+                                                f.side.size(), f.pair, opus_frame_s, f.waiting_s);
         if (!pushed(stream, got != CarrierPairPush::Refused)) return false;
         spend(layered ? weak_budget : budget, f.side.size());
         spend(budget, f.mid.size());
@@ -3962,13 +4010,11 @@ size_t AudioEngine::emitFrame(Carrier& c) {
     if (mode < 0 || (mode != tx.mode() && !tx.setMode(static_cast<uint8_t>(mode)))) {
         if (!c.tx_mode_refusal_reported) {
             c.tx_mode_refusal_reported = true;
-            const LinkMode* lm = (mode >= 0) ? linkMode(static_cast<uint8_t>(mode)) : nullptr;
-            if (lm) {
-                notify(QString("Transmit mode %1 %2 does not fit the frame of "
+            if (mode >= 0 && linkMode(static_cast<uint8_t>(mode))) {
+                notify(QString("Transmit mode %1 does not fit the frame of "
                                "this configuration: nothing is transmitted "
                                "until it is changed.")
-                           .arg(QString::fromUtf8(modulationName(lm->mod)),
-                                QString::fromUtf8(fecRateName(lm->rate))));
+                           .arg(QString::fromStdString(linkModeName(static_cast<uint8_t>(mode)))));
             } else {
                 notify("The transmit modulation and code rate are not a mode of "
                        "this air interface: nothing is transmitted until they "
@@ -3981,8 +4027,17 @@ size_t AudioEngine::emitFrame(Carrier& c) {
     if (c.announced_mode >= 0 && tx.pendingMode() < 0 && tx.mode() == c.announced_mode) {
         tx.setAnnounce(false);
         c.announced_mode = -1;
+        c.leaving_mode   = -1;
         c.plan_modes     = {tx.mode()};
+        if (c.index < judged_plans_.size()) {
+            judged_plans_[c.index].modes        = {tx.mode()};
+            judged_plans_[c.index].highest_mode = tx.mode();
+        }
         allocateAudio(c);
+    }
+    if (c.announced_mode < 0 && filterReady(c.tx_filter_next)) {
+        const ChannelFilterPlan p = c.tx_filter_next.plan.get();
+        if (c.tx_filter_next.mode == tx.mode() && p.ok) setTxFilter(c, c.tx_filter_next.asked, p);
     }
 
     // The first frame of a burst starts with a preamble: the channelizer's
@@ -4404,6 +4459,11 @@ size_t AudioEngine::monitorBacklog() const {
     return most;
 }
 
+const AudioEngine::Carrier& AudioEngine::carrierHeard(size_t id) const {
+    return id < heard_on_.size() && heard_on_[id] >= 0 ? carriers_[static_cast<size_t>(heard_on_[id])]
+                                                       : carrierOfStream(id);
+}
+
 const AudioEngine::Carrier& AudioEngine::carrierOfStream(size_t id) const {
     for (const Carrier& c : carriers_)
         if (c.link && ((c.stream_mask >> id) & 1u)) return c;
@@ -4418,7 +4478,7 @@ void AudioEngine::pumpMonitor() {
     for (size_t id = 0; id < monitor_.size(); ++id) {
         MonitorLane& lane = monitor_[id];
         if (!lane.ring) continue;
-        const Carrier& c = carrierOfStream(id);
+        const Carrier& c = carrierHeard(id);
         // The first packets after a lock come one by one, as do those that leave
         // a pair hold: played at once, they would run out before the next.
         if (lane.ring->available() == 0 && !lane.wait.empty()) {
@@ -4432,6 +4492,8 @@ void AudioEngine::pumpMonitor() {
             }
         }
         lane.start_by = 0.0;
+        if (lane.waiting() < static_cast<size_t>(kStartMargin * static_cast<double>(kAudioSampleRate)))
+            bridgeLane(id, c);
         // Moved in large pieces: the front of a long queue is not cheap to take off.
         const size_t n = std::min(lane.ring->space(), lane.wait.size()) & ~size_t{1};
         if (n > 0 && (n == lane.wait.size() || n >= MONITOR_RING_SIZE / 2)) {
@@ -4445,7 +4507,7 @@ void AudioEngine::pumpMonitor() {
         lane.low = std::min(lane.low, waiting);
         if (now - lane.low_from >= std::max(1.0, 2.0 * std::max(c.last_frame_s, c.rx_wait_s))) {
             const size_t keep = static_cast<size_t>(kLate * static_cast<double>(kAudioSampleRate));
-            lane.spare    = lane.low > keep ? lane.low - keep : 0;
+            lane.spare    = lane.low > keep && c.change_told < 0 ? lane.low - keep : 0;
             const double rate = static_cast<double>(kAudioSampleRate);
             const double ppm = lane.fed ? monitorPacePpm(static_cast<double>(lane.low) / rate,
                                                          static_cast<double>(monitorLimit(id)) / rate)
@@ -4459,6 +4521,43 @@ void AudioEngine::pumpMonitor() {
     }
 }
 
+void AudioEngine::bridgeLane(size_t id, const Carrier& c) {
+    constexpr double kPiece = 0.02;
+    MonitorLane& lane = monitor_[id];
+    if (lane.waiting() == 0 || lane.may_make_up_s < kPiece || !c.link ||
+        c.link->rx().state() != CarrierRxState::Locked)
+        return;
+    std::vector<float> lr;
+    const size_t n = streams_.activeCount() > 0 || heard_other_ ? streams_.conceal(id, 1000.0 * kPiece, lr)
+                     : id == 0 && opus_dec_                     ? opus_dec_->conceal(1000.0 * kPiece, lr)
+                                                                : 0;
+    // The way of all audio of the lane, its pace included, so that it joins what was there.
+    const double left = lane.may_make_up_s - kPiece;
+    queueMonitor(id, lr.data(), n);
+    lane.may_make_up_s = left;
+    monitor_made_up_.fetch_add(n, std::memory_order_relaxed);
+}
+
+void AudioEngine::growLanes(Carrier& c, int mode) {
+    const CarrierLinkConfig& cfg = c.link_cfg;
+    if (c.rx_wait_mode < 0 || mode < 0 || !carrierModeProblem(cfg, static_cast<uint8_t>(mode)).empty()) return;
+    // From the audio taken for a container to its last cell, and on to the end of the next one's wait.
+    const auto reach_s = [&](int m) {
+        const AirModeInfo    info = airModeInfo(linkModeOfLayer(static_cast<uint8_t>(m), 0));
+        const AirInterleaver il   = airInterleaver(cfg.air.plan, info, AirFraming::Broadcast);
+        return airCellsToSeconds(cfg.air.plan, (il.robust ? 1u : il.K_b) * info.C) +
+               makeTxFeedPlan(cfg, static_cast<uint8_t>(m), 0.0).longest_wait_s;
+    };
+    constexpr double kPacket = 0.02;
+    // Containers come in whole frames, and those of the new mode may end one frame later.
+    c.lane_grow_s = averageFrameSeconds(cfg) + std::max(0.0, reach_s(mode) - reach_s(c.rx_wait_mode));
+    if (isLayered(mode) && !c.holds_pairs)
+        c.lane_grow_s += kPacket * static_cast<double>(pairHoldPackets(cfg, kPacket));
+    for (size_t id = 0; id < monitor_.size(); ++id)
+        if (&carrierHeard(id) == &c)
+            monitor_[id].grow = static_cast<size_t>(c.lane_grow_s * static_cast<double>(kAudioSampleRate));
+}
+
 double AudioEngine::monitorPacePpm(double low_s, double limit_s) {
     constexpr double kGain = 10000.0;   // ppm per second of audio out of place
     constexpr double kMost = 500.0;
@@ -4469,14 +4568,16 @@ double AudioEngine::monitorPacePpm(double low_s, double limit_s) {
 }
 
 size_t AudioEngine::monitorLimit(size_t id) const {
-    return carrierOfStream(id).monitor_limit +
-           static_cast<size_t>(monitor_[id].hold_s * static_cast<double>(kAudioSampleRate));
+    const Carrier& c = carrierHeard(id);
+    return c.monitor_limit +
+           static_cast<size_t>((monitor_[id].hold_s + c.lane_grow_s) * static_cast<double>(kAudioSampleRate));
 }
 
 void AudioEngine::queueMonitor(size_t id, const float* lr, size_t n) {
     MonitorLane& lane = monitor_[id];
     if (!lane.ring) return;
     lane.fed = lane.fed || n > 0;
+    if (n > 0) lane.may_make_up_s = 0.5;
     std::vector<float> paced;
     if (lane.paced) {
         // L and R ride the real and imaginary parts, so they cannot drift apart.
@@ -4528,6 +4629,12 @@ void AudioEngine::queueMonitor(size_t id, const float* lr, size_t n) {
         lane.wait.insert(lane.wait.end(), lr + 2 * at, lr + 2 * (at + take));
         taken += take;
         cut   += len - take;
+        // Reserve for a change of mode: a quiet block goes in twice, so a pause doubles at most.
+        if (quiet && lane.grow >= kBlock && before + taken + kBlock <= limit) {
+            lane.wait.insert(lane.wait.end(), lr + 2 * at, lr + 2 * (at + kBlock));
+            taken     += kBlock;
+            lane.grow -= kBlock;
+        }
     }
     if (cut > 0) monitor_dropped_.fetch_add(cut, std::memory_order_relaxed);
 }
@@ -4584,8 +4691,21 @@ void AudioEngine::publishStreamAudio() {
 }
 
 void AudioEngine::deliverPacket(Carrier& c, const LinkPacket& packet) {
-    // A listener with no stream enabled hears every stream that arrives, too.
-    heard_other_ = heard_other_ || packet.stream != 0;
+    // The station chooses the carrier of a stream: the hold and the losses are those of the one it
+    // comes on, whatever this side's settings say.
+    if (packet.stream < heard_on_.size() && heard_on_[packet.stream] != static_cast<int>(c.index)) {
+        heard_on_[packet.stream] = static_cast<int>(c.index);
+        StereoDecoder::Hold hold;
+        if (c.holds_pairs)
+            hold = [cfg = c.link_cfg](double opus_frame_s) { return pairHoldPackets(cfg, opus_frame_s); };
+        streams_.setHold(1u << packet.stream, hold);
+    }
+    // A listener with no stream enabled hears every stream that arrives, too. What the engine's own
+    // decoder still holds plays before the streams' decoders take over.
+    if (!heard_other_ && packet.stream != 0) {
+        if (streams_.activeCount() == 0) drainOwn();
+        heard_other_ = true;
+    }
     if (streams_.activeCount() > 0 || heard_other_) {
         streams_.onPacket(packet);
         return;
@@ -4604,8 +4724,12 @@ void AudioEngine::playOwn(size_t frames, const std::vector<float>& lr) {
 
 void AudioEngine::drainHeldPackets(Carrier& c) {
     while (streams_.drainHeld(streamsHeardOn(c))) drainPlayback();
+    if (c.index == 0) drainOwn();
+}
+
+void AudioEngine::drainOwn() {
     std::vector<float> lr;
-    while (c.index == 0 && opus_dec_ && opus_dec_->held() > 0) {
+    while (opus_dec_ && opus_dec_->held() > 0) {
         lr.clear();
         playOwn(opus_dec_->drainOne(lr), lr);
     }
@@ -4614,6 +4738,11 @@ void AudioEngine::drainHeldPackets(Carrier& c) {
 uint32_t AudioEngine::streamsHeardOn(const Carrier& c) const {
     uint32_t mask = c.stream_mask;
     if (c.index == 0) mask |= ~(carriers_[0].stream_mask | carriers_[1].stream_mask);
+    for (size_t id = 0; id < heard_on_.size(); ++id) {
+        if (heard_on_[id] < 0) continue;
+        const uint32_t bit = 1u << id;
+        mask = heard_on_[id] == static_cast<int>(c.index) ? mask | bit : mask & ~bit;
+    }
     return mask;
 }
 
@@ -4981,7 +5110,7 @@ bool AudioEngine::buildChannelizers() {
     for (Carrier& c : carriers_) {
         c.tx_chan.reset();
         c.rx_chan.reset();
-        c.filter_plan = ChannelFilterPlan{};
+        clearFilters(c);
         // The transmit queue belongs to the route, not to the converter: a
         // full build clears it (resetCarrierRuntime), a soft one keeps it.
         c.rx_out.clear();
@@ -5004,18 +5133,9 @@ bool AudioEngine::buildChannelizers() {
         try {
             const ChannelFilterRequest freq = filterRequestOf(c);
             c.filter_plan = planChannelFilters(freq);
-            c.filter_asked = freq;
             filter_spacing_hz_[c.index].store(freq.subcarrier_spacing_hz, std::memory_order_relaxed);
-            rx_required_db_[c.index].store(freq.required_rejection_db, std::memory_order_relaxed);
             rx_foreign_edge_hz_[c.index].store(freq.foreign_edge_hz, std::memory_order_relaxed);
-            double keep_db = 0.0;
-            for (const KeepOutFloor& k : freq.keep_out) keep_db = std::max(keep_db, k.floor_db);
-            rx_keep_out_db_[c.index].store(keep_db, std::memory_order_relaxed);
-            tx_image_asked_db_[c.index].store(freq.tx_image_required_rejection_db,
-                                              std::memory_order_relaxed);
-            tx_image_built_db_[c.index].store(-c.filter_plan.tx_image_rejection_db,
-                                              std::memory_order_relaxed);
-            tx_floor_met_[c.index].store(c.filter_plan.tx_floor_met, std::memory_order_relaxed);
+            noteTxFilter(c, freq);
             if (c.filter_plan.ok && !c.filter_plan.tx_floor_met) {
                 // The span budget stopped the transmit filter short of the floor the receivers
                 // beside it ask; the plan's note says by how much. The neighbor is still judged
@@ -5039,9 +5159,11 @@ bool AudioEngine::buildChannelizers() {
                        passNote());
                 return false;
             }
+            planHeldFilters(c, freq);
+            noteRxFilter(c);
             const SquelchConfig& sq = modem_p_.squelch;
             RxChannelizerConfig rc;
-            rc.filters        = c.filter_plan;
+            rc.filters        = holdFilterDelay(c.rx_plan, c.held_rx_taps, c.held_tx_taps);
             rc.center_hz      = c.center_hz;
             rc.complex_input  = rx_iq(c);
             // The most a capture tick feeds one channelizer (100 ms of the device rate).
@@ -5078,7 +5200,7 @@ bool AudioEngine::buildChannelizers() {
 
 TxChannelizerConfig AudioEngine::txChannelizerConfigOf(const Carrier& c) const {
     TxChannelizerConfig tc;
-    tc.filters              = c.filter_plan;
+    tc.filters              = holdFilterDelay(c.filter_plan, c.held_rx_taps, c.held_tx_taps);
     tc.center_hz            = c.center_hz;
     tc.complex_output       = (routes_tx_[c.index].kind == RouteKind::IQ);
     tc.short_period_samples = c.ofdm.fft_size / 4;
@@ -5088,7 +5210,131 @@ TxChannelizerConfig AudioEngine::txChannelizerConfigOf(const Carrier& c) const {
     return tc;
 }
 
-ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
+void AudioEngine::clearFilters(Carrier& c) {
+    c.filter_plan = ChannelFilterPlan{};
+    c.rx_plan     = ChannelFilterPlan{};
+    c.rx_best     = ChannelFilterPlan{};
+    c.rx_plan_mode = c.rx_best_mode = -1;
+    c.held_rx_taps = c.held_tx_taps = 0;
+    c.tx_filter_next = FilterAside{};
+    c.rx_filter_next = FilterAside{};
+}
+
+void AudioEngine::planHeldFilters(Carrier& c, const ChannelFilterRequest& own) {
+    // The modes above the carrier's own, by what they ask. A plan that takes one takes every one below.
+    const int sent = judgedPlanOf(c).highest_mode;
+    c.rx_best       = c.filter_plan;
+    c.rx_best_asked = own;
+    c.rx_best_mode  = sent;
+    std::vector<int> above;
+    for (int m = 0; sent >= 0 && m < static_cast<int>(kLinkModeCapacity); ++m)
+        if (linkModeRequiredEsN0DbByIndex(m) > linkModeRequiredEsN0DbByIndex(sent)) above.push_back(m);
+    std::stable_sort(above.begin(), above.end(), [](int a, int b) {
+        return linkModeRequiredEsN0DbByIndex(a) < linkModeRequiredEsN0DbByIndex(b);
+    });
+    size_t lo = 0, hi = above.size();       // above[0, lo) are taken, above[hi, ..) are not
+    for (size_t at = above.empty() ? 0 : above.size() - 1; lo < hi; at = lo + (hi - lo) / 2) {
+        const ChannelFilterRequest q = filterRequestOf(c, above[at]);
+        const ChannelFilterPlan p = planChannelFilters(q);
+        if (!p.ok) { hi = at; continue; }
+        c.rx_best       = p;
+        c.rx_best_asked = q;
+        c.rx_best_mode  = above[at];
+        lo = at + 1;
+    }
+    c.rx_plan       = c.rx_best;
+    c.rx_plan_asked = c.rx_best_asked;
+    c.rx_plan_mode  = -1;
+    c.held_rx_taps = std::max(c.filter_plan.rx_narrow.length(), c.rx_best.rx_narrow.length());
+    c.held_tx_taps = std::max(c.filter_plan.tx.length(), c.rx_best.tx.length());
+    // The carrier beside this one may go to the highest mode too, and ask that much more of the image.
+    if (own.tx_image_required_rejection_db > 0.0) {
+        double more = 0.0;
+        for (const Carrier& o : carriers_)
+            if (&o != &c && o.link)
+                more = std::max(more, channelizer::kMostImageFloorDb -
+                                          requiredRejectionDb(judgedPlanOf(o).highest_mode, 0.0, false));
+        ChannelFilterRequest q = c.rx_best_asked;
+        q.tx_image_required_rejection_db += more;
+        const ChannelFilterPlan p = planChannelFilters(q);
+        if (p.ok) c.held_tx_taps = std::max(c.held_tx_taps, p.tx.length());
+    }
+}
+
+AudioEngine::FilterAside AudioEngine::planFilterAside(const Carrier& c, int mode) const {
+    FilterAside f;
+    f.mode  = mode;
+    f.asked = filterRequestOf(c, mode);
+    f.plan  = std::async(std::launch::async, [q = f.asked]() { return planChannelFilters(q); });
+    // With no device waiting for samples the engine waits instead, and every run is the same.
+    if (!hw_audio_) f.plan.wait();
+    return f;
+}
+
+bool AudioEngine::filterReady(const FilterAside& f) {
+    return f.plan.valid() && f.plan.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+bool AudioEngine::setTxFilter(Carrier& c, const ChannelFilterRequest& asked, const ChannelFilterPlan& p) {
+    if (!c.tx_chan || !c.tx_chan->setFilters(holdFilterDelay(p, c.held_rx_taps, c.held_tx_taps))) return false;
+    c.filter_plan = p;
+    noteTxFilter(c, asked);
+    if (c.index == 0) {
+        status_.tx_lpf_taps     = p.tx.length();
+        status_.lpf_over_budget = p.over_budget;
+    }
+    return true;
+}
+
+void AudioEngine::noteTxFilter(const Carrier& c, const ChannelFilterRequest& asked) {
+    tx_image_asked_db_[c.index].store(asked.tx_image_required_rejection_db, std::memory_order_relaxed);
+    tx_image_built_db_[c.index].store(-c.filter_plan.tx_image_rejection_db, std::memory_order_relaxed);
+    tx_floor_met_[c.index].store(c.filter_plan.tx_floor_met, std::memory_order_relaxed);
+}
+
+void AudioEngine::noteRxFilter(const Carrier& c) {
+    rx_required_db_[c.index].store(c.rx_plan_asked.required_rejection_db, std::memory_order_relaxed);
+    double keep_db = 0.0;
+    for (const KeepOutFloor& k : c.rx_plan_asked.keep_out) keep_db = std::max(keep_db, k.floor_db);
+    rx_keep_out_db_[c.index].store(keep_db, std::memory_order_relaxed);
+    rx_filter_mode_[c.index].store(c.rx_plan_mode, std::memory_order_relaxed);
+    if (c.index == 0) status_.rx_lpf_taps = c.rx_plan.rx_narrow.length();
+}
+
+void AudioEngine::serveHeardMode(Carrier& c) {
+    if (!c.rx_chan || !c.link || !c.rx_best.ok) return;
+    const CarrierRx& rx = c.link->rx();
+    // No sample sees both a moved oscillator and another filter.
+    if (c.handover_due || c.narrow_due) return;
+    int want = -1;
+    if (rx.state() == CarrierRxState::Locked && rx.lastMode().valid) {
+        want = rx.lastMode().mode;
+        const PendingChange coming = rx.pendingChange();
+        if (coming.on && linkModeRequiredEsN0DbByIndex(coming.mode) > linkModeRequiredEsN0DbByIndex(want))
+            want = coming.mode;
+        if (!(linkModeRequiredEsN0DbByIndex(want) < linkModeRequiredEsN0DbByIndex(c.rx_best_mode))) want = -1;
+    }
+    auto use = [&](const ChannelFilterPlan& p, const ChannelFilterRequest& asked, int mode) {
+        if (!c.rx_chan->setFilters(holdFilterDelay(p, c.held_rx_taps, c.held_tx_taps))) return;
+        c.rx_plan       = p;
+        c.rx_plan_asked = asked;
+        c.rx_plan_mode  = mode;
+        noteRxFilter(c);
+    };
+    if (want == c.rx_plan_mode) return;
+    if (want >= 0 && c.rx_filter_next.mode != want) c.rx_filter_next = planFilterAside(c, want);
+    if (want >= 0 && filterReady(c.rx_filter_next)) {
+        const ChannelFilterPlan p = c.rx_filter_next.plan.get();
+        if (p.ok) {
+            use(p, c.rx_filter_next.asked, want);
+            c.rx_filter_next.mode = -1;          // a plan that cannot be made is not asked for again
+        }
+    } else if (c.rx_plan_mode >= 0) {
+        use(c.rx_best, c.rx_best_asked, -1);     // serves every mode, until the one wanted is planned
+    }
+}
+
+ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c, int heard) const {
     ChannelFilterRequest r;
     r.device_rate_hz = modem_p_.sample_rate;
     r.ofdm_rate_hz   = c.ofdm.sample_rate;
@@ -5105,7 +5351,7 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     r.acquisition_range_hz = enginePlanOf(c).cfo_acquisition_range_hz;
     r.cp_samples     = c.ofdm.cpLength();
     const CarrierPlan self = judgedPlanOf(c);
-    const int top = self.highest_mode;
+    const int top = heard >= 0 ? heard : self.highest_mode;
     // Every keep-out of the plan at its own level, and for an I/Q band wholly on one side of 0 Hz what
     // the router's tracker leaves of the pair's DC leak: judged at the cutoff the router runs on the pair
     // (the smallest any carrier on it asks) and at the strongest carrier's level. The plans, pair keys,
@@ -6788,6 +7034,9 @@ void AudioEngine::syncRxState(Carrier& c) {
         c.change_done   = c.change_told;
         c.change_done_s = 5.0;
     }
+    if (coming.on && coming.mode != c.change_told) growLanes(c, coming.mode);
+    if (!coming.on && c.change_told >= 0)
+        for (MonitorLane& lane : monitor_) lane.grow = 0;
     c.change_told = coming.on ? coming.mode : -1;
     c.rx_rule_acq_seen = st.acquisitions;
     c.rx_moves_seen    = st.lock_moves;
@@ -6869,6 +7118,7 @@ void AudioEngine::syncRxState(Carrier& c) {
         c.rx_drift_retunes.store(st.drift_retunes, std::memory_order_relaxed);
         c.rx_drift_limit.store(st.drift_limit, std::memory_order_relaxed);
     }
+    serveHeardMode(c);
     reportFarEnd(c);
     reportRejectedInput(c);
     reportReceiverRestarts(c);
@@ -7226,13 +7476,13 @@ void AudioEngine::handleStreamFrame(Carrier& c, const CarrierRxFrame& f) {
         // and stays.
         if (!c.holds_pairs && isLayered(f.mode)) {
             const StereoDecoder::Hold hold = holdPairs(c, true);
-            if (c.index == 0 && opus_dec_) opus_dec_->setHold(hold);
+            if (c.index == 0 && opus_dec_) opus_dec_->setHold(hold, false);
         }
         c.rx_wait_s    = makeTxFeedPlan(cfg, f.mode, 0.0).longest_wait_s;
     }
     c.hold_run_s = f.from_hold ? c.hold_run_s + frame_s : 0.0;
     for (size_t id = 0; id < monitor_.size(); ++id) {
-        if (&carrierOfStream(id) != &c) continue;
+        if (&carrierHeard(id) != &c) continue;
         MonitorLane& lane = monitor_[id];
         if (f.from_hold && lane.waiting() == 0 && c.hold_run_s == frame_s) lane.hold_s = 0.0;
         lane.hold_s = std::max(lane.hold_s, c.hold_run_s);

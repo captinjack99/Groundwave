@@ -58,7 +58,8 @@ transmitter.
   strong QPSK layer and the Side on a weak one. A listener with a weak signal
   keeps the whole program in mono, with a width made from the Mid, and a
   listener with a stronger signal hears the true stereo. The change is a
-  crossfade, without a gap. See
+  crossfade, without a gap. The presets **Stereo Voice**, **Stereo Music**, and
+  **Stereo FM Super-Wide** set it up. See
   [`docs/ARCHITECTURE_MS_HIER.md`](docs/ARCHITECTURE_MS_HIER.md) for the rates,
   the signal each layer needs, and the limits.
 - **Receiver**: reads the mode and its place in the stream from the pilots, with
@@ -200,7 +201,8 @@ See [`vcpkg-overlay/README.md`](vcpkg-overlay/README.md).
 
 ## Running
 
-- **GUI**: launch `groundwave`. Pick a preset (Ctrl+1 to Ctrl+8), press **TX**
+- **GUI**: launch `groundwave`. Pick a preset (the Presets menu, or Ctrl+1
+  to Ctrl+9 and Ctrl+0), press **TX**
   (F5), and the built-in software loopback runs the transmitter and the receiver.
   The diagnostics panels show the live constellation, spectrum, eye, and sync
   state.

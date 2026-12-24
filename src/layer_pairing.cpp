@@ -80,6 +80,7 @@ void PairNumberer::anchor(uint32_t n, double pos) {
     anchored_ = true;
     anchor_n_ = n;
     anchor_pos_ = pos;
+    if (term_ != clock_->term) return;
     clock_->set = true;
     clock_->offset = static_cast<double>(n) - pos;
 }
@@ -90,11 +91,16 @@ PairResult PairNumberer::push(uint8_t flags, bool opus_stereo, uint64_t tag) {
     flags &= 3u;
     const double pos = position();
     ++index_;
+    // After a pause of half a cycle the flags of another count can go on from
+    // the last one's by chance.
+    if (numbered_ && pos - anchor_pos_ > 32.0) breakRun();
     zeros_ = flags == 0 ? zeros_ + 1 : 0;
 
     if (!weak_) {
         if (opus_stereo || zeros_ >= 4) {
             // An ordinary stream. Packets of this run taken for Mids were not.
+            // The clock stays: the weak layer may have fixed the numbers of
+            // the next pair stream by it already.
             if (pair_) {
                 for (size_t i = 0; i < n_held_; ++i) {
                     if (held_[i].reported_mid && held_[i].flags == 0) {
@@ -102,7 +108,6 @@ PairResult PairNumberer::push(uint8_t flags, bool opus_stereo, uint64_t tag) {
                         a.tag = held_[i].tag;
                     }
                 }
-                clock_->reset();
                 anchored_ = false;
             }
             pair_ = false;
@@ -183,6 +188,7 @@ PairResult PairNumberer::push(uint8_t flags, bool opus_stereo, uint64_t tag) {
                 held_[i].known = true;
                 held_[i].reported_mid = !weak_;
             }
+            term_ = ++clock_->term;
             anchor(n, pos);
         }
     }
