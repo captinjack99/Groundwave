@@ -209,6 +209,11 @@ foreach(section fixed short fading tracker slow drift slip tone takeover)
     add_test(NAME echo_link_test_${section} COMMAND echo_link_test ${section})
 endforeach()
 
+# The receiving end of a stream: mono and two-channel packets, out as L, R.
+add_executable(stereo_decoder_test stereo_decoder_test.cpp)
+target_link_libraries(stereo_decoder_test gw_core)
+add_test(NAME opus_stereo_decoder_test COMMAND stereo_decoder_test)
+
 # Band plan: Hz-described carriers to FFT size, CP samples, run list and
 # decimation, the refusals, and that every accepted plan builds a modulator,
 # demodulator and allocation that match it.
@@ -483,6 +488,12 @@ if(TARGET gw_gui)
 
     set(GW_ENGINE_TARGETS)
     set(GW_ENGINE_TESTS)
+    # A listener and a two-channel program.
+    add_executable(engine_test_stereo engine_test_stereo.cpp)
+    target_link_libraries(engine_test_stereo gw_gui)
+    add_test(NAME engine_test_stereo COMMAND engine_test_stereo)
+    list(APPEND GW_ENGINE_TARGETS engine_test_stereo)
+    list(APPEND GW_ENGINE_TESTS engine_test_stereo)
     foreach(P ${GW_ENGINE_PROGRAMS})
         add_executable(engine_test_${P} engine_test_${P}.cpp)
         target_link_libraries(engine_test_${P} gw_gui)
@@ -508,12 +519,19 @@ if(TARGET gw_gui)
     add_test(NAME gui_repair_test COMMAND gui_repair_test)
     list(APPEND GW_ENGINE_TARGETS gui_repair_test)
     list(APPEND GW_ENGINE_TESTS gui_repair_test)
+    # A stereo source on the sending side: capture, WAV, test tone, and the form
+    # on the air.
+    add_executable(stereo_send_test stereo_send_test.cpp)
+    target_link_libraries(stereo_send_test gw_gui)
+    add_test(NAME stereo_send_test COMMAND stereo_send_test)
+    list(APPEND GW_ENGINE_TARGETS stereo_send_test)
+    list(APPEND GW_ENGINE_TESTS stereo_send_test)
     add_custom_target(engine_test)
     add_dependencies(engine_test ${GW_ENGINE_TARGETS})
     foreach(T ${GW_ENGINE_TESTS})
         set_property(TEST ${T} APPEND PROPERTY ENVIRONMENT "GW_MONITOR_DEVICE=${GW_TEST_MONITOR_DEVICE}")
     endforeach()
-    set_property(TEST gui_rate_test gui_repair_test APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    set_property(TEST gui_rate_test gui_repair_test stereo_send_test APPEND PROPERTY ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     # Some cases write files, and 9e runs the tools: the output directory and
     # the tool paths.
     foreach(T ${GW_ENGINE_TARGETS})
@@ -759,6 +777,25 @@ foreach(part vectors events)
     add_test(NAME air_stream_test_${part} COMMAND air_stream_test ${part})
 endforeach()
 
+# The cells of a layered mode: join and split.
+add_executable(layer_cells_test layer_cells_test.cpp)
+target_link_libraries(layer_cells_test gw_core)
+add_test(NAME layer_cells_test COMMAND layer_cells_test)
+
+# Layered modes: streams, loss points, confidence, mode changes, impulses. The
+# first two groups are split so that they run side by side.
+add_executable(air_layered_test air_layered_test.cpp)
+target_link_libraries(air_layered_test gw_core)
+foreach(plan 0 1 2 3)
+    add_test(NAME air_layered_test_clean_${plan} COMMAND air_layered_test clean ${plan})
+endforeach()
+foreach(mode RANGE 52 63)
+    add_test(NAME air_layered_test_loss_${mode} COMMAND air_layered_test loss ${mode})
+endforeach()
+foreach(part apart confidence changes misc)
+    add_test(NAME air_layered_test_${part} COMMAND air_layered_test ${part})
+endforeach()
+
 # The link-control message and its place in the packet queue.
 add_executable(air_control_test air_control_test.cpp)
 target_link_libraries(air_control_test gw_core)
@@ -911,11 +948,52 @@ add_test(NAME carrier_rx_recover_test_afc_clock0 COMMAND carrier_rx_recover_test
 add_test(NAME carrier_rx_recover_test_afc_clock3 COMMAND carrier_rx_recover_test afc 3 10 -150 150)
 add_test(NAME carrier_rx_recover_test_held COMMAND carrier_rx_recover_test held)
 
+# The lock that a decoded container confirms: sooner than by the second reads,
+# never under a wrong word or counter, and every packet once and in order.
+add_executable(carrier_rx_lock_test carrier_rx_lock_test.cpp)
+target_link_libraries(carrier_rx_lock_test gw_core)
+foreach(plan 0 1 3 4)
+    add_test(NAME carrier_rx_lock_test_sooner${plan} COMMAND carrier_rx_lock_test sooner ${plan} 48)
+    add_test(NAME carrier_rx_lock_test_silent${plan} COMMAND carrier_rx_lock_test silent ${plan})
+    add_test(NAME carrier_rx_lock_test_once${plan} COMMAND carrier_rx_lock_test once ${plan} 48)
+    add_test(NAME carrier_rx_lock_test_hole${plan} COMMAND carrier_rx_lock_test hole ${plan} 48)
+endforeach()
+foreach(plan 0 1 3)
+    add_test(NAME carrier_rx_lock_test_counter${plan} COMMAND carrier_rx_lock_test counter ${plan} 9)
+    add_test(NAME carrier_rx_lock_test_counter_all${plan} COMMAND carrier_rx_lock_test counter ${plan})
+    add_test(NAME carrier_rx_lock_test_change${plan} COMMAND carrier_rx_lock_test change ${plan} 48 9)
+    add_test(NAME carrier_rx_lock_test_mode${plan} COMMAND carrier_rx_lock_test mode ${plan})
+    add_test(NAME carrier_rx_lock_test_noise${plan} COMMAND carrier_rx_lock_test noise ${plan} 100)
+endforeach()
+add_test(NAME carrier_rx_lock_test_once_dense COMMAND carrier_rx_lock_test once 0 20)
+# Fading that makes the first counter wrong now and then, the edge of the offset
+# range with a clock 200 ppm off, and a mode with four copies of every codeword.
+add_test(NAME carrier_rx_lock_test_fade COMMAND carrier_rx_lock_test time 1 48 13 110 5 0 0 2)
+add_test(NAME carrier_rx_lock_test_edge COMMAND carrier_rx_lock_test time 0 48 1 40 3 200 15.9)
+add_test(NAME carrier_rx_lock_test_copies COMMAND carrier_rx_lock_test time 3 2 1 40)
+add_test(NAME carrier_rx_lock_test_seeds COMMAND carrier_rx_lock_test seeds)
+
 # When a locked listener is told "Signal found, too weak": times to show and to clear,
 # restart of the sums, a series worked out by hand, and changes an hour.
 add_executable(air_status_test air_status_test.cpp)
 target_link_libraries(air_status_test gw_core)
 add_test(NAME air_status_test COMMAND air_status_test)
+
+# Numbering of Mid and Side packets, the pair hold queue, the Mid/Side mixer,
+# and the stereo encoder.
+add_executable(layer_pairing_test layer_pairing_test.cpp)
+target_link_libraries(layer_pairing_test gw_core)
+foreach(part rules random deep)
+    add_test(NAME layer_pairing_test_${part} COMMAND layer_pairing_test ${part})
+endforeach()
+add_executable(stereo_pair_test stereo_pair_test.cpp)
+target_link_libraries(stereo_pair_test gw_core)
+foreach(part queue mixer crossfade gap)
+    add_test(NAME stereo_pair_test_${part} COMMAND stereo_pair_test ${part})
+endforeach()
+add_executable(stereo_encoder_test stereo_encoder_test.cpp)
+target_link_libraries(stereo_encoder_test gw_core)
+add_test(NAME stereo_encoder_test COMMAND stereo_encoder_test)
 
 # --- The slow tests ---
 # long_tests.txt names the tests that take more than 4 s in a Release build.

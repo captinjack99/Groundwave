@@ -40,6 +40,9 @@ namespace gw {
 
 static constexpr size_t NUM_PRESETS = 8;
 
+/** What a received stream has been in the last second. */
+enum class StreamAudio : uint8_t { None, Mono, Stereo };
+
 struct PresetConfig {
     char        name[64]     = "Untitled";
     bool        valid        = false;
@@ -579,6 +582,9 @@ struct EngineStatus {
 
     // ---- Audio loss protection actually embedded, per stream ----
     std::array<std::string, MAX_STREAMS> stream_protection{};
+    /// What each stereo stream puts on the air ("Stereo 48.0 kb/s", "Sent as
+    /// mono: needs 24 kb/s", "Source is mono"); empty for any other stream.
+    std::array<std::string, MAX_STREAMS> stream_sent{};
     /// Opus frames of transmit audio discarded per stream since the last
     /// rebuild: packets the frames had no room for, in bytes or in packet
     /// count (MultiStreamCoordinator::droppedPackets()). Nonzero means the
@@ -690,7 +696,9 @@ struct AppState {
 
     // ---- Multi-stream audio configuration (up to MAX_STREAMS) ----
     std::array<StreamConfig, MAX_STREAMS> stream_configs{};
-    std::array<float,        MAX_STREAMS> stream_rms_db{};   // RX level per stream
+    std::array<float,        MAX_STREAMS> stream_rms_db{};   // RX level per stream, last second; L when stereo
+    std::array<float,        MAX_STREAMS> stream_rms_right_db{};
+    std::array<StreamAudio,  MAX_STREAMS> stream_audio{};    // what arrived in the last second
 
     // ---- Hierarchical modulation (shadows AudioEngineConfig::hier) ----
     // Owned by AppState so GUI panels (TX, LinkBudget) can read it
@@ -725,6 +733,7 @@ struct AppState {
             sc.app         = OpusApplication::Audio;
             std::snprintf(sc.name, sizeof(sc.name), "Stream %zu", i);
             stream_rms_db[i] = -60.f;
+            stream_rms_right_db[i] = -60.f;
         }
     }
 

@@ -88,8 +88,11 @@ private:
         QToolButton*    pick_input;  // ◉ button (active when source==Mic; picks capture device)
         QToolButton*    record_btn;  // toggle WAV record of decoded RX audio
         QLabel*         name;
+        QProgressBar*   level_right;  // shown for a stereo stream
+        QLabel*         heard;        // "Stereo" or "Mono", as received
         QProgressBar*   level;       // -60..0 dBFS
         QLabel*         protection;  // engine-reported Opus protection
+        QLabel*         sent;        // what a stereo stream puts on the air
     };
     std::array<Row, MAX_STREAMS> rows_;
 

@@ -21,7 +21,7 @@ inline std::string rxStatusText(const ModemStats& s) {
         case RxStatus::TooWeak:   return "Signal found, too weak";
         case RxStatus::Receiving:
             if (const LinkMode* m = linkMode(s.rx_mode))
-                return std::string(modulationName(m->mod)) + " " + fecRateName(m->rate);
+                return linkModeName(s.rx_mode);
             break;
     }
     return "Searching...";

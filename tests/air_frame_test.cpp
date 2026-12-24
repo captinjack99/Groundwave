@@ -208,7 +208,7 @@ void testModeInfo() {
         }
     }
     checkEq(row, sizeof kRecordedModes / sizeof kRecordedModes[0], "every recorded row is a defined mode");
-    checkEq(static_cast<uint64_t>(defined), kLinkModeDefinedCount, "every defined mode has info");
+    checkEq(static_cast<uint64_t>(defined), kLinkModeUniformCount, "every uniform mode has info");
     checkEq(Cmin, kAirMinCodewordCells, "the shortest codeword of the table is the constant of the superframe bound");
     checkEq(static_cast<uint64_t>(Cmin_mode), 38, "the shortest codeword is mode 38 (4096-QAM 2/3)");
     checkEq(airModeInfo(43).C, 225, "4096-QAM 9/10 has 225 cells");
@@ -354,7 +354,7 @@ void testGrid(const std::vector<RefPlan>& plans) {
                 }
             }
         }
-        checkEq(static_cast<uint64_t>(modes), kLinkModeDefinedCount, "edges checked on every defined mode");
+        checkEq(static_cast<uint64_t>(modes), kLinkModeUniformCount, "edges checked on every uniform mode");
         for (int t = 0; t < 9; ++t) check(table_hits[t] > 0, "every tabulated rate met by a mode");
     }
 }

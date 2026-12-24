@@ -578,11 +578,14 @@ void testRules(size_t index) {
 
     // A word of the legal set whose mode no table entry defines is not declared.
     {
+        constexpr unsigned kUndefined = 47;
+        const uint8_t word = airWordEncode(kUndefined, 0);
         unsigned mode = 0, version = 0;
-        airWordDecode(253, mode, version);
-        check(version == 0 && !linkMode(static_cast<uint8_t>(mode)), name + ": word 253 names an undefined mode");
+        airWordDecode(word, mode, version);
+        check(version == 0 && mode == kUndefined && !linkMode(static_cast<uint8_t>(mode)),
+              name + ": mode 47 is undefined");
         Signal sig(plan, 150u, kHighSnrDb);
-        sig.word = 253;
+        sig.word = word;
         const Outcome o = attempt(acq, sig);
         check(!o.info.word_known && o.info.last_fail == CarrierAcquireFail::WordDeadline,
               name + ": an undefined mode is not declared (" + failName(o.info.last_fail) + ")");

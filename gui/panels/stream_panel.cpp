@@ -107,9 +107,10 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
         r.channels->addItem("Mono",   1);
         r.channels->addItem("Stereo", 2);
         r.channels->setToolTip(
-            "Opus encoder channel count. Stereo uses internal joint-stereo "
-            "coding (M/S inside Opus) at modest extra cost — typically "
-            "+30–50% bitrate for a noticeable stereo image.");
+            "Stereo keeps left and right from the source to the air. A stream "
+            "goes out in stereo from 24 kb/s for music (28 with 10 ms frames) "
+            "and from 21.5 kb/s for voice (26 with 10 ms frames); below that "
+            "it is sent as mono. The line under the stream says what is sent.");
         r.mode = new QComboBox();
         r.mode->addItem("Audio",    static_cast<int>(OpusApplication::Audio));
         r.mode->addItem("VoIP",     static_cast<int>(OpusApplication::VoIP));
@@ -179,7 +180,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
             "(concealment, nothing redundant sent). Blank while the stream "
             "is off.");
 
-        const int row = i + 1;
+        const int row = 2 * i + 1;
         grid->addWidget(r.enable,   row, 0);
         grid->addWidget(r.name,     row, 1);
         grid->addWidget(r.bitrate,  row, 2);
@@ -201,8 +202,32 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
             grid->addWidget(shared, row, 7);
         }
         grid->addWidget(r.record_btn, row, 8);
-        grid->addWidget(r.level,      row, 9);
+        r.level_right = new QProgressBar();
+        r.level_right->setRange(-60, 0);
+        r.level_right->setFormat("%v dBFS");
+        r.level_right->setValue(-60);
+        r.level_right->setVisible(false);
+        r.heard = new QLabel();
+        r.heard->setToolTip("What this stream has been in the last second: Stereo (left bar "
+                            "on top, right bar below) or Mono. Blank when nothing arrives.");
+        {
+            auto* cell = new QWidget;
+            auto* h = new QHBoxLayout(cell);
+            h->setContentsMargins(0,0,0,0); h->setSpacing(4);
+            h->addWidget(r.heard);
+            auto* bars = new QVBoxLayout;
+            bars->setContentsMargins(0,0,0,0); bars->setSpacing(1);
+            bars->addWidget(r.level);
+            bars->addWidget(r.level_right);
+            h->addLayout(bars, 1);
+            grid->addWidget(cell, row, 9);
+        }
         grid->addWidget(r.protection, row, 10);
+        // What a stereo stream puts on the air, under its row.
+        r.sent = new QLabel();
+        r.sent->setObjectName(QString("streamSent%1").arg(i));
+        r.sent->setVisible(false);
+        grid->addWidget(r.sent, row + 1, 4, 1, 7);
 
         const int id = i;
         connect(r.enable, &QCheckBox::toggled, this,
@@ -270,11 +295,21 @@ void StreamPanel::refreshFromState() {
 }
 
 void StreamPanel::onStreamLevels(const std::array<float, MAX_STREAMS>& rms_db) {
+    std::array<float, MAX_STREAMS> right;
+    std::array<StreamAudio, MAX_STREAMS> heard;
+    {
+        std::lock_guard<std::mutex> lk(state_.mtx);
+        right = state_.stream_rms_right_db;
+        heard = state_.stream_audio;
+    }
+    const auto bar = [](float db) { return std::clamp(static_cast<int>(db), -60, 0); };
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
-        int v = static_cast<int>(rms_db[i]);
-        if (v < -60) v = -60;
-        if (v > 0)   v = 0;
-        rows_[i].level->setValue(v);
+        rows_[i].level->setValue(bar(rms_db[i]));
+        rows_[i].level_right->setValue(bar(right[i]));
+        rows_[i].level_right->setVisible(heard[i] == StreamAudio::Stereo);
+        rows_[i].heard->setText(heard[i] == StreamAudio::Stereo ? QStringLiteral("Stereo")
+                              : heard[i] == StreamAudio::Mono   ? QStringLiteral("Mono")
+                                                                : QString());
         // The engine ends a recording by itself, on a full disk for one.
         QToolButton* rec = rows_[i].record_btn;
         if (engine_ && rec->isChecked() && !engine_->isStreamRecording(i)) {
@@ -285,14 +320,17 @@ void StreamPanel::onStreamLevels(const std::array<float, MAX_STREAMS>& rms_db) {
 }
 
 void StreamPanel::refreshProtection() {
-    std::array<std::string, MAX_STREAMS> prot;
+    std::array<std::string, MAX_STREAMS> prot, sent;
     {
         std::lock_guard<std::mutex> lk(state_.mtx);
         prot = state_.engine_status.stream_protection;
+        sent = state_.engine_status.stream_sent;
     }
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
         rows_[i].protection->setText(prot[i].empty()
             ? QStringLiteral("—") : QString::fromStdString(prot[i]));
+        rows_[i].sent->setText(QString::fromStdString(sent[i]));
+        rows_[i].sent->setVisible(!sent[i].empty());
     }
 }
 

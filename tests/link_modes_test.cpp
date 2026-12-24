@@ -81,15 +81,34 @@ void testModeTable() {
     size_t defined = 0;
     for (unsigned i = 0; i < 256; ++i) {
         const LinkMode* m = linkMode(static_cast<uint8_t>(i));
-        const bool want = i < kLinkModeStandardCount || isLowRateIndex(i);
-        check((m != nullptr) == want, "mode is defined exactly for 0..43 and 48..51");
-        if (m) { ++defined; check(m->hierarchy == 0, "hierarchy is 0 in every entry"); }
+        const bool layered = i >= kLinkModeLayeredFrom && i < kLinkModeCapacity;
+        const bool want = i < kLinkModeStandardCount || isLowRateIndex(i) || layered;
+        check((m != nullptr) == want, "mode is defined exactly for 0..43, 48..51, and 52..63");
+        if (m) {
+            ++defined;
+            check(m->hierarchy == (layered ? (i % 2 ? 1 : 2) : 0), "hierarchy is the ratio of a layered mode, else 0");
+        }
     }
     check(defined == kLinkModeDefinedCount, "defined count matches kLinkModeDefinedCount");
     for (unsigned i = kLinkModeStandardCount; i < kLinkModeLowRateFrom; ++i)
         check(linkMode(static_cast<uint8_t>(i)) == nullptr, "unassigned index 44..47 is undefined");
-    for (unsigned i = kLinkModeReservedFrom; i < kLinkModeCapacity; ++i)
-        check(linkMode(static_cast<uint8_t>(i)) == nullptr, "reserved index 52..63 is undefined");
+    {
+        const uint8_t base[6][2] = {{49, 49}, {51, 51}, {8, 51}, {10, 8}, {10, 10}, {11, 10}};
+        const float hp[12] = {-1.02f, -0.01f, 0.25f, 1.41f, 3.59f, 5.26f, 6.55f, 8.84f, 6.55f, 8.84f, 7.58f, 10.34f};
+        const float lp[12] = {8.2f, 5.4f, 9.4f, 6.5f, 9.4f, 6.5f, 12.4f, 9.4f, 14.8f, 11.9f, 14.8f, 11.9f};
+        bool rows = true;
+        for (unsigned j = 0; j < 12; ++j) {
+            const uint8_t i = static_cast<uint8_t>(52 + j);
+            const LinkMode* m = linkMode(i);
+            rows = rows && m && m->hp_mode == base[j / 2][0] && m->lp_mode == base[j / 2][1] &&
+                   m->mod == Modulation::QAM16 && m->rate == linkMode(m->hp_mode)->rate &&
+                   linkModeLossPointDb(i) == hp[j] && linkModeLpLossPointDb(i) == lp[j] &&
+                   linkModeRefHeaderCopies(i) == linkModeRefHeaderCopies(m->hp_mode);
+        }
+        check(rows, "the layered rows: base modes, loss points of both layers, header copies");
+        check(std::isnan(linkModeLpLossPointDb(10)), "a uniform mode has no weak loss point");
+        check(linkModeIndex(Modulation::QAM16, FECRate::Rate_1_2) == 12, "a layered entry is not found by modulation and rate");
+    }
     {
         // The four LowRate entries: BPSK and QPSK, 1/4 then 1/3, no outer code, repeat 1.
         const FECRate rr[4] = {FECRate::Rate_1_4, FECRate::Rate_1_4, FECRate::Rate_1_3, FECRate::Rate_1_3};
@@ -420,7 +439,7 @@ void testPreambleLongSyms() {
     check(std::fabs(linkModeLossPointDb(48) - (-4.37f)) < 1e-6f, "loss point of mode 48 is -4.37");
     check(std::fabs(linkModeLossPointDb(static_cast<uint8_t>(qpsk_half)) - 2.38f) < 1e-6f, "loss point of QPSK 1/2 is 2.38");
     check(std::fabs(linkModeLossPointDb(static_cast<uint8_t>(qam64_23)) - 14.93f) < 1e-6f, "loss point of 64-QAM 2/3 is 14.93");
-    check(std::isnan(linkModeLossPointDb(47)) && std::isnan(linkModeLossPointDb(60)), "an undefined mode has no loss point");
+    check(std::isnan(linkModeLossPointDb(47)) && std::isnan(linkModeLossPointDb(44)), "an undefined mode has no loss point");
     bool all_finite = true;
     for (unsigned m = 0; m < kLinkModeCapacity; ++m)
         if (linkMode(static_cast<uint8_t>(m)) && !std::isfinite(linkModeLossPointDb(static_cast<uint8_t>(m)))) all_finite = false;

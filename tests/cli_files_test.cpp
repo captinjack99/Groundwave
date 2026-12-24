@@ -181,9 +181,9 @@ void testStereo(const std::string& enc, const std::string& dec) {
     std::printf("\n=== stereo and mono ===\n");
     const std::vector<float> two = tones({600.f, 1500.f}, 48000);
     check(wav::writeFloat16("st.wav", two.data(), two.size(), 48000, 2), "stereo input");
-    check(run(quote(enc) + " -i st.wav -o st.raw -m qam16") == 0 && !said("as mono"),
+    check(run(quote(enc) + " -i st.wav -o st.raw -m qam64") == 0 && !said("as mono"),
           "a stereo WAV encodes in stereo where the mode has the room");
-    check(run(quote(dec) + " -i st.raw -o st_out.wav -m qam16") == 0, "it decodes");
+    check(run(quote(dec) + " -i st.raw -o st_out.wav -m qam64") == 0, "it decodes");
     check(said("2 channels, stereo"), "gw_decode says it wrote two channels");
     std::vector<float> out;
     wav::WavInfo info;

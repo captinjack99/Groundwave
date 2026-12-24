@@ -180,6 +180,7 @@ add_library(gw_core STATIC
     src/ldpc.cpp
     src/interleaver.cpp
     src/opus_codec.cpp
+    src/stereo_decoder.cpp
     src/iq_converter.cpp
     src/soundcard_modem.cpp
     src/spectrum_analyzer.cpp
@@ -200,6 +201,7 @@ add_library(gw_core STATIC
     src/air_interleave.cpp
     src/air_codeword.cpp
     src/air_stream.cpp
+    src/layer_cells.cpp
     src/air_status.cpp
     src/air_control.cpp
     src/air_pilot_reader.cpp
@@ -209,6 +211,9 @@ add_library(gw_core STATIC
     src/carrier_rx.cpp
     src/reed_solomon.cpp
     src/side_reconstructor.cpp
+    src/layer_pairing.cpp
+    src/stereo_pair.cpp
+    src/stereo_encoder.cpp
     src/calibration.cpp
     src/simd_helpers.cpp
 )

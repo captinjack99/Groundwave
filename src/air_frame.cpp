@@ -134,7 +134,8 @@ AirModeInfo airModeInfo(uint8_t mode) {
     AirModeInfo i;
     i.mode = mode;
     const LinkMode* m = linkMode(mode);
-    if (!m || m->repeat == 0) return i;
+    // A layered mode has no codeword of its own: each layer is coded as its base mode.
+    if (!m || m->repeat == 0 || m->hierarchy) return i;
     const CodeDims d = codeDims(*m);
     const RSOuterPlan rs = planRSOuter(d.k / 8, m->rs_outer);
     if (m->rs_outer && !rs.active()) return i;

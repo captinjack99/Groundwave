@@ -48,10 +48,11 @@ struct Rng {
     size_t range(size_t lo, size_t hi) { return lo + u32() % (hi - lo + 1); }  // inclusive
 };
 
+// The modes of one codeword stream; air_layered_test covers those of two.
 std::vector<uint8_t> definedModes() {
     std::vector<uint8_t> v;
     for (unsigned i = 0; i < kLinkModeCapacity; ++i)
-        if (linkMode(static_cast<uint8_t>(i))) v.push_back(static_cast<uint8_t>(i));
+        if (const LinkMode* m = linkMode(static_cast<uint8_t>(i)); m && !m->hierarchy) v.push_back(static_cast<uint8_t>(i));
     return v;
 }
 
@@ -177,7 +178,7 @@ void testEveryModeStream() {
         ++modes;
     }
     std::printf("  %zu modes, %zu packets delivered in order\n", modes, total);
-    check(modes == kLinkModeDefinedCount, "every defined mode was run");
+    check(modes == kLinkModeUniformCount, "every uniform mode was run");
 }
 
 // =========================================================================

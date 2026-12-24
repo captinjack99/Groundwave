@@ -54,6 +54,9 @@ struct HWAudioDevice::Impl {
     // Ring buffer references (set during start())
     RingBuffer* tx_ring = nullptr;
     RingBuffer* rx_ring = nullptr;
+    // Channels per frame of rx_ring when the capture callback is not in
+    // frame mode: 1, or 2 for a capture-only device opened in stereo.
+    uint32_t    capture_ring_ch = 1;
 
     // startMixedPlayback(): when mix_count > 0 the callback plays the sum of
     // these rings on every channel instead of tx_ring.
@@ -175,15 +178,15 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
     if (impl->mix_count > 0 && out && pb_ch > 0) {
         size_t pending = frames;
         while (pending > 0) {
-            const size_t take = std::min(pending, gw::HWAudioDevice::Impl::CB_SCRATCH);
+            const size_t take = std::min(pending, gw::HWAudioDevice::Impl::CB_SCRATCH / 2);
             float* const mix = impl->cb_scratch[0].data();
-            const size_t got = ringsReadMixed(impl->mix_rings.data(), impl->mix_count, mix, take,
-                                              impl->cb_scratch[1].data());
+            const size_t got = ringsReadMixedFrames(impl->mix_rings.data(), impl->mix_count, mix, take,
+                                                    impl->cb_scratch[1].data());
             if (got < take)
                 impl->counters.playback_underrun_frames.fetch_add(
                     static_cast<uint64_t>(take - got), std::memory_order_relaxed);
-            for (size_t f = 0; f < take; ++f)
-                for (::ma_uint32 ch = 0; ch < pb_ch; ++ch) *out++ = mix[f];
+            gw::framesToDevice(mix, take, out, pb_ch);
+            out += take * pb_ch;
             pending -= take;
         }
     }
@@ -236,53 +239,18 @@ static void audio_callback(::ma_device* pDevice, void* pOutput, const void* pInp
         }
     }
 
-    // Capture: collapse cap_ch channels into mono, write to RX ring.
+    // Capture: into the RX ring in the ring's channel count.
     if (impl->rx_ring && in && cap_ch > 0) {
-        if (cap_ch == 1) {
-            impl->counters.capture_since_hole.fetch_add(frames, std::memory_order_relaxed);
-            size_t wrote = impl->rx_ring->write(in, frames);
-            if (wrote < frames) {
-                impl->counters.capture_overrun_frames.fetch_add(
-                    static_cast<uint64_t>(frames - wrote),
-                    std::memory_order_relaxed);
-                impl->counters.capture_since_hole.store(0, std::memory_order_relaxed);
-                impl->counters.capture_overrun_events.fetch_add(
-                    1, std::memory_order_release);
-            }
-        } else {
-            // Heap allocation here is rare (only when cap_ch > 1 AND
-            // frames > 4096); typical case stays on stack.
-            constexpr size_t SCRATCH = 4096;
-            float mono[SCRATCH];
-            size_t in_off = 0;
-            size_t pending = frames;
-            float inv_ch = 1.f / static_cast<float>(cap_ch);
-            bool lost = false;
-            while (pending > 0) {
-                size_t take = std::min(pending, SCRATCH);
-                for (size_t f = 0; f < take; ++f) {
-                    float sum = 0.f;
-                    for (::ma_uint32 c = 0; c < cap_ch; ++c) {
-                        sum += in[(in_off + f) * cap_ch + c];
-                    }
-                    mono[f] = sum * inv_ch;
-                }
-                impl->counters.capture_since_hole.fetch_add(take, std::memory_order_relaxed);
-                size_t wrote = impl->rx_ring->write(mono, take);
-                if (wrote < take) {
-                    impl->counters.capture_overrun_frames.fetch_add(
-                        static_cast<uint64_t>(take - wrote),
-                        std::memory_order_relaxed);
-                    impl->counters.capture_since_hole.store(0, std::memory_order_relaxed);
-                    lost = true;
-                }
-                in_off  += take;
-                pending -= take;
-            }
-            if (lost) {
-                impl->counters.capture_overrun_events.fetch_add(
-                    1, std::memory_order_release);
-            }
+        impl->counters.capture_since_hole.fetch_add(frames, std::memory_order_relaxed);
+        const size_t wrote = gw::ringWriteCapture(*impl->rx_ring, in, frames,
+                                                  cap_ch, impl->capture_ring_ch);
+        if (wrote < frames) {
+            impl->counters.capture_overrun_frames.fetch_add(
+                static_cast<uint64_t>(frames - wrote),
+                std::memory_order_relaxed);
+            impl->counters.capture_since_hole.store(0, std::memory_order_relaxed);
+            impl->counters.capture_overrun_events.fetch_add(
+                1, std::memory_order_release);
         }
     }
 }
@@ -666,6 +634,7 @@ bool HWAudioDevice::start(RingBuffer& tx_ring, RingBuffer& rx_ring,
 
     impl_->tx_ring = &tx_ring;
     impl_->rx_ring = &rx_ring;
+    impl_->capture_ring_ch = 1;
 
     // Resolve device IDs
     ::ma_device_info* pb_infos = nullptr;
@@ -1200,8 +1169,13 @@ bool HWAudioDevice::isRunning() const {
     return running_ && impl_ && !impl_->counters.device_lost.load(std::memory_order_relaxed);
 }
 
+uint32_t HWAudioDevice::captureRingChannels() const {
+    return running_ ? impl_->capture_ring_ch : 0;
+}
+
 bool HWAudioDevice::startCaptureOnly(RingBuffer& capture_ring,
-                                      const HWAudioConfig& cfg) {
+                                      const HWAudioConfig& cfg,
+                                      uint32_t channels) {
     if (running_) stop();
     impl_->stream_notice.clear();
     if (!impl_->context_inited && !init()) return false;
@@ -1223,8 +1197,7 @@ bool HWAudioDevice::startCaptureOnly(RingBuffer& capture_ring,
     if (!resolveIdFromContext(impl_->context, cap_devices_, true,
                               captureSelection(cfg), &cap_id)) return false;
 
-    ::ma_uint32 ch_attempts[] = {1, 2, 0};
-    for (::ma_uint32 ch : ch_attempts) {
+    auto open = [&](::ma_uint32 ch) {
         ::ma_device_config config =
             ::ma_device_config_init(::ma_device_type_capture);
         config.sampleRate         = cfg.sample_rate;
@@ -1235,17 +1208,44 @@ bool HWAudioDevice::startCaptureOnly(RingBuffer& capture_ring,
         config.notificationCallback = device_notification_callback;
         config.pUserData          = impl_;
         if (cap_id) config.capture.pDeviceID = cap_id;
-
-        if (::ma_device_init(&impl_->context, &config, &impl_->device) == MA_SUCCESS) {
-            impl_->device_inited = true;
-            if (::ma_device_start(&impl_->device) == MA_SUCCESS) {
-                running_ = true;
-                impl_->counters.device_lost.store(false, std::memory_order_relaxed);
-                return true;
-            }
-            ::ma_device_uninit(&impl_->device);
-            impl_->device_inited = false;
+        if (::ma_device_init(&impl_->context, &config, &impl_->device) != MA_SUCCESS)
+            return false;
+        impl_->device_inited = true;
+        return true;
+    };
+    auto close = [&]() {
+        ::ma_device_uninit(&impl_->device);
+        impl_->device_inited = false;
+    };
+    auto startOpen = [&]() {
+        if (::ma_device_start(&impl_->device) == MA_SUCCESS) {
+            running_ = true;
+            impl_->counters.device_lost.store(false, std::memory_order_relaxed);
+            return true;
         }
+        close();
+        return false;
+    };
+
+    // Two channels: only from a device that has two. Of more than two, the
+    // device is opened as it is and channels 1 and 2 are taken, so that no
+    // channel map mixes the others into them.
+    if (channels == 2 && open(2)) {
+        const ::ma_uint32 native = impl_->device.capture.internalChannels;
+        bool ready = native >= 2;
+        if (native != 2) {
+            close();
+            ready = native > 2 && (open(native) || open(2));
+        }
+        if (ready) {
+            impl_->capture_ring_ch = 2;
+            if (startOpen()) return true;
+        }
+    }
+    impl_->capture_ring_ch = 1;
+    ::ma_uint32 ch_attempts[] = {1, 2, 0};
+    for (::ma_uint32 ch : ch_attempts) {
+        if (open(ch) && startOpen()) return true;
     }
     return false;
 }

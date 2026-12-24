@@ -31,8 +31,11 @@
  */
 #pragma once
 
+#include "stereo_decoder.hpp"
 #include "types.hpp"
 #include "opus_codec.hpp"
+#include "stereo_form.hpp"
+#include <functional>
 #include "frame.hpp"
 #include <array>
 #include <atomic>
@@ -205,7 +208,7 @@ public:
     MultiStreamCoordinator() {
         for (size_t i = 0; i < MAX_STREAMS; ++i) {
             tx_input_[i]    = std::make_unique<FloatRingBuffer>(48000);
-            rx_output_[i]   = std::make_unique<FloatRingBuffer>(48000);
+            rx_output_[i]   = std::make_unique<FloatRingBuffer>(96000);   // L, R frames
             side_output_[i] = std::make_unique<FloatRingBuffer>(48000);
         }
     }
@@ -228,6 +231,11 @@ public:
         // bitrate change, etc.
         tx_mid_[id].reset();
         tx_side_[id].reset();
+        tx_st_[id].reset();
+        source_mono_s_[id] = 0.0;
+        // The form of the last frame survives a new rate or setting, so that
+        // the hysteresis holds across it.
+        if (!cfg.enabled || cfg.channels != 2) form_[id] = StereoForm::Mono;
         rx_mid_[id].reset();
         rx_side_[id].reset();
 
@@ -309,7 +317,7 @@ public:
         mid_dec_cfg.sample_rate = STREAM_PLAYBACK_RATE;
         try {
             tx_mid_[id] = std::make_unique<OpusAudioEncoder>(mid_cfg);
-            rx_mid_[id] = std::make_unique<OpusAudioDecoder>(mid_dec_cfg);
+            rx_mid_[id] = std::make_unique<StereoDecoder>(mid_dec_cfg);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[streams] stream %zu disabled: Opus codec "
                          "could not be created (%s)\n", id, e.what());
@@ -317,6 +325,26 @@ public:
             rx_mid_[id].reset();
             cfg_[id].enabled = false;
             return;
+        }
+        // A stereo stream sent without a Side is coded by one two-channel
+        // encoder, in stereo or as mono by the stream's rate, so that a
+        // change between the two is made inside one codec.
+        if (cfg.channels == 2) {
+            OpusConfig st_cfg = mid_cfg;
+            st_cfg.channels = 2;
+            st_cfg.bitrate  = stereoEncoderBps(
+                cfg.bitrate_bps,
+                chooseStereoForm(mid_cfg.content == OpusContentType::Voice,
+                                 mid_cfg.frame_ms, cfg.bitrate_bps, form_[id]));
+            try {
+                tx_st_[id] = std::make_unique<OpusAudioEncoder>(st_cfg);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[streams] stream %zu disabled: stereo Opus "
+                             "encoder could not be created (%s)\n", id, e.what());
+                tx_st_[id].reset();
+                cfg_[id].enabled = false;
+                return;
+            }
         }
         if (stereo) {
             OpusConfig side_cfg = mid_cfg;
@@ -337,6 +365,46 @@ public:
                 rx_side_[id].reset();
             }
         }
+    }
+
+    /** What a stereo stream puts on the air. */
+    struct SendState {
+        bool       stereo_stream = false;  ///< enabled, two channels
+        StereoForm form          = StereoForm::Mono;
+        uint32_t   bps           = 0;      ///< stream rate after packet headers
+        uint32_t   needed_bps    = 0;      ///< rate at which it goes in stereo
+        bool       source_mono   = false;  ///< left has equaled right for 5 s
+    };
+    static constexpr double SOURCE_MONO_SECONDS = 5.0;
+
+    SendState sendState(size_t id) const {
+        SendState s;
+        if (id >= MAX_STREAMS) return s;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!cfg_[id].enabled || !tx_st_[id]) return s;
+        s.stereo_stream = true;
+        s.bps           = cfg_[id].bitrate_bps;
+        // The form of the next frame: the rate may have been planned anew
+        // since the last one.
+        s.form          = chooseStereoForm(
+            streamContentType(cfg_[id].app) == OpusContentType::Voice,
+            static_cast<float>(cfg_[id].frame_ms), s.bps, form_[id]);
+        s.needed_bps    = stereoNeededBps(
+            streamContentType(cfg_[id].app) == OpusContentType::Voice,
+            static_cast<float>(cfg_[id].frame_ms));
+        s.source_mono   = source_mono_s_[id] >= SOURCE_MONO_SECONDS - 1e-9;
+        return s;
+    }
+
+    /** Test seam: every packet given to the link by encodeIntoPackets(), with
+     *  the PCM its encoder was fed (interleaved, `channels` per frame). Called
+     *  with the coordinator locked. */
+    using EncoderTap = std::function<void(uint8_t stream, const float* pcm, size_t frames,
+                                          unsigned channels, const uint8_t* packet,
+                                          size_t bytes)>;
+    void setEncoderTapForTest(EncoderTap tap) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        tap_ = std::move(tap);
     }
 
     StreamConfig streamConfig(size_t id) const {
@@ -417,19 +485,22 @@ public:
      *  packet alone, without any framing) still has room; `add(stream, data,
      *  size)` takes one encoded packet and returns false when it cannot, in
      *  which case the packet is counted as dropped, as for a full
-     *  FrameBuilder. The caller owns the framing and the byte budget. */
+     *  FrameBuilder. The caller owns the framing and the byte budget. A
+     *  stereo stream is coded here in Opus stereo when its rate allows
+     *  (chooseStereoForm()), and as the mono mean of left and right when not. */
     template <class Fits, class Add>
     void encodeIntoPackets(Fits&& fits, Add&& add,
                            uint32_t stream_mask = 0xFFFFFFFFu) {
         encodeCore(std::forward<Fits>(fits), std::forward<Add>(add),
                    [](uint8_t, const uint8_t*, size_t) { return false; },
-                   false, stream_mask);
+                   false, stream_mask, true);
     }
 
 private:
     template <class Fits, class AddMid, class AddSide>
     void encodeCore(Fits&& fits, AddMid&& add_mid, AddSide&& add_side,
-                    bool side_on, uint32_t stream_mask = 0xFFFFFFFFu) {
+                    bool side_on, uint32_t stream_mask = 0xFFFFFFFFu,
+                    bool stereo_packets = false) {
         std::lock_guard<std::mutex> lk(mtx_);
 
         // Service order for this frame: start at the rotating cursor, then
@@ -466,7 +537,20 @@ private:
                 // duration (opusCbrPacketBytes mirrors libopus's integer
                 // arithmetic; DTX only ever makes a silent packet smaller),
                 // so the fit is known before the audio is spent on an encode.
-                if (!fits(cbrPacketBytes(*tx_mid_[id]))) {
+                // A change between stereo and mono is made here, between two
+                // Opus frames.
+                const bool own_stereo = stereo && stereo_packets && tx_st_[id];
+                OpusAudioEncoder* enc = tx_mid_[id].get();
+                StereoForm form = StereoForm::Mono;
+                if (own_stereo) {
+                    enc = tx_st_[id].get();
+                    form = chooseStereoForm(
+                        enc->config().content == OpusContentType::Voice,
+                        enc->config().frame_ms, cfg_[id].bitrate_bps, form_[id]);
+                    const uint32_t want = stereoEncoderBps(cfg_[id].bitrate_bps, form);
+                    if (enc->config().bitrate != want) enc->setBitrate(want);
+                }
+                if (!fits(cbrPacketBytes(*enc))) {
                     deferred[id] = true;
                     continue;
                 }
@@ -479,6 +563,15 @@ private:
                 // mid_pcm_ directly.
                 mid_pcm_.resize(frame_samples);
                 if (stereo) {
+                    bool same = true, silent = true;
+                    for (size_t i = 0; i < frame_samples; ++i) {
+                        same   = same && scratch_[2 * i] == scratch_[2 * i + 1];
+                        silent = silent && scratch_[2 * i] == 0.f && scratch_[2 * i + 1] == 0.f;
+                    }
+                    // Digital silence says nothing about the source.
+                    if (!same) source_mono_s_[id] = 0.0;
+                    else if (!silent)
+                        source_mono_s_[id] += static_cast<double>(cfg_[id].frame_ms) / 1000.0;
                     side_pcm_.resize(frame_samples);
                     for (size_t i = 0; i < frame_samples; ++i) {
                         float L = scratch_[2 * i + 0];
@@ -491,9 +584,25 @@ private:
                                 frame_samples * sizeof(float));
                 }
 
+                // A two-channel encoder takes two channels: the source, or
+                // the mean on both sides for a packet that is sent as mono.
+                const float* pcm = mid_pcm_.data();
+                if (own_stereo) {
+                    if (form == StereoForm::Mono) {
+                        for (size_t i = 0; i < frame_samples; ++i)
+                            scratch_[2 * i] = scratch_[2 * i + 1] = mid_pcm_[i];
+                    }
+                    enc->forceChannels(form == StereoForm::OpusStereo ? 2 : 1);
+                    form_[id] = form;
+                    pcm = scratch_.data();
+                }
+
                 // Encode Mid → mid_fb (always)
                 ByteVec mid_pkt;
-                if (!tx_mid_[id]->encode(mid_pcm_.data(), mid_pkt)) continue;
+                if (!enc->encode(pcm, mid_pkt)) continue;
+                if (tap_ && stereo_packets)
+                    tap_(id, pcm, frame_samples, enc->config().channels,
+                         mid_pkt.data(), mid_pkt.size());
                 if (!add_mid(id, mid_pkt.data(), mid_pkt.size())) {
                     // No room for THIS packet. Keep scanning -- a later
                     // stream's packet may still fit in what is left -- and
@@ -638,7 +747,9 @@ public:
             if (pkt.stream_id >= MAX_STREAMS) continue;
             const size_t id = pkt.stream_id;
             auto& mid_dec = rx_mid_[id];
-            if (!mid_dec) continue;
+            // Every stream that arrives is heard, whether or not this station
+            // has it enabled in its own table.
+            if (!mid_dec && !hearLocked(id)) continue;
             const bool stereo = (cfg_[id].channels == 2) &&
                                 rx_side_[id] && side_output_[id];
             const size_t side_k = mid_index[id]++;
@@ -666,7 +777,7 @@ public:
                         pkt.data.data(), pkt.data.size(), lost, dred_buf_);
                     if (filled > 0 && !dred_buf_.empty()) {
                         rx_output_[id]->write(dred_buf_.data(), dred_buf_.size());
-                        if (stereo) writeSilenceSide(id, dred_buf_.size());
+                        if (stereo) writeSilenceSide(id, dred_buf_.size() / 2);
                         dred_frames_[id] += mid_dec->lastDredFrames();
                         remaining = (filled >= static_cast<size_t>(lost))
                             ? 0 : lost - static_cast<int>(filled);
@@ -681,7 +792,7 @@ public:
                         if (mid_dec->decodePLC(decode_buf_) > 0) {
                             rx_output_[id]->write(decode_buf_.data(),
                                                   decode_buf_.size());
-                            if (stereo) writeSilenceSide(id, decode_buf_.size());
+                            if (stereo) writeSilenceSide(id, decode_buf_.size() / 2);
                         }
                     }
                     decode_buf_.clear();
@@ -689,7 +800,7 @@ public:
                                                decode_buf_) > 0) {
                         rx_output_[id]->write(decode_buf_.data(),
                                               decode_buf_.size());
-                        if (stereo) writeSilenceSide(id, decode_buf_.size());
+                        if (stereo) writeSilenceSide(id, decode_buf_.size() / 2);
                     }
                 }
                 lost_run_[id] = 0;
@@ -700,7 +811,7 @@ public:
                                                  decode_buf_);
             if (mid_n == 0) continue;
             rx_output_[id]->write(decode_buf_.data(), decode_buf_.size());
-            const size_t mid_written = decode_buf_.size();
+            const size_t mid_written = decode_buf_.size() / 2;
 
             // Stereo: write exactly one matching Side run for this Mid
             // packet — its paired transmitted Side if present and valid,
@@ -788,14 +899,36 @@ public:
 
     /** Pull decoded PCM out of a stream's playback ring. */
     size_t pullRX(size_t id, float* pcm, size_t max_samples) {
-        if (id >= MAX_STREAMS) return 0;
-        return rx_output_[id]->read(pcm, max_samples);
+        std::array<float, 1024> lr{};
+        size_t done = 0;
+        while (done < max_samples) {
+            const size_t got = pullRXFrames(id, lr.data(), std::min(max_samples - done, lr.size() / 2));
+            if (got == 0) break;
+            for (size_t i = 0; i < got; ++i) pcm[done + i] = 0.5f * (lr[2 * i] + lr[2 * i + 1]);
+            done += got;
+        }
+        return done;
     }
 
-    /** Number of decoded samples buffered for a stream. */
+    /** Decoded audio of one stream as interleaved L, R. Returns frames. A mono
+     *  stream has L = R; pullRX() gives (L+R)/2. */
+    size_t pullRXFrames(size_t id, float* lr, size_t max_frames) {
+        if (id >= MAX_STREAMS) return 0;
+        const size_t n = std::min(max_frames, rx_output_[id]->available() / 2);
+        return n ? rx_output_[id]->read(lr, n * 2) / 2 : 0;
+    }
+
+    /** Frames waiting for pullRXFrames(), or samples for pullRX(). */
     size_t rxAvailable(size_t id) const {
         if (id >= MAX_STREAMS) return 0;
-        return rx_output_[id]->available();
+        return rx_output_[id]->available() / 2;
+    }
+
+    /** True while the last second of the stream's packets was two-channel. */
+    bool rxStereo(size_t id) const {
+        if (id >= MAX_STREAMS) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        return rx_mid_[id] && rx_mid_[id]->stereo();
     }
 
     /** Pull decoded Side PCM for a stereo stream. Returns 0 for mono
@@ -1055,6 +1188,14 @@ public:
     }
 
 private:
+    /** The rate of a stereo stream's two-channel encoder: the stream's rate,
+     *  within what libopus takes for that many coded channels. */
+    static uint32_t stereoEncoderBps(uint32_t bps, StereoForm form) {
+        const uint32_t cap = std::min<uint32_t>(
+            opusMaxBitrate(form == StereoForm::OpusStereo ? 2 : 1), 510000u);
+        return std::clamp<uint32_t>(bps, 6000u, cap);
+    }
+
     /** Set one stream's total bitrate and retune its live encoders, splitting
      *  a stereo stream between Mid and Side by mid_side_split. Caller holds
      *  mtx_. */
@@ -1085,18 +1226,32 @@ private:
         }
     }
 
-    /** Extend every enabled stream's lost-run by `amount`, given either in
+    /** A decoder for a stream this station has not enabled, made when its
+     *  first packet arrives. Caller holds mtx_. */
+    bool hearLocked(size_t id) {
+        OpusConfig cfg{};
+        cfg.sample_rate = STREAM_PLAYBACK_RATE;
+        cfg.channels    = 1;
+        cfg.bitrate     = 24000;
+        cfg.frame_ms    = 20.f;
+        try {
+            rx_mid_[id] = std::make_unique<StereoDecoder>(cfg);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[streams] stream %zu cannot be decoded (%s)\n", id, e.what());
+            return false;
+        }
+        return true;
+    }
+
+    /** Extend the lost-run of every stream that has a decoder by `amount`, given either in
      *  Opus frames or in seconds of audio. Caller holds mtx_. */
     void addLostFramesLocked(double amount, bool in_opus_frames,
                              uint32_t stream_mask = 0xFFFFFFFFu) {
         for (size_t id = 0; id < MAX_STREAMS; ++id) {
             if (!((stream_mask >> id) & 1u)) continue;
-            if (!cfg_[id].enabled || !rx_mid_[id]) continue;
+            if (!rx_mid_[id]) continue;
             double frames = amount;
-            if (!in_opus_frames) {
-                if (cfg_[id].frame_ms == 0) continue;
-                frames = amount * 1000.0 / static_cast<double>(cfg_[id].frame_ms);
-            }
+            if (!in_opus_frames) frames = amount * 1000.0 / rx_mid_[id]->frameMs();
             lost_accum_[id] += frames;
             const double whole = std::floor(lost_accum_[id] + 1e-9);
             if (whole < 1.0) continue;
@@ -1113,11 +1268,17 @@ private:
     // Per-stream Mid encoder/decoder (mono). Always present for enabled
     // streams; carries (L+R)/2 for stereo or the raw audio for mono.
     std::array<std::unique_ptr<OpusAudioEncoder>, MAX_STREAMS> tx_mid_;
-    std::array<std::unique_ptr<OpusAudioDecoder>, MAX_STREAMS> rx_mid_;
+    std::array<std::unique_ptr<StereoDecoder>, MAX_STREAMS> rx_mid_;
     // Per-stream Side encoder/decoder (mono). Present only for stereo
     // streams; carries (L−R)/2. nullptr for mono streams.
     std::array<std::unique_ptr<OpusAudioEncoder>, MAX_STREAMS> tx_side_;
     std::array<std::unique_ptr<OpusAudioDecoder>, MAX_STREAMS> rx_side_;
+    // Two-channel encoder of a stereo stream sent without a Side, the form of
+    // its last frame, and how long left has equaled right.
+    std::array<std::unique_ptr<OpusAudioEncoder>, MAX_STREAMS> tx_st_;
+    std::array<StereoForm, MAX_STREAMS> form_{};
+    std::array<double, MAX_STREAMS> source_mono_s_{};
+    EncoderTap tap_;
     // TX input ring: interleaved L,R for stereo streams, mono for mono.
     std::array<std::unique_ptr<FloatRingBuffer>, MAX_STREAMS> tx_input_;
     // RX output ring: mono Mid PCM (live playback). Decoded Side is
@@ -1164,5 +1325,20 @@ private:
     std::vector<float> side_decode_buf_;  // Side decoder output
     std::vector<float> dred_buf_;    // DRED burst-recovery output
 };
+
+/** The stream panel's line under a stereo stream. */
+inline std::string streamSentText(const MultiStreamCoordinator::SendState& s) {
+    if (!s.stereo_stream) return std::string();
+    char buf[64];
+    if (s.form == StereoForm::Mono)
+        std::snprintf(buf, sizeof(buf), "Sent as mono: needs %.3g kb/s",
+                      static_cast<double>(s.needed_bps) / 1000.0);
+    else if (s.source_mono)
+        std::snprintf(buf, sizeof(buf), "Source is mono");
+    else
+        std::snprintf(buf, sizeof(buf), "Stereo %.1f kb/s",
+                      static_cast<double>(s.bps) / 1000.0);
+    return buf;
+}
 
 } // namespace gw

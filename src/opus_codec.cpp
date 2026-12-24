@@ -228,6 +228,12 @@ bool OpusAudioEncoder::encode(const float* pcm, std::vector<uint8_t>& packet) {
     return true;
 }
 
+bool OpusAudioEncoder::forceChannels(int channels) {
+    if (!enc_ || channels < 0 || channels > static_cast<int>(cfg_.channels)) return false;
+    return opus_encoder_ctl(enc_, OPUS_SET_FORCE_CHANNELS(
+        channels == 0 ? OPUS_AUTO : channels)) == OPUS_OK;
+}
+
 bool OpusAudioEncoder::setBitrate(uint32_t bitrate_bps) {
     if (!enc_ || bitrate_bps < 6000 || bitrate_bps > 510000) return false;
     cfg_.bitrate = bitrate_bps;

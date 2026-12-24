@@ -250,7 +250,10 @@ void AirAcquire::replaceStored(const std::vector<std::vector<PilotValues>>& fram
 }
 
 AirAcquire::Status AirAcquire::confirmByPayload() {
-    if (status_ == Status::Running && info_.word_known && info_.counter_known) status_ = Status::Confirmed;
+    if (status_ == Status::Running && info_.word_known && info_.counter_known) {
+        status_ = Status::Confirmed;
+        info_.by_payload = true;
+    }
     return status_;
 }
 

@@ -45,17 +45,17 @@ struct KnownPlan { uint32_t h, c, seed_p, seed_r; };
 // then the seven factory presets. The counter seeds are the searched best of
 // each pilot count.
 const KnownPlan kKnownPlans[] = {
-    {0x5C65FF63u, 0x70DA809Au, 0xCE7B2DE8u, 2u},        // FFT 64 at 12 kHz
-    {0xAC97C593u, 0x05FE53C9u, 0x6C22A73Bu, 2173u},     // SSB, two runs of 38
-    {0x430515DAu, 0x69D60272u, 0x8AEA394Au, 7u},        // FFT 128 at 24 kHz
-    {0xCFD3EA66u, 0xE1F3A9B7u, 0x2891B29Du, 19660u},    // FFT 256 at 48 kHz
-    {0xA6F0041Fu, 0xA20F54E5u, 0x4759342Cu, 2u},        // preset 0
-    {0xB191156Eu, 0x6AD7E79Du, 0xE5008E7Fu, 2827u},     // preset 1
-    {0x12AA9F08u, 0xD5A6ED91u, 0x03C8078Eu, 1658u},     // preset 2
-    {0xC30F17D7u, 0xE60B60EAu, 0xA1F799D1u, 16535u},    // preset 3
-    {0x440394FAu, 0x92308A15u, 0xDFBF1360u, 46230u},    // preset 4
-    {0xB0CD8D8Fu, 0xB208ACE4u, 0x7E6694B3u, 499u},      // preset 5
-    {0x84673315u, 0xCEAC7090u, 0x9C2E6EC2u, 2u},        // preset 6
+    {0xE76F4E72u, 0x3A9047B0u, 0xCE7B2DE8u, 2u},        // FFT 64 at 12 kHz
+    {0x387DD2DBu, 0x8353A1F8u, 0x6C22A73Bu, 2173u},     // SSB, two runs of 38
+    {0x242E3EBDu, 0xDBB145CEu, 0x8AEA394Au, 7u},        // FFT 128 at 24 kHz
+    {0x2CE3176Au, 0xE8EDBF96u, 0x2891B29Du, 19660u},    // FFT 256 at 48 kHz
+    {0x8DC4D671u, 0xB33413EEu, 0x4759342Cu, 2u},        // preset 0
+    {0xD65385BDu, 0xD98B12B6u, 0xE5008E7Fu, 2827u},     // preset 1
+    {0x0535FB78u, 0xAC475DCAu, 0x03C8078Eu, 1658u},     // preset 2
+    {0xBB76887Cu, 0xD9C1F37Fu, 0xA1F799D1u, 16535u},    // preset 3
+    {0x26420A50u, 0x78602BA9u, 0xDFBF1360u, 46230u},    // preset 4
+    {0x824104ACu, 0xBDAE0352u, 0x7E6694B3u, 499u},      // preset 5
+    {0x92A4FB7Fu, 0x04A9285Bu, 0x9C2E6EC2u, 2u},        // preset 6
 };
 
 int parity8(unsigned v) {

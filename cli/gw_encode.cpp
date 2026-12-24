@@ -35,6 +35,7 @@
 #include "ofdm.hpp"
 #include "carrier_link.hpp"
 #include "opus_codec.hpp"
+#include "stereo_form.hpp"
 #include "iq_converter.hpp"
 #include "snr_calculator.hpp"   // modulationName / fecRateName
 
@@ -308,6 +309,26 @@ static int run(int argc, char** argv) {
     oc.content     = OpusContentType::Music;
     oc.inband_fec  = false;
     OpusAudioEncoder enc(oc);
+    // Stereo or mono by the rate, as the modem application decides it. A
+    // stereo input sent as mono is the mean of left and right on both
+    // channels, coded as one.
+    bool send_mono = false;
+    if (info.channels == 2) {
+        const StereoForm form = chooseStereoForm(false, oc.frame_ms, opus_bps);
+        send_mono = form == StereoForm::Mono;
+        enc.forceChannels(send_mono ? 1 : 2);
+        if (send_mono) {
+            const uint32_t need = stereoNeededBps(false, oc.frame_ms);
+            if (bps_given)
+                cli::say(stderr, "Warning: at %u bps this stereo input is sent as mono; stereo "
+                                 "needs %u bps. To keep both channels, raise -b to %u (a faster "
+                                 "mode, -m/-f, may be needed to carry it).\n", opus_bps, need, need);
+            else
+                cli::say(stderr, "Warning: at %u bps this stereo input is sent as mono; stereo "
+                                 "needs %u bps. To keep both channels, pick a faster mode with "
+                                 "-m/-f, for example -m qam64.\n", opus_bps, need);
+        }
+    }
     const size_t opus_frame_samples = oc.frameSamplesTotal();
 
     // The stream against the link: what one Opus stream costs with its packet
@@ -369,21 +390,20 @@ static int run(int argc, char** argv) {
 
     // Encode one Opus frame worth of PCM (already zero-padded to a whole
     // frame by the caller), queue it, and send every frame the queue fills.
+    std::vector<float> mean_pair;
     auto encode_one = [&](const float* samples) -> bool {
         std::vector<uint8_t> opus_packet;
+        if (send_mono) {
+            mean_pair.resize(opus_frame_samples);
+            for (size_t i = 0; i + 1 < opus_frame_samples; i += 2)
+                mean_pair[i] = mean_pair[i + 1] = 0.5f * (samples[i] + samples[i + 1]);
+            samples = mean_pair.data();
+        }
         if (!enc.encode(samples, opus_packet)) {
             opus_error = true;
             return false;
         }
         last_packet_bytes = opus_packet.size();
-        // Bit 2 of a packet's first byte says it is coded in stereo (RFC 6716). Opus codes a stereo
-        // input as mono when the bitrate is too low for two channels.
-        if (packets == 0 && info.channels == 2 && !opus_packet.empty() &&
-            (opus_packet[0] & 0x04) == 0)
-            cli::say(stderr, "Warning: at %u bps Opus codes this stereo input as mono; "
-                     "a listener gets one channel. To keep both, %s\n", opus_bps,
-                     bps_given ? "raise -b (a faster -m/-f may be needed to carry it)."
-                               : "pick a faster mode with -m/-f, for example -m qam16.");
         if (!tx.push(0, opus_packet.data(), opus_packet.size())) {
             capacity_error = true;
             return false;

@@ -662,11 +662,10 @@ void testAmcKeepsCarrier2(QCoreApplication& app) {
           "carrier 1 decodes with no bad frame (" + counts(r.end.stats) + ")");
 }
 
-// A stereo stream and the reserved eighth stream are each said
-// once, however many rebuilds follow; the stereo stream is planned as mono at
-// its whole share and nothing is dropped.
+// The reserved eighth stream is said once, however many rebuilds follow; a
+// stereo stream raises no notice, takes its whole share, and nothing is dropped.
 void testNoticesOnce(QCoreApplication& app) {
-    std::printf("\n=== 10c. Stereo notice, and notices once across rebuilds ===\n");
+    std::printf("\n=== 10c. A stereo stream, and notices once across rebuilds ===\n");
     AudioEngine::StreamPacketCounts d;
     const std::vector<Step> steps = {
         {3.0, [](AudioEngine& e, AppState&) { e.onConfigChanged(); }},
@@ -681,14 +680,13 @@ void testNoticesOnce(QCoreApplication& app) {
         toneStreams(st);
     }, 12.0, steps, [&](AudioEngine& e) { d = e.streamPacketCounts(0, 0); });
     for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
-    check(countNotices(r, "is stereo") == 1,
-          "the stereo notice comes once across two rebuilds (" +
-              std::to_string(countNotices(r, "is stereo")) + ")");
+    check(countNotices(r, "is stereo") == 0 && countNotices(r, "mono mix") == 0,
+          "a stereo stream raises no notice of a mono mix");
     check(countNotices(r, "the eighth") == 1,
           "the reserved-stream notice comes once across two rebuilds (" +
               std::to_string(countNotices(r, "the eighth")) + ")");
     check(d.dropped == 0 && countNotices(r, "do not fit") == 0,
-          "the stereo stream, planned as mono, drops nothing (" +
+          "the stereo stream, at its whole share, drops nothing (" +
               std::to_string(d.dropped) + ")");
 }
 

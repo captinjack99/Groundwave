@@ -245,7 +245,6 @@ void AudioEngine::startup() {
         decoder_note_reported_ = false;
         stream8_reported_      = false;
         mic_rate_reported_     = 0;
-        stereo_mid_reported_   = 0;
         monitor_notice_reported_ = false;
         resample_notice_given_.clear();
         shared_notice_given_.clear();
@@ -594,7 +593,7 @@ void AudioEngine::initDSP(bool soft) {
         if (!soft) {
             for (auto& lane : monitor_) {
                 lane = MonitorLane{};
-                lane.ring = std::make_unique<RingBuffer>(MONITOR_RING_SIZE);
+                lane.ring = std::make_unique<RingBuffer>(2 * MONITOR_RING_SIZE);
             }
             // mic_captures_ was populated by syncConfig() above: one capture
             // device per distinct input_device among enabled Microphone streams.
@@ -2288,7 +2287,9 @@ void AudioEngine::allocateAudio(Carrier& c) {
                    .arg(lost_pct, 0, 'f', 0));
     }
     opus_enc_ = std::make_unique<OpusAudioEncoder>(ocfg);
-    opus_dec_ = std::make_unique<OpusAudioDecoder>(ocfg);
+    opus_dec_ = std::make_unique<StereoDecoder>(ocfg);
+    meters_ = {};
+    heard_other_ = false;
 }
 
 void AudioEngine::teardownDSP() {
@@ -2587,18 +2588,6 @@ void AudioEngine::syncConfig() {
         } else {
             mic_rate_reported_ &= ~bit;
         }
-        // The link layer carries one channel per stream (Mid, the mono mix):
-        // a stereo stream is sent as mono, with its whole share of the link.
-        if (sc.enabled && sc.channels == 2 && i != MAX_STREAMS - 1) {
-            if (!(stereo_mid_reported_ & bit)) {
-                stereo_mid_reported_ |= bit;
-                notify(QString("Stream %1 is stereo; this air interface carries "
-                               "one channel per stream, so it is sent as the mono "
-                               "mix (Mid) and received in both channels.").arg(i));
-            }
-        } else {
-            stereo_mid_reported_ &= ~bit;
-        }
     }
     // The eighth stream (id 7) is reserved by the link for the service
     // descriptor: say so once and run the other seven.
@@ -2636,9 +2625,23 @@ void AudioEngine::syncConfig() {
     // device, ensure a capture device + ring exists. Close any devices no
     // longer referenced by an enabled mic stream.
     std::map<std::string, const StreamConfig*> needed_devices;
+    std::map<std::string, uint32_t> needed_channels;
     for (const auto& sc : snapshot_streams) {
         if (sc.enabled && sc.source == StreamAudioSource::Microphone) {
             needed_devices.emplace(micKey(sc), &sc);
+            uint32_t& ch = needed_channels[micKey(sc)];
+            ch = std::max<uint32_t>(ch, sc.channels == 2 ? 2u : 1u);
+        }
+    }
+    // A device whose streams now need another channel count is opened again,
+    // as for a change of device.
+    for (auto it = mic_captures_.begin(); it != mic_captures_.end();) {
+        const auto need = needed_channels.find(it->first);
+        if (need != needed_channels.end() && need->second != it->second.wanted) {
+            if (it->second.dev) it->second.dev->stop();
+            it = mic_captures_.erase(it);
+        } else {
+            ++it;
         }
     }
     // Open newly-needed devices. Each HWAudioDevice enumerates afresh, so
@@ -2649,8 +2652,9 @@ void AudioEngine::syncConfig() {
         const StreamConfig& sc = *need.second;
         MicCapture mc;
         // It is read once a frame, so it holds the longest frame there can be.
+        mc.wanted = needed_channels[need.first];
         mc.ring = std::make_unique<RingBuffer>(
-            (kAirFrameMaxSeconds + 2) * size_t{kAudioSampleRate});
+            (kAirFrameMaxSeconds + 2) * size_t{kAudioSampleRate} * mc.wanted);
         mc.dev  = std::make_unique<HWAudioDevice>();
         mc.cfg.sample_rate    = kAudioSampleRate;  // audio rate, not RF
         mc.cfg.capture_device = sc.input_device;
@@ -2662,9 +2666,10 @@ void AudioEngine::syncConfig() {
             continue;
         }
         if (mc.dev->init()) {
-            ok = mc.dev->startCaptureOnly(*mc.ring, mc.cfg);
+            ok = mc.dev->startCaptureOnly(*mc.ring, mc.cfg, mc.wanted);
         }
         if (ok) {
+            mc.channels = mc.dev->captureRingChannels();
             once_.release("mic:" + need.first);
             mic_captures_.emplace(need.first, std::move(mc));
         } else {
@@ -2696,12 +2701,15 @@ void AudioEngine::syncConfig() {
             continue;
         }
         std::string p(sc.file_path);
+        const uint32_t stream_ch = sc.channels == 2 ? 2u : 1u;
         if (file_sources_[i] && file_sources_[i]->path == p &&
-            file_sources_[i]->sample_rate == sc.sample_rate) continue;
+            file_sources_[i]->sample_rate == sc.sample_rate &&
+            file_sources_[i]->channels == stream_ch) continue;
 
         auto src = std::make_unique<FileSource>();
         src->path = p;
         src->sample_rate = sc.sample_rate;
+        src->channels = stream_ch;
         auto refuse = [&](const QString& why) {
             notify(QString("Stream %1: '%2' %3 — the stream transmits silence.")
                        .arg(i).arg(QString::fromStdString(p)).arg(why));
@@ -2709,7 +2717,8 @@ void AudioEngine::syncConfig() {
         };
 
         // Tiny inline WAV reader (PCM 8/16/24/32-bit or float32, any channel
-        // count — collapsed to mono by averaging).
+        // count). A stereo stream keeps channels 1 and 2 as left and
+        // right; a mono stream takes the mean of all channels.
         std::FILE* f = std::fopen(p.c_str(), "rb");
         if (!f) { refuse("could not be opened"); continue; }
         const long long fsize = fileBytes(f);
@@ -2800,41 +2809,59 @@ void AudioEngine::syncConfig() {
         const size_t frames = data_len / (bytes_per * channels);
         if (frames == 0) { refuse("holds no complete sample frame"); continue; }
         src->samples.assign(frames, 0.f);
+        // Left goes to `samples` and right to `right`; they are resampled on
+        // the same ratio and then interleaved.
+        std::vector<float> right(stream_ch == 2 ? frames : 0, 0.f);
+        if (stream_ch == 2 && channels > 2 &&
+            once_.say("wavch:" + std::to_string(i) + p)) {
+            notify(QString("Stream %1: '%2' has %3 channels; channels 1 and 2 are "
+                           "used.").arg(i).arg(QString::fromStdString(p)).arg(channels));
+        }
         // Samples are read with memcpy from the byte buffer rather than
         // through a reinterpret_cast: `data` bodies are only word-aligned, so
         // a 24- or 32-bit cast can be misaligned, and the strict-aliasing
         // violation is real even when the hardware tolerates it.
         for (size_t fi = 0; fi < frames; ++fi) {
-            double mix = 0.0;
+            double mix = 0.0, one[2] = {0.0, 0.0};
             for (size_t c = 0; c < channels; ++c) {
                 const uint8_t* q = buf.data() + data_off +
                                    (fi * channels + c) * bytes_per;
+                double s = 0.0;
                 if (fmt_code == 3) {                     // IEEE float32
                     float v;
                     std::memcpy(&v, q, sizeof(float));
                     // A NaN or inf in a file would poison the Opus encoder.
-                    if (std::isfinite(v)) mix += static_cast<double>(v);
+                    if (std::isfinite(v)) s = static_cast<double>(v);
                 } else if (bits == 8) {                  // unsigned PCM
-                    mix += (static_cast<double>(q[0]) - 128.0) / 128.0;
+                    s = (static_cast<double>(q[0]) - 128.0) / 128.0;
                 } else if (bits == 16) {
                     int16_t v;
                     std::memcpy(&v, q, sizeof(int16_t));
-                    mix += static_cast<double>(v) / 32768.0;
+                    s = static_cast<double>(v) / 32768.0;
                 } else if (bits == 24) {
                     const int32_t v = static_cast<int32_t>(
                         (static_cast<uint32_t>(q[0]))       |
                         (static_cast<uint32_t>(q[1]) << 8)  |
                         (static_cast<uint32_t>(q[2]) << 16) |
                         ((q[2] & 0x80u) ? 0xFF000000u : 0u));
-                    mix += static_cast<double>(v) / 8388608.0;
+                    s = static_cast<double>(v) / 8388608.0;
                 } else {                                 // 32-bit PCM
                     int32_t v;
                     std::memcpy(&v, q, sizeof(int32_t));
-                    mix += static_cast<double>(v) / 2147483648.0;
+                    s = static_cast<double>(v) / 2147483648.0;
                 }
+                mix += s;
+                if (c < 2) one[c] = s;
             }
-            src->samples[fi] = static_cast<float>(
-                std::clamp(mix / static_cast<double>(channels), -1.0, 1.0));
+            if (stream_ch == 2) {
+                // A one-channel file is the same on both sides.
+                src->samples[fi] = static_cast<float>(std::clamp(one[0], -1.0, 1.0));
+                right[fi] = static_cast<float>(
+                    std::clamp(channels > 1 ? one[1] : one[0], -1.0, 1.0));
+            } else {
+                src->samples[fi] = static_cast<float>(
+                    std::clamp(mix / static_cast<double>(channels), -1.0, 1.0));
+            }
         }
         // Resample to the stream rate via the polyphase L/M rational
         // resampler. It runs once at file-load time so the cost is amortized
@@ -2852,16 +2879,26 @@ void AudioEngine::syncConfig() {
             // output sample needs, so it no longer materialises an n_in x L
             // intermediate. The linear-interpolation fallback that guard used
             // to select was also the audibly worse path.
-            RationalResampler rs(L, M);
-            std::vector<float> resampled(rs.outputCount(src->samples.size())
-                                          + static_cast<size_t>(L) + 16);
-            size_t n_out = rs.process(src->samples.data(),
-                                       src->samples.size(),
-                                       resampled.data());
-            resampled.resize(n_out);
-            src->samples.swap(resampled);
+            auto resample = [&](std::vector<float>& x) {
+                RationalResampler rs(L, M);
+                std::vector<float> resampled(rs.outputCount(x.size())
+                                              + static_cast<size_t>(L) + 16);
+                const size_t n_out = rs.process(x.data(), x.size(), resampled.data());
+                resampled.resize(n_out);
+                x.swap(resampled);
+            };
+            resample(src->samples);
+            if (stream_ch == 2) resample(right);
         }
         if (src->samples.empty()) { refuse("resampled to nothing"); continue; }
+        if (stream_ch == 2) {
+            std::vector<float> both(2 * src->samples.size());
+            for (size_t k = 0; k < src->samples.size(); ++k) {
+                both[2 * k]     = src->samples[k];
+                both[2 * k + 1] = right[k];
+            }
+            src->samples.swap(both);
+        }
         src->pos = 0;
         file_sources_[i] = std::move(src);
     }
@@ -3196,7 +3233,13 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
     // Mic captures (per-device): same recovery logic applied to each
     // open device. If any specific device dropped (USB unplug, driver
     // restart) we try to re-acquire just that one, by the identity it was
-    // opened with.
+    // opened with. It may come back with another channel count, so nothing
+    // captured before stays in the ring to be read in the new layout.
+    const auto restartCapture = [](MicCapture& mc) {
+        float stale[512];
+        while (mc.ring->read(stale, 512) > 0) {}
+        return mc.dev->startCaptureOnly(*mc.ring, mc.cfg, mc.wanted);
+    };
     for (auto& kv : mic_captures_) {
         auto& mc = kv.second;
         if (mc.dev && !mc.dev->isRunning() && mc.ring) {
@@ -3207,12 +3250,13 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
                     "holds it exclusively\n", kv.first.c_str());
                 std::fflush(stderr);
                 if (once_.say("mic:" + kv.first)) notify(kMicConflictNotice);
-            } else if (!mc.dev->startCaptureOnly(*mc.ring, mc.cfg)) {
+            } else if (!restartCapture(mc)) {
                 std::fprintf(stderr,
                     "[engine] mic capture restart failed on device %s\n",
                     kv.first.c_str());
                 std::fflush(stderr);
             } else {
+                mc.channels = mc.dev->captureRingChannels();
                 std::fprintf(stderr,
                     "[engine] mic capture recovered on device %s\n",
                     kv.first.c_str());
@@ -3516,6 +3560,10 @@ void AudioEngine::processTick() {
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         state_.stats = live_stats_;
+        // Said on every tick: the source turns out to be mono only after a
+        // while, and the form changes with the rate.
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            status_.stream_sent[i] = streamSentText(streams_.sendState(i));
         state_.engine_status = status_;
         state_.agc_gain_db = agcDisplayDb();
     }
@@ -3824,18 +3872,21 @@ void AudioEngine::pumpAudioSources(double seconds, uint32_t stream_mask, double 
         // What the rest of the frame will still read is not late either.
         const size_t lead = kAudioSampleRate / 10 +
             static_cast<size_t>(std::ceil(still_due_s * static_cast<double>(kAudioSampleRate)));
-        size_t avail = mc.ring->available();
+        // All counts are whole frames of the ring's channel count.
+        const size_t ring_ch = std::max<uint32_t>(mc.channels, 1u);
+        size_t avail = mc.ring->available() / ring_ch;
         if (avail > n + lead) {
-            std::vector<float> discard(std::min<size_t>(avail - n - lead, 8192));
+            std::vector<float> discard(std::min<size_t>(avail - n - lead, 4096) * ring_ch);
             while (avail > n + lead) {
                 const size_t k = mc.ring->read(
-                    discard.data(), std::min(discard.size(), avail - n - lead));
+                    discard.data(),
+                    std::min(discard.size() / ring_ch, avail - n - lead) * ring_ch) / ring_ch;
                 if (k == 0) break;
                 avail -= k;
             }
         }
-        mc.frame.assign(n, 0.f);
-        mc.ring->read(mc.frame.data(), n);
+        mc.frame.assign(n * ring_ch, 0.f);
+        mc.ring->read(mc.frame.data(), std::min(n, avail) * ring_ch);
     }
 
     std::vector<float> pcm;
@@ -3848,11 +3899,10 @@ void AudioEngine::pumpAudioSources(double seconds, uint32_t stream_mask, double 
         if (sc.source == StreamAudioSource::Microphone) {
             auto it = mic_captures_.find(micKey(sc));
             if (it == mic_captures_.end()) continue;   // reported at open
-            const auto& fr = it->second.frame;
-            pcm.assign(fr.size() * ch, 0.f);
-            for (size_t i = 0; i < fr.size(); ++i) {
-                for (size_t c = 0; c < ch; ++c) pcm[i * ch + c] = fr[i];
-            }
+            const MicCapture& mc = it->second;
+            const uint32_t ring_ch = std::max<uint32_t>(mc.channels, 1u);
+            captureToStream(mc.frame.data(), mc.frame.size() / ring_ch, ring_ch,
+                            static_cast<unsigned>(ch), pcm);
             if (!pcm.empty()) streams_.pushTX(id, pcm.data(), pcm.size());
             continue;
         }
@@ -3865,11 +3915,12 @@ void AudioEngine::pumpAudioSources(double seconds, uint32_t stream_mask, double 
         if (sc.source == StreamAudioSource::File && file_sources_[id] &&
             !file_sources_[id]->samples.empty()) {
             auto& fs = *file_sources_[id];
-            // Loop the WAV. Mono → broadcast to all channels.
+            // Loop the WAV. It was loaded in the stream's channel count.
+            const size_t frames = fs.samples.size() / fs.channels;
             for (size_t i = 0; i < n; ++i) {
-                const float v = fs.samples[fs.pos];
-                fs.pos = (fs.pos + 1) % fs.samples.size();
-                for (size_t c = 0; c < ch; ++c) pcm[i * ch + c] = v;
+                for (size_t c = 0; c < ch; ++c)
+                    pcm[i * ch + c] = fs.samples[fs.pos * fs.channels + std::min<size_t>(c, fs.channels - 1)];
+                fs.pos = (fs.pos + 1) % frames;
             }
         } else if (sc.source == StreamAudioSource::TestTone) {
             const float fs = static_cast<float>(sc.sample_rate);
@@ -3879,7 +3930,18 @@ void AudioEngine::pumpAudioSources(double seconds, uint32_t stream_mask, double 
                 stream_tone_phase_[id] += dphi;
                 if (stream_tone_phase_[id] > 2.f * static_cast<float>(M_PI))
                     stream_tone_phase_[id] -= 2.f * static_cast<float>(M_PI);
-                for (size_t c = 0; c < ch; ++c) pcm[i * ch + c] = v;
+                pcm[i * ch] = v;
+            }
+            // A stereo stream has 1.5 times the set tone on the right, so
+            // that left, right, and crossed channels can be told apart.
+            if (ch == 2) {
+                float& phase = stream_tone_phase_right_[id];
+                for (size_t i = 0; i < n; ++i) {
+                    pcm[2 * i + 1] = sc.tone_amplitude * std::sin(phase);
+                    phase += 1.5f * dphi;
+                    if (phase > 2.f * static_cast<float>(M_PI))
+                        phase -= 2.f * static_cast<float>(M_PI);
+                }
             }
         }
         // Silence (and a File source that failed to load) stays zeros.
@@ -4424,10 +4486,31 @@ std::vector<RingBuffer*> AudioEngine::monitorRings() const {
     return rings;
 }
 
-size_t AudioEngine::readMonitor(float* out, size_t n) {
+size_t AudioEngine::readMonitorFrames(float* lr, size_t frames) {
     const std::vector<RingBuffer*> rings = monitorRings();
-    std::vector<float> scratch(n);
-    return ringsReadMixed(rings.data(), rings.size(), out, n, scratch.data());
+    std::vector<float> scratch(2 * frames);
+    return ringsReadMixedFrames(rings.data(), rings.size(), lr, frames, scratch.data());
+}
+
+void AudioEngine::paceMonitorForTest(size_t id, double ppm, size_t spare) {
+    pumpMonitor();
+    MonitorLane& lane = monitor_[id];
+    lane.low_from = std::chrono::duration<double>(engineNow().time_since_epoch()).count();
+    lane.paced = true;
+    lane.pace.setStep(1.0 + ppm * 1e-6);
+    lane.spare = spare;
+}
+
+void AudioEngine::queueMonitorForTest(size_t id, const float* lr, size_t frames) {
+    queueMonitor(id, lr, frames);
+    pumpMonitor();
+}
+
+size_t AudioEngine::readMonitor(float* out, size_t n) {
+    std::vector<float> lr(2 * n);
+    const size_t most = readMonitorFrames(lr.data(), n);
+    framesToDevice(lr.data(), n, out, 1);
+    return most;
 }
 
 size_t AudioEngine::monitorBacklog() const {
@@ -4449,8 +4532,8 @@ void AudioEngine::pumpMonitor() {
         MonitorLane& lane = monitor_[id];
         if (!lane.ring) continue;
         // Moved in large pieces: the front of a long queue is not cheap to take off.
-        const size_t n = std::min(lane.ring->space(), lane.wait.size());
-        if (n > 0 && (n == lane.wait.size() || n >= MONITOR_RING_SIZE / 4)) {
+        const size_t n = std::min(lane.ring->space(), lane.wait.size()) & ~size_t{1};
+        if (n > 0 && (n == lane.wait.size() || n >= MONITOR_RING_SIZE / 2)) {
             lane.ring->write(lane.wait.data(), n);
             lane.wait.erase(lane.wait.begin(), lane.wait.begin() + static_cast<ptrdiff_t>(n));
         }
@@ -4490,19 +4573,23 @@ size_t AudioEngine::monitorLimit(size_t id) const {
            static_cast<size_t>(monitor_[id].hold_s * static_cast<double>(kAudioSampleRate));
 }
 
-void AudioEngine::queueMonitor(size_t id, const float* pcm, size_t n) {
+void AudioEngine::queueMonitor(size_t id, const float* lr, size_t n) {
     MonitorLane& lane = monitor_[id];
     if (!lane.ring) return;
     lane.fed = lane.fed || n > 0;
     std::vector<float> paced;
     if (lane.paced) {
+        // L and R ride the real and imaginary parts, so they cannot drift apart.
         ComplexBuf in(n), out;
-        for (size_t i = 0; i < n; ++i) in[i] = ComplexSample(pcm[i], 0.f);
+        for (size_t i = 0; i < n; ++i) in[i] = ComplexSample(lr[2 * i], lr[2 * i + 1]);
         lane.pace.process(in, out);
-        paced.resize(out.size());
-        for (size_t i = 0; i < out.size(); ++i) paced[i] = out[i].real();
-        pcm = paced.data();
-        n   = paced.size();
+        paced.resize(2 * out.size());
+        for (size_t i = 0; i < out.size(); ++i) {
+            paced[2 * i]     = out[i].real();
+            paced[2 * i + 1] = out[i].imag();
+        }
+        lr = paced.data();
+        n  = out.size();
     }
     const size_t limit = monitorLimit(id);
     constexpr size_t kBlock = 480;             // 10 ms
@@ -4513,19 +4600,23 @@ void AudioEngine::queueMonitor(size_t id, const float* pcm, size_t n) {
     std::vector<float> faded;
     if (before == 0 && n > 0) {
         const size_t rise = std::min<size_t>(n, kAudioSampleRate / 200);
-        faded.assign(pcm, pcm + n);
-        for (size_t i = 0; i < rise; ++i)
-            faded[i] *= static_cast<float>(i) / static_cast<float>(kAudioSampleRate / 200);
-        pcm = faded.data();
+        faded.assign(lr, lr + 2 * n);
+        for (size_t i = 0; i < 2 * rise; ++i)
+            faded[i] *= static_cast<float>(i / 2) / static_cast<float>(kAudioSampleRate / 200);
+        lr = faded.data();
     }
     size_t taken = 0, cut = 0;
     for (size_t at = 0; at < n; at += kBlock) {
         const size_t len = std::min(kBlock, n - at);
         // A lane with more waiting than it needs catches up in the pauses:
         // every other quiet block is left out, so a pause is halved at most.
-        float power = 0.f;
-        for (size_t i = 0; i < len; ++i) power += pcm[at + i] * pcm[at + i];
-        const bool quiet = len == kBlock && power < kQuiet * static_cast<float>(kBlock);
+        // A block is quiet only if both channels are.
+        float left = 0.f, right = 0.f;
+        for (size_t i = at; i < at + len; ++i) {
+            left  += lr[2 * i] * lr[2 * i];
+            right += lr[2 * i + 1] * lr[2 * i + 1];
+        }
+        const bool quiet = len == kBlock && std::max(left, right) < kQuiet * static_cast<float>(kBlock);
         if (quiet && lane.quiet && lane.spare >= kBlock) {
             lane.spare -= kBlock;
             lane.quiet = false;
@@ -4534,21 +4625,79 @@ void AudioEngine::queueMonitor(size_t id, const float* pcm, size_t n) {
         lane.quiet = quiet;
         const size_t room = limit - std::min(limit, before + taken);
         const size_t take = std::min(room, len);
-        lane.wait.insert(lane.wait.end(), pcm + at, pcm + at + take);
+        lane.wait.insert(lane.wait.end(), lr + 2 * at, lr + 2 * (at + take));
         taken += take;
         cut   += len - take;
     }
     if (cut > 0) monitor_dropped_.fetch_add(cut, std::memory_order_relaxed);
 }
 
+void AudioEngine::noteAudio(size_t id, const float* lr, size_t frames, bool stereo) {
+    StreamMeter& m = meters_[id];
+    for (size_t i = 0; i < frames; ++i) {
+        if (m.filled == kAudioSampleRate / 10) {
+            m.at = (m.at + 1) % m.left.size();
+            m.left[m.at] = m.right[m.at] = 0.0;
+            m.count[m.at] = 0;
+            m.filled = 0;
+        }
+        m.left[m.at]  += static_cast<double>(lr[2 * i]) * lr[2 * i];
+        m.right[m.at] += static_cast<double>(lr[2 * i + 1]) * lr[2 * i + 1];
+        ++m.count[m.at];
+        ++m.filled;
+    }
+    m.stereo = stereo;
+    m.heard  = engineNow();
+}
+
+void AudioEngine::publishStreamAudio() {
+    std::array<float, MAX_STREAMS> left, right;
+    std::array<StreamAudio, MAX_STREAMS> kind{};
+    left.fill(-60.f);
+    right.fill(-60.f);
+    const auto now = engineNow();
+    for (size_t id = 0; id < MAX_STREAMS; ++id) {
+        StreamMeter& m = meters_[id];
+        size_t n = 0;
+        double l = 0.0, r = 0.0;
+        for (size_t k = 0; k < m.count.size(); ++k) {
+            n += m.count[k];
+            l += m.left[k];
+            r += m.right[k];
+        }
+        if (n == 0) continue;
+        if (now - m.heard > std::chrono::seconds(1)) {   // nothing for a second
+            m = StreamMeter{};
+            continue;
+        }
+        const auto db = [n](double sum) {
+            return static_cast<float>(std::max(-60.0, 10.0 * std::log10(sum / static_cast<double>(n) + 1e-12)));
+        };
+        left[id]  = db(l);
+        right[id] = db(r);
+        kind[id]  = m.stereo ? StreamAudio::Stereo : StreamAudio::Mono;
+    }
+    std::lock_guard<std::mutex> lock(state_.mtx);
+    state_.stream_rms_db       = left;
+    state_.stream_rms_right_db = right;
+    state_.stream_audio        = kind;
+}
+
 void AudioEngine::deliverFrame(Carrier& c, const ParsedFrame& parsed) {
-    if (streams_.activeCount() > 0) {
+    // A listener with no stream enabled hears every stream that arrives, too.
+    for (const auto& pkt : parsed.packets) heard_other_ = heard_other_ || pkt.stream_id != 0;
+    if (streams_.activeCount() > 0 || heard_other_) {
         streams_.onParsedFrame(parsed);
         return;
     }
     // No-stream path (carrier 1 only): every packet of stream 0, in order.
     if (c.index != 0 || !opus_dec_) return;
-    std::vector<float> pcm_out;
+    std::vector<float> lr;
+    const auto play = [this, &lr]() {
+        const size_t n = lr.size() / 2;
+        noteAudio(0, lr.data(), n, opus_dec_->stereo());
+        queueMonitor(0, lr.data(), n);
+    };
     for (const auto& pkt : parsed.packets) {
         if (pkt.stream_id != 0) continue;
         if (legacy_lost_frac_ >= 1.0) {
@@ -4556,25 +4705,23 @@ void AudioEngine::deliverFrame(Carrier& c, const ParsedFrame& parsed) {
             const size_t k = std::min<size_t>(
                 16, static_cast<size_t>(legacy_lost_frac_));
             legacy_lost_frac_ -= static_cast<double>(k);
-            for (size_t j = 0; j < k; ++j) {
-                pcm_out.clear();
-                if (opus_dec_->decodePLC(pcm_out) > 0) queueMonitor(0, pcm_out.data(), pcm_out.size());
-            }
+            for (size_t j = 0; j < k; ++j)
+                if (opus_dec_->decodePLC(lr) > 0) play();
             legacy_lost_frac_ = 0.0;
         }
-        pcm_out.clear();
-        if (opus_dec_->decode(pkt.data.data(), pkt.data.size(), pcm_out) > 0) {
-            queueMonitor(0, pcm_out.data(), pcm_out.size());
-        }
+        if (opus_dec_->decode(pkt.data.data(), pkt.data.size(), lr) > 0) play();
     }
 }
 
 void AudioEngine::frameLost(Carrier& c, double frame_s) {
     // A lost frame lost a frame period of audio, not one Opus frame: tell
     // the decoders the duration so concealment keeps real time.
-    streams_.onFrameLostDuration(frame_s, c.stream_mask);
+    // A stream that no carrier claims (not enabled here) counts with carrier 1.
+    uint32_t mask = c.stream_mask;
+    if (c.index == 0) mask |= ~(carriers_[0].stream_mask | carriers_[1].stream_mask);
+    streams_.onFrameLostDuration(frame_s, mask);
     if (c.index == 0 && streams_.activeCount() == 0 && opus_dec_) {
-        const double f_ms = static_cast<double>(opus_dec_->config().frame_ms);
+        const double f_ms = opus_dec_->frameMs();
         if (f_ms > 0.0) legacy_lost_frac_ += frame_s * 1000.0 / f_ms;
     }
 }
@@ -7252,32 +7399,35 @@ void AudioEngine::rebuildCarrier1Now() {
 }
 
 void AudioEngine::drainPlayback() {
-    // Every stream plays in the middle. A stereo stream arrives as its Mid
-    // (mono) signal: the Side layer rode the hierarchical modulation, which is
-    // not on this air interface yet. The device drains at its own clock, and
-    // concealment after an outage fills in audio for air time it has already
-    // played as silence, so a lane is bounded (queueMonitor).
-    std::array<float, 2048> pcm{};
-    for (size_t id = 0; streams_.activeCount() > 0 && id < MAX_STREAMS; ++id) {
-        while (const size_t got = streams_.pullRX(id, pcm.data(), std::min(pcm.size(), streams_.rxAvailable(id)))) {
-            // Tee: per-stream WAV recorder (Mid PCM — recorders are mono).
-            // Guarded against a concurrent start/stopStreamRecording().
+    // A stream is L, R from its decoder to the monitor and to its recording. The
+    // device drains at its own clock, and concealment after an outage fills in
+    // audio for air time it has already played as silence, so a lane is bounded
+    // (queueMonitor).
+    std::array<float, 2048> lr{};
+    for (size_t id = 0; id < MAX_STREAMS; ++id) {
+        while (const size_t got = streams_.pullRXFrames(id, lr.data(), lr.size() / 2)) {
+            // Tee: per-stream WAV recorder, guarded against a concurrent
+            // start/stopStreamRecording(). A one-channel file takes (L+R)/2.
             QString ended;
             {
                 std::lock_guard<std::mutex> lk(io_mtx_);
                 if (stream_recorders_[id] && stream_recorders_[id]->f) {
                     auto& r = *stream_recorders_[id];
-                    std::vector<int16_t> i16(got);
-                    for (size_t k = 0; k < got; ++k)
-                        i16[k] = static_cast<int16_t>(std::clamp(pcm[k], -1.f, 1.f) * 32767.f);
-                    // The most a WAV header can state, in whole samples.
-                    uint64_t most = (0xFFFFFFFFull - 36ull) & ~1ull;
+                    const uint64_t frame_bytes = 2ull * r.channels;
+                    std::vector<int16_t> i16(got * r.channels);
+                    for (size_t k = 0; k < i16.size(); ++k) {
+                        const float x = r.channels == 2 ? lr[k] : 0.5f * (lr[2 * k] + lr[2 * k + 1]);
+                        i16[k] = static_cast<int16_t>(std::clamp(x, -1.f, 1.f) * 32767.f);
+                    }
+                    // The most a WAV header can state, in whole frames.
+                    uint64_t most = 0xFFFFFFFFull - 36ull;
                     if (const uint64_t t = test_wav_bytes_.load()) most = t;
-                    const uint64_t done = r.frames_written * 2;
+                    most -= most % frame_bytes;
+                    const uint64_t done = r.frames_written * frame_bytes;
                     const size_t fits = static_cast<size_t>(
-                        std::min<uint64_t>(got, done < most ? (most - done) / 2 : 0));
+                        std::min<uint64_t>(got, done < most ? (most - done) / frame_bytes : 0));
                     const uint64_t disk = test_disk_bytes_.load();
-                    bool ok = !(disk && done + fits * 2 > disk) && r.write(i16.data(), fits);
+                    bool ok = !(disk && done + fits * frame_bytes > disk) && r.write(i16.data(), fits);
                     // Every 2 s of sound, so a crash costs little.
                     if (ok && r.frames_written - r.frames_in_header >= 2ull * r.sample_rate)
                         ok = r.flushHeader();
@@ -7294,9 +7444,11 @@ void AudioEngine::drainPlayback() {
                 }
             }
             if (!ended.isEmpty()) reportFile(ended);
-            queueMonitor(id, pcm.data(), got);
+            noteAudio(id, lr.data(), got, streams_.rxStereo(id));
+            queueMonitor(id, lr.data(), got);
         }
     }
+    publishStreamAudio();
     pumpMonitor();
 }
 
@@ -7334,7 +7486,7 @@ void writeWavHeader(std::FILE* f, uint32_t sr, uint16_t ch,
 
 bool AudioEngine::WavRecorder::write(const int16_t* samples, size_t n) {
     if (!f) return false;
-    if (std::fwrite(samples, sizeof(int16_t), n, f) != n) return false;
+    if (std::fwrite(samples, sizeof(int16_t), n * channels, f) != n * channels) return false;
     frames_written += n;
     return true;
 }
@@ -7354,7 +7506,10 @@ bool AudioEngine::WavRecorder::finish() {
     uint64_t bytes = frames_written * channels * 2;
     // After a failed write the header states no more than the file holds.
     const long long end = fileBytes(f);
-    if (end >= 44) bytes = std::min<uint64_t>(bytes, static_cast<uint64_t>(end - 44) & ~1ull);
+    if (end >= 44) {
+        const uint64_t held = static_cast<uint64_t>(end - 44);
+        bytes = std::min<uint64_t>(bytes, held - held % (2ull * channels));   // whole frames
+    }
     std::clearerr(f);
     writeWavHeader(f, sample_rate, channels, static_cast<uint32_t>(bytes));
     ok = !std::ferror(f) && ok;
@@ -7399,7 +7554,14 @@ bool AudioEngine::startStreamRecording(size_t id, const std::string& path) {
     auto rec = std::make_unique<WavRecorder>();
     // Decoded stream PCM is at the fixed audio rate, NOT the RF rate.
     rec->sample_rate = kAudioSampleRate;
-    rec->channels    = 1;
+    // Two channels if the stream is stereo now or its panel says so; the
+    // header then holds for the whole file.
+    bool two = streams_.rxStereo(id);
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        two = two || state_.stream_configs[id].channels == 2;
+    }
+    rec->channels    = two ? 2 : 1;
     rec->path        = path;
     errno = 0;
     rec->f = std::fopen(path.c_str(), "wb");

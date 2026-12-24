@@ -4,6 +4,7 @@
  */
 #include "air_stream.hpp"
 
+#include "layer_cells.hpp"
 #include "symbol_mapper.hpp"
 
 #include <algorithm>
@@ -19,6 +20,23 @@ namespace {
 constexpr uint32_t kRecvRing = 128;   ///< frames whose arrival the decoder remembers
 
 uint64_t ceilDiv(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
+
+/** A codeword or filler index of one layer. */
+uint16_t layerIndex(uint8_t layer, uint64_t index) {
+    return static_cast<uint16_t>(index + (layer ? 0x8000u : 0u));
+}
+
+/** The mean posterior magnitude at which a weak layer's confidence is 0 and 1. */
+struct ConfidenceScale { float a0, a1; };
+ConfidenceScale confidenceScale(FECRate rate) {
+    switch (rate) {
+        case FECRate::Rate_1_4: return {9.5f, 14.f};
+        case FECRate::Rate_1_3: return {11.9f, 18.f};
+        case FECRate::Rate_2_3: return {12.5f, 19.f};
+        default:                return {11.5f, 18.f};
+    }
+}
+constexpr size_t kConfidenceWords = 8;
 
 // =========================================================================
 // The grid of one period for one mode
@@ -251,6 +269,7 @@ struct AirStreamEncoder::Impl {
     Conv* cur_conv = nullptr;
 
     bool started = false, fresh = false, laid = false;
+    uint64_t end_Z = std::numeric_limits<uint64_t>::max();   ///< no frames from this superframe on
     uint64_t Zn = 0;
     uint32_t fn = 0;
     uint8_t seq = 0;
@@ -288,7 +307,8 @@ struct AirStreamEncoder::Impl {
     }
     uint64_t flushOf(const PeriodInfo& p, const ModeCtx& m) const {
         const ModeCtx& next = (pend && pend_Z == p.Z + 1) ? *pend : m;
-        return (p.last_of_superframe && needsFlush(m, next)) ? m.il.conv.D_il : 0;
+        const bool ends = p.Z + 1 == end_Z;
+        return (p.last_of_superframe && (ends ? m.robust() : needsFlush(m, next))) ? m.il.conv.D_il : 0;
     }
 
     size_t nextPayload(LinkServiceShare* share) const;
@@ -374,7 +394,7 @@ struct AirStreamEncoder::Impl {
         seq = static_cast<uint8_t>((seq + 1) & 31u);
         ++st.containers;
         st.container_bytes += shape.container_bytes;
-        cur->codec->encode(shape, c, static_cast<uint8_t>(pi.f_r), static_cast<uint16_t>(i),
+        cur->codec->encode(shape, c, static_cast<uint8_t>(pi.f_r), layerIndex(cfg.layer, i),
                            unit_buf.data(), unit_buf.data() + shape.cells, static_cast<size_t>(rep));
         unit_idx = static_cast<int64_t>(i);
         unit_start = i * lay->C;
@@ -520,6 +540,7 @@ bool AirStreamEncoder::start(uint64_t Z, uint32_t f, uint8_t mode) {
     m.pend = nullptr;
     m.cur_conv = nullptr;
     m.started = true;
+    m.end_Z = std::numeric_limits<uint64_t>::max();
     m.fresh = true;
     m.laid = false;
     m.Zn = Z;
@@ -557,6 +578,24 @@ bool AirStreamEncoder::scheduleModeChange(uint8_t mode, uint64_t& Z_effective) {
     m.pend = nm;
     m.pend_Z = Z_e;
     Z_effective = Z_e;
+    return true;
+}
+
+bool AirStreamEncoder::scheduleEnd(uint64_t Z_end) {
+    Impl& m = *impl_;
+    if (!m.ok || !m.started || Z_end <= m.Zn) return false;
+    const PeriodInfo last = periodOf(m.fr, m.cfg.preamble_restarts, m.cfg.P_pre,
+                                     Z_end * kAirSuperframeFrames - 1);
+    if (Z_end == m.Zn + 1 && m.fn >= last.f_r && m.laid) return false;
+    // Build the flush layout now, off the real-time path.
+    const ModeCtx& mode = (m.pend && m.pend_Z < Z_end) ? *m.pend : *m.cur;
+    if (mode.robust()) {
+        std::string why;
+        ModeCtx* mc = nullptr;
+        for (auto& c : m.modes) if (c.get() == &mode) mc = c.get();
+        if (!mc || !mc->layout(last.N, mc->il.conv.D_il, why)) { m.why = why; return false; }
+    }
+    m.end_Z = Z_end;
     return true;
 }
 
@@ -608,7 +647,7 @@ bool AirStreamEncoder::emitFrame(uint64_t Z, uint32_t f, LinkPacketizer& src, Co
     bool any = false;
     for (size_t i = 0; i < SD && !any; ++i) any = m.out_fl[i] != 0;
     if (any) {
-        airFillerCells(static_cast<uint8_t>(f), 0, SD, m.filler);
+        linkFillerCells(static_cast<uint8_t>(f), 0, SD, m.filler, layerIndex(m.cfg.layer, kAirFillerIndex));
         for (size_t i = 0; i < SD; ++i)
             if (m.out_fl[i]) { out[i] = m.filler[i]; ++m.st.filler_cells; }
     }
@@ -641,7 +680,18 @@ struct AirStreamDecoder::Impl {
     bool erasures = false;
 
     std::vector<std::unique_ptr<ModeCtx>> modes;
-    std::vector<std::pair<uint64_t, ModeCtx*>> sched;   ///< (first superframe, mode), ascending
+    /** From superframe `Z` on: `mode`, or nothing when it is null. */
+    struct Entry {
+        uint64_t Z;
+        ModeCtx* mode;
+        bool layered;
+    };
+    std::vector<Entry> sched;      ///< ascending
+    bool tag_layered = false;      ///< a layered decoder owns this: tell the sink each container's kind
+    bool judged = false;           ///< the cells fed were judged by the caller's detector
+    float mags[kConfidenceWords] = {};
+    size_t mag_n = 0, mag_at = 0;
+    float conf = 0.f;
     std::vector<std::unique_ptr<Conv>> convs;
 
     bool started = false;
@@ -732,16 +782,41 @@ struct AirStreamDecoder::Impl {
     }
 
     ModeCtx* modeForZ(uint64_t Z) const {
-        ModeCtx* m = sched.front().second;
-        for (const auto& e : sched) if (e.first <= Z) m = e.second;
+        ModeCtx* m = sched.front().mode;
+        for (const auto& e : sched) if (e.Z <= Z) m = e.mode;
         return m;
+    }
+
+    bool layeredFor(uint64_t Z) const {
+        bool l = sched.front().layered;
+        for (const auto& e : sched) if (e.Z <= Z) l = e.layered;
+        return l;
+    }
+
+    /** Add or replace the schedule's entry from `Z_from`. */
+    bool schedule(uint64_t Z_from, ModeCtx* nm, bool layered) {
+        if (Z_from < sched.back().Z) return false;
+        // Build the flush layout of the last period before the change, off the real-time path.
+        const bool replace = Z_from == sched.back().Z && sched.size() > 1;
+        ModeCtx* old = sched[sched.size() - (replace ? 2 : 1)].mode;
+        if (old && (nm ? needsFlush(*old, *nm) : old->robust())) {
+            std::string w;
+            const PeriodInfo last = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, kAirSuperframeFrames - 1);
+            if (!old->layout(last.N, old->il.conv.D_il, w)) { why = w; return false; }
+        }
+        if (replace) sched.back() = {Z_from, nm, layered};
+        else sched.push_back({Z_from, nm, layered});
+        relayPeriod();
+        return true;
     }
 
     /** The mode, grid, and flush of the period that holds frame `A`. */
     const Layout* layoutOf(const PeriodInfo& p, ModeCtx*& mode) {
         mode = modeForZ(p.Z);
+        if (!mode) return nullptr;
         const ModeCtx* next = modeForZ(p.Z + 1);
-        const uint64_t flush = (p.last_of_superframe && needsFlush(*mode, *next)) ? mode->il.conv.D_il : 0;
+        const bool flushes = next ? needsFlush(*mode, *next) : mode->robust();
+        const uint64_t flush = (p.last_of_superframe && flushes) ? mode->il.conv.D_il : 0;
         std::string w;
         const Layout* l = mode->layout(p.N, flush, w);
         if (!l) why = w;
@@ -862,15 +937,28 @@ struct AirStreamDecoder::Impl {
 
         const AirCwDecodeResult dr = ap_mode->codec->decode(
             shape, ucells.data(), uvar.data(), ucells.data() + shape.cells, uvar.data() + shape.cells,
-            repn, static_cast<uint8_t>(ap.f_r), static_cast<uint16_t>(i), cont.data());
+            repn, static_cast<uint8_t>(ap.f_r), layerIndex(cfg.layer, i), cont.data());
+        if (cfg.layer) {
+            mags[mag_at] = dr.avg_magnitude;
+            mag_at = (mag_at + 1) % kConfidenceWords;
+            mag_n = std::min(mag_n + 1, kConfidenceWords);
+            float sum = 0.f;
+            for (size_t k = 0; k < mag_n; ++k) sum += mags[k];
+            const ConfidenceScale cs2 = confidenceScale(linkMode(ap_mode->mode)->rate);
+            conf = std::min(1.f, std::max(0.f, (sum / static_cast<float>(mag_n) - cs2.a0) / (cs2.a1 - cs2.a0)));
+        }
         uint16_t pointer = 0;
         uint8_t sq = 0;
         const bool accepted = dr.outer_ok &&
             linkContainerOpen(cont.data(), static_cast<size_t>(shape.container_bytes), pointer, sq);
         if (accepted) {
             flushLost();
+            if (tag_layered) {
+                sink->setLayered(layeredFor(ap.Z));
+                sink->setLayer(cfg.layer);
+            }
             sink->onContainer(cont.data() + 2, static_cast<size_t>(shape.container_bytes) - kLinkContainerOverhead,
-                              pointer, sq, ap.Z);
+                              pointer, sq, ap.Z, cfg.layer ? conf : 1.f);
             ++rep->decoded;
             ++st.decoded;
         } else {
@@ -952,7 +1040,7 @@ struct AirStreamDecoder::Impl {
         }
         if (cp_mode->robust()) {
             ModeCtx& mc = *cp_mode;
-            if (det_en && present) {
+            if (det_en && present && !judged) {
                 const int64_t s0 = static_cast<int64_t>(A * S);
                 if (mc.det_next != s0) {
                     mc.det->reset();
@@ -1008,7 +1096,8 @@ AirStreamDecoder::AirStreamDecoder(const AirStreamConfig& cfg) : impl_(std::make
     m.gap_var.assign(static_cast<size_t>(m.SD), std::numeric_limits<float>::infinity());
     ModeCtx* first = m.addMode(cfg.mode, m.why);
     if (!first) return;
-    m.sched.emplace_back(0, first);
+    m.sched.reserve(64);
+    m.sched.push_back({0, first, false});
     m.ok = true;
 }
 
@@ -1023,24 +1112,45 @@ bool AirStreamDecoder::detectorEnabled() const { return impl_->det_en; }
 void AirStreamDecoder::setDecodeWithErasures(bool on) { impl_->erasures = on; }
 
 bool AirStreamDecoder::setMode(uint64_t Z_from, uint8_t mode) {
+    return setMode(Z_from, mode, false);
+}
+
+bool AirStreamDecoder::setMode(uint64_t Z_from, uint8_t mode, bool layered) {
     Impl& m = *impl_;
-    if (!m.ok) return false;
-    if (Z_from < m.sched.back().first) return false;
+    if (!m.ok || Z_from < m.sched.back().Z) return false;
     std::string why;
     ModeCtx* nm = m.addMode(mode, why);
     if (!nm) { m.why = why; return false; }
-    // Build the flush layout of the last period before the change, off the real-time path.
-    const bool replace = Z_from == m.sched.back().first && m.sched.size() > 1;
-    ModeCtx* old = m.sched[m.sched.size() - (replace ? 2 : 1)].second;
-    if (needsFlush(*old, *nm)) {
-        const PeriodInfo last = periodOf(m.fr, m.cfg.preamble_restarts, m.cfg.P_pre, kAirSuperframeFrames - 1);
-        if (!old->layout(last.N, old->il.conv.D_il, why)) { m.why = why; return false; }
-    }
-    if (replace) m.sched.back().second = nm;
-    else m.sched.emplace_back(Z_from, nm);
-    m.relayPeriod();
+    if (layered) m.tag_layered = true;
+    return m.schedule(Z_from, nm, layered);
+}
+
+bool AirStreamDecoder::endStream(uint64_t Z_from) {
+    Impl& m = *impl_;
+    return m.ok && m.schedule(Z_from, nullptr, false);
+}
+
+bool AirStreamDecoder::prepareMode(uint8_t mode) {
+    Impl& m = *impl_;
+    std::string why;
+    if (!m.ok) return false;
+    if (m.addMode(mode, why)) return true;
+    m.why = why;
+    return false;
+}
+
+bool AirStreamDecoder::restart(uint8_t mode) {
+    Impl& m = *impl_;
+    if (!m.ok || !prepareMode(mode)) return false;
+    reset();
+    std::string why;
+    m.tag_layered = true;
+    m.sched.front() = {0, m.addMode(mode, why), true};
     return true;
 }
+
+void AirStreamDecoder::setCellsJudged(bool judged) { impl_->judged = judged; }
+float AirStreamDecoder::confidence() const { return impl_->conf; }
 
 void AirStreamDecoder::reset() {
     Impl& m = *impl_;
@@ -1053,6 +1163,8 @@ void AirStreamDecoder::reset() {
     // The superframe count starts again with the next tune-in, so an old entry
     // would change the mode a second time.
     m.sched.erase(m.sched.begin() + 1, m.sched.end());
+    m.mag_n = m.mag_at = 0;
+    m.conf = 0.f;
     for (auto& c : m.modes) { c->det_next = -1; if (c->det) c->det->reset(); }
     std::fill(m.recv.begin(), m.recv.end(), uint8_t(0));
 }
@@ -1095,6 +1207,370 @@ AirStreamFrameReport AirStreamDecoder::feedFrame(uint64_t Z, uint32_t f, const C
     ++m.st.frames;
     rep.accepted = true;
     m.flushLost();
+    return rep;
+}
+
+
+// =========================================================================
+// Layered modes
+// =========================================================================
+
+namespace {
+
+/** The mode of each layer: the mode itself and none for a uniform one. */
+struct LayerModes {
+    bool    defined = false;
+    int     alpha = 0;      ///< 0: uniform
+    uint8_t strong = 0, weak = 0;
+};
+
+LayerModes layerModes(uint8_t mode) {
+    LayerModes r;
+    const LinkMode* m = linkMode(mode);
+    if (!m) return r;
+    r.defined = true;
+    r.alpha = m->hierarchy;
+    r.strong = r.alpha ? m->hp_mode : mode;
+    r.weak = r.alpha ? m->lp_mode : mode;
+    return r;
+}
+
+AirStreamConfig strongConfig(AirStreamConfig c) {
+    const LayerModes l = layerModes(c.mode);
+    if (l.defined) c.mode = l.strong;
+    c.layer = 0;
+    return c;
+}
+
+AirStreamConfig weakConfig(AirStreamConfig c, uint8_t weak_mode) {
+    c.mode = weak_mode;
+    c.interleaver_seed = airWeakLayerSeed(c.interleaver_seed);
+    c.layer = 1;
+    return c;
+}
+
+} // namespace
+
+struct AirLayeredEncoder::Impl {
+    AirStreamConfig cfg;
+    AirStreamEncoder hp;
+    std::unique_ptr<AirStreamEncoder> lp;
+    std::string why;
+    bool ok = false, started = false;
+    uint8_t cur = 0, pend = 0;
+    bool has_pend = false;
+    uint64_t pend_Z = 0;
+    size_t SD = 0;
+    ComplexBuf hc, lc;
+
+    explicit Impl(const AirStreamConfig& c) : cfg(c), hp(strongConfig(c)), cur(c.mode) {}
+
+    bool makeWeak(uint8_t weak_mode) {
+        if (lp) return true;
+        lp = std::make_unique<AirStreamEncoder>(weakConfig(cfg, weak_mode));
+        if (lp->ok()) return true;
+        why = lp->reason();
+        lp.reset();
+        return false;
+    }
+    uint8_t nextMode() const {
+        return (has_pend && hp.nextFrame() == 0 && hp.nextSuperframe() == pend_Z) ? pend : cur;
+    }
+};
+
+AirLayeredEncoder::AirLayeredEncoder(const AirStreamConfig& cfg) : impl_(std::make_unique<Impl>(cfg)) {
+    Impl& m = *impl_;
+    const LayerModes l = layerModes(cfg.mode);
+    if (!m.hp.ok()) { m.why = m.hp.reason(); return; }
+    m.SD = static_cast<size_t>(m.hp.frame().cells_per_frame);
+    m.hc.assign(m.SD, ComplexSample{});
+    m.lc.assign(m.SD, ComplexSample{});
+    m.ok = l.alpha == 0 || m.makeWeak(l.weak);
+}
+
+AirLayeredEncoder::~AirLayeredEncoder() = default;
+
+bool AirLayeredEncoder::ok() const { return impl_->ok; }
+const std::string& AirLayeredEncoder::reason() const { return impl_->why; }
+const AirFrame& AirLayeredEncoder::frame() const { return impl_->hp.frame(); }
+uint8_t AirLayeredEncoder::currentMode() const { return impl_->nextMode(); }
+bool AirLayeredEncoder::layered() const { return layerModes(impl_->nextMode()).alpha != 0; }
+const AirStreamEncoder& AirLayeredEncoder::strong() const { return impl_->hp; }
+const AirStreamEncoder* AirLayeredEncoder::weak() const { return impl_->lp.get(); }
+
+size_t AirLayeredEncoder::framesUntilSent() const {
+    const Impl& m = *impl_;
+    size_t n = m.hp.framesUntilSent();
+    if (m.lp && layered()) n = std::max(n, m.lp->framesUntilSent());
+    return n;
+}
+
+bool AirLayeredEncoder::start(uint64_t Z, uint32_t f) {
+    return impl_->ok && start(Z, f, impl_->nextMode());
+}
+
+bool AirLayeredEncoder::start(uint64_t Z, uint32_t f, uint8_t mode) {
+    Impl& m = *impl_;
+    const LayerModes l = layerModes(mode);
+    if (!m.ok || !l.defined || f >= kAirSuperframeFrames) return false;
+    if (l.alpha && !m.makeWeak(l.weak)) return false;
+    if (!m.hp.start(Z, f, l.strong)) { m.why = m.hp.reason(); return false; }
+    if (l.alpha && !m.lp->start(Z, f, l.weak)) { m.why = m.lp->reason(); return false; }
+    m.cur = mode;
+    m.has_pend = false;
+    m.started = true;
+    return true;
+}
+
+bool AirLayeredEncoder::scheduleModeChange(uint8_t mode, uint64_t& Z_effective) {
+    Impl& m = *impl_;
+    const LayerModes to = layerModes(mode), from = layerModes(m.cur);
+    if (!m.ok || !m.started || m.has_pend || !to.defined) return false;
+    if (to.alpha && !m.makeWeak(to.weak)) return false;
+    uint64_t Z = 0;
+    if (!m.hp.scheduleModeChange(to.strong, Z)) { m.why = m.hp.reason(); return false; }
+    if (to.alpha && from.alpha) {
+        uint64_t Zw = 0;
+        if (!m.lp->scheduleModeChange(to.weak, Zw)) { m.why = m.lp->reason(); return false; }
+    } else if (to.alpha) {
+        // The weak layer begins there like a new transmitter.
+        if (!m.lp->start(Z, 0, to.weak)) { m.why = m.lp->reason(); return false; }
+    } else if (from.alpha) {
+        if (!m.lp->scheduleEnd(Z)) { m.why = m.lp->reason(); return false; }
+    }
+    m.pend = mode;
+    m.pend_Z = Z;
+    m.has_pend = true;
+    Z_effective = Z;
+    return true;
+}
+
+bool AirLayeredEncoder::emitFrame(uint64_t Z, uint32_t f, LinkPacketizer& strong, LinkPacketizer& weak,
+                                  ComplexSample* out) {
+    Impl& m = *impl_;
+    if (!m.ok || !m.started || !out || Z != m.hp.nextSuperframe() || f != m.hp.nextFrame()) return false;
+    if (m.has_pend && Z >= m.pend_Z) {
+        m.cur = m.pend;
+        m.has_pend = false;
+    }
+    const LayerModes l = layerModes(m.cur);
+    if (!l.alpha) return m.hp.emitFrame(Z, f, strong, out);
+    if (!m.hp.emitFrame(Z, f, strong, m.hc.data())) return false;
+    if (!m.lp->emitFrame(Z, f, weak, m.lc.data())) return false;
+    layerJoin(m.hc.data(), m.lc.data(), l.alpha, out, m.SD);
+    return true;
+}
+
+struct AirLayeredDecoder::Impl {
+    AirStreamConfig cfg;
+    AirStreamDecoder hp;
+    std::unique_ptr<AirStreamDecoder> lp;
+    std::string why;
+    bool ok = false, det_en = true, erasures = false;
+    struct Entry { uint64_t Z; uint8_t mode; };
+    std::vector<Entry> sched;      ///< (first superframe, mode), ascending
+    size_t SD = 0, D = 0, S = 0;
+    bool started = false, weak_on = false;
+    uint64_t A_next = 0, weak_next = 0;
+    std::unique_ptr<AirDetector> det[2];   ///< by alpha - 1
+    int det_alpha = 0;
+    int64_t det_base = 0, det_next = -1;
+    uint64_t judged = 0;
+    ComplexBuf yc, hc, lc, gap;
+    std::vector<float> vc, gap_var;
+    AirStreamDecoderStats none;
+
+    explicit Impl(const AirStreamConfig& c) : cfg(c), hp(strongConfig(c)) {}
+
+    uint8_t modeForZ(uint64_t Z) const {
+        uint8_t m = sched.front().mode;
+        for (const auto& e : sched) if (e.Z <= Z) m = e.mode;
+        return m;
+    }
+
+    /** What the streams need for `l`, built off the real-time path. */
+    bool prepare(const LayerModes& l) {
+        if (!l.alpha) return true;
+        if (!lp) {
+            lp = std::make_unique<AirStreamDecoder>(weakConfig(cfg, l.weak));
+            if (!lp->ok()) { why = lp->reason(); lp.reset(); return false; }
+            lp->setDetectorEnabled(false);
+            lp->setDecodeWithErasures(erasures);
+        }
+        if (!lp->prepareMode(l.weak)) { why = lp->reason(); return false; }
+        auto& d = det[l.alpha - 1];
+        if (!d) d = std::make_unique<AirDetector>(layerConstellation(l.alpha), cfg.plan.data_cells);
+        return true;
+    }
+
+    /** One detector for both layers, on the received 16-point cells. */
+    void judge(uint64_t A, int alpha) {
+        AirDetector& d = *det[alpha - 1];
+        const int64_t s0 = static_cast<int64_t>(A * S);
+        if (det_next != s0 || det_alpha != alpha) {
+            d.reset();
+            det_base = s0;
+            det_alpha = alpha;
+        }
+        for (size_t s = 0; s < S; ++s) d.push(yc.data() + s * D, vc.data() + s * D);
+        det_next = s0 + static_cast<int64_t>(S);
+        const int64_t first = s0 - det_base, newest = d.pushed() - 1;
+        for (size_t s = 0; s < S; ++s) {
+            const AirDetResult r = d.judge(first + static_cast<int64_t>(s), newest);
+            if (r.state == AirDetState::Clean) continue;
+            AirDetector::apply(r, yc.data() + s * D, vc.data() + s * D, D);
+            judged += D;
+        }
+        const int64_t keep = newest - static_cast<int64_t>(S + d.windowSymbols()) - 2;
+        if (keep > 0) d.release(keep);
+    }
+
+    /** The first uniform superframe in (Z_after, Z_to], or 0 when there is none. */
+    uint64_t weakEnd(uint64_t Z_after, uint64_t Z_to) const {
+        uint64_t end = 0;
+        for (const auto& e : sched)
+            if (!layerModes(e.mode).alpha && e.Z <= Z_to && (end == 0 || e.Z < end) && e.Z > Z_after) end = e.Z;
+        return end;
+    }
+};
+
+AirLayeredDecoder::AirLayeredDecoder(const AirStreamConfig& cfg) : impl_(std::make_unique<Impl>(cfg)) {
+    Impl& m = *impl_;
+    if (!m.hp.ok()) { m.why = m.hp.reason(); return; }
+    m.SD = static_cast<size_t>(m.hp.frame().cells_per_frame);
+    m.D = cfg.plan.data_cells;
+    m.S = m.hp.frame().symbols;
+    m.yc.assign(m.SD, ComplexSample{});
+    m.hc.assign(m.SD, ComplexSample{});
+    m.lc.assign(m.SD, ComplexSample{});
+    m.gap.assign(m.SD, ComplexSample{});
+    m.vc.assign(m.SD, 0.f);
+    m.gap_var.assign(m.SD, std::numeric_limits<float>::infinity());
+    m.sched.reserve(64);
+    m.sched.push_back({0, cfg.mode});
+    const LayerModes l = layerModes(cfg.mode);
+    if (l.alpha && !m.hp.setMode(0, l.strong, true)) { m.why = m.hp.reason(); return; }
+    m.ok = m.prepare(l);
+}
+
+AirLayeredDecoder::~AirLayeredDecoder() = default;
+
+bool AirLayeredDecoder::ok() const { return impl_->ok; }
+const std::string& AirLayeredDecoder::reason() const { return impl_->why; }
+const AirFrame& AirLayeredDecoder::frame() const { return impl_->hp.frame(); }
+uint64_t AirLayeredDecoder::layeredCellsJudged() const { return impl_->judged; }
+const AirStreamDecoderStats& AirLayeredDecoder::strongStats() const { return impl_->hp.stats(); }
+const AirStreamDecoderStats& AirLayeredDecoder::weakStats() const {
+    return impl_->lp ? impl_->lp->stats() : impl_->none;
+}
+
+void AirLayeredDecoder::setDetectorEnabled(bool on) {
+    impl_->det_en = on;
+    impl_->hp.setDetectorEnabled(on);
+}
+
+void AirLayeredDecoder::setDecodeWithErasures(bool on) {
+    impl_->erasures = on;
+    impl_->hp.setDecodeWithErasures(on);
+    if (impl_->lp) impl_->lp->setDecodeWithErasures(on);
+}
+
+bool AirLayeredDecoder::setMode(uint64_t Z_from, uint8_t mode) {
+    Impl& m = *impl_;
+    const LayerModes l = layerModes(mode);
+    if (!m.ok || !l.defined || Z_from < m.sched.back().Z) return false;
+    if (!m.prepare(l)) return false;
+    if (!m.hp.setMode(Z_from, l.strong, l.alpha != 0)) { m.why = m.hp.reason(); return false; }
+    if (Z_from == m.sched.back().Z && m.sched.size() > 1) m.sched.back().mode = mode;
+    else m.sched.push_back({Z_from, mode});
+    if (m.weak_on) {
+        const bool told = l.alpha ? m.lp->setMode(Z_from, l.weak, true) : m.lp->endStream(Z_from);
+        // A change told too late for the running stream: it tunes in again.
+        if (!told) m.weak_on = false;
+    }
+    return true;
+}
+
+void AirLayeredDecoder::reset() {
+    Impl& m = *impl_;
+    m.hp.reset();
+    if (m.lp) m.lp->reset();
+    m.sched.erase(m.sched.begin() + 1, m.sched.end());
+    m.started = m.weak_on = false;
+    m.det_next = -1;
+}
+
+bool AirLayeredDecoder::provisional(uint64_t symbol, AirDetResult& out) const {
+    const Impl& m = *impl_;
+    if (!m.det_alpha || !layerModes(m.modeForZ((m.A_next ? m.A_next - 1 : 0) / kAirSuperframeFrames)).alpha)
+        return m.hp.provisional(symbol, out);
+    if (!m.det_en) return false;
+    const AirDetector& d = *m.det[m.det_alpha - 1];
+    const int64_t s = static_cast<int64_t>(symbol) - m.det_base;
+    if (s < 0 || !d.known(s)) return false;
+    out = d.provisional(s);
+    return true;
+}
+
+AirLayeredFrameReport AirLayeredDecoder::feedFrame(uint64_t Z, uint32_t f, const ComplexSample* cells,
+                                                   const float* noise_var, LinkDepacketizer& strong,
+                                                   LinkDepacketizer& weak) {
+    Impl& m = *impl_;
+    AirLayeredFrameReport rep;
+    if (!m.ok || f >= kAirSuperframeFrames || !cells || !noise_var) return rep;
+    const uint64_t A = Z * kAirSuperframeFrames + f;
+    if (m.started && A < m.A_next) return rep;
+    const LayerModes l = layerModes(m.modeForZ(Z));
+    rep.layered = l.alpha != 0;
+
+    // A weak layer whose end has passed: the frames that never came are fed as
+    // one erased last frame, so that its codewords are accounted for.
+    if (m.weak_on) {
+        const uint64_t end = m.weakEnd((m.weak_next - 1) / kAirSuperframeFrames, Z);
+        if (end) {
+            const uint64_t last = end * kAirSuperframeFrames - 1;
+            if (last >= m.weak_next)
+                rep.weak = m.lp->feedFrame(end - 1, kAirSuperframeFrames - 1, m.gap.data(), m.gap_var.data(), weak);
+            weak.onStreamBreak();
+            m.weak_on = false;
+        }
+    }
+
+    const ComplexSample* hc = cells;
+    const float* hv = noise_var;
+    if (l.alpha) {
+        std::copy_n(cells, m.SD, m.yc.begin());
+        std::copy_n(noise_var, m.SD, m.vc.begin());
+        if (m.det_en && linkMode(l.strong) && airInterleaver(m.cfg.plan, airModeInfo(l.strong), AirFraming::Broadcast).kind ==
+                            AirInterleaverKind::Convolutional)
+            m.judge(A, l.alpha);
+        layerSplit(m.yc.data(), l.alpha, m.hc.data(), m.lc.data(), m.SD);
+        hc = m.hc.data();
+        hv = m.vc.data();
+    }
+
+    m.hp.setCellsJudged(l.alpha != 0);
+    rep.strong = m.hp.feedFrame(Z, f, hc, hv, strong);
+    rep.accepted = rep.strong.accepted;
+    if (!rep.accepted) return rep;
+    m.started = true;
+    m.A_next = A + 1;
+
+    if (l.alpha) {
+        if (!m.weak_on) {
+            m.lp->restart(l.weak);
+            for (const auto& e : m.sched) {
+                if (e.Z <= Z) continue;
+                const LayerModes n = layerModes(e.mode);
+                if (n.alpha) m.lp->setMode(e.Z, n.weak, true);
+                else m.lp->endStream(e.Z);
+            }
+            m.weak_on = true;
+        }
+        rep.weak = m.lp->feedFrame(Z, f, m.lc.data(), m.vc.data(), weak);
+        m.weak_next = A + 1;
+    }
+    rep.weak_confidence = m.lp ? m.lp->confidence() : 0.f;
     return rep;
 }
 

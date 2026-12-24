@@ -200,6 +200,10 @@ public:
      *  @return true on success */
     bool encode(const float* pcm, std::vector<uint8_t>& packet);
 
+    /** Code every following frame in `channels` channels (1 or 2) whatever
+     *  libopus would choose at this rate; 0 leaves the choice to libopus. */
+    bool forceChannels(int channels);
+
     /** Set bitrate dynamically (for adaptive ModCod) */
     bool setBitrate(uint32_t bitrate_bps);
 
@@ -322,6 +326,10 @@ public:
     void reset();
 
     const OpusConfig& config() const { return cfg_; }
+
+    /** The duration of the next packet or concealed block. A decoder takes any
+     *  Opus duration from call to call. */
+    void setFrameMs(float ms) { cfg_.frame_ms = ms; }
 
 private:
     OpusConfig cfg_;

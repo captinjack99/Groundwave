@@ -30,8 +30,16 @@ inline constexpr uint32_t kAirRepeatDeadlineFrames = 18;
 /** A declared word must have been read a second time within 5 S of the later
  *  of its declaration and the counter in force being decided. */
 inline constexpr uint32_t kAirWordAgainDeadlineFrames = 5;
-/** An attempt in a clear signal confirms its lock after this many frames. */
+/** An attempt in a clear signal confirms its lock after this many frames when
+ *  nothing it holds decodes; a container that decodes confirms it sooner. */
 inline constexpr uint32_t kAirAcquireMinFrames = 5;
+/** Containers decoded from the held frames that confirm a lock. One is enough
+ *  in every mode. Noise, a wrong word, or a counter that cuts the codewords in
+ *  the wrong places gives random bits, which the CRC-32 passes once in 2^32. A
+ *  counter wrong by a whole number of codewords cuts them in the right places,
+ *  and the scrambler then tells them apart: two codewords have one seed once in
+ *  2^15, and about 3 % of the wrong counters are of this kind. */
+inline constexpr uint32_t kAirConfirmContainers = 1;
 /** No attempt runs past symbol m1 + 20 S. */
 inline constexpr uint32_t kAirAcquireEndFrames = 20;
 /** A counter decision takes the latest min(available, 4) boundaries, never
@@ -110,6 +118,7 @@ struct CarrierAcquireInfo {
      *  place. counter, slip_samples, and the time of the decision are then the
      *  later one's. */
     uint32_t counter_replaced = 0;
+    bool     by_payload = false;     ///< confirmed by a container that decoded, not by the second reads
     CarrierAcquireFail last_fail = CarrierAcquireFail::None;
     uint64_t at_preamble = 0;        ///< input sample indices; the carrier fills
     uint64_t at_word = 0;            ///< them in, AirAcquire leaves them at 0

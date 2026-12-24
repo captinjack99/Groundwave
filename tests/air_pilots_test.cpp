@@ -450,17 +450,17 @@ void testIdentity() {
     const struct {
         const char* name; OFDMParams p; size_t len; uint32_t h, c, sp, sr, crc;
     } kp[] = {
-        {"ref FFT 64", mk(64, 12000, CyclicPrefix::CP_1_8, 8, 0.f), 234, 0x5C65FF63u, 0x70DA809Au, 0xCE7B2DE8u, 2, 0x759C3DA1u},
-        {"ref SSB", ssbPlan(), 276, 0xAC97C593u, 0x05FE53C9u, 0x6C22A73Bu, 2173, 0xE37CE385u},
-        {"ref FFT 128", mk(128, 24000, CyclicPrefix::CP_1_8, 16, 0.f), 350, 0x430515DAu, 0x69D60272u, 0x8AEA394Au, 7, 0xD42381DBu},
-        {"ref FFT 256", mk(256, 48000, CyclicPrefix::CP_1_8, 0, 0.f), 582, 0xCFD3EA66u, 0xE1F3A9B7u, 0x2891B29Du, 19660, 0x7B62410Fu},
-        {"preset 0", mk(256, 48000, CyclicPrefix::CP_1_4, 0, 8000.f), 206, 0xA6F0041Fu, 0xA20F54E5u, 0x4759342Cu, 2, 0x05C3619Cu},
-        {"preset 1", mk(256, 48000, CyclicPrefix::CP_1_8, 0, 16000.f), 294, 0xB191156Eu, 0x6AD7E79Du, 0xE5008E7Fu, 2827, 0xCAF8CBB5u},
-        {"preset 2", mk(512, 48000, CyclicPrefix::CP_1_8, 0, 16000.f), 462, 0x12AA9F08u, 0xD5A6ED91u, 0x03C8078Eu, 1658, 0x624CB5C1u},
-        {"preset 3", mk(1024, 48000, CyclicPrefix::CP_1_16, 0, 20000.f), 974, 0xC30F17D7u, 0xE60B60EAu, 0xA1F799D1u, 16535, 0xFA341662u},
-        {"preset 4", mk(2048, 96000, CyclicPrefix::CP_1_32, 0, 40000.f), 1830, 0x440394FAu, 0x92308A15u, 0xDFBF1360u, 46230, 0x95238F4Du},
-        {"preset 5", mk(4096, 192000, CyclicPrefix::CP_1_32, 0, 80000.f), 3534, 0xB0CD8D8Fu, 0xB208ACE4u, 0x7E6694B3u, 499, 0xD06A6C96u},
-        {"preset 6 (FFT 512, 1/4, 6 kHz)", mk(512, 48000, CyclicPrefix::CP_1_4, 0, 6000.f), 250, 0x84673315u, 0xCEAC7090u, 0x9C2E6EC2u, 2, 0x759C3DA1u},
+        {"ref FFT 64", mk(64, 12000, CyclicPrefix::CP_1_8, 8, 0.f), 234, 0xE76F4E72u, 0x3A9047B0u, 0xCE7B2DE8u, 2, 0x759C3DA1u},
+        {"ref SSB", ssbPlan(), 276, 0x387DD2DBu, 0x8353A1F8u, 0x6C22A73Bu, 2173, 0xE37CE385u},
+        {"ref FFT 128", mk(128, 24000, CyclicPrefix::CP_1_8, 16, 0.f), 350, 0x242E3EBDu, 0xDBB145CEu, 0x8AEA394Au, 7, 0xD42381DBu},
+        {"ref FFT 256", mk(256, 48000, CyclicPrefix::CP_1_8, 0, 0.f), 582, 0x2CE3176Au, 0xE8EDBF96u, 0x2891B29Du, 19660, 0x7B62410Fu},
+        {"preset 0", mk(256, 48000, CyclicPrefix::CP_1_4, 0, 8000.f), 206, 0x8DC4D671u, 0xB33413EEu, 0x4759342Cu, 2, 0x05C3619Cu},
+        {"preset 1", mk(256, 48000, CyclicPrefix::CP_1_8, 0, 16000.f), 294, 0xD65385BDu, 0xD98B12B6u, 0xE5008E7Fu, 2827, 0xCAF8CBB5u},
+        {"preset 2", mk(512, 48000, CyclicPrefix::CP_1_8, 0, 16000.f), 462, 0x0535FB78u, 0xAC475DCAu, 0x03C8078Eu, 1658, 0x624CB5C1u},
+        {"preset 3", mk(1024, 48000, CyclicPrefix::CP_1_16, 0, 20000.f), 974, 0xBB76887Cu, 0xD9C1F37Fu, 0xA1F799D1u, 16535, 0xFA341662u},
+        {"preset 4", mk(2048, 96000, CyclicPrefix::CP_1_32, 0, 40000.f), 1830, 0x26420A50u, 0x78602BA9u, 0xDFBF1360u, 46230, 0x95238F4Du},
+        {"preset 5", mk(4096, 192000, CyclicPrefix::CP_1_32, 0, 80000.f), 3534, 0x824104ACu, 0xBDAE0352u, 0x7E6694B3u, 499, 0xD06A6C96u},
+        {"preset 6 (FFT 512, 1/4, 6 kHz)", mk(512, 48000, CyclicPrefix::CP_1_4, 0, 6000.f), 250, 0x92A4FB7Fu, 0x04A9285Bu, 0x9C2E6EC2u, 2, 0x759C3DA1u},
     };
     for (const auto& e : kp) {
         AirPilotPlan plan;
@@ -483,7 +483,7 @@ void testIdentity() {
         AirPilotPlan plan;
         std::string why;
         makeAirPilotPlan(kp[0].p, plan, why);
-        const std::string want = "4757504901040000E02E0000400008004B4C5747400A00009A9999999999B93F9A9999999999B93F000000000000E83F40003B000A002D00000001000603030202020201010101010101010101010101010101010101010101010101010101010101010101010101000000000402030200000000000000000000000001000900110019001B0024002C0034003C003F0002000300040005000600070008000A000B000C000D000E000F00100012001300140015001600170018001A00250026002700280029002A002B002D002E002F003000310032003300350036003700380039003A003B003D003E00";
+        const std::string want = "4757504901050000E02E0000400008004B4C5747400A00009A9999999999B93F9A9999999999B93F000000000000E83F40003B000A002D00000001000603030202020201010101010101010101010101010101010101010101010101010101010101010101010101000000000402030202020202010101010101010101000900110019001B0024002C0034003C003F0002000300040005000600070008000A000B000C000D000E000F00100012001300140015001600170018001A00250026002700280029002A002B002D002E002F003000310032003300350036003700380039003A003B003D003E00";
         check(hexOf(plan.identity.bytes) == want, "identity bytes of FFT 64 at 12 kHz");
     }
     // the hash path
@@ -493,20 +493,20 @@ void testIdentity() {
         const OFDMParams p1024 = mk(1024, 48000, CyclicPrefix::CP_1_8, 0, 0.f);
         check(makeAirPilotPlan(p1024, plan, why), "FFT 1024 at 48 kHz accepted");
         check(!plan.from_table && plan.tries == 0, "FFT 1024: hashed, first try");
-        checkU32("FFT 1024 H", plan.identity.h, 0xDE17ED79u);
-        checkU32("FFT 1024 C", plan.identity.c, 0x7AFBA9F3u);
-        checkU32("FFT 1024 seed_p", plan.seed_p, 0x60734BA0u);
-        checkU32("FFT 1024 seed_r", plan.seed_r, 0xF65A6325u);
-        checkU32("FFT 1024 r-table CRC", crcInt8(plan.family.r), 0xB7697C24u);
+        checkU32("FFT 1024 H", plan.identity.h, 0xEF57E146u);
+        checkU32("FFT 1024 C", plan.identity.c, 0xCA1520D7u);
+        checkU32("FFT 1024 seed_p", plan.seed_p, 0xC3922769u);
+        checkU32("FFT 1024 seed_r", plan.seed_r, 0xEFEEA5C5u);
+        checkU32("FFT 1024 r-table CRC", crcInt8(plan.family.r), 0xDD68B5C9u);
         check(plan.identity.bytes.size() == 1962, "FFT 1024 identity length");
         AirPilotPlan q;
         check(makeAirPilotPlan(ssbOneRun(), q, why), "ssbOfdm accepted");
-        check(!q.from_table && q.tries == 0, "ssbOfdm: hashed, first try");
-        checkU32("ssbOfdm H", q.identity.h, 0x0A5B7821u);
-        checkU32("ssbOfdm C", q.identity.c, 0xBAEA5AAAu);
-        checkU32("ssbOfdm seed_p", q.seed_p, 0x000AC1B1u);
-        checkU32("ssbOfdm seed_r", q.seed_r, 0x5243BC2Cu);
-        checkU32("ssbOfdm r-table CRC", crcInt8(q.family.r), 0x4A77A2DFu);
+        check(!q.from_table && q.tries == 1, "ssbOfdm: hashed, second try");
+        checkU32("ssbOfdm H", q.identity.h, 0xC8B25521u);
+        checkU32("ssbOfdm C", q.identity.c, 0xEF63ED49u);
+        checkU32("ssbOfdm seed_p", q.seed_p, 0xF6727826u);
+        checkU32("ssbOfdm seed_r", q.seed_r, 0xC5C98BE9u);
+        checkU32("ssbOfdm r-table CRC", crcInt8(q.family.r), 0x48A4CD53u);
         check(q.identity.bytes.size() == 278, "ssbOfdm identity length");
     }
     // refused: a carrier with 4 pilots (FFT 128, 6 kHz)

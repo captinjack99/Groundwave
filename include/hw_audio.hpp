@@ -154,21 +154,37 @@ struct HWAudioConfig {
     DeviceStreamPolicy stream_policy = DeviceStreamPolicy::ExclusiveThenShared;
 };
 
-/** Add up `count` mono rings into `out`, `n` samples, limited to full scale.
- *  A ring that has less than `n` is silent for the rest; the others are not
- *  affected. `scratch` holds `n` samples. Returns the most any ring gave. */
-inline size_t ringsReadMixed(RingBuffer* const* rings, size_t count,
-                             float* out, size_t n, float* scratch) {
-    std::fill(out, out + n, 0.f);
+/** Add up `count` rings of interleaved L, R frames into `lr`, `frames` frames,
+ *  each channel limited to full scale. A ring that has less is silent for the
+ *  rest; the others are not affected. `scratch` holds 2 * `frames` samples.
+ *  Returns the most frames any ring gave. */
+inline size_t ringsReadMixedFrames(RingBuffer* const* rings, size_t count,
+                                   float* lr, size_t frames, float* scratch) {
+    std::fill(lr, lr + 2 * frames, 0.f);
     size_t most = 0;
     for (size_t r = 0; r < count; ++r) {
         if (!rings[r]) continue;
-        const size_t got = rings[r]->read(scratch, n);
-        for (size_t i = 0; i < got; ++i) out[i] += scratch[i];
+        const size_t whole = std::min(frames, rings[r]->available() / 2);
+        const size_t got = whole ? rings[r]->read(scratch, 2 * whole) / 2 : 0;
+        for (size_t i = 0; i < 2 * got; ++i) lr[i] += scratch[i];
         most = std::max(most, got);
     }
-    for (size_t i = 0; i < n; ++i) out[i] = std::clamp(out[i], -1.f, 1.f);
+    for (size_t i = 0; i < 2 * frames; ++i) lr[i] = std::clamp(lr[i], -1.f, 1.f);
     return most;
+}
+
+/** Put mixed L, R frames on a device of `channels` channels: one channel gets
+ *  (L+R)/2, two or more get L and R on the first two and silence on the rest. */
+inline void framesToDevice(const float* lr, size_t frames, float* out, uint32_t channels) {
+    for (size_t f = 0; f < frames; ++f, out += channels) {
+        if (channels == 1) {
+            out[0] = 0.5f * (lr[2 * f] + lr[2 * f + 1]);
+            continue;
+        }
+        out[0] = lr[2 * f];
+        out[1] = lr[2 * f + 1];
+        for (uint32_t ch = 2; ch < channels; ++ch) out[ch] = 0.f;
+    }
 }
 
 /** What a counter of the device rose by since it stood at `seen`, which takes
@@ -194,6 +210,40 @@ inline size_t ringWriteWholeFrames(RingBuffer& ring, const float* interleaved,
     const size_t n = std::min(frames, fit);
     if (n > 0) ring.write(interleaved, n * channels);
     return n;
+}
+
+/** Put captured frames of `device_channels` into a ring of `ring_channels`
+ *  (1 or 2), whole frames only. One ring channel takes the mean of all device
+ *  channels; two take device channels 1 and 2, or one channel on both sides.
+ *  Returns the frames written. Single producer. */
+inline size_t ringWriteCapture(RingBuffer& ring, const float* in, size_t frames,
+                               uint32_t device_channels, uint32_t ring_channels) {
+    if (device_channels == 0 || ring_channels == 0) return 0;
+    if (device_channels == ring_channels)
+        return ringWriteWholeFrames(ring, in, frames, ring_channels);
+    constexpr size_t SCRATCH = 2048;
+    float tmp[SCRATCH * 2];
+    const uint32_t out_ch = ring_channels > 1 ? 2u : 1u;
+    const float inv = 1.f / static_cast<float>(device_channels);
+    size_t done = 0;
+    while (done < frames) {
+        const size_t take = std::min(frames - done, SCRATCH);
+        for (size_t f = 0; f < take; ++f) {
+            const float* frame = in + (done + f) * device_channels;
+            if (out_ch == 2) {
+                tmp[2 * f]     = frame[0];
+                tmp[2 * f + 1] = frame[device_channels > 1 ? 1 : 0];
+            } else {
+                float sum = 0.f;
+                for (uint32_t c = 0; c < device_channels; ++c) sum += frame[c];
+                tmp[f] = sum * inv;
+            }
+        }
+        const size_t wrote = ringWriteWholeFrames(ring, tmp, take, out_ch);
+        done += wrote;
+        if (wrote < take) break;
+    }
+    return done;
 }
 
 /** Read `frames` whole interleaved frames out of `ring` into `out`; frames
@@ -753,7 +803,12 @@ public:
      *  Used when a stream's audio source is set to Microphone — the mic
      *  callback feeds the per-stream input ring directly. */
     bool startCaptureOnly(RingBuffer& capture_ring,
-                          const HWAudioConfig& cfg = HWAudioConfig());
+                          const HWAudioConfig& cfg = HWAudioConfig(),
+                          uint32_t channels = 1);
+
+    /** Channels per frame in the ring of a capture-only device: 2 when two
+     *  were asked for and the device has them, else 1. */
+    uint32_t captureRingChannels() const;
 
     /** Stop audio devices */
     void stop();
@@ -901,7 +956,9 @@ public:
     uint32_t actualPlaybackChannels() const { return 0; }
     HWAudioRates actualRates() const { return HWAudioRates{}; }
     bool startCaptureOnly(RingBuffer& /*cap*/,
-               const HWAudioConfig& /*cfg*/ = HWAudioConfig()) { return false; }
+               const HWAudioConfig& /*cfg*/ = HWAudioConfig(),
+               uint32_t /*channels*/ = 1) { return false; }
+    uint32_t captureRingChannels() const { return 0; }
     void stop() {}
     bool isRunning() const { return false; }
     const std::vector<AudioDeviceInfo>& playbackDevices() const {

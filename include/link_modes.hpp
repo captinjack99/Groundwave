@@ -10,7 +10,7 @@
  *
  * Constants and seeds (every one is implemented as written here):
  *
- *   kLinkModeTableId        4       mode-table identity, in the plan's identity
+ *   kLinkModeTableId        5       mode-table identity, in the plan's identity
  *   bit permutation seed    mix32(interleaver_seed, n, 0xB175)
  *   scrambler               PRBS x^15 + x^14 + 1, seed linkScramblerSeed()
  *   filler                  QPSK cells from the same PRBS, index 0x7F
@@ -23,8 +23,9 @@
  *               in this container; 0x7FF = none. CRC-32 (types.hpp crc32) is
  *               big-endian over header and data, computed before scrambling.
  *   packet      [hdr 2][data len][CRC-16 2]; hdr = stream (3 bits), length
- *               1..2047 (11 bits, the data bytes only), two flag bits that are
- *               zero. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no
+ *               1..2047 (11 bits, the data bytes only), two flag bits: in a
+ *               uniform mode the packet's role (packet_role.hpp; 3 is refused),
+ *               in a layered mode the number sequence of a stereo pair. CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF, no
  *               reflection, no final XOR; known answer "123456789" -> 0x29B1)
  *               over the 2 header bytes and the data, sent big-endian after
  *               the data. A packet is len + 4 bytes on air. 0x0000 = padding
@@ -37,11 +38,20 @@
  *   bit order   LinkMode::bit_perm selects the permutation of the LDPC
  *               codeword bits: 0 = the seeded permutation above, 1 = the
  *               BitInterleaver default order (interleaver.hpp).
+ *
+ * Layered modes (52 to 63): two ordinary QPSK codeword streams on the same
+ * cells, a strong one (base mode `hp_mode`) and a weak one (`lp_mode`), joined
+ * into 16 points (layer_cells.hpp) at the ratio alpha = `hierarchy`. A layered
+ * entry's `mod` is the joined constellation, and its `rate`, `block`,
+ * `construction`, and `rs_outer` are the strong layer's. It has no codeword of
+ * its own (airModeInfo() does not define it): each layer is coded as its base
+ * mode (air_stream.hpp, AirLayeredEncoder).
  */
 #pragma once
 
 #include "types.hpp"
 #include "ldpc.hpp"
+#include "packet_role.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -60,7 +70,7 @@ namespace gw {
  *  (air_pilots.hpp), which seed the pilots. Both ends of a link must run the
  *  same table. The reserved range below is room for growth between releases, not a way to
  *  mix versions on one link: adding or changing any entry changes this id. */
-inline constexpr uint8_t kLinkModeTableId = 4;
+inline constexpr uint8_t kLinkModeTableId = 5;
 
 /** Table capacity (a mode index has 6 bits).
  *    0 .. 43   standard run (Protograph Short, Reed-Solomon outer code)
@@ -68,13 +78,16 @@ inline constexpr uint8_t kLinkModeTableId = 4;
  *              the standard run can grow
  *   48 .. 51   LowRate codes without an outer code: BPSK and QPSK at 1/4
  *              (48, 49) and at 1/3 (50, 51)
- *   52 .. 63   reserved for new modes (undefined today) */
+ *   52 .. 63   layered: two QPSK base modes on the same cells */
 inline constexpr size_t  kLinkModeCapacity      = 64;
 inline constexpr size_t  kLinkModeStandardCount = 44;
 inline constexpr uint8_t kLinkModeLowRateFrom   = 48;
 inline constexpr size_t  kLinkModeLowRateCount  = 4;
-inline constexpr size_t  kLinkModeDefinedCount  = kLinkModeStandardCount + kLinkModeLowRateCount;
-inline constexpr uint8_t kLinkModeReservedFrom  = 52;
+inline constexpr uint8_t kLinkModeLayeredFrom   = 52;
+inline constexpr size_t  kLinkModeLayeredCount  = 12;
+/** Modes with one codeword stream. */
+inline constexpr size_t  kLinkModeUniformCount  = kLinkModeStandardCount + kLinkModeLowRateCount;
+inline constexpr size_t  kLinkModeDefinedCount  = kLinkModeUniformCount + kLinkModeLayeredCount;
 
 struct LinkMode {
     Modulation       mod          = Modulation::QPSK;
@@ -83,8 +96,10 @@ struct LinkMode {
     LDPCConstruction construction = LDPCConstruction::Protograph;
     uint8_t          repeat       = 1;     ///< copies of each codeword's cells; the RX adds their LLRs
     bool             rs_outer     = true;  ///< 16 parity bytes per RS codeword (RSOuterPlan)
-    uint8_t          hierarchy    = 0;     ///< hierarchical-modulation setting; 0 = none (every entry today)
+    uint8_t          hierarchy    = 0;     ///< 0 = uniform; 1 or 2 = layered, the ratio alpha
     uint8_t          bit_perm     = 0;     ///< codeword bit order: 0 = seeded permutation, 1 = BitInterleaver default order
+    uint8_t          hp_mode      = 0;     ///< layered: base mode of the strong layer
+    uint8_t          lp_mode      = 0;     ///< layered: base mode of the weak layer
 };
 
 /** Mode `index` of the standard table, or nullptr when it is not defined.
@@ -94,7 +109,8 @@ struct LinkMode {
  *  2/3 .. 9/10 (26..31, 32..37, 38..43). Rates in each run: 1/2, 3/5, 2/3,
  *  3/4, 4/5, 5/6, 8/9, 9/10 as far as the run goes. Then 48 BPSK LowRate 1/4,
  *  49 QPSK LowRate 1/4, 50 BPSK LowRate 1/3, 51 QPSK LowRate 1/3 (no outer
- *  code, repeat 1). */
+ *  code, repeat 1). 52 to 63 are the layered modes; an even index has
+ *  alpha = 2, an odd one alpha = 1. */
 const LinkMode* linkMode(uint8_t index);
 
 /** Index of the table mode with this modulation, rate, repetition, and code
@@ -123,9 +139,17 @@ inline constexpr float kLinkPreambleEnergyTarget = 80.f;
  *  through-receiver measurement where there is one (BPSK 1/2 x4, LowRate
  *  BPSK 1/4, QPSK 1/2, 64-QAM 2/3), the codec point of linkModeRefHeaderCopies's
  *  table for modes 1 to 7, 49, 50, and 51, and for every other defined mode the
- *  modulation and code threshold less 10 log10(repeat). NaN for a mode that is
- *  not defined. */
+ *  modulation and code threshold less 10 log10(repeat). For a layered mode this
+ *  is the strong layer's loss point: what a listener needs to have the program.
+ *  NaN for a mode that is not defined. */
 float linkModeLossPointDb(uint8_t mode_index);
+
+/** The weak layer's 1 % loss point of a layered mode: what a plan that lets
+ *  the mode through has to provide. NaN for every other index. */
+float linkModeLpLossPointDb(uint8_t mode_index);
+
+/** "QPSK 1/2", or "layered 1/2 + 1/3, ratio 2"; "mode N" when not defined. */
+std::string linkModeName(uint8_t mode_index);
 
 /** Offset search range, in subcarriers either side of the nominal position,
  *  that linkPreambleMinLongSyms assumes when none is given: the drift limit of
@@ -212,7 +236,8 @@ std::vector<uint32_t> linkModeBitPermutation(uint8_t mode_index, uint32_t interl
 /** Filler cells `first .. first + count - 1` of the QPSK filler sequence of a
  *  frame with this counter: two bits a cell from the scrambler generator seeded
  *  with `linkScramblerSeed(counter, 0x7F)`, from the sequence's first cell. */
-void linkFillerCells(uint8_t counter, size_t first, size_t count, ComplexBuf& out);
+void linkFillerCells(uint8_t counter, size_t first, size_t count, ComplexBuf& out,
+                     uint16_t index = 0x7F);
 
 /** The receiver's cell conditioning: a cell whose value is not finite, or whose
  *  noise variance is not finite or not above 0, becomes 0 with the largest
@@ -249,6 +274,14 @@ struct LinkPacket {
     /** The superframe of the container that holds the packet's header, as
      *  given to LinkDepacketizer::onContainer (0 where there are none). */
     uint64_t             superframe = 0;
+    uint8_t              flags = 0;          ///< the header's two flag bits
+    uint8_t              layer = 0;          ///< 0 strong (or uniform), 1 weak
+    PacketRole           role = PacketRole::Ordinary;  ///< set by the pair numbering
+    bool                 pair_known = false;           ///< set by the pair numbering
+    uint32_t             pair = 0;                     ///< set by the pair numbering
+    /** The lowest confidence of the containers the packet lay in (1 unless the
+     *  layer that carried it is a weak one). */
+    float                confidence = 1.f;
 };
 
 inline constexpr size_t kLinkMaxPacketBytes = 2047;     ///< data bytes (the 11-bit length field)
@@ -283,8 +316,8 @@ struct LinkServiceShare {
 class LinkPacketizer {
 public:
     /** Queue one packet. False (nothing queued) for a stream above 7 or a
-     *  length of 0 or more than 2047. */
-    bool push(uint8_t stream, const uint8_t* data, size_t len);
+     *  length of 0 or more than 2047, or flags above 3. */
+    bool push(uint8_t stream, const uint8_t* data, size_t len, uint8_t flags = 0);
 
     /** Put a message of kLinkServiceStream in the service slot. It leaves at
      *  the next packet boundary, ahead of every queued packet. A newer message
@@ -343,7 +376,15 @@ public:
      *  (container_bytes - 6 bytes). `superframe` says where the container lies
      *  and goes on the packets whose header it holds. */
     void onContainer(const uint8_t* data, size_t data_bytes,
-                     uint16_t pointer, uint8_t seq, uint64_t superframe = 0);
+                     uint16_t pointer, uint8_t seq, uint64_t superframe = 0,
+                     float confidence = 1.f);
+
+    /** Say whether the containers that follow are of a layered mode, where all
+     *  four flag values are valid. Off (default): 3 is refused. The setting
+     *  survives reset(). */
+    void setLayered(bool on) { layered_ = on; }
+    /** The layer written into the packets (0 by default). Survives reset(). */
+    void setLayer(uint8_t layer) { layer_ = layer; }
 
     /** `count` containers (at least one) did not decode. The partial packet is
      *  dropped and the next container's pointer re-establishes sync. The 5-bit
@@ -380,6 +421,9 @@ private:
     std::deque<LinkPacket> service_out_;
     bool     service_apart_ = false;
     uint64_t superframe_ = 0;   ///< of the container being read
+    float    confidence_ = 1.f; ///< of the container being read
+    bool     layered_ = false;
+    uint8_t  layer_ = 0;
     LinkDepacketizerStats  stats_;
     bool    resync_   = true;
     bool    have_seq_ = false;

@@ -68,7 +68,15 @@ struct AirStreamConfig {
     uint32_t interleaver_seed = kAirDefaultInterleaverSeed;
     bool     preamble_restarts = kAirPreambleRestarts;
     uint32_t P_pre = 1;                  ///< frames between preambles; read only with `preamble_restarts`
+    /** 0 for a uniform stream or the strong layer of a layered mode, 1 for the
+     *  weak layer. A weak stream's codeword indices and filler index have 0x8000
+     *  added, so that two layers with nothing to say do not send equal bits
+     *  (which would put every cell on a corner and raise the power). */
+    uint8_t  layer = 0;
 };
+
+/** The interleaver seed of the weak layer's stream. */
+inline uint32_t airWeakLayerSeed(uint32_t interleaver_seed) { return mix32(interleaver_seed, 1, 0x4C50u); }
 
 // =========================================================================
 // Encoder
@@ -120,6 +128,12 @@ public:
      *  refused, or `start` has not been called. Allocates the new mode's
      *  tables. */
     bool scheduleModeChange(uint8_t mode, uint64_t& Z_effective);
+
+    /** No frame of superframe `Z_end` or later will be emitted: a robust mode's
+     *  last period before it is shortened by the flush, so that everything sent
+     *  arrives. False (nothing changed) before `start`, or when the last period
+     *  before `Z_end` has already been laid out. `start` forgets the end. */
+    bool scheduleEnd(uint64_t Z_end);
 
     /** Write the S x D data cells of frame `f` of superframe `Z` to `out`. The
      *  frame must be the one after the last emitted. Containers come from
@@ -213,6 +227,32 @@ public:
      *  False for a refused mode, or a `Z_from` below one already given. */
     bool setMode(uint64_t Z_from, uint8_t mode);
 
+    // --- For a layered decoder, which holds two of these ----------------------
+
+    /** As setMode, and `layered` says that the containers of those superframes
+     *  are of a layered mode (the depacketizer then takes all four flags). */
+    bool setMode(uint64_t Z_from, uint8_t mode, bool layered);
+
+    /** The stream ends before superframe `Z_from`: its last period is shortened
+     *  by the flush, and no frame from `Z_from` on is fed. */
+    bool endStream(uint64_t Z_from);
+
+    /** reset(), with `mode` as the mode of the tune-in that follows. Allocates
+     *  nothing when `mode` was prepared. */
+    bool restart(uint8_t mode);
+
+    /** Build the tables of `mode` now. */
+    bool prepareMode(uint8_t mode);
+
+    /** The cells of the frames fed from now on have been judged by the
+     *  caller's detector: this object's detector does not take them. */
+    void setCellsJudged(bool judged);
+
+    /** Weak layer (`AirStreamConfig::layer` 1): how far the layer is from
+     *  failing, 0 to 1, from the mean posterior magnitude of the last 8
+     *  codewords decoded or failed. 0 before the first. */
+    float confidence() const;
+
     /** The detector runs on robust modes (default on). Off: cells go to the
      *  decoder as received. */
     void setDetectorEnabled(bool on);
@@ -250,6 +290,104 @@ public:
     bool provisional(uint64_t symbol, AirDetResult& out) const;
 
     const AirStreamDecoderStats& stats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// =========================================================================
+// Layered modes
+// =========================================================================
+//
+// One encoder and one decoder for every mode of the table. In a uniform mode
+// they are the plain stream; in a layered mode two streams, each in its base
+// mode, share the cells (layer_cells.hpp). The strong stream runs all the time.
+// The weak stream starts with a layered superframe like a new transmitter, and
+// ends, with its flush, before a uniform one. Modes change at a superframe
+// boundary, between any two modes.
+
+class AirLayeredEncoder {
+public:
+    /** `cfg.mode` may be any mode, layered or uniform; `cfg.layer` is not read. */
+    explicit AirLayeredEncoder(const AirStreamConfig& cfg);
+    ~AirLayeredEncoder();
+    AirLayeredEncoder(const AirLayeredEncoder&) = delete;
+    AirLayeredEncoder& operator=(const AirLayeredEncoder&) = delete;
+
+    bool ok() const;
+    const std::string& reason() const;
+    const AirFrame& frame() const;
+
+    /** As AirStreamEncoder::start, for both layers. */
+    bool start(uint64_t Z, uint32_t f);
+    bool start(uint64_t Z, uint32_t f, uint8_t mode);
+
+    /** As AirStreamEncoder::scheduleModeChange. */
+    bool scheduleModeChange(uint8_t mode, uint64_t& Z_effective);
+
+    /** As AirStreamEncoder::emitFrame. `weak` is read only in a layered mode. */
+    bool emitFrame(uint64_t Z, uint32_t f, LinkPacketizer& strong, LinkPacketizer& weak,
+                   ComplexSample* out);
+
+    uint8_t currentMode() const;                 ///< mode of the next frame
+    bool    layered() const;                     ///< the next frame is layered
+
+    /** The two streams, for their payload room, sequence, and statistics. The
+     *  weak one is null until a layered mode has been used. Its figures mean
+     *  something only while `layered()` is true. */
+    const AirStreamEncoder& strong() const;
+    const AirStreamEncoder* weak() const;
+
+    /** Frames still to be emitted until a receiver has every packet byte of
+     *  either layer pulled so far. */
+    size_t framesUntilSent() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct AirLayeredFrameReport {
+    bool     accepted = false;           ///< as AirStreamFrameReport::accepted, of the strong stream
+    bool     layered = false;            ///< the frame's mode is layered
+    AirStreamFrameReport strong;         ///< the only one that counts for lock
+    AirStreamFrameReport weak;           ///< all zero outside layered frames and a layer's end
+    float    weak_confidence = 0.f;      ///< AirStreamDecoder::confidence() of the weak layer
+};
+
+class AirLayeredDecoder {
+public:
+    explicit AirLayeredDecoder(const AirStreamConfig& cfg);
+    ~AirLayeredDecoder();
+    AirLayeredDecoder(const AirLayeredDecoder&) = delete;
+    AirLayeredDecoder& operator=(const AirLayeredDecoder&) = delete;
+
+    bool ok() const;
+    const std::string& reason() const;
+    const AirFrame& frame() const;
+
+    /** As AirStreamDecoder::setMode. */
+    bool setMode(uint64_t Z_from, uint8_t mode);
+    /** One detector judges the received cells, before the split. */
+    void setDetectorEnabled(bool on);
+    void setDecodeWithErasures(bool on);
+    void reset();
+
+    /** As AirStreamDecoder::feedFrame. Packets of the two layers come out of
+     *  `strong` and `weak`; the weak one is told of a stream break when its
+     *  layer ends. No memory is allocated here. */
+    AirLayeredFrameReport feedFrame(uint64_t Z, uint32_t f, const ComplexSample* cells,
+                                    const float* noise_var, LinkDepacketizer& strong,
+                                    LinkDepacketizer& weak);
+
+    bool provisional(uint64_t symbol, AirDetResult& out) const;
+
+    const AirStreamDecoderStats& strongStats() const;
+    /** All zero until a layered mode has been used. */
+    const AirStreamDecoderStats& weakStats() const;
+    /** Cells the shared detector changed in layered frames. */
+    uint64_t layeredCellsJudged() const;
 
 private:
     struct Impl;

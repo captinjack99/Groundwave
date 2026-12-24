@@ -229,6 +229,8 @@ std::string carrierLinkProblemOfCounts(const OFDMParams& o, size_t n_data, size_
 std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode) {
     const std::string name = "Mode " + std::to_string(mode);
     if (!linkMode(mode)) return name + " is not defined in the link mode table: choose a mode from the table.";
+    if (linkMode(mode)->hierarchy)
+        return name + " is a layered mode, which this carrier cannot send yet. Choose another mode.";
     const AirModeInfo info = airModeInfo(mode);
     if (!info.defined)
         return name + " cannot carry a payload: its outer code does not fit its codeword. "

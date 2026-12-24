@@ -1953,9 +1953,7 @@ inline std::string capNoticeOfPlan(size_t index, const CarrierPlan& p) {
         p.max_mode_supported == p.highest_mode)
         return std::string();
     const auto nameOf = [](int mode) {
-        const LinkMode* lm = linkMode(static_cast<uint8_t>(mode));
-        return lm ? std::string(modulationName(lm->mod)) + " " + fecRateName(lm->rate)
-                  : std::string("mode ") + std::to_string(mode);
+        return linkModeName(static_cast<uint8_t>(mode));
     };
     const double top_s = linkModeRequiredEsN0DbByIndex(p.max_mode_supported);
     int above = -1;

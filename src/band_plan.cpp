@@ -63,6 +63,8 @@ double linkModeRequiredEsN0DbByIndex(int mode) {
     if (mode < 0 || mode > 255) return std::nan("");
     const LinkMode* m = linkMode(static_cast<uint8_t>(mode));
     if (!m) return std::nan("");
+    // A plan that lets a layered mode through promises both layers.
+    if (m->hierarchy) return static_cast<double>(linkModeLpLossPointDb(static_cast<uint8_t>(mode)));
     return static_cast<double>(linkModeRequiredEsN0Db(m->mod, m->rate, m->repeat));
 }
 

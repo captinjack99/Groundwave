@@ -497,6 +497,9 @@ struct CarrierRxStats {
     // Tune-in.
     uint64_t acq_attempts     = 0; ///< attempts to read the word and the counter after a preamble
     uint64_t acq_failed[11]   = {};///< attempts that failed, indexed by CarrierAcquireFail. WordDeadline also counts a word whose mode this carrier's plan cannot carry, SamplesLost also an attempt that would hold more than 64 MB or was cut at the buffer's limit
+    uint64_t acq_by_payload   = 0; ///< acquisitions confirmed by a container decoded from the held frames; the others by the second reads
+    uint64_t trial_frames     = 0; ///< held frames decoded before a confirmation (a lock decodes them again)
+    uint64_t trial_restarts   = 0; ///< times a replaced counter made that decode begin again
     uint64_t preambles_missed = 0; ///< periodic preambles that were not where the counter puts them, with the lock kept
     uint64_t frames_from_hold = 0; ///< frames decoded from samples held while Acquiring
     uint64_t symbols_held     = 0; ///< symbols kept out of the channel estimate
@@ -578,6 +581,11 @@ public:
      *  for as long as that look read, then twice as long, up to four times and
      *  10 s. A decoded codeword ends a look and sets the waits back.
      *
+     *  An attempt to tune in decodes the frames it holds as soon as it has read
+     *  a word and a counter, and the first container that passes its checks
+     *  confirms the lock. Those frames count against `max_frames`, not in the
+     *  value returned; the lock decodes them again and hands their packets on.
+     *
      *  A mode change the transmitter announces (CarrierTx::setAnnounce) is
      *  followed at the superframe it names, with no codeword lost and with the
      *  lock kept: mode() of the frames and lastMode() change with that
@@ -628,6 +636,12 @@ public:
         EveryPreamble     ///< at every preamble the lock finds while no look is running; a decoded codeword does not end it
     };
     void setLookForTest(LookForTest when);
+
+    /** Test seam: the decode of the held frames before a lock is confirmed.
+     *  With `on` false only the second reads confirm. The decode takes the
+     *  counter of the attempt plus `counter_off` and, unless it is negative,
+     *  `mode` in place of the one read. */
+    void setPayloadConfirmForTest(bool on, uint32_t counter_off = 0, int mode = -1);
 
     /** Back to the state after construction (buffers, counters, packets). */
     void reset();

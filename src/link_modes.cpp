@@ -127,6 +127,23 @@ ModeTable buildModeTable() {
             e.rs_outer     = false;
         }
     }
+
+    // Layered modes, in pairs: alpha 2 then alpha 1 for each pair of base modes.
+    const uint8_t pairs[][2] = {{49, 49}, {51, 51}, {8, 51}, {10, 8}, {10, 10}, {11, 10}};
+    i = kLinkModeLayeredFrom;
+    for (const auto& p : pairs) {
+        for (uint8_t alpha : {uint8_t(2), uint8_t(1)}) {
+            LinkMode& e = t.m[i];
+            e           = t.m[p[0]];
+            e.mod       = Modulation::QAM16;
+            e.hierarchy = alpha;
+            e.bit_perm  = 0;
+            e.hp_mode   = p[0];
+            e.lp_mode   = p[1];
+            t.defined[i] = true;
+            ++i;
+        }
+    }
     return t;
 }
 
@@ -196,7 +213,7 @@ private:
 
 std::vector<uint32_t> linkModeBitPermutation(uint8_t mode_index, uint32_t interleaver_seed) {
     const LinkMode* m = linkMode(mode_index);
-    if (!m) return {};
+    if (!m || m->hierarchy) return {};
     const CodeDims d = codeDims(*m);
     uint8_t selector = m->bit_perm;
     const int ov = bitPermOverride()[mode_index].load();
@@ -218,13 +235,13 @@ std::vector<uint32_t> linkModeBitPermutation(uint8_t mode_index, uint32_t interl
     return perm;
 }
 
-void linkFillerCells(uint8_t counter, size_t first, size_t count, ComplexBuf& out) {
+void linkFillerCells(uint8_t counter, size_t first, size_t count, ComplexBuf& out, uint16_t index) {
     out.clear();
     if (count == 0) return;
     SymbolMapper qpsk(Modulation::QPSK);
     const size_t total = first + count;
     std::vector<uint8_t> bytes((total * 2 + 7) / 8);
-    Prbs prbs(linkScramblerSeed(counter, kFillerIndex));
+    Prbs prbs(linkScramblerSeed(counter, index));
     for (auto& b : bytes) b = prbs.nextByte();
     ComplexBuf all;
     qpsk.mapBytes(bytes.data(), total * 2, all);
@@ -254,7 +271,7 @@ int linkModeIndex(Modulation mod, FECRate rate, uint8_t repeat,
                   LDPCConstruction construction) {
     const ModeTable& t = modeTable();
     for (size_t i = 0; i < kLinkModeCapacity; ++i) {
-        if (!t.defined[i]) continue;
+        if (!t.defined[i] || t.m[i].hierarchy) continue;
         const LinkMode& m = t.m[i];
         if (m.mod == mod && m.rate == rate && m.repeat == repeat &&
             m.construction == construction && m.block == LDPCBlockSize::Short)
@@ -288,7 +305,9 @@ uint8_t linkModeRefHeaderCopies(uint8_t mode_index) {
     //     50       -3.63         3   BPSK LowRate 1/3
     //     51       -0.64         2   QPSK LowRate 1/3
     // Modes not listed have a 1 % point above 6.9 dB and need one copy.
-    if (!linkMode(mode_index)) return 0;
+    const LinkMode* m = linkMode(mode_index);
+    if (!m) return 0;
+    if (m->hierarchy) return linkModeRefHeaderCopies(m->hp_mode);
     switch (mode_index) {
         case 0:  return 6;
         case 1:
@@ -308,6 +327,12 @@ uint8_t linkModeRefHeaderCopies(uint8_t mode_index) {
 float linkModeLossPointDb(uint8_t mode_index) {
     const LinkMode* m = linkMode(mode_index);
     if (!m) return std::numeric_limits<float>::quiet_NaN();
+    // Layered: the strong layer's point, the uniform base mode's plus its price.
+    if (m->hierarchy) {
+        static constexpr float hp[kLinkModeLayeredCount] = {
+            -1.02f, -0.01f, 0.25f, 1.41f, 3.59f, 5.26f, 6.55f, 8.84f, 6.55f, 8.84f, 7.58f, 10.34f};
+        return hp[mode_index - kLinkModeLayeredFrom];
+    }
     // Through CarrierTx, noise, and CarrierRx (carrier_link_basic_test --losspoints).
     if (mode_index == 0) return -6.30f;
     if (mode_index == 48) return -4.37f;
@@ -331,6 +356,22 @@ float linkModeLossPointDb(uint8_t mode_index) {
         default: break;
     }
     return linkModeRequiredEsN0Db(m->mod, m->rate, m->repeat);
+}
+
+float linkModeLpLossPointDb(uint8_t mode_index) {
+    static constexpr float lp[kLinkModeLayeredCount] = {
+        8.2f, 5.4f, 9.4f, 6.5f, 9.4f, 6.5f, 12.4f, 9.4f, 14.8f, 11.9f, 14.8f, 11.9f};
+    const LinkMode* m = linkMode(mode_index);
+    if (!m || !m->hierarchy) return std::numeric_limits<float>::quiet_NaN();
+    return lp[mode_index - kLinkModeLayeredFrom];
+}
+
+std::string linkModeName(uint8_t mode_index) {
+    const LinkMode* m = linkMode(mode_index);
+    if (!m) return "mode " + std::to_string(mode_index);
+    if (!m->hierarchy) return std::string(modulationName(m->mod)) + " " + fecRateName(m->rate);
+    return std::string("layered ") + fecRateName(linkMode(m->hp_mode)->rate) + " + " +
+           fecRateName(linkMode(m->lp_mode)->rate) + ", ratio " + std::to_string(m->hierarchy);
 }
 
 static_assert(kLinkDefaultAcceptRangeSubcarriers == kCarrierDriftLimitSubcarriers,
@@ -464,10 +505,10 @@ bool packetFits(uint8_t stream, const uint8_t* data, size_t len) {
 }
 
 /** Header, data, and CRC-16: the packet as it goes into containers. */
-std::vector<uint8_t> packetBytes(uint8_t stream, const uint8_t* data, size_t len) {
+std::vector<uint8_t> packetBytes(uint8_t stream, const uint8_t* data, size_t len, uint8_t flags = 0) {
     std::vector<uint8_t> p(2 + len + kLinkPacketCrcBytes);
     const unsigned hdr = (static_cast<unsigned>(stream) << 13) |
-                         (static_cast<unsigned>(len) << 2);
+                         (static_cast<unsigned>(len) << 2) | flags;
     p[0] = static_cast<uint8_t>(hdr >> 8);
     p[1] = static_cast<uint8_t>(hdr & 0xFFu);
     std::memcpy(p.data() + 2, data, len);
@@ -479,9 +520,9 @@ std::vector<uint8_t> packetBytes(uint8_t stream, const uint8_t* data, size_t len
 
 }  // namespace
 
-bool LinkPacketizer::push(uint8_t stream, const uint8_t* data, size_t len) {
-    if (!packetFits(stream, data, len)) return false;
-    std::vector<uint8_t> p = packetBytes(stream, data, len);
+bool LinkPacketizer::push(uint8_t stream, const uint8_t* data, size_t len, uint8_t flags) {
+    if (!packetFits(stream, data, len) || flags > 3) return false;
+    std::vector<uint8_t> p = packetBytes(stream, data, len, flags);
     bytes_ += p.size();
     q_.push_back(std::move(p));
     return true;
@@ -621,7 +662,7 @@ void LinkDepacketizer::finishPacket() {
     bool ok = (d.size() == len + kLinkPacketCrcBytes);
     if (ok) {
         const unsigned hdr = (static_cast<unsigned>(partial_pkt_.stream) << 13) |
-                             (static_cast<unsigned>(len) << 2);
+                             (static_cast<unsigned>(len) << 2) | partial_pkt_.flags;
         const uint8_t h[2] = {static_cast<uint8_t>(hdr >> 8),
                               static_cast<uint8_t>(hdr & 0xFFu)};
         uint16_t crc = crc16Ccitt(h, 2);
@@ -665,7 +706,7 @@ void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t 
         if (data_bytes - pos < 2) break;                 // pad byte
         const unsigned hdr = (static_cast<unsigned>(data[pos]) << 8) | data[pos + 1];
         if (hdr == 0) break;                             // padding to the end
-        if (hdr & 3u) {                                  // flag bits are zero
+        if ((hdr & 3u) == 3u && !layered_) {             // no role has this value
             ++stats_.bad_containers;
             resync_ = true;
             return;
@@ -682,6 +723,9 @@ void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t 
         const size_t take = std::min(total, data_bytes - pos);
         partial_pkt_.stream = stream;
         partial_pkt_.superframe = superframe_;
+        partial_pkt_.flags = static_cast<uint8_t>(hdr & 3u);
+        partial_pkt_.layer = layer_;
+        partial_pkt_.confidence = confidence_;
         partial_pkt_.data.assign(data + pos, data + pos + take);
         partial_len_ = len;
         pos += take;
@@ -696,8 +740,10 @@ void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t 
 }
 
 void LinkDepacketizer::onContainer(const uint8_t* data, size_t data_bytes,
-                                   uint16_t pointer, uint8_t seq, uint64_t superframe) {
+                                   uint16_t pointer, uint8_t seq, uint64_t superframe,
+                                   float confidence) {
     superframe_ = superframe;
+    confidence_ = confidence;
     ++stats_.containers;
     seq = static_cast<uint8_t>(seq & 31u);
     if (!resync_ && have_seq_ && seq != expect_seq_) {
@@ -727,6 +773,7 @@ void LinkDepacketizer::onContainer(const uint8_t* data, size_t data_bytes,
         const size_t take = std::min(partial_need_, avail);
         partial_pkt_.data.insert(partial_pkt_.data.end(), data, data + take);
         partial_need_ -= take;
+        partial_pkt_.confidence = std::min(partial_pkt_.confidence, confidence);
         if (partial_need_ > 0) {
             if (pointer == kLinkNoPointer) return;       // still in the same packet
             // The pointer says a header starts before this packet could end.

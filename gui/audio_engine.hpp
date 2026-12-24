@@ -621,6 +621,12 @@ public:
     /// silence for what a stream lacks); for a run without a monitor device. Returns the most any
     /// stream gave.
     size_t   readMonitor(float* out, size_t n);
+    /// TEST SEAM. The same as a two-channel device takes it: `lr` gets `frames` L, R frames.
+    size_t   readMonitorFrames(float* lr, size_t frames);
+    /// TEST SEAM. Plays a lane `ppm` faster than recorded and lets it cut `spare` frames of
+    /// quiet, and feeds it as a stream's decoder does. Only while no tick runs.
+    void     paceMonitorForTest(size_t id, double ppm, size_t spare);
+    void     queueMonitorForTest(size_t id, const float* lr, size_t frames);
 
     /// What the transmit ring must hold for a carrier, in seconds: the lead the transmitter keeps
     /// (it adds a frame only while less than that is queued), and on top of it the longest frame
@@ -1491,7 +1497,9 @@ private:
         std::unique_ptr<RingBuffer>    ring;
         HWAudioConfig                  cfg;     ///< how it was opened (recovery)
         double                         pump_frac = 0.0;
-        std::vector<float>             frame;   ///< this frame's samples
+        std::vector<float>             frame;   ///< this frame's samples, `channels` per frame
+        uint32_t                       wanted   = 1;  ///< 2 when a stream on it is stereo
+        uint32_t                       channels = 1;  ///< per frame in the ring
     };
     std::map<std::string, MicCapture>  mic_captures_;
     /** Capture-device key of a stream: the chosen index and device name. */
@@ -1512,10 +1520,9 @@ private:
     bool stream8_reported_           = false;  ///< stream id 7 (reserved) was enabled
     bool monitor_notice_reported_    = false;  ///< the GW_MONITOR_DEVICE notice was said this start
     uint32_t mic_rate_reported_      = 0;     ///< bit per stream: the microphone-rate notice was said while it lasts
-    uint32_t stereo_mid_reported_    = 0;      ///< bit per stream: the stereo-is-sent-as-Mid notice was said while it lasts
     // The engine's own Opus codec for the no-stream path.
     std::unique_ptr<OpusAudioEncoder> opus_enc_;
-    std::unique_ptr<OpusAudioDecoder> opus_dec_;
+    std::unique_ptr<StereoDecoder> opus_dec_;
 
     // ---- Transmit spectrum tap ----
     // The analyzer, its frequency axis, the centre-frequency markers and the
@@ -1673,7 +1680,7 @@ private:
         bool   fed    = false;              ///< audio came since low_from
         bool   paced  = false;              ///< the audio goes through `pace`
         SFOResampler pace;
-        size_t waiting() const { return (ring ? ring->available() : 0) + wait.size(); }
+        size_t waiting() const { return ((ring ? ring->available() : 0) + wait.size()) / 2; }   ///< frames
     };
     std::array<MonitorLane, MAX_STREAMS> monitor_;
     std::array<std::atomic<size_t>, MAX_STREAMS> monitor_waiting_{};
@@ -1681,7 +1688,19 @@ private:
     std::vector<RingBuffer*> monitorRings() const;
     const Carrier& carrierOfStream(size_t id) const;   ///< carrier 1 for a stream on none, as lane 0 without streams
     /** Append decoded audio to a stream's lane, up to its bound. */
-    void queueMonitor(size_t id, const float* pcm, size_t n);
+    void queueMonitor(size_t id, const float* lr, size_t n);   ///< n frames of L, R
+    /** The last second of a stream's audio, for its readout and level bars. */
+    struct StreamMeter {
+        std::array<double, 10> left{}, right{};   ///< sums of squares, 100 ms each
+        std::array<size_t, 10> count{};
+        size_t at = 0, filled = 0;
+        bool stereo = false;
+        std::chrono::steady_clock::time_point heard{};
+    };
+    std::array<StreamMeter, MAX_STREAMS> meters_{};
+    bool heard_other_ = false;   ///< a stream other than 0 has arrived
+    void noteAudio(size_t id, const float* lr, size_t frames, bool stereo);
+    void publishStreamAudio();
     /** The most a lane may hold, in samples. */
     size_t monitorLimit(size_t id) const;
     /** Move what waits into the rings, as far as they have room. */
@@ -1726,8 +1745,9 @@ private:
     // whose source is set to File). Loaded lazily in syncConfig and torn
     // down when the source changes away from File.
     struct FileSource {
-        std::vector<float> samples;     // mono, float
-        size_t             pos = 0;
+        std::vector<float> samples;     // float, `channels` per frame, interleaved
+        uint32_t           channels = 1;
+        size_t             pos = 0;     // frames
         std::string        path;
         uint32_t           sample_rate = 48000;
     };
@@ -1742,7 +1762,7 @@ private:
         uint64_t   frames_in_header = 0;   ///< what the header on disk states
         std::string path;
         ~WavRecorder() { (void)finish(); }
-        /// Appends mono samples. False on a failed write.
+        /// Appends n frames of `channels` samples each. False on a failed write.
         bool write(const int16_t* samples, size_t n);
         /// Brings the header up to what has been written. False on a failed write.
         bool flushHeader();
@@ -1822,6 +1842,7 @@ private:
 
     // ---- Per-stream test-tone phase (so each stream gets a stable tone) ----
     std::array<float, MAX_STREAMS> stream_tone_phase_{};
+    std::array<float, MAX_STREAMS> stream_tone_phase_right_{};
 
     // ---- Throttle for diagnostic feeds ----
     // Engine ticks at ~100 Hz; copying vector-of-float across threads at
