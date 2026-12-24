@@ -65,5 +65,17 @@ void rampPeak(const float* cr, const float* ci, std::size_t stride, std::size_t 
 bool minSumLayer(const std::uint32_t* var, float* msg, const std::uint32_t* blocks,
                  std::size_t rows, float* post, float norm);
 
+/** Eight real and eight imaginary parts side by side, 256 values long each
+ *  (re[256 * 8], im[256 * 8]): the Walsh-Hadamard transform of every one of
+ *  the sixteen in place, then the largest re^2 + im^2 of each of the eight
+ *  into best[0..7]. False when no vector code can run: then nothing was
+ *  changed, and the caller does it itself. */
+bool hadamardPeak256x8(float* re, float* im, float* best);
+
+/** For each of 64 rows the sum over k < n of sign[64 k + row] x (vr[k], vi[k]),
+ *  in the order of k; the signs are 1 or -1. Every sum is rounded as the plain
+ *  loop rounds it. False when no vector code can run: then nothing is written. */
+bool signedSums64(const double* sign, const double* vr, const double* vi, std::size_t n, double* re, double* im);
+
 }  // namespace simd
 }  // namespace gw

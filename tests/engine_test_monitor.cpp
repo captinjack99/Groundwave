@@ -1021,9 +1021,12 @@ void testHoleOn(QCoreApplication& app, const char* name, const Setup& plan, doub
 
     const auto at = [](double t) { return static_cast<uint64_t>(std::llround(t * 48000.0)); };
     const double mid = 0.5 * (tuning + locked);
-    struct Case { const char* name; AudioEngineConfig::SourceHole hole; };
+    // Of up to an eighth of a second a lock goes on, and the codewords the hole cuts are all it costs.
+    struct Case { const char* name; AudioEngineConfig::SourceHole hole; bool kept = false; };
     for (const Case& k : {Case{"100 samples while tuning in", {at(mid), 100, 0}},
                           Case{"4,800 samples while tuning in", {at(mid), 4800, 0}},
+                          Case{"480 samples while locked", {at(locked + 3.0), 480, 0}, true},
+                          Case{"4,801 samples, noticed 0.2 s before them while locked", {at(locked + 3.0), 4801, 9600}, true},
                           Case{"48,000 samples, noticed 2 s before them while tuning in", {at(mid + 2.0), 48000, 96000}},
                           Case{"48,000 samples, noticed 2 s before them while locked", {at(locked + 3.0), 48000, 96000}}}) {
         const HoleRun h = runHole(app, plan, in, T, k.hole);
@@ -1036,13 +1039,14 @@ void testHoleOn(QCoreApplication& app, const char* name, const Setup& plan, doub
             else if (!l.locked) gone = true;
             else if (gone && again < 0.0) again = l.t;
         }
-        const uint64_t failed = h.rx.codewords - h.rx.codewords_ok, lost = had ? 1 : 0;
+        const uint64_t failed = h.rx.codewords - h.rx.codewords_ok, lost = had && !k.kept ? 1 : 0;
         std::snprintf(m, sizeof(m), "%s, %s: told %llu times, %llu of %llu codewords failed, %llu locks made and %llu lost (%s at the hole), "
                       "locked %.2f s after it, the tone in %.0f %% of the last second", name, k.name,
                       static_cast<unsigned long long>(h.told), static_cast<unsigned long long>(failed),
                       static_cast<unsigned long long>(h.rx.codewords), static_cast<unsigned long long>(h.rx.acquisitions),
                       static_cast<unsigned long long>(h.rx.locks_lost), had ? "locked" : "not locked", again < 0.0 ? -1.0 : again - t, 100.0 * h.heard);
-        check(h.told == 1 && failed == 0 && h.rx.codewords > 0 && h.rx.locks_lost == lost && h.rx.acquisitions == lost + 1 &&
+        const uint64_t cut = k.kept ? 3 : 0;
+        check(h.told == (k.kept ? 0u : 1u) && failed <= cut && h.rx.codewords > 0 && h.rx.locks_lost == lost && h.rx.acquisitions == lost + 1 &&
                   h.looks.back().locked && h.heard >= 0.99, m);
     }
     std::remove(in.c_str());

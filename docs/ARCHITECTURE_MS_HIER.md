@@ -114,7 +114,9 @@ Each stream reads as Mono, Stereo, Part stereo, or Mono (width synthesized).
 
 ## Loss, weak signal, and mode changes
 
-- Lock, "Signal found, too weak", and mode tracking follow the strong layer only.
+- At tune-in, a codeword of either layer that decodes confirms the lock. From
+  then on lock, "Signal found, too weak", and mode tracking follow the strong
+  layer only.
 - When fewer than half of the weak layer's codewords of the last 2 s decode, the
   receiver reports that the signal is too weak for stereo. The report clears when
   9 in 10 decode over 8 s. The program plays on.

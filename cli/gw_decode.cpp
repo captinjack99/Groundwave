@@ -62,12 +62,15 @@ void usage() {
         "  -c: center frequency Hz (default: 12000)\n"
         "  --no-mmse: local pilot interpolation only (default: the Wiener\n"
         "             estimator, chosen per preamble against it)\n"
+        "  --pilot-search: also tune in from the pilots, without waiting for a\n"
+        "             preamble\n"
         "  --side received|blend: what stands for the Side of a Mid and Side stream:\n"
         "             the received one alone, or (default) a blend with one made\n"
         "             from Mid where it is weak or missing\n"
         "-F/-s/-c must match the encoder, and so must the preamble's length, which\n"
         "follows from -m/-f, --declare, and --long-syms. The mode sent is read from\n"
-        "the signal. Decoding starts at the first preamble in the file.\n"
+        "the signal. Decoding starts at the first preamble in the file, or with\n"
+        "--pilot-search possibly before it.\n"
         "The WAV is 16-bit at 48 kHz, two channels when the stream has a two-channel\n"
         "packet or a Mid and Side pair, one channel otherwise.\n"
         "Exit status: 0 every codeword after lock was accepted and lock was\n"
@@ -111,6 +114,7 @@ static int run(int argc, char** argv) {
     uint32_t   sample_rate = 48000;
     float      center_hz = 12000.f;
     bool       use_mmse = true;   // Wiener channel estimation, as the GUI engine
+    bool       pilot_search = false;
 
     // Every token must be recognised and every value-taking option must have
     // its value. A silently-ignored "-M qam16" decoded at the default QPSK
@@ -122,6 +126,7 @@ static int run(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") { usage(); return 0; }
         if (a == "--no-mmse") { use_mmse = false; continue; }
+        if (a == "--pilot-search") { pilot_search = true; continue; }
 
         const bool takes_value =
             (a == "-i" || a == "-o" || a == "-m" || a == "-f" ||
@@ -255,7 +260,8 @@ static int run(int argc, char** argv) {
     // on both ends.
     const float signal_bw = autoSignalBandwidthHz(sample_rate, center_hz);
     ofdm.target_bw_hz = signal_bw;
-    const CarrierLinkConfig cfg = cli::makeCliStreamConfig(ofdm, mode, use_mmse, fo.declared, fo.frame);
+    CarrierLinkConfig cfg = cli::makeCliStreamConfig(ofdm, mode, use_mmse, fo.declared, fo.frame);
+    cfg.search_without_preamble = pilot_search;
 
     // A whole file of this carrier is frames, their preambles, and at most the
     // closing silence. Anything else is decoded as far as it goes, and said.
@@ -363,24 +369,26 @@ static int run(int argc, char** argv) {
     if (st.acquisitions == 0) {
         uint64_t failed = 0;
         for (const uint64_t n : st.acq_failed) failed += n;
+        // With --pilot-search a signal is also found by its pilots.
+        const char* const found = pilot_search ? "a signal" : "a preamble";
         if (failed == 0 && rx.state() == CarrierRxState::Acquiring)
-            cli::say(stderr, "Error: a preamble was found, but %s ended before the "
-                         "receiver could tune in (it needs at least %u whole frames after "
-                         "a preamble).\n", in_path.c_str(),
+            cli::say(stderr, "Error: %s was found, but %s ended before the "
+                         "receiver could tune in (it needs at least %u whole frames of "
+                         "it).\n", found, in_path.c_str(),
                          static_cast<unsigned>(kAirAcquireMinFrames));
-        else if (st.acq_attempts > 0)
-            cli::say(stderr, "Error: a preamble was found in %s, but the receiver could "
+        else if (st.acq_attempts + st.air_attempts > 0)
+            cli::say(stderr, "Error: %s was found in %s, but the receiver could "
                          "not tune in (damaged, or -F/-s/-c or the preamble's length differ "
-                         "from the encoder's).\n", in_path.c_str());
+                         "from the encoder's).\n", found, in_path.c_str());
         else
-            cli::say(stderr, "Error: no preamble was acquired in %s (written "
+            cli::say(stderr, "Error: no %s was acquired in %s (written "
                          "by gw_encode with the same -F/-s/-c and preamble length?).\n",
-                         in_path.c_str());
+                         pilot_search ? "signal" : "preamble", in_path.c_str());
         return 3;
     }
     if (st.frames == 0) {
         cli::say(stderr, "Error: no frame was decoded: %s ends right after "
-                     "the preamble (truncated?).\n", in_path.c_str());
+                     "the receiver tuned in (truncated?).\n", in_path.c_str());
         return 3;
     }
     if (st.codewords_ok == 0) {

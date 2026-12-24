@@ -372,6 +372,9 @@ void AudioEngine::resetCarrierRuntime(Carrier& c) {
 }
 
 void AudioEngine::resetCarrierLink(Carrier& c) {
+    // What a lock held is free again, also where the converter stays.
+    setAgcLock(c, false);
+    if (router_ && c.rx_hold_prev) router_->freezeIqBalance(c.index, false);
     c.link.reset();
     c.link_cfg   = CarrierLinkConfig{};
     c.link_ready = false;
@@ -402,6 +405,7 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.far_long_said   = 0;
     c.far_long_at = std::chrono::steady_clock::time_point{};
     c.rx_state_prev = CarrierRxState::Searching;
+    c.rx_hold_prev  = false;
     c.frame_number = 0;
     c.tx_mode_refusal_reported = false;
     c.last_frame_s             = 0.0;
@@ -1132,6 +1136,7 @@ void AudioEngine::startHardwareAudio() {
     last_capture_overruns_       = 0;
     last_capture_overrun_events_ = 0;
     last_playback_underruns_     = 0;
+    overrun_untold_samples_     = 0;
     overrun_unreported_samples_ = 0;
     overrun_unreported_events_  = 0;
     overrun_unreported_resyncs_ = 0;
@@ -1739,6 +1744,7 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     // converter's wide filter is built for the same range). A carrier without
     // a plan has the fine estimator's own pull-in only, range 0 here.
     lc.cfo_acquisition_range_hz = c.plan.has_value() ? c.plan->cfo_acquisition_range_hz : 0.0;
+    if (ecfg_.test_search_without_preamble) lc.search_without_preamble = true;
 
     const std::string why = validateCarrierLinkConfig(lc);
     if (!why.empty()) {
@@ -1773,6 +1779,12 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     c.status_rule.emplace(static_cast<double>(carrierFrameSamples(c.link_cfg)) /
                           static_cast<double>(c.link_cfg.ofdm.sample_rate));
     if (ecfg_.test_rx_unscreened) c.link->rx().setGuardsForTest(false, true);
+    if (ecfg_.test_no_preambles) {
+        CarrierRx::TrackingForTest t;
+        t.no_preambles = true;
+        c.link->tx().setPreamblesForTest(false);
+        c.link->rx().setTrackingForTest(t);
+    }
     c.link_ready = true;
     streams_.newLink(streamsHeardOn(c));   // a new receiver numbers its pairs from the start
 
@@ -3185,6 +3197,7 @@ void AudioEngine::recoverAudioDevicesIfNeeded() {
             // start() zeroed the device's I/O counters before it ran.
             last_capture_overruns_       = 0;
             last_capture_overrun_events_ = 0;
+            overrun_untold_samples_      = 0;
             last_playback_underruns_     = 0;
             radio_lost_reported_ = false;
             tx_stall_reported_   = false;
@@ -4808,17 +4821,22 @@ void AudioEngine::deviceHealth() {
         if (ov != last_capture_overruns_ || ev != last_capture_overrun_events_) {
             if (overrun_unreported_events_ == 0) overrun_since_ = std::chrono::steady_clock::now();
             const uint64_t events = counterRise(ev, last_capture_overrun_events_);
-            overrun_unreported_samples_ += counterRise(ov, last_capture_overruns_);
+            const uint64_t samples = counterRise(ov, last_capture_overruns_);
+            overrun_unreported_samples_ += samples;
+            overrun_untold_samples_     += samples;
             overrun_unreported_events_  += events;
             // Samples were lost from the middle of the capture: every symbol
             // boundary after the hole is shifted by the loss. The hole's place
             // is known once its event is, which may be a tick after its samples.
             status_.capture_overruns = ov;
-            if (events > 0 && modem_) {
+            // An event with nothing new to it came between the two counts at the
+            // last tick: its samples were told with the hole before it.
+            if (events > 0 && overrun_untold_samples_ > 0 && modem_) {
                 const size_t held = multi_channel_ && mc_rx_ring_ ? mc_rx_ring_->available() / cap_ch_
                                                                   : modem_->rxRing().available();
                 const uint64_t since = hw_audio_->captureFramesSinceOverrun();
-                noteCaptureHole(since < held ? held - static_cast<size_t>(since) : 0);
+                noteCaptureHole(since < held ? held - static_cast<size_t>(since) : 0, overrun_untold_samples_);
+                overrun_untold_samples_ = 0;
             }
         }
         // Tell the user at most once per OVERRUN_NOTICE_INTERVAL_S, with
@@ -4861,17 +4879,18 @@ void AudioEngine::deviceHealth() {
     }
 }
 
-void AudioEngine::noteCaptureHole(size_t ahead) {
+void AudioEngine::noteCaptureHole(size_t ahead, uint64_t lost) {
     // The later one lies behind the earlier, or is the same one gone on.
-    if (holes_ahead_.empty() || holes_ahead_.back() < ahead) holes_ahead_.push_back(ahead);
+    if (holes_ahead_.empty() || holes_ahead_.back().ahead < ahead) holes_ahead_.push_back({ahead, lost});
+    else holes_ahead_.back().lost += lost;
 }
 
 void AudioEngine::captureTaken(size_t frames) {
-    for (size_t& ahead : holes_ahead_) ahead -= std::min(ahead, frames);
+    for (CaptureHole& h : holes_ahead_) h.ahead -= std::min(h.ahead, frames);
 }
 
 size_t AudioEngine::captureLimit(size_t want) const {
-    return holes_ahead_.empty() ? want : std::min(want, holes_ahead_.front());
+    return holes_ahead_.empty() ? want : std::min(want, holes_ahead_.front().ahead);
 }
 
 void AudioEngine::watchInput(size_t got) {
@@ -4901,18 +4920,28 @@ void AudioEngine::watchInput(size_t got) {
            "Check the device, or choose another.");
 }
 
-bool AudioEngine::samplesLost(Carrier& c) {
-    if (!c.link || c.link->rx().state() == CarrierRxState::Searching) return false;
-    c.link->rx().notifySamplesLost();
+bool AudioEngine::samplesLost(Carrier& c, uint64_t lost) {
+    if (!c.link) return false;
+    CarrierRx& rx = c.link->rx();
+    const bool tuned = rx.state() != CarrierRxState::Searching;
+    // The receiver counts in samples of its own rate.
+    uint64_t own = 0;
+    if (lost > 0)
+        own = std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(static_cast<double>(lost) * static_cast<double>(c.ofdm.sample_rate) /
+                                                                       static_cast<double>(modem_p_.sample_rate))));
+    // A receiver that searches is told as well: it sums the stream over
+    // hundreds of symbols, and an attempt may run whose word it has not read.
+    rx.notifySamplesLost(own);
     syncRxState(c);
-    return true;
+    return tuned && rx.state() != CarrierRxState::Locked;
 }
 
 void AudioEngine::reportCaptureHoles() {
-    while (!holes_ahead_.empty() && holes_ahead_.front() == 0) {
+    while (!holes_ahead_.empty() && holes_ahead_.front().ahead == 0) {
+        const uint64_t lost = holes_ahead_.front().lost;
         holes_ahead_.erase(holes_ahead_.begin());
         for (Carrier& c : carriers_) {
-            if (!samplesLost(c)) continue;
+            if (!samplesLost(c, lost)) continue;
             std::fprintf(stderr, "[engine] re-acquiring: capture overrun (carrier %zu)\n", c.index + 1);
             std::fflush(stderr);
             ++status_.resyncs_forced;
@@ -6012,7 +6041,7 @@ void AudioEngine::captureTick() {
         const bool to_come = hole.lost > 0 && rx_src_taken_ < hole.at;
         if (hole.lost > 0 && !rx_src_hole_noted_ && rx_src_taken_ + hole.early >= hole.at) {
             rx_src_hole_noted_ = true;
-            noteCaptureHole(static_cast<size_t>(hole.at - rx_src_taken_));
+            noteCaptureHole(static_cast<size_t>(hole.at - rx_src_taken_), hole.lost);
         }
         reportCaptureHoles();
         size_t ask = captureLimit(static_cast<size_t>(rx_src_credit_));
@@ -7062,14 +7091,18 @@ void AudioEngine::syncRxState(Carrier& c) {
     c.rx_rule_acq_seen = st.acquisitions;
     c.rx_moves_seen    = st.lock_moves;
     c.rx_followed_seen = st.changes_followed;
-    if (now != c.rx_state_prev) {
-        // The AGC holds its gain for as long as a frame stream is acquired:
-        // it is level control, not a per-symbol normaliser. The samples held
-        // while Acquiring are decoded later, so it holds from there on, and
-        // tracks again when the attempt is dropped.
-        setAgcLock(c, rx.gainShouldHold());
+    // The AGC holds its gain for as long as a frame stream is acquired: it is
+    // level control, not a per-symbol normaliser. The samples held while
+    // Acquiring are decoded later, so it holds from there on, and tracks again
+    // when the attempt is dropped. An attempt without a preamble holds it from
+    // the alignment on, before the state says anything.
+    if (const bool hold = rx.gainShouldHold(); hold != c.rx_hold_prev) {
+        c.rx_hold_prev = hold;
+        setAgcLock(c, hold);
         // An I/Q balance does not adapt while a frame is being received.
-        if (router_) router_->freezeIqBalance(c.index, rx.gainShouldHold());
+        if (router_) router_->freezeIqBalance(c.index, hold);
+    }
+    if (now != c.rx_state_prev) {
         if (hasAcquisitionRange(c)) {
             if (now == CarrierRxState::Locked) {
                 // The receiver's offset estimate moves into the oscillator and
@@ -7410,7 +7443,7 @@ void AudioEngine::evenOutGain(Carrier& c) {
     // first frame of 9 locks in 192 at 45 dB, and no later one.
     constexpr float kFarOffDb = 30.f;
     const RxChannelizer& ch = *c.rx_chan;
-    const bool searching = c.link->rx().state() == CarrierRxState::Searching;
+    const bool level_free = !c.link->rx().gainShouldHold();
     const uint64_t first = ch.outputSamples() - c.rx_out.size();
     // The converter keeps the gains of its last second. What is older, after a
     // stall, takes the oldest of them.
@@ -7425,8 +7458,8 @@ void AudioEngine::evenOutGain(Carrier& c) {
             at = g;
             // The receiver works at any level near the AGC's target. The gain
             // its samples carry moves only when the level has changed for good,
-            // and never under a lock.
-            if (std::isnan(c.rx_gain_db) || (searching && std::fabs(g - c.rx_gain_db) > kFarOffDb))
+            // and never under a lock or while an attempt reads.
+            if (std::isnan(c.rx_gain_db) || (level_free && std::fabs(g - c.rx_gain_db) > kFarOffDb))
                 c.rx_gain_db = g;
             k = std::pow(10.f, (c.rx_gain_db - g) / 20.f);
         }

@@ -256,7 +256,7 @@ struct StreamTx {
     double secondsUntilChange() const {
         const size_t frames = framesUntilChange();
         size_t preambles = 0;
-        for (size_t i = 0; i < frames; ++i)
+        for (size_t i = 0; send_preambles && i < frames; ++i)
             if ((nextFrame() + i) % kAirSuperframeFrames % cfg.air.preamble_every_frames == 0) ++preambles;
         return static_cast<double>(frames * carrierFrameSamples(cfg) + preambles * carrierPreambleSamples(cfg)) /
                static_cast<double>(cfg.ofdm.sample_rate);
@@ -302,7 +302,8 @@ struct StreamTx {
         arm();
     }
 
-    bool preambleDue() const { return nextFrame() % cfg.air.preamble_every_frames == 0; }
+    bool send_preambles = true;   ///< false: test seam, a stream that carries none
+    bool preambleDue() const { return send_preambles && nextFrame() % cfg.air.preamble_every_frames == 0; }
 
     size_t nextFrameSamples() const {
         return carrierFrameSamples(cfg) + (preambleDue() ? carrierPreambleSamples(cfg) : 0);
@@ -564,6 +565,7 @@ double CarrierTx::secondsUntilModeChange() const { return impl_->air.secondsUnti
 void CarrierTx::markDiscontinuity() { impl_->air.markDiscontinuity(); }
 
 bool CarrierTx::nextFrameHasPreamble() const { return impl_->air.preambleDue(); }
+void CarrierTx::setPreamblesForTest(bool on) { impl_->air.send_preambles = on; }
 
 size_t CarrierTx::nextFrameSamples() const { return impl_->air.nextFrameSamples(); }
 

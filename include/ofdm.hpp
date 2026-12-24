@@ -796,6 +796,30 @@ public:
         pr_known_.clear(); pr_known_i_ = 0; pr_known_now_ = pr_known_step_ = 0.0;
     }
     PilotRefresh refreshFromPilots();
+    // A start without a preamble: the pilots of the first symbols of a stream
+    // whose place, offset, and pilot signs are known take the place of
+    // processPreamble(Acquire). beginPilotStart(), beginFrame() before each
+    // frame, pilotStartSymbol() for each symbol, passTime() for what lies
+    // between two frames, then endPilotStart(). After it demodulate() is
+    // called from the first of these symbols on, with setPilotTracking() and
+    // setCellNoise() left as they are.
+    /** Symbols a start wants. Twice the usual where delays inside the prefix
+     *  look alike on the pilot grid: few pilots tell them apart there. */
+    static size_t pilotStartSymbols(const OFDMParams& p) {
+        return p.cpLength() * std::max<size_t>(p.pilot_spacing, 1) > p.fft_size ? 128 : 64;
+    }
+    /** Forget everything and take pilots only. */
+    void beginPilotStart();
+    /** Keep the pilots of one symbol (prefix and body). False: too short. */
+    bool pilotStartSymbol(const ComplexBuf& samples);
+    /** Channel, noise, delay profile, window delay, and drift from the symbols
+     *  kept, as of the start of the first one. Not ok: no signal was found in
+     *  them, and nothing is known. offset_hz is what was left on them; it is
+     *  not turned out here. */
+    PilotRefresh endPilotStart();
+    /** The channel estimate a frame's pooled one starts from counts as this
+     *  many symbols whose every carrier is known; 0: there is none. */
+    size_t startWeight() const { return pre_k_; }
     /** Noise variance of every carrier from the data cells (CellNoise), which
      *  then also weighs the pilots in refreshFromPilots(), in the Wiener filter,
      *  in the pooled estimate, and in the phase loop. */
@@ -1264,6 +1288,8 @@ private:
     std::vector<long>   pr_sh_;
     std::vector<double> pr_known_, pr_kn_;
     size_t pr_known_i_ = 0;
+    bool   pr_start_ = false;          ///< refreshFromPilots() is called by endPilotStart()
+    std::vector<double> pr_data_;      ///< power received on each data carrier, summed over the symbols of a start
     double pr_known_now_ = 0.0, pr_known_step_ = 0.0;
     bool      cn_on_ = false;
     CellNoise cn_;
@@ -1404,6 +1430,11 @@ private:
     /** Strip the cyclic prefix from one symbol into fft_in_, applying the
      *  fractional-CFO derotation. Advances the derotation NCO by one symbol.
      *  A no-op plain CP strip when cfo_rad_per_sample_ == 0. */
+    void takePilotSigns();             ///< cur_sign_ of the next symbol
+    void keepPilotRow(bool usable);    ///< last_pilot_values_ for refreshFromPilots()
+    void weighStartPilots();           ///< pilots under an interferer, before the noise is known
+    void anchorWindow();               ///< the window's zero is where it stands now
+    void seedPersistent();             ///< the decision-directed accumulator from ch_est_
     void stripAndDerotate(const ComplexBuf& samples);
 };
 

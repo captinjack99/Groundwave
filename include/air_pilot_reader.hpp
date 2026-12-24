@@ -1,19 +1,25 @@
 // air_pilot_reader.hpp: received samples to pilot values referenced to one
 // timing model, and the timing error read from those pilots.
 //
-// The reader serves a receiver that has found a preamble and does not yet know
-// the pilot word or the frame counter. It takes one FFT a symbol and keeps the
-// pilot bins; nothing is equalized.
+// The reader serves a receiver that does not yet know the pilot word or the
+// frame counter. It takes one FFT a symbol and keeps the pilot bins; nothing is
+// equalized.
+//
+// Reading may start at any symbol. Frame 0 is the frame that holds the first
+// symbol read, symbol s0 of it; with s0 > 0 that frame is a partial one. Where
+// preambles stand is given by `frame_in_interval`, the number of frames from the
+// last preamble to frame 0 (the frame counter of frame 0 modulo P_pre). Right
+// after a preamble both are 0. A P_pre of 0 is a stream without preambles.
 //
 // Positions are counted from F0, the point where the receiver's model puts the
-// first sample of symbol 0 of the first frame after the preamble. Its FFT
-// window starts one cyclic prefix later. A receiver places F0 half a cyclic
+// first sample of the first symbol read. Its FFT window starts one cyclic
+// prefix later. A receiver places F0 half a cyclic
 // prefix before the true symbol start, so the window starts half a prefix into
 // the prefix; the pilot timing assumes that.
 //
 // Symbol s of frame i is symbol duration
 //
-//     j = i S + floor(i / P_pre) (preamble symbols) + s
+//     j = i S + s - s0 + floor((i + frame_in_interval) / P_pre) (preamble symbols)
 //
 // from F0: the preambles stand between frames and the sample clock runs through
 // them. The timing model says that the true symbol j is s(j) = rate x j samples
@@ -32,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace gw {
@@ -63,11 +70,47 @@ struct AirPilotTiming {
  * count is fitted to those points. With at least 3 frames and the line at the
  * last symbol within 3 samples of bd, bd becomes that value.
  *
+ * Pilots repeat over the band, so other places fit nearly as well as the right
+ * one: with 8 carriers between pilots and an FFT of 128 those a whole prefix
+ * away, and echoes can make them the best. With `reach` above 0 the best d
+ * within `reach` of `near_bd` is taken unless the best of all has more than
+ * 1 / 0.6 of its power.
+ *
  * Throws std::invalid_argument when `v` and `j` differ in length or a symbol
  * does not hold one value a pilot.
  */
 AirPilotTiming airPilotTiming(const AirPilotPlan& plan, const std::vector<PilotValues>& v,
-                              const std::vector<uint64_t>& j);
+                              const std::vector<uint64_t>& j, double near_bd = 0.0, double reach = 0.0);
+
+/** What the pilots are turned by at every trial of the search from -L to +L.
+ *  Made at the first use; readers of one plan share it (3 MB at FFT 4096). */
+struct AirTimingTurns {
+    std::vector<double> re, im;   ///< trial after trial, one value a pilot
+    void make(const AirPilotPlan& plan);
+};
+
+/** airPilotTiming() of symbols that arrive one after another: each is summed
+ *  once, however often the timing is read. The results are the same. */
+class AirPilotTimer {
+public:
+    explicit AirPilotTimer(std::shared_ptr<AirTimingTurns> turns = nullptr) : turns_(std::move(turns)) {}
+    /** Other symbols from here on. */
+    void clear();
+    /** As airPilotTiming(). `v` begins with the symbols of the calls since
+     *  clear(), unchanged. */
+    AirPilotTiming read(const AirPilotPlan& plan, const std::vector<PilotValues>& v,
+                        const std::vector<uint64_t>& j, double near_bd = 0.0, double reach = 0.0);
+
+private:
+    void add(const AirPilotPlan& plan, const std::vector<PilotValues>& v);
+
+    std::shared_ptr<AirTimingTurns> turns_;
+    size_t symbols_ = 0;            ///< in power_
+    std::vector<double> power_;     ///< of the pilot sums, for each trial
+    double fine_about_ = 0.0;       ///< the place fine_ was searched about
+    std::vector<double> fine_;      ///< the best place of each whole frame
+    std::vector<double> re_, im_, sum_re_, sum_im_;   ///< scratch
+};
 
 // ---------------------------------------------------------------------------
 // The reader
@@ -76,14 +119,17 @@ AirPilotTiming airPilotTiming(const AirPilotPlan& plan, const std::vector<PilotV
 class AirPilotReader {
 public:
     /** `preamble_symbols` is the symbol durations of one padded preamble,
-     *  M_sh + K. Throws std::invalid_argument when the plan is null or not of
-     *  these parameters, or P_pre is 0. */
+     *  M_sh + K. A `P_pre` of 0 is a stream without preambles. Throws
+     *  std::invalid_argument when the plan is null or not of these parameters. */
     AirPilotReader(const OFDMParams& ofdm, std::shared_ptr<const AirPilotPlan> plan,
-                   uint32_t P_pre, uint32_t preamble_symbols);
+                   uint32_t P_pre, uint32_t preamble_symbols, std::shared_ptr<AirTimingTurns> turns = nullptr);
 
     /** A new F0: nothing stored, rate and correction 0, and the read offset
-     *  `f_read_hz`. */
-    void reset(double f_read_hz = 0.0);
+     *  `f_read_hz`. The first symbol read is symbol `s0` of frame 0, which is
+     *  `frame_in_interval` frames after a preamble. Throws std::invalid_argument
+     *  for an s0 of a frame's length or more, or a frame_in_interval of P_pre or
+     *  more (any but 0 without preambles). */
+    void reset(double f_read_hz = 0.0, uint32_t s0 = 0, uint32_t frame_in_interval = 0);
 
     /** Carrier offset turned out of every symbol read from now on, in Hz. The
      *  turn counts samples from F0. A frame keeps the offset it was read with. */
@@ -104,7 +150,8 @@ public:
      *  values not yet corrected (rate 0). */
     void   setSlip(double slip);
 
-    /** Symbol duration j of symbol s of frame i. */
+    /** Symbol duration j of symbol s of frame i. Throws std::out_of_range for a
+     *  symbol of frame 0 before the first one read. */
     uint64_t symbolNumber(uint64_t frame, uint32_t s) const;
     /** First sample of symbol s of frame i relative to F0, the window's move
      *  included (it may be negative). The preamble before frame i, if any,
@@ -112,33 +159,55 @@ public:
     int64_t  symbolStart(uint64_t frame, uint32_t s) const;
 
     /** The symbol the next read() takes. */
-    uint64_t nextFrame() const { return q_.size() / plan_->symbols; }
-    uint32_t nextSymbol() const { return static_cast<uint32_t>(q_.size() % plan_->symbols); }
+    uint64_t nextFrame() const { return (q_.size() + s0_) / plan_->symbols; }
+    uint32_t nextSymbol() const { return static_cast<uint32_t>((q_.size() + s0_) % plan_->symbols); }
     int64_t  nextStart() const { return symbolStart(nextFrame(), nextSymbol()); }
 
     /** Read the next symbol in stream order from the Ls samples that begin at
      *  F0 + nextStart(), and return its values referenced to the model. */
     PilotValues read(const ComplexSample* samples);
 
+    /** The two halves of read(), for readers that share a transform. transform()
+     *  gives the pilot bins of the N samples at `window`, the carrier offset
+     *  turned out as if the first of them were sample `first` of a count the
+     *  caller keeps (read() counts from F0, so `first` is nextStart() plus the
+     *  prefix). accept() stores such values as the next symbol, its window taken
+     *  to be the one at nextStart(), and returns them referenced to the model.
+     *  A constant difference between two counts turns every value alike and
+     *  changes nothing the pair products, the boundary products, or the timing
+     *  read. */
+    PilotValues transform(const ComplexSample* window, int64_t first);
+    PilotValues accept(const PilotValues& values);
+
     size_t symbolsRead() const { return q_.size(); }
-    size_t framesRead() const { return q_.size() / plan_->symbols; }   ///< whole frames
+    size_t framesRead() const { return (q_.size() + s0_) / plan_->symbols; }   ///< frames completed, frame 0 included
 
     /** The FFT values of a stored symbol, and the same referenced to the model
      *  as it is now. Throw std::out_of_range for a symbol not read. */
     const PilotValues& raw(uint64_t frame, uint32_t s) const;
     PilotValues        referenced(uint64_t frame, uint32_t s) const;
     /** Every stored symbol referenced to the model as it is now, frame by
-     *  frame; the last frame may be partial. */
+     *  frame; the first (s0 > 0) and the last may be partial. */
     std::vector<std::vector<PilotValues>> referencedFrames() const;
 
     /** Pilot timing over every stored symbol, once the word and the counter of
      *  frame 0 are known. */
-    AirPilotTiming timing(uint8_t word, uint32_t frame0_counter) const;
+    AirPilotTiming timing(uint8_t word, uint32_t frame0_counter, double near_bd = 0.0, double reach = 0.0) const;
+
+    /** The stored symbol, in stream order, from which on the pilots carry this
+     *  word and counter; 0 unless the ones before it plainly do not. An attempt
+     *  opened at a late look begins before a station that has just come on.
+     *  Symbols of digital silence carry nothing. */
+    size_t signalFrom(uint8_t word, uint32_t frame0_counter) const;
 
 private:
     size_t      index(uint64_t frame, uint32_t s) const;
+    uint64_t    preamblesBefore(uint64_t frame) const {
+        return p_pre_ == 0 ? 0 : (frame + frame_in_interval_) / p_pre_;
+    }
     double      model(uint64_t j) const { return rate_ * static_cast<double>(j); }
     PilotValues referencedAt(size_t i) const;
+    const std::vector<PilotValues>& stripped(uint8_t word, uint32_t frame0_counter) const;   ///< every stored symbol, its signs taken off
     uint64_t    numberAt(size_t i) const;
 
     std::shared_ptr<const AirPilotPlan> plan_;
@@ -147,11 +216,23 @@ private:
     size_t   fft_size_, cp_, sym_len_;
     double   sample_rate_;
     uint32_t p_pre_, pre_symbols_;
+    uint32_t s0_ = 0, frame_in_interval_ = 0;
     double   f_read_ = 0.0, c_app_ = 0.0, rate_ = 0.0;
     std::unique_ptr<FFTEngine> fft_;
     ComplexBuf in_, out_;
     std::vector<PilotValues> q_;   ///< raw, in stream order
     std::vector<int64_t>     u_;   ///< window move of each stored symbol
+    /// stripped() of the symbols so far and their timing, good while the word,
+    /// the counter, and the rate stay the same.
+    struct Stripped {
+        bool     any = false;
+        uint8_t  word = 0;
+        uint32_t counter = 0;
+        double   rate = 0.0;
+        std::vector<PilotValues> v;
+        AirPilotTimer timer;
+    };
+    mutable Stripped stripped_;
 };
 
 } // namespace gw

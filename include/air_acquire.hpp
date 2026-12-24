@@ -11,14 +11,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace gw {
 
 // ---------------------------------------------------------------------------
-// Constants. Frames are counted from the first frame after the preamble
-// (frame 0, symbol m1 = 0); preamble symbols are not counted. A deadline of
-// n frames means symbol n S is the last one that may still meet it.
+// Constants. Frame 0 is the frame that holds the first symbol pushed; preamble
+// symbols are not counted. m1 is the first symbol pushed that starts a frame: 0
+// for an attempt that starts right after a preamble, later for one that starts
+// inside a frame. A deadline of n frames means symbol m1 + n S is the last one
+// that may still meet it.
 // ---------------------------------------------------------------------------
 
 /** The word must be declared by symbol m1 + 8 S. */
@@ -34,11 +37,13 @@ inline constexpr uint32_t kAirWordAgainDeadlineFrames = 5;
  *  nothing it holds decodes; a container that decodes confirms it sooner. */
 inline constexpr uint32_t kAirAcquireMinFrames = 5;
 /** Containers decoded from the held frames that confirm a lock. One is enough
- *  in every mode. Noise, a wrong word, or a counter that cuts the codewords in
- *  the wrong places gives random bits, which the CRC-32 passes once in 2^32. A
- *  counter wrong by a whole number of codewords cuts them in the right places,
- *  and the scrambler then tells them apart: two codewords have one seed once in
- *  2^15, and about 3 % of the wrong counters are of this kind. */
+ *  in every mode, from either layer of a layered one. Noise, a wrong word, or a
+ *  counter that cuts the codewords in the wrong places gives random bits, which
+ *  the CRC-32 passes once in 2^32. A counter wrong by a whole number of
+ *  codewords cuts them in the right places, and the scrambler then tells them
+ *  apart: two codewords have one seed once in 2^15, and about 3 % of the wrong
+ *  counters are of this kind. A weak layer can decode under the word of another
+ *  mode, so for it the caller reads the word again from that frame's pilots. */
 inline constexpr uint32_t kAirConfirmContainers = 1;
 /** No attempt runs past symbol m1 + 20 S. */
 inline constexpr uint32_t kAirAcquireEndFrames = 20;
@@ -126,10 +131,33 @@ struct CarrierAcquireInfo {
     uint64_t at_confirmed = 0;
 };
 
-/** The decisions from a preamble to a confirmed lock.
+/** The latest counter decisions and what they were made from. The phases of one
+ *  attempt read the same frames until the pattern tells them apart, and one
+ *  decision then serves them all: the search over counters and slips is most of
+ *  what a phase costs. */
+class AirCounterMemo {
+public:
+    /** decideCounter() over the grid of `plan`, always the same one. */
+    const AirCounterDecision& decide(const AirPilotPlan& plan, const AirSlipGrid& grid, const std::vector<PilotValues>& e,
+                                     const std::vector<int>& boundary_of, const std::vector<double>& factor);
+
+private:
+    struct Entry {
+        std::vector<PilotValues> e;
+        std::vector<int> boundary_of;
+        std::vector<double> factor;
+        AirCounterDecision d;
+    };
+    static constexpr size_t kEntries = 8;
+    std::vector<Entry> entry_;
+    size_t next_ = 0;   ///< the one replaced next, once all are used
+};
+
+/** The decisions from the first symbol read to a confirmed lock.
  *
- *  Push the pilot values of one symbol at a time, in stream order, from symbol
- *  0 of the first frame after the preamble. The mode word is declared from the
+ *  Push the pilot values of one symbol at a time, in stream order, from the
+ *  symbol given to reset(): symbol 0 of the first frame after a preamble unless
+ *  told otherwise. The mode word is declared from the
  *  pair products, the frame counter from the boundary products between frames,
  *  and the lock is confirmed when the counter has been decided again on later
  *  boundaries and the word read again from later symbols. A status other than
@@ -147,11 +175,23 @@ public:
 
     /** `P_pre` is the number of frames between preambles and
      *  `preamble_symbols` the symbol durations of one padded preamble, 3 + K.
-     *  Throws std::invalid_argument for no plan, or a P_pre that is not a power
-     *  of two dividing kPilotSuperframeFrames. */
+     *  A `P_pre` of 0 is a stream without preambles: any counter may stand on
+     *  any frame. Throws std::invalid_argument for no plan, or a P_pre that is
+     *  neither 0 nor a power of two dividing kPilotSuperframeFrames. */
     AirAcquire(std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre, uint32_t preamble_symbols);
 
-    void reset();
+    /** A new attempt. The first symbol to be pushed is symbol `s0` of frame 0,
+     *  which is `frame_in_interval` frames after a preamble. Every counter in
+     *  this class is that of frame 0, so it is `frame_in_interval` modulo
+     *  P_pre; a decision that says otherwise is not taken. The counter is read
+     *  from whole frames only. Throws std::invalid_argument for an s0 of a
+     *  frame's length or more, or a frame_in_interval of P_pre or more (any but
+     *  0 without preambles). */
+    void reset(uint32_t s0 = 0, uint32_t frame_in_interval = 0);
+
+    /** True once a counter decision that passed its threshold put frame 0
+     *  somewhere else than `frame_in_interval` says, taken or not. */
+    bool offPreambleSeen() const { return off_seen_; }
 
     /** The next symbol's pilot values, referenced to the caller's current
      *  timing model. Ignored unless Running. Throws std::invalid_argument for a
@@ -160,7 +200,8 @@ public:
 
     /** Rewrite the values kept, after the caller's timing model changed.
      *  frames[i][s] is symbol s of frame i, every symbol pushed so far and no
-     *  other (the last frame may be partial). Later counter decisions use the
+     *  other (the last frame may be partial, and so is the first when the
+     *  attempt began inside it: its first entry is then symbol s0). Later counter decisions use the
      *  new values; the word accumulators are not rebuilt. Ignored unless
      *  Running. Throws std::invalid_argument for another shape. */
     void replaceStored(const std::vector<std::vector<PilotValues>>& frames);
@@ -188,6 +229,10 @@ public:
      *  accumulator instead of from fresh symbols. Survives reset(). */
     void reuseFirstWordForTest() { reuse_first_word_ = true; }
 
+    /** Counter decisions are looked up in `memo` first, which others of the
+     *  same plan may use too. */
+    void shareCounters(std::shared_ptr<AirCounterMemo> memo) { memo_ = std::move(memo); }
+
 private:
     struct WordAccumulator {
         PilotValues x;                 ///< soft vector, (S - 1) G
@@ -204,6 +249,7 @@ private:
     };
 
     const PilotValues& stored(size_t m) const;
+    size_t firstWholeFrame() const { return s0_ == 0 ? 0 : 1; }
     Read readCounter(size_t first_allowed) const;
     void fail(CarrierAcquireFail why);
 
@@ -214,11 +260,14 @@ private:
     double tau_coherent_[kAirCounterMaxBoundaries + 1] = {};
     double tau_sub_block_[kAirCounterMaxBoundaries + 1] = {};
     bool reuse_first_word_ = false;
+    std::shared_ptr<AirCounterMemo> memo_;
 
     Status status_ = Status::Running;
     CarrierAcquireInfo info_;
     std::vector<std::vector<PilotValues>> frames_;
     size_t symbols_ = 0;               ///< symbols pushed
+    uint32_t s0_ = 0, frame_in_interval_ = 0;
+    bool off_seen_ = false;
     WordAccumulator first_word_, fresh_word_;
     bool off_preamble_ = false;        ///< a passing decision was ignored: frame 0 off the preamble interval
     bool disagreed_ = false;           ///< a later decision read another value than the counter in force

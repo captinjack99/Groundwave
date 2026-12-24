@@ -588,6 +588,25 @@ int main(int argc, char** argv) {
     const size_t every = qcfg.air.preamble_every_frames;
     CHECK(rc_g == 0 && good_pb.size() > P + 20 * F,
           "gw_encode wrote a QPSK 1/2 file of more than 20 frames");
+    if (good_pb.size() > P + 20 * F) {
+        // Without its first preamble the file is decoded from the next one, and
+        // with --pilot-search from before it.
+        const std::string late = pre + "_late.raw";
+        writeFloats(late, good_pb.data() + P, good_pb.size() - P);
+        long frames[2] = {0, 0};
+        for (int search = 0; search < 2; ++search) {
+            std::remove(out.c_str());
+            const int rc = run(quote(dec) + " -i " + quote(late) + " -o " + quote(out) + " -m qpsk -f 1/2" +
+                               (search ? " --pilot-search" : "") + " 2> " + quote(dlog));
+            const std::string log = slurp(dlog);
+            const size_t at = log.find("Frames: ");
+            if (rc == 0 && at != std::string::npos) frames[search] = std::atol(log.c_str() + at + 8);
+        }
+        std::printf("    cut after the first preamble: %ld frames, %ld with --pilot-search\n", frames[0], frames[1]);
+        CHECK(frames[0] > 0 && frames[1] > frames[0],
+              "gw_decode --pilot-search decodes frames ahead of the first preamble it has");
+        std::remove(late.c_str());
+    }
     {
         // The layout: whole frames, the preambles before them, and one symbol of silence.
         const size_t tail = cli::cliTailSamples(qcfg);
@@ -682,6 +701,10 @@ int main(int argc, char** argv) {
                            " -m qpsk -f 1/2 2> " + quote(dlog));
         CHECK(rc != 0 && !fileExists(out) && contains(slurp(dlog), "no preamble was acquired"),
               "a file of noise: gw_decode exits nonzero, no preamble was acquired");
+        const int rc_s = run(quote(dec) + " -i " + quote(noise) + " -o " + quote(out) +
+                             " -m qpsk -f 1/2 --pilot-search 2> " + quote(dlog));
+        CHECK(rc_s != 0 && !fileExists(out) && contains(slurp(dlog), "no signal was acquired"),
+              "the same with --pilot-search: no signal was acquired");
         std::remove(noise.c_str());
     }
     {

@@ -175,6 +175,14 @@ struct AudioEngineConfig {
     /// check stays on (CarrierRx::setGuardsForTest), so an input sample that is
     /// not a number reaches the estimators. Never set by the GUI.
     bool   test_rx_unscreened = false;
+    /// TEST SEAM. True: the receivers also search for the signal without a
+    /// preamble (CarrierLinkConfig::search_without_preamble). Read when a link
+    /// is built. Never set by the GUI.
+    bool   test_search_without_preamble = false;
+    /// TEST SEAM. True: the transmitters send no preambles and the receivers
+    /// expect none (CarrierTx::setPreamblesForTest). Read when a link is built.
+    /// Never set by the GUI.
+    bool   test_no_preambles = false;
     /// TEST SEAM. Non-empty: the receiver's real passband comes from this
     /// file (headerless float32 at the device rate) instead of the device or
     /// the loopback, at the device rate on the engine's clock (simulated time
@@ -812,6 +820,7 @@ private:
         std::array<std::atomic<uint64_t>, MAX_STREAMS> received_packets{};  ///< popped from CarrierRx, per stream
         // ---- receive ----
         CarrierRxState   rx_state_prev = CarrierRxState::Searching;
+        bool             rx_hold_prev = false;  ///< the receiver's gainShouldHold() as last acted on
         uint64_t         rx_acq_seen  = 0;
         uint64_t         rx_gone_seen = 0;
         uint64_t         rx_moves_seen    = 0;   ///< CarrierRxStats::lock_moves already looked at
@@ -1093,18 +1102,21 @@ private:
     void teardownCarriers();            ///< soft rebuild: carriers go, the device layer and the tails stay
     void endCarrierBurst(Carrier& c);   ///< key a carrier's converter down into its pending
     void deviceHealth();                ///< the radio device's loss, overrun, and underrun reports (processRX)
-    /** A hole in the capture lies `ahead` frames on in what is still to be taken. The
+    /** A hole of `lost` frames in the capture lies `ahead` frames on in what is still to be taken. The
      *  receivers are told when it is reached, not when it is noticed: after a stall the ring
      *  holds up to 2 s from before it, on which a receiver told at once would tune in again,
      *  only to meet the hole unwarned. */
-    void   noteCaptureHole(size_t ahead);
+    void   noteCaptureHole(size_t ahead, uint64_t lost);
     void   reportCaptureHoles();        ///< tell the receivers of the holes reached
     size_t captureLimit(size_t want) const;   ///< `want` frames, or as many as come before the next hole
     void   captureTaken(size_t frames); ///< `frames` were taken from the capture
-    /** Samples were lost ahead of c's receiver: drop its lock or its attempt to tune in, which
-     *  would end in a lock on a broken alignment. False when it was searching. */
-    bool   samplesLost(Carrier& c);
-    std::vector<size_t> holes_ahead_;   ///< frames to take before each hole, the nearest first
+    /** Samples were lost ahead of c's receiver, `lost` frames of the capture, 0 when their number
+     *  is not known. After a few a lock goes on. After more it drops its lock or its attempt to
+     *  tune in, which would end in a lock on a broken alignment, and what its search has summed.
+     *  True when it had tuned in, or was at it, and has to begin again. */
+    bool   samplesLost(Carrier& c, uint64_t lost = 0);
+    struct CaptureHole { size_t ahead; uint64_t lost; };
+    std::vector<CaptureHole> holes_ahead_;   ///< frames to take before each hole, the nearest first
     QString passNote() const {          ///< appended to a carrier refusal while the composite flows
         return (pass_active_ && passPaced()) ? QStringLiteral(" The pass-through keeps running.") : QString();
     }
@@ -1773,6 +1785,7 @@ private:
     /// throttled to one per OVERRUN_NOTICE_INTERVAL_S and carries the totals
     /// since the previous one.
     uint64_t     overrun_unreported_samples_ = 0;
+    uint64_t     overrun_untold_samples_ = 0;      ///< lost, their hole not noted yet
     uint64_t     overrun_unreported_events_  = 0;
     uint64_t     overrun_unreported_resyncs_ = 0;
     bool         overrun_noticed_ = false;

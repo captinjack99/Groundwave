@@ -363,7 +363,7 @@ private:
 struct AirLayeredFrameReport {
     bool     accepted = false;           ///< as AirStreamFrameReport::accepted, of the strong stream
     bool     layered = false;            ///< the frame's mode is layered
-    AirStreamFrameReport strong;         ///< the only one that counts for lock
+    AirStreamFrameReport strong;         ///< the only one that counts for a lock once it is made
     AirStreamFrameReport weak;           ///< all zero outside layered frames and a layer's end
     float    weak_confidence = 0.f;      ///< AirStreamDecoder::confidence() of the weak layer
 };
@@ -385,8 +385,8 @@ public:
     void setDetectorEnabled(bool on);
     void setDecodeWithErasures(bool on);
     /** False: the weak layer is not decoded and nothing is said of it. For a
-     *  caller that asks only whether the strong layer decodes. Takes effect at
-     *  the next reset(). On by default. */
+     *  caller that has no use for it. Takes effect at the next reset(). On by
+     *  default. */
     void setWeakWanted(bool on);
     void reset();
 

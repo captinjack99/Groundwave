@@ -42,6 +42,21 @@ double airCounterThreshold(size_t pilots, size_t terms, size_t slip_points) {
     return hi;
 }
 
+const AirCounterDecision& AirCounterMemo::decide(const AirPilotPlan& plan, const AirSlipGrid& grid,
+                                                 const std::vector<PilotValues>& e, const std::vector<int>& boundary_of,
+                                                 const std::vector<double>& factor) {
+    for (const Entry& m : entry_)
+        if (m.factor == factor && m.boundary_of == boundary_of && m.e == e) return m.d;
+    if (entry_.size() < kEntries) entry_.emplace_back();
+    Entry& m = entry_[next_ % kEntries];
+    ++next_;
+    m.e = e;
+    m.boundary_of = boundary_of;
+    m.factor = factor;
+    m.d = decideCounter(plan, e, grid.dmax, grid.step, -1, &boundary_of, &factor);
+    return m.d;
+}
+
 void AirAcquire::WordAccumulator::clear(size_t symbols, size_t groups) {
     x.assign((symbols - 1) * groups, std::complex<double>(0.0, 0.0));
     seen.assign(symbols, 0);
@@ -55,9 +70,9 @@ void AirAcquire::WordAccumulator::add(const AirPilotPlan& plan, uint32_t s, cons
 }
 
 AirAcquire::AirAcquire(std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre, uint32_t preamble_symbols)
-    : plan_(std::move(plan)), p_pre_(P_pre) {
+    : plan_(std::move(plan)), p_pre_(P_pre), memo_(std::make_shared<AirCounterMemo>()) {
     if (!plan_ || plan_->symbols < 2) throw std::invalid_argument("AirAcquire: no pilot plan");
-    if (P_pre == 0 || (P_pre & (P_pre - 1)) != 0 || kPilotSuperframeFrames % P_pre != 0)
+    if ((P_pre & (P_pre - 1)) != 0 || (P_pre != 0 && kPilotSuperframeFrames % P_pre != 0))
         throw std::invalid_argument("AirAcquire: the preamble interval must be a power of two up to 64");
     preamble_factor_ = static_cast<double>(plan_->symbols + preamble_symbols) / static_cast<double>(plan_->symbols);
     grid_ = airSlipGrid(*plan_);
@@ -70,7 +85,12 @@ AirAcquire::AirAcquire(std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre,
     reset();
 }
 
-void AirAcquire::reset() {
+void AirAcquire::reset(uint32_t s0, uint32_t frame_in_interval) {
+    if (s0 >= plan_->symbols || (p_pre_ == 0 ? frame_in_interval != 0 : frame_in_interval >= p_pre_))
+        throw std::invalid_argument("AirAcquire: no such start");
+    s0_ = s0;
+    frame_in_interval_ = frame_in_interval;
+    off_seen_ = false;
     status_ = Status::Running;
     info_ = CarrierAcquireInfo{};
     frames_.clear();
@@ -84,8 +104,11 @@ void AirAcquire::reset() {
     c0_ = b0_ = used_ = 0;
 }
 
+// Symbol m of the attempt. Frame 0 is kept at full length, the symbols before
+// s0 empty; nothing reads those.
 const PilotValues& AirAcquire::stored(size_t m) const {
-    return frames_[m / plan_->symbols][m % plan_->symbols];
+    const size_t at = m + s0_;
+    return frames_[at / plan_->symbols][at % plan_->symbols];
 }
 
 void AirAcquire::fail(CarrierAcquireFail why) {
@@ -97,31 +120,36 @@ void AirAcquire::fail(CarrierAcquireFail why) {
 // coherent first, then in sub-blocks.
 AirAcquire::Read AirAcquire::readCounter(size_t first_allowed) const {
     Read r;
-    const size_t complete = symbols_ / plan_->symbols - 1;   // boundary b joins frames b and b + 1
+    // Boundary b joins frames b and b + 1.
+    const size_t complete = (symbols_ + s0_) / plan_->symbols - 1;
+    first_allowed = std::max(first_allowed, firstWholeFrame());
     if (complete < first_allowed + kAirCounterMinBoundaries) return r;
     r.count = std::min(complete - first_allowed, kAirCounterMaxBoundaries);
     r.first = complete - r.count;
 
     std::vector<PilotValues> e;
+    std::vector<int> boundary_of;
     std::vector<double> factor;   // frame 0 follows a preamble, so does every P_pre-th frame after it
     for (size_t b = 0; b < r.count; ++b) {
         e.push_back(airBoundaryProduct(frames_[r.first + b], frames_[r.first + b + 1], 0, plan_->symbols));
-        factor.push_back((r.first + b + 1) % p_pre_ == 0 ? preamble_factor_ : 1.0);
+        const bool preamble = p_pre_ != 0 && (r.first + b + 1 + frame_in_interval_) % p_pre_ == 0;
+        factor.push_back(preamble ? preamble_factor_ : 1.0);
+        boundary_of.push_back(static_cast<int>(b));
     }
-    r.decision = decideCounter(*plan_, e, grid_.dmax, grid_.step, -1, nullptr, &factor);
+    r.decision = memo_->decide(*plan_, grid_, e, boundary_of, factor);
     r.passes = r.decision.x >= tau_coherent_[r.count];
     if (r.passes || plan_->symbols < kSubBlockSymbols) return r;
 
     std::vector<PilotValues> sub;
-    std::vector<int> boundary_of;
     std::vector<double> sub_factor;
+    boundary_of.clear();
     for (size_t b = 0; b < r.count; ++b)
         for (PilotValues& v : airSubBlockBoundaryProducts(frames_[r.first + b], frames_[r.first + b + 1])) {
             sub.push_back(std::move(v));
             boundary_of.push_back(static_cast<int>(b));
             sub_factor.push_back(factor[b]);
         }
-    const AirCounterDecision d = decideCounter(*plan_, sub, grid_.dmax, grid_.step, -1, &boundary_of, &sub_factor);
+    const AirCounterDecision& d = memo_->decide(*plan_, grid_, sub, boundary_of, sub_factor);
     if (d.x >= tau_sub_block_[r.count]) {
         r.decision = d;
         r.passes = true;
@@ -151,16 +179,18 @@ AirAcquire::Status AirAcquire::push(const PilotValues& q) {
 
     const size_t S = plan_->symbols;
     const size_t m = symbols_++;
-    const uint32_t s = static_cast<uint32_t>(m % S);
-    if (s == 0) {
+    const uint32_t s = static_cast<uint32_t>((m + s0_) % S);
+    const size_t m1 = (S - s0_) % S;   // the first symbol that starts a frame
+    if (s == 0 || m == 0) {
         frames_.emplace_back();
         frames_.back().reserve(S);
+        frames_.back().resize(s);      // empty before the first symbol pushed
     }
     frames_.back().push_back(q);
-    info_.frames_read = static_cast<uint32_t>(symbols_ / S);
+    info_.frames_read = static_cast<uint32_t>((symbols_ + s0_) / S);
 
     // The word. The pair that starts a frame is not used.
-    if (s != 0) {
+    if (s != 0 && m != 0) {
         const PilotValues& prev = stored(m - 1);
         first_word_.add(*plan_, s, q, prev);
         // Fresh symbols: both symbols of the pair come after the declaration.
@@ -196,11 +226,12 @@ AirAcquire::Status AirAcquire::push(const PilotValues& q) {
     }
 
     // The counter, once per completed boundary.
-    if (s + 1 == S && !counter_again_) {
+    if (s + 1 == S && !counter_again_ && info_.frames_read > firstWholeFrame()) {
         const Read r = readCounter(info_.counter_known ? b0_ + used_ : 0);
         if (r.passes) {
             // Frame 0 follows a preamble, and preambles sit where f mod P_pre = 0.
-            const bool on_preamble = frame0Of(r) % p_pre_ == 0;
+            const bool on_preamble = p_pre_ == 0 || frame0Of(r) % p_pre_ == frame_in_interval_;
+            if (!on_preamble) off_seen_ = true;
             if (!info_.counter_known) {
                 if (on_preamble) takeCounter(r, m);
                 else off_preamble_ = true;
@@ -224,15 +255,15 @@ AirAcquire::Status AirAcquire::push(const PilotValues& q) {
 
     // Deadlines. The second read of the word is timed only once there is a word:
     // one never declared ends at the word deadline and is reported as such.
-    if (!info_.word_known && m >= kAirWordDeadlineFrames * S)
+    if (!info_.word_known && m >= m1 + kAirWordDeadlineFrames * S)
         fail(CarrierAcquireFail::WordDeadline);
-    else if (!info_.counter_known && m >= kAirCounterDeadlineFrames * S)
+    else if (!info_.counter_known && m >= m1 + kAirCounterDeadlineFrames * S)
         fail(off_preamble_ ? CarrierAcquireFail::CounterOffPreamble : CarrierAcquireFail::CounterDeadline);
-    else if (!counter_again_ && m >= kAirRepeatDeadlineFrames * S)
+    else if (!counter_again_ && m >= m1 + kAirRepeatDeadlineFrames * S)
         fail(disagreed_ ? CarrierAcquireFail::CounterDisagrees : CarrierAcquireFail::RepeatDeadline);
     else if ((info_.word_known && info_.counter_known && !word_again_ &&
               m >= std::max(counter_symbol_, word_symbol_) + kAirWordAgainDeadlineFrames * S) ||
-             m >= kAirAcquireEndFrames * S)
+             m >= m1 + kAirAcquireEndFrames * S)
         fail(CarrierAcquireFail::RepeatDeadline);
     return status_;
 }
@@ -241,11 +272,12 @@ void AirAcquire::replaceStored(const std::vector<std::vector<PilotValues>>& fram
     if (status_ != Status::Running) return;
     bool same = frames.size() == frames_.size();
     for (size_t i = 0; same && i < frames.size(); ++i) {
-        same = frames[i].size() == frames_[i].size();
+        same = frames[i].size() + (i == 0 ? s0_ : 0u) == frames_[i].size();
         for (size_t s = 0; same && s < frames[i].size(); ++s) same = frames[i][s].size() == plan_->pilots;
     }
     if (!same) throw std::invalid_argument("AirAcquire: replaceStored needs the symbols pushed so far");
     frames_ = frames;
+    if (s0_ != 0 && !frames_.empty()) frames_.front().insert(frames_.front().begin(), s0_, PilotValues());
     if (!frames_.empty()) frames_.back().reserve(plan_->symbols);
 }
 

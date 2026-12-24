@@ -294,6 +294,10 @@ public:
      *  combineLongPreambleK). With two symbols it is the same call. */
     void initFromPreambleK(const std::vector<ComplexBuf>& h,
                            float noise_scale = 1.f);
+    /** Start from a channel estimate `h` over the whole FFT (0 at the unused
+     *  bins) whose noise variance and SNR are known, both in the data
+     *  carriers' units: what initFromPreambleK() does once it has them. */
+    void seed(const ComplexBuf& h, float noise, float snr_db);
 
     /** Get the full channel estimate (fft_size entries) */
     const ComplexBuf& estimate() const { return h_est_; }
@@ -320,6 +324,8 @@ public:
     void reset();
 
 private:
+    void seedPilotState();                      ///< of h_est_ at the pilots
+    void seedNoise(float noise, float snr_db);  ///< and the weights for it
     void computeWienerWeights();
     void computeProfileWeights();
     void measureMotion(const ComplexBuf& cur);

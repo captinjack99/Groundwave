@@ -24,6 +24,8 @@ void stockhamPassAvx2(const float* cr, const float* ci, float* dr, float* di,
 void conjMulAvx2(const float* ar, const float* ai, const float* rr, const float* ri,
                  float* pr, float* pi, std::size_t n);
 void addPowerAvx2(const float* cr, const float* ci, float* acc, std::size_t n);
+void hadamardPeak256x8Avx2(float* re, float* im, float* best);
+void signedSums64Avx2(const double* sign, const double* vr, const double* vi, std::size_t n, double* re, double* im);
 std::size_t rampPeakAvx2(const float* cr, const float* ci, std::size_t stride, std::size_t K,
                          std::size_t G, const float* cosT, const float* sinT, float* best,
                          std::size_t n);
@@ -135,6 +137,37 @@ bool minSumLayer(const std::uint32_t* var, float* msg, const std::uint32_t* bloc
     }
 #endif
     (void)var; (void)msg; (void)blocks; (void)rows; (void)post; (void)norm;
+    return false;
+}
+
+bool hadamardPeak256x8(float* re, float* im, float* best) {
+#ifdef GW_ENABLE_SIMD
+    if (avx2Available()) {
+        detail::hadamardPeak256x8Avx2(re, im, best);
+        return true;
+    }
+#else
+    (void)re;
+    (void)im;
+    (void)best;
+#endif
+    return false;
+}
+
+bool signedSums64(const double* sign, const double* vr, const double* vi, std::size_t n, double* re, double* im) {
+#ifdef GW_ENABLE_SIMD
+    if (avx2Available()) {
+        detail::signedSums64Avx2(sign, vr, vi, n, re, im);
+        return true;
+    }
+#else
+    (void)sign;
+    (void)vr;
+    (void)vi;
+    (void)n;
+    (void)re;
+    (void)im;
+#endif
     return false;
 }
 

@@ -406,6 +406,9 @@ if(TARGET gw_modem)
     # point of the test).
     set_tests_properties(gw_modem_slip_notify_test PROPERTIES
         FAIL_REGULAR_EXPRESSION "dropped never;Lock losses  : 0[^0-9];Acquisitions : [01][^0-9]")
+    # The option that also tunes in from the pilots: a clean run stays clean.
+    add_test(NAME gw_modem_pilot_search_test
+             COMMAND gw_modem --mode internal -d 8 --pilot-search --min-received 90)
 endif()
 
 set(GW_TEST_MONITOR_DEVICE "none" CACHE STRING "Playback device the engine's audio monitor uses under ctest; none = no device")
@@ -415,13 +418,13 @@ set(GW_TEST_MONITOR_DEVICE "none" CACHE STRING "Playback device the engine's aud
 # "Run the GUI"), so on Windows the test runs with Qt's bin directory — which
 # in a vcpkg tree also holds Qt's own dependencies — at the front of PATH.
 if(TARGET gw_gui)
-    # The engine's cases are seven programs that share engine_test_common.hpp.
+    # The engine's cases are eight programs that share engine_test_common.hpp.
     # Each runs as one or more entries naming the sections it runs
     # ("<program> --list" names them all), so that they can run side by side.
     # The longest single sections have an entry each. A new section goes into
     # one of its program's lists: the program's engine_test_sections_ entry
-    # fails until it does. The target "engine_test" builds all seven.
-    set(GW_ENGINE_PROGRAMS link carriers repairs planner stream monitor files)
+    # fails until it does. The target "engine_test" builds all eight.
+    set(GW_ENGINE_PROGRAMS link carriers repairs planner stream monitor files search)
 
     set(GW_ENGINE_link_ENTRIES link)
     set(GW_ENGINE_link
@@ -488,13 +491,19 @@ if(TARGET gw_gui)
         replay-pace record-close record-limits start-change iq-rate replay-load
         input-silent)
 
+    # The search without a preamble, and streams that send none.
+    set(GW_ENGINE_search_ENTRIES search search_tuner search_two)
+    set(GW_ENGINE_search hold gap)
+    set(GW_ENGINE_search_tuner oscillator)
+    set(GW_ENGINE_search_two two-carriers)
+
     set(GW_ENGINE_TARGETS)
     set(GW_ENGINE_TESTS)
     # A listener and a two-channel program.
     add_executable(engine_test_stereo engine_test_stereo.cpp)
     target_link_libraries(engine_test_stereo gw_gui)
     list(APPEND GW_ENGINE_TARGETS engine_test_stereo)
-    foreach(E reception voice losses layers-music layers-voice layers-presets changes upward sending)
+    foreach(E reception voice losses layers-music layers-voice layers-search layers-presets changes upward sending)
         add_test(NAME engine_test_stereo_${E} COMMAND engine_test_stereo ${E})
         list(APPEND GW_ENGINE_TESTS engine_test_stereo_${E})
     endforeach()
@@ -836,6 +845,22 @@ add_executable(air_pilot_reader_test air_pilot_reader_test.cpp)
 target_link_libraries(air_pilot_reader_test gw_core)
 add_test(NAME air_pilot_reader_test COMMAND air_pilot_reader_test)
 
+# Reading word and counter from any symbol, with the search in front: a few
+# tune-ins a plan, the failed places, and noise with the readers forced to start.
+add_executable(air_tune_in_test air_tune_in_test.cpp)
+target_link_libraries(air_tune_in_test gw_core)
+add_test(NAME air_tune_in_test_units COMMAND air_tune_in_test units)
+foreach(plan 0 1 2 3)
+    add_test(NAME air_tune_in_test_plan${plan} COMMAND air_tune_in_test plan ${plan})
+endforeach()
+foreach(plan 0 3 7)
+    add_test(NAME air_tune_in_test_loud${plan} COMMAND air_tune_in_test loud ${plan})
+endforeach()
+
+# Every number of tune-ins that start at a preamble, to compare two builds.
+add_executable(air_tune_in_dump air_tune_in_dump.cpp)
+target_link_libraries(air_tune_in_dump gw_core)
+
 # Stream encoder: the next frame's payload, frames until sent, and restarts.
 add_executable(air_encoder_test air_encoder_test.cpp)
 target_link_libraries(air_encoder_test gw_core)
@@ -850,6 +875,21 @@ foreach(case 0 1 2)
 endforeach()
 foreach(plan RANGE 0 5)
     add_test(NAME air_acquire_test_plan${plan} COMMAND air_acquire_test plan ${plan})
+endforeach()
+
+# Finding a signal from its cyclic prefix and its pilots: the transmitter's
+# signal and noise, one entry a plan and section.
+add_executable(air_search_test air_search_test.cpp)
+target_link_libraries(air_search_test gw_core)
+add_test(NAME air_search_test_units COMMAND air_search_test units)
+add_test(NAME air_search_test_filter COMMAND air_search_test filter)
+foreach(plan RANGE 0 3)
+    add_test(NAME air_search_test_align${plan} COMMAND air_search_test align ${plan})
+    add_test(NAME air_search_test_noise${plan} COMMAND air_search_test noise ${plan})
+    add_test(NAME air_search_test_paths${plan} COMMAND air_search_test paths ${plan})
+endforeach()
+foreach(plan 0 1 2 3 7 11)
+    add_test(NAME air_search_test_rule${plan} COMMAND air_search_test against ${plan})
 endforeach()
 
 # Transmitter frame clock: clock time to superframe and frame.
@@ -994,6 +1034,106 @@ foreach(plan 0 1)
 endforeach()
 
 # What the locked receiver follows: a clock error and a carrier drift.
+add_executable(pilot_start_test pilot_start_test.cpp)
+target_link_libraries(pilot_start_test gw_core)
+foreach(plan RANGE 10)
+    add_test(NAME pilot_start_test_plan${plan} COMMAND pilot_start_test ${plan})
+endforeach()
+
+add_executable(carrier_rx_pilot_lock_test carrier_rx_pilot_lock_test.cpp)
+target_link_libraries(carrier_rx_pilot_lock_test gw_core)
+foreach(plan RANGE 10)
+    add_test(NAME carrier_rx_pilot_lock_test_plan${plan} COMMAND carrier_rx_pilot_lock_test plan ${plan})
+endforeach()
+add_test(NAME carrier_rx_pilot_lock_test_edges COMMAND carrier_rx_pilot_lock_test edges)
+foreach(plan 0 1 2 3 5 10)
+    add_test(NAME carrier_rx_pilot_lock_test_hardware${plan} COMMAND carrier_rx_pilot_lock_test hardware ${plan})
+endforeach()
+
+# The search without preambles inside the receiver: what it finds, and the
+# attempts and locks that come of it.
+add_executable(carrier_rx_search_test carrier_rx_search_test.cpp)
+target_link_libraries(carrier_rx_search_test gw_core)
+foreach(plan RANGE 10)
+    add_test(NAME carrier_rx_search_test_align${plan} COMMAND carrier_rx_search_test align ${plan})
+endforeach()
+foreach(plan 0 1 2 3 5 7)
+    add_test(NAME carrier_rx_search_test_same${plan} COMMAND carrier_rx_search_test same ${plan})
+endforeach()
+foreach(section single afc config)
+    add_test(NAME carrier_rx_search_test_${section} COMMAND carrier_rx_search_test ${section})
+endforeach()
+add_executable(carrier_rx_comes_on_test carrier_rx_comes_on_test.cpp)
+target_link_libraries(carrier_rx_comes_on_test gw_core)
+foreach(section 0 1 2 3 4 5 6 7 8 9 10 dense)
+    add_test(NAME carrier_rx_comes_on_test_${section} COMMAND carrier_rx_comes_on_test ${section})
+endforeach()
+add_executable(carrier_rx_beside_test carrier_rx_beside_test.cpp)
+target_link_libraries(carrier_rx_beside_test gw_core)
+foreach(section station anew word weak noise)
+    foreach(plan 0 1 2 3)
+        add_test(NAME carrier_rx_beside_test_${section}${plan} COMMAND carrier_rx_beside_test ${section} ${plan})
+    endforeach()
+endforeach()
+foreach(plan 7 8 10)
+    add_test(NAME carrier_rx_beside_test_station${plan} COMMAND carrier_rx_beside_test station ${plan})
+    add_test(NAME carrier_rx_beside_test_anew${plan} COMMAND carrier_rx_beside_test anew ${plan})
+endforeach()
+add_test(NAME carrier_rx_beside_test_word10 COMMAND carrier_rx_beside_test word 10)
+foreach(plan 0 3)
+    add_test(NAME carrier_rx_beside_test_calls${plan} COMMAND carrier_rx_beside_test calls ${plan})
+    add_test(NAME carrier_rx_beside_test_afc${plan} COMMAND carrier_rx_beside_test afc ${plan})
+    add_test(NAME carrier_rx_beside_test_same${plan} COMMAND carrier_rx_beside_test same ${plan})
+endforeach()
+add_executable(carrier_rx_cost_test carrier_rx_cost_test.cpp)
+target_link_libraries(carrier_rx_cost_test gw_core)
+foreach(plan 0 3 5 8)
+    add_test(NAME carrier_rx_cost_test_check${plan} COMMAND carrier_rx_cost_test check ${plan} 6)
+endforeach()
+add_executable(carrier_rx_lost_test carrier_rx_lost_test.cpp)
+target_link_libraries(carrier_rx_lost_test gw_core)
+foreach(plan 0 1 3 5)
+    add_test(NAME carrier_rx_lost_test_end${plan} COMMAND carrier_rx_lost_test end ${plan})
+    add_test(NAME carrier_rx_lost_test_fade${plan} COMMAND carrier_rx_lost_test fade ${plan})
+    add_test(NAME carrier_rx_lost_test_alone${plan} COMMAND carrier_rx_lost_test alone ${plan} 2)
+    add_test(NAME carrier_rx_lost_test_same${plan} COMMAND carrier_rx_lost_test same ${plan})
+    add_test(NAME carrier_rx_lost_test_back${plan} COMMAND carrier_rx_lost_test back ${plan} 2)
+endforeach()
+# Weak streams that give locks which do not hold; the seeds are ones that once
+# made the same lock for ever.
+add_executable(carrier_rx_weak_test carrier_rx_weak_test.cpp)
+target_link_libraries(carrier_rx_weak_test gw_core)
+foreach(plan 1 4 10)
+    add_test(NAME carrier_rx_weak_test${plan} COMMAND carrier_rx_weak_test ${plan})
+endforeach()
+add_executable(carrier_rx_air_lock_test carrier_rx_air_lock_test.cpp)
+target_link_libraries(carrier_rx_air_lock_test gw_core)
+foreach(plan RANGE 10)
+    add_test(NAME carrier_rx_air_lock_test_bare${plan} COMMAND carrier_rx_air_lock_test bare ${plan})
+    add_test(NAME carrier_rx_air_lock_test_beside${plan} COMMAND carrier_rx_air_lock_test beside ${plan})
+endforeach()
+foreach(plan 0 1 2 3 5 7)
+    add_test(NAME carrier_rx_air_lock_test_outside${plan} COMMAND carrier_rx_air_lock_test outside ${plan})
+    add_test(NAME carrier_rx_air_lock_test_foreign${plan} COMMAND carrier_rx_air_lock_test foreign ${plan} 40)
+    add_test(NAME carrier_rx_air_lock_test_race${plan} COMMAND carrier_rx_air_lock_test race ${plan})
+    add_test(NAME carrier_rx_air_lock_test_payload${plan} COMMAND carrier_rx_air_lock_test payload ${plan})
+endforeach()
+foreach(plan 0 3 5)
+    add_test(NAME carrier_rx_air_lock_test_layers${plan} COMMAND carrier_rx_air_lock_test layers ${plan})
+endforeach()
+foreach(plan 0 3)
+    add_test(NAME carrier_rx_air_lock_test_dies${plan} COMMAND carrier_rx_air_lock_test dies ${plan})
+endforeach()
+foreach(plan 0 1 2 4 5)
+    add_test(NAME carrier_rx_air_lock_test_late${plan} COMMAND carrier_rx_air_lock_test late ${plan})
+endforeach()
+add_test(NAME carrier_rx_air_lock_test_offsets COMMAND carrier_rx_air_lock_test offsets)
+add_test(NAME carrier_rx_air_lock_test_rest COMMAND carrier_rx_air_lock_test rest 3)
+add_test(NAME carrier_rx_air_lock_test_noise COMMAND carrier_rx_air_lock_test noise 0 40)
+foreach(plan 0 1 2 3)
+    add_test(NAME carrier_rx_air_lock_test_gain${plan} COMMAND carrier_rx_air_lock_test gain ${plan})
+endforeach()
+
 add_executable(carrier_rx_track_test carrier_rx_track_test.cpp)
 target_link_libraries(carrier_rx_track_test gw_core)
 foreach(section drift preambles still tone aliases rate held loop)

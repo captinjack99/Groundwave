@@ -1115,8 +1115,24 @@ void MMSEChannelEstimator::initFromPreambleK(const std::vector<ComplexBuf>& h,
     const LongPreambleStats st =
         combineLongPreambleK(h, *bins, h_est_, nullptr);
     for (size_t i : *bins) h_mag_[i] = std::abs(h_est_[i]);
+    seedPilotState();
 
-    // Seed the pilot state from the preamble: the raw absolute estimate and
+    // Initial SNR and noise. The variance is normalised by the bins that
+    // CONTRIBUTED, not by the FFT size — dividing by N under-estimated the
+    // noise by N/n_active (10x at a 4.8 kHz bandwidth on a 256-point FFT).
+    // The preamble carriers' noise and SNR, in the data carriers' units.
+    if (st.has_noise) seedNoise(st.noise_var * noise_scale, st.snr_db - 10.f * std::log10(noise_scale));
+}
+
+void MMSEChannelEstimator::seed(const ComplexBuf& h, float noise, float snr_db) {
+    if (h.size() < fft_size_) return;
+    for (size_t i = 0; i < fft_size_; ++i) { h_est_[i] = h[i]; h_mag_[i] = std::abs(h[i]); }
+    seedPilotState();
+    seedNoise(noise, snr_db);
+}
+
+void MMSEChannelEstimator::seedPilotState() {
+    // Seed the pilot state from the start's estimate: the raw absolute one and
     // the delay-removed residual the Wiener filter interpolates.
     const double two_pi = 2.0 * M_PI;
     const double a1 = (fft_size_ > 0)
@@ -1142,26 +1158,22 @@ void MMSEChannelEstimator::initFromPreambleK(const std::vector<ComplexBuf>& h,
         res_raw_[pf_pos_[k]] = h_res_pilot_[pf_pos_[k]];
     res_raw_valid_ = true;
     mo_have_ = 0;              // no step is read across the preamble
+}
 
-    // Initial SNR and noise. The variance is normalised by the bins that
-    // CONTRIBUTED, not by the FFT size — dividing by N under-estimated the
-    // noise by N/n_active (10x at a 4.8 kHz bandwidth on a 256-point FFT).
-    if (st.has_noise) {
-        // The preamble carriers' noise and SNR, in the data carriers' units.
-        snr_db_ = st.snr_db - 10.f * std::log10(noise_scale);
-        noise_var_ = st.noise_var * noise_scale;
-        noise_accum_ = noise_var_;
-        // Tune the Wiener weights to the SNR this preamble measured instead
-        // of waiting for the slow in-burst adaptation in update() (64
-        // symbols): a burst shorter than that, or the first 64 symbols of any
-        // burst, would otherwise be interpolated with the configured prior
-        // (20 dB), which over-smooths a high-SNR link (measured: a -6 dB echo
-        // at 4 samples, FFT 256, noiseless, capped at -28.8 dB EVM).
-        const float want = clampWienerSnrDb(snr_db_);
-        if (profile_on_ || profile_new_ || std::abs(want - active_snr_db_) >= 1.f) {
-            active_snr_db_ = want;
-            computeWienerWeights();
-        }
+void MMSEChannelEstimator::seedNoise(float noise, float snr_db) {
+    snr_db_ = snr_db;
+    noise_var_ = noise;
+    noise_accum_ = noise_var_;
+    // Tune the Wiener weights to the SNR measured at the start instead
+    // of waiting for the slow in-burst adaptation in update() (64
+    // symbols): a burst shorter than that, or the first 64 symbols of any
+    // burst, would otherwise be interpolated with the configured prior
+    // (20 dB), which over-smooths a high-SNR link (measured: a -6 dB echo
+    // at 4 samples, FFT 256, noiseless, capped at -28.8 dB EVM).
+    const float want = clampWienerSnrDb(snr_db_);
+    if (profile_on_ || profile_new_ || std::abs(want - active_snr_db_) >= 1.f) {
+        active_snr_db_ = want;
+        computeWienerWeights();
     }
 }
 

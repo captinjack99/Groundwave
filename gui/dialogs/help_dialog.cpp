@@ -286,8 +286,8 @@ them with kernel-shifted tones that null large time-domain peaks.</p>
 four lines:</p>
 <ul>
   <li><b>Searching...</b> no signal has been recognized yet.</li>
-  <li><b>Signal found, acquiring...</b> a station's preamble and pilots have
-      been read and the receiver is tuning in. Wait.</li>
+  <li><b>Signal found, acquiring...</b> a station's pilots have been read, after
+      its preamble or without one, and the receiver is tuning in. Wait.</li>
   <li>The mode, for example <b>QPSK 1/2</b> (constellation and code rate): the
       station is being received.</li>
   <li><b>Signal found, too weak</b>: the receiver is locked on the station,
@@ -372,8 +372,9 @@ QString HelpDialog::troubleshootingHtml() const {
 
 <h3 style="color:#0099FF;">"Searching..." right after enabling TX</h3>
 <p>Wait a few seconds. The receiver tunes in at a preamble, which the plan
-sends at a regular interval, and then reads the mode from the pilots. The line
-goes from <b>Searching...</b> to <b>Signal found, acquiring...</b> to the mode.
+sends at a regular interval, or, where it also searches by the pilots, without
+waiting for one. It reads the mode from the pilots. The line goes from
+<b>Searching...</b> to <b>Signal found, acquiring...</b> to the mode.
 From a clean signal the Standard preset takes about 1 s and the Emergency
 preset about 4.4 s on average. Narrow plans take longer.</p>
 <p>If it persists: open the Tuning panel and check that <b>Enable phase-tracker / SRO loop</b>

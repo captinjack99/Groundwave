@@ -19,6 +19,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <random>
@@ -150,6 +151,10 @@ struct SignalConfig {
      *  (first_packet + 1), ...; 0: the caller pushes into packetizer() itself. */
     size_t   fill_bytes = 0;
     uint32_t first_packet = 0;
+    bool     preambles = true;   ///< false: a stream that carries none
+    /** Makes the data cells of frame A. For a layered mode, whose two streams
+     *  are the caller's; empty: the packets, in a uniform mode. */
+    std::function<void(uint64_t A, gw::ComplexBuf& cells)> cells;
 };
 
 struct FrameInfo {
@@ -176,7 +181,8 @@ public:
 
         gw::AirStreamConfig sc;
         sc.plan = air_;
-        sc.mode = c.mode;
+        const gw::LinkMode* mode = gw::linkMode(c.mode);
+        sc.mode = mode && mode->hierarchy ? mode->hp_mode : c.mode;
         sc.P_pre = P_pre_;
         enc_ = std::make_unique<gw::AirStreamEncoder>(sc);
         if (!enc_->ok()) throw std::invalid_argument(enc_->reason());
@@ -271,10 +277,12 @@ private:
         const uint32_t f = static_cast<uint32_t>(A_ % gw::kAirSuperframeFrames);
         FrameInfo fi;
         fi.A = A_;
-        fi.preamble = (f % P_pre_) == 0;
+        fi.preamble = cfg_.preambles && (f % P_pre_) == 0;
         if (fi.preamble) { raw_.insert(raw_.end(), pre_.begin(), pre_.end()); }
         fi.tx_start = raw_base_ + raw_.size();
-        if (!enc_->emitFrame(Z, f, tx_, cells_.data()))
+        if (cfg_.cells)
+            cfg_.cells(A_, cells_);
+        else if (!enc_->emitFrame(Z, f, tx_, cells_.data()))
             throw std::runtime_error("airtest::Signal: the encoder refused a frame");
         signs_->setFrame(f);
         mod_.beginFrame();

@@ -92,6 +92,8 @@ void usage() {
         "                     channels: this tone left, one half again as high right\n"
         "  --no-mmse          Local pilot interpolation only (default: the\n"
         "                     Wiener estimator, chosen per preamble against it)\n"
+        "  --pilot-search     The receiver also tunes in from the pilots, without\n"
+        "                     waiting for a preamble\n"
         "  --snr db           Add AWGN to internal loopback (default: clean);\n"
         "                     per-sample SNR over the real passband, not Es/N0\n"
         "  --slip n           Internal mode: drop n received samples once, about a\n"
@@ -99,7 +101,7 @@ void usage() {
         "                     a preamble period (a clock slip). The receiver is\n"
         "                     not told and has to cope by itself.\n"
         "  --slip-notify      With --slip: also call notifySamplesLost() on the\n"
-        "                     receiver, which then searches for the next preamble\n"
+        "                     receiver, which then searches again\n"
         "  --min-accepted p   Exit 5 when fewer than p percent of the received\n"
         "                     codewords were accepted (default 100), of either\n"
         "                     layer when there are two\n"
@@ -108,7 +110,7 @@ void usage() {
         "  --min-received p   Exit 7 when the receiver cut fewer than p percent of\n"
         "                     the frames this run transmitted (default 0; modes\n"
         "                     with a local transmitter)\n"
-        "Exit status: 0 the run met its limits; 3 nothing decoded (no preamble,\n"
+        "Exit status: 0 the run met its limits; 3 nothing decoded (no lock,\n"
         "or no accepted codeword); 5 too few codewords accepted; 6 too many lock\n"
         "losses; 7 too few of the transmitted frames received; 1 usage,\n"
         "configuration, audio device, or encoder error; 130 interrupted. A tx run\n"
@@ -251,6 +253,7 @@ static int run(int argc, char** argv) {
     float min_received_pct = 0.f;     // --min-received: exit 7 below this share of TX frames
     bool list_only = false;
     bool use_mmse = true;       // Wiener channel estimation, as the GUI engine
+    bool pilot_search = false;
     cli::FrameOptions fo;
     cli::StereoOptions so;
 
@@ -262,6 +265,7 @@ static int run(int argc, char** argv) {
         if (a == "-h" || a == "--help") { usage(); return 0; }
         if (a == "--list") { list_only = true; continue; }
         if (a == "--no-mmse") { use_mmse = false; continue; }
+        if (a == "--pilot-search") { pilot_search = true; continue; }
         if (a == "--slip-notify") { slip_notify = true; continue; }
 
         const bool takes_value =
@@ -439,7 +443,8 @@ static int run(int argc, char** argv) {
 
     // The carrier: the stream gw_encode writes and gw_decode reads. Throws
     // (and main() reports) when the plan cannot carry the mode.
-    const CarrierLinkConfig ccfg = cli::makeCliStreamConfig(ofdm, link_mode, use_mmse, fo.declared, fo.frame);
+    CarrierLinkConfig ccfg = cli::makeCliStreamConfig(ofdm, link_mode, use_mmse, fo.declared, fo.frame);
+    ccfg.search_without_preamble = pilot_search;
     const std::string mode_problem = carrierModeProblem(ccfg, static_cast<uint8_t>(link_mode));
     if (!mode_problem.empty()) {
         cli::say(stderr, "Error: %s\n", mode_problem.c_str());
@@ -871,9 +876,12 @@ static int run(int argc, char** argv) {
     // A transmit-only run has no receiver to judge.
     if (mode == "tx") return 0;
     if (st.acquisitions == 0) {
-        cli::say(stderr, st.acq_attempts > 0
-            ? "Error: a preamble was found, but the receiver did not tune in (exit status 3).\n"
-            : "Error: no preamble was acquired (exit status 3).\n");
+        if (st.acq_attempts + st.air_attempts > 0)
+            cli::say(stderr, "Error: %s was found, but the receiver did not tune in (exit status 3).\n",
+                     pilot_search ? "a signal" : "a preamble");
+        else
+            cli::say(stderr, "Error: no %s was acquired (exit status 3).\n",
+                     pilot_search ? "signal" : "preamble");
         return 3;
     }
     if (st.codewords_ok == 0) {

@@ -234,6 +234,9 @@ void setMode(AppState& st, uint8_t mode) {
 // `first`, when it is not 0, is picked and left again before the engine comes to it.
 struct ModeAt { double t; uint8_t mode; uint8_t first = 0; };
 
+// The listener also searches without a preamble, and the station sends none.
+bool g_search = false, g_no_preambles = false;
+
 // The file `wav`, repeated for `seconds`, as the samples `air` of a transmitter's passband, in link
 // mode `mode`. A weight
 // `beside` above 0 gives that part of the link to a second, silent stream. Returns what the sender's
@@ -265,6 +268,7 @@ std::string sendFile(const std::string& wav, const std::string& air, OpusApplica
     ec.tone_amplitude = 0.f;
     ec.loopback_real_if = true;
     ec.tx_passband_tap_path = air;
+    ec.test_no_preambles = g_no_preambles;
     eng.setEngineConfig(ec);
     if (!startSimulated(eng)) return std::string();
     std::vector<SimEvent> events;
@@ -309,6 +313,7 @@ struct Heard {
     Wav file;
     struct Look { double t; StreamImage image; ModemStats s; };
     std::vector<Look> looks;          // every tick
+    CarrierRxStats rx;
 };
 
 // Another engine with its default settings: its stream panel says Mono, and its own mode is another
@@ -326,6 +331,8 @@ Heard hearFile(const std::string& air, const std::string& rec, double seconds, C
     ec.tone_amplitude = 0.f;
     ec.loopback_real_if = true;
     ec.rx_passband_source_path = air;
+    ec.test_no_preambles = g_no_preambles;
+    ec.test_search_without_preamble = g_search;
     eng.setEngineConfig(ec);
     if (!startSimulated(eng)) return h;
     size_t ticks = 0;
@@ -370,6 +377,7 @@ Heard hearFile(const std::string& air, const std::string& rec, double seconds, C
     h.part /= static_cast<double>(std::max<size_t>(1, ticks));
     h.containers = static_cast<double>(eng.codewordCount());
     h.lost = h.containers - static_cast<double>(eng.codewordsOkCount());
+    h.rx = eng.carrierRxStatsSnapshot(0);
     h.file = readRecording(rec);
     eng.shutdown();
     return h;
@@ -644,7 +652,9 @@ void layersOnTheAir(QCoreApplication&, const CarrierLinkConfig& link, uint8_t mo
                     Channel channel = nullptr) {
     const bool voice = content == OpusApplication::VoIP;
     std::printf("\n--- %s in layered mode %u (%s) ---\n", voice ? "voice" : "music", mode, linkModeName(mode).c_str());
-    const std::string name = std::string("stereo_layers_") + (voice ? "voice_" : "music_") + std::to_string(mode);
+    // The search case runs beside the others, with files of its own.
+    const std::string name = std::string(g_search ? "stereo_search_" : "stereo_layers_") + (voice ? "voice_" : "music_") +
+                             std::to_string(mode);
     const std::string wav = name + "_in.wav", air = name + ".f32", rec = name + "_heard.wav";
     std::vector<float> lr = talkersByTurns(12.0, 1.5);
     if (voice) check(writeFrames(wav, lr), "a two-channel program of 12 s");
@@ -672,6 +682,12 @@ void layersOnTheAir(QCoreApplication&, const CarrierLinkConfig& link, uint8_t mo
     std::snprintf(m, sizeof(m), "first sound after %.2f s, Stereo shown after %.2f s", static_cast<double>(first) / 48000.0,
                   h.stereo_s);
     check(h.stereo_s > 0.0 && h.stereo_s < 4.0, m);
+    if (g_search) {
+        std::snprintf(m, sizeof(m), "%llu lock(s), %llu of them without a preamble, %llu lost",
+                      static_cast<unsigned long long>(h.rx.acquisitions), static_cast<unsigned long long>(h.rx.air_locks),
+                      static_cast<unsigned long long>(h.rx.locks_lost));
+        check(h.rx.acquisitions == 1 && h.rx.locks_lost == 0 && (!g_no_preambles || h.rx.air_locks == 1), m);
+    }
 
     // The listener's own figures in the three parts.
     struct Part { const char* what; double from, to; bool stereo; };
@@ -1075,6 +1091,16 @@ int main(int argc, char** argv) {
     if (runs("layers-voice")) {
         ran = true;
         layersOnTheAir(app, link, 60, OpusApplication::VoIP);
+    }
+    if (runs("layers-search")) {
+        ran = true;
+        g_search = true;
+        std::printf("\n(the listener also searches without a preamble)\n");
+        layersOnTheAir(app, link, 60, OpusApplication::VoIP);
+        g_no_preambles = true;
+        std::printf("\n(and the station sends none)\n");
+        layersOnTheAir(app, defaultLink(wideChannel), 60, OpusApplication::Audio, wideChannel);
+        g_search = g_no_preambles = false;
     }
     if (runs("layers-presets")) {
         ran = true;

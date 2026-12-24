@@ -100,6 +100,15 @@ struct CarrierLinkConfig {
     bool  fine_timing   = true;
     bool  afc           = false;  ///< sample-rate tracking through the SFO resampler
 
+    /** While no lock is held, also search for the signal by its cyclic prefix
+     *  and its pilots, beside the search for preambles, and lock on what that
+     *  finds. Beside a lock on which nothing decodes the same search finds
+     *  where the signal has gone: CarrierRx::process(). The search covers the offsets a lock may start at and one
+     *  subcarrier more, at most 40 subcarriers either side: beyond that only a
+     *  preamble finds a signal. The buffer holds 513 more symbols with it and
+     *  the 22 frames one attempt may read. */
+    bool  search_without_preamble = false;
+
     /** Carrier-offset range the receiver acquires, in Hz either side of the
      *  nominal position. 0 (default) = off: acquisition is exactly what it is
      *  without the field, and the receiver only follows offsets under half a
@@ -457,6 +466,10 @@ public:
      *  later copies follow the new start. */
     void markDiscontinuity();
 
+    /** Test seam: false sends the frames from the next one on without the
+     *  preambles between them. Nothing else about the stream changes. */
+    void setPreamblesForTest(bool on);
+
     /** Whether the next emitFrame() will carry a preamble, and how many
      *  samples it will append. */
     bool   nextFrameHasPreamble() const;
@@ -618,10 +631,23 @@ struct CarrierRxStats {
 
     // Tune-in.
     uint64_t acq_attempts     = 0; ///< attempts to read the word and the counter after a preamble
-    uint64_t acq_failed[11]   = {};///< attempts that failed, indexed by CarrierAcquireFail. WordDeadline also counts a word whose mode this carrier's plan cannot carry, SamplesLost also an attempt that would hold more than 64 MB or was cut at the buffer's limit
+    uint64_t acq_failed[11]   = {};///< attempts that failed, indexed by CarrierAcquireFail. One that ends because an attempt without a preamble confirmed first is in none of them. WordDeadline also counts a word whose mode this carrier's plan cannot carry, SamplesLost also an attempt that would hold more than 64 MB or was cut at the buffer's limit
     uint64_t acq_by_payload   = 0; ///< acquisitions confirmed by a container decoded from the held frames; the others by the second reads
-    uint64_t trial_frames     = 0; ///< held frames decoded before a confirmation (a lock decodes them again)
+    uint64_t trial_frames     = 0; ///< held frames decoded before a confirmation (a lock decodes them again), for either kind of attempt
     uint64_t trial_restarts   = 0; ///< times a replaced counter made that decode begin again
+    // The same without a preamble (search_without_preamble); the counts above
+    // are of attempts a preamble opened. Of the attempts here each has failed,
+    // locked, been dropped, moved or confirmed the lock beside it, or still runs.
+    uint64_t air_attempts     = 0; ///< attempts opened by an alignment of the search
+    uint64_t air_failed[11]   = {};///< those that failed, as acq_failed; None counts two readings of one signal that confirmed at once and disagree, Timing also a lock the pilots gave nothing for
+    uint64_t air_locks        = 0; ///< acquisitions among them
+    uint64_t air_by_payload   = 0; ///< those confirmed by a container decoded from the held frames; the others by the second reads
+    uint64_t air_dropped      = 0; ///< attempts given up for another reason: a lock or an attempt by a preamble, samples lost, a request
+    uint64_t air_moves        = 0; ///< those opened beside a lock on which nothing decoded that moved it (also counted in lock_moves)
+    uint64_t air_same         = 0; ///< and those that confirmed what that lock holds
+    uint64_t air_returns      = 0; ///< attempts begun where a lost lock would be by now, among air_attempts
+    uint64_t air_return_locks = 0; ///< and the acquisitions among those
+    uint64_t air_refused_places = 0; ///< alignments passed over because an attempt at the same place had read no word shortly before
     uint64_t preambles_missed = 0; ///< periodic preambles that were not where the counter puts them, with the lock kept
     uint64_t frames_from_hold = 0; ///< frames decoded from samples held while Acquiring
     uint64_t symbols_held     = 0; ///< symbols kept out of the channel estimate
@@ -665,6 +691,11 @@ public:
      *  frames. At most `max_frames` frames are decoded per call (0 = no
      *  limit); the rest stay buffered. Returns the frames decoded.
      *
+     *  With a limit a call also does a bounded part of the work that comes
+     *  before a lock, or goes on beside one that decodes nothing, and the next
+     *  calls go on with it, whether they bring samples or not. So a call that returns 0 may have left work: a caller
+     *  whose samples end makes a last call without samples and without a limit.
+     *
      *  Limits. While searching, the receiver examines a window of one and
      *  a half preambles (1.5 x carrierPreambleSamples) and does nothing until that many
      *  samples are buffered, so a burst that is shorter than the window ends
@@ -677,8 +708,10 @@ public:
      *
      *  A preamble opens an attempt (state Acquiring): the
      *  samples after it are held while the pilot word and the frame counter are
-     *  read from the pilots, 5 frames in a clear signal and at most 20. When
-     *  the lock is confirmed, the frames held are decoded first, from the first
+     *  read from the pilots, 5 frames in a clear signal and at most 20. A
+     *  container that decodes from the samples held confirms the lock sooner,
+     *  in a layered mode one of either layer. When the lock is
+     *  confirmed, the frames held are decoded first, from the first
      *  one after the preamble, and then the ones that follow; with a limit on
      *  the frames that takes several calls. An attempt that fails leaves
      *  nothing behind: the search goes on from one sample after that
@@ -711,6 +744,21 @@ public:
      *  preamble; from the second in a row on, not before the lock has gone on
      *  for as long as that look read, then twice as long, up to four times and
      *  10 s. A decoded codeword ends a look and sets the waits back.
+     *
+     *  With search_without_preamble the pilots are searched beside such a lock
+     *  too, on the samples it has consumed, from the time a look is due or the
+     *  lock's pilots have said nothing for half a second and two frames at
+     *  least. It ends with the next codeword that decodes. A signal found
+     *  elsewhere, on another timing, carrier, or place in the pattern, is read
+     *  as in an attempt, and once confirmed it moves the lock there: back to
+     *  the first whole frame that was read, whose frames and those after it are
+     *  cut again as above. A look with no preamble to begin on reads the
+     *  pilots at the lock's own place, from the first frame that read as
+     *  another mode's word or on which they fell silent. The samples from there
+     *  on are held for it, in the first case four frames at most. What confirms
+     *  the lock's own values changes nothing, and until something is confirmed
+     *  the lock goes on as without the search. A move back to more than the
+     *  buffer may hold begins at a later frame.
      *
      *  An attempt to tune in decodes the frames it holds as soon as it has read
      *  a word and a counter, and the first container that passes its checks
@@ -758,8 +806,11 @@ public:
      *  skipped when lock returns. The whole frames held from before the hole
      *  are decoded first, an attempt in progress fails as SamplesLost, and nothing else from
      *  before the hole is kept. All of that happens in this call, whatever
-     *  limit process() was given. */
-    void notifySamplesLost();
+     *  limit process() was given. `samples`: how many were lost, 0 when that is
+     *  not known. Of up to an eighth of a second a lock is kept: the pilots put
+     *  them right, at the cost of a frame or two. After more, a receiver that
+     *  searches without preambles knows where the stream goes on. */
+    void notifySamplesLost(uint64_t samples = 0);
 
     /** Drop the lock and search again. An attempt in progress fails as
      *  Requested, and the samples it held are searched. */
@@ -779,6 +830,16 @@ public:
      *  be received. reset() clears it. */
     void setAcquisitionForTest(uint8_t word, uint32_t frame_counter);
 
+    /** Test seam: a lock from pilots alone, without a preamble. The frame with
+     *  counter `counter` (0 to 63) begins at sample `first_sample` of the input,
+     *  its prefix first, `offset_hz` off the carrier, under the pilot word
+     *  `word`. Until its first frames are held nothing is searched for; then
+     *  they are read for a start and decoded from the first one on. `symbols`:
+     *  how many are read, in whole frames; 0: as many as the receiver wants.
+     *  Used once, and the search goes on when the pilots show no signal.
+     *  Throws as setAcquisitionForTest() does. reset() clears it. */
+    void setPlaceForTest(uint64_t first_sample, double offset_hz, uint8_t word, uint32_t counter, size_t symbols = 0);
+
     /** Test seam: when looks beside the lock begin. */
     enum class LookForTest : uint8_t {
         AsNeeded,         ///< by the rules of process()
@@ -792,7 +853,11 @@ public:
         bool pilots = true;           ///< noise, delays, offset, and drift from the pilots of every frame; off: from the preambles alone
         bool skip_preambles = false;  ///< pass over every preamble after the lock
         bool repair_slips = true;     ///< put lost and repeated samples right under the same lock
+        bool no_preambles = false;    ///< the stream carries no preamble: none is waited for or passed over
         bool glance = true;           ///< a preamble at its place is only checked while the pilots hold; off: every one is read
+        bool search_only = false;     ///< what the search without preambles finds is counted and opens no attempt
+        bool return_to_place = true;  ///< an attempt begins where a lost lock left off
+        bool return_only = false;     ///< and nothing else opens one: no alignment, no preamble
     };
     void setTrackingForTest(const TrackingForTest& t);
 
@@ -809,17 +874,49 @@ public:
     };
     SlipStatsForTest slipStatsForTest() const;
 
-    /** Test seam: the decode of the held frames before a lock is confirmed.
-     *  With `on` false only the second reads confirm. The decode takes the
-     *  counter of the attempt plus `counter_off` and, unless it is negative,
-     *  `mode` in place of the one read. */
+    /** Test seam: what the search without preambles has done since the
+     *  construction or the last reset(). */
+    struct SearchStatsForTest {
+        uint64_t starts = 0;          ///< times it began from nothing
+        uint64_t looks = 0;           ///< looks of the prefix correlation
+        uint64_t cycles = 0;          ///< cycles of them completed
+        uint64_t gates = 0;           ///< cycles whose looks opened the gate to the pilots
+        uint64_t reads = 0;           ///< looks at the pilots
+        uint64_t alignments = 0;      ///< and those that found a place
+        uint64_t at_preamble = 0;     ///< locks of its attempts made at the preamble of an attempt beside them
+        uint64_t undone = 0;          ///< attempts by a preamble given up for a lock from the pilots
+        uint64_t disagreed = 0;       ///< the two attempts at one signal had read different counters
+        uint64_t agreed_decoded = 0;  ///< attempts beside a lock that confirmed what it holds by a codeword the lock had not decoded
+    };
+    SearchStatsForTest searchStatsForTest() const;
+
+    /** One alignment: a place in the stream and the offset it was read at. */
+    struct SearchFoundForTest {
+        uint64_t window_start = 0;    ///< first sample of a symbol's prefix, in the receiver's own count of samples
+        uint32_t symbols = 0;         ///< symbols the look had summed
+        int      offset = 0;          ///< whole subcarriers
+        double   fraction = 0.0;      ///< and the rest of one, -0.5 to 0.5
+        uint32_t phase = 0;           ///< position of that symbol in the pattern of AirAlignment::phase
+        uint32_t phases = 0;          ///< positions the look could not tell apart
+    };
+    /** Keep every alignment from now on (`on`), and return those kept so far. */
+    std::vector<SearchFoundForTest> searchFoundForTest(bool on = true);
+
+    /** Test seam: the decode of the held frames before a lock is confirmed,
+     *  for an attempt opened by a preamble or by the search. With `on` false
+     *  only the second reads confirm. The decode takes the counter of the
+     *  attempt plus `counter_off` and, unless it is negative, `mode` in place of
+     *  the one read. */
     void setPayloadConfirmForTest(bool on, uint32_t counter_off = 0, int mode = -1);
 
     /** Back to the state after construction (buffers, counters, packets). */
     void reset();
 
     CarrierRxState  state() const;
-    /** The attempt in progress, or the last one. Its
+    /** The attempt in progress, or the last one: that of a preamble once it has
+     *  a word, else that of the search without preambles when it has one. In
+     *  the latter at_preamble is the first symbol it read, and the counter that
+     *  of the frame this symbol is in. Its
      *  input sample indices count as frontEndRetuned() describes: at_preamble
      *  is the first sample after the preamble, the others the sample after the
      *  symbol that decided, so their differences are times. The counter and
@@ -827,7 +924,10 @@ public:
      *  lock made by setAcquisitionForTest() leaves no trace here. */
     CarrierAcquireInfo acquisition() const;
     /** True while a gain or balance ahead of the receiver must not move:
-     *  state() is not Searching. */
+     *  state() is not Searching, or the search without preambles has aligned on
+     *  a signal and reads for its word. The latter lasts at most the 8 frames an
+     *  attempt has for the word, the one it began in, and the preambles among
+     *  them, and after it the gain is free for as long as it was held. */
     bool gainShouldHold() const;
     CarrierLockLoss lastLockLoss() const;
 

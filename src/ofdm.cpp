@@ -1200,13 +1200,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
             }
         }
     }
-    window_ref_     = window_delay_;
-    window_track_   = window_delay_;
-    applied_timing_ = 0;
-    window_jump_run_ = 0;
-    window_dead_run_ = 0;
-    window_peak_mean_ = 0.f;
-    jump_seen_ = false;
+    anchorWindow();
 
     // Pilot interpolator for the linear (non-Wiener) path, chosen on this
     // preamble's own full-band estimate unless one is forced.
@@ -1237,20 +1231,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     }
     if (sro_) sro_->setWindowOffset(windowOffsetSamples(), N);
 
-    // Seed the persistent decision-directed accumulator from the (clean,
-    // CFO-corrected) preamble channel estimate so it starts coherent and in the
-    // same frame as the data that follows. Confidence resets to 0 so the first
-    // data symbols lean on the pilot estimate until the DD accumulator has seen
-    // enough consistent decisions to be trusted. Inert unless persistent_dd_.
-    if (persistent_dd_) {
-        if (dd_persist_.size() != N) dd_persist_.assign(N, ComplexSample(1.f, 0.f));
-        if (dd_conf_.size()    != N) dd_conf_.assign(N, 0.f);
-        for (size_t i = 0; i < N; ++i) {
-            dd_persist_[i] = ch_est_[i];
-            dd_conf_[i]    = 0.f;
-        }
-        dd_seeded_ = true;
-    }
+    seedPersistent();
 
     // Initialize MMSE estimator from preamble if enabled. It needs the same
     // window position the linear path uses, so its delay-removed pilot state
@@ -1346,6 +1327,34 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     return true;
 }
 
+void OFDMDemodulator::anchorWindow() {
+    window_ref_     = window_delay_;
+    window_track_   = window_delay_;
+    applied_timing_ = 0;
+    window_jump_run_ = 0;
+    window_dead_run_ = 0;
+    window_peak_mean_ = 0.f;
+    jump_seen_ = false;
+}
+
+void OFDMDemodulator::seedPersistent() {
+    const size_t N = p_.fft_size;
+    // Seed the persistent decision-directed accumulator from the (clean,
+    // CFO-corrected) preamble channel estimate so it starts coherent and in the
+    // same frame as the data that follows. Confidence resets to 0 so the first
+    // data symbols lean on the pilot estimate until the DD accumulator has seen
+    // enough consistent decisions to be trusted. Inert unless persistent_dd_.
+    if (persistent_dd_) {
+        if (dd_persist_.size() != N) dd_persist_.assign(N, ComplexSample(1.f, 0.f));
+        if (dd_conf_.size()    != N) dd_conf_.assign(N, 0.f);
+        for (size_t i = 0; i < N; ++i) {
+            dd_persist_[i] = ch_est_[i];
+            dd_conf_[i]    = 0.f;
+        }
+        dd_seeded_ = true;
+    }
+}
+
 void OFDMDemodulator::stripAndDerotate(const ComplexBuf& samples) {
     const size_t sym_len = p_.symbolLength();
     const size_t cp      = p_.cpLength();
@@ -1376,13 +1385,7 @@ void OFDMDemodulator::stripAndDerotate(const ComplexBuf& samples) {
     rx_sample_pos_ += sym_len;
 }
 
-bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
-                                  ComplexBuf& data_symbols) {
-    const size_t sym_len = p_.symbolLength();
-    const size_t N       = p_.fft_size;
-
-    if (samples.size() < sym_len) return false;
-
+void OFDMDemodulator::takePilotSigns() {
     // The pilots of this symbol are the allocation's values times their
     // polarities (pilotPolarity); every pilot reference below carries cur_sign_.
     if (sign_source_) {
@@ -1394,6 +1397,35 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         pilotPolarities(alloc_, sym_index_, cur_sign_);
     }
     ++sym_index_;
+}
+
+void OFDMDemodulator::keepPilotRow(bool usable) {
+    pr_t_ += 1.0;
+    pr_known_step_ = 0.0;
+    if (pr_known_i_ < pr_known_.size()) {
+        pr_known_step_ = pr_known_[pr_known_i_] - pr_known_now_;
+        pr_known_now_  = pr_known_[pr_known_i_++];
+    }
+    if (!usable) return;
+    const size_t np = pf_pos_.size();
+    pr_h_.resize((pr_rows_ + 1) * np); pr_time_.resize(pr_rows_ + 1); pr_sh_.resize(pr_rows_ + 1); pr_kn_.resize(pr_rows_ + 1);
+    for (size_t k = 0; k < np; ++k) {
+        const size_t i = pf_pos_[k];
+        pr_h_[pr_rows_ * np + k] = std::complex<double>(last_pilot_values_[i]) /
+            (std::complex<double>(alloc_.pilot_values[i]) * static_cast<double>(cur_sign_[i]));
+    }
+    pr_time_[pr_rows_] = pr_t_; pr_sh_[pr_rows_] = pr_shift_; pr_kn_[pr_rows_] = pr_known_now_;
+    ++pr_rows_;
+}
+
+bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
+                                  ComplexBuf& data_symbols) {
+    const size_t sym_len = p_.symbolLength();
+    const size_t N       = p_.fft_size;
+
+    if (samples.size() < sym_len) return false;
+
+    takePilotSigns();
     ++pre_age_;
 
     // Strip CP + apply fractional-CFO derotation (a plain CP strip when no
@@ -1405,26 +1437,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     last_pilot_values_.resize(alloc_.pilotCount());
     for (size_t i = 0; i < alloc_.pilotCount(); ++i)
         last_pilot_values_[i] = fft_out_[alloc_.pilot_indices[i]];
-    if (pr_on_) {
-        pr_t_ += 1.0;
-        pr_known_step_ = 0.0;
-        if (pr_known_i_ < pr_known_.size()) {
-            pr_known_step_ = pr_known_[pr_known_i_] - pr_known_now_;
-            pr_known_now_  = pr_known_[pr_known_i_++];
-        }
-        if (!disc_pending_ && !hold_pending_) {
-            const size_t np = pf_pos_.size();
-            pr_h_.resize((pr_rows_ + 1) * np); pr_time_.resize(pr_rows_ + 1); pr_sh_.resize(pr_rows_ + 1); pr_kn_.resize(pr_rows_ + 1);
-            for (size_t k = 0; k < np; ++k) {
-                const size_t i = pf_pos_[k];
-                pr_h_[pr_rows_ * np + k] = std::complex<double>(last_pilot_values_[i]) /
-                    (std::complex<double>(alloc_.pilot_values[i]) * static_cast<double>(cur_sign_[i]));
-            }
-            pr_time_[pr_rows_] = pr_t_; pr_sh_[pr_rows_] = pr_shift_; pr_kn_[pr_rows_] = pr_known_now_;
-            ++pr_rows_;
-        }
-    }
-
+    if (pr_on_) keepPilotRow(!disc_pending_ && !hold_pending_);
 
     // A symbol marked with markDiscontinuity() holds a known step: its pilots
     // are not the channel. The estimate stays as the last symbol left it, and

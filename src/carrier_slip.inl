@@ -24,8 +24,8 @@
     SlipRef slipRef(int64_t frame0, long j) const {
         const long Sl = static_cast<long>(S);
         const long k = j >= 0 ? j / Sl : -((-j + Sl - 1) / Sl);
-        const long P = static_cast<long>(cfg.air.preamble_every_frames);
-        const auto turns = [&](long f) { return f >= 0 ? f / P : -((-f + P - 1) / P); };
+        const long P = static_cast<long>(preambleEvery());   // 0: the stream carries none
+        const auto turns = [&](long f) { return P == 0 ? 0L : f >= 0 ? f / P : -((-f + P - 1) / P); };
         const long pres = turns(static_cast<long>(air_f) + k) - turns(static_cast<long>(air_f));
         const long F = static_cast<long>(kAirSuperframeFrames);
         return {frame0 + k * static_cast<long>(frame_len) + pres * static_cast<long>(pre_len) + (j - k * Sl) * static_cast<long>(sym),

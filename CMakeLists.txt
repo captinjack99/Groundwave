@@ -197,6 +197,8 @@ add_library(gw_core STATIC
     src/air_frame.cpp
     src/air_pilots.cpp
     src/air_acquire.cpp
+    src/air_search.cpp
+    src/air_tune_in.cpp
     src/air_interleave.cpp
     src/air_codeword.cpp
     src/air_stream.cpp

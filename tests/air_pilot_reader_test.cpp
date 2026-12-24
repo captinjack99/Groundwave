@@ -1,6 +1,6 @@
 // air_pilot_reader_test: the test signal of the stream air interface, then the
 // pilot reader and the pilot timing on it. Arguments name the sections to run
-// (signal, values, boundary, timing, clock, d3); with none every section runs.
+// (signal, values, boundary, timing, clock, d3, from); with none every section runs.
 #include "air_pilot_reader.hpp"
 #include "air_test_signal.hpp"
 
@@ -428,6 +428,42 @@ void testTiming(const airtest::Plan& pl) {
     check(t.from_line && std::fabs(-t.bd - want) < 0.3, std::string(pl.name) + ": the line gives the delay at the last symbol");
 }
 
+// Two places fit, `far` samples apart, the wrong one better: the pilots alone
+// take the wrong one, and with the right one expected they take that. A place
+// that is much better is taken however far off it is; that takes a plan whose
+// pilots do not repeat within a prefix.
+void testTimingNear() {
+    std::vector<airtest::Plan> plans = airtest::measuredPlans();
+    plans.push_back({"FFT 1024", airtest::ofdmOf(1024, 192000, gw::CyclicPrefix::CP_1_16, 0)});
+    for (const airtest::Plan& pl : plans) {
+        airtest::SignalConfig c;
+        c.ofdm = pl.p;
+        const airtest::Signal sig(c);
+        const AirPilotPlan& plan = *sig.plan();
+        const double L = static_cast<double>(plan.cp_samples), right = -0.05 * L, wrong = 0.95 * L;
+        for (const double share : {0.9, 0.3}) {
+            if (share < 0.5 && pl.p.fft_size < 1024) continue;
+            std::vector<PilotValues> v;
+            std::vector<uint64_t> j;
+            for (uint64_t i = 0; i < 3 * plan.symbols; ++i) {
+                PilotValues q(plan.pilots);
+                for (size_t k = 0; k < plan.pilots; ++k) {
+                    const double w = 2.0 * std::acos(-1.0) * plan.stream_bin[k] / static_cast<double>(plan.fft_size);
+                    q[k] = share * std::polar(1.0, w * (right - 0.5 * L)) + std::polar(1.0, w * (wrong - 0.5 * L));
+                }
+                v.push_back(std::move(q));
+                j.push_back(i);
+            }
+            const double alone = airPilotTiming(plan, v, j).bd, near = airPilotTiming(plan, v, j, 0.0, 0.75 * L).bd;
+            std::printf("  %s, right place at %.1f of the wrong one's strength: %.2f alone, %.2f with the place expected (right %.2f, wrong %.2f)\n",
+                        pl.name, share, alone, near, right, wrong);
+            check(std::fabs(alone) > 0.75 * L, std::string(pl.name) + ": the pilots alone take the better place");
+            check(share > 0.5 ? std::fabs(near) <= 0.75 * L : std::fabs(near) > 0.75 * L,
+                  std::string(pl.name) + ": the expected place unless another is much better");
+        }
+    }
+}
+
 // The line through the frames runs over symbol durations, the preambles between
 // them included. A timing model that drifts while the signal does not gives a
 // delay that is a straight line in those, and in nothing else: nine frames of
@@ -635,6 +671,7 @@ void runTiming() {
     std::printf("=== pilot timing ===\n");
     for (const airtest::Plan& p : airtest::measuredPlans()) testTiming(p);
     testTimingAcrossPreamble();
+    testTimingNear();
 }
 void runClock() {
     std::printf("=== 200 ppm ===\n");
@@ -654,6 +691,65 @@ void runPreambleSlip() {
     for (double ppm : {200.0, -200.0}) testPreambleSlip(big, ppm);
 }
 
+// -------------------------------------------------------------------------
+// From which symbol on a signal is there
+// -------------------------------------------------------------------------
+
+void runSignalFrom() {
+    std::printf("\n--- from ---\n");
+    std::mt19937_64 rng(5);
+    for (const airtest::Plan& pl : airtest::measuredPlans()) {
+        auto plan = std::make_shared<AirPilotPlan>();
+        std::string why;
+        if (!makeAirPilotPlan(pl.p, *plan, why)) { check(false, why); continue; }
+        const size_t S = plan->symbols, np = plan->pilots, runs = 200;
+        const SubcarrierAllocation alloc = computeAllocation(pl.p);
+        const uint8_t word = static_cast<uint8_t>(airWordEncode(48, 0));
+        // The noise before the signal is as loud as the signal with its noise,
+        // as behind a gain control, or 10 dB under it. A first symbol in
+        // mid-frame, three frames in all.
+        struct Case { double snr_db; size_t onset; double before_db; };
+        for (const Case& c : {Case{-3.0, 0, 0.0}, Case{20.0, 0, 0.0}, Case{20.0, 3, 0.0}, Case{20.0, S, 0.0}, Case{20.0, S + S / 3, -10.0},
+                              Case{3.0, S, 0.0}, Case{3.0, S + S / 3, 0.0}, Case{-3.0, S, 0.0}}) {
+            size_t far = 0, skipped = 0;
+            double sum = 0.0;
+            for (size_t run = 0; run < runs; ++run) {
+                const uint32_t s0 = static_cast<uint32_t>(rng() % S), counter = static_cast<uint32_t>(rng() % 64);
+                AirPilotReader reader(pl.p, plan, 0, 0);
+                reader.reset(0.0, s0);
+                AirPilotSigns signs(plan, word, counter);
+                const double noise = std::pow(10.0, -0.1 * c.snr_db), before = (1.0 + noise) * std::pow(10.0, 0.1 * c.before_db);
+                std::normal_distribution<double> g(0.0, std::sqrt(0.5));
+                std::uniform_real_distribution<double> u(-1.0, 1.0);
+                const double turn = 0.05 * u(rng), delay = 0.4 * static_cast<double>(plan->cp_samples) * u(rng), start = 3.0 * u(rng);
+                for (size_t i = 0; i < 3 * S; ++i) {
+                    const uint32_t s = static_cast<uint32_t>((i + s0) % S);
+                    signs.setFrame(counter + static_cast<uint32_t>((i + s0) / S));
+                    PilotValues v(np);
+                    for (size_t k = 0; k < np; ++k) {
+                        const std::complex<double> n(g(rng), g(rng));
+                        if (i < c.onset) { v[k] = std::sqrt(before) * n; continue; }
+                        const double way = alloc.pilot_values[k].real() < 0.f ? -1.0 : 1.0;
+                        v[k] = way * signs.sign(s, k) * std::polar(1.0, start + turn * static_cast<double>(i) -
+                                   6.283185307179586 * plan->stream_bin[k] * delay / static_cast<double>(plan->fft_size)) + std::sqrt(noise) * n;
+                    }
+                    reader.accept(v);
+                }
+                const size_t from = reader.signalFrom(word, counter);
+                const double miss = static_cast<double>(from) - static_cast<double>(c.onset);
+                skipped += from > c.onset + std::max<size_t>(4, S / 8);
+                far += std::fabs(miss) > static_cast<double>(std::max<size_t>(4, S / 8));
+                sum += std::fabs(miss);
+            }
+            std::printf("  %s, %zu pilots, %3.0f dB, from symbol %3zu of %zu: off by %.2f on average, by more than an eighth of a frame %zu, too late %zu of %zu\n",
+                        pl.name, np, c.snr_db, c.onset, 3 * S, sum / static_cast<double>(runs), far, skipped, runs);
+            check(c.onset > 3 || skipped == 0, "a signal that was there is skipped");
+            check(c.snr_db < 0.0 || (far <= runs / 50 && skipped <= runs / 50), "the first symbol of the signal is not found");
+            check(c.snr_db < 10.0 || sum <= 1.5 * static_cast<double>(runs) || c.onset == 3, "it is found inexactly");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -669,6 +765,7 @@ int main(int argc, char** argv) {
     if (want("timing")) runTiming();
     if (want("clock")) runClock();
     if (want("d3")) runPreambleSlip();
+    if (want("from")) runSignalFrom();
     std::printf("\n%d checks, %d failed\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

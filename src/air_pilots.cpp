@@ -4,6 +4,7 @@
 #include "air_pilots.hpp"
 
 #include "link_modes.hpp"
+#include "simd_helpers.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -607,7 +608,14 @@ AirCounterDecision decideCounter(const AirPilotPlan& plan, const std::vector<Pil
     const int nD = 2 * nh + 1;
     d.T.assign(static_cast<size_t>(SF), 0.0);
     std::vector<double> t(static_cast<size_t>(SF) * static_cast<size_t>(nD), 0.0);
-    std::vector<std::complex<double>> w(P), e2(P);
+    std::vector<std::complex<double>> w(P);
+    std::vector<double> vr(P), vi(P);
+    // The 64 signatures side by side, pilot after pilot: all counters are summed
+    // in one pass, each in the order of its pilots.
+    constexpr size_t kRows = kPilotSuperframeFrames;
+    std::vector<double> sign(P * kRows);
+    for (size_t r = 0; r < kRows; ++r)
+        for (size_t k = 0; k < P; ++k) sign[k * kRows + r] = static_cast<double>(plan.signature[r * P + k]);
     for (int i = 0; i < nD; ++i) {
         const double dl = (i - nh) * step;
         double turned = 0.0;   // the slip `w` was made for
@@ -617,13 +625,22 @@ AirCounterDecision decideCounter(const AirPilotPlan& plan, const std::vector<Pil
                 for (size_t k = 0; k < P; ++k) w[k] = std::polar(1.0, -2.0 * kPi * plan.stream_bin[k] * own / static_cast<double>(plan.fft_size));
                 turned = own;
             }
-            for (size_t k = 0; k < P; ++k) e2[k] = e[b][k] * w[k];
             const int bb = boundary_of ? (*boundary_of)[b] : static_cast<int>(b);
+            double re[kRows] = {0.0}, im[kRows] = {0.0};
+            for (size_t k = 0; k < P; ++k) {
+                const std::complex<double> v = e[b][k] * w[k];
+                vr[k] = v.real();
+                vi[k] = v.imag();
+            }
+            if (!simd::signedSums64(sign.data(), vr.data(), vi.data(), P, re, im))
+                for (size_t k = 0; k < P; ++k) {
+                    const double* c = &sign[k * kRows];
+                    for (size_t r = 0; r < kRows; ++r) re[r] += c[r] * vr[k];
+                    for (size_t r = 0; r < kRows; ++r) im[r] += c[r] * vi[k];
+                }
             for (int h = 0; h < SF; ++h) {
-                const int8_t* c = &plan.signature[static_cast<size_t>((h + bb) % SF) * P];
-                std::complex<double> a(0.0, 0.0);
-                for (size_t k = 0; k < P; ++k) a += static_cast<double>(c[k]) * e2[k];
-                t[static_cast<size_t>(h) * static_cast<size_t>(nD) + static_cast<size_t>(i)] += std::norm(a);
+                const size_t r = static_cast<size_t>((h + bb) % SF);
+                t[static_cast<size_t>(h) * static_cast<size_t>(nD) + static_cast<size_t>(i)] += re[r] * re[r] + im[r] * im[r];
             }
         }
     }

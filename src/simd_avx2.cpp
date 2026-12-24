@@ -261,6 +261,64 @@ void minSumLayerAvx2(const std::uint32_t* var, float* msg, const std::uint32_t* 
     _mm256_zeroupper();
 }
 
+namespace {
+
+// Walsh-Hadamard of 256 vectors of 8 floats, two stages at a time.
+void hadamard256(float* x) {
+    for (std::size_t h = 1; h < 256; h <<= 2)
+        for (std::size_t i = 0; i < 256; i += h << 2)
+            for (std::size_t j = i; j < i + h; ++j) {
+                float* p0 = x + j * 8;
+                float* p1 = x + (j + h) * 8;
+                float* p2 = x + (j + 2 * h) * 8;
+                float* p3 = x + (j + 3 * h) * 8;
+                const __m256 a = _mm256_loadu_ps(p0), b = _mm256_loadu_ps(p1);
+                const __m256 c = _mm256_loadu_ps(p2), d = _mm256_loadu_ps(p3);
+                const __m256 ab = _mm256_add_ps(a, b), anb = _mm256_sub_ps(a, b);
+                const __m256 cd = _mm256_add_ps(c, d), cnd = _mm256_sub_ps(c, d);
+                _mm256_storeu_ps(p0, _mm256_add_ps(ab, cd));
+                _mm256_storeu_ps(p1, _mm256_add_ps(anb, cnd));
+                _mm256_storeu_ps(p2, _mm256_sub_ps(ab, cd));
+                _mm256_storeu_ps(p3, _mm256_sub_ps(anb, cnd));
+            }
+}
+
+} // namespace
+
+void hadamardPeak256x8Avx2(float* re, float* im, float* best) {
+    hadamard256(re);
+    hadamard256(im);
+    __m256 top = _mm256_setzero_ps();
+    for (std::size_t w = 0; w < 256; ++w) {
+        const __m256 r = _mm256_loadu_ps(re + w * 8), q = _mm256_loadu_ps(im + w * 8);
+        top = _mm256_max_ps(top, _mm256_fmadd_ps(r, r, _mm256_mul_ps(q, q)));
+    }
+    _mm256_storeu_ps(best, top);
+}
+
+// Sixteen rows at a time stay in registers. A product with 1 or -1 is exact, so
+// one rounding or two give the same sum.
+void signedSums64Avx2(const double* sign, const double* vr, const double* vi, std::size_t n, double* re, double* im) {
+    for (std::size_t row = 0; row < 64; row += 16) {
+        __m256d r[4], q[4];
+        for (int v = 0; v < 4; ++v) r[v] = q[v] = _mm256_setzero_pd();
+        const double* c = sign + row;
+        for (std::size_t k = 0; k < n; ++k, c += 64) {
+            const __m256d a = _mm256_set1_pd(vr[k]), b = _mm256_set1_pd(vi[k]);
+            const __m256d c0 = _mm256_loadu_pd(c), c1 = _mm256_loadu_pd(c + 4);
+            const __m256d c2 = _mm256_loadu_pd(c + 8), c3 = _mm256_loadu_pd(c + 12);
+            r[0] = _mm256_fmadd_pd(c0, a, r[0]); q[0] = _mm256_fmadd_pd(c0, b, q[0]);
+            r[1] = _mm256_fmadd_pd(c1, a, r[1]); q[1] = _mm256_fmadd_pd(c1, b, q[1]);
+            r[2] = _mm256_fmadd_pd(c2, a, r[2]); q[2] = _mm256_fmadd_pd(c2, b, q[2]);
+            r[3] = _mm256_fmadd_pd(c3, a, r[3]); q[3] = _mm256_fmadd_pd(c3, b, q[3]);
+        }
+        for (std::size_t v = 0; v < 4; ++v) {
+            _mm256_storeu_pd(re + row + 4 * v, r[v]);
+            _mm256_storeu_pd(im + row + 4 * v, q[v]);
+        }
+    }
+}
+
 }  // namespace detail
 }  // namespace simd
 }  // namespace gw
