@@ -20,6 +20,10 @@
 
 #include "air_stream.hpp"
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
 namespace gw {
 
 /** The limit both sums are held against. */
@@ -58,6 +62,46 @@ public:
 private:
     double weight_;
     double sum_ = 0.0;
+    bool   too_weak_ = false;
+};
+
+/**
+ * When a listener who has the program is told "stereo too weak": a rule over
+ * the weak layer's codewords while the strong layer is locked. Codewords lost
+ * to a gap were not tried and do not count.
+ *
+ *   shown    when fewer than half of the codewords of the last 2 s decoded
+ *   cleared  when at least 9 in 10 of the last 8 s decoded
+ *
+ * Nothing is shown before 2 s of the layered mode have been heard. The limit to
+ * clear follows from the few codewords 2 s hold: 14 on the narrowest plan. With
+ * independent losses at a steady rate, and at the worst rate, one limit of a half
+ * both ways changes 2,700 times an hour there, 9 in 10 of 2 s 200 times, and 9
+ * in 10 of 8 s 28 times (at 20 % loss), and 1.6 times with 30 codewords in 2 s.
+ */
+inline constexpr double kAirStereoShowSeconds  = 2.0;
+inline constexpr double kAirStereoClearSeconds = 8.0;
+
+class AirStereoRule {
+public:
+    /** Take the weak layer's result of the next frame, `seconds` long. True
+     *  when tooWeak() changed with it. */
+    bool feed(double seconds, const AirStreamFrameReport& weak);
+
+    /** Clear the state and forget what was heard: at a lock, when it is lost,
+     *  and at every change of the mode. */
+    void reset();
+
+    bool tooWeak() const { return too_weak_; }
+
+private:
+    struct Heard { double seconds = 0.0; uint32_t tried = 0, decoded = 0; };
+    /** Frames held: 8 s of the shortest frame, 0.1 s, fit. */
+    static constexpr size_t kHeld = 96;
+    bool over(double seconds, uint64_t& tried, uint64_t& decoded) const;
+
+    std::array<Heard, kHeld> heard_{};
+    size_t n_ = 0, at_ = 0;
     bool   too_weak_ = false;
 };
 

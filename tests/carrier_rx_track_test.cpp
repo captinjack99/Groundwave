@@ -80,6 +80,7 @@ struct Case {
     bool    ahead = false;      ///< the clock error taken out by SFOResampler ahead of the receiver
     double  tone_hz = 0.0, tone_db = 0.0;       ///< a tone at tone_hz, tone_db over the signal (0 Hz: none)
     double  tone_from = 0.0, tone_to = 0.0;     ///< seconds
+    bool by_reads = false;   ///< the lock by the second reads alone, without the decode of the held frames
 };
 
 CarrierLinkConfig configOf(const Case& c) {
@@ -167,6 +168,7 @@ Out runCase(const Case& c, uint32_t seed, Harm harm = Harm::None, size_t hurt = 
         x.swap(y);
     }
     CarrierRx rx(cfg);
+    if (c.by_reads) rx.setPayloadConfirmForTest(false);
     if (c.told) rx.setAcquisitionForTest(airWordEncode(c.mode, 0), 0);
     Out o;
     bool locked = false;
@@ -377,20 +379,21 @@ void rate() {
 // ratio does not reach them: a loop that runs on them winds up.
 void held() {
     for (const size_t pi : {size_t{0}, size_t{3}, size_t{4}})
-        for (const double ppm : {150.0, -150.0}) {
+        for (const bool by_reads : {true, false}) for (const double ppm : {150.0, -150.0}) {
             const airtest::Plan p = plans()[pi];
             Case c;
             c.ofdm = p.p; c.mode = 48; c.over_db = 6.0; c.ppm = ppm; c.afc = true; c.told = false; c.chunk = 480;
+            c.by_reads = by_reads;
             c.seconds = pi == 0 ? 60.0 : 20.0;
             const Out o = runCase(c, 1);
             double most = 0.0;
             for (const double v : o.clock) most = std::max(most, std::fabs(v));
             const double end = o.clock.empty() ? 0.0 : o.clock.back();
-            const std::string n = nameOf(p, c) + ", resampler on";
+            const std::string n = nameOf(p, c) + ", resampler on" + (by_reads ? ", by the second reads" : "");
             std::printf("  %s: %zu frames at the lock, %zu of them held, clock %.1f ppm there, %.1f at most, %.1f at the end\n",
                         n.c_str(), o.frames_at_lock, o.held_at_lock, o.clock_at_lock, most, end);
             check(o.st.acquisitions == 1 && o.st.locks_lost == 0, n + ": one lock");
-            check(o.held_at_lock >= 5 && o.frames_at_lock == o.held_at_lock, n + ": the lock comes with its held frames");
+            check(o.held_at_lock >= (by_reads ? 5u : 3u) && o.frames_at_lock == o.held_at_lock, n + ": the lock comes with its held frames");
             check(o.clock_at_lock == 0.0, n + ": the loop has not run on them");
         }
 }

@@ -226,11 +226,11 @@ std::string carrierLinkProblemOfCounts(const OFDMParams& o, size_t n_data, size_
     return tuneInHoldProblem(o, static_cast<size_t>(frame.symbols), pre.P_pre, k_min);
 }
 
-std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode) {
-    const std::string name = "Mode " + std::to_string(mode);
-    if (!linkMode(mode)) return name + " is not defined in the link mode table: choose a mode from the table.";
-    if (linkMode(mode)->hierarchy)
-        return name + " is a layered mode, which this carrier cannot send yet. Choose another mode.";
+namespace {
+
+// Whether the stream of uniform mode `mode` (a layered mode's base mode) can be
+// laid on this plan.
+std::string streamModeProblem(const CarrierLinkConfig& cfg, uint8_t mode, const std::string& name) {
     const AirModeInfo info = airModeInfo(mode);
     if (!info.defined)
         return name + " cannot carry a payload: its outer code does not fit its codeword. "
@@ -244,6 +244,39 @@ std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode) {
     if (!rate.ok) return name + " cannot be sent on this carrier. " + rate.reason;
     if (rate.payload_bytes == 0)
         return name + " carries no payload on this carrier: choose a more compact mode.";
+    return {};
+}
+
+// Net bit/s of one layer by the plan alone, whatever the carrier declared.
+double layerAirRate(const CarrierLinkConfig& cfg, uint8_t mode, int layer) {
+    const LinkMode* m = linkMode(mode);
+    if (!m || layer < 0 || layer > 1 || (layer == 1 && !m->hierarchy)) return 0.0;
+    const uint8_t base = !m->hierarchy ? mode : layer ? m->lp_mode : m->hp_mode;
+    const AirRate rate = airNetRate(cfg.air.plan, base, AirStage::StageA, kAirPreambleRestarts,
+                                    cfg.air.preamble_long_syms);
+    return rate.ok ? rate.bitsPerSecond() : 0.0;
+}
+
+std::string fmtKbit(double bits_per_s) {
+    const long tenths = std::lround(bits_per_s / 100.0);
+    return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " kbit/s";
+}
+
+} // namespace
+
+std::string carrierModeProblem(const CarrierLinkConfig& cfg, uint8_t mode) {
+    const std::string name = "Mode " + std::to_string(mode);
+    if (!linkMode(mode)) return name + " is not defined in the link mode table: choose a mode from the table.";
+    const LinkMode& lm = *linkMode(mode);
+    if (lm.hierarchy) {
+        for (const uint8_t base : {lm.hp_mode, lm.lp_mode}) {
+            const std::string why = streamModeProblem(cfg, base, name);
+            if (!why.empty()) return why;
+        }
+    } else {
+        const std::string why = streamModeProblem(cfg, mode, name);
+        if (!why.empty()) return why;
+    }
     if (!cfg.air.preamble_forced) {
         // A receiver at this mode's loss point does not find a shorter one.
         const uint8_t need = linkPreambleLongSymsFor(mode, cfg.ofdm);
@@ -343,10 +376,72 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg) {
 }
 
 double carrierNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode) {
+    return layerNetBitrate(cfg, mode, 0) + layerNetBitrate(cfg, mode, 1);
+}
+
+double layerNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode, int layer) {
     if (!carrierModeProblem(cfg, mode).empty()) return 0.0;
-    return airNetRate(cfg.air.plan, mode, AirStage::StageA, kAirPreambleRestarts,
-                      cfg.air.preamble_long_syms)
-        .bitsPerSecond();
+    return layerAirRate(cfg, mode, layer);
+}
+
+size_t pairHoldPackets(const CarrierLinkConfig& cfg, double opus_frame_s) {
+    if (!(opus_frame_s > 0.0)) return 0;
+    double unit_s = 0.0;
+    for (size_t i = 0; i < kLinkModeLayeredCount; ++i) {
+        const LinkMode* m = linkMode(static_cast<uint8_t>(kLinkModeLayeredFrom + i));
+        if (!m) continue;
+        for (const uint8_t base : {m->hp_mode, m->lp_mode}) {
+            const AirModeInfo info = airModeInfo(base);
+            const AirInterleaver il = airInterleaver(cfg.air.plan, info, AirFraming::Broadcast);
+            if (!il.ok) continue;
+            const uint64_t cells = (il.robust ? 1u : il.K_b) * info.C;
+            unit_s = std::max(unit_s, airCellsToSeconds(cfg.air.plan, cells));
+        }
+    }
+    if (unit_s <= 0.0) return 0;
+    // A receiver gets its packets a whole frame at a time. A Side one unit
+    // behind its Mid arrives up to reach_s later, in whole frames. The hold
+    // covers every unit of Mids that can complete in that time, and the frames
+    // themselves with their preambles, whichever is longer.
+    const double rate = static_cast<double>(cfg.ofdm.sample_rate);
+    const double frame_s = static_cast<double>(carrierFrameSamples(cfg)) / rate;
+    const double frames = std::ceil(unit_s / frame_s - 1e-9);
+    const double reach_s = frames * frame_s;
+    const double preambled_s =
+        frames * static_cast<double>(carrierFrameSamples(cfg) + carrierPreambleSamples(cfg)) / rate;
+    const double span_s = std::max(preambled_s, std::ceil(reach_s / unit_s - 1e-9) * unit_s);
+    return static_cast<size_t>(std::ceil(span_s / opus_frame_s - 1e-9)) + 1;
+}
+
+CarrierLayeredVoice carrierLayeredVoice(const CarrierLinkConfig& cfg, uint8_t mode) {
+    const auto carries = [&cfg](uint8_t m) {
+        return layerAirRate(cfg, m, 0) >= kCarrierLayerVoiceBitsPerS &&
+               layerAirRate(cfg, m, 1) >= kCarrierLayerVoiceBitsPerS;
+    };
+    const std::string need = fmtKbit(kCarrierLayerVoiceBitsPerS);
+    CarrierLayeredVoice r;
+    bool any = false;
+    for (size_t i = 0; i < kLinkModeLayeredCount && !any; ++i)
+        any = carries(static_cast<uint8_t>(kLinkModeLayeredFrom + i));
+    if (!any) {
+        r.why = "This carrier is too narrow for stereo: no layered mode gives both Mid and Side the " +
+                need + " that voice needs.";
+        return r;
+    }
+    r.fit = CarrierVoiceFit::NotInThisMode;
+    const std::string name = "Mode " + std::to_string(mode);
+    r.why = carrierModeProblem(cfg, mode);
+    if (!r.why.empty()) return r;
+    if (!linkMode(mode)->hierarchy) {
+        r.why = name + " has one layer: choose a layered mode to send Mid and Side.";
+    } else if (!carries(mode)) {
+        r.why = name + " gives Mid " + fmtKbit(layerAirRate(cfg, mode, 0)) + " and Side " +
+                fmtKbit(layerAirRate(cfg, mode, 1)) + " on this carrier, and voice needs " + need +
+                " in each: choose a faster layered mode.";
+    } else {
+        r.fit = CarrierVoiceFit::Fits;
+    }
+    return r;
 }
 
 // =========================================================================

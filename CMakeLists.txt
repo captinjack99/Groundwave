@@ -212,6 +212,7 @@ add_library(gw_core STATIC
     src/reed_solomon.cpp
     src/side_reconstructor.cpp
     src/layer_pairing.cpp
+    src/pair_tracker.cpp
     src/stereo_pair.cpp
     src/stereo_encoder.cpp
     src/calibration.cpp

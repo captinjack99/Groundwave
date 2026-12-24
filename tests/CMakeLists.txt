@@ -508,6 +508,9 @@ if(TARGET gw_gui)
                  COMMAND engine_test_${P} --covers ${GW_ENGINE_ALL_SECTIONS})
         list(APPEND GW_ENGINE_TESTS engine_test_sections_${P})
     endforeach()
+    # Reads the queue of a simulated device by the clock on the wall: on a computer that
+    # other tests keep busy, the engine's late ticks show in it.
+    set_tests_properties(engine_test_device_queue PROPERTIES RUN_SERIAL TRUE)
     # The window's net rate against the link the engine builds.
     add_executable(gui_rate_test gui_rate_test.cpp)
     target_link_libraries(gui_rate_test gw_gui)
@@ -648,6 +651,18 @@ endif()
 add_executable(carrier_tx_test carrier_tx_test.cpp)
 target_link_libraries(carrier_tx_test gw_core)
 add_test(NAME carrier_tx_test COMMAND carrier_tx_test)
+
+# CarrierTx in layered modes: one entry a part, the plans apart.
+add_executable(carrier_tx_layered_test carrier_tx_layered_test.cpp)
+target_link_libraries(carrier_tx_layered_test gw_core)
+foreach(part budget changes plan)
+    add_test(NAME carrier_tx_layered_test_${part} COMMAND carrier_tx_layered_test ${part})
+endforeach()
+foreach(fft 64 128 256 1024)
+    foreach(part flags rate hold pairs)
+        add_test(NAME carrier_tx_layered_test_${part}_${fft} COMMAND carrier_tx_layered_test ${part} ${fft})
+    endforeach()
+endforeach()
 
 # PreambleSearch against a direct double-precision reference.
 add_executable(preamble_search_test preamble_search_test.cpp)
@@ -872,6 +887,34 @@ add_executable(carrier_rx_air_test carrier_rx_air_test.cpp)
 target_link_libraries(carrier_rx_air_test gw_core)
 foreach(section fft64_48 fft64_12 ssb_48 default_48 default_12 controls losses)
     add_test(NAME carrier_rx_air_test_${section} COMMAND carrier_rx_air_test ${section})
+endforeach()
+
+# CarrierTx into CarrierRx in the layered modes: both layers and their pairs.
+add_executable(carrier_rx_layered_test carrier_rx_layered_test.cpp)
+target_link_libraries(carrier_rx_layered_test gw_core)
+add_test(NAME carrier_rx_layered_test_first COMMAND carrier_rx_layered_test first)
+foreach(mode RANGE 52 63)
+    add_test(NAME carrier_rx_layered_test_loss${mode} COMMAND carrier_rx_layered_test loss ${mode})
+endforeach()
+foreach(plan RANGE 3)
+    add_test(NAME carrier_rx_layered_test_clean${plan} COMMAND carrier_rx_layered_test clean ${plan})
+endforeach()
+set(gw_layered_parts
+    "tune 0 56 0" "tune 0 57 0" "tune 0 60 0" "tune 1 56 0" "tune 2 52 0"
+    "tune 0 52 1" "tune 0 60 1" "tune 1 56 1" "tune 2 52 1" "tune 2 60 1" "tune 3 56 1"
+    "apart 0 56" "apart 0 60" "apart 2 52" "apart 2 60" "dead 0" "dead 2" "queued 0" "queued 2"
+    "missed 0 56 58 0" "missed 0 60 62 0" "missed 0 60 10 0" "missed 2 56 58 0"
+    "missed 0 56 58 1" "missed 0 60 62 1" "missed 0 60 10 1" "missed 2 56 58 1"
+    "hole 0 52" "hole 0 60" "hole 2 56")
+foreach(change "60 10" "10 60" "60 12" "56 58")
+    foreach(plan 0 2)
+        list(APPEND gw_layered_parts "change ${change} 1 ${plan}" "change ${change} 0 ${plan}")
+    endforeach()
+endforeach()
+foreach(part ${gw_layered_parts})
+    string(REPLACE " " "_" name "${part}")
+    separate_arguments(part)
+    add_test(NAME carrier_rx_layered_test_${name} COMMAND carrier_rx_layered_test ${part})
 endforeach()
 
 # CarrierTx into CarrierRx on the stream air interface: one entry a plan.

@@ -51,7 +51,7 @@
 
 #include "types.hpp"
 #include "ldpc.hpp"
-#include "packet_role.hpp"
+#include "layer_pairing.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -140,7 +140,8 @@ inline constexpr float kLinkPreambleEnergyTarget = 80.f;
  *  BPSK 1/4, QPSK 1/2, 64-QAM 2/3), the codec point of linkModeRefHeaderCopies's
  *  table for modes 1 to 7, 49, 50, and 51, and for every other defined mode the
  *  modulation and code threshold less 10 log10(repeat). For a layered mode this
- *  is the strong layer's loss point: what a listener needs to have the program.
+ *  is the strong layer's loss point: what a listener needs to have the program
+ *  (modes 56 to 63 measured through the receiver).
  *  NaN for a mode that is not defined. */
 float linkModeLossPointDb(uint8_t mode_index);
 
@@ -282,6 +283,18 @@ struct LinkPacket {
     /** The lowest confidence of the containers the packet lay in (1 unless the
      *  layer that carried it is a weak one). */
     float                confidence = 1.f;
+    bool                 layered = false;    ///< the header came in a container of a layered mode
+    uint64_t             tag = 0;            ///< set by the pair numbering: names the packet, rises with every one
+};
+
+/** Told what a LinkDepacketizer reads, in the order of the stream. */
+class LinkReadObserver {
+public:
+    virtual ~LinkReadObserver() = default;
+    virtual void container() = 0;              ///< a container came; the packets it completes follow
+    virtual void lost(unsigned count) = 0;     ///< containers that did not decode
+    virtual void gap() = 0;                    ///< packets may be missing between the last one and the next
+    virtual void packet(LinkPacket& p) = 0;    ///< a complete packet, before it is queued; not a service message
 };
 
 inline constexpr size_t kLinkMaxPacketBytes = 2047;     ///< data bytes (the 11-bit length field)
@@ -319,6 +332,27 @@ public:
      *  length of 0 or more than 2047, or flags above 3. */
     bool push(uint8_t stream, const uint8_t* data, size_t len, uint8_t flags = 0);
 
+    /** Queue the Mid or the Side of pair `n` of a stream. Its flags are those of
+     *  the container its header goes into: the role in a uniform mode, and
+     *  kPairFlagSequence[n mod 64] in a layered one. False (nothing queued) for
+     *  what push() refuses. */
+    bool pushPair(uint8_t stream, const uint8_t* data, size_t len, PacketRole role, uint64_t n);
+
+    /** Say whether the containers that follow are of a layered mode. In those of
+     *  a uniform mode the flags 3 of push() go out as 0: a reader refuses 3. */
+    void setLayered(bool on) { layered_ = on; }
+
+    /** A Side taken back from the queue. */
+    struct TakenSide {
+        std::vector<uint8_t> data;
+        uint8_t  stream = 0;
+        uint64_t n = 0;
+        size_t   mid_end = 0;   ///< bytes left in the queue up to the end of its Mid (0: it has none)
+    };
+    /** Take out every Side of pushPair() that has not started, in order. */
+    std::vector<TakenSide> takeSides();
+    size_t waitingSides() const { return sides_; }
+
     /** Put a message of kLinkServiceStream in the service slot. It leaves at
      *  the next packet boundary, ahead of every queued packet. A newer message
      *  replaces one that has not started; one already started is finished, and
@@ -349,11 +383,19 @@ public:
     void   clear();
 
 private:
-    std::deque<std::vector<uint8_t>> q_;  ///< header + payload per packet
+    struct Queued {
+        std::vector<uint8_t> bytes;       ///< header, payload, and CRC
+        PacketRole role = PacketRole::Ordinary;
+        uint64_t   n = 0;                 ///< pair number of a Mid or a Side
+    };
+    void mark(Queued& p) const;
+    std::deque<Queued> q_;
     std::vector<uint8_t> svc_;            ///< the service slot, header + payload
     size_t bytes_ = 0;                    ///< total size of everything in q_ and svc_
     size_t off_ = 0;                      ///< bytes of q_.front() already sent
     bool   front_is_service_ = false;     ///< q_.front() came from the slot
+    bool   layered_ = false;
+    size_t sides_ = 0;                    ///< Sides in q_ that have not started
 };
 
 struct LinkDepacketizerStats {
@@ -402,6 +444,15 @@ public:
     /** Next complete packet, oldest first. False when none is waiting. */
     bool pop(LinkPacket& out);
     size_t available() const { return out_.size(); }
+    /** The packet pop() gives next, or null. */
+    const LinkPacket* front() const { return out_.empty() ? nullptr : &out_.front(); }
+
+    /** `observer` (null: none) is told of every container and packet from now
+     *  on. It must outlive this object or be taken away. Survives reset(). */
+    void setObserver(LinkReadObserver* observer) { observer_ = observer; }
+    /** A later word on a waiting packet, found by its tag: its role and number.
+     *  False when it does not wait here. */
+    bool amend(const PairPacket& packet);
 
     /** Off (default): packets of kLinkServiceStream come out of pop() like any
      *  other. On: they are kept apart and come out of popService() only. The
@@ -424,6 +475,7 @@ private:
     float    confidence_ = 1.f; ///< of the container being read
     bool     layered_ = false;
     uint8_t  layer_ = 0;
+    LinkReadObserver*      observer_ = nullptr;
     LinkDepacketizerStats  stats_;
     bool    resync_   = true;
     bool    have_seq_ = false;

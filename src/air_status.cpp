@@ -42,4 +42,34 @@ void AirStatusRule::reset() {
     too_weak_ = false;
 }
 
+// The codewords of the last `seconds`; false when less than that was heard.
+bool AirStereoRule::over(double seconds, uint64_t& tried, uint64_t& decoded) const {
+    double sum = 0.0;
+    tried = decoded = 0;
+    for (size_t i = 0; i < n_; ++i) {
+        const Heard& h = heard_[(at_ + kHeld - 1 - i) % kHeld];
+        sum += h.seconds;
+        tried += h.tried;
+        decoded += h.decoded;
+        if (sum >= seconds) return true;
+    }
+    return false;
+}
+
+bool AirStereoRule::feed(double seconds, const AirStreamFrameReport& weak) {
+    heard_[at_] = {seconds, weak.decoded + weak.failed, weak.decoded};
+    at_ = (at_ + 1) % kHeld;
+    n_ = std::min(n_ + 1, kHeld);
+    uint64_t tried = 0, decoded = 0;
+    if (!over(too_weak_ ? kAirStereoClearSeconds : kAirStereoShowSeconds, tried, decoded) || tried == 0) return false;
+    if (too_weak_ ? 10 * decoded < 9 * tried : 2 * decoded >= tried) return false;
+    too_weak_ = !too_weak_;
+    return true;
+}
+
+void AirStereoRule::reset() {
+    n_ = at_ = 0;
+    too_weak_ = false;
+}
+
 } // namespace gw

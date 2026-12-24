@@ -602,13 +602,13 @@ int main(int argc, char** argv) {
     {
         // Cut off before the receiver can have tuned in: nothing to decode.
         const std::string cut = pre + "_cut.raw";
-        writeFloats(cut, good_pb.data(), P + 3 * F);
+        writeFloats(cut, good_pb.data(), P + 2 * F);
         std::remove(out.c_str());
         const int rc = run(quote(dec) + " -i " + quote(cut) + " -o " + quote(out) +
                            " -m qpsk -f 1/2 2> " + quote(dlog));
         const std::string log = slurp(dlog);
         CHECK(rc == 3 && !fileExists(out) && contains(log, "ended before the receiver could tune in"),
-              "a file of three frames: gw_decode exits 3 and says it ended before it could tune in");
+              "a file of two frames: gw_decode exits 3 and says it ended before it could tune in");
         // Cut off inside a later frame: what is there still decodes.
         writeFloats(cut, good_pb.data(), 2 * P + 7 * F + F / 2);
         std::remove(out.c_str());

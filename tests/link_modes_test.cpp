@@ -94,8 +94,8 @@ void testModeTable() {
         check(linkMode(static_cast<uint8_t>(i)) == nullptr, "unassigned index 44..47 is undefined");
     {
         const uint8_t base[6][2] = {{49, 49}, {51, 51}, {8, 51}, {10, 8}, {10, 10}, {11, 10}};
-        const float hp[12] = {-1.02f, -0.01f, 0.25f, 1.41f, 3.59f, 5.26f, 6.55f, 8.84f, 6.55f, 8.84f, 7.58f, 10.34f};
-        const float lp[12] = {8.2f, 5.4f, 9.4f, 6.5f, 9.4f, 6.5f, 12.4f, 9.4f, 14.8f, 11.9f, 14.8f, 11.9f};
+        const float hp[12] = {-1.02f, -0.01f, 0.25f, 1.41f, 2.9f, 4.5f, 5.2f, 7.6f, 5.2f, 7.6f, 6.6f, 9.3f};
+        const float lp[12] = {8.2f, 5.4f, 9.4f, 6.5f, 9.5f, 6.7f, 11.7f, 8.7f, 13.7f, 10.6f, 13.7f, 10.6f};
         bool rows = true;
         for (unsigned j = 0; j < 12; ++j) {
             const uint8_t i = static_cast<uint8_t>(52 + j);

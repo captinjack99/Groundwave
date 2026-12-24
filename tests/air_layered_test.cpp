@@ -472,14 +472,33 @@ void testPinned() {
 
     // One packet with flags, byte for byte; flags 0 gives the bytes without the argument.
     const uint8_t data[3] = {0x11, 0x22, 0x33};
-    LinkPacketizer a, b, c;
-    uint8_t ca[12] = {}, cb[12] = {}, cc[12] = {};
+    LinkPacketizer a, b, c, d;
+    uint8_t ca[12] = {}, cb[12] = {}, cc[12] = {}, cd[12] = {};
     uint16_t p = 0;
-    check(a.push(2, data, 3, 3) && b.push(2, data, 3) && c.push(2, data, 3, 0) && !a.push(2, data, 3, 4), "push takes 0 to 3");
+    check(a.push(2, data, 3, 3) && b.push(2, data, 3) && c.push(2, data, 3, 0) && !a.push(2, data, 3, 4) && d.push(2, data, 3, 3), "push takes 0 to 3");
+    a.setLayered(true);
     a.fillContainer(ca, sizeof ca, p);
+    d.fillContainer(cd, sizeof cd, p);
     b.fillContainer(cb, sizeof cb, p);
     c.fillContainer(cc, sizeof cc, p);
     check(ca[0] == 0x40 && ca[1] == 0x0F && cb[1] == 0x0C && std::memcmp(cb, cc, sizeof cb) == 0, "header with flags");
+    check(std::memcmp(cb, cd, sizeof cb) == 0, "the value 3 leaves as 0 in a container of a uniform mode");
+
+    // A pair's flags come from the kind of container its header goes into.
+    for (const bool layered : {false, true}) {
+        LinkPacketizer q;
+        LinkDepacketizer in;
+        q.setLayered(layered);
+        in.setLayered(layered);
+        check(q.pushPair(2, data, 3, PacketRole::Side, 73) && q.pushPair(2, data, 3, PacketRole::Mid, 73) &&
+              q.waitingSides() == 1, "a pair is queued");
+        uint8_t box[14] = {};
+        q.fillContainer(box, sizeof box, p);
+        in.onContainer(box, sizeof box, 0, 0);
+        LinkPacket side, mid;
+        check(in.pop(side) && in.pop(mid) && side.flags == (layered ? kPairFlagSequence[9] : 2) &&
+              mid.flags == (layered ? kPairFlagSequence[9] : 1) && q.waitingSides() == 0, "a pair's flags");
+    }
 
     LinkDepacketizer uni, lay;
     lay.setLayered(true);

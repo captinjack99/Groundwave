@@ -248,7 +248,7 @@ bool judge(const Stream& s, size_t from, const ComplexBuf& y, const Result& r, c
     check(r.info.counter_known && r.info.counter == f && r.frames[0].counter == f, tag + ": the right counter");
     check(std::fabs(r.info.slip_samples + slip) < 0.15 && std::fabs(r.info.slip_again_samples) < 0.3,
           tag + ": the clock's slip, and next to nothing of it left once the model has it");
-    check(r.info.last_fail == CarrierAcquireFail::None && r.info.frames_read >= 5, tag + ": the attempt's record");
+    check(r.info.last_fail == CarrierAcquireFail::None && r.info.frames_read >= (r.info.by_payload ? 3u : 5u), tag + ": the attempt's record");
     check(r.info.at_preamble < r.info.at_word && r.info.at_word < r.info.at_counter &&
               r.info.at_counter < r.info.at_confirmed && r.info.at_confirmed - r.info.at_preamble <= r.st.hold_samples_max,
           tag + ": the times of the decisions");
@@ -294,11 +294,18 @@ void tuneIns(size_t pi, size_t runs, double ppm) {
         const size_t from = static_cast<size_t>(rng() % (kInstants * pitch));
         const double cfo = (static_cast<double>(rng() % 801) / 1000.0 - 0.4) * s.spacing();
         const ComplexBuf y = receivedFrom(s.x, from, kSpan * pitch, cfo, s.cfg.ofdm.sample_rate, s.sigma2, rng());
+        // By the second reads alone, and with the decode of the held frames.
+        CarrierRx by_reads(s.cfg);
+        by_reads.setPayloadConfirmForTest(false);
+        const Result a = receive(by_reads, y, 4096);
         CarrierRx rx(s.cfg);
         const Result r = receive(rx, y, 4096);
         const std::string tag = std::string(plan.name) + ", instant " + std::to_string(from) + ", " +
                                 std::to_string(cfo) + " Hz";
-        if (judge(s, from, y, r, tag, static_cast<double>(s.cp()) / 4.0 + 1.0, ppm)) ++right;
+        const double off = static_cast<double>(s.cp()) / 4.0 + 1.0;
+        const bool right_by_reads = judge(s, from, y, a, tag + ", by the second reads", off, ppm);
+        if (judge(s, from, y, r, tag, off, ppm) && right_by_reads) ++right;
+        check(!a.info.by_payload && r.info.at_confirmed <= a.info.at_confirmed, tag + ": the decode confirms no later");
         tried += r.st.codewords;
         decoded += r.st.codewords_ok;
         frames += static_cast<double>(r.info.at_confirmed - r.info.at_preamble) / static_cast<double>(pitch);

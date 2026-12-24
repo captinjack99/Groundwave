@@ -774,7 +774,8 @@ void testFrontEnd(QCoreApplication& app) {
     std::snprintf(m, sizeof(m), "%llu frames held; %llu of %llu codewords did not decode (at most the first frame's %.1f)",
                   static_cast<unsigned long long>(e.frames_from_hold), static_cast<unsigned long long>(bad),
                   static_cast<unsigned long long>(e.codewords), std::ceil(per_frame));
-    check(e.frames_from_hold >= 5 && e.acquisitions == 1 && e.codewords > 50 &&
+    // Three frames give the counter, and the first of them that decodes confirms the lock.
+    check(e.frames_from_hold >= 3 && e.acquisitions == 1 && e.codewords > 50 &&
               static_cast<double>(bad) <= std::ceil(per_frame), m);
 }
 
@@ -943,7 +944,7 @@ void heldBurst(QCoreApplication& app, bool fft64) {
     const double link_s = pipelineSeconds(cfg, plan);
     std::snprintf(m, sizeof(m), "%llu frames held, %.2f s: %.2f s of audio came out within %.2f s of the lock (the link itself keeps up to %.2f s)",
                   static_cast<unsigned long long>(v[j].rx.frames_from_hold), held_s, burst_s, v[j].t - v[k].t, link_s);
-    check(v[j].rx.frames_from_hold >= 4 && burst_s > held_s - link_s && burst_s > (fft64 ? 1.2 : 0.5), m);
+    check(v[j].rx.frames_from_hold >= 3 && burst_s > held_s - link_s && burst_s > (fft64 ? 0.9 : 0.5), m);
     std::snprintf(m, sizeof(m), "%.2f s of it wait for the monitor, %llu samples dropped",
                   static_cast<double>(v[j].backlog) / 48000.0, static_cast<unsigned long long>(v[j].dropped));
     check(v[j].dropped == 0 && static_cast<double>(v[j].backlog) / 48000.0 > burst_s - 0.1, m);

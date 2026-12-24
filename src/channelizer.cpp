@@ -924,23 +924,29 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
     } else {
         rx_n = std::min<size_t>(oddTapsForSpan(std::max(half - rx_rat_span, 0.0) * r), kMaxTaps);
     }
-    const size_t rx_half_n = rx_n;
-    const bool rx_image_stop = rx_edge.src == StopEdgeSource::Image ||
-                               rx_edge.src == StopEdgeSource::Alias;
-    const double rx_image_floor = rx_edge.src == StopEdgeSource::Image
+    // The band's own copy (the mixing image, or the alias of the OFDM rate) owes its floor also when a
+    // keep-out lies nearer: a weak one asks for little and would leave the copy where it is. A neighbor
+    // carrier's floor is high enough to take the copy behind it with it.
+    Edge own{0.0, StopEdgeSource::None};
+    if (rx_edge.src != StopEdgeSource::Neighbor) {
+        consider(own, img_edge);
+        consider(own, alias_edge);
+    }
+    const bool own_stop = own.src != StopEdgeSource::None && own.hz > P;
+    const double own_floor = own.src == StopEdgeSource::Image
                                       ? req_img : static_cast<double>(kMinImageRejectionDb);
-    if (!forced_rx && rx_image_stop && rx_edge.hz > P) {
-        IQFilterDesign d = design(P, rx_edge.hz, rx_n);
-        if (meanDb(d, rx_edge.hz) > -rx_image_floor && rx_n < kMaxTaps) {
-            rx_n = smallestMeeting(rx_n, cappedNeed(rx_edge.hz, rx_n), rx_edge.hz,
-                                   rx_image_floor, P);
+    if (!forced_rx && own_stop) {
+        IQFilterDesign d = design(P, own.hz, rx_n);
+        if (meanDb(d, own.hz) > -own_floor && rx_n < kMaxTaps) {
+            rx_n = smallestMeeting(rx_n, cappedNeed(own.hz, rx_n), own.hz,
+                                   own_floor, P);
             if ((static_cast<double>(rx_n - 1) / r + rx_rat_span) > half + 1e-9) over_for_image = true;
         }
-    } else if (!forced_rx && rx_image_stop && rx_edge.hz <= P) {
-        notes.push_back(std::string("The ") + (rx_edge.src == StopEdgeSource::Image
+    } else if (!forced_rx && own.src != StopEdgeSource::None) {
+        notes.push_back(std::string("The ") + (own.src == StopEdgeSource::Image
                            ? "mixing image" : "alias of the OFDM rate") +
                        fmtStr(" starts at %.6g Hz, inside the occupied band (%.6g Hz); the "
-                              "receive filter cannot remove it.", rx_edge.hz, P));
+                              "receive filter cannot remove it.", own.hz, P));
     }
 
     // ---- TX: its share of the budget, or the RX filter's span if longer --
@@ -1012,7 +1018,8 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
         size_t cap = std::min<size_t>(oddTapsForSpan(std::max(allowed - rx_rat_span, 0.0) * r), kMaxTaps);
         size_t need = iqLowpassLength(fd, S - P, A);
         size_t n = need ? std::min(need, cap) : cap;
-        n = std::max(n, rx_half_n);
+        n = std::max(n, rx_n);                             // not shorter than the band's own copy needs
+        cap = std::max(cap, rx_n);
         n |= 1u;
         rx_n = n;
         const IQFilterDesign d = design(P, S, rx_n);
@@ -1124,10 +1131,10 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
         double top_floor = 0.0;
         for (const KeepOutFloor& k : q.keep_out)
             top_floor = std::max({top_floor, k.floor_db, R > 0.0 ? k.wide_floor_db : 0.0});
-        // The band's own image may take the filters past the span budget, by more for a higher mode. Where it
-        // is what the filter stops at, a keep-out may take the length that an image of its floor would.
-        if (rx_image_stop && rx_edge.hz > P)
-            cap = std::max(cap, smallestMeeting(rx_n, cappedNeed(rx_edge.hz, rx_n), rx_edge.hz,
+        // The band's own copy may take the filters past the span budget, by more for a higher mode. Where it
+        // is what the filter stops at, a keep-out may take the length that a copy with its floor would.
+        if (own_stop && own.hz == rx_edge.hz)
+            cap = std::max(cap, smallestMeeting(rx_n, cappedNeed(own.hz, rx_n), own.hz,
                                                 std::min(top_floor, kMostImageFloorDb), P));
         struct Missed { double db = -1e9, got = 0.0; const KeepOutFloor* k = nullptr; bool wide = false; };
         struct Judged { Missed keep; double edges = -1e9; };   // edges: the nearest edge's own floors
@@ -1138,8 +1145,8 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
                 const IQFilterDesign d = designA(wide ? P + R : P, rx_S_design, n, a);
                 if (rx_foreign_stop || rx_foreign_beyond)
                     j.edges = std::max(j.edges, (wide ? req_wide : req_fg) + meanDb(d, fgn.hz));
-                if (!wide && rx_image_stop && rx_edge.hz > P)
-                    j.edges = std::max(j.edges, rx_image_floor + meanDb(d, rx_edge.hz));
+                if (!wide && own_stop)
+                    j.edges = std::max(j.edges, own_floor + meanDb(d, own.hz));
                 for (const KeepOutFloor& k : q.keep_out) {
                     const double floor_db = wide ? k.wide_floor_db : k.floor_db;
                     if (!(floor_db > 1.0)) continue;      // 1 dB is the least a floor is stated as: nothing to remove
@@ -1229,7 +1236,7 @@ ChannelFilterPlan planChannelFiltersUncached(const ChannelFilterRequest& q) {
             (R > 0.0 && -p.rx_wide_foreign_rejection_db < req_wide - 1e-6))
             p.floor_met = false;
     }
-    if (!rx_foreign_stop && rx_edge.src == StopEdgeSource::Image && !forced_rx && rx_edge.hz > P &&
+    if (!forced_rx && own_stop && own.src == StopEdgeSource::Image &&
                -p.rx_image_rejection_db < req_img - 1e-6) {
         p.floor_met = false;
     }

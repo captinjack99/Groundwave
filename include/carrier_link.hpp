@@ -36,9 +36,12 @@
 #include "air_pilots.hpp"
 #include "air_acquire.hpp"
 #include "air_stream.hpp"
+#include "pair_tracker.hpp"
+#include "packet_role.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -232,8 +235,43 @@ size_t carrierFrameSamples(const CarrierLinkConfig& cfg);
 
 /** Net payload rate in bit/s of `mode` on this configuration, preamble cost
  *  included (airNetRate over a superframe with its preambles). The one figure
- *  every readout shows. 0 when carrierModeProblem refuses the mode. */
+ *  every readout shows. A layered mode's figure is the sum of its two layers.
+ *  0 when carrierModeProblem refuses the mode. */
 double carrierNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode);
+
+/** The same for one layer: 0 the strong one, 1 the weak one. A uniform mode's
+ *  layer 0 is carrierNetBitrate and its layer 1 is 0. 0 for another layer and
+ *  when carrierModeProblem refuses the mode. */
+double layerNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode, int layer);
+
+/** The hold K of the pair queue on a plan with layered modes, in Opus frames of
+ *  `opus_frame_s` seconds: one interleaving unit (a codeword of a robust mode,
+ *  a block of a dense one), rounded up to whole frames of the carrier, then up
+ *  to the whole units that can complete in that time (or to the same frames
+ *  with their preambles, when that is longer), in whole Opus frames, plus one. A receiver delivers a frame's packets together, so a shorter hold
+ *  loses a Side that lands one frame after its Mid. The queue must be given all of a frame's packets, both
+ *  layers, before it releases any. The same for all layered modes. A plan that
+ *  declares no layered mode holds nothing:
+ *  that is for the caller to know. 0 when `opus_frame_s` is not above 0 or no
+ *  layered mode's interleaver is accepted on the plan. */
+size_t pairHoldPackets(const CarrierLinkConfig& cfg, double opus_frame_s);
+
+/** Net bit rate a layer needs to carry voice: 20 ms packets with their headers. */
+inline constexpr double kCarrierLayerVoiceBitsPerS = 7700.0;
+
+enum class CarrierVoiceFit : uint8_t {
+    Fits,           ///< both layers of this mode carry voice
+    NotInThisMode,  ///< not in this mode, but another layered mode of the table does on this plan
+    NotOnThisPlan   ///< no layered mode gives both layers enough on this plan
+};
+
+struct CarrierLayeredVoice {
+    CarrierVoiceFit fit = CarrierVoiceFit::NotOnThisPlan;
+    std::string why;   ///< one sentence for the operator; empty when it fits
+};
+
+/** Whether the plan can carry voice in both layers in `mode`. */
+CarrierLayeredVoice carrierLayeredVoice(const CarrierLinkConfig& cfg, uint8_t mode);
 
 // =========================================================================
 // Transmit
@@ -244,6 +282,18 @@ double carrierNetBitrate(const CarrierLinkConfig& cfg, uint8_t mode);
  *  superframe before the change whose counter is a multiple of this. */
 inline constexpr uint32_t kCarrierAnnounceEveryFrames = 8;
 
+/** The figures of one layer. A uniform mode counts on layer 0. */
+struct CarrierTxLayerStats {
+    uint64_t codewords     = 0;
+    uint64_t payload_bytes = 0;
+    uint64_t padding_bytes = 0;
+    uint64_t filler_cells  = 0;
+    uint64_t flush_cells   = 0;
+};
+
+/** codewords, payload_bytes, padding_bytes, filler_cells, and flush_cells are
+ *  the sums over both layers (a cell whose two layers both carry filler counts
+ *  twice). */
 struct CarrierTxStats {
     uint64_t frames         = 0;
     uint64_t preambles      = 0;
@@ -259,7 +309,22 @@ struct CarrierTxStats {
     /** Mode changes that went on the air with no copy sent, counted while
      *  announcing is on. */
     uint64_t changes_unannounced = 0;
+    CarrierTxLayerStats layer[2];      ///< 0 strong (or uniform), 1 weak
+    /** Weak-layer packets still queued, wholly or in part, when the weak layer
+     *  ended: dropped. */
+    uint64_t weak_packets_dropped = 0;
 };
+
+/** What CarrierTx::pushPair queued. */
+enum class CarrierPairPush : uint8_t {
+    Refused,     ///< nothing was queued
+    Both,        ///< the Mid and the Side
+    SideMarked   ///< the Mid, and in place of the Side the 1-byte marker "not sent"
+};
+
+/** The 1-byte Side packets that are markers and never go to an Opus decoder. */
+inline constexpr uint8_t kCarrierSideSilent  = 0x00;
+inline constexpr uint8_t kCarrierSideNotSent = 0x01;
 
 /** `codewords` in the statistics counts containers pulled. */
 class CarrierTx {
@@ -275,23 +340,45 @@ public:
      *  stream above 6 (stream 7 is reserved for the service descriptor), an
      *  empty packet, one longer than kLinkMaxPacketBytes, or when the queue
      *  already holds so much that the packet (with its 4 bytes of header and
-     *  CRC) would take it past kLinkMaxQueuedBytes (1 MiB). */
-    bool push(uint8_t stream, const uint8_t* data, size_t len);
+     *  CRC) would take it past kLinkMaxQueuedBytes (1 MiB).
+     *
+     *  Each layer has its own queue and its own limit: `layer` 0 is the strong
+     *  layer (and the only one of a uniform mode), 1 the weak layer of a layered
+     *  mode. Also false for another layer, for layer 1 while mode() is uniform,
+     *  for flags above 3, and for flags 3 while mode() is uniform. The flags stay
+     *  as given through a change of the mode, but for 3, which goes out as 0 in a
+     *  uniform mode: use pushPair() for pairs. */
+    bool push(uint8_t stream, const uint8_t* data, size_t len, uint8_t flags = 0, int layer = 0);
 
-    /** Bytes (with packet headers) of the queued packets still to be sent. The
-     *  link-control message is not counted. */
-    size_t queuedBytes() const;
+    /** Queue the Mid and the Side packet of Opus frame number `n` of a pair
+     *  stream, both or neither. In a layered mode the Mid goes to the strong
+     *  layer and the Side to the weak one, both with the flags
+     *  kPairFlagSequence[n mod 64]; a Side that would finish more than
+     *  pairHoldPackets() frames after its Mid is replaced by the marker
+     *  kCarrierSideNotSent. In a uniform mode the Side goes first with the
+     *  flags of PacketRole::Side, then the Mid with those of PacketRole::Mid.
+     *  A change between uniform and layered while pairs wait: their flags follow
+     *  the mode their header is sent in. Into a layered mode, Sides that have
+     *  not started move to the weak layer; out of one, they are dropped with
+     *  the weak queue (CarrierTxStats::weak_packets_dropped). */
+    CarrierPairPush pushPair(uint8_t stream, const uint8_t* mid, size_t mid_len,
+                             const uint8_t* side, size_t side_len, uint64_t n, double opus_frame_s);
+
+    /** Bytes (with packet headers) of the queued packets of `layer` still to be
+     *  sent. The link-control message is not counted. */
+    size_t queuedBytes(int layer = 0) const;
 
     /** Payload bytes the next frame can carry in the current mode: exactly the
      *  room for queued packets in the containers the next emitFrame fills,
      *  less what a waiting link-control message takes, which may be 0. The queue
      *  can shrink by one byte less for each container, where a packet's length
-     *  field would be split. */
-    size_t framePayloadBytes() const;
+     *  field would be split. 0 for layer 1 when the next frame is uniform. */
+    size_t framePayloadBytes(int layer = 0) const;
 
     /** Frames still to be emitted until every packet byte already pulled from
-     *  the queue is on the air. */
-    size_t framesUntilSent() const;
+     *  the queue of `layer` is on the air. 0 for layer 1 when the next frame is
+     *  uniform. A caller that drains a layered carrier asks about both. */
+    size_t framesUntilSent(int layer = 0) const;
 
     /** Mode for the frames that follow. False (mode unchanged) when the mode
      *  is one carrierModeProblem refuses.
@@ -326,7 +413,8 @@ public:
      *  hold a copy up; one still waiting when the target superframe begins is
      *  dropped. A change that applies at once is not announced.
      *
-     *  Once a copy has gone out, the change is not withdrawn: see restart(). */
+     *  Once a copy has gone out, the change is not withdrawn: see restart().
+     *  The copies travel in the strong layer. */
     void setAnnounce(bool on);
     bool announce() const;
 
@@ -368,8 +456,9 @@ public:
     size_t nextFrameSamples() const;
 
     /** Append one frame (with its preamble when due) to `out`. Packets come
-     *  from the queue; a queue that runs dry is padded. Returns the samples
-     *  appended. */
+     *  from the queue of each layer; a queue that runs dry is padded. The first
+     *  uniform frame after layered ones drops what is left in the weak queue
+     *  (stats().weak_packets_dropped). Returns the samples appended. */
     size_t emitFrame(ComplexBuf& out);
 
     /** Forget queued packets and start over as after construction. A change
@@ -467,6 +556,24 @@ struct CarrierRxFrame {
     float    word_power = 0.f;      ///< soft power of the declared word in this frame, 0 to 1
     bool     from_hold  = false;    ///< received while Acquiring, or before the lock was moved, and decoded afterwards
     uint16_t symbols_held = 0;      ///< symbols kept out of the channel estimate
+
+    // Layered modes. `stream` above is the strong layer's report, and it alone
+    // says how the lock is doing; nothing below ever changes the lock.
+    bool     layered = false;       ///< the frame's mode is layered
+    AirStreamFrameReport weak;      ///< the weak layer's codewords (all zero in a uniform mode, but for those cut off by its end)
+    float    weak_confidence = 0.f; ///< 0 to 1, how far the weak layer is from failing (AirStreamDecoder::confidence)
+    /** snr_db less the 1 % loss point of the strong (or only) layer and of the
+     *  weak one. The weak one is NaN in a uniform mode. */
+    float    margin_db[2] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()};
+    bool     stereo_too_weak = false;   ///< AirStereoRule after this frame
+};
+
+/** The codewords of one layer while locked. */
+struct CarrierRxLayerStats {
+    uint64_t codewords = 0;        ///< decoded, failed, and lost
+    uint64_t decoded   = 0;
+    uint64_t failed    = 0;
+    uint64_t lost      = 0;        ///< a cell of theirs never came
 };
 
 struct CarrierRxStats {
@@ -475,8 +582,12 @@ struct CarrierRxStats {
     uint64_t signal_gone    = 0;   ///< locks lost as SignalGone
     uint64_t frames         = 0;   ///< frames cut while locked
     uint64_t frames_skipped = 0;   ///< frames that passed while no lock was held (an estimate from the samples consumed)
-    uint64_t codewords      = 0;
+    uint64_t codewords      = 0;   ///< of the strong (or only) layer
     uint64_t codewords_ok   = 0;
+    CarrierRxLayerStats layer[2];  ///< 0 strong or uniform, 1 weak
+    uint64_t stereo_too_weak = 0;  ///< times the weak layer became too weak (AirStereoRule)
+    uint64_t sides          = 0;   ///< Side packets received
+    uint64_t sides_numbered = 0;   ///< those that got their pair number; the others belong to no Mid
     uint64_t samples_in     = 0;   ///< samples passed to process(), every one counted once (reset() sets it to 0)
     uint64_t drift_retunes  = 0;   ///< times a periodic preamble moved the receiver's carrier correction
     uint64_t drift_limit    = 0;   ///< locks lost as DriftLimit (also counted in locks_lost)
@@ -583,8 +694,9 @@ public:
      *
      *  An attempt to tune in decodes the frames it holds as soon as it has read
      *  a word and a counter, and the first container that passes its checks
-     *  confirms the lock. Those frames count against `max_frames`, not in the
-     *  value returned; the lock decodes them again and hands their packets on.
+     *  confirms the lock. One such frame at most is decoded for every symbol
+     *  the attempt reads; `max_frames` and the value returned do not count
+     *  them. The lock decodes them again and hands their packets on.
      *
      *  A mode change the transmitter announces (CarrierTx::setAnnounce) is
      *  followed at the superframe it names, with no codeword lost and with the
@@ -594,10 +706,28 @@ public:
     size_t process(const ComplexSample* samples, size_t n, size_t max_frames = 0);
 
     /** Next complete packet, oldest first. False when none is waiting. At most
-     *  kLinkMaxPendingPackets wait: past that the oldest is dropped for each
-     *  new one and counted in packetStats().packets_dropped_full. Messages of
-     *  the service stream (kLinkServiceStream) are not among them. */
+     *  kLinkMaxPendingPackets of each layer wait: past that the oldest is dropped
+     *  for each new one and counted in packetStats().packets_dropped_full.
+     *  Messages of the service stream (kLinkServiceStream) are not among them.
+     *
+     *  In a layered mode the packets of each layer keep their order. Between the
+     *  layers the order is that of the frames that completed them, and within a
+     *  frame the strong layer's come first. The Side of a frame comes before or
+     *  after its Mid, up to the sender's hold apart: `pair` joins them, not
+     *  their order. In a uniform mode a Side comes right before its Mid.
+     *
+     *  `tag` names the packet; it rises with every packet. `role`, `pair_known`,
+     *  and `pair` are what is known when the packet is popped. The number of a
+     *  stream rises by one with each Opus frame and never goes back, through
+     *  losses, mode changes, and lost locks; the Mid and the Side of a frame
+     *  have the same. */
     bool pop(LinkPacket& out);
+
+    /** A later word on the role or the number of a packet that pop() gave
+     *  before it was certain: after a loss a packet waits for up to three more
+     *  of its stream. Ask for all of them whenever pop() has returned false,
+     *  before the next process(). At most 256 are kept. */
+    bool popAmended(PairAmendment& out);
 
     /** Per-frame reports since the last call, oldest first. */
     std::vector<CarrierRxFrame> takeFrames();
@@ -675,7 +805,11 @@ public:
     const CarrierLinkConfig&    config() const;
     const SubcarrierAllocation& allocation() const;
     const CarrierRxStats&       stats() const;
-    const LinkDepacketizerStats& packetStats() const;
+    /** The packet reader of a layer: 0 strong or uniform, 1 weak. */
+    const LinkDepacketizerStats& packetStats(int layer = 0) const;
+    /** Locked in a layered mode, and the weak layer does not carry the Side:
+     *  AirStereoRule over its codewords. The program itself goes on. */
+    bool stereoTooWeak() const;
     float snrDb() const;              ///< preamble estimate, as OFDMDemodulator::snrEstimate
     /** Carrier offset of the signal, signal minus nominal, in Hz: what the
      *  front end has removed (the sum of the delta_hz given to

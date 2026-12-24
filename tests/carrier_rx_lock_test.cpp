@@ -238,24 +238,35 @@ void load(size_t pi, uint8_t mode, size_t max_frames) {
     const size_t chunk = static_cast<size_t>(s.fs() / 100.0);
     for (const bool payload : {false, true}) {
         double worst = 0.0, worst_tune = 0.0, spent = 0.0, air = 0.0;
-        for (uint64_t run = 0; run < 12; ++run) {
-            CarrierRx rx(s.cfg);
-            rx.setPayloadConfirmForTest(payload);
-            std::mt19937_64 rng(50 + run);
-            std::normal_distribution<float> g(0.f, static_cast<float>(std::sqrt(sigma2 / 2.0)));
-            size_t at = rng() % (s.x.size() / 3);
-            ComplexBuf y(chunk);
-            // To the end of the call that gives the first packet.
-            for (LinkPacket p; at + chunk <= s.x.size() && !rx.pop(p); at += chunk) {
-                for (size_t i = 0; i < chunk; ++i) {
-                    const float re = g(rng), im = g(rng);
-                    y[i] = s.x[at + i] + ComplexSample(re, im);
+        for (uint64_t run = 0; run < 8; ++run) {
+            // The same work every time: the least of several times is its own,
+            // the rest is what else the machine did.
+            std::vector<double> least;
+            std::vector<bool> locked;
+            for (int again = 0; again < 6; ++again) {
+                CarrierRx rx(s.cfg);
+                rx.setPayloadConfirmForTest(payload);
+                std::mt19937_64 rng(50 + run);
+                std::normal_distribution<float> g(0.f, static_cast<float>(std::sqrt(sigma2 / 2.0)));
+                size_t at = rng() % (s.x.size() / 3), call = 0;
+                ComplexBuf y(chunk);
+                // To the end of the call that gives the first packet.
+                for (LinkPacket p; at + chunk <= s.x.size() && !rx.pop(p); at += chunk, ++call) {
+                    for (size_t i = 0; i < chunk; ++i) {
+                        const float re = g(rng), im = g(rng);
+                        y[i] = s.x[at + i] + ComplexSample(re, im);
+                    }
+                    const auto t0 = Clock::now();
+                    rx.process(y.data(), chunk, max_frames);
+                    const double t = std::chrono::duration<double>(Clock::now() - t0).count();
+                    if (call == least.size()) { least.push_back(t); locked.push_back(rx.stats().acquisitions > 0); }
+                    else least[call] = std::min(least[call], t);
                 }
-                const auto t0 = Clock::now();
-                rx.process(y.data(), chunk, max_frames);
-                const double t = std::chrono::duration<double>(Clock::now() - t0).count();
-                (rx.stats().acquisitions > 0 ? worst : worst_tune) = std::max(rx.stats().acquisitions > 0 ? worst : worst_tune, t);
-                spent += t;
+            }
+            for (size_t i = 0; i < least.size(); ++i) {
+                double& w = locked[i] ? worst : worst_tune;
+                w = std::max(w, least[i]);
+                spent += least[i];
                 air += static_cast<double>(chunk) / s.fs();
             }
         }

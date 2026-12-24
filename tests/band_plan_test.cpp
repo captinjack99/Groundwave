@@ -1209,6 +1209,20 @@ int main(int argc, char** argv) {
             check(worst <= 0.25, "the built filter keeps both floors", worst);
         }
 
+        // A keep-out that needs little lies nearer than the band's own image: the image is still removed.
+        for (const BandSegment& faint : {BandSegment{6700, 7500}, BandSegment{100, 300}}) {
+            keepout::Case c;
+            c.rate = 48000;
+            c.spec = makeSpec(500, 6500, 46.875, 0.0025);
+            c.spec.keep_out = {faint};
+            c.spec.keep_out_level_db = {-20.0};
+            c.mode = q12;
+            const std::string why = keepout::plan(c);
+            const double floor_db = requiredRejectionDb(q12, 0.0, false);
+            check(why.empty() && -c.filt.rx_image_rejection_db >= floor_db - 1e-6,
+                  "a weak keep-out leaves the band's own image its floor", -c.filt.rx_image_rejection_db);
+        }
+
         // Two real-IF carriers: the gap each mode needs.
         auto pair = [&](double gap, const std::vector<int>& modes, bool cap, std::vector<CarrierPlan>* out) {
             CarrierSpec a = makeSpec(2000, 6000, 93.75, 0.0025);

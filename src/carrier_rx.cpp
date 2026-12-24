@@ -6,15 +6,19 @@
  * The stages, thresholds, and loops of acquisition and tracking are those the
  * GUI engine's receive chain had before they moved into the library. A frame is
  * a fixed number of symbols, counted from the preamble, and its equalized cells
- * go to AirStreamDecoder.
+ * go to AirLayeredDecoder, which decodes uniform and layered modes. Whatever
+ * decides about the lock reads the strong layer only.
  */
 
 #include "carrier_link.hpp"
 #include "air_control.hpp"
 #include "air_pilot_reader.hpp"
+#include "air_status.hpp"
 #include "far_count.hpp"
 #include "fft_engine.hpp"
 #include "float_env.hpp"
+#include "layer_cells.hpp"
+#include "pair_tracker.hpp"
 
 #include "sfo_resampler.hpp"
 #include "symbol_mapper.hpp"
@@ -297,7 +301,10 @@ struct CarrierRx::Impl {
     std::unique_ptr<OFDMDemodulator>  demod;
     std::unique_ptr<OFDMSynchronizer> sync;
     SFOResampler                      sfo;
-    LinkDepacketizer                  dep;
+    LinkDepacketizer                  dep;        ///< the strong layer's packets, or a uniform mode's
+    LinkDepacketizer                  dep_weak;
+    PairTracker                       pairs{dep, dep_weak};
+    AirStereoRule                     stereo;
 
     // ---- sample buffers ----
     // buf holds samples at the OFDM rate; [rd, size) is unconsumed and the
@@ -485,6 +492,12 @@ struct CarrierRx::Impl {
         }
         dep.reset();
         dep.keepServiceApart(true);
+        dep_weak.reset();
+        dep_weak.keepServiceApart(true);
+        dep_weak.setLayered(true);
+        dep_weak.setLayer(1);
+        pairs.reset();
+        stereo.reset();
         sfo.reset();
 
         // AFC closes the SFO resampler loop and needs the phase PLL.
@@ -1065,6 +1078,8 @@ struct CarrierRx::Impl {
         // and reported, and the frames that pass until the lock returns are
         // counted by acquire() from the samples consumed meanwhile.
         dep.onStreamBreak();
+        dep_weak.onStreamBreak();
+        stereo.reset();
         if (air_stream) air_stream->reset();
     }
 
@@ -1200,8 +1215,8 @@ struct CarrierRx::Impl {
     // ---- stream air interface ----
     std::unique_ptr<AirPilotSigns>    air_signs;    ///< the demodulator reads its pilot signs here
     /// One decoder a mode, made when an attempt declares the mode and kept.
-    std::map<uint8_t, std::unique_ptr<AirStreamDecoder>> air_streams;
-    AirStreamDecoder* air_stream = nullptr;         ///< the lock's
+    std::map<uint8_t, std::unique_ptr<AirLayeredDecoder>> air_streams;
+    AirLayeredDecoder* air_stream = nullptr;        ///< the lock's
     uint8_t  air_word = 0;          ///< the pilot word of the lock
     uint64_t air_Z = 0;             ///< superframe of the next frame, counted from the lock
     uint32_t air_f = 0;             ///< frame counter of the next frame
@@ -1875,17 +1890,57 @@ struct CarrierRx::Impl {
     }
 
     /// The decoder of a mode; its tables are made at the first call.
-    AirStreamDecoder& streamFor(uint8_t mode) {
-        std::unique_ptr<AirStreamDecoder>& d = air_streams[mode];
+    AirLayeredDecoder& streamFor(uint8_t mode) {
+        std::unique_ptr<AirLayeredDecoder>& d = air_streams[mode];
         if (!d) {
             AirStreamConfig sc;
             sc.plan = cfg.air.plan;
             sc.mode = mode;
             sc.interleaver_seed = cfg.air.interleaver_seed;
             sc.P_pre = cfg.air.preamble_every_frames;
-            d = std::make_unique<AirStreamDecoder>(sc);
+            d = std::make_unique<AirLayeredDecoder>(sc);
+            factsFor(mode);
         }
         return *d;
+    }
+
+    /// What the frames of a mode are read with besides its decoder.
+    struct ModeFacts {
+        bool       layered = false;
+        double     container_s[2] = {1.0, 1.0};   ///< mean time from one container of a layer to the next
+        float      loss_db[2] = {0.f, 0.f};       ///< 1 % loss point of each layer; the weak one NaN in a uniform mode
+        ComplexBuf points;                        ///< of a layered mode
+    };
+    std::map<uint8_t, ModeFacts> mode_facts;
+
+    const ModeFacts& factsFor(uint8_t mode) {
+        const auto it = mode_facts.find(mode);
+        if (it != mode_facts.end()) return it->second;
+        ModeFacts f;
+        const LinkMode* m = linkMode(mode);
+        f.layered = m && m->hierarchy != 0;
+        f.loss_db[0] = linkModeLossPointDb(mode);
+        f.loss_db[1] = linkModeLpLossPointDb(mode);
+        if (f.layered) f.points = layerConstellation(m->hierarchy);
+        if (m) {
+            f.container_s[0] = containerSeconds(f.layered ? m->hp_mode : mode);
+            f.container_s[1] = f.layered ? containerSeconds(m->lp_mode) : f.container_s[0];
+        }
+        return mode_facts.emplace(mode, std::move(f)).first->second;
+    }
+
+    /// The time of a superframe with its preambles over the containers of a
+    /// uniform mode in it.
+    double containerSeconds(uint8_t mode) const {
+        const AirPlan& plan = cfg.air.plan;
+        const AirRate rate = airNetRate(plan, mode, AirStage::StageA, kAirPreambleRestarts, static_cast<uint32_t>(K));
+        const AirFrame frame = airFrame(plan);
+        if (!rate.ok || !frame.ok || rate.sample_rate == 0) return 1.0;
+        const uint64_t periods = kAirPreambleRestarts ? rate.n_pre : 1;
+        const AirPeriod p = airPeriod(airModeInfo(mode), frame.superframe_cells / periods);
+        const uint64_t containers = periods * (p.F + (p.B_sh > 0 ? 1 : 0));
+        if (containers == 0) return 1.0;
+        return static_cast<double>(rate.air_samples) / rate.sample_rate / static_cast<double>(containers);
     }
 
     /// A lock of a stream receiver: the pilot word and the counter of the frame
@@ -1899,7 +1954,11 @@ struct CarrierRx::Impl {
         air_f = counter;
         air_signs->setWord(word);
         air_stream = &streamFor(static_cast<uint8_t>(mode));
+        air_stream->setWeakWanted(true);
         air_stream->reset();
+        dep.setLayered(factsFor(static_cast<uint8_t>(mode)).layered);
+        pairs.restart();
+        stereo.reset();
         told.clear();   // they counted superframes from the lock before
         forgetSteps();
         last_mode.valid = true;
@@ -1919,6 +1978,7 @@ struct CarrierRx::Impl {
     /// told at once: it lays out the end of the running period by the change.
     void takeMessages() {
         LinkPacket p;
+        while (dep_weak.popService(p)) {}   // none is sent there
         while (dep.popService(p)) {
             AirLinkControl msg;
             if (airLinkControlParse(p.data.data(), p.data.size(), msg) != AirControlStatus::Ok || !msg.pending) continue;
@@ -1932,6 +1992,7 @@ struct CarrierRx::Impl {
                 ++st.changes_ignored;
                 continue;
             }
+            factsFor(static_cast<uint8_t>(mode));
             if (same != told.end()) same->word = msg.word;
             else told.push_back({Z, msg.word});   // setMode() refuses one ahead of an earlier entry
             ++st.changes_told;
@@ -1951,6 +2012,7 @@ struct CarrierRx::Impl {
             air_word = word;
             air_signs->setWord(word);
             last_mode.mode = static_cast<uint8_t>(mode);
+            stereo.reset();
             forgetLooks();
         }
     }
@@ -2018,7 +2080,8 @@ struct CarrierRx::Impl {
     std::unique_ptr<OFDMDemodulator> trial_demod;
     std::unique_ptr<AirPilotSigns>   trial_signs;
     LinkDepacketizer trial_dep;
-    AirStreamDecoder* trial_stream = nullptr;
+    LinkDepacketizer trial_dep_weak;           ///< stays empty: the weak layer is not decoded here
+    AirLayeredDecoder* trial_stream = nullptr;
     ComplexBuf trial_long;                     ///< long symbols of the attempt's preamble, its offset turned back
     struct TrialPreamble { uint64_t frame; int64_t end; double offset_hz; };
     std::vector<TrialPreamble> trial_pres;     ///< the preambles found among the attempt's frames
@@ -2031,7 +2094,6 @@ struct CarrierRx::Impl {
     double   trial_n = 0.0;                    ///< samples since the middle of the last long symbols
     double   trial_turn = 0.0;                 ///< carrier offset turned out of the samples, Hz
     uint64_t trial_containers = 0;             ///< containers that decoded so far
-    size_t   trial_work = 0;                   ///< samples decoded here since process() last asked
     bool     trial_wanted = true;              ///< setPayloadConfirmForTest()
     uint32_t trial_counter_off = 0;
     int      trial_mode = -1;
@@ -2040,8 +2102,10 @@ struct CarrierRx::Impl {
     void beginTrial(const CarrierAcquireInfo& info) {
         const uint8_t mode = trial_mode < 0 ? info.mode : static_cast<uint8_t>(trial_mode);
         trial_stream = &streamFor(mode);
+        trial_stream->setWeakWanted(false);
         trial_stream->reset();
         trial_dep.reset();
+        trial_dep.setLayered(factsFor(mode).layered);
         trial_signs->setWord(static_cast<uint8_t>(airWordEncode(mode, info.version)));
         trial_f0 = (info.counter + trial_counter_off) % kAirSuperframeFrames;
         trial_frame = 0;
@@ -2093,7 +2157,7 @@ struct CarrierRx::Impl {
         equalizeAt(*trial_demod, tuneAt(at), trial_n, 0.0, trial_turn, nullptr);
         const AirStreamFrameReport rep =
             trial_stream->feedFrame(f / kAirSuperframeFrames, static_cast<uint32_t>(f % kAirSuperframeFrames),
-                                    cells.data(), nv.data(), trial_dep);
+                                    cells.data(), nv.data(), trial_dep, trial_dep_weak).strong;
         trial_containers += rep.decoded;
         const int corr = cfg.fine_timing ? trial_demod->takeTimingCorrection() : 0;
         if (std::abs(static_cast<long long>(corr)) > static_cast<long long>(sym)) trial_on = false;
@@ -2101,14 +2165,13 @@ struct CarrierRx::Impl {
         trial_n += static_cast<double>(frame_len);
         ++trial_frame;
         ++st.trial_frames;
-        trial_work += frame_len;
         return trialConfirms();
     }
 
     /// Whether what the held frames gave confirms the lock. The one place that
-    /// says which containers count: with more than one kind in a frame, only
-    /// those of the kind every listener in range can decode belong in
-    /// trial_containers. A container the packet reader refuses does not count.
+    /// says which containers count: those of the strong layer, which every
+    /// listener in range can decode. The weak layer is not even tried. A
+    /// container the packet reader refuses does not count.
     bool trialConfirms() const {
         return trial_containers >= kAirConfirmContainers + trial_dep.stats().bad_containers;
     }
@@ -2539,6 +2602,7 @@ struct CarrierRx::Impl {
         st.frames_again += st.frames - p.frames;
         st.codewords_again += st.codewords - st.codewords_ok - p.failed;
         dep.onStreamBreak();
+        dep_weak.onStreamBreak();
         startStream(word, counter, again);
         if (!ok) loseLock(CarrierLockLoss::SamplesLost);
     }
@@ -2695,7 +2759,16 @@ struct CarrierRx::Impl {
         rep.superframe = air_Z;
         rep.counter    = static_cast<uint8_t>(air_f);
         rep.mode       = last_mode.mode;
-        rep.stream     = air_stream->feedFrame(air_Z, air_f, cells.data(), nv.data(), dep);
+        const ModeFacts& facts = factsFor(last_mode.mode);
+        pairs.setMode(facts.layered, facts.container_s[0], facts.container_s[1]);
+        pairs.setTime(static_cast<double>(buf_abs0 + rd) / sampleRate(), static_cast<double>(frame_len) / sampleRate());
+        const AirLayeredFrameReport got = air_stream->feedFrame(air_Z, air_f, cells.data(), nv.data(), dep, dep_weak);
+        // The strong layer's report is the frame's: all that follows about the
+        // lock reads it and nothing else.
+        rep.stream          = got.strong;
+        rep.layered         = got.layered;
+        rep.weak            = got.weak;
+        rep.weak_confidence = got.layered ? got.weak_confidence : 0.f;
         takeMessages();
 
         ++st.frames;
@@ -2703,24 +2776,48 @@ struct CarrierRx::Impl {
         stall_steps = 0;
         st.codewords    += rep.stream.completed;
         st.codewords_ok += rep.stream.decoded;
+        const AirStreamFrameReport* const by_layer[2] = {&rep.stream, &rep.weak};
+        for (int l = 0; l < 2; ++l) {
+            st.layer[l].codewords += by_layer[l]->completed;
+            st.layer[l].decoded   += by_layer[l]->decoded;
+            st.layer[l].failed    += by_layer[l]->failed;
+            st.layer[l].lost      += by_layer[l]->lost;
+        }
+        st.sides          = pairs.sides();
+        st.sides_numbered = pairs.sidesNumbered();
+        if (rep.layered && stereo.feed(static_cast<double>(frame_len + pre_taken) / sampleRate(), rep.weak) &&
+            stereo.tooWeak())
+            ++st.stereo_too_weak;
+        rep.stereo_too_weak = stereo.tooWeak();
 
         rep.had_preamble = had_pre;
         rep.power        = std::isfinite(power)
                                ? static_cast<float>(std::min(power, static_cast<double>(std::numeric_limits<float>::max())))
                                : 0.f;
         rep.snr_db       = demod->snrEstimate();
+        for (int l = 0; l < 2; ++l) rep.margin_db[l] = rep.snr_db - facts.loss_db[l];
         rep.evm_db       = std::numeric_limits<float>::quiet_NaN();
         rep.samples      = frame_len + pre_taken;
         const bool decoded = rep.stream.decoded > 0;
         if (decoded) {
-            const SymbolMapper& mp = mapperFor(last_mode.mode);
-            const ComplexBuf& pts = mp.constellation();
             double err = 0.0, ref = 0.0;
-            for (const ComplexSample& y : cells) {
-                const uint16_t d = mp.demapHard(y);
-                const ComplexSample p = pts[std::min<size_t>(d, pts.size() - 1)];
-                err += std::norm(y - p);
-                ref += std::norm(p);
+            if (facts.layered) {
+                for (const ComplexSample& y : cells) {
+                    ComplexSample p = facts.points.front();
+                    for (const ComplexSample& q : facts.points)
+                        if (std::norm(y - q) < std::norm(y - p)) p = q;
+                    err += std::norm(y - p);
+                    ref += std::norm(p);
+                }
+            } else {
+                const SymbolMapper& mp = mapperFor(last_mode.mode);
+                const ComplexBuf& pts = mp.constellation();
+                for (const ComplexSample& y : cells) {
+                    const uint16_t d = mp.demapHard(y);
+                    const ComplexSample p = pts[std::min<size_t>(d, pts.size() - 1)];
+                    err += std::norm(y - p);
+                    ref += std::norm(p);
+                }
             }
             last_cells = cells;
             if (ref > 0.0)   // floored at -120 dB so an exact loopback reads a number
@@ -2778,14 +2875,11 @@ struct CarrierRx::Impl {
         // and that takes several calls: several failures in a row can leave the
         // receiver behind until a lock or a stretch without preambles. A look
         // back is made whole in one call, and counts against what follows it.
-        // The held frames an attempt decodes count against the limit like the
-        // frames of a lock, so the call that confirms a lock does no more than
-        // another; what it leaves waits for the next call.
+        // The held frames an attempt decodes are not counted: stopping for them
+        // would leave samples unread, and a receiver that is behind would fall
+        // further back until the attempt is cut. trialStep() paces them by the
+        // symbols read.
         size_t done = 0, at = 0, looked = 0;
-        const uint64_t tried_before = st.trial_frames;
-        const auto spent = [&] {
-            return max_frames != 0 && done + static_cast<size_t>(st.trial_frames - tried_before) >= max_frames;
-        };
         const size_t look_limit = max_frames != 0
                                       ? n + acq_window + pre_len + frame_len
                                       : std::numeric_limits<size_t>::max();
@@ -2803,13 +2897,12 @@ struct CarrierRx::Impl {
                     const uint64_t after = buf_abs0 + rd;
                     looked += after > before ? static_cast<size_t>(after - before) : 0;
                 } else if (state == CarrierRxState::Acquiring) {
-                    if (looked >= look_limit || spent()) break;
+                    if (looked >= look_limit) break;
                     const size_t before = tune_held;
                     if (!tuneInStep()) break;
-                    looked += tune_held - before + trial_work;
-                    trial_work = 0;
+                    looked += tune_held - before;
                 } else {
-                    if (spent()) break;
+                    if (max_frames != 0 && done >= max_frames) break;
                     const uint64_t before = st.frames;
                     const bool went = oneFrameAir();
                     looked += looked_back;
@@ -2851,7 +2944,14 @@ size_t CarrierRx::process(const ComplexSample* samples, size_t n, size_t max_fra
     return impl_->process(samples, n, max_frames);
 }
 
-bool CarrierRx::pop(LinkPacket& out) { return impl_->dep.pop(out); }
+// The tags rise with every packet of either layer.
+bool CarrierRx::pop(LinkPacket& out) {
+    const LinkPacket* a = impl_->dep.front();
+    const LinkPacket* b = impl_->dep_weak.front();
+    return (b && (!a || b->tag < a->tag) ? impl_->dep_weak : impl_->dep).pop(out);
+}
+
+bool CarrierRx::popAmended(PairAmendment& out) { return impl_->pairs.popAmended(out); }
 
 std::vector<CarrierRxFrame> CarrierRx::takeFrames() {
     std::vector<CarrierRxFrame> out;
@@ -2913,7 +3013,10 @@ size_t CarrierRx::buffered() const { return impl_->avail() + impl_->rawAvail(); 
 const CarrierLinkConfig&    CarrierRx::config() const { return impl_->cfg; }
 const SubcarrierAllocation& CarrierRx::allocation() const { return impl_->demod->allocation(); }
 const CarrierRxStats&       CarrierRx::stats() const { return impl_->st; }
-const LinkDepacketizerStats& CarrierRx::packetStats() const { return impl_->dep.stats(); }
+const LinkDepacketizerStats& CarrierRx::packetStats(int layer) const {
+    return (layer == 1 ? impl_->dep_weak : impl_->dep).stats();
+}
+bool CarrierRx::stereoTooWeak() const { return impl_->stereo.tooWeak(); }
 float CarrierRx::snrDb() const { return impl_->demod->snrEstimate(); }
 float CarrierRx::cfoHz() const {
     return static_cast<float>(impl_->fe_hz + impl_->wide_hz) + impl_->demod->fractionalCFOHz() +

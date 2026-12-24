@@ -6,27 +6,38 @@
 
 namespace {
 
+// Mean amplitude of a tone over blocks of 100 ms: the monitor plays a little faster or slower to
+// follow its device, and over whole seconds a tone that does so averages away.
 double tone(const std::vector<float>& lr, size_t channel, double hz, size_t from, size_t n) {
-    double s = 0.0, c = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        const double w = 6.283185307179586 * hz * static_cast<double>(i) / 48000.0;
-        s += lr[2 * (from + i) + channel] * std::sin(w);
-        c += lr[2 * (from + i) + channel] * std::cos(w);
+    constexpr size_t kBlock = 4800;
+    double sum = 0.0;
+    size_t blocks = 0;
+    for (size_t at = 0; at + kBlock <= n; at += kBlock, ++blocks) {
+        double s = 0.0, c = 0.0;
+        for (size_t i = 0; i < kBlock; ++i) {
+            const double w = 6.283185307179586 * hz * static_cast<double>(i) / 48000.0;
+            s += lr[2 * (from + at + i) + channel] * std::sin(w);
+            c += lr[2 * (from + at + i) + channel] * std::cos(w);
+        }
+        sum += 2.0 * std::sqrt(s * s + c * c) / static_cast<double>(kBlock);
     }
-    return 2.0 * std::sqrt(s * s + c * c) / static_cast<double>(n);
+    return blocks ? sum / static_cast<double>(blocks) : 0.0;
 }
 
 // An I/Q recording of one stream as the engine receives it: `mono_s` seconds of a 700 Hz mono
-// program, then `stereo_s` seconds of 1000 Hz left and 1500 Hz right.
+// program, then `stereo_s` seconds of 1000 Hz left and 1500 Hz right. Frames go out in step with
+// the program, padded where it does not fill them, so that a listener is never short of sound.
 bool makeRecording(const std::string& path, const CarrierLinkConfig& cfg, uint8_t stream,
                    double mono_s, double stereo_s) {
     CarrierTx tx(cfg);
     IQRecorder out;
     if (!out.open(path, 48000)) return false;
+    size_t sent = 0;
     const auto send = [&]() {
         ComplexBuf bb;
         tx.emitFrame(bb);
         out.write(bb.data(), bb.size());
+        sent += bb.size();
     };
     size_t sample = 0;
     bool wide_seen = false;
@@ -49,7 +60,7 @@ bool makeRecording(const std::string& path, const CarrierLinkConfig& cfg, uint8_
             std::vector<uint8_t> pkt;
             if (!enc.encode(pcm.data(), pkt) || !tx.push(stream, pkt.data(), pkt.size())) return false;
             wide_seen = wide_seen || (pkt[0] & 0x04) != 0;
-            while (tx.queuedBytes() >= tx.framePayloadBytes()) send();
+            while (sent + tx.nextFrameSamples() <= sample + 960) send();
         }
     }
     for (int i = 0; i < 40 && (tx.queuedBytes() > 0 || tx.framesUntilSent() > 0); ++i) send();
@@ -93,7 +104,7 @@ void reception(QCoreApplication&, uint8_t stream, uint8_t panel_channels) {
     st.stream_configs[0].enabled = true;
     st.stream_configs[0].channels = panel_channels;
     st.stream_configs[stream].channels = panel_channels;
-    setModcod(st, Modulation::QAM16, FECRate::Rate_3_4);
+    setModcod(st, Modulation::QAM64, FECRate::Rate_3_4);
     st.tx_enabled = false;
     DataBridge bridge(st);
     AudioEngine eng(st, bridge);

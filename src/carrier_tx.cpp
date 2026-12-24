@@ -8,6 +8,7 @@
 #include "air_stream.hpp"
 
 #include <array>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -16,16 +17,34 @@ namespace gw {
 
 namespace {
 
-// The frames of a CarrierTx: the cells of AirStreamEncoder,
+// Payload bytes of one interleaving unit of uniform mode `base`, and its time
+// on the air.
+struct LayerUnit {
+    size_t bytes = 0;
+    double seconds = 0.0;
+};
+
+LayerUnit layerUnit(const AirPlan& plan, uint8_t base) {
+    const AirModeInfo info = airModeInfo(base);
+    const AirInterleaver il = airInterleaver(plan, info, AirFraming::Broadcast);
+    const uint64_t words = il.robust ? 1u : il.K_b;
+    LayerUnit u;
+    u.bytes = static_cast<size_t>(words * (info.B_full + kAirContainerOverheadBytes - kLinkContainerOverhead));
+    u.seconds = airCellsToSeconds(plan, words * info.C);
+    return u;
+}
+
+// The frames of a CarrierTx: the cells of AirLayeredEncoder,
 // pilots that carry the mode word and the frame counter, and the padded
 // preamble before every frame with f mod P_pre = 0. The position on the air is
-// the encoder's. It drives the modulator and the packet queue of its owner.
+// the encoder's. It drives the modulator and the two packet queues of its owner.
 struct StreamTx {
     const CarrierLinkConfig& cfg;
     OFDMModulator&    mod;
-    LinkPacketizer&   pk;
+    LinkPacketizer&   pk;     // the strong layer's, and a uniform mode's
+    LinkPacketizer&   weak;   // the weak layer's
     CarrierTxStats&   stats;
-    AirStreamEncoder  enc;
+    AirLayeredEncoder enc;
     // The pilot signs of every word that may go on the air, each built when its
     // mode is asked for, so that the frame on which the word changes only has
     // to point at another one.
@@ -67,8 +86,9 @@ struct StreamTx {
     // Everything emitFrame needs of its own is allocated here. One frame and
     // one preamble go through the modulator so that the buffers it keeps have
     // their size (the padded preamble is built once and cached).
-    StreamTx(const CarrierLinkConfig& c, OFDMModulator& m, LinkPacketizer& p, CarrierTxStats& st)
-        : cfg(c), mod(m), pk(p), stats(st), enc(streamConfig(c)) {
+    StreamTx(const CarrierLinkConfig& c, OFDMModulator& m, LinkPacketizer& p, LinkPacketizer& w,
+             CarrierTxStats& st)
+        : cfg(c), mod(m), pk(p), weak(w), stats(st), enc(streamConfig(c)) {
         if (!enc.ok()) throw std::invalid_argument(enc.reason());
         prepare(c.tx_mode);
         signs = words[wordOf(c.tx_mode)].get();
@@ -120,12 +140,12 @@ struct StreamTx {
     // no frame that carries a copy: the change then waits for the superframe
     // after the next one, as after a hole.
     void scheduleAfterStart(uint8_t mode) {
-        if (enc.nextFrame() == 0) {
+        if (nextFrame() == 0) {
             mustSchedule(mode);
             return;
         }
         pending   = mode;
-        pending_Z = enc.nextSuperframe() + 2;
+        pending_Z = nextSuperframe() + 2;
         held      = true;
     }
 
@@ -138,7 +158,7 @@ struct StreamTx {
         }
         if (mode == enc.currentMode()) return true;
         if (fresh) {
-            startAt({enc.nextSuperframe(), enc.nextFrame()}, mode);
+            startAt({nextSuperframe(), nextFrame()}, mode);
             return true;
         }
         if (!begun) scheduleAfterStart(mode);
@@ -153,14 +173,17 @@ struct StreamTx {
     // that left in the target superframe would name the one after it. Called
     // after whatever moves the position or the schedule, so that the message
     // is already waiting when framePayloadBytes() is asked about that frame.
+    uint64_t nextSuperframe() const { return enc.strong().nextSuperframe(); }
+    uint32_t nextFrame() const { return enc.strong().nextFrame(); }
+
     void arm() {
         if (pending < 0) return;
-        const uint64_t Z = enc.nextSuperframe();
+        const uint64_t Z = nextSuperframe();
         if (Z >= pending_Z) {
             pk.clearService();
             return;
         }
-        if (!announce || Z + 1 != pending_Z || enc.nextFrame() % kCarrierAnnounceEveryFrames != 0 ||
+        if (!announce || Z + 1 != pending_Z || nextFrame() % kCarrierAnnounceEveryFrames != 0 ||
             pk.serviceWaiting())
             return;
         AirLinkControl msg;
@@ -186,7 +209,7 @@ struct StreamTx {
     // transmitter. `wanted`, when it is another mode, follows as a request.
     void restartTold(AirTxPosition at, uint8_t wanted) {
         const uint8_t told = copies_mode;
-        const uint64_t next = enc.nextSuperframe() * kAirSuperframeFrames + enc.nextFrame();
+        const uint64_t next = nextSuperframe() * kAirSuperframeFrames + nextFrame();
         const bool keep = pending == told && at.superframe + 1 == pending_Z &&
                           at.superframe * kAirSuperframeFrames + at.frame >= next;
         startAt(at, keep ? enc.currentMode() : told);
@@ -212,7 +235,7 @@ struct StreamTx {
 
     size_t framesUntilChange() const {
         if (pending < 0) return 0;
-        const uint64_t next = enc.nextSuperframe() * kAirSuperframeFrames + enc.nextFrame();
+        const uint64_t next = nextSuperframe() * kAirSuperframeFrames + nextFrame();
         const uint64_t target = pending_Z * kAirSuperframeFrames;
         return target > next ? static_cast<size_t>(target - next) : 0;
     }
@@ -221,7 +244,7 @@ struct StreamTx {
         const size_t frames = framesUntilChange();
         size_t preambles = 0;
         for (size_t i = 0; i < frames; ++i)
-            if ((enc.nextFrame() + i) % kAirSuperframeFrames % cfg.air.preamble_every_frames == 0) ++preambles;
+            if ((nextFrame() + i) % kAirSuperframeFrames % cfg.air.preamble_every_frames == 0) ++preambles;
         return static_cast<double>(frames * carrierFrameSamples(cfg) + preambles * carrierPreambleSamples(cfg)) /
                static_cast<double>(cfg.ofdm.sample_rate);
     }
@@ -238,12 +261,12 @@ struct StreamTx {
     // preamble slot, keeping a change that was asked for.
     void markDiscontinuity() {
         const uint32_t P_pre = cfg.air.preamble_every_frames;
-        const uint32_t f = enc.nextFrame();
+        const uint32_t f = nextFrame();
         if (f % P_pre == 0) {
             mod.reset();
             return;
         }
-        const uint64_t A = enc.nextSuperframe() * kAirSuperframeFrames + f - f % P_pre + P_pre;
+        const uint64_t A = nextSuperframe() * kAirSuperframeFrames + f - f % P_pre + P_pre;
         const AirTxPosition at{A / kAirSuperframeFrames, static_cast<uint32_t>(A % kAirSuperframeFrames)};
         const int was_pending = pending, was_queued = queued;
         const uint64_t was_Z = pending_Z;
@@ -266,15 +289,61 @@ struct StreamTx {
         arm();
     }
 
-    bool preambleDue() const { return enc.nextFrame() % cfg.air.preamble_every_frames == 0; }
+    bool preambleDue() const { return nextFrame() % cfg.air.preamble_every_frames == 0; }
 
     size_t nextFrameSamples() const {
         return carrierFrameSamples(cfg) + (preambleDue() ? carrierPreambleSamples(cfg) : 0);
     }
 
+    // Count what one layer's stream took from its queue in the frame.
+    void count(int layer, const AirStreamEncoderStats& was, const AirStreamEncoderStats& now, size_t taken) {
+        const uint64_t containers = now.containers - was.containers;
+        const uint64_t data = now.container_bytes - was.container_bytes - containers * kLinkContainerOverhead;
+        const uint64_t filler = now.filler_cells - was.filler_cells;
+        const uint64_t flush = now.flush_cells - was.flush_cells;
+        CarrierTxLayerStats& l = stats.layer[layer];
+        l.codewords     += containers;
+        l.payload_bytes += taken;
+        l.padding_bytes += data - taken;
+        l.filler_cells  += filler;
+        l.flush_cells   += flush;
+        stats.codewords     += containers;
+        stats.payload_bytes += taken;
+        stats.padding_bytes += data - taken;
+        stats.filler_cells  += filler;
+        stats.flush_cells   += flush;
+    }
+
+    // Whether a Side that ends `side_end` bytes into the weak queue comes too long
+    // after its Mid, which ends `mid_end` bytes into the strong one. Both layers cut
+    // their units at the same cells, so a packet's finish is the number of the unit
+    // that takes its last byte. The receiver's hold covers one unit rounded up to
+    // whole frames, and no more.
+    bool sideLate(size_t side_end, size_t mid_end) const {
+        const LinkMode& m = *linkMode(enc.currentMode());
+        const LayerUnit hp = layerUnit(cfg.air.plan, m.hp_mode), lp = layerUnit(cfg.air.plan, m.lp_mode);
+        const size_t mid_unit = (mid_end - 1) / hp.bytes, side_unit = (side_end - 1) / lp.bytes;
+        const double frame_s = static_cast<double>(carrierFrameSamples(cfg)) / cfg.ofdm.sample_rate;
+        const double reach_s = std::ceil(lp.seconds / frame_s - 1e-9) * frame_s;
+        return side_unit > mid_unit && static_cast<double>(side_unit - mid_unit) * lp.seconds > reach_s + 1e-9;
+    }
+
+    // Pairs queued while the mode was uniform lie in one queue. In a layered mode
+    // the Sides among them that have not started go to the weak layer.
+    void splitPairs() {
+        if (!enc.layered() || pk.waitingSides() == 0) return;
+        for (const LinkPacketizer::TakenSide& s : pk.takeSides()) {
+            const bool late = s.mid_end == 0 ||
+                sideLate(weak.queuedBytes() + s.data.size() + 2 + kLinkPacketCrcBytes, s.mid_end);
+            weak.pushPair(s.stream, late ? &kCarrierSideNotSent : s.data.data(), late ? 1 : s.data.size(),
+                          PacketRole::Side, s.n);
+        }
+    }
+
     size_t emitFrame(ComplexBuf& out) {
-        const uint64_t Z = enc.nextSuperframe();
-        const uint32_t f = enc.nextFrame();
+        splitPairs();
+        const uint64_t Z = nextSuperframe();
+        const uint32_t f = nextFrame();
         // Read before the encoder moves on: the mode of this frame, not of the
         // one after it.
         const uint8_t mode = enc.currentMode();
@@ -290,11 +359,17 @@ struct StreamTx {
         air_mode = mode;
 
         const bool waiting = pk.serviceWaiting();
-        const AirStreamEncoderStats was = enc.stats();
-        const size_t before = pk.queuedBytes();
-        if (!enc.emitFrame(Z, f, pk, cells.data()))
+        const bool layered = enc.layered();
+        // The weak layer has ended: nothing will carry what waits for it.
+        if (!layered && !weak.empty()) {
+            stats.weak_packets_dropped += weak.queuedPackets();
+            weak.clear();
+        }
+        const AirStreamEncoderStats was = enc.strong().stats();
+        const AirStreamEncoderStats weak_was = layered ? enc.weak()->stats() : AirStreamEncoderStats{};
+        const size_t before = pk.queuedBytes(), weak_before = weak.queuedBytes();
+        if (!enc.emitFrame(Z, f, pk, weak, cells.data()))
             throw std::logic_error("CarrierTx::emitFrame: the stream encoder refused the frame");
-        const AirStreamEncoderStats& now = enc.stats();
 
         fresh = false;
         begun = true;
@@ -318,14 +393,8 @@ struct StreamTx {
         if (added != expected)
             throw std::logic_error("CarrierTx::emitFrame: the modulator produced an unexpected sample count");
 
-        const uint64_t containers = now.containers - was.containers;
-        const uint64_t data = now.container_bytes - was.container_bytes - containers * kLinkContainerOverhead;
-        const uint64_t taken = before - pk.queuedBytes();
-        stats.payload_bytes += taken;
-        stats.padding_bytes += data - taken;
-        stats.codewords     += containers;
-        stats.filler_cells  += now.filler_cells - was.filler_cells;
-        stats.flush_cells   += now.flush_cells - was.flush_cells;
+        count(0, was, enc.strong().stats(), before - pk.queuedBytes());
+        if (layered) count(1, weak_was, enc.weak()->stats(), weak_before - weak.queuedBytes());
         ++stats.frames;
 
         if (held) {
@@ -349,11 +418,21 @@ struct CarrierTx::Impl {
     SubcarrierAllocation alloc;
     OFDMModulator        mod;
     LinkPacketizer       pk;
+    LinkPacketizer       weak;
     CarrierTxStats       stats;
     StreamTx             air;   // uses the members above
 
     explicit Impl(const CarrierLinkConfig& c)
-        : cfg(c), alloc(computeAllocation(c.ofdm)), mod(c.ofdm), air(cfg, mod, pk, stats) {}
+        : cfg(c), alloc(computeAllocation(c.ofdm)), mod(c.ofdm), air(cfg, mod, pk, weak, stats) {}
+
+    bool layered() const { return air.enc.layered(); }
+
+    // Room under the limit for a packet of `len` bytes in `q`, which holds
+    // `ahead` bytes already spoken for.
+    static bool fits(const LinkPacketizer& q, size_t len, size_t ahead = 0) {
+        return len > 0 && len <= kLinkMaxPacketBytes &&
+               q.queuedBytes() + ahead + len + 2 + kLinkPacketCrcBytes <= kLinkMaxQueuedBytes;
+    }
 };
 
 CarrierTx::CarrierTx(const CarrierLinkConfig& cfg) {
@@ -364,22 +443,55 @@ CarrierTx::CarrierTx(const CarrierLinkConfig& cfg) {
 
 CarrierTx::~CarrierTx() = default;
 
-bool CarrierTx::push(uint8_t stream, const uint8_t* data, size_t len) {
-    if (stream > 6) return false;
+bool CarrierTx::push(uint8_t stream, const uint8_t* data, size_t len, uint8_t flags, int layer) {
+    Impl& s = *impl_;
+    if (stream > 6 || !data || layer < 0 || layer > 1 || flags > 3) return false;
+    s.air.splitPairs();
+    if (!s.layered() && (layer == 1 || flags == 3)) return false;
+    LinkPacketizer& q = layer ? s.weak : s.pk;
     // A bounded queue: a producer that outruns a stopped or slow transmitter
     // is refused, not left to grow memory (kLinkMaxQueuedBytes, with the
     // 4 bytes of header and CRC a packet adds).
-    if (len > kLinkMaxPacketBytes ||
-        impl_->pk.queuedBytes() + len + 2 + kLinkPacketCrcBytes > kLinkMaxQueuedBytes)
-        return false;
-    return impl_->pk.push(stream, data, len);
+    return Impl::fits(q, len) && q.push(stream, data, len, flags);
 }
 
-size_t CarrierTx::queuedBytes() const { return impl_->pk.queuedBytes() - impl_->pk.serviceBytes(); }
+CarrierPairPush CarrierTx::pushPair(uint8_t stream, const uint8_t* mid, size_t mid_len,
+                                    const uint8_t* side, size_t side_len, uint64_t n, double opus_frame_s) {
+    Impl& s = *impl_;
+    if (stream > 6 || !mid || !side || !(opus_frame_s > 0.0)) return CarrierPairPush::Refused;
+    s.air.splitPairs();
+    if (!s.layered()) {
+        const size_t side_bytes = side_len + 2 + kLinkPacketCrcBytes;
+        if (!Impl::fits(s.pk, side_len) || !Impl::fits(s.pk, mid_len, side_bytes))
+            return CarrierPairPush::Refused;
+        s.pk.pushPair(stream, side, side_len, PacketRole::Side, n);
+        s.pk.pushPair(stream, mid, mid_len, PacketRole::Mid, n);
+        return CarrierPairPush::Both;
+    }
+    if (!Impl::fits(s.pk, mid_len) || !Impl::fits(s.weak, side_len) || !Impl::fits(s.weak, 1))
+        return CarrierPairPush::Refused;
+    s.pk.pushPair(stream, mid, mid_len, PacketRole::Mid, n);
+    const bool late = s.air.sideLate(s.weak.queuedBytes() + side_len + 2 + kLinkPacketCrcBytes, s.pk.queuedBytes());
+    s.weak.pushPair(stream, late ? &kCarrierSideNotSent : side, late ? 1 : side_len, PacketRole::Side, n);
+    return late ? CarrierPairPush::SideMarked : CarrierPairPush::Both;
+}
 
-size_t CarrierTx::framePayloadBytes() const { return impl_->air.enc.nextFramePayloadBytes(impl_->pk); }
+size_t CarrierTx::queuedBytes(int layer) const {
+    if (layer == 1) return impl_->weak.queuedBytes();
+    return layer == 0 ? impl_->pk.queuedBytes() - impl_->pk.serviceBytes() : 0;
+}
 
-size_t CarrierTx::framesUntilSent() const { return impl_->air.enc.framesUntilSent(); }
+size_t CarrierTx::framePayloadBytes(int layer) const {
+    const AirLayeredEncoder& e = impl_->air.enc;
+    if (layer == 0) return e.strong().nextFramePayloadBytes(impl_->pk);
+    return layer == 1 && e.layered() ? e.weak()->nextFramePayloadBytes(impl_->weak) : 0;
+}
+
+size_t CarrierTx::framesUntilSent(int layer) const {
+    const AirLayeredEncoder& e = impl_->air.enc;
+    if (layer == 0) return e.strong().framesUntilSent();
+    return layer == 1 && e.layered() ? e.weak()->framesUntilSent() : 0;
+}
 
 int CarrierTx::pendingMode() const { return impl_->air.pending; }
 
@@ -394,14 +506,17 @@ bool CarrierTx::restart(AirTxPosition at, int mode) {
         (mode < 0 || mode > 255 || !carrierModeProblem(impl_->cfg, static_cast<uint8_t>(mode)).empty()))
         return false;
     t.restart(at, mode);
+    t.splitPairs();
     ++impl_->stats.restarts;
     return true;
 }
 
-uint64_t CarrierTx::superframe() const { return impl_->air.enc.nextSuperframe(); }
+uint64_t CarrierTx::superframe() const { return impl_->air.nextSuperframe(); }
 
 bool CarrierTx::setMode(uint8_t mode) {
-    return carrierModeProblem(impl_->cfg, mode).empty() && impl_->air.setMode(mode);
+    if (!carrierModeProblem(impl_->cfg, mode).empty() || !impl_->air.setMode(mode)) return false;
+    impl_->air.splitPairs();   // before the first frame a mode is in force at once
+    return true;
 }
 
 uint8_t CarrierTx::mode() const { return impl_->air.enc.currentMode(); }
@@ -420,12 +535,17 @@ bool CarrierTx::nextFrameHasPreamble() const { return impl_->air.preambleDue(); 
 
 size_t CarrierTx::nextFrameSamples() const { return impl_->air.nextFrameSamples(); }
 
-size_t CarrierTx::emitFrame(ComplexBuf& out) { return impl_->air.emitFrame(out); }
+size_t CarrierTx::emitFrame(ComplexBuf& out) {
+    const size_t n = impl_->air.emitFrame(out);
+    impl_->air.splitPairs();   // the next frame may be the first of a layered mode
+    return n;
+}
 
 void CarrierTx::reset() {
     Impl& s = *impl_;
     s.mod.reset();
     s.pk.clear();
+    s.weak.clear();
     s.stats = CarrierTxStats{};
     s.air.copies = 0;
     s.air.air_mode = -1;
@@ -436,7 +556,7 @@ const CarrierLinkConfig&    CarrierTx::config() const { return impl_->cfg; }
 const SubcarrierAllocation& CarrierTx::allocation() const { return impl_->alloc; }
 const CarrierTxStats&       CarrierTx::stats() const { return impl_->stats; }
 uint8_t                     CarrierTx::frameCounter() const {
-    return static_cast<uint8_t>(impl_->air.enc.nextFrame());
+    return static_cast<uint8_t>(impl_->air.nextFrame());
 }
 
 void CarrierTx::setPAPRReducer(PAPRReducer* reducer) { impl_->mod.setPAPRReducer(reducer); }

@@ -285,7 +285,7 @@ void testSetMode() {
     CarrierTx tx(cfg);
     Harness rx(cfg);
     std::mt19937 rng(0x77);
-    check(!tx.setMode(60), "setMode refuses an undefined mode");
+    check(!tx.setMode(46), "setMode refuses an undefined mode");
     std::vector<LinkPacket> sent;
     size_t frames = 0;
     bool ran = true;
@@ -341,8 +341,15 @@ SuperframeCount countSuperframes(CarrierTx& tx, size_t n) {
 // carrierNetBitrate and airNetRate against what two superframes hold.
 void checkRate(const CarrierLinkConfig& cfg, uint8_t mode, const char* label) {
     CarrierTx tx(cfg);
-    const AirRate rate = airNetRate(cfg.air.plan, mode, AirStage::StageA, kAirPreambleRestarts,
-                                    cfg.air.preamble_long_syms);
+    // A layered mode carries two streams, each in its base mode, on the same
+    // samples; the counted payload is that of both.
+    const LinkMode& lm = *linkMode(mode);
+    const AirRate rate = airNetRate(cfg.air.plan, lm.hierarchy ? lm.hp_mode : mode, AirStage::StageA,
+                                    kAirPreambleRestarts, cfg.air.preamble_long_syms);
+    double both = rate.bitsPerSecond();
+    if (lm.hierarchy)
+        both += airNetRate(cfg.air.plan, lm.lp_mode, AirStage::StageA, kAirPreambleRestarts,
+                           cfg.air.preamble_long_syms).bitsPerSecond();
     (void)countSuperframes(tx, 1);   // past the first superframe
     const SuperframeCount c = countSuperframes(tx, 2);
     const double air = static_cast<double>(c.samples) / cfg.ofdm.sample_rate;
@@ -352,7 +359,7 @@ void checkRate(const CarrierLinkConfig& cfg, uint8_t mode, const char* label) {
     std::printf("  %s mode %2u: predicted %10.1f bit/s, counted %10.1f bit/s (%.4f %%)\n", label,
                 static_cast<unsigned>(mode), predicted, measured, 100.0 * err);
     check(rate.ok && c.samples == 2 * rate.air_samples, "two superframes are 2 x airNetRate's samples");
-    check(std::fabs(predicted - rate.bitsPerSecond()) <= 1e-9 * predicted, "carrierNetBitrate is airNetRate's");
+    check(std::fabs(predicted - both) <= 1e-9 * predicted, "carrierNetBitrate is airNetRate's");
     check(err < 0.005, "net bit rate within 0.5 % of counted air time");
 }
 
@@ -365,7 +372,7 @@ void testNetBitrate() {
     }
     checkRate(configOf(bigParams(), {q12}, q12), q12, "4096    ");
     const CarrierLinkConfig cfg = configOf(OFDMParams{}, {q12}, q12);
-    check(carrierNetBitrate(cfg, 60) == 0.0, "undefined mode has no rate");
+    check(carrierNetBitrate(cfg, 46) == 0.0, "undefined mode has no rate");
 }
 
 // ---------------------------------------------------------------------
@@ -412,7 +419,7 @@ void testValidate() {
     check(mentions(s, "frame length in symbols"), "empty frame");
     std::printf("  %s\n", s.c_str());
 
-    c = good; c.tx_mode = 60;
+    c = good; c.tx_mode = 46;
     s = validateCarrierLinkConfig(c);
     check(mentions(s, "not defined"), "undefined mode");
     std::printf("  %s\n", s.c_str());

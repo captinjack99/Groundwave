@@ -327,10 +327,12 @@ uint8_t linkModeRefHeaderCopies(uint8_t mode_index) {
 float linkModeLossPointDb(uint8_t mode_index) {
     const LinkMode* m = linkMode(mode_index);
     if (!m) return std::numeric_limits<float>::quiet_NaN();
-    // Layered: the strong layer's point, the uniform base mode's plus its price.
+    // Layered: the strong layer's point. Modes 52 to 55 the uniform base mode's
+    // plus its price; from 56 on through CarrierTx, noise, and CarrierRx, rounded
+    // up to 0.1 dB (carrier_rx_layered_test loss).
     if (m->hierarchy) {
         static constexpr float hp[kLinkModeLayeredCount] = {
-            -1.02f, -0.01f, 0.25f, 1.41f, 3.59f, 5.26f, 6.55f, 8.84f, 6.55f, 8.84f, 7.58f, 10.34f};
+            -1.02f, -0.01f, 0.25f, 1.41f, 2.9f, 4.5f, 5.2f, 7.6f, 5.2f, 7.6f, 6.6f, 9.3f};
         return hp[mode_index - kLinkModeLayeredFrom];
     }
     // Through CarrierTx, noise, and CarrierRx (carrier_link_basic_test --losspoints).
@@ -358,9 +360,10 @@ float linkModeLossPointDb(uint8_t mode_index) {
     return linkModeRequiredEsN0Db(m->mod, m->rate, m->repeat);
 }
 
+// From mode 56 on measured as the strong layer's.
 float linkModeLpLossPointDb(uint8_t mode_index) {
     static constexpr float lp[kLinkModeLayeredCount] = {
-        8.2f, 5.4f, 9.4f, 6.5f, 9.4f, 6.5f, 12.4f, 9.4f, 14.8f, 11.9f, 14.8f, 11.9f};
+        8.2f, 5.4f, 9.4f, 6.5f, 9.5f, 6.7f, 11.7f, 8.7f, 13.7f, 10.6f, 13.7f, 10.6f};
     const LinkMode* m = linkMode(mode_index);
     if (!m || !m->hierarchy) return std::numeric_limits<float>::quiet_NaN();
     return lp[mode_index - kLinkModeLayeredFrom];
@@ -504,6 +507,14 @@ bool packetFits(uint8_t stream, const uint8_t* data, size_t len) {
     return stream < kLinkMaxStreams && len != 0 && len <= kLinkMaxPacketBytes && data;
 }
 
+/** Write the CRC-16 over header and data. */
+void sealPacket(std::vector<uint8_t>& p) {
+    const size_t n = p.size() - kLinkPacketCrcBytes;
+    const uint16_t crc = crc16Ccitt(p.data(), n);
+    p[n]     = static_cast<uint8_t>(crc >> 8);
+    p[n + 1] = static_cast<uint8_t>(crc & 0xFFu);
+}
+
 /** Header, data, and CRC-16: the packet as it goes into containers. */
 std::vector<uint8_t> packetBytes(uint8_t stream, const uint8_t* data, size_t len, uint8_t flags = 0) {
     std::vector<uint8_t> p(2 + len + kLinkPacketCrcBytes);
@@ -512,9 +523,7 @@ std::vector<uint8_t> packetBytes(uint8_t stream, const uint8_t* data, size_t len
     p[0] = static_cast<uint8_t>(hdr >> 8);
     p[1] = static_cast<uint8_t>(hdr & 0xFFu);
     std::memcpy(p.data() + 2, data, len);
-    const uint16_t crc = crc16Ccitt(p.data(), 2 + len);
-    p[2 + len] = static_cast<uint8_t>(crc >> 8);
-    p[3 + len] = static_cast<uint8_t>(crc & 0xFFu);
+    sealPacket(p);
     return p;
 }
 
@@ -524,8 +533,64 @@ bool LinkPacketizer::push(uint8_t stream, const uint8_t* data, size_t len, uint8
     if (!packetFits(stream, data, len) || flags > 3) return false;
     std::vector<uint8_t> p = packetBytes(stream, data, len, flags);
     bytes_ += p.size();
-    q_.push_back(std::move(p));
+    q_.push_back({std::move(p), PacketRole::Ordinary, 0});
     return true;
+}
+
+bool LinkPacketizer::pushPair(uint8_t stream, const uint8_t* data, size_t len, PacketRole role, uint64_t n) {
+    if (!push(stream, data, len)) return false;
+    q_.back().role = role;
+    q_.back().n = n;
+    if (role == PacketRole::Side) ++sides_;
+    return true;
+}
+
+/** The flags of a packet whose header goes into the next container. */
+void LinkPacketizer::mark(Queued& p) const {
+    const uint8_t was = p.bytes[1] & 3u;
+    uint8_t flags = was;
+    if (p.role != PacketRole::Ordinary)
+        flags = layered_ ? kPairFlagSequence[p.n % 64] : static_cast<uint8_t>(p.role);
+    else if (!layered_ && was == 3)
+        flags = 0;
+    if (flags == was) return;
+    p.bytes[1] = static_cast<uint8_t>((p.bytes[1] & ~3u) | flags);
+    sealPacket(p.bytes);
+}
+
+std::vector<LinkPacketizer::TakenSide> LinkPacketizer::takeSides() {
+    std::vector<TakenSide> out;
+    if (sides_ == 0) return out;
+    out.reserve(sides_);
+    std::deque<Queued> keep;
+    size_t kept = 0, next = 0;   // bytes kept, and the first Side whose Mid was not met
+    for (size_t i = 0; i < q_.size(); ++i) {
+        Queued& p = q_[i];
+        const uint8_t stream = static_cast<uint8_t>(p.bytes[0] >> 5);
+        const bool started = i == 0 && off_ > 0;
+        if (p.role == PacketRole::Side && !started) {
+            TakenSide s;
+            s.data.assign(p.bytes.begin() + 2, p.bytes.end() - static_cast<std::ptrdiff_t>(kLinkPacketCrcBytes));
+            s.stream = stream;
+            s.n = p.n;
+            bytes_ -= p.bytes.size();
+            out.push_back(std::move(s));
+            continue;
+        }
+        kept += p.bytes.size() - (started ? off_ : 0);
+        if (p.role == PacketRole::Mid) {
+            for (size_t k = next; k < out.size(); ++k)
+                if (out[k].mid_end == 0 && out[k].stream == stream && out[k].n == p.n) {
+                    out[k].mid_end = kept;
+                    break;
+                }
+            while (next < out.size() && out[next].mid_end != 0) ++next;
+        }
+        keep.push_back(std::move(p));
+    }
+    q_ = std::move(keep);
+    sides_ = 0;
+    return out;
 }
 
 bool LinkPacketizer::pushService(const uint8_t* data, size_t len) {
@@ -538,13 +603,13 @@ bool LinkPacketizer::pushService(const uint8_t* data, size_t len) {
 }
 
 size_t LinkPacketizer::serviceBytes() const {
-    return svc_.size() + (front_is_service_ && off_ > 0 ? q_.front().size() - off_ : 0);
+    return svc_.size() + (front_is_service_ && off_ > 0 ? q_.front().bytes.size() - off_ : 0);
 }
 
 LinkServiceShare LinkPacketizer::serviceShare() const {
     LinkServiceShare s;
     if (off_ > 0) {
-        s.head = q_.front().size() - off_;
+        s.head = q_.front().bytes.size() - off_;
         s.head_is_service = front_is_service_;
     }
     s.waiting = svc_.size();
@@ -571,6 +636,7 @@ void LinkPacketizer::clear() {
     front_is_service_ = false;
     bytes_ = 0;
     off_ = 0;
+    sides_ = 0;
 }
 
 size_t LinkPacketizer::fillContainer(uint8_t* data, size_t data_bytes,
@@ -581,7 +647,7 @@ size_t LinkPacketizer::fillContainer(uint8_t* data, size_t data_bytes,
 
     // The packet left over from the previous container comes first.
     if (!q_.empty() && off_ > 0) {
-        const auto& f = q_.front();
+        const auto& f = q_.front().bytes;
         const size_t take = std::min(f.size() - off_, data_bytes);
         std::memcpy(data, f.data() + off_, take);
         off_ += take;
@@ -599,10 +665,12 @@ size_t LinkPacketizer::fillContainer(uint8_t* data, size_t data_bytes,
         // A packet boundary: the service message goes first.
         front_is_service_ = !svc_.empty();
         if (front_is_service_) {
-            q_.push_front(std::move(svc_));
+            q_.push_front({std::move(svc_), PacketRole::Ordinary, 0});
             svc_.clear();
         }
-        const auto& f = q_.front();
+        mark(q_.front());
+        if (q_.front().role == PacketRole::Side) --sides_;
+        const auto& f = q_.front().bytes;
         const size_t take = std::min(f.size(), rem);
         std::memcpy(data + pos, f.data(), take);
         pos += take;
@@ -674,6 +742,7 @@ void LinkDepacketizer::finishPacket() {
     if (ok) {
         d.resize(len);
         const bool service = service_apart_ && partial_pkt_.stream == kLinkServiceStream;
+        if (observer_ && !service) observer_->packet(partial_pkt_);
         std::deque<LinkPacket>& q = service ? service_out_ : out_;
         q.push_back(std::move(partial_pkt_));
         ++(service ? stats_.service_packets : stats_.packets);
@@ -683,6 +752,7 @@ void LinkDepacketizer::finishPacket() {
         }
     } else {
         ++stats_.packet_crc_failures;
+        if (observer_) observer_->gap();
     }
     partial_pkt_ = LinkPacket();
     partial_len_ = 0;
@@ -691,12 +761,25 @@ void LinkDepacketizer::finishPacket() {
 void LinkDepacketizer::onLost(unsigned count) {
     if (count == 0) count = 1;
     stats_.containers_lost += count;
+    if (observer_) observer_->lost(count);
     dropPartial();
     resync_ = true;
     expect_seq_ = static_cast<uint8_t>((expect_seq_ + count) & 31u);
 }
 
+bool LinkDepacketizer::amend(const PairPacket& packet) {
+    for (auto p = out_.rbegin(); p != out_.rend() && p->tag >= packet.tag; ++p) {
+        if (p->tag != packet.tag) continue;
+        p->role = packet.role;
+        p->pair_known = packet.pair_known;
+        p->pair = packet.pair;
+        return true;
+    }
+    return false;
+}
+
 void LinkDepacketizer::onStreamBreak() {
+    if (observer_) observer_->gap();
     dropPartial();
     resync_ = true;
 }
@@ -708,12 +791,14 @@ void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t 
         if (hdr == 0) break;                             // padding to the end
         if ((hdr & 3u) == 3u && !layered_) {             // no role has this value
             ++stats_.bad_containers;
+            if (observer_) observer_->gap();
             resync_ = true;
             return;
         }
         const size_t len = (hdr >> 2) & 0x7FFu;
         if (len == 0) {                                  // only 0x0000 is padding
             ++stats_.bad_containers;
+            if (observer_) observer_->gap();
             resync_ = true;
             return;
         }
@@ -725,6 +810,7 @@ void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t 
         partial_pkt_.superframe = superframe_;
         partial_pkt_.flags = static_cast<uint8_t>(hdr & 3u);
         partial_pkt_.layer = layer_;
+        partial_pkt_.layered = layered_;
         partial_pkt_.confidence = confidence_;
         partial_pkt_.data.assign(data + pos, data + pos + take);
         partial_len_ = len;
@@ -746,6 +832,11 @@ void LinkDepacketizer::onContainer(const uint8_t* data, size_t data_bytes,
     confidence_ = confidence;
     ++stats_.containers;
     seq = static_cast<uint8_t>(seq & 31u);
+    if (observer_) {
+        // A sequence number out of step tells of containers nobody reported.
+        if (have_seq_ && seq != expect_seq_) observer_->gap();
+        observer_->container();
+    }
     if (!resync_ && have_seq_ && seq != expect_seq_) {
         ++stats_.seq_gaps;
         dropPartial();
@@ -756,6 +847,7 @@ void LinkDepacketizer::onContainer(const uint8_t* data, size_t data_bytes,
 
     if (pointer != kLinkNoPointer && pointer >= data_bytes) {
         ++stats_.bad_containers;
+        if (observer_) observer_->gap();
         dropPartial();
         resync_ = true;
         return;
@@ -778,6 +870,7 @@ void LinkDepacketizer::onContainer(const uint8_t* data, size_t data_bytes,
             if (pointer == kLinkNoPointer) return;       // still in the same packet
             // The pointer says a header starts before this packet could end.
             ++stats_.bad_containers;
+            if (observer_) observer_->gap();
             dropPartial();
         } else {
             partial_ = false;

@@ -64,9 +64,13 @@ public:
 
     void container();
     void lost(size_t containers);
+    /** Packets may be missing though every container came: the numbers open. */
+    void gap() { breakRun(); }
 
     /** @param opus_stereo the stereo bit of the packet's Opus header */
     PairResult push(uint8_t flags, bool opus_stereo, uint64_t tag);
+
+
 
     /** True once the stream is taken for a pair stream. */
     bool isPair() const { return weak_ || pair_; }
