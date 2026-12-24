@@ -111,9 +111,9 @@ inline LinkRateInputs linkRateInputs(const AppState& s) {
     return in;
 }
 
-/** The inputs a preset would run with once loaded: its own carrier alone, with
- *  the preamble pin the session holds (applyPreset keeps it). Caller holds
- *  state.mtx. */
+/** The inputs a preset would run with once loaded: its own carrier 1, beside the
+ *  carrier 2 the session has and with the preamble pin it holds (applyPreset
+ *  keeps both). Caller holds state.mtx. */
 inline LinkRateInputs presetRateInputs(const AppState& s, const PresetConfig& p) {
     LinkRateInputs in = linkRateInputs(s);
     const uint8_t pin = in.frame.profile_long_syms;
@@ -122,7 +122,6 @@ inline LinkRateInputs presetRateInputs(const AppState& s, const PresetConfig& p)
     in.frame.profile_long_syms = pin;
     in.modem = p.modem;
     in.plan1.reset();
-    in.carrier2.enabled = false;
     return in;
 }
 

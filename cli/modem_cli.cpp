@@ -101,7 +101,8 @@ void usage() {
         "  --slip-notify      With --slip: also call notifySamplesLost() on the\n"
         "                     receiver, which then searches for the next preamble\n"
         "  --min-accepted p   Exit 5 when fewer than p percent of the received\n"
-        "                     codewords were accepted (default 100)\n"
+        "                     codewords were accepted (default 100), of either\n"
+        "                     layer when there are two\n"
         "  --max-lock-losses n  Exit 6 when the receiver lost lock more than n\n"
         "                     times (default 0)\n"
         "  --min-received p   Exit 7 when the receiver cut fewer than p percent of\n"
@@ -346,6 +347,8 @@ static int run(int argc, char** argv) {
             cli::say(stderr, "Error: %s\n", e.c_str());
             return 1;
         }
+        for (const std::string& n : fo.plan_notes)
+            cli::say(stderr, "Note: %s: %s\n", fo.plan_path.c_str(), n.c_str());
         cli::applyPlanMode(fo, mod, fec);
     }
     if (list_only) {
@@ -803,6 +806,12 @@ static int run(int argc, char** argv) {
         static_cast<unsigned long long>(st.codewords_ok),
         pct(st.codewords_ok, st.codewords),
         static_cast<unsigned long long>(packets_rx));
+    const CarrierRxLayerStats& side = st.layer[1];
+    const uint64_t side_codewords = side.codewords - side.again;
+    if (side_codewords > 0)
+        cli::say(stderr, "  Side's layer : %llu codewords, %llu OK (%.1f%%)\n",
+                 static_cast<unsigned long long>(side_codewords),
+                 static_cast<unsigned long long>(side.decoded), pct(side.decoded, side_codewords));
     // Only a run that transmitted locally knows what was sent.
     if (mode == "rx")
         cli::say(stderr, "  Payload match: n/a (rx mode has no local transmitter)\n");
@@ -879,6 +888,14 @@ static int run(int argc, char** argv) {
                      static_cast<unsigned long long>(st.codewords - st.codewords_ok),
                      static_cast<unsigned long long>(st.codewords),
                      pct(st.codewords_ok, st.codewords),
+                     static_cast<double>(min_accepted_pct));
+        return 5;
+    }
+    if (side_codewords > 0 && pct(side.decoded, side_codewords) < static_cast<double>(min_accepted_pct)) {
+        cli::say(stderr, "Error: %llu of %llu codewords of Side's layer failed; %.1f%% accepted "
+                     "is below --min-accepted %.1f (exit status 5).\n",
+                     static_cast<unsigned long long>(side.bad()),
+                     static_cast<unsigned long long>(side_codewords), pct(side.decoded, side_codewords),
                      static_cast<double>(min_accepted_pct));
         return 5;
     }

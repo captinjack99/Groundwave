@@ -233,6 +233,9 @@ void SideMixer::processPair(const float* mid, const float* side,
         }
         done += len;
     }
+    // In silence the powers fall for ever, and numbers that small are slow to work with.
+    if (power_received_ < 1e-20f) power_received_ = 0.0f;
+    if (power_synth_ < 1e-20f) power_synth_ = 0.0f;
 }
 
 void SideMixer::ordinary(const float* in, size_t channels, size_t n,

@@ -60,13 +60,14 @@ public:
     const OpusAudioEncoder& mid() const { return mid_; }
     const OpusAudioEncoder& side() const { return side_; }
 
-    /** A frame that was thrown away without being encoded still counts. */
-    void discard() { ++pair_; }
+    /** A frame that was thrown away without being encoded still counts, except
+     *  behind mono packets: the first pair after those has number 0. */
+    void discard() { if (in_pairs_) ++pair_; }
 
     /** The number of the next pair. An encoder that takes over from another in a
      *  running stream goes on with its count. */
     uint32_t nextPair() const { return pair_; }
-    void     startAt(uint32_t pair) { pair_ = pair; }
+    void     startAt(uint32_t pair) { pair_ = pair; in_pairs_ = pair != 0; }
 
 private:
     float split(const float* interleaved);
@@ -76,6 +77,7 @@ private:
     std::vector<float> mid_pcm_;
     std::vector<float> side_pcm_;
     uint32_t pair_ = 0;
+    bool     in_pairs_ = false;
     uint32_t quiet_frames_ = 0;
     uint32_t hangover_frames_;
 };

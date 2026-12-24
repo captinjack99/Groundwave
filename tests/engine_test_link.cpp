@@ -146,12 +146,18 @@ void testGuiChanges(QCoreApplication& app) {
         };
     };
     // An announced change keeps the lock and comes 1 to 2 superframes (of about
-    // 14 s here) after it is asked for; one asked for while another is pending
-    // follows that one.
+    // 14 s here) after it is asked for; one asked for before listeners were told
+    // of another takes its place.
     Return up, down;
+    int passed_over = 0;
     std::vector<Step> steps;
     steps.push_back({2.5, setMode(Modulation::QAM16, FECRate::Rate_2_3)});
-    addChange(steps, 2.6, 62.0, setMode(Modulation::QAM64, FECRate::Rate_3_4), up);     // supersedes
+    addChange(steps, 2.6, 62.0, setMode(Modulation::QAM64, FECRate::Rate_3_4), up);     // in its place
+    for (double t = 2.75; t < 62.0; t += 0.5)
+        steps.push_back({t, [&passed_over](AudioEngine& e, AppState&) {
+                             const auto log = e.txFrameLog();
+                             if (!log.empty() && log.back().modulation == Modulation::QAM16) ++passed_over;
+                         }});
     addChange(steps, 62.0, 97.0, setMode(Modulation::QPSK, FECRate::Rate_1_4), down);  // a low-rate mode
     // A change the transmitter cannot restart over: the whole link is rebuilt
     // while it runs.
@@ -185,6 +191,7 @@ void testGuiChanges(QCoreApplication& app) {
                   " new locks, " + counts(x.last) + ")");
     };
     announced(up, Modulation::QAM64, FECRate::Rate_3_4, "two changes 100 ms apart");
+    check(passed_over == 0, "the first of them never goes on the air");
     announced(down, Modulation::QPSK, FECRate::Rate_1_4, "down to QPSK 1/4");
     check(c.frames_tx < before_rebuild.frames_tx,
           "the mode changes kept the receiver; the cyclic prefix change rebuilt the link (" +
@@ -255,6 +262,42 @@ void testAnnouncedChange(QCoreApplication& app) {
     check(r.end.stats.frames_bad == 0 && r.end.stats.sync_state >= SyncState::Locked &&
               r.end.stats.frames_ok >= kMinFramesPerWindow,
           "no frame lost over the change (" + counts(r.end.stats) + ")");
+
+    // The station keys off just after the change and comes back in another mode: "Now" never
+    // names a mode that is not received.
+    std::vector<Step> gone_steps{steps.front()};
+    double off_at = -1.0;
+    int stage = 0, wrong = 0, shown = 0;
+    const int back = linkModeFor(Modulation::QPSK, FECRate::Rate_3_4);
+    for (double t = kChange + kLook; t < kEnd + 10.0; t += kLook)
+        gone_steps.push_back({t, [&, t](AudioEngine& e, AppState& st) {
+                                  const ModemStats s = snapshot(st).stats;
+                                  if (s.change_now) ++(s.change_mode == s.rx_mode ? shown : wrong);
+                                  if (stage == 0 && s.change_now) {
+                                      off_at = t;
+                                      stage = 1;
+                                  } else if (stage == 1 && t > off_at + 0.25) {
+                                      std::lock_guard<std::mutex> lk(st.mtx);
+                                      st.tx_enabled = false;
+                                      stage = 2;
+                                  } else if (stage == 2 && t > off_at + 0.75) {
+                                      {
+                                          std::lock_guard<std::mutex> lk(st.mtx);
+                                          st.ofdm.modulation = Modulation::QPSK;
+                                          st.frame.fec_rate  = FECRate::Rate_3_4;
+                                      }
+                                      e.onConfigChanged();
+                                      stage = 3;
+                                  } else if (stage == 3 && t > off_at + 1.85) {
+                                      std::lock_guard<std::mutex> lk(st.mtx);
+                                      st.tx_enabled = true;
+                                      stage = 4;
+                                  }
+                              }});
+    const Run again = runEngine(app, [](AppState&, AudioEngineConfig&) {}, kEnd + 10.0, gone_steps);
+    check(stage == 4 && shown > 0 && wrong == 0 && again.end.stats.rx_mode == back,
+          "off and on again in another mode: \"Now\" names the mode received (" + std::to_string(shown) + " looks, wrong in " +
+              std::to_string(wrong) + ")");
 }
 
 // A pair the mode table does not have (QPSK 2/5), set at the start and then

@@ -129,11 +129,20 @@ public:
      *  tables. */
     bool scheduleModeChange(uint8_t mode, uint64_t& Z_effective);
 
+    /** The scheduled change can still be taken back: the last period before its
+     *  superframe, whose length the change decides, has not been laid out. */
+    bool canCancelModeChange() const;
+    /** Takes it back: the frames are those of a stream it was never scheduled
+     *  on. False (nothing changed) unless canCancelModeChange(). */
+    bool cancelModeChange();
+
     /** No frame of superframe `Z_end` or later will be emitted: a robust mode's
      *  last period before it is shortened by the flush, so that everything sent
      *  arrives. False (nothing changed) before `start`, or when the last period
      *  before `Z_end` has already been laid out. `start` forgets the end. */
     bool scheduleEnd(uint64_t Z_end);
+    /** Forgets the end, unless the last period before it has been laid out. */
+    bool cancelEnd();
 
     /** Write the S x D data cells of frame `f` of superframe `Z` to `out`. The
      *  frame must be the one after the last emitted. Containers come from
@@ -325,6 +334,9 @@ public:
 
     /** As AirStreamEncoder::scheduleModeChange. */
     bool scheduleModeChange(uint8_t mode, uint64_t& Z_effective);
+    /** As in AirStreamEncoder, for both layers. */
+    bool canCancelModeChange() const;
+    bool cancelModeChange();
 
     /** As AirStreamEncoder::emitFrame. `weak` is read only in a layered mode. */
     bool emitFrame(uint64_t Z, uint32_t f, LinkPacketizer& strong, LinkPacketizer& weak,

@@ -12,7 +12,7 @@
  * For the announcement a listener demodulates what CarrierTx sends, with known
  * timing, and hears of a change from the link-control message alone.
  *
- * Usage: carrier_air_restart_test <restart | hole | mode | announce | papr>
+ * Usage: carrier_air_restart_test <restart | hole | mode | announce | withdrawn | papr>
  */
 #include "air_control.hpp"
 #include "air_test_signal.hpp"
@@ -732,6 +732,75 @@ void announceRandom(const airtest::Plan& pl, uint32_t seed) {
                 a.changes, a.copies.size(), holes, restarts, a.untold);
 }
 
+// A change taken back before a copy of its announcement has left: the signal is
+// that of a transmitter nobody asked, bit for bit. Later it stands, and the
+// request for the old mode waits behind it.
+void withdrawn(const airtest::Plan& pl) {
+    const std::vector<uint8_t> modes{12, 32, 48, 60, 61, 52};
+    // Dense, robust, and repeated modes, one layer and two, and the same strong layer twice.
+    const std::vector<std::pair<uint8_t, uint8_t>> pairs{{12, 32}, {32, 48}, {48, 12}, {12, 60}, {60, 48}, {60, 61}, {61, 52}, {52, 32}};
+    size_t back = 0, stood = 0, replaced = 0;
+    for (const auto& [A, B] : pairs) {
+        for (const auto& [ask, wait] : {std::pair<int, int>{70, 0}, {81, 40}, {125, 2}, {125, 4}, {100, 60}, {127, 70}}) {
+            const std::string tag = std::string(pl.name) + " " + std::to_string(A) + " to " + std::to_string(B) + " at " +
+                                    std::to_string(ask) + ", back after " + std::to_string(wait);
+            const CarrierLinkConfig cfg = configFor(pl.p, modes, A);
+            CarrierTx tx(cfg), quiet(cfg);
+            tx.setAnnounce(true);
+            quiet.setAnnounce(true);
+            uint32_t id = 0;
+            ComplexBuf a, b;
+            bool same_so_far = true, withdrew = false, saw_b = false;
+            for (int i = 0; i < 64 * 5; ++i) {
+                while (tx.queuedBytes() < tx.framePayloadBytes() + 400 && quiet.queuedBytes() < 60000) {
+                    const LinkPacket p = airtest::testPacket(id++);
+                    tx.push(p.stream % 7, p.data.data(), p.data.size());
+                    quiet.push(p.stream % 7, p.data.data(), p.data.size());
+                }
+                if (i == ask) check(tx.setMode(B) && tx.pendingMode() == B && tx.canWithdraw(), tag + ": scheduled");
+                if (i == ask + wait) {
+                    withdrew = tx.canWithdraw();
+                    check(tx.setMode(A), tag + ": taken back");
+                    if (withdrew) check(tx.pendingMode() == -1 && tx.queuedMode() == -1, tag + ": nothing is pending");
+                    else check(tx.pendingMode() == (tx.mode() == B ? A : B) && tx.queuedMode() == (tx.mode() == B ? -1 : int(A)),
+                               tag + ": it waits behind the change");
+                }
+                saw_b = saw_b || tx.mode() == B;
+                a.clear();
+                b.clear();
+                tx.emitFrame(a);
+                quiet.emitFrame(b);
+                if (i < ask || (i >= ask + wait && withdrew)) same_so_far = same_so_far && same(a, b);
+            }
+            if (withdrew) {
+                ++back;
+                check(same_so_far && !saw_b && tx.stats().changes_unannounced == 0 && tx.stats().change_copies == 0,
+                      tag + ": the signal is that of a transmitter nobody asked");
+            } else {
+                ++stood;
+                check(saw_b && tx.mode() == A && tx.stats().change_copies > 0, tag + ": a change listeners were told of is made");
+            }
+        }
+        // Another mode in its place: it is announced, and the first never goes on the air.
+        const uint8_t C = A != 12 && B != 12 ? 12 : A != 32 && B != 32 ? 32 : 48;
+        CarrierTx tx(configFor(pl.p, modes, A));
+        tx.setAnnounce(true);
+        ComplexBuf out;
+        bool saw_b = false;
+        for (int i = 0; i < 64 * 4; ++i) {
+            if (i == 70) check(tx.setMode(B) && tx.setMode(C) && tx.pendingMode() == C && tx.queuedMode() == -1, "one in place of another");
+            saw_b = saw_b || tx.mode() == B;
+            out.clear();
+            tx.emitFrame(out);
+        }
+        check(!saw_b && tx.mode() == C && tx.stats().change_copies > 0 && tx.stats().changes_unannounced == 0,
+              std::string(pl.name) + ": " + std::to_string(C) + " takes the place of " + std::to_string(B));
+        ++replaced;
+    }
+    check(back > 0 && stood > 0, std::string(pl.name) + ": both cases came up");
+    std::printf("  withdrawn %s: %zu taken back, %zu too late, %zu replaced\n", pl.name, back, stood, replaced);
+}
+
 // restart() and a hole around an announcement.
 void announceRestart(const airtest::Plan& pl) {
     const std::string tag = std::string(pl.name) + " restart while announced";
@@ -932,8 +1001,12 @@ int main(int argc, char** argv) {
         else if (part == "hole") testHole();
         else if (part == "mode") testModes();
         else if (part == "announce") testAnnounce();
-        else if (part == "papr") testReducer();
-        else { std::printf("usage: carrier_air_restart_test <restart | hole | mode | announce | papr>\n"); return 2; }
+        else if (part == "withdrawn") {
+            const std::vector<airtest::Plan> v = plans();
+            withdrawn(v[0]);
+            withdrawn(v[1]);
+        } else if (part == "papr") testReducer();
+        else { std::printf("usage: carrier_air_restart_test <restart | hole | mode | announce | withdrawn | papr>\n"); return 2; }
     } catch (const std::exception& e) {
         check(false, std::string("unexpected exception: ") + e.what());
     }

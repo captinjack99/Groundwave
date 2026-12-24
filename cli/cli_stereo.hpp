@@ -122,6 +122,10 @@ inline bool planSend(const StereoOptions& so, const CarrierLinkConfig& cfg, uint
         err = "--stereo opus and --stereo ms need a two-channel input.";
         return false;
     }
+    if (so.side_bps != 0 && (so.choice == StereoChoice::Opus || so.choice == StereoChoice::Mono)) {
+        err = "--side-bps goes with Mid and Side, not with --stereo opus or --stereo mono.";
+        return false;
+    }
     const double net[2] = {layerNetBitrate(cfg, mode, 0), layerNetBitrate(cfg, mode, 1)};
     if (p.layered) {
         p.bps      = so.mid_bps != 0 ? so.mid_bps : layerDefaultBps(net[0]);

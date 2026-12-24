@@ -51,8 +51,8 @@ struct StreamTx {
     std::array<std::unique_ptr<AirPilotSigns>, 256> words;
     AirPilotSigns*    signs = nullptr;   // those of the frame being modulated
     // A mode change in the making. The encoder holds one, `pending`, for the
-    // superframe `pending_Z`; a later request waits in `queued` until that one
-    // is on the air. `held` is true while the encoder is still to be told of
+    // superframe `pending_Z`; a later request takes its place while no listener
+    // has been told of it, and then waits in `queued` until that one is on the air. `held` is true while the encoder is still to be told of
     // `pending`, after a jump over a hole.
     int      pending   = -1;
     uint64_t pending_Z = 0;
@@ -149,12 +149,25 @@ struct StreamTx {
         held      = true;
     }
 
+    // The pending change can be taken back: changes are announced, no copy of
+    // this one's announcement has left, and no cell depends on it.
+    bool canWithdraw() const {
+        return pending >= 0 && announce && copies == 0 && (held || enc.canCancelModeChange());
+    }
+
     // `mode` can be sent (the caller has asked).
     bool setMode(uint8_t mode) {
         prepare(mode);
         if (pending >= 0) {
-            queued = mode == pending ? -1 : mode;
-            return true;
+            if (mode == pending || !canWithdraw()) {
+                queued = mode == pending ? -1 : mode;
+                return true;
+            }
+            if (!held && !enc.cancelModeChange())
+                throw std::logic_error("CarrierTx: the stream encoder kept a mode change it could take back");
+            held = false;
+            pending = queued = -1;
+            pk.clearService();
         }
         if (mode == enc.currentMode()) return true;
         if (fresh) {
@@ -509,6 +522,10 @@ size_t CarrierTx::framesUntilSent(int layer) const {
 }
 
 int CarrierTx::pendingMode() const { return impl_->air.pending; }
+
+int CarrierTx::queuedMode() const { return impl_->air.queued; }
+
+bool CarrierTx::canWithdraw() const { return impl_->air.canWithdraw(); }
 
 uint64_t CarrierTx::pendingSuperframe() const {
     return impl_->air.pending >= 0 ? impl_->air.pending_Z : 0;

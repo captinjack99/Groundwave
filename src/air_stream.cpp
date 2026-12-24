@@ -313,6 +313,14 @@ struct AirStreamEncoder::Impl {
 
     size_t nextPayload(LinkServiceShare* share) const;
 
+    /** The last period before superframe `Z` has been laid out. */
+    bool laidBefore(uint64_t Z) const {
+        if (Z > Zn + 1) return false;
+        if (Z <= Zn) return true;
+        const PeriodInfo last = periodOf(fr, cfg.preamble_restarts, cfg.P_pre, Z * kAirSuperframeFrames - 1);
+        return fn >= last.f_r && laid;
+    }
+
     Conv* convFor(uint64_t B_c, uint64_t P) {
         for (auto& c : convs)
             if (c->B_c == B_c && c->P == P) return c.get();
@@ -568,8 +576,7 @@ bool AirStreamEncoder::scheduleModeChange(uint8_t mode, uint64_t& Z_effective) {
     }
     const PeriodInfo last = periodOf(m.fr, m.cfg.preamble_restarts, m.cfg.P_pre,
                                      m.Zn * kAirSuperframeFrames + (kAirSuperframeFrames - 1));
-    const bool laid_last = (m.fn >= last.f_r) && m.laid;
-    const uint64_t Z_e = m.Zn + (laid_last ? 2 : 1);
+    const uint64_t Z_e = m.Zn + (m.laidBefore(m.Zn + 1) ? 2 : 1);
     // Build the flush layout of the last old period now, off the real-time path.
     if (needsFlush(*m.cur, *nm)) {
         std::string why;
@@ -581,12 +588,31 @@ bool AirStreamEncoder::scheduleModeChange(uint8_t mode, uint64_t& Z_effective) {
     return true;
 }
 
+bool AirStreamEncoder::canCancelModeChange() const {
+    const Impl& m = *impl_;
+    return m.ok && m.started && m.pend && !m.laidBefore(m.pend_Z);
+}
+
+bool AirStreamEncoder::cancelModeChange() {
+    if (!canCancelModeChange()) return false;
+    impl_->pend = nullptr;
+    return true;
+}
+
+bool AirStreamEncoder::cancelEnd() {
+    Impl& m = *impl_;
+    constexpr uint64_t kNever = std::numeric_limits<uint64_t>::max();
+    if (m.end_Z == kNever || m.laidBefore(m.end_Z)) return false;
+    m.end_Z = kNever;
+    return true;
+}
+
 bool AirStreamEncoder::scheduleEnd(uint64_t Z_end) {
     Impl& m = *impl_;
     if (!m.ok || !m.started || Z_end <= m.Zn) return false;
     const PeriodInfo last = periodOf(m.fr, m.cfg.preamble_restarts, m.cfg.P_pre,
                                      Z_end * kAirSuperframeFrames - 1);
-    if (Z_end == m.Zn + 1 && m.fn >= last.f_r && m.laid) return false;
+    if (m.laidBefore(Z_end)) return false;
     // Build the flush layout now, off the real-time path.
     const ModeCtx& mode = (m.pend && m.pend_Z < Z_end) ? *m.pend : *m.cur;
     if (mode.robust()) {
@@ -1342,6 +1368,25 @@ bool AirLayeredEncoder::scheduleModeChange(uint8_t mode, uint64_t& Z_effective) 
     m.pend_Z = Z;
     m.has_pend = true;
     Z_effective = Z;
+    return true;
+}
+
+bool AirLayeredEncoder::canCancelModeChange() const {
+    const Impl& m = *impl_;
+    return m.has_pend && m.hp.canCancelModeChange();
+}
+
+bool AirLayeredEncoder::cancelModeChange() {
+    Impl& m = *impl_;
+    if (!canCancelModeChange()) return false;
+    // The layers lay out the same periods at the same frames, so the weak one
+    // can go back whenever the strong one can. One that was to begin with the
+    // change is started anew by the next layered mode.
+    if (layerModes(m.cur).alpha &&
+        !(layerModes(m.pend).alpha ? m.lp->cancelModeChange() : m.lp->cancelEnd()))
+        return false;
+    m.hp.cancelModeChange();
+    m.has_pend = false;
     return true;
 }
 

@@ -178,6 +178,9 @@ void testLine() {
     const std::string still = linkModeName(s.tx_mode_now) + ", " + name + " in 14 s";
     check(txChangeText(s) == "Still " + still, txChangeText(s));
     check(txChangeLines(quiet, &s) == "Carrier 2: still " + still, txChangeLines(quiet, &s));
+    s.tx_change_then = s.tx_mode_now;
+    check(txChangeText(s) == "Still " + still + ", then " + linkModeName(s.tx_mode_now), txChangeText(s));
+    s.tx_change_then = -1;
     clearRxReadouts(s);
     check(modeChangeText(s).empty(), "a lost lock takes the line away");
     check(txChangeText(s) == "Still " + still, "and leaves the sender's");

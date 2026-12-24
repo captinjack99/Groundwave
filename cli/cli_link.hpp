@@ -309,6 +309,7 @@ struct FrameOptions {
     FECRate strong = FECRate::Rate_1_2, weak = FECRate::Rate_1_2;
     int alpha = 0;                     ///< --alpha; 0 = not given
     uint8_t layered_mode = 0;          ///< set by resolveFrameOptions; 0 = one layer
+    std::vector<std::string> plan_notes;   ///< what the loader said about the plan file, for the tool to print
 };
 
 inline bool isFrameOption(const std::string& a) {
@@ -417,9 +418,8 @@ inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
     std::stringstream buf;
     buf << in.rdbuf();
     AppState st;
-    std::vector<std::string> notes;
     std::string refusal;
-    if (!loadConfigDocument(buf.str(), st, notes, refusal)) {
+    if (!loadConfigDocument(buf.str(), st, fo.plan_notes, refusal)) {
         err = refusal;
         return false;
     }

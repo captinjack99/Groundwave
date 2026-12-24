@@ -289,20 +289,24 @@ bool rising(const std::vector<uint32_t>& ids) {
     return true;
 }
 
-/// `modes[0]` on the air, then the others in turn, each asked for with the one before.
+/// `modes[0]` on the air, then the others in turn, each asked for as soon as listeners
+/// have been told of the one before.
 void followCase(size_t pi, const std::vector<uint8_t>& modes, double esn0, uint32_t announce_from, bool looks = false) {
     Sent s(plans()[pi].p, modes);
     double worst = -100.0;
     for (const uint8_t m : modes) worst = std::max(worst, static_cast<double>(linkModeLossPointDb(m)));
     s.emit(1);
     if (announce_from == 0) s.tx.setAnnounce(true);
-    for (size_t i = 1; i < modes.size(); ++i) check(s.tx.setMode(modes[i]), "the change is taken");
-    for (size_t left = modes.size() - 1; left > 0;) {
+    check(s.tx.setMode(modes[1]), "the change is taken");
+    size_t asked = 2, left = modes.size() - 1;
+    for (size_t n = 0; left > 0 && n < 4 * modes.size() * kAirSuperframeFrames; ++n) {
+        if (asked < modes.size() && !s.tx.canWithdraw()) check(s.tx.setMode(modes[asked++]), "the change is taken");
         const uint8_t was = s.tx.mode();
         if (!s.tx.announce() && s.tx.framesUntilModeChange() <= kAirSuperframeFrames - announce_from) s.tx.setAnnounce(true);
         s.emit(1);
         left -= s.tx.mode() != was;
     }
+    check(left == 0, "every mode asked for went on the air");
     s.emit(30);
     ComplexBuf y = s.x;
     addNoise(y, 0, y.size(), s.sigma2(esn0 + worst), 900 + pi);

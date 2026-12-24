@@ -4,8 +4,10 @@
  */
 #pragma once
 #include "../../include/config_json.hpp"
+#include "../../include/link_rate.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -26,7 +28,7 @@ struct FrameProfileNote {
 
 inline FrameProfileNote frameProfileNote(const OFDMParams& o, const FrameParams& f) {
     FrameProfileNote n;
-    const int base = linkModeFor(o.modulation, f.fec_rate);
+    const int base = linkModeOf(o, f);
     if (base < 0) return n;
     const std::vector<uint8_t> declared{static_cast<uint8_t>(base)};
     try {
@@ -52,7 +54,7 @@ inline FrameProfileNote frameProfileNote(const OFDMParams& o, const FrameParams&
 /** The long-symbol count automatic gives the configured mode on this carrier,
  *  the lowest a pin accepts; 0 when the carrier cannot be framed. */
 inline unsigned derivedLongSyms(const OFDMParams& o, const FrameParams& f) {
-    const int base = linkModeFor(o.modulation, f.fec_rate);
+    const int base = linkModeOf(o, f);
     if (base < 0) return 0;
     FrameParams unpinned = f;
     unpinned.profile_long_syms = 0;
@@ -78,6 +80,46 @@ inline std::string presetPinProblem(const AppState& s, int slot) {
     FrameParams f = pc.frame;
     f.profile_long_syms = s.frame.profile_long_syms;
     return frameProfileNote(pc.ofdm, f).problem;
+}
+
+/**
+ * Loads preset `slot` onto carrier 1. When it does not, it changes nothing and
+ * returns the sentence that says why: an empty slot, a value out of range,
+ * modes that need a longer preamble than the pinned one, or carriers that can
+ * run now and could not with the preset (carrier 2 in its way, for one), so
+ * that a preset never takes a station off the air. Settings that cannot run
+ * now are replaced by any preset. Takes state.mtx. Call it on the window's
+ * thread, which alone edits the presets.
+ */
+inline std::string loadPreset(AppState& s, int slot) {
+    if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return "There is no such slot.";
+    LinkRateInputs now, then;
+    {
+        std::lock_guard<std::mutex> lock(s.mtx);
+        const PresetConfig& pc = s.presets[static_cast<size_t>(slot)];
+        if (!pc.valid) return "The slot is empty.";
+        // A preset is guard-based (applyPreset clears the plan), so its
+        // numerology is checked too.
+        std::vector<std::string> errors;
+        OFDMParams o = pc.ofdm; FrameParams f = pc.frame; ModemConfig m = pc.modem;
+        validateParams(o, f, m, "", errors, false);
+        if (!errors.empty()) return errors.front();
+        const std::string pin = presetPinProblem(s, slot);
+        if (!pin.empty()) return pin;
+        now  = linkRateInputs(s);
+        then = presetRateInputs(s, pc);
+    }
+    // Two carriers' filters are planned for this: not under the lock.
+    const LinkRate rate = carrierLinkRate(then, 0);
+    if (!rate.ok && carrierLinkRate(now, 0).ok) {
+        then.carrier2.enabled = false;
+        return now.carrier2.enabled && carrierLinkRate(then, 0).ok
+                   ? rate.refusal + " With carrier 2 off this preset can run."
+                   : rate.refusal;
+    }
+    std::lock_guard<std::mutex> lock(s.mtx);
+    s.applyPreset(slot);
+    return {};
 }
 
 /**

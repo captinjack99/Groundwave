@@ -641,10 +641,12 @@ struct ModemStats {
     float      layer_margin_db[2] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()};
     uint64_t   layer_codewords[2] = {};      ///< decoded, failed, and lost
     uint64_t   layer_codewords_bad[2] = {};  ///< failed and lost
-    // The transmitter's own: the mode on the air, the one it has scheduled, and
-    // the air time left until then (txChangeText()).
+    // The transmitter's own: the mode on the air, the one it has scheduled, the
+    // one asked for behind it, and the air time left until the scheduled one
+    // (txChangeText()).
     uint8_t    tx_mode_now       = 0;
     int        tx_change_mode    = -1;  ///< -1 none
+    int        tx_change_then    = -1;  ///< -1 none
     float      tx_change_seconds = 0.f;
     // snr_db, evm_percent, cfo_total_hz, and clock_ppm are NaN while there is
     // no figure: without a lock, and for the EVM until a codeword has decoded.

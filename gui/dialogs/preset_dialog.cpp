@@ -203,17 +203,9 @@ void PresetDialog::refreshTable() {
 
 void PresetDialog::onRowDoubleClicked(int row, int /*col*/) {
     if (!state_.presets[static_cast<size_t>(row)].valid) return;
-    std::string pin;
-    {
-        // applyPreset mutates ofdm/frame/modem, which the engine thread
-        // reads under state_.mtx every tick — hold the lock for the write.
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        pin = presetPinProblem(state_, row);
-        if (pin.empty()) state_.applyPreset(row);
-    }
-    if (!showRefusal(row, pin)) return;
+    if (!showRefusal(row, loadPreset(state_, row))) return;
     refreshTable();
-    emit presetLoaded();   // emitted OUTSIDE the lock (handler re-locks)
+    emit presetLoaded();   // the handler takes the state lock
 }
 
 bool PresetDialog::showRefusal(int row, const std::string& why) {
@@ -238,17 +230,7 @@ void PresetDialog::onSelectionChanged() {
 void PresetDialog::onLoad() {
     auto rows = table_->selectionModel()->selectedRows();
     if (rows.isEmpty()) return;
-    int row = rows.first().row();
-    if (!state_.presets[static_cast<size_t>(row)].valid) return;
-    std::string pin;
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        pin = presetPinProblem(state_, row);
-        if (pin.empty()) state_.applyPreset(row);
-    }
-    if (!showRefusal(row, pin)) return;
-    refreshTable();
-    emit presetLoaded();   // emitted OUTSIDE the lock (handler re-locks)
+    onRowDoubleClicked(rows.first().row(), 0);
 }
 
 void PresetDialog::onSave() {

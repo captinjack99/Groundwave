@@ -388,17 +388,23 @@ public:
      *  or a jump of markDiscontinuity()) the change applies at once, unless a
      *  scheduled change outlived the jump and is still pending, or the start put
      *  an announced mode in force; after that it is scheduled for a superframe
-     *  start 1 to 2 superframes later. A scheduled change is not cancelled or
-     *  replaced: the last request made while one is pending (which may be for the mode still in force) is
-     *  scheduled when the pending one has taken effect, and one for the pending
-     *  mode itself drops what waited behind it. mode() is the mode of the next
-     *  frame. Receivers are told only with setAnnounce(true). */
+     *  start 1 to 2 superframes later. With announcements on, a scheduled
+     *  change that no copy has named yet gives way to the next request, which
+     *  may be for the mode still in force: no listener knows of it
+     *  (canWithdraw()). Otherwise a scheduled change is not cancelled or
+     *  replaced: the last request made while one is pending is scheduled when
+     *  the pending one has taken effect, and one for the pending mode itself
+     *  drops what waited behind it. mode() is the mode of the next frame.
+     *  Receivers are told only with setAnnounce(true). */
     bool    setMode(uint8_t mode);
     uint8_t mode() const;
     /** The mode scheduled for pendingSuperframe(), or -1 when none is, until
-     *  the first frame of that superframe has been emitted. A request waiting
-     *  behind it is not reported. */
+     *  the first frame of that superframe has been emitted. */
     int      pendingMode() const;
+    /** The request waiting behind the pending change, or -1. */
+    int      queuedMode() const;
+    /** A request for another mode would take the pending change's place. */
+    bool     canWithdraw() const;
     uint64_t pendingSuperframe() const;   ///< meaningful while pendingMode() >= 0
     /** Frames to be emitted before the first frame in pendingMode(), and the
      *  time they and their preambles take on the air. 0 when no change is
@@ -575,6 +581,10 @@ struct CarrierRxLayerStats {
     uint64_t decoded   = 0;
     uint64_t failed    = 0;
     uint64_t lost      = 0;        ///< a cell of theirs never came
+    uint64_t again     = 0;        ///< failed or lost in frames a move went back over (CarrierRxStats::frames_again)
+
+    /** Those neither decoded nor counted a second time. */
+    uint64_t bad() const { return codewords - decoded - again; }
 };
 
 struct CarrierRxStats {

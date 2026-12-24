@@ -49,7 +49,8 @@ public:
     explicit StereoDialog(const LinkRateInputs& in, QWidget* parent = nullptr);
 
     /** The carrier changed while the dialog is open: work the figures out
-     *  again and keep the choice. */
+     *  again and keep the choice, unless another stereo mode was set (a preset
+     *  or a file was loaded): that one is shown then. */
     void setCarrier(const LinkRateInputs& in);
 
     /** The chosen layered mode, or 0 for off. */
@@ -60,6 +61,7 @@ private:
     void refreshNotes();
 
     std::array<StereoModeFigures, kLinkModeLayeredCount> figures_{};
+    uint8_t           set_mode_ = 0;      ///< the carrier's mode when last shown
     HierFlowWidget*   flow_   = nullptr;  ///< the chosen mode drawn
     QCheckBox*        enable_ = nullptr;
     QTreeWidget*      list_   = nullptr;

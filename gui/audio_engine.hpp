@@ -823,7 +823,7 @@ private:
         double           change_done_s = 0.0;    ///< receive: air time that line has left
         double           lane_grow_s = 0.0;       ///< receive: reserve asked for before the last announced change
         int              announced_mode = -1;    ///< transmit: the announced change not yet on the air, -1 none
-        int              leaving_mode = -1;      ///< transmit: the mode on the air until then, -1 none
+        std::vector<int> leaving_modes;          ///< transmit: on the air until then: the mode of now, and one announced before
         uint64_t         rx_rule_acq_seen = 0;   ///< CarrierRxStats::acquisitions the status rule has seen
         /// "Signal found, too weak" or the mode, while locked; made with the link.
         std::optional<AirStatusRule> status_rule;

@@ -109,10 +109,11 @@ private:
      *  want to recover. */
     bool session_save_blocked_ = false;
 
-    /** Check that preset `slot` would leave valid modem/OFDM parameters
-     *  (validateParams on copies). On a problem `why` holds the sentence and
-     *  nothing is applied. Call with state_.mtx held. */
-    bool presetUsable(int slot, QString& why) const;
+    /** loadPreset() for slot `slot`, then presetApplied(). A refusal goes to
+     *  the status bar behind `refused`, and nothing changes. */
+    bool takePreset(int slot, const QString& refused);
+    /** Shows a preset just loaded in every panel and gives it to the engine. */
+    void presetApplied();
     /** Apply the dark or light palette: swap the application stylesheet and
      *  move the runtime theme token the custom-painted instruments read,
      *  then repaint everything (a stylesheet change alone never reaches a

@@ -96,16 +96,23 @@ StereoDialog::StereoDialog(const LinkRateInputs& in, QWidget* parent) : QDialog(
     connect(buttons_, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
     figures_ = stereoModeFigures(in);
-    enable_->setChecked(in.frame.layered_mode != 0);
+    set_mode_ = in.frame.layered_mode;
+    enable_->setChecked(set_mode_ != 0);
     connect(enable_, &QCheckBox::toggled, this, [this]() { refreshNotes(); });
     connect(list_, &QTreeWidget::currentItemChanged, this, [this]() { refreshNotes(); });
     fill(in.frame.layered_mode != 0 ? in.frame.layered_mode : proposedStereoMode(figures_));
 }
 
 void StereoDialog::setCarrier(const LinkRateInputs& in) {
-    const int row = list_->currentItem() ? list_->indexOfTopLevelItem(list_->currentItem()) : -1;
+    const QTreeWidgetItem* item = list_->currentItem();
+    uint8_t select = item ? static_cast<uint8_t>(item->data(0, Qt::UserRole).toInt()) : uint8_t{0};
     figures_ = stereoModeFigures(in);
-    fill(row >= 0 ? figures_[static_cast<size_t>(row)].mode : proposedStereoMode(figures_));
+    if (in.frame.layered_mode != set_mode_) {
+        set_mode_ = in.frame.layered_mode;
+        if (set_mode_ != 0) select = set_mode_;
+        enable_->setChecked(set_mode_ != 0);
+    }
+    fill(select != 0 ? select : proposedStereoMode(figures_));
 }
 
 void StereoDialog::fill(uint8_t select) {

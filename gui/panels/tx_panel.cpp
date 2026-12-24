@@ -178,7 +178,7 @@ void TxPanel::buildUi() {
         row->addWidget(stereo_btn_);
         root->addLayout(row);
     }
-    stereo_status_ = makeValueLabel("Stereo: off");
+    stereo_status_ = makeValueLabel("Two layers: off");
     stereo_status_->setObjectName("stereo_status");
     stereo_status_->setWordWrap(true);
     root->addWidget(stereo_status_);
@@ -779,10 +779,21 @@ void TxPanel::refreshStereo() {
     stereo_btn_->setProperty("active", on);
     stereo_btn_->style()->unpolish(stereo_btn_);
     stereo_btn_->style()->polish(stereo_btn_);
-    QString text = "Stereo: off";
+    // Not "Stereo: off": a stream of two channels goes out in stereo on one
+    // layer as well.
+    QString text = "Two layers: off";
     QString why;
     if (on) {
-        const LinkRate rate = carrierLinkRate(in, 0);
+        CarrierLinkConfig cfg;
+        LinkRate rate = carrierLinkRate(in, 0, &cfg);
+        if (rate.ok) {
+            // The engine refuses a mode with less than voice needs in a layer.
+            const CarrierLayeredVoice voice = carrierLayeredVoice(cfg, in.frame.layered_mode);
+            if (voice.fit != CarrierVoiceFit::Fits) {
+                rate.ok = false;
+                rate.refusal = voice.why;
+            }
+        }
         if (rate.ok) {
             text = QString("Stereo: Mid %1 + Side %2 kb/s")
                        .arg(rate.layer_bps[0] / 1000.0, 0, 'f', 1)
@@ -794,6 +805,7 @@ void TxPanel::refreshStereo() {
     }
     stereo_status_->setText(text);
     stereo_status_->setToolTip(why);
+    emit carrierShown();
 }
 
 void TxPanel::setStereoMode(uint8_t mode) {

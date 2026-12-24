@@ -2494,6 +2494,7 @@ struct CarrierRx::Impl {
         bool     found;
         uint64_t frames;     ///< st.frames and failed codewords when it was noted
         uint64_t failed;
+        uint64_t failed_weak;
     };
     std::deque<PreamblePlace> places;   ///< of this lock, whose samples are held, oldest first
     /// The drift retunes of this lock on samples still held, oldest first.
@@ -2540,7 +2541,8 @@ struct CarrierRx::Impl {
     /// Note the place of a preamble, ahead of the frame about to be cut.
     void notePlace(uint64_t at, bool found) {
         places.push_back({at, air_f, frame_count, static_cast<double>(demod->fractionalCFOHz()), found,
-                          st.frames, st.codewords - st.codewords_ok});
+                          st.frames, st.codewords - st.codewords_ok,
+                          st.layer[1].codewords - st.layer[1].decoded});
         while (places.size() > 1 && places[1].n + kLookBehindFrames <= frame_count) places.pop_front();
         const uint64_t oldest = std::min(look_on ? look_place.at : places.front().at, places.front().at);
         size_t dead = 0;
@@ -2620,7 +2622,10 @@ struct CarrierRx::Impl {
             if (e.from + discGuard() >= p.at) disc_marks.push_back(e.from);
         ++st.lock_moves;
         st.frames_again += st.frames - p.frames;
-        st.codewords_again += st.codewords - st.codewords_ok - p.failed;
+        const uint64_t again_strong = st.codewords - st.codewords_ok - p.failed;
+        st.codewords_again += again_strong;
+        st.layer[0].again += again_strong;
+        st.layer[1].again += st.layer[1].codewords - st.layer[1].decoded - p.failed_weak;
         dep.onStreamBreak();
         dep_weak.onStreamBreak();
         startStream(word, counter, again);
@@ -2683,7 +2688,7 @@ struct CarrierRx::Impl {
     PreamblePlace placeAt(size_t n) const {
         for (size_t i = places.size(); i > 0; --i)
             if (places[i - 1].found && places[i - 1].n <= n && preambleHeld(places[i - 1])) return places[i - 1];
-        return {0, 0, 0, 0.0, false, 0, 0};
+        return {};
     }
 
     /// lookBack() over the last preamble interval, whatever the frames in it

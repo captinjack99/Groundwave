@@ -81,7 +81,7 @@ top of the stereo subcarrier.
   for an SCA.
 - **The emission mask.** The mask comes mainly from the guard carriers and the
   optional CP windowing (overlap-add; `cp_window_pct`, 0 to 25 % of the cyclic
-  prefix, in the `ofdm` block of a saved configuration). The transmit converter's
+  prefix, in the carrier's entry of a saved configuration). The transmit converter's
   low-pass is sized automatically for image rejection, with its passband flat to
   the outermost carrier, and short enough to stay within the cyclic prefix. A
   mask-critical deployment can raise `cp_window_pct` and, if it needs more, force

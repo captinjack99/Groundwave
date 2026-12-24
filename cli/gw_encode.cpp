@@ -198,6 +198,8 @@ static int run(int argc, char** argv) {
             cli::say(stderr, "Error: %s\n", e.c_str());
             return 1;
         }
+        for (const std::string& n : fo.plan_notes)
+            cli::say(stderr, "Note: %s: %s\n", fo.plan_path.c_str(), n.c_str());
         cli::applyPlanMode(fo, mod, fec);
     }
 

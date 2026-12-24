@@ -47,11 +47,12 @@ injection when a pilot or a calibration tone gives it a reference.
   (width synthesized), and says when the signal is too weak for stereo.
 - **A mode change is announced to listeners** on the screen only, with the time
   left, and takes effect after one to two superframes (14 to 28 s on the
-  default plan).
+  default plan). One taken back before listeners were told of it never goes on
+  the air.
 - **Controls.** The **Stereo…** button beside the Modulation box opens the
   two-layer settings. `gw_encode` and `gw_modem` take `--stereo`, `--layers`,
   `--alpha`, `--mid-bps`, and `--side-bps`, `gw_decode` takes `--side`, and a
-  configuration file holds the layers in its frame object.
+  configuration file holds the layers in the carrier's entry.
 - **Three stereo presets.** **Stereo Voice** (13.4 + 13.4 kb/s, 16 kHz on a
   48 kHz card), **Stereo Music** (34 + 34 kb/s, 40 kHz on a 96 kHz card), and
   **Stereo FM Super-Wide** (29 + 29 kb/s, 61 to 95.5 kHz on a 192 kHz card)

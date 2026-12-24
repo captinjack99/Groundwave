@@ -102,7 +102,7 @@ complete modem configuration (modulation, FEC, FFT, sample rate,
 center frequency):</p>
 <ul>
   <li><b>Ctrl+1, Robust:</b> BPSK / Rate 1/4, survives noisy channels, but
-      carries about 1.2 kbit/s, too little for live audio</li>
+      carries about 1.1 kbit/s, too little for live audio</li>
   <li><b>Ctrl+2, Standard:</b> QPSK / Rate 1/2, the balanced default</li>
   <li><b>Ctrl+3, HD Audio:</b> 16-QAM / Rate 3/4, about 30 kbit/s at moderate SNR</li>
   <li><b>Ctrl+4, High Capacity:</b> 64-QAM / Rate 4/5, needs good SNR</li>

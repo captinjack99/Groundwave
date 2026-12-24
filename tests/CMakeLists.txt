@@ -454,10 +454,11 @@ if(TARGET gw_gui)
         fixd-dc-blocker first-frame-gain)
 
     set(GW_ENGINE_planner_ENTRIES
-        planner mixed_modes unequal_levels unequal_close profile_plan close_neighbor)
+        planner mixed_modes changing_modes unequal_levels unequal_close profile_plan close_neighbor)
     set(GW_ENGINE_planner
         preamble-floor profile-pins farend rejected-input image-dc mirrored-pair)
     set(GW_ENGINE_mixed_modes mixed-modes)
+    set(GW_ENGINE_changing_modes changing-modes)
     set(GW_ENGINE_unequal_levels unequal-levels)
     set(GW_ENGINE_unequal_close unequal-close)
     set(GW_ENGINE_profile_plan profile-from-plan)
@@ -935,6 +936,7 @@ foreach(part restart hole mode papr)
     add_test(NAME carrier_air_restart_test_${part} COMMAND carrier_air_restart_test ${part})
 endforeach()
 add_test(NAME carrier_air_restart_test_announce COMMAND carrier_air_restart_test announce)
+add_test(NAME carrier_air_restart_test_withdrawn COMMAND carrier_air_restart_test withdrawn)
 
 # CarrierTx on the stream air interface allocates no more than its encoder.
 add_executable(carrier_air_alloc_test carrier_air_alloc_test.cpp)

@@ -62,7 +62,7 @@ program starts with, a wide one, and the TX panel's channel list:
 | Channel | 52, 53 | 54, 55 | 56, 57 | 58, 59 | 60, 61 | 62, 63 |
 |---|---|---|---|---|---|---|
 | Start setting, 4 to 20 kHz on a 48 kHz card | (5.2 + 5.2) | (7.1 + 7.1) | (9.6 + 7.1) | 13.4 + 9.6 | 13.4 + 13.4 | 15.2 + 13.4 |
-| 40 kHz wide on a 96 kHz card | 13.2 + 13.2 | 18.1 + 18.1 | 24.3 + 18.1 | 34.0 + 24.3 | 34.0 + 34.0 | 38.8 + 34.0 |
+| Stereo Music, 40 kHz wide on a 96 kHz card | 13.3 + 13.3 | 18.3 + 18.3 | 24.6 + 18.3 | 34.4 + 24.6 | 34.4 + 34.4 | 39.1 + 34.4 |
 | SCA Super-Wide | 11.3 + 11.3 | 15.5 + 15.5 | 20.8 + 15.5 | 29.1 + 20.8 | 29.1 + 29.1 | 33.1 + 29.1 |
 | Wide 0.3 to 23.7 kHz | (7.5 + 7.5) | 10.3 + 10.3 | 13.9 + 10.3 | 19.4 + 13.9 | 19.4 + 19.4 | 22.1 + 19.4 |
 | L+R Mono | (4.7 + 4.7) | (6.5 + 6.5) | (8.7 + 6.5) | 12.2 + 8.7 | 12.2 + 12.2 | 13.9 + 12.2 |
@@ -134,7 +134,7 @@ Each stream reads as Mono, Stereo, Part stereo, or Mono (width synthesized).
 - **Command line:** `gw_encode` and `gw_modem` take `--stereo auto|mono|opus|ms`,
   `--layers <mid rate>+<side rate>`, `--alpha 1|2`, `--mid-bps`, and
   `--side-bps`. `gw_decode` takes `--side received|blend`.
-- **Configuration file:** a frame object holds
+- **Configuration file:** a carrier's entry, or a preset's, holds
   `"layers": {"mid_rate": "2/3", "side_rate": "1/2", "ratio": 2}`.
 
 ## Measured

@@ -381,6 +381,35 @@ void testCountRunsOn() {
     n.clear();
     run(1);
     check(c.droppedPackets(0) == 6 && n.size() == 5 && n[0] == 56, "frames thrown away unsent are counted: the next pair is 56, not 50");
+
+    // Behind ordinary packets a receiver takes the first pair for number 0.
+    sc.channels = 1;
+    c.configureStream(0, sc);
+    run(5);
+    sc.channels = 2;
+    c.configureStream(0, sc);
+    n.clear();
+    run(3);
+    check(n.size() == 3 && n[0] == 0 && n[2] == 2, "after mono the pairs begin at 0 again");
+    {
+        OpusConfig oc;
+        oc.sample_rate = 48000;
+        oc.channels = 1;
+        oc.vbr = false;
+        oc.inband_fec = false;
+        StereoEncoder e(oc, 32000, 16000);
+        StereoFrame f;
+        std::vector<uint8_t> mono;
+        e.startAt(40);
+        e.discard();
+        e.encode(x.data(), f);
+        const uint32_t on_again = f.pair;
+        e.encodeMono(x.data(), mono);
+        e.discard();
+        e.encode(x.data(), f);
+        check(on_again == 41 && f.pair == 0, "a frame thrown away counts between pairs, and not behind mono: " +
+                                                 std::to_string(on_again) + ", " + std::to_string(f.pair));
+    }
 }
 
 void testMonoUnchanged() {

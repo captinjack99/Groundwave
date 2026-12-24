@@ -72,7 +72,8 @@ void usage() {
         "packet or a Mid and Side pair, one channel otherwise.\n"
         "Exit status: 0 every codeword after lock was accepted and lock was\n"
         "  not lost before the signal's end; 5 the WAV was written but some\n"
-        "  codewords failed or lock was lost (counts on stderr); 3 nothing\n"
+        "  codewords failed, of either layer in stereo, or lock was lost\n"
+        "  (counts on stderr); 3 nothing\n"
         "  decoded (no lock, no frame, no accepted codeword, or no packet);\n"
         "  1 usage or configuration error;\n"
         "  2 the input cannot be read or does not fit in memory; 4 WAV not\n"
@@ -184,6 +185,8 @@ static int run(int argc, char** argv) {
             cli::say(stderr, "Error: %s\n", e.c_str());
             return 1;
         }
+        for (const std::string& n : fo.plan_notes)
+            cli::say(stderr, "Note: %s: %s\n", fo.plan_path.c_str(), n.c_str());
         cli::applyPlanMode(fo, mod, fec);
     }
 
@@ -313,7 +316,9 @@ static int run(int argc, char** argv) {
         rx.process(bb.data() + pos, std::min(kBlock, bb.size() - pos));
         for (const CarrierRxFrame& f : rx.takeFrames()) {
             loudest = std::max(loudest, f.power);
-            failed_at_end = f.power < 0.01f * loudest ? failed_at_end + f.stream.failed + f.stream.lost : 0;
+            failed_at_end = f.power < 0.01f * loudest ? failed_at_end + f.stream.failed + f.stream.lost +
+                                                            f.weak.failed + f.weak.lost
+                                                      : 0;
         }
         drain();
     }
@@ -332,6 +337,12 @@ static int run(int argc, char** argv) {
                  static_cast<unsigned long long>(st.codewords),
                  static_cast<unsigned long long>(packets),
                  static_cast<unsigned long long>(st.locks_lost));
+    const CarrierRxLayerStats& side = st.layer[1];
+    if (side.codewords > 0)
+        cli::say(stderr, "Side's layer: codewords accepted %llu of %llu\n",
+                 static_cast<unsigned long long>(side.decoded),
+                 static_cast<unsigned long long>(side.codewords - side.again));
+    const uint64_t bad = st.codewords - st.codewords_ok + side.bad();
     if (other_streams > 0)
         cli::say(stderr, "Note: %llu packets on streams other than 0 were "
                      "not decoded.\n", static_cast<unsigned long long>(other_streams));
@@ -409,17 +420,24 @@ static int run(int argc, char** argv) {
     // The signal went away once, for good, and nothing failed before that: the
     // transmission is whole and the file goes on after it.
     if (st.locks_lost == 1 && st.signal_gone == 1 && rx.state() == CarrierRxState::Searching &&
-        st.codewords - st.codewords_ok == failed_at_end) {
+        bad == failed_at_end) {
         cli::say(stderr, "Note: the signal ends before %s does.\n", in_path.c_str());
         return 0;
     }
     // Some codewords after lock failed, or lock was lost: the WAV is written
     // but has gaps. Say how many, and exit with a code of its own.
-    if (st.codewords_ok < st.codewords || st.locks_lost > 0) {
+    if (bad == side.bad() && bad > 0 && st.locks_lost == 0) {
+        cli::say(stderr, "Warning: %llu of %llu codewords of Side's layer failed; where they did, "
+                     "the stereo is made from Mid (exit status 5).\n",
+                     static_cast<unsigned long long>(bad),
+                     static_cast<unsigned long long>(side.codewords - side.again));
+        return 5;
+    }
+    if (bad > 0 || st.locks_lost > 0) {
         cli::say(stderr, "Warning: incomplete decode: %llu of %llu codewords "
                      "failed, %llu lock losses; the audio has gaps (exit status 5).\n",
-                     static_cast<unsigned long long>(st.codewords - st.codewords_ok),
-                     static_cast<unsigned long long>(st.codewords),
+                     static_cast<unsigned long long>(bad),
+                     static_cast<unsigned long long>(st.codewords + side.codewords - side.again),
                      static_cast<unsigned long long>(st.locks_lost));
         return 5;
     }

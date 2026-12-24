@@ -60,12 +60,14 @@ float StereoEncoder::split(const float* interleaved) {
 bool StereoEncoder::encodeMono(const float* interleaved, std::vector<uint8_t>& packet) {
     (void)split(interleaved);
     pair_ = 0;
+    in_pairs_ = false;
     return mid_.encode(mid_pcm_.data(), packet);
 }
 
 bool StereoEncoder::encode(const float* interleaved, StereoFrame& out) {
     const float peak = split(interleaved);
     out.pair = pair_++;
+    in_pairs_ = true;
     const bool mid_ok = mid_.encode(mid_pcm_.data(), out.mid);
     // The Side encoder runs through silence too, so that its state is current.
     const bool side_ok = side_.encode(side_pcm_.data(), out.side);

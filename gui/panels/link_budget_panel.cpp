@@ -296,11 +296,13 @@ void LinkBudgetPanel::recompute() {
     Modulation mod;
     FECRate    fec;
     uint8_t layered_mode = 0;
+    int     mode = -1;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         mod  = state_.ofdm.modulation;
         fec  = state_.frame.fec_rate;
         layered_mode = state_.frame.layered_mode;
+        mode = linkModeOf(state_.ofdm, state_.frame);
     }
     // A stereo mode replaces the pair: a listener has the program where the
     // strong layer (Mid) decodes, and stereo where the weak one (Side) does.
@@ -311,9 +313,13 @@ void LinkBudgetPanel::recompute() {
         fec = linkMode(layered->hp_mode)->rate;
     }
 
-    // Pure-FEC Es/N0 threshold (Shannon + LDPC implementation loss for the
-    // chosen modulation/code combo).
+    // Pure-FEC Es/N0 threshold: the air interface's own loss point of the mode,
+    // one layer or two, so that the two kinds compare; for a pair without a
+    // mode the modulation and code model.
     auto t = computeThreshold(mod, fec);
+    // Coding gain: same modulation, rate 9/10 baseline to the current rate.
+    const float gain = computeThreshold(mod, FECRate::Rate_9_10).threshold_db - t.threshold_db;
+    if (mode >= 0) t.threshold_db = linkModeLossPointDb(static_cast<uint8_t>(mode));
 
     // OFDM system-level penalties that the pure-FEC threshold doesn't see.
     // These reflect real-modem losses: channel-estimation noise from pilot
@@ -362,26 +368,36 @@ void LinkBudgetPanel::recompute() {
         .arg(t.threshold_db,     0, 'f', 1)
         .arg(total_threshold_db - t.threshold_db, 0, 'f', 1));
     if (layered) {
-        // The layers' loss points are the air interface's own figures; the
-        // whole-system figure shown for the program is Mid's.
-        total_threshold_db = linkModeLossPointDb(layered_mode);
+        // The figure shown for the program is Mid's.
         out_modcod_->setText(QString("Stereo: Mid %1 + Side %2")
             .arg(fecRateName(fec))
             .arg(fecRateName(linkMode(layered->lp_mode)->rate)));
-        out_threshold_->setText(QString("%1 dB (Mid)").arg(total_threshold_db, 0, 'f', 1));
+        out_threshold_->setText(QString("%1 dB (Mid %2 + OFDM %3)")
+            .arg(total_threshold_db, 0, 'f', 1)
+            .arg(t.threshold_db,     0, 'f', 1)
+            .arg(total_threshold_db - t.threshold_db, 0, 'f', 1));
     }
 
     // Eb/N0 derived from the FULL system threshold, not just pure FEC.
     float se = std::max(t.spectral_eff, 1e-6f);
     float eb_n0 = total_threshold_db - 10.f * std::log10(se);
-    out_threshold_eb_->setText(QString("%1 dB").arg(eb_n0, 0, 'f', 1));
+    out_threshold_eb_->setText(QString(layered ? "%1 dB (Mid)" : "%1 dB").arg(eb_n0, 0, 'f', 1));
 
-    // Coding gain: same modulation, rate 9/10 baseline → current rate.
-    auto baseline = computeThreshold(mod, FECRate::Rate_9_10);
-    float gain = baseline.threshold_db - t.threshold_db;
     out_coding_gain_->setText(layered ? QStringLiteral("—")
                                       : QString("%1 dB vs 9/10").arg(gain, 0, 'f', 1));
-    out_spectral_eff_->setText(QString("%1 b/Hz").arg(t.spectral_eff, 0, 'f', 2));
+    if (layered) {
+        const LinkMode* side = linkMode(layered->lp_mode);
+        out_spectral_eff_->setText(QString("Mid %1 + Side %2 b/Hz")
+            .arg(t.spectral_eff, 0, 'f', 2)
+            .arg(computeThreshold(side->mod, side->rate).spectral_eff, 0, 'f', 2));
+    } else {
+        out_spectral_eff_->setText(QString("%1 b/Hz").arg(t.spectral_eff, 0, 'f', 2));
+    }
+
+    // The weak layer bears the same losses, and those of the 16 points it is read from.
+    const float side_db = layered ? linkModeLpLossPointDb(layered_mode) +
+                                        (total_threshold_db - t.threshold_db) + 0.5f
+                                  : 0.f;
 
     // Override `t.threshold_db` for the rest of the function so the link
     // budget (path loss, range, required Pr) uses the realistic total.
@@ -456,7 +472,6 @@ void LinkBudgetPanel::recompute() {
 
     layer_section_->setVisible(layered != nullptr);
     if (layered) {
-        const float side_db = linkModeLpLossPointDb(layered_mode);
         out_mid_needs_->setText(QString("Mid needs %1 dB Es/N0").arg(t.threshold_db, 0, 'f', 1));
         out_side_needs_->setText(QString("Side needs %1 dB Es/N0").arg(side_db, 0, 'f', 1));
         out_reach_->setText(QString("Stereo to %1, mono to %2")

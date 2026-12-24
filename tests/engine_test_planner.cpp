@@ -823,6 +823,105 @@ void testMixedModePair(QCoreApplication& app) {
     check(ng.ok, "checkNeighborGap accepts the pair at the accepted gap (" + ng.refusal + ")");
 }
 
+// 17c2. While carrier 1 is on the air in a mode that asks more of carrier 2's image, carrier 2 runs a
+// filter that gives it: when carrier 2's own change was announced before carrier 1's and lands after it,
+// and when carrier 1 passes through the mode on the way to a later pick.
+void testFilterWhileChanging(QCoreApplication& app) {
+    std::printf("\n=== 17c2. The neighbor's transmit filter while modes change ===\n");
+    const int hi  = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
+    const int q12 = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+    const int q34 = linkModeFor(Modulation::QPSK, FECRate::Rate_3_4);
+    // A gap at which every pair of modes below is accepted.
+    CarrierSpec s1, s2;
+    double floor_b = 0.0, floor_low = 0.0;
+    for (int g = 0; g <= 160 && floor_b == 0.0; ++g) {
+        const double lo_b = 9600.0 + g * 93.75;
+        const auto floorWith = [&](std::vector<int> one, std::vector<int> two) {
+            s1 = mixedSpec(2400.0, 9600.0, q12);
+            s2 = mixedSpec(lo_b, lo_b + 7000.0, q12);
+            s1.modes = std::move(one);
+            s2.modes = std::move(two);
+            std::vector<CarrierPlan> plans = {withReceiverPullIn(derivePlan(48000, s1)),
+                                              withReceiverPullIn(derivePlan(48000, s2))};
+            return plans[0].ok && plans[1].ok && validateCarriersCapped(plans, {}, {}).empty()
+                       ? plans[1].tx_image_floor_db : 0.0;
+        };
+        bool all = true;
+        for (const std::vector<int>& m1 : {std::vector<int>{q12}, {q34}, {hi}, {q12, q34}, {q12, hi}, {hi, q34}})
+            for (const std::vector<int>& m2 : {std::vector<int>{q12}, {q34}, {q12, q34}})
+                all = all && floorWith(m1, m2) > 0.0;
+        if (!all) continue;
+        floor_low = floorWith({q12}, {q12, q34});
+        floor_b = floorWith({hi, q12, q34}, {q12, q34});
+    }
+    check(floor_b > floor_low + 1.0, "carrier 2 owes the denser mode more: " + std::to_string(floor_b) +
+                                         " dB, else " + std::to_string(floor_low));
+    if (floor_b <= 0.0) return;
+    const auto one = [](Modulation m, FECRate f) {
+        return [=](AudioEngine& e, AppState& st) {
+            {
+                std::lock_guard<std::mutex> lk(st.mtx);
+                setModcod(st, m, f);
+            }
+            e.onConfigChanged();
+        };
+    };
+    const auto two = [](Modulation m, FECRate f) {
+        return [=](AudioEngine& e, AppState& st) {
+            {
+                std::lock_guard<std::mutex> lk(st.mtx);
+                st.carrier2.ofdm.modulation = m;
+                st.carrier2.frame.fec_rate = f;
+            }
+            e.onConfigChanged();
+        };
+    };
+    // `then` is done as soon as listeners have been told of the denser mode, when it can no
+    // longer be taken back.
+    struct Case { const char* name; std::vector<Step> steps; std::function<void(AudioEngine&, AppState&)> then; int last1, last2; };
+    const Case cases[] = {
+        {"carrier 2's change waits while carrier 1 changes",
+         {{5.0, two(Modulation::QPSK, FECRate::Rate_3_4)}, {8.0, one(Modulation::QAM1024, FECRate::Rate_8_9)}}, {}, hi, q34},
+        {"carrier 1 passes through the denser mode",
+         {{5.0, one(Modulation::QAM1024, FECRate::Rate_8_9)}}, one(Modulation::QPSK, FECRate::Rate_3_4), q34, q12}};
+    for (const Case& c : cases) {
+        // Each change may take two superframes to come, the second behind the first.
+        constexpr double kSeconds = 170.0;
+        std::vector<Step> steps = c.steps;
+        double least = 1e9;
+        int in_hi = 0;
+        bool then_done = false;
+        for (double t = 9.0; t < kSeconds; t += 0.5)
+            steps.push_back({t, [&](AudioEngine& e, AppState& st) {
+                const ModemStats now = snapshot(st).stats;
+                if (c.then && !then_done && now.change_mode == hi) {
+                    then_done = true;
+                    c.then(e, st);
+                }
+                if (now.rx_mode != hi) return;
+                ++in_hi;
+                least = std::min(least, e.txImageAskedDb(1));
+            }});
+        uint64_t builds = 0;
+        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
+            plannedPairSetup(st, s1, s2);
+            // One preamble for all three modes, so that no change needs a restart.
+            st.frame.profile_long_syms = st.carrier2.frame.profile_long_syms = 8;
+            ec.loopback_channel.snr_db = 55.0;
+        }, kSeconds, steps, [&](AudioEngine& e) { builds = e.dspBuildCount(); });
+        const ModemStats& a = r.end.stats;
+        const ModemStats& b = r.end.status.carrier2.stats;
+        std::printf("  %s: heard in the denser mode %d times, least floor asked %.2f dB, builds %llu; %s; %s\n", c.name,
+                    in_hi, least, static_cast<unsigned long long>(builds), counts(a).c_str(), counts(b).c_str());
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(builds == 1 && a.rx_mode == c.last1 && b.rx_mode == c.last2,
+              std::string(c.name) + ": both changes are made without a restart");
+        check(in_hi >= 5 && least >= floor_b - 0.01,
+              std::string(c.name) + ": the filter asked for is " + std::to_string(least) + " dB, the plan's floor " +
+                  std::to_string(floor_b));
+    }
+}
+
 // 17d. Unequal transmit levels. A carrier's configured output level is its
 // injection in percent; the engine's start check and the configuration check read
 // the same levels from it (carrierTxLevelsDb), so the weaker carrier is judged
@@ -1182,25 +1281,34 @@ void testImageDcAndKeepOutLevels(QCoreApplication& app) {
             check(req.mode == top && std::fabs(req.heard - requiredRejectionDb(top, -20.0, true)) < 1e-9,
                   "locked, it is asked the rejection of the mode heard plus the stated level (no 30 dB floor)");
             // A mode change while running. What the operator chose does not count, only what the listener
-            // hears: the old mode, then the announcement (about 41 s after the choice), a minute ahead.
+            // hears: the old mode, then the announcement, a minute ahead. The time of day places a
+            // transmission in its superframe, so the announcement comes within two of them.
             {
                 struct { double db = 0.0; int mode = -1; } before, chosen, told;
                 const auto note = [](AudioEngine& e, auto& n) {
                     n.db   = e.rxKeepOutRejectionDb(0);
                     n.mode = e.rxFilterMode(0);
                 };
+                const int lo = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+                const int hi = linkModeFor(Modulation::QAM16, FECRate::Rate_3_4);
+                std::vector<Step> steps{{15.0, [&](AudioEngine& e, AppState& s) {
+                    note(e, before);
+                    { std::lock_guard<std::mutex> lk(s.mtx); setModcod(s, Modulation::QAM16, FECRate::Rate_3_4); }
+                    e.onConfigChanged();
+                    note(e, chosen);
+                }}};
+                for (double t = 15.5; t < 160.0; t += 0.5)
+                    steps.push_back({t, [&](AudioEngine& e, AppState& s) {
+                        const ModemStats now = snapshot(s).stats;
+                        if (now.rx_mode != lo) return;
+                        if (now.change_mode != hi) note(e, chosen);
+                        else if (told.mode < 0) note(e, told);
+                    }});
                 (void)runEngine(app, [&](AppState& s, AudioEngineConfig& ec) {
                     build(s, gap, -5.0);
                     setModcod(s, Modulation::QPSK, FECRate::Rate_1_2);
                     ec.loopback_channel.snr_db = 45.0;
-                }, 70.0, {{15.0, [&](AudioEngine& e, AppState& s) {
-                    note(e, before);
-                    { std::lock_guard<std::mutex> lk(s.mtx); setModcod(s, Modulation::QAM16, FECRate::Rate_3_4); }
-                    e.onConfigChanged();
-                }}, {20.0, [&](AudioEngine& e, AppState&) { note(e, chosen); }}},
-                [&](AudioEngine& e) { note(e, told); });
-                const int lo = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
-                const int hi = linkModeFor(Modulation::QAM16, FECRate::Rate_3_4);
+                }, 160.0, steps);
                 std::printf("  keep-out asked %.2f dB in QPSK 1/2, %.2f dB with 16-QAM 3/4 chosen, %.2f dB with it announced\n",
                             before.db, chosen.db, told.db);
                 check(before.mode == lo && std::fabs(before.db - requiredRejectionDb(lo, -5.0, true)) < 1e-9,
@@ -1300,13 +1408,14 @@ int main(int argc, char** argv) {
             {"rejected-input", testRejectedInputNotice},
             {"close-neighbor", testCloseNeighbor},
             {"mixed-modes", testMixedModePair},
+            {"changing-modes", testFilterWhileChanging},
             {"unequal-levels", testUnequalLevels},
             {"unequal-close", testUnequalLevelsClose},
             {"image-dc", testImageDcAndKeepOutLevels},
             {"mirrored-pair", testMirroredPairAndForcedTaps},
         },
         {
-            {"planner", {"preamble-floor", "profile-from-plan", "profile-pins", "farend", "rejected-input", "close-neighbor", "mixed-modes", "unequal-levels", "unequal-close", "image-dc", "mirrored-pair"}},
+            {"planner", {"preamble-floor", "profile-from-plan", "profile-pins", "farend", "rejected-input", "close-neighbor", "mixed-modes", "changing-modes", "unequal-levels", "unequal-close", "image-dc", "mirrored-pair"}},
             {"frame-profile", {"profile-from-plan", "profile-pins"}},
         }};
     return runProgram(program, argc, argv);

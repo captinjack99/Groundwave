@@ -233,8 +233,8 @@ void betweenTheLayers(const std::string& name, uint8_t mode) {
                static_cast<std::streamsize>(x.size() * sizeof(float)));
 
     const std::string what = name + " at " + std::to_string(esn0) + " dB Es/N0: ";
-    check(run(g_dec, "-i noisy.raw -o noisy.wav") == 0 && said("lock losses 0"),
-          what + "decoded, the strong layer whole");
+    check(run(g_dec, "-i noisy.raw -o noisy.wav") == 5 && said("lock losses 0") && said("of Side's layer failed"),
+          what + "decoded, the strong layer whole, and the weak one's losses are told");
     const long pairs = numberBefore(" pairs"), lost = numberBefore(" Sides lost");
     std::printf("  %-28s %ld pairs, %ld Sides lost\n", (name + " in noise").c_str(), pairs, lost);
     check(pairs == kOpusFrames, what + "no Mid lost");
@@ -247,7 +247,7 @@ void betweenTheLayers(const std::string& name, uint8_t mode) {
         const double db = 10.0 * std::log10(energy(out, 1.f) / energy(clean, 1.f));
         check(std::fabs(db) <= 1.0, what + "the whole program is audible");
     }
-    check(run(g_dec, "-i noisy.raw -o alone.wav --side received") == 0,
+    check(run(g_dec, "-i noisy.raw -o alone.wav --side received") == 5,
           what + "--side received decodes");
     const Wav alone = readWav("alone.wav");
     if (alone.channels == 2 && out.channels == 2)
@@ -273,6 +273,7 @@ void refusals() {
     refused(g_enc, in + "--mid-bps 12000", "--mid-bps and --side-bps go with --layers");
     refused(g_enc, in + "--layers 2/3+2/3 --mid-bps 200000", "lower --mid-bps");
     refused(g_enc, in + "--layers 2/3+2/3 --side-bps 200000", "lower --side-bps");
+    refused(g_enc, in + "--layers 2/3+2/3 --stereo opus --side-bps 8000", "--side-bps goes with Mid and Side");
     refused(g_enc, "-i mono.wav -o no.raw --stereo ms", "need a two-channel input");
     refused(g_enc, in + "--stereo ms -b 8000", "--stereo ms needs at least");
     refused(g_enc, in + "--layers 1/2+1/3 -c 1500 -F 1024", "too narrow for stereo");
@@ -303,6 +304,16 @@ void modem() {
               said("Audio heard  : Stereo") && said("Payload match") && said("(100.0%)") &&
               numberBefore(" pairs") > 0 && numberBefore(" Sides lost") == 0,
           "gw_modem: Mid and Side on their layers");
+    // Mid arrives whole and no Side does: the run says so, and does not pass.
+    const std::string weak = "-d 4 --layers 2/3+2/3 --snr 8";
+    check(run(g_modem, weak) == 5 && said("RX OK (CRC)") && said("(100.0%)") && said("of Side's layer failed"),
+          "gw_modem: a layer that fails fails the run");
+    check(run(g_modem, weak + " --min-accepted 0") == 0 && said("Side's layer"),
+          "gw_modem: unless the limit allows it");
+    // What the loader has to say about a plan file reaches the user.
+    std::ofstream("typo.json") << R"({"version": 5, "carriers": [{"layer": {"mid_rate": "2/3", "side_rate": "2/3", "ratio": 2}}]})";
+    check(run(g_enc, "-i stereo.wav -o typo.raw --plan typo.json") == 0 && said("Note: typo.json: ") && said("layer"),
+          "gw_encode prints the notes on a plan file");
 }
 
 } // namespace

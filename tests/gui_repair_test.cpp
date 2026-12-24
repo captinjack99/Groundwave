@@ -18,6 +18,7 @@
 #include "panels/info_panel.hpp"
 #include "widgets/constellation_widget.hpp"
 #include "panels/link_budget_panel.hpp"
+#include "panels/param_edit.hpp"
 #include "panels/rx_panel.hpp"
 #include "panels/stream_panel.hpp"
 #include "panels/tx_panel.hpp"
@@ -34,6 +35,8 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
+#include <QMenuBar>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSettings>
@@ -377,16 +380,21 @@ void txReasons() {
         state.frame.fec_rate = FECRate::Rate_1_2;
         state.frame.layered_mode = 5;   // names no layered mode: refused
     }
+    // Another notice of the engine may follow the refusal in the status bar.
+    QString refusal;
+    const auto heard = QObject::connect(w.statusBar(), &QStatusBar::messageChanged, &w,
+                                        [&refusal](const QString& m) { if (m.contains("not a mode")) refusal = m; });
     action("Start engine");
     tx->click();
     // With no device to open the engine can be up already: then the true refusal.
     check((said().contains("starting") || said().contains("not a mode")) && !said().contains("stopped"),
           "while it starts: " + said().toStdString());
     const bool told = waitFor(5000, [&]() {
-        return said().contains("not a mode") && tx->text().contains("NOT SENT") &&
+        return !refusal.isEmpty() && tx->text().contains("NOT SENT") &&
                tx->toolTip().contains("not a mode");
     });
-    check(told, "a mode the table lacks: " + said().toStdString() + " / " + tx->toolTip().toStdString());
+    QObject::disconnect(heard);
+    check(told, "a mode the table lacks: " + refusal.toStdString() + " / " + tx->toolTip().toStdString());
     {
         std::lock_guard<std::mutex> lock(state.mtx);
         const LinkRate rate = carrierLinkRate(linkRateInputs(state), 0);
@@ -561,7 +569,7 @@ void stereo() {
     QComboBox* mod = comboWith(*tx, "QPSK");
     check(button && status && mod, "the button, its line, and the Modulation box");
     if (!button || !status || !mod) return;
-    check(status->text() == "Stereo: off" && mod->isEnabled(), "off at first: " + status->text().toStdString());
+    check(status->text() == "Two layers: off" && mod->isEnabled(), "off at first: " + status->text().toStdString());
 
     const auto open = [&w, button]() -> StereoDialog* {
         button->click();
@@ -623,7 +631,97 @@ void stereo() {
         std::lock_guard<std::mutex> lock(state.mtx);
         check(state.frame.layered_mode == 0, "switching off clears it");
     }
-    check(mod->isEnabled() && status->text() == "Stereo: off", "Modulation is back");
+    check(mod->isEnabled() && status->text() == "Two layers: off", "Modulation is back");
+
+    // The budget puts one layer and two on the same ground: Mid costs more
+    // than its code alone.
+    const auto needs = [&state, budget](FECRate rate, uint8_t layered) {
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.ofdm.modulation = Modulation::QPSK;
+            state.frame.fec_rate = rate;
+            state.frame.layered_mode = layered;
+        }
+        budget->recompute();
+        for (const QLabel* l : budget->findChildren<QLabel*>())
+            if (l->text().contains(" + OFDM ")) return l->text().section(' ', 0, 0).toDouble();
+        return std::nan("");
+    };
+    for (size_t i = 0; i < kLinkModeLayeredCount; ++i) {
+        const uint8_t mode = static_cast<uint8_t>(kLinkModeLayeredFrom + i);
+        const FECRate rate = linkMode(linkMode(mode)->hp_mode)->rate;
+        const double one = needs(rate, 0), two = needs(rate, mode);
+        check(two > one, linkModeName(mode) + ": Mid needs " + std::to_string(two) + " dB, alone " +
+                             std::to_string(one));
+    }
+    plain();
+
+    // The preamble's length is that of the stereo mode, not of the pair it replaces.
+    {
+        OFDMParams o;
+        o.modulation = Modulation::QAM64;
+        FrameParams f;
+        f.fec_rate = FECRate::Rate_2_3;
+        unsigned pair = 0, layered = 0;
+        for (float bw = 10000.f; bw >= 3000.f && layered <= pair; bw -= 250.f) {
+            o.target_bw_hz = bw;
+            f.layered_mode = 0;
+            pair = derivedLongSyms(o, f);
+            f.layered_mode = kLinkModeLayeredFrom;
+            layered = derivedLongSyms(o, f);
+        }
+        check(layered == preambleLongSymsOfPlan(o, {uint8_t{kLinkModeLayeredFrom}}, f) && layered > pair,
+              "preamble: " + std::to_string(layered) + " long symbols, the pair " + std::to_string(pair));
+    }
+
+    // A mode that fits the channel but is too slow for voice is refused by the
+    // engine, and the line says so.
+    {
+        bool found = false;
+        for (float bw = 3000.f; bw <= 16000.f && !found; bw += 250.f) {
+            LinkRateInputs in;
+            {
+                std::lock_guard<std::mutex> lock(state.mtx);
+                state.ofdm.target_bw_hz = state.modem.signal_bw = bw;
+                state.frame.layered_mode = kLinkModeLayeredFrom;
+                in = linkRateInputs(state);
+            }
+            CarrierLinkConfig cfg;
+            found = carrierLinkRate(in, 0, &cfg).ok &&
+                    carrierLayeredVoice(cfg, kLinkModeLayeredFrom).fit != CarrierVoiceFit::Fits;
+        }
+        check(found, "a channel on which the slowest stereo mode runs without voice");
+        tx->refreshFromState();
+        check(status->text() == "Stereo: on, but this carrier cannot run it" && !status->toolTip().isEmpty(),
+              "too slow for voice: " + status->toolTip().toStdString());
+    }
+    plain();
+    tx->refreshFromState();
+
+    // An open dialog follows a preset or a file.
+    d = open();
+    check(d && d->selectedMode() == 0, "the dialog is open, off");
+    if (!d) return;
+    list = d->findChild<QTreeWidget*>("stereo_modes");
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.frame.layered_mode = 60;
+    }
+    tx->refreshFromState();
+    check(d->selectedMode() == 60, "it shows the mode that was loaded: " + std::to_string(d->selectedMode()));
+    const QString wide = list->topLevelItem(0)->text(3);
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.frame.layered_mode = 0;
+        state.ofdm.target_bw_hz = state.modem.signal_bw = 10000.f;
+    }
+    tx->refreshFromState();
+    check(d->selectedMode() == 0 && list->topLevelItem(0)->text(3) != wide,
+          "and off again, with the figures of the new channel: " + wide.toStdString() + ", " +
+              list->topLevelItem(0)->text(3).toStdString());
+    d->reject();
+    spin(100);
+    plain();
 
     // A channel too narrow for any of the twelve: each is shown with the reason.
     {
@@ -691,6 +789,101 @@ void stereo() {
           "a weak Side is told: " + badge->text().toStdString());
 }
 
+/** The entry "<n>: ..." of the Presets menu. */
+void presetFromMenu(MainWindow& w, int slot) {
+    for (QAction* top : w.menuBar()->actions()) {
+        if (top->text() != "Presets") continue;
+        QMetaObject::invokeMethod(top->menu(), "aboutToShow");
+        for (QAction* a : top->menu()->actions())
+            if (a->text().startsWith(QString("%1: ").arg(slot + 1))) { a->trigger(); return; }
+    }
+    check(false, "menu entry of preset " + std::to_string(slot + 1));
+}
+
+void presetsLoaded() {
+    std::printf("\n--- loading a preset ---\n");
+    AppState state;
+    MainWindow w(state);
+    w.show();
+    spin(500);
+    for (QAction* a : w.findChildren<QAction*>())
+        if (a->text() == "Stop engine") a->trigger();
+    spin(800);
+    QLabel* budget = w.findChild<QLabel*>("lb_net_rate");
+    check(budget != nullptr, "the link budget's rate");
+    if (!budget) return;
+    const auto rateNow = [&state]() {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        return linkRateInputs(state);
+    };
+    const auto kbps = [](const QString& s) { return s.split(' ').value(0).toDouble() * (s.contains("Mbps") ? 1e3 : 1.0); };
+    std::vector<int> filled;
+    for (int i = 0; i < static_cast<int>(NUM_PRESETS); ++i)
+        if (state.presets[static_cast<size_t>(i)].valid) filled.push_back(i);
+    const auto alone = [&state]() {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.carrier2 = CarrierState{};
+        state.papr_reserve_fraction = 0.f;
+        state.frame.profile_long_syms = 0;
+        for (size_t i = 0; i < MAX_STREAMS; ++i) state.stream_configs[i].enabled = i == 0;
+        state.applyPreset(1);
+    };
+    alone();
+    std::string stale;
+    for (const int i : filled) {
+        presetFromMenu(w, i);
+        const LinkRate r = carrierLinkRate(rateNow(), 0);
+        if (state.active_preset_slot != i || !r.ok || std::fabs(kbps(budget->text()) - r.net_bps / 1e3) > 0.06 + 0.006 * r.net_bps / 1e3)
+            stale += " " + std::to_string(i + 1) + " (" + budget->text().toStdString() + ")";
+    }
+    check(filled.size() >= 10 && stale.empty(), "the link budget shows the preset loaded:" + stale);
+
+    // A second carrier on the air: a preset either runs beside it or changes nothing.
+    int loaded = 0, refused = 0;
+    std::string wrong, last;
+    for (const int i : filled) {
+        alone();
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.modem.sample_rate = 96000;
+            state.carrier2.enabled = true;
+            state.carrier2.ofdm = state.ofdm;
+            state.carrier2.frame = state.frame;
+            state.carrier2.center_hz = 36500.0;
+            state.carrier2.ofdm.target_bw_hz = 16000.f;
+            state.carrier2.stream_mask = 2;
+            state.stream_configs[1].enabled = true;
+        }
+        if (i == filled.front()) {
+            const LinkRate r = carrierLinkRate(rateNow(), 0);
+            check(r.ok, "the two carriers can run: " + r.refusal);
+        }
+        PresetDialog dialog(state, &w);
+        QTableWidget* table = dialog.findChild<QTableWidget*>();
+        const bool offered = table && table->item(i, 4)->text() != "\u2014";
+        const std::string before = [&state]() { std::lock_guard<std::mutex> lock(state.mtx); return serializeConfig(state); }();
+        w.statusBar()->clearMessage();
+        presetFromMenu(w, i);
+        const bool taken = state.active_preset_slot == i && w.statusBar()->currentMessage().isEmpty();
+        const LinkRate r = carrierLinkRate(rateNow(), 0);
+        const std::string after = [&state]() { std::lock_guard<std::mutex> lock(state.mtx); return serializeConfig(state); }();
+        const bool told = w.statusBar()->currentMessage().startsWith(QString("Preset %1 not applied: ").arg(i + 1));
+        (told ? refused : loaded)++;
+        if (told) last = w.statusBar()->currentMessage().toStdString();
+        if (!r.ok || offered == told || (told && after != before) || (!told && !taken)) wrong += " " + std::to_string(i + 1);
+    }
+    std::printf("  beside carrier 2: %d loaded, %d refused; %s\n", loaded, refused, last.c_str());
+    check(loaded > 0 && refused > 0 && wrong.empty(), "a preset runs beside carrier 2 or changes nothing, as the list says:" + wrong);
+    {
+        // What cannot run anyway may be replaced.
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.frame.layered_mode = 5;
+    }
+    check(loadPreset(state, 0).empty() && state.active_preset_slot == 0, "settings that cannot run are replaced by any preset");
+    check(!loadPreset(state, -1).empty(), "no such slot");
+    w.close();
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("Groundwave");
@@ -707,7 +900,7 @@ int main(int argc, char** argv) {
         {"channels", channels}, {"refused", refusedChannel}, {"alarms", alarms}, {"loss", lossRule}, {"tx", txSentence},
         {"log", logTimes}, {"record", recording}, {"config", configFiles},
         {"list", channelList}, {"streams", twoStreams}, {"why", txReasons}, {"names", presetNames},
-        {"range", range}, {"readonly", protectedFile}, {"stereo", stereo}};
+        {"range", range}, {"readonly", protectedFile}, {"stereo", stereo}, {"presets", presetsLoaded}};
     for (const auto& c : cases)
         if (only.empty() || only == c.first) c.second();
 

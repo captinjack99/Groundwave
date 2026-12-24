@@ -73,6 +73,10 @@ signals:
      *  teardown/init cycle that would briefly blank the engine. */
     void uiOnlyChange();
 
+    /** Emitted when the panel has read the state again, also after a preset
+     *  or a file was loaded: an open stereo dialog follows it. */
+    void carrierShown();
+
     /** The "Stereo…" button beside the Modulation box. */
     void stereoRequested();
 

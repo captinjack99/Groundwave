@@ -67,7 +67,8 @@ inline std::string txChangeText(const ModemStats& s, int carrier = 0) {
     if (s.tx_change_mode < 0 || !linkMode(static_cast<uint8_t>(s.tx_change_mode)) || !linkMode(s.tx_mode_now)) return {};
     return (carrier > 0 ? "Carrier " + std::to_string(carrier) + ": still " : std::string("Still ")) +
            linkModeName(s.tx_mode_now) + ", " + linkModeName(static_cast<uint8_t>(s.tx_change_mode)) +
-           timeLeftText(s.tx_change_seconds);
+           timeLeftText(s.tx_change_seconds) +
+           (s.tx_change_then >= 0 ? ", then " + linkModeName(static_cast<uint8_t>(s.tx_change_then)) : std::string());
 }
 
 /** The same for a station: `two` is null with one carrier. */

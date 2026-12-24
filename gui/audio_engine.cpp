@@ -385,7 +385,7 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.change_told      = -1;
     c.change_done      = -1;
     c.announced_mode   = -1;
-    c.leaving_mode     = -1;
+    c.leaving_modes.clear();
     c.lane_grow_s      = 0.0;
     c.rx_rule_acq_seen = 0;
     c.resets_said = 0;
@@ -1840,7 +1840,9 @@ void AudioEngine::modeSetOf(const Carrier& c, std::vector<int>& modes) const {
     modes.clear();
     const int base = linkModeOf(c.ofdm, c.frame);
     if (base >= 0) modes.push_back(base);
-    if (base >= 0 && c.leaving_mode >= 0 && c.leaving_mode != base) modes.push_back(c.leaving_mode);
+    if (base < 0) return;
+    for (int m : c.leaving_modes)
+        if (std::find(modes.begin(), modes.end(), m) == modes.end()) modes.push_back(m);
 }
 
 std::string AudioEngine::judgePlans(std::vector<CarrierPlan>& by_index) const {
@@ -2275,10 +2277,14 @@ bool AudioEngine::restartInNewModes() {
     // From here on the carriers hold the new modes; a rebuild reads them again.
     for (Carrier& c : carriers_) {
         if (mode[c.index] < 0) continue;
-        // On the air the mode of now goes on until the superframe the change is announced for: the
-        // plan and the transmit filters serve both until then.
+        // On the air the mode of now goes on until the superframe the change is announced for, and
+        // a mode the listeners were told of before this one still has its turn: the plan and the
+        // transmit filters serve all of them until then.
         const CarrierTx& tx = c.link->tx();
-        if (!c.tx_place_due && tx.stats().frames > 0) c.leaving_mode = tx.mode();
+        if (!c.tx_place_due && tx.stats().frames > 0) {
+            c.leaving_modes = {tx.mode()};
+            if (tx.pendingMode() >= 0 && !tx.canWithdraw()) c.leaving_modes.push_back(tx.pendingMode());
+        }
         c.ofdm.modulation    = want[c.index].mod;
         c.frame.fec_rate     = want[c.index].rate;
         c.frame.layered_mode = want[c.index].layered;
@@ -2325,22 +2331,25 @@ bool AudioEngine::restartInNewModes() {
             c.announced_mode = mode[c.index];
             c.plan_modes.push_back(tx.mode());
             if (tx.pendingMode() >= 0) c.plan_modes.push_back(static_cast<uint8_t>(tx.pendingMode()));
-            // The filter of the new mode alone, for when the old one has left the air.
-            if (route_ == PassbandRoute::Summed) c.tx_filter_next = planFilterAside(c, mode[c.index]);
         } else {
             c.tx_place_due = true;          // placeTxStream() restarts in link_cfg.tx_mode
-            c.leaving_mode = -1;
+            c.leaving_modes.clear();
         }
         c.tx_mode_refusal_reported = false;
         allocateAudio(c);
         if (c.index == 0) describeTxChain(c.link_cfg);
         if (injection_pct_[c.index] > 0.0) startUnitPeak(c);
     }
+    // The filter of each announced mode alone, for when the old ones have left the air. One that
+    // waits already is planned again: it may owe the other carrier's new mode more.
+    if (route_ == PassbandRoute::Summed)
+        for (Carrier& c : carriers_)
+            if (c.link && c.announced_mode >= 0) c.tx_filter_next = planFilterAside(c, c.announced_mode);
     return true;
 }
 
 void AudioEngine::syncConfig() {
-    for (Carrier& c : carriers_) c.leaving_mode = -1;
+    for (Carrier& c : carriers_) c.leaving_modes.clear();
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         built_config_     = configWithoutModes();
@@ -4038,7 +4047,7 @@ size_t AudioEngine::emitFrame(Carrier& c) {
     if (c.announced_mode >= 0 && tx.pendingMode() < 0 && tx.mode() == c.announced_mode) {
         tx.setAnnounce(false);
         c.announced_mode = -1;
-        c.leaving_mode   = -1;
+        c.leaving_modes.clear();
         c.plan_modes     = {tx.mode()};
         if (c.index < judged_plans_.size()) {
             judged_plans_[c.index].modes        = {tx.mode()};
@@ -5316,7 +5325,7 @@ void AudioEngine::serveHeardMode(Carrier& c) {
     if (!c.rx_chan || !c.link || !c.rx_best.ok) return;
     const CarrierRx& rx = c.link->rx();
     // No sample sees both a moved oscillator and another filter.
-    if (c.handover_due || c.narrow_due) return;
+    if (c.handover_due || c.narrow_due || c.rx_chan->outputSamples() < c.nco_settled_at) return;
     int want = -1;
     if (rx.state() == CarrierRxState::Locked && rx.lastMode().valid) {
         want = rx.lastMode().mode;
@@ -7047,7 +7056,8 @@ void AudioEngine::syncRxState(Carrier& c) {
     }
     if (coming.on && coming.mode != c.change_told) growLanes(c, coming.mode);
     if (!coming.on && c.change_told >= 0)
-        for (MonitorLane& lane : monitor_) lane.grow = 0;
+        for (size_t id = 0; id < monitor_.size(); ++id)
+            if (&carrierHeard(id) == &c) monitor_[id].grow = 0;
     c.change_told = coming.on ? coming.mode : -1;
     c.rx_rule_acq_seen = st.acquisitions;
     c.rx_moves_seen    = st.lock_moves;
@@ -7153,6 +7163,7 @@ void AudioEngine::publishRxStatus(Carrier& c) {
     const CarrierRxState state = c.link ? c.link->rx().state() : CarrierRxState::Searching;
     if (state != CarrierRxState::Locked) {
         clearRxReadouts(s);
+        c.change_done = -1;
         if (c.status_rule && c.status_rule->tooWeak())
             s.rx_status = RxStatus::TooWeak;   // held for a while after the lock
         else if (state == CarrierRxState::Acquiring && c.link->rx().acquisition().word_known)
@@ -7161,6 +7172,7 @@ void AudioEngine::publishRxStatus(Carrier& c) {
     }
     s.rx_mode   = c.link->rx().lastMode().mode;
     s.rx_status = c.status_rule && c.status_rule->tooWeak() ? RxStatus::TooWeak : RxStatus::Receiving;
+    if (s.rx_mode != c.change_done) c.change_done = -1;   // the station went on to another
     const PendingChange coming = c.link->rx().pendingChange();
     s.change_mode         = coming.on ? coming.mode : c.change_done;
     s.change_now          = !coming.on && c.change_done >= 0;
@@ -7172,6 +7184,7 @@ void AudioEngine::publishTxChange(Carrier& c) {
     s.tx_change_mode = c.link && tx_enabled_ ? c.link->tx().pendingMode() : -1;
     if (s.tx_change_mode < 0) return;
     s.tx_mode_now = c.link->tx().mode();
+    s.tx_change_then = c.link->tx().queuedMode();
     if (s.tx_mode_now == s.tx_change_mode) {   // the next frame is the first in the new mode
         s.tx_change_mode = -1;
         return;
@@ -7459,8 +7472,8 @@ void AudioEngine::handleStreamFrame(Carrier& c, const CarrierRxFrame& f) {
     shown.side_confidence = f.layered ? f.weak_confidence : 0.f;
     for (int i = 0; i < 2; ++i) {
         shown.layer_margin_db[i]     = f.margin_db[i];
-        shown.layer_codewords[i]     = counts.layer[i].codewords;
-        shown.layer_codewords_bad[i] = counts.layer[i].failed + counts.layer[i].lost;
+        shown.layer_codewords[i]     = counts.layer[i].codewords - counts.layer[i].again;
+        shown.layer_codewords_bad[i] = counts.layer[i].bad();
     }
     if (c.status_rule) (void)c.status_rule->feed(airPayloadResult(s));
     // Codewords run across frames: a frame is judged by the codewords it

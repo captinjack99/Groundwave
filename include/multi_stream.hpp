@@ -225,6 +225,7 @@ public:
         if (tx_input_[id])    tx_input_[id]->clear();
 
         if (!cfg.enabled) return;
+        if (cfg.channels != 2) next_pair_[id] = 0;     // ordinary packets come first
 
         OpusConfig& oc = tx_cfg_[id];
         oc = OpusConfig{};

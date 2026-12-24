@@ -304,7 +304,7 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
     }
 
     connect(tx_panel_, &TxPanel::stereoRequested, this, &MainWindow::openStereoDialog);
-    connect(tx_panel_, &TxPanel::configChanged, this, [this]() {
+    const auto show_in_dialog = [this]() {
         if (!stereo_dlg_) return;
         LinkRateInputs in;
         {
@@ -312,7 +312,9 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
             in = linkRateInputs(state_);
         }
         stereo_dlg_->setCarrier(in);
-    });
+    };
+    connect(tx_panel_, &TxPanel::configChanged, this, show_in_dialog);
+    connect(tx_panel_, &TxPanel::carrierShown, this, show_in_dialog);
 
     // ---- Wire AudioEngine status ----
     // engineError carries errors AND notices (device fallback, a refused
@@ -865,23 +867,7 @@ void MainWindow::buildMenuBar() {
     // File
     auto* file_menu = menuBar()->addMenu("File");
     file_menu->addAction("New Config", [this]() {
-        {
-            std::lock_guard<std::mutex> lock(state_.mtx);
-            QString why;
-            if (!presetUsable(1, why)) {
-                statusBar()->showMessage("New config refused: " + why, 8000);
-                return;
-            }
-            state_.applyPreset(1);     // reset to Standard
-        }
-        // Outside the lock: refresh panels (info panel re-locks) and
-        // notify the engine so the running DSP picks up the new config
-        // (FFT/modcod/FEC). Without onConfigChanged the engine kept the
-        // old topology and lost lock.
-        tx_panel_->refreshFromState();
-        info_panel_->refresh();
-        refreshPresetLabel();
-        engine_.onConfigChanged();
+        takePreset(1, "New config refused");   // Standard
     });
     file_menu->addSeparator();
     file_menu->addAction("Save Config…", [this]() { saveConfigInteractive(); });
@@ -945,15 +931,7 @@ void MainWindow::buildMenuBar() {
     auto* preset_menu = menuBar()->addMenu("Presets");
     preset_menu->addAction("Manage Presets…", [this]() {
         PresetDialog dlg(state_, this);
-        connect(&dlg, &PresetDialog::presetLoaded, [this]() {
-            tx_panel_->refreshFromState();
-            stream_panel_->refreshFromState();
-            info_panel_->refresh();
-            // The dialog applied a new preset to AppState; the running
-            // engine must rebuild DSP for the new FFT/modcod/FEC.
-            engine_.onConfigChanged();
-            refreshPresetLabel();
-        });
+        connect(&dlg, &PresetDialog::presetLoaded, this, &MainWindow::presetApplied);
         dlg.exec();
     });
     QAction* preset_list_anchor = preset_menu->addSeparator();
@@ -991,22 +969,7 @@ void MainWindow::buildMenuBar() {
         for (const auto& row : rows) {
             const size_t i = row.idx;
             preset_menu->addAction(row.label, [this, i]() {
-                {
-                    std::lock_guard<std::mutex> lock(state_.mtx);
-                    if (!state_.presets[i].valid) return;
-                    QString why;
-                    if (!presetUsable(static_cast<int>(i), why)) {
-                        statusBar()->showMessage(
-                            QString("Preset %1 not applied: %2").arg(i + 1).arg(why), 8000);
-                        return;
-                    }
-                    state_.applyPreset(static_cast<int>(i));
-                }
-                tx_panel_->refreshFromState();
-                stream_panel_->refreshFromState();   // a stereo preset sets the channels
-                info_panel_->refresh();
-                engine_.onConfigChanged();
-                refreshPresetLabel();
+                takePreset(static_cast<int>(i), QString("Preset %1 not applied").arg(i + 1));
             });
         }
     });
@@ -1551,27 +1514,24 @@ void MainWindow::saveSessionAtExit() {
     }
 }
 
-bool MainWindow::presetUsable(int slot, QString& why) const {
-    if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return true;
-    const PresetConfig& pc = state_.presets[static_cast<size_t>(slot)];
-    if (!pc.valid) return true;
-    // Preset slots are guard-based (applyPreset clears the plan), so the
-    // numerology is checked too.
-    std::vector<std::string> errors;
-    OFDMParams o = pc.ofdm; FrameParams f = pc.frame; ModemConfig m = pc.modem;
-    validateParams(o, f, m, "", errors, false);
-    if (!errors.empty()) {
-        why = QString::fromStdString(errors.front());
+bool MainWindow::takePreset(int slot, const QString& refused) {
+    const std::string why = loadPreset(state_, slot);
+    if (!why.empty()) {
+        statusBar()->showMessage(refused + ": " + QString::fromStdString(why), 8000);
         return false;
     }
-    // The carrier keeps its pinned preamble across a preset; a preset whose
-    // modes need more than the pin allows is not applied.
-    const std::string pin = presetPinProblem(state_, slot);
-    if (!pin.empty()) {
-        why = QString::fromStdString(pin);
-        return false;
-    }
+    presetApplied();
     return true;
+}
+
+void MainWindow::presetApplied() {
+    // The panels take the state lock themselves.
+    tx_panel_->refreshFromState();
+    stream_panel_->refreshFromState();   // a stereo preset sets the channels
+    info_panel_->refresh();
+    link_budget_panel_->recompute();
+    refreshPresetLabel();
+    engine_.onConfigChanged();
 }
 
 // =========================================================================
@@ -1609,34 +1569,17 @@ void MainWindow::buildKeyboardShortcuts() {
     // are reachable AND the toast label matches the key (previously
     // the F1+i scheme collided with F1=Help / F5=TX, leaving presets 0 and 4
     // unreachable, and the label index didn't match the key). Ctrl+numbers don't
-    // collide with Help/TX/engine (F-keys) or save/load (Ctrl+S/O). Preset
-    // apply mutates ofdm/frame/modem under the state mutex, then the GUI
-    // thread refreshes panels OUTSIDE the lock (info panel takes the lock
-    // itself, so we must not hold it during refresh).
+    // collide with Help/TX/engine (F-keys) or save/load (Ctrl+S/O).
     for (int i = 0; i < static_cast<int>(NUM_PRESETS); ++i) {
         if (presetShortcut(i).isEmpty()) continue;
         auto* sc = new QShortcut(QKeySequence(presetShortcut(i)), this);
         connect(sc, &QShortcut::activated, [this, i]() {
+            if (!takePreset(i, QString("Preset %1 not applied").arg(i + 1))) return;
             QString preset_name;
             {
                 std::lock_guard<std::mutex> lock(state_.mtx);
-                if (!state_.presets[static_cast<size_t>(i)].valid) return;
-                QString why;
-                if (!presetUsable(i, why)) {
-                    statusBar()->showMessage(
-                        QString("Preset %1 not applied: %2").arg(i + 1).arg(why), 8000);
-                    return;
-                }
-                state_.applyPreset(i);
-                preset_name  = QString::fromUtf8(
-                    state_.presets[static_cast<size_t>(i)].name);
+                preset_name = QString::fromUtf8(state_.presets[static_cast<size_t>(i)].name);
             }
-            // Outside the lock: refresh widgets and notify engine.
-            tx_panel_->refreshFromState();
-            stream_panel_->refreshFromState();
-            info_panel_->refresh();
-            engine_.onConfigChanged();
-            refreshPresetLabel();
             statusBar()->showMessage(
                 QString("Preset %1: %2").arg(i + 1).arg(preset_name), 2000);
         });
