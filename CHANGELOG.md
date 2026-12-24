@@ -111,6 +111,23 @@ one.
   again from the samples it holds, first soon and then at most 10 s apart. If
   either is new it goes on from there, without tuning in again. The clock
   correction rests while the pilots do not read as that mode and counter.
+- **The channel is followed between preambles.** The estimate used to come from
+  the last preamble and age until the next one. The receiver now reads the
+  paths, their delays, the carrier offset, the clock's drift, and the noise from
+  the pilots of the frames themselves.
+- **Lost samples are mended in place.** A sound card or a USB link that drops or
+  repeats samples used to cost everything up to the next preamble. The receiver
+  now finds from the pilots where the samples went missing and how many, and
+  decodes on from there. A step it cannot tell from a fade is left alone, and
+  the next preamble decides.
+- **Noise is judged carrier by carrier.** Hum, an interferer, or a filter's edge
+  that spoils some carriers no longer lowers the confidence in the others.
+- **A crash of noise spoils only what lies under it.** The receiver now tells
+  from the data which symbols of a frame were hit and how hard, and the decoder
+  takes those cells for the guesses they are. Bursts as strong as the signal or
+  6 dB stronger, up to a third of a frame long and about one in every three
+  frames, cost 2.1 % of the codewords in QPSK 2/3 where they cost 5.4 %, and
+  7.3 % in 64-QAM 3/4 where they cost 13.6 %.
 - **A mode change can be told ahead.** A transmitter built on the library can
   announce the new mode and the superframe it starts in, and the receiver
   changes over with no packet lost. Off by default; the application does not

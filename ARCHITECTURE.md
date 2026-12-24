@@ -38,7 +38,9 @@ RX: Soundcard → DC blocker (optional, real input) → RX channelizer (mixer,
     → CP remove → FFT
     → channel estimate (from the preamble and the pilots; Wiener or local
       interpolation, chosen per preamble) → mode and frame counter read from
-      the pilots → equalize (noise variance per cell)
+      the pilots → check for lost samples → refresh of paths, delays, offset,
+      drift, and noise from the frame's pilots → equalize (noise variance per
+      cell)
     → cell deinterleaver → impulse detector (robust modes) → codeword assembly
     → soft demap (piecewise-linear, exact max-log values) → sum of the
       repeated copies → bit deinterleave
@@ -96,6 +98,15 @@ counter from them (`include/air_pilots.hpp`).
 16, fixed by the modes the carrier declares or pinned in its plan), sent before
 frames with f mod P_pre = 0, where P_pre is a power of two that puts the
 preambles about 1 s apart.
+
+**Between preambles.** In a lock the mode and the counter are known, so every
+pilot is. The receiver fits paths, delays, the carrier offset, and the clock's
+drift to the pilots of the last symbols and refreshes the channel estimate with
+them (`src/ofdm_pilot_refresh.inl`). It keeps a noise figure for each carrier
+(`include/cell_noise.hpp`), and one for each symbol that a burst of noise lies
+on. When the pilots stop fitting, it looks for a step in time, samples lost or
+repeated on the way in, and reads the frame again with the step taken out
+(`src/carrier_slip.inl`).
 
 ## In the library and out of reach of a user
 
