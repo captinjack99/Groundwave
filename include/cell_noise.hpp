@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <vector>
 
@@ -79,6 +80,8 @@ public:
     static constexpr int    kTabLow = 160;       ///< levels of them below a cell's own signal power
     static constexpr double kMemory = 200.0;     ///< cells a carrier remembers
     static constexpr double kChange = 1e-3;      ///< chance of a change, a carrier and frame
+    static constexpr int    kLoud = 14;          ///< steps of 3 dB a symbol may be louder by
+    static constexpr size_t kLoudCells = 96;     ///< cells of a symbol that are asked, about
 
     /** Carriers in rising frequency: `freq` of each, `data` its place among
      *  the data carriers of a symbol or -1. */
@@ -138,6 +141,102 @@ public:
             most = std::max(most, n);
         }
         forget_ = std::max(0.0, 1.0 - most / kMemory);
+    }
+
+    /** Noise on top of the carriers' own, the same on every carrier, for each of
+     *  `S` symbols: a click or a crash is over within a few of them. 0 for a
+     *  symbol like the others. Before the first settle() every carrier's own is
+     *  taken for `guess`. */
+    void loudSymbols(const ComplexSample* cells, const float* h2, size_t S, size_t Nd, double guess, std::vector<double>& w) const {
+        w.assign(S, 0.0);
+        std::vector<double> v; std::vector<size_t> at;
+        for (size_t k = 0; k < freq_.size(); ++k) {
+            if (data_[k] < 0) continue;
+            at.push_back(static_cast<size_t>(data_[k]));
+            v.push_back(have_ ? std::exp(lnv_[k]) : std::max(guess, 1e-30));
+        }
+        if (S < 8 || at.size() < 8) return;
+        // A share of the carriers tells enough.
+        const size_t step = std::max<size_t>(1, at.size() / kLoudCells), n = at.size() / step;
+        std::vector<double> t = v;
+        std::nth_element(t.begin(), t.begin() + static_cast<std::ptrdiff_t>(t.size() / 4), t.end());
+        // Louder by less than this costs the decoder little, and an estimate
+        // of the channel that lags in a fade looks the same.
+        const double least = 4.0 * t[t.size() / 4];
+        constexpr size_t U = kLoud + 1;
+        double add[U] = {0.0};
+        for (size_t u = 1; u < U; ++u) add[u] = least * std::pow(2.0, static_cast<double>(u) - 1.0);
+        std::vector<double> lnV(n * U), iV(n * U);
+        for (size_t j = 0; j < n; ++j)
+            for (size_t u = 0; u < U; ++u) { const double x = v[j * step] + add[u]; lnV[j * U + u] = std::log(x); iV[j * U + u] = 1.0 / x; }
+        // The channel may be stronger or weaker than it was taken for: a fade is
+        // no noise, and its best symbols must not be taken for loud ones. These
+        // gains, and the one that fits the nearest points best: a dense
+        // constellation tells a hundredth from noise, and a turn as well.
+        static constexpr double gain[] = {0.6, 0.75, 0.87, 1.15, 1.33, 1.6};
+        constexpr size_t C = sizeof(gain) / sizeof(gain[0]);
+        constexpr double other = 0.3;
+        // ln of the likelihood of cell y, channel power p, with noise of ln lv and inverse iv.
+        const auto ln = [&](double re, double im, double p, double lv, double iv) {
+            float dx, dy;
+            const float* const a = axis_[0].row(static_cast<float>(re), dx);
+            const float* const b = axis_[1].row(static_cast<float>(im), dy);
+            const long g = std::clamp<long>(std::lround((lv - std::log(p)) / kStep) + kTabLow, 0, kTabLevels - 1);
+            return static_cast<double>(a[g]) + static_cast<double>(b[g]) - p * (static_cast<double>(dx) * dx + static_cast<double>(dy) * dy) * iv - lv;
+        };
+        // Two states along the symbols: like the others, or louder by any of the steps.
+        std::vector<double> l0(S, 1.0), l1(S, 1.0), mean(S, 0.0), f(2 * S, 0.0);
+        for (size_t s = 0; s < S; ++s) {
+            double L[U] = {0.0}, G2[C + 1] = {0.0}, xx = 0.0;
+            std::complex<double> xy(0.0, 0.0);
+            for (size_t j = 0; j < n; ++j) {
+                const size_t i = s * Nd + at[j * step];
+                const double p = static_cast<double>(h2[i]);
+                const ComplexSample y = cells[i];
+                if (!(p > 0.0) || !std::isfinite(y.real()) || !std::isfinite(y.imag())) continue;
+                const double re = std::fabs(static_cast<double>(y.real())), im = std::fabs(static_cast<double>(y.imag()));
+                float dx, dy;
+                (void)axis_[0].row(static_cast<float>(re), dx); (void)axis_[1].row(static_cast<float>(im), dy);
+                const std::complex<double> x(std::copysign(1.0, static_cast<double>(y.real())) * (re - static_cast<double>(dx)),
+                                             std::copysign(1.0, static_cast<double>(y.imag())) * (im - static_cast<double>(dy)));
+                xy += p * std::complex<double>(y) * std::conj(x); xx += p * std::norm(x);
+                for (size_t u = 0; u < U; ++u) L[u] += ln(re, im, p, lnV[j * U + u], iV[j * U + u]);
+                for (size_t c = 0; c < C; ++c) G2[c] += ln(re / gain[c], im / gain[c], p * gain[c] * gain[c], lnV[j * U], iV[j * U]);
+            }
+            const std::complex<double> fit = xx > 0.0 && std::norm(xy) > 0.0 ? xy / xx : std::complex<double>(1.0, 0.0);
+            for (size_t j = 0; j < n; ++j) {
+                const size_t i = s * Nd + at[j * step];
+                const double p = static_cast<double>(h2[i]);
+                if (!(p > 0.0) || !std::isfinite(cells[i].real()) || !std::isfinite(cells[i].imag())) continue;
+                const std::complex<double> y = std::complex<double>(cells[i]) / fit;
+                G2[C] += ln(std::fabs(y.real()), std::fabs(y.imag()), p * std::norm(fit), lnV[j * U], iV[j * U]);
+            }
+            const double top = std::max(*std::max_element(L, L + U), *std::max_element(G2, G2 + C + 1));
+            double q = (1.0 - other) * std::exp(L[0] - top), z = 0.0, m = 0.0;
+            for (size_t c = 0; c <= C; ++c) q += other / static_cast<double>(C + 1) * std::exp(G2[c] - top);
+            for (size_t u = 1; u < U; ++u) { const double e = std::exp(L[u] - top); z += e; m += e * add[u]; }
+            l0[s] = std::max(q, 1e-200);
+            l1[s] = std::max(z / kLoud, 1e-200); mean[s] = z > 0.0 ? m / z : 0.0;
+        }
+        constexpr double in = 1e-3, stay = 0.7;
+        double p0 = 1.0 - in, p1 = in;
+        for (size_t s = 0; s < S; ++s) {
+            if (s) { const double q0 = p0 * (1.0 - in) + p1 * (1.0 - stay), q1 = p0 * in + p1 * stay; p0 = q0; p1 = q1; }
+            p0 *= l0[s]; p1 *= l1[s]; const double z = 1.0 / (p0 + p1); p0 *= z; p1 *= z;
+            f[2 * s] = p0; f[2 * s + 1] = p1;
+        }
+        double b0 = 1.0, b1 = 1.0;
+        for (size_t s = S; s-- > 0;) {
+            const double a = f[2 * s] * b0, b = f[2 * s + 1] * b1;
+            w[s] = b / (a + b) * mean[s];
+            const double u0 = b0 * l0[s], u1 = b1 * l1[s];
+            b0 = (1.0 - in) * u0 + in * u1; b1 = (1.0 - stay) * u0 + stay * u1;
+            const double z = 1.0 / (b0 + b1); b0 *= z; b1 *= z;
+        }
+        // What nearly all of them have is the carriers' own noise, risen.
+        t = w; std::sort(t.begin(), t.end());
+        const double all = t[S / 8];
+        for (double& x : w) x = std::max(0.0, x - all);
     }
 
     /** What feedCells() gave joins the memory. */

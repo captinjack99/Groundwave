@@ -969,6 +969,41 @@ void fade(size_t pi, double fd, size_t runs, double over_db, size_t n_frames) {
     std::printf("\n");
 }
 
+/// Crashes of white noise 6 dB over the signal, each a tenth of a frame long, one
+/// every three frames on average, in QPSK 2/3. The cells under them say nothing, and
+/// the code makes up for them if the decoder is told which they are.
+void bursts() {
+    constexpr size_t kFrames = 60, kRuns = 4;
+    for (size_t pi = 0; pi < 4; ++pi) {
+        const Stream s = makeStream(plans()[pi].p, 10, kFrames, 6.0);
+        const double frame = static_cast<double>(s.x.size()) / static_cast<double>(kFrames);
+        double power = 0.0;
+        for (const ComplexSample& c : s.x) power += static_cast<double>(std::norm(c));
+        power /= static_cast<double>(s.x.size());
+        uint64_t cw = 0, ok = 0, lost = 0;
+        size_t hit = 0;
+        for (size_t t = 0; t < kRuns; ++t) {
+            ComplexBuf x = s.x;
+            addNoise(x, 0, x.size(), s.sigma2, 5000 + t);
+            std::mt19937_64 rng(4242 + t);
+            const size_t len = static_cast<size_t>(0.1 * frame);
+            for (size_t at = static_cast<size_t>(6.0 * frame);; at += len) {
+                at += static_cast<size_t>(-std::log(1.0 - static_cast<double>(rng() >> 32) / 4294967296.0) * 3.0 * frame);
+                if (at + len >= x.size()) break;
+                addNoise(x, at, len, 4.0 * power, 700000 + 1000 * t + hit++);
+            }
+            Run r(s.cfg);
+            r.feed(x);
+            cw += r.rx.stats().codewords; ok += r.rx.stats().codewords_ok; lost += r.rx.stats().locks_lost;
+        }
+        char m[200];
+        std::snprintf(m, sizeof m, "%s: %zu crashes, %llu of %llu codewords lost, locks lost %llu", plans()[pi].name, hit,
+                      (unsigned long long)(cw - ok), (unsigned long long)cw, (unsigned long long)lost);
+        std::printf("  %s\n", m);
+        check(hit > 40 && cw > 500 && 50 * (cw - ok) < cw && lost == 0, m);
+    }
+}
+
 /// `y` with the band of noise of interferer() on it from sample `from` to `to`,
 /// `db` over the noise.
 void addBand(ComplexBuf& y, size_t from, size_t to, double sigma2, double db, uint64_t seed) {
@@ -1145,6 +1180,7 @@ int main(int argc, char** argv) {
     else if (what == "beside") lossBeside();
     else if (what == "echo") echoNoSlips();
     else if (what == "waiting") waiting();
+    else if (what == "bursts") bursts();
     else if (what == "fade" && argc > 4) {
         fade(static_cast<size_t>(std::atoi(argv[2])), std::atof(argv[3]), static_cast<size_t>(std::atoi(argv[4])),
              argc > 5 ? std::atof(argv[5]) : 6.0, argc > 6 ? static_cast<size_t>(std::atoi(argv[6])) : 60);

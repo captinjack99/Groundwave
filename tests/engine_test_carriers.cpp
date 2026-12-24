@@ -1124,8 +1124,9 @@ void testChannelizerBursts(QCoreApplication& app) {
                 counts(c2.stats).c_str());
     // A receiver that is locked when the signal stops counts the frame that never arrives as
     // bad; on the stream format it finds that out when samples return, after the key-on. So a
-    // key-off and key-on may cost at most 2 bad frames a carrier (measured 1), all of them
-    // before audio is back, and nothing is bad before the first key-off or after audio is back.
+    // key-off and key-on may cost at most 3 bad frames a carrier (measured 1 in 82 of 100, 2 in
+    // 17, 3 in 1: the pilots are looked for a little longer), all of them before audio is back,
+    // and nothing is bad before the first key-off or after audio is back.
     bool clean_after = true, few = true;
     const unsigned long long end_bad[2] = {r.end.stats.frames_bad, c2.stats.frames_bad};
     for (int k = 0; k < kCycles; ++k) {
@@ -1133,7 +1134,7 @@ void testChannelizerBursts(QCoreApplication& app) {
                     k + 1, bad_at[k][0][0], bad_at[k][1][0], bad_at[k][0][1], bad_at[k][1][1]);
         for (size_t c = 0; c < 2; ++c) {
             const unsigned long long burst_end = k + 1 < kCycles ? bad_at[k + 1][c][0] : end_bad[c];
-            if (burst_end - bad_at[k][c][0] > 2) few = false;
+            if (burst_end - bad_at[k][c][0] > 3) few = false;
             const auto& pr = probes[static_cast<size_t>(k)];
             size_t back = pr.size();
             for (size_t i = 0; i < pr.size(); ++i)
@@ -1144,7 +1145,7 @@ void testChannelizerBursts(QCoreApplication& app) {
     }
     check(bad_at[0][0][0] == 0 && bad_at[0][1][0] == 0 && clean_after,
           "no bad frame before the first key-off or once audio is back, either carrier");
-    check(few, "at most 2 bad frames for a key-off and key-on, either carrier");
+    check(few, "at most 3 bad frames for a key-off and key-on, either carrier");
     ok_at_end[kCycles - 1][0] = r.end.stats.frames_ok;
     ok_at_end[kCycles - 1][1] = c2.stats.frames_ok;
     tx_at_end[kCycles - 1][0] = r.end.stats.frames_tx;

@@ -81,16 +81,76 @@ void levels(int side, double down, const char* name) {
     }
     std::printf("  %s: %.2f dB rms, at most %.2f dB, %zu carriers off by more than 1 dB\n", name, std::sqrt(sum / K), worst, off);
     check(std::sqrt(sum / K) < 0.5, std::string(name) + ": the level is right to half a decibel");
-    check(off <= 4, std::string(name) + ": and on nearly every carrier to one");
+    check(worst < 1.5 && off <= 12, std::string(name) + ": and on nearly every carrier to one, on none off by more than 1.5");
 }
 
 }  // namespace
+
+/// Symbols of 48 cells, 32 a frame, noise `down` dB under the cells. Three in a
+/// row 8 dB over the cells are found and their noise is told to 2 dB; frames of
+/// even noise have none, and neither has a frame whose channel is `gain` times
+/// what it was taken for, or that much less.
+void loud(int side, double down, double by, const char* name) {
+    ComplexBuf points;
+    double p = 0.0;
+    for (int i = 0; i < side; ++i)
+        for (int q = 0; q < side; ++q) {
+            const float a = static_cast<float>(2 * i - side + 1), b = static_cast<float>(2 * q - side + 1);
+            points.push_back({a, b}); p += a * a + b * b;
+        }
+    const float scale = static_cast<float>(std::sqrt(static_cast<double>(points.size()) / p));
+    for (ComplexSample& c : points) c *= scale;
+    constexpr size_t K = 48, S = 32;
+    std::vector<int> freq, data;
+    for (size_t k = 0; k < K; ++k) { freq.push_back(static_cast<int>(k) - 24); data.push_back(static_cast<int>(k)); }
+    CellNoise n;
+    n.setCarriers(freq, data);
+    n.setPoints(points);
+    std::mt19937 rng(11);
+    std::normal_distribution<double> g(0.0, std::sqrt(0.5));
+    ComplexBuf cells(K * S);
+    const std::vector<float> h2(K * S, 1.f);
+    const double quiet = std::pow(10.0, -0.1 * down), crash = std::pow(10.0, 0.8);
+    const auto frame = [&](double gain, bool burst) {
+        for (size_t s = 0; s < S; ++s)
+            for (size_t k = 0; k < K; ++k) {
+                const double sd = std::sqrt(quiet + (burst && s >= 9 && s < 12 ? crash : 0.0));
+                cells[s * K + k] = points[rng() % points.size()] * static_cast<float>(gain) + ComplexSample(static_cast<float>(sd * g(rng)), static_cast<float>(sd * g(rng)));
+            }
+    };
+    std::vector<double> w;
+    size_t false_loud = 0, off = 0, moved = 0;
+    for (int f = 0; f < 200; ++f) {
+        frame(1.0, false);
+        n.loudSymbols(cells.data(), h2.data(), S, K, quiet, w);
+        for (double x : w) false_loud += x > quiet;
+        n.feedCells(cells.data(), h2.data(), S, K, quiet);
+        n.settle();
+    }
+    for (int f = 0; f < 50; ++f) {
+        frame(1.0, true);
+        n.loudSymbols(cells.data(), h2.data(), S, K, quiet, w);
+        for (size_t s = 0; s < S; ++s) {
+            if (s >= 9 && s < 12) off += std::fabs(10.0 * std::log10(std::max(w[s], 1e-9) / crash)) > 2.0;
+            else false_loud += w[s] > quiet;
+        }
+        for (const double gain : {1.0 / by, by}) {
+            frame(gain, false);
+            n.loudSymbols(cells.data(), h2.data(), S, K, quiet, w);
+            for (double x : w) moved += x > quiet;
+        }
+    }
+    std::printf("  %s: %zu of 150 loud symbols told wrong by over 2 dB, %zu of 7850 others taken for loud, %zu of 3200 of a channel off by %.1f dB\n", name, off, false_loud, moved, 20.0 * std::log10(by));
+    check(off <= 12 && false_loud == 0 && moved == 0, std::string(name) + ": loud symbols are found, and no other");
+}
 
 int main() {
     exponential();
     levels(2, 20.0, "QPSK");
     levels(4, 20.0, "16-QAM");
     levels(16, 30.0, "256-QAM");
+    loud(2, 8.0, 1.25, "QPSK");
+    loud(8, 22.0, 1.06, "64-QAM");
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

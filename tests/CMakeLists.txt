@@ -962,7 +962,7 @@ endforeach()
 # The stream receiver losing an attempt or a lock, and what it decodes after that.
 add_executable(carrier_rx_loss_test carrier_rx_loss_test.cpp)
 target_link_libraries(carrier_rx_loss_test gw_core)
-foreach(section noise otherplan timing clockloop missed slip holes notnumber lowest limits tiny early wrong noisy interferer edge gaps lowestbeside onset beside echo waiting)
+foreach(section noise otherplan timing clockloop missed slip holes notnumber lowest limits tiny early wrong noisy interferer edge gaps lowestbeside onset beside echo waiting bursts)
     add_test(NAME carrier_rx_loss_test_${section} COMMAND carrier_rx_loss_test ${section})
 endforeach()
 

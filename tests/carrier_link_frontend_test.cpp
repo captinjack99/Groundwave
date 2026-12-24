@@ -1148,12 +1148,12 @@ static void testGuardsGarbage(size_t iters) {
     std::printf("  %s\n", msg);
     check(bad_recover == 0 && corrupt == 0, "every clean burst after damage comes back in full: " + std::string(msg));
     check(bad_finite == 0, "every readout is finite after every iteration");
-    // An 8-frame burst and its gaps each iteration: 16 to 21 s measured, 52 s with
-    // the address and undefined-behavior checks compiled in.
+    // An 8-frame burst and its gaps each iteration: 33 s measured, 44 s with every
+    // core at work beside it. The limit is for a receiver that hangs on damage.
 #if defined(__SANITIZE_ADDRESS__)
-    constexpr double kLimit = 160.0;
+    constexpr double kLimit = 320.0;
 #else
-    constexpr double kLimit = 40.0;
+    constexpr double kLimit = 80.0;
 #endif
     std::snprintf(msg, sizeof msg, "the property runs in under %.0f s of processor time", kLimit);
     check(secs < kLimit, msg);

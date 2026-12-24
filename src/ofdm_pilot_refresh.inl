@@ -21,14 +21,29 @@ void OFDMDemodulator::refineCellNoise(const ComplexBuf& cells, const std::vector
         cn_.setCarriers(std::move(f), std::move(d));
     }
     cn_.setPoints(points);
-    cn_.feedCells(cells.data(), h2.data(), cells.size() / Nd, Nd, static_cast<double>(noise_var_));
+    // A burst of noise lies over a few symbols: their cells count for less, here
+    // and in the decoder.
+    const size_t S = cells.size() / Nd;
+    std::vector<double> loud;
+    cn_.loudSymbols(cells.data(), h2.data(), S, Nd, static_cast<double>(noise_var_), loud);
+    const std::vector<float>* power = &h2;
+    std::vector<float> less;
+    if (std::any_of(loud.begin(), loud.end(), [](double w) { return w > 0.0; })) {
+        less = h2;
+        for (size_t j = 0; j < S * Nd; ++j) {
+            const double v = cn_.have() ? static_cast<double>(noise_bin_[alloc_.data_indices[j % Nd]]) : static_cast<double>(noise_var_);
+            if (v > 0.0) less[j] = static_cast<float>(static_cast<double>(h2[j]) * v / (v + loud[j / Nd]));
+        }
+        power = &less;
+    }
+    cn_.feedCells(cells.data(), power->data(), S, Nd, static_cast<double>(noise_var_));
     cn_.settle();
     // What a cell sees holds the error of the channel estimate too. The figures
     // the estimators judge themselves by stay the pilots' (refreshFromPilots):
     // an estimate gone wrong must not raise the noise it is measured against.
     for (size_t c = 0; c < cn_bin_.size(); ++c) noise_bin_[cn_bin_[c]] = static_cast<float>(std::exp(cn_.lnVar(c)));
     for (size_t j = 0; j < nv.size(); ++j)
-        if (h2[j] > 0.f) nv[j] = noise_bin_[alloc_.data_indices[j % Nd]] / h2[j];
+        if (h2[j] > 0.f) nv[j] = (noise_bin_[alloc_.data_indices[j % Nd]] + static_cast<float>(loud[j / Nd])) / h2[j];
     // The pilots by their noise, the mean weight one.
     const size_t np = cn_pilot_.size();
     double s = 0.0;
