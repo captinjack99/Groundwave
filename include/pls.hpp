@@ -1,6 +1,6 @@
 /**
  * @file pls.hpp
- * @brief Physical Layer Signaling (PLS) and Variable Coding & Modulation (VCM)
+ * @brief Physical Layer Signaling (PLS)
  *
  * === Physical Layer Signaling ===
  *
@@ -28,24 +28,6 @@
  * that codeword is repeated to fill the data subcarriers; the receiver
  * soft-combines the repeats. (The legacy encodePLS/decodePLS below used a
  * plain CRC-8 + 2x byte repetition with no coding gain — kept for tests.)
- *
- * === Variable Coding and Modulation (VCM) ===
- *
- * Broadcast VCM divides transmission into "superframes" of N slots.
- * Each slot can carry a different ModCod for multi-tier service:
- *
- *   Example superframe (4 slots):
- *     Slot 0: QPSK 1/2   → PLP0 (robust mono audio)
- *     Slot 1: QPSK 1/2   → PLP0 (continued)
- *     Slot 2: QAM64 3/4  → PLP1 (HD stereo enhancement)
- *     Slot 3: QAM64 3/4  → PLP1 (continued)
- *
- * The PLS block in each frame's preamble signals which slot we're in,
- * so the RX can:
- *   - Always decode the robust PLP (ignoring slots it can't decode)
- *   - Optionally decode the enhancement PLP when SNR permits
- *
- * This is analogous to DVB-T2 PLPs or ATSC 3.0 subframes.
  *
  * Reference: ETSI EN 302 755 (DVB-T2), ATSC A/322 (ATSC 3.0)
  */
@@ -129,95 +111,8 @@ void encodePLSCoded(const PLSBlock& pls, std::vector<uint8_t>& coded_bits);
  *  @return true if the CRC check passes. */
 bool decodePLSSoft(const std::vector<float>& soft, PLSBlock& pls);
 
-// =========================================================================
-// VCM Slot Configuration
-// =========================================================================
-
-struct VCMSlot {
-    Modulation modulation = Modulation::QPSK;
-    FECRate    fec_rate    = FECRate::Rate_1_2;
-    uint8_t    plp_id      = 0;       ///< Physical Layer Pipe ID (service tier)
-    char       label[32]   = "Default";
-
-    void setLabel(const char* l) {
-        std::strncpy(label, l, sizeof(label) - 1);
-        label[sizeof(label) - 1] = '\0';
-    }
-    std::string getLabel() const { return std::string(label); }
-};
-
-// =========================================================================
-// VCM Schedule (Superframe definition)
-// =========================================================================
-
+/** The most slots a PLS block's vcm_total can state. */
 static constexpr size_t VCM_MAX_SLOTS = 32;
-
-struct VCMSchedule {
-    bool     enabled    = false;
-    uint8_t  num_slots  = 1;       ///< Number of active slots (1-32)
-    std::array<VCMSlot, VCM_MAX_SLOTS> entries;
-
-    /** Get the ModCod for a given frame number within the superframe */
-    const VCMSlot& slotForFrame(uint32_t frame_number) const {
-        if (!enabled || num_slots == 0) {
-            static const VCMSlot default_slot{};
-            return default_slot;
-        }
-        uint8_t idx = static_cast<uint8_t>(frame_number % num_slots);
-        return entries[idx];
-    }
-
-    /** Build a PLS block for the given frame number */
-    PLSBlock plsForFrame(uint32_t frame_number) const {
-        PLSBlock pls;
-        if (!enabled || num_slots == 0) {
-            // Uniform (non-VCM) — just signal current modcod
-            pls.vcm_active = false;
-            pls.vcm_slot = 0;
-            pls.vcm_total = 1;
-            return pls;
-        }
-        uint8_t idx = static_cast<uint8_t>(frame_number % num_slots);
-        const auto& s = entries[idx];
-        pls.modulation = s.modulation;
-        pls.fec_rate   = s.fec_rate;
-        pls.vcm_active = true;
-        pls.vcm_slot   = idx;
-        pls.vcm_total  = num_slots;
-        return pls;
-    }
-};
-
-// =========================================================================
-// Factory presets for common VCM configurations
-// =========================================================================
-
-/** Create a 2-tier M/S stereo VCM schedule.
- *  PLP0 (slots 0..n_robust-1): robust mono at given modcod
- *  PLP1 (slots n_robust..total-1): enhancement stereo at given modcod */
-inline VCMSchedule createStereoVCM(
-        Modulation robust_mod, FECRate robust_fec,
-        Modulation enhance_mod, FECRate enhance_fec,
-        uint8_t n_robust = 2, uint8_t n_enhance = 2) {
-    VCMSchedule sched;
-    sched.enabled = true;
-    sched.num_slots = n_robust + n_enhance;
-
-    for (uint8_t i = 0; i < n_robust; ++i) {
-        sched.entries[i].modulation = robust_mod;
-        sched.entries[i].fec_rate   = robust_fec;
-        sched.entries[i].plp_id     = 0;
-        sched.entries[i].setLabel("Mono (Robust)");
-    }
-    for (uint8_t i = 0; i < n_enhance; ++i) {
-        uint8_t idx = n_robust + i;
-        sched.entries[idx].modulation = enhance_mod;
-        sched.entries[idx].fec_rate   = enhance_fec;
-        sched.entries[idx].plp_id     = 1;
-        sched.entries[idx].setLabel("Stereo (Enhance)");
-    }
-    return sched;
-}
 
 // =========================================================================
 // ModCod Detector (RX side)

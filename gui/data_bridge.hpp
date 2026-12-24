@@ -49,8 +49,6 @@ public:
     // RF/DSP diagnostic feeds (audio thread → GUI thread).
     void pushChannelResponse(const std::vector<float>& mag_db);
     void pushEyeSamples(const std::vector<float>& samples, int sps);
-    void pushPLS(int modulation, int fec_rate, int vcm_slot, int vcm_total,
-                 bool crc_ok, int confirmation_count);
 
 signals:
     // Emitted every poll tick (copies — safe for GUI thread)
@@ -67,8 +65,6 @@ signals:
     void streamLevels(std::array<float, 8> rms_db);
     void channelResponseReady(std::vector<float> mag_db);
     void eyeSamplesReady(std::vector<float> samples, int sps);
-    void plsUpdated(int modulation, int fec_rate, int vcm_slot, int vcm_total,
-                    bool crc_ok, int confirmation_count);
 
 private slots:
     void onTimer();

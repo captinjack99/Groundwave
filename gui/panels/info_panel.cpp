@@ -125,6 +125,8 @@ void InfoPanel::buildUi() {
     // loopback.
     sep();
     sec("Engine");
+    eng_change_   = addRow(root, "Coming mode change");
+    eng_change_->setObjectName("mode_change_info");
     eng_outer_    = addRow(root, "Outer code");
     eng_payload_  = addRow(root, "Frame payload");
     eng_decoder_  = addRow(root, "Inner decoder");
@@ -262,6 +264,8 @@ void InfoPanel::refreshLive() {
     }
     refreshEngine(es);
     refreshCarrier2(es.carrier2);
+    const std::string coming = modeChangeLines(st, es.carrier2.enabled ? &es.carrier2.stats : nullptr);
+    eng_change_->setText(coming.empty() ? QString("—") : QString::fromStdString(coming));
 
     // ---- Hierarchical-layer status ----
     // Badge: 0 = disabled, 1 = stereo, 2 = mono fallback, 3 = loss. Its

@@ -94,8 +94,7 @@ preambles about 1 s apart.
 The source tree holds code that no part of the program or the command-line tools
 uses on the air: hierarchical modulation with its Mid/Side coder and Side
 reconstruction, the ORBGRAND decoder, iterative demapping (BICM-ID), the
-adaptive-modulation table, the PLS signaling block, and the MIMO pipeline. Some
-of these still have menu items or configuration keys. The program says they are
+PLS signaling block, and the MIMO pipeline. Some of these still have menu items or configuration keys. The program says they are
 not available when one is turned on.
 
 ## FFT

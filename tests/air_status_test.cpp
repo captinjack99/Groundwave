@@ -222,6 +222,53 @@ void testChangesAnHour() {
     }
 }
 
+// Locks lost and regained: the line a listener reads, not the rule's sums.
+void testHold() {
+    std::printf("[too weak outlives a lost lock]\n");
+    AirStatusRule rule(1.476);
+    rule.lock();
+    rule.lockLost();
+    check(!rule.tooWeak(), "a good lock lost says so at once");
+
+    showWeak(rule);
+    rule.lockLost();
+    check(rule.tooWeak(), "too weak, lock lost: the line stays");
+    rule.unlocked(14.9);
+    check(rule.tooWeak(), "still there after 14.9 s");
+    rule.unlocked(0.2);
+    check(!rule.tooWeak(), "gone after 15 s");
+
+    // A fading signal: lost, regained without a decoded frame, lost again.
+    showWeak(rule);
+    int changes = 0;
+    for (int i = 0; i < 20; ++i) {
+        rule.lockLost();
+        rule.unlocked(10.0);
+        rule.lock();
+        changes += rule.feed(N);
+        changes += rule.feed(F);
+        changes += !rule.tooWeak();
+    }
+    check(changes == 0 && rule.tooWeak(), "20 lost and regained locks: the line never moved");
+    rule.lockLost();
+    rule.unlocked(10.0);
+    rule.lock();
+    rule.lockLost();
+    rule.unlocked(10.0);
+    check(rule.tooWeak(), "each loss holds for its own 15 s");
+
+    rule.lock();
+    check(rule.feed(S) && !rule.tooWeak(), "a lock that comes back receiving shows the mode");
+    rule.lockLost();
+    check(!rule.tooWeak(), "and its loss says so at once");
+
+    showWeak(rule);
+    rule.lockLost();
+    check(rule.feed(S) && !rule.tooWeak(), "a decoded frame ends the hold");
+    showWeak(rule);
+    check(!rule.feed(S) && rule.tooWeak(), "with the lock kept, one success does not");
+}
+
 void testRefusals() {
     std::printf("[refused frame durations]\n");
     for (double T : {0.0, -1.0, std::nan("")}) {
@@ -240,6 +287,7 @@ int main() {
     testHandSeries();
     testChangesAnHour();
     testRefusals();
+    testHold();
     std::printf(g_failures ? "FAILED: %d\n" : "OK\n", g_failures);
     return g_failures ? 1 : 0;
 }

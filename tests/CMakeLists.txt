@@ -61,8 +61,8 @@ target_link_libraries(ofdm_chain_test gw_core)
 
 # Reed-Solomon outer-code integrity over the FULL chain (info -> RS ->
 # LDPC -> OFDM -> demod -> LDPC -> RS) + RS capacity (<=8 byte errors
-# corrected, 9+ flagged uncorrectable) + VCM per-slot FEC coverage. Guards
-# the RS-capacity / per-slot-rebuild logic audio_engine.cpp mirrors.
+# corrected, 9+ flagged uncorrectable). Guards the RS-capacity logic
+# audio_engine.cpp mirrors.
 add_executable(rs_chain_test rs_chain_test.cpp)
 target_link_libraries(rs_chain_test gw_core)
 
@@ -408,8 +408,8 @@ if(TARGET gw_modem)
 endif()
 
 set(GW_TEST_MONITOR_DEVICE "none" CACHE STRING "Playback device the engine's audio monitor uses under ctest; none = no device")
-# The real AudioEngine, headless, across mid-flight modcod changes (VCM on the
-# fly, GUI-style rebuilds). It needs Qt Core, so it exists only in GUI builds.
+# The real AudioEngine, headless, across mid-flight modcod changes (settings handed
+# over on the fly, GUI-style rebuilds). It needs Qt Core, so it exists only in GUI builds.
 # Qt's DLLs are not deployed next to the test executables (BUILD_WINDOWS.md,
 # "Run the GUI"), so on Windows the test runs with Qt's bin directory — which
 # in a vcpkg tree also holds Qt's own dependencies — at the front of PATH.
@@ -424,14 +424,14 @@ if(TARGET gw_gui)
 
     set(GW_ENGINE_link_ENTRIES link)
     set(GW_ENGINE_link
-        steady vcm gui-rebuilds refused-pair hierarchical tx-modcod key-off-on
+        steady settings-live gui-rebuilds announced-change refused-pair hierarchical tx-modcod key-off-on
         packet-plan packet-plan-multi rate-check real-if)
 
     set(GW_ENGINE_carriers_ENTRIES
         carriers carriers_channel carriers_rate neighbor neighbor_noise neighbor_sense)
     set(GW_ENGINE_carriers
         carrier-pair overlap carrier2-off file-seam tools carrier-notices
-        amc-modes amc-carrier2 notices-once start-refusals carrier2-rate)
+        modes-kept notices-once start-refusals carrier2-rate)
     set(GW_ENGINE_carriers_channel chan-planned chan-rates chan-bursts chan-fft512)
     set(GW_ENGINE_carriers_rate
         auto-rate auto-rate-exclusive open-failures snapshots high-rate)
@@ -446,27 +446,27 @@ if(TARGET gw_gui)
     set(GW_ENGINE_repairs_burst burst-start squelch-off fixb2-drift)
     set(GW_ENGINE_repairs_fixb
         fixb1-refused fixb1-rebuild fixb1-calibration fixb1-margin fixb2-blocked
-        fixb2-amc fixb2-amc-one fixb2-unit-peak)
+        fixb2-mode fixb2-mode-one fixb2-unit-peak)
     set(GW_ENGINE_repairs_fixd
         fixb2-tone-ref fixb2-checked-entry fixb2-rate-retry fixb2-rate-below
         fixb2-iq-pair fixb2-ref-band fixd-iq-pairs fixd-ref-band fixd-peak-moved
         fixd-dc-blocker first-frame-gain)
 
     set(GW_ENGINE_planner_ENTRIES
-        planner mixed_modes unequal_levels unequal_ladder profile_plan amc_cap)
+        planner mixed_modes unequal_levels unequal_close profile_plan close_neighbor)
     set(GW_ENGINE_planner
         preamble-floor profile-pins farend rejected-input image-dc mirrored-pair)
     set(GW_ENGINE_mixed_modes mixed-modes)
     set(GW_ENGINE_unequal_levels unequal-levels)
-    set(GW_ENGINE_unequal_ladder unequal-ladder)
+    set(GW_ENGINE_unequal_close unequal-close)
     set(GW_ENGINE_profile_plan profile-from-plan)
-    set(GW_ENGINE_amc_cap amc-cap)
+    set(GW_ENGINE_close_neighbor close-neighbor)
 
     # The engine on the stream air interface.
     set(GW_ENGINE_stream_ENTRIES stream stream_status)
     set(GW_ENGINE_stream
         feed-plan start-audio pause-resume robust-fft64 own-codec two-carriers
-        mode-change refusals front-end front-end-iq front-end-tuner held-burst
+        mode-change front-end front-end-iq front-end-tuner held-burst
         latency far-end)
     set(GW_ENGINE_stream_status status-text status-move status-noise status-device status-restart)
 
@@ -946,6 +946,10 @@ foreach(section noise otherplan timing clockloop missed slip holes notnumber low
 endforeach()
 
 # The word and the counter read a second time beside the stream receiver's lock.
+add_executable(carrier_rx_change_test carrier_rx_change_test.cpp)
+target_link_libraries(carrier_rx_change_test gw_core)
+add_test(NAME carrier_rx_change_test COMMAND carrier_rx_change_test)
+
 add_executable(carrier_rx_look_test carrier_rx_look_test.cpp)
 target_link_libraries(carrier_rx_look_test gw_core)
 foreach(section change counter jump clock quiet unread noise follow forced)

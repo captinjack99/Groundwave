@@ -1865,7 +1865,6 @@ std::string engineRuleSays(const AppState& st) {
             p.ofdm_rate_hz = static_cast<double>(o.sample_rate);
             p.modes = modes;
             p.highest_mode = mode;
-            p.max_mode_supported = mode;
             p.spacing_hz = o.subcarrierSpacing();
             const BandEdges e = occupiedBandEdgesHz(o);
             p.occupied_low_hz  = p.center_hz + e.low_hz;
@@ -1950,22 +1949,11 @@ void testEngineAgreement() {
     for (double f : first_ok) differ = differ || f != first_ok.front();
     check(differ, "the nearest accepted position follows the modes (not one figure for all)");
 
-    // An adaptive carrier whose ladder the receive filter caps loads with a
-    // notice that names the limit; the same position with a fixed top mode is
-    // refused with the planner's sentence.
+    // A position where a fixed top mode is refused for its neighbor carries
+    // the planner's own sentence.
     {
-        const int low = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
-        const int mid = linkModeFor(Modulation::QAM64, FECRate::Rate_3_4);
-        const int top = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
-        std::array<CarrierModeSet, 2> sets;
-        sets[0].modes = {low, mid, top};
-        sets[0].cap_modes = true;
-        sets[1].modes = {low};
-        // Carrier 1 is the upper band and runs the ladder; carrier 2 sits
-        // below it. Carrier 1 comes nearer step by step.
-        double found = -1.0;
-        std::string notice, fixed_says;
-        for (double start = 17000.0; start >= 7500.0 && found < 0.0; start -= 250.0) {
+        std::string fixed_says;
+        for (double start = 17000.0; start >= 7500.0 && fixed_says.empty(); start -= 250.0) {
             AppState st;
             st.modem.sample_rate = 48000;
             st.carrier2.enabled = true;
@@ -1975,25 +1963,9 @@ void testEngineAgreement() {
             st.frame.fec_rate = FECRate::Rate_8_9;
             st.carrier2.ofdm.modulation = Modulation::QPSK;
             st.carrier2.frame.fec_rate = FECRate::Rate_1_2;
-            std::vector<std::string> notices;
-            const std::string adaptive = carriersProblem(st, &sets, &notices);
-            const std::string fixed = carriersProblem(st);
-            if (adaptive.empty() && !notices.empty() && !fixed.empty()) {
-                found = start;
-                notice = notices.front();
-                fixed_says = fixed;
-            }
+            fixed_says = carriersProblem(st);
         }
-        check(found >= 0.0, "a position exists where the adaptive ladder is capped and a fixed top mode is refused");
-        if (found >= 0.0) {
-            std::printf("  capped at carrier 1 start %.0f Hz: %s\n  fixed: %s\n", found,
-                        notice.c_str(), fixed_says.c_str());
-            checkContains(notice, "the ladder stops at", "the cap notice says where the ladder stops");
-            checkContains(notice, "Carrier 1", "the cap notice names the carrier");
-            check(contains(notice, "its neighbor") || contains(notice, "the keep-out") ||
-                  contains(notice, "DC leak"), "the cap notice names the limit: " + notice);
-            checkContains(fixed_says, "the receive filters need at least", "the fixed top mode is refused with the planner's sentence");
-        }
+        checkContains(fixed_says, "the receive filters need at least", "the fixed top mode is refused with the planner's sentence");
     }
 }
 
@@ -2625,20 +2597,6 @@ void testImageDcAndKeepOutLevels() {
         setPlan1(real, makeSpec(500, 6500, 46.875, 0.0025));
         check(!contains(serializeConfig(real), "iq_image_rejection_db"), "a real-IF plan writes no image rejection");
 
-        // An adaptive pair is capped with a notice that names the image.
-        const int m64 = linkModeFor(Modulation::QAM64, FECRate::Rate_2_3);
-        const int m4096 = linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10);
-        std::array<CarrierModeSet, 2> sets;
-        sets[0].modes = {m64, m4096};
-        sets[0].cap_modes = true;
-        sets[1].modes = {m64, m4096};
-        sets[1].cap_modes = true;
-        std::vector<std::string> cap_notices;
-        const std::string adaptive = carriersProblem(*st, &sets, &cap_notices);
-        std::string joined;
-        for (const std::string& n : cap_notices) joined += n + " ";
-        check(adaptive.empty() && !cap_notices.empty(), "an adaptive mirrored pair at the default is capped, not refused: " + adaptive);
-        checkContains(joined, "image", "the cap notice names the I/Q image");
     }
 
     // ---- hostile values: refused with a sentence, nothing applied ----

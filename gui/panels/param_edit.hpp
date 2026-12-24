@@ -115,8 +115,7 @@ inline std::string paramEditProblem(const OFDMParams& o0, const FrameParams& f0,
         if (!known) return a;
     }
     // A preamble pinned by this edit is held against what the configured
-    // mode needs (VCM slots and the adaptive ladder add modes the engine
-    // judges at start). A carrier that cannot be framed at all, with
+    // mode needs. A carrier that cannot be framed at all, with
     // or without the pin, is not this edit's doing.
     if (f1.profile_long_syms != f0.profile_long_syms) {
         const std::string pin = frameProfileNote(o1, f1).problem;

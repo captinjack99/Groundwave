@@ -1233,42 +1233,6 @@ static void test_pls_corrupt_recovery() {
     REQUIRE("pls_corrupt_fec", rx.fec_rate == gw::FECRate::Rate_2_3);
 }
 
-static void test_vcm_schedule() {
-    auto sched = gw::createStereoVCM(
-        gw::Modulation::QPSK, gw::FECRate::Rate_1_2,
-        gw::Modulation::QAM64, gw::FECRate::Rate_3_4,
-        2, 2);
-
-    REQUIRE("vcm_enabled", sched.enabled);
-    REQUIRE("vcm_num_slots", sched.num_slots == 4);
-
-    // Slot 0,1 should be robust
-    REQUIRE("vcm_slot0_mod",
-            sched.entries[0].modulation == gw::Modulation::QPSK);
-    REQUIRE("vcm_slot0_plp", sched.entries[0].plp_id == 0);
-
-    // Slot 2,3 should be enhancement
-    REQUIRE("vcm_slot2_mod",
-            sched.entries[2].modulation == gw::Modulation::QAM64);
-    REQUIRE("vcm_slot2_plp", sched.entries[2].plp_id == 1);
-
-    // PLS for frame cycling
-    auto pls0 = sched.plsForFrame(0);
-    REQUIRE("vcm_pls0_mod",
-            pls0.modulation == gw::Modulation::QPSK);
-    REQUIRE("vcm_pls0_slot", pls0.vcm_slot == 0);
-    REQUIRE("vcm_pls0_total", pls0.vcm_total == 4);
-
-    auto pls2 = sched.plsForFrame(2);
-    REQUIRE("vcm_pls2_mod",
-            pls2.modulation == gw::Modulation::QAM64);
-
-    // Frame 4 wraps → slot 0 again
-    auto pls4 = sched.plsForFrame(4);
-    REQUIRE("vcm_pls4_wraps",
-            pls4.modulation == gw::Modulation::QPSK);
-}
-
 static void test_modcod_detector_uniform() {
     // Non-VCM: uniform modcod, confirm after 2 matching PLS blocks
     gw::ModCodDetector det(2);
@@ -1383,47 +1347,6 @@ static void test_pls_bpsk_roundtrip() {
     REQUIRE("pls_rt_vcm",   decoded.vcm_active == orig.vcm_active);
     REQUIRE("pls_rt_slot",  decoded.vcm_slot == orig.vcm_slot);
     REQUIRE("pls_rt_total", decoded.vcm_total == orig.vcm_total);
-}
-
-// --- VCM per-slot tracking: detect when slot modcod changes ---
-static void test_vcm_slot_tracking() {
-    // Create a 4-slot VCM schedule: 2 QPSK½ + 2 QAM64¾
-    auto sched = gw::createStereoVCM(
-        gw::Modulation::QPSK, gw::FECRate::Rate_1_2,
-        gw::Modulation::QAM64, gw::FECRate::Rate_3_4,
-        2, 2);
-    REQUIRE("vcm_track_enabled", sched.enabled);
-    REQUIRE("vcm_track_slots", sched.num_slots == 4);
-
-    // Simulate walking through frames and track modcod changes
-    gw::Modulation last_mod = sched.entries[0].modulation;
-    gw::FECRate    last_fec = sched.entries[0].fec_rate;
-    int change_count = 0;
-
-    for (uint32_t frame = 0; frame < 12; ++frame) {
-        const auto& slot = sched.slotForFrame(frame);
-        if (slot.modulation != last_mod || slot.fec_rate != last_fec) {
-            change_count++;
-            last_mod = slot.modulation;
-            last_fec = slot.fec_rate;
-        }
-    }
-    // Over 12 frames (3 superframes), modcod changes at slot boundaries:
-    // Frame 0=QPSK, 1=QPSK, 2=QAM64 (change), 3=QAM64,
-    // 4=QPSK (change), 5=QPSK, 6=QAM64 (change), 7=QAM64,
-    // 8=QPSK (change), 9=QPSK, 10=QAM64 (change), 11=QAM64
-    // = 5 changes
-    REQUIRE("vcm_track_changes", change_count == 5);
-
-    // Verify PLS generation matches schedule
-    auto pls0 = sched.plsForFrame(0);
-    REQUIRE("vcm_pls_slot0_mod", pls0.modulation == gw::Modulation::QPSK);
-    REQUIRE("vcm_pls_slot0_fec", pls0.fec_rate == gw::FECRate::Rate_1_2);
-    REQUIRE("vcm_pls_slot0_vcm", pls0.vcm_active);
-
-    auto pls2 = sched.plsForFrame(2);
-    REQUIRE("vcm_pls_slot2_mod", pls2.modulation == gw::Modulation::QAM64);
-    REQUIRE("vcm_pls_slot2_fec", pls2.fec_rate == gw::FECRate::Rate_3_4);
 }
 
 // --- Playback ring buffer: write/read integrity ---
@@ -1998,13 +1921,11 @@ int main() {
         test_pls_encode_decode();
         test_pls_all_modcods();
         test_pls_corrupt_recovery();
-        test_vcm_schedule();
         test_modcod_detector_uniform();
         test_modcod_detector_vcm();
 
         // Phase 6 — Polish & Deployment
         test_pls_bpsk_roundtrip();
-        test_vcm_slot_tracking();
         test_playback_ringbuffer();
         test_version_defines();
         test_hier_tx_symbol_count();

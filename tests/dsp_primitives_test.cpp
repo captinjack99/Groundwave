@@ -2,7 +2,7 @@
  * @file dsp_primitives_test.cpp
  * @brief Unit tests for Phase 1-5 additions: DC blocker, IQ balance, NCO,
  *        polyphase, CIC, power ramp, squelch, Zadoff-Chu, integer CFO,
- *        phase tracker, SRO, sync FSM, AMC, MIMO, multi-stream.
+ *        phase tracker, SRO, sync FSM, MIMO, multi-stream.
  *
  * No external test framework — uses simple assert-and-print pattern to
  * stay consistent with the rest of v2's tests.
@@ -22,7 +22,6 @@
 #include "phase_tracker.hpp"
 #include "sample_rate_offset.hpp"
 #include "sync_fsm.hpp"
-#include "amc.hpp"
 #include "mimo.hpp"
 #include "mimo_pipeline.hpp"
 #include "multi_stream.hpp"
@@ -675,124 +674,6 @@ void test_sync_fsm() {
     CHECK(fsm.state() != SyncState::Locked, "FSM leaves Locked on bad frames");
 }
 
-void test_amc() {
-    std::printf("[amc]\n");
-    AMCConfig acfg;
-    acfg.ema_alpha_snr = 1.0f;          // no smoothing — react instantly for the test
-    acfg.min_dwell_frames = 0;
-    AMCSelector amc(acfg);
-    CHECK(!amc.table().empty(), "AMC builds threshold table");
-
-    // The recommendation must be the MAX spectral-efficiency feasible mode,
-    // not merely the highest-threshold one (threshold and SE are not
-    // co-monotonic across the table). Verify against an independent scan at
-    // every operating point, high SNR included: "SE > 1.0" is one notch
-    // above the lowest mode in a 77-entry table and passes for almost any
-    // wrong answer.
-    auto maxFeasibleSE = [&](float snr) {
-        float max_se = -1.f;
-        for (const auto& e : amc.table())
-            if (e.threshold_db + acfg.up_margin_db <= snr)
-                max_se = std::max(max_se, e.spectral_eff_bps_hz);
-        return max_se;   // negative when nothing is feasible
-    };
-
-    for (float snr : {25.f, 14.f, 6.f}) {
-        AMCEntry r{};
-        for (int i = 0; i < 4; ++i)
-            r = amc.recommend(snr, Modulation::QPSK, FECRate::Rate_1_2);
-        const float want = maxFeasibleSE(snr);
-        char msg[176];
-        std::snprintf(msg, sizeof(msg),
-                      "AMC at %.0f dB picks the max-throughput feasible mode "
-                      "(SE %.3f, best available %.3f)",
-                      static_cast<double>(snr),
-                      static_cast<double>(r.spectral_eff_bps_hz),
-                      static_cast<double>(want));
-        CHECK(want > 0.f && std::abs(r.spectral_eff_bps_hz - want) < 1e-3f, msg);
-    }
-
-    // Sub-threshold: the downgrade branch. This is the only coverage of it,
-    // and it used to be `CHECK(true, ...)` with the recommendation thrown
-    // away — which passes for a default-constructed entry (BPSK with
-    // FECRate::None, an unsignallable mode), for a no-op, and for a
-    // selector that leaves the link at 64-QAM 3/4 on a dead channel.
-    //
-    // The operating point is derived from the table instead of a fixed
-    // -3 dB: it sits 0.25 dB above the most robust entry's upgrade point, so
-    // exactly that entry is feasible. (The fixed -3 dB was only feasible
-    // under the old threshold model, which put BPSK 1/4 at -5.4 dB; the
-    // measurement-fitted model puts it at -2.9 dB.)
-    {
-        // The bottom of the table, found independently of the selector.
-        float min_se = 1e30f, min_thr = 1e30f;
-        float cur_se = -1.f;
-        for (const auto& e : amc.table()) {
-            min_se  = std::min(min_se, e.spectral_eff_bps_hz);
-            min_thr = std::min(min_thr, e.threshold_db);
-            if (e.mod == Modulation::QAM64 && e.fec == FECRate::Rate_3_4)
-                cur_se = e.spectral_eff_bps_hz;
-        }
-        const float snr_low = min_thr + acfg.up_margin_db + 0.25f;
-
-        AMCEntry rec{};
-        for (int i = 0; i < 4; ++i)
-            rec = amc.recommend(snr_low, Modulation::QAM64, FECRate::Rate_3_4);
-
-        const float want = maxFeasibleSE(snr_low);
-        char msg[224];
-        std::snprintf(msg, sizeof(msg),
-                      "AMC at %.2f dB downgrades to the lowest feasible entry: "
-                      "%s %s, SE %.3f (table min %.3f, from SE %.3f), "
-                      "threshold %.2f dB",
-                      static_cast<double>(snr_low),
-                      modulationName(rec.mod), fecRateName(rec.fec),
-                      static_cast<double>(rec.spectral_eff_bps_hz),
-                      static_cast<double>(min_se),
-                      static_cast<double>(cur_se),
-                      static_cast<double>(rec.threshold_db));
-        CHECK(rec.fec != FECRate::None &&
-              want > 0.f &&
-              std::abs(rec.spectral_eff_bps_hz - want) < 1e-3f &&
-              std::abs(rec.spectral_eff_bps_hz - min_se) < 1e-3f &&
-              rec.spectral_eff_bps_hz < cur_se &&
-              rec.threshold_db + acfg.up_margin_db <= snr_low, msg);
-
-        // Dead channel: below EVERY threshold. The selector must still drop
-        // to the most robust entry — it used to hold the current mode, which
-        // is exactly the "leaves the link at 64-QAM 3/4 on a dead channel"
-        // failure this block exists to catch.
-        AMCSelector dead(acfg);
-        AMCEntry d{};
-        for (int i = 0; i < 4; ++i)
-            d = dead.recommend(min_thr - 10.f, Modulation::QAM64, FECRate::Rate_3_4);
-        std::snprintf(msg, sizeof(msg),
-                      "AMC 10 dB below the whole table drops to the most "
-                      "robust entry: %s %s (threshold %.2f, table min %.2f dB)",
-                      modulationName(d.mod), fecRateName(d.fec),
-                      static_cast<double>(d.threshold_db),
-                      static_cast<double>(min_thr));
-        CHECK(d.fec != FECRate::None &&
-              std::abs(d.threshold_db - min_thr) < 1e-4f &&
-              d.spectral_eff_bps_hz < cur_se, msg);
-    }
-
-    // #4 (SOTA): OLLA bias rises on failures, falls on successes.
-    {
-        AMCConfig oc;
-        oc.olla_enabled = true;
-        oc.olla_target_bler = 0.05f;
-        oc.olla_step_db = 0.2f;
-        AMCSelector olla(oc);
-        for (int i = 0; i < 10; ++i) olla.reportFrameResult(false);
-        float after_fail = olla.ollaBiasDb();
-        CHECK(after_fail > 0.5f, "OLLA bias rises after repeated failures");
-        for (int i = 0; i < 500; ++i) olla.reportFrameResult(true);
-        CHECK(olla.ollaBiasDb() < after_fail,
-              "OLLA bias falls back after sustained successes");
-    }
-}
-
 // Recovery tests for the MIMO detectors that previously had ZERO coverage
 // 2×2 Alamouti STBC, MRC, ZF and MMSE spatial-mux detectors.
 void test_mimo_detectors() {
@@ -1350,7 +1231,6 @@ int main() {
     test_search_and_decoder_kernels();
     test_sro();
     test_sync_fsm();
-    test_amc();
     test_alamouti();
     test_mimo_detectors();
     test_mimo_pipeline();

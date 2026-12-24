@@ -43,7 +43,7 @@ inline ChannelFilterRequest engineRequest(const Case& c) {
     r.pass_edge_hz = g.pass_edge_hz;
     r.acquisition_range_hz = c.plan.cfo_acquisition_range_hz;
     r.cp_samples = c.plan.ofdm.cpLength();
-    const int top = c.plan.max_mode_supported >= 0 ? c.plan.max_mode_supported : c.plan.highest_mode;
+    const int top = c.plan.highest_mode;
     std::vector<ForeignBand> bands;
     std::vector<double> level;
     for (size_t k = 0; k < c.spec.keep_out.size(); ++k)
@@ -85,7 +85,6 @@ inline ChannelFilterRequest engineRequestBeside(const Case& c, const CarrierPlan
 /// "" when the plan and the engine's filter accept the case, else the sentence that refuses it.
 inline std::string plan(Case& c) {
     c.spec.modes = {c.mode};
-    c.spec.cap_modes = false;
     c.plan = derivePlan(c.rate, c.spec);
     if (!c.plan.ok) return c.plan.refusal;
     c.filt = planChannelFilters(engineRequest(c));

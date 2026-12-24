@@ -14,7 +14,12 @@
  *                l(success) = ln(0.05 / 0.35); "too weak" from C_e >= 5
  *   too weak     C_l = max(0, C_l + w l), l(success) = ln(0.60 / 0.25),
  *                l(failure) = ln(0.40 / 0.75); the mode again from C_l >= 5
- * Both sums are 0 after every change of the line. No hold time is applied.
+ * Both sums are 0 after every change of the line.
+ *
+ * A lock lost while the mode is shown takes the line away at once. A lock lost
+ * while "too weak" is shown leaves that line up for kAirStatusHoldSeconds, so
+ * that a fading signal does not swap it with "Searching..." at every lock. The
+ * first frame that decodes ends the hold, and so does its running out.
  */
 #pragma once
 
@@ -32,6 +37,9 @@ inline constexpr double kAirStatusThreshold = 5.0;
 /** A frame this long or longer, in seconds, counts with full weight. */
 inline constexpr double kAirStatusFullWeightSeconds = 1.0;
 
+/** How long "too weak" outlives the lock it was shown on. */
+inline constexpr double kAirStatusHoldSeconds = 15.0;
+
 /** The payload result of one frame. */
 enum class AirPayloadResult { Skipped, Success, Failure };
 
@@ -48,9 +56,19 @@ public:
     /** Take the next frame's result. True when the line changed with it. */
     bool feed(AirPayloadResult result);
 
-    /** Show the mode and start both sums again. Call at every lock, and when
+    /** Show the mode, drop any hold, and start both sums again. Call when
      *  the mode text changes while the mode is shown. */
     void reset();
+
+    /** A new lock: as reset(), except that a held line stays until a frame of
+     *  this lock decodes. */
+    void lock();
+
+    /** The lock is lost. */
+    void lockLost();
+
+    /** `seconds` of signal have passed without a lock. */
+    void unlocked(double seconds);
 
     /** True while "Signal found, too weak" is to be shown. */
     bool tooWeak() const { return too_weak_; }
@@ -63,6 +81,8 @@ private:
     double weight_;
     double sum_ = 0.0;
     bool   too_weak_ = false;
+    bool   held_ = false;       ///< "too weak" outlived a lock and no frame has decoded since
+    double hold_left_ = 0.0;    ///< seconds of it left without a lock
 };
 
 /**

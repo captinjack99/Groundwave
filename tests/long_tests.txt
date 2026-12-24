@@ -119,11 +119,11 @@ config_v4_agreement_test
 config_v4_test
 echo_link_test_drift
 echo_link_test_slip
-engine_test_amc_cap
 engine_test_capture_hole
 engine_test_carriers
 engine_test_carriers_channel
 engine_test_carriers_rate
+engine_test_close_neighbor
 engine_test_device_health
 engine_test_device_queue
 engine_test_link
@@ -140,7 +140,7 @@ engine_test_repairs_fixb
 engine_test_repairs_fixd
 engine_test_stream
 engine_test_stream_status
-engine_test_unequal_ladder
+engine_test_unequal_close
 engine_test_unequal_levels
 frontend_test_burst
 frontend_test_first_qam

@@ -39,38 +39,12 @@ void testSteady(QCoreApplication& app) {
               counts(s) + ")");
 }
 
-// The stream format does not carry a VCM schedule yet: switching one on is
-// refused with one sentence a start and the carrier goes on in its configured
-// mode. The schedules' own slot order and their modes in the table are checked
-// directly.
-void testVcmRefused(QCoreApplication& app) {
-    std::printf("\n=== 2. VCM switched on while running is refused ===\n");
-    const VCMSchedule pairs = createStereoVCM(Modulation::QPSK, FECRate::Rate_1_2,
-                                            Modulation::QAM16, FECRate::Rate_3_4, 2, 2);
-    const VCMSchedule every = createStereoVCM(Modulation::QAM64, FECRate::Rate_5_6,
-                                            Modulation::QPSK, FECRate::Rate_1_4, 1, 1);
-    auto order = [](const VCMSchedule& v) {
-        std::string out;
-        for (uint32_t f = 0; f < 8; ++f) {
-            const VCMSlot& sl = v.slotForFrame(f);
-            const int m = linkModeFor(sl.modulation, sl.fec_rate);
-            const LinkMode* lm = m < 0 ? nullptr : linkMode(static_cast<uint8_t>(m));
-            if (!lm || lm->mod != sl.modulation || lm->rate != sl.fec_rate) return std::string("?");
-            out += sl.modulation == v.slotForFrame(0).modulation ? 'a' : 'b';
-        }
-        return out;
-    };
-    check(order(pairs) == "aabbaabb" && order(every) == "abababab",
-          "the two schedules follow the frame number and name modes of the table (" +
-              order(pairs) + ", " + order(every) + ")");
-    auto switchOn = [](const VCMSchedule& v) {
-        return [v](AudioEngine& e, AppState&) {
-            AudioEngineConfig c = e.engineConfig();
-            c.vcm = v;
-            e.setEngineConfig(c);
-        };
-    };
-    const std::vector<Step> steps = {{2.5, switchOn(pairs)}, {5.0, switchOn(every)}};
+// Engine settings handed over while the engine runs, without a configuration
+// change, leave the link as it is: it is never re-acquired.
+void testSettingsWhileRunning(QCoreApplication& app) {
+    std::printf("\n=== 2. Engine settings handed over while running ===\n");
+    const auto handOver = [](AudioEngine& e, AppState&) { e.setEngineConfig(e.engineConfig()); };
+    const std::vector<Step> steps = {{2.5, handOver}, {5.0, handOver}};
     std::vector<AudioEngine::TxFrameRecord> log;
     uint64_t acq = 0;
     const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 7.5, steps,
@@ -86,9 +60,7 @@ void testVcmRefused(QCoreApplication& app) {
     const ModemStats& c = r.end.stats;
     for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
     check(a.frames_ok >= kMinFramesPerWindow && a.frames_bad == 0,
-          "uniform QPSK 1/2 before the first schedule (" + counts(a) + ")");
-    check(countNotices(r, "VCM is not available on this air interface yet") == 1,
-          "two schedules switched on: the refusal is said once");
+          "uniform QPSK 1/2 before the first hand-over (" + counts(a) + ")");
     std::printf("  transmitted: %s\n", logSummary(log).c_str());
     check(!log.empty() && countModcod(log, Modulation::QPSK, FECRate::Rate_1_2) == log.size(),
           "every frame sent is in the configured mode");
@@ -173,15 +145,18 @@ void testGuiChanges(QCoreApplication& app) {
             e.onConfigChanged();
         };
     };
+    // An announced change keeps the lock and comes 1 to 2 superframes (of about
+    // 14 s here) after it is asked for; one asked for while another is pending
+    // follows that one.
     Return up, down;
     std::vector<Step> steps;
     steps.push_back({2.5, setMode(Modulation::QAM16, FECRate::Rate_2_3)});
-    addChange(steps, 2.6, 12.0, setMode(Modulation::QAM64, FECRate::Rate_3_4), up);     // supersedes
-    addChange(steps, 12.0, 22.0, setMode(Modulation::QPSK, FECRate::Rate_1_4), down);  // a low-rate mode
+    addChange(steps, 2.6, 62.0, setMode(Modulation::QAM64, FECRate::Rate_3_4), up);     // supersedes
+    addChange(steps, 62.0, 97.0, setMode(Modulation::QPSK, FECRate::Rate_1_4), down);  // a low-rate mode
     // A change the transmitter cannot restart over: the whole link is rebuilt
     // while it runs.
     ModemStats before_rebuild;
-    steps.push_back({22.0, [&before_rebuild](AudioEngine& e, AppState& st) {
+    steps.push_back({97.0, [&before_rebuild](AudioEngine& e, AppState& st) {
                          before_rebuild = snapshot(st).stats;
                          {
                              std::lock_guard<std::mutex> lk(st.mtx);
@@ -190,7 +165,7 @@ void testGuiChanges(QCoreApplication& app) {
                          }
                          e.onConfigChanged();
                      }});
-    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 28.0, steps);
+    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, 103.0, steps);
     if (r.before_step.empty()) {
         check(false, "the scheduled changes ran");
         return;
@@ -199,14 +174,84 @@ void testGuiChanges(QCoreApplication& app) {
     const ModemStats& c = r.end.stats;
     check(a.frames_ok >= kMinFramesPerWindow && a.frames_bad == 0,
           "QPSK 1/2 before the changes (" + counts(a) + ")");
-    checkReturn(up, Modulation::QAM64, FECRate::Rate_3_4, "two changes 100 ms apart");
-    checkReturn(down, Modulation::QPSK, FECRate::Rate_1_4, "down to QPSK 1/4");
+    auto pairOf = [](Modulation m, FECRate f) {
+        return std::string(modulationName(m)) + " " + fecRateName(f);
+    };
+    auto announced = [&](const Return& x, Modulation m, FECRate f, const std::string& name) {
+        check(x.mod == m && x.fec == f && x.last.rx_mode == linkModeFor(m, f) && x.acq == x.acq0 &&
+                  x.last.frames_bad == 0 && x.last.sync_state >= SyncState::Locked,
+              name + ": sent and received in the new mode on the same lock (sent " + pairOf(x.mod, x.fec) +
+                  ", received " + linkModeName(x.last.rx_mode) + ", " + std::to_string(x.acq - x.acq0) +
+                  " new locks, " + counts(x.last) + ")");
+    };
+    announced(up, Modulation::QAM64, FECRate::Rate_3_4, "two changes 100 ms apart");
+    announced(down, Modulation::QPSK, FECRate::Rate_1_4, "down to QPSK 1/4");
     check(c.frames_tx < before_rebuild.frames_tx,
           "the mode changes kept the receiver; the cyclic prefix change rebuilt the link (" +
               counts(c) + ")");
     check(c.frames_ok >= kMinFramesPerWindow && c.frames_bad == 0 &&
               c.sync_state >= SyncState::Locked,
           "after the rebuild: locked and decoding (" + counts(c) + ")");
+}
+
+// A mode the operator changes on the air is announced: the line counts down,
+// reads "Now" for 5 s, and no codeword fails.
+void testAnnouncedChange(QCoreApplication& app) {
+    std::printf("\n=== 3a. A mode change on the air is announced on the screen ===\n");
+    constexpr double kChange = 3.0, kEnd = 42.0, kLook = 0.1;
+    const int to = linkModeFor(Modulation::QAM16, FECRate::Rate_2_3);
+    std::vector<std::pair<double, ModemStats>> seen;
+    std::vector<Step> steps;
+    steps.push_back({kChange, [](AudioEngine& e, AppState& st) {
+                         {
+                             std::lock_guard<std::mutex> lk(st.mtx);
+                             st.ofdm.modulation = Modulation::QAM16;
+                             st.frame.fec_rate  = FECRate::Rate_2_3;
+                             st.preset_modified = true;
+                         }
+                         e.onConfigChanged();
+                     }});
+    for (double t = kChange + kLook; t < kEnd; t += kLook)
+        steps.push_back({t, [&seen, t](AudioEngine&, AppState& st) { seen.push_back({t, snapshot(st).stats}); }});
+    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, kEnd, steps);
+    double told = -1.0, now = -1.0, gone = -1.0, last_left = 0.0, worst = 0.0;
+    double sender_from = -1.0, sender_to = -1.0, sender_worst = 0.0;
+    const int from = seen.empty() ? -1 : seen.front().second.rx_mode;
+    bool sender_named = true;
+    std::vector<std::pair<double, double>> countdown;
+    for (const auto& [t, s] : seen) {
+        if (s.change_mode == to && !s.change_now) {
+            if (told < 0.0) told = t;
+            countdown.push_back({t, s.change_seconds});
+        }
+        if (s.change_mode == to && s.change_now && now < 0.0) now = t;
+        if (s.tx_change_mode >= 0) {
+            if (sender_from < 0.0) sender_from = t;
+            sender_to    = t;
+            sender_named = sender_named && s.tx_change_mode == to && s.tx_mode_now == from;
+        }
+        if (now >= 0.0 && s.change_mode < 0 && gone < 0.0) gone = t;
+    }
+    for (const auto& [t, left] : countdown) {
+        worst = std::max(worst, std::fabs(t + left - now));
+        last_left = left;
+    }
+    std::printf("  told at %.1f s, now at %.1f s, gone at %.1f s, worst %.2f s\n", told, now, gone, worst);
+    for (const auto& [t, s] : seen)
+        if (s.tx_change_mode >= 0) sender_worst = std::max(sender_worst, std::fabs(t + s.tx_change_seconds - sender_to));
+    std::printf("  the sender's own line: %.1f to %.1f s, worst %.2f s\n", sender_from, sender_to, sender_worst);
+    check(sender_from > 0.0 && sender_from <= kChange + 1.0 && sender_named,
+          "the sender reads both modes within 1 s of the operator's change");
+    // The transmitter works a frame and the device's queue ahead of the listener.
+    check(sender_to <= now && now - sender_to <= 1.0 && sender_worst <= 1.0,
+          "and its time left ends when listeners hear the new mode, within 1 s");
+    check(told > kChange && now > told, "the coming mode is shown before it is on the air");
+    check(worst <= 0.5 && last_left <= 0.5, "the time shown is within 0.5 s of the change");
+    check(gone >= now + 4.7 && gone <= now + 5.3, "\"Now\" stays for 5 s");
+    check(r.end.stats.rx_mode == to, "received in the new mode");
+    check(r.end.stats.frames_bad == 0 && r.end.stats.sync_state >= SyncState::Locked &&
+              r.end.stats.frames_ok >= kMinFramesPerWindow,
+          "no frame lost over the change (" + counts(r.end.stats) + ")");
 }
 
 // A pair the mode table does not have (QPSK 2/5), set at the start and then
@@ -920,8 +965,9 @@ int main(int argc, char** argv) {
     const Program program{
         {
             {"steady", testSteady},
-            {"vcm", testVcmRefused},
+            {"settings-live", testSettingsWhileRunning},
             {"gui-rebuilds", testGuiChanges},
+            {"announced-change", testAnnouncedChange},
             {"refused-pair", testRefusedPair},
             {"hierarchical", testHierarchicalRefused},
             {"tx-modcod", testTransmitterOnlyModcodChange},

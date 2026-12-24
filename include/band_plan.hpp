@@ -90,20 +90,12 @@ struct CarrierSpec {
     float   pilot_boost_db = 3.0f;
 
     /** The link modes (indices of the table in link_modes.hpp) the carrier can
-     *  run: one for a fixed mode, the ladder for adaptive modulation, the slots
-     *  for VCM. The receive filter has to remove an interferer by the required
+     *  run (a fixed mode states one). The receive filter has to remove an interferer by the required
      *  Es/N0 of the highest of them plus kInterferenceMarginDb (see
      *  requiredRejectionDb()). Empty = today's floors: 30 dB for a keep-out or
      *  the mixing image, 20 dB for the wide filter, and the 28.2 dB gate for a
      *  neighbor. An index the table does not define is refused. */
     std::vector<int> modes;
-
-    /** Adaptive modulation and VCM: a rejection the cyclic prefix cannot give
-     *  does not refuse the carrier. The plan is made for the highest mode whose
-     *  floor the filter meets, CarrierPlan::max_mode_supported says which, and
-     *  the carrier is refused only when not even its lowest mode is met. false
-     *  (a fixed mode): the highest mode's floor is the plan's, or it is refused. */
-    bool cap_modes = false;
 
     /** The level of each keep-out's signal relative to this carrier's at the
      *  receiver, dB, one per keep_out entry (the vector may be shorter or
@@ -175,24 +167,11 @@ struct CarrierPlan {
     std::vector<BandSegment> keep_out;
     std::vector<double> keep_out_level_db;
 
-    /** Copied from CarrierSpec::modes and cap_modes. */
+    /** Copied from CarrierSpec::modes. */
     std::vector<int> modes;
-    bool cap_modes = false;
     /** The mode of `modes` with the highest required Es/N0, whose floor the
      *  plan was made for; -1 when `modes` is empty. */
     int  highest_mode = -1;
-    /** The highest mode of `modes` whose rejection floor the receive filter
-     *  meets here (keep-outs, DC leak, and neighbors once validateCarriersCapped()
-     *  has judged them); -1 when `modes` is empty. Equal to highest_mode unless
-     *  cap_modes is set and a floor could not be met. The engine caps the
-     *  adaptive-modulation ladder at it. */
-    int  max_mode_supported = -1;
-    /** What the receive filter removes of the interferer that bound the cap
-     *  (dB, positive), and what it is: "its neighbor", "the keep-out band at X
-     *  to Y Hz", "the pair's DC leak at 0 Hz", or "its own mixing image". Set
-     *  with max_mode_supported when it is below highest_mode; empty otherwise. */
-    double achieved_rejection_db = 0.0;
-    std::string limit_description;
     /** What this carrier's transmit filter must remove of its interpolation image
      *  (dB, positive, power average over the image band): the most any receiver
      *  beside it needs of it (that receiver's required rejection at its highest
@@ -313,14 +292,11 @@ std::string validateCarriers(const std::vector<CarrierPlan>& plans,
                              const std::vector<int>& iq_pair = {},
                              const std::vector<double>& level_db = {});
 
-/** validateCarriers() that also sets each plan's max_mode_supported,
- *  achieved_rejection_db, and limit_description from the neighbor and DC leak
- *  checks (for a plan with cap_modes set, the highest mode whose floor holds;
- *  otherwise highest_mode). `level_db` is each carrier's transmit level, dB
- *  (empty = all equal, so a neighbor's relative level is 0); a neighbor's
- *  relative level is its level minus the receiving carrier's. A plan whose
- *  modes are not stated is judged by today's floors. Returns the same
- *  sentence validateCarriers() does. */
+/** validateCarriers() that also sets each plan's tx_image_floor_db. `level_db`
+ *  is each carrier's transmit level, dB (empty = all equal, so a neighbor's
+ *  relative level is 0); a neighbor's relative level is its level minus the
+ *  receiving carrier's. A plan whose modes are not stated is judged by today's
+ *  floors. Returns the same sentence validateCarriers() does. */
 std::string validateCarriersCapped(std::vector<CarrierPlan>& plans,
                                    const std::vector<int>& iq_pair = {},
                                    const std::vector<double>& level_db = {});
@@ -408,8 +384,7 @@ double iqBalanceReachedDb(double seconds);
 double iqBalanceSettleSeconds(double required_db);
 /** The start notice for each carrier (indexed like `plans`; "" for none) whose I/Q image, from
  *  its own band across 0 Hz or from a mirrored carrier on the same receive pair, has to be held
- *  down further than the estimate has at once. Adaptive carriers start at a low mode and need
- *  none. The settling time is for an imbalance that is the same across the band; the notice
+ *  down further than the estimate has at once. The settling time is for an imbalance that is the same across the band; the notice
  *  says that, and that a band-varying imbalance may stop the estimate short (the engine has no
  *  measure of the imbalance's slope). `pair` is the receive pair key per carrier as for
  *  validateCarriers(), `level_db` the transmit level per carrier. */

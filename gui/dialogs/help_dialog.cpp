@@ -222,9 +222,8 @@ section shows the outer code of the mode on the air.</p>
 <p>The receive decoder is <b>layered min-sum belief propagation</b>.</p>
 
 <h3 style="color:#0099FF;">Controls that are not available</h3>
-<p>Hierarchical Modulation, the VCM schedule, adaptive modulation,
-ORBGRAND, BICM-ID, and Decision-Directed Channel Estimation do not run on
-the present air interface. The program says so when one is turned on. With
+<p>Hierarchical Modulation, ORBGRAND, BICM-ID, and Decision-Directed
+Channel Estimation do not run on the present air interface. The program says so when one is turned on. With
 hierarchical modulation on, nothing is sent until it is turned off again.
 You choose the mode at the transmitter, and the receiver reads it from the
 signal.</p>

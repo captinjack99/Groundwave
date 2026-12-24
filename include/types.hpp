@@ -624,6 +624,15 @@ struct ModemStats {
     SyncState  sync_state    = SyncState::Searching;
     RxStatus   rx_status     = RxStatus::Searching;
     uint8_t    rx_mode       = 0;   ///< link mode index of the lock, for Receiving
+    // A mode change the station announced (rx_status.hpp, modeChangeText()).
+    int        change_mode    = -1;     ///< the coming mode, or the one just come into force; -1 none
+    bool       change_now     = false;  ///< it has come into force
+    float      change_seconds = 0.f;    ///< air time left, while it is coming
+    // The transmitter's own: the mode on the air, the one it has scheduled, and
+    // the air time left until then (txChangeText()).
+    uint8_t    tx_mode_now       = 0;
+    int        tx_change_mode    = -1;  ///< -1 none
+    float      tx_change_seconds = 0.f;
     // snr_db, evm_percent, cfo_total_hz, and clock_ppm are NaN while there is
     // no figure: without a lock, and for the EVM until a codeword has decoded.
     float      snr_db        = std::numeric_limits<float>::quiet_NaN();

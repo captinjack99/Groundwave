@@ -25,6 +25,10 @@ AirStatusRule::AirStatusRule(double frame_seconds)
 bool AirStatusRule::feed(AirPayloadResult result) {
     if (result == AirPayloadResult::Skipped) return false;
     const bool success = result == AirPayloadResult::Success;
+    if (held_ && success) {
+        reset();
+        return true;
+    }
     // The steps: logarithms of the ratio of the two decoding shares each sum
     // tells apart (0.35 against 0.05 while the mode is shown, 0.60 against 0.25
     // while "too weak" is shown).
@@ -40,6 +44,29 @@ bool AirStatusRule::feed(AirPayloadResult result) {
 void AirStatusRule::reset() {
     sum_ = 0.0;
     too_weak_ = false;
+    held_ = false;
+    hold_left_ = 0.0;
+}
+
+void AirStatusRule::lock() {
+    if (!held_) reset();
+    else sum_ = 0.0;
+}
+
+void AirStatusRule::lockLost() {
+    if (!too_weak_) {
+        reset();
+        return;
+    }
+    sum_ = 0.0;
+    held_ = true;
+    hold_left_ = kAirStatusHoldSeconds;
+}
+
+void AirStatusRule::unlocked(double seconds) {
+    if (!held_) return;
+    hold_left_ -= seconds;
+    if (hold_left_ <= 0.0) reset();
 }
 
 // The codewords of the last `seconds`; false when less than that was heard.

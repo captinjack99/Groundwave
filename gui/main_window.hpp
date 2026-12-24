@@ -38,7 +38,6 @@ class LinkBudgetPanel;
 class TuningPanel;
 class ChannelResponseWidget;
 class EyeDiagramWidget;
-class PLSStatusWidget;
 class DeviceDialog;
 class HierarchicalDialog;
 
@@ -178,7 +177,6 @@ private:
     TuningPanel*          tuning_panel_         = nullptr;
     ChannelResponseWidget* channel_widget_      = nullptr;
     EyeDiagramWidget*     eye_widget_           = nullptr;
-    PLSStatusWidget*      pls_widget_           = nullptr;
 
     // Status bar labels
     QLabel* status_sync_   = nullptr;

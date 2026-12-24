@@ -463,7 +463,7 @@ void testAgainstTools(QCoreApplication& app) {
 // ---------------------------------------------------------------------------
 
 void testTwoCarrierNotices(QCoreApplication& app) {
-    std::printf("\n=== 9f. Shared input device, AMC and peak reduction with two carriers ===\n");
+    std::printf("\n=== 9f. Shared input device, two configured modes, and peak reduction with two carriers ===\n");
     // A microphone stream on each carrier from the same input device: refused
     // before any converter or device is opened, so it needs no input device.
     {
@@ -502,19 +502,16 @@ void testTwoCarrierNotices(QCoreApplication& app) {
               "neither carrier transmitted (" + counts(r.end.stats) + "; carrier 2: " +
                   counts(r.end.status.carrier2.stats) + ")");
     }
-    // Adaptive modulation with carrier 2: refused with a sentence, both carriers run as configured.
+    // Two carriers in different modes: both run as configured, with no notice.
     {
         const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
             twoCarrierSetup(st);
             ec.loopback_channel.snr_db = 30.0;
-            ec.use_amc = true;
         }, 12.0, {});
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         const CarrierReadout& c2 = r.end.status.carrier2;
-        check(countNotices(r, "Adaptive modulation is not available") == 1 && r.notices.size() == 1,
-              "AMC with carrier 2: refused with one notice and no other (" +
-                  std::to_string(countNotices(r, "Adaptive modulation is not available")) + " of " +
-                  std::to_string(r.notices.size()) + ")");
+        check(r.notices.empty(), "two carriers as configured: no notice (" +
+                                     std::to_string(r.notices.size()) + ")");
         check(c2.running && c2.stats.frames_ok >= kMinFramesPerWindow &&
                   r.end.stats.frames_ok >= kMinFramesPerWindow && r.end.stats.frames_bad == 0 &&
                   c2.stats.frames_bad == 0,
@@ -548,87 +545,11 @@ void testTwoCarrierNotices(QCoreApplication& app) {
 // Case 10: engine fixes.
 // ---------------------------------------------------------------------------
 
-// With the table restricted to the link's modes, every recommendation is
-// a link mode, the table rises in net rate and required SNR together, and a
-// mode the SNR no longer supports is left at once.
-void testAmcLinkModes(QCoreApplication& app) {
-    std::printf("\n=== 10a. AMC is refused; its mode table recommends link modes only, by net rate ===\n");
-    {
-        // 40 dB, where the selector would step up from QPSK 1/2.
-        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
-            defaultSeamSetup(st);
-            setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
-            ec.loopback_channel.snr_db = 40.0;
-            ec.use_amc = true;
-        }, 8.0, {});
-        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
-        check(countNotices(r, "Adaptive modulation is not available") == 1 && r.notices.size() == 1,
-              "one notice says adaptive modulation is not available, and no other");
-        check(r.end.modulation == Modulation::QPSK && r.end.fec == FECRate::Rate_1_2 &&
-                  r.end.stats.frames_ok >= kMinFramesPerWindow && r.end.stats.frames_bad == 0,
-              "the carrier runs on in its configured mode (" + counts(r.end.stats) + ")");
-    }
-    OFDMParams ofdm;
-    ofdm.fft_size = 256;
-    ofdm.sample_rate = 48000;
-    ofdm.target_bw_hz = 19200.f;
-    std::vector<AMCLinkMode> modes;
-    size_t pairs = 0;
-    const Modulation mods[] = {Modulation::BPSK, Modulation::QPSK, Modulation::QAM16,
-                               Modulation::QAM64, Modulation::QAM256, Modulation::QAM1024,
-                               Modulation::QAM4096};
-    const FECRate fecs[] = {FECRate::Rate_1_4, FECRate::Rate_1_3, FECRate::Rate_2_5,
-                            FECRate::Rate_1_2, FECRate::Rate_3_5, FECRate::Rate_2_3,
-                            FECRate::Rate_3_4, FECRate::Rate_4_5, FECRate::Rate_5_6,
-                            FECRate::Rate_8_9, FECRate::Rate_9_10};
-    for (Modulation mod : mods) {
-        for (FECRate fec : fecs) {
-            ++pairs;
-            const int idx = linkModeFor(mod, fec);
-            if (idx < 0) continue;
-            CarrierModes declared;
-            declared.declared = {static_cast<uint8_t>(idx)};
-            const double rate = carrierNetBitrate(makeCarrierLinkConfig(ofdm, declared),
-                                                  static_cast<uint8_t>(idx));
-            if (rate > 0.0) modes.push_back({mod, fec, rate});
-        }
-    }
-    AMCSelector amc;
-    amc.restrictTo(modes);
-    const auto& t = amc.table();
-    std::printf("  %zu pairs in the AMC space, %zu are link modes, %zu left after removing "
-                "modes another beats\n", pairs, modes.size(), t.size());
-    bool rising = !t.empty();
-    for (size_t i = 1; i < t.size(); ++i)
-        if (!(t[i].spectral_eff_bps_hz > t[i - 1].spectral_eff_bps_hz &&
-              t[i].threshold_db > t[i - 1].threshold_db)) rising = false;
-    check(rising, "net rate and required SNR both rise along the table");
-    bool all_modes = true, held_downgrade = false;
-    for (float snr = -6.f; snr <= 42.f; snr += 0.5f) {
-        AMCSelector a;
-        a.restrictTo(modes);
-        AMCEntry rec{};
-        for (int k = 0; k < 8; ++k)
-            rec = a.recommend(snr, Modulation::QAM64, FECRate::Rate_3_4);
-        if (linkModeFor(rec.mod, rec.fec) < 0) all_modes = false;
-        // A current mode whose threshold is more than the down margin above
-        // the SNR must be left.
-        float cur_thr = -1000.f;
-        for (const auto& e : a.table())
-            if (e.mod == Modulation::QAM64 && e.fec == FECRate::Rate_3_4) cur_thr = e.threshold_db;
-        if (cur_thr > -999.f && cur_thr - a.config().down_margin_db > snr + 0.5f &&
-            rec.mod == Modulation::QAM64 && rec.fec == FECRate::Rate_3_4)
-            held_downgrade = true;
-    }
-    check(all_modes, "every recommendation from -6 to 42 dB is a link mode");
-    check(!held_downgrade, "a mode the SNR no longer supports is never held");
-}
-
-// Adaptive modulation at 40 dB, where the selector would step carrier 1 up: it is refused, carrier 1
-// keeps its mode, and carrier 2 runs throughout. A change of carrier 1's mode leaving carrier 2
-// running is engine_test_stream's mode-change.
-void testAmcKeepsCarrier2(QCoreApplication& app) {
-    std::printf("\n=== 10b. AMC at 40 dB is refused; both carriers run as configured ===\n");
+// Two carriers at 40 dB: each keeps its configured mode, and carrier 2 runs
+// throughout. A change of carrier 1's mode leaving carrier 2 running is
+// engine_test_stream's mode-change.
+void testCarriersKeepModes(QCoreApplication& app) {
+    std::printf("\n=== 10b. Two carriers at 40 dB run as configured ===\n");
     std::vector<unsigned long long> c2ok;
     bool c2_always_running = true, mode_kept = true;
     std::vector<Step> steps;
@@ -644,13 +565,11 @@ void testAmcKeepsCarrier2(QCoreApplication& app) {
     const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
         twoCarrierSetup(st);
         ec.loopback_channel.snr_db = 40.0;
-        ec.use_amc = true;
     }, 20.0, steps, [&](AudioEngine& e) { times = airTimes(e.linkConfigSnapshot(1)); });
     for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
     bool monotone = true;
     for (size_t i = 1; i < c2ok.size(); ++i) if (c2ok[i] < c2ok[i - 1]) monotone = false;
-    check(countNotices(r, "Adaptive modulation is not available") == 1 && r.notices.size() == 1,
-          "one notice says adaptive modulation is not available, and no other");
+    check(r.notices.empty(), "no notice");
     check(mode_kept && r.end.modulation == Modulation::QAM64 && r.end.fec == FECRate::Rate_3_4,
           "carrier 1 stays at 64-QAM 3/4");
     check(monotone && c2_always_running,
@@ -1901,8 +1820,7 @@ int main(int argc, char** argv) {
             {"file-seam", testPassbandFileSeam},
             {"tools", testAgainstTools},
             {"carrier-notices", testTwoCarrierNotices},
-            {"amc-modes", testAmcLinkModes},
-            {"amc-carrier2", testAmcKeepsCarrier2},
+            {"modes-kept", testCarriersKeepModes},
             {"notices-once", testNoticesOnce},
             {"start-refusals", testStartRefusals},
             {"carrier2-rate", testCarrier2Rate},
@@ -1922,7 +1840,7 @@ int main(int argc, char** argv) {
         {
             {"two-carriers", {"carrier-pair", "overlap", "carrier2-off"}},
             {"seam", {"file-seam", "tools", "carrier-notices"}},
-            {"phase2", {"amc-modes", "amc-carrier2", "notices-once", "start-refusals", "carrier2-rate"}},
+            {"phase2", {"modes-kept", "notices-once", "start-refusals", "carrier2-rate"}},
             {"channelizer", {"chan-planned", "chan-rates", "chan-neighbor", "chan-neighbor-noise",
                              "chan-neighbor-sense", "chan-bursts", "chan-fft512"}},
             {"channelizer-a", {"chan-planned"}},

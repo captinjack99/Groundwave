@@ -417,7 +417,7 @@ void testWienerChoice() {
 
 void testSnrReport() {
     std::printf("\n=== 6. Reported SNR after a payload vs the measured EVM ===\n");
-    // snrEstimate() feeds the displays, AMC and every LLR that uses
+    // snrEstimate() feeds the displays and every LLR that uses
     // noiseVariance(). On a flat channel in AWGN the equalised EVM is the
     // noise-to-signal ratio, so -EVM is the SNR the report must match. The
     // Wiener branch used to overwrite the preamble's estimate with its own

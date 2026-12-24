@@ -48,9 +48,7 @@
 #include "../include/hw_audio.hpp"
 #include "../include/papr_reducer.hpp"
 #include "../include/hierarchical_mod.hpp"
-#include "../include/pls.hpp"
 #include "../include/sync_fsm.hpp"
-#include "../include/amc.hpp"
 #include "../include/multi_stream.hpp"
 #include "../include/iq_io.hpp"
 #include "../include/sfo_resampler.hpp"
@@ -218,11 +216,6 @@ struct AudioEngineConfig {
     // Phase 5 advanced features
     PAPRConfig          papr;        ///< PAPR reduction config
     HierarchicalConfig  hier;        ///< Hierarchical modulation config
-    VCMSchedule         vcm;         ///< VCM superframe schedule
-
-    // Adaptive Modulation & Coding
-    bool                use_amc      = false; ///< Enable AMC live loop
-    AMCConfig           amc;
 };
 
 // =========================================================================
@@ -564,7 +557,7 @@ public:
     /// The start notice for each carrier (indexed by carrier; "" for none) whose I/Q
     /// image, from its own band across 0 Hz or from a mirrored carrier on the same
     /// receive pair, has to be held down further than the router's balance estimate
-    /// reaches at once. Adaptive carriers start at a low mode and need none. `plans`,
+    /// reaches at once. `plans`,
     /// `pair` (the receive pair key, -1 off an I/Q route), and `level_db` are indexed
     /// by carrier, as judgePlans() builds them for the start check.
     static std::vector<std::string> iqBalanceStartNotices(const std::vector<CarrierPlan>& plans,
@@ -581,7 +574,7 @@ public:
     /// Observation (tests): the link configuration carrier `carrier` was built with (frame,
     /// preamble, pilot plan); a default configuration while the carrier
     /// has no link. Read on the engine thread, behind every rebuild already queued to it: a
-    /// rebuild asked for by the driving call (or by the adaptive loop in its last tick) runs
+    /// rebuild asked for by the driving call runs
     /// after that call returns, so a plain read from the calling thread could find the carrier
     /// with no link or the old one. In every state: not started or stopped, the carriers are
     /// torn down (or never built) and the answer is a default configuration; starting, the
@@ -642,7 +635,7 @@ public:
     /// learns the change from the signal alone, as a receiver at the far
     /// end of a real link does. (A configuration change through AppState
     /// rebuilds transmitter and receiver together, so that path is never
-    /// exercised by it.) Ignored while a VCM schedule is active. A pair that
+    /// exercised by it.) A pair that
     /// is not in the link's mode table, or whose geometry does not fit the
     /// frame, stops the transmission with one message (nothing is
     /// substituted). clearTxModcodOverride() returns to the configured mode.
@@ -765,12 +758,12 @@ private:
         std::unique_ptr<CarrierLink> link;      ///< null while refused
         CarrierLinkConfig    link_cfg;
         bool                 link_ready = false;
-        std::vector<uint8_t> plan_modes;        ///< one per VCM slot, or the one mode
+        std::vector<uint8_t> plan_modes;        ///< the one mode the carrier sends
         std::vector<uint8_t> alloc_modes;       ///< modes the Opus allocation was sized for
         TxFeedPlan           feed;              ///< stream air interface: feedPlanOf()
         int                  feed_mode = -1;    ///< the mode `feed` is for; -1 = none made yet
         // ---- transmit ----
-        uint32_t frame_number      = 0;         ///< frames emitted since the rebuild (VCM slot)
+        uint32_t frame_number      = 0;         ///< frames emitted since the rebuild
         double   tx_credit_samples = 0.0;       ///< loopback clock credit, this carrier's OFDM rate
         bool     tx_mode_refusal_reported = false;
         double   last_frame_s = 0.0;   ///< duration of the last received frame, in this carrier's own rate
@@ -807,6 +800,11 @@ private:
         uint64_t         rx_moves_seen    = 0;   ///< CarrierRxStats::lock_moves already looked at
         uint64_t         rx_followed_seen = 0;   ///< CarrierRxStats::changes_followed already looked at
         bool             rx_moved = false;       ///< one of them rose: lockMoved() is due
+        // Mode changes, shown on the screen only.
+        int              change_told = -1;       ///< receive: the coming mode the last look saw, -1 none
+        int              change_done = -1;       ///< receive: the mode to show as "Now", -1 none
+        double           change_done_s = 0.0;    ///< receive: air time that line has left
+        int              announced_mode = -1;    ///< transmit: the announced change not yet on the air, -1 none
         uint64_t         rx_rule_acq_seen = 0;   ///< CarrierRxStats::acquisitions the status rule has seen
         /// "Signal found, too weak" or the mode, while locked; made with the link.
         std::optional<AirStatusRule> status_rule;
@@ -899,8 +897,7 @@ private:
     float       rx_gain_db_live_ = 0.f;
     bool        sum_clip_reported_ = false;
     size_t      sum_clip_clear_samples_ = 0;   ///< samples below full scale since the notice (re-arm after one second)
-    bool        carrier1_only_amc_reported_  = false;  ///< the "carrier 1 only" notices, once per run of the condition
-    bool        carrier1_only_papr_reported_ = false;
+    bool        carrier1_only_papr_reported_ = false;  ///< the "carrier 1 only" notice, once per run of the condition
     std::FILE*  tx_tap_   = nullptr;                  ///< tx_passband_tap_path, open while the DSP runs
     std::FILE*  rx_src_   = nullptr;                  ///< rx_passband_source_path, open until its end
     double      rx_src_credit_ = 0.0;
@@ -920,26 +917,14 @@ private:
     CarrierPlan enginePlanOf(const Carrier& c) const;
     /** enginePlanOf() before carrier 1's hand-set transmit filter length is stated in it. */
     CarrierPlan enginePlanBase(const Carrier& c) const;
-    /** The link modes carrier `c` can run and whether a rejection the filter
-     *  cannot give caps them (adaptive modulation: true; VCM and a fixed mode:
-     *  false, they are refused instead). Empty when the pair is no mode. */
-    void modeSetOf(const Carrier& c, std::vector<int>& modes, bool& cap) const;
-    /** Every table mode (of the (modulation, code rate) pairs) whose frame fits
-     *  carrier c's OFDM parameters, with no cap applied. */
-    std::vector<int> amcFeasibleModes(const Carrier& c) const;
-    /** The adaptive-modulation ladder's modes for carrier c: amcFeasibleModes()
-     *  cut at the highest mode the receive filter supports there
-     *  (CarrierPlan::max_mode_supported). */
-    std::vector<int> amcCandidateModes(const Carrier& c) const;
-    /** The modes carrier c's plan declares: its configured mode, its VCM slots,
-     *  and, with adaptive modulation on carrier 1, the whole ladder of modes
-     *  whose frame fits (amcFeasibleModes, never the ladder cut by the receive
-     *  filter or by the modes sent now). Sorted and without duplicates. Empty
-     *  when the configured pair is no mode of the table. */
+    /** The link modes carrier `c` can run. Empty when the pair is no mode. */
+    void modeSetOf(const Carrier& c, std::vector<int>& modes) const;
+    /** The modes carrier c's plan declares: its configured mode. Empty when the
+     *  configured pair is no mode of the table. */
     std::vector<uint8_t> declaredModesOf(const Carrier& c) const;
     /** The link configuration of carrier c from declaredModesOf(c) and its
      *  pinned preamble: the same for two ends that declare the same modes,
-     *  whatever their adaptive caps or current modes. The one place that builds
+     *  whatever their current modes. The one place that builds
      *  it. Throws std::invalid_argument with a sentence a user can act on. */
     CarrierLinkConfig linkConfigOf(const Carrier& c) const;
     /** The plans of the enabled carriers judged together (validateCarriersCapped),
@@ -958,9 +943,6 @@ private:
     std::atomic<double> tx_image_built_db_[2] = {0.0, 0.0};   ///< what the planned transmit filter gives
     std::atomic<bool>   tx_floor_met_[2] = {true, true};      ///< the transmit filter reached the floor asked of it
     std::atomic<uint8_t> preamble_syms_[2] = {0, 0};   ///< per carrier, for carrierPreambleLongSyms()
-    /** The sentence that says an adaptive carrier's ladder was cut; "" when not. */
-    std::string capNoticeOf(const Carrier& c, const CarrierPlan& p) const;
-    mutable std::map<std::string, std::vector<int>> amc_feasible_cache_;
     /** The filter request for carrier c: its pass edge, acquisition range,
      *  keep-outs and the other running carrier as foreign bands, its CP, and
      *  carrier 1's forced lengths (modem_p_.lpf_taps / tx_lpf_taps). */
@@ -1126,7 +1108,6 @@ private:
     uint64_t            select_serial_seen_ = 0;      ///< select_serial_ as the last full build read it (engine thread)
     bool                rate_was_automatic_ = false;  ///< the last full build resolved the rate automatically
     DeviceRateChoice    probeAutomaticRate(bool* no_device_layer = nullptr, uint32_t below = 0) const;   ///< the choice alone: no notice, no state; `below` > 0 takes only rates under it
-    std::string         cap_notice_said_;     ///< the ladder-cap notice last said (said again only when it changes)
     uint32_t            rate_below_ = 0;      ///< the automatic rate that failed to open: the next resolve takes a lower one (0 = none failed)
     std::string         rate_below_key_;      ///< the device selection and rate policy rate_below_ was set for
     OpenFailure         last_open_failure_ = OpenFailure::Other;
@@ -1206,7 +1187,7 @@ private:
     UnitPeakInput unitPeakInputOf(const Carrier& c) const;
     /// What sets the peak at unit gain: the allocation, the frame shape, the
     /// converter (center, route kind, taps, rate), and the peak reducer. Not
-    /// the constellation or the code rate: an AMC step does not move the peak.
+    /// the constellation or the code rate: a mode change does not move the peak.
     static std::string unitPeakKey(const UnitPeakInput& in);
     TxChannelizerConfig txChannelizerConfigOf(const Carrier& c) const;
 
@@ -1237,19 +1218,11 @@ private:
     /** Build the carrier link (Carrier::link) from the engine configuration. A
      *  configuration the link layer cannot run (a modulation and code rate
      *  that are not in its mode table, a failed validateCarrierLinkConfig, a
-     *  hierarchical setting, a VCM slot that does not fit) is refused with
+     *  hierarchical setting) is refused with
      *  one notify() message and the carrier's link stays null: the engine then neither
      *  transmits nor decodes with it. Nothing is substituted. */
     void buildCarrierLink(Carrier& c);
-    /// Restricts amc_ to the modes carrier `c`'s link can run, ranked by net rate.
-    void configureAmcModes(const Carrier& c);   // uses amcCandidateModes(c)
     int  highestModulationBits(const Carrier& c) const;   ///< bits per symbol of the densest constellation the carrier can use
-    /// An AMC step with two carriers running: queues a rebuild of carrier 1's
-    /// link alone (carrier 2, the converters and the streams keep running).
-    void rebuildCarrier1();
-    void rebuildCarrier1Now();
-    bool amc_restricted_      = false;   ///< amc_'s table is limited to this link's modes
-    bool amc_skip_reported_   = false;   ///< a recommendation outside the mode table was said
     /** Open the hardware duplex device, falling back to the default devices
      *  and then to loopback, each step reported to the user. */
     void startHardwareAudio();
@@ -1270,7 +1243,7 @@ private:
     /** Fill the selection's channel counts from the routing settings. */
     void applyRoutingChannelCounts(HWAudioConfig& sel) const;
     /** Size the Opus encoders to the frame capacity and duration of every
-     *  mode the transmitter will use (the VCM slots, or the one mode). */
+     *  mode the transmitter will use. */
     void allocateAudio(Carrier& c);
 
     // ---- TX path ----
@@ -1299,8 +1272,8 @@ private:
      *  the frame about to be emitted, so sources run at exactly 1x the
      *  transmit clock whatever the mode's frame period is. */
     void pumpAudioSources(double seconds, uint32_t stream_mask, double still_due_s = 0.0);
-    /** Link mode index of the next frame: the VCM slot's, the test
-     *  override's, or the configured one. -1: the pair is not in the mode
+    /** Link mode index of the next frame: the test override's, or the
+     *  configured one. -1: the pair is not in the mode
      *  table (or there is no link). */
     int    nextTxMode(const Carrier& c) const;
     /** The transmitted sample stream is about to have (or has had) a gap or a
@@ -1367,12 +1340,6 @@ private:
      *  said FAR_END_NOTICE_INTERVAL_S ago; a far end that matches clears what
      *  was said. */
     void reportFarEnd(Carrier& c);
-    /** VCM and adaptive modulation need the receiver to be told the mode of
-     *  every frame, which the air interface does not do: both are refused
-     *  (refuseModeSchedules) and the carrier keeps its configured mode. */
-    bool vcmRuns() const { return false; }
-    bool amcRuns() const { return false; }
-    void refuseModeSchedules();         ///< says so, one sentence each, once a start
     /** Tell the user when the carrier receiver removed input samples that were not valid
      *  numbers (or were impossibly large): one notice with the carrier and the count since the
      *  last notice, and again no sooner than REJECTED_INPUT_NOTICE_INTERVAL_S later if more
@@ -1386,6 +1353,8 @@ private:
     void lockMoved(Carrier& c);
     /** Carrier `c`'s status line, and no readouts without a lock. Every tick. */
     void publishRxStatus(Carrier& c);
+    /** The mode its transmitter has scheduled, and the time left. Every tick. */
+    void publishTxChange(Carrier& c);
     /** Wide-offset handover for a carrier whose filter plan has an
      *  acquisition range (called from syncRxState on a state change and each
      *  call while locked). Moves the receive oscillator by `delta_hz` and
@@ -1402,9 +1371,6 @@ private:
     /** Takes the AGC's steps out of the converter's output (Carrier::rx_out):
      *  the receiver gets every sample at one gain, Carrier::rx_gain_db. */
     void evenOutGain(Carrier& c);
-    /** Adaptive modulation: feed the measured SNR to the selector and write
-     *  its recommendation back to AppState. */
-    void amcStep(Carrier& c);
     /** Hand the packets of a received frame to the audio decoders. */
     void deliverFrame(Carrier& c, const ParsedFrame& parsed);
     /** Account for `lost_s` seconds of audio that did not arrive. */
@@ -1776,9 +1742,6 @@ private:
     std::atomic<uint64_t> test_disk_bytes_{0};
     std::atomic<uint64_t> test_wav_bytes_{0};
     std::array<std::unique_ptr<WavRecorder>, MAX_STREAMS> stream_recorders_{};
-
-    // ---- AMC selector (drives ModCod adaptation from measured SNR) ----
-    AMCSelector amc_;
 
     // ---- Multi-stream coordinator (per-stream Opus enc/dec + ring buffers) ----
     MultiStreamCoordinator streams_;

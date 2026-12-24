@@ -8,8 +8,8 @@
  * a configuration change triggers) and holds it across those changes:
  *
  *   1. a steady link (QPSK 1/2): every received frame passes CRC;
- *   2. a VCM schedule switched on while the engine runs is refused with one
- *      sentence, and the carrier stays in its configured mode;
+ *   2. engine settings handed over while the engine runs leave the link as it
+ *      is;
  *   3. configuration changes the way the GUI makes them (AppState edit +
  *      onConfigChanged): two mode changes in quick succession, one more, and
  *      a change of the cyclic prefix, which rebuilds the link. The link must
@@ -37,7 +37,7 @@
  *      single-carrier engine;
  *      9d, the passband file seam (tx_passband_tap_path, rx_passband_source_path):
  *      engine to file to engine; 9e, the engine against gw_decode and gw_encode
- *      through files at the tools' own settings; 9f, a shared input device, AMC
+ *      through files at the tools' own settings; 9f, a shared input device
  *      and peak reduction with two carriers;
  *   6. checkDeviceRates(): the rule that refuses a device whose actual rate
  *      cannot carry the band (the read-back from a real device is not tested

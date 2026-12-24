@@ -632,6 +632,15 @@ struct CarrierRxStats {
     uint64_t changes_ignored  = 0; ///< messages that came too late or named a mode this carrier's plan cannot carry
 };
 
+/** The next announced mode change a lock holds: the mode, and the air time
+ *  from the samples received to the first frame of that mode. Data for a
+ *  display only. */
+struct PendingChange {
+    bool   on           = false;
+    int    mode         = -1;
+    double seconds_left = 0.0;
+};
+
 class CarrierRx {
 public:
     /** Throws std::invalid_argument as CarrierTx does. */
@@ -794,6 +803,9 @@ public:
      *  has been made. */
     struct LastMode { bool valid = false; uint8_t mode = 0; };
     LastMode lastMode() const;
+
+    /** Off without a lock, and when nothing is announced. */
+    PendingChange pendingChange() const;
 
     /** Samples buffered and not yet consumed. */
     size_t buffered() const;

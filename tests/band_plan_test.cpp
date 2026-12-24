@@ -1148,33 +1148,25 @@ int main(int argc, char** argv) {
               "the highest mode of a set is the one with the highest required Es/N0");
 
         // A keep-out just above the band (refused today at 30 dB).
-        auto ko = [&](const std::vector<int>& modes, double level, bool cap) {
+        auto ko = [&](const std::vector<int>& modes, double level) {
             CarrierSpec k = makeSpec(500, 6500, 46.875, 0.0025);
             k.keep_out.push_back({6700, 7500});
             if (!std::isnan(level)) k.keep_out_level_db.push_back(level);
             k.modes = modes;
-            k.cap_modes = cap;
             return derivePlan(48000, k);
         };
-        const CarrierPlan t0 = ko({}, std::nan(""), false);
-        check(!t0.ok && t0.highest_mode == -1 && t0.max_mode_supported == -1, "no modes: today's 30 dB refuses it");
-        check(!ko({q12}, std::nan(""), false).ok, "QPSK 1/2 with an unstated keep-out level keeps the 30 dB floor");
-        const CarrierPlan weak = ko({q12}, -20.0, false);
+        const CarrierPlan t0 = ko({}, std::nan(""));
+        check(!t0.ok && t0.highest_mode == -1, "no modes: today's 30 dB refuses it");
+        check(!ko({q12}, std::nan("")).ok, "QPSK 1/2 with an unstated keep-out level keeps the 30 dB floor");
+        const CarrierPlan weak = ko({q12}, -20.0);
         std::printf("  keep-out 20 dB under the carrier, QPSK 1/2: %s\n", weak.ok ? "planned" : weak.refusal.c_str());
-        check(weak.ok && weak.highest_mode == q12 && weak.max_mode_supported == q12,
+        check(weak.ok && weak.highest_mode == q12,
               "a keep-out stated 20 dB under the carrier needs little of QPSK 1/2");
-        const CarrierPlan weak4k = ko({q4096}, -20.0, false);
+        const CarrierPlan weak4k = ko({q4096}, -20.0);
         std::printf("  keep-out 20 dB under the carrier, 4096-QAM 9/10: %s\n", weak4k.ok ? "planned" : weak4k.refusal.c_str());
         check(!weak4k.ok && weak4k.refusal.find("cyclic prefix") != std::string::npos,
               "the same keep-out is refused for a fixed 4096-QAM 9/10 carrier");
-        const CarrierPlan capped = ko({q12, q64, q1024, q4096}, -20.0, true);
-        std::printf("  same, adaptive over four modes: %s, cap mode %d (highest %d)\n",
-                    capped.ok ? "planned" : capped.refusal.c_str(), capped.max_mode_supported, capped.highest_mode);
-        check(capped.ok && capped.highest_mode == q4096 && capped.max_mode_supported != q4096 &&
-              capped.max_mode_supported >= 0, "an adaptive carrier is not refused: it reports the highest mode the filter supports");
-        check(capped.ok && linkModeRequiredEsN0DbByIndex(capped.max_mode_supported) <
-                  linkModeRequiredEsN0DbByIndex(q4096), "the cap is below the highest mode");
-        check(!ko({999}, -20.0, false).ok, "an undefined mode index is refused");
+        check(!ko({999}, -20.0).ok, "an undefined mode index is refused");
 
         // Two keep-outs, a weak one near and a strong one farther. Each is judged at its own distance and
         // level: the filter that keeps the near one out removes the far one by more. The same level at the
@@ -1195,7 +1187,6 @@ int main(int argc, char** argv) {
                 k.keep_out.push_back({6700, 7500});
                 k.keep_out_level_db = {far_level};
                 k.modes = {q12};
-                k.cap_modes = false;
                 const bool near_ok = derivePlan(48000, k).ok;
                 std::printf("  keep-outs -20 dB near, %+.0f dB far: %s; that level at the near edge: %s\n",
                             far_level, why.empty() ? "planned" : why.c_str(), near_ok ? "planned" : "refused");
@@ -1224,11 +1215,10 @@ int main(int argc, char** argv) {
         }
 
         // Two real-IF carriers: the gap each mode needs.
-        auto pair = [&](double gap, const std::vector<int>& modes, bool cap, std::vector<CarrierPlan>* out) {
+        auto pair = [&](double gap, const std::vector<int>& modes, std::vector<CarrierPlan>* out) {
             CarrierSpec a = makeSpec(2000, 6000, 93.75, 0.0025);
             CarrierSpec b = makeSpec(6000 + gap, 10000 + gap, 93.75, 0.0025);
             a.modes = b.modes = modes;
-            a.cap_modes = b.cap_modes = cap;
             std::vector<CarrierPlan> v = {derivePlan(48000, a), derivePlan(48000, b)};
             const std::string why = validateCarriersCapped(v, {}, {});
             if (out) *out = v;
@@ -1236,21 +1226,15 @@ int main(int argc, char** argv) {
         };
         double g_q12 = -1, g_q1024 = -1;
         for (double g = 0; g <= 12000; g += 93.75) {
-            if (g_q12 < 0 && pair(g, {q12}, false, nullptr).empty()) g_q12 = g;
-            if (g_q1024 < 0 && pair(g, {q1024}, false, nullptr).empty()) g_q1024 = g;
+            if (g_q12 < 0 && pair(g, {q12}, nullptr).empty()) g_q12 = g;
+            if (g_q1024 < 0 && pair(g, {q1024}, nullptr).empty()) g_q1024 = g;
             if (g_q12 >= 0 && g_q1024 >= 0) break;
         }
         std::printf("  two carriers, 2.5 ms prefix: smallest gap QPSK 1/2 %.2f Hz, 1024-QAM 8/9 %.2f Hz\n", g_q12, g_q1024);
         check(g_q12 >= 0 && (g_q1024 < 0 || g_q1024 > g_q12), "a higher mode needs a wider gap");
         if (g_q12 >= 0) {
             std::vector<CarrierPlan> v;
-            check(pair(g_q12, {q1024}, false, &v) != "", "fixed 1024-QAM 8/9 at QPSK's gap is refused");
-            const std::string capmsg = pair(g_q12, {q12, q64, q1024}, true, &v);
-            check(capmsg.empty() && v.size() == 2 && v[0].max_mode_supported >= 0 &&
-                  linkModeRequiredEsN0DbByIndex(v[0].max_mode_supported) < linkModeRequiredEsN0DbByIndex(q1024),
-                  "the same gap with a cap: accepted, and max_mode_supported is below the top mode");
-            if (v.size() == 2) std::printf("  capped at QPSK's gap: carrier 1 supports mode %d, %.1f dB, from %s\n",
-                                          v[0].max_mode_supported, v[0].achieved_rejection_db, v[0].limit_description.c_str());
+            check(pair(g_q12, {q1024}, &v) != "", "fixed 1024-QAM 8/9 at QPSK's gap is refused");
         }
     }
 
@@ -1274,17 +1258,13 @@ int main(int argc, char** argv) {
     {
         const int m1024 = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
         const int m4096 = linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10);
-        auto mirrored = [&](int mode, double irr_db, const std::vector<double>& lv, std::vector<CarrierPlan>* out = nullptr,
-                            bool cap = false) {
+        auto mirrored = [&](int mode, double irr_db, const std::vector<double>& lv) {
             CarrierSpec ta = makeSpec(2000, 8000, 93.75, 0.004, CarrierRoute::IQPair);
             CarrierSpec tb = makeSpec(-8000, -2000, 93.75, 0.004, CarrierRoute::IQPair);
             ta.modes = tb.modes = {mode};
-            if (cap) { ta.modes = tb.modes = {mode, linkModeFor(Modulation::QAM64, FECRate::Rate_2_3)}; ta.cap_modes = tb.cap_modes = true; }
             if (irr_db > 0.0) ta.iq_image_rejection_db = tb.iq_image_rejection_db = irr_db;
             std::vector<CarrierPlan> v{derivePlan(48000, ta), derivePlan(48000, tb)};
-            const std::string r = validateCarriersCapped(v, {0, 0}, lv);
-            if (out) *out = v;
-            return r;
+            return validateCarriersCapped(v, {0, 0}, lv);
         };
         // The default (52 dB, kIqImageRejectionDefaultDb) clears 1024-QAM 8/9 (48.1 dB needed)
         // and not 4096-QAM 9/10 (54.5 dB); a stated 58 dB clears both; 45 dB clears neither.
@@ -1299,14 +1279,6 @@ int main(int argc, char** argv) {
               "the plan carries the stated image rejection (default 52 dB)");
         // Levels: carrier 2 10 dB above carrier 1 lands its image 10 dB higher on carrier 1: 42 dB left.
         check(!mirrored(m1024, 0.0, {0.0, 10.0}).empty(), "mirrored pair, carrier 2 +10 dB: carrier 1's image is 10 dB higher, refused at 1024-QAM 8/9");
-        // An adaptive pair is capped, not refused: the plan names the image as the limit.
-        {
-            std::vector<CarrierPlan> v;
-            const std::string r = mirrored(m1024, 45.0, {}, &v, true);
-            check(r.empty() && v[0].max_mode_supported != v[0].highest_mode &&
-                  v[0].limit_description.find("I/Q image") != std::string::npos,
-                  "adaptive mirrored pair at 45 dB: capped below 1024-QAM 8/9, limit named as the I/Q image");
-        }
         // A carrier across 0 Hz images onto itself.
         {
             auto straddle = [&](double irr_db) {
@@ -1552,13 +1524,12 @@ int main(int argc, char** argv) {
         const int m1024 = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
         const int m4096 = linkModeFor(Modulation::QAM4096, FECRate::Rate_9_10);
         const int qpsk = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
-        auto iq = [&](double lo, double hi, int mode, bool adaptive) {
+        auto iq = [&](double lo, double hi, int mode) {
             CarrierSpec sp = makeSpec(lo, hi, 93.75, 0.004, CarrierRoute::IQPair);
             sp.modes = {mode};
-            sp.cap_modes = adaptive;
             return derivePlan(48000, sp);
         };
-        const CarrierPlan a = iq(-8000, -2000, m1024, false), b = iq(2000, 8000, m1024, false);
+        const CarrierPlan a = iq(-8000, -2000, m1024), b = iq(2000, 8000, m1024);
         check(a.ok && b.ok, "balance notice: the plans derive");
         const std::vector<std::string> n = iqBalanceStartNotices({a, b}, {0, 0}, {0.0, 0.0});
         std::printf("  notice, mirrored 1024-QAM 8/9 pair: %s\n", n.empty() ? "" : n[0].c_str());
@@ -1570,7 +1541,7 @@ int main(int argc, char** argv) {
               "balance notice: the requirement, the time for a flat imbalance (10 s for 48.1 dB), and what is not known for a varying one");
         // A requirement past the measured four minutes does not get a time. 4096-QAM 9/10 needs 54.5 dB of
         // a mirror at its own level (60 s), and 57.5 dB of one 3 dB louder.
-        const CarrierPlan c = iq(-8000, -2000, m4096, false), d = iq(2000, 8000, m4096, false);
+        const CarrierPlan c = iq(-8000, -2000, m4096), d = iq(2000, 8000, m4096);
         const double need4096 = requiredRejectionDb(m4096, 0.0, false);
         std::printf("  4096-QAM 9/10 needs %.1f dB of image rejection\n", need4096);
         check(c.ok && d.ok && need4096 < 55.2 && need4096 + 3.0 > 55.2, "balance notice: 4096-QAM 9/10 sits just under the table's end", need4096);
@@ -1586,10 +1557,8 @@ int main(int argc, char** argv) {
               "balance notice: a mirror 10 dB louder adds 10 dB to the requirement");
         const std::vector<std::string> sep = iqBalanceStartNotices({a, b}, {0, 1}, {0.0, 0.0});
         check(sep[0].empty() && sep[1].empty(), "balance notice: carriers on different pairs mirror nothing");
-        const std::vector<std::string> lo = iqBalanceStartNotices({iq(-8000, -2000, qpsk, false), iq(2000, 8000, qpsk, false)}, {0, 0}, {});
+        const std::vector<std::string> lo = iqBalanceStartNotices({iq(-8000, -2000, qpsk), iq(2000, 8000, qpsk)}, {0, 0}, {});
         check(lo[0].empty() && lo[1].empty(), "balance notice: QPSK 1/2 needs less than the estimate has at once");
-        const std::vector<std::string> ad = iqBalanceStartNotices({iq(-8000, -2000, m1024, true), b}, {0, 0}, {});
-        check(ad[0].empty() && !ad[1].empty(), "balance notice: an adaptive carrier needs none, its fixed mirror does");
         // Swapped routes of one pair: the same baseband band on (0,1) and (1,0) are mirrors physically.
         const std::vector<std::string> sw = iqBalanceStartNotices({b, b}, {iqPairKey(0, 1), iqPairKey(1, 0)}, {});
         check(sw[0].find("the mirror of carrier 2") != std::string::npos, "balance notice: swapped routes of one pair mirror each other");

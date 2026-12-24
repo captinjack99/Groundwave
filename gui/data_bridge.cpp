@@ -80,13 +80,6 @@ void DataBridge::pushEyeSamples(const std::vector<float>& samples, int sps) {
     eye_has_pending_ = true;
 }
 
-void DataBridge::pushPLS(int modulation, int fec_rate,
-                          int vcm_slot, int vcm_total,
-                          bool crc_ok, int confirmation_count) {
-    emit plsUpdated(modulation, fec_rate, vcm_slot, vcm_total,
-                    crc_ok, confirmation_count);
-}
-
 void DataBridge::onTimer() {
     ++tick_;
 

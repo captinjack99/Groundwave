@@ -18,7 +18,6 @@
 #include "widgets/scope_widget.hpp"
 #include "widgets/channel_response_widget.hpp"
 #include "widgets/eye_diagram_widget.hpp"
-#include "widgets/pls_status_widget.hpp"
 #include "dialogs/preset_dialog.hpp"
 #include "dialogs/alarm_config_dialog.hpp"
 #include "dialogs/device_dialog.hpp"
@@ -184,6 +183,8 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
             meter_widget_, &MeterWidget::onMetersUpdated);
     connect(&bridge_, &DataBridge::statsUpdated,
             rx_panel_, &RxPanel::onStatsUpdated);
+    connect(&bridge_, &DataBridge::statsUpdated,
+            tx_panel_, &TxPanel::onStatsUpdated);
     connect(&bridge_, &DataBridge::agcUpdated,
             rx_panel_, &RxPanel::onAgcUpdated);
     connect(&bridge_, &DataBridge::alarmsUpdated,
@@ -352,13 +353,6 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
             eye_widget_,
             [this](const std::vector<float>& s, int sps) {
                 eye_widget_->pushSamples(s.data(), s.size(), sps);
-            });
-    connect(&bridge_, &DataBridge::plsUpdated,
-            pls_widget_,
-            [this](int mod, int fec, int slot, int total, bool ok, int conf) {
-                pls_widget_->update(static_cast<Modulation>(mod),
-                                    static_cast<FECRate>(fec),
-                                    slot, total, ok, conf);
             });
 
     // Engine report: the Info panel's hierarchical/engine blocks and the
@@ -587,9 +581,9 @@ void MainWindow::applyTheme(bool light) {
         ? style::buildStyleSheet() + style::buildLightStyleSheet()
         : style::buildStyleSheet());
     restyleStatusBar();
-    // A stylesheet change repolishes the widgets Qt paints, but the nine
+    // A stylesheet change repolishes the widgets Qt paints, but the eight
     // widgets that draw their own faces (spectrum, waterfall, constellation,
-    // eye, channel response, scope, meters, PLS, hier flow) only re-read the
+    // eye, channel response, scope, meters, hier flow) only re-read the
     // theme when they repaint.
     const auto widgets = app->allWidgets();
     for (QWidget* w : widgets) w->update();
@@ -744,7 +738,6 @@ void MainWindow::buildLayout() {
     tuning_panel_      = new TuningPanel(state_);
     channel_widget_    = new ChannelResponseWidget(state_);
     eye_widget_        = new EyeDiagramWidget();
-    pls_widget_        = new PLSStatusWidget();
 
     // Helper that wraps a panel in a vertical scroll area so docks always
     // honor the available height — content scrolls when window is too short
@@ -817,16 +810,14 @@ void MainWindow::buildLayout() {
     stream_bar_dock->setMinimumHeight(200);  // 8 stream rows + header need room
     addDockWidget(Qt::BottomDockWidgetArea, stream_bar_dock);
 
-    // Diagnostics dock: channel response, eye diagram, PLS status side-by-side.
+    // Diagnostics dock: channel response, and eye diagram side-by-side.
     auto* diag_split = new QSplitter(Qt::Horizontal);
     diag_split->setHandleWidth(1);
     diag_split->setChildrenCollapsible(false);
     diag_split->addWidget(channel_widget_);
     diag_split->addWidget(eye_widget_);
-    diag_split->addWidget(pls_widget_);
     diag_split->setStretchFactor(0, 3);
     diag_split->setStretchFactor(1, 3);
-    diag_split->setStretchFactor(2, 2);
     auto* diag_dock = makeDock("Diagnostics", diag_split,
                                 Qt::BottomDockWidgetArea, 360);
     diag_dock->setMinimumHeight(140);
@@ -1310,29 +1301,6 @@ void MainWindow::buildMenuBar() {
         "nothing is sent or received.");
     connect(hier_action, &QAction::triggered,
             this, &MainWindow::openHierarchicalDialog);
-
-    auto* vcm_action = engine_menu->addAction("VCM Stereo Schedule");
-    vcm_action->setCheckable(true);
-    vcm_action->setChecked(false);
-    vcm_action->setToolTip(
-        "Two modes taking turns. Not available on this air interface yet: the "
-        "carrier sends one mode.");
-    connect(vcm_action, &QAction::toggled, [this](bool on) {
-        auto cfg = engine_.engineConfig();
-        if (on) {
-            cfg.vcm = gw::createStereoVCM(
-                gw::Modulation::QPSK, gw::FECRate::Rate_1_2,
-                gw::Modulation::QAM64, gw::FECRate::Rate_3_4,
-                2, 2);
-        } else {
-            cfg.vcm.enabled = false;
-        }
-        engine_.setEngineConfig(cfg);
-        engine_.onConfigChanged();
-        statusBar()->showMessage(
-            on ? "VCM is not available on this air interface yet; the carrier sends one mode"
-               : "VCM: off", 5000);
-    });
 
     (void)start_action;
     (void)stop_action;

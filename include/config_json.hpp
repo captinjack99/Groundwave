@@ -1761,17 +1761,13 @@ inline CarrierPlan withReceiverPullIn(CarrierPlan p) {
 
 /** The link modes one carrier can run, stated the way the engine states them
  *  to the planner: a fixed mode is the one table mode its modulation and code
- *  rate mean; VCM slots are the slots' modes; an adaptive carrier lists its
- *  ladder with `cap_modes` set, so a filter that cannot give the top mode's
- *  rejection shortens the ladder instead of refusing the carrier. */
+ *  rate mean. */
 struct CarrierModeSet {
     std::vector<int> modes;
-    bool cap_modes = false;
 };
 
 /** The mode set of a carrier that runs one fixed mode, which is all a
- *  configuration file can hold (adaptive modulation and VCM are engine
- *  settings, not saved). Empty when the table has no mode for the pair. */
+ *  configuration file can hold. Empty when the table has no mode for the pair. */
 inline CarrierModeSet fixedModeSetOf(const AppState& state, size_t index) {
     const bool first = (index == 0);
     const OFDMParams& o = first ? state.ofdm : state.carrier2.ofdm;
@@ -1832,9 +1828,7 @@ inline CarrierPlan unplannedCarrierPlan(uint32_t device_rate, double center,
     p.ofdm = o;
     p.ofdm_rate_hz = static_cast<double>(o.sample_rate);
     p.modes = set.modes;
-    p.cap_modes = set.cap_modes;
     p.highest_mode = highestRequiredMode(set.modes);
-    p.max_mode_supported = p.highest_mode;
     try {
         p.spacing_hz = o.subcarrierSpacing();
         const BandEdges e = occupiedBandEdgesHz(o);
@@ -1857,7 +1851,7 @@ inline CarrierPlan unplannedCarrierPlan(uint32_t device_rate, double center,
         const double range = p.cfo_acquisition_range_hz;
         const double half = 0.5 * static_cast<double>(device_rate);
         const UnplannedEdgeRoom edge =
-            unplannedEdgeRoom(o, set.cap_modes ? -1 : p.highest_mode);
+            unplannedEdgeRoom(o, p.highest_mode);
         const bool below = p.occupied_low_hz < edge.low_hz;
         if (below || p.occupied_high_hz > half - edge.high_hz) {
             const bool folds = below ? p.occupied_low_hz < range
@@ -1935,7 +1929,6 @@ inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
     if (spec.has_value()) {
         CarrierSpec sp = *spec;
         sp.modes = set.modes;
-        sp.cap_modes = set.cap_modes;
         return withReceiverPullIn(limitOfdmRate(derivePlan(device_rate, sp), index));
     }
 
@@ -1943,41 +1936,6 @@ inline CarrierPlan carrierPlanOf(const AppState& state, size_t index,
                                 first ? static_cast<double>(state.modem.center_freq)
                                       : state.carrier2.center_hz,
                                 first ? state.ofdm : state.carrier2.ofdm, set, index);
-}
-
-/** The notice for an adaptive carrier whose ladder the receive filter caps
- *  (empty for any other plan). Names the limit and the highest mode the filter
- *  supports. */
-inline std::string capNoticeOfPlan(size_t index, const CarrierPlan& p) {
-    if (!p.ok || !p.cap_modes || p.max_mode_supported < 0 || p.highest_mode < 0 ||
-        p.max_mode_supported == p.highest_mode)
-        return std::string();
-    const auto nameOf = [](int mode) {
-        return linkModeName(static_cast<uint8_t>(mode));
-    };
-    const double top_s = linkModeRequiredEsN0DbByIndex(p.max_mode_supported);
-    int above = -1;
-    double above_s = 0.0;
-    for (const int m : p.modes) {
-        const double s = linkModeRequiredEsN0DbByIndex(m);
-        if (s > top_s + 1e-9 && (above < 0 || s < above_s)) {
-            above = m;
-            above_s = s;
-        }
-    }
-    if (above < 0) above = p.highest_mode;
-    char db[32];
-    std::snprintf(db, sizeof(db), "%.0f", p.achieved_rejection_db);
-    const std::string what = p.limit_description.empty() ? std::string("what it has to keep out")
-                                                          : p.limit_description;
-    const bool neighbor = (what == "its neighbor");
-    return "Carrier " + std::to_string(index + 1) + "'s receive filter rejects " + what +
-           " by " + db + " dB, enough for adaptive modulation up to " +
-           nameOf(p.max_mode_supported) + " but not for " + nameOf(above) +
-           "; the ladder stops at " + nameOf(p.max_mode_supported) + ". " +
-           (neighbor ? "Move the carriers further apart or lengthen the cyclic prefix to use "
-                       "the higher modes."
-                     : "Lengthen the cyclic prefix or move the band to use the higher modes.");
 }
 
 /** Each carrier's transmit level, dB, as validateCarriersCapped() takes it.
@@ -2002,20 +1960,16 @@ inline std::vector<double> carrierTxLevelsDb(const std::vector<double>& injectio
 /** Empty when the enabled carriers can share the device; otherwise one
  *  sentence (a plan that does not derive, different rates or routes,
  *  overlapping bands, a receive filter that cannot keep a neighbor or a
- *  keep-out out of a fixed or VCM carrier's highest mode, a cyclic prefix over
+ *  keep-out out of a carrier's highest mode, a cyclic prefix over
  *  half the FFT, too few data carriers to acquire, pilots or a frame the link
  *  cannot use; see carrierLinkProblem). This is the
  *  engine's start rule: each carrier's modes are stated as the engine states
  *  them (`sets`, one per carrier; null = each carrier's fixed mode) and the
  *  plans go through validateCarriersCapped(), so gaps and floors follow each
  *  carrier's highest mode. A single carrier without a plan has nothing to
- *  judge but its converter (as in the engine).
- *
- *  `notices`, when given, receives one sentence for each adaptive carrier
- *  whose ladder the plan caps (only when the result is empty). */
+ *  judge but its converter (as in the engine). */
 inline std::string carriersProblem(const AppState& state,
-                                   const std::array<CarrierModeSet, 2>* sets = nullptr,
-                                   std::vector<std::string>* notices = nullptr) {
+                                   const std::array<CarrierModeSet, 2>* sets = nullptr) {
     const size_t n = state.carrier2.enabled ? 2u : 1u;
     {
         // Two I/Q carriers must read the same pair of channels or disjoint
@@ -2091,13 +2045,7 @@ inline std::string carriersProblem(const AppState& state,
     if (state.carrier2.enabled) pair.push_back(pairKey(state.carrier2.rx_route));
     std::vector<double> inj{state.carrier1_injection_percent};
     if (state.carrier2.enabled) inj.push_back(state.carrier2.injection_percent);
-    const std::string why = validateCarriersCapped(plans, pair, carrierTxLevelsDb(inj));
-    if (why.empty() && notices)
-        for (size_t i = 0; i < n; ++i) {
-            const std::string t = capNoticeOfPlan(i, plans[i]);
-            if (!t.empty()) notices->push_back(t);
-        }
-    return why;
+    return validateCarriersCapped(plans, pair, carrierTxLevelsDb(inj));
 }
 
 /** Empty when the routes, channel counts, and pass-through of `state` can run;
@@ -3273,15 +3221,13 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
 
         {
             // The engine's start rule, with each carrier's fixed mode stated:
-            // a file holds no adaptive or VCM settings. Any carrier the
+            // a file holds one mode per carrier. Any carrier the
             // engine would refuse is refused here with the same sentence.
-            std::vector<std::string> cap_notes;
-            const std::string why = carriersProblem(st, nullptr, &cap_notes);
+            const std::string why = carriersProblem(st);
             if (!why.empty()) {
                 refusal = "Not loaded: " + why;
                 return false;
             }
-            for (const std::string& t : cap_notes) cfgErr(errs, t);
         }
         {
             const std::string why = routingProblem(st);

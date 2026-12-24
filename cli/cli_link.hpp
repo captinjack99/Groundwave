@@ -367,9 +367,8 @@ inline bool parseFrameOption(const std::string& a, const std::string& v, FrameOp
 /** After every option is read: with --plan, take the preamble length pinned in
  *  that file's carrier entry (--long-syms given on the line wins)
  *  and add the carrier's own mode to the declared modes. The file is read with
- *  the configuration reader, so a pin means what it means in the GUI. VCM and
- *  adaptive modulation are not saved in a file: state those modes with
- *  --declare. False with `err` set when the file or its carrier cannot be used. */
+ *  the configuration reader, so a pin means what it means in the GUI. A file
+ *  holds one mode per carrier: state further modes with --declare. False with `err` set when the file or its carrier cannot be used. */
 inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
     if (fo.plan_path.empty()) return true;
     std::ifstream in(fo.plan_path, std::ios::binary);

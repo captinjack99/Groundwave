@@ -34,6 +34,7 @@ private:
     // Sync
     QLabel* sync_indicator_;
     QLabel* sync_label_;
+    QLabel* change_label_;     ///< an announced mode change; hidden when there is none
 
     // Key measurements — large display
     QLabel* snr_value_;

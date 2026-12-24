@@ -79,6 +79,7 @@ private:
     QLabel*  c2_streams_  = nullptr;
     QLabel*  c2_shape_    = nullptr;
     QLabel*  c2_sync_     = nullptr;
+    QLabel*  eng_change_  = nullptr;   ///< an announced mode change, as on the RX panel
     QLabel*  c2_snr_      = nullptr;
     QLabel*  c2_fer_      = nullptr;
     QLabel*  c2_frames_   = nullptr;

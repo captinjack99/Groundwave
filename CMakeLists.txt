@@ -316,7 +316,6 @@ if(BUILD_GUI)
         gui/panels/tuning_panel.cpp
         gui/widgets/channel_response_widget.cpp
         gui/widgets/eye_diagram_widget.cpp
-        gui/widgets/pls_status_widget.cpp
         gui/widgets/hier_flow_widget.cpp
         gui/dialogs/preset_dialog.cpp
         gui/dialogs/alarm_config_dialog.cpp

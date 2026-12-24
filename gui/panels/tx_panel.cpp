@@ -3,6 +3,7 @@
  */
 #include "tx_panel.hpp"
 #include "../../include/link_rate.hpp"
+#include "../../include/rx_status.hpp"
 
 #include <algorithm>  // std::min
 #include <cmath>      // std::ceil / std::lround (not transitive under libc++)
@@ -116,6 +117,11 @@ void TxPanel::buildUi() {
         "Use Ctrl+1…Ctrl+8 to load presets.");
     root->addWidget(tx_btn_);
     connect(tx_btn_, &QPushButton::clicked, this, &TxPanel::onTxToggle);
+    change_label_ = new QLabel;
+    change_label_->setObjectName("tx_change_line");
+    change_label_->setWordWrap(true);
+    change_label_->setVisible(false);
+    root->addWidget(change_label_);
 
     auto addSep = [&]() {
         auto* line = new QFrame;
@@ -531,9 +537,9 @@ void TxPanel::refreshFromState() {
     syncChannelList();
     updating_ = true;
 
-    // Snapshot engine-shared config under the lock. The engine's AMC loop
-    // writes ofdm.modulation / frame.fec_rate from the engine thread, so
-    // reading them unlocked is a data race (torn enum reads). Snapshot all
+    // Snapshot engine-shared config under the lock. The engine thread shares
+    // ofdm.modulation / frame.fec_rate, so reading them unlocked is a data
+    // race (torn enum reads). Snapshot all
     // fields the body needs, then drive the widgets from locals.
     // refreshRanges()/refreshBandLabel() lock state_.mtx internally, so we
     // must release the lock before calling them (non-recursive mutex).
@@ -594,9 +600,8 @@ void TxPanel::refreshFromState() {
 
     long_syms_spin_->setValue(static_cast<int>(s_frame.profile_long_syms));
     {
-        // The derived count beside the field (for the configured mode alone;
-        // VCM slots and adaptive modulation can lengthen it), or the sentence
-        // that refuses a pinned value.
+        // The derived count beside the field (for the configured mode), or
+        // the sentence that refuses a pinned value.
         const FrameProfileNote note = frameProfileNote(s_ofdm, s_frame);
         if (!note.problem.empty()) {
             profile_label_->setText(QString::fromStdString(note.problem));
@@ -763,6 +768,17 @@ bool TxPanel::applyEdit(const char* what, const std::function<void(AppState&)>& 
 // re-lock the same non-recursive std::mutex, which is undefined behavior and
 // crashes the GUI on Windows. Pattern: scope the lock to state mutations only,
 // then emit and refresh outside.
+
+void TxPanel::onStatsUpdated(gw::ModemStats stats) {
+    std::string coming;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        const CarrierReadout& c2 = state_.engine_status.carrier2;
+        coming = txChangeLines(stats, c2.enabled ? &c2.stats : nullptr);
+    }
+    change_label_->setText(QString::fromStdString(coming));
+    change_label_->setVisible(!coming.empty());
+}
 
 void TxPanel::showTxButton(bool on) {
     const bool blocked = on && !tx_blocked_.isEmpty();

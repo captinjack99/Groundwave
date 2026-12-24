@@ -1999,6 +1999,26 @@ struct CarrierRx::Impl {
         }
     }
 
+    PendingChange pendingChange() const {
+        PendingChange out;
+        if (state != CarrierRxState::Locked || told.empty()) return out;
+        unsigned mode = 0, version = 0;
+        airWordDecode(told.front().word, mode, version);
+        out.on   = true;
+        out.mode = static_cast<int>(mode);
+        const uint64_t next = air_Z * kAirSuperframeFrames + air_f;
+        const uint64_t at   = told.front().Z * kAirSuperframeFrames;
+        const uint64_t frames = at > next ? at - next : 0;
+        uint64_t preambles = 0;
+        for (uint64_t i = 0; i < frames; ++i)
+            if ((air_f + i) % kAirSuperframeFrames % cfg.air.preamble_every_frames == 0) ++preambles;
+        const double samples = static_cast<double>(frames * carrierFrameSamples(cfg) +
+                                                   preambles * carrierPreambleSamples(cfg)) -
+                               static_cast<double>(avail() + rawAvail());
+        out.seconds_left = std::max(0.0, samples) / static_cast<double>(cfg.ofdm.sample_rate);
+        return out;
+    }
+
     /// Ahead of the first frame of a superframe with an announced change. A look
     /// must not begin before it, where the pilots carry the old word.
     void followTold() {
@@ -3008,6 +3028,7 @@ CarrierAcquireInfo CarrierRx::acquisition() const { return impl_->tune_info; }
 size_t CarrierRx::bufferCapacity() const { return impl_->buf.capacity(); }
 CarrierLockLoss CarrierRx::lastLockLoss() const { return impl_->last_loss; }
 CarrierRx::LastMode CarrierRx::lastMode() const { return impl_->last_mode; }
+PendingChange CarrierRx::pendingChange() const { return impl_->pendingChange(); }
 size_t CarrierRx::buffered() const { return impl_->avail() + impl_->rawAvail(); }
 
 const CarrierLinkConfig&    CarrierRx::config() const { return impl_->cfg; }

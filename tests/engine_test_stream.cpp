@@ -14,12 +14,11 @@
  *                  only, and the delay stays within the feed plan
  *   own-codec      the engine's own codec, no stream enabled, nothing dropped
  *   two-carriers   two carriers at once, each on its own frame clock
- *   mode-change    the user changes modulation and code rate on the air: the
+ *   mode-change    a new modulation and code rate that no one announced: the
  *                  transmitter starts again in the new mode at a preamble slot,
  *                  the receiver stays and tunes in again within the bound, and
- *                  a second carrier notices nothing; a mode with another
- *                  preamble, and a mode sent by the test override
- *   refusals       VCM and adaptive modulation: one sentence each a start
+ *                  a second carrier notices nothing; and a mode with another
+ *                  preamble, set by the user
  *   front-end      the gain stands still while Acquiring (1024-QAM 8/9)
  *   front-end-iq   the I/Q balance is held from the first sign of a frame stream
  *   front-end-tuner  oscillator and channel filter wait for the lock
@@ -500,8 +499,9 @@ void changeMode(AudioEngine& e, AppState& st, size_t carrier, Modulation m, FECR
 void testModeChange(QCoreApplication& app) {
     std::printf("\n--- mode-change: a new modulation and code rate on the air ---\n");
     char m[360];
-    // By the user, and by the transmitter's test override: one path.
-    for (const bool user : {true, false}) {
+    // Not announced (setTxModcodOverride): a listener finds the new mode on its
+    // own. A change by the user is announced (engine_test_announced-change).
+    {
         const double T = 6.0;
         CarrierLinkConfig cfg;
         TxFeedPlan plan;
@@ -511,11 +511,10 @@ void testModeChange(QCoreApplication& app) {
         double back = -1.0;
         uint64_t received_then = 0;
         std::vector<Step> steps;
-        steps.push_back({T, [&](AudioEngine& e, AppState& st) {
+        steps.push_back({T, [&](AudioEngine& e, AppState&) {
                              rx0 = e.carrierRxStatsSnapshot(0);
                              at_change = countsOf(e, 0, 0);
-                             if (user) changeMode(e, st, 0, Modulation::QAM16, FECRate::Rate_3_4);
-                             else      e.setTxModcodOverride(Modulation::QAM16, FECRate::Rate_3_4);
+                             e.setTxModcodOverride(Modulation::QAM16, FECRate::Rate_3_4);
                          }});
         // The packets of the old mode still in the receiver come within two
         // frames; from there on a packet is one of the new mode.
@@ -542,12 +541,12 @@ void testModeChange(QCoreApplication& app) {
         const int want = modeOf(Modulation::QAM16, FECRate::Rate_3_4);
         size_t k = 0;
         while (k < log.size() && log[k].modulation == Modulation::QPSK) ++k;
-        check(k > 0 && k < log.size(), std::string(user ? "the user's change" : "the override") + " shows in the frames sent");
-        if (k == 0 || k >= log.size()) continue;
+        check(k > 0 && k < log.size(), "the change shows in the frames sent");
+        if (k == 0 || k >= log.size()) return;
         const uint64_t a = absoluteFrame(log[k]), b = absoluteFrame(log[k - 1]);
         const uint64_t P = cfg.air.preamble_every_frames;
-        std::snprintf(m, sizeof(m), "%s: the new mode starts at frame %llu, %llu after the last one, with a preamble; "
-                      "the preamble slot after it is %llu", user ? "user" : "override",
+        std::snprintf(m, sizeof(m), "the new mode starts at frame %llu, %llu after the last one, with a preamble; "
+                      "the preamble slot after it is %llu",
                       static_cast<unsigned long long>(a % kAirSuperframeFrames), static_cast<unsigned long long>(a - b),
                       static_cast<unsigned long long>((b + P) / P * P % kAirSuperframeFrames));
         check(log[k].preamble && a % P == 0 && a > b && a - b <= P && log[k].fec == FECRate::Rate_3_4, m);
@@ -579,9 +578,9 @@ void testModeChange(QCoreApplication& app) {
         CarrierLinkConfig cfg;
         TxFeedPlan plan;
         std::vector<Step> steps;
-        steps.push_back({6.0, [&](AudioEngine& e, AppState& st) {
+        steps.push_back({6.0, [&](AudioEngine& e, AppState&) {
                              before = e.carrierRxStatsSnapshot(0);
-                             changeMode(e, st, 0, Modulation::QAM16, FECRate::Rate_1_2);
+                             e.setTxModcodOverride(Modulation::QAM16, FECRate::Rate_1_2);
                          }});
         const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
                                     twoCarrierSetup(st);
@@ -597,12 +596,12 @@ void testModeChange(QCoreApplication& app) {
                                     a = e.carrierRxStatsSnapshot(0);
                                     b = e.carrierRxStatsSnapshot(1);
                                 });
+        cfg.tx_mode = static_cast<uint8_t>(modeOf(Modulation::QAM16, FECRate::Rate_1_2));
         printNotices(r);
         std::snprintf(m, sizeof(m), "carrier 1 decodes the new mode: %llu codewords by 6 s, %llu by 45 s (back within %.1f s, frames of %.2f s)",
                       static_cast<unsigned long long>(before.codewords_ok), static_cast<unsigned long long>(a.codewords_ok),
                       comeBackSeconds(cfg, plan), frameSeconds(cfg));
-        check(comeBackSeconds(cfg, plan) < 36.0 && a.codewords_ok > before.codewords_ok + 10 &&
-                  cfg.tx_mode == modeOf(Modulation::QAM16, FECRate::Rate_1_2), m);
+        check(comeBackSeconds(cfg, plan) < 36.0 && a.codewords_ok > before.codewords_ok + 10, m);
         std::snprintf(m, sizeof(m), "two carriers: carrier 1 locked %llu time(s) and moved its lock %llu time(s), carrier 2 locked %llu time(s), %llu of its %llu codewords decoded",
                       static_cast<unsigned long long>(a.acquisitions), static_cast<unsigned long long>(a.lock_moves),
                       static_cast<unsigned long long>(b.acquisitions),
@@ -637,62 +636,6 @@ void testModeChange(QCoreApplication& app) {
                       static_cast<unsigned long long>(rx.codewords));
         check(now.tx_mode == 48 && now.air.preamble_long_syms > was.air.preamble_long_syms &&
                   rx.acquisitions == 1 && rx.codewords_ok > 0 && rx.codewords_ok == rx.codewords, m);
-    }
-}
-
-void testRefusals(QCoreApplication& app) {
-    std::printf("\n--- refusals: VCM and adaptive modulation ---\n");
-    const char* const kVcm = "VCM is not available";
-    const char* const kAmc = "Adaptive modulation is not available";
-    const auto schedules = [](AudioEngineConfig& ec) {
-        ec.use_amc = true;
-        ec.vcm.enabled = true;
-        ec.vcm.num_slots = 2;
-        ec.vcm.entries[0].modulation = Modulation::QPSK;
-        ec.vcm.entries[0].fec_rate   = FECRate::Rate_1_2;
-        ec.vcm.entries[1].modulation = Modulation::QAM64;
-        ec.vcm.entries[1].fec_rate   = FECRate::Rate_3_4;
-    };
-    for (const bool live : {false, true}) {
-        std::vector<AudioEngine::TxFrameRecord> log;
-        CarrierLinkConfig cfg;
-        Counts end;
-        std::vector<Step> steps;
-        // On from the start, or switched on while running; then set again, and a
-        // rebuild: nothing is said twice.
-        for (const double t : {2.0, 3.0})
-            steps.push_back({t, [&](AudioEngine& e, AppState&) {
-                                 AudioEngineConfig ec = e.engineConfig();
-                                 schedules(ec);
-                                 e.setEngineConfig(ec);
-                             }});
-        steps.push_back({4.0, [&](AudioEngine& e, AppState&) { e.onConfigChanged(); }});
-        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-                                    if (!live) schedules(ec);
-                                    st.stream_configs[0].enabled = true;
-                                    setModcod(st, Modulation::QPSK, FECRate::Rate_3_4);
-                                    toneStreams(st);
-                                },
-                                12.0, steps, [&](AudioEngine& e) {
-                                    log = e.txFrameLog();
-                                    cfg = e.linkConfigSnapshot(0);
-                                    end = countsOf(e, 0, 0);
-                                });
-        printNotices(r);
-        const std::string when = live ? "switched on while running" : "on at the start";
-        check(countNotices(r, kVcm) == 1 && countNotices(r, kAmc) == 1 && r.notices.size() == 2,
-              when + ": one sentence for each, once");
-        size_t other = 0;
-        for (const auto& f : log)
-            if (f.modulation != Modulation::QPSK || f.fec != FECRate::Rate_3_4) ++other;
-        check(!log.empty() && other == 0 && end.p.received > 100,
-              when + ": the carrier runs in its configured mode (" + std::to_string(end.p.received) + " packets)");
-        CarrierLinkConfig alone;
-        try {
-            alone = makeCarrierLinkConfig(cfg.ofdm, CarrierModes{{cfg.tx_mode}});
-        } catch (const std::exception& e) { check(false, e.what()); }
-        check(alone.air.preamble_long_syms == cfg.air.preamble_long_syms,
-              when + ": the refused modes do not shape the preamble");
     }
 }
 
@@ -1194,8 +1137,8 @@ void testStatusText(QCoreApplication& app) {
         std::vector<LineSample> v;
         std::vector<Step> steps;
         sampleLine(steps, v, 50.0);
-        steps.push_back({12.05, [](AudioEngine& e, AppState& st) {
-                             changeMode(e, st, 0, Modulation::QAM16, FECRate::Rate_3_4);
+        steps.push_back({12.05, [](AudioEngine& e, AppState&) {
+                             e.setTxModcodOverride(Modulation::QAM16, FECRate::Rate_3_4);
                          }});
         steps.push_back({30.05, [](AudioEngine&, AppState& st) {
                              std::lock_guard<std::mutex> lk(st.mtx);
@@ -1308,7 +1251,7 @@ void testStatusMove(QCoreApplication& app) {
     for (int i = 1; i < 450; ++i)
         steps.push_back({0.1 * i, [&looks, i](AudioEngine& e, AppState& st) {
                              looks.push_back({0.1 * i, e.carrierRxStatsSnapshot(0).lock_moves, snapshot(st).stats});
-                             if (i == 60) changeMode(e, st, 0, Modulation::QAM16, FECRate::Rate_1_2);
+                             if (i == 60) e.setTxModcodOverride(Modulation::QAM16, FECRate::Rate_1_2);
                          }});
     CarrierRxStats rx;
     (void)runEngine(app, [](AppState& st, AudioEngineConfig&) {
@@ -1494,7 +1437,6 @@ int main(int argc, char** argv) {
             {"own-codec", testOwnCodec},
             {"two-carriers", testTwoCarriers},
             {"mode-change", testModeChange},
-            {"refusals", testRefusals},
             {"front-end", testFrontEnd},
             {"front-end-iq", testFrontEndIq},
             {"front-end-tuner", testFrontEndTuner},

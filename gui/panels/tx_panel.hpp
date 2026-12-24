@@ -28,6 +28,8 @@ class TxPanel : public QWidget {
 public:
     explicit TxPanel(AppState& state, QWidget* parent = nullptr);
     void refreshFromState();
+    /** The line about a mode that is scheduled and not on the air yet. */
+    void onStatsUpdated(gw::ModemStats stats);
 
     /** Replace the sample-rate combo entries with `rates` (the rates the
      *  selected devices share). The first entry is always "Automatic"; its
@@ -131,6 +133,7 @@ private:
     QLabel*      hier_status_    = nullptr;  // shows current hier mode summary
     QComboBox*   fec_combo_;
     QSpinBox*    long_syms_spin_ = nullptr;  // pinned long preamble bodies, 0 = automatic
+    QLabel*      change_label_   = nullptr;  // a scheduled change of mode; hidden when there is none
     QLabel*      profile_label_  = nullptr;  // the derived count, or why a pin is refused
     QComboBox*   cp_combo_;
     QComboBox*   fft_combo_;

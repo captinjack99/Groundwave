@@ -204,7 +204,7 @@ public:
      *  libopus would choose at this rate; 0 leaves the choice to libopus. */
     bool forceChannels(int channels);
 
-    /** Set bitrate dynamically (for adaptive ModCod) */
+    /** Set bitrate dynamically (when the mode changes) */
     bool setBitrate(uint32_t bitrate_bps);
 
     /** Get current configuration */

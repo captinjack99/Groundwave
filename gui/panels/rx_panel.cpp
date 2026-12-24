@@ -77,6 +77,11 @@ void RxPanel::buildUi() {
         row->addWidget(sync_label_, 1);
         root->addLayout(row);
     }
+    change_label_ = new QLabel;
+    change_label_->setObjectName("mode_change_line");
+    change_label_->setWordWrap(true);
+    change_label_->setVisible(false);
+    root->addWidget(change_label_);
 
     // ---- Signal Quality ----
     addSep();
@@ -146,6 +151,16 @@ void RxPanel::onStatsUpdated(gw::ModemStats stats) {
                         : stats.rx_status == RxStatus::TooWeak   ? style::textError()
                                                                  : style::textWarn();
     sync_indicator_->setStyleSheet(QString("color: %1;").arg(sync_c.name()));
+
+    // A mode change the station announced: text only.
+    std::string coming;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        const CarrierReadout& c2 = state_.engine_status.carrier2;
+        coming = modeChangeLines(stats, c2.enabled ? &c2.stats : nullptr);
+    }
+    change_label_->setText(QString::fromStdString(coming));
+    change_label_->setVisible(!coming.empty());
 
     // A figure that is not there (NaN) is a dash, in no color.
     const auto dash = [this](QLabel* lbl) {

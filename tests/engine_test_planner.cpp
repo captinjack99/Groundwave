@@ -6,7 +6,7 @@
 #include "engine_test_common.hpp"
 
 // 17. The planner's inputs and the engine's use of them: the preamble floor
-// mode, the neighbor rejection from the highest mode, the adaptive ladder's cap.
+// mode, the neighbor rejection from the highest mode, a mode a close neighbor refuses.
 
 
 std::vector<int> everyUnrepeatedLinkMode() {
@@ -68,32 +68,26 @@ void plannedPairSetup(AppState& st, const CarrierSpec& s1, const CarrierSpec& s2
     st.carrier2.stream_mask = 1u << 1;
 }
 
-// The first gap (multiples of one spacing) at which carrier 1, an adaptive
-// carrier over every mode, is accepted next to a fixed QPSK 1/2 carrier 2 and
-// capped between QPSK 1/2 and its highest mode. The planner decides. The search
-// starts at 32 spacings: the gap found is 37, and each try below it costs
-// seconds of planning over every mode.
-bool findCappedGap(double& gap, int& cap_mode, int& top_mode) {
-    const std::vector<int> all = everyUnrepeatedLinkMode();
+// The first gap (multiples of one spacing) at which carrier 1 at QPSK 1/2 is
+// accepted next to a QPSK 1/2 carrier 2 and carrier 1 at the densest mode is
+// refused. The planner decides. The search starts at 32 spacings: the gap found
+// is 37.
+bool findCloseNeighborGap(double& gap, int& top_mode) {
+    const int top = highestRequiredMode(everyUnrepeatedLinkMode());
     const int qpsk = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
     for (double g = 32 * 93.75; g <= 12000.0; g += 93.75) {
         CarrierSpec a = realBand(5000.0, 10000.0), b = realBand(10000.0 + g, 15000.0 + g);
-        a.modes = all;
-        a.cap_modes = true;
+        a.modes = {qpsk};
         b.modes = {qpsk};
         std::vector<CarrierPlan> plans = {withReceiverPullIn(derivePlan(48000, a)), withReceiverPullIn(derivePlan(48000, b))};
         if (!plans[0].ok || !plans[1].ok) continue;
         if (!validateCarriersCapped(plans).empty()) continue;
-        const int mx = plans[0].max_mode_supported;
-        const int hi = plans[0].highest_mode;
-        if (mx >= 0 && hi >= 0 &&
-            linkModeRequiredEsN0DbByIndex(mx) >= linkModeRequiredEsN0DbByIndex(qpsk) - 1e-9 &&
-            linkModeRequiredEsN0DbByIndex(mx) + 1e-9 < linkModeRequiredEsN0DbByIndex(hi)) {
-            gap = g;
-            cap_mode = mx;
-            top_mode = hi;
-            return true;
-        }
+        a.modes = {top};
+        std::vector<CarrierPlan> dense = {withReceiverPullIn(derivePlan(48000, a)), withReceiverPullIn(derivePlan(48000, b))};
+        if (dense[0].ok && dense[1].ok && validateCarriersCapped(dense).empty()) continue;
+        gap = g;
+        top_mode = top;
+        return true;
     }
     return false;
 }
@@ -103,9 +97,6 @@ bool findCappedGap(double& gap, int& cap_mode, int& top_mode) {
 // the stream air interface refuses.
 constexpr double kNarrowBandHz = 4000.0;
 // Its frames last 1.12 to 1.19 s, so 16 s of sending puts about 14 in a tap.
-
-const char* const kNoVcm = "VCM is not available on this air interface yet";
-const char* const kNoAmc = "Adaptive modulation is not available on this air interface yet";
 
 // K as the link builder derives it for a carrier that declares `modes`.
 unsigned builtPreambleSyms(const OFDMParams& ofdm, const std::vector<uint8_t>& modes) {
@@ -122,8 +113,7 @@ unsigned builtPreambleSyms(const OFDMParams& ofdm, const std::vector<uint8_t>& m
 
 // 17a. The preamble's long-symbol count follows the most robust mode the
 // carrier declares, on both ends (the engine builds one configuration for a
-// carrier). VCM and adaptive modulation are refused with a sentence, and the
-// modes they would have used do not shape the preamble. The rule over a set of
+// carrier). The rule over a set of
 // modes is read from the link builder. The carriers loop back with their count.
 void testPreambleFloorMode(QCoreApplication& app) {
     std::printf("\n=== 17a. Preamble long symbols from the most robust mode ===\n");
@@ -160,12 +150,10 @@ void testPreambleFloorMode(QCoreApplication& app) {
     check(k_most >= k_low && builtPreambleSyms(p.ofdm, ladder) == k_most,
           "every unrepeated mode declared together gives the largest count of them (" +
               std::to_string(k_most) + ")");
-    struct Case { const char* name; Modulation mod; FECRate fec; bool amc, vcm; unsigned want; };
+    struct Case { const char* name; Modulation mod; FECRate fec; unsigned want; };
     const Case cases[] = {
-        {"fixed BPSK 1/4", Modulation::BPSK, FECRate::Rate_1_4, false, false, k_low},
-        {"fixed QPSK 1/2", Modulation::QPSK, FECRate::Rate_1_2, false, false, k_q},
-        {"VCM slots QPSK 1/2 and BPSK 1/4, refused", Modulation::QPSK, FECRate::Rate_1_2, false, true, k_q},
-        {"adaptive modulation from QPSK 1/2, refused", Modulation::QPSK, FECRate::Rate_1_2, true, false, k_q},
+        {"fixed BPSK 1/4", Modulation::BPSK, FECRate::Rate_1_4, k_low},
+        {"fixed QPSK 1/2", Modulation::QPSK, FECRate::Rate_1_2, k_q},
     };
     for (const Case& c : cases) {
         unsigned got = 0;
@@ -181,15 +169,6 @@ void testPreambleFloorMode(QCoreApplication& app) {
             setModcod(st, c.mod, c.fec);
             toneStreams(st);
             ec.loopback_channel.snr_db = 30.0;
-            ec.use_amc = c.amc;
-            if (c.vcm) {
-                ec.vcm.enabled = true;
-                ec.vcm.num_slots = 2;
-                ec.vcm.entries[0].modulation = Modulation::QPSK;
-                ec.vcm.entries[0].fec_rate = FECRate::Rate_1_2;
-                ec.vcm.entries[1].modulation = Modulation::BPSK;
-                ec.vcm.entries[1].fec_rate = FECRate::Rate_1_4;
-            }
         }, 14.0, {}, [&](AudioEngine& e) {
             // The count reads 0 for the moment a rebuild has the carrier without a link; wait it out.
             got = e.carrierPreambleLongSyms(0);
@@ -200,8 +179,6 @@ void testPreambleFloorMode(QCoreApplication& app) {
         });
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         std::printf("  %s: %u long symbols; %s\n", c.name, got, counts(r.end.stats).c_str());
-        check(countNotices(r, kNoVcm) == (c.vcm ? 1u : 0u) && countNotices(r, kNoAmc) == (c.amc ? 1u : 0u),
-              std::string(c.name) + ": the refusal is said once, and only for what was asked");
         check(got == c.want, std::string(c.name) + ": the carrier was built with " +
                                  std::to_string(c.want) + " long symbols (got " + std::to_string(got) + ")");
         check(r.end.stats.sync_state >= SyncState::Locked && r.end.stats.frames_ok >= 3 &&
@@ -234,7 +211,6 @@ void testFrameProfilePins(QCoreApplication& app) {
             st.frame.profile_long_syms = k;
             toneStreams(st);
             ec.loopback_real_if = true;
-            ec.use_amc = false;
             if (!tx_tap.empty()) ec.tx_passband_tap_path = tx_tap;
             if (!rx_src.empty()) ec.rx_passband_source_path = rx_src;
         };
@@ -362,7 +338,6 @@ void testFrameProfileFromPlan(QCoreApplication& app) {
         setModcod(st, m, f);
         toneStreams(st);
         ec.loopback_channel.snr_db = 30.0;
-        ec.use_amc = false;
     };
     const auto show = [](const char* who, const CarrierLinkConfig& c) {
         std::printf("  %s: K %u, %zu symbols, a preamble every %u frames, tx mode %u\n", who,
@@ -528,8 +503,7 @@ void testFarEndNotices(QCoreApplication& app) {
               "different K: one notice, with the far end's " + std::to_string(far_k) +
                   " and this end's " + std::to_string(static_cast<int>(rx_cfg.air.preamble_long_syms)) +
                   " (" + std::to_string(countNotices(r, kNeedleK)) + " seen)");
-        check(countNotices(r, "Carrier 1:") >= 1 && countNotices(r, "Mod, and FEC") +
-                  countNotices(r, "Mod, FEC, and VCM") >= 1,
+        check(countNotices(r, "Carrier 1:") >= 1 && countNotices(r, "Mod, and FEC") >= 1,
               "the notice names the carrier and the settings to make equal");
 
         // The reverse: the far end sends the smaller K.
@@ -641,21 +615,17 @@ void testRejectedInputNotice(QCoreApplication& app) {
           "the notice names the carrier and the receiver's own count: \"" + said + "\"");
 }
 
-// 17b. A neighbor too close for the highest mode. The planner caps an adaptive
-// carrier there, but the engine refuses adaptive modulation and VCM on this air
-// interface: it says so once and runs the configured mode, which the neighbor
-// allows. A fixed mode above the cap is refused at the start with the planner's
-// own sentence.
-void testAmcCap(QCoreApplication& app) {
-    std::printf("\n=== 17b. A close neighbor: adaptive modulation, VCM, and a fixed mode above the cap ===\n");
+// 17b. A neighbor too close for the highest mode. The configured QPSK 1/2 pair
+// runs there. A fixed mode that the gap does not allow is refused at the start
+// with the planner's own sentence.
+void testCloseNeighbor(QCoreApplication& app) {
+    std::printf("\n=== 17b. A close neighbor: the configured mode, and a fixed mode above what the gap allows ===\n");
     double gap = 0.0;
-    int cap_mode = -1, top_mode = -1;
-    const bool found = findCappedGap(gap, cap_mode, top_mode);
-    check(found, "the planner caps an adaptive carrier next to a QPSK 1/2 neighbor at some gap");
+    int top_mode = -1;
+    const bool found = findCloseNeighborGap(gap, top_mode);
+    check(found, "the planner refuses the densest mode next to a QPSK 1/2 neighbor at some gap");
     if (!found) return;
-    const std::string cap_name = linkModeLabel(cap_mode);
-    std::printf("  gap %.2f Hz: the planner supports up to %s, not %s\n", gap, cap_name.c_str(),
-                linkModeLabel(top_mode).c_str());
+    std::printf("  gap %.2f Hz: QPSK 1/2 is accepted, %s is not\n", gap, linkModeLabel(top_mode).c_str());
     const CarrierSpec s1 = realBand(5000.0, 10000.0);
     const CarrierSpec s2 = realBand(10000.0 + gap, 15000.0 + gap);
     {
@@ -663,14 +633,10 @@ void testAmcCap(QCoreApplication& app) {
         // runs with where in the 64-frame count the carrier starts.
         const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
             plannedPairSetup(st, s1, s2);
-            ec.use_amc = true;
             ec.loopback_channel.snr_db = 40.0;
         }, 14.0, {});
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
-        check(countNotices(r, kNoAmc) == 1, "adaptive modulation is refused, said once (" +
-                                                std::to_string(countNotices(r, kNoAmc)) + ")");
-        check(countNotices(r, "the ladder stops at") == 0 && countNotices(r, "Neither carrier") == 0,
-              "no ladder, so no cap notice, and no refusal of the carriers");
+        check(countNotices(r, "Neither carrier") == 0, "no refusal of the carriers");
         check(r.end.modulation == Modulation::QPSK && r.end.fec == FECRate::Rate_1_2,
               "carrier 1 stays at its configured QPSK 1/2");
         check(r.end.stats.sync_state >= SyncState::Locked && r.end.stats.frames_ok >= 10 &&
@@ -678,33 +644,7 @@ void testAmcCap(QCoreApplication& app) {
               "carrier 1 decodes (" + counts(r.end.stats) + ")");
     }
     {
-        // The same pair with a VCM slot above the cap: the planner refuses such a slot,
-        // the engine refuses VCM and runs the configured mode, which fits.
-        CarrierSpec a = s1, b = s2;
-        const int hi = top_mode;
-        a.modes = {linkModeFor(Modulation::QPSK, FECRate::Rate_1_2), hi};
-        b.modes = {linkModeFor(Modulation::QPSK, FECRate::Rate_1_2)};
-        std::vector<CarrierPlan> plans = {withReceiverPullIn(derivePlan(48000, a)), withReceiverPullIn(derivePlan(48000, b))};
-        const std::string planner = plans[0].ok && plans[1].ok ? validateCarriers(plans) : plans[0].refusal;
-        check(!planner.empty(), "the planner refuses a VCM slot of " + linkModeLabel(hi) + " at that gap");
-        const Run r = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
-            plannedPairSetup(st, s1, s2);
-            ec.vcm.enabled = true;
-            ec.vcm.num_slots = 2;
-            ec.vcm.entries[0].modulation = Modulation::QPSK;
-            ec.vcm.entries[0].fec_rate = FECRate::Rate_1_2;
-            ec.vcm.entries[1].modulation = linkMode(static_cast<uint8_t>(hi))->mod;
-            ec.vcm.entries[1].fec_rate = linkMode(static_cast<uint8_t>(hi))->rate;
-            ec.loopback_channel.snr_db = 40.0;
-        }, 10.0, {});
-        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
-        check(countNotices(r, kNoVcm) == 1 && countNotices(r, "Neither carrier") == 0,
-              "VCM is refused, said once, and the slot it would have used refuses nothing");
-        check(r.end.modulation == Modulation::QPSK && r.end.stats.frames_ok >= 5 && r.end.stats.frames_bad == 0,
-              "carrier 1 runs QPSK 1/2 and decodes (" + counts(r.end.stats) + ")");
-    }
-    {
-        // A fixed mode above the cap: refused the same way.
+        // A fixed mode above what the gap allows.
         const int hi = top_mode;
         CarrierSpec a = s1, b = s2;
         a.modes = {hi};
@@ -719,8 +659,8 @@ void testAmcCap(QCoreApplication& app) {
         }, 4.0, {});
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         check(countNotices(r, "Neither carrier") == 1 && countNotices(r, planner.c_str()) == 1,
-              "a fixed mode above the cap: one refusal, with the planner's sentence");
-        check(r.end.stats.frames_tx == 0, "a fixed mode above the cap: nothing is transmitted (" +
+              "a fixed mode the gap does not allow: one refusal, with the planner's sentence");
+        check(r.end.stats.frames_tx == 0, "a fixed mode the gap does not allow: nothing is transmitted (" +
                                               counts(r.end.stats) + ")");
     }
 }
@@ -928,54 +868,37 @@ void testUnequalLevels(QCoreApplication& app) {
     check(carriersProblem(st).empty(), "without injections (levels equal) the configuration check accepts the same pair");
 }
 
-// 17d, the adaptive pair.
-void testUnequalLevelsLadder(QCoreApplication& app) {
-    std::printf("\n=== 17d. Unequal transmit levels beside an adaptive carrier ===\n");
+// 17d, at the close gap.
+void testUnequalLevelsClose(QCoreApplication& app) {
+    std::printf("\n=== 17d. Unequal transmit levels at a close gap ===\n");
     const int lo = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
 
-    // An adaptive carrier 1 beside a fixed QPSK 1/2 carrier 2 at the gap that caps it: with carrier 2
-    // 6 dB louder the planner and the configuration check cap the ladder lower or refuse the pair.
-    // The engine refuses adaptive modulation and judges the configured mode.
+    // The QPSK 1/2 pair at the closest gap found for it, with carrier 2 6 dB louder: the planner,
+    // the configuration check, and the engine give one answer.
     double gap = 0.0;
-    int cap_mode = -1, top_mode = -1;
-    if (!findCappedGap(gap, cap_mode, top_mode)) {
-        check(false, "the planner caps an adaptive carrier at some gap");
+    int top_mode = -1;
+    if (!findCloseNeighborGap(gap, top_mode)) {
+        check(false, "the planner refuses the densest mode at some gap");
         return;
     }
     CarrierSpec a = realBand(5000.0, 10000.0), b = realBand(10000.0 + gap, 15000.0 + gap);
-    a.modes = everyUnrepeatedLinkMode();
-    a.cap_modes = true;
+    a.modes = {lo};
     b.modes = {lo};
     std::vector<CarrierPlan> cp = {withReceiverPullIn(derivePlan(48000, a)), withReceiverPullIn(derivePlan(48000, b))};
     const std::vector<double> lv2 = carrierTxLevelsDb({10.0, 20.0});
     const std::string louder = validateCarriersCapped(cp, {}, lv2);
-    const int mx_loud = cp[0].max_mode_supported;
-    std::printf("  adaptive carrier 1 at the capping gap %.2f Hz: equal levels cap %s; carrier 2 at +6 dB: %s\n", gap,
-                linkModeLabel(cap_mode).c_str(),
-                louder.empty() ? ("cap " + linkModeLabel(mx_loud)).c_str() : louder.c_str());
-    check(!louder.empty() || linkModeRequiredEsN0DbByIndex(mx_loud) <= linkModeRequiredEsN0DbByIndex(cap_mode) + 1e-9,
-          "a louder neighbor never raises the cap");
+    std::printf("  carrier 2 at +6 dB, gap %.2f Hz: %s\n", gap, louder.empty() ? "accepted" : louder.c_str());
     AppState st2;
     plannedPairSetup(st2, realBand(5000.0, 10000.0), realBand(10000.0 + gap, 15000.0 + gap));
     st2.carrier1_injection_percent = 10.0;
     st2.carrier2.injection_percent = 20.0;
-    std::array<CarrierModeSet, 2> sets;
-    sets[0].modes = a.modes;
-    sets[0].cap_modes = true;
-    sets[1].modes = {lo};
-    std::vector<std::string> notes;
-    const std::string cfg2 = carriersProblem(st2, &sets, &notes);
-    check(cfg2 == louder, "the configuration check gives the planner's answer for the adaptive pair ('" + cfg2 + "')");
     const Run r2 = runEngine(app, [&](AppState& s, AudioEngineConfig& ec) {
         plannedPairSetup(s, realBand(5000.0, 10000.0), realBand(10000.0 + gap, 15000.0 + gap));
         s.carrier1_injection_percent = 10.0;
         s.carrier2.injection_percent = 20.0;
-        ec.use_amc = true;
         ec.loopback_channel.snr_db = 40.0;
     }, 4.0, {});
     for (const auto& n : r2.notices) std::printf("    notice: %s\n", n.c_str());
-    check(countNotices(r2, kNoAmc) == 1 && countNotices(r2, "the ladder stops at") == 0,
-          "the engine refuses adaptive modulation, once, and says nothing of a ladder");
     const std::string fixed = carriersProblem(st2);
     if (fixed.empty())
         check(countNotices(r2, "Neither carrier") == 0 && r2.end.stats.frames_tx > 0,
@@ -1073,16 +996,15 @@ void testImageDcAndKeepOutLevels(QCoreApplication& app) {
               "the engine's balance figures are the planner's");
         const int hi = linkModeFor(Modulation::QAM1024, FECRate::Rate_8_9);
         const int lo = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
-        const auto planOf = [&](double a, double b, int mode, bool adaptive) {
+        const auto planOf = [&](double a, double b, int mode) {
             CarrierSpec s = iqBandStated(a, b, 70.0);
             s.modes = {mode};
-            s.cap_modes = adaptive;
             const CarrierPlan p = derivePlan(48000, s);
             return p;
         };
-        const CarrierPlan m1 = planOf(-8000, -2000, hi, false), m2 = planOf(2000, 8000, hi, false);
-        const CarrierPlan l1 = planOf(-8000, -2000, lo, false), a1 = planOf(-8000, -2000, hi, true);
-        check(m1.ok && m2.ok && l1.ok && a1.ok, "the unit plans derive");
+        const CarrierPlan m1 = planOf(-8000, -2000, hi), m2 = planOf(2000, 8000, hi);
+        const CarrierPlan l1 = planOf(-8000, -2000, lo);
+        check(m1.ok && m2.ok && l1.ok, "the unit plans derive");
         const auto n_hi = AudioEngine::iqBalanceStartNotices({m1, m2}, {0, 0}, {0.0, 0.0});
         std::printf("  mirrored pair at 1024-QAM 8/9: '%s'\n", n_hi.empty() ? "" : n_hi[0].c_str());
         check(n_hi.size() == 2 && !n_hi[0].empty() && !n_hi[1].empty() &&
@@ -1118,10 +1040,8 @@ void testImageDcAndKeepOutLevels(QCoreApplication& app) {
         }
         const auto n_sep = AudioEngine::iqBalanceStartNotices({m1, m2}, {0, 1}, {0.0, 0.0});
         check(n_sep[0].empty() && n_sep[1].empty(), "carriers on different pairs mirror nothing: no notice");
-        const auto n_lo = AudioEngine::iqBalanceStartNotices({l1, planOf(2000, 8000, lo, false)}, {0, 0}, {0.0, 0.0});
+        const auto n_lo = AudioEngine::iqBalanceStartNotices({l1, planOf(2000, 8000, lo)}, {0, 0}, {0.0, 0.0});
         check(n_lo[0].empty() && n_lo[1].empty(), "QPSK 1/2 needs less than the estimate has at once: no notice");
-        const auto n_ad = AudioEngine::iqBalanceStartNotices({a1, m2}, {0, 0}, {0.0, 0.0});
-        check(n_ad[0].empty(), "an adaptive carrier needs none");
     }
 
     // ---- the same two channels in the opposite order are refused by the routing rule, whatever the bands ----
@@ -1147,31 +1067,21 @@ void testImageDcAndKeepOutLevels(QCoreApplication& app) {
         check(carriersProblem(st2) != kSwapped, "the same two channels in the same order are not refused for their order");
     }
 
-    // ---- an adaptive mirrored pair: the check caps it; the engine refuses adaptive modulation ----
+    // ---- a mirrored QPSK 1/2 pair at the default image rejection runs ----
     {
-        const int qpsk = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
-        std::array<CarrierModeSet, 2> sets;
-        sets[0].modes = everyUnrepeatedLinkMode();
-        sets[0].cap_modes = true;
-        sets[1].modes = {qpsk};
         AppState st;
         iqPairStatedSetup(st, iqBandStated(-8000, -2000), iqBandStated(2000, 8000), Modulation::QPSK,
                           FECRate::Rate_1_2, true);
-        std::vector<std::string> notes;
-        const std::string cfg = carriersProblem(st, &sets, &notes);
-        check(cfg.empty() && notes.size() == 1 && notes[0].find("image") != std::string::npos,
-              "adaptive mirrored pair: the configuration check caps it and the notice names the image ('" +
-                  (notes.empty() ? cfg : notes[0]) + "')");
+        const std::string cfg = carriersProblem(st);
+        check(cfg.empty(), "mirrored QPSK 1/2 pair: the configuration check accepts it (" + cfg + ")");
         const Run r = runEngine(app, [&](AppState& s, AudioEngineConfig& ec) {
             iqPairStatedSetup(s, iqBandStated(-8000, -2000), iqBandStated(2000, 8000), Modulation::QPSK,
                               FECRate::Rate_1_2, true);
-            ec.use_amc = true;
             ec.loopback_channel.snr_db = 40.0;
         }, 3.0, {});
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
-        check(countNotices(r, kNoAmc) == 1 && countNotices(r, "the ladder stops at") == 0 &&
-                  countNotices(r, "Neither carrier") == 0 && r.end.stats.frames_tx > 0,
-              "the engine refuses adaptive modulation, once, and transmits the configured QPSK 1/2 pair");
+        check(countNotices(r, "Neither carrier") == 0 && r.end.stats.frames_tx > 0,
+              "the engine transmits the configured QPSK 1/2 pair");
     }
 
     // ---- the pair's DC cutoff: a one-sided carrier far from 0 Hz on a pair with one just under 0 Hz ----
@@ -1373,15 +1283,15 @@ int main(int argc, char** argv) {
             {"profile-pins", testFrameProfilePins},
             {"farend", testFarEndNotices},
             {"rejected-input", testRejectedInputNotice},
-            {"amc-cap", testAmcCap},
+            {"close-neighbor", testCloseNeighbor},
             {"mixed-modes", testMixedModePair},
             {"unequal-levels", testUnequalLevels},
-            {"unequal-ladder", testUnequalLevelsLadder},
+            {"unequal-close", testUnequalLevelsClose},
             {"image-dc", testImageDcAndKeepOutLevels},
             {"mirrored-pair", testMirroredPairAndForcedTaps},
         },
         {
-            {"planner", {"preamble-floor", "profile-from-plan", "profile-pins", "farend", "rejected-input", "amc-cap", "mixed-modes", "unequal-levels", "unequal-ladder", "image-dc", "mirrored-pair"}},
+            {"planner", {"preamble-floor", "profile-from-plan", "profile-pins", "farend", "rejected-input", "close-neighbor", "mixed-modes", "unequal-levels", "unequal-close", "image-dc", "mirrored-pair"}},
             {"frame-profile", {"profile-from-plan", "profile-pins"}},
         }};
     return runProgram(program, argc, argv);

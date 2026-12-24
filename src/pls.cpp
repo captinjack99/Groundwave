@@ -52,7 +52,7 @@ bool plsFieldsValid(const PLSBlock& pls) {
         static_cast<size_t>(pls.vcm_total) > VCM_MAX_SLOTS) return false;
     if (pls.vcm_slot >= pls.vcm_total) return false;
     if (pls.vcm_active) {
-        // The engine sends the VCM flag only for a schedule of two or more
+        // A sender sets the VCM flag only for a superframe of two or more
         // slots (see AudioEngine::emitFrame).
         if (pls.vcm_total < 2) return false;
     } else {

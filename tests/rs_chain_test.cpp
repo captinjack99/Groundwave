@@ -1,7 +1,7 @@
 /**
  * @file rs_chain_test.cpp
- * @brief Reed-Solomon outer-code integrity over the full chain + VCM per-slot
- *        FEC coverage. (The RS-capacity and VCM-rebuild guard.)
+ * @brief Reed-Solomon outer-code integrity over the full chain. (The
+ *        RS-capacity guard.)
  *
  * The live engine (gui/audio_engine.cpp) wraps the LDPC payload in a
  * Reed-Solomon(+16 parity per codeword) outer code so the rare residual byte
@@ -29,10 +29,7 @@
  *      RS; 9+ errors are flagged uncorrectable (return -1), never silently
  *      "corrected" into garbage. The errors are injected into the buffer the
  *      channel produced, with no clean-block substitution.
- *   3. VCM per-slot:  a small superframe (QPSK 1/2 x2 + QAM64 3/4 x2). Each
- *      slot's codeword, built with THAT slot's modcod, decodes with zero bit
- *      errors — catches per-slot FEC rebuild / capacity mismatches.
- *   4. Payload-capacity contract over every FECRate x both block sizes.
+ *   3. Payload-capacity contract over every FECRate x both block sizes.
  *
  * Run with:  ./rs_chain_test
  * Exits non-zero if any assertion fails.
@@ -44,7 +41,6 @@
 #include "frame.hpp"
 #include "interleaver.hpp"
 #include "reed_solomon.hpp"
-#include "pls.hpp"
 #include "snr_calculator.hpp"  // modulationName / fecRateName
 
 #include <cstdio>
@@ -319,149 +315,7 @@ void test_rs_capacity() {
 }
 
 // =========================================================================
-// VCM per-slot codeword build/decode using THAT slot's modcod. This is the
-// DSP-level equivalent of what the engine does each frame: read the slot's
-// ModCod from the VCM schedule (via the PLS the detector recovers), rebuild
-// the FEC for that modcod, and decode. We assert every slot's codeword
-// decodes with zero bit errors on a clean channel — a per-slot FEC-rebuild or
-// capacity mismatch would show up here as a non-zero error count for that slot.
-// =========================================================================
-struct SlotResult { bool built; int bit_errors; bool detector_locked; };
-
-SlotResult runSlot(const VCMSlot& slot, uint16_t fft, uint32_t sr, uint32_t seed) {
-    SlotResult r{false, -1, false};
-
-    OFDMParams ofdm;
-    ofdm.fft_size      = fft;
-    ofdm.modulation    = slot.modulation;     // per-slot modcod
-    ofdm.sample_rate   = sr;
-    ofdm.cyclic_prefix = CyclicPrefix::CP_1_8;
-
-    LDPCEncoder enc(slot.fec_rate, LDPCBlockSize::Short);
-    LDPCDecoder dec(slot.fec_rate, LDPCBlockSize::Short, 50);
-    BitInterleaver inter(enc.codewordBits());
-    OFDMModulator   tx_mod(ofdm);
-    OFDMDemodulator rx_demod(ofdm);
-
-    std::mt19937 rng(seed);
-    std::vector<uint8_t> info(enc.infoBytes(), 0);
-    for (auto& b : info) b = static_cast<uint8_t>(rng() & 0xFF);
-    std::vector<uint8_t> cw(enc.codewordBytes(), 0);
-    if (!enc.encode(info.data(), cw.data())) return r;
-    std::vector<uint8_t> ileaved(cw.size(), 0);
-    inter.interleave(cw.data(), ileaved.data());
-
-    ComplexBuf preamble = tx_mod.generatePreamble();
-    ComplexBuf payload;
-    tx_mod.modulateBits(ileaved.data(), enc.codewordBits(), payload);
-
-    size_t short_total = 10 * (fft / 4);
-    size_t sym_len = ofdm.symbolLength();
-    if (preamble.size() < short_total + 2 * sym_len) return r;
-    ComplexBuf long_syms(preamble.begin() + static_cast<ptrdiff_t>(short_total),
-                         preamble.begin() + static_cast<ptrdiff_t>(short_total) + 2 * sym_len);
-    if (!rx_demod.processPreamble(long_syms)) return r;
-
-    size_t bits_per_ofdm = tx_mod.bitsPerOFDMSymbol();
-    if (bits_per_ofdm == 0) return r;
-    size_t syms_per_cw = (enc.codewordBits() + bits_per_ofdm - 1) / bits_per_ofdm;
-    std::vector<float> all_llrs;
-    for (size_t s = 0; s < syms_per_cw; ++s) {
-        size_t off = s * sym_len;
-        if (off + sym_len > payload.size()) break;
-        ComplexBuf one(payload.begin() + static_cast<ptrdiff_t>(off),
-                       payload.begin() + static_cast<ptrdiff_t>(off + sym_len));
-        std::vector<float> llrs;
-        rx_demod.demodulateSoft(one, llrs, rx_demod.noiseVariance());
-        all_llrs.insert(all_llrs.end(), llrs.begin(), llrs.end());
-    }
-    all_llrs.resize(enc.codewordBits(), 0.f);
-
-    std::vector<float> deint(all_llrs.size());
-    inter.deinterleave(all_llrs.data(), deint.data());
-
-    std::vector<uint8_t> out(enc.infoBytes(), 0);
-    dec.decode(deint.data(), out.data());
-
-    int errs = 0;
-    for (size_t i = 0; i < enc.infoBits(); ++i)
-        if (getBit(info.data(), i) != getBit(out.data(), i)) ++errs;
-    r.bit_errors = errs;
-    r.built = true;
-    return r;
-}
-
-// =========================================================================
-// Test 3: VCM per-slot FEC coverage. Schedule = QPSK/1-2 x2 + QAM64/3-4 x2.
-// For each frame in the superframe: the schedule hands us a slot, the PLS for
-// that frame round-trips through the coded-PLS codec and the ModCodDetector,
-// and a full codeword built with that slot's modcod decodes with 0 errors.
-// =========================================================================
-void test_vcm_per_slot() {
-    std::printf("\n=== Test 3: VCM per-slot codeword decode ===\n");
-    VCMSchedule sched = createStereoVCM(
-        Modulation::QPSK,  FECRate::Rate_1_2,   // robust PLP0 x2
-        Modulation::QAM64, FECRate::Rate_3_4,   // enhance PLP1 x2
-        /*n_robust*/ 2, /*n_enhance*/ 2);
-
-    // The detector confirms after 1 matching PLS so a single frame flips the slot.
-    ModCodDetector detector(/*confirm_count*/ 1);
-
-    bool all_ok = true;
-    for (uint32_t frame = 0; frame < sched.num_slots; ++frame) {
-        const VCMSlot& slot = sched.slotForFrame(frame);
-
-        // ---- PLS round-trip for this frame's slot (coded RM path) ----
-        PLSBlock pls_tx = sched.plsForFrame(frame);
-        std::vector<uint8_t> coded;
-        encodePLSCoded(pls_tx, coded);
-        // Map to BPSK soft values (bit 0 -> +large, bit 1 -> -large) and feed
-        // the soft decoder directly on a clean "channel".
-        std::vector<float> soft(coded.size());
-        for (size_t i = 0; i < coded.size(); ++i)
-            soft[i] = coded[i] ? -8.f : 8.f;
-        PLSBlock pls_rx;
-        bool pls_ok = decodePLSSoft(soft, pls_rx);
-        detector.feed(pls_rx);
-
-        bool slot_match = pls_ok &&
-                          pls_rx.modulation == slot.modulation &&
-                          pls_rx.fec_rate   == slot.fec_rate;
-
-        // ---- Build + decode a codeword with this slot's modcod ----
-        auto sr = runSlot(slot, 256, 48000, 0x5107u + frame * 0x9E37u);
-
-        char label[200];
-        std::snprintf(label, sizeof(label),
-                      "slot %u (%-7s / %-5s, plp%u): pls_ok=%d slot_match=%d "
-                      "codeword err=%d",
-                      frame, modulationName(slot.modulation),
-                      fecRateName(slot.fec_rate), slot.plp_id,
-                      pls_ok ? 1 : 0, slot_match ? 1 : 0, sr.bit_errors);
-        bool ok = slot_match && sr.built && sr.bit_errors == 0;
-        CHECK(ok, label);
-        all_ok = all_ok && ok;
-    }
-
-    // The detector must end locked onto the LAST slot's modcod (it tracked the
-    // VCM hops correctly), and report VCM active.
-    char dl[160];
-    std::snprintf(dl, sizeof(dl),
-                  "detector tracked superframe: final %-7s / %-5s vcm_active=%d "
-                  "slot=%u/%u",
-                  modulationName(detector.currentModulation()),
-                  fecRateName(detector.currentFECRate()),
-                  detector.vcmActive() ? 1 : 0,
-                  detector.vcmSlot(), detector.vcmTotal());
-    const VCMSlot& last = sched.slotForFrame(sched.num_slots - 1);
-    CHECK(detector.currentModulation() == last.modulation &&
-          detector.currentFECRate()    == last.fec_rate &&
-          detector.vcmActive(), dl);
-    (void)all_ok;
-}
-
-// =========================================================================
-// Test 4: payload-capacity contract over EVERY FECRate x both block sizes.
+// Test 3: payload-capacity contract over EVERY FECRate x both block sizes.
 //
 // Drives the byte-granular contract directly, with no OFDM in the way, and
 // through the same outer-code helpers the engine calls (planRSOuter,
@@ -603,10 +457,9 @@ void test_payload_capacity_contract() {
 } // anonymous
 
 int main() {
-    std::printf("=== Groundwave RS + VCM Chain Test Suite ===\n");
+    std::printf("=== Groundwave RS Chain Test Suite ===\n");
     test_rs_chain_clean();
     test_rs_capacity();
-    test_vcm_per_slot();
     test_payload_capacity_contract();
     std::printf("\n=== Result: %d passed, %d failed ===\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

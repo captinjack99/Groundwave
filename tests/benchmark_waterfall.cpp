@@ -524,7 +524,7 @@ int runSmoke() {
 //      the review described — a few dB of implementation loss anywhere in
 //      the demapper, LLR scaling or LDPC — independently of the model.
 //   R2 model agreement: closing - computeThreshold() within [-1.0, +2.0] dB.
-//      The model is what AMC and the link-budget panel act on.
+//      The model is what the link-budget panel acts on.
 //
 // Es/N0 is the data-carrier definition (see runFrame), the
 // quantity computeThreshold models. The sweep grid is anchored on the

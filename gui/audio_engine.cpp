@@ -378,6 +378,9 @@ void AudioEngine::resetCarrierLink(Carrier& c) {
     c.rx_moves_seen    = 0;
     c.rx_followed_seen = 0;
     c.rx_moved         = false;
+    c.change_told      = -1;
+    c.change_done      = -1;
+    c.announced_mode   = -1;
     c.rx_rule_acq_seen = 0;
     c.resets_said = 0;
     c.stalls_said = 0;
@@ -442,7 +445,7 @@ void AudioEngine::initDSP(bool soft) {
     // Failure report-once flags are per configuration: after a rebuild the
     // same failure is announced again. The notices that restate a setting
     // (decoder_note_reported_, stream8_reported_, mic_rate_reported_,
-    // stereo_mid_reported_) are per start, so an AMC step that rebuilds does
+    // stereo_mid_reported_) are per start, so a mode edit that rebuilds does
     // not repeat them (startup() clears them).
     tx_skip_reports_             = 0;
     tx_push_refused_reported_    = false;
@@ -906,7 +909,6 @@ void AudioEngine::buildCarriers(bool soft) {
     codewords_ok_.store(0, std::memory_order_relaxed);
     status_.carrier2.enabled = carriers_[1].enabled;
     status_.carrier2.stream_mask = carriers_[1].stream_mask;
-    refuseModeSchedules();
     {
         // Two carriers start together or not at all: a refusal of either
         // (the start check, or the link of either) leaves both without a
@@ -921,24 +923,7 @@ void AudioEngine::buildCarriers(bool soft) {
             else if (!judged_plans_[0].ok) problem = judged_plans_[0].refusal;
             else problem = carrierLinkProblem(judged_plans_[0].ofdm);
         }
-        // An adaptive carrier whose filter cannot give its highest mode's
-        // rejection runs a shorter ladder: say so once (again only when the
-        // sentence changes).
-        std::string cap_notice;
-        if (problem.empty()) {
-            for (const Carrier& c : carriers_) {
-                if (c.index != 0 && !c.enabled) continue;
-                const std::string t = capNoticeOf(c, judged_plans_[c.index]);
-                if (t.empty()) continue;
-                if (!cap_notice.empty()) cap_notice += ' ';
-                cap_notice += t;
-            }
-        }
-        if (cap_notice != cap_notice_said_) {
-            cap_notice_said_ = cap_notice;
-            if (!cap_notice.empty()) notify(QString::fromStdString(cap_notice));
-        }
-        // A fixed or VCM carrier whose I/Q image has to be held further down than the
+        // A carrier whose I/Q image has to be held further down than the
         // router's balance estimate reaches at once loses frames until it settles:
         // say so, once per start. Nothing is held back.
         if (problem.empty()) {
@@ -1049,18 +1034,13 @@ void AudioEngine::buildCarriers(bool soft) {
                     }
                 }
             }
-            // Said once while the condition holds: an AMC change of
-            // carrier 1 rebuilds the DSP and would repeat it each time.
+            // Said once while the condition holds: a rebuild of the DSP would
+            // repeat it each time.
             const bool two_run = carriers_[1].enabled && carriers_[1].link &&
                                  c1().link;
-            const bool amc_on = two_run && (amcRuns() || vcmRuns());
             const bool papr_on = two_run && ecfg_.papr.enabled;
-            if (amc_on && !carrier1_only_amc_reported_)
-                notify("Adaptive modulation and VCM change carrier 1 "
-                       "only; carrier 2 keeps its configured mode.");
             if (papr_on && !carrier1_only_papr_reported_)
                 notify("Peak reduction runs on carrier 1 only.");
-            carrier1_only_amc_reported_  = amc_on;
             carrier1_only_papr_reported_ = papr_on;
         }
     }
@@ -1675,68 +1655,15 @@ static size_t averageFramePayload(const CarrierLinkConfig& cfg, uint8_t mode) {
 }
 
 int AudioEngine::highestModulationBits(const Carrier& c) const {
-    // The densest constellation the carrier can use: its configured one, the
-    // VCM slots' (carrier 1), or, with adaptive modulation on carrier 1, the
-    // densest the mode table has.
-    int bits = bitsPerSymbol(c.ofdm.modulation);
-    if (c.index == 0) {
-        if (vcmRuns()) {
-            const size_t n = std::min<size_t>(ecfg_.vcm.num_slots, VCM_MAX_SLOTS);
-            for (size_t i = 0; i < n; ++i)
-                bits = std::max<int>(bits, bitsPerSymbol(ecfg_.vcm.entries[i].modulation));
-        }
-        if (amcRuns()) bits = std::max<int>(bits, bitsPerSymbol(Modulation::QAM4096));
-    }
-    return bits;
-}
-
-void AudioEngine::refuseModeSchedules() {
-    if (ecfg_.vcm.enabled && ecfg_.vcm.num_slots > 1 && once_.say("stream-vcm"))
-        notify("VCM is not available on this air interface yet; carrier 1 keeps "
-               "its configured modulation and code rate.");
-    if (ecfg_.use_amc && once_.say("stream-amc"))
-        notify("Adaptive modulation is not available on this air interface yet; "
-               "carrier 1 keeps its configured modulation and code rate.");
-}
-
-void AudioEngine::configureAmcModes(const Carrier& c) {
-    // A pair is a candidate when the mode table has it, a frame sized for it
-    // fits this carrier, and the receive filter rejects what it must keep out
-    // by the pair's requirement (amcCandidateModes). Its rate is the net rate
-    // of that frame, preamble share included.
-    std::vector<AMCLinkMode> modes;
-    // Every candidate runs in the carrier's one frame, so its rate is the net
-    // rate of that frame in the candidate's mode.
-    CarrierLinkConfig lc;
-    try {
-        lc = linkConfigOf(c);
-    } catch (const std::invalid_argument&) {
-        amc_.restrictTo(modes);
-        amc_restricted_ = true;
-        notify("Adaptive modulation has no mode this carrier can run; it "
-               "stays at the configured mode.");
-        return;
-    }
-    for (const int idx : amcCandidateModes(c)) {
-        const LinkMode* lm = linkMode(static_cast<uint8_t>(idx));
-        if (!lm) continue;
-        const double rate = carrierNetBitrate(lc, static_cast<uint8_t>(idx));
-        if (rate <= 0.0) continue;   // the frame holds no codeword of this pair
-        modes.push_back({lm->mod, lm->rate, rate});
-    }
-    amc_.restrictTo(modes);
-    amc_restricted_ = true;
-    if (amc_.table().empty())
-        notify("Adaptive modulation has no mode this carrier can run; it "
-               "stays at the configured mode.");
+    // The densest constellation the carrier can use: its configured one.
+    return bitsPerSymbol(c.ofdm.modulation);
 }
 
 void AudioEngine::buildCarrierLink(Carrier& c) {
     c.plan_modes.clear();
     c.link_ready = false;
     preamble_syms_[c.index].store(0, std::memory_order_relaxed);
-    const bool first = (c.index == 0);   // decoder note, hierarchy, VCM and status are carrier 1's
-    if (first) amc_restricted_ = false;  // the OFDM parameters may have changed
+    const bool first = (c.index == 0);   // decoder note, hierarchy, and status are carrier 1's
     if (first) {
         status_.hier_active = false;
         status_.hier_ms     = false;
@@ -1777,8 +1704,8 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
                                     QString::fromUtf8(fecRateName(r)));
     };
 
-    // The modes the transmitter will use: the configured pair, or the VCM
-    // slots. A pair the mode table does not have is refused, never replaced.
+    // The mode the transmitter will use is the configured pair. A pair the
+    // mode table does not have is refused, never replaced.
     const int base = linkModeFor(c.ofdm.modulation, c.frame.fec_rate);
     if (base < 0) {
         refuseLink(QString("%1 is not a mode of this air interface; choose another "
@@ -1787,29 +1714,9 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
                    .arg(pairName(c.ofdm.modulation, c.frame.fec_rate)));
         return;
     }
-    const bool vcm = first && vcmRuns();
-    std::vector<uint8_t> modes;
-    if (vcm) {
-        const size_t n_slots = std::min<size_t>(ecfg_.vcm.num_slots, VCM_MAX_SLOTS);
-        for (size_t i = 0; i < n_slots; ++i) {
-            const auto& s = ecfg_.vcm.entries[i];
-            const int mi = linkModeFor(s.modulation, s.fec_rate);
-            if (mi < 0) {
-                refuseLink(QString("VCM slot %1: %2 is not a mode of this air "
-                               "interface; choose another modulation and code "
-                               "rate. Nothing is transmitted or decoded until "
-                               "then.")
-                           .arg(i + 1).arg(pairName(s.modulation, s.fec_rate)));
-                return;
-            }
-            modes.push_back(static_cast<uint8_t>(mi));
-        }
-    }
-
     // One preamble serves every mode, and it comes from the modes the
-    // carrier declares (its configured mode, its VCM slots, the whole adaptive
-    // ladder), never from the cap judged now or the mode sent now: two ends
-    // that declare the same modes build the same preamble.
+    // carrier declares (its configured mode), never from the mode sent now: two
+    // ends that declare the same modes build the same preamble.
     CarrierLinkConfig lc;
     try {
         lc = linkConfigOf(c);
@@ -1839,15 +1746,6 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
         refuseLink(QString::fromStdString(why));
         return;
     }
-    for (uint8_t m : modes) {
-        const std::string bad = carrierModeProblem(lc, m);
-        if (!bad.empty()) {
-            refuseLink(QString("A VCM mode does not fit the frame: %1")
-                       .arg(QString::fromStdString(bad)));
-            return;
-        }
-    }
-
     try {
         c.link = std::make_unique<CarrierLink>(lc);
     } catch (const std::exception& e) {
@@ -1865,15 +1763,11 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     }
     preamble_syms_[c.index].store(static_cast<uint8_t>(lc.air.preamble_long_syms),
                                   std::memory_order_relaxed);
-    c.plan_modes = vcm ? modes : std::vector<uint8_t>{static_cast<uint8_t>(base)};
+    c.plan_modes = {static_cast<uint8_t>(base)};
     c.status_rule.emplace(static_cast<double>(carrierFrameSamples(c.link_cfg)) /
                           static_cast<double>(c.link_cfg.ofdm.sample_rate));
     if (ecfg_.test_rx_unscreened) c.link->rx().setGuardsForTest(false, true);
     c.link_ready = true;
-
-    // Adaptive modulation recommends only what this link can run, ranked by
-    // the net rate it carries (carrier 1's).
-    if (first && amcRuns()) configureAmcModes(c);
 
     if (first) describeTxChain(lc);
 }
@@ -1915,22 +1809,19 @@ CarrierPlan AudioEngine::enginePlanOf(const Carrier& c) const {
 
 CarrierPlan AudioEngine::enginePlanBase(const Carrier& c) const {
     std::vector<int> modes;
-    bool cap = false;
-    modeSetOf(c, modes, cap);
+    modeSetOf(c, modes);
     if (!c.plan.has_value()) {
         // The same function the configuration checks use, so a rate the
         // converter cannot reach is refused at the start check with the same
         // sentence, not at converter build.
         CarrierModeSet set;
         set.modes = modes;
-        set.cap_modes = cap;
         return unplannedCarrierPlan(modem_p_.sample_rate, c.center_hz, c.ofdm, set, c.index);
     }
     // The planner is told the modes the carrier can run: it holds the
     // receive filter to the rejection the highest of them needs.
     CarrierSpec spec = *c.plan;
     spec.modes = modes;
-    spec.cap_modes = cap;
     // The receiver's real pull-in, read from the plan's own numerology
     // (which is the carrier's: the loader and the GUI set the carrier's
     // numerology from its plan).
@@ -1938,76 +1829,10 @@ CarrierPlan AudioEngine::enginePlanBase(const Carrier& c) const {
                                               c.index));
 }
 
-void AudioEngine::modeSetOf(const Carrier& c, std::vector<int>& modes, bool& cap) const {
+void AudioEngine::modeSetOf(const Carrier& c, std::vector<int>& modes) const {
     modes.clear();
-    cap = false;
-    // VCM and adaptive modulation are carrier 1's.
-    if (c.index == 0 && vcmRuns()) {
-        const size_t n = std::min<size_t>(ecfg_.vcm.num_slots, VCM_MAX_SLOTS);
-        for (size_t i = 0; i < n; ++i) {
-            const int mi = linkModeFor(ecfg_.vcm.entries[i].modulation,
-                                       ecfg_.vcm.entries[i].fec_rate);
-            if (mi >= 0) modes.push_back(mi);
-        }
-        return;
-    }
-    if (c.index == 0 && amcRuns()) {
-        modes = amcFeasibleModes(c);
-        if (!modes.empty()) {
-            cap = true;
-            return;
-        }
-    }
     const int base = linkModeFor(c.ofdm.modulation, c.frame.fec_rate);
     if (base >= 0) modes.push_back(base);
-}
-
-std::vector<int> AudioEngine::amcFeasibleModes(const Carrier& c) const {
-    // A pair is a candidate when the mode table has it and the link can be
-    // built for it on this carrier. A pair that cannot be is not a mode
-    // of this link and is left out. The answer depends on the OFDM
-    // parameters alone, so it is kept for them.
-    char key[256];
-    std::snprintf(key, sizeof(key), "%u/%u/%u/%u/%g/%d/%u/%u/%g/%g/%u/%d/%d/%g",
-                  static_cast<unsigned>(c.ofdm.fft_size),
-                  static_cast<unsigned>(c.ofdm.cpLength()),
-                  static_cast<unsigned>(c.ofdm.sample_rate),
-                  static_cast<unsigned>(c.ofdm.pilot_spacing),
-                  static_cast<double>(c.ofdm.pilot_boost_db), c.ofdm.dc_null ? 1 : 0,
-                  static_cast<unsigned>(c.ofdm.guard_left),
-                  static_cast<unsigned>(c.ofdm.guard_right),
-                  static_cast<double>(c.ofdm.target_bw_hz),
-                  static_cast<double>(c.ofdm.papr_reserve_fraction),
-                  static_cast<unsigned>(c.ofdm.explicit_runs.size()),
-                  c.ofdm.normalize_level ? 1 : 0, static_cast<int>(c.ofdm.cyclic_prefix),
-                  static_cast<double>(c.ofdm.cp_window_taper_pct));
-    std::string k = key;
-    for (const CarrierRun& r : c.ofdm.explicit_runs)
-        k += "/" + std::to_string(r.first_freq) + ":" + std::to_string(r.count);
-    const auto hit = amc_feasible_cache_.find(k);
-    if (hit != amc_feasible_cache_.end()) return hit->second;
-    std::vector<int> out;
-    for (const Modulation mod : {Modulation::BPSK, Modulation::QPSK, Modulation::QAM16,
-                                 Modulation::QAM64, Modulation::QAM256,
-                                 Modulation::QAM1024, Modulation::QAM4096}) {
-        for (const FECRate fec : {FECRate::Rate_1_4, FECRate::Rate_1_3, FECRate::Rate_2_5,
-                                  FECRate::Rate_1_2, FECRate::Rate_3_5, FECRate::Rate_2_3,
-                                  FECRate::Rate_3_4, FECRate::Rate_4_5, FECRate::Rate_5_6,
-                                  FECRate::Rate_8_9, FECRate::Rate_9_10}) {
-            const int idx = linkModeFor(mod, fec);
-            if (idx < 0) continue;
-            try {
-                // Throws when the mode cannot be sent on this carrier.
-                (void)makeCarrierLinkConfig(c.ofdm, CarrierModes{{static_cast<uint8_t>(idx)}});
-                out.push_back(idx);
-            } catch (const std::exception&) {
-                continue;   // no frame for this pair on these OFDM parameters
-            }
-        }
-    }
-    if (amc_feasible_cache_.size() > 32) amc_feasible_cache_.clear();
-    amc_feasible_cache_[k] = out;
-    return out;
 }
 
 std::string AudioEngine::judgePlans(std::vector<CarrierPlan>& by_index) const {
@@ -2051,40 +1876,11 @@ CarrierPlan AudioEngine::judgedPlanOf(const Carrier& c) const {
     return enginePlanOf(c);
 }
 
-std::vector<int> AudioEngine::amcCandidateModes(const Carrier& c) const {
-    const std::vector<int> all = amcFeasibleModes(c);
-    // The cap is judged now, not read from the start: adaptive modulation can
-    // be switched on while running.
-    std::vector<CarrierPlan> now;
-    judgePlans(now);
-    if (c.index >= now.size() || !now[c.index].ok || !now[c.index].cap_modes) return all;
-    const int top = now[c.index].max_mode_supported;
-    if (top < 0) return all;
-    const double limit = linkModeRequiredEsN0DbByIndex(top);
-    std::vector<int> out;
-    for (const int m : all)
-        if (linkModeRequiredEsN0DbByIndex(m) <= limit + 1e-9) out.push_back(m);
-    return out;
-}
-
 std::vector<uint8_t> AudioEngine::declaredModesOf(const Carrier& c) const {
     std::vector<uint8_t> out;
     const int base = linkModeFor(c.ofdm.modulation, c.frame.fec_rate);
     if (base < 0) return out;
     out.push_back(static_cast<uint8_t>(base));
-    // VCM and adaptive modulation are carrier 1's.
-    if (c.index == 0 && vcmRuns()) {
-        const size_t n = std::min<size_t>(ecfg_.vcm.num_slots, VCM_MAX_SLOTS);
-        for (size_t i = 0; i < n; ++i) {
-            const int mi = linkModeFor(ecfg_.vcm.entries[i].modulation,
-                                       ecfg_.vcm.entries[i].fec_rate);
-            if (mi >= 0) out.push_back(static_cast<uint8_t>(mi));
-        }
-    }
-    if (c.index == 0 && amcRuns())
-        for (const int m : amcFeasibleModes(c)) out.push_back(static_cast<uint8_t>(m));
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 
@@ -2102,41 +1898,6 @@ CarrierLinkConfig AudioEngine::linkConfigOf(const Carrier& c) const {
         m.preamble_long_syms =
             static_cast<uint8_t>(preambleLongSymsOfPlan(c.ofdm, m.declared, c.frame));
     return makeCarrierLinkConfig(c.ofdm, m);
-}
-
-std::string AudioEngine::capNoticeOf(const Carrier& c, const CarrierPlan& p) const {
-    if (!p.ok || !p.cap_modes || p.max_mode_supported < 0 || p.highest_mode < 0 ||
-        p.max_mode_supported == p.highest_mode)
-        return std::string();
-    const auto nameOf = [](int mode) {
-        const LinkMode* lm = linkMode(static_cast<uint8_t>(mode));
-        return lm ? std::string(modulationName(lm->mod)) + " " + fecRateName(lm->rate)
-                  : std::string("mode ") + std::to_string(mode);
-    };
-    // The next rung above the cap, in the carrier's own ladder.
-    const double top_s = linkModeRequiredEsN0DbByIndex(p.max_mode_supported);
-    int above = -1;
-    double above_s = 0.0;
-    for (const int m : p.modes) {
-        const double s = linkModeRequiredEsN0DbByIndex(m);
-        if (s > top_s + 1e-9 && (above < 0 || s < above_s)) {
-            above = m;
-            above_s = s;
-        }
-    }
-    if (above < 0) above = p.highest_mode;
-    char db[32];
-    std::snprintf(db, sizeof(db), "%.0f", p.achieved_rejection_db);
-    const std::string what = p.limit_description.empty() ? std::string("what it has to keep out")
-                                                          : p.limit_description;
-    const bool neighbor = (what == "its neighbor");
-    return "Carrier " + std::to_string(c.index + 1) + "'s receive filter rejects " + what +
-           " by " + db + " dB, enough for adaptive modulation up to " +
-           nameOf(p.max_mode_supported) + " but not for " + nameOf(above) +
-           "; the ladder stops at " + nameOf(p.max_mode_supported) + ". " +
-           (neighbor ? "Move the carriers further apart or lengthen the cyclic prefix to use "
-                       "the higher modes."
-                     : "Lengthen the cyclic prefix or move the band to use the higher modes.");
 }
 
 // The first sentence that stops two carriers from starting; "" = may start.
@@ -2303,15 +2064,21 @@ void AudioEngine::teardownDSP() {
     }
     status_.monitor_state = 0;
     clearRxReadouts(live_stats_);
-    for (auto& c : carriers_) clearRxReadouts(c.stats);
+    live_stats_.tx_change_mode = -1;
+    for (auto& c : carriers_) {
+        clearRxReadouts(c.stats);
+        c.stats.tx_change_mode = -1;
+    }
     {
         // Published here as well as on the next tick: after a Stop there is
         // no next tick, and the window would keep showing a monitor that no
         // longer exists, and the signal that was last received.
         std::lock_guard<std::mutex> lock(state_.mtx);
         state_.engine_status.monitor_state = 0;
-        clearRxReadouts(state_.stats);
-        clearRxReadouts(state_.engine_status.carrier2.stats);
+        for (ModemStats* s : {&state_.stats, &state_.engine_status.carrier2.stats}) {
+            clearRxReadouts(*s);
+            s->tx_change_mode = -1;
+        }
     }
     // Tear down all per-device mic captures.
     for (auto& kv : mic_captures_) {
@@ -2485,7 +2252,22 @@ bool AudioEngine::restartInNewModes() {
         if (mode[c.index] < 0) continue;
         c.link_cfg.tx_mode = static_cast<uint8_t>(mode[c.index]);
         c.plan_modes       = {c.link_cfg.tx_mode};
-        c.tx_place_due     = true;          // placeTxStream() restarts in link_cfg.tx_mode
+        // On the air the change is announced: the transmitter names it to the
+        // listeners and switches at the superframe it names. The audio budget
+        // is the smaller one until then.
+        CarrierTx& tx = c.link->tx();
+        bool announced = false;
+        if (!c.tx_place_due && tx.stats().frames > 0) {
+            tx.setAnnounce(true);
+            announced = tx.setMode(c.link_cfg.tx_mode);
+        }
+        if (announced) {
+            c.announced_mode = mode[c.index];
+            c.plan_modes.push_back(tx.mode());
+            if (tx.pendingMode() >= 0) c.plan_modes.push_back(static_cast<uint8_t>(tx.pendingMode()));
+        } else {
+            c.tx_place_due = true;          // placeTxStream() restarts in link_cfg.tx_mode
+        }
         c.tx_mode_refusal_reported = false;
         allocateAudio(c);
         if (c.index == 0) describeTxChain(c.link_cfg);
@@ -2576,8 +2358,8 @@ void AudioEngine::syncConfig() {
         const uint32_t bit = 1u << i;
         if (sc.enabled && sc.source == StreamAudioSource::Microphone &&
             sc.sample_rate != kAudioSampleRate) {
-            // Said once while the condition lasts; a rebuild (an AMC step, a
-            // mode edit) does not say it again.
+            // Said once while the condition lasts; a rebuild (a mode
+            // edit) does not say it again.
             if (!(mic_rate_reported_ & bit)) {
                 mic_rate_reported_ |= bit;
                 notify(QString("Stream %1: microphone input is captured at %2 Hz; "
@@ -2986,7 +2768,6 @@ void AudioEngine::setEngineConfig(const AudioEngineConfig& cfg) {
                 ecfg_ = copy;
             }
             ecfg_since_build_ = true;
-            refuseModeSchedules();
         }, Qt::QueuedConnection);
     } else {
         std::lock_guard<std::mutex> lk(ecfg_mtx_);
@@ -3000,16 +2781,8 @@ void AudioEngine::setEngineConfig(const AudioEngineConfig& cfg) {
 
 int AudioEngine::nextTxMode(const Carrier& c) const {
     if (!c.link) return -1;
-    // VCM and the test override apply to carrier 1 only.
+    // The test override applies to carrier 1 only.
     if (c.index == 0) {
-        // A VCM schedule (it may be switched on while running, without a
-        // rebuild): the slot follows the frame number. A slot whose pair is
-        // not in the mode table gives -1 and stops the transmission with a
-        // message.
-        if (vcmRuns()) {
-            const VCMSlot& slot = ecfg_.vcm.slotForFrame(c.frame_number);
-            return linkModeFor(slot.modulation, slot.fec_rate);
-        }
         // Test seam (setTxModcodOverride): the transmitter alone.
         const int ov = tx_modcod_override_.load(std::memory_order_relaxed);
         if (ov >= 0) {
@@ -3041,7 +2814,8 @@ void AudioEngine::placeTxStream(Carrier& c) {
     int mode = nextTxMode(c);
     if (mode >= 0 && !carrierModeProblem(cfg, static_cast<uint8_t>(mode)).empty())
         mode = -1;                          // emitFrame() says why nothing is sent
-    if (mode >= 0 && mode != tx.mode()) c.tx_place_due = true;
+    // An announced change is the transmitter's to make, without a restart.
+    if (mode >= 0 && mode != tx.mode() && mode != c.announced_mode) c.tx_place_due = true;
     if (!c.tx_place_due) return;
     c.tx_place_due = false;
     const uint64_t P = cfg.air.preamble_every_frames;
@@ -3530,7 +3304,10 @@ void AudioEngine::processTick() {
     live_stats_.tick_avg_ms = t_sum / static_cast<float>(TICK_LATENCY_WINDOW);
     status_.tx_short_writes = tx_short_writes_;
     publishCalibration();
-    for (Carrier& c : carriers_) publishRxStatus(c);
+    for (Carrier& c : carriers_) {
+        publishRxStatus(c);
+        publishTxChange(c);
+    }
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
         status_.stream_dropped_packets[i] = streams_.droppedPackets(i);
     }
@@ -4135,7 +3912,7 @@ size_t AudioEngine::emitFrame(Carrier& c) {
     if (summed && !c.tx_chan) return 0;
     CarrierTx& tx = c.link->tx();
 
-    // Mode of this frame (VCM slot, test override, or the configured one). A
+    // Mode of this frame (test override or the configured one). A
     // change switches the transmitter only; the receiver learns it from the
     // signal.
     const int mode = nextTxMode(c);
@@ -4158,6 +3935,12 @@ size_t AudioEngine::emitFrame(Carrier& c) {
         return 0;
     }
     c.tx_mode_refusal_reported = false;
+    if (c.announced_mode >= 0 && tx.pendingMode() < 0 && tx.mode() == c.announced_mode) {
+        tx.setAnnounce(false);
+        c.announced_mode = -1;
+        c.plan_modes     = {tx.mode()};
+        allocateAudio(c);
+    }
 
     // The first frame of a burst starts with a preamble: the channelizer's
     // lead-in repeats the short training block, so it needs one.
@@ -5203,7 +4986,7 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
     r.acquisition_range_hz = enginePlanOf(c).cfo_acquisition_range_hz;
     r.cp_samples     = c.ofdm.cpLength();
     const CarrierPlan self = judgedPlanOf(c);
-    const int top = self.max_mode_supported >= 0 ? self.max_mode_supported : self.highest_mode;
+    const int top = self.highest_mode;
     // Every keep-out of the plan at its own level, and for an I/Q band wholly on one side of 0 Hz what
     // the router's tracker leaves of the pair's DC leak: judged at the cutoff the router runs on the pair
     // (the smallest any carrier on it asks) and at the strongest carrier's level. The plans, pair keys,
@@ -5265,8 +5048,7 @@ ChannelFilterRequest AudioEngine::filterRequestOf(const Carrier& c) const {
         }
     }
     // The rejection the filter owes what it keeps out is the highest mode the
-    // carrier can run needs (for adaptive modulation, the highest the plan
-    // found the filter can give), the figures band_plan.cpp judged it by.
+    // carrier can run needs, the figures band_plan.cpp judged it by.
     if (top >= 0) {
         if (r.foreign_source != StopEdgeSource::KeepOut) {
             r.required_rejection_db = requiredRejectionDb(top, rel, false);
@@ -6833,6 +6615,9 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
         if (decoded == 0) break;
     }
 
+    const double heard_s = static_cast<double>(rx_new.size()) / static_cast<double>(c.ofdm.sample_rate);
+    if (c.change_done >= 0 && (c.change_done_s -= heard_s) <= 0.0) c.change_done = -1;
+    if (c.status_rule && rx.state() != CarrierRxState::Locked) c.status_rule->unlocked(heard_s);
     if (!any_frame && rx.state() == CarrierRxState::Searching) {
         // Nothing locked and nothing decoded: the sync state keeps following
         // the (absent) signal.
@@ -6846,7 +6631,6 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
             codewords_total_.store(st.codewords - st.codewords_again, std::memory_order_relaxed);
             codewords_ok_.store(st.codewords_ok, std::memory_order_relaxed);
         }
-        amcStep(c);
     }
 }
 
@@ -6879,10 +6663,22 @@ void AudioEngine::syncRxState(Carrier& c) {
     const CarrierRxState now = rx.state();
     if (st.lock_moves != c.rx_moves_seen || st.changes_followed != c.rx_followed_seen)
         c.rx_moved = true;
-    // The status rule starts again with every new lock and every loss, and in
-    // lockMoved().
-    if (c.status_rule && (st.acquisitions != c.rx_rule_acq_seen || now != CarrierRxState::Locked))
-        c.status_rule->reset();
+    // The status rule is told of every loss and every new lock. It starts
+    // again in lockMoved() too.
+    if (c.status_rule) {
+        const bool again = st.acquisitions != c.rx_rule_acq_seen;
+        if (c.rx_state_prev == CarrierRxState::Locked && (again || now != CarrierRxState::Locked))
+            c.status_rule->lockLost();
+        if (again) c.status_rule->lock();
+    }
+    // The announced change the screen counts down to, and the 5 s for which it
+    // reads "Now" once the receiver has followed it.
+    const PendingChange coming = rx.pendingChange();
+    if (st.changes_followed != c.rx_followed_seen && c.change_told >= 0) {
+        c.change_done   = c.change_told;
+        c.change_done_s = 5.0;
+    }
+    c.change_told = coming.on ? coming.mode : -1;
     c.rx_rule_acq_seen = st.acquisitions;
     c.rx_moves_seen    = st.lock_moves;
     c.rx_followed_seen = st.changes_followed;
@@ -6986,12 +6782,26 @@ void AudioEngine::publishRxStatus(Carrier& c) {
     const CarrierRxState state = c.link ? c.link->rx().state() : CarrierRxState::Searching;
     if (state != CarrierRxState::Locked) {
         clearRxReadouts(s);
-        if (state == CarrierRxState::Acquiring && c.link->rx().acquisition().word_known)
+        if (c.status_rule && c.status_rule->tooWeak())
+            s.rx_status = RxStatus::TooWeak;   // held for a while after the lock
+        else if (state == CarrierRxState::Acquiring && c.link->rx().acquisition().word_known)
             s.rx_status = RxStatus::Acquiring;
         return;
     }
     s.rx_mode   = c.link->rx().lastMode().mode;
     s.rx_status = c.status_rule && c.status_rule->tooWeak() ? RxStatus::TooWeak : RxStatus::Receiving;
+    const PendingChange coming = c.link->rx().pendingChange();
+    s.change_mode         = coming.on ? coming.mode : c.change_done;
+    s.change_now          = !coming.on && c.change_done >= 0;
+    s.change_seconds      = static_cast<float>(coming.seconds_left);
+}
+
+void AudioEngine::publishTxChange(Carrier& c) {
+    ModemStats& s = statsOf(c);
+    s.tx_change_mode = c.link && tx_enabled_ ? c.link->tx().pendingMode() : -1;
+    if (s.tx_change_mode < 0) return;
+    s.tx_mode_now       = c.link->tx().mode();
+    s.tx_change_seconds = static_cast<float>(c.link->tx().secondsUntilModeChange());
 }
 
 QString AudioEngine::receiverRestartNotice(size_t carrier, uint64_t resets, uint64_t stalls) {
@@ -7044,7 +6854,7 @@ void AudioEngine::reportFarEnd(Carrier& c) {
                   "give it the other station's plan, modulation, and fec_rate, then "
                   "load the file.");
 
-    // A receiver built after the link (an adaptive rebuild) counts from zero.
+    // A receiver built after the link (a rebuild) counts from zero.
     if (st.far_long_events < c.far_long_events_seen) c.far_long_events_seen = st.far_long_events;
     const bool long_rose = st.far_long_events > c.far_long_events_seen;
     c.far_long_events_seen = st.far_long_events;
@@ -7086,7 +6896,7 @@ void AudioEngine::reportFarEnd(Carrier& c) {
 
 void AudioEngine::reportRejectedInput(Carrier& c) {
     const uint64_t total = c.link->rx().stats().samples_rejected;
-    // A receiver built after the link (an adaptive rebuild) counts from zero.
+    // A receiver built after the link (a rebuild) counts from zero.
     if (total < c.rejected_said) c.rejected_said = total;
     if (total == c.rejected_said) return;
     const auto now = engineNow();
@@ -7146,7 +6956,7 @@ bool AudioEngine::handOverOffset(Carrier& c, double delta_hz) {
     // The receiver counts the samples the engine gives it; the sample the
     // oscillator change starts at is counted by the channelizer. They are the
     // same count only if every channelizer output went to the receiver. A
-    // receiver built after the converter (an AMC rebuild of the link) counts
+    // receiver built after the converter (a rebuild of the link) counts
     // from 0 while the converter's count goes on, so rx_sample_base is added
     // to the receiver's.
     const uint64_t in  = rx.stats().samples_in + c.rx_sample_base;
@@ -7300,102 +7110,6 @@ void AudioEngine::handleStreamFrame(Carrier& c, const CarrierRxFrame& f) {
     }
     c.monitor_limit = static_cast<size_t>((0.15 + 2.0 * std::max(frame_s, c.rx_wait_s)) *
                                           static_cast<double>(kAudioSampleRate));
-}
-
-void AudioEngine::amcStep(Carrier& c) {
-    if (c.index != 0) return;   // adaptation drives carrier 1 only
-    // ---- AMC live loop ----
-    // Feed the measured SNR into the selector, accept its ModCod
-    // recommendation and write it back into AppState. A pair the link's mode table does not have is
-    // not taken.
-    if (!amcRuns()) return;
-    // AMC switched on while running: limit it to this link's modes first.
-    if (!amc_restricted_) configureAmcModes(c);
-    AMCEntry rec = amc_.recommend(live_stats_.snr_db, c.ofdm.modulation,
-                                  c.frame.fec_rate);
-    if (rec.mod == c.ofdm.modulation && rec.fec == c.frame.fec_rate) return;
-    if (linkModeFor(rec.mod, rec.fec) < 0) {
-        // The table holds link modes only (configureAmcModes), so this is a
-        // defect, not a channel condition: say so once instead of holding the
-        // mode in silence.
-        if (!amc_skip_reported_) {
-            amc_skip_reported_ = true;
-            notify(QString("Adaptive modulation recommended %1 %2, which is not a "
-                           "mode of this air interface; the mode is held.")
-                       .arg(QString::fromUtf8(modulationName(rec.mod)),
-                            QString::fromUtf8(fecRateName(rec.fec))));
-        }
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.ofdm.modulation = rec.mod;
-        state_.frame.fec_rate  = rec.fec;
-        state_.preset_modified = true;
-    }
-    // On the summed route only carrier 1's link is rebuilt (its converters and
-    // the other carrier keep running); the modem route rebuilds the DSP.
-    if (route_ == PassbandRoute::Summed && c.tx_chan)
-        rebuildCarrier1();
-    else
-        onConfigChanged();
-}
-
-void AudioEngine::rebuildCarrier1() {
-    const uint64_t gen = config_gen_.load();
-    QMetaObject::invokeMethod(this, [this, gen]() {
-        if (gen != config_gen_.load()) return;       // a full rebuild is queued: it reads the same state
-        if (shutdown_requested_.load()) return;
-        rebuildCarrier1Now();
-    }, Qt::QueuedConnection);
-}
-
-void AudioEngine::rebuildCarrier1Now() {
-    // Only the transmit and receive mode of carrier 1 changed (amcStep wrote
-    // it to AppState). Its frame is sized for the new mode, so its link is
-    // rebuilt; everything else stays as it is.
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        c1().ofdm.modulation = state_.ofdm.modulation;
-        c1().frame.fec_rate  = state_.frame.fec_rate;
-    }
-    // The converters survive; only the link is new. The new receiver starts by
-    // searching, around the center and with the wide filter, so the receive
-    // oscillator goes back to the center first. The transmit side is not
-    // touched: the pending queue, key_up_pending, and the converter's burst
-    // stay, and the new link's first frame carries a preamble.
-    Carrier& c = c1();
-    if (c.rx_chan) {
-        if (c.nco_offset_hz != 0.0) (void)c.rx_chan->retune(c.center_hz);
-        c.rx_chan->setWide(true);            // a plan without a range ignores it
-    }
-    resetCarrierLink(c);                     // not the converters, not the queue
-    resetCarrierHandover(c);                 // offset 0, counts 0, wide_now from the converter
-    c.rx_out.clear();
-    // The new receiver counts its samples from 0; the converter's count goes on.
-    c.rx_sample_base = c.rx_chan ? c.rx_chan->outputSamples() : 0;
-    buildCarrierLink(c);
-    if (!c.link) {
-        // Not buildable (it was reported): both carriers start together or
-        // not at all, which is the full rebuild's rule.
-        onConfigChanged();
-        return;
-    }
-    c.link->tx().markDiscontinuity();        // the burst goes on; the new link starts with a preamble
-    if (papr_) c.link->tx().setPAPRReducer(papr_.get());
-    allocateAudio(c);
-    codewords_total_.store(0, std::memory_order_relaxed);
-    codewords_ok_.store(0, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lk(tx_log_mtx_);
-        tx_log_.clear();
-    }
-    live_stats_ = ModemStats{};
-    live_stats_.pre_fec_ber = std::numeric_limits<float>::quiet_NaN();
-    live_stats_.sync_state = c1().sync_fsm.state();
-    // The previous unit peak (and level_db, inj_ready) stay as the provisional
-    // level; the new measurement replaces it when it arrives.
-    if (injection_pct_[0] > 0.0) startUnitPeak(c);
 }
 
 void AudioEngine::drainPlayback() {

@@ -1521,7 +1521,7 @@ void testFixB2Blocked(QCoreApplication& app) {
 }
 
 // Carrier 1 on the SSB plan 4000 to 6400 Hz (spacing 31.25 Hz, CP 4 ms, range
-// 1000 Hz), carrier 2 as twoCarrierSetup has it, QPSK 1/2, AMC on, loopback
+// 1000 Hz), carrier 2 as twoCarrierSetup has it, QPSK 1/2, loopback
 // 40 dB, the channel shifted by `shift_hz`.
 void rb3Setup(AppState& st, AudioEngineConfig& ec, double shift_hz) {
     twoCarrierSetup(st);
@@ -1539,7 +1539,6 @@ void rb3Setup(AppState& st, AudioEngineConfig& ec, double shift_hz) {
     setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
     ec.loopback_channel.snr_db = 40.0;
     ec.loopback_channel.freq_shift_hz = shift_hz;
-    ec.use_amc = true;
 }
 
 struct Rb3Sample {
@@ -1553,9 +1552,6 @@ struct Rb3Sample {
     uint64_t acq = 0, moves = 0;
 };
 
-// The sentence for adaptive modulation on the stream format.
-constexpr const char* kNoAmc = "Adaptive modulation is not available on this air interface yet";
-
 // A user's change of carrier 1's mode, the way the GUI makes it.
 void userMode(AudioEngine& e, AppState& st, Modulation m, FECRate f) {
     {
@@ -1565,12 +1561,11 @@ void userMode(AudioEngine& e, AppState& st, Modulation m, FECRate f) {
     e.onConfigChanged();
 }
 
-// 15g. Adaptive modulation is refused in one sentence and carrier 1 keeps its
-// mode. A user's mode change at 15 s, to a mode that asks no more of the channel
-// filters (16-QAM 1/2 to QPSK 1/2; a mode that asks more rebuilds), restarts its transmitter under the running
-// converters: no rebuild, one key-up in all, the receiver tunes in again within
-// the bound, and the offset is with the oscillator again.
-void testFixB2Amc(QCoreApplication& app) {
+// 15g. Carrier 1 keeps its configured mode. At 15 s its transmitter starts
+// again in another one without announcing it (16-QAM 1/2 to QPSK 1/2), under the
+// running converters: no rebuild, one key-up in all, the receiver tunes in again
+// within the bound, and the offset is with the oscillator again.
+void testFixB2ModeChange(QCoreApplication& app) {
     std::printf("\n=== 15g. Mode change of carrier 1 keeps the handover and the burst ===\n");
     for (int run = 0; run < 2; ++run) {
         const double shift = run == 0 ? 900.0 : 0.0;
@@ -1592,7 +1587,7 @@ void testFixB2Amc(QCoreApplication& app) {
                                  s.acq = e.acquisitionCount();
                                  s.moves = e.carrierRxStatsSnapshot(0).lock_moves;
                                  smp.push_back(s);
-                                 if (t == 15.0) userMode(e, st, Modulation::QPSK, FECRate::Rate_1_2);
+                                 if (t == 15.0) e.setTxModcodOverride(Modulation::QPSK, FECRate::Rate_1_2);
                              }});
         }
         uint64_t bursts_end = 0, builds = 0, acq = 0;
@@ -1624,12 +1619,10 @@ void testFixB2Amc(QCoreApplication& app) {
         std::printf("  shift %+.0f Hz: %s, acquisitions %llu, back %.2f s after the change, DSP builds %llu, burst starts %llu\n",
                     shift, counts(r.end.stats).c_str(), static_cast<unsigned long long>(acq), back,
                     static_cast<unsigned long long>(builds), static_cast<unsigned long long>(bursts_end));
-        check(countNotices(r, kNoAmc) == 1, "adaptive modulation is refused once (" +
-                                                std::to_string(countNotices(r, kNoAmc)) + ")");
         check(at.mod == Modulation::QAM16 && at.fec == FECRate::Rate_1_2 && at.ok >= 3,
-              "until the user's change carrier 1 keeps 16-QAM 1/2 and decodes (ok " + std::to_string(at.ok) + ")");
+              "until the change carrier 1 keeps 16-QAM 1/2 and decodes (ok " + std::to_string(at.ok) + ")");
         check(at.bad == 0, "no bad frame before the change, the handover included (" + std::to_string(at.bad) + ")");
-        check(r.end.modulation == Modulation::QPSK, "the user's change stands");
+        check(r.end.stats.rx_mode == linkModeFor(Modulation::QPSK, FECRate::Rate_1_2), "received in the new mode");
         check(builds == 1 && bursts_end == 1, "no rebuild, and the converter was keyed once (builds " +
                                                   std::to_string(builds) + ", keyed " + std::to_string(bursts_end) + ")");
         // Frames of 1.512 s: the word is read at a preamble over 5 or 6 (9 s),
@@ -1650,7 +1643,7 @@ void testFixB2Amc(QCoreApplication& app) {
 // 15h. One carrier on the summed route: a user's mode change restarts the
 // transmitter only, so the DSP is built once and the converter keeps its burst;
 // with an injection the old unit peak serves until the new one is measured.
-void testFixB2OneCarrierAmc(QCoreApplication& app) {
+void testFixB2OneCarrierMode(QCoreApplication& app) {
     std::printf("\n=== 15h. One carrier on the summed route: a mode change without a DSP rebuild ===\n");
     {
         uint64_t builds = 0, bursts = 0;
@@ -1659,7 +1652,6 @@ void testFixB2OneCarrierAmc(QCoreApplication& app) {
             setModcod(st, Modulation::QAM16, FECRate::Rate_1_2);
             routingCounts(st, 1, 1);
             ec.loopback_channel.snr_db = 40.0;
-            ec.use_amc = true;
         }, 20.0, {{8.0, [](AudioEngine& e, AppState& st) {
                        userMode(e, st, Modulation::QPSK, FECRate::Rate_1_2);
                    }}},
@@ -1669,7 +1661,6 @@ void testFixB2OneCarrierAmc(QCoreApplication& app) {
         std::printf("  carrier 1 ended at %s %s, %s; ok %llu at the change; DSP builds %llu, burst starts %llu\n",
                     modulationName(r.end.modulation), fecRateName(r.end.fec), counts(r.end.stats).c_str(), ok_at,
                     static_cast<unsigned long long>(builds), static_cast<unsigned long long>(bursts));
-        check(countNotices(r, kNoAmc) == 1, "adaptive modulation is refused once");
         check(!r.before_step.empty() && r.before_step[0].modulation == Modulation::QAM16 &&
                   r.before_step[0].fec == FECRate::Rate_1_2,
               "until the user's change the carrier keeps its configured mode");
@@ -2376,7 +2367,7 @@ void testFixDReferenceBand(QCoreApplication& app) {
 // 16c. After a soft rebuild the old unit peak is the provisional level only
 // when what sets the peak is unchanged. Switching the peak reducer off moves
 // the peak (0.24 dB measured on this plan), so the carrier is held until the
-// new figure exists; an AMC step does not move it and keeps transmitting
+// new figure exists; a mode change does not move it and keeps transmitting
 // (15h). The new measurement is held on its worker to see the gap.
 void testFixDPeakMoved(QCoreApplication& app) {
     std::printf("\n=== 16c. A soft rebuild that moves the unit peak holds the carrier ===\n");
@@ -2527,8 +2518,8 @@ int main(int argc, char** argv) {
             {"fixb1-calibration", testFixB1Calibration},
             {"fixb1-margin", [](QCoreApplication&) { testFixB1Margin(); }},
             {"fixb2-blocked", testFixB2Blocked},
-            {"fixb2-amc", testFixB2Amc},
-            {"fixb2-amc-one", testFixB2OneCarrierAmc},
+            {"fixb2-mode", testFixB2ModeChange},
+            {"fixb2-mode-one", testFixB2OneCarrierMode},
             {"fixb2-unit-peak", testFixB2UnitPeak},
             {"fixb2-drift", testFixB2Drift},
             {"fixb2-tone-ref", testFixB2ToneRef},
@@ -2553,8 +2544,8 @@ int main(int argc, char** argv) {
             {"drift", {"fixb2-drift", "fixb2-iq-pair"}},
             {"fixd", {"fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker", "first-frame-gain"}},
             {"fixb1", {"fixb1-refused", "fixb1-rebuild", "fixb1-calibration", "fixb1-margin"}},
-            {"fixb2", {"fixb2-blocked", "fixb2-amc", "fixb2-amc-one", "fixb2-unit-peak", "fixb2-drift", "fixb2-tone-ref", "fixb2-checked-entry", "fixb2-rate-retry", "fixb2-rate-below", "fixb2-iq-pair", "fixb2-ref-band", "fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker", "first-frame-gain"}},
-            {"fixb", {"fixb1-refused", "fixb1-rebuild", "fixb1-calibration", "fixb1-margin", "fixb2-blocked", "fixb2-amc", "fixb2-amc-one", "fixb2-unit-peak", "fixb2-drift", "fixb2-tone-ref", "fixb2-checked-entry", "fixb2-rate-retry", "fixb2-rate-below", "fixb2-iq-pair", "fixb2-ref-band", "fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker", "first-frame-gain"}},
+            {"fixb2", {"fixb2-blocked", "fixb2-mode", "fixb2-mode-one", "fixb2-unit-peak", "fixb2-drift", "fixb2-tone-ref", "fixb2-checked-entry", "fixb2-rate-retry", "fixb2-rate-below", "fixb2-iq-pair", "fixb2-ref-band", "fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker", "first-frame-gain"}},
+            {"fixb", {"fixb1-refused", "fixb1-rebuild", "fixb1-calibration", "fixb1-margin", "fixb2-blocked", "fixb2-mode", "fixb2-mode-one", "fixb2-unit-peak", "fixb2-drift", "fixb2-tone-ref", "fixb2-checked-entry", "fixb2-rate-retry", "fixb2-rate-below", "fixb2-iq-pair", "fixb2-ref-band", "fixd-iq-pairs", "fixd-ref-band", "fixd-peak-moved", "fixd-dc-blocker", "first-frame-gain"}},
         }};
     return runProgram(program, argc, argv);
 }

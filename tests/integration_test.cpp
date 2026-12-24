@@ -306,7 +306,7 @@ void test_all_modcods() {
 // =========================================================================
 // Test 2: mid-flight modcod changes on ONE long-lived link
 //
-// What the engine does when a PLS/VCM/AMC change arrives between codewords:
+// What the engine does when a mode change arrives between codewords:
 // an FEC-rate change swaps the LDPC encoder/decoder and interleaver while the
 // OFDM modulator and demodulator (with the channel estimate and pilot
 // tracking state they have built up) carry on; a modulation change rebuilds
