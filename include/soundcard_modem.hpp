@@ -69,6 +69,15 @@ public:
 
     void clear();
 
+    /** For the one thread that reads a ring of L, R frames: the last frame it
+     *  took, and how many frames of the fall to silence after it are done
+     *  (ringsReadMixedFrames). */
+    struct RunOut {
+        float  left = 0.f, right = 0.f;
+        size_t done = SIZE_MAX;
+    };
+    RunOut run_out;
+
 private:
     std::vector<float> buf_;
     std::atomic<size_t> read_pos_{0};

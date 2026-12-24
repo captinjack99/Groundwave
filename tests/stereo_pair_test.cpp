@@ -4,6 +4,7 @@
  *
  * Usage: stereo_pair_test [queue|mixer|crossfade|gap]
  */
+#include "alloc_counter.hpp"
 #include "stereo_pair.hpp"
 
 #include <algorithm>
@@ -16,16 +17,6 @@
 #include <vector>
 
 using namespace gw;
-
-// Counts every allocation of the program.
-static size_t g_allocations = 0;
-void* operator new(std::size_t n) {
-    ++g_allocations;
-    if (void* p = std::malloc(n ? n : 1)) return p;
-    throw std::bad_alloc();
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -365,7 +356,8 @@ void testGap() {
     PairClock clock;
     PairNumberer numberer(clock, PairNumberer::kStrongLayer, 7.0);
     UniformPairer uniform;
-    const size_t allocations = g_allocations;
+    g_allocs = 0;
+    g_count_allocs = true;
     for (uint32_t n = 0; n < blocks; ++n) {
         const uint8_t b = 0;
         const bool gone = n >= 1000 && n < 4000;
@@ -393,7 +385,8 @@ void testGap() {
         samples += kBlock;
     }
     mixer.processOrdinary(mid.data(), kBlock, l.data(), r.data());
-    CHECK(g_allocations == allocations, "nothing is allocated while audio runs");
+    g_count_allocs = false;
+    CHECK(g_allocs == 0, "nothing is allocated while audio runs");
     CHECK(samples == mids * kBlock, "as many samples as the Mid has");
     CHECK(dry == 0, "one frame out for every frame in");
     CHECK(wide > 1.0, "the synthesized Side holds the width");

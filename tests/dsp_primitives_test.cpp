@@ -1068,145 +1068,172 @@ void test_multi_stream() {
     coord.configureStream(1, cfg);
     CHECK(coord.activeCount() == 2, "Two streams enabled");
 
-    // Push some PCM, encode into a frame, ensure packets are queued
+    // One Opus frame of sound in each makes one packet of each.
     std::vector<float> pcm(960, 0.1f);
     coord.pushTX(0, pcm.data(), pcm.size());
     coord.pushTX(1, pcm.data(), pcm.size());
-    FrameBuilder fb(2048);
-    coord.encodeIntoFrame(fb);
-    CHECK(fb.usedBytes() > 0, "Multi-stream produces packets");
+    size_t from[2] = {}, bytes = 0, pairs = 0;
+    coord.encodeIntoPackets([](size_t, size_t) { return true; },
+                            [&](uint8_t id, const uint8_t*, size_t n) {
+                                if (id < 2) ++from[id];
+                                bytes += n;
+                                return true;
+                            },
+                            [&](uint8_t, const StereoFrame&, double) { ++pairs; return true; });
+    CHECK(from[0] == 1 && from[1] == 1 && bytes == 2 * 60 && pairs == 0,
+          "Multi-stream produces one packet of 24 kb/s for each stream");
 }
 
-// allocateForFrame() against what encodeIntoFrames() then really gets out,
-// frame after frame at the default geometry's period (108.5 ms): a verdict of
-// "fits" must mean no audio is dropped, and a configuration that needs more
-// packets than a frame's 4-bit count holds must not be called a fit. Short
-// Opus frames used to pass (5 ms: 22 packets per frame, 31 % of the audio
-// dropped behind a "fits").
+// allocateForByteRate() against what encodeIntoPackets() then really gets out, period after period of
+// 108.5 ms over a link of that many bytes a second: a verdict of "fits" must mean that no audio is
+// dropped, and one of "does not fit" that some is. A voice stream in stereo is two packets a frame,
+// and both headers must be in the plan.
 void test_multi_stream_allocation() {
     std::printf("[multi_stream_allocation]\n");
-    struct Case { int streams; uint32_t frame_ms; size_t cap; };
+    struct Case { int streams; uint32_t frame_ms; uint8_t channels; double rate; bool fits; };
     const Case cases[] = {
-        {1,  5, 162},   // 22 packets per frame: over the packet limit
-        {2, 10, 247},   // 22: over the packet limit
-        {3, 20, 247},   // 18: over the limit, and short of bytes too
-        {2, 20, 247},   // 12: fits
-        {1, 10, 247},   // 11: fits
+        {1,  5, 1, 1200.0, false},   // 200 headers a second take 800 of it, and Opus's least is 800 more
+        {1,  5, 1, 2400.0, true},
+        {2, 10, 1, 2300.0, false},   // two streams of the least rate and their headers need 2400
+        {2, 10, 1, 2500.0, true},
+        {3, 20, 1, 2300.0, false},   // 2850 needed
+        {3, 20, 1, 3000.0, true},
+        {1, 20, 2, 2300.0, true},    // a pair just above its limit
+        {1, 20, 2, 8200.0, true},
+        {2, 10, 2, 9000.0, true},
     };
     const double T = 0.1085;
+    constexpr size_t kHeader = kPacketOverheadBytes;
     for (const Case& c : cases) {
         MultiStreamCoordinator ms;
         for (int i = 0; i < c.streams; ++i) {
             StreamConfig sc;
             sc.enabled = true; sc.frame_ms = c.frame_ms;
-            sc.sample_rate = 48000; sc.channels = 1;
+            sc.sample_rate = 48000; sc.channels = c.channels;
+            sc.app = OpusApplication::VoIP;
             ms.configureStream(static_cast<size_t>(i), sc);
         }
         FrameAllocation fa;
-        const bool fit = ms.allocateForFrame(c.cap, T * 1.01, &fa);
+        const bool fit = ms.allocateForByteRate(c.rate / 1.01, kHeader, 0xFFFFFFFFu, &fa);
         std::array<double, MAX_STREAMS> carry{};
-        for (int f = 0; f < 100; ++f) {
+        double credit = 0.0;
+        size_t packets = 0, pairs = 0;
+        for (int f = 0; f < 200; ++f) {
             for (int i = 0; i < c.streams; ++i) {
                 carry[static_cast<size_t>(i)] += T * 48000.0;
                 const size_t n = static_cast<size_t>(carry[static_cast<size_t>(i)]);
                 carry[static_cast<size_t>(i)] -= static_cast<double>(n);
-                std::vector<float> pcm(n);
-                for (size_t k = 0; k < n; ++k)
+                std::vector<float> pcm(n * c.channels);
+                for (size_t k = 0; k < pcm.size(); ++k)
                     pcm[k] = 0.1f * std::sin(0.01f * static_cast<float>(k + static_cast<size_t>(f) * n));
-                ms.pushTX(static_cast<size_t>(i), pcm.data(), n);
+                ms.pushTX(static_cast<size_t>(i), pcm.data(), pcm.size());
             }
-            FrameBuilder fb(c.cap);
-            ms.encodeIntoFrames(fb, nullptr, false);
+            credit += c.rate * T;
+            const auto cost = [](size_t n) { return static_cast<double>(n + kHeader); };
+            ms.encodeIntoPackets(
+                [&](size_t n, size_t side) { return credit >= cost(n) + (side ? cost(side) : 0.0); },
+                [&](uint8_t, const uint8_t*, size_t n) { credit -= cost(n); ++packets; return true; },
+                [&](uint8_t, const StereoFrame& p, double) {
+                    credit -= cost(p.mid.size()) + cost(p.side.size());
+                    packets += 2;
+                    ++pairs;
+                    return true;
+                });
         }
         uint64_t dropped = 0;
         for (int i = 0; i < c.streams; ++i) dropped += ms.droppedPackets(static_cast<size_t>(i));
-        const bool over = fa.packets_per_frame > MAX_PACKETS_PER_FRAME;
+        const double per_second = 1000.0 / c.frame_ms * c.streams * c.channels;
         char label[200];
         std::snprintf(label, sizeof(label),
-                      "%d x %u ms in %zu B: %zu packets/frame, verdict %s (packet "
-                      "limit %d), %llu Opus frames dropped",
-                      c.streams, c.frame_ms, c.cap, fa.packets_per_frame,
-                      fit ? "fits" : "does not fit", fa.packet_limit ? 1 : 0,
+                      "%d x %u ms, %s, in %.0f B/s: verdict %s, %.0f packets/s planned, "
+                      "%llu Opus frames dropped",
+                      c.streams, c.frame_ms, c.channels == 2 ? "Mid and Side" : "mono", c.rate,
+                      fit ? "fits" : "does not fit", fa.packets_per_second,
                       static_cast<unsigned long long>(dropped));
-        CHECK(fa.packet_limit == over && fit == fa.fits() &&
-              (!over || !fit) && (!fit || dropped == 0), label);
+        CHECK(fit == c.fits && fit == fa.fits() && fit == (dropped == 0) &&
+              (!fit || std::fabs(fa.packets_per_second - per_second) < 1e-6) &&
+              (pairs > 0) == (c.channels == 2) && packets > 0, label);
     }
 }
 
-// Exercises the previously-untested RX half of MultiStreamCoordinator
-// (onParsedFrames, Mid/Side recombine rings, Opus FEC recovery) and locks
-// in the fix for the Mid/Side ring-desync family: for a stereo stream the
-// Mid and Side output rings must stay sample-for-sample frame-locked
-// regardless of whether the transmitted Side is present, missing, or the
-// Mid frame was FEC-recovered.
+// The receiving half: every Mid gives one block of L, R frames, whether its Side came, did not come,
+// or the Mid before it was lost and is rebuilt.
 void test_multi_stream_rx() {
     std::printf("[multi_stream_rx]\n");
     MultiStreamCoordinator coord;
     StreamConfig cfg;
     cfg.enabled     = true;
     cfg.sample_rate = 48000;
-    cfg.channels    = 2;          // stereo → Mid/Side split
+    cfg.channels    = 2;
     cfg.bitrate_bps = 64000;
     cfg.frame_ms    = 20;
+    cfg.app         = OpusApplication::VoIP;
     coord.configureStream(0, cfg);
 
     const size_t frame_samples = 48000 * 20 / 1000; // 960
-
-    // Distinct, non-trivial L/R so Side ≠ 0 and DTX doesn't suppress the
-    // packet (a constant/silent frame would be dropped by Opus DTX).
-    auto pushStereoFrame = [&]() {
+    size_t n = 0;
+    uint32_t pair = 0;
+    LinkPacket side, mid;
+    // One frame with different left and right, sent and, where asked, received.
+    const auto frame = [&](bool with_mid, bool with_side) {
         std::vector<float> lr(frame_samples * 2);
-        for (size_t i = 0; i < frame_samples; ++i) {
-            float t = static_cast<float>(i);
+        for (size_t i = 0; i < frame_samples; ++i, ++n) {
+            const float t = static_cast<float>(n % 480000);
             lr[2 * i + 0] = 0.3f * std::sin(0.05f * t);             // L
             lr[2 * i + 1] = 0.2f * std::sin(0.09f * t + 0.5f);      // R
         }
         coord.pushTX(0, lr.data(), lr.size());
+        bool made = false;
+        coord.encodeIntoPackets([](size_t, size_t) { return true; },
+                                [](uint8_t, const uint8_t*, size_t) { return true; },
+                                [&](uint8_t, const StereoFrame& f, double) {
+                                    made = true;
+                                    LinkPacket p;
+                                    p.pair_known = true;
+                                    p.pair = pair++;
+                                    p.role = PacketRole::Side;
+                                    p.data = f.side;
+                                    side = p;
+                                    p.role = PacketRole::Mid;
+                                    p.data = f.mid;
+                                    mid = p;
+                                    return true;
+                                });
+        if (with_side) coord.onPacket(side);
+        if (with_mid) coord.onPacket(mid);
+        return made;
+    };
+    const auto drain = [&]() {
+        std::vector<float> lr(2 * 48000);
+        lr.resize(2 * coord.pullRXFrames(0, lr.data(), 48000));
+        return lr;
+    };
+    const auto width = [](const std::vector<float>& lr) {
+        double p = 0.0;
+        for (size_t i = 0; i + 1 < lr.size(); i += 2) {
+            const double d = static_cast<double>(lr[i]) - lr[i + 1];
+            p += d * d;
+        }
+        return std::sqrt(p / static_cast<double>(std::max<size_t>(1, lr.size() / 2)));
     };
 
-    auto parse = [](const ByteVec& bytes, ParsedFrame& pf) {
-        FrameParser::parse(bytes, pf);
-    };
+    CHECK(frame(true, true) && coord.rxAvailable(0) == frame_samples,
+          "RX: a Side and its Mid give one frame's samples of left and right");
+    for (int k = 0; k < 24; ++k) frame(true, true);
+    CHECK(coord.rxAvailable(0) == 25 * frame_samples && width(drain()) > 0.1 &&
+              coord.rxImage(0).kind == StreamAudio::Stereo,
+          "RX: left and right differ, and the stream reads Stereo");
 
-    // --- Case 1: Mid + Side both present → rings frame-locked ---
-    {
-        pushStereoFrame();
-        FrameBuilder mfb(4096), sfb(4096);
-        coord.encodeIntoFrames(mfb, &sfb, /*hier_active=*/true);
-        ParsedFrame mpf, spf;
-        parse(mfb.build(1, FECRate::Rate_1_2, Modulation::QPSK), mpf);
-        parse(sfb.build(1, FECRate::Rate_1_2, Modulation::QPSK), spf);
-        coord.onParsedFrames(mpf, &spf);
-        CHECK(coord.rxAvailable(0) > 0, "RX: Mid ring received samples");
-        CHECK(coord.rxAvailable(0) == coord.sideRxAvailable(0),
-              "RX: Mid+Side present → rings frame-locked");
-    }
+    frame(true, false);
+    CHECK(coord.rxAvailable(0) == frame_samples, "RX: a Mid without its Side gives as many");
+    (void)drain();
 
-    // --- Case 2: Mid present, Side absent → silence-filled, still locked ---
-    {
-        pushStereoFrame();
-        FrameBuilder mfb(4096);
-        coord.encodeIntoFrame(mfb);   // Mid only (no Side frame)
-        ParsedFrame mpf;
-        parse(mfb.build(2, FECRate::Rate_1_2, Modulation::QPSK), mpf);
-        coord.onParsedFrames(mpf, nullptr);   // no Side at all
-        CHECK(coord.rxAvailable(0) == coord.sideRxAvailable(0),
-              "RX: Side-missing → rings stay frame-locked (silence fill)");
-    }
-
-    // --- Case 3: Mid loss then FEC recovery on the next frame ---
-    {
-        coord.onFrameLost();          // mark stream lost
-        pushStereoFrame();
-        FrameBuilder mfb(4096), sfb(4096);
-        coord.encodeIntoFrames(mfb, &sfb, /*hier_active=*/true);
-        ParsedFrame mpf, spf;
-        parse(mfb.build(3, FECRate::Rate_1_2, Modulation::QPSK), mpf);
-        parse(sfb.build(3, FECRate::Rate_1_2, Modulation::QPSK), spf);
-        coord.onParsedFrames(mpf, &spf);
-        CHECK(coord.rxAvailable(0) == coord.sideRxAvailable(0),
-              "RX: FEC-recovered Mid frame → rings stay frame-locked");
-    }
+    coord.onFrameLostDuration(0.02);
+    frame(false, false);
+    CHECK(coord.rxAvailable(0) == 0, "RX: a lost frame plays nothing by itself");
+    frame(true, true);
+    CHECK(coord.rxAvailable(0) == 2 * frame_samples,
+          "RX: the lost frame is rebuilt with the next one, so time does not slip");
 }
 
 } // anonymous

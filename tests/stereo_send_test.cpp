@@ -1,7 +1,8 @@
 /**
  * @file stereo_send_test.cpp
  * @brief A stereo source stays left and right up to the encoder and goes on
- *        the air as an Opus stereo packet when the stream's rate allows.
+ *        the air in stereo when the stream's rate allows: music as an Opus
+ *        stereo packet, voice as a Side and a Mid packet.
  *
  * No sound device is opened: capture runs on the null backend, and the
  * engine's capture is fed through its ring.
@@ -80,24 +81,35 @@ bool stereoBit(const std::vector<uint8_t>& p) { return !p.empty() && (p[0] & 0x0
 
 struct Tapped {
     std::vector<std::vector<uint8_t>> packets;
-    std::vector<float> pcm;
+    std::vector<PacketRole> roles;     // of each packet
+    std::vector<float> pcm;            // of each Opus frame, once
     unsigned channels = 0;
 };
 using Taps = std::array<Tapped, MAX_STREAMS>;
 
 void tapInto(MultiStreamCoordinator& c, Taps& taps) {
     c.setEncoderTapForTest([&taps](uint8_t id, const float* pcm, size_t frames, unsigned ch,
-                                   const uint8_t* p, size_t n) {
+                                   const uint8_t* p, size_t n, PacketRole role) {
         Tapped& t = taps[id];
         t.channels = ch;
-        t.pcm.insert(t.pcm.end(), pcm, pcm + frames * ch);
+        if (role != PacketRole::Side) t.pcm.insert(t.pcm.end(), pcm, pcm + frames * ch);
         t.packets.emplace_back(p, p + n);
+        t.roles.push_back(role);
     });
 }
 
 void drain(MultiStreamCoordinator& c) {
-    c.encodeIntoPackets([](size_t) { return true; },
-                        [](uint8_t, const uint8_t*, size_t) { return true; });
+    c.encodeIntoPackets([](size_t, size_t) { return true; },
+                        [](uint8_t, const uint8_t*, size_t) { return true; },
+                        [](uint8_t, const StereoFrame&, double) { return true; });
+}
+
+/** Every Opus frame of the last `frames` went out as a Side and then its Mid. */
+bool lastArePairs(const Tapped& t, size_t frames) {
+    if (t.roles.size() < 2 * frames) return false;
+    for (size_t i = t.roles.size() - 2 * frames; i < t.roles.size(); i += 2)
+        if (t.roles[i] != PacketRole::Side || t.roles[i + 1] != PacketRole::Mid) return false;
+    return true;
 }
 
 StreamConfig stream(uint8_t channels, uint32_t bps, OpusApplication app = OpusApplication::Audio) {
@@ -130,9 +142,18 @@ void testRules() {
     check(chooseStereoForm(false, 20, 24000) == F::OpusStereo && chooseStereoForm(false, 20, 23999) == F::Mono &&
           chooseStereoForm(false, 10, 27999) == F::Mono && chooseStereoForm(false, 10, 28000) == F::OpusStereo,
           "music: stereo from 24 kb/s, 28 with 10 ms packets");
-    check(chooseStereoForm(true, 20, 21500) == F::OpusStereo && chooseStereoForm(true, 20, 21499) == F::Mono &&
-          chooseStereoForm(true, 10, 26000) == F::OpusStereo && chooseStereoForm(true, 10, 25999) == F::Mono,
-          "voice: stereo from 21.5 kb/s, 26 with 10 ms packets");
+    check(chooseStereoForm(true, 20, 16000) == F::MidSide && chooseStereoForm(true, 20, 15999) == F::Mono &&
+          chooseStereoForm(true, 10, 18000) == F::MidSide && chooseStereoForm(true, 10, 17999) == F::Mono,
+          "voice: Mid and Side from 16 kb/s, 18 with 10 ms packets");
+    check(chooseStereoForm(true, 20, 128000) == F::MidSide && chooseStereoForm(true, 20, 510000) == F::MidSide,
+          "voice is Mid and Side at every higher rate");
+    check(chooseStereoForm(true, 20, 14000, F::MidSide) == F::MidSide &&
+          chooseStereoForm(true, 20, 13999, F::MidSide) == F::Mono,
+          "a pair stays a pair down to 2 kb/s below the limit");
+    check(chooseStereoForm(true, 20, 6000, F::Mono, true) == F::MidSide &&
+          chooseStereoForm(false, 20, 6000, F::Mono, true) == F::MidSide &&
+          chooseStereoForm(false, 20, 5999, F::MidSide, true) == F::Mono,
+          "with a layer for the Side: voice and music are pairs whenever 6 kb/s are left for it");
     check(chooseStereoForm(false, 20, 22000, F::OpusStereo) == F::OpusStereo &&
           chooseStereoForm(false, 20, 21999, F::OpusStereo) == F::Mono,
           "a stereo stream stays in stereo down to 2 kb/s below the limit");
@@ -174,41 +195,66 @@ void testCaptureRing() {
 void testEncoding() {
     std::printf("\n=== the form on the air ===\n");
     for (OpusApplication app : {OpusApplication::Audio, OpusApplication::VoIP}) {
-        const char* name = app == OpusApplication::VoIP ? "voice" : "music";
+        const bool voice = app == OpusApplication::VoIP;
+        const std::string name = voice ? "voice" : "music";
         MultiStreamCoordinator c;
         Taps taps;
         tapInto(c, taps);
         c.configureStream(0, stream(2, 64000, app));
         size_t n = 0;
-        feed(c, 0, 1.0, n);
+        feed(c, 0, 2.0, n);
+        const Tapped& t = taps[0];
         size_t stereo = 0;
-        for (const auto& p : taps[0].packets) stereo += stereoBit(p);
-        check(stereo == 50 && taps[0].packets.size() == 50,
-              std::string(name) + " at 64 kb/s: every packet is coded in stereo");
+        for (const auto& p : t.packets) stereo += stereoBit(p);
+        if (voice) {
+            check(t.packets.size() == 200 && lastArePairs(t, 100) && stereo == 0,
+                  name + " at 64 kb/s: every frame is a Side and then its Mid, each coded in one channel");
+            size_t most = 0;
+            for (size_t i = 0; i + 1 < t.packets.size(); i += 2)
+                most = std::max(most, t.packets[i].size() + t.packets[i + 1].size());
+            check(most + kPacketOverheadBytes == 160,
+                  "the two packets and the second header take what one packet of 64 kb/s takes (" +
+                      std::to_string(most) + " bytes)");
+        } else {
+            check(stereo == 100 && t.packets.size() == 100,
+                  name + " at 64 kb/s: every packet is coded in stereo");
+        }
 
         OpusConfig dc;
-        dc.channels = 2;
+        dc.channels = voice ? 1 : 2;
         dc.bitrate = 64000;
         dc.sample_rate = 48000;
-        OpusAudioDecoder dec(dc);
-        std::vector<float> all, pcm;
-        for (const auto& p : taps[0].packets) {
-            const size_t got = dec.decode(p.data(), p.size(), pcm);
-            all.insert(all.end(), pcm.begin(), pcm.begin() + static_cast<ptrdiff_t>(2 * got));
+        OpusAudioDecoder dec(dc), side_dec(dc);
+        std::vector<float> all, pcm, side;
+        for (size_t i = 0; i < t.packets.size(); ++i) {
+            if (t.roles[i] == PacketRole::Side) {
+                side_dec.decode(t.packets[i].data(), t.packets[i].size(), side);
+                continue;
+            }
+            const size_t got = dec.decode(t.packets[i].data(), t.packets[i].size(), pcm);
+            for (size_t k = 0; k < got; ++k) {
+                const bool pair = voice && k < side.size();
+                all.push_back(pair ? pcm[k] + side[k] : pcm[2 * k]);
+                all.push_back(pair ? pcm[k] - side[k] : pcm[2 * k + 1]);
+            }
         }
-        const std::vector<float>& in = taps[0].pcm;
-        check(taps[0].channels == 2 && in.size() == 2 * 48000 &&
+        const std::vector<float>& in = t.pcm;
+        check(t.channels == 2 && in.size() == 2 * 96000 &&
                   tone(in, 2, 0, 1000, 0, 48000) > 0.39 && tone(in, 2, 1, 1500, 0, 48000) > 0.39 &&
                   tone(in, 2, 0, 1500, 0, 48000) < 1e-4 && tone(in, 2, 1, 1000, 0, 48000) < 1e-4,
-              std::string(name) + ": the encoder is fed left as left and right as right");
-        // The decoded image is checked on music only: the voice settings,
-        // with inband FEC, keep little of it on two plain tones.
-        if (app == OpusApplication::Audio)
-        check(all.size() == 2 * 48000 &&
-                  db(tone(all, 2, 0, 1500, 4800, 38400), tone(all, 2, 0, 1000, 4800, 38400)) < -20 &&
-                  db(tone(all, 2, 1, 1000, 4800, 38400), tone(all, 2, 1, 1500, 4800, 38400)) < -20,
-              std::string(name) + ": decoded left is left and right is right");
-        check(streamSentText(c.sendState(0)) == "Stereo 64.0 kb/s", "the panel says Stereo 64.0 kb/s");
+              name + ": the encoder is fed left as left and right as right");
+        // The second second: a voice encoder with loss protection needs most of the first one to
+        // settle on steady tones.
+        const bool whole = all.size() == 2 * 96000;
+        const double into_l = whole
+            ? db(tone(all, 2, 0, 1500, 48000, 38400), tone(all, 2, 0, 1000, 48000, 38400)) : 0.0;
+        const double into_r = whole
+            ? db(tone(all, 2, 1, 1000, 48000, 38400), tone(all, 2, 1, 1500, 48000, 38400)) : 0.0;
+        char m[120];
+        std::snprintf(m, sizeof(m), ": decoded left is left and right is right (%.1f and %.1f dB)", into_l, into_r);
+        check(into_l < -20 && into_r < -20, name + m);
+        const std::string says = streamSentText(c.sendState(0));
+        check(says == (voice ? "Mid 31.2 + Side 31.2 kb/s" : "Stereo 64.0 kb/s"), "the panel says " + says);
     }
 
     MultiStreamCoordinator c;
@@ -238,6 +284,32 @@ void testEncoding() {
     feed(c, 0, 0.1, n);
     check(stereoBit(taps[0].packets[before - 1]) && !stereoBit(taps[0].packets.back()),
           "a lower rate on a running stream turns it to mono at a packet boundary");
+
+    // The same for voice.
+    auto voiceAt = [&](uint32_t bps, bool want, const char* what) {
+        c.configureStream(0, stream(2, bps, OpusApplication::VoIP));
+        feed(c, 0, 0.2, n);
+        const bool pairs = lastArePairs(taps[0], 10);
+        check(want ? pairs && c.sendState(0).form == StereoForm::MidSide
+                   : taps[0].roles.back() == PacketRole::Ordinary && !stereoBit(taps[0].packets.back()) &&
+                         c.sendState(0).form == StereoForm::Mono, what);
+    };
+    voiceAt(12000, false, "voice at 12 kb/s: sent as mono");
+    check(streamSentText(c.sendState(0)) == "Sent as mono: needs 16 kb/s", "the panel says what voice needs");
+    voiceAt(15000, false, "15 kb/s from mono: still mono");
+    voiceAt(16000, true, "16 kb/s: Mid and Side");
+    voiceAt(15000, true, "15 kb/s from a pair: stays a pair");
+    voiceAt(13000, false, "13 kb/s: mono");
+    c.configureStream(0, stream(2, 32000, OpusApplication::VoIP));
+    feed(c, 0, 0.1, n);
+    const bool pair_first = lastArePairs(taps[0], 5);
+    const size_t pairs_to = taps[0].roles.size();
+    c.allocateBudget(12000);
+    feed(c, 0, 0.1, n);
+    bool whole = pair_first && taps[0].roles.size() == pairs_to + 5;
+    for (size_t i = pairs_to; whole && i < taps[0].roles.size(); ++i)
+        whole = taps[0].roles[i] == PacketRole::Ordinary;
+    check(whole, "a lower rate on a running pair turns it to mono, with no half of a pair");
 
     // A one-channel source on a stereo stream.
     c.configureStream(0, stream(2, 48000));

@@ -322,10 +322,6 @@ enum class CarrierPairPush : uint8_t {
     SideMarked   ///< the Mid, and in place of the Side the 1-byte marker "not sent"
 };
 
-/** The 1-byte Side packets that are markers and never go to an Opus decoder. */
-inline constexpr uint8_t kCarrierSideSilent  = 0x00;
-inline constexpr uint8_t kCarrierSideNotSent = 0x01;
-
 /** `codewords` in the statistics counts containers pulled. */
 class CarrierTx {
 public:

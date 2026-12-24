@@ -15,6 +15,11 @@ enum class PacketRole : uint8_t {
     Side     = 2    ///< (L - R) / 2
 };
 
+/** A Side packet of exactly 1 byte is a marker and never goes to an Opus
+ *  decoder, to which it would be a loss. Any other value is refused. */
+inline constexpr uint8_t kCarrierSideSilent  = 0x00;   ///< the Side of this frame is silent
+inline constexpr uint8_t kCarrierSideNotSent = 0x01;   ///< it would have come too late
+
 /** In a layered mode the flag bits of pair packet `n` are entry n mod 64, the
  *  same in both layers. Any three entries in a row (cyclic) occur once, so three
  *  packets in a row give n mod 64. Four zeros in a row never occur: a stream

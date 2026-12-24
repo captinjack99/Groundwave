@@ -29,7 +29,8 @@ inline uint8_t pairPacketFlags(PacketRole role, uint32_t pair, bool layered) {
  * Mid = (L + R) / 2 and Side = (L - R) / 2, each to its own mono encoder. The
  * Mid encoder is the one a mono stream of the same settings has. The Side has
  * the same frame duration and content, constant bit rate, DTX, and no FEC or
- * redundancy. After 200 ms of silent Side its packet is one byte.
+ * redundancy. After 200 ms of silent Side, and whenever Opus has nothing to send
+ * for it, its packet is the marker kCarrierSideSilent.
  * Used from one thread; after construction only the caller's StereoFrame can
  * allocate, and only the first time it is filled.
  */
@@ -47,10 +48,22 @@ public:
      *  frame is counted even when encoding fails. */
     bool encode(const float* interleaved, StereoFrame& out);
 
+    /** One frame as an ordinary mono packet, (L + R) / 2 through the Mid
+     *  encoder. The next pair starts at number 0. */
+    bool encodeMono(const float* interleaved, std::vector<uint8_t>& packet);
+
+    /** Rates for the frames that follow. */
+    void setBitrates(uint32_t mid_bitrate, uint32_t side_bitrate);
+
+    const OpusAudioEncoder& mid() const { return mid_; }
+    const OpusAudioEncoder& side() const { return side_; }
+
     /** A frame that was thrown away without being encoded still counts. */
     void discard() { ++pair_; }
 
 private:
+    float split(const float* interleaved);
+
     OpusAudioEncoder   mid_;
     OpusAudioEncoder   side_;
     std::vector<float> mid_pcm_;
@@ -58,7 +71,6 @@ private:
     uint32_t pair_ = 0;
     uint32_t quiet_frames_ = 0;
     uint32_t hangover_frames_;
-    uint8_t  empty_packet_;
 };
 
 } // namespace gw

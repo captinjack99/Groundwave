@@ -1029,7 +1029,7 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
         // The room unplannedCarrierPlan asks (unplannedEdgeRoom) has to fit
         // there too, and it can be the wider of the two margins.
         const UnplannedEdgeRoom edge =
-            unplannedEdgeRoom(o, linkModeFor(o.modulation, f.fec_rate));
+            unplannedEdgeRoom(o, linkModeOf(o, f));
         auto maxBwAround = [&](float fc) {
             const float room = std::min(fc, nyq - fc);
             const float clear = std::min(fc - static_cast<float>(edge.low_hz),
@@ -1185,12 +1185,6 @@ inline bool validateStreamConfig(StreamConfig& sc, const char* ctx,
     if (!(sc.tone_amplitude >= 0.f && sc.tone_amplitude <= 1.f)) {
         note("tone_amplitude is outside [0, 1] — using 0.5");
         sc.tone_amplitude = 0.5f;
-    }
-    if (!(sc.mid_side_split >= 0.10f && sc.mid_side_split <= 0.90f)) {
-        // std::clamp() would pass NaN straight through to a NaN→uint32_t
-        // cast in configureStream(); reject it here instead.
-        note("mid_side_split is outside [0.10, 0.90] — using 0.62");
-        sc.mid_side_split = 0.62f;
     }
     if (sc.opus_dred_frames < 0 || sc.opus_dred_frames > 104) {
         note("opus_dred_frames is outside [0, 104] — using 0");
@@ -1773,7 +1767,7 @@ inline CarrierModeSet fixedModeSetOf(const AppState& state, size_t index) {
     const OFDMParams& o = first ? state.ofdm : state.carrier2.ofdm;
     const FrameParams& f = first ? state.frame : state.carrier2.frame;
     CarrierModeSet s;
-    const int m = linkModeFor(o.modulation, f.fec_rate);
+    const int m = linkModeOf(o, f);
     if (m >= 0) s.modes.push_back(m);
     return s;
 }
@@ -2324,7 +2318,6 @@ inline std::string serializeConfig(const AppState& state) {
         // built encoder, so dropping them silently reverted VoIP/LowDelay
         // streams to Audio and any custom M/S split to the default on load.
         w.key("app");            w.valueInt(static_cast<int>(sc.app));
-        w.key("mid_side_split"); w.valueFloat(sc.mid_side_split);
         w.endObject();
     }
     w.endArray();
@@ -3148,11 +3141,12 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                                   sizeof(sc.input_device_name), ctx, errs);
                     readInt(sv, "opus_dred_frames", 0, 104, sc.opus_dred_frames,
                             ctx, errs);
+                    // How a stream's rate is divided between Mid and Side is
+                    // fixed: the old setting is read and not used.
+                    (void)sv.at("mid_side_split");
                     int app = static_cast<int>(sc.app);
                     readInt(sv, "app", 0, 2, app, ctx, errs);
                     sc.app = static_cast<OpusApplication>(app);
-                    readFloat(sv, "mid_side_split", 0.0, 10.0, sc.mid_side_split,
-                              ctx, errs);
                 }
             }
         }

@@ -155,8 +155,10 @@ struct HWAudioConfig {
 };
 
 /** Add up `count` rings of interleaved L, R frames into `lr`, `frames` frames,
- *  each channel limited to full scale. A ring that has less is silent for the
- *  rest; the others are not affected. `scratch` holds 2 * `frames` samples.
+ *  each channel limited to full scale. A ring that has less falls from its last
+ *  frame to silence within 5 ms at 48 kHz, also over several calls: a cut in the
+ *  middle of a sound is heard as a click. The others are not affected. Each ring
+ *  is read from one thread. `scratch` holds 2 * `frames` samples.
  *  Returns the most frames any ring gave. */
 inline size_t ringsReadMixedFrames(RingBuffer* const* rings, size_t count,
                                    float* lr, size_t frames, float* scratch) {
@@ -168,6 +170,14 @@ inline size_t ringsReadMixedFrames(RingBuffer* const* rings, size_t count,
         const size_t got = whole ? rings[r]->read(scratch, 2 * whole) / 2 : 0;
         for (size_t i = 0; i < 2 * got; ++i) lr[i] += scratch[i];
         most = std::max(most, got);
+        constexpr size_t kFall = 240;
+        RingBuffer::RunOut& end = rings[r]->run_out;
+        if (got > 0) end = {scratch[2 * got - 2], scratch[2 * got - 1], 0};
+        for (size_t i = got; i < frames && end.done < kFall; ++i) {
+            const float left = 1.f - static_cast<float>(++end.done) / static_cast<float>(kFall);
+            lr[2 * i]     += left * end.left;
+            lr[2 * i + 1] += left * end.right;
+        }
     }
     for (size_t i = 0; i < 2 * frames; ++i) lr[i] = std::clamp(lr[i], -1.f, 1.f);
     return most;

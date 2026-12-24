@@ -29,19 +29,6 @@ OpusConfig sideConfig(OpusConfig c, uint32_t bitrate) {
     return c;
 }
 
-/** A packet of the one TOC byte: a mono frame of no data, which a decoder
- *  conceals from what it played before, here silence. SILK narrowband has the
- *  durations from 10 ms on, CELT the shorter ones. */
-uint8_t emptyPacket(float frame_ms) {
-    const int tenths = static_cast<int>(frame_ms * 10.0f + 0.5f);
-    const int config = tenths == 25  ? 16
-                     : tenths == 50  ? 17
-                     : tenths == 100 ? 0
-                     : tenths == 200 ? 1
-                     : tenths == 400 ? 2 : 3;
-    return static_cast<uint8_t>(config << 3);
-}
-
 } // namespace
 
 StereoEncoder::StereoEncoder(const OpusConfig& stream, uint32_t mid_bitrate,
@@ -51,10 +38,15 @@ StereoEncoder::StereoEncoder(const OpusConfig& stream, uint32_t mid_bitrate,
       mid_pcm_(mid_.config().frameSamples()),
       side_pcm_(mid_.config().frameSamples()),
       hangover_frames_(static_cast<uint32_t>(
-          std::ceil(kHangoverMs / stream.frame_ms))),
-      empty_packet_(emptyPacket(stream.frame_ms)) {}
+          std::ceil(kHangoverMs / stream.frame_ms))) {}
 
-bool StereoEncoder::encode(const float* interleaved, StereoFrame& out) {
+void StereoEncoder::setBitrates(uint32_t mid_bitrate, uint32_t side_bitrate) {
+    if (mid_.config().bitrate != mid_bitrate) mid_.setBitrate(mid_bitrate);
+    if (side_.config().bitrate != side_bitrate) side_.setBitrate(side_bitrate);
+}
+
+/** Fills mid_pcm_ and side_pcm_. Returns the peak of the Side. */
+float StereoEncoder::split(const float* interleaved) {
     float peak = 0.0f;
     for (size_t i = 0; i < mid_pcm_.size(); ++i) {
         const float l = interleaved[2 * i], r = interleaved[2 * i + 1];
@@ -62,6 +54,17 @@ bool StereoEncoder::encode(const float* interleaved, StereoFrame& out) {
         side_pcm_[i] = 0.5f * (l - r);
         peak = std::fmax(peak, std::fabs(side_pcm_[i]));
     }
+    return peak;
+}
+
+bool StereoEncoder::encodeMono(const float* interleaved, std::vector<uint8_t>& packet) {
+    (void)split(interleaved);
+    pair_ = 0;
+    return mid_.encode(mid_pcm_.data(), packet);
+}
+
+bool StereoEncoder::encode(const float* interleaved, StereoFrame& out) {
+    const float peak = split(interleaved);
     out.pair = pair_++;
     const bool mid_ok = mid_.encode(mid_pcm_.data(), out.mid);
     // The Side encoder runs through silence too, so that its state is current.
@@ -69,7 +72,9 @@ bool StereoEncoder::encode(const float* interleaved, StereoFrame& out) {
 
     if (peak >= kSilentPeak) quiet_frames_ = 0;
     else if (quiet_frames_ <= hangover_frames_) ++quiet_frames_;
-    if (quiet_frames_ > hangover_frames_) out.side.assign(1, empty_packet_);
+    // Opus returns 1 or 2 bytes when it leaves a frame out.
+    if (quiet_frames_ > hangover_frames_ || out.side.size() <= 2)
+        out.side.assign(1, kCarrierSideSilent);
     return mid_ok && side_ok;
 }
 

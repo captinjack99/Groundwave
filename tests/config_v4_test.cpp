@@ -488,7 +488,10 @@ void testOldVersions() {
           s.stream_configs[0].source == StreamAudioSource::File &&
           s.stream_configs[0].weight == 2.f && s.stream_configs[0].input_device == 2 &&
           std::string(s.stream_configs[0].file_path) == "a.wav" &&
-          s.stream_configs[0].mid_side_split == 0.5f, "v3 stream 0");
+          s.stream_configs[0].opus_dred_frames == 4 &&
+          s.stream_configs[0].app == static_cast<OpusApplication>(1), "v3 stream 0");
+    check(!anyNote(notes, "mid_side_split"), "v3 file: the old division of Mid and Side loads without a notice");
+    check(serializeConfig(s).find("mid_side_split") == std::string::npos, "and is not written again");
     check(s.presets[0].valid && std::string(s.presets[0].name) == "Mine" &&
           s.presets[0].ofdm.fft_size == 1024 && s.presets[0].ofdm.modulation == Modulation::QAM16 &&
           s.presets[0].modem.center_freq == 12000.f && s.presets[0].modem.signal_bw == 16000.f,

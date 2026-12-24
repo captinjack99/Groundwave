@@ -286,6 +286,26 @@ int linkModeFor(Modulation mod, FECRate rate) {
     return linkModeIndex(mod, rate, 1, LDPCConstruction::LowRate);
 }
 
+int linkModeOf(const OFDMParams& ofdm, const FrameParams& frame) {
+    if (frame.layered_mode == 0) return linkModeFor(ofdm.modulation, frame.fec_rate);
+    const LinkMode* m = linkMode(frame.layered_mode);
+    return m && m->hierarchy != 0 ? frame.layered_mode : -1;
+}
+
+uint8_t linkModeOfLayer(uint8_t mode, int layer) {
+    const LinkMode* m = linkMode(mode);
+    return !m || m->hierarchy == 0 ? mode : layer == 0 ? m->hp_mode : m->lp_mode;
+}
+
+int linkModeForLayers(FECRate strong, FECRate weak, int alpha) {
+    for (size_t i = 0; i < kLinkModeLayeredCount; ++i) {
+        const LinkMode* m = linkMode(static_cast<uint8_t>(kLinkModeLayeredFrom + i));
+        if (m && m->hierarchy == alpha && linkMode(m->hp_mode)->rate == strong && linkMode(m->lp_mode)->rate == weak)
+            return static_cast<int>(kLinkModeLayeredFrom + i);
+    }
+    return -1;
+}
+
 uint8_t linkModeRefHeaderCopies(uint8_t mode_index) {
     // The reference header is a count of 128-cell copies that the frame-length
     // rule (air_frame.cpp) and the plan's identity bytes (air_pilots.cpp) use.
@@ -373,7 +393,7 @@ std::string linkModeName(uint8_t mode_index) {
     const LinkMode* m = linkMode(mode_index);
     if (!m) return "mode " + std::to_string(mode_index);
     if (!m->hierarchy) return std::string(modulationName(m->mod)) + " " + fecRateName(m->rate);
-    return std::string("layered ") + fecRateName(linkMode(m->hp_mode)->rate) + " + " +
+    return std::string("Mid ") + fecRateName(linkMode(m->hp_mode)->rate) + " + Side " +
            fecRateName(linkMode(m->lp_mode)->rate) + ", ratio " + std::to_string(m->hierarchy);
 }
 
@@ -691,6 +711,7 @@ void LinkDepacketizer::reset() {
     superframe_ = 0;
     stats_ = LinkDepacketizerStats();
     resync_ = true;
+    gap_ = true;
     have_seq_ = false;
     expect_seq_ = 0;
     partial_ = false;
@@ -714,7 +735,10 @@ bool LinkDepacketizer::popService(LinkPacket& out) {
 }
 
 void LinkDepacketizer::dropPartial() {
-    if (partial_) ++stats_.partials_dropped;
+    if (partial_) {
+        ++stats_.partials_dropped;
+        gap_ = true;
+    }
     partial_ = false;
     partial_pkt_.data.clear();
     partial_need_ = 0;
@@ -742,17 +766,22 @@ void LinkDepacketizer::finishPacket() {
     if (ok) {
         d.resize(len);
         const bool service = service_apart_ && partial_pkt_.stream == kLinkServiceStream;
-        if (observer_ && !service) observer_->packet(partial_pkt_);
         std::deque<LinkPacket>& q = service ? service_out_ : out_;
+        if (!service) {
+            partial_pkt_.gap_before = std::exchange(gap_, false);
+            if (observer_) observer_->packet(partial_pkt_);
+        }
         q.push_back(std::move(partial_pkt_));
         ++(service ? stats_.service_packets : stats_.packets);
         if (q.size() > kLinkMaxPendingPackets) {   // nobody is popping: drop the oldest, loudly
             q.pop_front();
+            q.front().gap_before = true;
             ++stats_.packets_dropped_full;
         }
     } else {
         ++stats_.packet_crc_failures;
         if (observer_) observer_->gap();
+        gap_ = true;
     }
     partial_pkt_ = LinkPacket();
     partial_len_ = 0;
@@ -763,7 +792,7 @@ void LinkDepacketizer::onLost(unsigned count) {
     stats_.containers_lost += count;
     if (observer_) observer_->lost(count);
     dropPartial();
-    resync_ = true;
+    resync_ = gap_ = true;
     expect_seq_ = static_cast<uint8_t>((expect_seq_ + count) & 31u);
 }
 
@@ -781,7 +810,7 @@ bool LinkDepacketizer::amend(const PairPacket& packet) {
 void LinkDepacketizer::onStreamBreak() {
     if (observer_) observer_->gap();
     dropPartial();
-    resync_ = true;
+    resync_ = gap_ = true;
 }
 
 void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t pos) {
@@ -792,14 +821,14 @@ void LinkDepacketizer::parseFrom(const uint8_t* data, size_t data_bytes, size_t 
         if ((hdr & 3u) == 3u && !layered_) {             // no role has this value
             ++stats_.bad_containers;
             if (observer_) observer_->gap();
-            resync_ = true;
+            resync_ = gap_ = true;
             return;
         }
         const size_t len = (hdr >> 2) & 0x7FFu;
         if (len == 0) {                                  // only 0x0000 is padding
             ++stats_.bad_containers;
             if (observer_) observer_->gap();
-            resync_ = true;
+            resync_ = gap_ = true;
             return;
         }
         const uint8_t stream = static_cast<uint8_t>((hdr >> 13) & 7u);
@@ -840,7 +869,7 @@ void LinkDepacketizer::onContainer(const uint8_t* data, size_t data_bytes,
     if (!resync_ && have_seq_ && seq != expect_seq_) {
         ++stats_.seq_gaps;
         dropPartial();
-        resync_ = true;
+        resync_ = gap_ = true;
     }
     expect_seq_ = static_cast<uint8_t>((seq + 1) & 31u);
     have_seq_ = true;
@@ -849,7 +878,7 @@ void LinkDepacketizer::onContainer(const uint8_t* data, size_t data_bytes,
         ++stats_.bad_containers;
         if (observer_) observer_->gap();
         dropPartial();
-        resync_ = true;
+        resync_ = gap_ = true;
         return;
     }
 

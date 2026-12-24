@@ -296,7 +296,7 @@ void StreamPanel::refreshFromState() {
 
 void StreamPanel::onStreamLevels(const std::array<float, MAX_STREAMS>& rms_db) {
     std::array<float, MAX_STREAMS> right;
-    std::array<StreamAudio, MAX_STREAMS> heard;
+    std::array<StreamImage, MAX_STREAMS> heard;
     {
         std::lock_guard<std::mutex> lk(state_.mtx);
         right = state_.stream_rms_right_db;
@@ -306,10 +306,8 @@ void StreamPanel::onStreamLevels(const std::array<float, MAX_STREAMS>& rms_db) {
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
         rows_[i].level->setValue(bar(rms_db[i]));
         rows_[i].level_right->setValue(bar(right[i]));
-        rows_[i].level_right->setVisible(heard[i] == StreamAudio::Stereo);
-        rows_[i].heard->setText(heard[i] == StreamAudio::Stereo ? QStringLiteral("Stereo")
-                              : heard[i] == StreamAudio::Mono   ? QStringLiteral("Mono")
-                                                                : QString());
+        rows_[i].level_right->setVisible(twoChannels(heard[i].kind));
+        rows_[i].heard->setText(QString::fromStdString(streamHeardText(heard[i])));
         // The engine ends a recording by itself, on a full disk for one.
         QToolButton* rec = rows_[i].record_btn;
         if (engine_ && rec->isChecked() && !engine_->isStreamRecording(i)) {

@@ -124,6 +124,18 @@ int linkModeIndex(Modulation mod, FECRate rate, uint8_t repeat = 1,
  *  neither. */
 int linkModeFor(Modulation mod, FECRate rate);
 
+/** The mode a carrier's settings name: its layered mode when it has one,
+ *  otherwise linkModeFor(). -1 when the table has none. */
+int linkModeOf(const OFDMParams& ofdm, const FrameParams& frame);
+
+/** The layered mode with these code rates of the strong and the weak layer and
+ *  this ratio alpha (1 or 2), or -1 when the table has none. */
+int linkModeForLayers(FECRate strong, FECRate weak, int alpha);
+
+/** The mode layer 0 (strong) or 1 (weak) of `mode` is coded as. A uniform mode
+ *  is its own; an undefined one comes back as it is. */
+uint8_t linkModeOfLayer(uint8_t mode, int layer);
+
 // =========================================================================
 // Preamble rules
 // =========================================================================
@@ -149,7 +161,7 @@ float linkModeLossPointDb(uint8_t mode_index);
  *  the mode through has to provide. NaN for every other index. */
 float linkModeLpLossPointDb(uint8_t mode_index);
 
-/** "QPSK 1/2", or "layered 1/2 + 1/3, ratio 2"; "mode N" when not defined. */
+/** "QPSK 1/2", or "Mid 1/2 + Side 1/3, ratio 2"; "mode N" when not defined. */
 std::string linkModeName(uint8_t mode_index);
 
 /** Offset search range, in subcarriers either side of the nominal position,
@@ -285,6 +297,11 @@ struct LinkPacket {
     float                confidence = 1.f;
     bool                 layered = false;    ///< the header came in a container of a layered mode
     uint64_t             tag = 0;            ///< set by the pair numbering: names the packet, rises with every one
+    /** Something was lost between the packet before it out of the same
+     *  depacketizer and this one: containers, or a packet whose CRC failed.
+     *  Also set on the first packet. A service message that is kept apart does
+     *  not take it from the packet that follows. */
+    bool                 gap_before = false;
 };
 
 /** Told what a LinkDepacketizer reads, in the order of the stream. */
@@ -478,6 +495,7 @@ private:
     LinkReadObserver*      observer_ = nullptr;
     LinkDepacketizerStats  stats_;
     bool    resync_   = true;
+    bool    gap_      = true;    ///< the next packet has a gap before it
     bool    have_seq_ = false;
     uint8_t expect_seq_ = 0;
     bool    partial_  = false;

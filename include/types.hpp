@@ -583,6 +583,10 @@ struct FrameParams {
     // mode set (the default). A nonzero value pins it. Both ends of a link
     // must carry the same value, or they will not acquire each other.
     uint8_t  profile_long_syms = 0;  // long preamble bodies (K)
+    // A layered mode of the link mode table (link_modes.hpp), sent in place of
+    // the modulation and code rate: Mid on the strong layer, Side on the weak
+    // one. 0 = none.
+    uint8_t  layered_mode = 0;
 };
 
 // =========================================================================
@@ -628,6 +632,15 @@ struct ModemStats {
     int        change_mode    = -1;     ///< the coming mode, or the one just come into force; -1 none
     bool       change_now     = false;  ///< it has come into force
     float      change_seconds = 0.f;    ///< air time left, while it is coming
+    // The layers of a layered mode: 0 strong (Mid), 1 weak (Side). In a uniform
+    // mode layer 0 is the mode itself. The margins are to the 1 % loss point,
+    // NaN without a figure.
+    bool       layered           = false;
+    bool       stereo_too_weak   = false;
+    float      side_confidence   = 0.f;   ///< 0 to 1, how far the weak layer is from failing
+    float      layer_margin_db[2] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()};
+    uint64_t   layer_codewords[2] = {};      ///< decoded, failed, and lost
+    uint64_t   layer_codewords_bad[2] = {};  ///< failed and lost
     // The transmitter's own: the mode on the air, the one it has scheduled, and
     // the air time left until then (txChangeText()).
     uint8_t    tx_mode_now       = 0;

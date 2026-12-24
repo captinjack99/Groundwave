@@ -78,6 +78,7 @@ struct LinkRate {
     double  preamble_bps = 0.0;   ///< air time of the preambles
     double  packet_bps = 0.0;     ///< codeword headers and checks, cells left over
     double  net_bps = 0.0;        ///< carrierNetBitrate()
+    double  layer_bps[2] = {};    ///< of it, the strong layer (Mid) and the weak one (Side; 0 in a uniform mode)
     double  occupied_hz = 0.0;    ///< active subcarriers x spacing
     double  spectral_eff = 0.0;   ///< net_bps / occupied_hz
     double  frame_s = 0.0;        ///< air time of one frame with its preamble
@@ -195,8 +196,7 @@ inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index) {
             s.carrier2.ofdm.target_bw_hz = autoSignalBandwidthHz(
                 s.modem.sample_rate, static_cast<float>(s.carrier2.center_hz));
 
-        const int modes[2] = {linkModeFor(s.ofdm.modulation, s.frame.fec_rate),
-                              linkModeFor(s.carrier2.ofdm.modulation, s.carrier2.frame.fec_rate)};
+        const int modes[2] = {linkModeOf(s.ofdm, s.frame), linkModeOf(s.carrier2.ofdm, s.carrier2.frame)};
         const size_t n = two ? 2u : 1u;
         for (size_t i = 0; i < n; ++i)
             if (modes[i] < 0) {
@@ -232,27 +232,34 @@ inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index) {
         }
 
         const uint8_t mode = static_cast<uint8_t>(modes[index]);
-        const AirModeInfo info = airModeInfo(mode);
         const AirFrame frame = airFrame(cfg.air.plan);
-        const AirRate rate = airNetRate(cfg.air.plan, mode, AirStage::StageA,
-                                        kAirPreambleRestarts, cfg.air.preamble_long_syms);
-        const RSOuterPlan rs = planRSOuter(static_cast<size_t>(info.k / 8), info.rs_outer);
         r.mode = mode;
-        r.outer_code = info.rs_outer;
         r.net_bps = carrierNetBitrate(cfg, mode);
-        r.gross_bps = static_cast<double>(cfg.air.plan.data_cells) *
-                      static_cast<double>(info.bps) / cfg.ofdm.symbolDuration();
-        const double once = r.gross_bps / static_cast<double>(info.r);
-        const double coded = once * static_cast<double>(info.k) / static_cast<double>(info.n_tx);
-        const double outer = coded * static_cast<double>(rs.data_bytes) /
-                             static_cast<double>(info.k / 8);
-        const double framed = outer * static_cast<double>(frame.superframe_samples) /
-                              static_cast<double>(rate.air_samples);
-        r.repeat_bps   = r.gross_bps - once;
-        r.code_bps     = once - coded;
-        r.outer_bps    = coded - outer;
-        r.preamble_bps = outer - framed;
-        r.packet_bps   = framed - r.net_bps;
+        // The layers share the cells, and each is coded as its own mode.
+        const int layers = linkMode(mode)->hierarchy != 0 ? 2 : 1;
+        for (int i = 0; i < layers; ++i) {
+            const uint8_t base = linkModeOfLayer(mode, i);
+            const AirModeInfo info = airModeInfo(base);
+            const AirRate rate = airNetRate(cfg.air.plan, base, AirStage::StageA,
+                                            kAirPreambleRestarts, cfg.air.preamble_long_syms);
+            const RSOuterPlan rs = planRSOuter(static_cast<size_t>(info.k / 8), info.rs_outer);
+            r.layer_bps[i] = layerNetBitrate(cfg, mode, i);
+            r.outer_code = r.outer_code || info.rs_outer;
+            const double gross = static_cast<double>(cfg.air.plan.data_cells) *
+                                 static_cast<double>(info.bps) / cfg.ofdm.symbolDuration();
+            const double once = gross / static_cast<double>(info.r);
+            const double coded = once * static_cast<double>(info.k) / static_cast<double>(info.n_tx);
+            const double outer = coded * static_cast<double>(rs.data_bytes) /
+                                 static_cast<double>(info.k / 8);
+            const double framed = outer * static_cast<double>(frame.superframe_samples) /
+                                  static_cast<double>(rate.air_samples);
+            r.gross_bps    += gross;
+            r.repeat_bps   += gross - once;
+            r.code_bps     += once - coded;
+            r.outer_bps    += coded - outer;
+            r.preamble_bps += outer - framed;
+            r.packet_bps   += framed - r.layer_bps[i];
+        }
         r.occupied_hz = static_cast<double>(carrierCounts(cfg.ofdm).active) *
                         cfg.ofdm.subcarrierSpacing();
         r.spectral_eff = r.occupied_hz > 0.0 ? r.net_bps / r.occupied_hz : 0.0;

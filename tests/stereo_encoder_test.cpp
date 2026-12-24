@@ -41,7 +41,7 @@ void testOne(float frame_ms, OpusContentType content) {
     std::vector<uint8_t> ref;
     StereoFrame f;
     bool same_mid = true, numbers = true, decoded = true;
-    size_t one_byte = 0, one_byte_loud = 0;
+    size_t one_byte = 0, one_byte_loud = 0, other_marker = 0, two_bytes = 0;
     double left_e = 0, right_e = 0, quiet_peak = 0, loud_e = 0;
     size_t t = 0;
     for (size_t k = 0; k < frames; ++k) {
@@ -59,12 +59,19 @@ void testOne(float frame_ms, OpusContentType content) {
         same_mid = same_mid && ref == f.mid;
         std::vector<float> mid_pcm;
         decoded = decoded && mid_dec.decode(f.mid.data(), f.mid.size(), mid_pcm) == n;
-        decoded = decoded && side_dec.decode(f.side.data(), f.side.size(), pcm) == n;
-        if (!decoded) break;
+        two_bytes += f.side.size() == 2;
         if (f.side.size() == 1) {
+            // A marker, which no Opus decoder is given.
+            if (one_byte == 0)
+                for (float v : pcm) quiet_peak = std::max(quiet_peak, std::fabs(static_cast<double>(v)));
             ++one_byte;
             if (!centered) ++one_byte_loud;
+            if (f.side[0] != kCarrierSideSilent) ++other_marker;
+            pcm.assign(n, 0.0f);
+        } else {
+            decoded = decoded && side_dec.decode(f.side.data(), f.side.size(), pcm) == n;
         }
+        if (!decoded) break;
         if (ms >= 1000 && ms < 2000) {
             for (size_t i = 0; i < n; ++i) {
                 left_e += std::pow(mid_pcm[i] + pcm[i], 2.0);
@@ -72,10 +79,8 @@ void testOne(float frame_ms, OpusContentType content) {
                 loud_e += std::pow(pcm[i], 2.0);
             }
         }
-        if (ms >= 3000 && ms < 5000)
-            for (float v : pcm) quiet_peak = std::max(quiet_peak, std::fabs(static_cast<double>(v)));
     }
-    std::printf("  1-byte Side packets %zu, silent Side decodes to peak %.2g\n",
+    std::printf("  1-byte Side packets %zu, the last Opus packet before them decodes to peak %.2g\n",
                 one_byte, quiet_peak);
     std::printf("  left alone: right is %.1f dB down\n", 10 * std::log10(left_e / right_e));
     CHECK(numbers, "packets carry the frame count");
@@ -84,7 +89,8 @@ void testOne(float frame_ms, OpusContentType content) {
     CHECK(left_e > 31.6 * right_e && loud_e > 1.0, "left stays left");
     CHECK(one_byte >= static_cast<size_t>(2500.0f / frame_ms) && one_byte_loud == 0,
           "a silent Side costs one byte, a sounding one never");
-    CHECK(quiet_peak < 1e-3, "the one-byte packets give silence");
+    CHECK(other_marker == 0 && two_bytes == 0, "that byte is the marker of a silent Side");
+    CHECK(quiet_peak < 1e-3, "the decoder is silent before the first marker");
 }
 
 } // namespace

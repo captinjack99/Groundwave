@@ -87,6 +87,7 @@ namespace gw {
 // =========================================================================
 
 struct AudioEngineConfig {
+    HierarchicalConfig  hier;        ///< the old dialog's, not read by the engine
     bool   use_orbgrand   = false;   ///< Not used on the link layer, whose decoder is
                                      ///< fixed (layered min-sum). Asking for it is
                                      ///< reported once (a message and
@@ -215,7 +216,6 @@ struct AudioEngineConfig {
 
     // Phase 5 advanced features
     PAPRConfig          papr;        ///< PAPR reduction config
-    HierarchicalConfig  hier;        ///< Hierarchical modulation config
 };
 
 // =========================================================================
@@ -242,10 +242,10 @@ struct TxFeedPlan {
     double   longest_wait_s   = 0.0;    ///< longest time between the starts of two frames that take something
 };
 
-/** The feed plan of `mode` on `cfg`. `opus_frame_s` is the longest
- *  Opus frame of the carrier's streams. Throws std::invalid_argument for a mode
+/** The feed plan of one layer of `mode` on `cfg`, a uniform mode's being layer
+ *  0. `opus_frame_s` is the longest Opus frame of the carrier's streams. Throws std::invalid_argument for a mode
  *  the configuration cannot send. */
-TxFeedPlan makeTxFeedPlan(const CarrierLinkConfig& cfg, uint8_t mode, double opus_frame_s);
+TxFeedPlan makeTxFeedPlan(const CarrierLinkConfig& cfg, uint8_t mode, double opus_frame_s, int layer = 0);
 
 // =========================================================================
 // Frame-error window
@@ -761,6 +761,10 @@ private:
         std::vector<uint8_t> plan_modes;        ///< the one mode the carrier sends
         std::vector<uint8_t> alloc_modes;       ///< modes the Opus allocation was sized for
         TxFeedPlan           feed;              ///< stream air interface: feedPlanOf()
+        TxFeedPlan           weak_feed;         ///< the same for the weak layer of a layered mode
+        double               lost_audio_s = 0.0;     ///< of lost containers, not told to the decoders yet
+        bool                 holds_pairs = false;    ///< the plan has a layered mode, or one was received
+        double               strong_idle_s = 0.0;    ///< signal time since the strong layer's last packet
         int                  feed_mode = -1;    ///< the mode `feed` is for; -1 = none made yet
         // ---- transmit ----
         uint32_t frame_number      = 0;         ///< frames emitted since the rebuild
@@ -777,10 +781,11 @@ private:
         float    level_db = 0.f;                ///< carrier level on the summed route (0 on the modem route)
         // The last packets given to the transmitter. A received packet that is
         // one of them says that the signal is this end's own, and how long it took.
-        struct SentPacket { uint64_t key; double at_s; uint8_t stream; };
+        struct SentPacket { uint64_t key; double at_s; uint8_t stream; bool side; };   // side: into the weak layer
         std::deque<SentPacket> sent_log;
         uint64_t               sent_first = 1;       ///< number of the oldest one kept
-        std::array<uint64_t, MAX_STREAMS> sent_next{};   ///< per stream, the number after the last one received; 0 = none
+        std::array<uint64_t, MAX_STREAMS> sent_next_side{};   ///< the same for the weak layer
+        std::array<uint64_t, MAX_STREAMS> sent_next{};   ///< per stream, the number after the last one received out of the strong layer; 0 = none
         bool                   own_signal = false;   ///< the last packet that tells was one of them
         // Stream air interface, receive: how much audio comes at once.
         double   hold_run_s   = 0.0;     ///< frames held while Acquiring, of the lock now being decoded
@@ -1259,6 +1264,8 @@ private:
     /** Stream air interface: the feed plan of the mode carrier c's next frame is
      *  sent in, made again when that mode changes. */
     const TxFeedPlan& feedPlanOf(Carrier& c);
+    /** Bytes that may wait in the weak layer's queue before the next frame. */
+    size_t weakFeedCap(Carrier& c);
     /** The audio due during the next frame of `frame_s` seconds, encoded and
      *  queued. On the stream air interface it goes in slices short enough for
      *  the streams' input rings, since a frame can last seconds. */
@@ -1371,10 +1378,22 @@ private:
     /** Takes the AGC's steps out of the converter's output (Carrier::rx_out):
      *  the receiver gets every sample at one gain, Carrier::rx_gain_db. */
     void evenOutGain(Carrier& c);
-    /** Hand the packets of a received frame to the audio decoders. */
-    void deliverFrame(Carrier& c, const ParsedFrame& parsed);
-    /** Account for `lost_s` seconds of audio that did not arrive. */
-    void frameLost(Carrier& c, double lost_s);
+    /** Hand a received packet to the audio decoders. */
+    void deliverPacket(Carrier& c, const LinkPacket& packet);
+    /** Deliver the packets one process() call gave out, in both layers. */
+    void takePackets(Carrier& c, std::vector<LinkPacket>& packets);
+    static bool isLayered(int mode);
+    /** Hold the streams heard on `c` back for their Sides, or not. */
+    StereoDecoder::Hold holdPairs(Carrier& c, bool on);
+    /** The audio of the engine's own decoder. */
+    void playOwn(size_t frames, const std::vector<float>& lr);
+    /** Play what the streams of a carrier still hold for their Sides. */
+    void drainHeldPackets(Carrier& c);
+    /** The streams whose loss and hold follow this carrier: its own, and on
+     *  carrier 1 also those that no carrier claims. */
+    uint32_t streamsHeardOn(const Carrier& c) const;
+    /** Account for a gap of `lost_s` seconds ahead of the next packet. */
+    void audioLost(Carrier& c, double lost_s);
     /** Refresh SNR, CFO, clock offset and FER from the carrier receiver. */
     void updateRxMeasurements(Carrier& c);
     /** The verdict on the open device's real rates for the carriers as built;
@@ -1603,7 +1622,6 @@ private:
     /// Audio FIFO for the no-stream tone path.
     std::vector<float> legacy_pcm_;
     double   legacy_pump_frac_ = 0.0;
-    double   legacy_lost_frac_ = 0.0;  ///< RX: lost audio not yet concealed (Opus frames)
     uint64_t legacy_dropped_packets_ = 0;
 
     // ---- Windowed frame-error rates ----
@@ -1626,9 +1644,11 @@ private:
     // streams), and the device adds the lanes up as it plays them
     // (HWAudioDevice::startMixedPlayback). So a stream that is short is silent
     // by itself, and what waits in one lane delays or drops nothing in another.
-    // How far a lane plays behind its packets settles by itself: playback starts
-    // with the first sample, and a wait for the next container that outlasts the
-    // audio at hand is heard once, as a gap, and is covered from then on. The
+    // How far a lane plays behind its packets settles by itself: a lane that
+    // stands still starts when it holds enough to reach the next container, or a
+    // quarter of a second after its first sample (pumpMonitor). A wait that
+    // outlasts the audio at hand all the same is heard once, as a gap, and is
+    // covered from then on. The
     // audio of the frames held at a lock comes in one burst and is played whole,
     // so the lane runs behind by that much more until a pause in the audio lets
     // it catch up (queueMonitor). The far end's clock and the monitor device's
@@ -1641,6 +1661,7 @@ private:
         double hold_s = 0.0;                ///< longest burst of held frames that may still be waiting
         size_t low    = SIZE_MAX;           ///< least that waited since low_from
         double low_from = 0.0;              ///< engine time, s
+        double start_by = 0.0;              ///< engine time by which a lane that stands still starts; 0: nothing waits
         size_t spare  = 0;                  ///< samples that wait without need: a pause may lose them
         bool   quiet  = false;              ///< the last block was quiet and was kept
         bool   fed    = false;              ///< audio came since low_from
@@ -1660,12 +1681,12 @@ private:
         std::array<double, 10> left{}, right{};   ///< sums of squares, 100 ms each
         std::array<size_t, 10> count{};
         size_t at = 0, filled = 0;
-        bool stereo = false;
+        StreamImage image;
         std::chrono::steady_clock::time_point heard{};
     };
     std::array<StreamMeter, MAX_STREAMS> meters_{};
     bool heard_other_ = false;   ///< a stream other than 0 has arrived
-    void noteAudio(size_t id, const float* lr, size_t frames, bool stereo);
+    void noteAudio(size_t id, const float* lr, size_t frames, const StreamImage& image);
     void publishStreamAudio();
     /** The most a lane may hold, in samples. */
     size_t monitorLimit(size_t id) const;

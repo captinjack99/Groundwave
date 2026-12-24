@@ -96,6 +96,10 @@ inline void clearRxReadouts(ModemStats& s) {
     s.clock_ppm        = none;
     s.ber_estimate     = none;
     s.integer_cfo_bins = 0;
+    s.layered          = false;
+    s.stereo_too_weak  = false;
+    s.side_confidence  = 0.f;
+    s.layer_margin_db[0] = s.layer_margin_db[1] = none;
 }
 
 } // namespace gw

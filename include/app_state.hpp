@@ -41,8 +41,6 @@ namespace gw {
 static constexpr size_t NUM_PRESETS = 8;
 
 /** What a received stream has been in the last second. */
-enum class StreamAudio : uint8_t { None, Mono, Stereo };
-
 struct PresetConfig {
     char        name[64]     = "Untitled";
     bool        valid        = false;
@@ -698,7 +696,7 @@ struct AppState {
     std::array<StreamConfig, MAX_STREAMS> stream_configs{};
     std::array<float,        MAX_STREAMS> stream_rms_db{};   // RX level per stream, last second; L when stereo
     std::array<float,        MAX_STREAMS> stream_rms_right_db{};
-    std::array<StreamAudio,  MAX_STREAMS> stream_audio{};    // what arrived in the last second
+    std::array<StreamImage,  MAX_STREAMS> stream_audio{};    // what arrived in the last second
 
     // ---- Hierarchical modulation (shadows AudioEngineConfig::hier) ----
     // Owned by AppState so GUI panels (TX, LinkBudget) can read it
