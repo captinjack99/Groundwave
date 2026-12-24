@@ -323,6 +323,66 @@ void testEncoding() {
     check(!c.sendState(0).source_mono, "different channels end that");
 }
 
+// The sender leaves out a Side that would come too late, and counts for that what still waits behind a frame.
+void testWaitingAudio() {
+    MultiStreamCoordinator c;
+    c.configureStream(0, stream(2, 64000, OpusApplication::VoIP));
+    std::vector<float> x(2 * 960 * 5);
+    for (size_t i = 0; i < x.size() / 2; ++i) {
+        const double t = static_cast<double>(i) / 48000.0;
+        x[2 * i]     = static_cast<float>(0.4 * std::sin(2 * kPi * 1000.0 * t));
+        x[2 * i + 1] = static_cast<float>(0.4 * std::sin(2 * kPi * 1500.0 * t));
+    }
+    c.pushTX(0, x.data(), x.size());
+    std::vector<double> behind;
+    c.encodeIntoPackets([](size_t, size_t) { return true; },
+                        [](uint8_t, const uint8_t*, size_t) { return true; },
+                        [&](uint8_t, const StereoFrame& f, double) { behind.push_back(f.waiting_s); return true; });
+    bool right = behind.size() == 5;
+    for (size_t k = 0; right && k < 5; ++k) right = std::fabs(behind[k] - 0.02 * static_cast<double>(4 - k)) < 1e-9;
+    check(right, "each of five frames says how much audio waits behind it: 80, 60, 40, 20, and 0 ms");
+}
+
+// A receiver takes the numbers of a stream's pairs to run on. A stream that gets another setting does so
+// between two frames of one signal.
+void testCountRunsOn() {
+    MultiStreamCoordinator c;
+    std::vector<uint32_t> n;
+    std::vector<float> x(2 * 960, 0.f);
+    const auto run = [&](int frames) {
+        for (int f = 0; f < frames; ++f) {
+            for (size_t i = 0; i < 960; ++i) x[2 * i] = 0.3f * static_cast<float>(std::sin(2 * kPi * 0.02 * static_cast<double>(i)));
+            c.pushTX(0, x.data(), x.size());
+            c.encodeIntoPackets([](size_t, size_t) { return true; },
+                                [](uint8_t, const uint8_t*, size_t) { return true; },
+                                [&](uint8_t, const StereoFrame& f, double) { n.push_back(f.pair); return true; });
+        }
+    };
+    StreamConfig sc = stream(2, 64000, OpusApplication::VoIP);
+    c.configureStream(0, sc);
+    run(30);
+    sc.bitrate_bps = 56000;
+    c.configureStream(0, sc);
+    run(10);
+    sc.enabled = false;
+    c.configureStream(0, sc);
+    sc.enabled = true;
+    c.configureStream(0, sc);
+    run(10);
+    bool on = n.size() == 50;
+    for (uint32_t i = 0; on && i < 50; ++i) on = n[i] == i;
+    check(on, "the numbers of the pairs run on over another rate, and over off and on again");
+
+    // Ten frames wait and none may leave: six are thrown away, and the number of the next pair says so.
+    for (int f = 0; f < 10; ++f) c.pushTX(0, x.data(), x.size());
+    c.encodeIntoPackets([](size_t, size_t) { return false; },
+                        [](uint8_t, const uint8_t*, size_t) { return true; },
+                        [](uint8_t, const StereoFrame&, double) { return true; });
+    n.clear();
+    run(1);
+    check(c.droppedPackets(0) == 6 && n.size() == 5 && n[0] == 56, "frames thrown away unsent are counted: the next pair is 56, not 50");
+}
+
 void testMonoUnchanged() {
     std::printf("\n=== a mono stream ===\n");
     for (OpusApplication app : {OpusApplication::Audio, OpusApplication::VoIP}) {
@@ -563,6 +623,8 @@ int main(int argc, char** argv) {
     testRules();
     testCaptureRing();
     testEncoding();
+    testWaitingAudio();
+    testCountRunsOn();
     testMonoUnchanged();
     testSources();
     testWav(app);

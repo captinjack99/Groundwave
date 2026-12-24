@@ -3622,6 +3622,12 @@ void AudioEngine::processTX() {
                 }
             }
         }
+        // The device plays silence while the first frame is built: that is no hole in a signal
+        // that had not begun.
+        bool begun = false;
+        const auto firstQueued = [this]() {
+            if (hw_audio_) tx_seen_underruns_ = hw_audio_->playbackUnderrunFrames();
+        };
         for (Carrier& c : carriers_) {
             if (!c.link) continue;
             c.tx_held = injectionBlocked(c);
@@ -3659,10 +3665,15 @@ void AudioEngine::processTX() {
                     break;
                 }
                 ++frames;
+                begun = begun || !tx_streaming_;
                 tx_streaming_ = true;
+                if (begun && !summed && frames == 1) firstQueued();
             }
         }
-        if (summed) mixCarriers(false);
+        if (summed) {
+            mixCarriers(false);
+            if (begun) firstQueued();
+        }
         // The queue has to last from this look at it to the end of the next tick's frames. How long
         // that takes depends on the computer, on what else runs there, and on how many frames
         // one tick builds, so it is measured and the lead follows it.

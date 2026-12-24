@@ -1292,6 +1292,27 @@ void testFixB1Rebuild(QCoreApplication& app) {
               std::to_string(out.size() / 2) + " frames)");
 }
 
+// A mode picked alone needs no rebuild. A request with nothing changed asks for one, and gets it.
+void testRequestWithoutChange(QCoreApplication& app) {
+    std::printf("\n=== A request to rebuild with nothing changed ===\n");
+    uint64_t at_mode = 0, builds = 0;
+    (void)runEngine(app, [](AppState& st, AudioEngineConfig&) { st.stream_configs[0].enabled = true; }, 3.0, {
+        {1.0, [](AudioEngine& e, AppState& st) {
+             {
+                 std::lock_guard<std::mutex> lk(st.mtx);
+                 setModcod(st, Modulation::QAM16, FECRate::Rate_1_2);
+             }
+             e.onConfigChanged();
+         }},
+        {2.0, [&](AudioEngine& e, AppState&) {
+             at_mode = e.dspBuildCount();
+             e.onConfigChanged();
+         }},
+    }, [&](AudioEngine& e) { builds = e.dspBuildCount(); });
+    check(at_mode == 1 && builds == 2, "one build after a mode was picked (" + std::to_string(at_mode) +
+                                           "), a second one on request (" + std::to_string(builds) + ")");
+}
+
 // 15d. The spectrum check and the pilot reference across a soft rebuild.
 void testFixB1Calibration(QCoreApplication& app) {
     std::printf("\n=== 15d. Spectrum check and pilot across a soft rebuild ===\n");
@@ -2516,6 +2537,7 @@ int main(int argc, char** argv) {
             {"squelch-off", testSquelchOffFirstFrame},
             {"fixb1-refused", testFixB1Refused},
             {"fixb1-rebuild", testFixB1Rebuild},
+            {"rebuild-request", testRequestWithoutChange},
             {"fixb1-calibration", testFixB1Calibration},
             {"fixb1-margin", [](QCoreApplication&) { testFixB1Margin(); }},
             {"fixb2-blocked", testFixB2Blocked},

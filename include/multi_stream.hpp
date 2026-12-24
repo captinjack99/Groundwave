@@ -209,6 +209,7 @@ public:
         cfg_[id] = cfg;
         tx_mono_[id].reset();
         tx_st_[id].reset();
+        if (tx_pair_[id]) next_pair_[id] = tx_pair_[id]->nextPair();
         tx_pair_[id].reset();
         source_mono_s_[id] = 0.0;
         // The form of the last frame survives a new rate or setting, so that
@@ -831,8 +832,10 @@ private:
             const bool pair = p.form == StereoForm::MidSide;
             tx_pair_[id] = std::make_unique<StereoEncoder>(
                 oc, pair ? p.pair.mid : p.bps, pair ? p.pair.side : kOpusFloorBps);
+            tx_pair_[id]->startAt(next_pair_[id]);
         } else {
             tx_pair_[id].reset();
+            next_pair_[id] = 0;     // ordinary packets come first
             if (tx_st_[id]) return;
             OpusConfig st = oc;
             st.channels = 2;
@@ -943,6 +946,8 @@ private:
     std::array<std::unique_ptr<OpusAudioEncoder>, MAX_STREAMS> tx_mono_;
     std::array<std::unique_ptr<OpusAudioEncoder>, MAX_STREAMS> tx_st_;
     std::array<std::unique_ptr<StereoEncoder>, MAX_STREAMS> tx_pair_;
+    // Where the count of a stream's pairs goes on when its settings change.
+    std::array<uint32_t, MAX_STREAMS> next_pair_{};
     std::array<std::unique_ptr<StereoDecoder>, MAX_STREAMS> rx_;
     std::array<StereoDecoder::Hold, MAX_STREAMS> hold_{};
     // The Side's rate in the weak layer, 0 for none, while layered_ is set.

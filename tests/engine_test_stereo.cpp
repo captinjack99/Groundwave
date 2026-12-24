@@ -526,10 +526,92 @@ void lossesOnTheAir(QCoreApplication&, const CarrierLinkConfig& link) {
         std::printf("  %.0f ms made up where the packets came late\n", 1000.0 * h.made_up_s);
         std::snprintf(m, sizeof(m), "no sound for %.0f ms of %.0f s in %zu places, %.0f ms at most", static_cast<double>(dry) / 48.0,
                       seconds, runs, static_cast<double>(longest) / 48.0);
-        // A loss is heard as a break only as far as nothing waited to be played meanwhile.
-        check(share == 0.0 ? dry == 0 : static_cast<double>(dry) / 48000.0 < 0.3 * lost * seconds, m);
+        // Where a loss leaves nothing to play, the sound is made up until the next packet.
+        check(share == 0.0 ? dry == 0 : longest < 1920 && h.made_up_s > 0.1, m);
     }
     std::remove(air.c_str());
+}
+
+// Two carriers, the program on the second one. Bursts on the first take its containers: the program goes on
+// from its own carrier as if they were not there, sample for sample.
+void lossesOfTheOther(QCoreApplication&) {
+    std::printf("\n--- two carriers: losses on the first, the program on the second ---\n");
+    const std::string wav = "stereo_two_in.wav", air = "stereo_two.f32";
+    check(writeFrames(wav, talkersByTurns(12.0, 1.5)), "a program of 12 s");
+    std::remove(air.c_str());
+    const double seconds = 20.0;
+    double low = 0.0, high = 0.0;
+    {
+        AppState st;
+        for (auto& s : st.stream_configs) s.tone_amplitude = 0.f;
+        twoCarrierSetup(st);
+        StreamConfig& sc = st.stream_configs[1];
+        sc.enabled = true;
+        sc.source = StreamAudioSource::File;
+        std::snprintf(sc.file_path, sizeof(sc.file_path), "%s", wav.c_str());
+        st.tx_enabled = true;
+        const BandEdges e = occupiedBandEdgesHz(st.ofdm);
+        low  = static_cast<double>(st.modem.center_freq) + e.low_hz;
+        high = static_cast<double>(st.modem.center_freq) + e.high_hz;
+        DataBridge bridge(st);
+        AudioEngine eng(st, bridge);
+        AudioEngineConfig ec;
+        ec.tone_amplitude = 0.f;
+        ec.loopback_real_if = true;
+        ec.tx_passband_tap_path = air;
+        eng.setEngineConfig(ec);
+        if (!startSimulated(eng)) return;
+        driveSim(eng, seconds, {});
+        eng.shutdown();
+    }
+    const auto listen = [&](const std::string& rec, double& lost0, double& lost1) {
+        AppState st;
+        for (auto& s : st.stream_configs) s.tone_amplitude = 0.f;
+        twoCarrierSetup(st);
+        st.tx_enabled = false;
+        DataBridge bridge(st);
+        AudioEngine eng(st, bridge);
+        AudioEngineConfig ec;
+        ec.tone_amplitude = 0.f;
+        ec.loopback_real_if = true;
+        ec.rx_passband_source_path = air;
+        eng.setEngineConfig(ec);
+        if (!startSimulated(eng)) return Wav{};
+        driveSim(eng, seconds - 1.0, {{4.0, [&](double) { (void)eng.startStreamRecording(1, rec); }}});
+        eng.stopStreamRecording(1);
+        const CarrierRxStats a = eng.carrierRxStatsSnapshot(0), b = eng.carrierRxStatsSnapshot(1);
+        lost0 = static_cast<double>(a.codewords - a.codewords_ok);
+        lost1 = static_cast<double>(b.codewords - b.codewords_ok);
+        eng.shutdown();
+        return readRecording(rec);
+    };
+    double clean0 = 0.0, clean1 = 0.0, lost0 = 0.0, lost1 = 0.0;
+    const Wav clean = listen("stereo_two_clean.wav", clean0, clean1);
+    // Every 1.5 s from 6 s on, 0.3 s of tones all over the first carrier, 12 dB over the signal.
+    std::vector<float> x(static_cast<size_t>(fileSize(air) / 4));
+    if (std::FILE* f = std::fopen(air.c_str(), "rb+")) {
+        const size_t n = std::fread(x.data(), 4, x.size(), f), burst = 14400;
+        double power = 0.0;
+        for (size_t i = 48000; i < n; ++i) power += static_cast<double>(x[i]) * x[i];
+        const double each = 4.0 * std::sqrt(2.0 * power / static_cast<double>(std::max<size_t>(1, n - 48000)) / 40.0);
+        for (size_t at = 6 * 48000; at + burst < n; at += 72000)
+            for (size_t i = 0; i < burst; ++i) {
+                double v = 0.0;
+                for (int k = 0; k < 40; ++k)
+                    v += std::sin(6.283185307179586 * (low + (high - low) * (k + 0.5) / 40.0) * static_cast<double>(i) / 48000.0 + 2.4 * k * k);
+                x[at + i] += static_cast<float>(each * v * std::pow(std::sin(3.14159265358979 * static_cast<double>(i) / burst), 2.0));
+            }
+        std::rewind(f);
+        (void)std::fwrite(x.data(), 4, n, f);
+        std::fclose(f);
+    }
+    const Wav heard = listen("stereo_two_heard.wav", lost0, lost1);
+    std::remove(air.c_str());
+    char m[220];
+    std::snprintf(m, sizeof m, "%.0f containers of the first carrier lost, %.0f of the second (%.0f and %.0f without the bursts)", lost0, lost1, clean0, clean1);
+    check(clean0 == 0.0 && clean1 == 0.0 && lost0 > 10.0 && lost1 == 0.0, m);
+    std::snprintf(m, sizeof m, "the program of the second is the same as without them: %zu and %zu frames", heard.lr.size() / 2, clean.lr.size() / 2);
+    check(clean.lr.size() > 2 * 12 * 48000 && heard.lr == clean.lr, m);
 }
 
 // White noise over the passband recording `air` of `rate` samples a second from `from_s` to `to_s`, at
@@ -984,6 +1066,7 @@ int main(int argc, char** argv) {
     if (runs("losses")) {
         ran = true;
         lossesOnTheAir(app, link);
+        lossesOfTheOther(app);
     }
     if (runs("layers-music")) {
         ran = true;

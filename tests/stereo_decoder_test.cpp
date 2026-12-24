@@ -366,6 +366,173 @@ void playerConceals() {
     check(step < 1.5 * usual, "without a step where it begins and ends");
 }
 
+// A pair, two channels with the same on both, and a pair again: its Side rises from nothing, as at the start
+// of any pair, and nothing of the first pair is in it.
+void nothingLeftOver() {
+    StereoEncoder enc(config(1, 32000), 32000, 32000);
+    OpusAudioEncoder both(config(2, 64000));
+    both.forceChannels(2);
+    StereoDecoder dec(config(1, 32000));
+    std::vector<float> x(2 * 960), lr;
+    std::vector<uint8_t> p;
+    StereoFrame f;
+    bool wide = true;
+    for (size_t k = 0; k < 110; ++k) {
+        for (size_t i = 0; i < 960; ++i) {
+            const double t = static_cast<double>(k * 960 + i) / 48000.0;
+            const double m = 0.3 * std::sin(6.283185307179586 * 700.0 * t);
+            const double s = k >= 50 && k < 60 ? 0.0 : 0.3 * std::sin(6.283185307179586 * 1100.0 * t);
+            x[2 * i]     = static_cast<float>(m + s);
+            x[2 * i + 1] = static_cast<float>(m - s);
+        }
+        if (k >= 50 && k < 60) {
+            (void)both.encode(x.data(), p);
+            wide = wide && StereoDecoder::isStereoPacket(p.data(), p.size());
+            (void)dec.receive(packet(p), lr);
+        } else {
+            (void)enc.encode(x.data(), f);
+            (void)dec.receive(packet(f.side, PacketRole::Side, f.pair), lr);
+            (void)dec.receive(packet(f.mid, PacketRole::Mid, f.pair), lr);
+        }
+    }
+    const auto sideOf = [&](size_t from, size_t n) {
+        double e = 0.0;
+        for (size_t i = from; i < from + n; ++i) e += std::pow(0.5 * (lr[2 * i] - lr[2 * i + 1]), 2.0);
+        return std::sqrt(e / static_cast<double>(n));
+    };
+    const bool whole = wide && lr.size() == 2 * 110 * 960;
+    const double first = whole ? sideOf(60 * 960, 480) : 1.0, later = whole ? sideOf(100 * 960, 960) : 0.0;
+    char m[120];
+    std::snprintf(m, sizeof m, "a pair after two channels: its Side is %.3f in the first 10 ms, %.3f later", first, later);
+    check(later > 0.15 && first < 0.3 * later, m);
+}
+
+// An encoder for two channels codes a quiet or a one-sided passage in one: its packets stay with the
+// two-channel decoder, which goes on from its own state.
+void monoPassage() {
+    OpusAudioEncoder enc(config(2, 64000));
+    OpusAudioDecoder one(config(2, 64000));
+    StereoDecoder dec(config(1, 32000));
+    std::vector<float> x(2 * 960), lr, want, pcm;
+    size_t coded_in_one = 0;
+    for (size_t k = 0; k < 60; ++k) {
+        for (size_t i = 0; i < 960; ++i) {
+            const double t = static_cast<double>(k * 960 + i) / 48000.0;
+            x[2 * i]     = static_cast<float>(0.4 * std::sin(6.283185307179586 * 1000.0 * t));
+            x[2 * i + 1] = static_cast<float>(0.4 * std::sin(6.283185307179586 * 1500.0 * t));
+        }
+        enc.forceChannels(k >= 20 && k < 40 ? 1 : 2);
+        std::vector<uint8_t> p;
+        (void)enc.encode(x.data(), p);
+        coded_in_one += !StereoDecoder::isStereoPacket(p.data(), p.size());
+        (void)one.decode(p.data(), p.size(), pcm);
+        want.insert(want.end(), pcm.begin(), pcm.end());
+        (void)dec.receive(packet(p), lr);
+    }
+    check(coded_in_one >= 15 && coded_in_one <= 25 && lr == want,
+          "a passage coded in one channel stays with the two-channel decoder, bit for bit");
+}
+
+// Packets of 20 ms wait in a hold when the first one of 40 ms comes: they play, and nothing is made up for them.
+void heldPlayFirst() {
+    const auto pk = packets(1, 0, 40, 700.0, 0.0);
+    const std::vector<uint8_t> longer = packetOf(40.f);
+    StereoDecoder dec(config(1, 32000)), ref(config(1, 32000));
+    dec.setHold([](double s) { return static_cast<size_t>(std::ceil(0.2 / s - 1e-9)); });
+    std::vector<float> a, b;
+    for (const auto& p : pk) {
+        (void)dec.receive(packet(p), a);
+        (void)ref.receive(packet(p), b);
+    }
+    const size_t held = dec.held();
+    (void)dec.receive(packet(longer), a);
+    check(held == 10 && a.size() >= b.size() && std::equal(b.begin(), b.end(), a.begin()),
+          "ten packets are held when the duration changes, and all of them play");
+}
+
+// Another station takes over while Sides of the first one wait, and numbers its pairs the same.
+void otherStation() {
+    StereoEncoder enc(config(1, 32000), 24000, 24000);
+    StereoDecoder dec(config(1, 32000));
+    std::vector<float> x(2 * 960), lr;
+    std::vector<StereoFrame> f(30);
+    for (size_t k = 0; k < f.size(); ++k) {
+        for (size_t i = 0; i < 960; ++i) {
+            const double t = static_cast<double>(k * 960 + i) / 48000.0;
+            x[2 * i]     = static_cast<float>(0.4 * std::sin(6.283185307179586 * 700.0 * t));
+            x[2 * i + 1] = static_cast<float>(0.2 * std::sin(6.283185307179586 * 1100.0 * t));
+        }
+        (void)enc.encode(x.data(), f[k]);
+    }
+    const auto send = [&](const StereoFrame& p, bool mid) {
+        (void)dec.receive(packet(mid ? p.mid : p.side, mid ? PacketRole::Mid : PacketRole::Side, p.pair), lr);
+    };
+    for (size_t k = 0; k < 20; ++k) { send(f[k], false); send(f[k], true); }
+    for (size_t k = 20; k < 30; ++k) send(f[k], false);
+    const uint64_t before = dec.totals().sides_lost;
+    dec.newLink();
+    for (size_t k = 20; k < 30; ++k) send(f[k], true);
+    check(before == 0 && dec.totals().sides_lost == 10 && lr.size() / 2 == 30 * 960,
+          "no Mid of another station gets a Side of the one before (" + std::to_string(dec.totals().sides_lost) + " of 10 without)");
+}
+
+// 1100 Hz in the Side only. The packet of a Mid whose Side was lost goes on with it, made up from the last one:
+// closer to the Side that was sent than a mirror image of the samples before, which the mixer has for itself.
+// The same where the whole pair was lost, and the Mid is made up as well.
+void oneLostSide() {
+    for (const bool mid_too : {false, true}) {
+        StereoEncoder enc(config(1, 32000), 32000, 32000);
+        StereoDecoder dec(config(1, 32000)), all(config(1, 32000));
+        std::vector<float> x(2 * 960), lr, whole;
+        StereoFrame f;
+        for (size_t k = 0; k < 42; ++k) {
+            for (size_t i = 0; i < 960; ++i) {
+                const double t = static_cast<double>(k * 960 + i) / 48000.0;
+                const double m = 0.3 * std::sin(6.283185307179586 * 700.0 * t), s = 0.3 * std::sin(6.283185307179586 * 1100.0 * t);
+                x[2 * i]     = static_cast<float>(m + s);
+                x[2 * i + 1] = static_cast<float>(m - s);
+            }
+            (void)enc.encode(x.data(), f);
+            (void)all.receive(packet(f.side, PacketRole::Side, f.pair), whole);
+            (void)all.receive(packet(f.mid, PacketRole::Mid, f.pair), whole);
+            if (k == 40 && mid_too) {
+                dec.lose(1.0);
+                continue;
+            }
+            if (k != 40) (void)dec.receive(packet(f.side, PacketRole::Side, f.pair), lr);
+            (void)dec.receive(packet(f.mid, PacketRole::Mid, f.pair), lr);
+        }
+        double off = 0.0, sent = 0.0;
+        for (size_t i = 40 * 960; i < 40 * 960 + 240 && whole.size() == lr.size(); ++i) {   // 5 ms
+            const double a = 0.5 * (lr[2 * i] - lr[2 * i + 1]), b = 0.5 * (whole[2 * i] - whole[2 * i + 1]);
+            off += (a - b) * (a - b);
+            sent += b * b;
+        }
+        const double db = 10.0 * std::log10(off / std::max(sent, 1e-12));
+        char m[120];
+        std::snprintf(m, sizeof(m), "a lost Side%s is made up from the one before it: %.1f dB off in the first 5 ms",
+                      mid_too ? " with its Mid" : "", db);
+        check(lr.size() / 2 == 42 * 960 && sent > 1.0 && db < -6.0, m);
+    }
+}
+
+// Ten gaps of 95 ms on a link of 10,000 bytes a second. A packet of 20 ms is 8.4 ms on the air (80 bytes, 2 of
+// header, 2 of CRC), so a gap costs (95 + 8.4) / 20 packets on average, and what was lost is made up.
+void gapsInTime() {
+    const auto pk = packets(1, 0, 60, 700.0, 0.0);
+    StereoDecoder dec(config(1, 32000));
+    std::vector<float> lr;
+    size_t got = 0;
+    for (size_t i = 0; i < pk.size(); ++i) {
+        if (i > 0 && i % 5 == 0 && i <= 50) dec.loseGap(0.095, 10000.0);
+        (void)dec.receive(packet(pk[i]), lr);
+        ++got;
+    }
+    const size_t made = lr.size() / 2 / 960 - got;
+    check(pk[0].size() == 80 && made >= 51 && made <= 52,
+          "ten gaps of 95 ms cost the packets they only cut as well: " + std::to_string(made) + " made up");
+}
+
 } // namespace
 
 int main() {
@@ -376,6 +543,12 @@ int main() {
     durations();
     otherDuration();
     playerConceals();
+    nothingLeftOver();
+    monoPassage();
+    heldPlayFirst();
+    otherStation();
+    oneLostSide();
+    gapsInTime();
     device();
     unlisted();
     std::printf("%s\n", g_failed ? "FAILED" : "all passed");

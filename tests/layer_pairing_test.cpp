@@ -7,6 +7,7 @@
  * Usage: layer_pairing_test [rules|random|deep]
  */
 #include "layer_pairing.hpp"
+#include "pair_tracker.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -340,6 +341,83 @@ void testRandom(uint64_t pairs) {
     }
 }
 
+// ---- The tracker of a receiver: both layers from the containers up ----
+
+// Containers of 80 ms with four 20 ms packets each. Every packet carries its true number, so what the
+// tracker says of it can be compared.
+struct Rig {
+    LinkPacketizer   tx[2];
+    LinkDepacketizer rx[2];
+    PairTracker      tracker{rx[0], rx[1]};
+    uint8_t          seq[2] = {0, 0};
+    double           now = 0.0;
+    std::vector<PairPacket> said[2];   // the last word on true number i
+
+    Rig() {
+        for (int l = 0; l < 2; ++l) {
+            tx[l].setLayered(true);
+            rx[l].setLayered(true);
+            rx[l].setLayer(static_cast<uint8_t>(l));
+            said[l].resize(1000);
+        }
+        tracker.setMode(true, 0.08, 0.08);
+    }
+    // True numbers first..first+3, counted by the sender as first - zero.
+    void container(int layer, uint32_t first, uint32_t zero = 0) {
+        for (uint32_t i = first; i < first + 4; ++i) {
+            uint8_t d[18] = {0x08, static_cast<uint8_t>(i), static_cast<uint8_t>(i >> 8)};   // one 20 ms frame, one channel
+            (void)tx[layer].pushPair(0, d, sizeof(d), layer ? PacketRole::Side : PacketRole::Mid, i - zero);
+        }
+        uint8_t box[4 * (2 + 18 + 2)];
+        uint16_t pointer = 0;
+        (void)tx[layer].fillContainer(box, sizeof(box), pointer);
+        now += 0.04;
+        tracker.setTime(now, 0.04);
+        rx[layer].onContainer(box, sizeof(box), pointer, seq[layer]);
+        seq[layer] = static_cast<uint8_t>((seq[layer] + 1) % 32);
+    }
+    // Takes the packets that wait, and then the later words on those taken before.
+    void take() {
+        LinkPacket p;
+        for (int l = 0; l < 2; ++l)
+            while (rx[l].pop(p)) {
+                const uint32_t i = p.data[1] + 256u * p.data[2];
+                tags.push_back({p.tag, l, i});
+                said[l][i] = {p.tag, p.role, p.pair_known, p.pair};
+            }
+        PairAmendment a;
+        while (tracker.popAmended(a))
+            for (const Tag& t : tags)
+                if (t.tag == a.packet.tag) said[t.layer][t.i] = a.packet;
+    }
+    struct Tag { uint64_t tag; int layer; uint32_t i; };
+    std::vector<Tag> tags;
+};
+
+void testTracker() {
+    std::printf("\n=== The tracker ===\n");
+    for (const bool at_once : {true, false}) {
+        // The first Mids come after eight Sides, as many as the tracker keeps.
+        Rig r;
+        for (uint32_t c = 0; c < 12; ++c) {
+            r.container(1, 4 * c);
+            if (at_once) r.take();
+            if (c >= 1) r.container(0, 4 * (c - 1));
+            if (at_once) r.take();
+        }
+        r.take();
+        int unknown = 0, wrong = 0;
+        for (uint32_t i = 0; i < 40; ++i) {
+            const PairPacket &m = r.said[0][i], &s = r.said[1][i];
+            unknown += !s.pair_known || !m.pair_known;
+            wrong += s.pair_known && m.pair_known && s.pair != m.pair;
+        }
+        std::printf("  %d without a number, %d wrong\n", unknown, wrong);
+        CHECK(unknown == 0 && wrong == 0, at_once ? "Sides that came before any Mid are numbered by a later word"
+                                                  : "the same in packets that still wait to be taken");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -353,6 +431,7 @@ int main(int argc, char** argv) {
         testCountAgain();
         testSlack();
         testUniform();
+        testTracker();
     }
     std::printf("\n%d failed\n", g_failed);
     return g_failed ? 1 : 0;

@@ -50,7 +50,8 @@ public:
     bool encode(const float* interleaved, StereoFrame& out);
 
     /** One frame as an ordinary mono packet, (L + R) / 2 through the Mid
-     *  encoder. The next pair starts at number 0. */
+     *  encoder. The next pair starts at number 0, which is what a receiver
+     *  expects behind ordinary packets. */
     bool encodeMono(const float* interleaved, std::vector<uint8_t>& packet);
 
     /** Rates for the frames that follow. */
@@ -61,6 +62,11 @@ public:
 
     /** A frame that was thrown away without being encoded still counts. */
     void discard() { ++pair_; }
+
+    /** The number of the next pair. An encoder that takes over from another in a
+     *  running stream goes on with its count. */
+    uint32_t nextPair() const { return pair_; }
+    void     startAt(uint32_t pair) { pair_ = pair; }
 
 private:
     float split(const float* interleaved);

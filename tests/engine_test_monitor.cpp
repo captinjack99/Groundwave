@@ -553,9 +553,12 @@ std::string queueRun(QCoreApplication& app, const QueueCase& k, std::string& m) 
     const double held = eng.txRingHeldSeconds();
     eng.shutdown();
     QCoreApplication::processEvents();
-    for (const auto& n : notices)
+    bool said_hole = false;
+    for (const auto& n : notices) {
         if (n.find("monitor is off") == std::string::npos && n.find("do not fit") == std::string::npos)
             std::printf("    notice: %s\n", n.substr(0, 200).c_str());
+        said_hole = said_hole || n.find("had a hole") != std::string::npos;
+    }
     if (!cfg.air.pilots) return "the engine built no link";
     const double fs = cfg.ofdm.sample_rate, whole = static_cast<double>(carrierFrameSamples(cfg) + carrierPreambleSamples(cfg)) / fs;
     const Gaps g = judgeGaps(looks);
@@ -574,6 +577,7 @@ std::string queueRun(QCoreApplication& app, const QueueCase& k, std::string& m) 
     if (k.beside && held < 3.0) return "the queue is not the long one";
     if (s.stats.frames_tx < want) return "too few frames";
     if (g.engine != 0) return "a gap in the signal";
+    if (said_hole && g.computer == 0) return "a hole is reported that was none";
     // One frame on top of the 100 ms lead, whatever the queue could hold.
     if (g.most_s > whole + 0.15) return "too much waits";
     return {};

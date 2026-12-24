@@ -296,6 +296,18 @@ void testCrossfade() {
     std::printf("  the same without a concealed block: %.1f dB\n", cut);
     CHECK(cut < -60.0, "a bare cut does not step");
 
+    // A Side the link is half sure of: half of the way, in power, between it and the synthesized one.
+    {
+        SideMixer sure, half;
+        Signal l(kBlock), r(kBlock);
+        for (size_t at = 0; at + kBlock <= 100 * kBlock; at += kBlock) {
+            sure.processPair(&mid[at], &side[at], 1.0f, kBlock, l.data(), r.data());
+            half.processPair(&mid[at], &side[at], 0.5f, kBlock, l.data(), r.data());
+        }
+        std::printf("  weight of a Side at confidence 1: %.2f, at 0.5: %.2f\n", static_cast<double>(sure.weight()), static_cast<double>(half.weight()));
+        CHECK(sure.weight() > 0.999f && std::fabs(half.weight() - 0.5f) < 0.001f, "the Side counts as far as the link is sure of it");
+    }
+
     std::printf("\n=== Image against the original at a given Side loss ===\n");
     const size_t pb = 1500, pn = pb * kBlock;
     std::mt19937 rng(11);

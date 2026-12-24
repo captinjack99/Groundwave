@@ -444,7 +444,7 @@ if(TARGET gw_gui)
     set(GW_ENGINE_repairs
         legacy-device pass-exact capture-channels iq-route full-scale pass-carrier
         cal-pilot cal-spectrum cal-tone wide-offset)
-    set(GW_ENGINE_repairs_burst burst-start squelch-off fixb2-drift)
+    set(GW_ENGINE_repairs_burst burst-start squelch-off fixb2-drift rebuild-request)
     set(GW_ENGINE_repairs_fixb
         fixb1-refused fixb1-rebuild fixb1-calibration fixb1-margin fixb2-blocked
         fixb2-mode fixb2-mode-one fixb2-unit-peak)
