@@ -987,7 +987,7 @@ static void guardPoison(GuardBurst& b) {
     b.x[at + 771] = ComplexSample(-2.403e37f, -1.378e37f);
 }
 
-struct GuardCase { const char* name; bool input, state, timing; };
+struct GuardCase { const char* name; bool input, state, timing, tracker = true; };
 
 static void testGuards() {
     std::printf("=== 14o: samples that are not numbers or are absurdly large ===\n");
@@ -1014,11 +1014,15 @@ static void testGuards() {
         {"fine-timing loop guard alone",             false, false, true },
         {"estimator check alone",                    false, true,  false},
         {"stall watchdog alone (the other three off)", false, false, false},
+        // The pilots' tracker sets the timing anew every frame and does not
+        // stall on these samples. The watchdog is shown on the receiver without it.
+        {"stall watchdog alone, without the pilots' tracker", false, false, false, false},
     };
     for (const GuardCase& gc : cases) {
         OFDMDemodulator::setTimingGuardForTest(gc.timing);
         CarrierRx rx(cfg);
         rx.setGuardsForTest(gc.input, gc.state);
+        if (!gc.tracker) rx.setTrackingForTest(CarrierRx::TrackingForTest{false});
         // Chunks of 1024: the first sample count at which the stall watchdog
         // fired is read between them.
         uint64_t stall_at = 0;
@@ -1042,7 +1046,7 @@ static void testGuards() {
         check(finite_dmg && guardReadoutsFinite(rx), std::string(gc.name) + ": every readout and frame report is finite");
         if (gc.input) check(s.samples_rejected == 2, std::string(gc.name) + ": the two samples past the bound are counted");
         else          check(s.samples_rejected == 0, std::string(gc.name) + ": nothing is rejected with the input screen off");
-        if (!gc.input && !gc.state && !gc.timing) {
+        if (!gc.tracker) {
             // The watchdog alone: it must have fired, and within a few frames
             // of the bad samples (the frame that holds them is cut up to one
             // frame later, then kCarrierRxStallFrames frames are consumed).

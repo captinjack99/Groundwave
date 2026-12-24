@@ -277,7 +277,9 @@ void preambles() {
                 check(o.st.locks_lost == 0 && o.st.acquisitions == 1, n + ": the lock is kept");
                 check(o.st.codewords >= 40 && o.st.codewords_ok == o.st.codewords, n + ": every codeword decodes");
                 check((h == Harm::Payload) == (o.st.preambles_missed == 1), n + ": the preamble is missed only when it is not there");
-                if (h == Harm::Misread) check(away > 0.5 * cap && away < 1.1 * cap, n + ": the misreading moves the correction, by the cap at most");
+                // One reading far from what the pilots of every frame say is
+                // set down as a bad one: it may move the correction a little.
+                if (h == Harm::Misread) check(away < 0.5 * cap, n + ": the misreading moves the correction by half the cap at most");
             }
         }
 }

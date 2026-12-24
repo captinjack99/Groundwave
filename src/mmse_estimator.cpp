@@ -421,6 +421,8 @@ void MMSEChannelEstimator::computeProfileWeights() {
     for (const StrayCarrier& c : profile_.strays)
         for (size_t p = 0; p < np; ++p)
             if (pf_freq_[p] == c.freq) stray[p] = c.power;
+    if (pilot_rel_.size() == np)
+        for (size_t p = 0; p < np; ++p) stray[p] += nv * (static_cast<double>(pilot_rel_[p]) - 1.0);
 
     // The pilots a target may use: those of its own run and, joined, of the runs
     // closer to it than the pilot spacing (joinRuns).
@@ -1064,6 +1066,22 @@ void MMSEChannelEstimator::shiftDelay(int samples) {
     smooth_delay_ -= static_cast<float>(samples);
 }
 
+void MMSEChannelEstimator::moveReference(double samples) {
+    if (samples == 0.0 || fft_size_ == 0) return;
+    const double a1 = 2.0 * M_PI * samples / static_cast<double>(fft_size_);
+    common_delay_ += static_cast<float>(samples);
+    smooth_delay_ += static_cast<float>(samples);
+    for (size_t k = 0; k < pf_pos_.size(); ++k) {
+        const size_t i = pf_pos_[k];
+        const double a = a1 * static_cast<double>(pf_freq_[k]);
+        const ComplexSample t(static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
+        if (i < h_res_pilot_.size()) h_res_pilot_[i] *= t;
+        if (i < res_raw_.size())     res_raw_[i] *= t;
+        if (i < res_prev_.size())    res_prev_[i] *= t;
+        for (ComplexBuf& old : mo_ring_) if (i < old.size()) old[i] *= t;
+    }
+}
+
 void MMSEChannelEstimator::initFromPreamble(const ComplexBuf& h1,
                                              const ComplexBuf& h2,
                                              float noise_scale) {
@@ -1148,6 +1166,7 @@ void MMSEChannelEstimator::initFromPreambleK(const std::vector<ComplexBuf>& h,
 }
 
 void MMSEChannelEstimator::reset() {
+    pilot_rel_.clear();
     std::fill(h_est_.begin(), h_est_.end(), ComplexSample(1.f, 0.f));
     std::fill(h_mag_.begin(), h_mag_.end(), 1.f);
     std::fill(h_res_pilot_.begin(), h_res_pilot_.end(), ComplexSample(1.f, 0.f));

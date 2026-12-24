@@ -686,8 +686,10 @@ void smallPlanChecks(float on_thr, bool real, bool genie, int first = 0, int las
             std::printf("  %s: ok %.2f -> %.2f %%\n", n.c_str(), okPct(off), okPct(on));
             check(okPct(on) >= 99.0, n + fmt(": pooled ok %.2f %% is at least 99", okPct(on)));
             check(okPct(on) >= okPct(off), n + fmt(": pooled %.2f %% is not worse than off %.2f %%", okPct(on), okPct(off)));
-            if (plan == 0 || plan == 2)   // measured gain 10.1 and 6.5 points
-                check(okPct(on) - okPct(off) >= 3.0, n + fmt(": gain %.2f points is at least 3", okPct(on) - okPct(off)));
+            // Without pooling the receiver's pilot tracker already saves much
+            // of what the pooled estimate used to: SSB 97.5 % -> 99.35 %.
+            if (plan == 0 || plan == 2)
+                check(on.loss_pct() <= 0.5 * off.loss_pct(), n + fmt(": pooling saves at least half of what is lost without (%.2f %% -> %.2f %%)", off.loss_pct(), on.loss_pct()));
 
         }
         if (!genie) continue;

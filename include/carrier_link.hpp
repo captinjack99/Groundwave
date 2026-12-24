@@ -787,6 +787,28 @@ public:
     };
     void setLookForTest(LookForTest when);
 
+    /** Test seam: how the receiver follows the channel between looks at the preambles. */
+    struct TrackingForTest {
+        bool pilots = true;           ///< noise, delays, offset, and drift from the pilots of every frame; off: from the preambles alone
+        bool skip_preambles = false;  ///< pass over every preamble after the lock
+        bool repair_slips = true;     ///< put lost and repeated samples right under the same lock
+        bool glance = true;           ///< a preamble at its place is only checked while the pilots hold; off: every one is read
+    };
+    void setTrackingForTest(const TrackingForTest& t);
+
+    /** Test seam: what that receiver did about samples lost or repeated. */
+    struct SlipStatsForTest {
+        uint64_t slips = 0;           ///< steps put right
+        uint64_t wide = 0;            ///< searches over more than the pilots' own reach
+        uint64_t drops = 0;           ///< locks given up because the pilots said nothing
+        uint64_t clocks = 0;          ///< steps that were a clock running off, given to the tracker
+        uint64_t early_preambles = 0; ///< steps left to the preamble search: a preamble stood where the frame should
+        long     last = 0;            ///< the last step, samples missing
+        uint64_t last_at = 0;         ///< and where, in the receiver's own count of samples
+        double   top_small = 0.0, top_broken = 0.0, top_prefix = 0.0;   ///< the largest readings of the three tests
+    };
+    SlipStatsForTest slipStatsForTest() const;
+
     /** Test seam: the decode of the held frames before a lock is confirmed.
      *  With `on` false only the second reads confirm. The decode takes the
      *  counter of the attempt plus `counter_off` and, unless it is negative,
@@ -836,8 +858,9 @@ public:
     float snrDb() const;              ///< preamble estimate, as OFDMDemodulator::snrEstimate
     /** Carrier offset of the signal, signal minus nominal, in Hz: what the
      *  front end has removed (the sum of the delta_hz given to
-     *  frontEndRetuned()), plus coarseOffsetHz(), plus the demodulator's
-     *  fine estimate and loop. Reported while locked; while searching it is
+     *  frontEndRetuned()), plus coarseOffsetHz(), plus what the pilots read
+     *  beyond that, plus the demodulator's fine estimate and loop. Reported
+     *  while locked; while searching it is
      *  not meaningful. It does not change when the front end takes over part
      *  of the correction. */
     float cfoHz() const;

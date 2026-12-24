@@ -243,6 +243,11 @@ public:
      *  the smoothed delay the estimator keeps into the new window's frame
      *  (OFDMDemodulator::notifyWindowShift calls this). */
     void shiftDelay(int samples);
+    /** The delay divided out is from now on read against another point of the
+     *  channel, `samples` later (another path, or the same one read better):
+     *  the state kept from symbol to symbol is turned to it, so that nothing
+     *  but the ramp's place changes. */
+    void moveReference(double samples);
 
     /** Build the filter from a measured delay profile in place of the
      *  exponential one, from the next initFromPreambleK() on. `noise_share` is
@@ -250,6 +255,9 @@ public:
      *  pilots' own noise follows from it, their boost, and the time smoothing.
      *  Which pilots a run of carriers is filtered from: joinRuns(). */
     void setDelayProfile(const DelayProfile& profile, double noise_share);
+    /** Noise of each pilot over noise_share's, in rising frequency,
+     *  from the next weights on. Empty: all alike. */
+    void setPilotNoise(std::vector<float> rel) { pilot_rel_ = std::move(rel); }
     /** Back to the exponential profile (MMSEConfig::tau_rms_us). */
     void clearDelayProfile() { profile_on_ = false; profile_new_ = true; }
     /** Whether neighboring runs lie closer than the pilot spacing, as the two
@@ -369,6 +377,7 @@ private:
     bool               profile_new_ = false;  // the weights do not hold the profile set last
     DelayProfile       profile_;
     double             noise_share_ = 0.0;
+    std::vector<float> pilot_rel_;
     std::vector<std::complex<double>>   wk_corr_;           // work buffers of computeProfileWeights
     std::vector<std::pair<int, size_t>> wk_done_;
     std::vector<double>                 wk_stray_;          // stray power on each pilot

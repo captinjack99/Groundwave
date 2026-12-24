@@ -95,11 +95,12 @@ void testTwoCarriers(QCoreApplication& app) {
               decodedThroughout(c2.stats, 20.0, times[1].period_s),
           "carrier 2 running, locked, no bad frame, its frames of 20 s decoded (" +
               counts(c2.stats) + ")");
-    // White noise alone: the EVM of the decided cells and the SNR read the same noise.
+    // White noise alone: the EVM of the decided cells and the SNR read the same noise. An error of
+    // the channel estimate parts them, as at the edges of the second carrier's filter.
     const double gap1 = evmDb(s1.evm_percent) + static_cast<double>(s1.snr_db);
     const double gap2 = evmDb(c2.stats.evm_percent) + static_cast<double>(c2.stats.snr_db);
-    std::snprintf(m, sizeof(m), "EVM and SNR readings agree to 1.5 dB (%+.2f dB and %+.2f dB apart)", gap1, gap2);
-    check(std::fabs(gap1) <= 1.5 && std::fabs(gap2) <= 1.5, m);
+    std::snprintf(m, sizeof(m), "EVM and SNR readings agree to 1 dB (%+.2f dB and %+.2f dB apart)", gap1, gap2);
+    check(std::fabs(gap1) <= 1.0 && std::fabs(gap2) <= 1.0, m);
     auto rise = [&](size_t c, size_t s) {
         return static_cast<long long>(b[c][s].received) - static_cast<long long>(a[c][s].received);
     };

@@ -1,0 +1,844 @@
+// The pilots' tracker: a locked receiver takes noise, delay profile, carrier
+// offset, and the start of the pooled estimate from the pilots of every frame.
+// Part of ofdm.cpp.
+
+void OFDMDemodulator::refineCellNoise(const ComplexBuf& cells, const std::vector<float>& h2, const ComplexBuf& points, std::vector<float>& nv) {
+    const size_t Nd = alloc_.dataCount(), N = p_.fft_size;
+    if (Nd == 0 || cells.size() < Nd || h2.size() != cells.size() || nv.size() != cells.size()) return;
+    if (cn_bin_.empty()) {
+        std::vector<std::pair<int, size_t>> at;   // frequency, place: data below Nd, pilots after
+        const auto sf = [&](size_t b) { return b < N / 2 ? static_cast<int>(b) : static_cast<int>(b) - static_cast<int>(N); };
+        for (size_t i = 0; i < Nd; ++i) at.push_back({sf(alloc_.data_indices[i]), i});
+        for (size_t k = 0; k < pf_pos_.size(); ++k) at.push_back({static_cast<int>(pf_freq_[k]), Nd + k});
+        std::sort(at.begin(), at.end());
+        std::vector<int> f, d;
+        cn_pilot_.assign(pf_pos_.size(), 0);
+        for (const auto& [q, i] : at) {
+            if (i >= Nd) cn_pilot_[i - Nd] = f.size();
+            f.push_back(q); d.push_back(i < Nd ? static_cast<int>(i) : -1);
+            cn_bin_.push_back(static_cast<size_t>((q + static_cast<int>(N)) % static_cast<int>(N)));
+        }
+        cn_.setCarriers(std::move(f), std::move(d));
+    }
+    cn_.setPoints(points);
+    cn_.feedCells(cells.data(), h2.data(), cells.size() / Nd, Nd, static_cast<double>(noise_var_));
+    cn_.settle();
+    // What a cell sees holds the error of the channel estimate too. The figures
+    // the estimators judge themselves by stay the pilots' (refreshFromPilots):
+    // an estimate gone wrong must not raise the noise it is measured against.
+    for (size_t c = 0; c < cn_bin_.size(); ++c) noise_bin_[cn_bin_[c]] = static_cast<float>(std::exp(cn_.lnVar(c)));
+    for (size_t j = 0; j < nv.size(); ++j)
+        if (h2[j] > 0.f) nv[j] = noise_bin_[alloc_.data_indices[j % Nd]] / h2[j];
+    // The pilots by their noise, the mean weight one.
+    const size_t np = cn_pilot_.size();
+    double s = 0.0;
+    cn_w_.resize(np);
+    for (size_t k = 0; k < np; ++k) { cn_w_[k] = std::exp(-cn_.lnVar(cn_pilot_[k])); s += cn_w_[k]; }
+    cn_wp_.assign(alloc_.pilotCount(), 0.f);
+    for (size_t k = 0; k < np; ++k) { cn_w_[k] *= static_cast<double>(np) / s; cn_wp_[pf_pos_[k]] = static_cast<float>(cn_w_[k]); }
+    // A pilot whose channel no path explains, beside a notch at 0 Hz or under a
+    // tone, says as little about the paths as a noisy one: fitted along, it
+    // calls up paths where nothing is.
+    if (!prof_.strays.empty() && pr_signal_ > 0.0) {
+        double sum = 0.0;
+        for (size_t k = 0; k < np; ++k) {
+            double v = static_cast<double>(np) / (s * cn_w_[k]);
+            for (const StrayCarrier& q : prof_.strays) if (q.freq == static_cast<int>(pf_freq_[k])) v += q.power * pr_signal_;
+            cn_w_[k] = 1.0 / v; sum += cn_w_[k];
+        }
+        for (double& q : cn_w_) q *= static_cast<double>(np) / sum;
+    }
+}
+
+OFDMDemodulator::PilotHold OFDMDemodulator::pilotHold(const std::vector<double>& known) const {
+    PilotHold o;
+    const size_t np = pf_pos_.size();
+    if (!pr_on_ || !pr_drift_have_ || !(pr_noise_w_ > 0.0) || np < 4 || pr_pow_.size() != np) return o;
+    double x2 = 0.0; for (size_t k = 0; k < np; ++k) x2 += std::norm(std::complex<double>(alloc_.pilot_values[pf_pos_[k]])) / static_cast<double>(np);
+    o.noise = std::max(pr_noise_ / x2, 1e-12); o.signal = pr_signal_; o.pilot_power = x2;
+    // A tracker fed on noise alone knows no delay to judge a frame by.
+    if (!(o.signal > 0.1 * o.noise)) return o;
+    o.delay = static_cast<double>(window_delay_); o.drift = pr_drift_; o.power = pr_pow_;
+    o.delay_var = pr_dvar_; o.drift_var = pr_rvar_;
+    double gap = 0.0; size_t gn = 0;
+    for (size_t k = 0; k < np; ++k) o.f.push_back(static_cast<double>(pf_freq_[k]));
+    for (size_t k = 0; k + 1 < np; ++k) if (o.f[k + 1] - o.f[k] <= static_cast<double>(p_.pilot_spacing) + 0.5) { gap += o.f[k + 1] - o.f[k]; ++gn; }
+    o.alias = static_cast<double>(p_.fft_size) / static_cast<double>(std::max<size_t>(p_.pilot_spacing, 1));
+    double top = -1.0;
+    for (const DelayPath& q : prof_.paths) { o.paths.push_back(q.delay); if (q.power > top) { top = q.power; o.strongest = q.delay; } }
+    if (o.paths.empty()) o.paths.push_back(0.0);
+    for (const double k : known) o.known.push_back(k - pr_known_now_);
+    if (cn_on_ && cn_w_.size() == np) for (const double w : cn_w_) o.amp.push_back(std::sqrt(w));
+    // A pilot the paths say nothing about has nothing to say about the timing.
+    if (!prof_.strays.empty() && 2 * prof_.strays.size() < np) {
+        if (o.amp.empty()) o.amp.assign(np, 1.0);
+        for (const StrayCarrier& q : prof_.strays)
+            for (size_t k = 0; k < np; ++k) if (static_cast<int>(pf_freq_[k]) == q.freq && q.power * o.signal > o.noise) o.amp[k] = 0.0;
+    }
+    o.ok = true;
+    return o;
+}
+
+void OFDMDemodulator::pilotsAt(const ComplexBuf& body, const std::vector<float>& signs, std::complex<double>* h) {
+    const size_t N = p_.fft_size;
+    ComplexBuf in(body), out;
+    if (cfo_rad_per_sample_ != 0.f)
+        for (size_t n = 0; n < N; ++n) {
+            const double ph = std::fmod(-static_cast<double>(cfo_rad_per_sample_) * static_cast<double>(n), 2.0 * M_PI);
+            in[n] *= ComplexSample(static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph)));
+        }
+    out.resize(N);
+    fft_->forward(in, out);
+    for (size_t k = 0; k < pf_pos_.size(); ++k) {
+        const size_t i = pf_pos_[k];
+        h[k] = std::complex<double>(out[alloc_.pilot_indices[i]]) / (std::complex<double>(alloc_.pilot_values[i]) * static_cast<double>(signs[i]));
+    }
+}
+
+void OFDMDemodulator::pilotWave(const std::vector<float>& signs, const std::vector<double>& amp, double delay, ComplexBuf& out) {
+    const size_t N = p_.fft_size;
+    ComplexBuf in(N, ComplexSample(0.f, 0.f));
+    for (size_t k = 0; k < pf_pos_.size(); ++k) {
+        const size_t i = pf_pos_[k];
+        in[alloc_.pilot_indices[i]] = alloc_.pilot_values[i] * signs[i] * (amp.empty() ? 1.f : static_cast<float>(amp[k] * amp[k])) *
+            ComplexSample(std::polar(1.0, -2.0 * M_PI / static_cast<double>(N) * static_cast<double>(pf_freq_[k]) * delay));
+    }
+    out.resize(N);
+    fft_->inverse(in, out);
+    if (cfo_rad_per_sample_ != 0.f)
+        for (size_t n = 0; n < N; ++n)
+            out[n] *= ComplexSample(std::polar(1.0, std::fmod(static_cast<double>(cfo_rad_per_sample_) * static_cast<double>(n), 2.0 * M_PI)));
+}
+
+void OFDMDemodulator::dropPilotRows(size_t n) {
+    n = std::min(n, pr_rows_);
+    const size_t np = pf_pos_.size();
+    pr_rows_ -= n; pr_kept_ = std::min(pr_kept_, pr_rows_);
+    pr_h_.resize(pr_rows_ * np); pr_time_.resize(pr_rows_); pr_sh_.resize(pr_rows_); pr_kn_.resize(pr_rows_);
+}
+
+double OFDMDemodulator::fadeTurnHz(size_t pairs) const {
+    if (!(pr_fade_ > 0.0) || pairs == 0) return 0.0;
+    // Two symbols of a channel spread by a Doppler of f T turns a symbol have
+    // (pi f T)^2 of their power apart, and it holds together for 1 / (2 f T).
+    const double n = static_cast<double>(pairs), fT = std::sqrt(pr_fade_) / M_PI;
+    const double together = std::min(n, std::max(1.0, 0.5 / fT));
+    return std::sqrt(pr_fade_ * together / n) * static_cast<double>(p_.sample_rate) / (2.0 * M_PI * static_cast<double>(p_.symbolLength()));
+}
+
+void OFDMDemodulator::dropFirstPilotRows(size_t n) {
+    const auto drop = static_cast<std::ptrdiff_t>(n);
+    pr_h_.erase(pr_h_.begin(), pr_h_.begin() + drop * static_cast<std::ptrdiff_t>(pf_pos_.size()));
+    pr_time_.erase(pr_time_.begin(), pr_time_.begin() + drop);
+    pr_sh_.erase(pr_sh_.begin(), pr_sh_.begin() + drop);
+    pr_kn_.erase(pr_kn_.begin(), pr_kn_.begin() + drop);
+    pr_rows_ -= n;
+}
+
+OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
+    using cd = std::complex<double>;
+    PilotRefresh out;
+    // What the pooled estimate of the next frame starts from: this frame's, or
+    // the per-symbol estimate where the frame was not pooled.
+    if (pool_h_.size() == p_.fft_size && frame_pooled_) pre_h_ = pool_h_;
+    else pre_h_ = ch_est_;
+    pre_k_ = 1; pre_shift_ = 0; pre_age_ = 0; pool_blocked_ = false;
+
+    const size_t np = pf_pos_.size();
+    if (!pr_drift_have_ && pr_kept_ > 0 && pr_rows_ >= pr_kept_ + 4) {
+        // Symbols kept from frames that showed no signal: this frame is read by
+        // itself first. Beside a signal the others are noise of another
+        // strength, and paths would be found to follow it.
+        const auto h0 = pr_h_; const auto t0 = pr_time_; const auto s0 = pr_sh_; const auto k0 = pr_kn_;
+        const size_t rows = pr_rows_, kept = pr_kept_; const int unseen = pr_unseen_;
+        dropFirstPilotRows(kept); pr_kept_ = 0;
+        const PilotRefresh alone = refreshFromPilots();
+        if (alone.ok) return alone;
+        pr_h_ = h0; pr_time_ = t0; pr_sh_ = s0; pr_kn_ = k0;
+        pr_rows_ = rows; pr_kept_ = kept; pr_unseen_ = unseen;
+    }
+    const size_t W = pr_rows_;
+    const size_t want = 20;
+    if (np < 4 || W < 4 || W <= pr_kept_) return out;   // or every symbol of the frame was held: nothing new
+    const double N = static_cast<double>(p_.fft_size), w0 = 2.0 * M_PI / N, cp = static_cast<double>(p_.cpLength());
+    std::vector<double> f(np);
+    for (size_t k = 0; k < np; ++k) f[k] = static_cast<double>(pf_freq_[k]);
+    const double span = f.back() - f.front() + 1.0;
+    // Pilots of unequal noise: each is brought to the same noise by its
+    // amplitude `aw`, in the observations and in what they are compared with.
+    const bool weighed = cn_on_ && cn_w_.size() == np;
+    std::vector<double> aw(np, 1.0);
+    if (weighed) for (size_t k = 0; k < np; ++k) aw[k] = std::sqrt(cn_w_[k]);
+    // t[k] = aw[k] exp(j w0 f[k] x), from pilot to pilot: the steps between them
+    // are few different ones.
+    std::vector<double> gaps; std::vector<size_t> gap_of(np, 0);
+    for (size_t k = 1; k < np; ++k) {
+        const double q = f[k] - f[k - 1];
+        size_t i = 0; while (i < gaps.size() && gaps[i] != q) ++i;
+        if (i == gaps.size()) gaps.push_back(q);
+        gap_of[k] = i;
+    }
+    std::vector<cd> hop(gaps.size());
+    const auto ramp = [&](double x, cd* t, bool scaled) {
+        for (size_t i = 0; i < gaps.size(); ++i) hop[i] = std::polar(1.0, w0 * gaps[i] * x);
+        double re = std::cos(w0 * f[0] * x), im = std::sin(w0 * f[0] * x);
+        for (size_t k = 0; k < np; ++k) {
+            if (k) { const double hr = hop[gap_of[k]].real(), hi = hop[gap_of[k]].imag(), q = re * hr - im * hi; im = re * hi + im * hr; re = q; }
+            const double a = scaled ? aw[k] : 1.0;
+            t[k] = cd(a * re, a * im);
+        }
+    };
+    const auto times = [](const cd& a, const cd& b) { return cd(a.real() * b.real() - a.imag() * b.imag(), a.real() * b.imag() + a.imag() * b.real()); };
+    const auto spread = [&] {   // of the pilots' frequencies, by weight
+        double fm = 0.0, fv = 0.0;
+        for (size_t k = 0; k < np; ++k) fm += aw[k] * aw[k] * f[k] / static_cast<double>(np);
+        for (size_t k = 0; k < np; ++k) fv += aw[k] * aw[k] * (f[k] - fm) * (f[k] - fm);
+        return fv;
+    };
+    // Rows in the timing of now; `r0` undrifted, then turned by the drift.
+    const double tm = pr_time_[W - 1];
+    std::vector<cd> h(W * np);
+    double e = 0.0;
+    std::vector<cd> t(np);
+    for (size_t s = 0; s < W; ++s) {
+        ramp(static_cast<double>(pr_shift_ - pr_sh_[s]) + pr_kn_[s] - pr_kn_[W - 1], t.data(), true);
+        for (size_t k = 0; k < np; ++k) {
+            h[s * np + k] = times(pr_h_[s * np + k], t[k]);
+            e += std::norm(h[s * np + k]);
+        }
+    }
+    // Silence, or samples past what a float holds, say nothing: fitted they
+    // would leave the readings as 0/0 and everything measured against them.
+    if (!(e > 0.0) || !std::isfinite(e)) { dropPilotRows(W); return out; }
+    // The symbols after the last one read were held, and the delay went on
+    // through them. What follows is of the time tm; the end brings it back.
+    const double ahead = pr_t_ - tm, step_ahead = pr_known_now_ - pr_kn_[W - 1];
+    const float went = pr_drift_have_ ? static_cast<float>(pr_drift_ * ahead + step_ahead) : 0.f;
+    window_delay_ -= went;
+    const auto energy = [&](const std::vector<cd>& r, double d, double drift) {
+        double m = 0.0;
+        if (drift == 0.0) ramp(d, t.data(), true);
+        for (size_t s = 0; s < W; ++s) {
+            if (drift != 0.0) ramp(d + drift * (pr_time_[s] - tm), t.data(), true);
+            double re = 0.0, im = 0.0;
+            const cd* const q = &r[s * np];
+            for (size_t k = 0; k < np; ++k) { re += q[k].real() * t[k].real() - q[k].imag() * t[k].imag(); im += q[k].real() * t[k].imag() + q[k].imag() * t[k].real(); }
+            m += re * re + im * im;
+        }
+        return m / static_cast<double>(np);
+    };
+    // Delays a receiver may see: the window stands inside the prefix.
+    double gap = 0.0; size_t gn = 0;
+    for (size_t k = 0; k + 1 < np; ++k) if (f[k + 1] - f[k] <= static_cast<double>(p_.pilot_spacing) + 0.5) { gap += f[k + 1] - f[k]; ++gn; }
+    const double alias = gn ? N * static_cast<double>(gn) / gap : N;
+    const double half = std::min(0.75 * cp, 0.48 * alias), mid = 0.5 * cp;
+    const double ds = 0.25 * N / span;
+    // The same energy, each row by itself or all together, at every delay
+    // grid x j from `from` to `till`. Pilots that stand a whole number of pilot
+    // spacings apart share a transform; the few that stand elsewhere, at the
+    // edges of a run, are added one by one. One sum a delay for all of them
+    // would grow with the square of the carriers.
+    const size_t gp = std::max<size_t>(p_.pilot_spacing, 1);
+    size_t P = 64;
+    while (static_cast<double>(P * gp) < 4.0 * span) P *= 2;
+    const double M = static_cast<double>(P * gp), grid = N / M;   // at most ds
+    std::vector<std::vector<size_t>> classes(gp);
+    for (size_t k = 0; k < np; ++k) classes[static_cast<size_t>(pf_freq_[k] - pf_freq_[0]) % gp].push_back(k);
+    const auto over = [&](const std::vector<cd>& rows, double from, double till, bool summed, std::vector<float>& E, long& j0) {
+        j0 = static_cast<long>(std::floor(from / grid));
+        const size_t J = static_cast<size_t>(std::max(static_cast<long>(std::ceil(till / grid)) - j0, 0L)) + 1;
+        if (!pr_fft_ || pr_fft_->size() != P) pr_fft_ = std::make_unique<FFTEngine>(P);
+        // How a carrier `c` off the first pilot turns over these delays.
+        struct Turn { std::vector<float> re, im; };
+        const auto turnOf = [&](double c) {
+            Turn u; u.re.resize(J); u.im.resize(J);
+            const cd one = std::polar(1.0, 2.0 * M_PI * c / M);
+            cd z;
+            for (size_t j = 0; j < J; ++j) {
+                z = j % 64 ? times(z, one) : std::polar(1.0, 2.0 * M_PI * std::fmod(c * static_cast<double>(j0 + static_cast<long>(j)), M) / M);
+                u.re[j] = static_cast<float>(z.real()); u.im[j] = static_cast<float>(z.imag());
+            }
+            return u;
+        };
+        struct Part { std::vector<size_t> pilots; bool turned; Turn turn; bool transform; };
+        std::vector<Part> parts;
+        for (size_t c = 0; c < gp; ++c) {
+            if (classes[c].size() > 8) { parts.push_back({classes[c], c > 0, c > 0 ? turnOf(static_cast<double>(c)) : Turn(), true}); continue; }
+            for (const size_t k : classes[c]) parts.push_back({{k}, true, turnOf(static_cast<double>(pf_freq_[k] - pf_freq_[0])), false});
+        }
+        const long Pl = static_cast<long>(P);
+        const size_t first = static_cast<size_t>(((j0 % Pl) + Pl) % Pl);
+        const float share = 1.f / static_cast<float>(np);
+        E.assign(summed ? J : W * J, 0.f);
+        std::vector<float> re(J), im(J), a(J), b(J);
+        ComplexBuf in(P), out_p(P);
+        const auto add = [J](const float* xr, const float* xi, const Turn& u, float* yr, float* yi) {
+            const float* const ur = u.re.data(); const float* const ui = u.im.data();
+            for (size_t j = 0; j < J; ++j) yr[j] += xr[j] * ur[j] - xi[j] * ui[j];
+            for (size_t j = 0; j < J; ++j) yi[j] += xr[j] * ui[j] + xi[j] * ur[j];
+        };
+        for (size_t s = 0; s < W; ++s) {
+            std::fill(re.begin(), re.end(), 0.f); std::fill(im.begin(), im.end(), 0.f);
+            for (const Part& part : parts) {
+                if (!part.transform) {
+                    const size_t k = part.pilots[0];
+                    const float qr = static_cast<float>(rows[s * np + k].real() * aw[k]), qi = static_cast<float>(rows[s * np + k].imag() * aw[k]);
+                    const float* const ur = part.turn.re.data(); const float* const ui = part.turn.im.data();
+                    for (size_t j = 0; j < J; ++j) re[j] += qr * ur[j] - qi * ui[j];
+                    for (size_t j = 0; j < J; ++j) im[j] += qr * ui[j] + qi * ur[j];
+                    continue;
+                }
+                std::fill(in.begin(), in.end(), ComplexSample(0.f, 0.f));
+                for (const size_t k : part.pilots) {   // conjugated: the forward transform turns the other way
+                    const cd& q = rows[s * np + k];
+                    in[static_cast<size_t>(pf_freq_[k] - pf_freq_[0]) / gp] = ComplexSample(static_cast<float>(q.real() * aw[k]), static_cast<float>(-q.imag() * aw[k]));
+                }
+                pr_fft_->forward(in, out_p);
+                for (size_t j = 0, p = first; j < J; p = 0) {   // it repeats itself every P delays
+                    const size_t n = std::min(J - j, P - p);
+                    for (size_t i = 0; i < n; ++i) { a[j + i] = out_p[p + i].real(); b[j + i] = -out_p[p + i].imag(); }
+                    j += n;
+                }
+                if (part.turned) add(a.data(), b.data(), part.turn, re.data(), im.data());
+                else for (size_t j = 0; j < J; ++j) { re[j] += a[j]; im[j] += b[j]; }
+            }
+            float* const to = &E[summed ? 0 : s * J];
+            for (size_t j = 0; j < J; ++j) to[j] += share * (re[j] * re[j] + im[j] * im[j]);
+        }
+        return J;
+    };
+    // The drift of the delay, by the strongest path.
+    const double len = tm - pr_time_[0];
+    const double dstep = 0.5 * N / span / std::max(len, 1.0);
+    const double dmax = 300e-6 * static_cast<double>(p_.symbolLength());
+    const long nd = pr_drift_have_ ? 1 : static_cast<long>(std::ceil(dmax / dstep));
+    double best = -1.0, d0 = mid, dr = 0.0;
+    {
+        // A drift moves each row along its delays, so one transform a row serves
+        // every drift.
+        const double held = pr_drift_have_ ? pr_drift_ : 0.0;
+        const double reach = (std::fabs(held) + static_cast<double>(nd) * dstep) * len + grid;
+        std::vector<float> E; long j0 = 0;
+        const size_t J = over(h, mid - half - reach, mid + half + reach, false, E, j0);
+        const long a = static_cast<long>(std::ceil((mid - half) / grid)), b = static_cast<long>(std::floor((mid + half) / grid));
+        std::vector<double> at(static_cast<size_t>(std::max(b - a, 0L)) + 1);
+        for (long g = -nd; g <= nd; ++g) {
+            const double dd = held + static_cast<double>(g) * dstep;
+            std::fill(at.begin(), at.end(), 0.0);
+            for (size_t s = 0; s < W; ++s) {
+                const long to = a - j0 + std::lround(dd * (pr_time_[s] - tm) / grid);
+                const float* const q = &E[s * J + static_cast<size_t>(std::clamp(to, 0L, static_cast<long>(J - at.size())))];
+                for (size_t i = 0; i < at.size(); ++i) at[i] += q[i];
+            }
+            const size_t i = static_cast<size_t>(std::max_element(at.begin(), at.end()) - at.begin());
+            if (at[i] > best) { best = at[i]; d0 = static_cast<double>(a + static_cast<long>(i)) * grid; dr = dd; }
+        }
+    }
+    const auto climb = [&](auto&& fun, double x, double st, int n) {
+        double fx = fun(x);
+        for (int i = 0; i < n; ++i) {
+            const double a = fun(x - st), b = fun(x + st);
+            const double den = a - 2.0 * fx + b;
+            double mv = den < 0.0 ? 0.5 * st * (a - b) / den : (b > a ? st : -st);
+            mv = std::clamp(mv, -st, st);
+            const double fn = fun(x + mv);
+            if (fn >= fx) { x += mv; fx = fn; }
+            if (std::fabs(mv) < 0.5 * st) st *= 0.25;
+        }
+        return x;
+    };
+    // The two are told apart about the middle of the rows. At the last row a
+    // wrong drift is made up for by a wrong delay, and searched one after the
+    // other they stop on the way: 0.02 samples a symbol off without any noise.
+    const double arm = 0.5 * len;
+    double dm = d0 - dr * arm;
+    for (int i = 0; i < 2; ++i) {
+        dm = climb([&](double d) { return energy(h, d + dr * arm, dr); }, dm, ds, 4);
+        dr = climb([&](double v) { return energy(h, dm + v * arm, v); }, dr, 0.5 * dstep, 4);
+    }
+    d0 = dm + dr * arm;
+    // In a fade the pilots say little: the delay and drift held count by their
+    // own uncertainty, a step is taken only when it is clear of the noise, and
+    // a frame whose best delay is no better than noise teaches nothing.
+    bool seen = true;
+    if (pr_drift_have_ && pr_noise_w_ > 0.0) {
+        double x2 = 0.0; for (size_t k = 0; k < np; ++k) x2 += std::norm(cd(alloc_.pilot_values[pf_pos_[k]])) / static_cast<double>(np);
+        const double v = pr_noise_ / x2, w = static_cast<double>(W);
+        const double held = static_cast<double>(window_delay_);
+        const double dl = climb([&](double d) { return energy(h, d, pr_drift_); }, held, ds, 4);
+        const double el = energy(h, dl, pr_drift_), eb = energy(h, d0, dr);
+        seen = eb > v * (w + 5.0 * std::sqrt(w) + 6.0);
+        pr_unseen_ = seen ? 0 : pr_unseen_ + 1;
+        if (!seen) { d0 = held; dr = pr_drift_; pr_dvar_ += 4e-4; }
+        else {
+            const bool step = std::fabs(d0 - dl) > 0.5 && std::fabs(dl - held) < 2.0 && eb - el > v * (5.0 * std::sqrt(w) + 10.0);
+            if (!step && std::fabs(d0 - held) > 0.5) d0 = dl;
+            const double fv = spread();
+            const double sig = std::max(eb - v * w, 0.1 * v) / static_cast<double>(np);   // sum of the gains' power
+            const double sd = v / (2.0 * w0 * w0 * sig * fv);
+            pr_dvar_ += 4e-4;
+            const double k = step ? 1.0 : pr_dvar_ / (pr_dvar_ + 4.0 * sd);   // the end of a fitted line
+            d0 = held + k * (d0 - held); pr_dvar_ = step ? sd : (1.0 - k) * pr_dvar_;
+            dr = pr_drift_;
+        }
+    } else {
+        // Nothing is known yet, and the first frames of a lock may hold no
+        // signal: the best of all these places in noise alone is a delay and a
+        // drift too, and what follows would be read by them. The best must stand
+        // out of what it leaves; until then the symbols are kept, so that a weak
+        // signal adds up.
+        const double eb = energy(h, d0, dr), w = static_cast<double>(W);
+        const double v = std::max(e - eb, 0.0) / (w * static_cast<double>(np - 1));
+        const double tried = std::log(static_cast<double>(2 * nd + 1) * (half / ds + 1.0)) + 9.0;   // wrong once in e^9
+        if (!(eb > v * (w + std::sqrt(2.0 * w * tried) + tried))) {
+            ++pr_unseen_;
+            if (W > 64) dropFirstPilotRows(W - 64);
+            pr_kept_ = pr_rows_;
+            window_delay_ += went;
+            return out;
+        }
+        pr_unseen_ = 0;
+        pr_dvar_ = 0.01; pr_rvar_ = std::pow(100e-6 * static_cast<double>(p_.symbolLength()), 2.0);
+    }
+    pr_drift_ = std::clamp(dr, -dmax, dmax);
+    pr_drift_have_ = true;
+    for (size_t s = 0; s < W; ++s) { ramp(pr_drift_ * (pr_time_[s] - tm), t.data(), false); for (size_t k = 0; k < np; ++k) h[s * np + k] = times(h[s * np + k], t[k]); }
+
+    // Paths, the strongest left first, their gains free from symbol to symbol.
+    std::vector<double> del;
+    std::vector<cd> r = h, g;
+    double left = e;
+    std::vector<double> take(np, 1.0);   // 0: a pilot that stands apart, left out of the fit
+    const auto solve = [&](const std::vector<double>& D, std::vector<cd>& res, std::vector<cd>& gain) {
+        const size_t L = D.size();
+        res = h; gain.assign(W * L, cd(0.0, 0.0));
+        for (size_t k = 0; k < np; ++k) if (take[k] == 0.0) for (size_t s = 0; s < W; ++s) res[s * np + k] = 0.0;
+        if (L == 0) return;
+        std::vector<cd> A(L * np), M(L * 2 * L);
+        for (size_t l = 0; l < L; ++l) { ramp(D[l], &A[l * np], true); for (size_t k = 0; k < np; ++k) A[l * np + k] *= take[k]; }
+        for (size_t i = 0; i < L; ++i) {
+            for (size_t j = 0; j < L; ++j) for (size_t k = 0; k < np; ++k) M[i * 2 * L + j] += A[i * np + k] * std::conj(A[j * np + k]);
+            M[i * 2 * L + i] += 1e-6 * static_cast<double>(np); M[i * 2 * L + L + i] = 1.0;
+        }
+        for (size_t i = 0; i < L; ++i) {
+            const cd d = M[i * 2 * L + i];
+            for (size_t j = 0; j < 2 * L; ++j) M[i * 2 * L + j] /= d;
+            for (size_t m = 0; m < L; ++m) { if (m == i) continue; const cd q = M[m * 2 * L + i]; for (size_t j = 0; j < 2 * L; ++j) M[m * 2 * L + j] -= q * M[i * 2 * L + j]; }
+        }
+        std::vector<cd> y(L);
+        for (size_t s = 0; s < W; ++s) {
+            for (size_t l = 0; l < L; ++l) { y[l] = 0.0; for (size_t k = 0; k < np; ++k) y[l] += times(h[s * np + k], A[l * np + k]); }
+            for (size_t l = 0; l < L; ++l) for (size_t m = 0; m < L; ++m) gain[s * L + l] += M[l * 2 * L + L + m] * y[m];
+            for (size_t k = 0; k < np; ++k) for (size_t l = 0; l < L; ++l) res[s * np + k] -= times(gain[s * L + l], std::conj(A[l * np + k]));
+        }
+    };
+    const auto power = [&](const std::vector<cd>& v) { double p = 0.0; for (const cd& c : v) p += std::norm(c); return p; };
+    // Paths closer than this do as one path and its slope over the band. Any
+    // number can be packed into it, with gains that cancel: they follow noise,
+    // and symbol by symbol they make up for a drift that is not there.
+    const double sep = 0.5 * N / span;
+    const auto crowded = [&](const std::vector<double>& D, double d, size_t but) {
+        for (size_t l = 0; l < D.size(); ++l) if (l != but && std::fabs(D[l] - d) < sep) return true;
+        return false;
+    };
+    const auto packed = [&](const std::vector<double>& D) {
+        for (size_t l = 0; l < D.size(); ++l) if (crowded(D, D[l], l)) return true;
+        return false;
+    };
+    // All delays together, the gains free: steps of Gauss and Newton on what is
+    // left, the gains' own part taken out of the slopes. A path at a time comes
+    // near and stays there: with others beside it the delay that matches best is
+    // not the one that leaves the least, and 0.05 of a sample is a misfit of
+    // -17 dB at the band's edges.
+    const auto settle = [&](std::vector<double>& D, std::vector<cd>& res, std::vector<cd>& gain, double p) {
+        const size_t L = D.size();
+        std::vector<cd> Q(L * np), U(L * np);
+        for (int it = 0; it < 8; ++it) {
+            for (size_t l = 0; l < L; ++l) {
+                ramp(D[l], t.data(), true);
+                for (size_t k = 0; k < np; ++k) { Q[l * np + k] = take[k] * std::conj(t[k]); U[l * np + k] = take[k] * w0 * f[k] * std::conj(t[k]); }
+            }
+            const auto less = [&](cd* v, const cd* q) {   // v without its part along q
+                cd c(0.0, 0.0);
+                for (size_t k = 0; k < np; ++k) c += std::conj(q[k]) * v[k];
+                for (size_t k = 0; k < np; ++k) v[k] -= c * q[k];
+            };
+            for (size_t l = 0; l < L; ++l) {
+                for (int twice = 0; twice < 2; ++twice) for (size_t m = 0; m < l; ++m) less(&Q[l * np], &Q[m * np]);
+                double q2 = 0.0; for (size_t k = 0; k < np; ++k) q2 += std::norm(Q[l * np + k]);
+                for (size_t k = 0; k < np; ++k) Q[l * np + k] /= std::sqrt(std::max(q2, 1e-12));
+            }
+            for (size_t l = 0; l < L; ++l) for (size_t m = 0; m < L; ++m) less(&U[l * np], &Q[m * np]);
+            std::vector<double> M(L * (L + 1), 0.0);
+            for (size_t l = 0; l < L; ++l) {
+                for (size_t m = 0; m < L; ++m) {
+                    cd u(0.0, 0.0), c(0.0, 0.0);
+                    for (size_t k = 0; k < np; ++k) u += std::conj(U[l * np + k]) * U[m * np + k];
+                    for (size_t s = 0; s < W; ++s) c += std::conj(gain[s * L + l]) * gain[s * L + m];
+                    M[l * (L + 1) + m] = std::real(u * c);
+                }
+                for (size_t s = 0; s < W; ++s) {
+                    cd u(0.0, 0.0);
+                    for (size_t k = 0; k < np; ++k) u += std::conj(U[l * np + k]) * res[s * np + k];
+                    M[l * (L + 1) + L] -= std::imag(std::conj(gain[s * L + l]) * u);
+                }
+                M[l * (L + 1) + l] = M[l * (L + 1) + l] * 1.001 + 1e-12 * e;
+            }
+            for (size_t i = 0; i < L; ++i) {   // positive definite: no pivoting
+                const double c = M[i * (L + 1) + i];
+                for (size_t j = i; j <= L; ++j) M[i * (L + 1) + j] /= c;
+                for (size_t m = 0; m < L; ++m) {
+                    if (m == i) continue;
+                    const double q = M[m * (L + 1) + i];
+                    for (size_t j = i; j <= L; ++j) M[m * (L + 1) + j] -= q * M[i * (L + 1) + j];
+                }
+            }
+            double far = 0.0;
+            for (size_t l = 0; l < L; ++l) far = std::max(far, std::fabs(M[l * (L + 1) + L]));
+            if (!(far > 1e-4)) break;
+            double part = std::min(1.0, ds / far);
+            bool better = false;
+            for (int half_it = 0; half_it < 3 && !better; ++half_it, part *= 0.25) {
+                std::vector<double> Dn = D;
+                for (size_t l = 0; l < L; ++l) Dn[l] += part * M[l * (L + 1) + L];
+                if (packed(Dn)) continue;
+                std::vector<cd> rn, gn2;
+                solve(Dn, rn, gn2);
+                const double pn = power(rn);
+                if (pn < p) { better = pn < 0.999 * p; p = pn; D = Dn; res.swap(rn); gain.swap(gn2); if (!better) return p; }
+            }
+            if (!better) break;
+        }
+        return p;
+    };
+    const double w = static_cast<double>(W), n = static_cast<double>(np);
+    const size_t most = std::min<size_t>(6, np / 2);
+    // Noise alone: a sum of W exponentials of the residual's mean.
+    const double chance = w + 5.0 * std::sqrt(w) + 6.0;
+    struct Fit {
+        std::vector<double> del; std::vector<cd> r, g; double left = 0.0;
+        std::vector<double> take; size_t apart = 0;   // the pilots fitted, and how many are not
+        size_t terms() const { return del.size() + apart; }
+    };
+    // Paths joined to `known` ones, the strongest left first, while there is
+    // more than noise, and those taken out again that the others make up for.
+    constexpr size_t kNone = std::numeric_limits<size_t>::max();
+    const auto grow = [&](std::vector<double> known) {
+        Fit q;
+        for (const double d : known) if (!crowded(q.del, d, kNone)) q.del.push_back(d);
+        take.assign(np, 1.0);
+        solve(q.del, q.r, q.g);
+        q.left = power(q.r);
+        if (!q.del.empty()) q.left = settle(q.del, q.r, q.g, q.left);
+        while (q.terms() < most) {
+            const size_t L = q.del.size();
+            const double v = q.left / (w * (n - static_cast<double>(q.terms())));
+            double b = -1.0, at = d0;
+            if (L > 0) {
+                // The other paths may lie anywhere a window that stands inside the
+                // prefix sees them, further than the pilot grid tells apart: there
+                // the grid's uneven ends decide, and a path known already counts
+                // before its image one period of the grid away.
+                const double far = std::max(half, cp);
+                std::vector<float> E; long j0 = 0;
+                const size_t J = over(q.r, mid - far, mid + far, true, E, j0);
+                for (size_t j = 0; j < J; ++j) {
+                    if (!(E[j] > b)) continue;
+                    const double d = static_cast<double>(j0 + static_cast<long>(j)) * grid;
+                    if (d < mid - far || d > mid + far || crowded(q.del, d, kNone)) continue;
+                    b = E[j]; at = d;
+                }
+                for (const DelayPath& o : prof_.paths) {
+                    const double d = o.delay + static_cast<double>(window_delay_), apart = std::fabs(std::fabs(d - at) - alias);
+                    if (apart > 0.05 * alias || crowded(q.del, d, kNone)) continue;
+                    const double m = energy(q.r, d, 0.0);
+                    if (m > b - 3.0 * v * std::sqrt(w)) { b = m; at = d; break; }
+                }
+                // A path is seen by every pilot. The edge of a filter or a notch
+                // stands at one or two, the same from symbol to symbol: no paths
+                // make that up but a handful packed closer than the band tells
+                // apart, whose places are chance and take the delay with them.
+                double alone = -1.0; size_t which = 0;
+                for (size_t k = 0; k < np; ++k) {
+                    if (take[k] == 0.0) continue;
+                    cd rm(0.0, 0.0); double mm = 0.0;
+                    for (size_t s = 0; s < W; ++s) {
+                        const cd m = h[s * np + k] - q.r[s * np + k];
+                        rm += times(q.r[s * np + k], std::conj(m)); mm += std::norm(m);
+                    }
+                    const double a = mm > 0.0 ? std::norm(rm) / mm : 0.0;
+                    if (a > alone) { alone = a; which = k; }
+                }
+                if (alone > b && alone >= v * chance && alone >= 3e-5 * e) {
+                    take[which] = 0.0;
+                    Fit m;
+                    m.del = q.del; m.apart = q.apart + 1;
+                    solve(m.del, m.r, m.g);
+                    m.left = settle(m.del, m.r, m.g, power(m.r));
+                    if (m.left < q.left) { q = std::move(m); continue; }
+                    take[which] = 1.0;
+                }
+                if (b < v * chance || b < 3e-5 * e) break;
+            }
+            Fit m;
+            m.del = q.del; m.del.push_back(at); m.apart = q.apart;
+            for (int pass = 0; pass < 3; ++pass)
+                for (size_t l = 0; l < m.del.size(); ++l) {
+                    std::vector<double> O = m.del; O.erase(O.begin() + static_cast<std::ptrdiff_t>(l));
+                    std::vector<cd> ro, go;
+                    solve(O, ro, go);
+                    m.del[l] = climb([&](double d) { return crowded(O, d, kNone) ? -1.0 : energy(ro, d, 0.0); }, m.del[l], 0.5 * ds, 4);
+                }
+            solve(m.del, m.r, m.g);
+            m.left = power(m.r);
+            if (L > 0) m.left = settle(m.del, m.r, m.g, m.left);
+            if (L > 0 && !(m.left < q.left)) break;
+            q = std::move(m);
+        }
+        while (q.del.size() > 1) {
+            const double v = q.left / (w * (n - static_cast<double>(q.terms())));
+            Fit least;
+            for (size_t l = 0; l < q.del.size(); ++l) {
+                Fit m;
+                m.apart = q.apart;
+                m.del = q.del; m.del.erase(m.del.begin() + static_cast<std::ptrdiff_t>(l));
+                solve(m.del, m.r, m.g);
+                m.left = settle(m.del, m.r, m.g, power(m.r));
+                if (least.del.empty() || m.left < least.left) least = std::move(m);
+            }
+            if (least.left - q.left > v * chance) break;
+            q = std::move(least);
+        }
+        q.take = take;
+        return q;
+    };
+    double var = 0.0;
+    size_t apart = 0;
+    if (!seen) {
+        del.push_back(d0);
+        solve(del, r, g);
+        left = power(r);
+    } else {
+        Fit best_fit = grow({});
+        if (!prof_.paths.empty()) {
+            // The paths known, where they are held. One delay alone can match
+            // best at a place where no path is: two paths against each other
+            // turn the sign over the band, and so does half a period of a grid
+            // whose two sides do not line up. Both ways are fitted to the end,
+            // and what is left over decides, each path at its price.
+            std::vector<DelayPath> by = prof_.paths;
+            std::sort(by.begin(), by.end(), [](const DelayPath& x, const DelayPath& y) { return x.power > y.power; });
+            std::vector<double> known;
+            for (const DelayPath& o : by) if (known.size() < most) known.push_back(o.delay + static_cast<double>(window_delay_));
+            Fit held = grow(std::move(known));
+            const auto each = [&](const Fit& q) { return q.left / (w * (n - static_cast<double>(q.terms()))); };
+            const double v = std::min(each(best_fit), each(held));
+            if (held.left + v * chance * static_cast<double>(held.terms()) <=
+                best_fit.left + v * chance * static_cast<double>(best_fit.terms())) best_fit = std::move(held);
+        }
+        del = std::move(best_fit.del); r = std::move(best_fit.r); g = std::move(best_fit.g); left = best_fit.left;
+        take = std::move(best_fit.take); apart = best_fit.apart;
+    }
+    const size_t L = del.size();
+    const double fitted = n - static_cast<double>(apart);   // pilots
+    var = left / (w * (fitted - static_cast<double>(L)));
+    if (L > 0 && seen) {
+        // The drift again, with all the paths: the one that leaves the least.
+        double tc = 0.0; for (size_t s = 0; s < W; ++s) tc += pr_time_[s] / w;
+        const std::vector<cd> h0 = h;
+        const auto turned = [&](double v) {
+            for (size_t s = 0; s < W; ++s) { ramp(v * (pr_time_[s] - tc), t.data(), false); for (size_t k = 0; k < np; ++k) h[s * np + k] = times(h0[s * np + k], t[k]); }
+        };
+        std::vector<cd> r2, g2;
+        const double more = climb([&](double v) { turned(v); solve(del, r2, g2); return -power(r2); }, 0.0, 0.25 * dstep, 5);
+        const double fv = spread();
+        // How sharply the fit tells one drift from another: the gains are free
+        // from symbol to symbol, and several paths can make up for a wrong one.
+        const auto cost = [&](double v) { turned(v); solve(del, r2, g2); return power(r2); };
+        const double arm2 = 0.25 * dstep, sharp = (cost(more + arm2) - 2.0 * cost(more) + cost(more - arm2)) / (arm2 * arm2);
+        const double sr = std::max(12.0 * var / (2.0 * w0 * w0 * std::max(e / n - var * w, 0.1 * var) * fv) / std::max(len * len, 1.0),
+                                   sharp > 0.0 ? var / sharp : 1e6 * pr_rvar_);
+        pr_rvar_ += 1e-12 * static_cast<double>(p_.symbolLength() * p_.symbolLength());
+        const double k = pr_rvar_ / (pr_rvar_ + sr);
+        const double move = std::clamp(pr_drift_ + k * more, -dmax, dmax) - pr_drift_;
+        pr_rvar_ *= 1.0 - k;
+        turned(move); solve(del, r, g);
+        pr_drift_ += move;
+        for (double& d : del) d += move * (tm - tc);
+        left = power(r); var = left / (w * (fitted - static_cast<double>(L)));
+    }
+    if (apart > 0) {   // what the paths leave at the pilots they were not fitted to
+        for (size_t k = 0; k < np; ++k) if (take[k] == 0.0) for (size_t s = 0; s < W; ++s) r[s * np + k] = h[s * np + k];
+        for (size_t l = 0; l < L; ++l) {
+            ramp(del[l], t.data(), true);
+            for (size_t k = 0; k < np; ++k) if (take[k] == 0.0) for (size_t s = 0; s < W; ++s) r[s * np + k] -= times(g[s * L + l], std::conj(t[k]));
+        }
+    }
+    // Gains are free, delays common: what the paths leave is noise. A pilot's
+    // own amplitude brings it to a data cell's units.
+    double x2 = 0.0; for (size_t k = 0; k < np; ++k) x2 += std::norm(cd(alloc_.pilot_values[pf_pos_[k]])) / n;
+    // A filter's shape at a band edge is no sum of paths, and what the paths
+    // leave of it is the same at a pilot symbol after symbol. Noise is not:
+    // the figure read is what is left once that fixed part is taken out.
+    double moving = var;
+    if (L > 0 && seen) {
+        double sum = 0.0;
+        for (size_t k = 0; k < np; ++k) {
+            cd rm(0.0, 0.0); double mm = 0.0, rr = 0.0;
+            for (size_t s = 0; s < W; ++s) {
+                const cd m = h[s * np + k] - r[s * np + k];
+                rm += times(r[s * np + k], std::conj(m)); mm += std::norm(m); rr += std::norm(r[s * np + k]);
+            }
+            sum += mm > 0.0 ? std::max(rr - std::norm(rm) / mm, 0.0) : rr;
+        }
+        moving = std::min(var, sum / ((w - 1.0) * (n - static_cast<double>(L))));
+    }
+    out.noise = var * x2;
+    // Part of it may stand still: a notch beside 0 Hz, the edge of a filter, a
+    // path not found. Such a misfit is the same from symbol to symbol, and a
+    // Wiener filter told it is noise would smooth over a channel it can read.
+    // As in measureDelayProfile() it goes to the pilots it stands on and to the
+    // floor of the profile, and only what changes counts as noise.
+    std::vector<double> still(np, 0.0);
+    double fine = out.noise;
+    {
+        size_t two = 0;
+        for (size_t s = 0; s + 1 < W; ++s) {
+            if (pr_time_[s + 1] - pr_time_[s] > 1.5) continue;
+            ++two;
+            for (size_t k = 0; k < np; ++k) still[k] += std::real(std::conj(r[s * np + k]) * r[(s + 1) * np + k]);
+        }
+        double sum = 0.0;
+        for (double& m : still) {
+            m = two ? m / static_cast<double>(two) : 0.0;
+            if (!(two >= 8 && m > 4.0 * (left / (w * n)) / std::sqrt(2.0 * static_cast<double>(two)))) m = 0.0;
+            sum += take[static_cast<size_t>(&m - still.data())] * m;
+        }
+        if (sum > 0.0) fine = std::max(left / w - sum, 0.02 * left / w) / (fitted - static_cast<double>(L)) * x2;
+    }
+    out.signal = std::max(e / (w * n) - var, 1e-3 * var);
+    out.drift = pr_drift_;
+    out.paths = L;
+    pr_signal_ = pr_signal_ > 0.0 ? pr_signal_ + 0.25 * (out.signal - pr_signal_) : out.signal;
+    // Offset: the turn of the paths' gains from one symbol to the next.
+    cd turn(0.0, 0.0); double p1 = 0.0, times_sum = 0.0; size_t pairs = 0;
+    for (size_t s = std::min(W, pr_kept_); s + 1 < W; ++s) {   // before them another correction was in force
+        if (pr_time_[s + 1] - pr_time_[s] > 1.5) continue;
+        for (size_t k = 0; k < np; ++k) {
+            const cd a = h[s * np + k] - r[s * np + k], b = h[(s + 1) * np + k] - r[(s + 1) * np + k];
+            turn += std::conj(a) * b; p1 += std::norm(a);
+        }
+        ++pairs; times_sum += 0.5 * (pr_time_[s] + pr_time_[s + 1]);
+    }
+    const double T = static_cast<double>(p_.symbolLength()) / static_cast<double>(p_.sample_rate);
+    if (seen && pairs > 0 && p1 > 0.0) {
+        out.offset_hz = std::arg(turn) / (2.0 * M_PI * T);
+        out.offset_pairs = pairs;
+        out.offset_age = pr_t_ - times_sum / static_cast<double>(pairs);
+        // Neighboring pairs share a symbol, so the noise sum telescopes. What a
+        // moving channel turns does not: it goes one way for as long as the
+        // channel holds together, which the coherence of the pairs tells.
+        const double coh = std::min(1.0, std::abs(turn) / p1);
+        const double sn2 = static_cast<double>(L) * var / std::max(p1 / static_cast<double>(pairs), 1e-30);
+        const double lost = std::max(0.0, 1.0 - coh - sn2);
+        pr_fade_ = pr_fade_ < 0.0 ? lost : pr_fade_ + 0.25 * (lost - pr_fade_);
+        const double noise_turn = 1.5 * std::sqrt(sn2) / static_cast<double>(pairs) / (2.0 * M_PI * T);
+        out.offset_sigma = std::hypot(noise_turn, fadeTurnHz(pairs));
+    }
+    // Noise over about 600 degrees of freedom.
+    const double dof = w * (fitted - static_cast<double>(L));
+    const double a = std::min(1.0, dof / std::min(600.0, pr_noise_w_ + dof));
+    pr_noise_ = pr_noise_w_ > 0.0 ? (1.0 - a) * pr_noise_ + a * out.noise : out.noise;
+    pr_fine_  = pr_noise_w_ > 0.0 ? (1.0 - a) * pr_fine_ + a * fine : fine;
+    pr_read_ = pr_noise_w_ > 0.0 && pr_read_ > 0.0 ? (1.0 - a) * pr_read_ + a * moving * x2 : moving * x2;
+    pr_noise_w_ += dof;
+    noise_var_ = static_cast<float>(std::max(pr_fine_, 1e-9 * out.signal));
+    noise_bin_mean_ = noise_var_;
+    if (!cn_on_ || !cn_.have()) for (const CarrierRun& run : alloc_.runs)
+        for (size_t j = 0; j < run.count; ++j) noise_bin_[run.first_bin + j] = noise_var_;
+    snr_db_ = static_cast<float>(10.0 * std::log10(out.signal / std::max(pr_read_, 1e-9 * out.signal)));
+    prof_noise_ = static_cast<double>(noise_var_) / out.signal;
+    prof_var_ = static_cast<double>(noise_var_);
+    if (L > 0 && !seen) window_delay_ = static_cast<float>(d0);
+    else if (L > 0) {
+        std::vector<double> pw(L, 0.0); double all = 0.0; size_t ref = 0;
+        for (size_t l = 0; l < L; ++l) {
+            for (size_t s = 0; s < W; ++s) pw[l] += std::norm(g[s * L + l]) / w;
+            pw[l] = std::max(pw[l] - var / n, 0.05 * pw[l]); all += pw[l];
+        }
+        double top = 0.0; for (double v : pw) top = std::max(top, v);
+        double near = 1e9;
+        for (size_t l = 0; l < L; ++l)
+            if (pw[l] > 0.1 * top && std::fabs(del[l] - static_cast<double>(window_delay_)) < near) { near = std::fabs(del[l] - static_cast<double>(window_delay_)); ref = l; }
+        const double moved = del[ref] - static_cast<double>(window_delay_);
+        window_delay_ = static_cast<float>(del[ref]);
+        prof_.paths.clear(); prof_.strays.clear();
+        for (size_t l = 0; l < L; ++l) prof_.paths.push_back({del[l] - del[ref], pw[l] / all});
+        prof_.path_half = kPathHalfWidth;
+        std::vector<double> rest(np);
+        for (size_t k = 0; k < np; ++k) { still[k] /= aw[k] * aw[k]; rest[k] = still[k] + var / (aw[k] * aw[k]); }
+        std::nth_element(rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(np / 2), rest.end());
+        const double lone = kStrayFactor * rest[np / 2];
+        double even = 0.0; size_t among = 0;
+        for (size_t k = 0; k < np; ++k) {
+            if (still[k] > lone) prof_.strays.push_back({static_cast<int>(pf_freq_[k]), still[k] / out.signal});
+            else { even += still[k]; ++among; }
+        }
+        prof_.floor_power = std::max(kFloorShare, among ? even / static_cast<double>(among) / out.signal : 0.0);
+        applyDelayProfile();
+        if (mmse_) {
+            mmse_->moveReference(moved);
+            mmse_->setCommonDelay(window_delay_);
+            // The edge of a filter bends the channel over every pilot from some
+            // place to the band's end: those are as good as any, and counted as
+            // noisy they would leave the carriers beside them to be made up from
+            // the paths. A notch stands at one pilot and says nothing about the
+            // carriers beside it.
+            std::vector<uint8_t> edge(np, 0);
+            for (size_t k = np; k-- > np / 2 && still[k] > lone;) edge[k] = 1;
+            for (size_t k = 0; k < np / 2 && still[k] > lone; ++k) edge[k] = 1;
+            DelayProfile told = prof_;
+            told.strays.erase(std::remove_if(told.strays.begin(), told.strays.end(), [&](const StrayCarrier& q) {
+                for (size_t k = 0; k < np; ++k) if (edge[k] && static_cast<int>(pf_freq_[k]) == q.freq) return true;
+                return false; }), told.strays.end());
+            mmse_->setDelayProfile(told, prof_noise_);
+            if (cn_on_ && cn_w_.size() == np) {
+                // The noise of a pilot is that of the cells beside it, and they
+                // hold the error of the channel estimate: a pilot counted as
+                // noisy for that would make the estimate worse, and the cells
+                // noisier. So it is no more than what the pilot itself scatters,
+                // with room for the chance in so few symbols.
+                std::vector<double> own(np), level(np);
+                for (size_t k = 0; k < np; ++k) {
+                    double m = 0.0;
+                    for (size_t s = 0; s < W; ++s) m += std::norm(r[s * np + k]);
+                    own[k] = std::max(m / (static_cast<double>(W) * aw[k] * aw[k]) - still[k], 0.0);
+                    level[k] = own[k] * static_cast<double>(cn_wp_[pf_pos_[k]]);
+                }
+                std::nth_element(level.begin(), level.begin() + static_cast<std::ptrdiff_t>(np / 2), level.end());
+                const double usual = std::max(level[np / 2], 1e-30);
+                std::vector<float> rel(np);
+                for (size_t k = 0; k < np; ++k) {
+                    const bool notch = still[k] > lone && !edge[k];
+                    double q = 1.0 / std::max(notch ? cn_w_[k] : static_cast<double>(cn_wp_[pf_pos_[k]]), 1e-6);
+                    if (!notch) q *= std::clamp(1.5 * own[k] / usual * static_cast<double>(cn_wp_[pf_pos_[k]]), 0.1, 1.0);
+                    rel[k] = static_cast<float>(std::pow(10.0, 0.1 * std::round(10.0 * std::log10(q))));
+                }
+                mmse_->setPilotNoise(std::move(rel));
+            }
+            mmse_->rebuildWeights();
+        }
+    }
+    if (ahead > 0.0 || step_ahead != 0.0) {
+        window_delay_ += static_cast<float>(pr_drift_ * ahead + step_ahead);
+        if (L > 0 && seen && mmse_) mmse_->setCommonDelay(window_delay_);
+    }
+    pr_pow_.assign(np, 0.0);
+    for (size_t s = 0; s < W; ++s) for (size_t k = 0; k < np; ++k) pr_pow_[k] += std::norm(pr_h_[s * np + k]) / w;
+    // The next estimate wants its own frame and what makes up `want` symbols.
+    const size_t fresh = W - std::min(W, pr_kept_), keep = want > fresh ? std::min(W, want - fresh) : 0;
+    dropFirstPilotRows(W - keep);
+    pr_kept_ = pr_rows_;
+    out.ok = true;
+    return out;
+}

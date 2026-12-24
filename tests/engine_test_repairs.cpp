@@ -694,11 +694,11 @@ void testCalibrationTone(QCoreApplication& app) {
 
 struct BurstPt {
     double t = 0.0;
-    unsigned long long ok[2] = {0, 0}, bad[2] = {0, 0}, tx[2] = {0, 0};
+    unsigned long long ok[2] = {0, 0}, bad[2] = {0, 0}, tx[2] = {0, 0}, acq[2] = {0, 0};
     float agc = 0.f;
 };
 
-BurstPt grabPt(AppState& st, double t) {
+BurstPt grabPt(AudioEngine& eng, AppState& st, double t) {
     const Snapshot s = snapshot(st);
     BurstPt p;
     p.t = t;
@@ -706,6 +706,7 @@ BurstPt grabPt(AppState& st, double t) {
     p.ok[1]  = s.status.carrier2.stats.frames_ok;
     p.bad[1] = s.status.carrier2.stats.frames_bad;
     p.tx[1]  = s.status.carrier2.stats.frames_tx;
+    p.acq[0] = eng.acquisitionCount(); p.acq[1] = s.status.carrier2.acquisitions;
     std::lock_guard<std::mutex> lk(st.mtx);
     p.agc = st.agc_gain_db;
     return p;
@@ -736,17 +737,17 @@ BurstRun runBursts(QCoreApplication& app,
     for (int k = 0; k < cycles; ++k) {
         const double off = start_s + k * (on_s + off_s), on = off + off_s;
         const size_t kk = static_cast<size_t>(k);
-        steps.push_back({off, [=, &b](AudioEngine&, AppState& st) {
-                             b.at_off[kk] = grabPt(st, off);
+        steps.push_back({off, [=, &b](AudioEngine& eng, AppState& st) {
+                             b.at_off[kk] = grabPt(eng, st, off);
                              setKey(false, st);
                          }});
-        steps.push_back({on, [=, &b](AudioEngine&, AppState& st) {
+        steps.push_back({on, [=, &b](AudioEngine& eng, AppState& st) {
                              setKey(true, st);
-                             b.at_on[kk] = grabPt(st, on);
+                             b.at_on[kk] = grabPt(eng, st, on);
                          }});
         for (double t = on + 0.05; t < on + on_s - 1e-6; t += 0.05)
-            steps.push_back({t, [=, &b](AudioEngine&, AppState& st) {
-                                 b.probes[kk].push_back(grabPt(st, t));
+            steps.push_back({t, [=, &b](AudioEngine& eng, AppState& st) {
+                                 b.probes[kk].push_back(grabPt(eng, st, t));
                              }});
     }
     b.run = runEngine(app, setup, b.end_s, steps);
@@ -764,6 +765,7 @@ struct BurstStats {
     double first_s = -1.0;
     unsigned long long tx = 0, ok = 0, bad = 0;
     long long tx_through = -1, ok_through = -1;
+    bool lock_kept = false;   // no tune-in from the key-off before the burst to the gap after it
     float agc_first = 0.f, agc_steady = 0.f;
 };
 
@@ -788,6 +790,7 @@ BurstStats burstStats(const BurstRun& b, int k, size_t c) {
         const BurstPt& next_on = b.at_on[kk + 1];
         s.tx_through = static_cast<long long>(next_on.tx[c] - on.tx[c]);
         s.ok_through = static_cast<long long>(next_on.ok[c] - on.ok[c]);
+        s.lock_kept = next_on.acq[c] == b.at_off[kk].acq[c];
     }
     for (const BurstPt& p : b.probes[kk])
         if (p.ok[c] > on.ok[c]) {
@@ -1076,7 +1079,10 @@ void testSquelchOffFirstFrame(QCoreApplication& app) {
                 if (s.first_s >= 0.0) ++any;
                 if (s.tx_through >= 0) {
                     ++judged;
-                    if (s.ok_through == s.tx_through) ++whole;
+                    // A frame is judged by the codewords that end in it. When
+                    // the lock outlived the gap, those that end in the first
+                    // frame of the burst began in one that was never sent.
+                    if (s.ok_through == s.tx_through || (s.lock_kept && s.ok_through == s.tx_through - 1)) ++whole;
                 }
             }
             std::printf("  %s, carrier %zu: %d of %d bursts decode a frame; %d of %d (all but the last burst) have every frame made decoded by the end of the gap after it\n",

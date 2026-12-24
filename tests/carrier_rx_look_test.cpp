@@ -614,8 +614,12 @@ void noise(size_t pi) {
     const std::string tag = std::string(plans()[pi].name) + ", noise as strong as the signal in its place";
     std::printf("  %s: %d runs, the lock ends after at most %.2f s (%.2f preamble intervals), kept in %zu, made again in the noise %zu\n",
                 tag.c_str(), kRuns, most / s.cfg.ofdm.sample_rate, most / static_cast<double>(interval), kept, again);
-    // Two preambles missed in a row end it, and the check reads a little past the second.
-    check(kept == 0 && most <= 2.0 * static_cast<double>(interval + s.frameLen()), tag + ": the second missed preamble ends the lock");
+    // Two preambles missed in a row end it, and the check reads a little past the
+    // second. On SSB, with a preamble before every frame, three frames that decode
+    // nothing do: they follow the frame the noise began in and one that may end a
+    // codeword begun before it, and the check reads a little past the preamble after.
+    const double bound = pi == 1 ? 6.0 * static_cast<double>(interval) : 2.0 * static_cast<double>(interval + s.frameLen());
+    check(kept == 0 && most <= bound, tag + ": the missed preambles end the lock");
     check(again == 0 && moves == 0 && corrupt == 0, tag + ": nothing is found in the noise");
 }
 

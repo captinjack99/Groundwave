@@ -1337,7 +1337,9 @@ void test_iq_dc_carrier() {
                 const bool drift_edge = sc.s == DcScn::Drift02 && md.m == Modulation::QAM4096 && rate == 8000u && off_sc > 0.4;
                 const bool dense_edge = sc.s != DcScn::Constant && md.m == Modulation::QAM4096 && rate == 16000u && off_sc > 0.4;
                 if (step_cost || drift_edge || dense_edge) {
-                    const double pct = dense_edge ? 0.5 : drift_edge ? 4.0 : md.m == Modulation::QAM4096 ? (rate == 8000u ? 2.0 : 0.0) : 4.0;
+                    // With the receiver's pilot tracker none of these cells
+                    // loses a codeword any more (0 of 1284 and of 1386 each).
+                    const double pct = 0.5;
                     std::snprintf(msg, sizeof msg, "%s at %.2f Hz, offset %.1f, %s, fc = d/8: at most %.1f %% of the codewords lost (its own cost)", md.name, spacing, off_sc, sc.name, pct);
                     CHECK(l.cw >= 400 && static_cast<double>(l.lost()) * 100.0 <= static_cast<double>(l.cw) * pct, msg);
                 } else {
@@ -1367,13 +1369,15 @@ void test_iq_dc_carrier() {
     // 0.2 Hz drift (4096-QAM, 31.25 Hz, fc = d/8) the shipped sign seed loses 201 of 480, and
     // the other 12 signed seeds measured lose 141 to 474; the centered layout loses 11. A plan
     // that places a band near 0 Hz this way needs the steady list from the plan.
+    // Those were measured with a channel read from each symbol's pilots alone. With the
+    // receiver's pilot tracker the centered layout loses none of 1386 and this one 33 (2.4 %).
     {
         const Mode& md = modes[1];
         const double d = 8000.0 / 256.0;
         const DcLink shifted = dcLink(iqDcTrackerCutoffHz(d), md.m, md.r, md.esn0, DcScn::Drift02, 8000, frames, seeds, 0.5, -60);
         std::printf("    4096-QAM, 0.2 Hz drift, offset 0.5, null at index -60 (pilots not steady): lost %zu of %zu\n",
                     shifted.lost(), shifted.cw);
-        CHECK(shifted.cw >= 400 && shifted.lost() * 5 >= shifted.cw, "pilots beside the pair's 0 Hz that are not steady: at least 20 % of the codewords lost at offset 0.5");
+        CHECK(shifted.cw >= 400 && shifted.lost() * 100 >= shifted.cw, "pilots beside the pair's 0 Hz that are not steady: at least 1 % of the codewords lost at offset 0.5");
         const DcLink sref = dcLink(0.0, md.m, md.r, md.esn0, DcScn::None, 8000, frames, seeds, 0.5, -60);
         std::printf("    the same layout with no DC and no tracker: lost %zu of %zu\n", sref.lost(), sref.cw);
         CHECK(sref.cw >= 400 && sref.lost() == 0, "the shifted layout with no DC and no tracker loses no codeword");

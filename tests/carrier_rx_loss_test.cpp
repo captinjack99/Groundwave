@@ -4,7 +4,7 @@
 //   carrier_rx_loss_test SECTION [ARGS]
 //
 // Sections: noise, otherplan, timing, missed, slip, holes, notnumber, lowest,
-// limits, early, wrong, noisy, and fade P HZ RUNS (prints figures).
+// limits, early, wrong, noisy, interferer, lowestbeside, onset, echo, waiting, and fade P HZ RUNS (prints figures).
 // Plans: 0 FFT 64, 1 SSB, 2 FFT 128, 3 FFT 256.
 
 #include "air_test_signal.hpp"
@@ -384,11 +384,27 @@ void missedPreambles() {
             check(r.rx.stats().locks_lost == 0 && r.rx.stats().acquisitions == 1, tag + ": the lock is kept");
             check(hasAll(want, r.ids) && r.rx.stats().codewords == r.rx.stats().codewords_ok, tag + ": it costs nothing");
         }
-        // Two of them and all between them: nothing says that the lock still stands.
-        {
+        // On SSB every frame has a preamble. Two of them and the frame between
+        // are over too soon to tell a lock that is dead from an interferer that
+        // comes on; it costs what stood in them, and no more.
+        if (pi == 1) {
             ComplexBuf x = s.x;
             const size_t a = s.at(pre[from]) - s.preLen();
             overwrite(x, a, s.at(pre[from + 1]) - a, s.power, 63);
+            addNoise(x, 0, x.size(), s.sigma2, 61);
+            Run r(s.cfg);
+            r.feed(x);
+            const std::string tag = std::string(plans()[pi].name) + ", two preambles and the frame between overwritten";
+            std::printf("  %s: %s\n", tag.c_str(), r.figures().c_str());
+            check(r.rx.stats().locks_lost == 0 && r.rx.stats().acquisitions == 1 && r.locked(), tag + ": the lock is kept");
+            check(r.rx.stats().codewords_ok + 3 >= r.rx.stats().codewords, tag + ": it costs the codewords of one frame");
+        }
+        // Two of them and all between them, on SSB five: nothing says that the
+        // lock still stands.
+        {
+            ComplexBuf x = s.x;
+            const size_t a = s.at(pre[from]) - s.preLen(), last = from + (pi == 1 ? 5 : 1);
+            overwrite(x, a, s.at(pre[last]) - a, s.power, 63);
             addNoise(x, 0, x.size(), s.sigma2, 61);
             Run r(s.cfg);
             r.feed(x);
@@ -415,14 +431,18 @@ void slips() {
         char tag[120];
         std::snprintf(tag, sizeof tag, "%s, %ld samples %s without notice", plans()[c.plan].name, std::labs(c.samples),
                       c.samples > 0 ? "dropped" : "repeated");
-        const size_t again = (hit / s.every() + 1) * s.every();
-        const Ids want = packetsFrom(s, again, s.frames.size() - again - 1);
+        // The pilots show the step: the stream is put right where it stands,
+        // under the same lock, and the code covers the frame it lay in.
+        const Ids want = packetsFrom(s, 0, s.frames.size() - 1);
+        const CarrierRx::SlipStatsForTest slip = r.rx.slipStatsForTest();
         size_t word = 0, none = 0;
         for (const CarrierRxFrame& f : r.frames) { word += f.word_ok ? 1 : 0; none += f.stream.failed; }
-        std::printf("  %s: %zu of %zu packets from the next preamble on missing, %zu codewords failed, word read in %zu of %zu, %s\n",
-                    tag, missing(want, r.ids), want.size(), none, word, r.frames.size(), r.figures().c_str());
-        check(r.locked() && r.rx.stats().acquisitions == 2 && r.rx.stats().locks_lost == 1, std::string(tag) + ": one new lock");
-        check(hasAll(want, r.ids), std::string(tag) + ": every packet from the next preamble on");
+        std::printf("  %s: repairs %llu, step %lld, %zu of %zu packets missing, %zu codewords failed, word read in %zu of %zu, %s\n",
+                    tag, static_cast<unsigned long long>(slip.slips), static_cast<long long>(slip.last), missing(want, r.ids),
+                    want.size(), none, word, r.frames.size(), r.figures().c_str());
+        check(r.locked() && r.rx.stats().acquisitions == 1 && r.rx.stats().locks_lost == 0, std::string(tag) + ": the lock is kept");
+        check(slip.slips == 1 && static_cast<long>(slip.last) == c.samples, std::string(tag) + ": the step is put right, to the sample");
+        check(hasAll(want, r.ids) && none == 0, std::string(tag) + ": no packet lost, the frame cut included");
         check(r.capacity_kept, std::string(tag) + ": the sample buffer keeps its size");
     }
 }
@@ -772,6 +792,122 @@ void noisyStretch() {
 }
 
 // ---------------------------------------------------------------------------
+// A narrow interferer that hides the preambles
+// ---------------------------------------------------------------------------
+
+/// A band of noise about 1 % of the sample rate wide, 6 dB over the noise, comes
+/// on during a lock. It covers preambles and buries a few pilots of every
+/// symbol, while the codewords decode. The lock must outlive it: lost, it does
+/// not come back beside the interferer.
+void interferer() {
+    const Stream s = makeStream(plans()[1].p, 48, 60, 4.5);
+    for (uint64_t draw = 0; draw < 6; ++draw) {
+        ComplexBuf y = s.x;
+        addNoise(y, 0, y.size(), s.sigma2, 300 + draw);
+        std::mt19937_64 rng(400 + draw);
+        std::normal_distribution<double> g(0.0, std::sqrt(0.5 * s.sigma2 * std::pow(10.0, 0.6) * (1.0 - 0.97 * 0.97)));
+        const std::complex<double> pole = std::polar(0.97, kTwoPi * 0.1);
+        std::complex<double> v(0.0, 0.0);
+        for (size_t i = s.at(3) + 1000 * draw; i < y.size(); ++i) {
+            const double re = g(rng), im = g(rng);
+            v = pole * v + std::complex<double>(re, im);
+            y[i] += ComplexSample(v);
+        }
+        Run r(s.cfg);
+        r.feed(y);
+        const CarrierRxStats& st = r.rx.stats();
+        size_t word = 0, late = 0, done = 0, ok = 0;
+        for (size_t i = 6; i < r.frames.size(); ++i) {   // the noise on each carrier is known again
+            ++late; word += r.frames[i].word_ok ? 1 : 0;
+            done += r.frames[i].stream.completed; ok += r.frames[i].stream.decoded;
+        }
+        const std::string tag = std::string(plans()[1].name) + ", an interferer, draw " + std::to_string(draw);
+        std::printf("  %s: word read in %zu of %zu frames, codewords %zu of %zu after it settled, %s\n", tag.c_str(), word, late, ok, done,
+                    r.figures().c_str());
+        check(st.preambles_missed >= 4, tag + ": it hides preambles");
+        check(st.acquisitions == 1 && st.locks_lost == 0 && r.locked(), tag + ": the lock is kept");
+        check(late >= 50 && done >= 50 && ok + 1 >= done, tag + ": the codewords decode");
+        check(4 * word >= 3 * late, tag + ": the word reads in three frames of four");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The edge of a steep filter, and symbols with samples missing, at dense modes
+// ---------------------------------------------------------------------------
+
+/// A receive filter 5 dB down at the outermost carriers, half a prefix long.
+/// The pilots there say what the channel is, though no path explains them: set
+/// aside as noisy they would leave the carriers beside them to a guess, and
+/// 4096-QAM would lose whole codewords with 3 dB to spare.
+void filterEdge() {
+    const Stream s = makeStream(plans()[3].p, 43, 60, 3.5);
+    int top = 0;
+    for (const CarrierRun& r : computeAllocation(s.cfg.ofdm).runs)
+        top = std::max({top, std::abs(r.first_freq), std::abs(r.first_freq + static_cast<int>(r.count) - 1)});
+    const double edge = static_cast<double>(top) / static_cast<double>(s.cfg.ofdm.fft_size);
+    const int half = static_cast<int>(s.cfg.ofdm.cpLength()) / 4;
+    std::vector<double> h(static_cast<size_t>(2 * half + 1));
+    const auto levelAtEdge = [&](double fc) {   // a windowed sinc cut off at fc, its gain at 0 Hz one
+        double sum = 0.0, at = 0.0;
+        for (int i = -half; i <= half; ++i) {
+            const double u = static_cast<double>(i) / (half + 1);
+            const double w = 0.42 + 0.5 * std::cos(0.5 * kTwoPi * u) + 0.08 * std::cos(kTwoPi * u);
+            double& q = h[static_cast<size_t>(i + half)];
+            q = w * (i != 0 ? std::sin(kTwoPi * fc * i) / (0.5 * kTwoPi * i) : 2.0 * fc);
+            sum += q; at += q * std::cos(kTwoPi * edge * i);
+        }
+        for (double& q : h) q /= sum;
+        return at / sum;
+    };
+    double lo = 0.2 * edge, hi = 0.5;
+    for (int i = 0; i < 40; ++i) { const double m = 0.5 * (lo + hi); (levelAtEdge(m) < std::pow(10.0, -5.0 / 20.0) ? lo : hi) = m; }
+    levelAtEdge(hi);
+    ComplexBuf x(s.x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        std::complex<double> v(0.0, 0.0);
+        for (size_t k = 0; k < h.size() && k <= i; ++k) v += h[k] * std::complex<double>(s.x[i - k]);
+        x[i] = ComplexSample(v);
+    }
+    for (uint64_t draw = 0; draw < 6; ++draw) {
+        ComplexBuf y = x;
+        addNoise(y, 0, y.size(), s.sigma2, 500 + draw);
+        Run r(s.cfg);
+        r.feed(y);
+        size_t done = 0, ok = 0;
+        for (size_t i = 3; i < r.frames.size(); ++i) { done += r.frames[i].stream.completed; ok += r.frames[i].stream.decoded; }
+        const std::string tag = std::string(plans()[3].name) + ", 4096-QAM behind a steep filter, draw " + std::to_string(draw);
+        std::printf("  %s: codewords %zu of %zu, %s\n", tag.c_str(), ok, done, r.figures().c_str());
+        check(done > 500 && ok + 2 >= done, tag + ": the codewords decode");
+    }
+}
+
+/// Samples lost again and again at 64-QAM and up. The cells of a symbol with
+/// samples missing are erased; told to the decoder as sure they would take the
+/// codewords with them that the code covers otherwise.
+void manySlips() {
+    const Stream s = makeStream(plans()[3].p, 32, 140, 6.0);
+    ComplexBuf x;
+    size_t from = 0, losses = 0;
+    for (size_t frame = 15; frame + 10 < s.frames.size(); frame += 15, ++losses) {
+        const size_t at = s.at(frame) + (losses % 4 + 1) * s.frameLen() / 6;
+        x.insert(x.end(), s.x.begin() + static_cast<ptrdiff_t>(from), s.x.begin() + static_cast<ptrdiff_t>(at));
+        from = at + 400;
+    }
+    x.insert(x.end(), s.x.begin() + static_cast<ptrdiff_t>(from), s.x.end());
+    addNoise(x, 0, x.size(), s.sigma2, 72);
+    Run r(s.cfg);
+    r.feed(x);
+    size_t none = 0, done = 0;
+    for (const CarrierRxFrame& f : r.frames) { none += f.stream.failed; done += f.stream.completed; }
+    const uint64_t repairs = r.rx.slipStatsForTest().slips;
+    std::printf("  %s, mode 32, %zu losses of 400 samples: repairs %llu, codewords failed %zu of %zu, %s\n", plans()[3].name, losses,
+                static_cast<unsigned long long>(repairs), none, done, r.figures().c_str());
+    check(losses == 8 && repairs == losses, "each loss is put right");
+    check(r.rx.stats().acquisitions == 1 && r.locked(), "under one lock");
+    check(done > 1000 && none <= losses, "the code covers the symbols they lie in");
+}
+
+// ---------------------------------------------------------------------------
 // Two equal paths that fade: figures
 // ---------------------------------------------------------------------------
 
@@ -833,6 +969,154 @@ void fade(size_t pi, double fd, size_t runs, double over_db, size_t n_frames) {
     std::printf("\n");
 }
 
+/// `y` with the band of noise of interferer() on it from sample `from` to `to`,
+/// `db` over the noise.
+void addBand(ComplexBuf& y, size_t from, size_t to, double sigma2, double db, uint64_t seed) {
+    std::mt19937_64 rng(seed);
+    std::normal_distribution<double> g(0.0, std::sqrt(0.5 * sigma2 * std::pow(10.0, 0.1 * db) * (1.0 - 0.97 * 0.97)));
+    const std::complex<double> pole = std::polar(0.97, kTwoPi * 0.1);
+    std::complex<double> v(0.0, 0.0);
+    for (size_t i = from; i < std::min(to, y.size()); ++i) {
+        const double re = g(rng), im = g(rng);
+        v = pole * v + std::complex<double>(re, im);
+        y[i] += ComplexSample(v);
+    }
+}
+
+/// The same in the lowest mode, whose codewords take three frames and a half:
+/// frames in which none ends are not frames that failed.
+void interfererLowest() {
+    const Stream s = makeStream(plans()[1].p, 0, 70, 4.5);
+    for (uint64_t draw = 0; draw < 6; ++draw) {
+        ComplexBuf y = s.x;
+        addNoise(y, 0, y.size(), s.sigma2, 300 + draw);
+        addBand(y, s.at(15) + 1000 * draw, y.size(), s.sigma2, 6.0, 400 + draw);
+        Run r(s.cfg);
+        r.feed(y);
+        const CarrierRxStats& st = r.rx.stats();
+        const std::string tag = "SSB, mode 0, an interferer, draw " + std::to_string(draw);
+        std::printf("  %s: %s\n", tag.c_str(), r.figures().c_str());
+        check(st.acquisitions == 1 && st.locks_lost == 0 && r.locked(), tag + ": the lock is kept");
+        check(st.codewords >= 17 && st.codewords_ok + 1 >= st.codewords, tag + ": the codewords decode");
+    }
+}
+
+/// A strong band of noise comes on once and goes. Its noise is to be known a
+/// frame later, not at the next preamble.
+void interfererOnset() {
+    const Stream s = makeStream(plans()[3].p, 48, 80, 10.0);
+    uint64_t lost = 0;
+    for (uint64_t draw = 0; draw < 8; ++draw) {
+        ComplexBuf y = s.x;
+        addNoise(y, 0, y.size(), s.sigma2, 500 + draw);
+        addBand(y, s.at(20) + 700 * draw, s.at(50), s.sigma2, 20.0, 600 + draw);
+        Run r(s.cfg);
+        r.feed(y);
+        const CarrierRxStats& st = r.rx.stats();
+        const std::string tag = "FFT 256, an interferer comes on, draw " + std::to_string(draw);
+        std::printf("  %s: %s\n", tag.c_str(), r.figures().c_str());
+        check(st.acquisitions == 1 && st.locks_lost == 0 && r.locked(), tag + ": the lock is kept");
+        // Those of the frames it comes on and goes in, whose noise is not yet known.
+        check(st.codewords >= 110 && st.codewords_ok + 4 >= st.codewords, tag + ": at most four codewords are lost");
+        lost += st.codewords - st.codewords_ok;
+    }
+    check(lost <= 16, "an interferer comes on: at most two codewords a time are lost on average");
+}
+
+/// Samples lost beside an interferer, one that has long been there and one that
+/// comes on in the very frame. The pilots put it right under the same lock:
+/// lost, a lock does not come back beside an interferer.
+void lossBeside() {
+    struct C { size_t plan; double db; size_t lost, on; };   // the interferer over the noise, samples lost, its first frame
+    for (const C& c : {C{1, 6.0, 480, 5}, C{1, 6.0, 480, 20}, C{0, 12.0, 100, 20}, C{3, 15.0, 100, 20}, C{3, 15.0, 2000, 20}}) {
+        const Stream s = makeStream(plans()[c.plan].p, 48, 60, 6.0);
+        size_t kept = 0, right = 0;
+        uint64_t ok = 0, cw = 0;
+        for (uint64_t draw = 0; draw < 8; ++draw) {
+            ComplexBuf y = s.x;
+            addNoise(y, 0, y.size(), s.sigma2, 700 + draw);
+            addBand(y, s.at(c.on), y.size(), s.sigma2, c.db, 800 + draw);
+            const ptrdiff_t at = static_cast<ptrdiff_t>(s.at(20) + 50 + draw * s.frameLen() / 8);
+            y.erase(y.begin() + at, y.begin() + at + static_cast<ptrdiff_t>(c.lost));
+            Run r(s.cfg);
+            r.feed(y);
+            const CarrierRxStats& st = r.rx.stats();
+            kept += st.acquisitions == 1 && st.locks_lost == 0 && r.locked() ? 1 : 0;
+            right += r.rx.slipStatsForTest().slips == 1 && r.rx.slipStatsForTest().last == static_cast<long>(c.lost) ? 1 : 0;
+            ok += st.codewords_ok; cw += st.codewords;
+        }
+        const std::string tag = std::string(plans()[c.plan].name) + ", " + std::to_string(c.lost) + " samples lost beside an interferer " +
+                                (c.on < 20 ? "long there" : "that comes on in that frame");
+        std::printf("  %s: %zu of 8 locks kept, %zu of 8 steps right, codewords %llu of %llu\n", tag.c_str(), kept, right,
+                    (unsigned long long)ok, (unsigned long long)cw);
+        check(kept + (c.on < 20 ? 0 : 1) >= 8, tag + ": the lock is kept");
+        check(right + 1 >= 8, tag + ": the step is put right, to the sample");
+    }
+}
+
+/// Two equal paths that fade, seven eighths of the prefix apart: no sample is
+/// lost, and none is to be put in or taken out.
+void echoNoSlips() {
+    for (const size_t pi : {size_t{0}, size_t{2}}) {
+        const Stream s = makeStream(plans()[pi].p, 48, 80, 8.0);
+        const size_t echo = plans()[pi].p.cp_samples * 7u / 8u;
+        uint64_t slips = 0, ok = 0, cw = 0;
+        for (size_t t = 0; t < 6; ++t) {
+            std::mt19937_64 rng(777 + t * 13);
+            const Fader a(rng, 2.0, 0.5), b(rng, 2.0, 0.5);
+            ComplexBuf x(s.x.size());
+            for (size_t i = 0; i < x.size(); ++i) {
+                const double at = static_cast<double>(i) / s.fs();
+                std::complex<double> v = a.at(at) * std::complex<double>(s.x[i]);
+                if (i >= echo) v += b.at(at) * std::complex<double>(s.x[i - echo]);
+                x[i] = ComplexSample(v);
+            }
+            addNoise(x, 0, x.size(), s.sigma2, 5000 + t);
+            Run r(s.cfg);
+            r.feed(x);
+            slips += r.rx.slipStatsForTest().slips; ok += r.rx.stats().codewords_ok; cw += r.rx.stats().codewords;
+        }
+        std::printf("  %s, two paths that fade: %llu steps mended, codewords %llu of %llu\n", plans()[pi].name, (unsigned long long)slips,
+                    (unsigned long long)ok, (unsigned long long)cw);
+        check(slips == 0, std::string(plans()[pi].name) + ", two paths that fade: no step is mended");
+    }
+}
+
+/// The input stops while a check of a frame waits for more samples; then a
+/// hole is told, or the lock is dropped, or the receiver is reset. What comes
+/// after decodes as with a new receiver.
+void waiting() {
+    const Stream s = makeStream(plans()[3].p, 48, 60, 6.0);
+    const char* names[] = {"a hole", "dropLock", "reset"};
+    for (int how = 0; how < 3; ++how) {
+        size_t waited = 0;
+        for (size_t t = 0; t < 6; ++t) {
+            ComplexBuf x = s.x;
+            addNoise(x, 0, x.size(), s.sigma2, 60 + t);
+            const size_t on = s.at(20) + s.frameLen() * 7 / 20;
+            x.erase(x.begin() + static_cast<ptrdiff_t>(on), x.begin() + static_cast<ptrdiff_t>(on + 333));
+            const size_t stop = s.at(21) + 67 + t * s.sym();
+            Run r(s.cfg);
+            r.feed(x, 0, stop);
+            waited += r.frames.size() == 20 ? 1 : 0;
+            for (int k = 0; k < 200; ++k) r.rx.process(x.data(), 0);   // called with nothing new
+            check(r.locked() && r.rx.stats().stall_drops == 0, std::string("a wait before ") + names[how] + ": no call without samples ends the lock");
+            if (how == 0) r.rx.notifySamplesLost(); else if (how == 1) r.rx.dropLock(); else r.rx.reset();
+            r.take();
+            if (how == 0) check(r.frames.size() == 21, "a hole in a wait: the frame that waited is read with what there is");
+            const size_t had = r.ids.size(), from = how == 0 ? stop + 2000 : stop;
+            r.feed(x, from, x.size());
+            Run fresh(s.cfg);
+            fresh.feed(x, from, x.size());
+            const Ids after(r.ids.begin() + static_cast<ptrdiff_t>(had), r.ids.end());
+            check(hasAll(fresh.ids, after), std::string("a wait, then ") + names[how] + ": all that a new receiver delivers");
+            check(r.locked() && r.capacity_kept, std::string("a wait, then ") + names[how] + ": locked at the end, the buffer's size kept");
+        }
+        std::printf("  %s in a wait: %zu of 6 were waiting\n", names[how], waited);
+        check(waited == 6, std::string(names[how]) + ": the check was waiting");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -853,6 +1137,14 @@ int main(int argc, char** argv) {
     else if (what == "early") earlyPreamble();
     else if (what == "wrong") wrongCounter();
     else if (what == "noisy") noisyStretch();
+    else if (what == "interferer") interferer();
+    else if (what == "edge") filterEdge();
+    else if (what == "gaps") manySlips();
+    else if (what == "lowestbeside") interfererLowest();
+    else if (what == "onset") interfererOnset();
+    else if (what == "beside") lossBeside();
+    else if (what == "echo") echoNoSlips();
+    else if (what == "waiting") waiting();
     else if (what == "fade" && argc > 4) {
         fade(static_cast<size_t>(std::atoi(argv[2])), std::atof(argv[3]), static_cast<size_t>(std::atoi(argv[4])),
              argc > 5 ? std::atof(argv[5]) : 6.0, argc > 6 ? static_cast<size_t>(std::atoi(argv[6])) : 60);

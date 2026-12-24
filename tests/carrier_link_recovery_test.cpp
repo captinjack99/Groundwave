@@ -133,6 +133,7 @@ void testSamplesDropped(const std::vector<ModeCase>& modes) {
         const RxOut o = finish(rx, pk.sent);
         const Missing m = missingOf(o.d, t, pk.sent.size());
         const size_t bad = badCodewords(o.frames);
+        const CarrierRx::SlipStatsForTest slip = rx.slipStatsForTest();
         char msg[320];
         std::snprintf(msg, sizeof msg,
             "%s: lost %llu (last loss %d), acquisitions %llu, state %s, window moved back %llu times, %zu bad codewords, "
@@ -144,18 +145,22 @@ void testSamplesDropped(const std::vector<ModeCase>& modes) {
         check(acq_before == 1, "locked before the hole");
         check(o.d.corrupt == 0 && o.d.in_order, "no corrupt packet, order kept");
         check(o.state == CarrierRxState::Locked, "locked at the end");
-        check(m.first + 3 >= 28 && m.last < next + 1, "only the packets from the hole to the next preamble are lost");
+        if (notify)
+            check(m.first + 3 >= 28 && m.last < next + 1, "only the packets from the hole to the next preamble are lost");
+        else
+            check(m.n == 0 && bad == 0, "no notice: no packet lost and no codeword fails, the frame cut included");
         if (notify) {
             check(st_after_notice == CarrierRxState::Searching && o.loss == CarrierLockLoss::SamplesLost,
                   "notifySamplesLost() drops the lock as SamplesLost");
             check(o.st.locks_lost == 1 && o.st.acquisitions == 2, "one lock lost with notice, and one made again");
             check(bad == 0, "with notice no codeword fails (the lock is dropped before the bad samples)");
         } else {
-            // 37 samples are past the cyclic prefix of 32 and inside the two the
-            // periodic check reaches: the receiver finds the preamble there,
-            // moves the window to it, and keeps the lock.
-            check(o.st.locks_lost == 0 && o.st.window_realigned == 1,
-                  "the displaced preamble, inside the check's reach, moves the window once and keeps the lock");
+            // The pilots show the step inside the frame it lies in: the samples
+            // go in as a gap, to the sample, under the same lock, and the next
+            // preamble stands where it is expected.
+            check(o.st.locks_lost == 0 && o.st.acquisitions == 1 && o.st.window_realigned == 0 && slip.slips == 1 &&
+                      slip.last == 37,
+                  "the dropped samples are put back to the sample, and the lock is kept");
         }
     }
 }

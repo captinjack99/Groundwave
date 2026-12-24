@@ -943,10 +943,26 @@ add_executable(carrier_air_alloc_test carrier_air_alloc_test.cpp)
 target_link_libraries(carrier_air_alloc_test gw_core)
 add_test(NAME carrier_air_alloc_test COMMAND carrier_air_alloc_test)
 
+# The noise of each carrier from its cells: with the vector instructions, and
+# with the plain loop. It needs the header alone.
+foreach(kind cell_noise_test cell_noise_plain_test)
+    add_executable(${kind} cell_noise_test.cpp)
+    target_include_directories(${kind} PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    add_test(NAME ${kind} COMMAND ${kind})
+endforeach()
+target_compile_definitions(cell_noise_plain_test PRIVATE GW_CELL_NOISE_PLAIN)
+
+# The pilots' tracker, driven directly.
+add_executable(pilot_refresh_test pilot_refresh_test.cpp)
+target_link_libraries(pilot_refresh_test gw_core)
+foreach(section held offset)
+    add_test(NAME pilot_refresh_test_${section} COMMAND pilot_refresh_test ${section})
+endforeach()
+
 # The stream receiver losing an attempt or a lock, and what it decodes after that.
 add_executable(carrier_rx_loss_test carrier_rx_loss_test.cpp)
 target_link_libraries(carrier_rx_loss_test gw_core)
-foreach(section noise otherplan timing clockloop missed slip holes notnumber lowest limits tiny early wrong noisy)
+foreach(section noise otherplan timing clockloop missed slip holes notnumber lowest limits tiny early wrong noisy interferer edge gaps lowestbeside onset beside echo waiting)
     add_test(NAME carrier_rx_loss_test_${section} COMMAND carrier_rx_loss_test ${section})
 endforeach()
 

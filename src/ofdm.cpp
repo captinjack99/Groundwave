@@ -1405,6 +1405,25 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     last_pilot_values_.resize(alloc_.pilotCount());
     for (size_t i = 0; i < alloc_.pilotCount(); ++i)
         last_pilot_values_[i] = fft_out_[alloc_.pilot_indices[i]];
+    if (pr_on_) {
+        pr_t_ += 1.0;
+        pr_known_step_ = 0.0;
+        if (pr_known_i_ < pr_known_.size()) {
+            pr_known_step_ = pr_known_[pr_known_i_] - pr_known_now_;
+            pr_known_now_  = pr_known_[pr_known_i_++];
+        }
+        if (!disc_pending_ && !hold_pending_) {
+            const size_t np = pf_pos_.size();
+            pr_h_.resize((pr_rows_ + 1) * np); pr_time_.resize(pr_rows_ + 1); pr_sh_.resize(pr_rows_ + 1); pr_kn_.resize(pr_rows_ + 1);
+            for (size_t k = 0; k < np; ++k) {
+                const size_t i = pf_pos_[k];
+                pr_h_[pr_rows_ * np + k] = std::complex<double>(last_pilot_values_[i]) /
+                    (std::complex<double>(alloc_.pilot_values[i]) * static_cast<double>(cur_sign_[i]));
+            }
+            pr_time_[pr_rows_] = pr_t_; pr_sh_[pr_rows_] = pr_shift_; pr_kn_[pr_rows_] = pr_known_now_;
+            ++pr_rows_;
+        }
+    }
 
 
     // A symbol marked with markDiscontinuity() holds a known step: its pilots
@@ -1434,9 +1453,11 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         }
         if (n > 0) disc_nv_ = static_cast<float>(e / static_cast<double>(n));
         disc_restart_ = true;
+        if (pr_on_ && pr_drift_have_) window_delay_ += static_cast<float>(pr_drift_ + pr_known_step_);
     } else if (held) {
         // The estimate, the window delay, and the smoothing state stay.
         ++sro_held_;
+        if (pr_on_ && pr_drift_have_) window_delay_ += static_cast<float>(pr_drift_ + pr_known_step_);
     } else if (mmse_ && wiener_active_) {
         // The channel moved at the step: the first symbol after it is taken
         // as it is, with no blend into the state from before it.
@@ -1449,7 +1470,10 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         // interpolation and put back after. The same measurement drives the
         // timing loops below.
         updatePilotLS(fft_out_);
-        if (grp_n_ > 1) {
+        if (pr_on_ && pr_drift_have_) {
+            // The delay and its drift of the last frames, not this symbol's.
+            window_delay_ += static_cast<float>(pr_drift_ + pr_known_step_);
+        } else if (grp_n_ > 1) {
             window_delay_ = trackProfileDelay();
         } else {
             const float held_at = window_delay_;
@@ -1533,10 +1557,15 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         // one of them would outweigh all the others.
         float pw = 0.f;
         for (size_t idx : alloc_.pilot_indices) pw += std::norm(ch_est_[idx]);
+        if (cn_on_ && cn_wp_.size() == alloc_.pilotCount()) {
+            pw = 0.f;
+            for (size_t i = 0; i < alloc_.pilotCount(); ++i) pw += std::norm(ch_est_[alloc_.pilot_indices[i]]) * cn_wp_[i];
+        }
         pw = pw > 0.f ? static_cast<float>(alloc_.pilotCount()) / pw : 0.f;
         for (size_t i = 0; i < alloc_.pilotCount(); ++i) {
             size_t idx = alloc_.pilot_indices[i];
-            eq_pilots.push_back(fft_out_[idx] * std::conj(ch_est_[idx]) * pw);
+            const float own = cn_on_ && cn_wp_.size() == alloc_.pilotCount() ? pw * cn_wp_[i] : pw;
+            eq_pilots.push_back(fft_out_[idx] * std::conj(ch_est_[idx]) * own);
             ref_pilots.push_back(alloc_.pilot_values[i] * cur_sign_[i]);
         }
         // CLOSED loop: detectResidual derotates the pilots by the correction
@@ -1699,6 +1728,8 @@ void OFDMDemodulator::notifyRetune(double delta_hz) {
     if (mmse_ && delta_hz != 0.0) mmse_->forgetRotation();
 }
 
+#include "ofdm_pilot_refresh.inl"
+
 void OFDMDemodulator::notifyWindowShift(int samples) {
     if (samples == 0) return;
     const size_t N = p_.fft_size;
@@ -1722,6 +1753,7 @@ void OFDMDemodulator::notifyWindowShift(int samples) {
     window_delay_   -= static_cast<float>(samples);
     applied_timing_ += samples;
     pre_shift_      += samples;
+    pr_shift_       += samples;
     if (mmse_) mmse_->shiftDelay(samples);
     for (size_t bin = 0; bin < pool_h_.size(); ++bin) {
         const long f = bin < N / 2 ? static_cast<long>(bin)
@@ -2687,7 +2719,10 @@ float OFDMDemodulator::refineWindowOffset(int best_tau) const {
 
 void OFDMDemodulator::estimateChannelFromPilots(const ComplexBuf& freq) {
     updatePilotLS(freq);
-    window_delay_ = trackWindowDelay();
+    // With the pilots' tracker the delay is the one of the last frames, not of
+    // this symbol, which may be silence.
+    if (pr_on_ && pr_drift_have_) window_delay_ += static_cast<float>(pr_drift_ + pr_known_step_);
+    else window_delay_ = trackWindowDelay();
     interpolateChannel(window_delay_);
 }
 
@@ -3037,6 +3072,74 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     }
     const double tau_pre = mlDelay(pre_num, pre_den, 0.0, static_cast<double>(N) / 4.0);
 
+    const bool weighed = cn_on_ && cn_wp_.size() == npil;
+    const auto pw = [&](size_t p) { return weighed ? static_cast<double>(cn_wp_[p]) : 1.0; };
+    // The gain by the paths the pilots showed (refreshFromPilots): their
+    // delays over the reference path are known, so what is left to find is one
+    // delay for all of them and a gain for each. A line over the neighboring
+    // bins cannot follow the ripple of an echo late in the prefix, whose period
+    // is shorter than the span the line is fitted over.
+    const bool by_paths = cn_on_ && prof_.paths.size() > 1;
+    const auto fitPaths = [&]() {
+        const size_t L = prof_.paths.size();
+        std::vector<cd> A(L * na), M(L * (L + 1)), g(L);
+        double all = 0.0, top = 0.0;
+        for (const DelayPath& q : prof_.paths) { all += q.power; top = std::max(top, q.power); }
+        const double sig = std::max(pr_signal_, 1e-12);
+        // What the paths explain with the reference path at `d`, and their gains.
+        const auto fit = [&](double d) {
+            for (size_t l = 0; l < L; ++l)
+                for (size_t k = 0; k < na; ++k)
+                    A[l * na + k] = std::polar(1.0, step * static_cast<double>(sfreq(act[k])) * (d + prof_.paths[l].delay));
+            for (size_t i = 0; i < L; ++i) {
+                cd b(0.0, 0.0);
+                for (size_t k = 0; k < na; ++k) b += tN[act[k]] * A[i * na + k];
+                M[i * (L + 1) + L] = b;
+                for (size_t j = 0; j < L; ++j) {
+                    cd m(0.0, 0.0);
+                    for (size_t k = 0; k < na; ++k) if (tD[act[k]] > 0.0) m += tD[act[k]] * A[i * na + k] * std::conj(A[j * na + k]);
+                    M[i * (L + 1) + j] = m;
+                }
+                M[i * (L + 1) + i] += noise_mean / (sig * std::max(prof_.paths[i].power / all, 1e-4));
+            }
+            std::vector<cd> b(L);
+            for (size_t i = 0; i < L; ++i) b[i] = M[i * (L + 1) + L];
+            for (size_t i = 0; i < L; ++i) {   // positive definite: no pivoting
+                const cd p = M[i * (L + 1) + i];
+                for (size_t j = i; j <= L; ++j) M[i * (L + 1) + j] /= p;
+                for (size_t m = 0; m < L; ++m) {
+                    if (m == i) continue;
+                    const cd q = M[m * (L + 1) + i];
+                    for (size_t j = i; j <= L; ++j) M[m * (L + 1) + j] -= q * M[i * (L + 1) + j];
+                }
+            }
+            double e = 0.0;
+            for (size_t i = 0; i < L; ++i) { g[i] = M[i * (L + 1) + L]; e += std::real(std::conj(b[i]) * g[i]); }
+            return e;
+        };
+        // The delay the coherent sum found is that of one of the strong paths.
+        double at = tau, most = -1.0;
+        for (const DelayPath& q : prof_.paths) {
+            if (q.power < 0.25 * top) continue;
+            const double e = fit(tau - q.delay);
+            if (e > most) { most = e; at = tau - q.delay; }
+        }
+        double st = 0.25 * static_cast<double>(N) /
+                    static_cast<double>(sfreq(act[na - 1]) - sfreq(act[0]) + 1);
+        for (int it = 0; it < 6; ++it) {
+            const double a = fit(at - st), b = fit(at + st), den = a - 2.0 * most + b;
+            const double mv = std::clamp(den < 0.0 ? 0.5 * st * (a - b) / den : (b > a ? st : -st), -st, st);
+            const double e = fit(at + mv);
+            if (e >= most) { most = e; at += mv; }
+            if (std::abs(mv) < 0.5 * st) st *= 0.25;
+        }
+        fit(at);
+        for (size_t k = 0; k < na; ++k) {
+            cd h(0.0, 0.0);
+            for (size_t l = 0; l < L; ++l) h += g[l] * std::conj(A[l * na + k]);
+            hp[act[k]] = h;
+        }
+    };
     auto build = [&](bool with_frame = true) {
         std::fill(tN.begin(), tN.end(), cd(0.0, 0.0));
         std::fill(tD.begin(), tD.end(), 0.0);
@@ -3047,8 +3150,8 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
             const cd rot = std::polar(1.0, -psi[s]);
             for (size_t p = 0; p < npil; ++p) {
                 const size_t bin = alloc_.pilot_indices[p];
-                tN[bin] += yx[s * npil + p] * rot;
-                tD[bin] += xx[p];
+                tN[bin] += yx[s * npil + p] * rot * pw(p);
+                tD[bin] += xx[p] * pw(p);
             }
         }
         tau = mlDelay(tN, tD, tau_pre, 8.0);
@@ -3089,13 +3192,14 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
             if (s0 > 0.0) a = det > 1e-6 * s0 * s0 ? (s2 * m0 - s1 * m1) / det : m0 / s0;
             hp[act[k]] = a * std::polar(1.0, -step * f * tau);
         }
+        if (by_paths) fitPaths();
     };
     auto refinePhases = [&]() {
         for (size_t s = 0; s < S; ++s) {
             if (marked(s)) continue;
             cd acc(0.0, 0.0);
             for (size_t p = 0; p < npil; ++p)
-                acc += std::conj(hp[alloc_.pilot_indices[p]]) * yx[s * npil + p];
+                acc += std::conj(hp[alloc_.pilot_indices[p]]) * yx[s * npil + p] * pw(p);
             if (std::abs(acc) > 0.0) psi[s] = std::arg(acc);
         }
         // The rotation moves slowly (a residual carrier offset), the raw
@@ -3160,7 +3264,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
                 const size_t bin = alloc_.pilot_indices[p];
                 const double w = step * static_cast<double>(sfreq(bin)) * since(s);
                 r[s * npil + p] = std::polar(1.0, w * dd);
-                v[s * npil + p] = std::conj(hp[bin]) * yx[s * npil + p] *
+                v[s * npil + p] = pw(p) * std::conj(hp[bin]) * yx[s * npil + p] *
                                   std::polar(1.0, w * (pool_drift_ - dd * static_cast<double>(steps)));
             }
         }
@@ -3187,7 +3291,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
                 for (size_t p = 0; p < npil; ++p) {
                     const size_t bin = alloc_.pilot_indices[p];
                     const double a = step * static_cast<double>(sfreq(bin)) * since(s);
-                    const cd u = std::conj(hp[bin]) * yx[s * npil + p] * std::polar(1.0, a * drift);
+                    const cd u = pw(p) * std::conj(hp[bin]) * yx[s * npil + p] * std::polar(1.0, a * drift);
                     c0 += u; c1 += u * a; c2 += u * (a * a);
                 }
                 const cd d1 = cd(0.0, 1.0) * c1;
@@ -3204,7 +3308,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
         // which every symbol is measured against.
         std::vector<double>& one = tD;
         std::fill(one.begin(), one.end(), 0.0);
-        for (size_t p = 0; p < npil; ++p) one[alloc_.pilot_indices[p]] = xx[p];
+        for (size_t p = 0; p < npil; ++p) one[alloc_.pilot_indices[p]] = xx[p] * pw(p);
         const double ss = delaySigma(one), sp = delaySigma(pre_den);
         sig_drift = st2 > 0.0 ? std::sqrt(ss * ss / st2 + sp * sp * st1 * st1 / (st2 * st2))
                               : std::numeric_limits<double>::infinity();
@@ -3217,7 +3321,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
                     const size_t bin = alloc_.pilot_indices[p];
                     cd& y = yx[s * npil + p];
                     y *= std::polar(1.0, step * static_cast<double>(sfreq(bin)) * drift * since(s));
-                    acc += std::conj(hp[bin]) * y;
+                    acc += std::conj(hp[bin]) * y * pw(p);
                 }
                 if (std::abs(acc) > 0.0) psi[s] = std::arg(acc);
             }
@@ -3240,7 +3344,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
         for (size_t p = 0; p < npil; ++p) {
             const size_t bin = alloc_.pilot_indices[p];
             const cd r = yx[s * npil + p] * rot - hp[bin] * xx[p];
-            e += std::norm(r) / std::max(xx[p], 1e-12);
+            e += std::norm(r) / std::max(xx[p], 1e-12) * pw(p);
             ref += noise_mean;
         }
     }
@@ -3261,8 +3365,8 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
                 const cd rot = std::polar(1.0, -psi[s]);
                 for (size_t p = 0; p < npil; ++p) {
                     const size_t bin = alloc_.pilot_indices[p];
-                    tN[bin] += yx[s * npil + p] * rot;
-                    tD[bin] += xx[p];
+                    tN[bin] += yx[s * npil + p] * rot * pw(p);
+                    tD[bin] += xx[p] * pw(p);
                 }
             }
             th[h] = mlDelay(tN, tD, tau_pre, 8.0);

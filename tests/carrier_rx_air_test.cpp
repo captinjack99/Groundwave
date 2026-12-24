@@ -60,6 +60,7 @@ struct Run {
     CarrierLockLoss loss = CarrierLockLoss::None;
     uint32_t first_counter = 0;
     uint32_t preamble_every = 0;
+    uint64_t slips = 0;   ///< repairs of samples lost or repeated
 };
 
 /// Damage done to the received samples before the receiver gets them.
@@ -161,6 +162,7 @@ Run run(const OFDMParams& ofdm, uint8_t mode, const Variant& v,
         if (rx.stats().locks_lost > 0) break;
     }
     r.stats = rx.stats();
+    r.slips = rx.slipStatsForTest().slips;
     r.state = rx.state();
     r.loss = rx.lastLockLoss();
     check(rx.gainShouldHold() == (r.state != CarrierRxState::Searching), "the gain holds exactly while not searching");
@@ -294,13 +296,16 @@ void controls(const std::vector<airtest::Plan>& plans) {
                 // by itself after it, and such a lock starts with held frames.
                 size_t n = 0, decoded = 0;
                 while (n < r.frames.size() && !r.frames[n].from_hold) decoded += r.frames[n++].stream.decoded;
-                std::printf("  %s: frames %zu, codewords %zu, then locks %llu, packets %zu, last loss %d\n", tag.c_str(), n,
-                            decoded, static_cast<unsigned long long>(r.stats.acquisitions - 1), r.got.size(),
-                            static_cast<int>(r.loss));
+                std::printf("  %s: frames %zu, codewords %zu, then locks %llu, moves %llu, repairs %llu, packets %zu, last loss %d\n",
+                            tag.c_str(), n, decoded, static_cast<unsigned long long>(r.stats.acquisitions - 1),
+                            static_cast<unsigned long long>(r.stats.lock_moves), static_cast<unsigned long long>(r.slips),
+                            r.got.size(), static_cast<int>(r.loss));
                 check(n > 0 && decoded == 0, tag + ": the lock decodes nothing");
+                // The pilots looked for are not the ones sent: a place where they
+                // happen to fit is no sign of samples lost.
+                check(r.slips == 0, tag + ": and no samples are put in or taken out");
                 // A wrong word shows in the pilots of every frame, and the lock
-                // moves. A wrong counter shows only after ten seconds without a
-                // codeword, more than this run holds (carrier_rx_loss_test, wrong).
+                // moves.
                 if (c.word_step != 0)
                     check(r.stats.lock_moves + r.stats.locks_lost > 0, tag + ": the lock ends");
             }

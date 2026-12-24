@@ -74,6 +74,15 @@ constexpr float SIGNAL_GONE_DB     = -20.f;
 // decide.
 constexpr uint32_t kAirPreamblesMissedLimit = 2;
 
+/// And, with the pilots followed, no sooner than this many frames in a row have
+/// decoded nothing. On SSB two preambles are two frames: an interferer that
+/// comes on hides them before its noise is known, and beside it the lock, once
+/// lost, does not come back.
+constexpr uint32_t kUndecodedFramesLimit = 3;
+/// And this many codewords in a row have failed: in the lowest mode one takes
+/// three frames and a half.
+constexpr uint32_t kUndecodedWordsLimit = 2;
+
 /// The look beside the lock (see CarrierRx::process). It begins after this many
 /// frames in a row that failed, when the pilots of as many frames in a row, and
 /// their sum, read as another mode's word.
@@ -173,6 +182,16 @@ constexpr double kDriftRateProcessFraction = 0.25;
 constexpr double kDriftRateMaxChange = 1.0;
 constexpr double kDriftMaxRateSubcarriers = 0.4;
 constexpr double kDriftRateDeadbandSigmas = 3.0;
+
+constexpr double kOtherWordClear = 8.0;     // another word this many times the noise better than the lock's: 1 noise frame in 50
+
+/// The filter of offset and rate (offsetRead), in subcarriers, a second, and
+/// shares of the largest rate followed.
+constexpr double kOffsetAtLock = 0.05;      ///< error of the offset a lock comes with
+constexpr double kOffsetWander = 0.003;     ///< random walk of the offset in a second
+constexpr double kRateWander = 0.03;        ///< of the rate
+constexpr double kOffsetFarSigmas = 4.0;
+constexpr double kOffsetSmall = 0.01;       ///< below this the carriers leak less than -35 dB into each other
 
 // The wide-offset search starts on the detector's own plateau trigger
 // (kShortTriggerDefault, 0.25), as the search without a range does. The short
@@ -341,7 +360,9 @@ struct CarrierRx::Impl {
     uint64_t   miss_from_abs = 0;     ///< end of the last preamble found
     uint64_t   frame_prev_abs = 0;    ///< start of the frame before the present one
     uint32_t   miss_run = 0;          ///< periodic preambles missed in a row, no frame read and decoded between
-    uint32_t   tune_miss_run = 0;     ///< the same count inside an attempt
+    uint32_t   undecoded_words = 0;   ///< codewords of this lock that failed since the last one that decoded
+    uint32_t   undecoded = 0;         ///< frames of this lock in a row in which no codeword decoded
+    uint32_t   tune_miss_run = 0;     ///< the count of missed preambles inside an attempt
 
     // ---- receive state ----
     CarrierRxState  state = CarrierRxState::Searching;
@@ -405,7 +426,93 @@ struct CarrierRx::Impl {
     double dr_prev_sigma = 0.0;  ///< its standard deviation, Hz
     double dr_prev_left  = 0.0;  ///< what the retune left of it, Hz
 
+    // The offset and its rate, by the pilots of every frame and the long
+    // symbols of every preamble: a Kalman filter of the two. The offset is the
+    // one over wide_hz, so what moves that knowingly leaves the state alone.
+    double fo_hz = 0.0, fo_rate = 0.0;              ///< at fo_at
+    double fo_p00 = 0.0, fo_p01 = 0.0, fo_p11 = 0.0;
+    double fo_at = -1.0;                            ///< absolute sample; below 0: nothing read in this lock
+    int    fo_odd = 0;                              ///< readings in a row far off to one side
+    double dr_phase = 0.0;                          ///< phase the chirps before the one in force ended with
+    double spacingHz() const { return sampleRate() / static_cast<double>(N); }
+    double rateLimit() const { return kDriftMaxRateSubcarriers * spacingHz() * sampleRate() / static_cast<double>(preambleCadence()); }
+    /// The offset over wide_hz at the absolute sample `at`.
+    double offsetAt(double at) const { return fo_at < 0.0 ? 0.0 : fo_hz + fo_rate * (at - fo_at) / sampleRate(); }
+
+    /// The offset over wide_hz was read as `z`, `sigma` its error, at sample `at`.
+    void offsetRead(double at, double z, double sigma) {
+        const double sc = spacingHz(), lim = rateLimit();
+        if (fo_at < 0.0) {
+            // The lock's own reading was that of its preamble.
+            fo_hz = fo_rate = 0.0; fo_at = std::min(at, static_cast<double>(buf_abs0 + rd) - dr_n); fo_odd = 0;
+            fo_p00 = kOffsetAtLock * sc * kOffsetAtLock * sc; fo_p01 = 0.0;
+            fo_p11 = cfg.follow_drift_rate ? 0.25 * lim * lim : 0.0;
+        }
+        const double dt = std::max(0.0, (at - fo_at) / sampleRate());
+        const double qf = kOffsetWander * sc, qr = cfg.follow_drift_rate ? kRateWander * lim : 0.0;
+        fo_hz += fo_rate * dt; fo_at = std::max(at, fo_at);
+        fo_p00 += dt * (2.0 * fo_p01 + dt * fo_p11) + dt * (qf * qf + dt * dt * qr * qr / 3.0);
+        fo_p01 += dt * fo_p11 + 0.5 * dt * dt * qr * qr;
+        fo_p11 += dt * qr * qr;
+        const double floor = 2e-5 * sc;
+        const double r2 = sigma * sigma + floor * floor, y = z - fo_hz;
+        // A reading far off is a bad one, and counts for no more than one just
+        // short of that. Three in a row to the same side are not bad readings.
+        const double far = kOffsetFarSigmas * std::sqrt(fo_p00 + r2);
+        double seen = y;
+        if (std::fabs(y) > far) {
+            fo_odd = y > 0.0 ? std::max(fo_odd, 0) + 1 : std::min(fo_odd, 0) - 1;
+            if (std::abs(fo_odd) >= 3) { fo_p00 += y * y; fo_odd = 0; }
+            else seen = std::copysign(far, y);
+        } else fo_odd = 0;
+        const double s = fo_p00 + r2, k0 = fo_p00 / s, k1 = fo_p01 / s;
+        fo_hz += k0 * seen;
+        fo_rate = std::max(-lim, std::min(lim, fo_rate + k1 * seen));
+        fo_p11 = std::max(0.0, fo_p11 - k1 * fo_p01);
+        fo_p01 *= 1.0 - k0;
+        fo_p00 *= 1.0 - k0;
+    }
+
+    /// The correction from buf[rd] on is brought to the offset read. False when
+    /// that would take it past the drift limit: the lock is dropped.
+    bool followOffset() {
+        if (fo_at < 0.0) return true;
+        const double sc = spacingHz(), fs = sampleRate(), at = static_cast<double>(buf_abs0 + rd);
+        const double rate = std::fabs(fo_rate) > kDriftRateDeadbandSigmas * std::sqrt(fo_p11) ? fo_rate : 0.0;
+        // The samples themselves are brought to the offset in the middle of the
+        // frame ahead, and the chirp turns about that: the preamble search and
+        // the slip check read the samples as they are.
+        const double t = dr_n / fs, half = 0.5 * static_cast<double>(frame_len) / fs;
+        const double now = fo_hz + rate * (at - fo_at) / fs, jump = now - dr_applied * t, want = now + rate * half;
+        // Left alone while it is neither clear of the reading's own error nor
+        // large enough to matter to the carriers.
+        const double sd = kDriftDeadbandSigmas * std::sqrt(fo_p00) + 2e-5 * sc, small = kOffsetSmall * sc;
+        const bool off = std::fabs(jump) > std::min(sd, small);
+        const bool turned = (rate == 0.0) != (dr_applied == 0.0) || std::fabs(rate - dr_applied) * 2.0 * half > 0.1 * small;
+        const bool ran = rate != 0.0 && std::fabs(want) > small;
+        if (!off && !turned && !ran) return true;
+        const double next = wide_hz + want;
+        if (std::fabs(next) > driftLimitHz() && std::fabs(next) > std::fabs(wide_hz)) { loseLock(CarrierLockLoss::DriftLimit); return false; }
+        dr_phase = std::fmod(dr_phase + kPi * dr_applied * t * t - kPi * rate * half * half, 2.0 * kPi);
+        retuneFrom(rd, want);
+        demod->notifyRetune(jump);
+        retunes.push_back({buf_abs0 + rd, want});
+        ++st.drift_retunes;
+        fo_hz -= want;
+        dr_n = -half * fs; dr_applied = rate;
+        return true;
+    }
+
+    /// The offset left on the preamble at buf[rd] is read.
+    void readPreambleOffset() {
+        double r = 0.0, sigma = 0.0;
+        const double at = static_cast<double>(buf_abs0 + rd) + static_cast<double>(long_off + cp) + 0.5 * static_cast<double>(N + (K - 1) * sym);
+        if (longCarrierResidual(rd, static_cast<double>(demod->fractionalCFOHz()), r, sigma, offsetAt(at)))
+            offsetRead(at, r, std::hypot(kDriftSigmaScale * sigma, demod->fadeTurnHz(K - 1)));
+    }
+
     void resetDriftRate(double n_at_frame_start) {
+        fo_at = -1.0; dr_phase = 0.0; fo_odd = 0; fo_hz = fo_rate = 0.0;
         dr_n = n_at_frame_start;
         dr_rate = 0.0; dr_var = 0.0; dr_applied = 0.0;
         dr_have_prev = false; dr_prev_sigma = 0.0; dr_prev_left = 0.0;
@@ -462,7 +569,7 @@ struct CarrierRx::Impl {
         const double fs = sampleRate();
         for (size_t i = 0; i < v.size(); ++i) {
             const double t = (n0 + static_cast<double>(i)) / fs;
-            const double a = std::fmod(kPi * dr_applied * t * t, 2.0 * kPi);
+            const double a = std::fmod(kPi * dr_applied * t * t + dr_phase, 2.0 * kPi);
             v[i] *= ComplexSample(static_cast<float>(std::cos(a)), static_cast<float>(-std::sin(a)));
         }
     }
@@ -480,6 +587,7 @@ struct CarrierRx::Impl {
             // The word and the counter reach the demodulator through the signs
             // of its pilots; the stream decoder is made at the first lock.
             air_signs = std::make_unique<AirPilotSigns>(cfg.air.pilots, airWordEncode(0, 0), 0);
+            slip_signs.clear();
             demod->setPilotSignSource(air_signs->source());
             air_stream = nullptr;
             const uint32_t pre_symbols = static_cast<uint32_t>(kAirPreambleShortSymbols + K);
@@ -550,7 +658,7 @@ struct CarrierRx::Impl {
         stall_consumed = 0; stall_steps = 0;
         lb_hold_on = false; lb_run = 0; lb_pre.clear();
         forgetLooks();
-        wsegs.clear(); buf_abs0 = 0; fe_pending.clear(); disc_marks.clear(); fe_held.clear();
+        wsegs.clear(); slip_gaps.clear(); buf_abs0 = 0; fe_pending.clear(); disc_marks.clear(); fe_held.clear();
         wide_on = false; wide_hz = 0.0; wide_step = 0.0; wide_theta = 0.0; fe_hz = 0.0;
         resetDriftRate(0.0);
         state = CarrierRxState::Searching;
@@ -712,7 +820,7 @@ struct CarrierRx::Impl {
     // ------------------------------------------------------------------
     // Buffers
     // ------------------------------------------------------------------
-    size_t avail() const { return buf.size() - rd; }
+    size_t avail() const { return buf.size() > rd ? buf.size() - rd : 0; }
     size_t rawAvail() const { return raw.size() - raw_rd; }
 
     void compact() {
@@ -845,6 +953,7 @@ struct CarrierRx::Impl {
         const ResampledBlock b = blocks[k];
         blocks.erase(blocks.begin() + static_cast<ptrdiff_t>(k), blocks.end());
         buf.resize(static_cast<size_t>(b.out - buf_abs0));
+        while (!slip_gaps.empty() && slip_gaps.back().to > static_cast<int64_t>(b.out)) slip_gaps.pop_back();
         farCut(b.out);
         raw_rd = static_cast<size_t>(b.in - raw_abs0);
         sfo = b.before;
@@ -1139,6 +1248,20 @@ struct CarrierRx::Impl {
     /// with the drift of the fastest clock rate.
     size_t farSpan() const { return (kFarCountPositions - 1) * sym + N + cp; }
 
+    /// The pilots' tracker can carry a lock across the preambles of a station
+    /// with another count: the slip check takes out the difference and every
+    /// frame decodes, so no search ever sees those preambles. After a preamble
+    /// that was missed or had to be mended, the next ones are looked at here.
+    /// The block is expected at buf[rd].
+    void farLookAtPreamble() {
+        const size_t lead = std::min(rd, 2 * sym);
+        const size_t from = rd - lead;
+        const size_t W = std::min(buf.size() - from, lead + pre_len + kFarCountMaxK * sym);
+        PreambleHit h = psearch->search(buf.data() + from, W);
+        h.body_start -= static_cast<long>(lead);
+        if (h.found && !h.side_lobe && static_cast<long>(rd) + h.body_start >= 0) farLook(h);
+    }
+
     /// The look at a run whose first body is x[0], sample `at` of the stream.
     void farTake(const ComplexSample* x, size_t n, uint64_t at, double offset_sc) {
         FarCountLook look;
@@ -1196,6 +1319,7 @@ struct CarrierRx::Impl {
     /// the pilots, and a run one symbol longer or shorter can be locked on too;
     /// the frames behind its next preamble are then a symbol out of place.
     void farMatched() {
+        far_suspect = false;
         far_count->matched(prov_offset_sc);
         st.far_long_syms = far_count->report();
     }
@@ -1209,6 +1333,9 @@ struct CarrierRx::Impl {
     std::array<FarWait, 3> far_wait;   ///< the first far_waiting of them, oldest first
     size_t far_waiting = 0;
     uint64_t far_same = 0;             ///< two looks closer than this are at one run
+    bool far_suspect = false;          ///< the last periodic preamble did not fit this end's count
+    bool slip_behind_pre = false;      ///< the frame waiting in slipCheck() has a preamble that was read
+    uint64_t slip_before = 0;          ///< slips mended before it was first checked
     std::optional<FarCount> far_count;
     double prov_offset_sc = 0.0;   ///< carrier offset of the preamble lockFrom() used, subcarriers
 
@@ -1585,6 +1712,42 @@ struct CarrierRx::Impl {
         return true;
     }
 
+    /// The same, read on the carriers, each by the noise known on it. The sum
+    /// over the samples takes in all that the input holds: beside an
+    /// interferer it follows that one, and its error, reckoned for white noise,
+    /// is far too small.
+    bool longCarrierResidual(size_t pos, double offset_hz, double& r_hz, double& sigma_hz, double expected_hz) {
+        const SampleBuf& noise = demod->noiseVariancePerBin();
+        if (noise.size() != N) return longSymbolResidual(pos, offset_hz, r_hz, sigma_hz, expected_hz);
+        if (!res_fft) res_fft = std::make_unique<FFTEngine>(N);
+        const double turn = offset_hz * 2.0 * kPi / sampleRate();
+        std::complex<double> corr(0.0, 0.0);
+        double ea = 0.0, eb = 0.0; size_t used = 0;
+        ComplexBuf in(N), now(N), before(N);
+        for (size_t k = 0; k < K; ++k) {
+            const ComplexSample* a = buf.data() + pos + long_off + cp + k * sym;
+            for (size_t i = 0; i < N; ++i)
+                in[i] = ComplexSample(std::complex<double>(a[i]) * std::polar(1.0, -std::fmod(turn * static_cast<double>(k * sym + i), 2.0 * kPi)));
+            res_fft->forward(in, now);
+            if (k > 0) for (size_t b = 0; b < N; ++b) {
+                if (!(noise[b] > 0.f)) continue;
+                const std::complex<double> x(before[b]), y(now[b]);
+                const double w = 1.0 / static_cast<double>(noise[b]);
+                corr += w * std::conj(x) * y; ea += w * std::norm(x); eb += w * std::norm(y); ++used;
+            }
+            before.swap(now);
+        }
+        if (!(std::norm(corr) > 0.0) || !(ea > 0.0) || !(eb > 0.0)) return false;
+        const double period = 2.0 * kPi / static_cast<double>(sym);
+        double d = std::arg(corr) / static_cast<double>(sym);
+        d -= period * std::round((d - expected_hz * 2.0 * kPi / sampleRate()) / period);
+        const double coh = std::min(1.0, std::abs(corr) / std::sqrt(ea * eb));
+        const double inv_snr = std::max(1.0 / coh - 1.0, 1e-9);
+        r_hz = d * sampleRate() / (2.0 * kPi);
+        sigma_hz = std::sqrt((inv_snr + 0.5 * inv_snr * inv_snr) / static_cast<double>(used)) / static_cast<double>(sym) * sampleRate() / (2.0 * kPi);
+        return true;
+    }
+
     /// At a periodic preamble of a locked receiver, before the channel
     /// estimate is refreshed from it: measure the offset left on the long
     /// symbols and retune the correction by it, from the start of the
@@ -1723,7 +1886,8 @@ struct CarrierRx::Impl {
             demod->widenNextRefresh();
             return false;   // the caller comes back: the check runs again on the moved window
         }
-        if (retuneForDrift()) return false;
+        if (tracking.pilots) { readPreambleOffset(); if (!followOffset()) return false; }
+        else if (retuneForDrift()) return false;
         // Refresh the channel estimate from the retransmitted preamble, then
         // consume it. The lock was never lost, so the demodulator keeps what
         // its loops have learned (PLL frequency, clock rate, fine timing) and
@@ -1731,6 +1895,11 @@ struct CarrierRx::Impl {
         ComplexBuf long_syms(
             buf.begin() + static_cast<ptrdiff_t>(rd + long_off),
             buf.begin() + static_cast<ptrdiff_t>(rd + pre_len));
+        if (tracking.pilots) {
+            const double mid = sfo_active ? knownDelay(buf_abs0 + rd + pre_len - K * sym / 2) : 0.0;
+            demod->preambleAhead(static_cast<double>(pre_len) / static_cast<double>(sym) - 0.5 * static_cast<double>(K - 1),
+                                        sfo_active ? &mid : nullptr);
+        }
         demod->processPreamble(long_syms, PreambleUse::Refresh, K);
         consume(pre_len);
         dr_n += static_cast<double>(pre_len);
@@ -1763,6 +1932,7 @@ struct CarrierRx::Impl {
         // per-bin vector is empty) taken at its own symbol.
         cells.assign(S * Nd, ComplexSample(0.f, 0.f));
         nv.assign(S * Nd, 0.f);   // 0 = erasure for the decoder
+        if (tracking.pilots) cell_h2.assign(S * Nd, 0.f);
         const auto& alloc = dm.allocation();
         double power = 0.0;
         // At low SNR the frame is equalized again from one estimate pooled
@@ -1770,15 +1940,16 @@ struct CarrierRx::Impl {
         // the per-symbol pass below still runs, for its loops and as the
         // fallback.
         const bool pooled = dm.pooledFrameWanted(cfg.pooled_estimate_threshold_db);
-        if (pooled) dm.beginFrameCapture(S, n0 / static_cast<double>(sym));
+        if (pooled) dm.beginFrameCapture(S, (tracking.pilots && &dm == demod.get() ? np_since : n0) / static_cast<double>(sym));
         dm.beginFrame();   // the frame's first symbol is symbol 0 of the pilot signs
+        std::vector<std::pair<size_t, double>> gapped;   // symbols a mended slip touches
         for (size_t s = 0; s < S; ++s) {
             one_sym.assign(buf.begin() + static_cast<ptrdiff_t>(at + s * sym),
                            buf.begin() + static_cast<ptrdiff_t>(at + (s + 1) * sym));
             // Squared in double: a float norm overflows past 1.8e19.
             for (const auto& v : one_sym)
                 power += static_cast<double>(v.real()) * v.real() + static_cast<double>(v.imag()) * v.imag();
-            if (chirp != 0.0) removeDriftChirp(one_sym, n0 + static_cast<double>(s * sym));
+            if (chirp != 0.0 || (dr_phase != 0.0 && &dm == demod.get())) removeDriftChirp(one_sym, n0 + static_cast<double>(s * sym));
             turnBack(one_sym, buf_abs0 + at + s * sym, turn_hz);
             eq.clear();
             // A front-end step inside the symbol's body: its pilots are not
@@ -1788,6 +1959,10 @@ struct CarrierRx::Impl {
             for (const uint64_t mk : disc_marks)
                 if (mk + discGuard() >= w0 + cp && mk < w0 + sym + discGuard()) disc = true;
             if (disc) dm.markDiscontinuity();
+            double gone = 0.0;
+            const bool gap = !slip_gaps.empty() && slipTouches(static_cast<int64_t>(w0), gone);
+            if (gap) { dm.holdNextSymbol(); gapped.push_back({s, gone}); }
+            else if (&dm == demod.get() && s >= slip_hold) dm.holdNextSymbol();
             if (!dm.demodulate(one_sym, eq) || eq.size() != Nd) continue;
             if (pilots_seen) (*pilots_seen)[s] = airPilotValues(dm.lastPilotValues());
             const ComplexBuf& H = dm.channelEstimate();
@@ -1799,6 +1974,7 @@ struct CarrierRx::Impl {
                 if (disc) v = std::max(v, dm.discontinuityNoiseVariance());
                 cells[s * Nd + i] = eq[i];
                 nv[s * Nd + i] = v / h2;
+                if (tracking.pilots) cell_h2[s * Nd + i] = disc ? 0.f : h2;
             }
         }
         if (pooled) {
@@ -1807,9 +1983,23 @@ struct CarrierRx::Impl {
             if (dm.poolFrame(pc, pn) && pc.size() == cells.size()) {
                 cells.swap(pc);
                 nv.swap(pn);
+                if (tracking.pilots) {
+                    const SampleBuf& nb = dm.noiseVariancePerBin();
+                    for (size_t j = 0; j < cell_h2.size(); ++j)
+                        if (cell_h2[j] > 0.f) cell_h2[j] = nb[alloc.data_indices[j % Nd]] / nv[j];
+                }
             }
             dm.endFrameCapture();
         }
+        // A symbol with samples missing: they are noise against its cells, and
+        // past a quarter of it nothing is left to read.
+        for (const auto& g : gapped)
+            for (size_t i = 0; i < Nd; ++i) {
+                float& v = nv[g.first * Nd + i];
+                v = g.second > 0.25 ? 0.f : v > 0.f ? v + static_cast<float>(g.second) : 0.f;
+                // Nor do they say how noisy a carrier is, and what is set here stays.
+                if (tracking.pilots) cell_h2[g.first * Nd + i] = 0.f;
+            }
         power /= static_cast<double>(frame_len);
         return power;
     }
@@ -1953,6 +2143,7 @@ struct CarrierRx::Impl {
         air_Z = 0;
         air_f = counter;
         air_signs->setWord(word);
+        slip_signs.clear();   // the signs depend on the word
         air_stream = &streamFor(static_cast<uint8_t>(mode));
         air_stream->setWeakWanted(true);
         air_stream->reset();
@@ -2031,6 +2222,7 @@ struct CarrierRx::Impl {
             airWordDecode(word, mode, version);
             air_word = word;
             air_signs->setWord(word);
+            slip_signs.clear();   // the signs depend on the word
             last_mode.mode = static_cast<uint8_t>(mode);
             stereo.reset();
             forgetLooks();
@@ -2302,11 +2494,13 @@ struct CarrierRx::Impl {
     /// from the samples before the hole is decoded; nothing else before it is
     /// of use, since no attempt can be read across it.
     void holeInStream() {
+        slip_end = true;
         while (state == CarrierRxState::Locked && !stalled()) {
             const uint64_t before = st.frames;
             if (!oneFrameAir()) break;
             if (st.frames == before) ++stall_steps;
         }
+        slip_end = false;
         if (state == CarrierRxState::Acquiring) failTuneIn(CarrierAcquireFail::SamplesLost);
         loseLock(CarrierLockLoss::SamplesLost);
         far_waiting = 0;   // the rest of those runs is on the other side of the hole
@@ -2398,6 +2592,32 @@ struct CarrierRx::Impl {
         return true;
     }
 
+    /// The pilots of a frame weighed by the noise known on each, mean weight
+    /// one. The word and the counter are read from products of two of them:
+    /// under an interferer a few buried pilots outweigh all the clean ones, and
+    /// frames that decode would not read as the lock's.
+    void weighPilots(std::vector<PilotValues>& q) const {
+        const auto& al = demod->allocation();
+        const SampleBuf& nb = demod->noiseVariancePerBin();
+        const ComplexBuf& H = demod->channelEstimate();
+        const size_t np = al.pilot_indices.size();
+        if (np == 0 || nb.size() != N || H.size() != N) return;
+        double signal = 0.0;
+        for (const size_t b : al.pilot_indices) signal += static_cast<double>(std::norm(H[b])) / static_cast<double>(np);
+        std::vector<double> w(np);
+        double sum = 0.0;
+        for (size_t k = 0; k < np; ++k) {
+            const double n = nb[al.pilot_indices[k]];
+            if (!(n > 0.0) || !(signal > 0.0)) return;
+            sum += w[k] = 1.0 / (2.0 * n + n * n / signal);
+        }
+        if (!std::isfinite(sum) || !(sum > 0.0)) return;
+        for (double& v : w) v = std::sqrt(v * static_cast<double>(np) / sum);
+        for (PilotValues& s : q)
+            if (s.size() == np)
+                for (size_t k = 0; k < np; ++k) s[k] *= w[k];
+    }
+
     /// The word's soft vector of one frame, from its own pilots.
     PilotValues wordVector(const std::vector<PilotValues>& q) const {
         const AirPilotPlan& plan = *cfg.air.pilots;
@@ -2479,6 +2699,21 @@ struct CarrierRx::Impl {
         return best > 0.0 && word != air_word;
     }
 
+    /// The same, and past chance: pilots that carry another mode's signs. The
+    /// tracker would read a channel and an offset into them that are not there.
+    bool clearlyOtherWord(const PilotValues& x) const {
+        double best = -1.0, own = 0.0, nrm = 0.0;
+        for (const auto& v : x) nrm += std::norm(v);
+        for (unsigned mode = 0; mode < 64; ++mode) {
+            const uint8_t w = airWordEncode(mode, 0);
+            std::complex<double> c(0.0, 0.0);
+            for (size_t j = 0; j < x.size(); ++j) c += airWordCodeBit(w, j) ? -x[j] : x[j];
+            if (w == air_word) own = std::norm(c);
+            else best = std::max(best, std::norm(c));
+        }
+        return best - own > kOtherWordClear * nrm;   // of noise alone, each is one of these
+    }
+
     // ---- the look beside the lock ----
     // The word and the counter read again as an attempt reads them, from a
     // preamble the lock found on, while the lock goes on. It uses the attempt's
@@ -2503,6 +2738,27 @@ struct CarrierRx::Impl {
     bool          look_on = false;
     PreamblePlace look_place{};      ///< the preamble the look began on
     CarrierAcquireInfo look_info;
+    CarrierRx::TrackingForTest tracking;
+    double   np_since = 0.0;
+    std::vector<float> cell_h2;           ///< channel power of each cell of the frame, 0 for a marked symbol
+    double   np_known = 0.0;         ///< delay the resampler has put on the signal up to np_known_at, samples
+    uint64_t np_known_at = 0;
+    /// The same up to buf index `at_abs`, from the ratios of the blocks that made buf.
+    double knownDelay(uint64_t at_abs) {
+        if (at_abs > np_known_at && np_known_at != 0)
+            for (size_t k = 0; k < blocks.size(); ++k) {
+                const uint64_t a = std::max(np_known_at, blocks[k].out);
+                const uint64_t b = std::min(at_abs, k + 1 < blocks.size() ? blocks[k + 1].out : at_abs);
+                if (b > a) np_known -= (blocks[k].before.step() - 1.0) * static_cast<double>(b - a);
+            }
+        np_known_at = at_abs;
+        return np_known;
+    }
+    bool     slip_had_pre = false;   ///< what that frame's preamble was
+    size_t   slip_pre_taken = 0;
+    bool     slip_wait = false;      ///< the frame in hand waits for samples, its preamble consumed
+    bool     look_owed = false;      ///< its preamble was missed, and lookBack() waits for what the pilots say
+#include "carrier_slip.inl"
     size_t   look_retune = 0;        ///< the next of retunes the look's reader is told
     size_t   look_after = 0;         ///< the next look begins on a preamble before this frame_count or later
     uint64_t look_quiet = 0;         ///< samples since the last decoded codeword, the lock, or a look that confirmed it
@@ -2511,6 +2767,8 @@ struct CarrierRx::Impl {
     uint64_t look_fails = 0;         ///< looks in a row that confirmed nothing
     uint64_t look_pause = 0;         ///< samples until the next look may begin
     bool     look_due = false;       ///< the wait is over, and no look since has confirmed anything
+    bool     slip_count_sure = false;   ///< this lock's count has been borne out: by a codeword, or by the pilots' own steps
+    bool     slip_look = false;      ///< the pilots have said nothing for long: a look is wanted now
     uint32_t failed_run = 0;         ///< frames in a row that failed
     uint32_t other_run = 0;          ///< frames in a row whose pilots read as another mode's word
     size_t   other_from = 0;         ///< frame_count of the first of them
@@ -2530,6 +2788,7 @@ struct CarrierRx::Impl {
     void forgetLooks() {
         look_on = false;
         look_due = false;
+        slip_look = false;
         look_after = 0;
         look_quiet = 0; look_waits = 0;
         look_fails = 0; look_pause = 0;
@@ -2554,6 +2813,7 @@ struct CarrierRx::Impl {
     void beginLook(const PreamblePlace& p) {
         look_place = p;
         look_on = true;
+        slip_look = false;
         look_read = 0;
         look_retune = 0;
         while (look_retune < retunes.size() && retunes[look_retune].at < p.at) ++look_retune;
@@ -2643,6 +2903,7 @@ struct CarrierRx::Impl {
             failed_run = 0;
             look_quiet = 0; look_waits = 0;
             look_due = false;
+            slip_look = false;
             if (look_on && !every) look_on = false;
         } else {
             if (failed) ++failed_run;
@@ -2667,7 +2928,7 @@ struct CarrierRx::Impl {
             // for a preamble where this lock expects none as well.
             if (lookBackOneInterval()) return;
         }
-        if (!look_on && (every || (look_pause == 0 && (by_word || look_due)))) {
+        if (!look_on && (every || (look_pause == 0 && (by_word || look_due || slip_look)))) {
             // From the preamble before the first frame that read as another
             // word, or from the last one found. After a look that failed, or
             // when that one is not held (the preamble of a tune-in never is),
@@ -2709,10 +2970,14 @@ struct CarrierRx::Impl {
     bool oneFrameAir() {
         // A preamble precedes every frame whose counter is a multiple of the
         // cadence; the one before the lock's first frame is already consumed.
-        const bool every = frame_count > 0 && air_f % cfg.air.preamble_every_frames == 0;
+        if (pre_pending_frame0) slip_wait = false;
+        const bool again = slip_wait;   // this frame came as far as slipCheck() before
+        const bool every = frame_count > 0 && air_f % cfg.air.preamble_every_frames == 0 && !slip_wait;
         int off_place = 0;   // samples the preamble found stands after the window
         const size_t need = (every ? pre_len : 0) + frame_len;
         if (!fill(need)) return false;
+        // Only now: the read position may have been past the last sample held.
+        if (tracking.pilots && !again && !followOffset()) return true;
         const uint64_t frame_abs = buf_abs0 + rd;
         if (frame_count == 0) {
             miss_from_abs = frame_prev_abs = frame_abs;
@@ -2723,13 +2988,60 @@ struct CarrierRx::Impl {
         farDue();
 
         bool refreshed = false;
-        if (every) {
+        if ((tracking.skip_preambles || tracking.pilots) && pre_pending_frame0) {   // the first frame of a lock
+            np_since = tracking.skip_preambles ? 0.0 : 0.5 * static_cast<double>(K * sym);
+            slip_count_sure = false; undecoded = 0; undecoded_words = 0;
+            slip_tries = 0; slip_need = 0;   // slip_gaps stays: what was put into the buffer is still in it
+            slip_dead_from = 0; slip_hold = std::numeric_limits<size_t>::max(); look_owed = false;
+            np_known = 0.0; np_known_at = 0;
+            demod->setPilotTracking(tracking.pilots);
+            demod->setCellNoise(tracking.pilots);
+        }
+        if (every && !tracking.skip_preambles && far_suspect) farLookAtPreamble();
+        if (every && tracking.skip_preambles) {
+            refreshed = true;
+            np_since += static_cast<double>(pre_len);
+            demod->passTime(static_cast<double>(pre_len) / static_cast<double>(sym));
+            consume(pre_len);
+            dr_n += static_cast<double>(pre_len);
+            miss_run = 0;
+            miss_from_abs = frame_prev_abs = buf_abs0 + rd;
+            lb_run = 0; lb_pre.clear();
+        } else if (every) {
             const ExpectedPreamble ep = checkExpectedPreamble(rd, static_cast<double>(demod->fractionalCFOHz()));
             if (ep.present) {
-                if (!takePeriodicPreamble(ep)) return true;
+                // It stands where it should, and that is what it is looked at
+                // for. Read, it would put one look at the channel, the noise,
+                // and the paths in place of what the pilots know from many
+                // frames: that lost 33 % of the codewords in a 5 Hz fade where 12 %
+                // are lost without it, and all of them beside an interferer that
+                // costs none.
+                // After a move of the window that the demodulator has not been
+                // told of, only a preamble that is read tells it.
+                const bool glanced = tracking.glance && slip_dead_from == 0 && !demod->wideRefreshDue() &&
+                                     std::abs(ep.deviation) <= static_cast<int>(std::max<size_t>(cp / 2, 1)) && demod->pilotsHold();
+                if (glanced) {
+                    // Its long symbols tell the carrier's drift better than
+                    // pilots can, and that touches nothing else.
+                    if (tracking.pilots) readPreambleOffset();
+                    else if (retuneForDrift()) return true;
+                    np_since += static_cast<double>(pre_len);
+                    demod->passTime(static_cast<double>(pre_len) / static_cast<double>(sym));
+                    consume(pre_len);
+                    dr_n += static_cast<double>(pre_len);
+                    if (tracking.pilots && !followOffset()) return true;
+                } else if (!takePeriodicPreamble(ep)) {
+                    return true;
+                }
                 refreshed = true;
                 off_place = ep.deviation;
                 miss_run = 0;
+                if (tracking.pilots && !glanced) {
+                    np_since = 0.5 * static_cast<double>(K * sym);
+                    const double mid = sfo_active ? knownDelay(buf_abs0 + rd - K * sym / 2) : 0.0;
+                    demod->preambleRead(static_cast<double>(pre_len) / static_cast<double>(sym),
+                                               0.5 * static_cast<double>(K - 1), sfo_active ? &mid : nullptr);
+                }
                 miss_from_abs = frame_prev_abs = buf_abs0 + rd;
                 lb_run = 0; lb_pre.clear();
             } else if (ep.silent && ++silent_fails >= SIGNAL_GONE_FRAMES) {
@@ -2749,32 +3061,99 @@ struct CarrierRx::Impl {
                 lb_pre.push_back(frame_abs + (long_off - short_total));
                 lb_from_abs = lb_done_abs = miss_from_abs;
                 const size_t near = miss_run < kAirPreamblesMissedLimit ? sym + cp : cp;
-                if (lookBack(pre_len + sym + cp, static_cast<uint64_t>(near))) return true;
+                // The first miss is the pilots' to put right, under the lock held:
+                // a preamble that stands elsewhere because samples were lost can be
+                // found here and yet not be read, beside an interferer. The look
+                // follows when they find no place for the frame behind it.
+                look_owed = tracking.pilots && tracking.repair_slips && slip_count_sure &&
+                            slip_dead_from == 0 && miss_run < kAirPreamblesMissedLimit;
+                if (!look_owed && lookBack(pre_len + sym + cp, static_cast<uint64_t>(near))) return true;
                 lb_run = 0;
                 // Otherwise its place is passed over and the channel estimate
                 // stays.
                 ++st.preambles_missed;
-                if (miss_run >= kAirPreamblesMissedLimit) {
+                far_suspect = tracking.pilots;
+                if (miss_run >= kAirPreamblesMissedLimit && (!tracking.pilots || (undecoded >= kUndecodedFramesLimit && undecoded_words >= kUndecodedWordsLimit))) {
                     loseLock(CarrierLockLoss::PreamblesMissed);
                     return true;
                 }
                 consume(pre_len);
                 dr_n += static_cast<double>(pre_len);
+                if (tracking.pilots) {
+                    np_since += static_cast<double>(pre_len);
+                    demod->passTime(static_cast<double>(pre_len) / static_cast<double>(sym));
+                }
             }
         }
-        const bool had_pre = refreshed || pre_pending_frame0;
-        const size_t pre_taken = (every || pre_pending_frame0) ? pre_len : 0;
+        const bool had_pre = refreshed || pre_pending_frame0 || (again && slip_had_pre);
+        const size_t pre_taken = (every || pre_pending_frame0) ? pre_len : again ? slip_pre_taken : 0;
         followTold();
         if (every || pre_pending_frame0)
             notePlace(static_cast<uint64_t>(static_cast<int64_t>(buf_abs0 + rd) + off_place), had_pre);
         pre_pending_frame0 = false;
 
+        // A frame that waits in slipCheck() comes here again with `every` and
+        // `refreshed` off.
+        if (!again) { slip_behind_pre = every && refreshed; slip_before = slip_st.slips; }
         air_signs->setFrame(air_f);
         std::vector<PilotValues> seen(S);
+        if (tracking.pilots && tracking.repair_slips) {
+            std::vector<double> known;
+            if (sfo_active) {
+                const double k0 = np_known; const uint64_t a0 = np_known_at;
+                for (size_t s = 0; s < S; ++s) known.push_back(knownDelay(buf_abs0 + rd + s * sym + sym / 2));
+                np_known = k0; np_known_at = a0;
+            }
+            slip_wait = !slipCheck(known);   // the preamble before this frame has been stepped over
+            slip_had_pre = had_pre; slip_pre_taken = pre_taken;
+            if (slip_wait) return false;
+            if (look_owed) {
+                look_owed = false;
+                if (slip_dead_from != 0 && lookBack(sym + cp, static_cast<uint64_t>(sym + cp))) return true;
+            }
+            if (slip_dead_from != 0 && buf_abs0 + rd + frame_len - slip_dead_from >
+                                           static_cast<uint64_t>(std::max(0.5 * sampleRate(), 2.0 * static_cast<double>(frame_len)))) {
+                // The search over all it reaches has found nothing for that long.
+                // (While the run of dead frames lasts it looks no further ahead.)
+                if (tracking.skip_preambles) {
+                    slip_dead_from = 0;
+                    ++slip_st.drops;
+                    loseLock(CarrierLockLoss::SamplesLost);
+                    return true;
+                }
+                // With preambles read, a wrong counter or word looks the same:
+                // a look reads both and moves the lock, and samples gone beyond
+                // the search's reach end it by the missed preambles.
+                slip_look = true;
+            }
+        }
+        if (tracking.pilots && sfo_active) {
+            std::vector<double> known(S);
+            for (size_t s = 0; s < S; ++s) known[s] = knownDelay(buf_abs0 + rd + s * sym + sym / 2);
+            demod->setKnownDelays(std::move(known));
+        }
         const double power = equalizeFrame(&seen);
+        if (tracking.pilots && sfo_active) knownDelay(buf_abs0 + rd);
+        if (tracking.pilots) weighPilots(seen);
+        const PilotValues word_soft = wordVector(seen);
+        const bool other = tracking.pilots && clearlyOtherWord(word_soft);
+        if (tracking.pilots) {
+            np_since += static_cast<double>(frame_len);
+            const ModeFacts& mf = factsFor(last_mode.mode);
+            demod->refineCellNoise(cells, cell_h2, mf.layered ? mf.points : mapperFor(last_mode.mode).constellation(), nv);
+            const OFDMDemodulator::PilotRefresh pr = other ? OFDMDemodulator::PilotRefresh() : demod->refreshFromPilots();
+            if (other) demod->passOverPilots();
+            if (pr.ok) {
+                np_since = 0.0;
+                if (tracking.pilots && pr.offset_pairs > 0) {
+                    // Of what the correction left; the chirp in force is a part of that.
+                    const double back = pr.offset_age * static_cast<double>(sym) + 0.5 * static_cast<double>(N);
+                    offsetRead(static_cast<double>(buf_abs0 + rd) - back, pr.offset_hz + dr_applied * (dr_n - back) / sampleRate(), pr.offset_sigma);
+                }
+            }
+        }
 
         CarrierRxFrame rep;
-        const PilotValues word_soft = wordVector(seen);
         readWord(word_soft, rep.word_ok, rep.word_power);
         const bool counter_ok = sfo_active && readsCounter(std::move(seen), static_cast<double>(frame_len + pre_taken) /
                                                                                 static_cast<double>(frame_len));
@@ -2824,6 +3203,10 @@ struct CarrierRx::Impl {
         rep.evm_db       = std::numeric_limits<float>::quiet_NaN();
         rep.samples      = frame_len + pre_taken;
         const bool decoded = rep.stream.decoded > 0;
+        if (decoded || signs_right) slip_count_sure = true;
+        // What decodes is not cut on a dead timing; at most the codewords begun
+        // before it died still do.
+        if (decoded && slip_dead_from != 0) slip_dead_from = std::max(slip_dead_from, buf_abs0 + rd);
         if (decoded) {
             double err = 0.0, ref = 0.0;
             if (facts.layered) {
@@ -2850,7 +3233,11 @@ struct CarrierRx::Impl {
         }
         const uint32_t failed_now = rep.stream.failed;
         const bool read = rep.word_ok;
-        if (every && refreshed && read && decoded) farMatched();
+        // A preamble matches when the frame behind it stood where it was due.
+        if (slip_behind_pre) {
+            if (slip_st.slips != slip_before) far_suspect = true;
+            else if (read && decoded) farMatched();
+        }
         report(std::move(rep));
 
         if (guard_state && (!std::isfinite(power) || !estimatorsFinite())) {
@@ -2865,19 +3252,23 @@ struct CarrierRx::Impl {
         // the first frame after it that does read, for a preamble across the
         // boundary of the two: a new transmission can start on the old one's
         // frame grid.
-        if (!decoded && (!read || lb_run > 0)) {
+        if (tracking.skip_preambles && tracking.pilots && tracking.repair_slips) {
+            // The pilots alone say whether the timing is dead (slipCheck).
+        } else if (!decoded && (!read || lb_run > 0)) {
             if (lb_run == 0) lb_from_abs = lb_done_abs = std::max(frame_prev_abs, miss_from_abs);
             lb_run = read ? 0 : lb_run + 1;
             if (lookBack()) return true;
         } else {
             lb_run = 0;
         }
+        undecoded = decoded ? 0 : undecoded + 1;
+        undecoded_words = decoded ? 0 : undecoded_words + failed_now;
         // A frame that reads as the declared word and decodes stands where the
         // lock says: the preambles missed before it were dropouts, and samples
         // that go missing now did so after it.
         if (read && decoded && miss_run > 0) {
             miss_run = 0;
-            miss_from_abs = frame_abs + pre_taken;
+            miss_from_abs = frame_abs + (again ? 0 : pre_taken);   // after a wait the frame stands behind its preamble
             lb_pre.clear();
         }
         frame_prev_abs = frame_abs;
@@ -3016,6 +3407,8 @@ void CarrierRx::setAcquisitionForTest(uint8_t word, uint32_t frame_counter) {
     m.seam_f = frame_counter;
 }
 
+void CarrierRx::setTrackingForTest(const TrackingForTest& t) { impl_->tracking = t; }
+CarrierRx::SlipStatsForTest CarrierRx::slipStatsForTest() const { return impl_->slip_st; }
 void CarrierRx::setLookForTest(LookForTest when) { impl_->look_for_test = when; }
 
 void CarrierRx::setPayloadConfirmForTest(bool on, uint32_t counter_off, int mode) {
@@ -3045,8 +3438,11 @@ const LinkDepacketizerStats& CarrierRx::packetStats(int layer) const {
 bool CarrierRx::stereoTooWeak() const { return impl_->stereo.tooWeak(); }
 float CarrierRx::snrDb() const { return impl_->demod->snrEstimate(); }
 float CarrierRx::cfoHz() const {
-    return static_cast<float>(impl_->fe_hz + impl_->wide_hz) + impl_->demod->fractionalCFOHz() +
-           impl_->demod->trackedFreqHz();
+    const Impl& m = *impl_;
+    // What the pilots read beyond the correction in force: too little to be
+    // worth a retune, and still part of the offset.
+    const double left = m.state == CarrierRxState::Locked && m.tracking.pilots ? m.offsetAt(static_cast<double>(m.buf_abs0 + m.rd)) : 0.0;
+    return static_cast<float>(m.fe_hz + m.wide_hz + left) + m.demod->fractionalCFOHz() + m.demod->trackedFreqHz();
 }
 double CarrierRx::coarseOffsetHz() const { return impl_->wide_hz; }
 float CarrierRx::wideCfoHz() const { return static_cast<float>(impl_->wide_hz); }

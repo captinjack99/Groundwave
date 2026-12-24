@@ -18,6 +18,7 @@
 #include "fft_engine.hpp"
 #include "symbol_mapper.hpp"
 #include "mmse_estimator.hpp"
+#include "cell_noise.hpp"
 #include "integer_cfo.hpp"
 #include "phase_tracker.hpp"
 #include "sample_rate_offset.hpp"
@@ -766,6 +767,106 @@ public:
      *  Always 0 unless fine timing is enabled. */
     int takeTimingCorrection();
 
+    // ---- The pilots' tracker ----------------------------------------------
+    /** What refreshFromPilots() found. */
+    struct PilotRefresh {
+        bool   ok = false;
+        double noise = 0.0, signal = 0.0;   ///< a data cell's units
+        double offset_hz = 0.0, offset_sigma = 0.0;   ///< of this frame's symbols; the error counts what a fade turns
+        double offset_age = 0.0;            ///< symbols from their middle to the middle of the last symbol
+        size_t offset_pairs = 0;            ///< neighbors it was read from; 0: not read
+        double drift = 0.0;                 ///< samples a symbol
+        size_t paths = 0;
+    };
+    /** Standard deviation, Hz, of the offset read over `pairs` neighboring
+     *  symbols from the turning of a fading channel alone. */
+    double fadeTurnHz(size_t pairs) const;
+    /** The tracker knows the channel: it has seen the signal above the noise,
+     *  and not lost sight of it for longer than a fade lasts. */
+    bool pilotsHold() const { return pr_unseen_ < 4 && pilotHold({}).ok; }
+    /** Keep every symbol's pilots so that refreshFromPilots() can take noise,
+     *  delay profile, offset, and the pooled estimate's start from them. Off
+     *  by default; nothing changes while it is off. Starts from nothing. */
+    void setPilotTracking(bool on) {
+        pr_unseen_ = 0; pr_fade_ = -1.0;
+        pr_on_ = on; pr_rows_ = pr_kept_ = 0; pr_t_ = 0.0; pr_shift_ = 0;
+        pr_drift_ = pr_dvar_ = pr_rvar_ = 0.0; pr_drift_have_ = false;
+        pr_noise_ = pr_noise_w_ = pr_signal_ = pr_fine_ = pr_read_ = 0.0;
+        pr_h_.clear(); pr_time_.clear(); pr_sh_.clear(); pr_kn_.clear();
+        pr_known_.clear(); pr_known_i_ = 0; pr_known_now_ = pr_known_step_ = 0.0;
+    }
+    PilotRefresh refreshFromPilots();
+    /** Noise variance of every carrier from the data cells (CellNoise), which
+     *  then also weighs the pilots in refreshFromPilots(), in the Wiener filter,
+     *  in the pooled estimate, and in the phase loop. */
+    void setCellNoise(bool on) { cn_on_ = on; cn_ = CellNoise(); cn_bin_.clear(); cn_w_.clear(); cn_wp_.clear(); }
+    /** `cells` are a frame of equalized cells, `h2` the channel power of each
+     *  (0: marked), `points` the constellation sent. Updates the noise of the
+     *  carriers and writes each cell's own into `nv`. */
+    void refineCellNoise(const ComplexBuf& cells, const std::vector<float>& h2, const ComplexBuf& points, std::vector<float>& nv);
+    /** `symbols` symbol durations pass without a demodulate() call. */
+    void passTime(double symbols) { pr_t_ += symbols; if (pr_drift_have_) window_delay_ += static_cast<float>(symbols * pr_drift_); }
+    /** processPreamble(Refresh) is about to read long symbols whose middle is
+     *  `symbols` symbol durations on. The clock has moved every path alike by
+     *  then: unsaid, the profile takes the step for paths that have moved, and
+     *  keeps the old ones beside the new. */
+    void preambleAhead(double symbols, const double* known) {
+        if (!pr_drift_have_) return;
+        window_delay_ += static_cast<float>(symbols * pr_drift_ + (known ? *known - pr_known_now_ : 0.0));
+        if (known) pr_known_now_ = *known;
+    }
+    /** The same for a preamble that processPreamble() has read: the window delay
+     *  is the preamble's own by now, as of the middle of its long symbols,
+     *  `since` symbol durations before the place demodulate() steps on from.
+     *  `known` is what setKnownDelays() gives, at that middle. */
+    void preambleRead(double symbols, double since, const double* known) {
+        pr_t_ += symbols;
+        if (pr_drift_have_) window_delay_ += static_cast<float>(since * pr_drift_);
+        if (known) pr_known_now_ = *known;
+    }
+    /** The clock has jumped, or was read wrong: the delay from now on is
+     *  `delay` later than held and grows by `drift` a symbol more, and nothing
+     *  before now speaks for either. */
+    void clockJump(double delay, double drift) {
+        window_delay_ += static_cast<float>(delay); pr_drift_ += drift;
+        pr_rows_ = pr_kept_ = 0;
+        pr_dvar_ = std::max(pr_dvar_, 0.01);
+        pr_rvar_ = std::max(pr_rvar_, std::pow(20e-6 * static_cast<double>(p_.symbolLength()), 2.0));
+    }
+    /** Delay the sample-rate correction itself puts on the coming symbols, in
+     *  samples since any fixed point, one a demodulate() call: with it the
+     *  drift that is estimated is the clock's alone and stays as it is while
+     *  the correction's loop moves. */
+    void setKnownDelays(std::vector<double> d) { pr_known_ = std::move(d); pr_known_i_ = 0; }
+
+    /** What the pilots of the coming symbols are held against. */
+    struct PilotHold {
+        bool   ok = false;
+        double noise = 0.0, signal = 0.0;    ///< of a pilot over its reference
+        double pilot_power = 1.0;            ///< of a pilot, a data cell being 1
+        double delay = 0.0, drift = 0.0;     ///< of the reference path now, and samples a symbol
+        double delay_var = 0.0, drift_var = 0.0;
+        double strongest = 0.0;              ///< delay of the strongest path over the reference path
+        double alias = 0.0;                  ///< delays this far apart look the same on the pilot grid
+        std::vector<double> paths;           ///< delays over the reference path
+        std::vector<double> known;           ///< delay the sample-rate correction puts on each coming symbol
+        std::vector<double> f;               ///< the pilots' frequencies, ascending
+        std::vector<double> power;           ///< of each pilot over its reference, its noise with it, where last read
+        std::vector<double> amp;             ///< root of each pilot's weight by its noise, mean square 1; empty: all alike
+    };
+    PilotHold pilotHold(const std::vector<double>& known) const;
+    /** Pilots over their reference, in the order of PilotHold::f, of the N
+     *  samples in `body`; the phase common to all is any. */
+    void pilotsAt(const ComplexBuf& body, const std::vector<float>& signs, std::complex<double>* h);
+    /** The N samples that the pilots with these signs make at `delay`, each
+     *  by the square of its weight in `amp` (PilotHold::amp). */
+    void pilotWave(const std::vector<float>& signs, const std::vector<double>& amp, double delay, ComplexBuf& out);
+    /** The frame just demodulated is not to be read: its pilots carry signs
+     *  other than the ones they were taken for. */
+    void passOverPilots() { pr_rows_ = std::min(pr_rows_, pr_kept_); ++pr_unseen_; }
+    /** Forget the last `n` symbols kept for refreshFromPilots(). */
+    void dropPilotRows(size_t n);
+
     /** Tell the demodulator that the caller has moved its read pointer by
      *  `samples` (positive = advanced, the same sign takeTimingCorrection()
      *  uses). Call this for any window move the demodulator did not ask for —
@@ -785,6 +886,8 @@ public:
      *  searches the acquisition range for the window delay, not the span
      *  around where tracking had the window. */
     void widenNextRefresh() { refresh_wide_ = true; }
+    /** Such a move has been made and no preamble read since. */
+    bool wideRefreshDue() const { return refresh_wide_; }
 
     // ---- Pooled per-frame channel estimate (low SNR) -----------------------
 
@@ -1140,6 +1243,33 @@ private:
     bool               persistent_dd_ = false;
     bool               dd_seeded_     = false;
 
+    bool   pr_on_ = false;
+    size_t pr_rows_ = 0;            ///< symbols held in pr_h_
+    size_t pr_kept_ = 0;            ///< of them, from the frames before
+    void   dropFirstPilotRows(size_t n);   ///< the oldest `n` of them
+    double pr_t_ = 0.0;             ///< symbol durations since the start
+    long   pr_shift_ = 0;           ///< window moves so far
+    double pr_drift_ = 0.0, pr_dvar_ = 0.0, pr_rvar_ = 0.0;
+    double pr_fade_ = -1.0;         ///< what two neighboring symbols' channels do not have in common, of their power; below 0: not known
+    int    pr_unseen_ = 0;          ///< frames in a row whose pilots said no more than noise
+    bool   pr_drift_have_ = false;
+    std::vector<double> pr_pow_;               ///< PilotHold::power
+    double pr_noise_ = 0.0, pr_noise_w_ = 0.0, pr_signal_ = 0.0;
+    double pr_fine_ = 0.0;          ///< of pr_noise_, what changes from symbol to symbol
+    double pr_read_ = 0.0;   ///< pr_noise_ without the fixed part at each pilot, for the SNR reading
+    std::vector<std::complex<double>> pr_h_;   ///< pilots over their reference, a row a symbol
+    std::unique_ptr<FFTEngine> pr_fft_;        ///< of the pilots over delay (refreshFromPilots)
+    std::vector<double> pr_time_;
+    std::vector<long>   pr_sh_;
+    std::vector<double> pr_known_, pr_kn_;
+    size_t pr_known_i_ = 0;
+    double pr_known_now_ = 0.0, pr_known_step_ = 0.0;
+    bool      cn_on_ = false;
+    CellNoise cn_;
+    std::vector<size_t> cn_bin_;            ///< bin of each of its carriers
+    std::vector<size_t> cn_pilot_;          ///< its carrier of each pilot, in the order of pf_pos_
+    std::vector<double> cn_w_;              ///< weight of each pilot, pf_pos_ order, mean 1; empty: all alike
+    std::vector<float>  cn_wp_;             ///< the same in the allocation's order
     // Pooled per-frame estimate. pre_h_ is the last preamble's channel
     // estimate (the K-body average, data units) and pre_shift_ the window
     // moves since, so it can be put back in the frame's timing; cap_* hold the
