@@ -478,7 +478,7 @@ static void test_thread_safety() {
     // (count() > 0 after 3200 pushes into a 2048-entry ring) was
     // unconditionally true. Run TWO producers, each pushing a distinct
     // constant sample, and require every stored sample to be one of the two
-    // — an unsynchronised push can leave i from one producer next to q from
+    // — an unsynchronized push can leave i from one producer next to q from
     // the other, which is a value this test can see.
     gw::AppState st2;
     constexpr int PUSHES = 400;
@@ -2168,6 +2168,12 @@ void test_receive_status_line() {
     got.frames_ok    = 99;
     got.ber_estimate = 0.f;
     REQUIRE("status_receiving_is_the_mode", gw::rxStatusText(got) == "QPSK 1/2");
+    // The robust modes send every cell more than once; the line says how often.
+    gw::ModemStats robust = got;
+    robust.rx_mode = 0;
+    REQUIRE("status_shows_four_copies", gw::rxStatusText(robust) == "BPSK 1/2 x4");
+    robust.rx_mode = 3;
+    REQUIRE("status_shows_two_copies", gw::rxStatusText(robust) == "QPSK 1/2 x2");
     gw::ModemStats weak = got;
     weak.rx_status = gw::RxStatus::TooWeak;
     REQUIRE("status_too_weak", gw::rxStatusText(weak) == "Signal found, too weak");
@@ -2513,6 +2519,30 @@ void test_pins_stay_with_the_carrier() {
             !shown(QStringLiteral("pinned: long_syms 5")));
 }
 
+// The window's choice of preambles: three entries, shows the state, sets it.
+void test_preambles_choice() {
+    gw::AppState state;
+    gw::TxPanel panel(state);
+    panel.refreshFromState();
+    int rebuilt = 0;
+    QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+    QComboBox* combo = panel.findChild<QComboBox*>(QStringLiteral("preamblesCombo"));
+    REQUIRE("preambles_choice_found", combo != nullptr);
+    REQUIRE("preambles_choice_three", combo->count() == 3 && !combo->toolTip().isEmpty());
+    REQUIRE("preambles_choice_default",
+            combo->currentText() == QStringLiteral("At the start and once per superframe"));
+    const std::pair<const char*, gw::AirPreambles> entries[] = {
+        {"Repeated", gw::AirPreambles::Cadence},
+        {"At the start only", gw::AirPreambles::None},
+        {"At the start and once per superframe", gw::AirPreambles::Beacon}};
+    for (const auto& e : entries) {
+        const int before = rebuilt;
+        combo->setCurrentIndex(combo->findText(QString::fromLatin1(e.first)));
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE(e.first, state.frame.preambles == e.second && rebuilt > before);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2555,6 +2585,7 @@ int main(int argc, char** argv) {
         test_unsaveable_session_is_reported();
         test_refused_copies_are_numbered();
         test_pins_stay_with_the_carrier();
+        test_preambles_choice();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
         return 1;

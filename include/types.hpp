@@ -345,7 +345,7 @@ struct OFDMParams {
 // =========================================================================
 // Active-carrier run table
 //
-// The allocation is DC-centred, so the active carriers are NOT one contiguous
+// The allocation is DC-centered, so the active carriers are NOT one contiguous
 // block of FFT bins: they form two contiguous RUNS separated by the DC null
 // (and bounded by the guards at the physical band edges). Every stage that
 // treats "adjacent in the pilot array" as "adjacent in frequency" — pilot
@@ -555,7 +555,7 @@ inline void runPilotOffsets(size_t count, size_t spacing,
 /** Active / pilot / data carrier counts, laid out exactly as
  *  computeAllocation() does (both go through activeCarrierRuns() and
  *  runPilotOffsets()). Ignores PAPR tone reservation, which carves reserved
- *  tones out of `data` afterwards. */
+ *  tones out of `data` afterward. */
 struct CarrierCounts {
     size_t active = 0;
     size_t pilots = 0;
@@ -575,6 +575,14 @@ inline CarrierCounts carrierCounts(const OFDMParams& p) {
     return c;
 }
 
+/** Which frames of a broadcast a preamble stands before. All three keep it to
+ *  frames with f mod P_pre = 0, and a transmission always starts with one. */
+enum class AirPreambles : uint8_t {
+    Cadence = 0,  ///< before every frame with f mod P_pre = 0, about one a second
+    Beacon  = 1,  ///< before frame 0 of the superframe only
+    None    = 2   ///< none but the one a transmission starts with
+};
+
 /** Frame-level parameters */
 struct FrameParams {
     FECRate  fec_rate = FECRate::Rate_1_2;
@@ -587,6 +595,8 @@ struct FrameParams {
     // the modulation and code rate: Mid on the strong layer, Side on the weak
     // one. 0 = none.
     uint8_t  layered_mode = 0;
+    // The preambles the transmitter sends. A receiver needs no setting.
+    AirPreambles preambles = AirPreambles::Beacon;
 };
 
 // =========================================================================
@@ -669,7 +679,7 @@ struct ModemStats {
     /// (SFOResampler::correctionPpm(), or OFDMDemodulator::clockRatePpm()
     /// when the resampler is not running) — NOT from the pilot-slope
     /// position error OFDMDemodulator::timingSlopeNorm()/clockPpm(), which is
-    /// a normalised FFT-window POSITION and reads ~0 once the loop is locked
+    /// a normalized FFT-window POSITION and reads ~0 once the loop is locked
     /// no matter how large the real clock offset is.
     float      clock_ppm       = std::numeric_limits<float>::quiet_NaN();
     float      pre_fec_ber     = std::numeric_limits<float>::quiet_NaN();  ///< Uncoded BER; NaN = not available (the link layer does not measure it)

@@ -28,6 +28,11 @@
  * length in "frame_profile". Version 4 files still load, and versions 2 and 3
  * load into carrier 1.
  *
+ * Names (all keys optional): "station_name", and each stream's "name", go on
+ * the air. Text that is not UTF-8, control characters, and what is past 31
+ * bytes are dropped with a note. "listen_off" lists the streams this listener
+ * has turned off.
+ *
  * Wiring and calibration (all keys optional): each carrier's "tx_route",
  * "rx_route" ("real(<channel>)" or "iq(<I>,<Q>)", 0-based) and
  * "injection_percent"; the top-level "routing" (capture_channels,
@@ -752,13 +757,13 @@ inline bool readNumber(const JsonValue& obj, const char* key,
     const JsonValue& v = obj.at(key);
     if (!v.isFiniteNumber()) {
         cfgErr(errors, std::string(ctx) + key +
-               ": not a finite number — keeping the current value");
+               ": not a finite number, keeping the current value");
         return false;
     }
     if (!(v.n >= lo && v.n <= hi)) {
         cfgErr(errors, std::string(ctx) + key + ": " + numToStr(v.n) +
                " is outside [" + numToStr(lo) + ", " + numToStr(hi) +
-               "] — keeping the current value");
+               "], keeping the current value");
         return false;
     }
     out = v.n;
@@ -809,7 +814,7 @@ inline void readClamped(const JsonValue& obj, const char* key, double lo, double
     const double c = d < lo ? lo : (d > hi ? hi : d);
     if (c != d)
         cfgErr(errors, std::string(ctx) + key + ": " + numToStr(d) + " is outside [" +
-               numToStr(lo) + ", " + numToStr(hi) + "] — using " + numToStr(c));
+               numToStr(lo) + ", " + numToStr(hi) + "], using " + numToStr(c));
     dst = c;
 }
 
@@ -819,7 +824,7 @@ inline void readBool(const JsonValue& obj, const char* key, bool& dst,
     const JsonValue& v = obj.at(key);
     if (v.type != JsonValue::Bool) {
         cfgErr(errors, std::string(ctx) + key +
-               ": not a boolean — keeping the current value");
+               ": not a boolean, keeping the current value");
         return;
     }
     dst = v.b;
@@ -832,7 +837,7 @@ inline void readCharArray(const JsonValue& obj, const char* key,
     const JsonValue& v = obj.at(key);
     if (v.type != JsonValue::String) {
         cfgErr(errors, std::string(ctx) + key +
-               ": not a string — keeping the current value");
+               ": not a string, keeping the current value");
         return;
     }
     if (v.s.size() >= cap) {
@@ -841,6 +846,47 @@ inline void readCharArray(const JsonValue& obj, const char* key,
     }
     std::strncpy(dst, v.s.c_str(), cap - 1);
     dst[cap - 1] = '\0';
+}
+
+/** A list of stream numbers below `count`, as one bit each. */
+inline void readStreamSet(const JsonValue& obj, const char* key, size_t count, uint32_t& dst,
+                          const char* ctx, std::vector<std::string>& errors) {
+    if (!obj.has(key)) return;
+    const std::string what = std::string(ctx) + key;
+    const JsonValue& list = obj.at(key);
+    if (list.type != JsonValue::Array) {
+        cfgErr(errors, what + ": not an array — expected a list of stream numbers");
+        return;
+    }
+    uint32_t set = 0;
+    for (const JsonValue& v : list.arr) {
+        if (v.type != JsonValue::Number || !(v.n >= 0.0) || !(v.n < static_cast<double>(count)) ||
+            v.n != std::floor(v.n)) {
+            cfgErr(errors, what + ": an entry is not a stream number from 0 to " + std::to_string(count - 1) +
+                               " — ignored");
+            continue;
+        }
+        set |= 1u << static_cast<unsigned>(v.n);
+    }
+    dst = set;
+}
+
+/** A name that goes on the air (cleanServiceName). */
+inline void readServiceName(const JsonValue& obj, const char* key,
+                            char (&dst)[kServiceNameBytes + 1],
+                            const char* ctx, std::vector<std::string>& errors) {
+    if (!obj.has(key)) return;
+    const JsonValue& v = obj.at(key);
+    if (v.type != JsonValue::String) {
+        cfgErr(errors, std::string(ctx) + key +
+               ": not a string — keeping the current value");
+        return;
+    }
+    const std::string name = cleanServiceName(v.s);
+    if (name != v.s)
+        cfgErr(errors, std::string(ctx) + key + ": cannot go on the air as it is — "
+               "shortened to \"" + name + "\"");
+    std::memcpy(dst, name.c_str(), name.size() + 1);
 }
 
 // =========================================================================
@@ -903,7 +949,7 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
         note("fft_size " + std::to_string(o.fft_size) +
              " is not a supported power of two in [" +
              std::to_string(constants::MIN_FFT_SIZE) + ", " +
-             std::to_string(constants::MAX_FFT_SIZE) + "] — using 256");
+             std::to_string(constants::MAX_FFT_SIZE) + "], using 256");
         o.fft_size = 256;
     }
 
@@ -916,7 +962,7 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     if (!plan_numerology && o.sample_rate == 0) {
         const uint32_t snapped = nearestSupportedSampleRate(o.sample_rate);
         note("ofdm sample_rate " + std::to_string(o.sample_rate) +
-             " Hz is not a rate — using " +
+             " Hz is not a rate, using " +
              std::to_string(snapped) + " Hz");
         o.sample_rate = snapped;
     }
@@ -925,7 +971,7 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     } else if (!isSupportedSampleRate(m.sample_rate)) {
         const uint32_t snapped = nearestSupportedSampleRate(m.sample_rate);
         note("modem sample_rate " + std::to_string(m.sample_rate) +
-             " Hz is not a supported rate — using " +
+             " Hz is not a supported rate, using " +
              std::to_string(snapped) + " Hz");
         m.sample_rate = snapped;
     }
@@ -933,7 +979,7 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
         if (*rate != 0 && !isSupportedSampleRate(*rate)) {
             const uint32_t snapped = nearestSupportedSampleRate(*rate);
             note("resampler rate " + std::to_string(*rate) +
-                 " Hz is not a supported rate — using " +
+                 " Hz is not a supported rate, using " +
                  std::to_string(snapped) + " Hz");
             *rate = snapped;
         }
@@ -951,44 +997,44 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
         // the plan chose the pilot spacing
     } else if (o.pilot_spacing < 2) {
         note("pilot_spacing " + std::to_string(o.pilot_spacing) +
-             " leaves no data carriers — using 2");
+             " leaves no data carriers, using 2");
         o.pilot_spacing = 2;
     } else if (o.pilot_spacing > 64) {
         note("pilot_spacing " + std::to_string(o.pilot_spacing) +
-             " is wider than 64 carriers — using 64");
+             " is wider than 64 carriers, using 64");
         o.pilot_spacing = 64;
     }
 
     // ---- Preamble interval ----
     if (f.preamble_interval == 0 || f.preamble_interval > 65535u) {
         note("preamble_interval " + std::to_string(f.preamble_interval) +
-             " is outside [1, 65535] — using 50");
+             " is outside [1, 65535], using 50");
         f.preamble_interval = 50;
     }
 
     // ---- Guard bands ----
     if (!plan_numerology && o.guard_left >= o.fft_size / 2) {
         note("guard_left " + std::to_string(o.guard_left) +
-             " leaves no carriers — using auto (0)");
+             " leaves no carriers, using auto (0)");
         o.guard_left = 0;
     }
     if (!plan_numerology && o.guard_right >= o.fft_size / 2) {
         note("guard_right " + std::to_string(o.guard_right) +
-             " leaves no carriers — using auto (0)");
+             " leaves no carriers, using auto (0)");
         o.guard_right = 0;
     }
 
     // ---- OFDM floats ----
     if (!plan_numerology && !(o.pilot_boost_db >= -6.f && o.pilot_boost_db <= 12.f)) {
-        note("pilot_boost is outside [-6, 12] dB — using 3 dB");
+        note("pilot_boost is outside [-6, 12] dB, using 3 dB");
         o.pilot_boost_db = 3.f;   // pow(10, boost/20) feeds the pilot amplitude
     }
     if (!(o.cp_window_taper_pct >= 0.f && o.cp_window_taper_pct <= 25.f)) {
-        note("cp_window_pct is outside [0, 25] — using 0 (rectangular CP)");
+        note("cp_window_pct is outside [0, 25], using 0 (rectangular CP)");
         o.cp_window_taper_pct = 0.f;
     }
     if (!(o.papr_reserve_fraction >= 0.f && o.papr_reserve_fraction <= 0.5f)) {
-        note("papr_reserve is outside [0, 0.5] — using 0 (off)");
+        note("papr_reserve is outside [0, 0.5], using 0 (off)");
         o.papr_reserve_fraction = 0.f;
     }
 
@@ -997,11 +1043,11 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     // 4 bits so it goes on the wire as 15 and every PLS block then fails to
     // unpack, while the LDPC layer quietly encodes at 1/2. There is no
     // uncoded transport, so reject the value here rather than transmitting
-    // at an unsignalled rate.
+    // at an unsignaled rate.
     if (!isCodedFECRate(f.fec_rate)) {
         note("fec_rate 'none' is not supported (there is no uncoded "
-             "transport, and the 4-bit PLS/header field cannot carry it) "
-             "— using 1/2");
+             "transport, and the 4-bit PLS/header field cannot carry it)"
+             ", using 1/2");
         f.fec_rate = FECRate::Rate_1_2;
     }
 
@@ -1013,13 +1059,13 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     // was already checked against the device by derivePlan.
     if (plan_numerology) {
         if (!(m.signal_bw >= 0.f)) {
-            note("signal_bw is not a valid bandwidth — using auto (0)");
+            note("signal_bw is not a valid bandwidth, using auto (0)");
             m.signal_bw = 0.f;
         }
     } else {
         const float nyq = static_cast<float>(m.sample_rate) / 2.f;
         if (!(m.center_freq > 0.f && m.center_freq < nyq)) {
-            note("center_freq is outside (0, Nyquist) — using " +
+            note("center_freq is outside (0, Nyquist), using " +
                  std::to_string(static_cast<int>(nyq * 0.5f)) + " Hz");
             m.center_freq = nyq * 0.5f;
         }
@@ -1044,7 +1090,7 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
                    e.high_hz <= std::min(0.98 * hi, hi - edge.high_hz);
         };
         if (!(m.signal_bw >= 0.f)) {
-            note("signal_bw is not a valid bandwidth — using auto (0)");
+            note("signal_bw is not a valid bandwidth, using auto (0)");
             m.signal_bw = 0.f;
         }
         // "Auto" (0) is autoSignalBandwidthHz, the one rule the engine, the
@@ -1087,13 +1133,13 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
                  "FFT size, and guards; change one of them");
         }
         if (!was_auto && m.signal_bw < bw_asked)
-            note("signal_bw exceeds the passband around center_freq — using " +
+            note("signal_bw exceeds the passband around center_freq, using " +
                  std::to_string(static_cast<int>(m.signal_bw)) + " Hz");
         if (m.center_freq != center_asked)
             note("the allocation occupies " + std::to_string(static_cast<int>(occ)) +
                  " Hz, which does not fit around center_freq " +
                  std::to_string(static_cast<int>(center_asked)) +
-                 " Hz — centring the band at " +
+                 " Hz, centering the band at " +
                  std::to_string(static_cast<int>(m.center_freq)) + " Hz");
     }
     // The allocation's guard calculation is driven by target_bw_hz; the
@@ -1109,13 +1155,13 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     if (m.lpf_taps > converter_filter::kMaxForcedTaps) {
         note("lpf_taps exceeds " +
              std::to_string(converter_filter::kMaxForcedTaps) +
-             " — using automatic (0)");
+             ", using automatic (0)");
         m.lpf_taps = 0;
     }
     if (m.tx_lpf_taps > converter_filter::kMaxForcedTaps) {
         note("tx_lpf_taps exceeds " +
              std::to_string(converter_filter::kMaxForcedTaps) +
-             " — using automatic (0)");
+             ", using automatic (0)");
         m.tx_lpf_taps = 0;
     }
 
@@ -1124,7 +1170,7 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
         if (!(v >= lo && v <= hi)) {                    // also rejects NaN
             note(std::string(name) + " is outside [" +
                  numToStr(static_cast<double>(lo)) + ", " +
-                 numToStr(static_cast<double>(hi)) + "] — using " +
+                 numToStr(static_cast<double>(hi)) + "], using " +
                  numToStr(static_cast<double>(dflt)));
             v = dflt;
         }
@@ -1136,7 +1182,7 @@ inline bool validateParams(OFDMParams& o, FrameParams& f, ModemConfig& m,
     clampF(m.agc.max_gain,                   0.f,    90.f,   60.0f, "agc_max_gain");
     clampF(m.agc.max_step_db,                0.01f,  6.f,    0.5f,  "agc_max_step_db");
     if (m.agc.block_size > 65536u) {
-        note("agc_block_size exceeds 65536 samples — using one OFDM symbol (0)");
+        note("agc_block_size exceeds 65536 samples, using one OFDM symbol (0)");
         m.agc.block_size = 0;
     }
     clampF(m.squelch.open_threshold_db,      -120.f, 0.f,    -50.f, "squelch_open_db");
@@ -1153,45 +1199,45 @@ inline bool validateStreamConfig(StreamConfig& sc, const char* ctx,
     auto note = [&](const std::string& msg) { cfgErr(errors, std::string(ctx) + msg); };
 
     if (sc.bitrate_bps < 6000u || sc.bitrate_bps > 510000u) {
-        note("bitrate_bps is outside the Opus range [6000, 510000] — using 24000");
+        note("bitrate_bps is outside the Opus range [6000, 510000], using 24000");
         sc.bitrate_bps = 24000u;
     }
     if (!(sc.weight > 0.f && sc.weight <= 100.f)) {
-        note("weight is outside (0, 100] — using 1");
+        note("weight is outside (0, 100], using 1");
         sc.weight = 1.f;
     }
     if (sc.channels != 1 && sc.channels != 2) {
-        note("channels must be 1 or 2 — using 1");
+        note("channels must be 1 or 2, using 1");
         sc.channels = 1;
     }
     if (!isSupportedOpusFrameMs(sc.frame_ms)) {
-        note("frame_ms must be one of 5/10/20/40/60 — using 20");
+        note("frame_ms must be one of 5/10/20/40/60, using 20");
         sc.frame_ms = 20u;
     }
     if (!isSupportedOpusRate(sc.sample_rate)) {
-        note("sample_rate must be an Opus rate (8/12/16/24/48 kHz) — using 48000");
+        note("sample_rate must be an Opus rate (8/12/16/24/48 kHz), using 48000");
         sc.sample_rate = 48000u;
     }
     const int app = static_cast<int>(sc.app);
     if (app < 0 || app > 2) {
-        note("app is not a known Opus application — using Audio");
+        note("app is not a known Opus application, using Audio");
         sc.app = OpusApplication::Audio;
     }
     if (!(sc.tone_freq_hz >= 1.f && sc.tone_freq_hz <=
           static_cast<float>(sc.sample_rate) / 2.f)) {
-        note("tone_freq_hz is outside (0, Nyquist] — using 1000 Hz");
+        note("tone_freq_hz is outside (0, Nyquist], using 1000 Hz");
         sc.tone_freq_hz = 1000.f;
     }
     if (!(sc.tone_amplitude >= 0.f && sc.tone_amplitude <= 1.f)) {
-        note("tone_amplitude is outside [0, 1] — using 0.5");
+        note("tone_amplitude is outside [0, 1], using 0.5");
         sc.tone_amplitude = 0.5f;
     }
     if (sc.opus_dred_frames < 0 || sc.opus_dred_frames > 104) {
-        note("opus_dred_frames is outside [0, 104] — using 0");
+        note("opus_dred_frames is outside [0, 104], using 0");
         sc.opus_dred_frames = 0;
     }
     if (sc.input_device < -1) {
-        note("input_device is invalid — using the system default (-1)");
+        note("input_device is invalid, using the system default (-1)");
         sc.input_device = -1;
     }
     return errors.size() == n_before;
@@ -1221,7 +1267,7 @@ inline bool validateAppState(AppState& state, std::vector<std::string>& errors) 
             c.ofdm.target_bw_hz = tmp.signal_bw;
         }
         if ((c.stream_mask >> MAX_STREAMS) != 0) {
-            cfgErr(errors, "carrier 2 claims a stream that does not exist — dropped");
+            cfgErr(errors, "carrier 2 claims a stream that does not exist, dropped");
             c.stream_mask &= (1u << MAX_STREAMS) - 1u;
         }
     }
@@ -1240,13 +1286,13 @@ inline bool validateAppState(AppState& state, std::vector<std::string>& errors) 
 
     if (state.active_preset_slot < -1 ||
         state.active_preset_slot >= static_cast<int>(NUM_PRESETS)) {
-        cfgErr(errors, "active_preset is out of range — using custom (-1)");
+        cfgErr(errors, "active_preset is out of range, using custom (-1)");
         state.active_preset_slot = -1;
     }
 
     // TX output gain.
     if (!(state.tx_gain_db >= -60.f && state.tx_gain_db <= 20.f)) {
-        cfgErr(errors, "tx_gain_db is outside [-60, 20] dB — using 0");
+        cfgErr(errors, "tx_gain_db is outside [-60, 20] dB, using 0");
         state.tx_gain_db = 0.f;
     }
 
@@ -1254,7 +1300,7 @@ inline bool validateAppState(AppState& state, std::vector<std::string>& errors) 
     // (FreeSpace..DenseUrban); a stale/corrupt value would crash the combo
     // setCurrentIndex / mis-map the propagation model.
     if (state.link_budget.terrain_idx < 0 || state.link_budget.terrain_idx > 4) {
-        cfgErr(errors, "link_budget.terrain_idx is outside [0, 4] — using 2");
+        cfgErr(errors, "link_budget.terrain_idx is outside [0, 4], using 2");
         state.link_budget.terrain_idx = 2;
     }
 
@@ -1300,9 +1346,27 @@ inline void writeOFDMFields(JsonWriter& w, const OFDMParams& o) {
     writeOFDMUserFields(w, o);
 }
 
+/** The words of "preambles", as a file and the tools' --preambles write them. */
+inline const char* preamblesToStr(AirPreambles how) {
+    return how == AirPreambles::Cadence ? "cadence" : how == AirPreambles::None ? "none" : "beacon";
+}
+
+/** False when `s` is none of the three words; `out` is then left as it is. */
+inline bool strToPreamblesChecked(const std::string& s, AirPreambles& out) {
+    if      (s == "beacon")  out = AirPreambles::Beacon;
+    else if (s == "cadence") out = AirPreambles::Cadence;
+    else if (s == "none")    out = AirPreambles::None;
+    else return false;
+    return true;
+}
+
+static_assert(FrameParams{}.preambles == kCarrierPreamblesDefault,
+              "a file without \"preambles\" gives the link's default");
+
 inline void writeFrameFields(JsonWriter& w, const FrameParams& f) {
     w.key("fec_rate");          w.valueStr(fecRateToStr(f.fec_rate));
     w.key("preamble_interval"); w.valueInt(f.preamble_interval);
+    w.key("preambles");         w.valueStr(preamblesToStr(f.preambles));
     // The layered (stereo) mode by what it is made of; absent when there is none.
     const LinkMode* m = f.layered_mode != 0 ? linkMode(f.layered_mode) : nullptr;
     if (m && m->hierarchy != 0) {
@@ -1384,13 +1448,13 @@ inline void readEnum(const JsonValue& obj, const char* key, E& dst,
     const JsonValue& v = obj.at(key);
     if (v.type != JsonValue::String) {
         cfgErr(errors, std::string(ctx) + key +
-               ": not a string — keeping the current value");
+               ": not a string, keeping the current value");
         return;
     }
     E out{};
     if (parse(v.s, out)) dst = out;
     else cfgErr(errors, std::string(ctx) + key + ": unknown value '" + v.s +
-                "' — keeping the current value");
+                "', keeping the current value");
 }
 
 /** The user-level OFDM fields. */
@@ -1467,6 +1531,9 @@ inline void readFrameFields(const JsonValue& v, FrameParams& f,
                             const char* ctx, std::vector<std::string>& errors) {
     readEnum(v, "fec_rate", f.fec_rate, strToFECRateChecked, ctx, errors);
     readInt(v, "preamble_interval", 0, 65535, f.preamble_interval, ctx, errors);
+    // Without the key the carrier sends the default, whatever the field held.
+    f.preambles = FrameParams{}.preambles;
+    readEnum(v, "preambles", f.preambles, strToPreamblesChecked, ctx, errors);
     readLayers(v, f, ctx, errors);
 }
 
@@ -2293,6 +2360,13 @@ inline std::string serializeConfig(const AppState& state) {
     w.key("alarm_agc_pump");   w.valueBool(state.alarm_thresh.alarm_agc_pump);
     w.endObject();
 
+    // ---- Names on the air, and what this listener has turned off ----
+    w.key("station_name"); w.valueStr(state.station_name);
+    w.key("listen_off"); w.beginArray();
+    for (size_t i = 0; i < kServiceMaxStreams; ++i)
+        if ((state.rx_streams_off >> i) & 1u) w.valueInt(static_cast<int>(i));
+    w.endArray();
+
     // ---- Stream configs ----
     w.key("streams"); w.beginArray();
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
@@ -2337,6 +2411,10 @@ inline std::string serializeConfig(const AppState& state) {
             detail::writeOFDMFields(w, p.ofdm);
             detail::writeFrameFields(w, p.frame);
             detail::writeModemFields(w, p.modem, p.ofdm.sample_rate, /*flat=*/true);
+            w.key("stereo_streams"); w.beginArray();
+            for (size_t k = 0; k < MAX_STREAMS; ++k)
+                if ((p.stereo_streams >> k) & 1u) w.valueInt(static_cast<int>(k));
+            w.endArray();
         }
         w.endObject();
     }
@@ -2389,6 +2467,8 @@ inline void copyConfigFields(AppState& d, const AppState& s) {
     d.tx_enabled   = s.tx_enabled;
     d.tx_gain_db   = s.tx_gain_db;
     d.stream_configs = s.stream_configs;
+    std::memcpy(d.station_name, s.station_name, sizeof d.station_name);
+    d.rx_streams_off = s.rx_streams_off;
     d.link_budget = s.link_budget;
     // The spectrum analyzer runs at carrier 1's OFDM rate, so the axis does too
     // (a planned carrier's OFDM rate can be below the device rate).
@@ -2402,7 +2482,7 @@ inline void readSegments(const JsonValue& obj, const char* key,
     if (!obj.has(key)) return;
     const JsonValue& a = obj.at(key);
     if (a.type != JsonValue::Array) {
-        cfgErr(errors, ctx + key + ": not an array — expected a list of {low_hz, high_hz}");
+        cfgErr(errors, ctx + key + ": not an array, expected a list of {low_hz, high_hz}");
         return;
     }
     out.clear();
@@ -2411,7 +2491,7 @@ inline void readSegments(const JsonValue& obj, const char* key,
         const std::string name = ctx + key + "[" + std::to_string(i) + "]";
         const std::string c = name + " ";
         if (s.type != JsonValue::Object) {
-            cfgErr(errors, name + ": not an object — expected {low_hz, high_hz}");
+            cfgErr(errors, name + ": not an object, expected {low_hz, high_hz}");
             continue;
         }
         BandSegment b;
@@ -2643,7 +2723,7 @@ inline bool readCarrier(const JsonValue& cv, size_t index, uint32_t device_rate,
     if (stream_mask && cv.has("streams")) {
         const JsonValue& a = cv.at("streams");
         if (a.type != JsonValue::Array) {
-            cfgErr(errors, ctx + "streams: not an array — expected a list of stream numbers");
+            cfgErr(errors, ctx + "streams: not an array, expected a list of stream numbers");
         } else {
             uint32_t mask = 0;
             for (size_t i = 0; i < a.arr.size(); ++i) {
@@ -2717,7 +2797,7 @@ inline void collectUnreadKeys(const JsonValue& v, const std::string& path,
  * a configuration that passes every check is copied back. On false, `state`
  * is exactly as it was and `refusal` holds one sentence naming the position
  * or the field. A configuration that loads never keys the transmitter:
- * state.tx_enabled is false afterwards whatever the file says.
+ * state.tx_enabled is false afterward whatever the file says.
  *
  * Refused: a file that is not one complete JSON document (cut off, text after
  * the end, a duplicate key, a malformed number or string); a version this
@@ -2797,12 +2877,25 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         st.carrier2.tx_route = ChannelRoute{};
         st.carrier2.rx_route = ChannelRoute{};
         st.carrier2.injection_percent = 0.0;
+        // So do these: what the file leaves out, in whole or in part, loads to
+        // the defaults of a new session.
+        {
+            const auto fresh = std::make_unique<AppState>();
+            st.tx_gain_db         = fresh->tx_gain_db;
+            st.link_budget        = fresh->link_budget;
+            st.alarm_thresh       = fresh->alarm_thresh;
+            st.stream_configs     = fresh->stream_configs;
+            st.presets            = fresh->presets;
+            st.active_preset_slot = fresh->active_preset_slot;
+            std::memcpy(st.station_name, fresh->station_name, sizeof st.station_name);
+            st.rx_streams_off     = fresh->rx_streams_off;
+        }
 
         auto section = [&](const char* key) -> const JsonValue* {
             if (!root.has(key)) return nullptr;
             const JsonValue& v = root.at(key);
             if (v.type != JsonValue::Object) {
-                cfgErr(errs, std::string(key) + ": not an object — expected {...}");
+                cfgErr(errs, std::string(key) + ": not an object, expected {...}");
                 return nullptr;
             }
             return &v;
@@ -2822,6 +2915,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         // device: the audio and monitor devices are not part of ModemConfig.
         st.modem = ModemConfig{};
         st.frame.layered_mode = st.carrier2.frame.layered_mode = 0;
+        st.frame.preambles = st.carrier2.frame.preambles = FrameParams{}.preambles;
         if (!root.has("modem"))
             cfgErr(errs, "the file has no modem section: using the default modem settings");
 
@@ -2898,7 +2992,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             if (!isSupportedSampleRate(st.modem.sample_rate)) {
                 const uint32_t snapped = nearestSupportedSampleRate(st.modem.sample_rate);
                 cfgErr(errs, "device sample_rate " + std::to_string(st.modem.sample_rate) +
-                       " Hz is not a supported rate — using " + std::to_string(snapped) + " Hz");
+                       " Hz is not a supported rate, using " + std::to_string(snapped) + " Hz");
                 st.modem.sample_rate = snapped;
             }
 
@@ -3109,11 +3203,15 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             readBool (*a, "alarm_agc_pump",   t.alarm_agc_pump,   ctx, errs);
         }
 
+        // ---- Names on the air, and what this listener has turned off ----
+        readServiceName(root, "station_name", st.station_name, "", errs);
+        readStreamSet(root, "listen_off", kServiceMaxStreams, st.rx_streams_off, "", errs);
+
         // ---- Stream configs ----
         if (root.has("streams")) {
             const JsonValue& sa = root.at("streams");
             if (sa.type != JsonValue::Array) {
-                cfgErr(errs, "streams: not an array — expected a list of stream objects");
+                cfgErr(errs, "streams: not an array, expected a list of stream objects");
             } else {
                 for (size_t i = 0; i < sa.arr.size() && i < MAX_STREAMS; ++i) {
                     const JsonValue& sv = sa.arr[i];
@@ -3121,11 +3219,11 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                     const std::string ctx_s = "stream " + std::to_string(i) + " ";
                     const char* ctx = ctx_s.c_str();
                     if (sv.type != JsonValue::Object) {
-                        cfgErr(errs, "stream " + std::to_string(i) + ": not an object — expected {...}");
+                        cfgErr(errs, "stream " + std::to_string(i) + ": not an object, expected {...}");
                         continue;
                     }
                     readBool (sv, "enabled", sc.enabled, ctx, errs);
-                    readCharArray(sv, "name", sc.name, sizeof(sc.name), ctx, errs);
+                    readServiceName(sv, "name", sc.name, ctx, errs);
                     readInt  (sv, "bitrate_bps", 0, 10000000, sc.bitrate_bps, ctx, errs);
                     readFloat(sv, "weight",      0.0, 10000.0, sc.weight,     ctx, errs);
                     readInt  (sv, "channels",    0, 255,       sc.channels,   ctx, errs);
@@ -3156,7 +3254,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
         if (root.has("presets")) {
             const JsonValue& pa = root.at("presets");
             if (pa.type != JsonValue::Array) {
-                cfgErr(errs, "presets: not an array — expected a list of preset objects");
+                cfgErr(errs, "presets: not an array, expected a list of preset objects");
             } else {
                 for (size_t i = 0; i < pa.arr.size() && i < NUM_PRESETS; ++i) {
                     const JsonValue& pv = pa.arr[i];
@@ -3164,7 +3262,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                     const std::string ctx_s = "preset " + std::to_string(i) + " ";
                     const char* ctx = ctx_s.c_str();
                     if (pv.type != JsonValue::Object) {
-                        cfgErr(errs, "preset " + std::to_string(i) + ": not an object — expected {...}");
+                        cfgErr(errs, "preset " + std::to_string(i) + ": not an object, expected {...}");
                         continue;
                     }
                     readCharArray(pv, "name", p.name, sizeof(p.name), ctx, errs);
@@ -3177,6 +3275,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
                         detail::readModemFields(pv, p.modem, /*flat=*/true,
                                                 p.ofdm.sample_rate, file_version,
                                                 ctx, errs);
+                        readStreamSet(pv, "stereo_streams", MAX_STREAMS, p.stereo_streams, ctx, errs);
                     }
                 }
             }
@@ -3201,7 +3300,7 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             }
         }
 
-        // The link layer sends its preamble on a fixed 1 s cadence and does
+        // The link layer takes the preamble cadence from the plan and does
         // not read preamble_interval. The field is still read and written so
         // an existing file loads and saves unchanged; say so when a file
         // carries something other than the default.
@@ -3210,7 +3309,8 @@ inline bool loadConfigDocument(const std::string& json, AppState& state,
             if (st.frame.preamble_interval != def ||
                 (st.carrier2.enabled && st.carrier2.frame.preamble_interval != def)) {
                 cfgErr(errs, "preamble_interval is not used: the link layer now "
-                             "sends its preamble on a fixed 1 s cadence");
+                             "places its preambles on a fixed 1 s cadence, and "
+                             "\"preambles\" says which of them are sent");
             }
         }
 
@@ -3374,7 +3474,7 @@ inline ReadStatus readConfigFile(const std::string& path, std::string& json,
         return ReadStatus::Failed;
     }
     // Bound the read: the parser is fed whatever this returns, and a huge
-    // file would otherwise be fully materialised before any check runs.
+    // file would otherwise be fully materialized before any check runs.
     f.seekg(0, std::ios::end);
     const std::streamoff size = f.tellg();
     if (size < 0) {
@@ -3382,7 +3482,7 @@ inline ReadStatus readConfigFile(const std::string& path, std::string& json,
         return ReadStatus::Failed;
     }
     if (static_cast<uint64_t>(size) > json_limits::MAX_INPUT_BYTES) {
-        error = "config file is larger than 4 MiB — refusing to read it";
+        error = "config file is larger than 4 MiB, refusing to read it";
         return ReadStatus::Failed;
     }
     f.seekg(0, std::ios::beg);

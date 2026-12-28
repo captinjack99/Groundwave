@@ -198,30 +198,38 @@ void testCounts() {
     const Case cases[] = { {"default 256 / 48 kHz", OFDMParams{}}, {"two runs", twoRunParams()},
                            {"4096 / 192 kHz", bigParams()} };
     for (const Case& c : cases) {
-        const CarrierLinkConfig cfg = configOf(c.o, {48}, 48);
-        CarrierTx tx(cfg);
-        const size_t sym = cfg.ofdm.symbolLength(), K = cfg.air.preamble_long_syms;
-        const size_t pre = carrierPreambleSamples(cfg), fr = carrierFrameSamples(cfg);
-        const uint32_t P = cfg.air.preamble_every_frames;
-        check(pre == (3 + K) * sym, "preamble sample formula");
-        check(fr == cfg.air.frame.symbols * sym, "frame sample formula");
-        {
-            OFDMModulator m(cfg.ofdm);
-            ComplexBuf padded;
-            m.appendPreamble(K, 3 * sym, padded);
-            check(padded.size() == pre, "carrierPreambleSamples equals the modulator's padded preamble");
+        for (AirPreambles how : {kCarrierPreamblesDefault, AirPreambles::Cadence}) {
+            CarrierLinkConfig cfg = configOf(c.o, {48}, 48);
+            cfg.air.preambles = how;
+            CarrierTx tx(cfg);
+            const size_t sym = cfg.ofdm.symbolLength(), K = cfg.air.preamble_long_syms;
+            const size_t pre = carrierPreambleSamples(cfg), fr = carrierFrameSamples(cfg);
+            const uint32_t P = cfg.air.preamble_every_frames;
+            check(pre == (3 + K) * sym, "preamble sample formula");
+            check(fr == cfg.air.frame.symbols * sym, "frame sample formula");
+            {
+                OFDMModulator m(cfg.ofdm);
+                ComplexBuf padded;
+                m.appendPreamble(K, 3 * sym, padded);
+                check(padded.size() == pre, "carrierPreambleSamples equals the modulator's padded preamble");
+            }
+            // Two preamble places at the full cadence, one superframe otherwise.
+            const uint32_t n = how == AirPreambles::Cadence ? 2 * P + 1 : kAirSuperframeFrames + 1;
+            size_t wrong = 0, sent = 0;
+            ComplexBuf buf;
+            for (uint32_t i = 0; i < n; ++i) {
+                // The transmission starts with one whatever the setting.
+                const bool want = i == 0 || (how == AirPreambles::Cadence ? i % P == 0
+                                                  : how == AirPreambles::Beacon && i % kAirSuperframeFrames == 0);
+                if (want) ++sent;
+                if (tx.nextFrameHasPreamble() != want) ++wrong;
+                buf.clear();
+                if (tx.emitFrame(buf) != fr + (want ? pre : 0)) ++wrong;
+            }
+            check(wrong == 0, "a preamble before the frames the setting names and no other");
+            check(tx.stats().frames == n && tx.stats().preambles == sent, "stats count frames and preambles");
+            std::printf("  %s: frame %zu samples, preamble %zu, %zu in %u frames\n", c.name, fr, pre, sent, n);
         }
-        size_t wrong = 0;
-        ComplexBuf buf;
-        for (uint32_t i = 0; i <= 2 * P; ++i) {
-            const bool want = i % P == 0;
-            if (tx.nextFrameHasPreamble() != want) ++wrong;
-            buf.clear();
-            if (tx.emitFrame(buf) != fr + (want ? pre : 0)) ++wrong;
-        }
-        check(wrong == 0, "a preamble before every P_pre-th frame and no other");
-        check(tx.stats().frames == 2 * P + 1 && tx.stats().preambles == 3, "stats count frames and preambles");
-        std::printf("  %s: frame %zu samples, preamble %zu, every %u frames\n", c.name, fr, pre, P);
     }
 }
 
@@ -344,11 +352,11 @@ void checkRate(const CarrierLinkConfig& cfg, uint8_t mode, const char* label) {
     // A layered mode carries two streams, each in its base mode, on the same
     // samples; the counted payload is that of both.
     const LinkMode& lm = *linkMode(mode);
-    const AirRate rate = airNetRate(cfg.air.plan, lm.hierarchy ? lm.hp_mode : mode, AirStage::StageA,
+    const AirRate rate = airNetRate(cfg.air.plan, lm.hierarchy ? lm.hp_mode : mode, cfg.air.preambles,
                                     kAirPreambleRestarts, cfg.air.preamble_long_syms);
     double both = rate.bitsPerSecond();
     if (lm.hierarchy)
-        both += airNetRate(cfg.air.plan, lm.lp_mode, AirStage::StageA, kAirPreambleRestarts,
+        both += airNetRate(cfg.air.plan, lm.lp_mode, cfg.air.preambles, kAirPreambleRestarts,
                            cfg.air.preamble_long_syms).bitsPerSecond();
     (void)countSuperframes(tx, 1);   // past the first superframe
     const SuperframeCount c = countSuperframes(tx, 2);

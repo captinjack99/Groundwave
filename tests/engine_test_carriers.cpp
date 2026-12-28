@@ -160,9 +160,9 @@ void testOverlapRefused(QCoreApplication& app) {
               std::to_string(countNotices(r, gap_text)) + ")");
     for (size_t k = 0; k < 2; ++k) {
         const Snapshot& before = r.before_step[k];
-        check(before.stats.frames_tx == 0 && before.status.carrier2.stats.frames_tx == 0 &&
+        check(before.stats.frames_tx > 0 && before.status.carrier2.stats.frames_tx == 0 &&
                   !before.status.carrier2.running,
-              std::string("nothing was transmitted while refused, ") + (k == 0 ? "overlap" : "too close") +
+              std::string("carrier 1 sends while carrier 2 is refused, ") + (k == 0 ? "overlap" : "too close") +
                   " (" + counts(before.stats) + "; carrier 2: " +
                   counts(before.status.carrier2.stats) + ")");
     }
@@ -465,8 +465,8 @@ void testAgainstTools(QCoreApplication& app) {
 
 void testTwoCarrierNotices(QCoreApplication& app) {
     std::printf("\n=== 9f. Shared input device, two configured modes, and peak reduction with two carriers ===\n");
-    // A microphone stream on each carrier from the same input device: refused
-    // before any converter or device is opened, so it needs no input device.
+    // A microphone stream on each carrier from the same input device: one device
+    // feeds one carrier, so carrier 2 sends nothing. Carrier 1 runs.
     {
         const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
             twoCarrierSetup(st);
@@ -480,28 +480,45 @@ void testTwoCarrierNotices(QCoreApplication& app) {
         check(countNotices(r, "same input device") == 1,
               "one notice says two streams use the same input device (" +
                   std::to_string(countNotices(r, "same input device")) + ")");
-        check(r.end.stats.frames_tx == 0 && r.end.status.carrier2.stats.frames_tx == 0 &&
-                  !r.end.status.carrier2.running,
-              "neither carrier transmitted (" + counts(r.end.stats) + "; carrier 2: " +
-                  counts(r.end.status.carrier2.stats) + ")");
+        check(r.end.stats.frames_tx > 0 && r.end.status.carrier2.stats.frames_tx == 0 &&
+                  r.end.status.carrier2.running,
+              "carrier 1 sends, carrier 2 runs and sends nothing (" + counts(r.end.stats) +
+                  "; carrier 2: " + counts(r.end.status.carrier2.stats) + ")");
     }
-    // Carrier 2's band past half the device rate, where it would fold onto itself: refused at
-    // start with that sentence, and, as for every refusal of the pair, neither carrier is keyed.
+    // Carrier 2's band past half the device rate, where it would fold onto itself: carrier 2
+    // is refused with that sentence, and carrier 1 runs.
     {
         const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
             twoCarrierSetup(st);
             ec.loopback_channel.snr_db = 30.0;
             st.carrier2.center_hz = 22500.0;
-        }, 3.0, {});
+        }, 12.0, {});
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
-        check(countNotices(r, "Carrier 2's band") == 1 &&
+        check(countNotices(r, "Carrier 2 is refused: ") == 1 && countNotices(r, "Carrier 2's band") == 1 &&
                   countNotices(r, "above half the device rate (24000 Hz)") == 1,
               "one notice names carrier 2's band and half the device rate (" +
                   std::to_string(countNotices(r, "Carrier 2's band")) + ")");
-        check(r.end.stats.frames_tx == 0 && r.end.status.carrier2.stats.frames_tx == 0 &&
-                  !r.end.status.carrier2.running,
-              "neither carrier transmitted (" + counts(r.end.stats) + "; carrier 2: " +
-                  counts(r.end.status.carrier2.stats) + ")");
+        check(r.end.stats.frames_ok >= kMinFramesPerWindow && r.end.stats.frames_bad == 0 &&
+                  r.end.status.carrier2.stats.frames_tx == 0 && !r.end.status.carrier2.running,
+              "carrier 1 is received, carrier 2 is not keyed (" + counts(r.end.stats) +
+                  "; carrier 2: " + counts(r.end.status.carrier2.stats) + ")");
+    }
+    // Two carriers and one stream: both receive, and nothing is said until the
+    // station sends; then carrier 2 says that it sends nothing.
+    for (const bool sending : {false, true}) {
+        const Run r = runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+            twoCarrierSetup(st);
+            ec.loopback_channel.snr_db = 30.0;
+            st.carrier2.stream_mask = 0;
+        }, 3.0, {}, nullptr, sending);
+        for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
+        check(r.end.status.carrier2.running && r.end.status.link_refusal.empty() &&
+                  countNotices(r, "Neither carrier") == 0,
+              "carrier 2 with no stream is not refused");
+        check(countNotices(r, "Carrier 2 carries no enabled stream") == (sending ? 1u : 0u) &&
+                  (r.end.stats.frames_tx > 0) == sending && r.end.status.carrier2.stats.frames_tx == 0,
+              std::string(sending ? "sending" : "receiving") + ": " + counts(r.end.stats) +
+                  "; carrier 2: " + counts(r.end.status.carrier2.stats));
     }
     // Two carriers in different modes: both run as configured, with no notice.
     {
@@ -621,8 +638,8 @@ void testStartRefusals(QCoreApplication& app) {
         }, 3.0, {});
         for (const auto& n : r.notices) std::printf("    notice: %s\n", n.c_str());
         check(countNotices(r, "Carrier 1 carries no enabled stream") == 1 &&
-                  r.end.stats.frames_tx == 0 && r.end.status.carrier2.stats.frames_tx == 0,
-              "carrier 1 with no stream is refused once, nothing is transmitted");
+                  r.end.stats.frames_tx == 0 && r.end.status.carrier2.stats.frames_tx > 0,
+              "carrier 1 with no stream sends nothing and says so once; carrier 2 sends");
     }
     {
         const std::string same = outDir() + "/engine_same_path.f32";
@@ -1720,6 +1737,7 @@ void testSnapshotStates(QCoreApplication& app) {
     AudioEngineConfig ec;
     ec.tone_amplitude = 0.f;
     ec.loopback_channel.snr_db = 30.0;
+    useFullCadence(st);
     DataBridge bridge(st);
     AudioEngine eng(st, bridge);
     eng.setEngineConfig(ec);
@@ -1814,6 +1832,8 @@ void testSnapshotStates(QCoreApplication& app) {
 }
 
 int main(int argc, char** argv) {
+    // airTimes() counts each frame with its share of the full cadence.
+    g_full_cadence = true;
     const Program program{
         {
             {"carrier-pair", testTwoCarriers},

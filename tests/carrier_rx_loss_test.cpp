@@ -324,14 +324,17 @@ void newTimingWithClockLoop() {
     for (const size_t pi : {size_t{0}, size_t{2}, size_t{3}}) {
         size_t lost = 0, want_all = 0;
         for (uint64_t draw = 1; draw <= 10; ++draw) {
-            const Stream a = makeStream(plans()[pi].p, 48, 20, 6.0, 7);
+            // Two preamble spacings ahead of the ten frames: the lock has seen
+            // preambles within the superframe before the first one breaks off.
+            const size_t heard = 2 * makeStream(plans()[pi].p, 48, 1, 6.0).every();
+            const Stream a = makeStream(plans()[pi].p, 48, 20 + heard, 6.0, 7);
             const Stream b = makeStream(plans()[pi].p, 48, 24, 6.0, 0, 0.0, 100000);
             CarrierLinkConfig cfg = a.cfg;
             cfg.afc = true;
             // The first one breaks off inside a frame, another place each time.
             // (Not on its preambles' own cadence: a new one there is taken only
             // when the old lock gives up.)
-            const size_t end = a.at(10) + static_cast<size_t>(draw) * a.frameLen() * 7 / 10 + a.frameLen() / 20;
+            const size_t end = a.at(10 + heard) + static_cast<size_t>(draw) * a.frameLen() * 7 / 10 + a.frameLen() / 20;
             ComplexBuf x(1000, ComplexSample(0.f, 0.f));
             x.insert(x.end(), a.x.begin(), a.x.begin() + static_cast<ptrdiff_t>(end));
             x.insert(x.end(), b.x.begin(), b.x.end());
@@ -409,7 +412,9 @@ void missedPreambles() {
             check(r.rx.stats().codewords_ok + 3 >= r.rx.stats().codewords, tag + ": it costs the codewords of one frame");
         }
         // Two of them and all between them, on SSB five: nothing says that the
-        // lock still stands.
+        // lock still stands. Except where the frame behind the second is whole:
+        // its pilots put it behind a preamble, which is then none missed. On
+        // SSB the signal has been away for longer than a lock waits.
         {
             ComplexBuf x = s.x;
             const size_t a = s.at(pre[from]) - s.preLen(), last = from + (pi == 1 ? 5 : 1);
@@ -419,8 +424,13 @@ void missedPreambles() {
             r.feed(x);
             const std::string tag = std::string(plans()[pi].name) + ", two preambles and all between them overwritten";
             std::printf("  %s: %s\n", tag.c_str(), r.figures().c_str());
-            check(r.rx.stats().locks_lost == 1 && r.rx.lastLockLoss() == CarrierLockLoss::PreamblesMissed, tag + ": the lock is lost");
-            check(r.locked() && r.rx.stats().acquisitions == 2, tag + ": and made again");
+            if (pi == 1) {
+                check(r.rx.stats().locks_lost == 1 && r.rx.lastLockLoss() == CarrierLockLoss::PreamblesMissed, tag + ": the lock is lost");
+                check(r.locked() && r.rx.stats().acquisitions == 2, tag + ": and made again");
+            } else {
+                check(r.rx.stats().locks_lost == 0 && r.rx.stats().acquisitions == 1 && r.locked(), tag + ": the lock is kept");
+                check(hasAll(packetsFrom(s, pre[last], s.frames.size() - pre[last] - 1), r.ids), tag + ": every packet behind them");
+            }
         }
     }
 }
@@ -693,7 +703,7 @@ void limits() {
         const uint64_t locks = r.rx.stats().acquisitions;
         const uint64_t cuts = r.failed(CarrierAcquireFail::SamplesLost);
         while (at < y.size() && r.rx.stats().acquisitions == locks) step();
-        std::printf("  the cap, afterwards: %llu more cut, the next lock %.1f s of signal later, %s\n",
+        std::printf("  the cap, afterward: %llu more cut, the next lock %.1f s of signal later, %s\n",
                     (unsigned long long)(r.failed(CarrierAcquireFail::SamplesLost) - cuts), s.seconds(at - cut_at), r.figures().c_str());
         check(r.rx.stats().acquisitions > locks && r.capacity_kept, "the cap: the receiver locks again, the buffer's size kept");
     }
@@ -1161,6 +1171,62 @@ void waiting() {
     }
 }
 
+/// The signal gives way to one whose pilots fit nowhere, and the search for a step asks for more
+/// and more samples. The receiver's limit on what it holds is set close, so
+/// that the search reaches it: it is to ask no further, and no sample is to be
+/// dropped under it.
+void waitLimit() {
+    const Stream s = makeStream(plans()[3].p, 48, 60, 6.0);
+    const size_t F = s.frameLen(), P = s.preLen(), room = F + P + 5 * s.sym();   // the longest of the shortest searches just fits
+    for (size_t t = 0; t < 4; ++t) {
+        ComplexBuf x = s.x;
+        for (size_t i = s.at(20) + F * (13 + 2 * t) / 20; i < x.size(); ++i) x[i] = std::conj(x[i]);   // as strong, and no pilot fits
+        addNoise(x, 0, x.size(), s.sigma2, 90 + t);
+        Run r(s.cfg);
+        r.feed(x, 0, s.at(10));
+        check(r.locked(), "wait at the limit: locked before the signal goes");
+        r.rx.setBufferLimitForTest(P + F + room);
+        CarrierLockLoss first = CarrierLockLoss::None;
+        r.feed(x, s.at(10), x.size(), [&] { if (!r.locked()) first = r.rx.lastLockLoss(); return !r.locked(); });
+        const uint64_t wait = r.rx.slipStatsForTest().longest_wait;
+        std::printf("  draw %zu: longest wait %llu samples from the frame's start, %zu allowed, lock lost as %d, %s\n", t,
+                    static_cast<unsigned long long>(wait), room, static_cast<int>(first), r.figures().c_str());
+        check(wait + 2 * s.sym() + P > room, "wait at the limit: the search asks up to the limit");
+        check(wait <= room, "wait at the limit: and no further");
+        check(first != CarrierLockLoss::None && first != CarrierLockLoss::SamplesLost && first != CarrierLockLoss::Stalled && r.capacity_kept,
+              "wait at the limit: the lock ends for the signal's sake, with no sample dropped and no stall");
+    }
+}
+
+/// The watchdog on the receiver as the product runs it: frames are no longer
+/// cut under a lock, in either of the two ways it counts. It ends the lock,
+/// and the receiver locks again once frames can be cut.
+void stallWatchdog() {
+    const Stream s = makeStream(plans()[3].p, 48, 60, 10.0);
+    ComplexBuf x = s.x;
+    addNoise(x, 0, x.size(), s.sigma2, 95);
+    for (const bool pass : {false, true}) {
+        const std::string tag = pass ? "watchdog, samples going by" : "watchdog, attempts that cut nothing";
+        Run r(s.cfg);
+        r.feed(x, 0, s.at(15));
+        check(r.locked() && r.rx.stats().stall_drops == 0, tag + ": locked, and quiet while frames are cut");
+        CarrierRx::TrackingForTest fault;
+        fault.cut_frames = pass;
+        fault.pass_frames = pass;
+        r.rx.setTrackingForTest(fault);
+        const uint64_t frames = r.rx.stats().frames;
+        const size_t at = r.feed(x, s.at(15), x.size(), [&] { return r.rx.stats().stall_drops > 0; });
+        std::printf("  %s: dropped after %zu samples of %zu a frame, %s\n", tag.c_str(), at - s.at(15), s.frameLen(), r.figures().c_str());
+        check(r.rx.stats().stall_drops == 1 && r.rx.stats().locks_lost == 1 && r.rx.lastLockLoss() == CarrierLockLoss::Stalled &&
+                  !r.locked() && r.rx.stats().frames == frames, tag + ": the lock is dropped as stalled");
+        check(at - s.at(15) <= (kCarrierRxStallFrames + 2) * (s.frameLen() + s.preLen()) + 70 * 240, tag + ": and soon");
+        r.rx.setTrackingForTest(CarrierRx::TrackingForTest{});
+        const size_t had = r.ids.size();
+        r.feed(x, at, x.size());
+        check(r.locked() && r.ids.size() > had && r.rx.stats().stall_drops == 1, tag + ": locks again and delivers");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1178,6 +1244,8 @@ int main(int argc, char** argv) {
     else if (what == "notnumber") notNumber();
     else if (what == "lowest") lowestMode();
     else if (what == "limits") limits();
+    else if (what == "waitlimit") waitLimit();
+    else if (what == "stall") stallWatchdog();
     else if (what == "tiny") tiny();
     else if (what == "early") earlyPreamble();
     else if (what == "wrong") wrongCounter();

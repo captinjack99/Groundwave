@@ -11,7 +11,7 @@
  *      channel's frequency SELECTIVITY, not a steep phase ramp the sparse
  *      pilot grid cannot carry.
  *   3. Wiener interpolation of that residual onto every active carrier, using
- *      neighbouring pilots FROM THE SAME CARRIER RUN.
+ *      neighboring pilots FROM THE SAME CARRIER RUN.
  *   4. The delay ramp is put back.
  *
  * Theory (Edfors, Sandell, van de Beek, 1998):
@@ -27,7 +27,7 @@
  *     pilots together — with a near-flat correlation that is a boxcar over
  *     the whole window, which destroys any phase structure across it.
  *   - Its argument is a SIGNED frequency difference. The allocation is
- *     DC-centred, so raw FFT bin numbers put the two band edges next to each
+ *     DC-centered, so raw FFT bin numbers put the two band edges next to each
  *     other and fabricate short distances between carriers that are in fact
  *     the whole bandwidth apart.
  *   - tau_rms has to be scaled to the system, not fixed at a few microseconds.
@@ -116,7 +116,7 @@ struct LongPreambleStats {
  * steps are 0.5 dB, applied between symbol-sized blocks). Treating
  * h1 - h2 as noise then counts that step as noise: 0.5 dB alone caps the
  * estimate near 28 dB however clean the channel is. So a common REAL gain is
- * fitted first — the symmetric least-squares fit, minimising
+ * fitted first — the symmetric least-squares fit, minimizing
  * sum |h1/sqrt(r) - sqrt(r)*h2|^2 over r > 0 across the listed bins, whose
  * solution is r = sqrt(sum|h1|^2 / sum|h2|^2) — and h1 is brought to h2's
  * gain before anything is formed from the pair. h2 is the reference because
@@ -181,7 +181,7 @@ public:
      * @param sample_rate    Sample rate in Hz (delay spread -> correlation)
      * @param cfg            MMSE configuration
      * @param runs           Contiguous active-carrier runs, ascending
-     *                       frequency. Neighbour selection never crosses a run
+     *                       frequency. Neighbor selection never crosses a run
      *                       boundary. When empty they are derived from the
      *                       index arrays, which is exact unless PAPR tone
      *                       reservation has carved bins out of `data_indices`
@@ -206,7 +206,7 @@ public:
     void update(const ComplexBuf& freq_data);
 
     /** Common group delay, in samples, to divide out before interpolating and
-     *  put back afterwards. Set from OFDMDemodulator's window-position
+     *  put back afterward. Set from OFDMDemodulator's window-position
      *  measurement each symbol; 0 leaves the estimator working on the raw
      *  channel, which is only correct when the FFT window is sample-exact. */
     void setCommonDelay(float samples) { common_delay_ = samples; }
@@ -362,7 +362,7 @@ private:
 
     // Wiener weights, one entry per TARGET bin (every active carrier — pilots
     // included, so a pilot's own estimate is Wiener-denoised by its
-    // neighbourhood instead of by a separate scalar gain).
+    // neighborhood instead of by a separate scalar gain).
     // The pilots of a target are neighbors in frequency: `count` of them from
     // pf_pos_[first] on, their weights from tap_w_[t * tap_max_] on.
     struct Taps { uint32_t first = 0, count = 0; };

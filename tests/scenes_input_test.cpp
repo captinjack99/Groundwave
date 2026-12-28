@@ -215,7 +215,7 @@ Out hear(Bench& b, const Input& in, Kind kind) {
     CarrierLinkConfig cfg = b.st[kind != Bare][0]->config();
     cfg.search_without_preamble = kind != Old;
     CarrierRx rx(cfg);
-    if (kind == Bare) { CarrierRx::TrackingForTest t; t.no_preambles = true; rx.setTrackingForTest(t); }
+    if (kind == Bare) { CarrierRx::TrackingForTest t; rx.setTrackingForTest(t); }
     Out o;
     std::unordered_set<uint32_t> seen;
     const size_t part = b.n(0.010), last_third = in.mark + (in.y.size() - in.mark) * 2 / 3;

@@ -1418,7 +1418,6 @@ struct AirLayeredDecoder::Impl {
     std::vector<Entry> sched;      ///< (first superframe, mode), ascending
     size_t SD = 0, D = 0, S = 0;
     bool started = false, weak_on = false;
-    bool weak_wanted = true, weak_asked = true;
     uint64_t A_next = 0, weak_next = 0;
     std::unique_ptr<AirDetector> det[2];   ///< by alpha - 1
     int det_alpha = 0;
@@ -1540,11 +1539,8 @@ bool AirLayeredDecoder::setMode(uint64_t Z_from, uint8_t mode) {
     return true;
 }
 
-void AirLayeredDecoder::setWeakWanted(bool on) { impl_->weak_asked = on; }
-
 void AirLayeredDecoder::reset() {
     Impl& m = *impl_;
-    m.weak_wanted = m.weak_asked;
     m.hp.reset();
     if (m.lp) m.lp->reset();
     m.sched.erase(m.sched.begin() + 1, m.sched.end());
@@ -1608,7 +1604,7 @@ AirLayeredFrameReport AirLayeredDecoder::feedFrame(uint64_t Z, uint32_t f, const
     m.started = true;
     m.A_next = A + 1;
 
-    if (l.alpha && m.weak_wanted) {
+    if (l.alpha) {
         if (!m.weak_on) {
             m.lp->restart(l.weak);
             for (const auto& e : m.sched) {

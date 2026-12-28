@@ -408,7 +408,9 @@ void testKeyOffKeyOn(QCoreApplication& app) {
                          }});
     std::vector<AudioEngine::TxFrameRecord> log;
     uint64_t signal_lost = 0;
-    const Run r = runEngine(app, [](AppState&, AudioEngineConfig&) {}, kEnd, steps,
+    // The full cadence: a key-off of 1 s ends the lock by the preambles that do
+    // not come. With one preamble a superframe the lock is held through it.
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) { useFullCadence(st); }, kEnd, steps,
                             [&](AudioEngine& e) {
                                 log = e.txFrameLog();
                                 signal_lost = e.signalLostCount();

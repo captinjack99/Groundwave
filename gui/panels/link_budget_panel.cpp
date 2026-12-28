@@ -130,7 +130,7 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     terrain_->setToolTip(
         "Path-loss propagation model. Free Space = ideal line-of-sight "
         "(no obstructions). Open/Suburban/Urban/Dense use Hata-Okumura "
-        "with category-specific correction factors — Hata is well-"
+        "with category-specific correction factors. Hata is well-"
         "validated for 30 MHz to 1.5 GHz.");
     addRow("Terrain", terrain_);
 
@@ -168,8 +168,8 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     out_grid->setVerticalSpacing(2);
     int orow = 0;
     auto addOut = [&](const QString& label, QLabel*& target) {
-        // Row caption: the plain QLabel rule (secondary grey, 11 px) is
-        // exactly the old inline caption style, and unlike an inline colour
+        // Row caption: the plain QLabel rule (secondary gray, 11 px) is
+        // exactly the old inline caption style, and unlike an inline color
         // it follows the theme. (#sectionLabel is a section HEADING style.)
         auto* l = new QLabel(label);
         target = new QLabel("—");

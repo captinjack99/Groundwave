@@ -15,7 +15,7 @@ namespace gw {
 
 namespace {
 
-// Highest centre frequency any biquad here may be designed at, as a fraction
+// Highest center frequency any biquad here may be designed at, as a fraction
 // of the sample rate. The RBJ cookbook forms degenerate as w0 approaches pi
 // (alpha -> 0, numerator and denominator collapse) and go outside the unit
 // circle beyond it: sin(w0) turns negative, alpha turns negative, and the
@@ -32,7 +32,7 @@ inline float designRate(uint32_t sample_rate) {
     return (fs > 0.f) ? fs : 48000.f;
 }
 
-// Clamp a requested centre/corner frequency into the representable band.
+// Clamp a requested center/corner frequency into the representable band.
 inline float clampDesignFreq(float f0_hz, float fs) {
     const float hi = kMaxDesignFraction * fs;
     if (!(f0_hz > 0.f)) return hi;      // also catches NaN
@@ -65,7 +65,7 @@ SideReconstructor::SideReconstructor(uint32_t sample_rate)
         else                  ap_stages_[i] = Biquad{};   // identity
     }
     // The band-limit filters are clamped rather than bypassed: pulling the
-    // 12 kHz low-pass down to 0.45*fs is the correct behaviour at a rate that
+    // 12 kHz low-pass down to 0.45*fs is the correct behavior at a rate that
     // cannot carry 12 kHz, and the 80 Hz high-pass is representable at every
     // supported rate.
     designHighpass(hp_, 80.0f);

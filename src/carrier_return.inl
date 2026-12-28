@@ -33,6 +33,7 @@
         double   offset_hz = 0.0;    ///< whole carrier offset there
         double   rate = 0.0;         ///< and how it moves, Hz a second
         double   stretch = 1.0;      ///< input samples to a sample of the sender
+        bool     mid = false, zero = true;   ///< the preambles the lock expected
         std::vector<FrontEvent> steps;   ///< of the front end after it, their `from` counted as `at` is
     };
     StreamPlace last_place;          ///< of the lock held
@@ -62,6 +63,8 @@
         p.at = placeInInput(here) + static_cast<double>(pending_advance) + half + (std::fabs(off) < half ? off : 0.0) +
                (preambleDue(air_f) ? static_cast<double>(pre_len) : 0.0);
         p.counter = air_f;
+        p.mid = sent_mid;
+        p.zero = sent_zero;
         p.word = air_word;
         p.offset_hz = wide_hz + offsetAt(here);
         p.rate = std::fabs(fo_rate) > kDriftRateDeadbandSigmas * std::sqrt(fo_p11) ? fo_rate : 0.0;
@@ -132,18 +135,19 @@
         double at = lost_place.at;
         uint32_t f = lost_place.counter;
         const double from = std::max(placeInInput(static_cast<double>(now)), 0.0);
+        // By what the lock that was lost expected: an attempt made since then
+        // has begun with nothing known of the station.
         while (at < from) {
             f = (f + 1) % static_cast<uint32_t>(kAirSuperframeFrames);
-            at += static_cast<double>(frame_len + (preambleDue(f) ? pre_len : 0)) * lost_place.stretch;
+            const bool due = f == 0 ? lost_place.zero || lost_place.mid : lost_place.mid && f % cfg.air.preamble_every_frames == 0;
+            at += static_cast<double>(frame_len + (due ? pre_len : 0)) * lost_place.stretch;
         }
         double offset_hz = lost_place.offset_hz + lost_place.rate * (at - lost_place.at) / sampleRate();
         for (const FrontEvent& e : lost_place.steps)
             if (static_cast<double>(e.from) < at) offset_hz -= e.delta_hz;
         if (std::fabs(offset_hz) > accept_sc * spacingHz()) { lost_place.known = false; return; }
-        const uint32_t slots = as_every > 0 ? at_tune->period() - static_cast<uint32_t>(as_every * S) : 0;
-        const uint32_t phase = slots + (as_every > 0 ? f % static_cast<uint32_t>(as_every) : 0) * static_cast<uint32_t>(S);
         const uint64_t begin = static_cast<uint64_t>(std::llround(placeInBuffer(at)));
-        at_phases.assign(1, phase);
+        at_phases.assign(1, patternPhase(f, lost_place.mid));
         openAttempt(begin, offset_hz, 0);
         at_return = true;
         at_still_from = kNoStep;   // the gain is free until a word is read

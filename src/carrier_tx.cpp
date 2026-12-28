@@ -36,7 +36,8 @@ LayerUnit layerUnit(const AirPlan& plan, uint8_t base) {
 
 // The frames of a CarrierTx: the cells of AirLayeredEncoder,
 // pilots that carry the mode word and the frame counter, and the padded
-// preamble before every frame with f mod P_pre = 0. The position on the air is
+// preamble before the frames cfg.air.preambles names, and before the first of a
+// transmission. The position on the air is
 // the encoder's. It drives the modulator and the two packet queues of its owner.
 struct StreamTx {
     const CarrierLinkConfig& cfg;
@@ -69,6 +70,13 @@ struct StreamTx {
     uint32_t  copies      = 0;
     uint8_t   copies_mode = 0;
     int       air_mode    = -1;   // that of the last frame emitted
+    // The service descriptor. `slot_describes`: what waits in the slot is one
+    // of its messages. The next is due once `desc_wait` more frames are out.
+    // `desc_msg` is the one being sent, kept until its header has left.
+    ServiceDescriptorWriter desc;
+    std::vector<uint8_t> desc_msg;
+    bool      slot_describes = false;
+    uint32_t  desc_wait   = 0;
     ComplexBuf        cells;   // the data cells of one frame
     ComplexBuf        body;    // its symbols; modulateSymbols() replaces it
 
@@ -118,8 +126,13 @@ struct StreamTx {
         held = false;
         fresh = true;
         begun = false;
+        start_pre = true;
         // What waits in the slot was written for the old schedule.
         pk.clearService();
+        desc_wait = 0;
+        desc.rewind();
+        desc_msg.clear();
+        describe();
     }
 
     // Tell the encoder of a change. It names the superframe.
@@ -167,7 +180,7 @@ struct StreamTx {
                 throw std::logic_error("CarrierTx: the stream encoder kept a mode change it could take back");
             held = false;
             pending = queued = -1;
-            pk.clearService();
+            dropCopy();
         }
         if (mode == enc.currentMode()) return true;
         if (fresh) {
@@ -190,14 +203,49 @@ struct StreamTx {
     uint32_t nextFrame() const { return enc.strong().nextFrame(); }
 
     void arm() {
+        armChange();
+        describe();
+    }
+
+    // Take a copy of the announcement out of the slot. A message of the
+    // descriptor stays.
+    void dropCopy() {
+        if (!slot_describes) pk.clearService();
+    }
+
+    // Put a message of the descriptor in the slot, if one is due and the slot is
+    // free. A copy of an announcement that comes takes its place, and it is due
+    // again as soon as that has left.
+    void describe() {
+        if (desc.descriptor().empty() || desc_wait > 0 || pk.serviceWaiting()) return;
+        if (desc_msg.empty())
+            desc_msg = desc.next(carrierDescriptorPlan(cfg, enc.currentMode(), desc).max_bytes);
+        if (!pk.pushService(desc_msg.data(), desc_msg.size()))
+            throw std::logic_error("CarrierTx: the service descriptor was refused");
+        slot_describes = true;
+    }
+
+    bool setDescriptor(const ServiceDescriptor& d) {
+        const uint8_t was = desc.tag();
+        const bool had = !desc.descriptor().empty();
+        if (!desc.set(d)) return false;
+        if (had == !desc.descriptor().empty() && desc.tag() == was) return true;
+        if (slot_describes) pk.clearService();
+        desc_msg.clear();
+        desc_wait = 0;
+        describe();
+        return true;
+    }
+
+    void armChange() {
         if (pending < 0) return;
         const uint64_t Z = nextSuperframe();
         if (Z >= pending_Z) {
-            pk.clearService();
+            dropCopy();
             return;
         }
         if (!announce || Z + 1 != pending_Z || nextFrame() % kCarrierAnnounceEveryFrames != 0 ||
-            pk.serviceWaiting())
+            (pk.serviceWaiting() && !slot_describes))
             return;
         AirLinkControl msg;
         msg.pending = true;
@@ -206,12 +254,13 @@ struct StreamTx {
         uint8_t data[kAirLinkControlBytes];
         if (!airLinkControlPack(msg, data) || !pk.pushService(data, sizeof data))
             throw std::logic_error("CarrierTx: the link-control message was refused");
+        slot_describes = false;
     }
 
     void setAnnounce(bool on) {
         announce = on;
         if (on) arm();
-        else pk.clearService();
+        else dropCopy();
     }
 
     // Start again at `at` when a copy of a change has gone out and the change is
@@ -256,8 +305,10 @@ struct StreamTx {
     double secondsUntilChange() const {
         const size_t frames = framesUntilChange();
         size_t preambles = 0;
-        for (size_t i = 0; send_preambles && i < frames; ++i)
-            if ((nextFrame() + i) % kAirSuperframeFrames % cfg.air.preamble_every_frames == 0) ++preambles;
+        if (send_preambles && frames > 0) {
+            preambles = static_cast<size_t>(carrierPreamblesIn(cfg, nextFrame(), frames));
+            if (start_pre && !carrierPreambleBefore(cfg, nextFrame())) ++preambles;
+        }
         return static_cast<double>(frames * carrierFrameSamples(cfg) + preambles * carrierPreambleSamples(cfg)) /
                static_cast<double>(cfg.ofdm.sample_rate);
     }
@@ -277,6 +328,7 @@ struct StreamTx {
         const uint32_t f = nextFrame();
         if (f % P_pre == 0) {
             mod.reset();
+            start_pre = true;
             return;
         }
         const uint64_t A = nextSuperframe() * kAirSuperframeFrames + f - f % P_pre + P_pre;
@@ -303,7 +355,8 @@ struct StreamTx {
     }
 
     bool send_preambles = true;   ///< false: test seam, a stream that carries none
-    bool preambleDue() const { return send_preambles && nextFrame() % cfg.air.preamble_every_frames == 0; }
+    bool start_pre = true;        ///< the next frame is the first of a transmission: a preamble goes before it
+    bool preambleDue() const { return send_preambles && (start_pre || carrierPreambleBefore(cfg, nextFrame())); }
 
     size_t nextFrameSamples() const {
         return carrierFrameSamples(cfg) + (preambleDue() ? carrierPreambleSamples(cfg) : 0);
@@ -376,6 +429,7 @@ struct StreamTx {
         const uint8_t word = wordOf(mode);
         const bool pre = preambleDue();
         const size_t expected = nextFrameSamples();
+        start_pre = false;
 
         if (air_mode >= 0 && mode != air_mode) {   // a change goes on the air
             stats.change_copies = copies_mode == mode ? copies : 0;
@@ -385,6 +439,7 @@ struct StreamTx {
         air_mode = mode;
 
         const bool waiting = pk.serviceWaiting();
+        const size_t message = pk.serviceShare().waiting;
         const bool layered = enc.layered();
         // The weak layer has ended: nothing will carry what waits for it.
         if (!layered && !weak.empty()) {
@@ -399,7 +454,14 @@ struct StreamTx {
 
         fresh = false;
         begun = true;
-        if (waiting && !pk.serviceWaiting() && pending >= 0) {   // a copy's header left
+        const bool left = waiting && !pk.serviceWaiting();   // the message's header is out
+        if (desc_wait > 0) --desc_wait;
+        if (left && slot_describes) {
+            ++stats.descriptors;
+            stats.descriptor_bytes += message;
+            desc_msg.clear();
+            desc_wait = carrierDescriptorPlan(cfg, mode, desc).every_frames - 1;
+        } else if (left && pending >= 0) {   // a copy's
             ++copies;
             copies_mode = static_cast<uint8_t>(pending);
         }
@@ -438,6 +500,29 @@ struct StreamTx {
 };
 
 }  // namespace
+
+CarrierDescriptorPlan carrierDescriptorPlan(const CarrierLinkConfig& cfg, uint8_t mode,
+                                            const ServiceDescriptorWriter& writer) {
+    CarrierDescriptorPlan p;
+    const double rate = layerNetBitrate(cfg, mode, 0) / 8.0;   // bytes a second
+    if (writer.descriptor().empty() || !(rate > 0.0)) return p;
+    constexpr size_t kOver = 2 + kLinkPacketCrcBytes;
+    const double hold = kDescriptorHoldSeconds * rate;
+    p.max_bytes = hold > static_cast<double>(kServiceMaxBytes + kOver) ? kServiceMaxBytes
+                : hold > static_cast<double>(kOver)                    ? static_cast<size_t>(hold) - kOver
+                                                                       : 0;
+    p.air_bytes = writer.longest(p.max_bytes) + kOver;
+    // A frame's time with its part of the preambles this station sends.
+    const uint32_t every = airPreambleEvery(cfg.air.preambles, cfg.air.preamble_every_frames);
+    const double pre = every ? static_cast<double>(carrierPreambleSamples(cfg)) / every : 0.0;
+    const double frame_s = (static_cast<double>(carrierFrameSamples(cfg)) + pre) / cfg.ofdm.sample_rate;
+    const double air = static_cast<double>(p.air_bytes);
+    const double every_s = std::max(kDescriptorEverySeconds, air / (kDescriptorMostShare * rate));
+    p.every_frames = static_cast<uint32_t>(std::clamp(std::ceil(every_s / frame_s - 1e-9), 1.0, 1e9));
+    p.seconds = p.every_frames * frame_s;
+    p.share = air / (rate * p.seconds);
+    return p;
+}
 
 struct CarrierTx::Impl {
     CarrierLinkConfig    cfg;
@@ -558,6 +643,14 @@ void CarrierTx::setAnnounce(bool on) { impl_->air.setAnnounce(on); }
 
 bool CarrierTx::announce() const { return impl_->air.announce; }
 
+bool CarrierTx::setDescriptor(const ServiceDescriptor& d) { return impl_->air.setDescriptor(d); }
+
+const ServiceDescriptor& CarrierTx::descriptor() const { return impl_->air.desc.descriptor(); }
+
+CarrierDescriptorPlan CarrierTx::descriptorPlan() const {
+    return carrierDescriptorPlan(impl_->cfg, impl_->air.enc.currentMode(), impl_->air.desc);
+}
+
 size_t CarrierTx::framesUntilModeChange() const { return impl_->air.framesUntilChange(); }
 
 double CarrierTx::secondsUntilModeChange() const { return impl_->air.secondsUntilChange(); }
@@ -565,6 +658,8 @@ double CarrierTx::secondsUntilModeChange() const { return impl_->air.secondsUnti
 void CarrierTx::markDiscontinuity() { impl_->air.markDiscontinuity(); }
 
 bool CarrierTx::nextFrameHasPreamble() const { return impl_->air.preambleDue(); }
+void CarrierTx::setPreambles(AirPreambles how) { impl_->cfg.air.preambles = how; }
+AirPreambles CarrierTx::preambles() const { return impl_->cfg.air.preambles; }
 void CarrierTx::setPreamblesForTest(bool on) { impl_->air.send_preambles = on; }
 
 size_t CarrierTx::nextFrameSamples() const { return impl_->air.nextFrameSamples(); }

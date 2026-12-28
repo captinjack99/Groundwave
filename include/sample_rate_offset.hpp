@@ -20,13 +20,13 @@
  *
  * TWO THINGS THAT ARE EASY TO GET WRONG AND ARE HANDLED HERE:
  *
- *  1. The allocation is DC-centred, so the pilots sorted by physical FFT bin
+ *  1. The allocation is DC-centered, so the pilots sorted by physical FFT bin
  *     form two clusters separated by the guard bands. Unwrapping straight
  *     through that gap injects a spurious 2π step (at narrow bandwidths the
  *     estimate then comes out sign-inverted and several times too small), and
  *     a single pooled regression is biased by the constant 2πδ offset between
  *     the two clusters. pilotPhaseSlope() therefore unwraps INSIDE each
- *     contiguous run only and centres x and y PER RUN before accumulating, so
+ *     contiguous run only and centers x and y PER RUN before accumulating, so
  *     per-run phase intercepts cancel and no unwrap crosses a gap.
  *
  *  2. Unwrapping of any kind assumes |Δφ| ≤ π between adjacent pilots, i.e.
@@ -46,7 +46,7 @@
 namespace gw {
 
 /** Unwrap `phases` inside each contiguous run and regress against `freq`
- *  with PER-RUN centring, returning the slope in radians per subcarrier.
+ *  with PER-RUN centering, returning the slope in radians per subcarrier.
  *  `run_ends` holds the exclusive end index of each run (the last entry must
  *  equal the number of pilots). Returns 0 when the geometry is degenerate. */
 inline float pilotPhaseSlope(const std::vector<int>& freq,
@@ -76,7 +76,7 @@ inline float pilotPhaseSlope(const std::vector<int>& freq,
             return v;
         };
         float phi = 0.f;
-        // Centre x and y within the run, so the run's own phase intercept
+        // Center x and y within the run, so the run's own phase intercept
         // (2πδ between the negative- and positive-frequency clusters) drops
         // out instead of biasing the pooled slope.
         double xs = 0.0, ys = 0.0;
@@ -129,7 +129,7 @@ public:
      *  numbering the caller has (physical FFT bins, historically). Runs are
      *  recovered from the index gaps — a gap more than four times the median
      *  step is a guard band, not a pilot step — and the regression is the
-     *  same per-run-centred one, which makes the slope correct for both the
+     *  same per-run-centered one, which makes the slope correct for both the
      *  signed-frequency and the raw-bin numbering. Prefer
      *  estimateSlopeRuns(), which does not have to guess. */
     float estimateSlope(const std::vector<size_t>& pilot_indices,
@@ -208,7 +208,7 @@ public:
     /** Sample-rate offset in TRUE parts per million (see updateRate). */
     float ratePpm() const { return rate_ppm_; }
 
-    /** The pilot slope expressed as a normalised timing POSITION:
+    /** The pilot slope expressed as a normalized timing POSITION:
      *  −δ/N² × 1e6, where δ is the window error in samples. This is the error
      *  signal the SFO PI loop wants (it drives δ to zero); it is NOT a clock
      *  rate — see ratePpm() for that. */

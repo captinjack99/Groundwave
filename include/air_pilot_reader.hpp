@@ -160,7 +160,15 @@ public:
      *  `frame_in_interval` frames after a preamble. Throws std::invalid_argument
      *  for an s0 of a frame's length or more, or a frame_in_interval of P_pre or
      *  more (any but 0 without preambles). */
-    void reset(double f_read_hz = 0.0, uint32_t s0 = 0, uint32_t frame_in_interval = 0);
+    void reset(double f_read_hz = 0.0, uint32_t s0 = 0, uint32_t frame_in_interval = 0, bool without = false);
+
+    /** Of the preambles P_pre puts into the stream, the one before frame `frame`
+     *  was not sent: that frame follows the one before it at once. */
+    void preambleAbsent(uint64_t frame) { absent_.push_back(frame); }
+    /** Whether a preamble is counted before frame `frame`. */
+    bool preambleBefore(uint64_t frame) const {
+        return frame > 0 && preamblesBefore(frame) != preamblesBefore(frame - 1);
+    }
 
     /** Hold back symbols far louder than the others (AirLoudSymbols), in every
      *  value but raw(). Survives reset(). */
@@ -240,7 +248,10 @@ public:
 private:
     size_t      index(uint64_t frame, uint32_t s) const;
     uint64_t    preamblesBefore(uint64_t frame) const {
-        return p_pre_ == 0 ? 0 : (frame + frame_in_interval_) / p_pre_;
+        if (p_pre_ == 0 || without_) return 0;
+        uint64_t n = (frame + frame_in_interval_) / p_pre_;
+        for (const uint64_t f : absent_) n -= f <= frame;
+        return n;
     }
     double      model(uint64_t j) const { return rate_ * static_cast<double>(j); }
     PilotValues referencedAt(size_t i) const;
@@ -254,6 +265,8 @@ private:
     double   sample_rate_;
     uint32_t p_pre_, pre_symbols_;
     uint32_t s0_ = 0, frame_in_interval_ = 0;
+    bool     without_ = false;          ///< read as a stream without preambles, whatever P_pre is
+    std::vector<uint64_t> absent_;      ///< frames whose preamble was not sent
     double   f_read_ = 0.0, c_app_ = 0.0, rate_ = 0.0;
     std::unique_ptr<FFTEngine> fft_;
     ComplexBuf in_, out_;

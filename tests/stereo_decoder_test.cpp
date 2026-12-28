@@ -366,6 +366,45 @@ void playerConceals() {
     check(step < 1.5 * usual, "without a step where it begins and ends");
 }
 
+// The same for a pair: the Side goes on with its Mid, so the width stays and the stream is still shown as stereo.
+void playerConcealsPairs() {
+    StereoEncoder enc(config(1, 32000), 32000, 32000);
+    StereoDecoder dec(config(1, 32000));
+    std::vector<float> x(2 * 960), lr;
+    StereoFrame f;
+    size_t from = 0;
+    bool shown = true;
+    for (size_t k = 0; k < 90; ++k) {
+        for (size_t i = 0; i < 960; ++i) {
+            const double t = static_cast<double>(k * 960 + i) / 48000.0;
+            const double m = 0.3 * std::sin(6.283185307179586 * 700.0 * t);
+            const double s = 0.3 * std::sin(6.283185307179586 * 1100.0 * t);
+            x[2 * i]     = static_cast<float>(m + s);
+            x[2 * i + 1] = static_cast<float>(m - s);
+        }
+        if (k == 60) {
+            from = lr.size() / 2;
+            check(dec.conceal(60.0, lr) == 2880, "a pair: 60 ms are concealed on request");
+            shown = shown && dec.image().kind == StreamAudio::Stereo;
+        }
+        (void)enc.encode(x.data(), f);
+        (void)dec.receive(packet(f.side, PacketRole::Side, f.pair), lr);
+        (void)dec.receive(packet(f.mid, PacketRole::Mid, f.pair), lr);
+        if (k >= 60) shown = shown && dec.image().kind == StreamAudio::Stereo;
+    }
+    const auto side = [&](size_t at, size_t n) {
+        double e = 0.0;
+        for (size_t i = at; i < at + n; ++i) e += std::pow(0.5 * (lr[2 * i] - lr[2 * i + 1]), 2.0);
+        return e / static_cast<double>(n);
+    };
+    const double usual = side(from - 9600, 9600), first = side(from, 960), after = side(from + 2880, 960);
+    char m[200];
+    std::snprintf(m, sizeof m, "its Side goes on: %.1f dB in the first 20 ms and %.1f dB in the 20 ms after, against before; %llu Sides lost, shown as stereo %s",
+                  10.0 * std::log10(first / usual), 10.0 * std::log10(after / usual),
+                  static_cast<unsigned long long>(dec.totals().sides_lost), shown ? "throughout" : "not throughout");
+    check(first > 0.25 * usual && after > 0.25 * usual && dec.totals().sides_lost == 0 && shown, m);
+}
+
 // A pair, two channels with the same on both, and a pair again: its Side rises from nothing, as at the start
 // of any pair, and nothing of the first pair is in it.
 void nothingLeftOver() {
@@ -543,6 +582,7 @@ int main() {
     durations();
     otherDuration();
     playerConceals();
+    playerConcealsPairs();
     nothingLeftOver();
     monoPassage();
     heldPlayFirst();

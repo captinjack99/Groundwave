@@ -79,7 +79,15 @@ size_t StereoDecoder::conceal(double ms, std::vector<float>& lr) {
         current().setFrameMs(step);
         const size_t n = current().decodePLC(pcm_);
         if (n == 0) break;
-        put(n, true, lr);
+        if (program_ == Program::Pair) {
+            // Nothing was lost: the Side goes on with its Mid, at the weight it had.
+            const SideState was = side_state_;
+            const float* s = lostSide(n);
+            putPair(pcm_.data(), s, s ? side_confidence_ : 0.f, n, lr);
+            side_state_ = was;
+        } else {
+            put(n, true, lr);
+        }
     }
     return (lr.size() - before) / 2;
 }

@@ -127,7 +127,7 @@ endif()
 # (src/simd_helpers.cpp, include/cpu_features.hpp), so the same binary
 # runs on any x86-64 CPU and uses AVX2 where the CPU and OS have it. The
 # tree used to be compiled with /arch:AVX2 (-mavx2 -mfma) throughout, which
-# let the compiler put AVX instructions anywhere — static initialisers and
+# let the compiler put AVX instructions anywhere — static initializers and
 # the prologue of main() included — ahead of any check; measured in MSVC
 # Release it bought nothing (the AWGN waterfall gate ran 17.8 s against
 # 18.0 s with no SIMD at all). ARM builds get the scalar code (no NEON
@@ -205,6 +205,7 @@ add_library(gw_core STATIC
     src/layer_cells.cpp
     src/air_status.cpp
     src/air_control.cpp
+    src/service_descriptor.cpp
     src/air_pilot_reader.cpp
     src/air_clock.cpp
     src/carrier_tx.cpp
@@ -414,7 +415,7 @@ endif()
 gw_utf8_programs()
 
 # --- Installation ---
-# `cmake --install <builddir>` lays out the runnable tools plus the licence
+# `cmake --install <builddir>` lays out the runnable tools plus the license
 # and README. The Qt runtime is NOT installed here: Qt's deployment tooling
 # (windeployqt / macdeployqt) has to inspect the built binary to decide which
 # plugins and DLLs to copy, and CMake has no portable equivalent. After

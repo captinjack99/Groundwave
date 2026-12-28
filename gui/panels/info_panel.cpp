@@ -208,7 +208,8 @@ void InfoPanel::refresh() {
     data_sc_->setText(QString::number(cp.data_subcarriers));
     pilot_sc_->setText(QString::number(cp.pilot_subcarriers));
 
-    LinkRate rate = carrierLinkRate(in, 0);
+    CarrierLinkConfig built;
+    LinkRate rate = carrierLinkRate(in, 0, &built);
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         applyEngineRefusal(rate, state_.engine_status.link_refusal);
@@ -243,10 +244,18 @@ void InfoPanel::refresh() {
         over += QString("\nGross to net: ");
         if (rate.repeat_bps > 0.0)
             over += QString("repeats %1  ·  ").arg(fmtBitrate(rate.repeat_bps));
-        over += QString("code %1  ·  outer code %2  ·  preambles %3  ·  packets %4")
+        // What the transmitter sends between the frames, and its share of the air time.
+        const double pre = carrierPreambleSamplesPerFrame(built);
+        const double pre_pct = 100.0 * pre / (static_cast<double>(carrierFrameSamples(built)) + pre);
+        const char* const sent = built.air.preambles == AirPreambles::Cadence ? "about one a second"
+                               : built.air.preambles == AirPreambles::Beacon  ? "one per superframe"
+                                                                              : "none";
+        over += QString("code %1  ·  outer code %2  ·  preambles %3 (%4, %5% of air time)  ·  packets %6")
             .arg(fmtBitrate(rate.code_bps))
             .arg(rate.outer_code ? fmtBitrate(rate.outer_bps) : QString("none"))
             .arg(fmtBitrate(rate.preamble_bps))
+            .arg(sent)
+            .arg(pre_pct, 0, 'f', 1)
             .arg(fmtBitrate(rate.packet_bps));
     }
     overheads_->setText(over);

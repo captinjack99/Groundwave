@@ -24,6 +24,7 @@
 #include <QDoubleSpinBox>
 #include <QComboBox>
 #include <QLabel>
+#include <QLineEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QToolButton>
@@ -53,6 +54,8 @@ signals:
     /** Emitted when any stream config changes. AudioEngine consumes this
      *  to rebuild encoders and reallocate budget. */
     void streamConfigChanged();
+    /** The station's name or a stream's was typed. No rebuild is called for. */
+    void namesChanged();
     /** A sentence for the status bar. */
     void notice(const QString& text);
 
@@ -64,6 +67,7 @@ public:
     void setEngine(class AudioEngine* engine) { engine_ = engine; }
 
 private slots:
+    void onNameEdited(int id);   ///< -1: the station's
     void onEnableToggled(int id, bool on);
     void onBitrateChanged(int id, int kbps);
     void onWeightChanged(int id, double w);
@@ -75,6 +79,7 @@ private slots:
 
 private:
     AppState& state_;
+    QLineEdit* station_name_ = nullptr;
 
     struct Row {
         QCheckBox*      enable;
@@ -87,7 +92,7 @@ private:
         QToolButton*    pick_file;   // ... button (active when source==File)
         QToolButton*    pick_input;  // ◉ button (active when source==Mic; picks capture device)
         QToolButton*    record_btn;  // toggle WAV record of decoded RX audio
-        QLabel*         name;
+        QLineEdit*      name;
         QProgressBar*   level_right;  // shown for a stereo stream
         QLabel*         heard;        // "Stereo" or "Mono", as received
         QProgressBar*   level;       // -60..0 dBFS

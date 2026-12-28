@@ -188,7 +188,7 @@ constexpr float kMinImageRejectionDb = 30.f;
 /// Longest filter the automatic plan will build (CPU bound: at 192 kHz this
 /// is ~98 M multiply-adds per second per direction for I and Q together).
 constexpr size_t kMaxAutoTaps = 255;
-/// Longest length a forced lpf_taps / tx_lpf_taps is honoured up to (the
+/// Longest length a forced lpf_taps / tx_lpf_taps is honored up to (the
 /// same bound the config loader applies).
 constexpr size_t kMaxForcedTaps = 1023;
 } // namespace converter_filter
@@ -224,7 +224,7 @@ struct ConverterFilterPlan {
 
 /**
  * Choose the converter filters for a configuration (what SoundcardModem's
- * constructor installs). Never throws; an invalid centre frequency or
+ * constructor installs). Never throws; an invalid center frequency or
  * bandwidth yields a plan the constructor then rejects.
  *
  * Automatic design, per direction, at the rate that direction's mixer runs:
@@ -236,7 +236,7 @@ struct ConverterFilterPlan {
  *     mixer); Kaiser's length for that transition is `required_taps`;
  *   - each direction gets half of the kCpFraction x CP span budget and
  *     spends it on the narrowest transition that length gives at kAttenDb,
- *     i.e. on rejecting the neighbouring spectrum as close to the band as
+ *     i.e. on rejecting the neighboring spectrum as close to the band as
  *     the budget allows. When the budget is shorter than `required_taps`
  *     the passband stays flat and the transition widens past the image
  *     edge (a drooping passband measured worse than either);

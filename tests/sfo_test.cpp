@@ -3,7 +3,7 @@
  * @brief Sample-rate-offset (SFO) loop validation.
  *
  *   1. SFOResampler unit checks: pass-through at step=1, and output-count
- *      behaviour at step=2 / step=0.5.
+ *      behavior at step=2 / step=0.5.
  *   2. Closed-loop test: inject a KNOWN ppm clock offset into a long OFDM
  *      stream, run the RX symbol extraction with the SRO loop driving the
  *      resampler, and assert the loop (a) converges to the injected offset
@@ -681,7 +681,7 @@ int main() {
     //    600 ppm limit); nudge() alone varied from 109 to 731 symbols with
     //    the FFT size. Measured with this loop: 240-440 symbols at every
     //    FFT size and cadence below, the window within 2.4 samples of the CP
-    //    centre (5.4 at FFT 1024, whose CP is 128).
+    //    center (5.4 at FFT 1024, whose CP is 128).
     // -------------------------------------------------------------------
     std::printf("\n=== 6. AFC: resampler loop + fine timing (engine configuration) ===\n");
     {

@@ -109,13 +109,13 @@ void test_iq_balance() {
           "IQ balance detects amplitude skew");
 }
 
-// Amplitude and residual power of a real tone at normalised frequency `f`,
+// Amplitude and residual power of a real tone at normalized frequency `f`,
 // measured by projection onto exp(-j2*pi*f*n) over `n` samples starting at
 // `skip` (which must clear the filter's group delay). Returns the tone
 // amplitude; `sdr_db` gets 10*log10(tone power / everything else).
 double toneAmplitude(const float* x, size_t skip, size_t n, double f,
                      double* sdr_db) {
-    // Analyse a whole number of cycles. A partial cycle leaks into the
+    // Analyze a whole number of cycles. A partial cycle leaks into the
     // residual and caps the measurable SDR at a few tens of dB, which would
     // make the gate a property of the buffer length rather than of the
     // filter.
@@ -178,7 +178,7 @@ void test_polyphase_decimator() {
         size_t n = dec.process(in.data(), in.size(), out.data());
         double sdr = 0.0;
         // Skip a generous slice of the output to clear the prototype's group
-        // delay (~protoLength()/2 input samples), then analyse a whole
+        // delay (~protoLength()/2 input samples), then analyze a whole
         // number of cycles.
         const size_t skip = std::min<size_t>(n / 2, 1024);
         const size_t span = (n > skip) ? (n - skip) : 0;
@@ -970,7 +970,7 @@ void test_mimo_mod_layout() {
         // over h0 = h1 = 1 the recovered symbols ARE the transmitted ones
         // (the mimo_pipeline check above measures that common scale as
         // |k| = 1.000). The earlier expectation of 2x the reference was the
-        // unnormalised combiner's gain and could never have matched.
+        // unnormalized combiner's gain and could never have matched.
         for (size_t i = 0; i < n; ++i)
             if (std::abs(recovered[i] - ref[i]) > 1e-2f) ++sym_errors;
     }

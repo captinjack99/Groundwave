@@ -28,6 +28,7 @@
  */
 #include "types.hpp"
 #include "cli_link.hpp"
+#include "cli_service.hpp"
 #include "cli_stereo.hpp"
 #include "rx_status.hpp"
 #include "cli_text.hpp"
@@ -80,6 +81,7 @@ void usage() {
         "                     The Opus payload always runs at 48 kHz and is\n"
         "                     independent of this rate.\n"
         "  -F fft             FFT size (default 256)\n"
+        "  --pilot-spacing n  a pilot every n carriers, 2 to 32 (default 8)\n"
         "  -m mod             bpsk|qpsk|qam16|qam64|qam256|qam1024|qam4096\n"
         "  -f fec             1/4 1/3 2/5 1/2 3/5 2/3 3/4 4/5 5/6 8/9 9/10 (default 1/2)\n"
         "                     Only pairs in the link mode table run; others are\n"
@@ -90,6 +92,12 @@ void usage() {
         "  --tone hz          TX test-tone frequency (default 1000). With --stereo\n"
         "                     auto, opus, or ms, or with --layers, the program has two\n"
         "                     channels: this tone left, one half again as high right\n"
+        "  --station name, --stream-name name\n"
+        "                     Names a listener sees, at most 31 bytes of UTF-8 each.\n"
+        "                     What is sent of the stream is printed at the end\n"
+        "  --stream n         The received stream to decode, 0 to 6 (default: 0, or,\n"
+        "                     where the station says it has none, the first one it\n"
+        "                     announces and sends)\n"
         "  --no-mmse          Local pilot interpolation only (default: the\n"
         "                     Wiener estimator, chosen per preamble against it)\n"
         "  --no-pilot-search  The receiver tunes in at preambles alone (default:\n"
@@ -98,8 +106,8 @@ void usage() {
         "                     per-sample SNR over the real passband, not Es/N0\n"
         "  --slip n           Internal mode: drop n received samples once, about a\n"
         "                     third of the way through the run, at the middle of\n"
-        "                     a preamble period (a clock slip). The receiver is\n"
-        "                     not told and has to cope by itself.\n"
+        "                     a period of the plan's preamble grid (a clock slip).\n"
+        "                     The receiver is not told and has to cope by itself.\n"
         "  --slip-notify      With --slip: also call notifySamplesLost() on the\n"
         "                     receiver, which then searches again\n"
         "  --min-accepted p   Exit 5 when fewer than p percent of the received\n"
@@ -115,8 +123,8 @@ void usage() {
         "losses; 7 too few of the transmitted frames received; 1 usage,\n"
         "configuration, audio device, or encoder error; 130 interrupted. A tx run\n"
         "has no receiver and exits 0 when it completes.\n"
-        "Ctrl-C stops the run cleanly and still prints the summary.\n%s%s",
-        cli::stereoOptionUsage(), cli::frameOptionUsage());
+        "Ctrl-C stops the run cleanly and still prints the summary.\n%s%s%s",
+        cli::preambleOptionUsage(), cli::stereoOptionUsage(), cli::frameOptionUsage());
 }
 
 using cli::parseMod;
@@ -256,8 +264,11 @@ static int run(int argc, char** argv) {
     bool pilot_search = true;
     cli::FrameOptions fo;
     cli::StereoOptions so;
+    cli::Listening station;
+    ServiceDescriptor service;   // what is said of what is sent
+    service.streams.resize(1);
 
-    // Every token must be recognised and every value-taking option must have
+    // Every token must be recognized and every value-taking option must have
     // its value: a silently-dropped flag configures a different link than the
     // operator asked for and the run's statistics then describe nothing.
     for (int i = 1; i < argc; ++i) {
@@ -273,7 +284,8 @@ static int run(int argc, char** argv) {
              a == "--tone" || a == "--snr" || a == "--slip" || a == "-d" || a == "-c" ||
              a == "-s" || a == "-F" || a == "-m" || a == "-f" ||
              a == "--min-accepted" || a == "--max-lock-losses" ||
-             a == "--min-received" || cli::isFrameOption(a) || cli::isStereoOption(a));
+             a == "--min-received" || a == "--stream" || cli::isServiceNameOption(a) ||
+             cli::isFrameOption(a) || cli::isStereoOption(a));
         if (!takes_value) {
             cli::say(stderr, "Error: unknown option '%s'.\n", a.c_str());
             usage();
@@ -303,7 +315,12 @@ static int run(int argc, char** argv) {
         }
         bool ok = true;
         std::string perr;
-        if      (a == "--mode") mode = v;
+        if      (cli::isServiceNameOption(a)) cli::takeServiceName(a, v, service);
+        else if (a == "--stream") {
+            ok = cli::takeU32(a, v, station.stream, perr) && station.stream < kServiceMaxStreams;
+            station.given = true;
+        }
+        else if (a == "--mode") mode = v;
         else if (a == "--pb")   ok = cli::takeInt(a, v, -1, pb_dev, perr);
         else if (a == "--cap")  ok = cli::takeInt(a, v, -1, cap_dev, perr);
         // An explicit --bw must be a positive bandwidth; 0 is reserved for
@@ -431,6 +448,7 @@ static int run(int argc, char** argv) {
     ofdm.fft_size    = static_cast<uint16_t>(fft_size);
     ofdm.modulation  = mod;
     ofdm.sample_rate = sample_rate;
+    if (fo.pilot_spacing != 0) ofdm.pilot_spacing = static_cast<uint8_t>(fo.pilot_spacing);
     ofdm.target_bw_hz = signal_bw_hz;
 
     ModemConfig mcfg;
@@ -478,7 +496,8 @@ static int run(int argc, char** argv) {
     oc.content = so.voice ? OpusContentType::Voice : OpusContentType::Music;
     oc.application = so.voice ? OpusApplication::VoIP : OpusApplication::Audio;
     oc.inband_fec = so.voice;   // LBRR does not exist outside SILK
-    const uint32_t fitted_bps = cli::fitOpusBps(net_bps);
+    so.service_share = cli::serviceShare(ccfg, static_cast<uint8_t>(link_mode), service);
+    const uint32_t fitted_bps = cli::fitOpusBps(net_bps * (1.0 - so.service_share));
     if (fo.layered_mode == 0 && fitted_bps < 6000) {
         cli::say(stderr,
             "Error: %s carries %.0f bit/s at -F %u, -s %u: too little for "
@@ -499,6 +518,13 @@ static int run(int argc, char** argv) {
                          "%u bps: pick a faster mode with -m/-f.\n",
                  plan.bps, stereoNeededBps(so.voice, oc.frame_ms));
     cli::AudioSender sender(oc, plan);
+    service.streams[0].form     = cli::serviceFormOf(plan.form);
+    service.streams[0].voice    = so.voice;
+    service.streams[0].frame_ms = cli::kCliFrameMs;
+    if (!ctx.setDescriptor(service)) {
+        cli::say(stderr, "Error: the stream cannot be described to a listener.\n");
+        return 1;
+    }
     std::vector<uint8_t> declared = fo.declared;
     declared.push_back(static_cast<uint8_t>(link_mode));
     cli::AudioReceiver audio(ccfg, std::any_of(declared.begin(), declared.end(), [](uint8_t m) {
@@ -543,6 +569,10 @@ static int run(int argc, char** argv) {
     }
 #endif
 
+    const std::string preamble_text =
+        ccfg.air.preambles == AirPreambles::Cadence ? "every " + std::to_string(cadence) + " frames"
+        : ccfg.air.preambles == AirPreambles::Beacon ? "once per superframe"
+                                                     : "at the start only";
     const BandEdges band = occupiedBandEdgesHz(ofdm);
     const std::string mode_text = plan.layered
         ? "layers    : " + mode_name
@@ -560,7 +590,7 @@ static int run(int argc, char** argv) {
         "(%+.0f to %+.0f Hz from the center)\n"
         "  filters   : TX %zu / RX %zu taps%s\n"
         "  audio     : Opus %u Hz %s, %.0f ms frames, %s bps CBR\n"
-        "  frame     : %zu symbols, %.1f ms; preamble %.1f ms every %u frames\n"
+        "  frame     : %zu symbols, %.1f ms; preamble %.1f ms %s\n"
         "  net rate  : %.0f bit/s in %s\n",
         mode.c_str(), duration_sec, mode_text.c_str(),
         fft_size, static_cast<double>(center_hz), sample_rate,
@@ -576,7 +606,7 @@ static int run(int argc, char** argv) {
         static_cast<size_t>(ccfg.air.frame.symbols),
         1000.0 * static_cast<double>(frame_len) / static_cast<double>(sample_rate),
         1000.0 * static_cast<double>(pre_len) / static_cast<double>(sample_rate),
-        cadence, net_bps, mode_name.c_str());
+        preamble_text.c_str(), net_bps, mode_name.c_str());
 
     // Ctrl-C must reach the normal exit path so the audio device is stopped
     // and the summary printed; the default action tears the process down
@@ -726,9 +756,10 @@ static int run(int argc, char** argv) {
                 const bool hold = crx.gainShouldHold();
                 if (hold != agc_on) { modem.agcLock(hold); agc_on = hold; }
 
+                station.follow(crx);
                 LinkPacket pkt;
                 while (crx.pop(pkt)) {
-                    if (pkt.stream != 0) continue;
+                    if (!station.take(pkt.stream)) continue;
                     ++packets_rx;
                     const int layer = pkt.layer != 0 ? 1 : 0;
                     const uint64_t from = std::max(next_match[layer], sent_base[layer]);
@@ -741,7 +772,7 @@ static int run(int argc, char** argv) {
                     }
                     batch.push_back(std::move(pkt));
                 }
-                audio.take(crx, batch, heard_pcm);
+                audio.take(crx, station.stream, batch, heard_pcm);
                 heard_pcm.clear();   // this tool plays nothing
                 changes.note(ctx, crx);
                 // The per-frame reports are not used here; drop them so they
@@ -828,6 +859,7 @@ static int run(int argc, char** argv) {
         audio.finish(heard_pcm);
         const std::string heard = streamHeardText(audio.decoder().image());
         cli::say(stderr, "  Audio heard  : %s\n", heard.empty() ? "nothing" : heard.c_str());
+        station.report();
         const StereoTotals totals = audio.decoder().totals();
         if (totals.pairs > 0)
             cli::say(stderr, "  Mid and Side : %llu pairs, %llu Sides lost, %llu Sides late, "
@@ -929,7 +961,7 @@ static int run(int argc, char** argv) {
 }
 
 // The DSP and codec constructors throw std::invalid_argument on a
-// configuration they cannot honour (an allocation that does not fit, a band
+// configuration they cannot honor (an allocation that does not fit, a band
 // that folds over Nyquist). Report it and fail rather than letting the
 // exception reach std::terminate with no message.
 int main(int argc, char** argv) {

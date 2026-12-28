@@ -184,7 +184,7 @@ void PresetDialog::refreshTable() {
                 std::lock_guard<std::mutex> lock(state_.mtx);
                 in = presetRateInputs(state_, p);
             }
-            const LinkRate rate = carrierLinkRate(in, 0);
+            const LinkRate rate = presetLinkRate(in);
             QString br = "—";
             if (rate.ok)
                 br = rate.net_bps >= 1e6

@@ -38,9 +38,10 @@ bool sameSamples(const ComplexBuf& a, size_t ia, const ComplexBuf& b, size_t ib,
            std::memcmp(a.data() + ia, b.data() + ib, n * sizeof(ComplexSample)) == 0;
 }
 
-CarrierLinkConfig configFor(const OFDMParams& o, uint8_t mode) {
+CarrierLinkConfig configFor(const OFDMParams& o, uint8_t mode, AirPreambles how) {
     CarrierModes m;
     m.declared = {48, 12};
+    m.preambles = how;
     CarrierLinkConfig c = makeCarrierLinkConfig(o, m);
     c.tx_mode = mode;
     return c;
@@ -60,8 +61,8 @@ size_t pilotMismatches(const AirPilotPlan& plan, const SubcarrierAllocation& al,
     return bad;
 }
 
-void run(const std::string& tag, const OFDMParams& ofdm, uint8_t mode) {
-    const CarrierLinkConfig cfg = configFor(ofdm, mode);
+void run(const std::string& tag, const OFDMParams& ofdm, uint8_t mode, AirPreambles how) {
+    const CarrierLinkConfig cfg = configFor(ofdm, mode, how);
     CarrierTx tx(cfg);
 
     const SubcarrierAllocation al = computeAllocation(ofdm);
@@ -107,7 +108,7 @@ void run(const std::string& tag, const OFDMParams& ofdm, uint8_t mode) {
             tx.push(p.stream, p.data.data(), p.data.size());
             ref_pk.push(p.stream, p.data.data(), p.data.size());
         }
-        const bool pre = f % P_pre == 0;
+        const bool pre = i == 0 || carrierPreambleBefore(cfg, f);
         const size_t want_len = frame_len + (pre ? pre_len : 0);
         const size_t payload = tx.framePayloadBytes();
         bool ok = payload == ref.nextFramePayloadBytes() && tx.frameCounter() == f &&
@@ -163,7 +164,8 @@ void run(const std::string& tag, const OFDMParams& ofdm, uint8_t mode) {
         std::copy_n(cells.begin() + static_cast<std::ptrdiff_t>((S - 1) * D), D, prev_last.begin());
     }
 
-    const size_t want_pre = (kFrames + P_pre - 1) / P_pre;
+    // The transmission starts with one; the rest are those of the setting.
+    const size_t want_pre = static_cast<size_t>(carrierPreamblesIn(cfg, 0, kFrames)) + (carrierPreambleBefore(cfg, 0) ? 0 : 1);
     check(count_bad == 0, tag + ": counters, lengths, and payload of every frame");
     check(total == kFrames * frame_len + want_pre * pre_len && preambles == want_pre, tag + ": total sample count");
     check(pre_bad == 0, tag + ": every preamble is the padded preamble, where the rule puts it");
@@ -215,10 +217,13 @@ int main() {
     OFDMParams tapered = def;
     tapered.cp_window_taper_pct = 25.f;
 
-    for (uint8_t mode : {uint8_t(48), uint8_t(12)}) {
-        run("FFT 64", fft64, mode);
-        run("default", def, mode);
-        run("default", tapered, mode);
+    for (AirPreambles how : {kCarrierPreamblesDefault, AirPreambles::Cadence}) {
+        const std::string sent = how == AirPreambles::Cadence ? " cadence" : "";
+        for (uint8_t mode : {uint8_t(48), uint8_t(12)}) {
+            run("FFT 64" + sent, fft64, mode, how);
+            run("default" + sent, def, mode, how);
+            run("default" + sent, tapered, mode, how);
+        }
     }
     if (g_failures) { std::printf("carrier_air_tx_test: %d FAILURES\n", g_failures); return 1; }
     std::printf("carrier_air_tx_test: all checks passed\n");

@@ -24,6 +24,49 @@ OFDM rate differs from the device rate, and routes them to device channels
 when the configuration gives channel counts, and sets their level by
 injection when a pilot or a calibration tone gives it a reference.
 
+### Engine, window, and tools
+
+- **Figures and keys in the window's texts are current:** the net rates of HD
+  Audio and Emergency in the help, and the preset keys in the TX button's tip.
+- **A WAV file that states a rate above 1 MHz is refused** with a notice. A
+  damaged header held the engine up for half a minute at the start.
+- **The audio queue follows another choice of preambles made on the air.** Its
+  bound stayed that of the old choice, up to 111 ms of audio off.
+- **The station heard goes with its receiver.** Its name and streams stayed on
+  the screen after Stop, after a refused link, and after carrier 2 was turned
+  off.
+- **The TX button counts both carriers.** It read "TX ON, NOT SENT" while
+  carrier 2 alone was on the air. Its tip names a carrier that sends nothing.
+- **A station or stream name typed on the air interrupts nothing.** It goes out
+  with the next message. Typing it restarted the link, and the audio device with
+  it.
+- **The meters rest after Stop or a lost radio device.** The level meters, the
+  clip lamp, and the level alarms no longer keep the last reading.
+- **The status line shows a mode's repeats:** "BPSK 1/2 x4" sends every cell
+  four times.
+- **The tools take `--pilot-spacing`** (`gw_encode`, `gw_decode`, and
+  `gw_modem`; 2 to 32, default 8, the same at both ends).
+- **A mono stream of a source in opposite phase is told of.** Left and right
+  would cancel to silence; after 3 s of it a notice says so. A microphone is
+  opened with two channels where it has them, also for mono streams.
+- **A refused carrier 2 no longer takes carrier 1 down.** Two carriers receive
+  with no stream assigned. When sending, a carrier without a stream, or carrier 2
+  on an input device that carrier 1 uses, sends nothing and says why. The
+  net rate on screen is then carrier 1's own. A preset that would leave carrier 2
+  refused is still not loaded.
+- **A stereo preset no longer leaves the stream in Stereo:** a preset without
+  stereo that is loaded after it sets the stream to one channel. A stream set to
+  Stereo by hand stays in stereo, and a preset saved with it brings it back.
+- **A settings file loads the defaults for what it leaves out,** also for the
+  streams, alarms, link budget, presets, transmit gain, station name, and the
+  streams the listener has turned off.
+- **A station that was covered by a stronger one comes back.** In a few of a
+  hundred cases the receiver kept its lock and never decoded again.
+- **A station that has been too weak is heard as soon as it comes up.** The
+  search could rest for up to 75 s after its failed attempts.
+- **`gw_decode` and `gw_modem` keep the stereo of every stream.** On a stream
+  other than stream 0 they lost 3 % of the Sides.
+
 ### Stereo
 
 - **A stereo stream is left and right from the source to the monitor.** A
@@ -53,9 +96,23 @@ injection when a pilot or a calibration tone gives it a reference.
   two-layer settings. `gw_encode` and `gw_modem` take `--stereo`, `--layers`,
   `--alpha`, `--mid-bps`, and `--side-bps`, `gw_decode` takes `--side`, and a
   configuration file holds the layers in the carrier's entry.
-- **Three stereo presets.** **Stereo Voice** (13.4 + 13.4 kb/s, 16 kHz on a
-  48 kHz card), **Stereo Music** (34 + 34 kb/s, 40 kHz on a 96 kHz card), and
-  **Stereo FM Super-Wide** (29 + 29 kb/s, 61 to 95.5 kHz on a 192 kHz card)
+- **A station says what it sends.** A service descriptor on stream 7 names the
+  station and lists its streams: number, mono, stereo, or Mid and Side, voice or
+  music, packet length, and a name of up to 31 bytes. It goes out at the start of
+  a transmission, on a change, and about once a second, less often where that
+  would take more than 1 % of the payload (every 20 to 50 s on Robust and
+  Emergency). The bit rate of the streams is planned around it. The receive panel
+  shows it and has a check box for each stream; one that is turned off stays off
+  and is kept in the configuration file (`listen_off`). The station's name
+  (`station_name`) and the streams' names are entered in the stream panel. No
+  setting of the listener changes by what arrives.
+- **`gw_encode` takes `--station` and `--stream-name`**, and `gw_decode` prints
+  what the file says of itself. `gw_decode` takes `--stream`; without it, where
+  the station announces no stream 0, the first stream it announces and sends is
+  decoded. `gw_modem` takes all three options and prints the station likewise.
+- **Three stereo presets.** **Stereo Voice** (13.8 + 13.8 kb/s, 16 kHz on a
+  48 kHz card), **Stereo Music** (35.5 + 35.5 kb/s, 40 kHz on a 96 kHz card), and
+  **Stereo FM Super-Wide** (30.8 + 30.8 kb/s, 61 to 95.5 kHz on a 192 kHz card)
   also set the stream to Stereo. The **Custom** slot stays where it was, and
   Ctrl+9 and Ctrl+0 load the first two of them.
 - **Measured** through two engines in software: voice at 11.6 + 11.6 kb/s on
@@ -96,9 +153,15 @@ one.
   frames. The robust modes pass a convolutional interleaver and the dense
   modes a block interleaver, so a short fade or a burst of noise is spread
   over many codewords.
-- **Preambles only where a receiver tunes in.** One stands before every frame
-  whose counter is a multiple of the plan's interval. It is padded, so its
-  start does not run into the symbol before it.
+- **One preamble per superframe.** A transmission starts with a preamble and
+  then sends one before frame 0 of each superframe of 64 frames, 0.2 to 1.5 %
+  of the air time, where one about every second takes 3 to 15 %. `gw_encode`
+  and `gw_modem` take `--preambles beacon|cadence|none` for one per superframe,
+  one about a second, or no more after the first. The window has the same
+  choice in the TX panel, a saved configuration keeps it as `"preambles"` per
+  carrier, and it can be changed on the air without losing a packet. The net
+  rate shown follows it. The receiver needs no setting. A preamble is padded, so its start does not run into the symbol
+  before it.
 - **The frame counter follows the clock.** A transmitter that restarts comes
   back on the counter it would have had, and a listener keeps its place.
 - **Tuning in is a state of its own.** The receiver reads the mode and the
@@ -176,8 +239,8 @@ one.
   WAV files and I/Q recordings over 2 GB are read, where they were called too
   short or refused.
 - **Carriers need eight pilots.** A plan with fewer is refused with a sentence.
-  The tools' automatic pilot spacing gives FFT 64 only six, so they do not run
-  at that size.
+  The tools do not run FFT 64: the default pilot spacing gives it only six,
+  and with eight or more the frame is longer than the pilot word covers.
 - **Replay IQ from WAV runs at the file's own speed**, and a long file no
   longer stops the engine while it loads.
 - **Recordings survive.** A stream recording states its length while it runs
@@ -307,7 +370,7 @@ are not compatible where noted.
 - **Pilot interpolation follows echoes.** The local (non-Wiener) path
   chooses at every preamble between a linear chord
   and cubic interpolation, by which one reconstructs that preamble's own
-  full-band estimate better. An echo 6 dB down 4 samples late now equalises
+  full-band estimate better. An echo 6 dB down 4 samples late now equalizes
   to −42.7 dB EVM instead of −26.5 dB (FFT 256, noiseless); a flat channel in
   noise keeps the chord's result.
 - **Preamble SNR and noise estimates are unbiased.** The receive AGC's gain
@@ -620,8 +683,9 @@ are not compatible where noted.
 `carrier_link.hpp` the carrier built on them. The engine and the command-line
 tools share both.
 
-- **The engine runs on `CarrierLink`.** A preamble goes out about once a
-  second and after every transmit discontinuity. The 15-packets-per-frame
+- **The engine runs on `CarrierLink`.** A preamble goes out when the
+  transmission starts, after every transmit discontinuity, and once per
+  superframe. The 15-packets-per-frame
   limit and the per-tick frame caps are gone.
 - **Settings the air interface cannot carry are refused, not replaced.** A
   modulation and code-rate pair with no mode in the table (QPSK 2/5, for
@@ -1399,7 +1463,7 @@ Known limits of this round:
 
 ### Modulation and mapping
 
-- Anti-Gray labelling is a closed-form construction (1024- and 4096-QAM built
+- Anti-Gray labeling is a closed-form construction (1024- and 4096-QAM built
   in under a millisecond; the old search never terminated there).
 - Symbol mappers keep their packed constellation per instance (no shared
   cache that a recycled address could alias).
@@ -1509,8 +1573,8 @@ Known limits of this round:
 
 - `gw_encode` takes `-m` and `-f` from the link mode table and refuses a pair
   the table does not define, listing the 44 modes it accepts. At FFT 256 and
-  48 kHz seven of them net less than Opus's 6000 bit/s minimum (BPSK 1/2 to
-  2/3 and the four low-rate modes) and are refused with that figure. A
+  48 kHz six of them net less than Opus's 6000 bit/s minimum (BPSK 1/4 to
+  2/3 and QPSK 1/4) and are refused with that figure. A
   trailing partial audio frame is kept and the last frame is padded.
 - `gw_modem` survives a clock slip. Measured in the internal loop with QPSK
   1/2 and about 390 frames, a 3-sample slip is absorbed with every codeword

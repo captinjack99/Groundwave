@@ -79,7 +79,7 @@ void AlarmPanel::buildUi() {
     ind_level_high_ = makeIndicator("Level High",
         "RX input level, ahead of the RX gain and the AGC, above the "
         "configured high-threshold (default -3 dBFS). Indicates a hot "
-        "signal source — verify analog front-end isn't overdriving the "
+        "signal source. Verify analog front-end isn't overdriving the "
         "soundcard.");
 
     addSep();

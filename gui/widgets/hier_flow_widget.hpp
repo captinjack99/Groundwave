@@ -20,7 +20,7 @@ public:
 
     /** Show layered mode `mode` with the two layers' net rates in bit/s
      *  (0 = not known). Mode 0, or one that is not layered, draws the flow
-     *  greyed out, as for stereo off. */
+     *  grayed out, as for stereo off. */
     void setLayers(uint8_t mode, double mid_bps, double side_bps);
 
     QSize sizeHint() const override { return QSize(580, 150); }

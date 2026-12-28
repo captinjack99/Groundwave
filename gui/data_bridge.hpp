@@ -37,7 +37,7 @@ public:
     /** Feed REAL PASSBAND samples into the spectrum analyzer (audio thread).
      *  The analyzer is configured for real input and renders a one-sided
      *  0..fs/2 spectrum, which is the convention SpectrumWidget's frequency
-     *  axis, centre-frequency markers and mask overlay are all drawn on, so
+     *  axis, center-frequency markers and mask overlay are all drawn on, so
      *  the engine must upconvert its complex baseband before pushing it here.
      *  Pushing Re{baseband} instead folds every negative-frequency subcarrier
      *  onto its positive twin and halves the apparent occupied bandwidth. */
@@ -73,12 +73,12 @@ private:
     /// Rebuild the analyzer when the configured sample rate has moved. The
     /// frequency axis it writes into SpectrumData comes from the rate it was
     /// constructed with, so a rate change (preset, TX panel) otherwise left
-    /// every trace labelled with the previous rate's frequencies. GUI thread.
+    /// every trace labeled with the previous rate's frequencies. GUI thread.
     void syncAnalyzerRate();
 
     AppState&        state_;
     /// Held by pointer so syncAnalyzerRate() can replace it; analyzer_mtx_
-    /// serialises that replacement against the engine thread's pushes.
+    /// serializes that replacement against the engine thread's pushes.
     std::unique_ptr<SpectrumAnalyzer> analyzer_;
     float            analyzer_rate_ = 0.f;
     mutable std::mutex analyzer_mtx_;

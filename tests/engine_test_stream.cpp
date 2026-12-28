@@ -639,6 +639,62 @@ void testModeChange(QCoreApplication& app) {
     }
 }
 
+// The preambles sent, changed while on the air: the stream runs on, the
+// receiver keeps its lock, and no packet is lost.
+void testPreamblesChange(QCoreApplication& app) {
+    std::printf("\n--- preambles-change: another choice of preambles on the air ---\n");
+    char m[360];
+    struct At { Counts c; CarrierRxStats rx; };
+    At at[5];
+    CarrierLinkConfig cfg;
+    const auto read = [&](AudioEngine& e, int i) { at[i] = {countsOf(e, 0, 0), e.carrierRxStatsSnapshot(0)}; };
+    const auto choose = [](AudioEngine& e, AppState& st, AirPreambles how) {
+        {
+            std::lock_guard<std::mutex> lk(st.mtx);
+            st.frame.preambles = how;
+        }
+        e.onConfigChanged();
+    };
+    std::vector<Step> steps;
+    steps.push_back({8.0,  [&](AudioEngine& e, AppState& st) { read(e, 0); choose(e, st, AirPreambles::Beacon); }});
+    steps.push_back({18.0, [&](AudioEngine& e, AppState& st) { read(e, 1); choose(e, st, AirPreambles::None); }});
+    steps.push_back({28.0, [&](AudioEngine& e, AppState& st) { read(e, 2); choose(e, st, AirPreambles::Cadence); }});
+    steps.push_back({38.0, [&](AudioEngine& e, AppState&) { read(e, 3); }});
+    const Run r = runEngine(app, [](AppState& st, AudioEngineConfig&) {
+                                st.stream_configs[0].enabled = true;
+                                setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
+                                toneStreams(st);
+                            },
+                            40.0, steps, [&](AudioEngine& e) {
+                                cfg = e.linkConfigSnapshot(0);
+                                read(e, 4);
+                            });
+    printNotices(r);
+    const auto sent = [&](int a, int b) { return at[b].c.tx.preambles - at[a].c.tx.preambles; };
+    std::snprintf(m, sizeof(m), "preambles sent: %llu at the cadence to 8 s, %llu as beacon to 18 s, %llu with none to 28 s, %llu at the cadence to 38 s",
+                  static_cast<unsigned long long>(at[0].c.tx.preambles), static_cast<unsigned long long>(sent(0, 1)),
+                  static_cast<unsigned long long>(sent(1, 2)), static_cast<unsigned long long>(sent(2, 3)));
+    check(at[0].c.tx.preambles >= 5 && sent(0, 1) < sent(2, 3) && sent(1, 2) == 0 && sent(2, 3) >= 7, m);
+    const At& end = at[4];
+    std::snprintf(m, sizeof(m), "the stream ran on: %llu restarts, %llu lock, %llu lost, %llu of %llu codewords decoded",
+                  static_cast<unsigned long long>(end.c.tx.restarts), static_cast<unsigned long long>(end.rx.acquisitions),
+                  static_cast<unsigned long long>(end.rx.locks_lost), static_cast<unsigned long long>(end.rx.codewords_ok),
+                  static_cast<unsigned long long>(end.rx.codewords));
+    check(end.c.tx.restarts == at[0].c.tx.restarts && end.rx.acquisitions == 1 && end.rx.locks_lost == 0 &&
+              end.rx.codewords > 0 && end.rx.codewords_ok == end.rx.codewords, m);
+    // Sent and not yet received is what is on the way. At the cadence again it is
+    // what it was before the changes: nothing went missing between.
+    const auto on_the_way = [&](int i) {
+        return static_cast<long long>(at[i].c.p.sent) - static_cast<long long>(at[i].c.p.received);
+    };
+    std::snprintf(m, sizeof(m), "no packet lost: on the way %lld before, %lld after (%llu sent, %llu received, %llu dropped)",
+                  on_the_way(0), on_the_way(3), static_cast<unsigned long long>(end.c.p.sent),
+                  static_cast<unsigned long long>(end.c.p.received), static_cast<unsigned long long>(end.c.p.dropped));
+    check(on_the_way(3) <= on_the_way(0) + 3 && end.c.p.dropped == 0 && end.c.p.received > at[3].c.p.received, m);
+    check(cfg.air.preambles == AirPreambles::Cadence, "the carrier holds the last choice");
+    check(r.notices.empty(), "no notice");
+}
+
 // The receive state every tick, from a key-up at 1 s.
 struct Tick {
     double t;
@@ -1010,12 +1066,16 @@ void testFarEnd(QCoreApplication& app) {
         setModcod(st, Modulation::QPSK, FECRate::Rate_1_2);
     };
     (void)runEngine(app, setup, 0.1, {}, [&](AudioEngine& e) { K = e.linkConfigSnapshot(0).air.preamble_long_syms; });
+    // A lock begun on the pilots looks at the far preambles from the next start of
+    // a superframe on, up to 15 s away, and decides over about ten of them, one a
+    // second. Where in its superframe the far end starts is up to the clock.
     const Run far = runEngine(app, [&](AppState& st, AudioEngineConfig& ec) {
                                   setup(st, ec);
                                   st.frame.profile_long_syms = static_cast<uint8_t>(K + 2);
+                                  st.frame.preambles = AirPreambles::Cadence;   // the report takes two preambles and more
                                   ec.tx_passband_tap_path = tap;
                               },
-                              18.0, {}, [&](AudioEngine& e) { far_cfg = e.linkConfigSnapshot(0); });
+                              30.0, {}, [&](AudioEngine& e) { far_cfg = e.linkConfigSnapshot(0); });
     printNotices(far);
     std::vector<float> x;
     if (std::FILE* f = std::fopen(tap.c_str(), "rb")) {
@@ -1228,6 +1288,7 @@ void testStatusText(QCoreApplication& app) {
         for (auto& s : st.stream_configs) s.tone_amplitude = 0.f;
         AudioEngineConfig ec;
         ec.tone_amplitude = 0.f;
+        useFullCadence(st);
         setup(st, ec);
         st.tx_enabled = true;
         DataBridge bridge(st);
@@ -1251,6 +1312,9 @@ void testStatusText(QCoreApplication& app) {
 
 // Carrier 1's frames last 1 s: the receiver finds the new mode under its
 // standing lock and moves the lock, while the frames before that have failed.
+// Where the new frames begin decides: when their preamble is seen first among
+// the frames just cut, the receiver locks again from there. The status line has
+// to be right either way.
 void testStatusMove(QCoreApplication& app) {
     std::printf("\n--- status-move: a new mode under a standing lock ---\n");
     struct Look { double t; uint64_t moves; ModemStats s; };
@@ -1290,6 +1354,21 @@ void testStatusMove(QCoreApplication& app) {
         if (rxStatusText(l.s) != "16-QAM 1/2") ++other_line;
     }
     char m[360];
+    if (rx.lock_moves == 0) {
+        double back = -1.0;
+        size_t wrong = 0;
+        for (const Look& l : looks) {
+            const bool right = l.t > 6.0 && rxStatusText(l.s) == "16-QAM 1/2" &&
+                               (l.s.sync_state == SyncState::Locked || l.s.sync_state == SyncState::Tracking);
+            if (right && back < 0.0) back = l.t;
+            if (!right && back >= 0.0) ++wrong;
+        }
+        std::snprintf(m, sizeof(m), "%llu locks, %llu of them on a preamble in the frames just cut; locked with the new mode shown %.1f s after the change, "
+                                    "%zu samples otherwise after that", static_cast<unsigned long long>(rx.acquisitions),
+                      static_cast<unsigned long long>(rx.lookback_relocks), back - 6.0, wrong);
+        check(rx.acquisitions == 2 && rx.lookback_relocks == 1 && back > 6.0 && back < 14.0 && wrong == 0, m);
+        return;
+    }
     std::snprintf(m, sizeof(m), "%llu lock, moved %llu time(s), %.1f s after the change; %llu frames had failed before it",
                   static_cast<unsigned long long>(rx.acquisitions), static_cast<unsigned long long>(rx.lock_moves),
                   moved - 6.0, static_cast<unsigned long long>(bad_before));
@@ -1402,6 +1481,53 @@ void testStatusDevice(QCoreApplication& app) {
     check(after.rx_status == RxStatus::Searching && std::isnan(after.snr_db) && std::isnan(after.evm_percent) &&
               std::isnan(after.cfo_total_hz), "Searching... and no figure");
     std::remove(in.c_str());
+
+    // The meters, the clip lamp, and the level alarms of a station that sends
+    // and listens, after its radio's device stops, and after Stop.
+    struct Meters { LevelMeter tx, rx; AlarmStatus alarms; };
+    const auto read = [](AppState& st) {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.updateAlarms();
+        return Meters{st.tx_meter, st.rx_meter, st.alarm_status};
+    };
+    const auto atRest = [](const Meters& v) {
+        const LevelMeter rest;
+        return !v.tx.live && !v.rx.live && v.tx.rms_db == rest.rms_db && v.tx.peak_db == rest.peak_db &&
+               v.rx.rms_db == rest.rms_db && v.rx.peak_db == rest.peak_db && !v.tx.clipping && !v.rx.clipping &&
+               !v.alarms.level_low && !v.alarms.level_high && !v.alarms.audio_clipped;
+    };
+    for (const bool lost : {true, false}) {
+        Meters on, off;
+        std::vector<Step> run;
+        run.push_back({3.0, [&](AudioEngine& e, AppState& st) {
+                           // The device keeps real time and the ticks do not wait for it: on a
+                           // busy machine they are done before it brought its first samples.
+                           on = read(st);
+                           int waits = 0;
+                           for (; waits < 1000 && !(on.tx.live && on.rx.live); ++waits) {
+                               std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                               if (!e.runSimulatedTicks(1)) break;
+                               on = read(st);
+                           }
+                           if (waits > 0) std::printf("  the meters read after %d more ticks\n", waits);
+                           if (lost) e.stopRadioForTest();
+                       }});
+        if (lost) run.push_back({3.04, [&](AudioEngine&, AppState& st) { off = read(st); }});
+        (void)runEngine(app, [](AppState& st, AudioEngineConfig& ec) {
+                            st.device_rate_automatic = false;
+                            st.modem.sample_rate = 48000;
+                            ec.use_hw_audio = true;
+                            ec.test_null_device = true;
+                        },
+                        3.06, run, nullptr, true,
+                        [&](AppState& st) { if (!lost) off = read(st); });
+        // The null device's input is silent: under the low level while it runs.
+        std::snprintf(m, sizeof(m), "while the device runs both meters read (sent %d, received %d), and the silent "
+                                    "input is low (%.1f dBFS)", on.tx.live, on.rx.live, static_cast<double>(on.rx.rms_db));
+        check(on.tx.live && on.rx.live && on.alarms.level_low, m);
+        check(atRest(off), lost ? "the device lost: meters and level alarms at rest"
+                                : "after Stop: meters and level alarms at rest");
+    }
 }
 
 void testStatusRestart(QCoreApplication& app) {
@@ -1436,6 +1562,8 @@ void testStatusRestart(QCoreApplication& app) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The bounds here count a preamble every P_pre frames.
+    g_full_cadence = true;
     const Program program = {
         {
             {"feed-plan", testFeedPlan},
@@ -1445,6 +1573,7 @@ int main(int argc, char** argv) {
             {"own-codec", testOwnCodec},
             {"two-carriers", testTwoCarriers},
             {"mode-change", testModeChange},
+            {"preambles-change", testPreamblesChange},
             {"front-end", testFrontEnd},
             {"front-end-iq", testFrontEndIq},
             {"front-end-tuner", testFrontEndTuner},

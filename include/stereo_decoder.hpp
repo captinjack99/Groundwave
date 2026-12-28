@@ -147,6 +147,9 @@ public:
     /** Over the last second of audio. */
     StreamImage image() const;
     /** Duration of the stream's packets, from the last packet's first byte. */
+    /** The packet length the station announces, for the time before its first
+     *  packet. Every packet that arrives says its own. */
+    void expectPacketMs(float ms) { frame_ms_ = ms; }
     double frameMs() const { return static_cast<double>(frame_ms_); }
     /** Lost packets rebuilt from redundancy since the last call. */
     size_t takeDredPackets() { return std::exchange(dred_packets_, size_t{0}); }

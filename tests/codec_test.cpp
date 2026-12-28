@@ -642,8 +642,8 @@ int main() {
         //
         // NOT gated: monotonicity of frames_ok across the ladder. Each SNR
         // point reseeds its own std::mt19937 from snr_db*100, so the five
-        // rows are independent 12-frame realisations rather than a paired
-        // sweep, and a strict ordering between neighbouring rows would be
+        // rows are independent 12-frame realizations rather than a paired
+        // sweep, and a strict ordering between neighboring rows would be
         // Monte-Carlo noise. (benchmark_waterfall gates the ordered version
         // of that property on a properly paired sweep.)
         const size_t top = kSnrPoints - 1;   // 15 dB

@@ -65,7 +65,10 @@ Missing missingOf(const Delivered& d, const Timed& t, size_t sent) {
 void testSignalRemoved(const std::vector<ModeCase>& modes) {
     std::printf("=== 5: signal removed for 1 s ===\n");
     const ModeCase& q = modes[0];
-    const CarrierLinkConfig cfg = makeCfg(defaultOfdm(), q.mode);
+    CarrierLinkConfig cfg = makeCfg(defaultOfdm(), q.mode);
+    // The loss is told by the preambles missed, and the return by the next one:
+    // the full cadence.
+    cfg.air.preambles = AirPreambles::Cadence;
     const size_t P = cfg.air.preamble_every_frames;
     CarrierTx tx(cfg);
     Packets pk(0x51600000u);
@@ -237,7 +240,10 @@ void restartCase(const CarrierLinkConfig& cfg, Restart how, size_t before, doubl
     // with an empty one) or had been taken from it and not sent.
     const double per_frame = carrierNetBitrate(cfg, cfg.tx_mode) * frameSeconds(cfg) / 8.0;
     const size_t lag = static_cast<size_t>(std::ceil(static_cast<double>(queued) / per_frame)) + owed + 2;
-    check(m.n == 0 || (m.first + lag >= before && m.last < before), msg);
+    // After a pause the pilots can show the station before its one preamble is
+    // taken, and then from the second frame on (4 of 60 runs in mode 8).
+    const size_t late = how == Restart::ClockAfterPause && cfg.air.preambles != AirPreambles::Cadence ? 1 : 0;
+    check(m.n == 0 || (m.first + lag >= before && m.last < before + late), msg);
 }
 
 void testTxRestart(const std::vector<ModeCase>& modes) {

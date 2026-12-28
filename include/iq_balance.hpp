@@ -13,7 +13,7 @@
  *   E[I·Q] / sqrt(E[I²]·E[Q²])   → phase skew
  *   (E[I²]-E[Q²]) / (E[I²]+E[Q²]) → amplitude skew
  *
- * Both are normalised by signal power, so the estimates and the corrector's
+ * Both are normalized by signal power, so the estimates and the corrector's
  * adaptation rate are level-independent.
  *
  * and apply a 2×2 corrector matrix:
@@ -94,7 +94,7 @@ public:
 
 private:
     void recompute() {
-        // Both statistics are NORMALISED by signal power, so they measure
+        // Both statistics are NORMALIZED by signal power, so they measure
         // the skew itself rather than the skew times the current level:
         //   sin(φ) ≈ E[IQ] / sqrt(E[I²]·E[Q²])
         //   ε      ≈ (E[I²] - E[Q²]) / (E[I²] + E[Q²])

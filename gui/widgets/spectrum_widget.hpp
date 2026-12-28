@@ -1,6 +1,6 @@
 /**
  * @file spectrum_widget.hpp
- * @brief Spectrum analyser + waterfall display — the hero widget
+ * @brief Spectrum analyzer + waterfall display — the hero widget
  *
  * Top section: live FFT power trace (eased at the display rate) with
  *              gradient fill, grid, axis labels, alarm threshold line,

@@ -20,7 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         # Debug: the container checks of the library and its own asserts, at -O1,
-        # because unoptimised the signal processing takes hours.
+        # because unoptimized the signal processing takes hours.
         include:
           - build_type: Release
             flags: ""
@@ -57,7 +57,7 @@ jobs:
   # something. BUILD_GUI=OFF keeps Qt (and Qt's allocation patterns) out of
   # the picture entirely — every ctest suite in that configuration links
   # gw_core only (the engine_test_* programs, which need Qt, exist only in GUI builds).
-  # RelWithDebInfo: unoptimised, with the checks on top, the suites take hours.
+  # RelWithDebInfo: unoptimized, with the checks on top, the suites take hours.
   sanitize-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -99,7 +99,7 @@ jobs:
   # lock-free RingBuffer producer/consumer test (modem_test 5b) and the
   # AppState snapshot tests (gui_test T10a/T10b). Those tests check values,
   # which a data race can pass by luck; TSan reports the race itself, and a
-  # compiler is free to hoist an unsynchronised read out of any C++-level
+  # compiler is free to hoist an unsynchronized read out of any C++-level
   # detector. Limited to those suites because TSan slows the Monte-Carlo
   # suites by an order of magnitude and they are single-threaded.
   tsan-linux:
@@ -114,10 +114,10 @@ jobs:
           sudo apt-get install -y build-essential cmake ninja-build \
             libopus-dev pkg-config
 
-      # Ubuntu 24.04 kernels randomise mmap with 32 bits of entropy, which
+      # Ubuntu 24.04 kernels randomize mmap with 32 bits of entropy, which
       # TSan's shadow-memory layout cannot accommodate ("unexpected memory
       # mapping"); 28 bits is the value it supports.
-      - name: Reduce mmap randomisation for TSan
+      - name: Reduce mmap randomization for TSan
         run: sudo sysctl vm.mmap_rnd_bits=28
 
       - name: Configure
@@ -142,7 +142,7 @@ jobs:
     # no VS instance. windows-2022 is the image that builds green.
     runs-on: windows-2022
     # The Debug leg builds the GUI with iterator debugging and runs
-    # unoptimised, many times slower than Release: it leaves out the suites
+    # unoptimized, many times slower than Release: it leaves out the suites
     # labeled "long" (tests/CMakeLists.txt), which every other leg runs.
     timeout-minutes: 150
     strategy:
@@ -150,7 +150,7 @@ jobs:
       fail-fast: false
       matrix:
         # Debug is the MSVC leg that runs with the runtime checks Release
-        # compiles out: /RTC1 (uninitialised locals, stack frame corruption)
+        # compiles out: /RTC1 (uninitialized locals, stack frame corruption)
         # and _ITERATOR_DEBUG_LEVEL=2 (every STL container access and
         # iterator is bounds- and validity-checked). ASan/UBSan cover gw_core
         # on Linux; this covers the MSVC STL, the Windows-only code paths and

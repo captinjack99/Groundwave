@@ -85,11 +85,13 @@ AirAcquire::AirAcquire(std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre,
     reset();
 }
 
-void AirAcquire::reset(uint32_t s0, uint32_t frame_in_interval) {
-    if (s0 >= plan_->symbols || (p_pre_ == 0 ? frame_in_interval != 0 : frame_in_interval >= p_pre_))
+void AirAcquire::reset(uint32_t s0, uint32_t frame_in_interval, bool without) {
+    if (s0 >= plan_->symbols || (p_pre_ == 0 || without ? frame_in_interval != 0 : frame_in_interval >= p_pre_))
         throw std::invalid_argument("AirAcquire: no such start");
     s0_ = s0;
     frame_in_interval_ = frame_in_interval;
+    without_ = without;
+    absent_.clear();
     off_seen_ = false;
     status_ = Status::Running;
     info_ = CarrierAcquireInfo{};
@@ -132,7 +134,8 @@ AirAcquire::Read AirAcquire::readCounter(size_t first_allowed) const {
     std::vector<double> factor;   // frame 0 follows a preamble, so does every P_pre-th frame after it
     for (size_t b = 0; b < r.count; ++b) {
         e.push_back(airBoundaryProduct(frames_[r.first + b], frames_[r.first + b + 1], 0, plan_->symbols));
-        const bool preamble = p_pre_ != 0 && (r.first + b + 1 + frame_in_interval_) % p_pre_ == 0;
+        const bool preamble = p_pre_ != 0 && !without_ && (r.first + b + 1 + frame_in_interval_) % p_pre_ == 0 &&
+                              std::find(absent_.begin(), absent_.end(), r.first + b + 1) == absent_.end();
         factor.push_back(preamble ? preamble_factor_ : 1.0);
         boundary_of.push_back(static_cast<int>(b));
     }
@@ -230,7 +233,7 @@ AirAcquire::Status AirAcquire::push(const PilotValues& q) {
         const Read r = readCounter(info_.counter_known ? b0_ + used_ : 0);
         if (r.passes) {
             // Frame 0 follows a preamble, and preambles sit where f mod P_pre = 0.
-            const bool on_preamble = p_pre_ == 0 || frame0Of(r) % p_pre_ == frame_in_interval_;
+            const bool on_preamble = p_pre_ == 0 || without_ || frame0Of(r) % p_pre_ == frame_in_interval_;
             if (!on_preamble) off_seen_ = true;
             if (!info_.counter_known) {
                 if (on_preamble) takeCounter(r, m);

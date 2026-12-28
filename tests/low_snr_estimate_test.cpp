@@ -344,7 +344,9 @@ double quantile(std::vector<double> v, double q) {
 Tally genieCell(int plan, uint8_t mode, double esn0, size_t bursts, uint32_t batch,
                 size_t frames, float thr, const Chan& ch = Chan(),
                 RefStats* rs = nullptr, const StepSpec& step = StepSpec()) {
-    const Setup u = makeSetup(plan, mode, esn0, thr);
+    Setup u = makeSetup(plan, mode, esn0, thr);
+    // A timing step is placed after the preamble of frame 2, at the full cadence.
+    if (step.samples != 0) u.cfg.air.preambles = AirPreambles::Cadence;
     const uint64_t per_burst = codewordsIn(u, frames);
     Tally t;
     for (size_t b = 0; b < bursts; ++b) {

@@ -46,6 +46,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -141,14 +142,17 @@ std::vector<float> readFloats(const std::string& path) {
 // The carrier the tools build for these arguments (cli_link.hpp is what they
 // call; the numbers it is given here are the tools' defaults).
 CarrierLinkConfig toolConfig(int mode, uint32_t fft = 256, uint32_t sr = kRate,
-                             float center = kCenter) {
+                             float center = kCenter,
+                             AirPreambles how = kCarrierPreamblesDefault) {
     OFDMParams ofdm;
     ofdm.fft_size     = static_cast<uint16_t>(fft);
     ofdm.modulation   = Modulation::QPSK;
     ofdm.sample_rate  = sr;
     const float nyq   = static_cast<float>(sr) / 2.f;
     ofdm.target_bw_hz = 2.f * 0.8f * std::min(center, nyq - center);
-    return cli::makeCliStreamConfig(ofdm, mode, true);
+    FrameParams frame;
+    frame.preambles = how;
+    return cli::makeCliStreamConfig(ofdm, mode, true, {}, frame);
 }
 
 // Complex baseband -> the real passband the tools write.
@@ -243,7 +247,7 @@ void cutCase(const std::string& dec, const std::string& dir, const char* plan_na
                               std::to_string(sr) + " -c " + std::to_string(static_cast<int>(center));
     const std::string raw = dir + "/cli_rt_cut.raw", out = dir + "/cli_rt_cut.wav",
                       log = dir + "/cli_rt_cut.log";
-    const CarrierLinkConfig cfg = toolConfig(mode, fft, sr, center);
+    const CarrierLinkConfig cfg = toolConfig(mode, fft, sr, center, AirPreambles::Cadence);
     const size_t P = carrierPreambleSamples(cfg), F = carrierFrameSamples(cfg);
     const size_t every = cfg.air.preamble_every_frames;
     // Where the preamble before frame n (a multiple of the cadence) starts.
@@ -502,6 +506,19 @@ int main(int argc, char** argv) {
         CHECK(r1 == 1 && r2 == 1 && !fileExists(out) && contains(slurp(elog), "pilots") &&
               contains(slurp(dlog), "pilots"),
               "-F 64 has too few pilots for the stream: both tools exit 1 and say so");
+        std::remove(out.c_str());
+        const std::string close = " -F 64 -m qpsk -f 1/2 --pilot-spacing 4 ";
+        const int e4 = run(quote(enc) + " -i " + quote(wav) + " -o " + quote(raw) + close +
+                           "--headless 2> " + quote(elog));
+        const int d4 = run(quote(dec) + " -i " + quote(raw) + " -o " + quote(out) + close + "2> " + quote(dlog));
+        CHECK(e4 == 1 && d4 == 1 && !fileExists(out) && contains(slurp(elog), "81 symbols") &&
+                  contains(slurp(dlog), "81 symbols"),
+              "-F 64 with --pilot-spacing 4: the frame is longer than the pilot word covers, and both say so");
+        const std::string wide = " -F 256 -m qpsk -f 1/2 --pilot-spacing 4 ";
+        const int e5 = run(quote(enc) + " -i " + quote(wav) + " -o " + quote(raw) + wide +
+                           "--headless 2> " + quote(elog));
+        const int d5 = run(quote(dec) + " -i " + quote(raw) + " -o " + quote(out) + wide + "2> " + quote(dlog));
+        CHECK(e5 == 0 && d5 == 0 && fileExists(out), "--pilot-spacing 4 at both ends: the file comes back");
     }
     {
         // A two-carrier plan file: carrier 2's pinned preamble and mode.
@@ -581,9 +598,9 @@ int main(int argc, char** argv) {
     const size_t opus_frames2 = 300;   // 6 s
     CHECK(writeToneWav(wav2, opus_frames2), "wrote a 300-frame tone WAV");
     const int rc_g = run(quote(enc) + " -i " + quote(wav2) + " -o " + quote(good) +
-                         " -m qpsk -f 1/2 --headless 2> " + quote(elog));
+                         " -m qpsk -f 1/2 --preambles cadence --headless 2> " + quote(elog));
     const std::vector<float> good_pb = readFloats(good);
-    const CarrierLinkConfig qcfg = toolConfig(kQpskHalf);
+    const CarrierLinkConfig qcfg = toolConfig(kQpskHalf, 256, kRate, kCenter, AirPreambles::Cadence);
     const size_t P = carrierPreambleSamples(qcfg), F = carrierFrameSamples(qcfg);
     const size_t every = qcfg.air.preamble_every_frames;
     CHECK(rc_g == 0 && good_pb.size() > P + 20 * F,
@@ -869,6 +886,52 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(rs.codewords));
         CHECK(equal && rs.codewords_ok == rs.codewords && rs.locks_lost == 0, msg);
         std::remove(theirs.c_str());
+    }
+
+    // ---------------------------------------------------------------- --preambles
+    std::printf("\n=== --preambles: the three settings ===\n");
+    {
+        cli::FrameOptions fo;
+        std::string err;
+        CHECK(cli::isFrameOption("--preambles") && fo.frame.preambles == AirPreambles::Beacon,
+              "--preambles is an option, and the beacon is what is sent without it");
+        const std::pair<const char*, AirPreambles> values[] = {{"beacon", AirPreambles::Beacon},
+                                                               {"cadence", AirPreambles::Cadence},
+                                                               {"none", AirPreambles::None}};
+        for (const auto& v : values)
+            CHECK(cli::parseFrameOption("--preambles", v.first, fo, err) && fo.frame.preambles == v.second,
+                  (std::string("--preambles ") + v.first + " parses").c_str());
+        CHECK(!cli::parseFrameOption("--preambles", "often", fo, err) && fo.frame.preambles == AirPreambles::None &&
+              contains(err, "--preambles") && contains(err, "often"),
+              "another value is refused, naming the option and the value, and changes nothing");
+
+        const std::string file = pre + "_preambles.raw";
+        const size_t tail = cli::cliTailSamples(toolConfig(kQpskHalf));
+        for (const auto& v : values) {
+            const CarrierLinkConfig c = toolConfig(kQpskHalf, 256, kRate, kCenter, v.second);
+            std::remove(file.c_str());
+            std::remove(out.c_str());
+            const int re = run(quote(enc) + " -i " + quote(wav2) + " -o " + quote(file) + " -m qpsk -f 1/2"
+                               " --preambles " + v.first + " --headless 2> " + quote(elog));
+            const size_t total = readFloats(file).size();
+            // Frames from the epoch on, and the preamble every transmission starts with.
+            bool fits = false;
+            for (size_t nf = 1; nf < 10000 && !fits; ++nf) {
+                const size_t np = v.second == AirPreambles::None
+                                      ? 1 : static_cast<size_t>(carrierPreamblesIn(c, 0, nf));
+                fits = np * carrierPreambleSamples(c) + nf * carrierFrameSamples(c) + tail == total;
+            }
+            const int rd = run(quote(dec) + " -i " + quote(file) + " -o " + quote(out) +
+                               " -m qpsk -f 1/2 2> " + quote(dlog));
+            CHECK(re == 0 && fits && rd == 0 && !contains(slurp(dlog), "Warning"),
+                  (std::string("--preambles ") + v.first +
+                   ": the file has that layout and gw_decode reads all of it").c_str());
+        }
+        const int rd = run(quote(dec) + " -i " + quote(file) + " -o " + quote(out) +
+                           " --preambles none 2> " + quote(dlog));
+        CHECK(rd == 1 && contains(slurp(dlog), "transmitter's setting"),
+              "gw_decode takes no --preambles");
+        std::remove(file.c_str());
     }
 
     // ---------------------------------------------------------------- pinned preamble

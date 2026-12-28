@@ -41,7 +41,7 @@ struct EngineLinkPeer {
         AudioEngine::MicCapture mc;
         mc.ring = std::make_unique<RingBuffer>(x.size() + 16);
         mc.ring->write(x.data(), x.size());
-        mc.wanted = mc.channels = channels;
+        mc.channels = channels;
         e.mic_captures_.erase(AudioEngine::micKey(sc));
         e.mic_captures_.emplace(AudioEngine::micKey(sc), std::move(mc));
     }
@@ -498,12 +498,14 @@ void put(std::vector<uint8_t>& b, uint32_t v, int bytes) {
 }
 
 /** One second: 1000 Hz on channel 1, 1500 Hz on channel 2, 700 Hz on the rest. */
-void writeWav(const std::string& path, uint32_t rate, uint16_t channels, uint16_t bits, bool is_float) {
+void writeWav(const std::string& path, uint32_t rate, uint16_t channels, uint16_t bits, bool is_float,
+              bool opposite = false) {
     std::vector<uint8_t> d;
     for (uint32_t i = 0; i < rate; ++i) {
         for (uint16_t c = 0; c < channels; ++c) {
             const double hz = c == 0 ? 1000.0 : c == 1 ? 1500.0 : 700.0;
-            const double v = 0.4 * std::sin(2.0 * kPi * hz * i / rate);
+            const double v = opposite ? (c == 0 ? 0.4 : -0.4) * std::sin(2.0 * kPi * 1000.0 * i / rate)
+                                      : 0.4 * std::sin(2.0 * kPi * hz * i / rate);
             if (is_float) {
                 const float f = static_cast<float>(v);
                 uint32_t u;
@@ -541,7 +543,8 @@ struct Played {
 };
 
 Played play(QCoreApplication& app, const std::string& path, uint8_t channels,
-            Modulation mod = Modulation::QAM256, FECRate fec = FECRate::Rate_3_4) {
+            Modulation mod = Modulation::QAM256, FECRate fec = FECRate::Rate_3_4,
+            float mic_right = 0.f) {
     Played r;
     AppState st;
     for (auto& s : st.stream_configs) s.tone_amplitude = 0.f;
@@ -549,7 +552,9 @@ Played play(QCoreApplication& app, const std::string& path, uint8_t channels,
     sc.enabled = true;
     sc.channels = channels;
     sc.bitrate_bps = 64000;
-    sc.source = StreamAudioSource::File;
+    // No path: a microphone with 1000 Hz on the left and mic_right times that
+    // on the right.
+    sc.source = path.empty() ? StreamAudioSource::Microphone : StreamAudioSource::File;
     std::snprintf(sc.file_path, sizeof(sc.file_path), "%s", path.c_str());
     st.tx_enabled = true;
     // A mode with room for the stream's 64 kb/s.
@@ -562,6 +567,14 @@ Played play(QCoreApplication& app, const std::string& path, uint8_t channels,
     tapInto(EngineLinkPeer::streams(eng), r.taps);
     AudioEngineConfig ec;
     ec.tone_amplitude = 0.f;
+    if (path.empty()) {
+        ec.test_mic = [mic_right, at = uint64_t{0}](float* lr, size_t frames) mutable {
+            for (size_t i = 0; i < frames; ++i, ++at) {
+                lr[2 * i] = static_cast<float>(0.3 * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(at) / 48000.0));
+                lr[2 * i + 1] = mic_right * lr[2 * i];
+            }
+        };
+    }
     eng.setEngineConfig(ec);
     eng.enableSimulatedTicks();
     eng.startup();
@@ -570,7 +583,9 @@ Played play(QCoreApplication& app, const std::string& path, uint8_t channels,
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    check(eng.isRunning() && eng.runSimulatedTicks(static_cast<int>(3000 / ec.process_interval_ms)),
+    // A source watched as it is sent needs time to be told of.
+    const int ms = 8000;
+    check(eng.isRunning() && eng.runSimulatedTicks(static_cast<int>(ms / ec.process_interval_ms)),
           "the engine ran");
     {
         std::lock_guard<std::mutex> lk(st.mtx);
@@ -647,6 +662,54 @@ void testWav(QCoreApplication& app) {
 
 } // namespace
 
+// Channels in opposite phase are lost in a mono stream; the screen says so.
+void testOppositePhase(QCoreApplication& app) {
+    std::printf("\n=== channels in opposite phase ===\n");
+    // The detector: not on a passing moment, and not on silence.
+    std::vector<float> good(96000), bad(96000), silent(96000, 0.f);   // 1 s of two channels
+    for (size_t i = 0; i < 48000; ++i) {
+        const float v = static_cast<float>(0.3 * std::sin(2.0 * kPi * 440.0 * i / 48000.0));
+        good[2 * i] = good[2 * i + 1] = bad[2 * i] = v;
+        bad[2 * i + 1] = -v;
+    }
+    PhaseWatch w;
+    const auto seconds = [&w](const std::vector<float>& x, int n) {
+        for (int i = 0; i < n; ++i) w.push(x.data(), 48000, 48000);
+    };
+    seconds(bad, 2);
+    seconds(good, 1);
+    seconds(bad, 1);
+    check(!w.cancels(), "2 s of opposite phase, then good sound, say nothing");
+    seconds(silent, 1);
+    seconds(bad, 2);
+    check(w.cancels(), "3 s of it, silence between or not, are told");
+    seconds(good, 3);
+    check(!w.cancels(), "and 3 s of good sound take it back");
+
+    const auto told = [](const Played& r) {
+        int n = 0;
+        for (const auto& s : r.notices) n += s.find("opposite phase") != std::string::npos;
+        return n;
+    };
+    writeWav("stereo_send_opposite.wav", 48000, 2, 16, false, true);
+    writeWav("stereo_send_apart.wav", 48000, 2, 16, false);
+    check(told(play(app, "stereo_send_opposite.wav", 1)) == 1, "a mono stream of such a file is told of, once");
+    check(told(play(app, "stereo_send_apart.wav", 1)) == 0, "a mono stream of another file is not");
+    check(told(play(app, "stereo_send_opposite.wav", 2)) == 0, "a stream sent in stereo keeps both");
+    // QPSK 1/2 leaves a stream less than stereo needs.
+    const Played low = play(app, "stereo_send_opposite.wav", 2, Modulation::QPSK, FECRate::Rate_1_2);
+    check(low.sent.rfind("Stereo ", 0) != 0 && told(low) == 1,
+          "a stereo stream sent as mono for its rate is told of (" + low.sent + ")");
+
+    // The same from a microphone, also one that only mono streams use.
+    const auto mic = [&app](uint8_t channels, float right) {
+        return play(app, "", channels, Modulation::QAM256, FECRate::Rate_3_4, right);
+    };
+    check(told(mic(1, -1.f)) == 1, "a mono stream of a microphone in opposite phase is told of, once");
+    check(told(mic(1, 1.f)) == 0, "a mono stream of another microphone is not");
+    check(told(mic(2, -1.f)) == 0, "a stereo stream of such a microphone keeps both");
+}
+
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
     testRules();
@@ -657,6 +720,7 @@ int main(int argc, char** argv) {
     testMonoUnchanged();
     testSources();
     testWav(app);
+    testOppositePhase(app);
     std::printf("\n%s (%d failure%s)\n", failures ? "FAIL" : "PASS", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

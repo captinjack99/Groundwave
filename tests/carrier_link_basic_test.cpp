@@ -165,15 +165,32 @@ void testNoiseAllModes(const std::vector<ModeCase>& modes) {
 // 4. Chunking
 // ---------------------------------------------------------------------------
 
+// A step of the carrier correction turns the samples already held once more and
+// those that come later once in all: the last digits of a power depend on the cuts.
 bool sameFrames(const std::vector<CarrierRxFrame>& a, const std::vector<CarrierRxFrame>& b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
         if (a[i].stream.decoded != b[i].stream.decoded || a[i].stream.failed != b[i].stream.failed ||
             a[i].superframe != b[i].superframe || a[i].counter != b[i].counter || a[i].mode != b[i].mode ||
             a[i].had_preamble != b[i].had_preamble || a[i].from_hold != b[i].from_hold ||
-            a[i].samples != b[i].samples || a[i].power != b[i].power) return false;
+            a[i].samples != b[i].samples || std::fabs(a[i].power - b[i].power) > 1e-5 * std::fabs(a[i].power)) return false;
     }
     return true;
+}
+
+// The first frame that is not the same, for the reader of a failure.
+void printDifference(const std::vector<CarrierRxFrame>& a, const std::vector<CarrierRxFrame>& b) {
+    std::printf("    %zu and %zu frames\n", a.size(), b.size());
+    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+        const CarrierRxFrame &p = a[i], &q = b[i];
+        if (sameFrames({p}, {q})) continue;
+        std::printf("    frame %zu: decoded %zu/%zu, failed %zu/%zu, superframe %u/%u, counter %u/%u, mode %u/%u, preamble %d/%d, held %d/%d, power %.9g/%.9g\n", i,
+                    static_cast<size_t>(p.stream.decoded), static_cast<size_t>(q.stream.decoded), static_cast<size_t>(p.stream.failed),
+                    static_cast<size_t>(q.stream.failed), static_cast<unsigned>(p.superframe), static_cast<unsigned>(q.superframe),
+                    static_cast<unsigned>(p.counter), static_cast<unsigned>(q.counter), static_cast<unsigned>(p.mode), static_cast<unsigned>(q.mode),
+                    p.had_preamble, q.had_preamble, p.from_hold, q.from_hold, static_cast<double>(p.power), static_cast<double>(q.power));
+        return;
+    }
 }
 
 // carrier_rx_acquire_test chunks cuts the input of two other plans in more ways;
@@ -213,6 +230,14 @@ void testChunking(const std::vector<ModeCase>& modes) {
                           oa.st.codewords_ok == ob.st.codewords_ok && oa.st.acquisitions == ob.st.acquisitions &&
                           oa.st.locks_lost == ob.st.locks_lost && sameFrames(oa.frames, ob.frames) &&
                           oa.clock_ppm == ob.clock_ppm;
+        if (!same) {
+            std::printf("    packets %zu/%zu, codewords %llu/%llu, locks %llu/%llu, lost %llu/%llu, clock %.12g/%.12g ppm\n", oa.d.ids.size(), ob.d.ids.size(),
+                        static_cast<unsigned long long>(oa.st.codewords_ok), static_cast<unsigned long long>(ob.st.codewords_ok),
+                        static_cast<unsigned long long>(oa.st.acquisitions), static_cast<unsigned long long>(ob.st.acquisitions),
+                        static_cast<unsigned long long>(oa.st.locks_lost), static_cast<unsigned long long>(ob.st.locks_lost),
+                        static_cast<double>(oa.clock_ppm), static_cast<double>(ob.clock_ppm));
+            printDifference(oa.frames, ob.frames);
+        }
         std::snprintf(msg, sizeof msg, "afc %s: one call and random chunks identical (%llu frames, %zu packets, %llu acquisitions)",
                       afc ? "on" : "off", (unsigned long long)oa.st.frames, oa.d.ids.size(),
                       (unsigned long long)oa.st.acquisitions);

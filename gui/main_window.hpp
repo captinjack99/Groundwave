@@ -131,16 +131,16 @@ private:
     /// the Automatic entry's text if the rule now gives another rate. Reads
     /// and displays only; touches neither the selection nor the state.
     void refreshAutomaticRateLabel();
-    /** Apply the theme to the status-bar labels, whose colours are set with
+    /** Apply the theme to the status-bar labels, whose colors are set with
      *  per-widget stylesheets and so are out of the application sheet's
-     *  reach. The dynamic ones (sync / tick / engine) re-colour themselves
+     *  reach. The dynamic ones (sync / tick / engine) re-color themselves
      *  on the next stats tick. */
     void restyleStatusBar();
     /** Enable/annotate the "Constellation EVM-detail mode" action for the
      *  current modulation: the per-point nearest-reference classification
      *  is only affordable up to 64 constellation points. */
     void refreshEvmDetailAction();
-    /** Audio-monitor health LED: 0 = not reported by the engine (grey),
+    /** Audio-monitor health LED: 0 = not reported by the engine (gray),
      *  1 = running (green), 2 = failed to start (red). It starts at 0 and
      *  stays there until the engine reports — a green dot the GUI has not
      *  observed would be a lie exactly where the user goes to diagnose

@@ -618,7 +618,7 @@ size_t OFDMModulator::modulateSymbols(const ComplexSample* syms, size_t n,
     // the previous symbol's fading cyclic postfix. The earlier in-place
     // scheme also faded the last W BODY samples to zero, which (a) put the
     // taper inside the receiver's FFT window, i.e. inter-carrier interference
-    // no per-bin equaliser can undo, and (b) dipped every symbol boundary to
+    // no per-bin equalizer can undo, and (b) dipped every symbol boundary to
     // zero — an amplitude modulation at the symbol rate that splattered more
     // than a narrow taper removed (6 % and 12 % measured 1.0 and 0.3 dB WORSE
     // out of band than no taper at FFT 256). Output length is unchanged.
@@ -974,7 +974,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     // known frequency reference.
     std::vector<ComplexBuf> hk(K, ComplexBuf(N));
     // Transform the K bodies. `gain` (K amplitudes relative to the last body,
-    // or null) is the receive gain at each body's centre; the samples are
+    // or null) is the receive gain at each body's center; the samples are
     // divided by the straight line through those points, so a gain that moves
     // inside a body (the level control settling on the first preamble) does
     // not smear each carrier into its neighbors.
@@ -984,7 +984,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
             for (size_t i = 0; i < N; ++i) {
                 ComplexSample v = long_sym_samples[base + i] * derot(base + i);
                 if (gain) {
-                    // Segment through the centres of bodies j and j + 1 that
+                    // Segment through the centers of bodies j and j + 1 that
                     // holds this sample (the end segments are extended).
                     const double n = static_cast<double>(base + i);
                     const double half = static_cast<double>(N) / 2.0;
@@ -1086,7 +1086,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     // Per-carrier noise variance, smoothed along frequency INSIDE each run.
     // One difference is a 2-degree-of-freedom estimate (100 % relative spread),
     // so a raw per-bin value is unusable; a short moving average across
-    // neighbouring carriers of the SAME run trades frequency resolution the
+    // neighboring carriers of the SAME run trades frequency resolution the
     // noise density does not need for the variance reduction the LLR weights
     // do. Smoothing across a run boundary would mix the two band edges, which
     // are the furthest apart in frequency of any pair of active carriers.
@@ -1165,7 +1165,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
         snr_db_ = pst.snr_db;
         // Divide by the number of bins that CONTRIBUTED, not by the FFT size.
         // The accumulator only ever sees active bins — guards and the DC null
-        // have no preamble reference and are skipped — so normalising by N
+        // have no preamble reference and are skipped — so normalizing by N
         // under-estimated the noise by N/n_active, which is 10x at a 4.8 kHz
         // bandwidth on a 256-point FFT. Every LLR came out that much too
         // confident, railing the demapper's ±20 clamp and costing 1-3 dB of
@@ -1605,7 +1605,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     window_track_ = window_delay_ + static_cast<float>(applied_timing_);
     if (sro_ && !disc && !held && !pr_open_) {
         // The position ERROR the SFO resampler's PI loop consumes — measured
-        // against the CP-centre set point, not against zero, so the loop parks
+        // against the CP-center set point, not against zero, so the loop parks
         // the window with half a cyclic prefix of margin either way instead of
         // exactly on the symbol body where any wobble becomes ISI.
         sro_->setWindowOffset(windowOffsetSamples(), N);
@@ -1617,7 +1617,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         sro_held_ = 0;
     }
     if (fine_timing_ && !disc && !held && !pr_open_) {
-        // Position loop: hold the window at the CP centre. The channel
+        // Position loop: hold the window at the CP center. The channel
         // estimator already divides the measured delay out, so this loop is
         // not fighting an EVM penalty — it exists to stop a slow clock offset
         // from walking the window out of the CP entirely.
@@ -1814,7 +1814,7 @@ void OFDMDemodulator::enableMMSE(const MMSEConfig& cfg) {
         alloc_.pilot_values,
         p_.sample_rate,
         cfg,
-        alloc_.runs,        // run-aware neighbour selection
+        alloc_.runs,        // run-aware neighbor selection
         p_.cpLength());     // automatic tau_rms = CP/4
 }
 
@@ -1884,7 +1884,7 @@ void OFDMDemodulator::buildDataBinNoise(float noise_variance, size_t n,
         std::fill(nv.begin(), nv.end(), noise_variance);
         return;
     }
-    // The measured noise SHAPE, normalised so its active-bin mean is 1. The
+    // The measured noise SHAPE, normalized so its active-bin mean is 1. The
     // caller keeps control of the absolute level (it may be passing a level
     // from elsewhere, e.g. a fixed test variance) while the demapper still
     // sees which carriers are noisier — the FM-composite case, where the
@@ -1970,7 +1970,7 @@ bool OFDMDemodulator::demodulateSoftDD(const ComplexBuf& samples,
     // Phase-frame consistency: demodulate() already rotated data_syms
     // (hence refs) by e^{-jφ} via the phase tracker. The raw fft_out_ is NOT
     // in that frame, so forming Y/X̂ from raw fft_out_ would bake φ into the
-    // refined channel estimate, and re-applying the tracker afterwards
+    // refined channel estimate, and re-applying the tracker afterward
     // double-counted it. Put fft_out_ into the SAME φ-corrected frame here
     // (one rotation), and DO NOT re-apply the tracker below.
     ComplexSample derot(1.f, 0.f);
@@ -2144,11 +2144,11 @@ void OFDMDemodulator::windowSearchRange(bool acquire, int& lo, int& hi) const {
         if (hi <= lo) hi = lo + 1;
         return;
     }
-    // Tracking: centre on the previous measurement, so a clock offset that
+    // Tracking: center on the previous measurement, so a clock offset that
     // carries the window negative or past the CP is followed one symbol at a
     // time. The window moves a small fraction of a sample per symbol (and a
     // slip the caller makes arrives through notifyWindowShift(), which moves
-    // the centre with it), so a span a little under one alias period covers
+    // the center with it), so a span a little under one alias period covers
     // every legitimate step. 2*half integer positions c-half .. c+half-1 are
     // at most 2*half - 1 < W apart. The cap only bounds the per-symbol cost.
     int half = W / 2;
@@ -2571,7 +2571,7 @@ float OFDMDemodulator::estimateWindowOffset(int lo, int hi) const {
     // ---- Coarse: matched-filter search over [lo, hi) --------------------
     //     M(tau) = |Sum_p H_p * exp(+j 2 pi f_p tau / N)|
     // A phase REGRESSION cannot do this job: it needs |dphi| <= pi between
-    // neighbouring pilots, i.e. a delay under N/(2*spacing) — 16 samples on
+    // neighboring pilots, i.e. a delay under N/(2*spacing) — 16 samples on
     // the shipped 256-point/8-bin grid, half the cyclic prefix. A search has
     // no such limit inside the range it covers.
     //
@@ -2648,7 +2648,7 @@ float OFDMDemodulator::acquireWindowOffset(int lo, int hi) {
     if (N == 0 || hi <= lo) return 0.f;
 
     // Phase-only preamble estimate on the carriers the preamble occupies (the
-    // same normalisation the pilot search uses: an amplitude taper across a
+    // same normalization the pilot search uses: an amplitude taper across a
     // faded band must not tilt the peak). Its IFFT is the matched-filter
     // output |Σ_k H_k·e^{+j2πkτ/N}| at every integer τ modulo N at once, so
     // the whole-band search costs one FFT instead of (carriers × span).
@@ -2709,9 +2709,9 @@ float OFDMDemodulator::refineWindowOffset(int best_tau) const {
     // After removing the coarse delay the residual ramp is under half a
     // sample, so unwrapping is unambiguous and a least-squares slope gives the
     // fraction exactly. Run groups (windowSearchGroups) are regressed with
-    // per-group centring, so a phase step between bands that are far apart
+    // per-group centering, so a phase step between bands that are far apart
     // cancels instead of biasing the slope. Runs that are adjacent in
-    // frequency share one regression: centring them separately left only the
+    // frequency share one regression: centering them separately left only the
     // spread inside each half and doubled the jitter (default FFT 256
     // allocation, flat channel, 10 dB per carrier: 0.038 samples rms with a
     // regression per run, 0.017 with one per group; 20 dB: 0.012 and 0.005).
@@ -2971,7 +2971,7 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
     }
 
     // Each symbol's rotation against the preamble: what the per-symbol
-    // estimate absorbed plus what the phase tracker removed afterwards.
+    // estimate absorbed plus what the phase tracker removed afterward.
     std::vector<double>& psi = pw_psi_;
     psi.assign(S, 0.0);
     for (size_t s = 0; s < S; ++s) {
@@ -3088,6 +3088,20 @@ bool OFDMDemodulator::poolFrame(ComplexBuf& cells, std::vector<float>& cell_nv,
         for (size_t bin : act) { pre_num[bin] = K0 * hpre[bin]; pre_den[bin] = K0; }
     }
     const double tau_pre = mlDelay(pre_num, pre_den, 0.0, static_cast<double>(N) / 4.0);
+    // Pilots `win` carriers apart read a delay and the same delay N / win samples
+    // on alike. An estimate made while another station stood over this one can
+    // have such a delay: the pilots then agree with it, every cell between them
+    // is wrong, and each frame would hand it on to the next. The tracker knows
+    // where the paths are, so an estimate far from all of them is not begun with.
+    if (pr_on_ && pr_drift_have_) {
+        double off = std::fabs(tau_pre - static_cast<double>(window_delay_));
+        for (const DelayPath& q : prof_.paths)
+            off = std::min(off, std::fabs(tau_pre - static_cast<double>(window_delay_) - q.delay));
+        if (off > kPooledDelayImageShare * static_cast<double>(N) / static_cast<double>(win)) {
+            if (info) info->refused = 8u;
+            return false;
+        }
+    }
 
     const bool weighed = cn_on_ && cn_wp_.size() == npil;
     const auto pw = [&](size_t p) { return weighed ? static_cast<double>(cn_wp_[p]) : 1.0; };
@@ -3505,7 +3519,7 @@ OFDMSynchronizer::OFDMSynchronizer(const OFDMParams& params)
     // Long preamble: skip the CP, take N samples. (No copy of the short
     // preamble is kept: detectShortPreamble() acquires on its N/4
     // PERIODICITY, a delay-and-correlate needs no reference sequence, and
-    // fineSync() then localises against the long symbol's Zadoff-Chu body.)
+    // fineSync() then localizes against the long symbol's Zadoff-Chu body.)
     size_t long_start = p_.cpLength();
     if (preamble.size() >= long_start + p_.fft_size) {
         long_preamble_td_.assign(
@@ -3902,7 +3916,7 @@ int OFDMSynchronizer::trackTiming(const ComplexBuf& samples) {
     // for |e| <= 1 and about 2 at |e| = 2, where it saturates. The detector is
     // symmetric, so an aligned window reads zero. (Earlier versions used cp
     // terms at every lag: the lag -1 gate then needed the sample before the
-    // buffer and was either one term short or renormalised, which read an
+    // buffer and was either one term short or renormalized, which read an
     // aligned window as half a sample off.)
     //
     // The gates are accumulated over every whole symbol in the buffer. On a

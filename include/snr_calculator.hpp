@@ -88,7 +88,7 @@ inline const char* fecRateName(FECRate r) {
  *
  * threshold = BICM limit + finite-length decoder loss, where
  *   - the BICM limit is the Es/N0 at which the bit-interleaved capacity of
- *     this Gray-labelled constellation equals R x log2(M) (bicmLimitDb(),
+ *     this Gray-labeled constellation equals R x log2(M) (bicmLimitDb(),
  *     a table computed offline by Gauss-Hermite integration; square QAM as
  *     two independent Gray PAM dimensions, BPSK as one real dimension);
  *   - the decoder loss is 1.4 + 3.4 x (1 - R) + 0.3 x max(0, log2 M - 4) dB,
@@ -107,7 +107,7 @@ inline const char* fecRateName(FECRate r) {
  * shannon_limit_db keeps the Gaussian-input Shannon limit 10·log10(2^C - 1)
  * for reference; impl_loss_db is everything above it (constellation/BICM
  * loss plus decoder loss), so threshold = shannon + impl_loss still holds.
- * ORBGRAND is not modelled: it is opt-in and refused wherever its query
+ * ORBGRAND is not modeled: it is opt-in and refused wherever its query
  * budget cannot cover the redundancy (see orbgrand.hpp).
  */
 struct ModCodThreshold {
@@ -121,7 +121,7 @@ struct ModCodThreshold {
 };
 
 /**
- * Es/N0 (dB) at which the BICM capacity of the Gray-labelled constellation
+ * Es/N0 (dB) at which the BICM capacity of the Gray-labeled constellation
  * reaches R x log2(M) bits per symbol. Rows BPSK, QPSK, 16/64/256/1024/4096-
  * QAM; columns the eleven code rates 1/4 .. 9/10 in FECRate order. Computed
  * offline (80-point Gauss-Hermite quadrature per PAM level, bisection to
@@ -295,7 +295,7 @@ struct SCAChannelParams {
  *    carrier-to-noise ratio measured in B_sca rather than in W.
  *
  * The previous model defined the "audio bandwidth" as 2*dF_sca, which made
- * D identically 0.5 and cancelled the deviation out of the model entirely
+ * D identically 0.5 and canceled the deviation out of the model entirely
  * -- lower deviation then predicted MORE FM gain. W is now a real
  * parameter (`sca_audio_bw_khz`), so D is a genuine modulation index.
  *

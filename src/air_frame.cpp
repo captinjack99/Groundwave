@@ -538,7 +538,7 @@ double AirRate::bitsPerSecond() const {
            static_cast<double>(air_samples);
 }
 
-AirRate airNetRate(const AirPlan& plan, uint8_t mode, AirStage stage,
+AirRate airNetRate(const AirPlan& plan, uint8_t mode, AirPreambles preambles,
                    bool preamble_restarts, uint32_t K) {
     AirRate r;
     const AirFrame frame = airFrame(plan);
@@ -546,11 +546,11 @@ AirRate airNetRate(const AirPlan& plan, uint8_t mode, AirStage stage,
     const AirModeInfo info = airModeInfo(mode);
     if (!info.defined) { r.reason = "The mode is not defined or cannot carry a payload."; return r; }
     r.sample_rate = plan.sample_rate;
-    if (stage == AirStage::EndState) {
-        if (preamble_restarts) {
-            r.reason = "The end state sends no preamble, so the grid has no preamble restarts.";
-            return r;
-        }
+    if (preambles != AirPreambles::Cadence && preamble_restarts) {
+        r.reason = "The grid can restart at preambles only where they are sent at the full cadence.";
+        return r;
+    }
+    if (preambles == AirPreambles::None) {
         const AirPeriod p = airPeriod(info, frame.superframe_cells);
         r.payload_bytes = p.payload_bytes;
         r.air_samples = frame.superframe_samples;
@@ -559,7 +559,7 @@ AirRate airNetRate(const AirPlan& plan, uint8_t mode, AirStage stage,
     }
     const AirPreamble pre = airPreamble(plan, K);
     if (!pre.ok) { r.reason = pre.reason; return r; }
-    r.n_pre = kAirSuperframeFrames / pre.P_pre;
+    r.n_pre = kAirSuperframeFrames / airPreambleEvery(preambles, pre.P_pre);
     r.preamble_samples = pre.padded_samples;
     uint64_t periods = 1;
     uint64_t N = frame.superframe_cells;

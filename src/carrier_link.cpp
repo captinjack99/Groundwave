@@ -88,6 +88,7 @@ std::string airFieldProblem(const CarrierLinkConfig& cfg, const SubcarrierAlloca
 
     const AirPreamble pre = airPreamble(plan, a.preamble_long_syms);
     if (!pre.ok) return pre.reason;
+    if (a.preambles > AirPreambles::None) return "The preamble setting is not one of the three there are.";
     if (a.preamble_every_frames != pre.P_pre)
         return differs("preamble interval in frames", a.preamble_every_frames, pre.P_pre);
     if (!a.pilots)
@@ -174,6 +175,8 @@ CarrierLinkConfig makeCarrierLinkConfig(const OFDMParams& ofdm, const CarrierMod
     const AirPreamble pre = airPreamble(cfg.air.plan, K);
     if (!pre.ok) throw std::invalid_argument(pre.reason);
     cfg.air.preamble_every_frames = pre.P_pre;
+    if (modes.preambles > AirPreambles::None) throw std::invalid_argument("The preamble setting is not one of the three there are.");
+    cfg.air.preambles = modes.preambles;
 
     auto pilots = std::make_shared<AirPilotPlan>();
     std::string why;
@@ -239,7 +242,7 @@ std::string streamModeProblem(const CarrierLinkConfig& cfg, uint8_t mode, const 
     // interleaver is asked first.
     const AirInterleaver il = airInterleaver(cfg.air.plan, info, AirFraming::Broadcast);
     if (!il.ok) return name + " cannot be sent on this carrier. " + il.reason;
-    const AirRate rate = airNetRate(cfg.air.plan, mode, AirStage::StageA, kAirPreambleRestarts,
+    const AirRate rate = airNetRate(cfg.air.plan, mode, cfg.air.preambles, kAirPreambleRestarts,
                                     cfg.air.preamble_long_syms);
     if (!rate.ok) return name + " cannot be sent on this carrier. " + rate.reason;
     if (rate.payload_bytes == 0)
@@ -252,7 +255,7 @@ double layerAirRate(const CarrierLinkConfig& cfg, uint8_t mode, int layer) {
     const LinkMode* m = linkMode(mode);
     if (!m || layer < 0 || layer > 1 || (layer == 1 && !m->hierarchy)) return 0.0;
     const uint8_t base = !m->hierarchy ? mode : layer ? m->lp_mode : m->hp_mode;
-    const AirRate rate = airNetRate(cfg.air.plan, base, AirStage::StageA, kAirPreambleRestarts,
+    const AirRate rate = airNetRate(cfg.air.plan, base, cfg.air.preambles, kAirPreambleRestarts,
                                     cfg.air.preamble_long_syms);
     return rate.ok ? rate.bitsPerSecond() : 0.0;
 }
@@ -402,13 +405,15 @@ size_t pairHoldPackets(const CarrierLinkConfig& cfg, double opus_frame_s) {
     // A receiver gets its packets a whole frame at a time. A Side one unit
     // behind its Mid arrives up to reach_s later, in whole frames. The hold
     // covers every unit of Mids that can complete in that time, and the frames
-    // themselves with their preambles, whichever is longer.
+    // themselves with their preambles, whichever is longer. The receiver cannot
+    // know how many are sent: it reckons with the most there can be.
     const double rate = static_cast<double>(cfg.ofdm.sample_rate);
     const double frame_s = static_cast<double>(carrierFrameSamples(cfg)) / rate;
     const double frames = std::ceil(unit_s / frame_s - 1e-9);
     const double reach_s = frames * frame_s;
     const double preambled_s =
-        frames * static_cast<double>(carrierFrameSamples(cfg) + carrierPreambleSamples(cfg)) / rate;
+        (frames * static_cast<double>(carrierFrameSamples(cfg)) +
+         std::ceil(frames / cfg.air.preamble_every_frames) * static_cast<double>(carrierPreambleSamples(cfg))) / rate;
     const double span_s = std::max(preambled_s, std::ceil(reach_s / unit_s - 1e-9) * unit_s);
     return static_cast<size_t>(std::ceil(span_s / opus_frame_s - 1e-9)) + 1;
 }

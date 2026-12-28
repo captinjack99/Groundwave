@@ -23,12 +23,12 @@ constexpr float kPowerSmoothing = 1.0f / 48000.0f;   // 1 s average
 constexpr float kMeasureWeight = 0.9f;
 constexpr float kDefaultLevel = 0.31622777f;         // -10 dB
 constexpr uint64_t kDefaultAfter = 30u * 48000u;
-// Factors per sample: 20 dB/s towards a measured level, 1 dB/s to the default.
+// Factors per sample: 20 dB/s toward a measured level, 1 dB/s to the default.
 constexpr float kLevelStep = 1.0000479716f;
 constexpr float kDefaultStep = 1.0000023983f;
 constexpr float kHalfPi = 1.57079632679f;
 
-float towards(float value, float target, float factor) {
+float toward(float value, float target, float factor) {
     if (value < target) return std::min(target, value * factor);
     return std::max(target, value / factor);
 }
@@ -214,14 +214,14 @@ void SideMixer::processPair(const float* mid, const float* side,
                 power_synth_ += kPowerSmoothing * (s * s - power_synth_);
                 if (power_synth_ > 1e-10f) {
                     const float ratio = std::sqrt(power_received_ / power_synth_);
-                    g_ = towards(g_, std::max(1e-3f, std::min(1.0f, ratio)),
+                    g_ = toward(g_, std::max(1e-3f, std::min(1.0f, ratio)),
                                  kLevelStep);
                 }
             }
             if (side && w_ > 0.0f) {
                 without_side_ = 0;
             } else if (++without_side_ > kDefaultAfter) {
-                g_ = towards(g_, kDefaultLevel, kDefaultStep);
+                g_ = toward(g_, kDefaultLevel, kDefaultStep);
                 power_received_ = power_synth_ = 0.0f;
             }
             onset_ = std::min(1.0f, onset_ + kOnsetPerSample);

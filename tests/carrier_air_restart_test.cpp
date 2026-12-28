@@ -52,9 +52,12 @@ std::vector<airtest::Plan> plans() {
     return v;
 }
 
+AirPreambles g_preambles = kCarrierPreamblesDefault;   ///< what the transmitters of this run send
+
 CarrierLinkConfig configFor(const OFDMParams& o, std::vector<uint8_t> declared, uint8_t mode) {
     CarrierModes m;
     m.declared = std::move(declared);
+    m.preambles = g_preambles;
     CarrierLinkConfig c = makeCarrierLinkConfig(o, m);
     c.tx_mode = mode;
     return c;
@@ -74,6 +77,7 @@ struct Model {
     LinkPacketizer pk;
     OFDMModulator mod;
     ComplexBuf cells, body;
+    bool begins = true;   ///< the next frame starts a transmission
 
     explicit Model(const CarrierLinkConfig& c) : cfg(c), mod(c.ofdm) { start(0, 0, c.tx_mode); }
 
@@ -87,7 +91,13 @@ struct Model {
         enc = std::make_unique<AirStreamEncoder>(sc);
         if (!enc->ok() || !enc->start(Z, f)) check(false, "model: the encoder did not start: " + enc->reason());
         cells.assign(static_cast<size_t>(enc->frame().cells_per_frame), ComplexSample(0.f, 0.f));
+        hole();
+    }
+
+    // Samples are missing before the next frame: the transmission starts anew.
+    void hole() {
         mod.reset();
+        begins = true;
     }
 
     void schedule(uint8_t mode, uint64_t want_Z) {
@@ -112,7 +122,8 @@ struct Model {
         const uint32_t f = enc->nextFrame();
         const uint8_t word = airWordEncode(enc->currentMode(), 0);
         if (!enc->emitFrame(Z, f, pk, cells.data())) check(false, "model: the encoder refused a frame");
-        const bool pre = preamble < 0 ? f % cfg.air.preamble_every_frames == 0 : preamble != 0;
+        const bool pre = preamble < 0 ? begins || carrierPreambleBefore(cfg, f) : preamble != 0;
+        begins = false;
         modulate(out, word, f, pre);
         if (late) modulate(*late, airWordEncode(enc->currentMode(), 0), f, pre);
     }
@@ -140,7 +151,7 @@ struct Pair {
         fill();
         const uint64_t Z = model.enc->nextSuperframe();
         const uint32_t f = model.enc->nextFrame();
-        const bool pre = f % model.cfg.air.preamble_every_frames == 0;
+        const bool pre = model.begins || carrierPreambleBefore(model.cfg, f);
         bool ok = tx.superframe() == Z && tx.frameCounter() == f && tx.mode() == model.enc->currentMode() &&
                   tx.nextFrameHasPreamble() == pre && tx.framePayloadBytes() == model.enc->nextFramePayloadBytes();
         a.clear();
@@ -260,14 +271,14 @@ void testHole() {
                 check(!same(a, x), tag + ": control, the old rule gives another frame");
             }
             // With slot5 == 5 the stream runs on: the model goes on unchanged.
-            else p.model.mod.reset();
+            else p.model.hole();
             check(p.run(2 * P + 1) == 0, tag + ": frames after the hole");
         }
         {   // A hole where a preamble is due anyway: nothing but the modulator.
             Pair p(cfg);
             check(p.run(2 * P) == 0, tag + ": before the hole on a slot");
             p.tx.markDiscontinuity();
-            p.model.mod.reset();
+            p.model.hole();
             check(p.tx.frameCounter() == 2 * P % 64 && p.run(3) == 0, tag + ": a hole on a slot, the stream runs on");
         }
         {   // Over the wrap of the counter, and on a start not yet sent.
@@ -331,7 +342,7 @@ void modeChanges(const airtest::Plan& pl, uint8_t A, uint8_t B, uint8_t C) {
           tag + ": a repeat does nothing");
     check(!p.tx.setMode(255) && p.tx.pendingMode() == A && p.tx.mode() == B, tag + ": a refused mode changes nothing");
     expectChange(p, tag + " (there)", B, A, 2);
-    check(p.tx.pendingMode() == -1 && p.tx.pendingSuperframe() == 0, tag + ": nothing pending afterwards");
+    check(p.tx.pendingMode() == -1 && p.tx.pendingSuperframe() == 0, tag + ": nothing pending afterward");
     check(p.tx.setMode(A) && p.tx.pendingMode() == -1, tag + ": the mode in force while running schedules nothing");
 
     // At the first frame of a superframe, before it is sent: one superframe on.
@@ -351,10 +362,10 @@ void modeChanges(const airtest::Plan& pl, uint8_t A, uint8_t B, uint8_t C) {
     check(p.tx.pendingMode() == C && p.tx.pendingSuperframe() == 8, tag + ": the last request is scheduled next");
     expectChange(p, tag + " (queued)", A, C, 8);
 
-    // The mode in force asked for while another is pending: not cancelled, it
+    // The mode in force asked for while another is pending: not canceled, it
     // follows. The pending mode asked for again drops what waited behind it.
     p.model.schedule(A, 10);
-    check(p.tx.setMode(A) && p.tx.setMode(C) && p.tx.pendingMode() == A, tag + ": the change is not cancelled");
+    check(p.tx.setMode(A) && p.tx.setMode(C) && p.tx.pendingMode() == A, tag + ": the change is not canceled");
     check(p.runTo(10, 1) == 0, tag + ": the change happens");
     p.model.schedule(C, 12);
     check(p.tx.pendingMode() == C && p.tx.pendingSuperframe() == 12, tag + ": and the old mode follows it");
@@ -986,7 +997,9 @@ void testReducer() {
         }
     }
     check(length_bad == 0, "reducer: the sample count is unchanged");
-    check(preambles == 3 && pre_bad == 0, "reducer: the preamble is untouched");
+    const size_t want_pre = static_cast<size_t>(carrierPreamblesIn(cfg, 0, 2 * cfg.air.preamble_every_frames + 1)) +
+                            (carrierPreambleBefore(cfg, 0) ? 0 : 1);
+    check(preambles == want_pre && pre_bad == 0, "reducer: the preamble is untouched");
     check(kept_bad == 0, "reducer: pilot and data bins are unchanged");
     check(moved > 0, "reducer: it works on the reserved tones");
     std::printf("  reducer done: %zu reserved bins changed\n", moved);
@@ -996,19 +1009,25 @@ void testReducer() {
 
 int main(int argc, char** argv) {
     const std::string part = argc > 1 ? argv[1] : "";
-    try {
-        if (part == "restart") testRestart();
-        else if (part == "hole") testHole();
-        else if (part == "mode") testModes();
-        else if (part == "announce") testAnnounce();
-        else if (part == "withdrawn") {
-            const std::vector<airtest::Plan> v = plans();
-            withdrawn(v[0]);
-            withdrawn(v[1]);
-        } else if (part == "papr") testReducer();
-        else { std::printf("usage: carrier_air_restart_test <restart | hole | mode | announce | withdrawn | papr>\n"); return 2; }
-    } catch (const std::exception& e) {
-        check(false, std::string("unexpected exception: ") + e.what());
+    // With the preambles sent by default and at the full cadence. The long parts
+    // on the announcement of a change run with the default alone.
+    for (AirPreambles how : {kCarrierPreamblesDefault, AirPreambles::Cadence}) {
+        if (how != kCarrierPreamblesDefault && (part == "announce" || part == "withdrawn")) break;
+        g_preambles = how;
+        try {
+            if (part == "restart") testRestart();
+            else if (part == "hole") testHole();
+            else if (part == "mode") testModes();
+            else if (part == "announce") testAnnounce();
+            else if (part == "withdrawn") {
+                const std::vector<airtest::Plan> v = plans();
+                withdrawn(v[0]);
+                withdrawn(v[1]);
+            } else if (part == "papr") testReducer();
+            else { std::printf("usage: carrier_air_restart_test <restart | hole | mode | announce | withdrawn | papr>\n"); return 2; }
+        } catch (const std::exception& e) {
+            check(false, std::string("unexpected exception: ") + e.what());
+        }
     }
     if (g_failures) { std::printf("carrier_air_restart_test %s: %d FAILURES\n", part.c_str(), g_failures); return 1; }
     std::printf("carrier_air_restart_test %s: all checks passed\n", part.c_str());

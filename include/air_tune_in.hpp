@@ -92,6 +92,15 @@ public:
 
     /** Symbol positions of the pattern (as AirAligner::period). */
     uint32_t period() const { return period_; }
+    /** Positions beyond the pattern, period() + s: symbol s of a frame of a
+     *  stream without preambles. A receiver that does not know which it hears
+     *  starts phases of both kinds. */
+    bool bare(size_t i) const { return slot_.at(i)->bare; }
+    /** The position `symbols` on from `phase`. */
+    uint32_t advanced(uint32_t phase, uint32_t symbols) const {
+        const uint32_t S = static_cast<uint32_t>(plan_->symbols);
+        return phase < period_ ? (phase + symbols) % period_ : period_ + (phase - period_ + symbols) % S;
+    }
 
     /** A new attempt. `window_start` is the sample index of the first symbol at
      *  the search's timing (AirPrefixLook::window_start plus whatever the
@@ -164,6 +173,7 @@ private:
         AirAcquire acquire;
         CarrierAcquireInfo info;
         uint32_t position = 0;
+        bool     bare = false;   ///< read as a stream without preambles
         uint32_t skip = 0;             ///< grid symbols before its first: the rest of a preamble
     };
 

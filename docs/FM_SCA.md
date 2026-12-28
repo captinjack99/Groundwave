@@ -104,7 +104,7 @@ And receive side:
 
 ```
 FM receiver tuned to the station  →  composite/MPX or wideband-FM output
-                                  →  Groundwave RX (same settings, decode)
+                                  →  Groundwave RX (same channel settings, decode)
                                   →  audio out
 ```
 
@@ -153,15 +153,16 @@ Prove each stage before the next:
 An SCA subcarrier is a hard channel. It sits where the FM demodulator's noise is
 worst, and its injection is limited, so expect to work at the robust end of the
 modes. For the layout above, the net bit rate and the signal-to-noise ratio each
-mode needs (Es/N0 at the demodulator, from the modem's threshold model) are:
+mode needs (Es/N0 at the demodulator, from the modem's threshold model) are
+these, with one preamble per superframe (the default):
 
 | Mode | Net bit rate | Es/N0 |
 |---|---|---|
-| QPSK 1/2 | 20.8 kbit/s | 3.3 dB |
-| QPSK 3/4 | 33.2 kbit/s | 5.6 dB |
-| 16-QAM 1/2 | 41.7 kbit/s | 8.4 dB |
-| 16-QAM 3/4 | 66.4 kbit/s | 11.6 dB |
-| 64-QAM 2/3 | 87.4 kbit/s | 15.9 dB |
+| QPSK 1/2 | 21.5 kbit/s | 3.3 dB |
+| QPSK 3/4 | 34.3 kbit/s | 5.6 dB |
+| 16-QAM 1/2 | 43.0 kbit/s | 8.4 dB |
+| 16-QAM 3/4 | 68.5 kbit/s | 11.6 dB |
+| 64-QAM 2/3 | 90.2 kbit/s | 15.9 dB |
 
 QPSK carries one to a few Opus streams. A voice stream is in stereo from 16
 kb/s and a music stream from 24 kb/s. Treat 64-QAM and above as something for

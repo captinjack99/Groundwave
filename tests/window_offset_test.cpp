@@ -4,9 +4,9 @@
  *
  * A receiver never knows exactly where the symbol body starts: acquisition
  * lands the window somewhere inside the cyclic prefix, the fine-timing loop
- * deliberately parks it at the CP centre, and clock drift walks it around
+ * deliberately parks it at the CP center, and clock drift walks it around
  * from there. Any window that opens inside the CP sees the same symbol,
- * cyclically rotated, so on a clean channel the equalised constellation must
+ * cyclically rotated, so on a clean channel the equalized constellation must
  * be exact wherever in the CP the window sits. The channel estimator has to
  * follow the resulting phase ramp across the band; before the run-based
  * estimator it did not, and a 16-sample early window at FFT 256 measured

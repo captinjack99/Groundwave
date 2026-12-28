@@ -5,8 +5,9 @@
  * Inverse of gw_encode. Reads the real float32 passband, down-converts it to
  * complex baseband and feeds a gw::CarrierRx, which finds a preamble, reads
  * the mode and the frame counter from the pilots, and returns packets;
- * stream-0 packets go to the Opus decoder and the audio is written as a WAV,
- * in stereo when the stream's first packet is coded in stereo, else in mono.
+ * the packets of one stream go to the Opus decoder and the audio is written as a WAV,
+ * (stream 0, or, where the station says it has none, the first one it announces and
+ * sends; --stream picks another), in stereo when the stream's first packet is coded in stereo, else in mono.
  * Any file or signal made by a gw::CarrierTx on the stream air interface at
  * the same -F/-s/-c and preamble length decodes here, whichever program wrote
  * it. A file that starts or ends part way through a transmission decodes from
@@ -26,6 +27,7 @@
  */
 #include "wav_io.hpp"
 #include "cli_link.hpp"
+#include "cli_service.hpp"
 #include "cli_stereo.hpp"
 #include "cli_text.hpp"
 #include "types.hpp"
@@ -54,10 +56,11 @@ namespace {
 void usage() {
     cli::say(stderr,
         "gw_decode -i in.raw -o out.wav [-m mod] [-f rate] [-F fft] [-s sr] [-c freq]\n"
-        "          [--no-mmse] [--side received|blend]\n"
+        "          [--no-mmse] [--side received|blend] [--stream n]\n"
         "  -m: bpsk|qpsk|qam16|qam64|qam256|qam1024|qam4096 (default: qpsk)\n"
         "  -f: 1/4 1/3 2/5 1/2 3/5 2/3 3/4 4/5 5/6 8/9 9/10 (default: 1/2)\n"
         "  -F: fft size, power of two (default: 256)\n"
+        "  --pilot-spacing: the encoder's (default: 8)\n"
         "  -s: sample rate Hz (default: 48000)\n"
         "  -c: center frequency Hz (default: 12000)\n"
         "  --no-mmse: local pilot interpolation only (default: the Wiener\n"
@@ -67,6 +70,9 @@ void usage() {
         "  --side received|blend: what stands for the Side of a Mid and Side stream:\n"
         "             the received one alone, or (default) a blend with one made\n"
         "             from Mid where it is weak or missing\n"
+        "  --stream n: the stream to decode, 0 to 6 (default: 0, or, where the station\n"
+        "             says it has none, the first one it announces and sends)\n"
+        "What the station says of itself, its name and its streams, is printed.\n"
         "-F/-s/-c must match the encoder. So should the preamble's length, which\n"
         "follows from -m/-f, --declare, and --long-syms: with another one the signal\n"
         "is found by its pilots alone, with --no-pilot-search not at all. The mode\n"
@@ -92,15 +98,22 @@ inline bool isPow2InRange(uint32_t n) {
 }
 
 /// Whether `total` samples are a whole number of frames with the preambles
-/// the carrier puts before them (the first frame, then every `every`-th),
-/// followed by at most `tail` samples.
-bool fitsCarrierLayout(size_t total, size_t preamble, size_t frame, size_t every,
+/// one of the three settings puts before them, followed by at most `tail`
+/// samples: the first frame has one, and after it every `P_pre`-th (cadence),
+/// frame 0 of each superframe (beacon), or no other (none).
+bool fitsCarrierLayout(size_t total, size_t preamble, size_t frame, uint32_t P_pre,
                        size_t tail) {
-    if (frame == 0 || every == 0) return false;
-    for (size_t nf = total / frame; nf >= 1; --nf) {
-        const size_t np = (nf + every - 1) / every;
-        const size_t t  = np * preamble + nf * frame;
-        if (t <= total) return total - t <= tail;
+    if (frame == 0 || P_pre == 0) return false;
+    for (const AirPreambles how : {AirPreambles::Cadence, AirPreambles::Beacon, AirPreambles::None}) {
+        for (size_t nf = total / frame; nf >= 1; --nf) {
+            const size_t np = how == AirPreambles::None
+                                  ? 1
+                                  : static_cast<size_t>(airPreamblesIn(how, P_pre, 0, nf));
+            const size_t t = np * preamble + nf * frame;
+            if (t > total) continue;
+            if (total - t <= tail) return true;
+            break;
+        }
     }
     return false;
 }
@@ -117,21 +130,28 @@ static int run(int argc, char** argv) {
     bool       use_mmse = true;   // Wiener channel estimation, as the GUI engine
     bool       pilot_search = true;
 
-    // Every token must be recognised and every value-taking option must have
+    // Every token must be recognized and every value-taking option must have
     // its value. A silently-ignored "-M qam16" decoded at the default QPSK
     // and failed every frame, with nothing to say which side was wrong --
     // the worst outcome for a tool whose parameters must match the encoder.
     cli::FrameOptions fo;
     bool received_side_only = false;
+    cli::Listening station;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") { usage(); return 0; }
         if (a == "--no-mmse") { use_mmse = false; continue; }
         if (a == "--no-pilot-search") { pilot_search = false; continue; }
 
+        if (a == "--preambles") {
+            cli::say(stderr, "Error: --preambles is a transmitter's setting: the receiver "
+                     "finds out what the station sends.\n");
+            return 1;
+        }
+
         const bool takes_value =
             (a == "-i" || a == "-o" || a == "-m" || a == "-f" ||
-             a == "-F" || a == "-s" || a == "-c" || a == "--side" ||
+             a == "-F" || a == "-s" || a == "-c" || a == "--side" || a == "--stream" ||
              cli::isFrameOption(a));
         if (!takes_value) {
             cli::say(stderr, "Error: unknown option '%s'.\n", a.c_str());
@@ -165,6 +185,10 @@ static int run(int argc, char** argv) {
             if (!ok) { cli::say(stderr, "Error: unknown FEC rate '%s'\n", v.c_str()); return 1; }
         }
         else if (a == "--side") ok = cli::parseSideOption(v, received_side_only, perr);
+        else if (a == "--stream") {
+            ok = cli::takeU32(a, v, station.stream, perr) && station.stream < kServiceMaxStreams;
+            station.given = true;
+        }
         else if (a == "-F") ok = cli::takeU32(a, v, fft_size, perr);
         else if (a == "-s") ok = cli::takeU32(a, v, sample_rate, perr);
         else if (a == "-c") ok = cli::takeFloat(a, v, 0.0, false, cli::kFloatMax, center_hz, perr);
@@ -256,6 +280,7 @@ static int run(int argc, char** argv) {
     ofdm.fft_size    = static_cast<uint16_t>(fft_size);
     ofdm.modulation  = mod;
     ofdm.sample_rate = sample_rate;
+    if (fo.pilot_spacing != 0) ofdm.pilot_spacing = static_cast<uint8_t>(fo.pilot_spacing);
     // The same automatic bandwidth as gw_encode (autoSignalBandwidthHz), so
     // the OFDM allocation (target_bw_hz) and the down-converter's LPF agree
     // on both ends.
@@ -306,13 +331,14 @@ static int run(int argc, char** argv) {
     std::vector<LinkPacket> batch;
     uint64_t packets = 0, other_streams = 0;
     auto drain = [&]() {
+        station.follow(rx);
         LinkPacket pkt;
         while (rx.pop(pkt)) {
-            if (pkt.stream != 0) { ++other_streams; continue; }
+            if (!station.take(pkt.stream)) { ++other_streams; continue; }
             ++packets;
             batch.push_back(std::move(pkt));
         }
-        audio.take(rx, batch, all_pcm);
+        audio.take(rx, station.stream, batch, all_pcm);
     };
     // Codewords that failed in silent frames (20 dB under the loudest) with no
     // louder frame after them: the signal ended before the file does.
@@ -350,9 +376,11 @@ static int run(int argc, char** argv) {
                  static_cast<unsigned long long>(side.decoded),
                  static_cast<unsigned long long>(side.codewords - side.again));
     const uint64_t bad = st.codewords - st.codewords_ok + side.bad();
+    station.report();
     if (other_streams > 0)
-        cli::say(stderr, "Note: %llu packets on streams other than 0 were "
-                     "not decoded.\n", static_cast<unsigned long long>(other_streams));
+        cli::say(stderr, "Note: %llu packets on streams other than %u were "
+                     "not decoded (--stream picks one).\n",
+                     static_cast<unsigned long long>(other_streams), static_cast<unsigned>(station.stream));
     if (totals.rejected > 0)
         cli::say(stderr, "Warning: Opus rejected %llu packets.\n",
                      static_cast<unsigned long long>(totals.rejected));
@@ -454,7 +482,7 @@ static int run(int argc, char** argv) {
 }
 
 // The DSP and codec constructors throw std::invalid_argument on a
-// configuration they cannot honour (an allocation that does not fit, a band
+// configuration they cannot honor (an allocation that does not fit, a band
 // that folds over Nyquist). Report it and fail rather than letting the
 // exception reach std::terminate with no message.
 int main(int argc, char** argv) {

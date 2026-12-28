@@ -31,13 +31,17 @@ struct AirTxPosition {
  *  of frames plus the padded preamble of K long symbols, (3 + K) Ls samples;
  *  slot = ceil(T / slot samples); and with m = 64 / P_pre slots a superframe,
  *  superframe = floor(slot / m) and frame = (slot mod m) x P_pre. All in
- *  64-bit integers.
+ *  64-bit integers. That is the full cadence.
+ *
+ *  With a beacon a superframe is 64 frames and one preamble, without preambles
+ *  64 frames. A start is still at a frame with f mod P_pre = 0, and its own
+ *  preamble goes on the air right before the time that frame has on the clock.
  *
  *  Throws std::invalid_argument for a frame that is not accepted, a plan with
  *  no sample rate, P_pre that is not a power of two dividing 64, and a time
  *  whose sample count does not fit 64 bits. */
 AirTxPosition airPositionAt(const AirPlan& plan, const AirFrame& frame, uint32_t K, uint32_t P_pre,
-                            uint64_t unix_ns);
+                            uint64_t unix_ns, AirPreambles preambles = AirPreambles::Cadence);
 
 /** The system clock as nanoseconds since the Unix epoch, UTC. */
 uint64_t airClockNowNs();

@@ -94,7 +94,7 @@ size_t framesFor(size_t plan, double seconds, size_t least) {
 
 CarrierRx::TrackingForTest bare() {
     CarrierRx::TrackingForTest t;
-    t.no_preambles = true;
+
     return t;
 }
 
@@ -320,12 +320,16 @@ void wordCase(size_t plan, size_t runs) {
         std::vector<size_t> start;
         size_t change = 0;
         uint32_t id = 0;
+        // A station without preambles is one only a frame 0 shows to be one:
+        // the change comes a superframe later, and the receiver joins that much
+        // earlier.
+        const size_t learn = pre ? 0 : kAirSuperframeFrames;
         for (size_t i = 0, left = 1000; left > 0; ++i, --left) {
             while (tx.queuedBytes() < 2 * tx.framePayloadBytes() + 400) {
                 const LinkPacket k = airtest::testPacket(id++);
                 tx.push(k.stream, k.data.data(), k.data.size());
             }
-            if (i == 1) expect(tx.setMode(kMode2), "the change is taken");
+            if (i == 1 + learn) expect(tx.setMode(kMode2), "the change is taken");
             if (change == 0 && tx.mode() == kMode2) { change = i; left = framesFor(plan, 14.0, 60); }
             const bool has = tx.nextFrameHasPreamble();
             ComplexBuf one;
@@ -346,7 +350,7 @@ void wordCase(size_t plan, size_t runs) {
                 size_t gone = 0;   // most packets missing between the first and the last that came out
                 for (size_t i = 0; i < runs; ++i) {
                     std::mt19937_64 rng(9000 + 100 * plan + 10 * n + i);
-                    const size_t join = start[change - n] - std::uniform_int_distribution<size_t>(0, F - 1)(rng);
+                    const size_t join = start[change - n - learn] - std::uniform_int_distribution<size_t>(0, F - 1)(rng);
                     ComplexBuf y;
                     place(y, ComplexBuf(x.begin() + static_cast<std::ptrdiff_t>(join), x.end()), 0, 0.7 * spacing(p), p.sample_rate);
                     addNoise(y, 0, y.size(), noise, rng);
@@ -516,14 +520,14 @@ void afcCase(size_t plan) {
 /// became of the lock are the same to the last bit. A lock that is lost is lost
 /// at the same sample. Beyond that the two differ, as they should: the search
 /// without preambles finds the signal again before the next preamble comes.
-void sameWith(const std::string& what, size_t plan, bool pre, const ComplexBuf& y, double hz, uint64_t& opened) {
+void sameWith(const std::string& what, size_t plan, bool pre, uint32_t first, const ComplexBuf& y, double hz, uint64_t& opened) {
     const OFDMParams p = ofdmOf(plan);
     std::string got[2], last[2];
     size_t frames = 0, decoded = 0, packets = 0;
     uint64_t lost = 0;
     for (const bool search : {false, true}) {
         CarrierRx rx(configOf(p, search));
-        lockAt(rx, pre, 1, 9, hz);
+        lockAt(rx, pre, 1, first, hz);
         Heard h;
         const auto held = [&](uint64_t given) {
             got[search] = h.reports;
@@ -532,10 +536,10 @@ void sameWith(const std::string& what, size_t plan, bool pre, const ComplexBuf& 
         };
         constexpr size_t kPart = 2048;
         for (size_t at = 0; at < y.size(); at += kPart) {
-            const bool first = rx.stats().locks_lost == 0;
+            const bool kept = rx.stats().locks_lost == 0;
             rx.process(y.data() + at, std::min(kPart, y.size() - at));
             h.take(rx, 2);
-            if (first && rx.stats().locks_lost > 0) held(rx.stats().samples_in);
+            if (kept && rx.stats().locks_lost > 0) held(rx.stats().samples_in);
         }
         if (rx.stats().locks_lost == 0) held(rx.stats().samples_in);
         lost += rx.stats().locks_lost;
@@ -556,11 +560,17 @@ void sameWith(const std::string& what, size_t plan, bool pre, const ComplexBuf& 
 void sameCase(size_t plan, double seconds) {
     const OFDMParams p = ofdmOf(plan);
     uint64_t opened = 0;
+    // A station without preambles is one only a frame 0 shows to be one, and
+    // until then a lock cuts that frame as a beacon's: where it falls in the weak
+    // signal, the cut is a preamble's length late and the lock ends. So such a
+    // lock begins a few frames before a frame 0, which it hears in the good
+    // signal at the start.
+    const auto firstOf = [](bool pre) -> uint32_t { return pre ? 9 : static_cast<uint32_t>(kAirSuperframeFrames) - 8; };
     for (const bool pre : {false, true})
         for (const double under : {1.5, 5.0, 8.0, 12.0})
             for (const double low : {3.0, 9.0}) {
                 // 3 s of a good signal and `low` seconds of a weak one, twice over.
-                const Stream s(plan, framesFor(plan, 2.0 * (3.0 + low) + 3.0, 40), pre, 9);
+                const Stream s(plan, framesFor(plan, 2.0 * (3.0 + low) + 3.0, 40), pre, firstOf(pre));
                 const double hz = 0.7 * spacing(p), fs = p.sample_rate;
                 std::mt19937_64 rng(7500 + plan);
                 ComplexBuf y;
@@ -571,19 +581,19 @@ void sameCase(size_t plan, double seconds) {
                 addNoise(y, 0, y.size(), s.noise(4.0), rng);
                 char what[120];
                 std::snprintf(what, sizeof what, "%s, %.0f s at %.1f dB under", nameOf(plan, pre).c_str(), low, under);
-                sameWith(what, plan, pre, y, hz, opened);
+                sameWith(what, plan, pre, firstOf(pre), y, hz, opened);
             }
     expect(opened > 0, "%s: no look and no attempt was opened", kNames[plan]);
     for (const bool pre : {false, true})
         for (const auto& [ch, over] : {std::pair{Channel::Still, 6.0}, std::pair{Channel::Still, 0.0}, std::pair{Channel::Still, -0.5}, std::pair{Channel::Still, -1.0},
                                        std::pair{Channel::Slow, 8.0}, std::pair{Channel::Slow, 3.0}, std::pair{Channel::Slow, 0.0},
                                        std::pair{Channel::Fast, 8.0}, std::pair{Channel::Fast, 3.0}, std::pair{Channel::Fast, 0.0}}) {
-            const Stream s(plan, framesFor(plan, seconds, 40), pre, 9);
+            const Stream s(plan, framesFor(plan, seconds, 40), pre, firstOf(pre));
             std::mt19937_64 rng(7000 + plan);
             const ComplexBuf y = heard(s.x, p, ch, 0.7 * spacing(p), s.noise(over), rng);
             char what[120];
             std::snprintf(what, sizeof what, "%s, channel %d, %.1f dB over", nameOf(plan, pre).c_str(), static_cast<int>(ch), over);
-            sameWith(what, plan, pre, y, 0.7 * spacing(p), opened);
+            sameWith(what, plan, pre, firstOf(pre), y, 0.7 * spacing(p), opened);
         }
 }
 

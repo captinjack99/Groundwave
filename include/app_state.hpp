@@ -18,6 +18,7 @@
 #include "routing.hpp"
 #include "soundcard_modem.hpp"
 #include "multi_stream.hpp"
+#include "service_descriptor.hpp"
 #include "ldpc.hpp"
 #include "reed_solomon.hpp"
 #include <algorithm>
@@ -48,6 +49,9 @@ struct PresetConfig {
     OFDMParams  ofdm;
     FrameParams frame;
     ModemConfig modem;
+    /// The streams saved with two channels, one bit each (saveToPreset). A
+    /// layered mode makes every stream of carrier 1 stereo without it.
+    uint32_t    stereo_streams = 0;
 
     void setName(const char* n) {
         // UTF-8: a name too long is cut between letters, never inside one.
@@ -203,7 +207,7 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         p.modem.center_freq   = center_hz;
         setPresetBandwidth(p, bw_hz);
     };
-    // Mid and Side kb/s: 13.4 each, 34 each, and 29 each.
+    // Mid and Side kb/s: 13.8 each, 35.5 each, and 30.8 each.
     stereo(8,  "Stereo Voice",         48000,  48000, 256, 12000.f, 16000.f);
     stereo(9,  "Stereo Music",         96000,  96000, 512, 24000.f, 40000.f);
     stereo(10, "Stereo FM Super-Wide", 192000, 48000, 512, 78250.f, 34500.f);
@@ -433,6 +437,7 @@ struct LevelMeter {
     float   peak_db     = -60.f;
     float   clip_db     = 0.f;   ///< Full-scale reference
     bool    clipping    = false;
+    bool    live        = false;  ///< there is a reading; false at rest
     bool    converter   = true;   ///< the reading is of a converter's samples: false in the
                                   ///< baseband loopback and while an IQ file plays
     using Clock = std::chrono::steady_clock;
@@ -445,6 +450,7 @@ struct LevelMeter {
     void update(float new_rms_db, float dt_sec, bool is_clipping) {
         rms_db = new_rms_db;
         clipping = is_clipping;
+        live = true;
         if (new_rms_db > peak_db) {
             peak_db = new_rms_db;
             peak_hold_time = Clock::now();
@@ -717,6 +723,18 @@ struct AppState {
     std::array<float,        MAX_STREAMS> stream_rms_right_db{};
     std::array<StreamImage,  MAX_STREAMS> stream_audio{};    // what arrived in the last second
 
+    // ---- The station (service_descriptor.hpp) ----
+    /// Name this station sends, with those of its streams
+    /// (StreamConfig::name). UTF-8.
+    char station_name[kServiceNameBytes + 1] = {0};
+    /// Streams this listener has turned off (bit i = stream i): they are
+    /// received but not played. Nothing that arrives changes it.
+    uint32_t rx_streams_off = 0;
+    /// What the station heard on each carrier says of itself. Written by the
+    /// engine; `heard` is false before the first message and without a lock.
+    struct ServiceHeard { bool heard = false; ServiceDescriptor station; };
+    std::array<ServiceHeard, 2> service_heard{};
+
     // ---- Link-budget panel inputs (persisted across restarts) ----
     LinkBudgetInputs link_budget;
 
@@ -742,7 +760,6 @@ struct AppState {
             sc.weight      = 1.0f;
             sc.frame_ms    = 20;
             sc.app         = OpusApplication::Audio;
-            std::snprintf(sc.name, sizeof(sc.name), "Stream %zu", i);
             stream_rms_db[i] = -60.f;
             stream_rms_right_db[i] = -60.f;
         }
@@ -757,6 +774,7 @@ struct AppState {
         if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return;
         if (!presets[slot].valid) return;
         const uint8_t  pin_long_syms = frame.profile_long_syms;
+        const bool     from_layers   = frame.layered_mode != 0;
         ofdm               = presets[slot].ofdm;
         frame              = presets[slot].frame;
         frame.profile_long_syms = pin_long_syms;
@@ -764,15 +782,20 @@ struct AppState {
         plan1.reset();
         active_preset_slot = slot;
         preset_modified    = false;
-        if (frame.layered_mode != 0) carrier1StreamsToStereo();
+        // Two layers carry stereo, so that preset's channels end with it. A
+        // stream set to Stereo on one layer stays so: a preset never takes
+        // stereo away from it.
+        if (frame.layered_mode != 0) setCarrier1StreamChannels(2);
+        else if (from_layers)        setCarrier1StreamChannels(1);
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if (((carrier1StreamMask() & presets[slot].stereo_streams) >> i) & 1u) stream_configs[i].channels = 2;
         spectrum.initFreqs(static_cast<float>(ofdm.sample_rate));
     }
 
-    /** Two channels for every stream on carrier 1: a mono stream has no Side
-     *  to put on the weak layer. */
-    void carrier1StreamsToStereo() {
+    /** Every stream on carrier 1 to `n` channels. */
+    void setCarrier1StreamChannels(uint8_t n) {
         for (size_t i = 0; i < MAX_STREAMS; ++i)
-            if ((carrier1StreamMask() >> i) & 1u) stream_configs[i].channels = 2;
+            if ((carrier1StreamMask() >> i) & 1u) stream_configs[i].channels = n;
     }
 
     void saveToPreset(int slot) {
@@ -781,6 +804,10 @@ struct AppState {
         presets[slot].frame = frame;
         presets[slot].frame.profile_long_syms = 0;
         presets[slot].modem = modem;
+        presets[slot].stereo_streams = 0;
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if (((carrier1StreamMask() >> i) & 1u) && stream_configs[i].channels == 2)
+                presets[slot].stereo_streams |= 1u << i;
         presets[slot].valid = true;
         active_preset_slot  = slot;
         preset_modified     = false;
@@ -831,7 +858,8 @@ struct AppState {
                                   && !sync_loss_acknowledged_;
         if (received || stats.sync_state != SyncState::Lost)
             sync_loss_acknowledged_ = false;
-        alarm_status.level_low  = rx_meter.rms_db < alarm_thresh.level_low_db;
+        // A meter at rest has no level to be low.
+        alarm_status.level_low  = rx_meter.live && rx_meter.rms_db < alarm_thresh.level_low_db;
         // level_high now compares against the configured "Level high (dBFS)"
         // threshold (previously it ignored level_high_db entirely and was
         // driven by the audio-clip flag, so the spinbox was dead). The

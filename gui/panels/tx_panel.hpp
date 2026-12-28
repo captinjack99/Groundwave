@@ -52,8 +52,10 @@ public:
      *  setAvailableSampleRates(), which resets it. */
     void setAutomaticRate(uint32_t rate, const QString& resample_note);
     /** Why nothing goes out although transmit is keyed; empty when it does.
-     *  The button has a third state for it, with the reason as its tip. */
-    void setTxBlocked(const QString& reason);
+     *  The button has a third state for it, with the reason as its tip.
+     *  `silent` names a carrier that sends nothing while the other does: the
+     *  button reads on, and its tip adds that. */
+    void setTxBlocked(const QString& reason, const QString& silent = QString());
 
     /** The rate the Automatic entry currently names; 0 when none. */
     uint32_t automaticRate() const { return auto_rate_hint_; }
@@ -95,6 +97,7 @@ private slots:
     void onModChanged(int idx);
     void onFecChanged(int idx);
     void onFrameProfileChanged();        ///< either frame-shape field (0 = automatic)
+    void onPreamblesChanged();
     void onCpChanged(int idx);
     void onFftSizeChanged(int idx);
     void onSampleRateChanged(int idx);
@@ -130,6 +133,7 @@ private:
     AppState& state_;
 
     QString      tx_blocked_;   ///< see setTxBlocked()
+    QString      tx_silent_;    ///< see setTxBlocked()
     QString      tx_btn_tip_;
     void         showTxButton(bool on);
 
@@ -137,6 +141,7 @@ private:
     QComboBox*   mod_combo_;
     QComboBox*   fec_combo_;
     QSpinBox*    long_syms_spin_ = nullptr;  // pinned long preamble bodies, 0 = automatic
+    QComboBox*   preambles_combo_ = nullptr; // FrameParams::preambles
     QLabel*      change_label_   = nullptr;  // a scheduled change of mode; hidden when there is none
     QLabel*      profile_label_  = nullptr;  // the derived count, or why a pin is refused
     QComboBox*   cp_combo_;

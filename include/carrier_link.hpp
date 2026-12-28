@@ -38,6 +38,7 @@
 #include "air_stream.hpp"
 #include "pair_tracker.hpp"
 #include "packet_role.hpp"
+#include "service_descriptor.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -55,6 +56,12 @@ namespace gw {
 /** Repetitions of the N/4 short training period in every preamble. */
 inline constexpr size_t kCarrierShortReps = 10;
 
+/** What a broadcast sends when nothing else is asked for. Between two beacons the
+ *  preambles of the full cadence take 3 to 15 % of the air time, the beacon 0.2
+ *  to 1.5 %, and no receiver needs either to find the station. The beacon still
+ *  finds it faster where the pilots are few, and marks frame 0. */
+inline constexpr AirPreambles kCarrierPreamblesDefault = AirPreambles::Beacon;
+
 /** The modes a carrier declares it may send. */
 struct CarrierModes {
     std::vector<uint8_t> declared;       ///< link mode table indices; order and duplicates do not matter
@@ -63,6 +70,8 @@ struct CarrierModes {
     uint8_t preamble_long_syms = 0;
     /** Seed of the interleavers; part of the pilot plan's identity. */
     uint32_t interleaver_seed = kAirDefaultInterleaverSeed;
+    /** The preambles the transmitter sends. A receiver finds out for itself. */
+    AirPreambles preambles = kCarrierPreamblesDefault;
 };
 
 /** The part of a configuration that belongs to the stream air interface.
@@ -77,7 +86,10 @@ struct CarrierAir {
     bool     preamble_forced = false;///< K was given in CarrierModes; carrierModeProblem then does not compare it with a mode's need
     AirPlan  plan;                   ///< airPlanFromOfdm(ofdm)
     AirFrame frame;                  ///< airFrame(plan): S, cells, samples
-    uint32_t preamble_every_frames = 0;  ///< airPreamble(plan, K).P_pre
+    uint32_t preamble_every_frames = 0;  ///< airPreamble(plan, K).P_pre: a preamble stands only before a frame with f mod P_pre = 0
+    /** Which of those frames the transmitter puts one before. The receiver does
+     *  not read it: it goes by what it finds at each of them. */
+    AirPreambles preambles = kCarrierPreamblesDefault;
     /** makeAirPilotPlan(ofdm, ..., interleaver_seed), built once and shared by
      *  the transmitter, the receiver, and every copy of the configuration. */
     std::shared_ptr<const AirPilotPlan> pilots;
@@ -217,6 +229,21 @@ std::string validateCarrierLinkConfig(const CarrierLinkConfig& cfg);
  *  symbolLength() each, (M_sh + K) Ls. */
 size_t carrierPreambleSamples(const CarrierLinkConfig& cfg);
 
+/** Whether the transmitter of `cfg` puts a preamble before the frame with counter
+ *  `f` (the one every transmission starts with is not counted here), and how many
+ *  before the `frames` frames from frame `first` on, counted from the epoch. */
+inline bool carrierPreambleBefore(const CarrierLinkConfig& cfg, uint64_t f) {
+    return airPreambleBefore(cfg.air.preambles, cfg.air.preamble_every_frames, f);
+}
+inline uint64_t carrierPreamblesIn(const CarrierLinkConfig& cfg, uint64_t first, uint64_t frames) {
+    return airPreamblesIn(cfg.air.preambles, cfg.air.preamble_every_frames, first, frames);
+}
+/** Samples of preamble a frame of the broadcast carries on average. */
+inline double carrierPreambleSamplesPerFrame(const CarrierLinkConfig& cfg) {
+    return static_cast<double>(carrierPreambleSamples(cfg)) *
+           static_cast<double>(carrierPreamblesIn(cfg, 0, kAirSuperframeFrames)) / kAirSuperframeFrames;
+}
+
 /** Samples from the preamble's first sample to the first long symbol:
  *  M_sh Ls. */
 size_t carrierPreambleShortSamples(const CarrierLinkConfig& cfg);
@@ -292,6 +319,22 @@ CarrierLayeredVoice carrierLayeredVoice(const CarrierLinkConfig& cfg, uint8_t mo
  *  superframe before the change whose counter is a multiple of this. */
 inline constexpr uint32_t kCarrierAnnounceEveryFrames = 8;
 
+/** How a carrier sends its service descriptor (service_descriptor.hpp). */
+struct CarrierDescriptorPlan {
+    size_t   max_bytes    = 0;     ///< data bytes of a message, one name always included
+    size_t   air_bytes    = 0;     ///< of the longest message, with packet header and CRC
+    uint32_t every_frames = 0;     ///< from one message to the next; 0: none is sent
+    double   seconds      = 0.0;   ///< the same as air time
+    double   share        = 0.0;   ///< of the strong layer's payload, at the most
+};
+/** The most of the payload the descriptor takes, the times between two of its
+ *  messages, and the longest a message may hold the audio up. */
+inline constexpr double kDescriptorMostShare = 0.01;
+inline constexpr double kDescriptorEverySeconds = 1.0;
+inline constexpr double kDescriptorHoldSeconds = 0.05;
+CarrierDescriptorPlan carrierDescriptorPlan(const CarrierLinkConfig& cfg, uint8_t mode,
+                                            const ServiceDescriptorWriter& writer);
+
 /** The figures of one layer. A uniform mode counts on layer 0. */
 struct CarrierTxLayerStats {
     uint64_t codewords     = 0;
@@ -319,6 +362,8 @@ struct CarrierTxStats {
     /** Mode changes that went on the air with no copy sent, counted while
      *  announcing is on. */
     uint64_t changes_unannounced = 0;
+    uint64_t descriptors       = 0;    ///< messages of the service descriptor sent
+    uint64_t descriptor_bytes  = 0;    ///< what they took of the payload, headers and CRC included
     CarrierTxLayerStats layer[2];      ///< 0 strong (or uniform), 1 weak
     /** Weak-layer packets still queued, wholly or in part, when the weak layer
      *  ended: dropped. */
@@ -401,7 +446,7 @@ public:
      *  start 1 to 2 superframes later. With announcements on, a scheduled
      *  change that no copy has named yet gives way to the next request, which
      *  may be for the mode still in force: no listener knows of it
-     *  (canWithdraw()). Otherwise a scheduled change is not cancelled or
+     *  (canWithdraw()). Otherwise a scheduled change is not canceled or
      *  replaced: the last request made while one is pending is scheduled when
      *  the pending one has taken effect, and one for the pending mode itself
      *  drops what waited behind it. mode() is the mode of the next frame.
@@ -435,6 +480,19 @@ public:
     void setAnnounce(bool on);
     bool announce() const;
 
+    /** What the station says of itself. Empty (the state after construction):
+     *  nothing is sent. A message goes out with the first frame after
+     *  construction, reset(), restart(), and markDiscontinuity(), after a
+     *  change, and then as carrierDescriptorPlan() has it: about once a second,
+     *  less often where that would take more than 1 % of the payload. It travels
+     *  in the strong layer, in the service slot, ahead of the packet queue; the
+     *  announcement of a mode change goes first. The setting survives reset().
+     *  False (nothing changed) for what ServiceDescriptorWriter::set() refuses. */
+    bool setDescriptor(const ServiceDescriptor& d);
+    const ServiceDescriptor& descriptor() const;
+    /** As it is sent in the mode in force. */
+    CarrierDescriptorPlan descriptorPlan() const;
+
     /** Start the stream again at `at`, with `mode` (-1: the one asked for
      *  last, whether in force, scheduled, or waiting). No change stays pending.
      *  The queue keeps its packets, but what was already pulled from it and is
@@ -456,10 +514,10 @@ public:
      *  cadence restarts from it. The frame counter and the container
      *  sequence keep running.
      *
-     *  Preambles stand only before frames with f % P_pre == 0, and the next
-     *  frame is the first such one that is not behind the stream's position. If
-     *  that is the next frame itself, the
-     *  stream runs on unchanged. Otherwise the frames before it are skipped and
+     *  A preamble goes before the next frame, whatever is sent between them, and
+     *  preambles stand only before frames with f % P_pre == 0: the next frame is
+     *  the first such one that is not behind the stream's position. If that is
+     *  the next frame itself, the stream runs on unchanged. Otherwise the frames before it are skipped and
      *  the stream starts again there, as restart() does it (the container
      *  sequence starts at 0, and what was pulled and not yet sent is lost). A
      *  scheduled change keeps its superframe, or applies at once when the skip
@@ -467,8 +525,12 @@ public:
      *  later copies follow the new start. */
     void markDiscontinuity();
 
-    /** Test seam: false sends the frames from the next one on without the
-     *  preambles between them. Nothing else about the stream changes. */
+    /** The preambles sent from the next frame on. Receivers need not be told. */
+    void setPreambles(AirPreambles how);
+    AirPreambles preambles() const;
+
+    /** Test seam: false sends the frames from the next one on without any
+     *  preamble, the first of a transmission included. Nothing else about the stream changes. */
     void setPreamblesForTest(bool on);
 
     /** Whether the next emitFrame() will carry a preamble, and how many
@@ -575,7 +637,7 @@ struct CarrierRxFrame {
     AirStreamFrameReport stream;    ///< codewords completed, decoded, failed, and lost in this frame
     bool     word_ok    = false;    ///< this frame's own pilots read as the declared word
     float    word_power = 0.f;      ///< soft power of the declared word in this frame, 0 to 1
-    bool     from_hold  = false;    ///< received while Acquiring, or before the lock was moved, and decoded afterwards
+    bool     from_hold  = false;    ///< received while Acquiring, or before the lock was moved, and decoded afterward
     uint16_t symbols_held = 0;      ///< symbols kept out of the channel estimate
 
     // Layered modes. `stream` above is the strong layer's report, and it alone
@@ -669,6 +731,10 @@ struct CarrierRxStats {
     uint64_t changes_told     = 0; ///< announced changes taken, each once however many copies came
     uint64_t changes_followed = 0; ///< those that have come into force
     uint64_t changes_ignored  = 0; ///< messages that came too late or named a mode this carrier's plan cannot carry
+
+    // The service descriptor (CarrierTx::setDescriptor).
+    uint64_t descriptors_read    = 0;
+    uint64_t descriptors_ignored = 0; ///< of a later version, or broken
 };
 
 /** The next announced mode change a lock holds: the mode, and the air time
@@ -823,6 +889,9 @@ public:
      *  receiver as given) and the estimator check. The stall watchdog stays
      *  on. Only tests that need a damaged receiver turn them off. */
     void setGuardsForTest(bool input_screen, bool state_check);
+    /** Test seam: the most samples the receiver holds, in place of the figure
+     *  it chose. It must be a preamble and two frames at least. */
+    void setBufferLimitForTest(size_t samples);
 
     /** Test seam: the next preamble the search
      *  confirms is locked on, with `word` as the pilot word and
@@ -856,11 +925,12 @@ public:
         bool pilots = true;           ///< noise, delays, offset, and drift from the pilots of every frame; off: from the preambles alone
         bool skip_preambles = false;  ///< pass over every preamble after the lock
         bool repair_slips = true;     ///< put lost and repeated samples right under the same lock
-        bool no_preambles = false;    ///< the stream carries no preamble: none is waited for or passed over
         bool glance = true;           ///< a preamble at its place is only checked while the pilots hold; off: every one is read
         bool search_only = false;     ///< what the search without preambles finds is counted and opens no attempt
         bool return_to_place = true;  ///< an attempt begins where a lost lock left off
         bool return_only = false;     ///< and nothing else opens one: no alignment, no preamble
+        bool cut_frames = true;       ///< off: every attempt at a frame returns without cutting one, as a retune that never settles would
+        bool pass_frames = false;     ///< the samples of each frame go by and no frame is cut
     };
     void setTrackingForTest(const TrackingForTest& t);
 
@@ -870,10 +940,14 @@ public:
         uint64_t wide = 0;            ///< searches over more than the pilots' own reach
         uint64_t drops = 0;           ///< locks given up because the pilots said nothing
         uint64_t clocks = 0;          ///< steps that were a clock running off, given to the tracker
+        uint64_t places_none = 0;     ///< frames with f mod P_pre = 0 found to follow the one before at once
+        uint64_t places_preamble = 0; ///< and those found behind a preamble, by their pilots
+        uint64_t places_open = 0;     ///< and those where neither showed: taken as at the last place
         uint64_t early_preambles = 0; ///< steps left to the preamble search: a preamble stood where the frame should
         long     last = 0;            ///< the last step, samples missing
         uint64_t last_at = 0;         ///< and where, in the receiver's own count of samples
         double   top_small = 0.0, top_broken = 0.0, top_prefix = 0.0;   ///< the largest readings of the three tests
+        uint64_t longest_wait = 0;    ///< most samples from a frame's start that a search for a step asked for
     };
     SlipStatsForTest slipStatsForTest() const;
 
@@ -942,6 +1016,10 @@ public:
 
     /** Off without a lock, and when nothing is announced. */
     PendingChange pendingChange() const;
+
+    /** What the station that is locked says of itself: heard() is false before
+     *  its first message and without a lock. */
+    const ServiceDescriptorReader& service() const;
 
     /** Samples buffered and not yet consumed. */
     size_t buffered() const;

@@ -7,8 +7,11 @@
 #include <QHBoxLayout>
 #include <QGridLayout>
 #include <QFrame>
+#include <QSignalBlocker>
 #include <QStyle>
 #include <cmath>
+#include <mutex>
+#include <string>
 
 namespace gw {
 
@@ -64,7 +67,7 @@ void RxPanel::buildUi() {
     };
 
     // ---- Sync ----
-    addSection("Synchronisation");
+    addSection("Synchronization");
     {
         auto* row = new QHBoxLayout;
         sync_indicator_ = new QLabel("●");
@@ -82,6 +85,36 @@ void RxPanel::buildUi() {
     change_label_->setWordWrap(true);
     change_label_->setVisible(false);
     root->addWidget(change_label_);
+
+    // ---- Station ----
+    addSep();
+    addSection("Station");
+    // Plain text throughout: the names come from the air.
+    station_name_ = new QLabel;
+    station_name_->setObjectName("rxStationName");
+    station_name_->setTextFormat(Qt::PlainText);
+    station_name_->setWordWrap(true);
+    root->addWidget(station_name_);
+    for (size_t i = 0; i < rx_streams_.size(); ++i) {
+        RxStreamRow& r = rx_streams_[i];
+        r.play = new QCheckBox;
+        r.play->setObjectName(QString("rxStream%1").arg(i));
+        r.play->setToolTip("Play this stream. A stream that is off stays off, whatever the "
+                           "station announces.");
+        r.about = new QLabel;
+        r.about->setObjectName(QString("rxStreamAbout%1").arg(i));
+        r.about->setTextFormat(Qt::PlainText);
+        r.about->setWordWrap(true);
+        r.about->setContentsMargins(20, 0, 0, 0);
+        connect(r.play, &QCheckBox::toggled, this, [this, i](bool on) {
+            std::lock_guard<std::mutex> lk(state_.mtx);
+            const uint32_t bit = 1u << i;
+            state_.rx_streams_off = on ? state_.rx_streams_off & ~bit : state_.rx_streams_off | bit;
+        });
+        root->addWidget(r.play);
+        root->addWidget(r.about);
+    }
+    refreshStation();
 
     // ---- Signal Quality ----
     addSep();
@@ -143,7 +176,49 @@ void RxPanel::applyStatusColor(QLabel* lbl, float value, float good, float warn_
     else                           setStatus(lbl, "error");
 }
 
+void RxPanel::refreshStation() {
+    std::array<AppState::ServiceHeard, 2> heard;
+    std::array<StreamImage, MAX_STREAMS> audio;
+    uint32_t off = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_.mtx);
+        heard = state_.service_heard;
+        audio = state_.stream_audio;
+        off   = state_.rx_streams_off;
+    }
+    // One station may send on both carriers, each with its own streams.
+    std::string name;
+    for (const auto& h : heard)
+        if (name.empty()) name = h.station.station;
+    const bool any = heard[0].heard || heard[1].heard;
+    station_name_->setText(!name.empty() ? QString::fromStdString(name)
+                           : any         ? QStringLiteral("no name")
+                                         : QStringLiteral("—"));
+    for (size_t i = 0; i < rx_streams_.size(); ++i) {
+        const ServiceStream* s = nullptr;
+        for (const auto& h : heard)
+            if (!s) s = h.station.stream(static_cast<uint8_t>(i));
+        const bool is_off = ((off >> i) & 1u) != 0;
+        const std::string arrives = streamHeardText(audio[i]);
+        RxStreamRow& r = rx_streams_[i];
+        const bool show = s || is_off || !arrives.empty();
+        r.play->setVisible(show);
+        r.about->setVisible(show);
+        if (!show) continue;
+        QString text = s && !s->name.empty() ? QString::fromStdString(s->name)
+                                             : QString("Stream %1").arg(i);
+        text.replace('&', "&&");   // a single one would mark a shortcut key
+        r.play->setText(text);
+        const QSignalBlocker quiet(r.play);
+        r.play->setChecked(!is_off);
+        r.about->setText(s ? QString::fromStdString(serviceStreamText(*s))
+                           : arrives.empty() ? QStringLiteral("not announced")
+                                             : QString::fromStdString(arrives));
+    }
+}
+
 void RxPanel::onStatsUpdated(gw::ModemStats stats) {
+    refreshStation();
     // Status line
     sync_label_->setText(QString::fromStdString(rxStatusText(stats)));
     sync_indicator_->setText("●");

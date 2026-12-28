@@ -1,8 +1,8 @@
 /**
  * @file cli_files_test.cpp
  * @brief What gw_encode, gw_decode, and the file readers do with files: names
- *        outside ASCII, stereo, cut-off and self-overwriting input, and files
- *        over 2 GB.
+ *        outside ASCII, stereo, cut-off and self-overwriting input, files
+ *        over 2 GB, and the service descriptor.
  *
  * The large files are sparse: their size is real to the file system and takes
  * no space, and the readers have to seek past it. The files with unusual names
@@ -15,6 +15,8 @@
 #include "iq_io.hpp"
 #include "../cli/cli_link.hpp"
 #include "../cli/wav_io.hpp"
+#include "../include/iq_converter.hpp"
+#include "../include/opus_codec.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -321,6 +323,98 @@ void testPlanMode(const std::string& enc) {
           "a file whose pair is no mode is refused: " + g_last_log);
 }
 
+/** A file as gw_decode reads it, holding what gw_encode never writes: a station
+ *  that sends streams 2 and 4, no stream 0, and announces a stream 1 that never
+ *  comes. */
+bool writeStation(const std::string& path) {
+    OFDMParams ofdm;
+    ofdm.fft_size = 256;
+    ofdm.modulation = Modulation::QPSK;
+    ofdm.sample_rate = 48000;
+    ofdm.target_bw_hz = autoSignalBandwidthHz(48000, 12000.f);
+    const int mode = linkModeFor(Modulation::QPSK, FECRate::Rate_1_2);
+    if (mode < 0) return false;
+    const CarrierLinkConfig cfg = cli::makeCliStreamConfig(ofdm, mode, true);
+    CarrierTx tx(cfg);
+    ServiceDescriptor d;
+    d.station = "Three Streams";
+    for (const uint8_t id : {uint8_t{1}, uint8_t{2}, uint8_t{4}}) {
+        ServiceStream st;
+        st.id = id;
+        st.name = id == 1 ? "Never" : id == 2 ? "Second" : "Fourth";
+        d.streams.push_back(st);
+    }
+    if (!tx.setDescriptor(d)) return false;
+    OpusConfig oc;
+    oc.sample_rate = 48000;
+    oc.channels = 1;
+    oc.frame_ms = 20.f;
+    oc.bitrate = 12000;
+    OpusAudioEncoder two(oc), four(oc);
+    IQUpconverter up(48000, 12000.f);
+    std::ofstream out(path, std::ios::binary);
+    const auto write = [&out](const std::vector<float>& x) {
+        out.write(reinterpret_cast<const char*>(x.data()), static_cast<std::streamsize>(x.size() * sizeof(float)));
+    };
+    const auto frame = [&]() {
+        ComplexBuf bb;
+        tx.emitFrame(bb);
+        std::vector<float> x;
+        up.upconvert(bb, x);
+        write(x);
+    };
+    const std::vector<float> a = tones({700.f}, 960), b = tones({1900.f}, 960);
+    std::vector<uint8_t> packet;
+    for (int i = 0; i < 150; ++i) {
+        if (!two.encode(a.data(), packet) || !tx.push(2, packet.data(), packet.size())) return false;
+        if (!four.encode(b.data(), packet) || !tx.push(4, packet.data(), packet.size())) return false;
+        while (tx.queuedBytes() >= tx.framePayloadBytes()) frame();
+    }
+    while (tx.queuedBytes() > 0 || tx.framesUntilSent() > 0) frame();
+    write(std::vector<float>(cli::cliTailSamples(cfg), 0.f));
+    return out.good();
+}
+
+/** Names through the tools, --stream, and a station without a stream 0. */
+void testService(const std::string& enc, const std::string& dec, const std::string& modem) {
+    std::printf("\n=== the service descriptor ===\n");
+    const std::vector<float> pcm = tones({800.f}, 96000);
+    check(wav::writeFloat16("sv.wav", pcm.data(), pcm.size(), 48000, 1), "input");
+    check(run(quote(enc) + " -i sv.wav -o sv.raw -m qam16 --station Harbor --stream-name News") == 0,
+          "names are accepted");
+    check(run(quote(dec) + " -i sv.raw -o sv_out.wav -m qam16") == 0, "and the file decodes");
+    check(said("Station: Harbor") && said("Stream 0, News: ") && said("mono, 20 ms") && said("(decoded)"),
+          "the station and its stream are printed");
+    check(run(quote(enc) + " -i sv.wav -o sv.raw --station \"A name that is longer than the thirty-one bytes a name has\"")
+              == 0 && said("Warning: --station is sent as"),
+          "a long name is cut and said so");
+    check(run(quote(enc) + " -i sv.wav -o sv.raw") == 0, "without names");
+    check(run(quote(dec) + " -i sv.raw -o sv_out.wav") == 0 && !said("Station:") && said("Stream 0: "),
+          "the stream is still described");
+    check(run(quote(dec) + " -i sv.raw -o sv_out.wav --stream 7") == 1, "--stream 7 is refused");
+    run(quote(dec) + " -i sv.raw -o sv_out.wav --stream 3");
+    check(said("packets on streams other than 3"), "--stream picks the stream decoded");
+
+    check(writeStation("st0.raw"), "a file without stream 0 is written");
+    const auto heard = [&](const std::string& extra, double hz, double other, const char* mark) {
+        std::remove("st0.wav");
+        check(run(quote(dec) + " -i st0.raw -o st0.wav" + extra) == 0, "it decodes" + extra);
+        check(said("Station: Three Streams") && said("Stream 1, Never: ") && said(mark), "and is printed" + extra);
+        std::vector<float> out;
+        wav::WavInfo info;
+        std::string err;
+        const bool read = wav::readFloat("st0.wav", out, info, &err) && info.channels == 1;
+        check(read && powerAt(out, 1, 0, hz) > 100.0 * powerAt(out, 1, 0, other),
+              "the right stream is in the WAV" + extra);
+    };
+    heard("", 700.0, 1900.0, "Stream 2, Second: music, mono, 20 ms (decoded)");
+    heard(" --stream 4", 1900.0, 700.0, "Stream 4, Fourth: music, mono, 20 ms (decoded)");
+
+    check(run(quote(modem) + " --mode internal -d 4 -m qam16 --station Harbor --stream-name News") == 0 &&
+              said("Station: Harbor") && said("Stream 0, News: ") && said("(decoded)"),
+          "gw_modem sends and prints the names");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -339,6 +433,7 @@ int main(int argc, char** argv) {
     testInput(enc, dec, modem);
     testLargeFiles();
     testPlanMode(enc);
+    testService(enc, dec, modem);
 
     std::printf("\ncli_files_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

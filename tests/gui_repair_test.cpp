@@ -50,6 +50,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <tuple>
 
 namespace gw {
 struct EngineLinkPeer {
@@ -884,6 +885,208 @@ void presetsLoaded() {
     w.close();
 }
 
+/** The names a station sends, the station a listener reads, and a stream turned off. */
+void serviceFields() {
+    std::printf("\n--- station and stream names ---\n");
+    AppState state;
+    MainWindow w(state);
+    QLineEdit* station = w.findChild<QLineEdit*>("stationName");
+    QLineEdit* stream = w.findChild<QLineEdit*>("streamName2");
+    RxPanel* rx = w.findChild<RxPanel*>();
+    StreamPanel* streams = w.findChild<StreamPanel*>();
+    if (!station || !stream || !rx || !streams) { check(false, "the fields are there"); return; }
+
+    auto typed = [](QLineEdit* e, const QString& text) {
+        e->setText(text);
+        QMetaObject::invokeMethod(e, "editingFinished");
+    };
+    typed(station, "  Hill\atop  ");
+    typed(stream, QString(31, QChar(0x00FC)));
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        check(std::string(state.station_name) == "Hilltop", "the station's name is taken, cleaned");
+        check(std::string(state.stream_configs[2].name).size() == 30, "a long name is cut between characters");
+    }
+    check(station->text() == "Hilltop" && stream->text() == QString(15, QChar(0x00FC)),
+          "and the fields show what goes out");
+    typed(station, "");
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        check(state.station_name[0] == '\0', "a name can be taken away");
+        std::snprintf(state.station_name, sizeof state.station_name, "%s", "From a file");
+    }
+    streams->refreshFromState();
+    check(station->text() == "From a file", "a loaded name is shown");
+
+    QLabel* who = rx->findChild<QLabel*>("rxStationName");
+    QCheckBox* one = rx->findChild<QCheckBox*>("rxStream1");
+    QCheckBox* two = rx->findChild<QCheckBox*>("rxStream2");
+    QCheckBox* four = rx->findChild<QCheckBox*>("rxStream4");
+    QLabel* about = rx->findChild<QLabel*>("rxStreamAbout2");
+    if (!who || !one || !two || !four || !about) { check(false, "the received station is there"); return; }
+    ServiceDescriptor heard;
+    heard.station = "<b>Hill</b> Radio";
+    ServiceStream a;
+    a.id = 2;
+    a.form = ServiceForm::Stereo;
+    a.name = "News & Weather";
+    ServiceStream b;
+    b.id = 4;
+    heard.streams = {a, b};
+    auto publish = [&](bool on) {
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.service_heard[0].heard = on;
+            state.service_heard[0].station = on ? heard : ServiceDescriptor{};
+        }
+        rx->onStatsUpdated(ModemStats{});
+    };
+    publish(true);
+    check(who->text() == "<b>Hill</b> Radio" && who->textFormat() == Qt::PlainText &&
+              about->textFormat() == Qt::PlainText, "the station's name is shown as plain text");
+    check(two->isVisibleTo(rx) && two->isChecked() && two->text() == "News && Weather", "stream 2 by its name");
+    check(four->isVisibleTo(rx) && four->text() == "Stream 4" && !one->isVisibleTo(rx),
+          "one without a name by its number, and no others");
+    check(about->text() == QString::fromStdString(serviceStreamText(a)), "with what is said of it");
+
+    two->click();
+    publish(true);
+    auto offMask = [&state]() {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        return state.rx_streams_off;
+    };
+    check(!two->isChecked() && offMask() == (1u << 2), "a stream is turned off, and stays off");
+    publish(false);
+    check(two->isVisibleTo(rx) && !two->isChecked() && about->text() == "not announced" && !four->isVisibleTo(rx),
+          "without a station the stream that is off can still be turned on");
+    publish(true);
+    check(!two->isChecked() && offMask() == (1u << 2), "it is still off when the station is back");
+    two->click();
+    check(offMask() == 0u, "and on again");
+}
+
+// A window that an earlier case closed saved its session; the next one would load it over `state`.
+void forgetSession() {
+    QDir(QDir::currentPath() + "/gui_repair_settings").removeRecursively();
+    QDir().mkpath(QDir::currentPath() + "/gui_repair_settings");
+}
+
+// A name typed while the station is on the air, or while it only listens, interrupts nothing; nor
+// does turning a heard stream off and on.
+void namesOnAir() {
+    std::printf("\n--- names typed on the air ---\n");
+    for (const bool routed : {false, true}) {
+        const std::string how = routed ? "with routing: " : "without routing: ";
+        AppState state;
+        if (routed) state.routing.capture_channels = state.routing.playback_channels = 2;
+        forgetSession();
+        MainWindow w(state);
+        w.show();
+        QPushButton* tx = w.findChild<QPushButton*>("txBtn");
+        QLineEdit* station = w.findChild<QLineEdit*>("stationName");
+        QLineEdit* stream = w.findChild<QLineEdit*>("streamName0");
+        StreamPanel* streams = w.findChild<StreamPanel*>();
+        QLabel* who = w.findChild<QLabel*>("rxStationName");
+        QCheckBox* heard = w.findChild<QCheckBox*>("rxStream0");
+        if (!tx || !station || !stream || !streams || !who || !heard) {
+            check(false, how + "the fields are there");
+            return;
+        }
+        int rebuilds = 0;
+        QObject::connect(streams, &StreamPanel::streamConfigChanged, [&rebuilds]() { ++rebuilds; });
+        auto typed = [](QLineEdit* e, const QString& text) {
+            e->setText(text);
+            QMetaObject::invokeMethod(e, "editingFinished");
+        };
+        auto count = [&state](uint64_t ModemStats::* what) {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            return state.stats.*what;
+        };
+        // A rebuild starts the counts anew.
+        auto runsOn = [&](uint64_t ModemStats::* what, uint64_t before) {
+            bool on = true;
+            for (int i = 0; i < 15; ++i) {
+                spin(100);
+                on = on && count(what) >= before;
+            }
+            return on;
+        };
+        spin(2500);
+        tx->click();
+        check(waitFor(30000, [&]() { return count(&ModemStats::frames_ok) >= 8; }), how + "on the air");
+        const uint64_t sent = count(&ModemStats::frames_tx), got = count(&ModemStats::frames_ok);
+        typed(station, "Hilltop");
+        typed(stream, "News");
+        check(runsOn(&ModemStats::frames_tx, sent) && count(&ModemStats::frames_ok) >= got,
+              how + "sending goes on through a new name");
+        check(waitFor(20000, [&]() { return who->text() == "Hilltop"; }),
+              how + "and the name goes out: " + who->text().toStdString());
+        const uint64_t before_box = count(&ModemStats::frames_tx);
+        heard->click();
+        check(runsOn(&ModemStats::frames_tx, before_box), how + "a heard stream turned off interrupts nothing");
+        heard->click();
+        check(runsOn(&ModemStats::frames_tx, before_box), how + "nor turned on again");
+
+        tx->click();
+        spin(300);
+        const uint64_t listened = count(&ModemStats::frames_ok);
+        typed(station, "Valley");
+        check(listened > 0 && runsOn(&ModemStats::frames_ok, listened), how + "listening goes on through a new name");
+        check(rebuilds == 0, how + "no name asks for a rebuild");
+    }
+}
+
+// Two carriers of which only one can send: the button reads on, and its tip names the silent one.
+void oneCarrierSends() {
+    std::printf("\n--- one carrier of two sends ---\n");
+    // Which of the streams 0 (carrier 1) and 1 (carrier 2) are enabled.
+    auto look = [](bool first, bool second, int ms) {
+        AppState state;
+        state.modem.center_freq = 5500.f;
+        state.modem.signal_bw = state.ofdm.target_bw_hz = 5000.f;
+        state.ofdm.fft_size = 512;
+        state.ofdm.pilot_spacing = 4;
+        state.ofdm.cyclic_prefix = CyclicPrefix::CP_1_4;
+        state.ofdm.modulation = Modulation::QAM64;
+        state.frame.fec_rate = FECRate::Rate_3_4;
+        state.carrier2.enabled = true;
+        state.carrier2.ofdm = state.ofdm;
+        state.carrier2.frame = state.frame;
+        state.carrier2.center_hz = 19000.0;
+        state.carrier2.stream_mask = 1u << 1;
+        state.stream_configs[1] = state.stream_configs[0];
+        state.stream_configs[0].enabled = first;
+        state.stream_configs[1].enabled = second;
+        forgetSession();
+        MainWindow w(state);
+        w.show();
+        spin(2500);
+        QPushButton* tx = w.findChild<QPushButton*>("txBtn");
+        tx->click();
+        spin(ms);
+        uint64_t one = 0, two = 0;
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            one = state.stats.frames_tx;
+            two = state.engine_status.carrier2.stats.frames_tx;
+        }
+        std::printf("    %llu and %llu frames; \"%s\": %s\n", static_cast<unsigned long long>(one),
+                    static_cast<unsigned long long>(two), tx->text().toStdString().c_str(),
+                    tx->toolTip().toStdString().c_str());
+        return std::make_tuple(tx->text(), tx->toolTip(), one, two);
+    };
+    // Longer than the button waits for a frame before it says that none went out.
+    auto [text, tip, one, two] = look(false, true, 14000);
+    check(one == 0 && two > 0 && text == "TX   ON", "carrier 2 alone is on the air, and the button says so");
+    check(tip.startsWith("Carrier 1 sends nothing: it has no enabled stream."), "the tip names carrier 1");
+    std::tie(text, tip, one, two) = look(true, false, 4000);
+    check(one > 0 && two == 0 && text == "TX   ON", "carrier 1 alone is on the air");
+    check(tip.startsWith("Carrier 2 sends nothing: it has no enabled stream."), "the tip names carrier 2");
+    std::tie(text, tip, one, two) = look(false, false, 4000);
+    check(one == 0 && two == 0 && text.contains("NOT SENT") && tip.contains("neither carrier has an enabled stream"),
+          "with no stream on either, nothing is sent and the tip says why");
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setApplicationName("Groundwave");
@@ -900,7 +1103,9 @@ int main(int argc, char** argv) {
         {"channels", channels}, {"refused", refusedChannel}, {"alarms", alarms}, {"loss", lossRule}, {"tx", txSentence},
         {"log", logTimes}, {"record", recording}, {"config", configFiles},
         {"list", channelList}, {"streams", twoStreams}, {"why", txReasons}, {"names", presetNames},
-        {"range", range}, {"readonly", protectedFile}, {"stereo", stereo}, {"presets", presetsLoaded}};
+        {"range", range}, {"readonly", protectedFile}, {"stereo", stereo}, {"presets", presetsLoaded},
+        {"service", serviceFields}, {"onair", namesOnAir},
+        {"onecarrier", oneCarrierSends}};
     for (const auto& c : cases)
         if (only.empty() || only == c.first) c.second();
 

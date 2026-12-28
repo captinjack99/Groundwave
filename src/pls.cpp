@@ -76,7 +76,7 @@ void packRaw(const PLSBlock& pls, uint8_t raw[4]) {
     // nothing else. FECRate::None (255) would be masked to 15 here and
     // rejected by unpackRaw at the far end, so it is refused up front in
     // the config validator (validateParams) rather than being transmitted
-    // as an unsignalled rate.
+    // as an unsignaled rate.
     uint8_t fec_val = static_cast<uint8_t>(pls.fec_rate) & 0x0F;
     uint8_t vcm_act = pls.vcm_active ? 1 : 0;
     uint8_t slot    = pls.vcm_slot & 0x1F;

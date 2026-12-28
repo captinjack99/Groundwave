@@ -57,19 +57,20 @@ listener 0.8 to 2.0 dB at alpha 2 and 1.8 to 4.7 dB at alpha 1. Alpha 1 brings
 the Side in about 3 dB earlier.
 
 Net rates in kb/s, Mid + Side, packet headers included, for the setting the
-program starts with, a wide one, and the TX panel's channel list:
+program starts with, a wide one, and the TX panel's channel list,
+with one preamble per superframe (the default):
 
 | Channel | 52, 53 | 54, 55 | 56, 57 | 58, 59 | 60, 61 | 62, 63 |
 |---|---|---|---|---|---|---|
-| Start setting, 4 to 20 kHz on a 48 kHz card | (5.2 + 5.2) | (7.1 + 7.1) | (9.6 + 7.1) | 13.4 + 9.6 | 13.4 + 13.4 | 15.2 + 13.4 |
-| Stereo Music, 40 kHz wide on a 96 kHz card | 13.3 + 13.3 | 18.3 + 18.3 | 24.6 + 18.3 | 34.4 + 24.6 | 34.4 + 34.4 | 39.1 + 34.4 |
-| SCA Super-Wide | 11.3 + 11.3 | 15.5 + 15.5 | 20.8 + 15.5 | 29.1 + 20.8 | 29.1 + 29.1 | 33.1 + 29.1 |
-| Wide 0.3 to 23.7 kHz | (7.5 + 7.5) | 10.3 + 10.3 | 13.9 + 10.3 | 19.4 + 13.9 | 19.4 + 19.4 | 22.1 + 19.4 |
-| L+R Mono | (4.7 + 4.7) | (6.5 + 6.5) | (8.7 + 6.5) | 12.2 + 8.7 | 12.2 + 12.2 | 13.9 + 12.2 |
-| SCA 67 or 90.5 kHz, 10 kHz wide | (3.4 + 3.4) | (4.7 + 4.7) | (6.3 + 4.7) | (8.9 + 6.3) | 8.9 + 8.9 | 10.1 + 8.9 |
-| SCA 67 kHz, 7.5 kHz wide | (2.4 + 2.4) | (3.3 + 3.3) | (4.4 + 3.3) | (6.1 + 4.4) | (6.1 + 6.1) | (7.0 + 6.1) |
-| SCA 92 kHz, 7 kHz wide | (2.2 + 2.2) | (3.0 + 3.0) | (4.0 + 3.0) | (5.6 + 4.0) | (5.6 + 5.6) | (6.4 + 5.6) |
-| HF Narrowband, 3 kHz | (0.9 + 0.9) | (1.2 + 1.2) | (1.7 + 1.2) | (2.3 + 1.7) | (2.3 + 2.3) | (2.7 + 2.3) |
+| Start setting, 4 to 20 kHz on a 48 kHz card | (5.4 + 5.4) | (7.3 + 7.3) | (9.9 + 7.3) | 13.8 + 9.9 | 13.8 + 13.8 | 15.7 + 13.8 |
+| Stereo Music, 40 kHz wide on a 96 kHz card | 13.8 + 13.8 | 18.9 + 18.9 | 25.4 + 18.9 | 35.5 + 25.4 | 35.5 + 35.5 | 40.4 + 35.5 |
+| SCA Super-Wide | 12.0 + 12.0 | 16.4 + 16.4 | 22.0 + 16.4 | 30.8 + 22.0 | 30.8 + 30.8 | 35.1 + 30.8 |
+| Wide 0.3 to 23.7 kHz | 8.1 + 8.1 | 11.1 + 11.1 | 15.0 + 11.1 | 20.9 + 15.0 | 20.9 + 20.9 | 23.8 + 20.9 |
+| L+R Mono | (5.0 + 5.0) | (6.8 + 6.8) | (9.2 + 6.8) | 12.9 + 9.2 | 12.9 + 12.9 | 14.7 + 12.9 |
+| SCA 67 or 90.5 kHz, 10 kHz wide | (3.6 + 3.6) | (5.0 + 5.0) | (6.7 + 5.0) | (9.4 + 6.7) | 9.4 + 9.4 | 10.7 + 9.4 |
+| SCA 67 kHz, 7.5 kHz wide | (2.5 + 2.5) | (3.5 + 3.5) | (4.7 + 3.5) | (6.5 + 4.7) | (6.5 + 6.5) | (7.4 + 6.5) |
+| SCA 92 kHz, 7 kHz wide | (2.3 + 2.3) | (3.2 + 3.2) | (4.2 + 3.2) | (5.9 + 4.2) | (5.9 + 5.9) | (6.8 + 5.9) |
+| HF Narrowband, 3 kHz | (1.0 + 1.0) | (1.4 + 1.4) | (1.8 + 1.4) | (2.6 + 1.8) | (2.6 + 2.6) | (2.9 + 2.6) |
 
 Voice in stereo needs at least 7.7 kb/s in each layer. Rates in parentheses fall
 short of that. A 2.3 kHz SSB channel cannot carry stereo on two layers.

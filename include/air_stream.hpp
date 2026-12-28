@@ -384,10 +384,6 @@ public:
     /** One detector judges the received cells, before the split. */
     void setDetectorEnabled(bool on);
     void setDecodeWithErasures(bool on);
-    /** False: the weak layer is not decoded and nothing is said of it. For a
-     *  caller that has no use for it. Takes effect at the next reset(). On by
-     *  default. */
-    void setWeakWanted(bool on);
     void reset();
 
     /** As AirStreamDecoder::feedFrame. Packets of the two layers come out of

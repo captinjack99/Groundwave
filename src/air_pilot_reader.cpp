@@ -214,11 +214,13 @@ AirPilotReader::AirPilotReader(const OFDMParams& ofdm, std::shared_ptr<const Air
     stripped_.timer = AirPilotTimer(turns ? std::move(turns) : std::make_shared<AirTimingTurns>());
 }
 
-void AirPilotReader::reset(double f_read_hz, uint32_t s0, uint32_t frame_in_interval) {
-    if (s0 >= plan_->symbols || (p_pre_ == 0 ? frame_in_interval != 0 : frame_in_interval >= p_pre_))
+void AirPilotReader::reset(double f_read_hz, uint32_t s0, uint32_t frame_in_interval, bool without) {
+    if (s0 >= plan_->symbols || (p_pre_ == 0 || without ? frame_in_interval != 0 : frame_in_interval >= p_pre_))
         throw std::invalid_argument("AirPilotReader: no such start");
     s0_ = s0;
     frame_in_interval_ = frame_in_interval;
+    without_ = without;
+    absent_.clear();
     q_.clear();
     u_.clear();
     loud_.clear();

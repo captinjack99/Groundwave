@@ -50,7 +50,7 @@ void weakThenStrong(size_t plan, uint64_t seed, double weak_db, size_t max_frame
 
     CarrierRx rx(cfg);
     CarrierRx::TrackingForTest t;
-    t.no_preambles = true;
+
     rx.setTrackingForTest(t);
     const size_t part = std::max<size_t>(256, static_cast<size_t>(0.01 * fs)), weak_end = static_cast<size_t>(kWeak * fs);
     uint64_t weak_locks = 0, weak_ok = 0, most = 0;

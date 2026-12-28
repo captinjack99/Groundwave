@@ -52,9 +52,9 @@ void AirTuneIn::start(int64_t window_start, double offset_hz, uint32_t look_symb
                       const uint32_t* phases, size_t count, const ComplexBuf& taps) {
     if (count == 0 || count > kAirAlignMaxPhases || !phases)
         throw std::invalid_argument("AirTuneIn: between 1 and 15 phases");
-    for (size_t i = 0; i < count; ++i)
-        if (phases[i] >= period_) throw std::invalid_argument("AirTuneIn: a phase outside the pattern");
     const uint32_t S = static_cast<uint32_t>(plan_->symbols);
+    for (size_t i = 0; i < count; ++i)
+        if (phases[i] >= period_ + (p_pre_ == 0 ? 0u : S)) throw std::invalid_argument("AirTuneIn: a phase outside the pattern");
     start_ = window_start;
     shift_ = 0.0;
     shift_at_ = 0.5 * look_symbols;
@@ -85,16 +85,19 @@ void AirTuneIn::start(int64_t window_start, double offset_hz, uint32_t look_symb
         uint32_t s0 = 0, frame = 0;
         s.position = p;
         s.skip = 0;
+        s.bare = p >= period_;
         if (p_pre_ == 0) {
             s0 = p;
+        } else if (s.bare) {
+            s0 = p - period_;
         } else if (p < pre_symbols_) {
             s.skip = pre_symbols_ - p;   // on to the first symbol after it
         } else {
             s0 = (p - pre_symbols_) % S;
             frame = (p - pre_symbols_) / S;
         }
-        s.reader.reset(offset_hz, s0, frame);
-        s.acquire.reset(s0, frame);
+        s.reader.reset(offset_hz, s0, frame, s.bare);
+        s.acquire.reset(s0, frame, s.bare);
         s.info = CarrierAcquireInfo();
         s.info.at_preamble = static_cast<uint64_t>(std::max<int64_t>(window_start, 0));
         live_[i] = 1;
@@ -309,6 +312,19 @@ bool AirTuneIn::checkTiming(size_t i) {
 // After a symbol: take the one phase that confirmed, or see which of the others
 // still have a reason to live.
 void AirTuneIn::settle(const size_t* confirmed, size_t n) {
+    // With and without preambles the stream reads the same until the first place
+    // for one has passed: phases that say the same thing are one.
+    const auto same = [&](size_t a, size_t b) {
+        const Slot &p = *slot_[a], &q = *slot_[b];
+        const uint64_t f = p.reader.nextFrame(), g = q.reader.nextFrame();
+        return p.bare != q.bare && p.info.mode == q.info.mode && p.info.version == q.info.version &&
+               p.reader.nextSymbol() == q.reader.nextSymbol() &&
+               (p.info.counter + f) % kPilotSuperframeFrames == (q.info.counter + g) % kPilotSuperframeFrames &&
+               std::llabs(window(a) - window(b)) <= static_cast<long long>(cp_);
+    };
+    for (size_t i = 1; i < n && n > 1; ++i)
+        if (!same(confirmed[0], confirmed[i])) i = n;
+        else if (i + 1 == n) n = 1;
     if (n > 1) {
         ambiguous_ = true;
         std::fill(live_.begin(), live_.end(), uint8_t{0});
@@ -324,7 +340,7 @@ void AirTuneIn::settle(const size_t* confirmed, size_t n) {
         result_.info = s.info;
         result_.next_symbol = s.reader.nextSymbol();
         result_.next_counter = static_cast<uint8_t>((s.info.counter + frame) % kPilotSuperframeFrames);
-        result_.next_frame_in_interval = p_pre_ == 0 ? 0u : result_.next_counter % p_pre_;
+        result_.next_frame_in_interval = p_pre_ == 0 || s.bare ? 0u : result_.next_counter % p_pre_;
         result_.rate = s.reader.rate();
         // symbolStart() holds the correction and F0 is half a prefix early.
         result_.next_symbol_start = start_ + static_cast<int64_t>(s.skip * ls_) +

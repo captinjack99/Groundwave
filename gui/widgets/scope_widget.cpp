@@ -68,7 +68,7 @@ void ScopeWidget::paintEvent(QPaintEvent*) {
         f.setPixelSize(11);
         p.setFont(f);
         p.drawText(rect(), Qt::AlignCenter,
-                   "Scope — waiting for audio");
+                   "Scope: waiting for audio");
         return;
     }
 

@@ -925,7 +925,8 @@ void testUnits() {
     std::printf("=== units ===\n");
     const Stream st = makeStream(3, 5, true, 0.0);
     AirTuneIn tune(st.ofdm, st.plan, st.pattern);
-    const uint32_t zero = 0, beyond = tune.period();
+    // Beyond the pattern stand the positions of a frame read without preambles.
+    const uint32_t zero = 0, beyond = tune.period() + static_cast<uint32_t>(st.S);
     check(throws([&] { tune.start(0, 0.0, 16, &zero, 0); }), "no phase is refused");
     check(throws([&] { tune.start(0, 0.0, 16, &beyond, 1); }), "a phase outside the pattern is refused");
     AirPilotReader reader(st.ofdm, st.plan, st.sig->P_pre(), st.sig->preambleSymbols());

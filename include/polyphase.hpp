@@ -12,11 +12,11 @@
  *   transition     = `transition_bw` / r
  *   -6 dB cutoff   = stopband edge - transition/2
  *
- * `transition_bw` is a fraction of the LOW rate, so the realised transition
+ * `transition_bw` is a fraction of the LOW rate, so the realized transition
  * band is the same fraction of the usable output bandwidth at every ratio.
  * The Kaiser length therefore scales with r: at the defaults (0.05, 80 dB)
  * the prototype is ~102 taps per polyphase branch whatever L and M are.
- * Fixing the length instead (the old behaviour) made the design spec
+ * Fixing the length instead (the old behavior) made the design spec
  * infeasible as the ratio grew — at r >= 102 a branch held a single tap and
  * an "interpolator" degenerated into a zero-order hold.
  *
@@ -78,7 +78,7 @@ inline std::vector<float> kaiserSinc(size_t length, double cutoff_norm,
         tmp[i] = 2.0 * cutoff_norm * sinc * w;
         sum += tmp[i];
     }
-    // Normalise to an exact DC gain. Truncation and windowing otherwise
+    // Normalize to an exact DC gain. Truncation and windowing otherwise
     // leave a ratio-dependent DC error (it reached 0.42 at M=147 before).
     double norm = (std::abs(sum) > 1e-12) ? gain / sum : gain;
     for (size_t i = 0; i < length; ++i)
@@ -102,7 +102,7 @@ inline size_t kaiserLength(double transition_norm, double stopband_db) {
     return static_cast<size_t>(n);
 }
 
-/** Magnitude response in dB, relative to `dc_gain`, at normalised
+/** Magnitude response in dB, relative to `dc_gain`, at normalized
  *  frequency `f` (cycles/sample of the rate the taps run at). */
 inline double responseDb(const std::vector<float>& taps, double f,
                          double dc_gain) {
@@ -135,7 +135,7 @@ struct Prototype {
     std::vector<float> taps;
     double cutoff_norm   = 0.0;   ///< -6 dB point (cycles/sample, high rate)
     double stop_start    = 0.5;   ///< First stopband frequency
-    float  measured_db   = 0.f;   ///< Realised worst-case stopband (dB, negative)
+    float  measured_db   = 0.f;   ///< Realized worst-case stopband (dB, negative)
 };
 
 /**
@@ -377,7 +377,7 @@ private:
  * Single-prototype polyphase rational resampler. One filter, designed at
  * cutoff 0.5/max(L,M) of the L-upsampled rate, evaluated only at the phases
  * an output actually needs — so the cost is taps-per-phase multiplies per
- * OUTPUT sample and no n_in·L intermediate buffer is ever materialised.
+ * OUTPUT sample and no n_in·L intermediate buffer is ever materialized.
  */
 class RationalResampler {
 public:

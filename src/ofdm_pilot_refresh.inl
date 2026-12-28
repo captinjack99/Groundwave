@@ -1041,7 +1041,8 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
     if (!cn_on_ || !cn_.have()) for (const CarrierRun& run : alloc_.runs)
         for (size_t j = 0; j < run.count; ++j) noise_bin_[run.first_bin + j] = noise_var_;
     snr_db_ = static_cast<float>(10.0 * std::log10(out.signal / std::max(pr_read_, 1e-9 * out.signal)));
-    prof_noise_ = static_cast<double>(noise_var_) / out.signal;
+    // Samples beyond the range of a float leave no noise to speak of.
+    if (const double share = static_cast<double>(noise_var_) / out.signal; std::isfinite(share)) prof_noise_ = share;
     prof_var_ = static_cast<double>(noise_var_);
     if (L > 0 && !seen) window_delay_ = static_cast<float>(d0);
     else if (L > 0) {

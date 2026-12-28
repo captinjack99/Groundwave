@@ -10,8 +10,10 @@
  *
  *     [preamble] frame frame ... frame [preamble] frame ... silence
  *
- * with a preamble before every frame whose counter is a multiple of the plan's
- * preamble interval (see carrier_link.hpp). Frames follow until the last
+ * with a preamble before the first frame and before the frames --preambles
+ * names: frame 0 of each superframe (beacon, the default), every frame whose
+ * counter is a multiple of the plan's preamble interval (cadence), or no other
+ * (none). See carrier_link.hpp. Frames follow until the last
  * codeword has left the interleaver and the file is long enough to tune in to,
  * then one OFDM symbol of silence. Any receiver built on gw::CarrierRx decodes
  * it, gw_decode and gw_modem included, given the same -F/-s/-c and preamble
@@ -28,11 +30,14 @@
  *   -b <opus bitrate bps>
  *   --stereo <auto|mono|opus|ms>, --content <music|voice>
  *   --layers <strong+weak> [--alpha 1|2] [--mid-bps bps] [--side-bps bps]
+ *   --station <name>, --stream-name <name> : sent in the service descriptor
  *   -c <center freq Hz>
+ *   --preambles <beacon|cadence|none>
  *   --headless  : do not print progress
  */
 #include "wav_io.hpp"
 #include "cli_link.hpp"
+#include "cli_service.hpp"
 #include "cli_stereo.hpp"
 #include "cli_text.hpp"
 #include "types.hpp"
@@ -65,18 +70,22 @@ void usage() {
         "      Only the -m/-f pairs in the link mode table are accepted; any\n"
         "      other pair is refused with the list.\n"
         "  -F: fft size, power of two (default: 256)\n"
+        "  --pilot-spacing: a pilot every N carriers, 2 to 32 (default: 8); the decoder\n"
+        "      is given the same\n"
         "  -s: sample rate Hz (default: 48000)\n"
         "  -b: opus bitrate bps (default: 24000, or the most the mode carries\n"
         "      when that is less; at least 6000). Not with --layers\n"
         "  -c: center frequency Hz for IQ upconvert (default: 12000)\n"
+        "  --station, --stream-name: names a listener sees, at most 31 bytes of UTF-8\n"
+        "      each. The stream's form, content, and packet length are always sent\n"
         "  --headless: suppress progress output on stderr (errors and warnings still\n"
         "      print)\n"
-        "%s%s"
+        "%s%s%s"
         "The output is the carrier's stream (a preamble first; the plan sets the\n"
-        "frame's length and how often a preamble recurs) as real float32 passband,\n"
-        "followed by one OFDM symbol of silence. Decode it with gw_decode or any\n"
-        "receiver built on CarrierRx, using the same -F/-s/-c and the same preamble\n"
-        "length (-m/-f, or --long-syms).\n"
+        "frame's length, --preambles how often a preamble recurs) as real float32\n"
+        "passband, followed by one OFDM symbol of silence. Decode it with gw_decode\n"
+        "or any receiver built on CarrierRx, using the same -F/-s/-c and the same\n"
+        "preamble length (-m/-f, or --long-syms).\n"
         "Input WAV: PCM 16/24/32-bit or IEEE float 32-bit, plain or\n"
         "WAVE_FORMAT_EXTENSIBLE, at an Opus rate (8/12/16/24/48 kHz), 1-2 ch.\n"
         "Exit status: 0 the file was written\n"
@@ -86,7 +95,8 @@ void usage() {
         "    holds no audio, or does not fit in memory\n"
         "  3 the output file cannot be created\n"
         "  4 the Opus encoder failed, or the link refused a packet\n"
-        "  5 writing the output failed (disk full or device removed)\n", cli::stereoOptionUsage(), cli::frameOptionUsage());
+        "  5 writing the output failed (disk full or device removed)\n", cli::preambleOptionUsage(),
+        cli::stereoOptionUsage(), cli::frameOptionUsage());
 }
 
 using cli::parseMod;
@@ -118,8 +128,10 @@ static int run(int argc, char** argv) {
 
     cli::FrameOptions fo;
     cli::StereoOptions so;
+    ServiceDescriptor service;   // what the file says of itself
+    service.streams.resize(1);
 
-    // Every token must be recognised and every value-taking option must have
+    // Every token must be recognized and every value-taking option must have
     // its value: silently ignoring "-M qam16" encoded at the default QPSK and
     // exited 0, and the matching gw_decode then failed every frame with no
     // way to tell which side was misconfigured.
@@ -131,6 +143,7 @@ static int run(int argc, char** argv) {
         const bool takes_value =
             (a == "-i" || a == "-o" || a == "-m" || a == "-f" ||
              a == "-F" || a == "-s" || a == "-b" || a == "-c" ||
+             cli::isServiceNameOption(a) ||
              cli::isFrameOption(a) || cli::isStereoOption(a));
         if (!takes_value) {
             cli::say(stderr, "Error: unknown option '%s'.\n", a.c_str());
@@ -171,6 +184,7 @@ static int run(int argc, char** argv) {
             fec = parseFec(v, ok); fo.fec_given = true;
             if (!ok) { cli::say(stderr, "Error: unknown FEC rate '%s'\n", v.c_str()); return 1; }
         }
+        else if (cli::isServiceNameOption(a)) cli::takeServiceName(a, v, service);
         else if (a == "-F") ok = cli::takeU32(a, v, fft_size, perr);
         else if (a == "-s") ok = cli::takeU32(a, v, sample_rate, perr);
         else if (a == "-b") { ok = cli::takeU32(a, v, opus_bps, perr); bps_given = true; }
@@ -281,6 +295,7 @@ static int run(int argc, char** argv) {
     ofdm.fft_size    = static_cast<uint16_t>(fft_size);
     ofdm.modulation  = mod;
     ofdm.sample_rate = sample_rate;
+    if (fo.pilot_spacing != 0) ofdm.pilot_spacing = static_cast<uint8_t>(fo.pilot_spacing);
     ofdm.target_bw_hz = autoSignalBandwidthHz(sample_rate, center_hz);
     const CarrierLinkConfig cfg = cli::makeCliStreamConfig(ofdm, mode, true, fo.declared, fo.frame);
     const std::string mode_problem = carrierModeProblem(cfg, static_cast<uint8_t>(mode));
@@ -290,6 +305,10 @@ static int run(int argc, char** argv) {
     }
     CarrierTx tx(cfg);
 
+    // The descriptor takes up to 1 % of the strong layer. Its size does not
+    // depend on the stream's form, which is chosen below.
+    so.service_share = cli::serviceShare(cfg, static_cast<uint8_t>(mode), service);
+
     // Net payload rate of the mode, preamble cost included.
     const double net_bps = carrierNetBitrate(cfg, static_cast<uint8_t>(mode));
     if (net_bps <= 0.0) {
@@ -298,7 +317,7 @@ static int run(int argc, char** argv) {
     }
     // Without -b the Opus bitrate is fitted to it (never above 24 kbps).
     if (!bps_given && fo.layered_mode == 0) {
-        opus_bps = cli::fitOpusBps(net_bps);
+        opus_bps = cli::fitOpusBps(net_bps * (1.0 - so.service_share));
         if (opus_bps < 6000) {
             cli::say(stderr,
                 "Error: %s carries %.0f bit/s at -F %u, -s %u: too little "
@@ -348,6 +367,13 @@ static int run(int argc, char** argv) {
                              "-m/-f, for example -m qam64.\n", opus_bps, need);
     }
     cli::AudioSender sender(oc, plan);
+    service.streams[0].form     = cli::serviceFormOf(plan.form);
+    service.streams[0].voice    = so.voice;
+    service.streams[0].frame_ms = cli::kCliFrameMs;
+    if (!tx.setDescriptor(service)) {
+        cli::say(stderr, "Error: the stream cannot be described to a listener.\n");
+        return 1;
+    }
     const size_t opus_frame_samples = oc.frameSamplesTotal();
     if (!headless && plan.layered) {
         if (plan.form == StereoForm::MidSide)
@@ -493,7 +519,7 @@ static int run(int argc, char** argv) {
 }
 
 // The DSP and codec constructors throw std::invalid_argument on a
-// configuration they cannot honour (an allocation that does not fit, a band
+// configuration they cannot honor (an allocation that does not fit, a band
 // that folds over Nyquist, a frame too short for the mode). Report it and
 // fail rather than letting the exception reach std::terminate with no
 // message.

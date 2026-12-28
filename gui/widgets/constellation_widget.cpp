@@ -146,7 +146,7 @@ void ConstellationWidget::paintEvent(QPaintEvent*) {
 
     // drawReceivedPoints leaves the last point's brush set; without
     // clearing it the border rectangle filled the whole plot with a
-    // translucent wash of the EVM colour (solid-looking red on a bad EVM).
+    // translucent wash of the EVM color (solid-looking red on a bad EVM).
     p.setBrush(Qt::NoBrush);
     p.setPen(QPen(style::plotBorder(), 0.5));
     p.drawRect(plot);

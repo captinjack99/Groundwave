@@ -216,6 +216,7 @@ public:
         // the hysteresis holds across it.
         if (!cfg.enabled || cfg.channels != 2) form_[id] = StereoForm::Mono;
         rx_[id].reset();
+        arrived_[id] = false;
         backlog_[id] = 0;
         dropped_packets_[id] = 0;
         if (rx_output_[id])   rx_output_[id]->clear();
@@ -489,10 +490,22 @@ public:
         if (id >= MAX_STREAMS) return;
         std::lock_guard<std::mutex> lk(mtx_);
         if (!rx_[id] && !hearLocked(id)) return;
+        arrived_[id] = true;
         decode_buf_.clear();
         if (rx_[id]->receive(packet, decode_buf_) > 0)
             rx_output_[id]->write(decode_buf_.data(), decode_buf_.size());
         dred_frames_[id] += rx_[id]->takeDredPackets();
+    }
+
+    /** The station announces stream `id` with packets of `frame_ms`
+     *  (service_descriptor.hpp): its decoder is there before the first packet,
+     *  whatever this station's own table says of that stream. A stream that has
+     *  arrived is left alone, for its packets say the same themselves. */
+    void expect(size_t id, float frame_ms) {
+        if (id >= MAX_STREAMS) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (arrived_[id] || (!rx_[id] && !hearLocked(id))) return;
+        rx_[id]->expectPacketMs(frame_ms);
     }
 
     /** A later word on a packet given before (StereoDecoder::amend). */
@@ -505,7 +518,10 @@ public:
     void newLink(uint32_t stream_mask) {
         std::lock_guard<std::mutex> lk(mtx_);
         for (size_t id = 0; id < MAX_STREAMS; ++id)
-            if (((stream_mask >> id) & 1u) && rx_[id]) rx_[id]->newLink();
+            if (((stream_mask >> id) & 1u) && rx_[id]) {
+                rx_[id]->newLink();
+                arrived_[id] = false;
+            }
     }
 
     /** The hold of the streams in the mask (StereoDecoder::setHold). Nothing is
@@ -950,6 +966,7 @@ private:
     // Where the count of a stream's pairs goes on when its settings change.
     std::array<uint32_t, MAX_STREAMS> next_pair_{};
     std::array<std::unique_ptr<StereoDecoder>, MAX_STREAMS> rx_;
+    std::array<bool, MAX_STREAMS> arrived_{};   // a packet came since the decoder was made or the link was new
     std::array<StereoDecoder::Hold, MAX_STREAMS> hold_{};
     // The Side's rate in the weak layer, 0 for none, while layered_ is set.
     std::array<bool, MAX_STREAMS> layered_{};

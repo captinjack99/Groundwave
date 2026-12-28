@@ -41,6 +41,7 @@
 #include "../include/config_json.hpp"
 #include "../include/frame.hpp"
 #include "../include/opus_codec.hpp"
+#include "../include/phase_watch.hpp"
 #include "../include/soundcard_modem.hpp"
 #include "../include/iq_converter.hpp"
 #include "../include/channelizer.hpp"
@@ -171,6 +172,10 @@ struct AudioEngineConfig {
     /// rate in real time, plays nowhere, and captures silence. Needs an
     /// explicit device rate. Never set by the GUI.
     bool   test_null_device = false;
+    /// TEST SEAM. Set: every microphone is miniaudio's null device, and this
+    /// function gives what it captures, `frames` interleaved left and right
+    /// frames at the capture rate. Never set by the GUI.
+    std::function<void(float* lr, size_t frames)> test_mic;
     /// TEST SEAM. True: the receivers' input screen is off and their estimator
     /// check stays on (CarrierRx::setGuardsForTest), so an input sample that is
     /// not a number reaches the estimators. Never set by the GUI.
@@ -179,9 +184,9 @@ struct AudioEngineConfig {
     /// (CarrierLinkConfig::search_without_preamble is false). Read when a link
     /// is built. Never set by the GUI.
     bool   test_preambles_only = false;
-    /// TEST SEAM. True: the transmitters send no preambles and the receivers
-    /// expect none (CarrierTx::setPreamblesForTest). Read when a link is built.
-    /// Never set by the GUI.
+    /// TEST SEAM. True: the transmitters send no preambles but the one a
+    /// transmission starts with (AirPreambles::None), whatever FrameParams says.
+    /// Read when a link is built. Never set by the GUI.
     bool   test_no_preambles = false;
     /// TEST SEAM. Non-empty: the receiver's real passband comes from this
     /// file (headerless float32 at the device rate) instead of the device or
@@ -779,11 +784,18 @@ private:
     struct Carrier {
         size_t      index   = 0;
         bool        enabled = false;            ///< carrier 1 always; carrier 2 when AppState::carrier2.enabled
+        bool        refused = false;            ///< carrier 2 only: enabled, and refused while carrier 1 runs
+        std::string send_problem;               ///< why it receives and sends nothing; "" = it sends
+        bool        send_problem_said = false;
         // ---- configuration snapshot (syncConfig) ----
         OFDMParams  ofdm;                       ///< was ofdm_p_ (carrier 1)
         FrameParams frame;                      ///< was frame_p_
         double      center_hz   = 0.0;          ///< tuned center at the device
         uint32_t    stream_mask = 0;            ///< bit i = stream_configs[i] rides this carrier
+        // The service descriptor (service_descriptor.hpp).
+        double      service_share = 0.0;        ///< of the strong layer's payload, kept free of audio for it
+        size_t      service_bytes = 0;          ///< of its longest message: how far one sets the audio back
+        uint64_t    service_seen  = 0;          ///< revision last taken from the receiver
         std::optional<CarrierSpec> plan;        ///< plan1 / carrier2.plan (start-up validation)
         // ---- link (buildCarrierLink) ----
         std::unique_ptr<CarrierLink> link;      ///< null while refused
@@ -972,6 +984,7 @@ private:
     /** The modes carrier c's plan declares: its configured mode. Empty when the
      *  configured pair is no mode of the table. */
     std::vector<uint8_t> declaredModesOf(const Carrier& c) const;
+    AirPreambles preamblesOf(const Carrier& c) const;   ///< what its transmitter sends
     /** The link configuration of carrier c from declaredModesOf(c) and its
      *  pinned preamble: the same for two ends that declare the same modes,
      *  whatever their current modes. The one place that builds
@@ -1458,6 +1471,17 @@ private:
      *  it last, and of the ones not heard yet its own, and on carrier 1 also
      *  those that no carrier claims. */
     uint32_t streamsHeardOn(const Carrier& c) const;
+    /** What this station says of itself on the carrier: the streams as they are
+     *  sent now, and the operator's names. */
+    ServiceDescriptor describeStation(const Carrier& c) const;
+    /** Hand it to the transmitter, ahead of a frame. */
+    void sendService(Carrier& c);
+    /** Take over what the station heard says of itself: decoders for its
+     *  streams, and the text for the screen. No setting changes. */
+    void takeService(Carrier& c);
+    /** Decoded audio of a stream on its way to the monitor, unless the listener
+     *  has turned the stream off. */
+    void playStream(size_t id, const float* lr, size_t frames);
     /** Account for a gap of `lost_s` seconds ahead of the next packet. */
     void audioLost(Carrier& c, double lost_s);
     /** Refresh SNR, CFO, clock offset and FER from the carrier receiver. */
@@ -1465,6 +1489,15 @@ private:
     /** The verdict on the open device's real rates for the carriers as built;
      *  reads only, stops nothing. */
     RateCheck deviceRateVerdict();
+    /// Carrier `c` is part of the station: carrier 1 always, carrier 2 when it
+    /// is enabled and not refused.
+    static bool runs(const Carrier& c) { return c.index == 0 || (c.enabled && !c.refused); }
+    /// What stops the only running carrier from starting; "" = may start.
+    std::string carrierOneProblem();
+    /// With two carriers, why each one sends nothing (Carrier::send_problem).
+    void findSendProblems();
+    /// True while `c` is not to be keyed; says why the first time.
+    bool sendBlocked(Carrier& c);
     /** Open-time check of the device's real sample rates against the band
      *  (see checkDeviceRates in hw_audio.hpp). False = refused: the device
      *  has been closed and the user told. */
@@ -1514,8 +1547,8 @@ private:
     std::atomic<uint64_t> config_gen_{0};
     /** The modes the panels ask for: modulation, code rate, and layered mode of
      *  each carrier. state_.mtx held. */
-    std::array<int, 3 * kMaxCarriers> modesAsked() const;
-    std::array<int, 3 * kMaxCarriers> asked_modes_{};   ///< at the last request; under state_.mtx
+    std::array<int, 4 * kMaxCarriers> modesAsked() const;
+    std::array<int, 4 * kMaxCarriers> asked_modes_{};   ///< at the last request; under state_.mtx
     /** Requests that changed no mode. What they are for may be in no setting (a
      *  file chosen again), so one since the last build asks for a rebuild. */
     std::atomic<uint64_t> other_requests_{0};
@@ -1556,10 +1589,13 @@ private:
         HWAudioConfig                  cfg;     ///< how it was opened (recovery)
         double                         pump_frac = 0.0;
         std::vector<float>             frame;   ///< this frame's samples, `channels` per frame
-        uint32_t                       wanted   = 1;  ///< 2 when a stream on it is stereo
         uint32_t                       channels = 1;  ///< per frame in the ring
     };
     std::map<std::string, MicCapture>  mic_captures_;
+    /** Channels a capture device is asked for, also when every stream on it is
+     *  mono: the engine mixes them itself and sees two that cancel. A device
+     *  with one channel gives one; of more than two, channels 1 and 2 count. */
+    static constexpr uint32_t kMicChannels = 2;
     /** Capture-device key of a stream: the chosen index and device name. */
     static std::string micKey(const StreamConfig& sc);
     /** Human-readable name of a stream's capture device, for notices. */
@@ -1583,13 +1619,13 @@ private:
     std::unique_ptr<StereoDecoder> opus_dec_;
 
     // ---- Transmit spectrum tap ----
-    // The analyzer, its frequency axis, the centre-frequency markers and the
+    // The analyzer, its frequency axis, the center-frequency markers and the
     // FCC mask overlay all describe a REAL PASSBAND. The engine only has the
-    // DC-centred complex baseband, and Re{} of that is Hermitian, so every
+    // DC-centered complex baseband, and Re{} of that is Hermitian, so every
     // negative-frequency subcarrier folded onto its positive twin and a
     // ±BW/2 signal was drawn as a single hump from DC to BW/2 — band-edge
     // asymmetry and absolute placement both invisible. This upconverter is a
-    // display twin of the one inside SoundcardModem (same centre frequency,
+    // display twin of the one inside SoundcardModem (same center frequency,
     // the TX converter filter the real-IF modem uses), run at the OFDM rate
     // the analyzer runs at, so the trace is the spectrum that goes on air.
     // The same passband drives the TX level meter, which therefore reads
@@ -1761,7 +1797,10 @@ private:
         std::chrono::steady_clock::time_point heard{};
     };
     std::array<StreamMeter, MAX_STREAMS> meters_{};
-    bool heard_other_ = false;   ///< a stream other than 0 has arrived
+    bool heard_other_ = false;   ///< a stream other than 0 has arrived, or is announced
+    std::string station_name_;                    ///< AppState::station_name, read every transmit tick
+    uint32_t listen_off_ = 0;                     ///< AppState::rx_streams_off, read with every publishStreamAudio()
+    std::array<bool, MAX_STREAMS> lane_off_{};    ///< the stream's sound has been ended because it is off
     std::array<int, MAX_STREAMS> heard_on_ = [] { std::array<int, MAX_STREAMS> a{}; a.fill(-1); return a; }();   ///< the carrier a stream came on last
     void noteAudio(size_t id, const float* lr, size_t frames, const StreamImage& image);
     void publishStreamAudio();
@@ -1822,7 +1861,13 @@ private:
         size_t             pos = 0;     // frames
         std::string        path;
         uint32_t           sample_rate = 48000;
+        bool               cancels = false;   ///< a two-channel file, mixed to one, that cancels
     };
+    /// Say, once, that the two channels of stream `id` are in opposite phase
+    /// while it is sent in mono. Nothing goes into the audio.
+    void warnIfCancels(size_t id, bool cancels);
+    std::array<PhaseWatch, MAX_STREAMS> phase_watch_{};   ///< of a capture or a two-channel source
+    std::array<bool, MAX_STREAMS> phase_said_{};
     std::array<std::unique_ptr<FileSource>, MAX_STREAMS> file_sources_{};
 
     // Per-stream WAV recorders for decoded RX audio. NULL when not recording.

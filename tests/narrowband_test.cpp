@@ -10,7 +10,7 @@
  * decoded. These are the low-rate data-jack and SCA-generator shapes, so
  * they are gated directly: every codeword must come back exact on a clean
  * channel, with the AGC locked after acquisition and the FFT window both at
- * the synchronizer's peak and at the CP centre.
+ * the synchronizer's peak and at the CP center.
  *
  * Configurations (fc 12 kHz, 48 kHz, CP 1/8, QPSK 1/2, 12 codewords):
  *   FFT 256 / 4.8 kHz, FFT 64 / 9.6 kHz, FFT 256 / 2.4 kHz.

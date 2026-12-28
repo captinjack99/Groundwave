@@ -389,10 +389,23 @@ AirPreamble airPreamble(const AirPlan& plan, uint32_t K);
 // Capacity
 // =========================================================================
 
-enum class AirStage {
-    StageA,     ///< a preamble before frames with f mod P_pre = 0
-    EndState    ///< no preamble, one period a superframe
-};
+/** Whether `how` puts a preamble before the frame with counter `f`. */
+constexpr bool airPreambleBefore(AirPreambles how, uint32_t P_pre, uint64_t f) {
+    return how == AirPreambles::Cadence ? P_pre != 0 && f % P_pre == 0
+                                        : how == AirPreambles::Beacon && f % kAirSuperframeFrames == 0;
+}
+
+/** Frames from one preamble to the next; 0: there are none. */
+constexpr uint32_t airPreambleEvery(AirPreambles how, uint32_t P_pre) {
+    return how == AirPreambles::Cadence ? P_pre : how == AirPreambles::Beacon ? kAirSuperframeFrames : 0u;
+}
+
+/** Preambles before the `frames` frames from frame `first` on, counted from the
+ *  epoch (64 x superframe + counter). */
+constexpr uint64_t airPreamblesIn(AirPreambles how, uint32_t P_pre, uint64_t first, uint64_t frames) {
+    const uint64_t every = airPreambleEvery(how, P_pre);
+    return every == 0 ? 0 : (first + frames + every - 1) / every - (first + every - 1) / every;
+}
 
 struct AirRate {
     bool     ok = false;
@@ -407,10 +420,10 @@ struct AirRate {
 };
 
 /** Net payload of one superframe and its air time. `preamble_restarts` is
- *  read only in StageA (periods of P_pre frames); the end state has one
- *  period and no preamble, so combining it with `preamble_restarts` is
- *  refused. `K` is the preamble's long symbols. */
-AirRate airNetRate(const AirPlan& plan, uint8_t mode, AirStage stage,
+ *  read only at the full cadence (periods of P_pre frames); with fewer
+ *  preambles the superframe is one period, and combining either with
+ *  `preamble_restarts` is refused. `K` is the preamble's long symbols. */
+AirRate airNetRate(const AirPlan& plan, uint8_t mode, AirPreambles preambles,
                    bool preamble_restarts, uint32_t K);
 
 } // namespace gw

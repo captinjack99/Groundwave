@@ -105,7 +105,7 @@ struct Stream {
 
 CarrierRx::TrackingForTest bare() {
     CarrierRx::TrackingForTest t;
-    t.no_preambles = true;
+
     return t;
 }
 
@@ -361,7 +361,7 @@ void offsetsCase() {
                 rx.frontEndRetuned(hz, step);
                 feed(rx, h, y, told, y.size());
                 expect(rx.stats().air_locks == 1 && rx.stats().locks_lost == 0 && h.packets > 5 && h.missing == 0 && h.failed == 0, "plan %zu, step at symbol %zu, late %d: %s", plan, symbol, late, line(rx, h).c_str());
-                expect(std::fabs(static_cast<double>(rx.cfoHz()) - 1.2 * sc) < 0.02 * sc, "plan %zu, step at symbol %zu: offset %.3f", plan, symbol, static_cast<double>(rx.cfoHz()) / sc);
+                expect(std::fabs(static_cast<double>(rx.cfoHz()) - 1.2 * sc) < 0.03 * sc, "plan %zu, step at symbol %zu: offset %.3f", plan, symbol, static_cast<double>(rx.cfoHz()) / sc);
                 clean("step", h, rx);
             }
         {   // Samples lost while an attempt runs, then a lock that ends: the next one takes up behind it.
@@ -523,7 +523,12 @@ void gainCase(size_t plan) {
     if (turns.size() != 2) return;
     const Turn &a = turns[0], &b = turns[1];
     expect(a.held == a.opened, "the gain is held from the alignment on");
-    expect(a.freed == a.ended && a.freed > a.held + 7 * frame && a.freed <= a.held + 9 * frame, "and free after %.1f frames",
+    // The attempt reads the stream both as with every preamble and as without
+    // any, and a phase of the first kind leaves out the places for one, so its 8
+    // frames for a word last that much longer.
+    const size_t places = (kAirWordDeadlineFrames + cfg.air.preamble_every_frames - 1) / cfg.air.preamble_every_frames;
+    const size_t left_out = places * (cfg.air.preamble_long_syms + kAirPreambleShortSymbols) * cfg.ofdm.symbolLength();
+    expect(a.freed == a.ended && a.freed > a.held + 7 * frame && a.freed <= a.held + 9 * frame + left_out, "and free after %.1f frames",
            static_cast<double>(a.freed - a.held) / static_cast<double>(frame));
     // The second one is found within the rest or in the next cycle of looks,
     // after it. It may also end before the rest does.

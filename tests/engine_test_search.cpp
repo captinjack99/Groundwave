@@ -61,10 +61,8 @@ Air sendAir(QCoreApplication& app, const Setup& setup, double seconds) {
         std::fclose(f);
     }
     std::remove(path.c_str());
-    // From its first sample on.
-    size_t first = 0;
-    while (first < a.x.size() && std::fabs(a.x[first]) < 1e-4f) ++first;
-    a.x.erase(a.x.begin(), a.x.begin() + static_cast<std::ptrdiff_t>(first - first % a.ch));
+    // What is heard here has no preamble anywhere.
+    cutStartPreamble(a.x, a.ch, kRate, a.cfg);
     double p = 0.0;
     for (const float v : a.x) p += static_cast<double>(v) * v;
     a.rms = std::sqrt(p / static_cast<double>(std::max<size_t>(a.x.size(), 1)));

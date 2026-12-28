@@ -337,11 +337,12 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
             &engine_, &AudioEngine::onConfigChanged);
     connect(stream_panel_, &StreamPanel::notice, this,
             [this](const QString& why) { statusBar()->showMessage(why, 10000); });
-    // A carrier left without a stream cannot run, so its rate depends on them.
-    connect(stream_panel_, &StreamPanel::streamConfigChanged,
-            info_panel_, &InfoPanel::refresh);
-    connect(stream_panel_, &StreamPanel::streamConfigChanged,
-            link_budget_panel_, &LinkBudgetPanel::recompute);
+    // The rate shown depends on the streams and, through the messages that carry them, on the names.
+    // A name alone does not go to the engine: it would rebuild and break what is on the air.
+    for (auto changed : {&StreamPanel::streamConfigChanged, &StreamPanel::namesChanged}) {
+        connect(stream_panel_, changed, info_panel_, &InfoPanel::refresh);
+        connect(stream_panel_, changed, link_budget_panel_, &LinkBudgetPanel::recompute);
+    }
     connect(&bridge_, &DataBridge::streamLevels,
             stream_panel_, &StreamPanel::onStreamLevels);
     connect(&bridge_, &DataBridge::scopeSamples,
@@ -530,7 +531,7 @@ void MainWindow::restoreUiPrefs() {
                 refreshDeviceRates();
             } else {
                 statusBar()->showMessage(
-                    "Saved audio device not found — starting in loopback",
+                    "Saved audio device not found, starting in loopback",
                     5000);
             }
         }
@@ -626,7 +627,7 @@ void MainWindow::restyleStatusBar() {
     if (status_snr_)    status_snr_->setStyleSheet(dim + mono);
     if (status_preset_) status_preset_->setStyleSheet(faint);
     if (status_tick_)   status_tick_->setStyleSheet(faint + mono);
-    // status_sync_ / status_engine_ carry a state colour and are rewritten
+    // status_sync_ / status_engine_ carry a state color and are rewritten
     // on the next stats tick (33 ms), so they need no restyle here.
     setAudioMonitorIndicator(audio_monitor_state_);
 }
@@ -649,7 +650,7 @@ void MainWindow::setAudioMonitorIndicator(int state) {
             status_audio_->setStyleSheet(
                 QString("color:%1;font-size:11px;").arg(style::textError().name()));
             status_audio_->setToolTip(
-                "Audio monitor failed to start \u2014 no decoded audio is being "
+                "Audio monitor failed to start: no decoded audio is being "
                 "played. Pick a different device in Engine \u2192 Audio Devices\u2026");
             status_audio_->setVisible(true);
             break;
@@ -679,9 +680,9 @@ void MainWindow::refreshEvmDetailAction() {
     act->setEnabled(affordable);
     act->setToolTip(affordable
         ? QStringLiteral(
-              "Colour each received symbol by its distance to the nearest "
+              "Color each received symbol by its distance to the nearest "
               "reference point: red past 15 % of the symbol spacing, faint "
-              "grey inside it. Left-clicking the constellation toggles the "
+              "gray inside it. Left-clicking the constellation toggles the "
               "same mode.")
         : QString("Unavailable on %1: the per-symbol nearest-reference "
                   "search is capped at 64 constellation points (64-QAM). "
@@ -1040,7 +1041,7 @@ void MainWindow::buildMenuBar() {
     connect(constellation_widget_, &ConstellationWidget::evmDetailModeChanged,
             evm_action, &QAction::setChecked);
     // The per-point nearest-reference search is only affordable up to 64
-    // constellation points, so above 64-QAM the mode cannot run. Grey the
+    // constellation points, so above 64-QAM the mode cannot run. Gray the
     // item out and say why instead of silently doing nothing. Re-evaluated
     // whenever the modulation changes.
     refreshEvmDetailAction();
@@ -1077,7 +1078,7 @@ void MainWindow::buildMenuBar() {
     peak_action->setCheckable(true);
     peak_action->setToolTip(
         "Overlay a slowly-decaying maximum trace (amber) over the live "
-        "spectrum — catches transients and intermittent carriers.");
+        "spectrum, which catches transients and intermittent carriers.");
     connect(peak_action, &QAction::toggled, [this](bool on) {
         spectrum_widget_->setPeakHold(on);
     });
@@ -1086,7 +1087,7 @@ void MainWindow::buildMenuBar() {
     avg_action->setObjectName("act_avg");
     avg_action->setCheckable(true);
     avg_action->setToolTip(
-        "Exponential moving average of the spectrum trace — steadies the "
+        "Exponential moving average of the spectrum trace. It steadies the "
         "noise floor for eyeballing levels (the waterfall stays live).");
     connect(avg_action, &QAction::toggled, [this](bool on) {
         spectrum_widget_->setAveraging(on);
@@ -1127,9 +1128,9 @@ void MainWindow::buildMenuBar() {
     theme_action->setObjectName("act_theme");
     theme_action->setCheckable(true);
     theme_action->setToolTip(
-        "Switch the whole UI — panels, dialogs and the custom-painted "
-        "instruments (spectrum, constellation, eye, scope, meters) — to a "
-        "light palette. Signal colours stay the same in both themes.");
+        "Switch the whole UI (panels, dialogs, and the custom-painted "
+        "instruments: spectrum, constellation, eye, scope, meters) to a "
+        "light palette. Signal colors stay the same in both themes.");
     connect(theme_action, &QAction::toggled, this, [this](bool light) {
         applyTheme(light);
     });
@@ -1342,7 +1343,7 @@ void MainWindow::buildStatusBar() {
     // working. "TX 0  RX 0" while nothing's transmitting; counters tick
     // up at ~30 fps once TX is enabled. Green when frames are flowing,
     // amber if engine is running but no frames, red if engine is stopped.
-    status_engine_ = new QLabel("ENGINE — starting…");
+    status_engine_ = new QLabel("ENGINE: starting…");
     status_engine_->setStyleSheet("color:#FF9F0A;font-size:11px;"
                                    "font-family:'SF Mono',Menlo,'DejaVu Sans Mono',monospace;");
     status_engine_->setMinimumWidth(150);
@@ -1382,7 +1383,7 @@ void MainWindow::buildStatusBar() {
     statusBar()->addPermanentWidget(status_preset_);
     statusBar()->addPermanentWidget(new QLabel("  "));
 
-    // Colour every label that carries an inline stylesheet through the
+    // Color every label that carries an inline stylesheet through the
     // theme tokens, and seed the preset name from AppState.
     restyleStatusBar();
     refreshPresetLabel();
@@ -1622,7 +1623,7 @@ void MainWindow::announceTx() {
     tx_progress_.restart();
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        tx_frames_seen_ = state_.stats.frames_tx;
+        tx_frames_seen_ = state_.stats.frames_tx + state_.engine_status.carrier2.stats.frames_tx;
     }
     watchTx();
 }
@@ -1631,12 +1632,26 @@ void MainWindow::watchTx() {
     bool on;
     uint64_t frames;
     int radio;
-    QString mode, engine_refusal;
+    QString mode, engine_refusal, second_note;
     LinkRateInputs in;
+    // With carrier 2 built: whether each carrier has an enabled stream.
+    bool second_on = false, second_refused = false, first_bare = false, second_bare = false;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         on     = state_.tx_enabled;
-        frames = state_.stats.frames_tx;
+        // The frames of both carriers: one may send while the other cannot.
+        const CarrierReadout& second = state_.engine_status.carrier2;
+        frames = state_.stats.frames_tx + second.stats.frames_tx;
+        if (state_.carrier2.enabled && second.enabled) {
+            second_on      = second.running;
+            second_refused = !second.running;
+            second_note    = QString::fromStdString(second.note);
+            uint32_t enabled = 0;
+            for (size_t i = 0; i < MAX_STREAMS; ++i)
+                if (state_.stream_configs[i].enabled) enabled |= 1u << i;
+            first_bare  = second.running && state_.carrier1StreamMask() == 0;
+            second_bare = second.running && (state_.carrier2.stream_mask & enabled) == 0;
+        }
         radio  = state_.engine_status.radio_audio_state;
         engine_refusal = QString::fromStdString(state_.engine_status.link_refusal);
         mode = state_.frame.layered_mode != 0
@@ -1666,6 +1681,14 @@ void MainWindow::watchTx() {
     tx_frames_seen_ = frames;
     if (sent || !tx_progress_.isValid()) tx_progress_.restart();
 
+    // What keeps one carrier off the air although the other may send.
+    QStringList silent;
+    if (first_bare) silent << "Carrier 1 sends nothing: it has no enabled stream.";
+    else if (second_on && !engine_refusal.isEmpty()) silent << "Carrier 1 sends nothing: " + engine_refusal;
+    if (second_bare) silent << "Carrier 2 sends nothing: it has no enabled stream.";
+    else if (second_refused && !second_note.isEmpty()) silent << "Carrier 2 sends nothing: " + second_note;
+    else if (second_on && second_note.contains("Carrier 2 sends nothing")) silent << second_note;
+
     QString why;
     bool refused = true;   // false: nothing is known against it
     if (engine_.isStarting()) {
@@ -1690,8 +1713,15 @@ void MainWindow::watchTx() {
                 // Up to one frame passes between two frames going out.
                 const qint64 limit_ms = 10000 + static_cast<qint64>(rate.frame_s * 1000.0);
                 const qint64 waited = tx_progress_.elapsed();
-                // A second lets a corrected setting reach the engine.
-                if (!engine_refusal.isEmpty() && waited > 1000)
+                // A second lets a corrected setting reach the engine. With carrier 2
+                // running, its next frame is waited for too before carrier 1's refusal
+                // is taken for the station's.
+                const qint64 second_ms = second_on
+                    ? static_cast<qint64>(carrierLinkRate(in, 1).frame_s * 1000.0) : 0;
+                if (first_bare && second_bare && waited > 1000)
+                    why = "neither carrier has an enabled stream. Assign one in the stream "
+                          "panel, or turn carrier 2 off.";
+                else if (!engine_refusal.isEmpty() && waited > 1000 + second_ms)
                     why = engine_refusal;
                 else if (waited > limit_ms)
                     why = QString("no frame has gone out for %1 s. See the Info panel.")
@@ -1702,7 +1732,7 @@ void MainWindow::watchTx() {
     // The time without a frame counts from the end of a refusal or a stop.
     if (!refused && tx_refused_) tx_progress_.restart();
     tx_refused_ = refused;
-    tx_panel_->setTxBlocked(why);
+    tx_panel_->setTxBlocked(why, silent.join(" "));
     if (!why.isEmpty()) {
         if (tx_said_ != TxSaid::Blocked || why != tx_why_)
             statusBar()->showMessage("TX ON, but nothing is sent: " + why, 8000);
@@ -1912,8 +1942,8 @@ void MainWindow::showAboutDialog() {
     l->addWidget(title);
 
     // Subtitle
-    auto* sub = new QLabel("Digital voice, down to earth\nDigital audio over FM SCA — open OFDM, open codecs");
-    // Foreground-only colours come from the theme tokens: an inline colour
+    auto* sub = new QLabel("Digital voice, down to earth\nDigital audio over FM SCA: open OFDM, open codecs");
+    // Foreground-only colors come from the theme tokens: an inline color
     // outranks the light sheet, and a near-white one on the light dialog
     // ground is unreadable.
     sub->setStyleSheet(QString("color: %1; font-size: 13px; line-height: 1.4;")
@@ -2137,9 +2167,9 @@ void MainWindow::setOperateMode(bool on) {
     }
     operate_mode_ = on;
     statusBar()->showMessage(
-        on ? "Operate mode — engineering panels hidden (View menu or "
+        on ? "Operate mode: engineering panels hidden (View menu or "
              "toolbar restores the full cockpit)"
-           : "Engineer mode — full cockpit", 3000);
+           : "Engineer mode: full cockpit", 3000);
 }
 
 void MainWindow::showWelcomeTour() {
@@ -2157,7 +2187,7 @@ void MainWindow::showWelcomeTour() {
     auto* icon = new QLabel;
     icon->setPixmap(QPixmap(":/icon/groundwave_32.png"));
     head->addWidget(icon);
-    auto* title = new QLabel("Groundwave — digital voice, down to earth");
+    auto* title = new QLabel("Groundwave: digital voice, down to earth");
     title->setStyleSheet(QString("font-size: 16px; color: %1;")
                              .arg(style::textMain().name()));
     head->addWidget(title, 1);
@@ -2167,10 +2197,10 @@ void MainWindow::showWelcomeTour() {
         "<style>li { margin-bottom: 7px; }</style>"
         "<ul>"
         "<li><b>Transmit:</b> press <b>TX</b> on the Controls panel (or "
-        "<b>F5</b>). The built-in loopback runs the full TX→RX chain — no "
+        "<b>F5</b>). The built-in loopback runs the full TX→RX chain, with no "
         "hardware needed. Presets load with <b>Ctrl+1</b> to <b>Ctrl+9</b> and <b>Ctrl+0</b>.</li>"
-        "<li><b>Tune by hand:</b> drag the blue band lines on the spectrum "
-        "— the center line moves Fc, the edges set the bandwidth.</li>"
+        "<li><b>Tune by hand:</b> drag the blue band lines on the spectrum"
+        ": the center line moves Fc, the edges set the bandwidth.</li>"
         "<li><b>Look around:</b> right-drag zooms the frequency axis, "
         "Ctrl+wheel zooms at the pointer, double-click resets.</li>"
         "<li><b>Simplify:</b> <b>Operate mode</b> (toolbar) hides the "

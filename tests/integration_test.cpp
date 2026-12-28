@@ -1094,7 +1094,7 @@ void test_sync_hardening_paths() {
 // range is fs/(2*sym_len) ~ +/-83 Hz. This sweep asserts ZERO info-bit errors
 // on a clean channel across the swept offsets (kept inside the capture range
 // with margin). Offsets beyond the capture range need integer-CFO correction,
-// which is still report-only (SOTA roadmap).
+// which is still report-only.
 // =========================================================================
 void test_cfo_robustness() {
     std::printf("\n=== Test 11: CFO robustness of the default RX path ===\n");
@@ -1153,7 +1153,7 @@ void test_selective_channel_llr() {
     std::printf("\n=== Test 12: selective-channel LLR weighting (A/B) ===\n");
     // Recalibrated by making the CHANNEL harder, not the bar lower.
     // OLD channel: echo at delay 3, amplitude 0.7, |H|^2 in ~[0.09, 2.89]
-    // (-10.5 dB fades). The run-based channel estimator now equalises that
+    // (-10.5 dB fades). The run-based channel estimator now equalizes that
     // channel so well that the SCALAR arm decodes it with zero errors at the
     // 64-QAM 2/3 @ 20 dB and 256-QAM 1/2 @ 22 dB points (it measured 668 and
     // 1088 errors before), so "per-bin beats scalar" had nothing left to
@@ -1332,7 +1332,7 @@ void test_acquisition_timing_offset() {
         }
 
         // Optional per-sample timing drift: resample the frame by (1+ppm) via
-        // nearest-neighbour. Small ppm exercises trackTiming's tolerance window
+        // nearest-neighbor. Small ppm exercises trackTiming's tolerance window
         // without breaking the within-CP guard.
         ComplexBuf body = frame;
         if (drift_ppm != 0.f) {
@@ -1370,7 +1370,7 @@ void test_acquisition_timing_offset() {
         // localizes within one symbol) cannot place it. fineSync cross-
         // correlates against the known ZC long-preamble body; given a wide
         // search_range it scans the whole buffer and locks onto the exact body
-        // start. This is the path the new wiring exposes. We centre the scan on
+        // start. This is the path the new wiring exposes. We center the scan on
         // the buffer mid-point with a range covering the full buffer.
         OFDMSynchronizer sync(ofdm);
         OFDMDemodulator  demod(ofdm);
@@ -1380,11 +1380,11 @@ void test_acquisition_timing_offset() {
         size_t pre_start = 0;
         {
             // Body is at preamble_start + short_total + cp; scan the entire
-            // buffer for it (centre + range spans [0, size)).
-            int centre = static_cast<int>(buf.size() / 2);
+            // buffer for it (center + range spans [0, size)).
+            int center = static_cast<int>(buf.size() / 2);
             size_t wide = buf.size();
             SyncResult fr;
-            if (sync.fineSync(buf, centre, fr, wide) && fr.valid) {
+            if (sync.fineSync(buf, center, fr, wide) && fr.valid) {
                 long ps = static_cast<long>(fr.timing_offset)
                         - static_cast<long>(cp) - static_cast<long>(short_total);
                 if (ps < 0) ps = 0;

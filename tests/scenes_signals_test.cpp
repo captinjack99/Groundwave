@@ -259,7 +259,7 @@ void three(const std::string& what, size_t runs, long only, double fs, const OFD
         for (int k = bare_only ? 2 : 0; k < 3; ++k) {
             if (k == 2) { of.clear(); y = make(i, false, of); }
             CarrierRx rx(configOf(p, k > 0));
-            if (k == 2) { CarrierRx::TrackingForTest t; t.no_preambles = true; rx.setTrackingForTest(t); }
+            if (k == 2) { CarrierRx::TrackingForTest t; rx.setTrackingForTest(t); }
             if (only >= 0) std::printf("    %s\n", kWho[k]);
             const Result r = listen(rx, y, fs, of, only >= 0);
             s[k].add(r);

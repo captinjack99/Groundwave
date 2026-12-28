@@ -392,7 +392,9 @@ float linkModeLpLossPointDb(uint8_t mode_index) {
 std::string linkModeName(uint8_t mode_index) {
     const LinkMode* m = linkMode(mode_index);
     if (!m) return "mode " + std::to_string(mode_index);
-    if (!m->hierarchy) return std::string(modulationName(m->mod)) + " " + fecRateName(m->rate);
+    if (!m->hierarchy)   // " x4": every cell is sent four times
+        return std::string(modulationName(m->mod)) + " " + fecRateName(m->rate) +
+               (m->repeat > 1 ? " x" + std::to_string(m->repeat) : std::string());
     return std::string("Mid ") + fecRateName(linkMode(m->hp_mode)->rate) + " + Side " +
            fecRateName(linkMode(m->lp_mode)->rate) + ", ratio " + std::to_string(m->hierarchy);
 }

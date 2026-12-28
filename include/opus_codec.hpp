@@ -83,7 +83,7 @@ struct OpusConfig {
     // 10% bitrate at expected_loss_perc=10. Tells Opus how much
     // resilience to encode against random per-packet loss.
     //
-    // LBRR exists only in SILK/hybrid mode, so this is honoured on VOICE
+    // LBRR exists only in SILK/hybrid mode, so this is honored on VOICE
     // streams and forced off on MUSIC ones. libopus additionally refuses to
     // leave CELT for FEC unless the loss estimate exceeds 8 %, so a voice
     // stream's estimate is raised to at least kMinFecLossPerc.

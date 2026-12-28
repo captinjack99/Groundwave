@@ -110,7 +110,7 @@ inline std::string loadPreset(AppState& s, int slot) {
         then = presetRateInputs(s, pc);
     }
     // Two carriers' filters are planned for this: not under the lock.
-    const LinkRate rate = carrierLinkRate(then, 0);
+    const LinkRate rate = presetLinkRate(then);
     if (!rate.ok && carrierLinkRate(now, 0).ok) {
         then.carrier2.enabled = false;
         return now.carrier2.enabled && carrierLinkRate(then, 0).ok

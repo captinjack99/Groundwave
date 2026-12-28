@@ -1658,6 +1658,31 @@ void testDeviceRateAutomatic() {
               "device section without a rate: 48000 Hz with a note, not the session's rate");
     }
 
+    // A file that leaves blocks out loads their defaults, not what the session held.
+    {
+        const auto used = std::make_unique<AppState>();
+        used->tx_gain_db = -7.f;
+        used->link_budget.tx_power_w = 123.f;
+        used->alarm_thresh.level_low_db = -33.f;
+        used->stream_configs[0].bitrate_bps = 9000;
+        used->stream_configs[3].enabled = true;
+        std::snprintf(used->presets[2].name, sizeof(used->presets[2].name), "Mine");
+        used->active_preset_slot = 3;
+        std::vector<std::string> said;
+        check(loadC("{\"version\":4,\"carriers\":[{}],\"streams\":[{\"name\":\"One\"}]}", *used, said, refusal),
+              "a file with few blocks loads: " + refusal);
+        const auto fresh = std::make_unique<AppState>();
+        check(used->tx_gain_db == fresh->tx_gain_db &&
+                  used->link_budget.tx_power_w == fresh->link_budget.tx_power_w &&
+                  used->alarm_thresh.level_low_db == fresh->alarm_thresh.level_low_db &&
+                  used->active_preset_slot == fresh->active_preset_slot,
+              "gain, link budget, alarms, and active preset left out: the defaults");
+        check(used->stream_configs[0].bitrate_bps == fresh->stream_configs[0].bitrate_bps &&
+                  !used->stream_configs[3].enabled,
+              "what a short stream list leaves out: the defaults");
+        check(used->presets[2].getName() == fresh->presets[2].getName(), "presets left out: the factory's");
+    }
+
     // Hostile markers: a value that is not a boolean is refused, like every
     // other wrong-type key of a version 4 file, and the state stays as it was.
     // The sentence says what to write and does not claim anything is kept.
@@ -3342,6 +3367,62 @@ void testFoldRule() {
             }
 }
 
+/** "station_name", each stream's "name", and "listen_off": optional keys, kept
+ *  through a save and a load, and never able to hold what cannot go on the air. */
+void testServiceKeys() {
+    std::printf("\n=== station name, stream names, streams turned off ===\n");
+    const auto load = [](const std::string& json, AppState& s, std::vector<std::string>& notes) {
+        std::string refusal;
+        const bool ok = loadConfigDocument(json, s, notes, refusal);
+        check(ok, "loads: " + refusal);
+    };
+    const auto noted = [](const std::vector<std::string>& notes, const std::string& part) {
+        return std::any_of(notes.begin(), notes.end(),
+                           [&](const std::string& n) { return contains(n, part); });
+    };
+    AppState a;
+    check(a.station_name[0] == '\0' && a.rx_streams_off == 0 && a.stream_configs[0].name[0] == '\0',
+          "by default no name, and every stream is heard");
+    std::snprintf(a.station_name, sizeof a.station_name, "%s", "Radio \xC3\x9Cn \"q\" \\ x");
+    std::snprintf(a.stream_configs[2].name, sizeof a.stream_configs[2].name, "%s", "Weather");
+    a.rx_streams_off = (1u << 0) | (1u << 6);
+    const std::string json = serializeConfig(a);
+    check(contains(json, "\"version\":5"), "the version stays 5");
+    AppState b;
+    std::vector<std::string> notes;
+    load(json, b, notes);
+    check(std::strcmp(b.station_name, a.station_name) == 0 &&
+          std::strcmp(b.stream_configs[2].name, "Weather") == 0 && b.rx_streams_off == a.rx_streams_off,
+          "all three come back");
+    check(notes.empty() && sameDocument(a, b), "nothing to note, and the same document again");
+
+    AppState c;
+    notes.clear();
+    load(v4("{}"), c, notes);
+    check(c.station_name[0] == '\0' && c.rx_streams_off == 0, "a file without the keys keeps the defaults");
+
+    refused(v4("{}", "\"station_name\":17"), "station_name: not a string", "a station name that is a number");
+    refused(v4("{}", "\"listen_off\":\"1\""), "listen_off: not an array", "listen_off that is a string");
+    refused(v4("{}", "\"streams\":[{\"name\":[]}]"), "name: not a string", "a stream name that is a list");
+
+    AppState d;
+    notes.clear();
+    load(v4("{}", "\"listen_off\":[-1,7,2.5,\"3\",1e300,null,{},4,4]"), d, notes);
+    check(d.rx_streams_off == (1u << 4), "only whole stream numbers from 0 to 6 count");
+    check(noted(notes, "listen_off: an entry"), "and the others are noted");
+
+    notes.clear();
+    load(v4("{}", "\"station_name\":\"  A\\u0007B\\u202EC\\n" + std::string(100, 'x') + "  \""), d, notes);
+    check(std::strlen(d.station_name) <= kServiceNameBytes && cleanServiceName(d.station_name) == d.station_name &&
+          std::strncmp(d.station_name, "ABCx", 4) == 0, "control and direction characters and the excess are gone");
+    check(noted(notes, "station_name: cannot go on the air"), "and it is noted");
+    std::string umlauts;
+    for (int i = 0; i < 40; ++i) umlauts += "\xC3\xBC";
+    notes.clear();
+    load(v4("{}", "\"station_name\":\"" + umlauts + "\""), d, notes);
+    check(std::strlen(d.station_name) == 30, "a long name is cut between characters");
+}
+
 int main(int argc, char** argv) {
     const std::string part = argc > 1 ? argv[1] : "";
     if (argc > 2 || (!part.empty() && part != "agreement" && part != "rest")) {
@@ -3382,6 +3463,7 @@ int main(int argc, char** argv) {
     testLoaderAgreesWithEngine();
     testWholeNumbers();
     testMutatedFilesAreStable();
+    testServiceKeys();
     std::printf("\n--- config_v4_test: %d passed, %d failed ---\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

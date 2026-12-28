@@ -652,9 +652,9 @@ void testCapacity(const std::vector<RefPlan>& plans) {
         const uint8_t mode = (i % 2) ? kM12 : kM48;
         const uint8_t K = linkPreambleLongSymsFor(mode, p.ofdm);
         const std::string w = tag(p, mode, "");
-        const AirRate a = airNetRate(p.plan, mode, AirStage::StageA, false, K);
-        const AirRate s = airNetRate(p.plan, mode, AirStage::StageA, true, K);
-        const AirRate e = airNetRate(p.plan, mode, AirStage::EndState, false, K);
+        const AirRate a = airNetRate(p.plan, mode, AirPreambles::Cadence, false, K);
+        const AirRate s = airNetRate(p.plan, mode, AirPreambles::Cadence, true, K);
+        const AirRate e = airNetRate(p.plan, mode, AirPreambles::None, false, K);
         check(a.ok && s.ok && e.ok, (w + "rates accepted").c_str());
         checkEq(a.payload_bytes, bytes[i], w + "stage a payload bytes a superframe");
         checkEq(e.payload_bytes, bytes[i], w + "end state payload bytes a superframe");
@@ -666,15 +666,15 @@ void testCapacity(const std::vector<RefPlan>& plans) {
     }
     // The shown arithmetic.
     {
-        const AirRate a = airNetRate(plans[0].plan, 48, AirStage::StageA, false, 5);
+        const AirRate a = airNetRate(plans[0].plan, 48, AirPreambles::Cadence, false, 5);
         checkEq(a.n_pre, 16, "FFT 64: preambles a superframe");
         checkEq(a.preamble_samples, 8 * 72, "FFT 64: padded preamble samples");
         checkEq(a.air_samples, 64 * 59 * 72 + 16 * 8 * 72, "FFT 64: air samples");   // 23.424 s at 12 kHz = 281,088
         checkEq(a.air_samples, 281088, "FFT 64: 23.424 s");
-        const AirRate sw = airNetRate(plans[1].plan, 12, AirStage::StageA, true, 2);
+        const AirRate sw = airNetRate(plans[1].plan, 12, AirPreambles::Cadence, true, 2);
         checkEq(sw.payload_bytes, 35008, "SSB mode 12 with the switch: 64 periods of 547 bytes");
-        checkEq(airNetRate(plans[1].plan, 48, AirStage::StageA, true, 4).payload_bytes, 3840, "SSB mode 48 with the switch");
-        check(!airNetRate(plans[0].plan, 48, AirStage::EndState, true, 2).ok, "end state with preamble restarts is refused");
+        checkEq(airNetRate(plans[1].plan, 48, AirPreambles::Cadence, true, 4).payload_bytes, 3840, "SSB mode 48 with the switch");
+        check(!airNetRate(plans[0].plan, 48, AirPreambles::None, true, 2).ok, "end state with preamble restarts is refused");
     }
 }
 

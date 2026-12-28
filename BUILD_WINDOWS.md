@@ -251,8 +251,8 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 `
 `-DBUILD_GUI=OFF` needs no Qt at all: the Qt lookup and the `gw_gui` library
 both live inside the `if(BUILD_GUI)` block, and every ctest suite — `gui_test`
 included, which is compiled with `GW_HEADLESS` — links `gw_core` only. The
-exceptions are the `engine_test_*` programs, `gui_rate_test`, and
-`gui_session_test`, which run the Qt-based engine or main window and are
+exceptions are the `engine_test_*` programs, `gui_rate_test`,
+`gui_repair_test`, `gui_session_test`, and `stereo_send_test`, which run the Qt-based engine or main window and are
 therefore registered only in a GUI build.
 
 ```powershell

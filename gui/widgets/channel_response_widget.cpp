@@ -90,7 +90,7 @@ void ChannelResponseWidget::paintEvent(QPaintEvent*) {
         f.setPixelSize(11);
         p.setFont(f);
         p.drawText(r, Qt::AlignCenter,
-                   "Channel response — waiting for acquisition");
+                   "Channel response: waiting for acquisition");
     }
 
     // Title

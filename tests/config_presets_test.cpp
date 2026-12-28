@@ -8,8 +8,10 @@
 #include "carrier_link.hpp"
 #include "channelizer.hpp"
 #include "config_json.hpp"
+#include "link_rate.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <deque>
 #include <memory>
@@ -142,6 +144,146 @@ void decode(const AppState& st, const CarrierPlan& plan, const std::string& what
     check(rx.stats().acquisitions == 1 && rx.stats().locks_lost == 0, what + ": one lock, kept");
 }
 
+const char* wordOf(AirPreambles how) { return detail::preamblesToStr(how); }
+
+constexpr AirPreambles kSettings[3] = {AirPreambles::Cadence, AirPreambles::Beacon, AirPreambles::None};
+
+// The net rate every readout shows against what the transmitter puts on the
+// air over its second superframe (the first starts with a preamble whatever is
+// set): the packet room of its frames by the samples they take.
+void shownAgainstSent(int slot, uint32_t device_rate, const std::string& name) {
+    double shown[3] = {}, sent[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        const auto st = std::make_unique<AppState>();
+        st->applyPreset(slot);
+        st->modem.sample_rate = device_rate;
+        st->frame.preambles = kSettings[i];
+        CarrierLinkConfig cfg;
+        const LinkRate rate = carrierLinkRate(linkRateInputs(*st), 0, &cfg);
+        check(rate.ok && cfg.air.preambles == kSettings[i], name + ": the rate follows the setting: " + rate.refusal);
+        if (!rate.ok) return;
+        shown[i] = rate.net_bps;
+        CarrierTx tx(cfg);
+        ComplexBuf out;
+        for (int f = 0; f < 64; ++f) tx.emitFrame(out);
+        uint64_t bytes = 0, samples = 0;
+        for (int f = 0; f < 64; ++f) {
+            bytes += tx.framePayloadBytes(0) + tx.framePayloadBytes(1);
+            out.clear();
+            samples += tx.emitFrame(out);
+        }
+        sent[i] = 8.0 * static_cast<double>(bytes) * cfg.ofdm.sample_rate / static_cast<double>(samples);
+        check(std::abs(sent[i] - shown[i]) <= 0.005 * shown[i],
+              name + ", " + wordOf(kSettings[i]) + ": shown " + std::to_string(shown[i]) +
+                  " b/s, sent " + std::to_string(sent[i]));
+    }
+    std::printf("  %-22s shown/sent b/s: cadence %.0f/%.0f, beacon %.0f/%.0f, none %.0f/%.0f\n",
+                name.c_str(), shown[0], sent[0], shown[1], sent[1], shown[2], sent[2]);
+    check(shown[0] < shown[1] && shown[1] < shown[2], name + ": fewer preambles leave more for packets");
+}
+
+// Stereo set by hand on one layer: no preset takes it away, and a saved preset
+// brings it back, for the streams that had it, also out of a file.
+void stereoByHand() {
+    const auto st = std::make_unique<AppState>();
+    st->applyPreset(2);
+    st->stream_configs[0].channels = 2;
+    st->applyPreset(3);
+    check(st->stream_configs[0].channels == 2 && st->stream_configs[1].channels == 1,
+          "a preset of one layer leaves a stereo stream as it is");
+    st->saveToPreset(kCustomPresetSlot);
+    int layered = -1;
+    for (int slot = 0; slot < static_cast<int>(NUM_PRESETS); ++slot)
+        if (st->presets[static_cast<size_t>(slot)].valid && st->presets[static_cast<size_t>(slot)].frame.layered_mode) layered = slot;
+    const auto back = std::make_unique<AppState>();
+    std::vector<std::string> notes;
+    std::string refusal;
+    const bool loads = loadConfigDocument(serializeConfig(*st), *back, notes, refusal);
+    check(loads, "the file loads: " + refusal);
+    check(back->presets[static_cast<size_t>(kCustomPresetSlot)].stereo_streams == 1u, "a file keeps the preset's stereo streams");
+    for (AppState* s : {st.get(), back.get()}) {
+        s->applyPreset(layered);
+        s->applyPreset(1);
+        check(s->stream_configs[0].channels == 1, "after two layers and a mono preset: one channel");
+        s->applyPreset(kCustomPresetSlot);
+        check(s->stream_configs[0].channels == 2 && s->stream_configs[1].channels == 1,
+              "the saved preset brings the stereo back, for its stream only");
+    }
+}
+
+// What a file leaves out goes back to the default, the names and the streams
+// turned off with it.
+void namesNotInAFile() {
+    const auto st = std::make_unique<AppState>();
+    std::snprintf(st->station_name, sizeof st->station_name, "Yesterday");
+    std::snprintf(st->stream_configs[0].name, sizeof st->stream_configs[0].name, "Old");
+    st->rx_streams_off = 1u;
+    std::vector<std::string> notes;
+    std::string refusal;
+    const bool loads = loadConfigDocument("{\"version\": 3}", *st, notes, refusal);
+    check(loads, "an almost empty file loads: " + refusal);
+    check(st->station_name[0] == '\0' && st->stream_configs[0].name[0] == '\0' && st->rx_streams_off == 0,
+          "no name and no stream turned off is left of the session before");
+}
+
+// "preambles" in a file: written and read for both carriers, held by a custom
+// preset, the default where the file has none, and refused when unknown.
+void preamblesInAFile() {
+    const auto st = std::make_unique<AppState>();
+    st->applyPreset(1);
+    for (const AirPreambles how : kSettings) {
+        st->frame.preambles = how;
+        st->saveToPreset(kCustomPresetSlot);
+        const std::string doc = serializeConfig(*st);
+        const auto back = std::make_unique<AppState>();
+        back->frame.preambles = AirPreambles::None;
+        std::vector<std::string> notes;
+        std::string refusal;
+        const bool ok = loadConfigDocument(doc, *back, notes, refusal);
+        check(ok && back->frame.preambles == how, std::string("a file keeps \"") + wordOf(how) + "\": " + refusal);
+        back->frame.preambles = AirPreambles::Cadence;
+        back->applyPreset(kCustomPresetSlot);
+        check(back->frame.preambles == how, std::string("a custom preset keeps \"") + wordOf(how) + "\"");
+    }
+    st->frame.preambles = AirPreambles::None;
+    st->saveToPreset(kCustomPresetSlot);
+    const std::string doc = serializeConfig(*st);
+    // Every "preambles" of the document: its value replaced, or with "" the
+    // member taken out (another one always follows it).
+    const auto edited = [&](const std::string& to) {
+        std::string d = doc;
+        const std::string key = "\"preambles\"";
+        for (size_t at = d.find(key); at != std::string::npos; at = d.find(key, at)) {
+            if (to.empty()) {
+                d.erase(at, d.find(',', at) + 1 - at);
+                continue;
+            }
+            const size_t open = d.find('"', d.find(':', at));
+            d.replace(open + 1, d.find('"', open + 1) - open - 1, to);
+            at += key.size();
+        }
+        return d;
+    };
+    {
+        const auto back = std::make_unique<AppState>();
+        back->frame.preambles = AirPreambles::Cadence;
+        std::vector<std::string> notes;
+        std::string refusal;
+        const bool ok = loadConfigDocument(edited(""), *back, notes, refusal);
+        check(ok && back->frame.preambles == AirPreambles::Beacon, "a file without \"preambles\" gives the default: " + refusal);
+    }
+    {
+        const auto back = std::make_unique<AppState>();
+        std::vector<std::string> notes;
+        std::string refusal;
+        const bool ok = loadConfigDocument(edited("often"), *back, notes, refusal);
+        std::string said = refusal;
+        for (const std::string& n : notes) said += " | " + n;
+        check(!ok && said.find("preambles: unknown value 'often'") != std::string::npos,
+              "an unknown word is refused by name: " + said);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -150,6 +292,19 @@ int main() {
     int stereo = 0;
     for (const PresetConfig& p : base->presets) stereo += p.valid && p.frame.layered_mode != 0;
     check(stereo == 3, "three presets of stereo on two layers");
+    {
+        // Two channels for a preset of two layers, and one again after it.
+        const auto st = std::make_unique<AppState>();
+        for (int slot = 0; slot < static_cast<int>(NUM_PRESETS); ++slot) {
+            const PresetConfig& p = base->presets[static_cast<size_t>(slot)];
+            if (!p.valid || p.frame.layered_mode == 0) continue;
+            st->applyPreset(slot);
+            check(st->stream_configs[0].channels == 2, "a stereo preset gives the stream two channels");
+            st->applyPreset(1);
+            check(st->stream_configs[0].channels == 1, "a preset without stereo after it gives one");
+        }
+    }
+    stereoByHand();
     check(!base->presets[static_cast<size_t>(kCustomPresetSlot)].valid, "the Custom slot is empty");
     for (int slot = 0; slot < static_cast<int>(NUM_PRESETS); ++slot) {
         if (!base->presets[static_cast<size_t>(slot)].valid) continue;
@@ -176,9 +331,12 @@ int main() {
             check(notes.empty(), what + ": the configuration checks change nothing" +
                                  (notes.empty() ? std::string() : ": " + notes.front()));
             decode(*st, carrierPlanOf(*st, 0), what);
+            if (first) shownAgainstSent(slot, rate, name);
         }
         check(lowest != 0, name + ": some device rate takes it");
     }
+    preamblesInAFile();
+    namesNotInAFile();
     std::printf("--- config_presets_test: %d passed, %d failed ---\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

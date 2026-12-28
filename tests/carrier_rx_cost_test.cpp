@@ -243,7 +243,7 @@ Outcome run(const std::string& what, size_t plan, const Scene& s, bool search, i
         CarrierRx rx(configOf(p, search));
         if (s.bare) {
             CarrierRx::TrackingForTest t;
-            t.no_preambles = true;
+
             rx.setTrackingForTest(t);
         }
         if (s.locked) {

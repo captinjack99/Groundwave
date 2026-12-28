@@ -107,7 +107,7 @@ ComplexBuf fracDelay(const ComplexBuf& x, double d) {
 
 // y[m] = x(m * ratio): a sample clock that runs 1/ratio times as fast as the
 // transmitter's. 97-tap Blackman-Harris windowed sinc evaluated per output
-// sample, normalised to unit DC gain.
+// sample, normalized to unit DC gain.
 ComplexBuf resampleBy(const ComplexBuf& x, double ratio) {
     const int K = 48;
     const long len = static_cast<long>(x.size());

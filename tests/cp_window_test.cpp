@@ -217,7 +217,7 @@ void testOOBSuppression() {
         p.cp_window_taper_pct = tapers[i];
         auto sig = buildPayload(p, target, 0xC11DA01u);
         auto sp  = measureSpectrumPower(sig, p, fft_meas);
-        // Normalise on in-band level so the comparison stays fair even
+        // Normalize on in-band level so the comparison stays fair even
         // when the windowing slightly attenuates the in-band signal.
         ratio[i] = sp.out_band_db - sp.in_band_db;
         std::printf("      taper %5.1f %%: in=%7.2f dB  out=%7.2f dB  "

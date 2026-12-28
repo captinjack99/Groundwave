@@ -67,6 +67,26 @@ CarrierModes modesOf(std::vector<uint8_t> m, uint8_t K = 0) {
     return c;
 }
 
+// The rates of the tables are those of a preamble at every place for one.
+CarrierModes cadenceModesOf(std::vector<uint8_t> m) {
+    CarrierModes c = modesOf(std::move(m));
+    c.preambles = AirPreambles::Cadence;
+    return c;
+}
+
+// With the preambles sent by default a superframe carries the same payload in
+// fewer samples.
+void checkDefaultRate(const OFDMParams& ofdm, uint8_t mode, const std::string& what) {
+    const CarrierLinkConfig full = makeCarrierLinkConfig(ofdm, cadenceModesOf({mode}));
+    const CarrierLinkConfig sent = makeCarrierLinkConfig(ofdm, modesOf({mode}));
+    const auto superframe = [](const CarrierLinkConfig& c) {
+        return static_cast<double>(kAirSuperframeFrames * carrierFrameSamples(c) +
+                                   carrierPreamblesIn(c, 0, kAirSuperframeFrames) * carrierPreambleSamples(c));
+    };
+    const double want = carrierNetBitrate(full, mode) * superframe(full) / superframe(sent);
+    check(std::fabs(carrierNetBitrate(sent, mode) - want) <= 1e-9 * want, what + ": rate with the default preambles");
+}
+
 template <class E>
 bool throwsA(const std::function<void()>& f, std::string* what = nullptr) {
     try {
@@ -122,7 +142,10 @@ void testPlans() {
 
         const CarrierLinkConfig dense = makeCarrierLinkConfig(r.ofdm, modesOf({12}));
         checkEq(dense.air.frame.symbols, r.S, n + ": S does not depend on the mode");
-        const double got48 = carrierNetBitrate(c, 48), got12 = carrierNetBitrate(dense, 12);
+        const double got48 = carrierNetBitrate(makeCarrierLinkConfig(r.ofdm, cadenceModesOf({48})), 48);
+        const double got12 = carrierNetBitrate(makeCarrierLinkConfig(r.ofdm, cadenceModesOf({12})), 12);
+        checkDefaultRate(r.ofdm, 48, n + ": mode 48");
+        checkDefaultRate(r.ofdm, 12, n + ": mode 12");
         std::printf("  %-22s mode 48 %9.3f  mode 12 %10.3f b/s\n", r.name, got48, got12);
         check(std::fabs(got48 - r.rate48) <= 0.5001, n + ": mode 48 rate");
         check(std::fabs(got12 - r.rate12) <= 0.5001, n + ": mode 12 rate");
@@ -130,8 +153,10 @@ void testPlans() {
     // The single-sideband plan as measured: two runs of 38, one data cell fewer.
     {
         const CarrierLinkConfig c = makeCarrierLinkConfig(ssbMeasured(), modesOf({48}));
-        const CarrierLinkConfig dense = makeCarrierLinkConfig(ssbMeasured(), modesOf({12}));
-        const double got48 = carrierNetBitrate(c, 48), got12 = carrierNetBitrate(dense, 12);
+        const double got48 = carrierNetBitrate(makeCarrierLinkConfig(ssbMeasured(), cadenceModesOf({48})), 48);
+        const double got12 = carrierNetBitrate(makeCarrierLinkConfig(ssbMeasured(), cadenceModesOf({12})), 12);
+        checkDefaultRate(ssbMeasured(), 48, "SSB measured: mode 48");
+        checkDefaultRate(ssbMeasured(), 12, "SSB measured: mode 12");
         std::printf("  %-22s mode 48 %9.3f  mode 12 %10.3f b/s\n", "SSB, two runs of 38", got48, got12);
         checkEq(c.air.plan.data_cells, 64, "SSB measured: D");
         checkEq(c.air.frame.symbols, 41, "SSB measured: S");
@@ -316,7 +341,7 @@ void testRefusedModes() {
             check(carrierNetBitrate(c, mode) == 0.0, "a refused mode has no rate");
             const AirModeInfo info = airModeInfo(mode);
             if (info.defined && !airInterleaver(c.air.plan, info, AirFraming::Broadcast).ok &&
-                airNetRate(c.air.plan, mode, AirStage::StageA, false, c.air.preamble_long_syms).ok)
+                airNetRate(c.air.plan, mode, AirPreambles::Cadence, false, c.air.preamble_long_syms).ok)
                 rated_but_refused.push_back(mode);
         }
         std::printf("  %-22s refused:%s\n", name, list.empty() ? " none" : list.c_str());

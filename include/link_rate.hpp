@@ -88,8 +88,6 @@ struct LinkRateInputs {
     CarrierState carrier2;
     ChannelRoute tx_route, rx_route;
     double   injection_percent = 0.0;
-    uint32_t carrier1_streams = 0;
-    uint32_t enabled_streams = 0;
     float    papr_reserve_fraction = 0.f;
 };
 
@@ -104,9 +102,6 @@ inline LinkRateInputs linkRateInputs(const AppState& s) {
     in.tx_route = s.carrier1_tx_route;
     in.rx_route = s.carrier1_rx_route;
     in.injection_percent = s.carrier1_injection_percent;
-    in.carrier1_streams  = s.carrier1StreamMask();
-    for (size_t i = 0; i < MAX_STREAMS; ++i)
-        if (s.stream_configs[i].enabled) in.enabled_streams |= (1u << i);
     in.papr_reserve_fraction = s.papr_reserve_fraction;
     return in;
 }
@@ -135,6 +130,7 @@ inline std::string rateLinkConfig(const OFDMParams& o, const FrameParams& frame,
     try {
         CarrierModes m;
         m.declared = {static_cast<uint8_t>(mode)};
+        m.preambles = frame.preambles;
         if (frame.profile_long_syms != 0)
             m.preamble_long_syms =
                 static_cast<uint8_t>(preambleLongSymsOfPlan(o, m.declared, frame));
@@ -149,14 +145,9 @@ inline std::string rateLinkConfig(const OFDMParams& o, const FrameParams& frame,
     return validateCarrierLinkConfig(out);
 }
 
-} // namespace detail
-
-/** The rate of carrier `index` (0 = carrier 1, 1 = carrier 2). Two carriers
- *  start together or not at all, so a refusal of either refuses both. Never
- *  throws. `built`, when given, receives the carrier's link configuration of a
- *  rate that runs. */
-inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index,
-                                CarrierLinkConfig* built = nullptr) {
+/** The rate of carrier `index` with every carrier that is switched on judged
+ *  together: a refusal of either refuses. */
+inline LinkRate stationLinkRate(const LinkRateInputs& in, size_t index, CarrierLinkConfig* built) {
     LinkRate r;
     const bool two = in.carrier2.enabled;
     if (index > 1 || (index == 1 && !two)) {
@@ -195,19 +186,6 @@ inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index,
             }
         r.refusal = carriersProblem(s);
         if (!r.refusal.empty()) return r;
-        if (two) {
-            const uint32_t claim = in.enabled_streams & in.carrier2.stream_mask;
-            if (claim == 0) {
-                r.refusal = "Carrier 2 carries no enabled stream; assign one in the stream "
-                            "panel or turn carrier 2 off.";
-                return r;
-            }
-            if (in.carrier1_streams == 0) {
-                r.refusal = "Carrier 1 carries no enabled stream (carrier 2 claims them all); "
-                            "leave at least one stream to carrier 1 or turn carrier 2 off.";
-                return r;
-            }
-        }
         CarrierLinkConfig cfg, other;
         for (size_t i = 0; i < n; ++i) {
             const std::string why = detail::rateLinkConfig(
@@ -229,7 +207,7 @@ inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index,
         for (int i = 0; i < layers; ++i) {
             const uint8_t base = linkModeOfLayer(mode, i);
             const AirModeInfo info = airModeInfo(base);
-            const AirRate rate = airNetRate(cfg.air.plan, base, AirStage::StageA,
+            const AirRate rate = airNetRate(cfg.air.plan, base, cfg.air.preambles,
                                             kAirPreambleRestarts, cfg.air.preamble_long_syms);
             const RSOuterPlan rs = planRSOuter(static_cast<size_t>(info.k / 8), info.rs_outer);
             r.layer_bps[i] = layerNetBitrate(cfg, mode, i);
@@ -258,6 +236,34 @@ inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index,
     } catch (const std::exception& e) {
         r = LinkRate{};
         r.refusal = e.what();
+    }
+    return r;
+}
+
+} // namespace detail
+
+/** The rate of carrier `index` (0 = carrier 1, 1 = carrier 2). As in the engine,
+ *  a fault of carrier 2 leaves carrier 1 running, so carrier 1 has the rate it
+ *  has alone; a carrier without a stream has its rate too. Never throws.
+ *  `built`, when given, receives the carrier's link configuration of a rate
+ *  that runs. */
+inline LinkRate carrierLinkRate(const LinkRateInputs& in, size_t index,
+                                CarrierLinkConfig* built = nullptr) {
+    LinkRate r = detail::stationLinkRate(in, index, built);
+    if (r.ok || index != 0 || !in.carrier2.enabled) return r;
+    LinkRateInputs alone = in;
+    alone.carrier2.enabled = false;
+    LinkRate one = detail::stationLinkRate(alone, 0, built);
+    return one.ok ? one : r;
+}
+
+/** The rate a preset is offered with: carrier 1's, and no rate when the preset
+ *  would leave carrier 2 refused, which the reason then tells. */
+inline LinkRate presetLinkRate(const LinkRateInputs& in) {
+    LinkRate r = carrierLinkRate(in, 0);
+    if (r.ok && in.carrier2.enabled) {
+        const LinkRate second = carrierLinkRate(in, 1);
+        if (!second.ok) r = second;
     }
     return r;
 }

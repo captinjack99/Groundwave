@@ -355,7 +355,10 @@ void measureDriftZero(size_t nframes, uint32_t seeds) {
 // subcarriers (the figures printed on each line as "without the follower").
 // What the follower still loses is the stretch after a lock, before a rate is
 // known (the same count of codewords at 20, 30, and 40 frames), and the interval
-// in which the drift reverses. A faster drift than these stops the tune-in: see
+// in which the drift reverses. Both are longer with one preamble a superframe
+// than with one in front of every frame (96.0 % for 98.8 at 4 Hz/s, 92.1 % for
+// 93.9 where 2.5 Hz/s reverse): the pilots alone read the offset, once a frame of
+// 1.5 s. A faster drift than these stops the tune-in: see
 // follow_drift_rate in carrier_link.hpp.
 void testDriftRate() {
     std::printf("=== 14p: drift-rate follower ===\n");
@@ -363,11 +366,11 @@ void testDriftRate() {
     const size_t frames = 40;
     const G gates[] = {
         {"64-QAM 2/3, 35 dB, 2.5 Hz/s ramp",        Modulation::QAM64,   FECRate::Rate_2_3, 35.0, 2.5, 0, 0.97},
-        {"64-QAM 2/3, 35 dB, 4 Hz/s ramp",          Modulation::QAM64,   FECRate::Rate_2_3, 35.0, 4.0, 0, 0.97},
+        {"64-QAM 2/3, 35 dB, 4 Hz/s ramp",          Modulation::QAM64,   FECRate::Rate_2_3, 35.0, 4.0, 0, 0.95},
         {"1024-QAM 8/9, 45 dB, 1 Hz/s ramp",        Modulation::QAM1024, FECRate::Rate_8_9, 45.0, 1.0, 0, 0.95},
         {"1024-QAM 8/9, 45 dB, 2 Hz/s ramp",        Modulation::QAM1024, FECRate::Rate_8_9, 45.0, 2.0, 0, 0.90},
         {"1024-QAM 8/9, 45 dB, 2 Hz/s reversing",   Modulation::QAM1024, FECRate::Rate_8_9, 45.0, 2.0, 1, 0.85},
-        {"64-QAM 2/3, 35 dB, 2.5 Hz/s reversing",   Modulation::QAM64,   FECRate::Rate_2_3, 35.0, 2.5, 1, 0.93},
+        {"64-QAM 2/3, 35 dB, 2.5 Hz/s reversing",   Modulation::QAM64,   FECRate::Rate_2_3, 35.0, 2.5, 1, 0.91},
     };
     for (const G& g : gates) {
         size_t ok = 0, all = 0, lost = 0, ok_off = 0;

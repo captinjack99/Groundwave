@@ -59,10 +59,11 @@ void collect(LinkDepacketizer& from, std::vector<uint32_t>& to, size_t& damaged)
     }
 }
 
-void run(const airtest::Plan& pl, uint8_t mode) {
-    const std::string tag = std::string(pl.name) + " mode " + std::to_string(mode);
+void run(const airtest::Plan& pl, uint8_t mode, AirPreambles how) {
+    const std::string tag = std::string(pl.name) + " mode " + std::to_string(mode) + (how == AirPreambles::Cadence ? " cadence" : "");
     CarrierModes modes;
     modes.declared = {48, 12};
+    modes.preambles = how;
     CarrierLinkConfig cfg = makeCarrierLinkConfig(pl.p, modes);
     cfg.tx_mode = mode;
     CarrierTx tx(cfg);
@@ -82,8 +83,9 @@ void run(const airtest::Plan& pl, uint8_t mode) {
     LinkPacketizer ref_pk;
     AirPilotSigns signs(cfg.air.pilots, word, 0);
 
-    // The later slot: the first preamble slot at or after frame 21.
-    const size_t later = (21 + P_pre - 1) / P_pre * P_pre;
+    // The later slot: the first preamble at or after frame 21.
+    size_t later = 21;
+    while (!carrierPreambleBefore(cfg, later)) ++later;
     std::vector<std::unique_ptr<Receiver>> rx;
     for (size_t at : {size_t(0), later}) rx.push_back(std::make_unique<Receiver>(at, pl.p, sc, signs));
 
@@ -105,7 +107,7 @@ void run(const airtest::Plan& pl, uint8_t mode) {
                 ref_pk.push(p.stream, p.data.data(), p.data.size());
             }
         else if (tx.queuedBytes() == 0 && tx.framesUntilSent() == 0) break;
-        const bool pre = f % P_pre == 0;
+        const bool pre = i == 0 || carrierPreambleBefore(cfg, f);
         out.clear();
         tx.emitFrame(out);
         if (!ref.emitFrame(Z, f, ref_pk, ref_cells.data()) ||
@@ -157,7 +159,7 @@ void run(const airtest::Plan& pl, uint8_t mode) {
             std::vector<double> factor;
             for (size_t b = 0; b < 3; ++b) {
                 e.push_back(airBoundaryProduct(pilots[b], pilots[b + 1], 0, S));
-                factor.push_back((i - 2 + b) % P_pre == 0 ? preamble_factor : 1.0);
+                factor.push_back(carrierPreambleBefore(cfg, (i - 2 + b) % 64) ? preamble_factor : 1.0);
             }
             const AirCounterDecision d = decideCounter(plan, e, grid.dmax, grid.step, -1, nullptr, &factor);
             ++counters;
@@ -202,7 +204,8 @@ int main(int argc, char** argv) {
         std::printf("usage: carrier_air_loop_test <plan 0 .. %zu>\n", plans.size() - 1);
         return 2;
     }
-    for (uint8_t mode : {uint8_t(48), uint8_t(12)}) run(plans[static_cast<size_t>(which)], mode);
+    for (AirPreambles how : {kCarrierPreamblesDefault, AirPreambles::Cadence})
+        for (uint8_t mode : {uint8_t(48), uint8_t(12)}) run(plans[static_cast<size_t>(which)], mode, how);
     if (g_failures) { std::printf("carrier_air_loop_test: %d FAILURES\n", g_failures); return 1; }
     std::printf("carrier_air_loop_test: all checks passed\n");
     return 0;

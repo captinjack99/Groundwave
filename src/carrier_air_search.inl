@@ -27,9 +27,10 @@
     // channel estimate is there already, with the word and the counter read here.
 
     std::unique_ptr<AirPrefixSearch> as_prefix;    ///< stage 1; none: the switch is off
-    std::unique_ptr<AirAligner>      as_aligner;   ///< stage 2
-    AirSearchThresholds              as_thr;
-    size_t     as_every = 0;     ///< preamble cadence the aligner was made for
+    std::unique_ptr<AirAligner>      as_aligner;   ///< stage 2, for the full cadence of preambles
+    std::unique_ptr<AirAligner>      as_bare;      ///< and for a stream without: a beacon is in one look of many
+    AirSearchThresholds              as_thr, as_thr_bare;
+    size_t     as_every = 0;     ///< the full cadence, in frames
     bool       as_on = false;    ///< stage 1 has a place in the stream; off: it starts at the read position
     uint64_t   as_base = 0;      ///< absolute index of stage 1's sample 0
     bool       as_gate = false;  ///< the gate has opened in the present cycle
@@ -56,8 +57,8 @@
         as_on = as_beside = false;
         at_on = at_own = at_beside = false;
         beside_left = 0;
-        if (!cfg.search_without_preamble || (as_prefix && as_every == preambleEvery())) return;
-        as_every = preambleEvery();
+        if (!cfg.search_without_preamble || (as_prefix)) return;
+        as_every = cfg.air.preamble_every_frames;
         AirPreamblePattern pre;
         pre.interval_frames = static_cast<uint32_t>(as_every);
         pre.long_symbols = static_cast<uint32_t>(K);
@@ -67,6 +68,8 @@
         as_thr = airSearchThresholds(*cfg.air.pilots, pre, {}, most);
         as_prefix = std::make_unique<AirPrefixSearch>(*cfg.air.pilots, as_thr.gate);
         as_aligner = std::make_unique<AirAligner>(cfg.air.pilots, pre, most);
+        as_thr_bare = airSearchThresholds(*cfg.air.pilots, AirPreamblePattern(), {}, most);
+        as_bare = std::make_unique<AirAligner>(cfg.air.pilots, AirPreamblePattern(), most);
         at_tune = std::make_unique<AirTuneIn>(cfg.ofdm, cfg.air.pilots, pre);
         // The decoder is made here, while nothing waits for a decode. A mode this
         // carrier's plan cannot carry was not sent on it.
@@ -184,19 +187,22 @@
             ++as_seen.cycles;
             as_gate = false;
         }
-        if (!look.gate || (!alignmentWanted() && !as_log && !tracking.search_only)) return;
+        if (!look.gate || (!alignmentWanted(look) && !as_log && !tracking.search_only)) return;
         // Of a longer look the newest symbols are read: the station may have come on in it.
         AirPrefixLook newest = look;
         newest.symbols = std::min(look.symbols, kAirAlignMaxSymbols);
         newest.window_start += static_cast<uint64_t>(look.symbols - newest.symbols) * sym;
         const uint64_t from = as_base + newest.window_start;
         const size_t n = static_cast<size_t>(newest.symbols) * sym;
-        const AirAlignment a = as_aligner->align(asReceived(from, n), n, look.fraction, look.symbols,
-                                                 as_thr.align[look.look], as_thr.own[look.look], as_prefix->taps());
+        const ComplexSample* const x = asReceived(from, n);
+        const AirAlignment a = airEitherPattern(
+            as_aligner->align(x, n, look.fraction, look.symbols, as_thr.align[look.look], as_thr.own[look.look], as_prefix->taps()),
+            as_bare->align(x, n, look.fraction, look.symbols, as_thr_bare.align[look.look], as_thr_bare.own[look.look], as_prefix->taps()),
+            newest.symbols, *as_aligner, static_cast<uint32_t>(S), static_cast<uint32_t>(as_every));
         ++as_seen.reads;
         if (!a.aligned) return;
         ++as_seen.alignments;
-        if (as_log) as_found.push_back({from, newest.symbols, a.offset, look.fraction, a.phase, static_cast<uint32_t>(a.phase_count)});
+        if (as_log) as_found.push_back({from, newest.symbols, a.offset, look.fraction, a.phase < as_aligner->period() ? a.phase : a.phase - as_aligner->period(), static_cast<uint32_t>(a.phase_count)});
         startAttempt(newest, a);
     }
     std::vector<CarrierRx::SearchFoundForTest> as_found;
@@ -242,7 +248,10 @@
     size_t     at_frames = 0;       ///< and those the start of the lock reads
     CarrierAcquireInfo at_info;     ///< and what it has read
     unsigned   at_word_fails = 0;   ///< attempts in a row that had a word and failed
-    uint64_t   at_pause = 0;        ///< none begins before this sample, absolute
+    uint64_t   at_pause = 0;        ///< none begins before this sample, absolute, but at a signal that has risen
+    uint64_t   at_word_last = 0;    ///< when the last of them failed
+    double     at_strength = 0.0;   ///< signalOf() the look that opened the attempt
+    double     at_word_strength = 0.0;   ///< the strongest of those that had a word and failed
     uint64_t   at_still_from = 0;   ///< a gain ahead stands still for the attempt from this sample on, absolute
     uint64_t   at_free_until = 0;   ///< and for none without a word before this one
 
@@ -258,7 +267,8 @@
         double   offset_hz = 0.0;
         uint64_t at = 0;             ///< when it failed last
         unsigned times = 0;
-        std::vector<int64_t> origin; ///< where the pattern began, for each phase
+        double   strength = 0.0;     ///< signalOf() the strongest look that led there
+        std::vector<int64_t> origin; ///< where a frame began, for each phase
     };
     std::vector<FailedPlace> at_failed;
     static constexpr size_t kFailedPlacesMost = 16;
@@ -266,42 +276,63 @@
     /// Past its time a place is still known this long, so that one more failure counts on.
     static constexpr double kFailedPlaceKnownSeconds = 60.0;
 
+    /// Signal over noise that a look's prefixes show. A station too weak to read
+    /// is not tried again all the time; one that has since come up this much is
+    /// tried at once, whatever failed before.
+    static double signalOf(const AirPrefixLook& look) {
+        const double r = std::sqrt(std::clamp(look.r2, 0.0, 1.0));
+        return r / std::max(1.0 - r, 0.01);
+    }
+    static constexpr double kRisenSignal = 2.0;
+
     uint64_t failedHold(const FailedPlace& p) const {
         return static_cast<uint64_t>(kFailedPlaceSeconds[std::min<size_t>(std::max(p.times, 1u), 4) - 1] * sampleRate());
     }
 
+    /// Where a frame begins by the phase of a window at `from`. The one thing
+    /// phases of both kinds say alike, and the one a later look says again: which
+    /// frame of the preambles' cycle a stretch without preambles is in, and
+    /// which of the two kinds an alignment puts first, is noise.
+    int64_t originOf(uint64_t from, uint32_t phase) const {
+        const uint32_t T = at_tune->period(), slots = patternSlots(), rows = static_cast<uint32_t>(S);
+        const int64_t into = phase >= T ? phase - T
+                             : phase >= slots ? (phase - slots) % rows
+                                              : static_cast<int64_t>(phase) - slots;   // inside a preamble
+        return static_cast<int64_t>(from) - into * static_cast<int64_t>(sym);
+    }
+
     /// The failed place an alignment is at, whether its time is over or not.
-    FailedPlace* failedPlace(double offset_hz, uint64_t from, uint32_t phase, uint64_t now) {
-        const int64_t cycle = static_cast<int64_t>(at_tune->period()) * static_cast<int64_t>(sym);
-        const int64_t here = static_cast<int64_t>(from) - static_cast<int64_t>(phase) * static_cast<int64_t>(sym);
+    FailedPlace* failedPlace(double offset_hz, uint64_t from, const uint32_t* phases, size_t count, uint64_t now) {
+        const int64_t cycle = static_cast<int64_t>(S) * static_cast<int64_t>(sym);
         for (FailedPlace& p : at_failed) {
             if (std::fabs(p.offset_hz - offset_hz) >= 0.5 * spacingHz()) continue;
             // Half a symbol, and what a clock 250 ppm off has moved since.
             const double most = 0.5 * static_cast<double>(sym) + 250e-6 * static_cast<double>(now - p.at);
-            for (const int64_t was : p.origin) {
-                const int64_t d = (((here - was) % cycle) + cycle) % cycle;
-                if (static_cast<double>(std::min(d, cycle - d)) <= most) return &p;
-            }
+            for (size_t i = 0; i < count; ++i)
+                for (const int64_t was : p.origin) {
+                    const int64_t d = (((originOf(from, phases[i]) - was) % cycle) + cycle) % cycle;
+                    if (static_cast<double>(std::min(d, cycle - d)) <= most) return &p;
+                }
         }
         return nullptr;
     }
 
-    void rememberFailed(double offset_hz, uint64_t from, const uint32_t* phases, size_t count, uint64_t now) {
+    void rememberFailed(double offset_hz, uint64_t from, const uint32_t* phases, size_t count, uint64_t now, double strength) {
         const double known = kFailedPlaceKnownSeconds * sampleRate();
         at_failed.erase(std::remove_if(at_failed.begin(), at_failed.end(), [&](const FailedPlace& p) {
             return static_cast<double>(now - p.at) > static_cast<double>(failedHold(p)) + known;
         }), at_failed.end());
-        FailedPlace* p = failedPlace(offset_hz, from, phases[0], now);
+        FailedPlace* p = failedPlace(offset_hz, from, phases, count, now);
         if (!p) {
             if (at_failed.size() >= kFailedPlacesMost) at_failed.erase(at_failed.begin());
             p = &at_failed.emplace_back();
         }
         p->offset_hz = offset_hz;
         p->at = now;
+        p->strength = std::max(p->strength, strength);
         ++p->times;
         p->origin.clear();
-        for (size_t i = 0; i < count; ++i)
-            p->origin.push_back(static_cast<int64_t>(from) - static_cast<int64_t>(phases[i]) * static_cast<int64_t>(sym));
+        for (size_t i = 0; i < count; ++i) p->origin.push_back(originOf(from, phases[i]));
     }
 
     /// What was learned from failures holds no more: after a gap, a step of the
@@ -309,6 +340,7 @@
     void forgetFailed() {
         at_failed.clear();
         at_word_fails = 0;
+        at_word_strength = 0.0;
         at_pause = 0;
         at_free_until = 0;
     }
@@ -341,8 +373,9 @@
 
     /// Whether an alignment could open an attempt now. Reading a look costs more
     /// than all the rest of the search, and most of them come while one runs.
-    bool alignmentWanted() const {
-        if (tracking.search_only || tracking.return_only || searchFed() < at_pause) return false;
+    bool alignmentWanted(const AirPrefixLook& look) const {
+        if (tracking.search_only || tracking.return_only) return false;
+        if (searchFed() < at_pause && signalOf(look) < kRisenSignal * at_word_strength) return false;
         // A look at the lock's own place that has no word gives way to a place
         // where the pilots are.
         return !at_on || guessing() || (at_own && !at_ready && !at_tune->sawWord());
@@ -351,12 +384,12 @@
     /// Open an attempt at an alignment, unless one runs or this place has led
     /// nowhere before.
     void startAttempt(const AirPrefixLook& look, const AirAlignment& a) {
-        if (!alignmentWanted()) return;
+        if (!alignmentWanted(look)) return;
         const uint64_t from = as_base + look.window_start, now = searchFed();
         const double offset_hz = (a.offset + look.fraction) * spacingHz();
         if (state == CarrierRxState::Locked && atLock(from, offset_hz, a)) return;
-        const FailedPlace* failed = failedPlace(offset_hz, from, a.phases[0], now);
-        if (failed && now - failed->at < failedHold(*failed)) {
+        const FailedPlace* failed = failedPlace(offset_hz, from, a.phases.data(), a.phase_count, now);
+        if (failed && now - failed->at < failedHold(*failed) && signalOf(look) < kRisenSignal * failed->strength) {
             ++st.air_refused_places;
             return;
         }
@@ -364,12 +397,13 @@
             // Not a carrier to lock on. Every look would say so again.
             ++st.offset_refused;
             st.refused_hz_last = offset_hz;
-            rememberFailed(offset_hz, from, a.phases.data(), a.phase_count, now);
+            rememberFailed(offset_hz, from, a.phases.data(), a.phase_count, now, signalOf(look));
             return;
         }
         dropAttempt();   // at the place of a lost lock, or a look at the lock's own
         at_phases.assign(a.phases.begin(), a.phases.begin() + static_cast<ptrdiff_t>(a.phase_count));
         openAttempt(from, offset_hz, look.symbols);
+        at_strength = signalOf(look);
         at_work += kAlignWork;
         ++st.air_attempts;
         at_still_from = std::max(now, at_free_until);
@@ -389,7 +423,7 @@
         double offset_hz = at_offset_hz;
         for (const FrontEvent& e : fe_held)
             if (e.from > at_from && e.from <= from) offset_hz -= e.delta_hz;
-        for (uint32_t& p : at_phases) p = (p + symbols) % at_tune->period();
+        for (uint32_t& p : at_phases) p = at_tune->advanced(p, symbols);
         const uint64_t left = (at_look_end - from) / sym;
         openAttempt(from, offset_hz, static_cast<uint32_t>(left));
         at_retime = false;   // its look was over 64 symbols and more
@@ -432,7 +466,7 @@
     uint64_t attemptEnd() const {
         if (!at_on) return kNoStep;
         if (at_ready) {
-            const size_t span = framesSpan(at_place.counter, at_frames);
+            const size_t span = framesSpan(at_place, at_frames);
             // A lock that moves makes them again at another ratio: a few more
             // are to be there.
             return at_place.first + span + cp + (at_beside && sfo_active ? span / 1000 + cp : 0);
@@ -572,7 +606,7 @@
             beginAttemptTrial(end);
             return false;
         }
-        const bool pre = at_trial.frame > 0 && preambleDue((at_begin.counter + at_trial.frame) % kAirSuperframeFrames);
+        const bool pre = at_trial.frame > 0 && dueAt(at_begin, at_trial.frame);
         const int64_t at = at_trial.at + static_cast<int64_t>(pre ? pre_len : 0);
         if (static_cast<int64_t>(at_trial.from.base) + at + static_cast<int64_t>(frame_len) > static_cast<int64_t>(end)) return false;
         if (!workFits(kDecodeWork)) {
@@ -593,7 +627,7 @@
         const PilotPlace p = attemptPlace(at_phase, held);
         const size_t frames = std::min(held, pilotStartFrames());
         const uint64_t begin = p.first - cp / 2;
-        if (frames <= at_tried || begin + cp + framesSpan(p.counter, frames) > end) return;
+        if (frames <= at_tried || begin + cp + framesSpan(p, frames) > end) return;
         if (!workFits(kStartWork)) {
             at_trial_due = end;
             return;
@@ -648,7 +682,9 @@
         const double to = static_cast<double>(static_cast<int64_t>(tune_base + cp / 2) - static_cast<int64_t>(at_place.first));
         const double stretch = 1.0 + at_tune->result().rate / static_cast<double>(sym);
         const double near = static_cast<double>(cp);
-        const auto due = [&](uint32_t f) { return preambleDue(f) ? static_cast<double>(pre_len) : 0.0; };
+        const bool full = at_place.kind == PilotPlace::Full;
+        const uint32_t P = cfg.air.preamble_every_frames;
+        const auto due = [&](uint32_t f) { return full && f % P == 0 ? static_cast<double>(pre_len) : 0.0; };
         uint32_t f = at_place.counter;
         double at = 0.0;
         if (to > near) {
@@ -663,7 +699,9 @@
             f = (f + kAirSuperframeFrames - 1) % kAirSuperframeFrames;
         }
         counter = f;
-        return std::fabs(at - to) <= near && preambleDue(f);
+        // Read as without preambles, the one found is the first among the frames.
+        if (!full && at - to < -near) at += static_cast<double>(pre_len) * stretch;
+        return std::fabs(at - to) <= near && f % P == 0;
     }
 
     /// The frame of phase `i`, as its reader counts them, the signal is there
@@ -689,8 +727,8 @@
         // The reader counts from the frame its first symbol is in. A phase
         // inside a preamble begins with the symbol after it.
         const uint32_t rows = static_cast<uint32_t>(S), phase = at_tune->phase(i);
-        const uint32_t slots = as_every > 0 ? at_tune->period() - static_cast<uint32_t>(as_every) * rows : 0;
-        const int64_t zero = static_cast<int64_t>(at_from) + static_cast<int64_t>(phase < slots ? slots - phase : 0) * static_cast<int64_t>(sym);
+        const uint32_t slots = at_tune->bare(i) ? at_tune->period() : patternSlots();
+        const int64_t zero = static_cast<int64_t>(at_from) + static_cast<int64_t>(phase < slots && !at_tune->bare(i) ? slots - phase : 0) * static_cast<int64_t>(sym);
         uint64_t f = phase >= slots && (phase - slots) % rows != 0 ? 1 : 0;
         // No more may wait to be cut than the buffer's limit allows, with two
         // frames to spare for what comes in until then.
@@ -700,6 +738,7 @@
         while (zero + q.symbolStart(f, 0) - static_cast<int64_t>(cp / 2) < static_cast<int64_t>(oldest)) ++f;
         f = std::max(f, attemptSignalFrame(i, info));
         PilotPlace p;
+        p.kind = at_tune->bare(i) ? PilotPlace::Bare : PilotPlace::Full;
         p.first = static_cast<uint64_t>(zero + q.symbolStart(f, 0));
         p.word = static_cast<uint8_t>(airWordEncode(info.mode, info.version));
         p.counter = static_cast<uint32_t>((info.counter + f) % kAirSuperframeFrames);
@@ -789,11 +828,17 @@
         }
         freeGain(now);
         if (!at_tune->sawWord()) {
-            rememberFailed(at_offset_hz, at_from, at_phases.data(), at_phases.size(), now);
+            rememberFailed(at_offset_hz, at_from, at_phases.data(), at_phases.size(), now, at_strength);
             return;
         }
         // It was at a signal of this plan, which is tried again at the next
         // look. One that reads and never confirms is not to be read all the time.
+        if (static_cast<double>(now - at_word_last) > kFailedPlaceKnownSeconds * sampleRate() + static_cast<double>(end - at_from)) {
+            at_word_fails = 0;
+            at_word_strength = 0.0;
+        }
+        at_word_last = now;
+        at_word_strength = std::max(at_word_strength, at_strength);
         if (++at_word_fails >= 2)
             at_pause = now + (end - at_from) * (uint64_t{1} << std::min(at_word_fails - 2, 2u));
     }
@@ -906,10 +951,12 @@
     /// The lock's carrier there, as the samples were received.
     double lockOffsetHz(uint64_t a) const { return turnedHz(a) + static_cast<double>(demod->fractionalCFOHz()); }
 
-    uint32_t patternSlots() const { return as_every > 0 ? at_tune->period() - static_cast<uint32_t>(as_every * S) : 0; }
-    /// Position in the pattern of the first symbol of a frame with counter `f`.
-    uint32_t patternPhase(uint32_t f) const {
-        return patternSlots() + (as_every > 0 ? static_cast<uint32_t>(f % as_every * S) : 0);
+    uint32_t patternSlots() const { return at_tune->period() - static_cast<uint32_t>(as_every * S); }
+    /// Position in the pattern of the first symbol of a frame with counter `f`,
+    /// for the preambles the station was last found to send.
+    uint32_t patternPhase(uint32_t f) const { return patternPhase(f, sent_mid); }
+    uint32_t patternPhase(uint32_t f, bool mid) const {
+        return mid ? patternSlots() + static_cast<uint32_t>(f % as_every * S) : at_tune->period();
     }
 
     /// The alignment is the lock's own: its carrier, its symbols, and its place
@@ -922,11 +969,12 @@
         const int64_t k = std::llround(off / static_cast<double>(sym));   // symbols from the frame's first
         if (std::fabs(off - static_cast<double>(k * static_cast<int64_t>(sym))) > static_cast<double>(cp)) return false;
         const int64_t rows = static_cast<int64_t>(S), slots = patternSlots(), first = patternPhase(as_marks[i].f);
-        int64_t phase = k < rows ? first + k : k - rows;   // behind the frame: the preamble that follows it
-        if (phase < 0 && slots == 0) phase += rows;
-        if (phase < 0 || (k >= rows && phase >= std::max<int64_t>(slots, 1))) return false;
-        return std::find(a.phases.begin(), a.phases.begin() + static_cast<ptrdiff_t>(a.phase_count), static_cast<uint32_t>(phase)) !=
-               a.phases.begin() + static_cast<ptrdiff_t>(a.phase_count);
+        const auto end = a.phases.begin() + static_cast<ptrdiff_t>(a.phase_count);
+        const auto among = [&](int64_t phase) { return std::find(a.phases.begin(), end, static_cast<uint32_t>(phase)) != end; };
+        if (k < rows + 1 && among(static_cast<int64_t>(at_tune->period()) + ((k % rows) + rows) % rows)) return true;
+        if (!sent_mid) return false;
+        const int64_t phase = k < rows ? first + k : k - rows;   // behind the frame: the preamble that follows it
+        return phase >= 0 && !(k >= rows && phase >= slots) && among(phase);
     }
 
     /// A look without a preamble: the word and the counter are read from the
@@ -988,7 +1036,7 @@
             if (m.at <= p.first + cp) was = m;
             same_grid = same_grid || (m.at > p.first ? m.at - p.first : p.first - m.at) <= cp;
         }
-        while (p.first + framesSpan(p.counter, again + 1) <= now) ++again;
+        while (p.first + framesSpan(p, again + 1) <= now) ++again;
         const bool keep_loop = ref_power > 0.f && same_grid;   // the clock of the frames that decoded
         ++st.lock_moves;
         if (!at_own) ++st.air_moves;
@@ -1000,7 +1048,7 @@
         pending_advance = 0;
         if (sfo_active) {
             resampleAgain(keep_loop);
-            fill(static_cast<size_t>(p.first - (buf_abs0 + rd)) + framesSpan(p.counter, at_frames) + cp);
+            fill(static_cast<size_t>(p.first - (buf_abs0 + rd)) + framesSpan(p, at_frames) + cp);
         }
         lb_run = 0; lb_pre.clear();
         disc_marks.clear();

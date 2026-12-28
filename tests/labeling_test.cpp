@@ -295,7 +295,7 @@ int main() {
     // and no termination at all at 1024/4096-QAM, so constructing the mapper
     // hung. The closed-form construction must build them in milliseconds
     // (1 s is the bound here, far above any plausible machine), with an
-    // anti-Gray neighbourhood and a bit-exact noiseless round trip.
+    // anti-Gray neighborhood and a bit-exact noiseless round trip.
     for (Modulation mod : {Modulation::QAM1024, Modulation::QAM4096}) {
         const auto t0 = std::chrono::steady_clock::now();
         SymbolMapper a(mod, Labeling::AntiGray);

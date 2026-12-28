@@ -171,7 +171,7 @@ private:
         // Patch the header even after a failed write: the frames counted so
         // far are on disk and rewriting 44 bytes in place normally succeeds
         // on a full disk. put() skips every write while write_failed_ is set,
-        // so clear it for the patch and restore it afterwards.
+        // so clear it for the patch and restore it afterward.
         const bool failed_before = write_failed_;
         write_failed_ = false;
         writeHeader(data_bytes);

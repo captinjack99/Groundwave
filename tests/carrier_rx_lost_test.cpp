@@ -83,6 +83,9 @@ public:
         fs_ = s.ofdm.sample_rate;
     }
     double frameSeconds() const { return static_cast<double>(cfg_.air.frame.symbols * cfg_.ofdm.symbolLength()) / fs_; }
+    /// A station without preambles is one only a frame 0 shows to be one: how
+    /// long the receiver is to have heard it before anything happens to it.
+    double learnSeconds() const { return set_.preambles ? 0.0 : static_cast<double>(kAirSuperframeFrames) * frameSeconds(); }
 
     /// `before` seconds of signal, the event, and `after` seconds of signal.
     Outcome run(const Event& e, double before, double after, uint64_t seed) {
@@ -112,7 +115,7 @@ public:
         const size_t gone = samples(e.lost), returns = a + away + gone;
         CarrierRx rx(cfg_);
         CarrierRx::TrackingForTest t;
-        t.no_preambles = !set_.preambles;
+
         t.return_to_place = set_.back;
         rx.setTrackingForTest(t);
         Outcome o;
@@ -181,7 +184,7 @@ void fade(size_t plan, size_t runs) {
             std::vector<double> t;
             size_t kept = 0;
             for (size_t i = 0; i < runs; ++i) {
-                const Outcome o = b.run({"fade", away}, before(plan) + 0.13 * static_cast<double>(i), std::max(6.0, 10.0 * b.frameSeconds()), 200 * plan + i);
+                const Outcome o = b.run({"fade", away}, before(plan) + b.learnSeconds() + 0.13 * static_cast<double>(i), std::max(6.0, 10.0 * b.frameSeconds()), 200 * plan + i);
                 kept += o.lost == 0 && o.locks == 1;
                 if (o.packet >= 0.0) t.push_back(o.packet);
             }
@@ -230,13 +233,13 @@ void alone(size_t plan, size_t runs) {
         size_t there = 0, deaf = 0, returned = 0;
         std::vector<double> t;
         for (size_t i = 0; i < runs; ++i) {
-            const Outcome o = b.run({"away", c.away}, before(plan) + 0.13 * static_cast<double>(i), plan == 1 ? 14.0 : 8.0, 400 * plan + i);
+            const Outcome o = b.run({"away", c.away}, before(plan) + b.learnSeconds() + 0.13 * static_cast<double>(i), plan == 1 ? 14.0 : 8.0, 400 * plan + i);
             there += o.packet >= 0.0;
-            returned += o.st.air_return_locks > 0;
+            returned += o.st.air_return_locks > 0 || o.st.locks_lost == 0;   // a lock that outlives the gap has no need of it
             deaf += o.deaf;
             if (o.packet >= 0.0) t.push_back(o.packet);
         }
-        std::printf("  %s, away %g s, clock %+g ppm%s%s: %zu of %zu back, %zu by the return, first packet %.2f, %.2f s; %zu deaf\n", kNames[plan], c.away, c.ppm,
+        std::printf("  %s, away %g s, clock %+g ppm%s%s: %zu of %zu back, %zu by the return or never lost, first packet %.2f, %.2f s; %zu deaf\n", kNames[plan], c.away, c.ppm,
                     c.afc ? ", resampler" : "", c.preambles ? ", preambles, the search beside it" : "", there, runs, returned, at(t, 0.5), at(t, 1.0), deaf);
         std::fflush(stdout);
         expect(there == runs && deaf == 0 && (c.preambles || returned == runs), "the return finds the place by itself");

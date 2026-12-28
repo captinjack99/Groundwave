@@ -428,6 +428,7 @@
             wide_theta = std::fmod(wide_theta + turn, 2.0 * kPi);
         }
         for (uint64_t& m : disc_marks) moved(m);
+        for (FrontEvent& e : fe_held) moved(e.from);
         for (ResampledBlock& b : blocks) moved(b.out);
         for (SlipGap& g : slip_gaps) if (g.from >= p) { g.from += n; g.to += n; }
         slip_gaps.push_back({p, after, unsure, harm});
@@ -467,7 +468,7 @@
         y.L = y.q.size() / y.np;
         double L = static_cast<double>(y.L);
         const double np = static_cast<double>(y.np);
-        bool weighed = false;
+        bool weighed = false; long loud_from = 0;   // the first symbol of the tail it was weighed for
         const long R1 = std::min(static_cast<long>(y.hold.alias / 2.0) - 1, static_cast<long>(cp));
         const size_t G = static_cast<size_t>(2 * R1 + 1);
         for (int pass = 0; pass < 3; ++pass) {
@@ -611,6 +612,10 @@
                 long turned = 0;
                 if (std::max(T1, Tb) > slip_doubt && static_cast<size_t>(at) + std::max<size_t>(4, S / 4) >= S &&
                     !(T1 > Tb && slipTurn(y, frame0, at, at, static_cast<long>(S) - 1, R1, turned) && turned == 0)) slip_hold = static_cast<size_t>(at);
+                // Nor from as few that only a higher noise explains: a burst
+                // looks the same as an interferer that has just come up, and
+                // the next frame tells them apart.
+                if (loud_from > 0 && static_cast<size_t>(loud_from) + std::max<size_t>(4, S / 4) >= S) slip_hold = std::min(slip_hold, static_cast<size_t>(loud_from));
                 return true;
             }
             const long s0 = small && (!big || T1 > Tb) ? s1 : sb;
@@ -636,6 +641,7 @@
             while (m > 2 && until(m) > room) --m;
             if (buf_abs0 + buf.size() < until(m)) {
                 slip_need = until(m);
+                slip_st.longest_wait = std::max(slip_st.longest_wait, slip_need - static_cast<uint64_t>(frame0));
                 if (!fill(static_cast<size_t>(slip_need - buf_abs0) - rd)) {
                     if (!slip_end) return false;
                     // Nothing more comes: by what is there, or not at all.
@@ -681,13 +687,13 @@
             // looked at once more with the noise that is in it.
             const auto weigh = [&] {
                 if (weighed) return false;
-                weighed = true;
+                weighed = true; loud_from = sb;
                 if (!slipWeigh(y, H, use, static_cast<size_t>(sb))) return false;
                 y.q.clear(); slipJoin(y, y.q, 0);
                 y.L = y.q.size() / y.np; L = static_cast<double>(y.L);
                 return true;
             };
-            const long reach = static_cast<long>(std::max(4096.0, 0.25 * sampleRate()));
+            const long reach = static_cast<long>(std::max(4096.0, 0.25 * sampleRate())) + (place_open ? static_cast<long>(pre_len) : 0);
             long far = 0;
             bool few = false;   // a far place found, by fewer symbols than it takes
             if (!found && !(close && slip_tries < 3)) {

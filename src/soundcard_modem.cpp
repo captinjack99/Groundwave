@@ -189,7 +189,7 @@ ConverterFilterPlan planConverterFilters(const ModemConfig& cfg,
     };
     // An automatic filter of length n: passband flat to the edge, the
     // narrowest transition n taps give at kAttenDb (so the length a
-    // direction is allowed buys rejection of the neighbouring spectrum),
+    // direction is allowed buys rejection of the neighboring spectrum),
     // reported against the image edge it has to clear.
     auto autoDesign = [&](double rate, float image_edge, size_t n) {
         IQFilterDesign d = designIQLowpass(rate, pass, image_edge, kAttenDb,
@@ -275,7 +275,7 @@ SoundcardModem::SoundcardModem(const ModemConfig& cfg,
       filter_plan_(planConverterFilters(cfg, ofdm_params)),
       // The mixers are constructed at the rate they actually run at — the
       // playback rate on TX, the capture rate on RX — because both the NCO
-      // step and the FIR cutoff are normalised to that rate. Resampling
+      // step and the FIR cutoff are normalized to that rate. Resampling
       // happens on the complex baseband on the other side of each mixer.
       upconv_(txRateOf(cfg),
               std::min(cfg.center_freq,
@@ -297,7 +297,7 @@ SoundcardModem::SoundcardModem(const ModemConfig& cfg,
       loopback_ring_(static_cast<size_t>(std::max(txRateOf(cfg), rxRateOf(cfg)) * cfg.tx_ring_seconds))
 {
     // Configure DC blocker pole based on requested cutoff. It sits on the
-    // captured passband, so the cutoff is normalised to the CAPTURE rate.
+    // captured passband, so the cutoff is normalized to the CAPTURE rate.
     if (cfg.enable_dc_blocker) {
         dc_blocker_.setCutoff(cfg.dc_blocker_cutoff_hz,
                               static_cast<float>(rx_rate_));

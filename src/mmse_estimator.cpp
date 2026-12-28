@@ -11,7 +11,7 @@
  *    rotation between pilots rather than only average them.
  *
  * 2. Wiener interpolation from pilots to every active carrier. For target
- *    carrier d and its neighbouring pilots p_k (same run only), solve
+ *    carrier d and its neighboring pilots p_k (same run only), solve
  *      A a = b,  A[i][j] = R_HH(f_pj - f_pi) + delta_ij / SNR
  *                b[i]    = R_HH(f_d  - f_pi)
  *    and take H[d] = sum_k a_k H_LS[p_k]. A is Hermitian positive definite,
@@ -331,7 +331,7 @@ void MMSEChannelEstimator::computeWienerWeights() {
             //
             // With a Lagrange multiplier: a = A^-1 (b + lambda 1), where
             // lambda = (1 - sum(A^-1 b)) / sum(A^-1 1). Two solves share the
-            // one Cholesky factorisation.
+            // one Cholesky factorization.
             std::vector<ComplexSample> a0, a1;
             if (choleskySolveC(A, b, a0, n) && choleskySolveC(A, one, a1, n)) {
                 ComplexSample s0(0.f, 0.f), s1(0.f, 0.f);
@@ -845,7 +845,7 @@ void MMSEChannelEstimator::updateNoiseEstimate() {
             return say(i) * std::complex<double>(res_raw_[i]) *
                    std::conj(std::complex<double>(res_prev_[i]));
         };
-        // Slope: lag-1 correlation between neighbouring pilots at the
+        // Slope: lag-1 correlation between neighboring pilots at the
         // regular spacing. A slope taken from a run-end pilot one bin from a
         // grid pilot, scaled up to the band edge, turned the fit into noise.
         // Pairs straddling the gap between runs, or next to a run-end pilot,
@@ -927,7 +927,7 @@ LongPreambleStats combineLongPreamble(const ComplexBuf& h1,
     st.n_bins = bins.size();
     if (bins.empty()) return st;
 
-    // Symmetric least-squares common real gain (see the header): minimising
+    // Symmetric least-squares common real gain (see the header): minimizing
     // sum |h1/sqrt(r) - sqrt(r)*h2|^2 = E1/r + r*E2 - 2*Re<h1,h2> gives
     // r = sqrt(E1/E2), independent of the cross term.
     double e1 = 0.0, e2 = 0.0;
@@ -1113,7 +1113,7 @@ void MMSEChannelEstimator::initFromPreambleK(const std::vector<ComplexBuf>& h,
     // Combine the two preamble estimates over the ACTIVE carriers, with the
     // AGC's gain step between them removed first. Guard and DC bins carry no
     // preamble reference (both estimates are exactly zero there), so they
-    // must not be counted when the sums are normalised.
+    // must not be counted when the sums are normalized.
     std::fill(h_est_.begin(), h_est_.end(), ComplexSample(0.f, 0.f));
     std::fill(h_mag_.begin(), h_mag_.end(), 0.f);
     std::vector<size_t> all_bins;
@@ -1131,7 +1131,7 @@ void MMSEChannelEstimator::initFromPreambleK(const std::vector<ComplexBuf>& h,
     for (size_t i : *bins) h_mag_[i] = std::abs(h_est_[i]);
     seedPilotState();
 
-    // Initial SNR and noise. The variance is normalised by the bins that
+    // Initial SNR and noise. The variance is normalized by the bins that
     // CONTRIBUTED, not by the FFT size — dividing by N under-estimated the
     // noise by N/n_active (10x at a 4.8 kHz bandwidth on a 256-point FFT).
     // The preamble carriers' noise and SNR, in the data carriers' units.

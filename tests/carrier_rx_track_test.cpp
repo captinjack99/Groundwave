@@ -81,11 +81,13 @@ struct Case {
     double  tone_hz = 0.0, tone_db = 0.0;       ///< a tone at tone_hz, tone_db over the signal (0 Hz: none)
     double  tone_from = 0.0, tone_to = 0.0;     ///< seconds
     bool by_reads = false;   ///< the lock by the second reads alone, without the decode of the held frames
+    AirPreambles sent = kCarrierPreamblesDefault;
 };
 
 CarrierLinkConfig configOf(const Case& c) {
     CarrierModes m;
     m.declared = {c.mode};
+    m.preambles = c.sent;
     CarrierLinkConfig cfg = makeCarrierLinkConfig(c.ofdm, m);
     cfg.search_without_preamble = !c.by_reads;   // which are those of a preamble's attempt
     cfg.tx_mode = c.mode;
@@ -263,6 +265,7 @@ void preambles() {
         for (const Harm h : {Harm::Payload, Harm::Fade, Harm::Misread}) {
             const airtest::Plan p = plans()[r.plan];
             Case c;
+            c.sent = AirPreambles::Cadence;   // one of them is damaged
             c.ofdm = p.p; c.mode = 8; c.over_db = 9.6; c.drift_hz_s = r.rate; c.seconds = 30.0;
             const double cap = 0.15 * static_cast<double>(p.p.sample_rate) / static_cast<double>(p.p.fft_size);
             const char* what = h == Harm::Payload ? "missing" : h == Harm::Fade ? "12 dB down" : "misread by a third of a subcarrier";
@@ -367,6 +370,7 @@ void rate() {
         const airtest::Plan p = plans()[5];
         Case c;
         c.ofdm = p.p; c.mode = 8; c.over_db = 50.0; c.drift_hz_s = hz_s; c.seconds = 40.0;
+        c.sent = AirPreambles::Cadence;
         const Out o = runCase(c, 1);
         double worst = 0.0;
         for (size_t i = 8; i < o.rate.size(); ++i) worst = std::max(worst, std::fabs(o.rate[i] / hz_s - 1.0));

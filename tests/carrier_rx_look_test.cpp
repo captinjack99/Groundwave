@@ -64,14 +64,16 @@ struct Sent {
     std::vector<Frame> frames;
     uint32_t packets = 0;
 
-    static CarrierLinkConfig configOf(const OFDMParams& p, const std::vector<uint8_t>& modes) {
+    static CarrierLinkConfig configOf(const OFDMParams& p, const std::vector<uint8_t>& modes, AirPreambles which) {
         CarrierModes m;
         m.declared = modes;
         CarrierLinkConfig c = makeCarrierLinkConfig(p, m);
         c.tx_mode = modes[0];
+        c.air.preambles = which;
         return c;
     }
-    Sent(const OFDMParams& p, const std::vector<uint8_t>& modes) : cfg(configOf(p, modes)), tx(cfg) {}
+    Sent(const OFDMParams& p, const std::vector<uint8_t>& modes, AirPreambles which = kCarrierPreamblesDefault)
+        : cfg(configOf(p, modes, which)), tx(cfg) {}
 
     void emit(size_t n) {
         for (size_t i = 0; i < n; ++i) {
@@ -437,17 +439,20 @@ void appendResampled(const ComplexBuf& x, size_t from, size_t to, double ppm, Co
 /// it, from the start or from some time into a lock on. Failing frames must not
 /// keep the loop from running.
 void clock(size_t which) {
-    // The loop settles in a number of symbols, so in 20 s it comes less close at
-    // FFT 4096 than at 2048.
-    struct Case { uint16_t fft; double before, after, limit, ppm; };
-    static const Case cases[4] = {{2048, 300.0, 300.0, 4.0, 10.0}, {4096, 150.0, 150.0, 6.0, 20.0},
-                                  {2048, 0.0, 300.0, 5.0, 10.0}, {2048, 100.0, -200.0, 5.0, 10.0}};
+    // The loop settles in a number of symbols, so at FFT 4096 it comes less close
+    // than at 2048 and is given longer: at 150 ppm it reads about 114 after 21 s
+    // and 138 after 33 s. With few preambles it settles a little later than with
+    // one at every place: of 300 ppm at FFT 2048 it reads 224, 290, 299.8, and
+    // 300.0 after 10, 20, 40, and 60 s, against 245, 295, 300.0, and 300.0.
+    struct Case { uint16_t fft; double before, after, limit, ppm, seconds; };
+    static const Case cases[4] = {{2048, 300.0, 300.0, 4.0, 10.0, 24.0}, {4096, 150.0, 150.0, 6.0, 20.0, 33.0},
+                                  {2048, 0.0, 300.0, 5.0, 10.0, 20.0}, {2048, 100.0, -200.0, 5.0, 10.0, 20.0}};
     const Case& c = cases[which];
     Sent s(airtest::ofdmOf(c.fft, 48000, CyclicPrefix::CP_1_8, 0), {20});
     const bool steps = c.before != c.after;
     if (steps) s.emit(static_cast<size_t>(10.0 / s.frameSeconds()));
     const size_t at = s.x.size();
-    s.emit(static_cast<size_t>(20.0 / s.frameSeconds()));
+    s.emit(static_cast<size_t>(c.seconds / s.frameSeconds()));
     ComplexBuf y;
     appendResampled(s.x, 0, at, c.before, y);
     const size_t from = y.size();
@@ -552,7 +557,11 @@ void survive(size_t pi) {
 // ---------------------------------------------------------------------------
 
 void unread(size_t pi) {
-    Sent s(plans()[pi].p, {48});
+    // A preamble at every place for one: the section is about looks begun at
+    // preambles with nothing to read behind them. A station that sends one a
+    // superframe leaves the lock almost nothing in the noise, which then ends as
+    // one whose signal is gone and is made again when the frames are back.
+    Sent s(plans()[pi].p, {48}, AirPreambles::Cadence);
     // A look on SSB takes 14 s, so a minute holds too few of them.
     const double seconds = pi == 1 ? 180.0 : 60.0;
     const size_t lead = 24, dead = static_cast<size_t>(std::ceil(seconds / s.frameSeconds())), tail = 24;
@@ -645,7 +654,8 @@ void forced(size_t pi) {
                           Case{"a tone", 6.0, false, false, true, false, 0.0, 0.0},
                           Case{"a drifting carrier", 3.0, false, false, false, false, 2.0, 0.5},
                           Case{"the clock loop", 3.0, false, false, false, true, 0.0, 0.0}}) {
-        Sent s(plans()[pi].p, {48});
+        // A preamble at every place for one, so that there are many to look at.
+        Sent s(plans()[pi].p, {48}, AirPreambles::Cadence);
         s.emit(150);
         const double fs = s.cfg.ofdm.sample_rate;
         ComplexBuf y = s.x;

@@ -395,7 +395,7 @@ void testCapacity(const std::vector<RefPlan>& plans) {
                 }
             }
             (void)q0;
-            const AirRate rate = airNetRate(rp.plan, mode, AirStage::EndState, false, 2);
+            const AirRate rate = airNetRate(rp.plan, mode, AirPreambles::None, false, 2);
             for (int sf = 0; sf < 3; ++sf) {
                 checkEq(cmark[sf + 1] - cmark[sf], sizes.size(), tag + ": containers pulled in superframe " + std::to_string(sf));
                 checkEq(qmark[sf] - qmark[sf + 1], taken_sf[sf], tag + ": bytes taken in superframe " + std::to_string(sf) + " equal the replay");

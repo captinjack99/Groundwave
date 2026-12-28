@@ -38,7 +38,7 @@ void run(const char* name, const OFDMParams& ofdm, uint8_t mode, const Case& c, 
     sig.appendFrames(14, x);
     const double noise = noiseAt0dB(sc) * std::pow(10.0, -0.1 * (static_cast<double>(linkModeLossPointDb(mode)) + c.over_db));
     CarrierRx rx(cfg);
-    if (!c.preambles) { CarrierRx::TrackingForTest t; t.no_preambles = true; rx.setTrackingForTest(t); }
+    if (!c.preambles) { CarrierRx::TrackingForTest t; rx.setTrackingForTest(t); }
     std::mt19937_64 rng(seed);
     size_t locked = 0, first = 0, ok = 0, bad = 0;
     double wait = 0.0;

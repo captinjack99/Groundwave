@@ -501,6 +501,11 @@ inline constexpr float kPooledHalfGapLimit   = 0.12f;
 inline constexpr double kPooledDriftMaxPpm = 300.0;
 inline constexpr double kPooledDriftSigmas = 3.0;
 
+/** poolFrame() does not begin with an estimate whose delay is farther than this
+ *  part of N / pilot spacing from every path the pilots' tracker knows: half of
+ *  it is where the pilots take one delay for another. */
+inline constexpr double kPooledDelayImageShare = 0.3;
+
 /** What OFDMDemodulator::poolFrame() reports. */
 struct PooledFrameInfo {
     float delay_samples = 0.f;   ///< delay ramp divided out of the frame (samples)
@@ -511,7 +516,7 @@ struct PooledFrameInfo {
     float gap_limit     = 0.f;   ///< limit applied to half_gap (samples)
     float drift         = 0.f;   ///< timing drift turned out of the frame (samples a symbol, positive: the delay grows)
     float drift_sigma   = 0.f;   ///< standard deviation of the drift's measurement (samples a symbol)
-    unsigned refused    = 0;     ///< refusal causes: 1 misfit, 2 delay step, 4 half gap (0 = accepted)
+    unsigned refused    = 0;     ///< refusal causes: 1 misfit, 2 delay step, 4 half gap, 8 a delay none of the tracker's paths has (0 = accepted)
     size_t symbols      = 0;     ///< symbols pooled
 };
 
@@ -694,7 +699,7 @@ public:
     // -----------------------------------------------------------------
 
     /** Close the fine-timing loop. The window position measured from the
-     *  pilot phase slope is compared with the CP-centre set point
+     *  pilot phase slope is compared with the CP-center set point
      *  (windowOffsetSamples() = windowDelaySamples() − windowTargetSamples()),
      *  and the integer part of the filtered error is offered to the caller via
      *  takeTimingCorrection() so it can move its sample pointer and keep the
@@ -973,7 +978,7 @@ public:
     /** Last-detected integer CFO in subcarrier bins (signed). */
     int  lastIntegerCFO() const { return last_int_cfo_; }
 
-    /** Normalised FFT-window POSITION from the pilot phase slope
+    /** Normalized FFT-window POSITION from the pilot phase slope
      *  (−δ/N² × 1e6, δ in samples). This is the error signal the SFO
      *  resampler's PI loop consumes; it goes to ~0 once that loop is locked
      *  regardless of the real clock offset. It is NOT a clock rate. */
@@ -1006,7 +1011,7 @@ public:
 
     /** Enable/disable per-subcarrier LLR noise weighting (default ON). When
      *  off, the demapper gets a single scalar noise variance for all bins
-     *  (legacy behaviour) — mainly for A/B comparison and diagnostics. */
+     *  (legacy behavior) — mainly for A/B comparison and diagnostics. */
     void setPerBinLLRWeighting(bool on) { per_bin_llr_ = on; }
     bool perBinLLRWeighting() const { return per_bin_llr_; }
 
@@ -1141,7 +1146,7 @@ private:
     bool chooseInterpolator(float delay_samples) const;
 
     /** Delay, in samples, between the FFT window start and the channel, from
-     *  the pilot estimates in `pilot_ls_prev_`. Coarse stage: maximise
+     *  the pilot estimates in `pilot_ls_prev_`. Coarse stage: maximize
      *  |Σ_p H_p·e^{+j2πf_p τ/N}| over integer τ in [lo, hi) — a search rather
      *  than a regression, because a regression cannot unwrap past
      *  ±N/(2·pilot_spacing). Fine stage: derotate by the coarse peak and take
@@ -1149,7 +1154,7 @@ private:
      *
      *  A uniform pilot grid of spacing S aliases with period N/S, so the
      *  search span must not exceed that. windowSearchRange() picks it: a span
-     *  centred on the previous measurement while tracking — which is how the
+     *  centered on the previous measurement while tracking — which is how the
      *  loop follows a window that has drifted negative or past the CP without
      *  ever exceeding the grid's unambiguous width. Acquisition does not use
      *  the pilot grid at all (see acquireWindowOffset). */
@@ -1191,7 +1196,7 @@ private:
 
     /** Acquisition-time window delay, from the preamble channel estimate in
      *  ch_est_. The long preamble is known on EVERY active carrier, so its
-     *  impulse response (one IFFT of the phase-normalised estimate) is
+     *  impulse response (one IFFT of the phase-normalized estimate) is
      *  unambiguous over the whole FFT length — unlike the pilot grid, whose
      *  alias at N/S equals the CP at FFT 1024 / 8-bin spacing and made a
      *  window at the CP's first sample read as delay 0 (+36 dB EVM). The
@@ -1206,7 +1211,7 @@ private:
 
     /** Build a per-data-subcarrier noise-variance vector for soft demapping.
      *  Two effects are folded in: the per-carrier noise shape measured from
-     *  the preamble (noise_bin_, normalised so its active-bin mean is 1, so
+     *  the preamble (noise_bin_, normalized so its active-bin mean is 1, so
      *  the caller's absolute level is preserved), and ZF noise enhancement —
      *  after equalization the effective noise on bin k is scaled by
      *  1/|H(k)|^2. Faded or noisy bins → de-weighted LLRs. On a flat channel
@@ -1605,7 +1610,7 @@ public:
     /** CP-based timing tracking (an early/late gate on the cyclic-prefix
      *  autocorrelation). No production path uses it: the engine tracks timing
      *  with the demodulator's pilot-phase-slope loop (enableFineTiming /
-     *  takeTimingCorrection), which parks the window at the CP centre where
+     *  takeTimingCorrection), which parks the window at the CP center where
      *  this gate parks it at the CP boundary.
      *
      *  @param samples One or more consecutive OFDM symbols, samples[0] being

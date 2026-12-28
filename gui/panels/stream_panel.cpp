@@ -30,6 +30,26 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
     title->setObjectName("sectionTitle");
     root->addWidget(title);
 
+    // The names go on the air and stand on the listeners' screens.
+    {
+        auto* row = new QHBoxLayout();
+        auto* label = new QLabel("Station name");
+        station_name_ = new QLineEdit();
+        station_name_->setObjectName("stationName");
+        station_name_->setMaxLength(static_cast<int>(kServiceNameBytes));
+        station_name_->setPlaceholderText("none: listeners see no name");
+        station_name_->setMaximumWidth(320);
+        station_name_->setToolTip(
+            "Sent to the listeners about once a second, with the streams and "
+            "their names (less often on a slow mode, where it would take more "
+            "than 1 % of the payload). At most 31 bytes.");
+        connect(station_name_, &QLineEdit::editingFinished, this, [this]() { onNameEdited(-1); });
+        row->addWidget(label);
+        row->addWidget(station_name_);
+        row->addStretch();
+        root->addLayout(row);
+    }
+
     // Minimum content width sized for the 11-column grid. The dock's
     // scroll area handles overflow on narrow windows; we don't try to
     // compress columns below their natural width because that produces
@@ -85,7 +105,14 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
             "Enable this stream. When enabled it consumes a share of the "
             "total bitrate budget (proportional to its Weight) and its "
             "decoded audio routes to its assigned output channel.");
-        r.name   = new QLabel(QString("Stream %1").arg(i));
+        r.name   = new QLineEdit();
+        r.name->setObjectName(QString("streamName%1").arg(i));
+        r.name->setPlaceholderText(QString("Stream %1").arg(i));
+        r.name->setMaxLength(static_cast<int>(kServiceNameBytes));
+        r.name->setMinimumWidth(90);
+        r.name->setToolTip("Name of this stream, sent to the listeners. At most 31 bytes.");
+        connect(r.name, &QLineEdit::editingFinished, this,
+                [this, id = static_cast<int>(i)]() { onNameEdited(id); });
         r.bitrate = new QSpinBox();
         r.bitrate->setRange(6, 510);
         r.bitrate->setSuffix(" kbps");
@@ -120,7 +147,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
             "encoder runs the audio application with inband FEC off. "
             "'VoIP' = voice: the VoIP application with inband FEC on "
             "(SILK LBRR) and a loss estimate high enough for it to be "
-            "emitted — choose it for talk-radio feeds. 'LowDelay' disables "
+            "emitted: choose it for talk-radio feeds. 'LowDelay' disables "
             "SILK (CELT only), cutting ~5 ms of algorithmic delay; no "
             "inband FEC. The Protection column shows what the encoder "
             "actually embeds.");
@@ -158,7 +185,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
         r.pick_input->setText("◉");
         r.pick_input->setToolTip(
             "Pick the capture device for this stream's microphone.\n"
-            "Each mic-source stream can use a different physical input —\n"
+            "Each mic-source stream can use a different physical input,\n"
             "useful for routing two mics through two streams.");
         r.pick_input->setVisible(false);  // shown only when Source = Mic
         r.record_btn = new QToolButton();
@@ -291,6 +318,7 @@ void StreamPanel::refreshFromState() {
         r.pick_input->setVisible(sc.source == StreamAudioSource::Microphone);
         r.name->setText(QString::fromUtf8(sc.name));
     }
+    station_name_->setText(QString::fromUtf8(state_.station_name));
     updating_ = false;
 }
 
@@ -330,6 +358,21 @@ void StreamPanel::refreshProtection() {
         rows_[i].sent->setText(QString::fromStdString(sent[i]));
         rows_[i].sent->setVisible(!sent[i].empty());
     }
+}
+
+void StreamPanel::onNameEdited(int id) {
+    if (updating_ || id >= static_cast<int>(MAX_STREAMS)) return;
+    QLineEdit* edit = id < 0 ? station_name_ : rows_[static_cast<size_t>(id)].name;
+    const std::string name = cleanServiceName(edit->text().toStdString());
+    edit->setText(QString::fromStdString(name));
+    {
+        std::lock_guard<std::mutex> lk(state_.mtx);
+        char* dst = id < 0 ? state_.station_name : state_.stream_configs[static_cast<size_t>(id)].name;
+        if (name == dst) return;
+        std::memcpy(dst, name.c_str(), name.size() + 1);
+    }
+    // Not streamConfigChanged: the engine reads names as it sends, and nothing is built from them.
+    emit namesChanged();
 }
 
 void StreamPanel::onEnableToggled(int id, bool on) {
@@ -417,7 +460,7 @@ void StreamPanel::onPickInputDevice(int id) {
     auto devices = engine_->enumerateCaptureDevices();
 
     QDialog dlg(this);
-    dlg.setWindowTitle(QString("Input device — Stream %1").arg(id));
+    dlg.setWindowTitle(QString("Input device: Stream %1").arg(id));
     dlg.setMinimumWidth(360);
     auto* lay = new QVBoxLayout(&dlg);
     auto* heading = new QLabel(

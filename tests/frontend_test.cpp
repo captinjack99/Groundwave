@@ -120,7 +120,7 @@ void putFmt(std::vector<uint8_t>& v, uint32_t fmt_len, uint16_t code = 3,
     }
 }
 
-// Finalise a RIFF: patch the RIFF size and write the file.
+// Finalize a RIFF: patch the RIFF size and write the file.
 bool writeRiff(std::vector<uint8_t> v, const std::string& path) {
     const uint32_t riff = static_cast<uint32_t>(v.size() - 8);
     for (int i = 0; i < 4; ++i) v[4 + i] = static_cast<uint8_t>((riff >> (8 * i)) & 0xFF);
@@ -248,7 +248,7 @@ void testIQPlayer() {
 // 2. Carrier placement with the resampler on
 // ---------------------------------------------------------------------------
 
-// Amplitude of a real tone at `f` Hz (whole number of cycles analysed) and
+// Amplitude of a real tone at `f` Hz (whole number of cycles analyzed) and
 // the fraction of the buffer's power it accounts for.
 double realToneAmp(const std::vector<float>& x, size_t from, size_t n,
                    double f, double fs, double* power_fraction) {
@@ -325,7 +325,7 @@ void testResamplerCarrierPlacement() {
 
     std::vector<float> pb(modem.loopbackRingAvailable());
     pb.resize(modem.receiveRaw(pb.data(), pb.size()));
-    // Analyse the steady-state middle: 0.25 s, a whole number of cycles of
+    // Analyze the steady-state middle: 0.25 s, a whole number of cycles of
     // both candidate frequencies at 48 kHz (every frequency here is a
     // multiple of 4 Hz).
     const size_t from = pb.size() / 4, n = audio_rate / 4;

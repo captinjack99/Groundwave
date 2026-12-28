@@ -187,7 +187,11 @@ public:
      *  from whole frames only. Throws std::invalid_argument for an s0 of a
      *  frame's length or more, or a frame_in_interval of P_pre or more (any but
      *  0 without preambles). */
-    void reset(uint32_t s0 = 0, uint32_t frame_in_interval = 0);
+    void reset(uint32_t s0 = 0, uint32_t frame_in_interval = 0, bool without = false);
+
+    /** The preamble P_pre puts before frame `frame` was not sent. Where the
+     *  others may stand holds as before. */
+    void preambleAbsent(uint64_t frame) { absent_.push_back(frame); }
 
     /** True once a counter decision that passed its threshold put frame 0
      *  somewhere else than `frame_in_interval` says, taken or not. */
@@ -272,6 +276,8 @@ private:
     size_t symbols_ = 0;               ///< symbols pushed
     uint32_t s0_ = 0, frame_in_interval_ = 0;
     bool off_seen_ = false;
+    bool without_ = false;              ///< a stream without preambles, whatever P_pre is
+    std::vector<uint64_t> absent_;      ///< frames whose preamble was not sent
     WordAccumulator first_word_, fresh_word_;
     bool off_preamble_ = false;        ///< a passing decision was ignored: frame 0 off the preamble interval
     bool disagreed_ = false;           ///< a later decision read another value than the counter in force

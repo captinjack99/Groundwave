@@ -32,8 +32,8 @@ void HelpDialog::buildUi() {
 
     auto* title = new QLabel("Groundwave Help");
     // The title sits on the dialog ground, so it takes the theme's text
-    // colour; the document panes below are a deliberately dark reading
-    // surface in both themes and carry their own colours.
+    // color; the document panes below are a deliberately dark reading
+    // surface in both themes and carry their own colors.
     title->setStyleSheet(
         QString("font-size: 22px; font-weight: 300; color: %1; "
                 "letter-spacing: 0.5px;").arg(style::textMain().name()));
@@ -104,21 +104,21 @@ center frequency):</p>
   <li><b>Ctrl+1, Robust:</b> BPSK / Rate 1/4, survives noisy channels, but
       carries about 1.1 kbit/s, too little for live audio</li>
   <li><b>Ctrl+2, Standard:</b> QPSK / Rate 1/2, the balanced default</li>
-  <li><b>Ctrl+3, HD Audio:</b> 16-QAM / Rate 3/4, about 30 kbit/s at moderate SNR</li>
+  <li><b>Ctrl+3, HD Audio:</b> 16-QAM / Rate 3/4, about 32 kbit/s at moderate SNR</li>
   <li><b>Ctrl+4, High Capacity:</b> 64-QAM / Rate 4/5, needs good SNR</li>
   <li><b>Ctrl+5, Ultra HD:</b> 256-QAM / Rate 8/9, wide channel, high bit rate</li>
   <li><b>Ctrl+6, Broadcast Studio:</b> 1024-QAM, 192 kHz SR, the highest bit rate and SNR need</li>
   <li><b>Ctrl+7, Emergency:</b> BPSK, 1/4, 6 kHz wide, for last-resort robustness.
-      It carries about 830 bit/s of data, too little for live audio, and a
-      receiver takes about 4.4 s on average to tune in to a clean signal</li>
+      It carries about 900 bit/s of data, too little for live audio, and a
+      receiver takes about 3 s to tune in, up to 5 s now and then</li>
   <li><b>Ctrl+8, Custom:</b> empty slot, save your own via Presets → Manage Presets…</li>
   <li><b>Ctrl+9, Stereo Voice:</b> stereo on two layers in the 16 kHz channel
-      on a 48 kHz card, 13.4 + 13.4 kbit/s. A weak signal gives the program in
+      on a 48 kHz card, 13.8 + 13.8 kbit/s. A weak signal gives the program in
       mono, a stronger one gives stereo</li>
   <li><b>Ctrl+0, Stereo Music:</b> the same over 40 kHz on a 96 kHz card,
-      34 + 34 kbit/s</li>
+      35.5 + 35.5 kbit/s</li>
   <li><b>Stereo FM Super-Wide</b> (Presets menu): the same on an FM
-      subcarrier from 61 to 95.5 kHz, 29 + 29 kbit/s, on a 192 kHz card</li>
+      subcarrier from 61 to 95.5 kHz, 30.8 + 30.8 kbit/s, on a 192 kHz card</li>
 </ul>
 <p>A stereo preset also sets the stream to <b>Stereo</b>.</p>
 
@@ -245,6 +245,10 @@ choice of code rate for each layer and a ratio of 1 or 2 between the layers.
 At ratio 2 the second layer costs a mono listener 0.8 to 2.0 dB. Voice needs
 at least 7.7 kb/s in each layer, so a 2.3 kHz SSB channel cannot carry stereo
 this way.</p>
+<p><b>Names:</b> the station's name and the names of its streams, entered in the
+stream panel, are sent to the listeners with what each stream is. The receive
+panel shows them under <b>Station</b>, with a check box for each stream: a stream
+that is unchecked is received but not played, and stays off.</p>
 <p>A stream reads <b>Stereo</b>, <b>Part stereo</b>, or <b>Mono (width
 synthesized)</b> at the receiver. A change of mode is announced on the screen
 only, with the time left, and takes effect after one to two superframes (14 to
@@ -371,12 +375,12 @@ QString HelpDialog::troubleshootingHtml() const {
 <p style="color:#8E8E93;">Common problems and the fix for each.</p>
 
 <h3 style="color:#0099FF;">"Searching..." right after enabling TX</h3>
-<p>Wait a few seconds. The receiver tunes in at a preamble, which the plan
-sends at a regular interval, or, where it also searches by the pilots, without
-waiting for one. It reads the mode from the pilots. The line goes from
+<p>Wait a few seconds. The receiver tunes in by the pilots, without waiting for
+a preamble, or at one: a station sends one when it starts and then, unless its
+<b>Send pre</b> setting says otherwise, one per superframe of 64 frames. It reads the mode from the pilots. The line goes from
 <b>Searching...</b> to <b>Signal found, acquiring...</b> to the mode.
 From a clean signal the Standard preset takes about 1 s and the Emergency
-preset about 4.4 s on average. Narrow plans take longer.</p>
+preset about 3 s. Narrow plans take longer.</p>
 <p>If it persists: open the Tuning panel and check that <b>Enable phase-tracker / SRO loop</b>
 is ticked. If
 you're in HW audio mode, verify the playback and capture devices

@@ -48,7 +48,7 @@ void SpectrumAnalyzer::computeWindow() {
         window_[i] = static_cast<float>(w);
         sum += w;
     }
-    // Coherent gain of the window. Normalising |X|^2 by sum(w)^2 rather
+    // Coherent gain of the window. Normalizing |X|^2 by sum(w)^2 rather
     // than by N^2 is what makes the display read true dBFS: with 1/N^2 and
     // a Hann window a full-scale sine came out 12.0 dB low.
     window_sum_ = (sum > 0.0) ? sum : 1.0;
@@ -137,7 +137,7 @@ void SpectrumAnalyzer::runFFT() {
             // fftshift for complex input: display bin 0 is -fs/2, so the
             // FFT's negative half (N/2..N-1) is presented first. Without it
             // the trace wraps in mid-plot and every negative frequency is
-            // labelled one full fs too high.
+            // labeled one full fs too high.
             const size_t k = cfg_.complex_input ? ((b + N / 2) % N) : b;
             float re = fft_out_[k].real();
             float im = fft_out_[k].imag();
@@ -174,7 +174,7 @@ bool SpectrumAnalyzer::update(SpectrumData& out_data) {
     // Convert averaged power to dB and write to SpectrumData
     float peak = -80.f;
 
-    // Frequency axis. Complex input is a two-sided spectrum centred on the
+    // Frequency axis. Complex input is a two-sided spectrum centered on the
     // tuned frequency, so display bin 0 is -fs/2 and the middle bin is DC.
     const float sr = cfg_.sample_rate;
     const float hz_per_display_bin = (cfg_.complex_input)

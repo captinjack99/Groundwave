@@ -2,7 +2,7 @@
  * @file device_rate_test.cpp
  * @brief The automatic device rate: resolveAutomaticDeviceRate() on lists of
  *        native rates (no device needed) and HWAudioDevice::resolveDeviceRate()
- *        on a device that was never initialised.
+ *        on a device that was never initialized.
  */
 #include "hw_audio.hpp"
 
@@ -209,15 +209,15 @@ int main() {
               "a refusal is not silenced by a prediction");
     }
     {
-        // The device object: never initialised, it lists nothing and says why.
+        // The device object: never initialized, it lists nothing and says why.
         gw::HWAudioDevice dev;
         gw::HWAudioConfig sel;
         const gw::DeviceRateChoice c = dev.resolveDeviceRate(sel);
         check(c.rate == 0 && !c.message.empty(),
-              "a device that was not initialised gives no rate and a sentence");
+              "a device that was not initialized gives no rate and a sentence");
         Rates pb{1}, cap{2};
         check(!dev.nativeRates(sel, pb, cap) && pb.empty() && cap.empty(),
-              "nativeRates on an uninitialised device is false and clears both lists");
+              "nativeRates on an uninitialized device is false and clears both lists");
     }
 
     // ---- caps rule: exclusive branch, shared branch, notices ----

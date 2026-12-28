@@ -26,7 +26,8 @@ TX: Audio → Opus (per stream) → packets (CarrierTx::push)
     → QC-LDPC encode → bit permutation → QAM map (with the mode's repetitions)
     → cell interleaver over the codeword stream
     → data cells of a fixed-length frame; mode and frame counter as signs on
-      the pilots; a preamble before frames with f mod P_pre = 0
+      the pilots; a preamble before the first frame and then before frame 0 of
+      each superframe (or before every frame with f mod P_pre = 0, or none)
     → OFDM mod (IFFT + CP, optional PAPR reduction and overlap-add CP
       windowing) → TX channelizer (level, ramps, interpolation to the device
       rate, mixer) → Soundcard
@@ -96,9 +97,15 @@ of the frame counter (0 to 63). A receiver that tunes in reads the mode and the
 counter from them (`include/air_pilots.hpp`).
 
 **Preamble.** A short training block and K identical long symbols (K = 2 to
-16, fixed by the modes the carrier declares or pinned in its plan), sent before
-frames with f mod P_pre = 0, where P_pre is a power of two that puts the
-preambles about 1 s apart.
+16, fixed by the modes the carrier declares or pinned in its plan). One stands
+before the first frame of every transmission. After it the transmitter sends,
+by its setting (`AirPreambles`), one before frame 0 of each superframe of 64
+frames (the beacon, the default), one before every frame with f mod P_pre = 0,
+where P_pre is a power of two that puts them about 1 s apart (the cadence), or
+none. The setting is `FrameParams::preambles` (`"preambles"` in a
+configuration file). Between two beacons the preambles of the cadence would take 3 to 11 % of
+the air time on the presets and the channels of the list; the beacon takes 0.2
+to 1.5 %. A receiver is not told the setting and goes by what it finds.
 
 **Tuning in without a preamble.** Beside the search for preambles the receiver
 adds up the cyclic prefixes over up to 512 symbols and tries each peak against

@@ -317,4 +317,52 @@ private:
     std::vector<uint8_t> same_;                ///< positions compatible with the best
 };
 
+/**
+ * One alignment from two of the same look: one made for the full cadence of
+ * preambles (`aligner`, frames of `rows` symbols, a preamble every `every`
+ * frames) and one without preambles. Positions of the second are given behind
+ * the first one's period (AirTuneIn has them so). The two agree on a look no
+ * preamble stands in, and one preamble alone does not say whether more follow:
+ * then the phases of both kinds are named.
+ */
+inline AirAlignment airEitherPattern(const AirAlignment& cadence, const AirAlignment& bare, uint32_t symbols,
+                                     const AirAligner& aligner, uint32_t rows, uint32_t every) {
+    const uint32_t T = aligner.period(), slots = aligner.preambleSlots();
+    const bool first_bare = bare.aligned && (!cadence.aligned || bare.score >= 0.98 * cadence.score);
+    AirAlignment out = first_bare ? bare : cadence;
+    if (!out.aligned) return out;
+    out.phase_count = 0;
+    const auto add = [&](uint32_t p) {
+        uint32_t* const end = out.phases.data() + out.phase_count;
+        uint32_t* at = out.phases.data();
+        while (at != end && *at != p) ++at;
+        if (at == end && out.phase_count < out.phases.size()) out.phases[out.phase_count++] = p;
+    };
+    const auto takeBare = [&] { for (size_t i = 0; i < bare.phase_count; ++i) add(T + bare.phases[i]); };
+    const auto takeCadence = [&] { for (size_t i = 0; i < cadence.phase_count; ++i) add(cadence.phases[i]); };
+    const bool both = bare.aligned && cadence.aligned && bare.offset == cadence.offset;
+    if (first_bare) takeBare(); else takeCadence();
+    if (both && first_bare) takeCadence();
+    if (both && !first_bare) takeBare();
+    // The same symbols under the other kind, where no preamble is among them.
+    const AirAlignment& a = first_bare ? bare : cadence;
+    for (size_t i = 0; i < a.phase_count; ++i) {
+        if (first_bare) {
+            for (uint32_t f = 0; f < every; ++f)
+                if (T - (slots + f * rows + a.phases[i]) >= symbols) add(slots + f * rows + a.phases[i]);
+        } else if (a.phases[i] >= slots && T - a.phases[i] >= symbols) {
+            add(T + (a.phases[i] - slots) % rows);
+        } else {
+            // One preamble in the look: before every frame of the cadence, or a
+            // beacon, as each transmission begins with. The frame behind it
+            // begins at the same symbol for both.
+            const uint32_t before = a.phases[i] < slots ? 0 : T - a.phases[i];   // symbols to its first
+            const uint32_t frame = before + slots - (a.phases[i] < slots ? a.phases[i] : 0);
+            if (before + T - (a.phases[i] < slots ? a.phases[i] : 0) >= symbols) add(T + (rows - frame % rows) % rows);
+        }
+    }
+    out.phase = first_bare ? T + bare.phase : cadence.phase;
+    return out;
+}
+
 } // namespace gw

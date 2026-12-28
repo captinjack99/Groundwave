@@ -15,6 +15,7 @@
 #include <QLabel>
 #include <QSizePolicy>
 #include <QFrame>
+#include <QAbstractItemView>
 
 namespace gw {
 
@@ -112,9 +113,9 @@ void TxPanel::buildUi() {
     tx_btn_->setMinimumHeight(36);
     tx_btn_->setFont([]{ QFont f; f.setPixelSize(12); f.setLetterSpacing(QFont::AbsoluteSpacing, 1.0); return f; }());
     tx_btn_->setToolTip(
-        "Master transmit enable (F5). When OFF, no frames are generated — "
+        "Master transmit enable (F5). When OFF, no frames are generated: "
         "in loopback mode the receiver idles until TX is keyed again. "
-        "Use Ctrl+1…Ctrl+8 to load presets.");
+        "Use Ctrl+1…Ctrl+9 and Ctrl+0 to load presets.");
     root->addWidget(tx_btn_);
     connect(tx_btn_, &QPushButton::clicked, this, &TxPanel::onTxToggle);
     change_label_ = new QLabel;
@@ -218,6 +219,26 @@ void TxPanel::buildUi() {
     root->addWidget(profile_label_);
     connect(long_syms_spin_, QOverload<int>::of(&QSpinBox::valueChanged),
             this, [this](int) { onFrameProfileChanged(); });
+
+    // Which preambles the station sends. The item data is the AirPreambles value.
+    preambles_combo_ = new QComboBox;
+    preambles_combo_->setObjectName("preamblesCombo");
+    preambles_combo_->addItem("At the start and once per superframe", static_cast<int>(AirPreambles::Beacon));
+    preambles_combo_->addItem("Repeated", static_cast<int>(AirPreambles::Cadence));
+    preambles_combo_->addItem("At the start only", static_cast<int>(AirPreambles::None));
+    preambles_combo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    preambles_combo_->setMinimumContentsLength(12);
+    preambles_combo_->view()->setMinimumWidth(
+        preambles_combo_->fontMetrics().horizontalAdvance(preambles_combo_->itemText(0)) + 40);
+    preambles_combo_->setToolTip(
+        "How often the station sends a preamble, a short known signal to tune in by. "
+        "\"Repeated\" is about one a second. Receivers also tune in without one and need "
+        "no setting; fewer preambles leave more of the air time for audio. With \"At the "
+        "start only\", a receiver run with --no-pilot-search (command-line tools) finds "
+        "the station only from its start.");
+    addRow("Send pre", preambles_combo_);
+    connect(preambles_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { onPreamblesChanged(); });
 
     // --- OFDM ---
     addSep();
@@ -404,7 +425,7 @@ void TxPanel::buildUi() {
             "narrow setting on a small FFT can still occupy more). The "
             "converter filters are designed from the occupied carriers, "
             "not from this number. Click 'Auto' for the widest allocation "
-            "that fits around the centre frequency.";
+            "that fits around the center frequency.";
         bw_slider_->setToolTip(bw_tip);
         bw_spin_ = new QSpinBox;
         bw_spin_->setRange(500, 24000);
@@ -565,6 +586,7 @@ void TxPanel::refreshFromState() {
     mod_combo_->blockSignals(blocked);
     fec_combo_->blockSignals(blocked);
     long_syms_spin_->blockSignals(blocked);
+    preambles_combo_->blockSignals(blocked);
     cp_combo_->blockSignals(blocked);
     fft_combo_->blockSignals(blocked);
     sr_combo_->blockSignals(blocked);
@@ -580,6 +602,7 @@ void TxPanel::refreshFromState() {
     cp_combo_->setCurrentIndex(static_cast<int>(s_cp));
 
     long_syms_spin_->setValue(static_cast<int>(s_frame.profile_long_syms));
+    preambles_combo_->setCurrentIndex(preambles_combo_->findData(static_cast<int>(s_frame.preambles)));
     {
         // The derived count beside the field (for the configured mode), or
         // the sentence that refuses a pinned value.
@@ -646,6 +669,7 @@ void TxPanel::refreshFromState() {
     mod_combo_->blockSignals(false);
     fec_combo_->blockSignals(false);
     long_syms_spin_->blockSignals(false);
+    preambles_combo_->blockSignals(false);
     cp_combo_->blockSignals(false);
     fft_combo_->blockSignals(false);
     sr_combo_->blockSignals(false);
@@ -734,14 +758,17 @@ void TxPanel::showTxButton(bool on) {
         ? "QPushButton { background:#3A2A08; color:#FF9F0A; border:1px solid #FF9F0A; }"
         : "");
     if (tx_btn_tip_.isEmpty()) tx_btn_tip_ = tx_btn_->toolTip();
-    tx_btn_->setToolTip(blocked ? "Keyed, but nothing is sent: " + tx_blocked_ : tx_btn_tip_);
+    tx_btn_->setToolTip(blocked                        ? "Keyed, but nothing is sent: " + tx_blocked_
+                        : on && !tx_silent_.isEmpty() ? tx_silent_ + "\n\n" + tx_btn_tip_
+                                                      : tx_btn_tip_);
     tx_btn_->style()->unpolish(tx_btn_);
     tx_btn_->style()->polish(tx_btn_);
 }
 
-void TxPanel::setTxBlocked(const QString& reason) {
-    if (reason == tx_blocked_) return;
+void TxPanel::setTxBlocked(const QString& reason, const QString& silent) {
+    if (reason == tx_blocked_ && silent == tx_silent_) return;
     tx_blocked_ = reason;
+    tx_silent_ = silent;
     bool on;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
@@ -811,7 +838,7 @@ void TxPanel::refreshStereo() {
 void TxPanel::setStereoMode(uint8_t mode) {
     const bool ok = applyEdit("Stereo", [mode](AppState& s) {
         s.frame.layered_mode = mode;
-        if (mode != 0) s.carrier1StreamsToStereo();
+        if (mode != 0) s.setCarrier1StreamChannels(2);   // a mono stream has no Side
         s.preset_modified = true;
     });
     refreshFromState();
@@ -863,6 +890,18 @@ void TxPanel::onFrameProfileChanged() {
     }
     const bool ok = applyEdit("Preamble", [k](AppState& s) {
         s.frame.profile_long_syms = static_cast<uint8_t>(k);
+        s.preset_modified = true;
+    });
+    refreshFromState();
+    if (!ok) return;
+    emit configChanged();
+}
+
+void TxPanel::onPreamblesChanged() {
+    if (updating_) return;
+    const auto how = static_cast<AirPreambles>(preambles_combo_->currentData().toInt());
+    const bool ok = applyEdit("Preambles", [how](AppState& s) {
+        s.frame.preambles = how;
         s.preset_modified = true;
     });
     refreshFromState();
@@ -1195,7 +1234,7 @@ void TxPanel::setAvailableSampleRates(const std::vector<uint32_t>& reported, boo
     sr_combo_->blockSignals(false);
     sr_combo_->setToolTip(unsupported
         ? QString("The selected device does not report %1 among its "
-                  "native rates. The engine is still configured for it — "
+                  "native rates. The engine is still configured for it, "
                   "pick a listed rate to switch.").arg(srLabel(prev))
         : QString::fromLatin1(kSampleRateTip));
 }

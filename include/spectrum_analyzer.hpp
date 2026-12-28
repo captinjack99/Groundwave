@@ -11,7 +11,7 @@
  *  - Exponential averaging for smooth display (leak coefficient)
  *  - True dBFS scaling (window coherent gain plus the one-sided factor for
  *    real input), so a full-scale sine reads 0 dBFS
- *  - fftshift and a centred -fs/2..+fs/2 axis for complex input
+ *  - fftshift and a centered -fs/2..+fs/2 axis for complex input
  *  - Waterfall ring buffer management
  *  - Thread-safe: DSP thread pushes, GUI thread pulls
  */

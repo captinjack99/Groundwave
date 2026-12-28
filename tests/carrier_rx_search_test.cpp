@@ -90,8 +90,11 @@ struct Search {
     uint64_t looks = 0, gates = 0;
 };
 
-/// The two stages by themselves on x.
-Search outside(const ComplexBuf& x, const CarrierLinkConfig& cfg, uint32_t every, const std::vector<Stretch>& parts) {
+/// The two stages by themselves on x. What preambles a station sends is not
+/// known to the search: every look is aligned on the full cadence and on a stream
+/// without preambles, and the two are merged.
+Search outside(const ComplexBuf& x, const CarrierLinkConfig& cfg, const std::vector<Stretch>& parts) {
+    const uint32_t every = cfg.air.preamble_every_frames;
     AirPreamblePattern pre;
     pre.interval_frames = every;
     pre.long_symbols = cfg.air.preamble_long_syms;
@@ -99,6 +102,9 @@ Search outside(const ComplexBuf& x, const CarrierLinkConfig& cfg, uint32_t every
     const AirSearchThresholds thr = airSearchThresholds(*cfg.air.pilots, pre);
     AirPrefixSearch one(*cfg.air.pilots, thr.gate);
     AirAligner two(cfg.air.pilots, pre);
+    const AirSearchThresholds thr_bare = airSearchThresholds(*cfg.air.pilots, AirPreamblePattern());
+    AirAligner two_bare(cfg.air.pilots, AirPreamblePattern());
+    const uint32_t rows = (two.period() - two.preambleSlots()) / every;
     Search s;
     for (const Stretch& p : parts) {
         one.reset();
@@ -117,8 +123,12 @@ Search outside(const ComplexBuf& x, const CarrierLinkConfig& cfg, uint32_t every
                 look.symbols = kAirAlignMaxSymbols;
             }
             const size_t w = p.from + static_cast<size_t>(look.window_start);
-            const AirAlignment a = two.align(x.data() + w, x.size() - w, look.fraction, look.symbols, thr.align[look.look], thr.own[look.look], one.taps());
-            if (a.aligned) s.found.push_back({w, look.symbols, a.offset, look.fraction, a.phase, static_cast<uint32_t>(a.phase_count)});
+            const AirAlignment a = airEitherPattern(
+                two.align(x.data() + w, x.size() - w, look.fraction, look.symbols, thr.align[look.look], thr.own[look.look], one.taps()),
+                two_bare.align(x.data() + w, x.size() - w, look.fraction, look.symbols, thr_bare.align[look.look], thr_bare.own[look.look], one.taps()),
+                look.symbols, two, rows, every);
+            // A position without preambles is given as the symbol's in its frame.
+            if (a.aligned) s.found.push_back({w, look.symbols, a.offset, look.fraction, a.phase < two.period() ? a.phase : a.phase - two.period(), static_cast<uint32_t>(a.phase_count)});
         }
     }
     return s;
@@ -178,7 +188,7 @@ struct Scene {
 
 CarrierRx::TrackingForTest bare(bool search_only = true) {
     CarrierRx::TrackingForTest t;
-    t.no_preambles = true;
+
     t.search_only = search_only;
     return t;
 }
@@ -202,7 +212,7 @@ void alignCase(size_t plan, size_t symbols, double over_db, const std::vector<si
     };
 
     // By itself, with attempts beside it.
-    const Search plain = outside(sn.y, cfg, 0, {{0, end}});
+    const Search plain = outside(sn.y, cfg, {{0, end}});
     std::printf("  plan %zu (%s): %llu looks, gate %llu times, %zu alignments", plan, kNames[plan], static_cast<ull>(plain.looks), static_cast<ull>(plain.gates), plain.found.size());
     expect(plain.found.size() >= 3, "too few alignments to compare");
     for (const size_t part : cuts) {
@@ -226,14 +236,21 @@ void alignCase(size_t plan, size_t symbols, double over_db, const std::vector<si
             const double turns = hz[0] * static_cast<double>(i - s1) / fs + (i >= s2 ? hz[1] * static_cast<double>(i - s2) / fs : 0.0);
             z[i] *= ComplexSample(std::polar(1.0, -2.0 * kPi * std::fmod(turns, 1.0)));
         }
-        const Search want = outside(z, cfg, 0, {{0, s1}, {s1, told}, {s2, end}});
+        const Search want = outside(z, cfg, {{0, s1}, {s1, told}, {s2, end}});
+        // An attempt from a preamble that finds none at the next place for one
+        // waits for that whole frame, and the search waits behind it. A frame of
+        // the noise follows the stream, so that the last look is taken. Where one
+        // more ends in it, that one may be taken as well.
+        const size_t stream_end = z.size(), tail = (sn.st.sig->symbols() + 2) * Ls;
+        z.insert(z.end(), sn.y.begin(), sn.y.begin() + static_cast<std::ptrdiff_t>(tail));
+        const Search more = outside(z, cfg, {{0, s1}, {s1, told}, {s2, stream_end + tail}});
         for (const size_t part : cuts) {
             begin();
             rx.frontEndRetuned(hz[0], s1);
             feed(rx, z, 0, told, part ? part : end);
             rx.frontEndRetuned(hz[1], s2);
-            feed(rx, z, told, end, part ? part : end);
-            compare("front-end steps, calls of " + std::to_string(part ? part : end), want, rx, capacity);
+            feed(rx, z, told, stream_end + tail, part ? part : end);
+            compare("front-end steps, calls of " + std::to_string(part ? part : end), rx.searchStatsForTest().looks == more.looks ? more : want, rx, capacity);
             expect(rx.searchStatsForTest().starts == 3, "%llu starts for two steps", static_cast<ull>(rx.searchStatsForTest().starts));
         }
     }
@@ -242,7 +259,7 @@ void alignCase(size_t plan, size_t symbols, double over_db, const std::vector<si
         const size_t g1 = sn.opened[0] + 7 * Ls + 1, g2 = sn.opened[1] + 40 * Ls + 9, lost = 3 * Ls + 17;
         ComplexBuf z(sn.y.begin(), sn.y.begin() + static_cast<std::ptrdiff_t>(g1));
         z.insert(z.end(), sn.y.begin() + static_cast<std::ptrdiff_t>(g1 + lost), sn.y.end());
-        const Search want = outside(z, cfg, 0, {{0, g1}, {g1, g2}, {g2, z.size()}});
+        const Search want = outside(z, cfg, {{0, g1}, {g1, g2}, {g2, z.size()}});
         for (const size_t part : cuts) {
             begin();
             feed(rx, z, 0, g1, part ? part : end);
@@ -278,7 +295,7 @@ void lockCase(size_t plan, const std::vector<size_t>& cuts) {
         feed(rx, y, drop, y.size(), cut ? cut : y.size());
         expect(rx.state() == CarrierRxState::Locked && rx.stats().acquisitions == 2, "plan %zu: no second lock", plan);
         parts[1].to = static_cast<size_t>(rx.acquisition().at_confirmed) - 1;
-        const Search want = outside(y, cfg, cfg.air.preamble_every_frames, parts);
+        const Search want = outside(y, cfg, parts);
         expect(want.found.size() >= 4, "plan %zu: %zu alignments before two locks", plan, want.found.size());
         compare("a lock and its end, calls of " + std::to_string(cut ? cut : y.size()), want, rx, capacity);
     }
@@ -291,7 +308,7 @@ void afcCase(size_t plan) {
     ComplexBuf z;
     SFOResampler nominal;
     for (size_t at = 0; at + 256 <= sn.y.size(); at += 256) nominal.process(sn.y.data() + at, 256, z);
-    const Search want = outside(z, cfg, 0, {{0, z.size()}});
+    const Search want = outside(z, cfg, {{0, z.size()}});
     expect(want.found.size() >= 3, "too few alignments to compare");
     CarrierRx rx(cfg);
     const size_t capacity = rx.bufferCapacity();

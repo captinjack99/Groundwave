@@ -196,16 +196,39 @@ bool driveSim(AudioEngine& eng, double seconds, std::vector<SimEvent> events) {
     return advanceTo(ticksAt(seconds));
 }
 
+/** The stations send a preamble before every frame of the cadence, about one a
+ *  second, on both carriers. */
+inline void useFullCadence(AppState& st) {
+    st.frame.preambles = st.carrier2.frame.preambles = AirPreambles::Cadence;
+}
+
+/** A station that sends no preambles still starts its transmission with one.
+ *  Takes it, and the silence before it, off the tap of a passband (`ch` device
+ *  channels at `rate` Hz), so that what is heard has none anywhere. */
+inline void cutStartPreamble(std::vector<float>& x, size_t ch, double rate, const CarrierLinkConfig& cfg) {
+    size_t first = 0;
+    while (first < x.size() && std::fabs(x[first]) < 1e-4f) ++first;
+    const size_t pre = ch * static_cast<size_t>(std::lround(rate / static_cast<double>(cfg.ofdm.sample_rate) *
+                                                           static_cast<double>(carrierPreambleSamples(cfg))));
+    x.erase(x.begin(), x.begin() + static_cast<std::ptrdiff_t>(std::min(first - first % ch + pre, x.size())));
+}
+
+/** Set by a program whose arithmetic of air time and of waiting is that of the
+ *  full cadence. */
+inline bool g_full_cadence = false;
+
 Run runEngine(QCoreApplication& app,
               const std::function<void(AppState&, AudioEngineConfig&)>& setup,
               double seconds, const std::vector<Step>& steps,
               const std::function<void(AudioEngine&)>& at_end = nullptr,
-              bool tx_on = true) {
+              bool tx_on = true,
+              const std::function<void(AppState&)>& after_stop = nullptr) {
     AppState st;
     for (auto& s : st.stream_configs) s.tone_amplitude = 0.f;
     AudioEngineConfig ec;
     ec.tone_amplitude = 0.f;
     setup(st, ec);
+    if (g_full_cadence) useFullCadence(st);
     st.tx_enabled = tx_on;
 
     DataBridge bridge(st);
@@ -232,6 +255,7 @@ Run runEngine(QCoreApplication& app,
     if (at_end) at_end(eng);
     eng.shutdown();
     QCoreApplication::processEvents();
+    if (after_stop) after_stop(st);
     return r;
 }
 
@@ -258,6 +282,18 @@ size_t countNotices(const Run& r, const char* needle) {
     size_t n = 0;
     for (const auto& m : r.notices) if (m.find(needle) != std::string::npos) ++n;
     return n;
+}
+
+/** Refusals told of: both carriers, or carrier 2 alone. */
+size_t refusals(const Run& r) {
+    return countNotices(r, "Neither carrier") + countNotices(r, "Carrier 2 is refused");
+}
+
+/** Carrier 2 refused once with the sentence `why`, and not keyed; carrier 1 is not refused. */
+bool secondRefused(const Run& r, const std::string& why) {
+    return countNotices(r, "Carrier 2 is refused: ") == 1 && countNotices(r, why.c_str()) == 1 &&
+           countNotices(r, "Neither carrier") == 0 && !r.end.status.carrier2.running &&
+           r.end.status.carrier2.stats.frames_tx == 0;
 }
 
 void setModcod(AppState& st, Modulation m, FECRate f) {

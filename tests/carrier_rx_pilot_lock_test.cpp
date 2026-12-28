@@ -145,7 +145,7 @@ Tally cell(size_t plan, int mode, Channel ch, double over_db, size_t runs, uint3
     const CarrierLinkConfig cfg = configOf(st.sc);
     CarrierRx a(cfg), b(cfg);
     CarrierRx::TrackingForTest tr;
-    tr.no_preambles = bare;
+
     b.setTrackingForTest(tr);
     Tally t;
     for (size_t r = 0; r < runs; ++r) one(st, other.get(), a, b, ch, static_cast<double>(linkModeLossPointDb(md)) + over_db, seed + static_cast<uint32_t>(r), rows, t);
@@ -240,7 +240,7 @@ int main(int argc, char** argv) {
             w.erase(w.begin() + static_cast<std::ptrdiff_t>(hole), w.begin() + static_cast<std::ptrdiff_t>(hole + 333));
             CarrierRx b(configOf(bare.sc));
             CarrierRx::TrackingForTest tr;
-            tr.no_preambles = true;
+
             b.setTrackingForTest(tr);
             b.setPlaceForTest(fr[2].tx_start, 0.0, bare.sig->word(), 2);
             b.process(w.data(), w.size());

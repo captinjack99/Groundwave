@@ -68,6 +68,8 @@ Air sendAir(QCoreApplication& app, const Setup& setup, double seconds, bool bare
                                 ec.loopback_real_if = true;
                                 ec.tx_passband_tap_path = path;
                                 ec.test_no_preambles = bare;
+                                // "Signals with preambles" are those of the full cadence.
+                                if (!bare) useFullCadence(st);
                             },
                             seconds, {}, [&](AudioEngine& e) { a.cfg = e.linkConfigSnapshot(0); });
     for (const std::string& n : r.notices) say("station", n);

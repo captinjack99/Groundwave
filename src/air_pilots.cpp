@@ -330,7 +330,7 @@ CounterFamily buildCounterFamily(uint64_t seed, size_t pilots) {
 std::string airPilotPlanLimits(const OFDMParams& p, size_t n_data, size_t P) {
     if (P < kMinPilotsPerPlan)
         return "this plan has " + std::to_string(P) + " pilots; the frame counter pattern needs at least " +
-               std::to_string(kMinPilotsPerPlan) + " (with 4 to 7 pilots two counters cannot be told apart)";
+               std::to_string(kMinPilotsPerPlan) + " (with 4 to 7 pilots two counters cannot be told apart); a closer pilot spacing gives more";
     const size_t S = airFrameSymbols(p, n_data);
     if (S - 1 > kMaxWordPositions)
         return "this plan's frame has " + std::to_string(S) + " symbols; the pilot word code has " +

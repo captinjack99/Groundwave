@@ -311,11 +311,11 @@ void testDetector() {
     check(!first && second && det.currentModulation() == Modulation::QAM16,
           "a genuine uniform change is confirmed by the second block");
 
-    // reset() returns to the initial state: the next block initialises.
+    // reset() returns to the initial state: the next block initializes.
     det.reset();
     check(det.feed(base) && det.currentModulation() == Modulation::QPSK &&
               det.confirmationCount() == det.confirmationThreshold(),
-          "after reset() the first block initialises the detector");
+          "after reset() the first block initializes the detector");
 }
 
 void testFrameModcodTracker() {

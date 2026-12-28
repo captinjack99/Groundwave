@@ -41,6 +41,7 @@ struct StereoOptions {
     bool voice = false;
     uint32_t mid_bps = 0;     ///< 0 = from the strong layer's rate
     uint32_t side_bps = 0;    ///< 0 = from the weak layer's rate
+    double   service_share = 0.0;   ///< of the strong layer, for the service descriptor
 };
 
 inline bool isStereoOption(const std::string& a) {
@@ -126,7 +127,7 @@ inline bool planSend(const StereoOptions& so, const CarrierLinkConfig& cfg, uint
         err = "--side-bps goes with Mid and Side, not with --stereo opus or --stereo mono.";
         return false;
     }
-    const double net[2] = {layerNetBitrate(cfg, mode, 0), layerNetBitrate(cfg, mode, 1)};
+    const double net[2] = {layerNetBitrate(cfg, mode, 0) * (1.0 - so.service_share), layerNetBitrate(cfg, mode, 1)};
     if (p.layered) {
         p.bps      = so.mid_bps != 0 ? so.mid_bps : layerDefaultBps(net[0]);
         p.side_bps = so.side_bps != 0 ? so.side_bps : layerDefaultBps(net[1]);
@@ -202,6 +203,13 @@ inline bool planSend(const StereoOptions& so, const CarrierLinkConfig& cfg, uint
 }
 
 /** "mono", "Opus stereo", or "Mid and Side". */
+/** The form as the service descriptor names it. */
+inline ServiceForm serviceFormOf(StereoForm f) {
+    return f == StereoForm::MidSide      ? ServiceForm::MidSide
+           : f == StereoForm::OpusStereo ? ServiceForm::Stereo
+                                         : ServiceForm::Mono;
+}
+
 inline const char* stereoFormName(StereoForm f) {
     return f == StereoForm::MidSide ? "Mid and Side"
          : f == StereoForm::OpusStereo ? "Opus stereo" : "mono";
@@ -307,7 +315,7 @@ inline bool parseSideOption(const std::string& v, bool& received_only, std::stri
     return true;
 }
 
-/** Stream 0 out of a CarrierRx, as interleaved left and right at 48 kHz. */
+/** One stream out of a CarrierRx, as interleaved left and right at 48 kHz. */
 class AudioReceiver {
 public:
     /** `declared_layered`: the preamble's declared modes hold a layered one, so
@@ -319,14 +327,14 @@ public:
         if (declared_layered) startHold();
     }
 
-    /** The packets of stream 0 that `rx` gave out since the last call, all of
-     *  one process() call, in its order. Appends what plays with them to `lr`
+    /** The packets of stream `stream` that `rx` gave out since the last call, all
+     *  of one process() call, in its order. Appends what plays with them to `lr`
      *  and empties `packets`. */
-    void take(CarrierRx& rx, std::vector<LinkPacket>& packets, std::vector<float>& lr) {
+    void take(CarrierRx& rx, uint32_t stream, std::vector<LinkPacket>& packets, std::vector<float>& lr) {
         // What the receiver learned since about packets it gave out before.
         PairAmendment later;
         while (rx.popAmended(later)) {
-            if (later.stream != 0) continue;
+            if (later.stream != stream) continue;
             wide_ = wide_ || later.packet.role != PacketRole::Ordinary;
             const auto p = std::find_if(packets.begin(), packets.end(), [&](const LinkPacket& q) {
                 return q.tag == later.packet.tag;

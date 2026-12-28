@@ -305,8 +305,8 @@ struct RateCheck {
     std::string message;   ///< empty for Ok
 };
 
-/** Decide whether a device that runs at `rates` can carry a band centred on
- *  `center_hz` and `occupied_bw_hz` wide. The upper band edge, centre plus
+/** Decide whether a device that runs at `rates` can carry a band centered on
+ *  `center_hz` and `occupied_bw_hz` wide. The upper band edge, center plus
  *  half the occupied bandwidth, has to lie below half the rate the device
  *  actually runs at, in each direction that is open; at or above that the
  *  band is lost (or folded back) and the result is Refuse. A pure function:
@@ -908,7 +908,7 @@ public:
     /** Capture frames dropped because the RX ring was full, since the last
      *  resetIoCounters(). A non-zero value means the engine stalled long
      *  enough to lose samples: the hole shifts OFDM symbol timing, so the
-     *  synchroniser should be reset deliberately rather than left to drift. */
+     *  synchronizer should be reset deliberately rather than left to drift. */
     uint64_t captureOverrunFrames() const;
 
     /** Capture callbacks that lost samples to a full RX ring (each one a

@@ -23,7 +23,7 @@ transmitter.
 > New to SCA, or want to deploy on a real station? See
 > [**`docs/FM_SCA.md`**](docs/FM_SCA.md), what the subsidiary carrier is and
 > how to put Groundwave on it, and
-> [`docs/HD_RADIO_COMPARISON.md`](docs/HD_RADIO_COMPARISON.md) for an honest,
+> [`docs/HD_RADIO_COMPARISON.md`](docs/HD_RADIO_COMPARISON.md) for an honest
 > comparison with HD Radio.
 
 > **⚠️ Beta, v0.1.** The DSP core is tested: the transmit and receive chain
@@ -62,6 +62,11 @@ transmitter.
   **Stereo FM Super-Wide** set it up. See
   [`docs/ARCHITECTURE_MS_HIER.md`](docs/ARCHITECTURE_MS_HIER.md) for the rates,
   the signal each layer needs, and the limits.
+- **The station says what it sends**: its name, and for each stream a name, mono
+  or stereo, voice or music, and the packet length, about once a second and in
+  at most 1 % of the payload. A listener needs the channel's settings only: every
+  stream that arrives is played, and the receive panel shows the names and has a
+  check box to turn a stream off. Names are entered in the stream panel.
 - **Receiver**: reads the mode and its place in the stream from the pilots, with
   no header in the frames, and corrects carrier and sample-rate offsets (AFC,
   AGC, SFO tracking). The operator chooses the mode at the transmitter.
@@ -119,9 +124,10 @@ is on screen.
 Requires **CMake ≥ 3.16**, a **C++17** compiler and **libopus**. **Qt 6** is
 needed only for the GUI: `-DBUILD_GUI=OFF` builds the core library, the CLI
 tools and the test suite with no Qt on the machine at all (only the
-`engine_test_*` programs, `gui_rate_test`, and `gui_session_test` need the GUI
-build). The `ctest --test-dir` lines below need CMake 3.20; with an older one,
-run `ctest` from inside the build directory.
+`engine_test_*` programs, `gui_rate_test`, `gui_repair_test`,
+`gui_session_test`, and `stereo_send_test` need the GUI build). The
+`ctest --test-dir` lines below need CMake 3.20; with an older one, run `ctest`
+from inside the build directory.
 
 > **CPU requirements.** The binaries, the published release included, run
 > on any x86-64 CPU. `ENABLE_SIMD` (default `ON`) adds AVX2/FMA kernels in one
@@ -211,10 +217,23 @@ See [`vcpkg-overlay/README.md`](vcpkg-overlay/README.md).
   pick the FFT size, sample rate, and center frequency, and must match at both
   ends. So must the preamble's length, which follows from `-m`, `-f`,
   `--declare`, or `--long-syms`; the decoder reads the mode itself from the
-  signal. A file that starts or ends part way through a transmission decodes
-  from its first preamble to its last whole codeword. `gw_modem` runs a live
+  signal. `gw_encode --station` and `--stream-name` put names in the file, and
+  `gw_decode` prints what the station says of itself; `--stream` picks one of
+  several streams. A file that starts or ends part way through a transmission
+  decodes up to its last whole codeword. A transmission starts with a preamble
+  and then sends one per superframe of 64 frames; `--preambles cadence` in
+  `gw_encode` and `gw_modem` sends about one a second instead, and
+  `--preambles none` sends no more. In the window the choice stands in the TX
+  panel as **At the start and once per superframe**, **Repeated**, and **At the
+  start only**; a saved configuration and a custom preset keep it
+  (`"preambles"`: `beacon`, `cadence`, or `none`, per carrier), and `--plan`
+  takes it from the file. It can be changed on the air without stopping the
+  stream, and the net rate shown follows it. With `none`, a receiver run with
+  `--no-pilot-search` finds the station only from its start. The receiver needs
+  no setting. `gw_modem` runs a live
   session: software loopback (with optional noise and a test clock slip),
   transmit or receive on real audio devices, or a loop through a virtual cable.
+  It takes `--station`, `--stream-name`, and `--stream` as the two file tools do.
   `gw_decode` exits 3 when it finds nothing to decode. For stereo, `gw_encode`
   and `gw_modem` take `--stereo auto|mono|opus|ms`, `--layers <mid
   rate>+<side rate>`, `--alpha 1|2`, `--mid-bps`, and `--side-bps`, and

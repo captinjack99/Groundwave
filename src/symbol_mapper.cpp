@@ -31,7 +31,7 @@ namespace {
 // that Euclidean-adjacent levels (k, k+1) carry labels of LARGE Hamming
 // distance. This is the per-dimension half of an anti-Gray square-QAM
 // labeling; because square QAM is separable, doing it independently on I and
-// Q yields a 2D map whose nearest neighbours differ in many bits.
+// Q yields a 2D map whose nearest neighbors differ in many bits.
 //
 // Construction (closed form, O(G)). Take the (bits_dim-1)-bit binary
 // reflected Gray sequence g_0 .. g_{G/2-1} and emit, for each i:
@@ -80,7 +80,7 @@ inline float noiseVarAt(const std::vector<float>& noise_var, size_t s) {
 // Enforce that contract. A short vector used to be padded with a fabricated
 // 1e-3 (about 30 dB SNR for a unit-power constellation), which silently
 // demapped every trailing symbol as maximally confident - worse than an
-// erasure, because it pulls the decoder towards a wrong codeword with no
+// erasure, because it pulls the decoder toward a wrong codeword with no
 // exception, log or statistic. Fail loud instead.
 void requireNoiseVarSize(const std::vector<float>& noise_var, size_t n_sym,
                          const char* fn) {
@@ -96,7 +96,7 @@ void requireNoiseVarSize(const std::vector<float>& noise_var, size_t n_sym,
 void SymbolMapper::buildDimLabeling(size_t bits_dim) {
     // The per-dimension grid is 2^bits_dim; the widest square QAM this mapper
     // supports (4096) needs bits_dim = 6. Bound the shift explicitly so a
-    // future caller cannot reach undefined behaviour through it.
+    // future caller cannot reach undefined behavior through it.
     if (bits_dim == 0 || bits_dim > 8) {
         throw std::invalid_argument(
             "SymbolMapper: per-dimension bit count out of range (1..8)");

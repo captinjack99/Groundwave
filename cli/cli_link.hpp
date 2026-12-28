@@ -267,6 +267,7 @@ inline CarrierLinkConfig makeCliStreamConfig(const OFDMParams& ofdm, int mode,
                                              const std::vector<uint8_t>& declared_modes = {},
                                              const FrameParams& frame = FrameParams{}) {
     CarrierModes modes;
+    modes.preambles = frame.preambles;   // what is transmitted; a receiver finds out
     modes.declared = declared_modes;
     modes.declared.push_back(static_cast<uint8_t>(mode));
     if (frame.profile_long_syms != 0)
@@ -295,11 +296,13 @@ inline constexpr float  kCliDownCutoff = 0.6f;
  *  pins its preamble or declares more modes can have a longer preamble than one
  *  mode alone gives, and a tool end states the same. */
 struct FrameOptions {
-    FrameParams frame;                 ///< profile_long_syms
+    FrameParams frame;                 ///< profile_long_syms, preambles
     std::vector<uint8_t> declared;     ///< modes declared besides -m/-f
     std::string plan_path;             ///< --plan
+    unsigned pilot_spacing = 0;        ///< --pilot-spacing; 0 = the default
     unsigned plan_carrier = 1;         ///< --carrier
     bool long_syms_given = false;
+    bool preambles_given = false;
     bool mod_given = false;            ///< -m on the line
     bool fec_given = false;            ///< -f on the line
     bool has_plan_mode = false;        ///< set by resolveFrameOptions
@@ -314,7 +317,8 @@ struct FrameOptions {
 
 inline bool isFrameOption(const std::string& a) {
     return a == "--long-syms" || a == "--frame-symbols" || a == "--declare" ||
-           a == "--plan" || a == "--carrier" || a == "--layers" || a == "--alpha";
+           a == "--plan" || a == "--carrier" || a == "--layers" || a == "--alpha" ||
+           a == "--pilot-spacing" || a == "--preambles";
 }
 
 /** One "mod:rate" token ("qpsk:1/2") into a mode index; false with `err` set. */
@@ -353,11 +357,20 @@ inline bool parseFrameOption(const std::string& a, const std::string& v, FrameOp
         err = "--frame-symbols is no longer a setting: the frame length is fixed by the "
               "format. Remove it.";
         return false;
+    } else if (a == "--pilot-spacing") {
+        if (!whole(2, 32, x)) return false;
+        fo.pilot_spacing = static_cast<unsigned>(x);
     } else if (a == "--carrier") {
         if (!whole(1, 2, x)) return false;
         fo.plan_carrier = static_cast<unsigned>(x);
     } else if (a == "--plan") {
         fo.plan_path = v;
+    } else if (a == "--preambles") {
+        fo.preambles_given = true;
+        if (!detail::strToPreamblesChecked(v, fo.frame.preambles)) {
+            err = "'" + v + "' is not a valid value for --preambles (beacon, cadence, or none).";
+            return false;
+        }
     } else if (a == "--layers") {
         const size_t plus = v.find('+');
         bool ok_s = false, ok_w = false;
@@ -430,6 +443,7 @@ inline bool resolveFrameOptions(FrameOptions& fo, std::string& err) {
     const OFDMParams& o = fo.plan_carrier == 2 ? st.carrier2.ofdm : st.ofdm;
     const FrameParams& f = fo.plan_carrier == 2 ? st.carrier2.frame : st.frame;
     if (!fo.long_syms_given) fo.frame.profile_long_syms = f.profile_long_syms;
+    if (!fo.preambles_given) fo.frame.preambles = f.preambles;
     const int m = linkModeOf(o, f);
     if (m < 0) {
         err = std::string("the plan file's carrier uses ") + modToken(o.modulation) + " " +
@@ -476,12 +490,23 @@ inline const char* frameOptionUsage() {
         "      from the declared modes\n"
         "  --declare m:r,m:r: modes the far end declares besides -m/-f, each as\n"
         "      modulation:rate, for example qpsk:1/2,bpsk:1/4\n"
-        "  --plan file [--carrier N]: take carrier N's (default 1) pinned preamble and\n"
-        "      mode from a configuration file; --long-syms, -m, and -f on the line win\n"
-        "      over it. Nothing else is read from the file: give -F, -s, and -c on the\n"
-        "      line\n"
+        "  --plan file [--carrier N]: take carrier N's (default 1) pinned preamble,\n"
+        "      preambles sent, and mode from a configuration file; --long-syms,\n"
+        "      --preambles, -m, and -f on the line win over it. Nothing else is read\n"
+        "      from the file: give -F, -s, -c, and, where the carrier's pilots are not\n"
+        "      8 apart, --pilot-spacing on the line\n"
         "  The declared modes and the pin set the preamble's length, which both ends\n"
         "  must share. The frame's length follows from the plan.\n";
+}
+
+/** The option line the two tools that transmit add to their usage text. */
+inline const char* preambleOptionUsage() {
+    return
+        "  --preambles beacon|cadence|none: what the transmitter sends between the\n"
+        "      frames: one preamble per superframe (default), one about every second,\n"
+        "      or none. A transmission starts with one whatever is set. The receiver\n"
+        "      needs no setting. With none, a receiver run with --no-pilot-search finds\n"
+        "      the station only from its start\n";
 }
 
 /** Opus bitrate for a link that carries `net_bps`: one 20 ms CBR packet plus

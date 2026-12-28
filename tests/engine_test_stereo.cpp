@@ -269,6 +269,8 @@ std::string sendFile(const std::string& wav, const std::string& air, OpusApplica
     ec.loopback_real_if = true;
     ec.tx_passband_tap_path = air;
     ec.test_no_preambles = g_no_preambles;
+    // A listener tuning in at preambles alone needs them about once a second.
+    if (!g_search) useFullCadence(st);
     eng.setEngineConfig(ec);
     if (!startSimulated(eng)) return std::string();
     std::vector<SimEvent> events;
@@ -296,7 +298,20 @@ std::string sendFile(const std::string& wav, const std::string& air, OpusApplica
         sent = st.engine_status.stream_sent[0];
         if (dropped) *dropped = st.engine_status.stream_dropped_packets[0];
     }
+    const CarrierLinkConfig cfg = eng.linkConfigSnapshot(0);
     eng.shutdown();
+    if (g_no_preambles) {
+        std::vector<float> x(static_cast<size_t>(std::max(fileSize(air), 0LL)) / sizeof(float));
+        if (std::FILE* f = std::fopen(air.c_str(), "rb")) {
+            x.resize(std::fread(x.data(), sizeof(float), x.size(), f));
+            std::fclose(f);
+        }
+        cutStartPreamble(x, std::max<size_t>(st.routing.playback_channels, 1),
+                         static_cast<double>(st.modem.sample_rate), cfg);
+        std::FILE* f = std::fopen(air.c_str(), "wb");
+        check(f && std::fwrite(x.data(), sizeof(float), x.size(), f) == x.size(), "the starting preamble is cut off");
+        if (f) std::fclose(f);
+    }
     return sent;
 }
 
@@ -534,8 +549,11 @@ void lossesOnTheAir(QCoreApplication&, const CarrierLinkConfig& link) {
         std::printf("  %.0f ms made up where the packets came late\n", 1000.0 * h.made_up_s);
         std::snprintf(m, sizeof(m), "no sound for %.0f ms of %.0f s in %zu places, %.0f ms at most", static_cast<double>(dry) / 48.0,
                       seconds, runs, static_cast<double>(longest) / 48.0);
-        // Where a loss leaves nothing to play, the sound is made up until the next packet.
-        check(share == 0.0 ? dry == 0 : longest < 1920 && h.made_up_s > 0.1, m);
+        // Where a loss leaves nothing to play, the sound is made up until the next packet, for half a
+        // second at most (AudioEngine::bridgeLane) after the 0.4 s that wait in the lane. A longer
+        // wait, which the losses draw now and then, is silent for the rest of it.
+        const double silent = 0.04 + std::max(0.0, h.longest_wait_s - 0.9);
+        check(share == 0.0 ? dry == 0 : static_cast<double>(longest) / 48000.0 < silent && h.made_up_s > 0.1, m);
     }
     std::remove(air.c_str());
 }
@@ -647,7 +665,7 @@ void addNoise(const std::string& air, const CarrierLinkConfig& link, double rate
 
 // Mid on the strong layer and Side on the weak one, the whole way to a listener who has set nothing.
 // From 12 to 24 s the signal is too weak for the Side: the program goes on from the Mid alone, and
-// the Side is back afterwards.
+// the Side is back afterward.
 void layersOnTheAir(QCoreApplication&, const CarrierLinkConfig& link, uint8_t mode, OpusApplication content,
                     Channel channel = nullptr) {
     const bool voice = content == OpusApplication::VoIP;

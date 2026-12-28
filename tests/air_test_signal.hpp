@@ -152,6 +152,7 @@ struct SignalConfig {
     size_t   fill_bytes = 0;
     uint32_t first_packet = 0;
     bool     preambles = true;   ///< false: a stream that carries none
+    gw::AirPreambles which = gw::AirPreambles::Cadence;   ///< of a stream that carries some
     /** Makes the data cells of frame A. For a layered mode, whose two streams
      *  are the caller's; empty: the packets, in a uniform mode. */
     std::function<void(uint64_t A, gw::ComplexBuf& cells)> cells;
@@ -277,7 +278,7 @@ private:
         const uint32_t f = static_cast<uint32_t>(A_ % gw::kAirSuperframeFrames);
         FrameInfo fi;
         fi.A = A_;
-        fi.preamble = cfg_.preambles && (f % P_pre_) == 0;
+        fi.preamble = cfg_.preambles && gw::airPreambleBefore(cfg_.which, P_pre_, f);
         if (fi.preamble) { raw_.insert(raw_.end(), pre_.begin(), pre_.end()); }
         fi.tx_start = raw_base_ + raw_.size();
         if (cfg_.cells)
