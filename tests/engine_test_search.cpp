@@ -121,7 +121,6 @@ std::vector<Tick> hear(QCoreApplication& app, const Setup& setup, const Air& a, 
                                 ec.rx_passband_source_path = path;
                                 ec.rx_source_hole = hole;
                                 ec.test_no_preambles = true;
-                                ec.test_search_without_preamble = true;
                             },
                             seconds, steps, {}, false);
     std::remove(path.c_str());

@@ -501,6 +501,7 @@ int main(int argc, char** argv) {
                 CarrierLinkConfig cfg = configOf(ofdmOf(i), false);
                 cfg.cfo_acquisition_range_hz = range * spacing(cfg.ofdm);
                 if (!validateCarrierLinkConfig(cfg).empty()) continue;
+                cfg.search_without_preamble = false;
                 const size_t without = CarrierRx(cfg).bufferCapacity();
                 cfg.search_without_preamble = true;
                 CarrierRx rx(cfg);

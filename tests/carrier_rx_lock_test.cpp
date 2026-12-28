@@ -82,6 +82,7 @@ Sent makeSent(size_t pi, uint8_t mode, size_t n_frames, double ppm = 0.0) {
     CarrierModes modes;
     modes.declared = {mode};
     s.cfg = makeCarrierLinkConfig(plan.p, modes);
+    s.cfg.search_without_preamble = false;   // the way through a preamble is what is tried here
     airtest::SignalConfig sc;
     sc.ofdm = plan.p;
     sc.mode = mode;

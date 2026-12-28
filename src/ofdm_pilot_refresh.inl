@@ -44,11 +44,26 @@ void OFDMDemodulator::refineCellNoise(const ComplexBuf& cells, const std::vector
     for (size_t c = 0; c < cn_bin_.size(); ++c) noise_bin_[cn_bin_[c]] = static_cast<float>(std::exp(cn_.lnVar(c)));
     for (size_t j = 0; j < nv.size(); ++j)
         if (h2[j] > 0.f) nv[j] = (noise_bin_[alloc_.data_indices[j % Nd]] + static_cast<float>(loud[j / Nd])) / h2[j];
-    // The pilots by their noise, the mean weight one.
+    // The pilots by their noise, the mean weight one. A tone that stands right on
+    // a pilot leaves nothing on the cells beside it, and they give it away as
+    // little as they would a clean one: a pilot that scatters far more than they
+    // do is as noisy as it scatters.
     const size_t np = cn_pilot_.size();
-    double s = 0.0;
+    double s = 0.0, usual = 0.0;
+    if (pr_own_.size() == np && np > 0) {
+        std::vector<double> sorted = pr_own_;
+        std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(np / 2), sorted.end());
+        usual = sorted[np / 2];
+    }
     cn_w_.resize(np);
-    for (size_t k = 0; k < np; ++k) { cn_w_[k] = std::exp(-cn_.lnVar(cn_pilot_[k])); s += cn_w_[k]; }
+    for (size_t k = 0; k < np; ++k) {
+        double v = std::exp(cn_.lnVar(cn_pilot_[k]));
+        if (usual > 0.0 && pr_own_[k] > kPilotScatter * std::max(v, usual)) {
+            v = pr_own_[k];
+            noise_bin_[alloc_.pilot_indices[pf_pos_[k]]] = static_cast<float>(v);
+        }
+        cn_w_[k] = 1.0 / v; s += cn_w_[k];
+    }
     cn_wp_.assign(alloc_.pilotCount(), 0.f);
     for (size_t k = 0; k < np; ++k) { cn_w_[k] *= static_cast<double>(np) / s; cn_wp_[pf_pos_[k]] = static_cast<float>(cn_w_[k]); }
     // A pilot whose channel no path explains, beside a notch at 0 Hz or under a
@@ -130,6 +145,7 @@ void OFDMDemodulator::dropPilotRows(size_t n) {
     const size_t np = pf_pos_.size();
     pr_rows_ -= n; pr_kept_ = std::min(pr_kept_, pr_rows_);
     pr_h_.resize(pr_rows_ * np); pr_time_.resize(pr_rows_); pr_sh_.resize(pr_rows_); pr_kn_.resize(pr_rows_);
+    pr_pw_.resize(pr_rows_ * alloc_.dataCount());
 }
 
 double OFDMDemodulator::fadeTurnHz(size_t pairs) const {
@@ -148,10 +164,11 @@ void OFDMDemodulator::dropFirstPilotRows(size_t n) {
     pr_time_.erase(pr_time_.begin(), pr_time_.begin() + drop);
     pr_sh_.erase(pr_sh_.begin(), pr_sh_.begin() + drop);
     pr_kn_.erase(pr_kn_.begin(), pr_kn_.begin() + drop);
+    pr_pw_.erase(pr_pw_.begin(), pr_pw_.begin() + drop * static_cast<std::ptrdiff_t>(alloc_.dataCount()));
     pr_rows_ -= n;
 }
 
-OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
+OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
     using cd = std::complex<double>;
     PilotRefresh out;
     // What the pooled estimate of the next frame starts from: this frame's, or
@@ -165,12 +182,12 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
         // Symbols kept from frames that showed no signal: this frame is read by
         // itself first. Beside a signal the others are noise of another
         // strength, and paths would be found to follow it.
-        const auto h0 = pr_h_; const auto t0 = pr_time_; const auto s0 = pr_sh_; const auto k0 = pr_kn_;
+        const auto h0 = pr_h_; const auto t0 = pr_time_; const auto s0 = pr_sh_; const auto k0 = pr_kn_; const auto p0 = pr_pw_;
         const size_t rows = pr_rows_, kept = pr_kept_; const int unseen = pr_unseen_;
         dropFirstPilotRows(kept); pr_kept_ = 0;
         const PilotRefresh alone = refreshFromPilots();
         if (alone.ok) return alone;
-        pr_h_ = h0; pr_time_ = t0; pr_sh_ = s0; pr_kn_ = k0;
+        pr_h_ = h0; pr_time_ = t0; pr_sh_ = s0; pr_kn_ = k0; pr_pw_ = p0;
         pr_rows_ = rows; pr_kept_ = kept; pr_unseen_ = unseen;
     }
     const size_t W = pr_rows_;
@@ -536,20 +553,47 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
         std::vector<double> take; size_t apart = 0;   // the pilots fitted, and how many are not
         size_t terms() const { return del.size() + apart; }
     };
+    constexpr size_t kNone = std::numeric_limits<size_t>::max();
     // A start knows no path. Where the pilot grid's period is shorter than the
     // span the paths may lie in, only the pilots off the grid, at the ends of the
     // runs, tell a path from its image, and paths found one after the other stop
-    // at images that suit each other. So every pair of delays is tried.
+    // at images that suit each other. So every pair of delays is tried, or with
+    // many pilots and a long prefix, where that takes seconds and more, every pair
+    // of the delays that match best by themselves: that many pilots keep paths
+    // apart but for the images, and those match as well.
     const auto bestPair = [&] {
         const double far = std::max(half, cp);
-        const size_t J = static_cast<size_t>(std::ceil(2.0 * far / ds)) + 1;
-        const auto at = [&](size_t j) { return mid - far + 2.0 * far * static_cast<double>(j) / static_cast<double>(J - 1); };
-        std::vector<cd> R(np * np), T(J * np), RT(J * np);   // the pilots' covariance, every delay, and one on the other
-        for (size_t s = 0; s < W; ++s)
-            for (size_t k = 0; k < np; ++k) for (size_t m = 0; m < np; ++m) R[k * np + m] += h[s * np + k] * std::conj(h[s * np + m]);
-        for (size_t j = 0; j < J; ++j) {
-            ramp(at(j), &T[j * np], true);
-            for (size_t m = 0; m < np; ++m) for (size_t k = 0; k < np; ++k) RT[j * np + m] += T[j * np + k] * R[k * np + m];
+        const size_t every = static_cast<size_t>(std::ceil(2.0 * far / ds)) + 1;
+        std::vector<double> at;
+        if (static_cast<double>(every) * static_cast<double>(every) * n <= kPairWork) {
+            for (size_t j = 0; j < every; ++j) at.push_back(mid - far + 2.0 * far * static_cast<double>(j) / static_cast<double>(every - 1));
+        } else {
+            std::vector<float> E; long j0 = 0;
+            std::vector<size_t> by(over(h, mid - far, mid + far, true, E, j0));
+            std::iota(by.begin(), by.end(), size_t{0});
+            std::sort(by.begin(), by.end(), [&](size_t a, size_t b) { return E[a] > E[b]; });
+            for (size_t i = 0; i < by.size() && at.size() < kPairPlaces; ++i) {
+                const double d = static_cast<double>(j0 + static_cast<long>(by[i])) * grid;
+                if (!crowded(at, d, kNone)) at.push_back(d);
+            }
+            std::sort(at.begin(), at.end());
+        }
+        const size_t J = at.size();
+        std::vector<cd> T(J * np), RT(J * np);   // every delay, and the pilots' covariance on it
+        for (size_t j = 0; j < J; ++j) ramp(at[j], &T[j * np], true);
+        if (np <= W) {
+            std::vector<cd> R(np * np);
+            for (size_t s = 0; s < W; ++s)
+                for (size_t k = 0; k < np; ++k) for (size_t m = 0; m < np; ++m) R[k * np + m] += h[s * np + k] * std::conj(h[s * np + m]);
+            for (size_t j = 0; j < J; ++j)
+                for (size_t m = 0; m < np; ++m) for (size_t k = 0; k < np; ++k) RT[j * np + m] += T[j * np + k] * R[k * np + m];
+        } else {   // the same by way of the symbols, fewer than the pilots
+            for (size_t j = 0; j < J; ++j)
+                for (size_t s = 0; s < W; ++s) {
+                    cd y(0.0, 0.0);
+                    for (size_t k = 0; k < np; ++k) y += times(T[j * np + k], h[s * np + k]);
+                    for (size_t m = 0; m < np; ++m) RT[j * np + m] += times(y, std::conj(h[s * np + m]));
+                }
         }
         const auto dot = [&](const cd* x, const cd* y) { cd c(0.0, 0.0); for (size_t k = 0; k < np; ++k) c += x[k] * std::conj(y[k]); return c; };
         std::vector<double> own(J), tr(np * J), ti(np * J);   // each delay's power, and T with the delays side by side
@@ -565,7 +609,7 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
         for (size_t i = 0; i < J; ++i) {
             const double nn = std::real(dot(&T[i * np], &T[i * np])), pii = own[i];
             size_t from = i + 1;
-            while (from < J && at(from) - at(i) < sep) ++from;
+            while (from < J && at[from] - at[i] < sep) ++from;
             std::fill(sums.begin(), sums.end(), 0.0);
             for (size_t k = 0; k < np; ++k) {
                 const double xr = T[i * np + k].real(), xi = T[i * np + k].imag(), yr = RT[i * np + k].real(), yi = RT[i * np + k].imag();
@@ -576,14 +620,13 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
             for (size_t j = from; j < J; ++j) {
                 const cd c(cr[j], ci[j]), pij(pr[j], pi[j]);
                 const double en = (nn * (pii + own[j]) - 2.0 * std::real(pij * std::conj(c))) / std::max(nn * nn - std::norm(c), 1e-6 * nn * nn);
-                if (en > most_e) { most_e = en; pair = {at(i), at(j)}; }
+                if (en > most_e) { most_e = en; pair = {at[i], at[j]}; }
             }
         }
         return pair;
     };
     // Paths joined to `known` ones, the strongest left first, while there is
     // more than noise, and those taken out again that the others make up for.
-    constexpr size_t kNone = std::numeric_limits<size_t>::max();
     const auto grow = [&](std::vector<double> known, bool more_paths) {
         Fit q;
         for (const double d : known) if (!crowded(q.del, d, kNone)) q.del.push_back(d);
@@ -680,6 +723,30 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
         solve(del, r, g);
         left = power(r);
     } else {
+        const std::vector<double> all = dataPower();
+        const Covered by_tone = coveredCarriers(all);
+        const std::vector<char>& covered = by_tone.out;
+        // An interferer raises the noise of the pilots near it too. The carriers
+        // it leaves are held against the noise of the pilots among them, without
+        // what it leaves there: against the mean of all they would seem too
+        // quiet, which paths that are none make up for. This is the one over the
+        // other, as the set `q` has them.
+        const auto quiet = [&](const Fit& q) {
+            double clear = 0.0, among = 0.0;
+            for (size_t k = 0; k < np; ++k) {
+                bool near = q.take[k] == 0.0;
+                for (size_t i = 0; i < all.size() && !near; ++i) {
+                    const size_t bin = alloc_.data_indices[i];
+                    near = covered[i] && std::fabs((bin < p_.fft_size / 2 ? static_cast<double>(bin) : static_cast<double>(bin) - N) - f[k]) <= 1.0;
+                }
+                if (near) continue;
+                for (size_t s = 0; s < W; ++s) clear += std::norm(q.r[s * np + k]) / (aw[k] * aw[k]);
+                if (!by_tone.pilot.empty()) clear -= w * by_tone.pilot[k] / std::norm(cd(alloc_.pilot_values[pf_pos_[k]]));
+                among += 1.0;
+            }
+            const double mean = q.left / (w * n);
+            return among >= 3.0 && among + static_cast<double>(q.apart) < n && mean > 0.0 ? std::clamp(clear / (w * among * mean), 0.01, 1.0) : 1.0;
+        };
         Fit best_fit = grow({}, true);
         if (pr_start_) {
             // Paths can be made up that suit the pilots and nothing between them:
@@ -691,8 +758,10 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
             const double floor = noise(best_fit);
             double usual = 0.0, unit = 0.0;   // a pilot's own amplitude brings its noise to a data cell's units
             for (size_t k = 0; k < np; ++k) unit += std::norm(cd(alloc_.pilot_values[pf_pos_[k]])) / n;
-            std::vector<double> heard = pr_data_;
-            for (double& x : heard) x /= w;
+            std::vector<double> heard, leak;
+            std::vector<size_t> bins;
+            for (size_t i = 0; i < all.size(); ++i) if (!covered[i]) { heard.push_back(all[i]); leak.push_back(by_tone.leak[i]); bins.push_back(alloc_.data_indices[i]); }
+            if (2 * heard.size() < all.size()) heard.clear();   // too few to go by
             if (!heard.empty()) {
                 std::vector<double> s = heard;
                 std::nth_element(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(s.size() / 2), s.end());
@@ -700,17 +769,17 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
             }
             const auto misfit = [&](const Fit& q) {
                 const size_t L = q.del.size();
-                const double v = noise(q);
+                const double v = noise(q), own = v * unit * quiet(q);
                 double c = q.left / floor + chance * static_cast<double>(q.terms());
                 std::vector<cd> G(L * L), a(L);
                 for (size_t s = 0; s < W; ++s) for (size_t i = 0; i < L; ++i) for (size_t j = 0; j < L; ++j) G[i * L + j] += times(q.g[s * L + i], std::conj(q.g[s * L + j])) / w;
                 for (size_t i = 0; i < heard.size(); ++i) {
-                    const size_t bin = alloc_.data_indices[i];
+                    const size_t bin = bins[i];
                     const double f = bin < N / 2 ? static_cast<double>(bin) : static_cast<double>(bin) - static_cast<double>(N);
                     for (size_t l = 0; l < L; ++l) a[l] = std::polar(1.0, -w0 * f * q.del[l]);
                     double h2 = 0.0;
                     for (size_t l = 0; l < L; ++l) for (size_t m = 0; m < L; ++m) h2 += std::real(times(times(G[l * L + m], a[l]), std::conj(a[m])));
-                    const double m = std::max(h2 - v * static_cast<double>(L) / n, 0.0) + v * unit;
+                    const double m = std::max(h2 - v * static_cast<double>(L) / n, 0.0) + own + leak[i];
                     c += w * (std::log(m) + std::min(heard[i], 4.0 * usual) / m);   // no more than that of an interferer
                 }
                 return c;
@@ -742,6 +811,109 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
             const double v = std::min(each(best_fit), each(held));
             if (held.left + v * chance * static_cast<double>(held.terms()) <=
                 best_fit.left + v * chance * static_cast<double>(best_fit.terms())) best_fit = std::move(held);
+        }
+        if (alias < 2.0 * std::max(half, cp) && !best_fit.del.empty() && 2.0 * std::max(half, cp) / ds * n * n <= kOpenPathsWork) {
+            // The pilots stand on the same carriers in every symbol: over more
+            // paths than they tell apart they are suited by wrong ones as well,
+            // and would keep them for good. The data carriers say when that is
+            // so. Then the paths known are taken as they are, more of them than
+            // the pilots alone could carry, or others are searched for, from a few
+            // places in every frame until a set suits both. Wrong sets can come
+            // close to that too, and one that is taken may move the window to where
+            // the right one is no longer looked for: the search goes on until two
+            // tries have ended at the same best set, from the paths held first. An interferer raises
+            // the power as no path does: the carriers it covers are left out, and
+            // no others are searched for while the lock decodes on those it knows.
+            // Until a set suits both or codewords decode, the window stays where it is.
+            OpenPaths s;
+            const size_t every = std::max<size_t>(1, std::min((all.size() + kOpenPathCarriers - 1) / kOpenPathCarriers, static_cast<size_t>(N / (3.0 * cp))));
+            for (size_t i = 0; i < all.size(); i += every) {
+                if (covered[i]) continue;
+                const size_t bin = alloc_.data_indices[i];
+                s.data_f.push_back(bin < p_.fft_size / 2 ? static_cast<double>(bin) : static_cast<double>(bin) - N);
+                s.power.push_back(all[i]);
+                s.leak.push_back(by_tone.leak[i]);
+            }
+            s.turn = w0; s.pilot_f = f; s.rows = w; s.chance = chance; s.apart = sep; s.step = ds;
+            s.lo = mid - std::max(half, cp); s.hi = mid + std::max(half, cp);
+            s.floor = std::max(best_fit.left / (w * (n - static_cast<double>(best_fit.terms()))), 1e-9 * e / (w * n));
+            for (size_t k = 0; k < np; ++k) s.unit += (std::norm(cd(alloc_.pilot_values[pf_pos_[k]])) - 1.0) / n;
+            s.unit *= quiet(best_fit);
+            const auto by = [&](const std::vector<double>& which) {
+                s.amp.resize(np);
+                for (size_t k = 0; k < np; ++k) s.amp[k] = which[k] * aw[k];
+                s.cov.assign(np * np, cd(0.0, 0.0));
+                for (size_t q = 0; q < W; ++q)
+                    for (size_t k = 0; k < np; ++k) for (size_t m = 0; m < np; ++m) s.cov[k * np + m] += which[k] * which[m] / w * times(h[q * np + k], std::conj(h[q * np + m]));
+                s.begin();
+            };
+            if (2 * s.power.size() * every < all.size()) s.power.clear();   // too few to go by
+            const double limit = kOpenPathsOff + 1.0 / w;
+            OpenPaths::Set now;
+            if (!s.power.empty()) {
+                by(best_fit.take);
+                now = s.weigh(best_fit.del);
+            }
+            if (s.power.empty() || now.off <= limit) pr_tries_ = 0;
+            else {
+                OpenPaths::Set to = now;
+                int like = 0;   // sets that came out as good as the best
+                const auto consider = [&](OpenPaths::Set q) {
+                    s.again(to); s.again(q);
+                    if (std::fabs(q.cost - to.cost) < 3.0) ++like;
+                    else if (q.cost < to.cost) like = 1;
+                    if (q.cost < to.cost) to = std::move(q);
+                };
+                const auto heldSet = [&] {
+                    std::vector<double> known;
+                    for (const DelayPath& o : prof_.paths) if (known.size() < s.most() && !crowded(known, o.delay + static_cast<double>(window_delay_), kNone)) known.push_back(o.delay + static_cast<double>(window_delay_));
+                    // Those of the pass before are of the time before the first symbol.
+                    if (pr_start_) for (const double q : pr_near_) {
+                        const double d = q + pr_drift_ * tm + pr_kn_[W - 1];
+                        if (known.size() < s.most() && !crowded(known, d, kNone)) known.push_back(d);
+                    }
+                    OpenPaths::Set q = s.weigh(known);
+                    s.settle(q, 2, 0.5 * ds);
+                    return q;
+                };
+                OpenPaths::Set held = heldSet();
+                std::vector<double> which = best_fit.take;
+                size_t left_out = best_fit.apart;
+                if (left_out > 0) {
+                    // A pilot may stand apart from a wrong set alone, and with
+                    // each that is left out one path less can be told: the paths
+                    // held are weighed by all the pilots too.
+                    by(std::vector<double>(np, 1.0));
+                    OpenPaths::Set whole = heldSet();
+                    if (!whole.d.empty() && whole.cost <= held.cost + chance * static_cast<double>(left_out)) {
+                        held = std::move(whole);
+                        which.assign(np, 1.0);
+                        left_out = 0;
+                    } else by(which);
+                }
+                consider(held);
+                std::vector<OpenPaths::Set> side;
+                for (int i = 0; i < (pr_start_ ? kOpenPathsStartTries : decodes ? 0 : kOpenPathsTries) && (to.off > limit || like < kOpenPathsLike); ++i, ++pr_tries_) {
+                    if (i == 0) { if (!held.d.empty()) consider(s.seek(held)); }
+                    else if (i <= kOpenPathsBeam && (pr_start_ || pr_tries_ < 2 * kOpenPathsTries)) {   // a lock's rows hardly change: what failed twice fails again
+                        if (i == 1) side = s.beam();
+                        if (static_cast<size_t>(i) <= side.size()) consider(s.seek(side[static_cast<size_t>(i) - 1]));
+                    }
+                    else if (pr_start_ && i == kOpenPathsBeam + 1) consider(s.seek(OpenPaths::Set()));
+                    else if (pr_start_ && i == kOpenPathsBeam + 2) consider(s.seek(now));
+                    else consider(s.seek(s.weigh({s.place(static_cast<size_t>(std::fmod(static_cast<double>(pr_tries_) * 0.618034, 1.0) * static_cast<double>(s.places())))})));
+                }
+                const bool better = to.off < 0.5 * now.off;
+                out.open = (better ? to.off : now.off) > limit && !decodes;
+                if (better) {
+                    if (!out.open) pr_tries_ = 0;
+                    take = best_fit.take = which;
+                    best_fit.apart = left_out;
+                    best_fit.del = to.d;
+                    solve(best_fit.del, best_fit.r, best_fit.g);
+                    best_fit.left = power(best_fit.r);
+                }
+            }
         }
         del = std::move(best_fit.del); r = std::move(best_fit.r); g = std::move(best_fit.g); left = best_fit.left;
         take = std::move(best_fit.take); apart = best_fit.apart;
@@ -927,6 +1099,8 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
                     own[k] = std::max(m / (static_cast<double>(W) * aw[k] * aw[k]) - still[k], 0.0);
                     level[k] = own[k] * static_cast<double>(cn_wp_[pf_pos_[k]]);
                 }
+                pr_own_.resize(np);
+                for (size_t k = 0; k < np; ++k) pr_own_[k] = own[k] * std::norm(cd(alloc_.pilot_values[pf_pos_[k]]));
                 std::nth_element(level.begin(), level.begin() + static_cast<std::ptrdiff_t>(np / 2), level.end());
                 const double usual = std::max(level[np / 2], 1e-30);
                 std::vector<float> rel(np);
@@ -951,13 +1125,111 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots() {
     const size_t fresh = W - std::min(W, pr_kept_), keep = want > fresh ? std::min(W, want - fresh) : 0;
     dropFirstPilotRows(W - keep);
     pr_kept_ = pr_rows_;
+    if (seen) {   // a frame lost in a fade says nothing about the paths
+        if (pr_open_ && !out.open && sro_) sro_->restartRate();   // the step to the right paths is none of the clock's
+        pr_open_ = out.open;
+    }
     out.ok = true;
     return out;
 }
 
-void OFDMDemodulator::beginPilotStart() {
+std::vector<double> OFDMDemodulator::dataPower() const {
+    const size_t nd = alloc_.dataCount();
+    std::vector<double> p(nd, 0.0);
+    if (pr_rows_ == 0 || pr_pw_.size() != pr_rows_ * nd) return {};
+    for (size_t s = 0; s < pr_rows_; ++s) for (size_t i = 0; i < nd; ++i) p[i] += static_cast<double>(pr_pw_[s * nd + i]);
+    for (double& x : p) x /= static_cast<double>(pr_rows_);
+    return p;
+}
+
+OFDMDemodulator::Covered OFDMDemodulator::coveredCarriers(const std::vector<double>& power) const {
+    const size_t nd = alloc_.dataCount(), np = pf_pos_.size();
+    Covered c;
+    c.out.assign(nd, 0); c.leak.assign(nd, 0.0); c.pilot.assign(np, 0.0);
+    if (!cn_on_) return c;
+    if (cn_.have()) {
+        std::vector<float> v(nd);
+        for (size_t i = 0; i < nd; ++i) v[i] = noise_bin_[alloc_.data_indices[i]];
+        std::vector<float> sorted = v;
+        const auto middle = sorted.begin() + static_cast<std::ptrdiff_t>(nd / 2);
+        std::nth_element(sorted.begin(), middle, sorted.end());
+        for (size_t i = 0; i < nd; ++i) c.out[i] = v[i] > 4.f * *middle;
+    }
+    const double N = static_cast<double>(p_.fft_size), pi = 3.141592653589793;
+    std::vector<double> place(nd);
+    for (size_t i = 0; i < nd; ++i) place[i] = alloc_.data_indices[i] < p_.fft_size / 2 ? static_cast<double>(alloc_.data_indices[i]) : static_cast<double>(alloc_.data_indices[i]) - N;
+    if (power.size() == nd && nd > 0) {
+        std::vector<double> sorted = power;
+        const auto middle = sorted.begin() + static_cast<std::ptrdiff_t>(nd / 2);
+        std::nth_element(sorted.begin(), middle, sorted.end());
+        const double usual = std::max(*middle, 1e-300);
+        // A steady tone shows in the power, over ten times the median. It leaves
+        // the same share on a carrier in every symbol, falling with the square
+        // of the distance, so its place and size are told by the carriers next
+        // to it. What it leaves on the others is noise that is known, and only
+        // those it leaves twice the median on or more are covered. On a plan of
+        // few carriers hardly one would be left otherwise.
+        const auto share = [&](double x) { const double s = N / pi * std::sin(pi * x / N); return 1.0 / std::max(s * s, 1e-6); };
+        std::vector<double> tones;
+        const auto loudest = [&] {
+            size_t at = 0;
+            for (size_t i = 1; i < nd; ++i) if (power[i] * (usual + c.leak[at]) > power[at] * (usual + c.leak[i])) at = i;
+            return at;
+        };
+        for (int t = 0; t < kTonesFitted; ++t) {
+            const size_t at = loudest();
+            if (!(power[at] > 10.0 * (usual + c.leak[at]))) break;
+            if (std::any_of(tones.begin(), tones.end(), [&](double x) { return std::fabs(x - place[at]) < 2.0; })) break;
+            double best = std::numeric_limits<double>::infinity(), where = 0.0, size = 0.0;
+            for (double x = place[at] - 1.5; x <= place[at] + 1.5; x += 0.01) {
+                double up = 0.0, down = 0.0, cost = 0.0;
+                for (size_t i = 0; i < nd; ++i) {
+                    if (std::fabs(place[i] - place[at]) > 8.0) continue;
+                    const double g = share(place[i] - x) / std::max(power[i], 0.1 * usual);
+                    up += (power[i] - usual - c.leak[i]) * g / std::max(power[i], 0.1 * usual); down += g * g;
+                }
+                const double a = up / down;
+                if (!(a > 0.0)) continue;
+                for (size_t i = 0; i < nd; ++i) {
+                    if (std::fabs(place[i] - place[at]) > 8.0) continue;
+                    const double m = usual + c.leak[i] + a * share(place[i] - x);
+                    cost += std::log(m) + power[i] / m;
+                }
+                if (cost < best) { best = cost; where = x; size = a; }
+            }
+            if (!(size > 0.0)) break;
+            tones.push_back(where);
+            for (size_t i = 0; i < nd; ++i) c.leak[i] += size * share(place[i] - where);
+            for (size_t k = 0; k < np; ++k) c.pilot[k] += size * share(static_cast<double>(pf_freq_[k]) - where);
+        }
+        // What is loud and no steady tone may leak as far as one half a carrier
+        // off does: 1 / (2 d)^2 of the power on the carrier next to it arrives d
+        // carriers away. Covered are those that may get a tenth of the median.
+        const std::vector<double> known = c.leak;
+        for (size_t i = 0; i < nd; ++i) {
+            if (known[i] > 2.0 * usual) c.out[i] = 1;
+            if (!(power[i] > 10.0 * (usual + known[i]))) continue;
+            const double reach = 0.5 * std::sqrt(10.0 * power[i] / usual);
+            for (size_t j = 0; j < nd; ++j) if (std::fabs(place[j] - place[i]) <= reach) c.out[j] = 1;
+        }
+        // At a start the pilots tell it too (weighStartPilots): what lies beside
+        // one that counts for little is covered, unless a tone found explains it.
+        if (cn_.have() || cn_w_.size() != np || np < 2) return c;
+        const double most = *std::max_element(cn_w_.begin(), cn_w_.end());
+        const auto hidden = [&](size_t k) { return cn_w_[k] < 0.5 * most && c.pilot[k] < usual; };
+        for (size_t i = 0; i < nd; ++i) {
+            size_t k = 0;   // the first pilot above it
+            while (k < np && static_cast<double>(pf_freq_[k]) < place[i]) ++k;
+            if ((k < np && hidden(k)) || (k > 0 && hidden(k - 1))) c.out[i] = 1;
+        }
+    }
+    return c;
+}
+
+void OFDMDemodulator::beginPilotStart(std::vector<double> near) {
     reset();
-    pr_data_.assign(alloc_.dataCount(), 0.0);
+    pr_near_ = std::move(near);
+    pr_tries_ = 0;
     setPilotTracking(true);
     setCellNoise(true);
 }
@@ -969,7 +1241,6 @@ bool OFDMDemodulator::pilotStartSymbol(const ComplexBuf& samples) {
     fft_->forward(fft_in_, fft_out_);
     last_pilot_values_.resize(alloc_.pilotCount());
     for (size_t i = 0; i < alloc_.pilotCount(); ++i) last_pilot_values_[i] = fft_out_[alloc_.pilot_indices[i]];
-    for (size_t i = 0; i < pr_data_.size(); ++i) pr_data_[i] += static_cast<double>(std::norm(fft_out_[alloc_.data_indices[i]]));
     keepPilotRow(true);
     return true;
 }

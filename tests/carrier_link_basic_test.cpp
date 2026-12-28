@@ -299,10 +299,13 @@ void testControls(const std::vector<ModeCase>& modes) {
     e.process(s.x.data(), cut);
     check(e.state() == CarrierRxState::Locked, "locked before the overfull push");
     const size_t cap = e.bufferCapacity();
-    check(s.x.size() - cut > cap + carrierFrameSamples(cfg), "the signal is long enough to overfill the buffer");
-    e.process(s.x.data() + cut, std::min(s.x.size() - cut, cap + 4 * carrierFrameSamples(cfg)), 1);
+    ComplexBuf rest(s.x.begin() + static_cast<std::ptrdiff_t>(cut), s.x.end());
+    rest.resize(cap + 4 * carrierFrameSamples(cfg));   // silence where the signal is shorter
+    e.process(rest.data(), rest.size(), 1);
     check(e.buffered() <= cap && e.bufferCapacity() == cap, "buffer capped at its size (" + std::to_string(cap) + " samples)");
-    check(e.lastLockLoss() == CarrierLockLoss::SamplesLost && e.stats().locks_lost == 1, "the cap is reported as SamplesLost");
+    // More than once: the search finds the signal again in what is still coming in.
+    check(e.lastLockLoss() == CarrierLockLoss::SamplesLost && e.stats().locks_lost >= 1, "the cap is reported as SamplesLost (reason " +
+          std::to_string(static_cast<int>(e.lastLockLoss())) + ", " + std::to_string(e.stats().locks_lost) + " lost)");
 }
 
 // ---------------------------------------------------------------------------

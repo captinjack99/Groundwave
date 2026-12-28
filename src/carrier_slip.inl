@@ -16,6 +16,7 @@
     uint64_t slip_need = 0;          ///< the check waits until the buffer reaches this absolute index
     bool     slip_end = false;       ///< no more samples come: the check is not to wait
     uint64_t slip_dead_from = 0;     ///< first sample of a run of frames whose pilots say nothing; 0: none
+    uint64_t slip_sure_to = 0;       ///< end of the last symbol that taught the tracker
     std::map<uint32_t, std::vector<float>> slip_signs;
     std::unique_ptr<FFTEngine> slip_fft;
 
@@ -47,6 +48,22 @@
         std::vector<std::complex<double>> h;
         ComplexBuf body;
     };
+    /// What the paths held may leave of a pilot's power and still fit it. A
+    /// thousandth of a sample in the delay leaves a part in 100,000 and more. With
+    /// hardly any noise (one engine heard by another through a buffer) that is
+    /// twenty times the noise, and against it every place would be worse than none.
+    static constexpr double kSlipLeft = 3e-5;
+    /// What the tracker holds of the pilots, no noise in it lower than that: the
+    /// weights by noise finer than that would leave a few pilots to speak for all.
+    bool slipHold(SlipEyes& y, const std::vector<double>& known) const {
+        y.hold = demod->pilotHold(known);
+        if (!y.hold.ok) return false;
+        const double least = kSlipLeft * y.hold.signal, noise = std::max(y.hold.noise, least);
+        for (double& a : y.hold.amp)
+            if (a > 0.0) a = std::sqrt(noise / std::max(y.hold.noise / (a * a), least));
+        y.hold.noise = noise;
+        return true;
+    }
     /// What the paths held explain of symbol `j` when `n` samples are missing at `p`.
     SlipFit slipFit(SlipEyes& y, int64_t frame0, long j, long n, int64_t p, size_t* gone = nullptr) {
         const SlipRef r = slipRef(frame0, j);
@@ -125,13 +142,64 @@
         both -= mx;
         return both > 3.0 * std::sqrt(mx) + 5.0 && both > 0.03 * P && P > 0.75 * E;
     }
+    /// How many samples early the pilots of symbols `from` to `last` stand
+    /// against those before `s0`, `reach` at most, told by the pilots alone.
+    /// The paths held cannot always tell: several close together, as the shape
+    /// of a receive filter calls them up, suit it as well a few samples off, and
+    /// with their gains free nothing says that the channel is still the same.
+    /// False when the two do not match at any place: the channel has changed
+    /// between them, or the noise is too strong.
+    bool slipTurn(SlipEyes& y, int64_t frame0, long s0, long from, long last, long reach, long& early) {
+        std::vector<std::vector<std::complex<double>>> before, after;
+        const auto take = [&](long j, std::vector<std::vector<std::complex<double>>>& to) {
+            double share = 0.0; size_t gone = 0;
+            const int64_t at = slipRef(frame0, j).at;
+            if (slipTouches(at, share) || (j < 0 && at + static_cast<int64_t>(sym) > static_cast<int64_t>(slip_sure_to))) return;
+            slipFit(y, frame0, j, 0, std::numeric_limits<int64_t>::max() / 2, &gone);
+            if (gone == 0) to.push_back(y.h);
+        };
+        // The step may lie in the symbol next to s0.
+        const long first = -static_cast<long>(S * std::min<size_t>(frame_count, 2));
+        for (long j = s0 - 2; j >= first && before.size() < kSlipTurnSymbols; --j) take(j, before);
+        for (long j = from; j <= last && after.size() < kSlipTurnSymbols; ++j) take(j, after);
+        if (before.empty() || after.empty()) return false;
+        const auto power = [](const std::vector<std::complex<double>>& v) { double e = 0.0; for (const auto& c : v) e += std::norm(c); return e; };
+        const double pairs = static_cast<double>(before.size() * after.size());
+        std::vector<double> alike(static_cast<size_t>(2 * reach + 1), 0.0);
+        std::vector<std::complex<double>> v(y.np), t(y.np);
+        for (size_t k = 0; k < y.np; ++k) t[k] = std::polar(1.0, -y.w0 * y.hold.f[k]);
+        double one = 0.0;   // what a step of one sample leaves
+        for (const auto& a : before) {
+            const double ea = power(a);
+            if (!(ea > 0.0)) return false;
+            std::complex<double> c(0.0, 0.0);
+            for (size_t k = 0; k < y.np; ++k) c += std::norm(a[k]) * t[k];
+            one += (1.0 - std::norm(c) / (ea * ea)) / static_cast<double>(before.size());
+            for (const auto& b : after) {
+                const double eb = power(b);
+                if (!(eb > 0.0)) return false;
+                for (size_t k = 0; k < y.np; ++k) v[k] = std::conj(a[k]) * b[k] * std::polar(1.0, y.w0 * y.hold.f[k] * static_cast<double>(reach));
+                for (double& q : alike) {
+                    c = 0.0;
+                    for (size_t k = 0; k < y.np; ++k) { c += v[k]; v[k] *= t[k]; }
+                    q += std::norm(c) / (ea * eb) / pairs;
+                }
+            }
+        }
+        const auto best = std::max_element(alike.begin(), alike.end());
+        early = static_cast<long>(best - alike.begin()) - reach;
+        return 1.0 - *best < 0.25 * one;   // half a sample off leaves as much
+    }
     /// The noise of the pilots as it is in symbols `from` on of a frame, whose
     /// pilots are `H`, wherever its symbols stand: what all have gained in power
     /// is noise that has risen, and one that has gained more lies under
-    /// something new. Each counts by the noise it has now. False when no pilot
-    /// has gained any.
+    /// something new. Each counts by the noise it has now. One over ten times
+    /// the median is noise as a whole, whatever is held of it: a tone that came
+    /// on in the last symbols of a frame has been taken for a part of the
+    /// signal. Where more than one in four are, the others are weak, in a notch
+    /// or behind a filter. False when no pilot has more than is held of it.
     bool slipWeigh(SlipEyes& y, const std::vector<std::complex<double>>& H, const std::vector<char>& use, size_t from) const {
-        std::vector<double> x(y.np, 0.0), held(y.np), gain;
+        std::vector<double> x(y.np, 0.0), held(y.np), gain, sorted;
         double m = 0.0;
         for (size_t s = from; s < S; ++s) {
             if (!use[s]) continue;
@@ -142,9 +210,18 @@
         if (y.hold.amp.empty()) y.hold.amp.assign(y.np, 1.0);
         for (size_t k = 0; k < y.np; ++k) {
             const double w = y.hold.amp[k] * y.hold.amp[k];
+            if (w > 0.0) { x[k] /= m * w; sorted.push_back(x[k]); }
+        }
+        if (sorted.empty()) return false;
+        std::nth_element(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(sorted.size() / 2), sorted.end());
+        double loud = 10.0 * sorted[sorted.size() / 2];
+        const auto above = static_cast<size_t>(std::count_if(sorted.begin(), sorted.end(), [&](double v) { return v > loud; }));
+        if (4 * above > std::max<size_t>(sorted.size(), 4)) loud = std::numeric_limits<double>::infinity();
+        for (size_t k = 0; k < y.np; ++k) {
+            const double w = y.hold.amp[k] * y.hold.amp[k];
             if (!(w > 0.0)) continue;
             // In a fade a pilot may come up to what the others have.
-            x[k] /= m * w; held[k] = std::max(y.hold.power[k], y.hold.signal + y.hold.noise / w);
+            held[k] = std::max(y.hold.power[k], y.hold.signal + y.hold.noise / w);
             gain.push_back(x[k] / held[k]);
         }
         if (gain.empty()) return false;
@@ -155,15 +232,28 @@
         for (size_t k = 0; k < y.np; ++k) {
             const double w = y.hold.amp[k] * y.hold.amp[k];
             if (!(w > 0.0)) continue;
+            if (x[k] > loud) {
+                any |= x[k] > (1.0 + chance) * y.hold.noise / w;
+                y.hold.amp[k] = std::sqrt(y.hold.noise / std::max(y.hold.noise / w, x[k]));
+                continue;
+            }
             const bool under = x[k] > (1.0 + chance) * all * held[k];
             y.hold.amp[k] = std::sqrt(y.hold.noise / (y.hold.noise / w + (under ? x[k] - held[k] : rise * held[k])));
             any |= under;
         }
         return any;
     }
+    /// The delay symbol `j` of the frame is expected at. The drift goes on
+    /// through the preambles between frames, and so does what the resampler
+    /// puts on the signal, before and after the frame it is known for.
     double slipDelay(const SlipEyes& y, long j) const {
-        double d = y.hold.delay + y.hold.drift * static_cast<double>(j + 1);
-        if (!y.hold.known.empty()) d += y.hold.known[static_cast<size_t>(std::clamp<long>(j, 0, static_cast<long>(y.hold.known.size()) - 1))];
+        const double at = static_cast<double>(slipRef(0, j).at) / static_cast<double>(sym);
+        double d = y.hold.delay + y.hold.drift * (at + 1.0);
+        if (!y.hold.known.empty()) {
+            const long last = static_cast<long>(y.hold.known.size()) - 1, in = std::clamp<long>(j, 0, last);
+            d += y.hold.known[static_cast<size_t>(in)];
+            if (in != j && last > 0) d += (y.hold.known.back() - y.hold.known.front()) / static_cast<double>(last) * (at - static_cast<double>(in));
+        }
         return d;
     }
     static double slipGain(double x) { return x > 1.0 ? x - 1.0 - std::log(x) : 0.0; }
@@ -371,8 +461,7 @@
             return g.to + static_cast<int64_t>(g.unsure) + static_cast<int64_t>(sym) < frame0; }), slip_gaps.end());
         if (slip_signs.size() > 4096) slip_signs.clear();
         SlipEyes y;
-        y.hold = demod->pilotHold(known);
-        if (!y.hold.ok) { slip_dead_from = 0; return true; }
+        if (!slipHold(y, known)) { slip_dead_from = 0; return true; }
         y.np = y.hold.f.size(); y.w0 = 2.0 * kPi / static_cast<double>(N);
         slipJoin(y, y.q, 0);
         y.L = y.q.size() / y.np;
@@ -519,10 +608,24 @@
                 // Too few symbols to tell: nothing is learned from them, and the
                 // next frame is held against what was known before.
                 const long at = T1 > Tb ? s1 : sb;
-                if (std::max(T1, Tb) > slip_doubt && static_cast<size_t>(at) + std::max<size_t>(4, S / 4) >= S) slip_hold = static_cast<size_t>(at);
+                long turned = 0;
+                if (std::max(T1, Tb) > slip_doubt && static_cast<size_t>(at) + std::max<size_t>(4, S / 4) >= S &&
+                    !(T1 > Tb && slipTurn(y, frame0, at, at, static_cast<long>(S) - 1, R1, turned) && turned == 0)) slip_hold = static_cast<size_t>(at);
                 return true;
             }
             const long s0 = small && (!big || T1 > Tb) ? s1 : sb;
+            // Asked of the symbols that are here first: a frame that stands in
+            // place does not wait.
+            long turned = 0;
+            bool told = false;
+            const auto stands = [&](long last) {
+                if (small && !by_prefix && !told) told = slipTurn(y, frame0, s0, s0 + 1, last, R1, turned);
+                return told && turned == 0 && !big;
+            };
+            if (stands(static_cast<long>(S) - 1)) {
+                slip_tries = 0; slip_dead_from = 0;
+                return true;
+            }
             const int64_t from = slipRef(frame0, s0).at + static_cast<int64_t>(sym);   // the step may lie inside symbol s0
             const double snr = y.hold.signal / y.hold.noise;
             size_t m = std::clamp<size_t>(static_cast<size_t>(std::ceil(std::max(100.0 / (np * snr), 64.0 / static_cast<double>(cp)))), 2, 24);
@@ -546,9 +649,14 @@
                 }
                 slip_need = 0;
             }
+            if (stands(s0 + static_cast<long>(m))) {
+                slip_tries = 0; slip_dead_from = 0;
+                return true;
+            }
             SlipScore top; long n = 0;
             std::vector<std::pair<long, double>> judged;
             const auto judge = [&](long c) {
+                if (told && (c - turned) % A != 0) return;
                 for (const auto& q : judged) if (q.first == c) return;
                 const SlipScore q = slipScore(y, frame0, from, c, m); judged.push_back({c, q.all});
                 if (q.all > top.all) { top = q; n = c; }
@@ -662,3 +770,4 @@
     static constexpr double slip_limit = 30.0, slip_doubt = 8.0;
     static constexpr size_t kSlipFarSymbols = 16;
     static constexpr long kSlipFadeSymbols = 16;
+    static constexpr size_t kSlipTurnSymbols = 4;

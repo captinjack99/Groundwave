@@ -176,6 +176,25 @@ AirPilotTiming AirPilotTimer::read(const AirPilotPlan& plan, const std::vector<P
     return r;
 }
 
+bool AirLoudSymbols::add(double power) {
+    // A limit in force stays as long as the middle has moved little: a change
+    // is work for all that was summed.
+    constexpr double kStay = 1.25;
+    power_.push_back(std::isfinite(power) ? power : 0.0);
+    sorted_ = power_;
+    const auto middle = sorted_.begin() + static_cast<std::ptrdiff_t>(sorted_.size() / 2);
+    std::nth_element(sorted_.begin(), middle, sorted_.end());
+    double limit = kAirLoudSymbol * *middle;
+    if (limit_ > 0.0 && limit < kStay * limit_ && limit_ < kStay * limit) return false;
+    if (std::none_of(power_.begin(), power_.end(), [&](double p) { return p > limit; })) limit = 0.0;
+    if (limit == limit_) return false;
+    const double was = limit_;
+    limit_ = limit;
+    return std::any_of(power_.begin(), power_.end() - 1, [&](double p) {
+        return (was > 0.0 && p > was) || (limit > 0.0 && p > limit);
+    });
+}
+
 AirPilotReader::AirPilotReader(const OFDMParams& ofdm, std::shared_ptr<const AirPilotPlan> plan,
                                uint32_t P_pre, uint32_t preamble_symbols, std::shared_ptr<AirTimingTurns> turns)
     : plan_(std::move(plan)), fft_size_(ofdm.fft_size), cp_(ofdm.cpLength()),
@@ -202,6 +221,8 @@ void AirPilotReader::reset(double f_read_hz, uint32_t s0, uint32_t frame_in_inte
     frame_in_interval_ = frame_in_interval;
     q_.clear();
     u_.clear();
+    loud_.clear();
+    rescaled_ = false;
     f_read_ = f_read_hz;
     c_app_ = 0.0;
     rate_ = 0.0;
@@ -256,6 +277,14 @@ PilotValues AirPilotReader::accept(const PilotValues& q) {
     const int64_t u = nextStart() - static_cast<int64_t>(numberAt(q_.size()) * sym_len_);
     q_.push_back(q);
     u_.push_back(u);
+    if (hold_loud_) {
+        double e = 0.0;
+        for (const std::complex<double>& v : q) e += std::norm(v);
+        if (loud_.add(e)) {
+            rescaled_ = true;
+            stripped_.any = false;
+        }
+    }
     return referencedAt(q_.size() - 1);
 }
 
@@ -268,6 +297,8 @@ size_t AirPilotReader::index(uint64_t frame, uint32_t s) const {
 
 PilotValues AirPilotReader::referencedAt(size_t i) const {
     PilotValues q = q_[i];
+    if (const double share = hold_loud_ ? loud_.share(i) : 1.0; share < 1.0)
+        for (std::complex<double>& v : q) v *= share;
     const double move = static_cast<double>(u_[i]) - model(numberAt(i));
     if (move != 0.0)
         for (size_t k = 0; k < q.size(); ++k)

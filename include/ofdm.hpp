@@ -777,6 +777,7 @@ public:
         size_t offset_pairs = 0;            ///< neighbors it was read from; 0: not read
         double drift = 0.0;                 ///< samples a symbol
         size_t paths = 0;
+        bool   open = false;                ///< the paths do not suit the power on the data carriers: others are searched for
     };
     /** Standard deviation, Hz, of the offset read over `pairs` neighboring
      *  symbols from the turning of a fading channel alone. */
@@ -790,12 +791,18 @@ public:
     void setPilotTracking(bool on) {
         pr_unseen_ = 0; pr_fade_ = 0.0; pr_fade_err_ = -1.0;
         pr_on_ = on; pr_rows_ = pr_kept_ = 0; pr_t_ = 0.0; pr_shift_ = 0;
-        pr_drift_ = pr_dvar_ = pr_rvar_ = 0.0; pr_drift_have_ = false;
+        pr_drift_ = pr_dvar_ = pr_rvar_ = 0.0; pr_drift_have_ = false; pr_open_ = false; pr_tries_ = 0;
         pr_noise_ = pr_noise_w_ = pr_signal_ = pr_fine_ = pr_read_ = 0.0;
         pr_h_.clear(); pr_time_.clear(); pr_sh_.clear(); pr_kn_.clear();
         pr_known_.clear(); pr_known_i_ = 0; pr_known_now_ = pr_known_step_ = 0.0;
     }
-    PilotRefresh refreshFromPilots();
+    /** The paths taken last do not suit what was received: the window stays
+     *  where it is until others do, and where it stands says nothing about the
+     *  clock. */
+    bool windowHeld() const { return pr_open_; }
+    /** `decodes`: codewords decode on the paths known, so none are searched for
+     *  that the pilots alone cannot tell. */
+    PilotRefresh refreshFromPilots(bool decodes = false);
     // A start without a preamble: the pilots of the first symbols of a stream
     // whose place, offset, and pilot signs are known take the place of
     // processPreamble(Acquire). beginPilotStart(), beginFrame() before each
@@ -808,8 +815,10 @@ public:
     static size_t pilotStartSymbols(const OFDMParams& p) {
         return p.cpLength() * std::max<size_t>(p.pilot_spacing, 1) > p.fft_size ? 128 : 64;
     }
-    /** Forget everything and take pilots only. */
-    void beginPilotStart();
+    /** Forget everything and take pilots only. `near`: where the paths lie, if
+     *  the same symbols have been read before, against the window they are read
+     *  with now. */
+    void beginPilotStart(std::vector<double> near = {});
     /** Keep the pilots of one symbol (prefix and body). False: too short. */
     bool pilotStartSymbol(const ComplexBuf& samples);
     /** Channel, noise, delay profile, window delay, and drift from the symbols
@@ -823,7 +832,7 @@ public:
     /** Noise variance of every carrier from the data cells (CellNoise), which
      *  then also weighs the pilots in refreshFromPilots(), in the Wiener filter,
      *  in the pooled estimate, and in the phase loop. */
-    void setCellNoise(bool on) { cn_on_ = on; cn_ = CellNoise(); cn_bin_.clear(); cn_w_.clear(); cn_wp_.clear(); }
+    void setCellNoise(bool on) { cn_on_ = on; cn_ = CellNoise(); cn_bin_.clear(); cn_w_.clear(); cn_wp_.clear(); pr_own_.clear(); }
     /** `cells` are a frame of equalized cells, `h2` the channel power of each
      *  (0: marked), `points` the constellation sent. Updates the noise of the
      *  carriers and writes each cell's own into `nv`. */
@@ -1271,6 +1280,23 @@ private:
     size_t pr_rows_ = 0;            ///< symbols held in pr_h_
     size_t pr_kept_ = 0;            ///< of them, from the frames before
     void   dropFirstPilotRows(size_t n);   ///< the oldest `n` of them
+    std::vector<double> dataPower() const; ///< received on each data carrier, the mean over the symbols held
+    /// What an interferer does to the carriers.
+    struct Covered {
+        std::vector<char>   out;          ///< data carriers it covers, by the noise known, the power, and at a start the pilots
+        std::vector<double> leak, pilot;  ///< power that steady tones leave on the data carriers and on the pilots, pf_pos_ order
+    };
+    Covered coveredCarriers(const std::vector<double>& power) const;
+    static constexpr double kOpenPathsOff = 0.02;        ///< OpenPaths::Set::off, besides chance, that a set of paths may have
+    static constexpr int    kOpenPathsStartTries = 7;    ///< places a start's search for them begins from, at most
+    static constexpr int    kOpenPathsTries = 4;         ///< and that of a frame in a lock
+    static constexpr int    kOpenPathsBeam = 2;          ///< of either, those after the first: the best of OpenPaths::beam()
+    static constexpr int    kOpenPathsLike = 2;          ///< like results that end a search
+    static constexpr int    kTonesFitted = 3;            ///< steady tones coveredCarriers() tells the leak of, at most
+    static constexpr size_t kOpenPathCarriers = 128;     ///< data carriers it looks at, about
+    static constexpr double kOpenPathsWork = 5e5;        ///< delays times pilots squared, at most: a plan with more has pilots enough
+    static constexpr double kPairWork = 4e7;             ///< delays squared times pilots, at most, for a start to try every pair of delays
+    static constexpr size_t kPairPlaces = 48;            ///< delays it pairs otherwise
     double pr_t_ = 0.0;             ///< symbol durations since the start
     long   pr_shift_ = 0;           ///< window moves so far
     double pr_drift_ = 0.0, pr_dvar_ = 0.0, pr_rvar_ = 0.0;
@@ -1279,6 +1305,8 @@ private:
     int    pr_unseen_ = 0;          ///< frames in a row whose pilots said no more than noise
     bool   pr_drift_have_ = false;
     std::vector<double> pr_pow_;               ///< PilotHold::power
+    std::vector<double> pr_own_;               ///< noise of each pilot by its own scatter in the last refresh, in a data cell's units, pf_pos_ order
+    static constexpr double kPilotScatter = 4.0; ///< over the noise beside it and the usual one of the pilots: its own counts then. In 28 symbols chance makes 2
     double pr_noise_ = 0.0, pr_noise_w_ = 0.0, pr_signal_ = 0.0;
     double pr_fine_ = 0.0;          ///< of pr_noise_, what changes from symbol to symbol
     double pr_read_ = 0.0;   ///< pr_noise_ without the fixed part at each pilot, for the SNR reading
@@ -1289,7 +1317,10 @@ private:
     std::vector<double> pr_known_, pr_kn_;
     size_t pr_known_i_ = 0;
     bool   pr_start_ = false;          ///< refreshFromPilots() is called by endPilotStart()
-    std::vector<double> pr_data_;      ///< power received on each data carrier, summed over the symbols of a start
+    std::vector<float> pr_pw_;         ///< power received on each data carrier, a row a symbol as in pr_h_
+    size_t pr_tries_ = 0;              ///< places a search for open paths has begun from since the paths last suited the data carriers
+    bool   pr_open_ = false;           ///< the paths taken last do not suit what was received: the window is held
+    std::vector<double> pr_near_;      ///< beginPilotStart()
     double pr_known_now_ = 0.0, pr_known_step_ = 0.0;
     bool      cn_on_ = false;
     CellNoise cn_;

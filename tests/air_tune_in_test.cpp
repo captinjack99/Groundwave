@@ -979,6 +979,38 @@ void testUnits() {
         }
     }
 
+    // Symbols far louder than the others: the first four, as from before a gain
+    // ahead has stepped by 30 dB, and three of noise in the middle. Neither may
+    // decide for the rest, so the attempt ends about as soon as without them.
+    {
+        const uint32_t at = static_cast<uint32_t>(st.sig->preambleSymbols() + 2 * st.S + 7);
+        const auto reads = [&](const ComplexBuf& x) -> uint64_t {
+            tune.start(static_cast<int64_t>(at * st.Ls), 0.0, 6, &at, 1);
+            while (tune.status() == AirTuneIn::Status::Running) tune.step(x.data(), 0, x.size());
+            if (tune.status() != AirTuneIn::Status::Confirmed) return 0;
+            const Truth u = truthAt(st, static_cast<double>(tune.result().next_symbol_start));
+            return u.counter == tune.result().next_counter && u.symbol == tune.result().next_symbol ? tune.transforms() : 0;
+        };
+        std::mt19937 rng(5);
+        std::normal_distribution<float> normal(0.f, 1.f);
+        const float rms = static_cast<float>(std::sqrt(st.noise_at_0db));
+        ComplexBuf even = st.samples;
+        for (ComplexSample& v : even) v += 0.3f * rms * ComplexSample(normal(rng), normal(rng));
+        const uint64_t usual = reads(even);
+        check(usual > 0, "evenly loud: confirmed");
+        ComplexBuf step = even;
+        for (size_t i = (at - 1) * st.Ls; i < (at + 4) * st.Ls; ++i) step[i] *= 31.6f;
+        const uint64_t after_step = reads(step);
+        ComplexBuf click = even;
+        for (size_t i = (at + 20) * st.Ls; i < (at + 23) * st.Ls; ++i) click[i] = 1e4f * rms * ComplexSample(normal(rng), normal(rng));
+        const uint64_t after_click = reads(click);
+        std::printf("  confirmed after %llu symbols; the first four 30 dB louder: %llu; three of loud noise: %llu\n",
+                    static_cast<unsigned long long>(usual), static_cast<unsigned long long>(after_step),
+                    static_cast<unsigned long long>(after_click));
+        check(after_step > 0 && after_step <= usual + 2 * st.S, "a step of the gain does not hold it up");
+        check(after_click > 0 && after_click <= usual + 2 * st.S, "nor does a click");
+    }
+
     // A mode the caller refuses.
     tune.setModeCheck([](uint8_t) { return false; });
     tune.start(0, 0.0, 0, &zero, 1);

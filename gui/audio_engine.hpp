@@ -175,10 +175,10 @@ struct AudioEngineConfig {
     /// check stays on (CarrierRx::setGuardsForTest), so an input sample that is
     /// not a number reaches the estimators. Never set by the GUI.
     bool   test_rx_unscreened = false;
-    /// TEST SEAM. True: the receivers also search for the signal without a
-    /// preamble (CarrierLinkConfig::search_without_preamble). Read when a link
+    /// TEST SEAM. True: the receivers tune in at preambles alone
+    /// (CarrierLinkConfig::search_without_preamble is false). Read when a link
     /// is built. Never set by the GUI.
-    bool   test_search_without_preamble = false;
+    bool   test_preambles_only = false;
     /// TEST SEAM. True: the transmitters send no preambles and the receivers
     /// expect none (CarrierTx::setPreamblesForTest). Read when a link is built.
     /// Never set by the GUI.
@@ -198,6 +198,17 @@ struct AudioEngineConfig {
     /// the engine woke up holds up to 2 s from before the hole. 0 lost = none.
     struct SourceHole { uint64_t at = 0, lost = 0, early = 0; };
     SourceHole rx_source_hole;
+    /// TEST SEAM. More holes of that file, in the order of `at`, all behind
+    /// rx_source_hole. `at` counts the frames read, as there.
+    std::vector<SourceHole> rx_source_more_holes;
+    /// TEST SEAM. With rx_passband_source_path: the file comes in blocks of
+    /// this many frames, as from a device with long periods. 0 = every tick.
+    size_t rx_source_block = 0;
+    /// TEST SEAM. With rx_passband_source_path: from frame `at` on the device
+    /// delivers nothing for `frames`, which are lost. After 1 s without
+    /// samples the receivers are told, as watchInput() does for a device.
+    struct SourceStall { uint64_t at = 0, frames = 0; };
+    SourceStall rx_source_stall;
     bool   generate_tone  = true;   ///< Generate test tone for TX (vs silence)
     float  tone_freq_hz   = 1000.f;  ///< Test tone frequency
     float  tone_amplitude = 0.5f;    ///< Test tone amplitude
@@ -940,6 +951,8 @@ private:
     double      rx_src_credit_ = 0.0;
     bool        rx_src_started_ = false;
     bool        rx_src_ended_ = false;
+    size_t      rx_src_holes_done_ = 0;               ///< of rx_source_more_holes
+    uint64_t    rx_src_stalled_ = 0;                  ///< frames of rx_source_stall that have passed
     uint64_t    rx_src_taken_ = 0;                    ///< frames read from it (those of rx_source_hole not counted)
     bool        rx_src_hole_noted_ = false;
     std::chrono::steady_clock::time_point rx_src_last_{};

@@ -426,7 +426,7 @@ void weakCase(size_t plan, double seconds) {
                 std::printf("  %s, search %s: %s%s\n", what.c_str(), search ? "on" : "off", rx.state() == CarrierRxState::Locked ? "" : "NOT LOCKED, ", line(rx).c_str());
                 if (!search) continue;
                 sums(what, rx);
-                expect(h.wrong == 0 && rx.stats().lock_moves == 0, "%s: the lock is moved", what.c_str());
+                expect(h.wrong == 0 && rx.stats().lock_moves == rx.searchStatsForTest().afresh, "%s: the lock is moved to another place", what.c_str());
                 expect(lost[1] <= lost[0] && locks[1] <= locks[0], "%s: %llu locks lost, %llu without the search", what.c_str(), static_cast<ull>(lost[1]), static_cast<ull>(lost[0]));
             }
         }
@@ -608,7 +608,7 @@ bool atStation(const Heard& h, const CarrierLinkConfig& cfg, bool pre, uint32_t 
 void wrongCase(size_t plan, double minutes) {
     const OFDMParams p = ofdmOf(plan);
     const double block = 60.0;
-    uint64_t moves = 0, attempts = 0, looks = 0, same = 0, decoded = 0, locks = 0, elsewhere = 0;
+    uint64_t moves = 0, attempts = 0, looks = 0, same = 0, afresh = 0, locks = 0, elsewhere = 0;
     double seconds = 0.0;
     for (size_t k = 0; seconds < 60.0 * minutes; ++k) {
         const bool pre = k % 2 == 1;
@@ -635,17 +635,18 @@ void wrongCase(size_t plan, double minutes) {
         const CarrierRxStats& st = rx.stats();
         if (st.lock_moves > 0 || st.acquisitions > 1) std::printf("  block %zu, kind %zu, %s: %s\n", k, kind, pre ? "preambles" : "none", line(rx).c_str());
         moves += st.lock_moves; attempts += st.air_attempts; looks += st.looks; same += st.looks_same + st.air_same; locks += st.acquisitions - 1;
-        decoded += rx.searchStatsForTest().agreed_decoded;
+        const uint64_t there = rx.searchStatsForTest().afresh;   // where it stood already
+        afresh += there;
         sums("wrong", rx);
-        expect(st.lock_moves == 0 && h.wrong == 0, "block %zu: the lock is moved", k);
+        expect(st.lock_moves == there && h.wrong == 0, "block %zu: the lock is moved", k);
         // A lock lost in the weak signal may be made anew, on that signal.
         const bool right = st.acquisitions == 1 || (kind < 3 && atStation(h, rx.config(), pre, first));
         elsewhere += !right;
         expect(right, "block %zu: a new lock is not the station's; counter %u", k, static_cast<unsigned>(h.last_counter));
         if (kind < 3) expect(st.acquisitions > 1 || atStation(h, rx.config(), pre, first), "block %zu: the lock's own counter is off", k);
     }
-    std::printf("%s: %.0f min beside a lock: moves %llu, locks made anew %llu, of those not at the station %llu, attempts %llu, looks %llu, confirmed what the lock holds %llu, of those by a codeword %llu\n", kNames[plan], seconds / 60.0,
-                static_cast<ull>(moves), static_cast<ull>(locks), static_cast<ull>(elsewhere), static_cast<ull>(attempts), static_cast<ull>(looks), static_cast<ull>(same), static_cast<ull>(decoded));
+    std::printf("%s: %.0f min beside a lock: moves %llu, locks made anew %llu, of those not at the station %llu, attempts %llu, looks %llu, confirmed what the lock holds %llu, started afresh there %llu\n", kNames[plan], seconds / 60.0,
+                static_cast<ull>(moves), static_cast<ull>(locks), static_cast<ull>(elsewhere), static_cast<ull>(attempts), static_cast<ull>(looks), static_cast<ull>(same), static_cast<ull>(afresh));
 }
 
 void costCase(size_t plan, double seconds) {

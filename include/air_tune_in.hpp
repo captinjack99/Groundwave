@@ -157,7 +157,9 @@ private:
     struct Slot {
         Slot(const OFDMParams& ofdm, std::shared_ptr<const AirPilotPlan> plan, uint32_t P_pre,
              uint32_t preamble_symbols, std::shared_ptr<AirTimingTurns> turns)
-            : reader(ofdm, plan, P_pre, preamble_symbols, std::move(turns)), acquire(plan, P_pre, preamble_symbols) {}
+            : reader(ofdm, plan, P_pre, preamble_symbols, std::move(turns)), acquire(plan, P_pre, preamble_symbols) {
+            reader.holdLoud(true);
+        }
         AirPilotReader reader;
         AirAcquire acquire;
         CarrierAcquireInfo info;
@@ -197,6 +199,8 @@ private:
     PilotValues unturn_;               ///< what takes the filter's phase out at each pilot
     std::vector<double> power_, weight_, sorted_;  ///< of each pilot, over the symbols read, and scratch
     size_t powers_ = 0;                ///< symbols in power_
+    AirLoudSymbols loud_;              ///< of those
+    std::vector<double> each_;         ///< the power of every pilot in every one, symbol by symbol
 };
 
 // ---------------------------------------------------------------------------

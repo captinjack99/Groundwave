@@ -332,7 +332,7 @@ Heard hearFile(const std::string& air, const std::string& rec, double seconds, C
     ec.loopback_real_if = true;
     ec.rx_passband_source_path = air;
     ec.test_no_preambles = g_no_preambles;
-    ec.test_search_without_preamble = g_search;
+    ec.test_preambles_only = !g_search;
     eng.setEngineConfig(ec);
     if (!startSimulated(eng)) return h;
     size_t ticks = 0;

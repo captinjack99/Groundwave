@@ -106,6 +106,14 @@ one.
   The frames that pass while it does so are kept and decoded afterward, so the
   packets in them are not lost. The receive gain is held from the moment a
   preamble is found.
+- **A listener does not have to wait for a preamble.** The receiver also finds
+  a signal by the repeated start of every symbol, reads the mode and the counter
+  from the pilots at whatever point it came in, and locks as soon as the first
+  data decodes. The same search runs while a lock decodes nothing, so another
+  station on the frequency, or the same one started anew, is found without
+  waiting for the old lock to end. A steady tone or a narrow interferer in the
+  band no longer keeps a receiver from tuning in. `--no-pilot-search` in
+  `gw_decode` and `gw_modem` goes back to preambles alone.
 - **A lock lasts through a weak spell and a mode change.** When nothing
   decodes, the receiver keeps its place and reads the mode and the counter
   again from the samples it holds, first soon and then at most 10 s apart. If
@@ -116,7 +124,9 @@ one.
   paths, their delays, the carrier offset, the clock's drift, and the noise from
   the pilots of the frames themselves.
 - **Lost samples are mended in place.** A sound card or a USB link that drops or
-  repeats samples used to cost everything up to the next preamble. The receiver
+  repeats samples used to cost everything up to the next preamble. So did a
+  computer too busy to fetch the sound in time, even when only a few
+  milliseconds of it were gone. The receiver
   now finds from the pilots where the samples went missing and how many, and
   decodes on from there. A step it cannot tell from a fade is left alone, and
   the next preamble decides.

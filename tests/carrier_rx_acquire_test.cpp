@@ -49,10 +49,17 @@ std::vector<airtest::Plan> plans() {
     return p;
 }
 
+/// The way through a preamble is what is tried here, so the search by the
+/// pilots, which may come first, is off (carrier_rx_air_lock_test has it).
+CarrierLinkConfig preamblesAlone(CarrierLinkConfig cfg) {
+    cfg.search_without_preamble = false;
+    return cfg;
+}
+
 CarrierLinkConfig configOf(const OFDMParams& ofdm, uint8_t mode) {
     CarrierModes modes;
     modes.declared = {mode};
-    return makeCarrierLinkConfig(ofdm, modes);
+    return preamblesAlone(makeCarrierLinkConfig(ofdm, modes));
 }
 
 /// A stretch of a transmission without noise, and what each frame carried.
@@ -427,7 +434,7 @@ void failed() {
         CarrierModes modes;
         modes.declared = {48};
         modes.interleaver_seed = kAirDefaultInterleaverSeed + 1;
-        CarrierRx rx(makeCarrierLinkConfig(all[pi].p, modes));
+        CarrierRx rx(preamblesAlone(makeCarrierLinkConfig(all[pi].p, modes)));
         const Result r = receive(rx, y, 480);
         const std::string tag = std::string(all[pi].name) + ", another seed";
         std::printf("  %s: %llu attempts, ended by", tag.c_str(), static_cast<unsigned long long>(r.st.acq_attempts));
@@ -648,7 +655,7 @@ void link() {
             const std::string tag = std::string(plan.name) + " mode " + std::to_string(mode);
             CarrierModes modes;
             modes.declared = {48, 12};
-            const CarrierLinkConfig cfg = makeCarrierLinkConfig(plan.p, modes);
+            const CarrierLinkConfig cfg = preamblesAlone(makeCarrierLinkConfig(plan.p, modes));
             CarrierTx tx(cfg);
             check(tx.setMode(mode) && tx.restart({3, 56}), tag + ": the transmitter starts");
             ComplexBuf x(1500, ComplexSample(0.f, 0.f));

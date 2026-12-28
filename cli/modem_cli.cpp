@@ -92,8 +92,8 @@ void usage() {
         "                     channels: this tone left, one half again as high right\n"
         "  --no-mmse          Local pilot interpolation only (default: the\n"
         "                     Wiener estimator, chosen per preamble against it)\n"
-        "  --pilot-search     The receiver also tunes in from the pilots, without\n"
-        "                     waiting for a preamble\n"
+        "  --no-pilot-search  The receiver tunes in at preambles alone (default:\n"
+        "                     from the pilots as well, without waiting for one)\n"
         "  --snr db           Add AWGN to internal loopback (default: clean);\n"
         "                     per-sample SNR over the real passband, not Es/N0\n"
         "  --slip n           Internal mode: drop n received samples once, about a\n"
@@ -253,7 +253,7 @@ static int run(int argc, char** argv) {
     float min_received_pct = 0.f;     // --min-received: exit 7 below this share of TX frames
     bool list_only = false;
     bool use_mmse = true;       // Wiener channel estimation, as the GUI engine
-    bool pilot_search = false;
+    bool pilot_search = true;
     cli::FrameOptions fo;
     cli::StereoOptions so;
 
@@ -265,7 +265,7 @@ static int run(int argc, char** argv) {
         if (a == "-h" || a == "--help") { usage(); return 0; }
         if (a == "--list") { list_only = true; continue; }
         if (a == "--no-mmse") { use_mmse = false; continue; }
-        if (a == "--pilot-search") { pilot_search = true; continue; }
+        if (a == "--no-pilot-search") { pilot_search = false; continue; }
         if (a == "--slip-notify") { slip_notify = true; continue; }
 
         const bool takes_value =

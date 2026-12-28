@@ -1415,6 +1415,9 @@ void OFDMDemodulator::keepPilotRow(bool usable) {
             (std::complex<double>(alloc_.pilot_values[i]) * static_cast<double>(cur_sign_[i]));
     }
     pr_time_[pr_rows_] = pr_t_; pr_sh_[pr_rows_] = pr_shift_; pr_kn_[pr_rows_] = pr_known_now_;
+    const size_t nd = alloc_.dataCount();
+    pr_pw_.resize((pr_rows_ + 1) * nd);
+    for (size_t i = 0; i < nd; ++i) pr_pw_[pr_rows_ * nd + i] = std::norm(fft_out_[alloc_.data_indices[i]]);
     ++pr_rows_;
 }
 
@@ -1600,7 +1603,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     // channel estimator every symbol (it has to be, to divide the phase ramp
     // out before interpolating); the loops below only interpret it.
     window_track_ = window_delay_ + static_cast<float>(applied_timing_);
-    if (sro_ && !disc && !held) {
+    if (sro_ && !disc && !held && !pr_open_) {
         // The position ERROR the SFO resampler's PI loop consumes — measured
         // against the CP-centre set point, not against zero, so the loop parks
         // the window with half a cyclic prefix of margin either way instead of
@@ -1613,7 +1616,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
         sro_->updateRate(window_track_, sym_len * (1 + sro_held_));
         sro_held_ = 0;
     }
-    if (fine_timing_ && !disc && !held) {
+    if (fine_timing_ && !disc && !held && !pr_open_) {
         // Position loop: hold the window at the CP centre. The channel
         // estimator already divides the measured delay out, so this loop is
         // not fighting an EVM penalty — it exists to stop a slow clock offset
@@ -1741,6 +1744,7 @@ void OFDMDemodulator::notifyRetune(double delta_hz) {
     if (mmse_ && delta_hz != 0.0) mmse_->forgetRotation();
 }
 
+#include "ofdm_open_paths.inl"
 #include "ofdm_pilot_refresh.inl"
 
 void OFDMDemodulator::notifyWindowShift(int samples) {

@@ -206,6 +206,10 @@ public:
      *  Running. Throws std::invalid_argument for another shape. */
     void replaceStored(const std::vector<std::vector<PilotValues>>& frames);
 
+    /** The same after some symbols have changed their share (AirLoudSymbols):
+     *  the word accumulators are built again from the values given. */
+    void rebuildFrom(const std::vector<std::vector<PilotValues>>& frames);
+
     /** A codeword decoded from the held frames passed its CRC: confirms the
      *  lock when word and counter are known, and does nothing otherwise. The
      *  counter then in force is the lock's. A counter may have been replaced

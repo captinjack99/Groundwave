@@ -1457,6 +1457,9 @@ FalseLockRun falseLockRun(const OFDMParams& o, double range_hz, const FaSource& 
     const uint8_t q = static_cast<uint8_t>(findMode(Modulation::QPSK, FECRate::Rate_1_2, 1));
     CarrierLinkConfig cfg = makeCfg(o, q, q, kLowRateFloor);
     cfg.cfo_acquisition_range_hz = range_hz;
+    // The search by the pilots finds such a payload, and rightly: what is tried
+    // here is the search for preambles. Noise is given to both.
+    if (s.payload) cfg.search_without_preamble = false;
     const double fs = static_cast<double>(cfg.ofdm.sample_rate);
     const double spacing = fs / static_cast<double>(cfg.ofdm.fft_size);
     FalseLockRun r;

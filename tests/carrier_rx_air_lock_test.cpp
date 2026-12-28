@@ -24,6 +24,8 @@
 //                                                  two layers decodes, for either kind of attempt
 //   carrier_rx_air_lock_test dies P                a signal that ends while the frames of its
 //                                                  attempt are decoded, and another after it
+//   carrier_rx_air_lock_test onpilot P             the same tone right on a pilot, from the start and
+//                                                  coming on in a lock
 //   carrier_rx_air_lock_test beside P              a steady tone 15 dB over the noise of the
 //                                                  whole band, with and without preambles
 //   carrier_rx_air_lock_test times P RUNS [MODE [OVER [TONE]]]   tune-in times, with and without
@@ -112,12 +114,14 @@ struct Heard {
     size_t packets = 0, wrong = 0, twice = 0, missing = 0;   ///< bytes that are not the packet's; ids that go back; ids left out
     uint64_t first_at = 0;       ///< samples given when the first packet was there
     uint32_t last = 0;
-    size_t frames = 0, bad_counters = 0;   ///< frames whose counter does not follow the one before
+    size_t frames = 0, bad_counters = 0;   ///< frames whose counter does not follow the one before, a lock's move apart: it cuts frames again
+    uint64_t moves = 0;
     size_t failed = 0, decoded = 0;        ///< codewords
     int counter = -1;
     void take(CarrierRx& rx) {
         for (const CarrierRxFrame& f : rx.takeFrames()) {
-            if (counter >= 0 && f.counter != static_cast<unsigned>(counter + 1) % 64) ++bad_counters;
+            if (counter >= 0 && f.counter != static_cast<unsigned>(counter + 1) % 64 && rx.stats().lock_moves == moves) ++bad_counters;
+            moves = rx.stats().lock_moves;
             counter = static_cast<int>(f.counter);
             ++frames;
             failed += f.stream.failed;
@@ -961,6 +965,43 @@ void besideCase(size_t plan) {
     }
 }
 
+/// The tone stands right on a pilot, where it leaves nothing on the cells beside
+/// it that would tell of it: there from the start, and coming on in a lock.
+void onPilotCase(size_t plan) {
+    const size_t frames = 60, runs = 6;
+    for (const bool preambles : {false, true}) for (const bool late : {false, true}) {
+        const Stream st(plan, frames, preambles, 11);
+        const SubcarrierAllocation alloc = computeAllocation(st.sc.ofdm);
+        const double N = static_cast<double>(st.sc.ofdm.fft_size);
+        CarrierRx rx(configOf(st.sc.ofdm, true));
+        if (!preambles) rx.setTrackingForTest(bare());
+        std::mt19937_64 rng(1700 + plan);
+        size_t good = 0;
+        for (size_t i = 0; i < runs; ++i) {
+            const size_t at = std::uniform_int_distribution<size_t>(0, 3 * st.frame())(rng);
+            const double off = std::uniform_real_distribution<double>(-10.0, 10.0)(rng) * spacing(st.sc.ofdm), noise = st.noise(6.0);
+            ComplexBuf y = heard(st.from(at), st.sc.ofdm, Channel::Still, off, noise, rng);
+            const size_t bin = alloc.pilot_indices[std::uniform_int_distribution<size_t>(0, alloc.pilot_indices.size() - 1)(rng)];
+            const double place = (static_cast<double>(bin) - (bin < st.sc.ofdm.fft_size / 2 ? 0.0 : N)) + std::uniform_real_distribution<double>(-0.05, 0.05)(rng);
+            const double turn = (place * spacing(st.sc.ofdm) + off) / st.sc.ofdm.sample_rate, a = std::sqrt(noise * std::pow(10.0, 1.5) * 0.4);
+            const size_t from = late ? y.size() / 2 : 0;
+            for (size_t k = from; k < y.size(); ++k) y[k] += ComplexSample(std::polar(a, 6.283185307179586 * std::fmod(turn * static_cast<double>(k), 1.0)));
+            rx.reset();
+            Heard h;
+            feed(rx, h, y, 0, from);
+            const size_t before = h.decoded, lost = h.failed;
+            feed(rx, h, y, from, y.size());
+            // The step itself costs the codewords it falls into, and now and then a new start.
+            const bool ok = rx.state() == CarrierRxState::Locked && rx.stats().locks_lost == 0 && h.decoded - before >= 10 && h.decoded - before >= 3 * (h.failed - lost);
+            good += ok;
+            if (!ok) std::printf("  run %zu, tone at carrier %.3f: %zu decoded and %zu failed beside it, %s\n", i, place, h.decoded - before, h.failed - lost, line(rx, h).c_str());
+            clean("on a pilot", h, rx);
+        }
+        std::printf("  plan %zu (%s), %s, the tone %s: %zu of %zu heard\n", plan, kNames[plan], preambles ? "preambles" : "no preambles", late ? "comes on" : "is there", good, runs);
+        expect(good == runs, "a tone right on a pilot silences the listener");
+    }
+}
+
 void times(size_t plan, size_t runs, int mode_arg, double over, double tone_db) {
     const uint8_t mode = mode_arg < 0 ? ownMode(plan) : static_cast<uint8_t>(mode_arg);
     const size_t frames = plan < 7 ? 90 : 60;
@@ -1033,6 +1074,7 @@ int main(int argc, char** argv) {
     else if (what == "times" && argc >= 4)
         times(plan, static_cast<size_t>(std::atoi(argv[3])), argc > 4 ? std::atoi(argv[4]) : kMode, argc > 5 ? std::atof(argv[5]) : 1.0, argc > 6 ? std::atof(argv[6]) : -100.0);
     else if (what == "beside") besideCase(plan);
+    else if (what == "onpilot") onPilotCase(plan);
     else return 2;
     if (failures == 0) std::printf("ok\n");
     return failures ? 1 : 0;

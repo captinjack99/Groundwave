@@ -87,6 +87,7 @@ CarrierLinkConfig configOf(const Case& c) {
     CarrierModes m;
     m.declared = {c.mode};
     CarrierLinkConfig cfg = makeCarrierLinkConfig(c.ofdm, m);
+    cfg.search_without_preamble = !c.by_reads;   // which are those of a preamble's attempt
     cfg.tx_mode = c.mode;
     cfg.afc = c.afc;
     cfg.pooled_estimate_threshold_db = c.pool_db;

@@ -1744,7 +1744,7 @@ void AudioEngine::buildCarrierLink(Carrier& c) {
     // converter's wide filter is built for the same range). A carrier without
     // a plan has the fine estimator's own pull-in only, range 0 here.
     lc.cfo_acquisition_range_hz = c.plan.has_value() ? c.plan->cfo_acquisition_range_hz : 0.0;
-    if (ecfg_.test_search_without_preamble) lc.search_without_preamble = true;
+    if (ecfg_.test_preambles_only) lc.search_without_preamble = false;
 
     const std::string why = validateCarrierLinkConfig(lc);
     if (!why.empty()) {
@@ -5491,6 +5491,8 @@ void AudioEngine::closePassbandFiles() {
     rx_src_ended_   = false;
     rx_src_taken_      = 0;
     rx_src_hole_noted_ = false;
+    rx_src_holes_done_ = 0;
+    rx_src_stalled_    = 0;
 }
 
 // ---- Routing layer ----
@@ -6037,6 +6039,26 @@ void AudioEngine::captureTick() {
         if (dt < 0.0) dt = 0.0;
         if (dt > 0.25) dt = 0.25;   // a stall must not bank a burst
         rx_src_credit_ += dt * static_cast<double>(modem_p_.sample_rate);
+        const AudioEngineConfig::SourceStall& stall = ecfg_.rx_source_stall;
+        if (stall.frames > 0 && rx_src_taken_ >= stall.at && rx_src_stalled_ < stall.frames) {
+            const auto passed = std::min<uint64_t>(static_cast<uint64_t>(rx_src_credit_), stall.frames - rx_src_stalled_);
+            rx_src_credit_ -= static_cast<double>(passed);
+            rx_src_stalled_ += passed;
+            std::fseek(rx_src_, static_cast<long>(passed * ch * sizeof(float)), SEEK_CUR);
+            if (rx_src_stalled_ >= modem_p_.sample_rate)
+                for (Carrier& c : carriers_) (void)samplesLost(c);
+            return;
+        }
+        if (ecfg_.rx_source_block > 0 && rx_src_credit_ < static_cast<double>(ecfg_.rx_source_block)) return;
+        const bool first_done = ecfg_.rx_source_hole.lost == 0 || rx_src_taken_ >= ecfg_.rx_source_hole.at;
+        if (first_done && rx_src_holes_done_ < ecfg_.rx_source_more_holes.size()) {
+            const AudioEngineConfig::SourceHole& next = ecfg_.rx_source_more_holes[rx_src_holes_done_];
+            if (rx_src_taken_ >= next.at) {
+                noteCaptureHole(0, next.lost);
+                std::fseek(rx_src_, static_cast<long>(next.lost * ch * sizeof(float)), SEEK_CUR);
+                ++rx_src_holes_done_;
+            }
+        }
         const AudioEngineConfig::SourceHole& hole = ecfg_.rx_source_hole;
         const bool to_come = hole.lost > 0 && rx_src_taken_ < hole.at;
         if (hole.lost > 0 && !rx_src_hole_noted_ && rx_src_taken_ + hole.early >= hole.at) {
@@ -6046,6 +6068,9 @@ void AudioEngine::captureTick() {
         reportCaptureHoles();
         size_t ask = captureLimit(static_cast<size_t>(rx_src_credit_));
         if (to_come) ask = std::min<size_t>(ask, static_cast<size_t>(hole.at - rx_src_taken_));
+        if (stall.frames > 0 && rx_src_taken_ < stall.at) ask = std::min<size_t>(ask, static_cast<size_t>(stall.at - rx_src_taken_));
+        if (rx_src_holes_done_ < ecfg_.rx_source_more_holes.size() && rx_src_taken_ < ecfg_.rx_source_more_holes[rx_src_holes_done_].at)
+            ask = std::min<size_t>(ask, static_cast<size_t>(ecfg_.rx_source_more_holes[rx_src_holes_done_].at - rx_src_taken_));
         if (ask == 0) return;
         rx_src_credit_ -= static_cast<double>(ask);
         cap_frames_.resize(ask * ch);
@@ -7029,6 +7054,8 @@ void AudioEngine::processCarrierRx(Carrier& c, const ComplexBuf& rx_new) {
         statsOf(c).sync_state = c.sync_fsm.feed(false, 0.0f, 1.0f);
     }
     if (rx.state() == CarrierRxState::Acquiring) statsOf(c).sync_state = SyncState::Acquiring;
+    // A lock made from the pilots stands before its next frame: its figures are shown at once.
+    if (!any_frame && rx.state() == CarrierRxState::Locked && !std::isfinite(statsOf(c).snr_db)) updateRxMeasurements(c);
     if (any_frame) {
         updateRxMeasurements(c);
         if (c.index == 0) {

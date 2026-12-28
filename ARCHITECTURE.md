@@ -34,7 +34,8 @@ TX: Audio → Opus (per stream) → packets (CarrierTx::push)
 RX: Soundcard → DC blocker (optional, real input) → RX channelizer (mixer,
     channel lowpass down to the OFDM rate, squelch, AGC)
     → sample-rate tracking resampler (when AFC is on)
-    → preamble search on the long block, carrier offset check
+    → search, on two ways at once: the preamble's long block, or the cyclic
+      prefixes of all symbols and then the pilots; carrier offset check
     → CP remove → FFT
     → channel estimate (from the preamble and the pilots; Wiener or local
       interpolation, chosen per preamble) → mode and frame counter read from
@@ -98,6 +99,18 @@ counter from them (`include/air_pilots.hpp`).
 16, fixed by the modes the carrier declares or pinned in its plan), sent before
 frames with f mod P_pre = 0, where P_pre is a power of two that puts the
 preambles about 1 s apart.
+
+**Tuning in without a preamble.** Beside the search for preambles the receiver
+adds up the cyclic prefixes over up to 512 symbols and tries each peak against
+the pilot pattern, which gives the symbol's place in the frame and the whole
+subcarriers of the offset (`include/air_search.hpp`).
+An attempt then reads the word and the counter from the pilots, symbol by
+symbol, starting at any symbol (`include/air_tune_in.hpp`). A second reading of
+the counter confirms the lock, or the first container that decodes, whichever is
+earlier. The channel for the first frames comes from their pilots. A narrow
+interferer is filtered out ahead of this search. The search also runs beside a
+lock on which nothing decodes, and what it finds elsewhere moves the lock
+(`src/carrier_air_search.inl`).
 
 **Between preambles.** In a lock the mode and the counter are known, so every
 pilot is. The receiver fits paths, delays, the carrier offset, and the clock's

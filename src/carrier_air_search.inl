@@ -475,7 +475,10 @@
             attemptFailed(at_tune->ambiguous() ? CarrierAcquireFail::None : at_tune->failure(), end);
         else if (now == AirTuneIn::Status::Confirmed) {
             placeAttempt(end);
-            if (at_beside) { if (agreesWithLock()) lockAgreed(end); }
+            // Where the lock stands already, but its pilots say nothing to it, or
+            // a codeword was read while it decoded none of either layer, what it
+            // holds of the channel is wrong: it starts afresh there.
+            if (at_beside) { if (agreesWithLock() && (!at_info.by_payload || weak_ok_at > at_place.first) && slip_dead_from == 0) lockAgreed(end); }
             else lockAtPreamble();
         }
         return true;
@@ -941,7 +944,10 @@
         ++st.looks;
     }
 
-    /// The attempt has confirmed what the lock holds.
+    /// The attempt has confirmed what the lock holds. A place before the first
+    /// frame marked is not compared: going back there and starting afresh loses
+    /// fewer codewords than staying does (256 against 396 of 13,500 where a
+    /// tone comes on right on a pilot).
     bool agreesWithLock() const {
         if (at_place.word != air_word || std::fabs(at_place.offset_hz - lockOffsetHz(at_place.first)) >= 0.5 * spacingHz()) return false;
         return std::any_of(as_marks.begin(), as_marks.end(), [&](const FrameMark& m) {
@@ -952,7 +958,6 @@
     /// Then the channel is bad, and the lock stays as it is.
     void lockAgreed(uint64_t end) {
         ++(at_own ? st.looks_same : st.air_same);
-        as_seen.agreed_decoded += at_info.by_payload;
         at_on = at_own = false;
         at_rest = end + static_cast<uint64_t>(kLookPauseSeconds * sampleRate());
         endLook(true);
@@ -987,6 +992,7 @@
         const bool keep_loop = ref_power > 0.f && same_grid;   // the clock of the frames that decoded
         ++st.lock_moves;
         if (!at_own) ++st.air_moves;
+        as_seen.afresh += agreesWithLock();
         at_on = at_own = false;
         forgetLooks();
         rd = static_cast<size_t>(from - buf_abs0);

@@ -510,6 +510,19 @@ void MMSEChannelEstimator::computeProfileWeights() {
     }
 }
 
+// A tone right on a pilot can be ten thousand times the others: counted in full
+// it alone would say how far the signal turned since the last symbol, and the
+// smoothed gains would be added up out of phase.
+void MMSEChannelEstimator::setPilotNoise(std::vector<float> rel) {
+    pilot_rel_ = std::move(rel);
+    pilot_say_.clear();
+    if (pilot_rel_.size() != pf_pos_.size() ||
+        std::none_of(pilot_rel_.begin(), pilot_rel_.end(), [](float r) { return r > kPilotLoud; })) return;
+    pilot_say_.assign(pilot_idx_.size(), 1.f);
+    for (size_t k = 0; k < pf_pos_.size(); ++k)
+        if (pilot_rel_[k] > kPilotLoud) pilot_say_[pf_pos_[k]] = 1.f / pilot_rel_[k];
+}
+
 void MMSEChannelEstimator::forgetMotion() {
     mo_have_ = 0;
     mo_d1_ = mo_d4_ = mo_w_ = mo_w2_ = mo_pw_ = 0.0;
@@ -534,8 +547,8 @@ void MMSEChannelEstimator::measureMotion(const ComplexBuf& cur) {
         std::complex<double> c(0.0, 0.0);
         e = 0.0;
         for (size_t i = 0; i < cur.size(); ++i) {
-            c += std::complex<double>(cur[i]) * std::conj(std::complex<double>(old[i]));
-            e += static_cast<double>(std::norm(cur[i])) + static_cast<double>(std::norm(old[i]));
+            c += say(i) * std::complex<double>(cur[i]) * std::conj(std::complex<double>(old[i]));
+            e += say(i) * (static_cast<double>(std::norm(cur[i])) + static_cast<double>(std::norm(old[i])));
         }
         return e - 2.0 * std::abs(c);
     };
@@ -676,21 +689,22 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
     if (smooth && res_raw_valid_) {
         std::complex<double> c(0.0, 0.0);
         double e_cur = 0.0, e_prev = 0.0;
-        size_t used = 0;
+        double w1 = 0.0, w2 = 0.0;
         for (size_t k = 0; k < pf_pos_.size(); ++k) {
             const size_t i = pf_pos_[k];
             if (std::abs(pilot_ref_[i]) <= 1e-6f) continue;
-            c += std::complex<double>(cur[i]) *
+            const double w = say(i);
+            c += w * std::complex<double>(cur[i]) *
                  std::conj(std::complex<double>(res_raw_[i]));
-            e_cur  += static_cast<double>(std::norm(cur[i]));
-            e_prev += static_cast<double>(std::norm(res_raw_[i]));
-            ++used;
+            e_cur  += w * static_cast<double>(std::norm(cur[i]));
+            e_prev += w * static_cast<double>(std::norm(res_raw_[i]));
+            w1 += w; w2 += w * w;
         }
-        if (used >= 2 && e_cur > 0.0 && e_prev > 0.0 && std::norm(c) > 0.0) {
+        const double used = w2 > 0.0 ? w1 * w1 / w2 : 0.0;   // pilots that count
+        if (used >= 2.0 && e_cur > 0.0 && e_prev > 0.0 && std::norm(c) > 0.0) {
             const double coh = std::min(1.0, std::abs(c) / std::sqrt(e_cur * e_prev));
             const double inv_snr = std::max(1.0 / coh - 1.0, 1e-9);
-            const double sigma = std::sqrt((inv_snr + 0.5 * inv_snr * inv_snr) /
-                                           static_cast<double>(used));
+            const double sigma = std::sqrt((inv_snr + 0.5 * inv_snr * inv_snr) / used);
             const double phi = std::arg(c);
             const bool pair_reading = std::fabs(phi) > 3.0 * sigma;
             if (pair_reading)
@@ -716,7 +730,7 @@ void MMSEChannelEstimator::lsEstimateAtPilots(const ComplexBuf& freq_data) {
                 const double cohs = std::min(1.0, std::abs(rot_acc_) / rot_w_);
                 const double invs = std::max(1.0 / cohs - 1.0, 1e-9);
                 const double sigs = std::sqrt((invs + 0.5 * invs * invs) /
-                                              (static_cast<double>(used) * n_eff));
+                                              (used * n_eff));
                 const double phis = std::arg(rot_acc_);
                 const double ratio = 3.0 * sigs / std::fabs(phis);
                 if (ratio < 1.0) {
@@ -828,7 +842,7 @@ void MMSEChannelEstimator::updateNoiseEstimate() {
     if (res_prev_valid_ && res_prev_.size() == np && nk >= 8) {
         auto z = [&](size_t k) {
             const size_t i = pf_pos_[k];
-            return std::complex<double>(res_raw_[i]) *
+            return say(i) * std::complex<double>(res_raw_[i]) *
                    std::conj(std::complex<double>(res_prev_[i]));
         };
         // Slope: lag-1 correlation between neighbouring pilots at the
@@ -857,7 +871,7 @@ void MMSEChannelEstimator::updateNoiseEstimate() {
                 std::polar(1.0, alpha + beta * static_cast<double>(pf_freq_[k]));
             const std::complex<double> d = std::complex<double>(res_raw_[i]) -
                                            rot * std::complex<double>(res_prev_[i]);
-            diff += std::norm(d) * static_cast<double>(std::norm(pilot_ref_[i]));
+            diff += say(i) * std::norm(d) * static_cast<double>(std::norm(pilot_ref_[i]));
         }
         // E|d|^2 = 2 sigma^2 per pilot; the fit absorbed 2 of the 2*nk real
         // dimensions.
@@ -1179,6 +1193,7 @@ void MMSEChannelEstimator::seedNoise(float noise, float snr_db) {
 
 void MMSEChannelEstimator::reset() {
     pilot_rel_.clear();
+    pilot_say_.clear();
     std::fill(h_est_.begin(), h_est_.end(), ComplexSample(1.f, 0.f));
     std::fill(h_mag_.begin(), h_mag_.end(), 1.f);
     std::fill(h_res_pilot_.begin(), h_res_pilot_.end(), ComplexSample(1.f, 0.f));

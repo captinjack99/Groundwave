@@ -532,8 +532,8 @@ int main(int argc, char** argv) {
                                slurp(elog).c_str(), slurp(dlog).c_str());
         CHECK(both, "a two-carrier plan file with --carrier 2: both tools run it");
         CHECK(trip(two, " --long-syms 4"), "it is carrier 2's preamble of 4 long symbols");
-        CHECK(!trip(two, " --plan " + quote(plan) + " --carrier 1"),
-              "carrier 1 of the same file has another preamble and decodes nothing");
+        CHECK(!trip(two, " --plan " + quote(plan) + " --carrier 1 --no-pilot-search"),
+              "carrier 1 of the same file has another preamble and decodes nothing at preambles alone");
         std::remove(plan.c_str());
     }
     }
@@ -589,22 +589,22 @@ int main(int argc, char** argv) {
     CHECK(rc_g == 0 && good_pb.size() > P + 20 * F,
           "gw_encode wrote a QPSK 1/2 file of more than 20 frames");
     if (good_pb.size() > P + 20 * F) {
-        // Without its first preamble the file is decoded from the next one, and
-        // with --pilot-search from before it.
+        // Without its first preamble the file is decoded from before the next
+        // one, and with --no-pilot-search from that one.
         const std::string late = pre + "_late.raw";
         writeFloats(late, good_pb.data() + P, good_pb.size() - P);
         long frames[2] = {0, 0};
         for (int search = 0; search < 2; ++search) {
             std::remove(out.c_str());
             const int rc = run(quote(dec) + " -i " + quote(late) + " -o " + quote(out) + " -m qpsk -f 1/2" +
-                               (search ? " --pilot-search" : "") + " 2> " + quote(dlog));
+                               (search ? "" : " --no-pilot-search") + " 2> " + quote(dlog));
             const std::string log = slurp(dlog);
             const size_t at = log.find("Frames: ");
             if (rc == 0 && at != std::string::npos) frames[search] = std::atol(log.c_str() + at + 8);
         }
-        std::printf("    cut after the first preamble: %ld frames, %ld with --pilot-search\n", frames[0], frames[1]);
+        std::printf("    cut after the first preamble: %ld frames, %ld with --no-pilot-search\n", frames[1], frames[0]);
         CHECK(frames[0] > 0 && frames[1] > frames[0],
-              "gw_decode --pilot-search decodes frames ahead of the first preamble it has");
+              "gw_decode decodes frames ahead of the first preamble it has");
         std::remove(late.c_str());
     }
     {
@@ -699,12 +699,12 @@ int main(int argc, char** argv) {
         std::remove(out.c_str());
         const int rc = run(quote(dec) + " -i " + quote(noise) + " -o " + quote(out) +
                            " -m qpsk -f 1/2 2> " + quote(dlog));
-        CHECK(rc != 0 && !fileExists(out) && contains(slurp(dlog), "no preamble was acquired"),
-              "a file of noise: gw_decode exits nonzero, no preamble was acquired");
+        CHECK(rc != 0 && !fileExists(out) && contains(slurp(dlog), "no signal was acquired"),
+              "a file of noise: gw_decode exits nonzero, no signal was acquired");
         const int rc_s = run(quote(dec) + " -i " + quote(noise) + " -o " + quote(out) +
-                             " -m qpsk -f 1/2 --pilot-search 2> " + quote(dlog));
-        CHECK(rc_s != 0 && !fileExists(out) && contains(slurp(dlog), "no signal was acquired"),
-              "the same with --pilot-search: no signal was acquired");
+                             " -m qpsk -f 1/2 --no-pilot-search 2> " + quote(dlog));
+        CHECK(rc_s != 0 && !fileExists(out) && contains(slurp(dlog), "no preamble was acquired"),
+              "the same with --no-pilot-search: no preamble was acquired");
         std::remove(noise.c_str());
     }
     {
@@ -934,14 +934,16 @@ int main(int argc, char** argv) {
               "a file made with another set of declared modes decodes");
         CHECK(encodes("") && decodes("", " -m qam16 -f 3/4"),
               "the decoder reads the mode from the signal: -m qam16 -f 3/4 decodes a QPSK 1/2 file");
-        CHECK(encodes(" --declare bpsk:1/4") && decodes(" --declare bpsk:1/4") && !decodes(""),
-              "a declared mode that lengthens the preamble must be declared at both ends");
+        CHECK(encodes(" --declare bpsk:1/4") && decodes(" --declare bpsk:1/4") && decodes(""),
+              "a declared mode that lengthens the preamble: the decoder tunes in from the pilots without knowing of it");
+        CHECK(!decodes(" --no-pilot-search"), "at preambles alone it must be declared at both ends");
         CHECK(contains(slurp(dlog), "preamble length"), "and the refusal names the preamble's length");
 
         const unsigned pin_k = k_low + 1;
         const std::string flags = " --long-syms " + std::to_string(pin_k);
         CHECK(encodes(flags) && decodes(flags), "a pinned preamble at both ends decodes");
-        CHECK(!decodes(""), "without the pin the decoder gets nothing");
+        CHECK(decodes(""), "without the pin the decoder tunes in from the pilots");
+        CHECK(!decodes(" --no-pilot-search"), "and at preambles alone it gets nothing");
 
         // The same pin from a configuration file.
         AppState st;
@@ -956,7 +958,7 @@ int main(int argc, char** argv) {
               "a carrier built from --plan carries the pin the option carries");
         CHECK(decodes(" --plan " + quote(plan)), "gw_decode with --plan decodes it too");
         // A flag on the line wins over the file.
-        CHECK(!decodes(" --plan " + quote(plan) + " --long-syms " + std::to_string(pin_k + 1)),
+        CHECK(!decodes(" --no-pilot-search --plan " + quote(plan) + " --long-syms " + std::to_string(pin_k + 1)),
               "--long-syms on the line wins over the plan's");
 
         // Refusals.

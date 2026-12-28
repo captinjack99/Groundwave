@@ -62,15 +62,16 @@ void usage() {
         "  -c: center frequency Hz (default: 12000)\n"
         "  --no-mmse: local pilot interpolation only (default: the Wiener\n"
         "             estimator, chosen per preamble against it)\n"
-        "  --pilot-search: also tune in from the pilots, without waiting for a\n"
-        "             preamble\n"
+        "  --no-pilot-search: tune in at preambles alone (default: from the pilots\n"
+        "             as well, without waiting for a preamble)\n"
         "  --side received|blend: what stands for the Side of a Mid and Side stream:\n"
         "             the received one alone, or (default) a blend with one made\n"
         "             from Mid where it is weak or missing\n"
-        "-F/-s/-c must match the encoder, and so must the preamble's length, which\n"
-        "follows from -m/-f, --declare, and --long-syms. The mode sent is read from\n"
-        "the signal. Decoding starts at the first preamble in the file, or with\n"
-        "--pilot-search possibly before it.\n"
+        "-F/-s/-c must match the encoder. So should the preamble's length, which\n"
+        "follows from -m/-f, --declare, and --long-syms: with another one the signal\n"
+        "is found by its pilots alone, with --no-pilot-search not at all. The mode\n"
+        "sent is read from the signal. Decoding may start before the first preamble\n"
+        "in the file, with --no-pilot-search it starts there.\n"
         "The WAV is 16-bit at 48 kHz, two channels when the stream has a two-channel\n"
         "packet or a Mid and Side pair, one channel otherwise.\n"
         "Exit status: 0 every codeword after lock was accepted and lock was\n"
@@ -114,7 +115,7 @@ static int run(int argc, char** argv) {
     uint32_t   sample_rate = 48000;
     float      center_hz = 12000.f;
     bool       use_mmse = true;   // Wiener channel estimation, as the GUI engine
-    bool       pilot_search = false;
+    bool       pilot_search = true;
 
     // Every token must be recognised and every value-taking option must have
     // its value. A silently-ignored "-M qam16" decoded at the default QPSK
@@ -126,7 +127,7 @@ static int run(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") { usage(); return 0; }
         if (a == "--no-mmse") { use_mmse = false; continue; }
-        if (a == "--pilot-search") { pilot_search = true; continue; }
+        if (a == "--no-pilot-search") { pilot_search = false; continue; }
 
         const bool takes_value =
             (a == "-i" || a == "-o" || a == "-m" || a == "-f" ||
@@ -369,7 +370,7 @@ static int run(int argc, char** argv) {
     if (st.acquisitions == 0) {
         uint64_t failed = 0;
         for (const uint64_t n : st.acq_failed) failed += n;
-        // With --pilot-search a signal is also found by its pilots.
+        // Without --no-pilot-search a signal is also found by its pilots.
         const char* const found = pilot_search ? "a signal" : "a preamble";
         if (failed == 0 && rx.state() == CarrierRxState::Acquiring)
             cli::say(stderr, "Error: %s was found, but %s ended before the "

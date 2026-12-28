@@ -71,6 +71,16 @@ void testSamePreamble() {
         same += f.add(look(16, 10000 + static_cast<uint64_t>(i % 3) * kSpan / 2)) == R::SamePreamble;
     check(same == 40 && f.slotLooks(0) == 1 && f.report() == 0, "one preamble seen 41 times counts once");
     check(f.add(look(16, 10000 + kSpan + 1)) == R::Added && f.slotLooks(0) == 2, "past the span it is another preamble");
+    // The read position goes back over the last three, and on from there.
+    FarCount g(5, kSpan, kGone);
+    int again = 0;
+    for (uint64_t i = 1; i <= 6; ++i) g.add(look(4, i * kPeriod));
+    for (uint64_t i = 4; i <= 6; ++i) again += g.add(look(4, i * kPeriod)) == R::SamePreamble;
+    check(again == 3 && g.slotLooks(0) == 6, "preambles read again after a step back are not counted again");
+    int n = 6;
+    R r = R::Added;
+    while (r == R::Added && n < 40) r = g.add(look(4, kPeriod * static_cast<uint64_t>(++n)));
+    check(r == R::Reported && n == 10 && g.report() == 4, "the count is decided by as many preambles as without the step");
 }
 
 void feed(FarCount& f, int k, uint64_t& at, double offset, int count) {

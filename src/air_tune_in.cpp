@@ -11,7 +11,7 @@ namespace gw {
 namespace {
 
 // Share of the prefix by which the pilot timing may differ from the prefix
-// correlation's before a phase is refused: the longest echo the window is meant
+// correlation's and still move the window: the longest echo the window is meant
 // to hold, with room for the noise of both readings.
 constexpr double kTimingApart = 0.75;
 /** Times airLoudLimit() a pilot must reach to be held back. */
@@ -67,6 +67,8 @@ void AirTuneIn::start(int64_t window_start, double offset_hz, uint32_t look_symb
     power_.assign(plan_->pilots, 0.0);
     weight_.assign(plan_->pilots, 1.0);
     powers_ = 0;
+    loud_.clear();
+    each_.clear();
     taps_ = taps;
     clean_.resize(n_);
     unturn_.assign(plan_->pilots, 1.0);
@@ -207,8 +209,21 @@ PilotValues AirTuneIn::read(Slot& s, const ComplexSample* samples, int64_t first
 // here, and its pilots are the best there are: with the full weights of stage 2
 // clean tune-ins over fading paths were lost. The others stay as they are.
 void AirTuneIn::weigh(const PilotValues& q) {
-    for (size_t k = 0; k < q.size(); ++k) power_[k] += std::norm(q[k]);
-    ++powers_;
+    double all = 0.0;
+    for (const std::complex<double>& v : q) {
+        each_.push_back(std::norm(v));
+        all += each_.back();
+    }
+    // One symbol far louder than the others would speak for all of them.
+    size_t from = powers_++;
+    if (loud_.add(all)) {
+        from = 0;
+        std::fill(power_.begin(), power_.end(), 0.0);
+    }
+    for (size_t m = from; m < powers_; ++m) {
+        const double share = loud_.share(m);
+        for (size_t k = 0; k < q.size(); ++k) power_[k] += share * share * each_[m * q.size() + k];
+    }
     sorted_ = power_;
     const auto middle = sorted_.begin() + static_cast<std::ptrdiff_t>(sorted_.size() / 2);
     std::nth_element(sorted_.begin(), middle, sorted_.end());
@@ -219,6 +234,12 @@ void AirTuneIn::weigh(const PilotValues& q) {
 void AirTuneIn::feed(size_t i, const PilotValues& q, int64_t symbol_end, bool& confirmed) {
     Slot& s = *slot_[i];
     const PilotValues v = s.reader.accept(q);
+    if (s.reader.takeRescaled()) {   // all but this one, which comes next
+        std::vector<std::vector<PilotValues>> before = s.reader.referencedFrames();
+        before.back().pop_back();
+        if (before.back().empty()) before.pop_back();
+        s.acquire.rebuildFrom(before);
+    }
     if (!finiteValues(v)) {
         drop(i, CarrierAcquireFail::SamplesLost);
         return;
@@ -271,14 +292,17 @@ AirPilotTiming AirTuneIn::pilotTiming(const Slot& s) const {
 bool AirTuneIn::checkTiming(size_t i) {
     Slot& s = *slot_[i];
     const AirPilotTiming t = pilotTiming(s);
-    const double correction = -t.bd;
-    if (!(std::fabs(s.info.slip_again_samples) <= slip_limit_) || !t.ok ||
-        !(std::fabs(correction - prefixCorrection(s)) <= kTimingApart * static_cast<double>(cp_))) {
+    if (!(std::fabs(s.info.slip_again_samples) <= slip_limit_) || !t.ok) {
         s.acquire.failTiming();
         drop(i, CarrierAcquireFail::Timing);
         return false;
     }
-    s.reader.setCorrection(heldCorrection(s, correction));
+    // Over several still paths the one delay that suits the pilots best can be
+    // the image of a path, a prefix or so away, and is so in every attempt. The
+    // word and the counter have been read twice: the station is there, at the
+    // prefix's place, and the start finds its paths by more than the pilots.
+    const double prefix = prefixCorrection(s), pilots = -t.bd;
+    s.reader.setCorrection(std::fabs(pilots - prefix) <= kTimingApart * static_cast<double>(cp_) ? heldCorrection(s, pilots) : prefix);
     return true;
 }
 

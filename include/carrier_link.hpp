@@ -103,11 +103,12 @@ struct CarrierLinkConfig {
     /** While no lock is held, also search for the signal by its cyclic prefix
      *  and its pilots, beside the search for preambles, and lock on what that
      *  finds. Beside a lock on which nothing decodes the same search finds
-     *  where the signal has gone: CarrierRx::process(). The search covers the offsets a lock may start at and one
-     *  subcarrier more, at most 40 subcarriers either side: beyond that only a
-     *  preamble finds a signal. The buffer holds 513 more symbols with it and
-     *  the 22 frames one attempt may read. */
-    bool  search_without_preamble = false;
+     *  where the signal has gone: CarrierRx::process(). It covers the offsets a
+     *  lock may start at and one subcarrier more, at most 40 subcarriers either
+     *  side: beyond that only a preamble finds a signal. The buffer holds 513
+     *  more symbols with it and the 22 frames one attempt may read. False:
+     *  preambles alone. */
+    bool  search_without_preamble = true;
 
     /** Carrier-offset range the receiver acquires, in Hz either side of the
      *  nominal position. 0 (default) = off: acquisition is exactly what it is
@@ -578,7 +579,8 @@ struct CarrierRxFrame {
     uint16_t symbols_held = 0;      ///< symbols kept out of the channel estimate
 
     // Layered modes. `stream` above is the strong layer's report, and it alone
-    // says how the lock is doing; nothing below ever changes the lock.
+    // says how the lock is doing: modes that differ in the strong layer can have
+    // the same weak one, which then decodes under the wrong word too.
     bool     layered = false;       ///< the frame's mode is layered
     AirStreamFrameReport weak;      ///< the weak layer's codewords (all zero in a uniform mode, but for those cut off by its end)
     float    weak_confidence = 0.f; ///< 0 to 1, how far the weak layer is from failing (AirStreamDecoder::confidence)
@@ -658,7 +660,7 @@ struct CarrierRxStats {
     uint64_t looks          = 0;   ///< looks begun; one given up before it is decided is in none of the next three
     uint64_t looks_same     = 0;   ///< looks that confirmed the lock's own word and counter
     uint64_t looks_failed   = 0;   ///< looks that confirmed nothing
-    uint64_t lock_moves     = 0;   ///< looks that confirmed another word or counter: the lock went back to the look's preamble and on with them
+    uint64_t lock_moves     = 0;   ///< looks that confirmed another word or counter, or a place before the frames compared: the lock went back there and on from it
     uint64_t look_samples_max = 0; ///< most samples one look has read
     uint64_t frames_again     = 0; ///< frames a move went back over, counted at the move (`frames` counts them and those of the second time)
     uint64_t codewords_again  = 0; ///< codewords that failed in them before the move (`codewords` counts them and those of the second time)
@@ -693,8 +695,9 @@ public:
      *
      *  With a limit a call also does a bounded part of the work that comes
      *  before a lock, or goes on beside one that decodes nothing, and the next
-     *  calls go on with it, whether they bring samples or not. So a call that returns 0 may have left work: a caller
-     *  whose samples end makes a last call without samples and without a limit.
+     *  calls go on with it, whether they bring samples or not. So a call that
+     *  returns 0 may have left work: a caller whose samples end makes a last
+     *  call without samples and without a limit.
      *
      *  Limits. While searching, the receiver examines a window of one and
      *  a half preambles (1.5 x carrierPreambleSamples) and does nothing until that many
@@ -886,7 +889,7 @@ public:
         uint64_t at_preamble = 0;     ///< locks of its attempts made at the preamble of an attempt beside them
         uint64_t undone = 0;          ///< attempts by a preamble given up for a lock from the pilots
         uint64_t disagreed = 0;       ///< the two attempts at one signal had read different counters
-        uint64_t agreed_decoded = 0;  ///< attempts beside a lock that confirmed what it holds by a codeword the lock had not decoded
+        uint64_t afresh = 0;          ///< moves of the lock to the place it had: its pilots said nothing to it, or a codeword was read that it had not decoded
     };
     SearchStatsForTest searchStatsForTest() const;
 

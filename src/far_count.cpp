@@ -39,6 +39,9 @@ FarCount::Result FarCount::add(const FarCountLook& look) {
         sl->used = true;
         sl->offset_sc = look.offset_sc;
     } else {
+        // A lock made at an earlier place takes the read position back, over
+        // preambles that have been counted.
+        if (look.start < sl->last) return Result::SamePreamble;
         const uint64_t apart = apartFrom(*sl);
         if (sl->interval == 0 || apart < sl->interval) sl->interval = apart;
     }

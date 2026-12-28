@@ -281,6 +281,19 @@ void AirAcquire::replaceStored(const std::vector<std::vector<PilotValues>>& fram
     if (!frames_.empty()) frames_.back().reserve(plan_->symbols);
 }
 
+void AirAcquire::rebuildFrom(const std::vector<std::vector<PilotValues>>& frames) {
+    if (status_ != Status::Running) return;
+    replaceStored(frames);
+    first_word_.clear(plan_->symbols, plan_->groups);
+    fresh_word_.clear(plan_->symbols, plan_->groups);
+    for (size_t m = 1; m < symbols_; ++m) {   // the pairs push() has taken
+        const uint32_t s = static_cast<uint32_t>((m + s0_) % plan_->symbols);
+        if (s == 0) continue;
+        first_word_.add(*plan_, s, stored(m), stored(m - 1));
+        if (info_.word_known && m >= word_symbol_ + 2) fresh_word_.add(*plan_, s, stored(m), stored(m - 1));
+    }
+}
+
 AirAcquire::Status AirAcquire::confirmByPayload() {
     if (status_ == Status::Running && info_.word_known && info_.counter_known) {
         status_ = Status::Confirmed;

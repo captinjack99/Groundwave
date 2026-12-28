@@ -60,11 +60,17 @@ struct Stream {
     double seconds(size_t samples) const { return static_cast<double>(samples) / fs(); }
 };
 
+/// Sections that say at which preamble a lock is made: the receiver has no
+/// other way to one there.
+bool g_preambles_alone = false;
+
 CarrierLinkConfig configOf(const OFDMParams& ofdm, uint8_t mode, uint64_t seed_step = 0) {
     CarrierModes modes;
     modes.declared = {mode};
     modes.interleaver_seed += static_cast<decltype(modes.interleaver_seed)>(seed_step);
-    return makeCarrierLinkConfig(ofdm, modes);
+    CarrierLinkConfig cfg = makeCarrierLinkConfig(ofdm, modes);
+    cfg.search_without_preamble = !g_preambles_alone;
+    return cfg;
 }
 
 Stream makeStream(const OFDMParams& ofdm, uint8_t mode, size_t n_frames, double over_loss_db,
@@ -163,12 +169,13 @@ struct Run {
     bool locked() const { return rx.state() == CarrierRxState::Locked; }
     std::string figures() const {
         const CarrierRxStats& st = rx.stats();
-        char m[240];
-        std::snprintf(m, sizeof m, "attempts %llu, locks %llu, lost %llu, look-back %llu, missed %llu, codewords %llu of %llu",
+        char m[320];
+        std::snprintf(m, sizeof m, "attempts %llu, locks %llu, lost %llu, look-back %llu, missed %llu, codewords %llu of %llu, by the pilots: attempts %llu, locks %llu, moves %llu",
                       (unsigned long long)st.acq_attempts, (unsigned long long)st.acquisitions,
                       (unsigned long long)st.locks_lost, (unsigned long long)st.lookback_relocks,
                       (unsigned long long)st.preambles_missed, (unsigned long long)st.codewords_ok,
-                      (unsigned long long)st.codewords);
+                      (unsigned long long)st.codewords, (unsigned long long)st.air_attempts,
+                      (unsigned long long)st.air_locks, (unsigned long long)st.air_moves);
         std::string t = m;
         for (size_t i = 0; i < 11; ++i)
             if (st.acq_failed[i]) t += ", failed [" + std::to_string(i) + "] " + std::to_string(st.acq_failed[i]);
@@ -215,7 +222,9 @@ void noiseAfterPreamble() {
         check(ended > begins + s.preLen(), tag + ": the attempt still ran when the transmission began");
         r.feed(x, ended, x.size());
         std::printf("  %s: %s\n", tag.c_str(), r.figures().c_str());
-        check(r.rx.stats().acq_attempts == 2 && r.failed(CarrierAcquireFail::PreambleAbsent) == 1, tag + ": the first attempt fails");
+        // Where the pilots make the lock, it can stand before a second preamble is tried.
+        const bool pilots = r.rx.stats().air_locks == 1 && r.rx.stats().acq_attempts == 1;
+        check(pilots || (r.rx.stats().acq_attempts == 2 && r.failed(CarrierAcquireFail::PreambleAbsent) == 1), tag + ": the first attempt fails");
         check(r.locked() && r.rx.stats().acquisitions == 1 && r.rx.stats().locks_lost == 0, tag + ": the second one locks");
         const Ids want = packetsFrom(s, 0, r.frames.size());
         check(!want.empty() && r.ids == want, tag + ": no packet of the transmission is lost");
@@ -1157,6 +1166,7 @@ void waiting() {
 int main(int argc, char** argv) {
     const std::string what = argc > 1 ? argv[1] : "";
     std::printf("=== %s ===\n", what.c_str());
+    g_preambles_alone = what == "holes" || what == "early" || what == "waiting" || what == "clockloop";
     try {
     if (what == "noise") noiseAfterPreamble();
     else if (what == "otherplan") otherPlan();

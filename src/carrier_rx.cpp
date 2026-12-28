@@ -97,6 +97,9 @@ constexpr uint32_t kUndecodedFramesLimit = 3;
 /// And this many codewords in a row have failed: in the lowest mode one takes
 /// three frames and a half.
 constexpr uint32_t kUndecodedWordsLimit = 2;
+/// Codewords in a row that must fail before the paths of a lock that has decoded
+/// are doubted, and others looked for by the data carriers' power.
+constexpr uint32_t kPathsDoubtedWords = 4;
 
 /// The look beside the lock (see CarrierRx::process). It begins after this many
 /// frames in a row that failed, when the pilots of as many frames in a row, and
@@ -377,6 +380,8 @@ struct CarrierRx::Impl {
     uint32_t   miss_run = 0;          ///< periodic preambles missed in a row, no frame read and decoded between
     uint32_t   undecoded_words = 0;   ///< codewords of this lock that failed since the last one that decoded
     uint32_t   undecoded = 0;         ///< frames of this lock in a row in which no codeword decoded
+    bool       lock_decoded = false;  ///< a codeword of this lock has decoded
+    uint64_t   weak_ok_at = 0;        ///< where the last frame ended in which one of the weak layer did
     uint32_t   tune_miss_run = 0;     ///< the count of missed preambles inside an attempt
 
     // ---- receive state ----
@@ -1719,8 +1724,9 @@ struct CarrierRx::Impl {
         out.at = begin;
         out.offset_hz = p.offset_hz;
         signs.setWord(p.word);
+        std::vector<double> paths;   // found by the last pass, against the window of the next
         for (int pass = 0;; ++pass) {
-            dm.beginPilotStart();
+            dm.beginPilotStart(std::move(paths));
             const double step = 2.0 * kPi * out.offset_hz / sampleRate();
             size_t from = static_cast<size_t>(out.at);
             for (size_t i = 0; i < frames; ++i) {
@@ -1742,12 +1748,15 @@ struct CarrierRx::Impl {
             if (!out.got.ok) { dm.reset(); return false; }
             // Read again with the offset turned out and the window at its place:
             // both put noise on what was read.
-            const long move = std::lround(dm.windowOffsetSamples());
+            // By paths that do not suit what was received the window stays.
+            const long move = out.got.open ? 0 : std::lround(dm.windowOffsetSamples());
             const bool near = move == 0 && std::fabs(out.got.offset_hz) < kPilotStartOffset * spacingHz();
             if (near || pass + 1 == kPilotStartPasses) break;
             if (out.at + move < lowest || std::labs(out.at + move - begin) > slack) break;
             out.at += move;
             out.offset_hz += out.got.offset_hz;
+            paths.clear();
+            for (const DelayPath& q : dm.delayProfile().paths) paths.push_back(q.delay + static_cast<double>(dm.windowDelaySamples()) - static_cast<double>(move));
         }
         return true;
     }
@@ -2288,9 +2297,10 @@ struct CarrierRx::Impl {
         // so the loop starts after them. Under a wrong word or counter the
         // pilots are taken with wrong signs, and the window error says nothing
         // about the clock: the loop rests. Both can be read under a clock too
-        // far off for the codewords, so the loop still corrects that.
+        // far off for the codewords, so the loop still corrects that. It rests
+        // too while the demodulator holds the window in place.
         if (sfo_active && frame_count >= hold_frames) {
-            if (signs_right)
+            if (signs_right && !demod->windowHeld())
                 sfo.trackWindow(demod->smoothedWindowOffsetSamples(),
                                 static_cast<double>(frame_len + (had_pre ? pre_len : 0)),
                                 static_cast<double>(sym));
@@ -2922,7 +2932,11 @@ struct CarrierRx::Impl {
     /// The pilots of a frame weighed by the noise known on each, mean weight
     /// one. The word and the counter are read from products of two of them:
     /// under an interferer a few buried pilots outweigh all the clean ones, and
-    /// frames that decode would not read as the lock's.
+    /// frames that decode would not read as the lock's. One that comes on right
+    /// on a pilot is not in that noise yet, and as long as the frames read as
+    /// another word nothing is learned from them: a pilot over ten times the
+    /// median of this frame's is taken for noise as a whole. Where more than one
+    /// in four are, the others are weak, in a notch or behind a filter.
     void weighPilots(std::vector<PilotValues>& q) const {
         const auto& al = demod->allocation();
         const SampleBuf& nb = demod->noiseVariancePerBin();
@@ -2931,10 +2945,19 @@ struct CarrierRx::Impl {
         if (np == 0 || nb.size() != N || H.size() != N) return;
         double signal = 0.0;
         for (const size_t b : al.pilot_indices) signal += static_cast<double>(std::norm(H[b])) / static_cast<double>(np);
-        std::vector<double> w(np);
-        double sum = 0.0;
+        std::vector<double> w(np), got(np, 0.0);
+        double sum = 0.0, symbols = 0.0;
+        for (const PilotValues& s : q) {
+            if (s.size() != np) continue;
+            for (size_t k = 0; k < np; ++k) got[k] += std::norm(s[k]);
+            symbols += 1.0;
+        }
+        std::vector<double> sorted = got;
+        std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(np / 2), sorted.end());
+        double loud = 10.0 * sorted[np / 2];
+        if (4 * static_cast<size_t>(std::count_if(got.begin(), got.end(), [&](double x) { return x > loud; })) > std::max<size_t>(np, 4)) loud = 0.0;
         for (size_t k = 0; k < np; ++k) {
-            const double n = nb[al.pilot_indices[k]];
+            const double n = got[k] > loud && loud > 0.0 ? std::max<double>(nb[al.pilot_indices[k]], got[k] / symbols) : nb[al.pilot_indices[k]];
             if (!(n > 0.0) || !(signal > 0.0)) return;
             sum += w[k] = 1.0 / (2.0 * n + n * n / signal);
         }
@@ -3331,7 +3354,7 @@ struct CarrierRx::Impl {
         bool refreshed = false;
         if ((tracking.skip_preambles || tracking.pilots) && (pre_pending_frame0 || pilot_start)) {   // the first frame of a lock
             np_since = tracking.skip_preambles || pilot_start ? 0.0 : 0.5 * static_cast<double>(K * sym);
-            slip_count_sure = false; undecoded = 0; undecoded_words = 0;
+            slip_count_sure = false; undecoded = 0; undecoded_words = 0; lock_decoded = false; weak_ok_at = 0;
             slip_tries = 0; slip_need = 0;   // slip_gaps stays: what was put into the buffer is still in it
             slip_dead_from = 0; slip_hold = std::numeric_limits<size_t>::max(); look_owed = false;
             np_known = 0.0; np_known_at = 0;
@@ -3451,6 +3474,7 @@ struct CarrierRx::Impl {
             slip_wait = !slipCheck(known);   // the preamble before this frame has been stepped over
             slip_had_pre = had_pre; slip_pre_taken = pre_taken;
             if (slip_wait) return false;
+            if (slip_hold > 0) slip_sure_to = buf_abs0 + rd + std::min(slip_hold, S) * sym;
             if (look_owed) {
                 look_owed = false;
                 if (slip_dead_from != 0 && lookBack(sym + cp, static_cast<uint64_t>(sym + cp))) return true;
@@ -3485,7 +3509,7 @@ struct CarrierRx::Impl {
             np_since += static_cast<double>(frame_len);
             const ModeFacts& mf = factsFor(last_mode.mode);
             demod->refineCellNoise(cells, cell_h2, mf.layered ? mf.points : mapperFor(last_mode.mode).constellation(), nv);
-            const OFDMDemodulator::PilotRefresh pr = other ? OFDMDemodulator::PilotRefresh() : demod->refreshFromPilots();
+            const OFDMDemodulator::PilotRefresh pr = other ? OFDMDemodulator::PilotRefresh() : demod->refreshFromPilots(lock_decoded && undecoded_words < kPathsDoubtedWords);
             if (other) demod->passOverPilots();
             if (pr.ok) {
                 np_since = 0.0;
@@ -3547,6 +3571,7 @@ struct CarrierRx::Impl {
         rep.evm_db       = std::numeric_limits<float>::quiet_NaN();
         rep.samples      = frame_len + pre_taken;
         const bool decoded = rep.stream.decoded > 0;
+        if (rep.weak.decoded > 0) weak_ok_at = buf_abs0 + rd;
         if (decoded || signs_right) slip_count_sure = true;
         // What decodes is not cut on a dead timing; at most the codewords begun
         // before it died still do.
@@ -3605,6 +3630,7 @@ struct CarrierRx::Impl {
         } else {
             lb_run = 0;
         }
+        lock_decoded = lock_decoded || decoded;
         undecoded = decoded ? 0 : undecoded + 1;
         undecoded_words = decoded ? 0 : undecoded_words + failed_now;
         // A frame that reads as the declared word and decodes stands where the

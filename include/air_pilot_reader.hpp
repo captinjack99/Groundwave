@@ -35,6 +35,7 @@
 #include "ofdm.hpp"
 #include "types.hpp"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -113,6 +114,36 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Symbols far louder than the others
+// ---------------------------------------------------------------------------
+
+/** Times the middle power of the symbols read that one of them may count with.
+ *  A flat fading channel is above it in one symbol of 250. */
+inline constexpr double kAirLoudSymbol = 8.0;
+
+/**
+ * An attempt sums products of symbols, so a few that are 30 dB louder than the
+ * rest decide it alone and outweigh all that come later: a click, or symbols
+ * from before a gain ahead of the receiver has stepped. Their share is held to
+ * what they would have at the limit; all others keep theirs, bit for bit. Which
+ * ones are loud shows only once there are others, so the share of a symbol can
+ * change after it was read.
+ */
+class AirLoudSymbols {
+public:
+    void clear() { power_.clear(); sorted_.clear(); limit_ = 0.0; }
+    /** The power of the next symbol. True when the share of one before it has
+     *  changed. */
+    bool add(double power);
+    /** What symbol i, in the order read, is to be multiplied by. */
+    double share(size_t i) const { return limit_ > 0.0 && power_[i] > limit_ ? std::sqrt(limit_ / power_[i]) : 1.0; }
+
+private:
+    std::vector<double> power_, sorted_;
+    double limit_ = 0.0;               ///< in force; 0: no symbol is over it
+};
+
+// ---------------------------------------------------------------------------
 // The reader
 // ---------------------------------------------------------------------------
 
@@ -130,6 +161,12 @@ public:
      *  for an s0 of a frame's length or more, or a frame_in_interval of P_pre or
      *  more (any but 0 without preambles). */
     void reset(double f_read_hz = 0.0, uint32_t s0 = 0, uint32_t frame_in_interval = 0);
+
+    /** Hold back symbols far louder than the others (AirLoudSymbols), in every
+     *  value but raw(). Survives reset(). */
+    void holdLoud(bool on) { hold_loud_ = on; }
+    /** Whether values given out before have changed by that since the last call. */
+    bool takeRescaled() { const bool was = rescaled_; rescaled_ = false; return was; }
 
     /** Carrier offset turned out of every symbol read from now on, in Hz. The
      *  turn counts samples from F0. A frame keeps the offset it was read with. */
@@ -222,6 +259,8 @@ private:
     ComplexBuf in_, out_;
     std::vector<PilotValues> q_;   ///< raw, in stream order
     std::vector<int64_t>     u_;   ///< window move of each stored symbol
+    bool           hold_loud_ = false, rescaled_ = false;
+    AirLoudSymbols loud_;          ///< of the symbols in q_
     /// stripped() of the symbols so far and their timing, good while the word,
     /// the counter, and the rate stay the same.
     struct Stripped {

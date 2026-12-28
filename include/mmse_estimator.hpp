@@ -256,8 +256,10 @@ public:
      *  Which pilots a run of carriers is filtered from: joinRuns(). */
     void setDelayProfile(const DelayProfile& profile, double noise_share);
     /** Noise of each pilot over noise_share's, in rising frequency,
-     *  from the next weights on. Empty: all alike. */
-    void setPilotNoise(std::vector<float> rel) { pilot_rel_ = std::move(rel); }
+     *  from the next weights on. Empty: all alike. A pilot more than
+     *  kPilotLoud times as noisy also counts for that much less where the
+     *  turn from symbol to symbol, the motion, and the noise are read. */
+    void setPilotNoise(std::vector<float> rel);
     /** Back to the exponential profile (MMSEConfig::tau_rms_us). */
     void clearDelayProfile() { profile_on_ = false; profile_new_ = true; }
     /** Whether neighboring runs lie closer than the pilot spacing, as the two
@@ -384,6 +386,9 @@ private:
     DelayProfile       profile_;
     double             noise_share_ = 0.0;
     std::vector<float> pilot_rel_;
+    static constexpr float kPilotLoud = 4.f;
+    std::vector<float> pilot_say_;   ///< what each pilot counts in sums over the pilots, by place in pilot_idx_; empty: 1
+    double say(size_t i) const { return pilot_say_.empty() ? 1.0 : static_cast<double>(pilot_say_[i]); }
     std::vector<std::complex<double>>   wk_corr_;           // work buffers of computeProfileWeights
     std::vector<std::pair<int, size_t>> wk_done_;
     std::vector<double>                 wk_stray_;          // stray power on each pilot

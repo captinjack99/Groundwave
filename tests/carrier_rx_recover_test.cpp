@@ -64,6 +64,7 @@ Stream makeStream(const OFDMParams& ofdm, size_t n_frames, double ppm) {
     CarrierModes modes;
     modes.declared = {mode};
     s.cfg = makeCarrierLinkConfig(ofdm, modes);
+    s.cfg.search_without_preamble = false;   // the attempts at preambles are what is tried here
     airtest::SignalConfig sc;
     sc.ofdm = ofdm;
     sc.mode = mode;

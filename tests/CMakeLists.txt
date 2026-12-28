@@ -406,9 +406,9 @@ if(TARGET gw_modem)
     # point of the test).
     set_tests_properties(gw_modem_slip_notify_test PROPERTIES
         FAIL_REGULAR_EXPRESSION "dropped never;Lock losses  : 0[^0-9];Acquisitions : [01][^0-9]")
-    # The option that also tunes in from the pilots: a clean run stays clean.
-    add_test(NAME gw_modem_pilot_search_test
-             COMMAND gw_modem --mode internal -d 8 --pilot-search --min-received 90)
+    # The option that tunes in at preambles alone: a clean run stays clean.
+    add_test(NAME gw_modem_preambles_only_test
+             COMMAND gw_modem --mode internal -d 8 --no-pilot-search --min-received 90)
 endif()
 
 set(GW_TEST_MONITOR_DEVICE "none" CACHE STRING "Playback device the engine's audio monitor uses under ctest; none = no device")
@@ -542,6 +542,10 @@ if(TARGET gw_gui)
     add_test(NAME stereo_send_test COMMAND stereo_send_test)
     list(APPEND GW_ENGINE_TARGETS stereo_send_test)
     list(APPEND GW_ENGINE_TESTS stereo_send_test)
+    # Scenes for the search without preambles; run by hand.
+    add_executable(scenes_engine_test scenes_engine_test.cpp)
+    target_link_libraries(scenes_engine_test gw_gui)
+    list(APPEND GW_ENGINE_TARGETS scenes_engine_test)
     add_custom_target(engine_test)
     add_dependencies(engine_test ${GW_ENGINE_TARGETS})
     foreach(T ${GW_ENGINE_TESTS})
@@ -649,7 +653,8 @@ foreach(T benchmark_waterfall_smoke benchmark_waterfall_awgn_gate
           ldpc_protograph_test labeling_test
           passband_loopback_test integration_test rs_chain_test
           dsp_primitives_test computed_params_test passband_snr_test
-          window_offset_test link_impairment_test ${GW_ENGINE_TESTS}
+          window_offset_test link_impairment_test frontend_test_first_qpsk
+          frontend_test_first_qam ${GW_ENGINE_TESTS}
           ${GW_CHANNELIZER_TESTS})
     if(TEST ${T})
         set_tests_properties(${T} PROPERTIES TIMEOUT ${GW_TEST_TIMEOUT_LONG})
@@ -1068,6 +1073,12 @@ target_link_libraries(carrier_rx_comes_on_test gw_core)
 foreach(section 0 1 2 3 4 5 6 7 8 9 10 dense)
     add_test(NAME carrier_rx_comes_on_test_${section} COMMAND carrier_rx_comes_on_test ${section})
 endforeach()
+add_executable(scenes_signals_test scenes_signals_test.cpp)
+target_link_libraries(scenes_signals_test gw_core)
+# Six still paths, on the plans whose pilots tell the fewest delays apart.
+add_test(NAME scenes_signals_test_paths2 COMMAND scenes_signals_test check_paths 2 0)
+add_test(NAME scenes_signals_test_paths4 COMMAND scenes_signals_test check_paths 4 0)
+add_test(NAME scenes_signals_test_paths10 COMMAND scenes_signals_test check_paths 10 0)
 add_executable(carrier_rx_beside_test carrier_rx_beside_test.cpp)
 target_link_libraries(carrier_rx_beside_test gw_core)
 foreach(section station anew word weak noise)
@@ -1090,6 +1101,8 @@ target_link_libraries(carrier_rx_cost_test gw_core)
 foreach(plan 0 3 5 8)
     add_test(NAME carrier_rx_cost_test_check${plan} COMMAND carrier_rx_cost_test check ${plan} 6)
 endforeach()
+add_executable(scenes_input_test scenes_input_test.cpp)
+target_link_libraries(scenes_input_test gw_core)
 add_executable(carrier_rx_lost_test carrier_rx_lost_test.cpp)
 target_link_libraries(carrier_rx_lost_test gw_core)
 foreach(plan 0 1 3 5)
@@ -1111,6 +1124,7 @@ target_link_libraries(carrier_rx_air_lock_test gw_core)
 foreach(plan RANGE 10)
     add_test(NAME carrier_rx_air_lock_test_bare${plan} COMMAND carrier_rx_air_lock_test bare ${plan})
     add_test(NAME carrier_rx_air_lock_test_beside${plan} COMMAND carrier_rx_air_lock_test beside ${plan})
+    add_test(NAME carrier_rx_air_lock_test_onpilot${plan} COMMAND carrier_rx_air_lock_test onpilot ${plan})
 endforeach()
 foreach(plan 0 1 2 3 5 7)
     add_test(NAME carrier_rx_air_lock_test_outside${plan} COMMAND carrier_rx_air_lock_test outside ${plan})
