@@ -534,7 +534,6 @@ int main() {
 
             std::vector<float> all_decoded_audio;
             size_t frames_ok = 0;
-            size_t frames_failed = 0;
 
             for (size_t f = 0; f < num_frames; ++f) {
                 // TX
@@ -590,7 +589,6 @@ int main() {
                 ParsedFrame parsed;
                 FrameParser::parse(decoded_frame, parsed);
                 if (!parsed.valid || !parsed.crc_ok || parsed.packets.empty()) {
-                    frames_failed++;
                     std::vector<float> plc;
                     odec.decodePLC(plc);
                     all_decoded_audio.insert(all_decoded_audio.end(),
@@ -607,7 +605,6 @@ int main() {
                                               pcm_out.begin(), pcm_out.end());
                     frames_ok++;
                 } else {
-                    frames_failed++;
                     std::vector<float> plc;
                     odec.decodePLC(plc);
                     all_decoded_audio.insert(all_decoded_audio.end(),

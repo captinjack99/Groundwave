@@ -223,7 +223,8 @@ jobs:
             -DBUILD_GUI=ON -DBUILD_TESTS=ON -DBUILD_CLI=ON
 
       - name: Build
-        run: cmake --build build --parallel
+        # On past an error, so that one run shows all of them.
+        run: cmake --build build --parallel -- -k 0
 
       - name: Test
         working-directory: build

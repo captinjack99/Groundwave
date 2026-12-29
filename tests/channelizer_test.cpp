@@ -2574,7 +2574,7 @@ void modeFloorPicks(FloorPart part, int pick) {
             const int nseeds = std::getenv("GW_MODEFLOOR_SEEDS") ? std::atoi(std::getenv("GW_MODEFLOOR_SEEDS")) : 1;
             DecodeCost dc;
             double sum_alone = 0.0, sum_with = 0.0;
-            size_t sum_cw = 0, measured_seeds = 0;
+            size_t measured_seeds = 0;
             for (int sd = 0; sd < nseeds; ++sd) {
                 g_seed = static_cast<uint32_t>(sd);
                 const DecodeCost d1 = decodeCost(pk.s, pk.m, pk.r, kmin, nf);
@@ -2582,7 +2582,7 @@ void modeFloorPicks(FloorPart part, int pick) {
                 if (nseeds > 1)
                     std::printf("    seed %d: %zu codewords; alone at %.2f dB lost %.0f, alone at +0.1 dB lost %.0f; with the neighbor at +0.1 dB lost %.0f%c",
                                 sd, d1.codewords, d1.th, d1.bad_alone, d1.bad_alone_up, d1.bad_with, 10);
-                if (d1.planned && d1.measurable) { sum_alone += d1.bad_alone; sum_with += d1.bad_with; sum_cw += d1.codewords; ++measured_seeds; }
+                if (d1.planned && d1.measurable) { sum_alone += d1.bad_alone; sum_with += d1.bad_with; ++measured_seeds; }
             }
             g_seed = 0;
             std::printf("    decode: %zu codewords; alone at %.2f dB (first 0.5 dB step at which it loses at least 1 %%) lost %.0f; with the neighbor at +0.1 dB lost %.0f%c",

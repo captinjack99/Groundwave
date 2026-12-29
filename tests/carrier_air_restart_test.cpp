@@ -493,7 +493,7 @@ struct Air {
     uint32_t next_id = 0;
     bool tuned = false;
     size_t untold = 0, payload_bad = 0, time_bad = 0, count_bad = 0, message_bad = 0, damaged = 0;
-    size_t changes = 0, copies_at_change = 0, message_frames = 0;
+    size_t changes = 0, copies_at_change = 0;
 
     static AirStreamConfig streamConfig(const CarrierLinkConfig& c) {
         AirStreamConfig sc;
@@ -545,7 +545,6 @@ struct Air {
         const size_t taken = queued - tx.queuedBytes();
         const size_t containers = static_cast<size_t>(now.codewords - was.codewords);
         if (taken > room || (queued >= room + containers && taken + containers < room)) ++payload_bad;
-        if (now.payload_bytes - was.payload_bytes > taken) ++message_frames;
 
         // The time to the change falls by what was sent.
         if (until > 1) {

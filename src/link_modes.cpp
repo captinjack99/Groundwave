@@ -28,7 +28,6 @@ namespace {
 // Fixed seeds and constants (documented in link_modes.hpp)
 // -------------------------------------------------------------------------
 constexpr uint32_t kBitPermTag  = 0xB175u;
-constexpr uint16_t kFillerIndex = 0x7F;
 constexpr float    kNoiseVarMin = 1e-6f;   // floor of a cell's noise variance
 constexpr float    kNoiseVarMax = 1e6f;    // erasure
 
