@@ -488,6 +488,19 @@ Gaps judgeGaps(const std::vector<TickLook>& v) {
     return g;
 }
 
+// The longest the engine's thread took from one tick to the end of the next, as
+// the looks between its ticks show it: `from` is the time before the first look.
+// The engine queues twice that ahead, from kTxLeadSeconds to kTxLeadMaxSeconds.
+double longestService(const std::vector<TickLook>& v, double from) {
+    double most = v.empty() ? 0.0 : v.front().t - from;
+    for (size_t i = 1; i < v.size(); ++i) {
+        size_t j = i - 1;
+        while (j > 0 && v[i - 1].t - v[j].t < 0.02) --j;
+        most = std::max(most, v[i].t - v[j].t);
+    }
+    return most;
+}
+
 struct QueueCase {
     const Band& on;
     const Band* from;      // carrier 1's band until the change, made while keyed off
@@ -520,6 +533,7 @@ std::string queueRun(QCoreApplication& app, const QueueCase& k, std::string& m) 
     QObject::connect(&eng, &AudioEngine::engineError, &app, [&](const QString& n) { notices.push_back(n.toStdString()); });
     eng.setEngineConfig(ec);
     eng.startup();
+    const double ready = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     auto* watch = new QTimer;
     watch->setTimerType(Qt::PreciseTimer);
     watch->setInterval(5);
@@ -563,11 +577,12 @@ std::string queueRun(QCoreApplication& app, const QueueCase& k, std::string& m) 
     const double fs = cfg.ofdm.sample_rate, whole = static_cast<double>(carrierFrameSamples(cfg) + carrierPreambleSamples(cfg)) / fs;
     const Gaps g = judgeGaps(looks);
     const uint64_t want = static_cast<uint64_t>(std::max(0.0, k.seconds - 1.0 - g.held_off_s) / whole) + 1;
+    const double service = longestService(looks, ready), lead = std::clamp(2.0 * service, kTxLeadSeconds, kTxLeadMaxSeconds);
     char b[400];
     std::snprintf(b, sizeof(b), "a first frame of %.3f s and a queue of %.2f s: %llu frames sent in %.1f s, %llu samples missing at the device after the first, "
-                  "at most %.0f ms queued, at most %.0f ms of processor time in a tick", whole, held,
+                  "at most %.0f ms queued for a lead of %.0f ms, at most %.0f ms of processor time in a tick", whole, held,
                   static_cast<unsigned long long>(s.stats.frames_tx), k.seconds, static_cast<unsigned long long>(g.engine + g.computer),
-                  1000.0 * g.most_s, 1000.0 * g.tick_cpu_s);
+                  1000.0 * g.most_s, 1000.0 * lead, 1000.0 * g.tick_cpu_s);
     m = b;
     if (g.computer > 0) {
         std::snprintf(b, sizeof(b), "; %llu of them because the computer was busy: the engine's thread had %.0f ms of processor time in %.0f ms",
@@ -578,8 +593,8 @@ std::string queueRun(QCoreApplication& app, const QueueCase& k, std::string& m) 
     if (s.stats.frames_tx < want) return "too few frames";
     if (g.engine != 0) return "a gap in the signal";
     if (said_hole && g.computer == 0) return "a hole is reported that was none";
-    // One frame on top of the 100 ms lead, whatever the queue could hold.
-    if (g.most_s > whole + 0.15) return "too much waits";
+    // One frame on top of the lead, whatever the queue could hold.
+    if (g.most_s > whole + lead + 0.05) return "too much waits";
     return {};
 }
 

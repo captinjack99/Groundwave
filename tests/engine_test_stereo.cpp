@@ -550,10 +550,13 @@ void lossesOnTheAir(QCoreApplication&, const CarrierLinkConfig& link) {
         std::snprintf(m, sizeof(m), "no sound for %.0f ms of %.0f s in %zu places, %.0f ms at most", static_cast<double>(dry) / 48.0,
                       seconds, runs, static_cast<double>(longest) / 48.0);
         // Where a loss leaves nothing to play, the sound is made up until the next packet, for half a
-        // second at most (AudioEngine::bridgeLane) after the 0.4 s that wait in the lane. A longer
-        // wait, which the losses draw now and then, is silent for the rest of it.
-        const double silent = 0.04 + std::max(0.0, h.longest_wait_s - 0.9);
-        check(share == 0.0 ? dry == 0 : static_cast<double>(longest) / 48000.0 < silent && h.made_up_s > 0.1, m);
+        // second at most (AudioEngine::bridgeLane). A longer wait is silent for the rest of it. Up to
+        // 0.4 s more are ready in the lane, but not when another loss came just before. Of 64 draws of
+        // the losses 12 had a silence. It was at least 0.39 s shorter than the longest wait, and all the
+        // silence of a run was under a quarter of the sound made up.
+        const double silent = 0.04 + std::max(0.0, h.longest_wait_s - 0.35);
+        check(share == 0.0 ? dry == 0 : static_cast<double>(longest) / 48000.0 < silent && h.made_up_s > 0.1 &&
+                                            static_cast<double>(dry) / 48000.0 < 0.5 * h.made_up_s, m);
     }
     std::remove(air.c_str());
 }

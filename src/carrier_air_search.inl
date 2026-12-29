@@ -37,6 +37,7 @@
     ComplexBuf as_win;           ///< a stretch of the buffer turned back to what was received
     bool       as_log = false;   ///< test seam: keep every alignment
     CarrierRx::SearchStatsForTest as_seen;
+    int64_t    as_image = 0;     ///< nearly all pilots read alike at places this many samples apart; 0: at none in one symbol
 
     /// Whole subcarriers the aligner searches on each side: one past what a lock
     /// may start at. Its cost grows with the range, so beyond this many only a
@@ -59,6 +60,13 @@
         beside_left = 0;
         if (!cfg.search_without_preamble || (as_prefix)) return;
         as_every = cfg.air.preamble_every_frames;
+        // Pilots on every q-th carrier turn by whole circles over N / q samples.
+        // A few at the band's edges stand closer.
+        std::map<int, size_t> gaps;
+        const std::vector<int>& bins = cfg.air.pilots->stream_bin;
+        for (size_t k = 1; k < bins.size(); ++k) ++gaps[bins[k] - bins[k - 1]];
+        const auto most_seen = std::max_element(gaps.begin(), gaps.end(), [](const auto& a, const auto& c) { return a.second < c.second; });
+        as_image = most_seen != gaps.end() && most_seen->first > 1 ? static_cast<int64_t>(N) / most_seen->first : 0;
         AirPreamblePattern pre;
         pre.interval_frames = static_cast<uint32_t>(as_every);
         pre.long_symbols = static_cast<uint32_t>(K);
@@ -180,14 +188,14 @@
 
     void searchLook(const AirPrefixLook& look) {
         ++as_seen.looks;
-        retimeAttempt(look);
+        const bool elsewhere = retimeAttempt(look);
         if (look.gate && !as_gate) ++as_seen.gates;
         as_gate = look.gate;
         if (look.look + 1 == kAirSearchLookCount) {
             ++as_seen.cycles;
             as_gate = false;
         }
-        if (!look.gate || (!alignmentWanted(look) && !as_log && !tracking.search_only)) return;
+        if (!look.gate || (!alignmentWanted(look) && !elsewhere && !as_log && !tracking.search_only)) return;
         // Of a longer look the newest symbols are read: the station may have come on in it.
         AirPrefixLook newest = look;
         newest.symbols = std::min(look.symbols, kAirAlignMaxSymbols);
@@ -203,7 +211,12 @@
         if (!a.aligned) return;
         ++as_seen.alignments;
         if (as_log) as_found.push_back({from, newest.symbols, a.offset, look.fraction, a.phase < as_aligner->period() ? a.phase : a.phase - as_aligner->period(), static_cast<uint32_t>(a.phase_count)});
-        startAttempt(newest, a);
+        if (elsewhere && sameSignal(from, (a.offset + look.fraction) * spacingHz(), a)) {
+            at_work += kAlignWork;
+            moveAttempt(shiftTo(look), look.symbols);
+        } else {
+            startAttempt(newest, a);
+        }
     }
     std::vector<CarrierRx::SearchFoundForTest> as_found;
 
@@ -443,23 +456,73 @@
         at_trial_due = 0;
         at_retime = symbols > 0 && symbols < kRetimeSymbols;
         at_from = from;
+        at_shift = 0;
         at_offset_hz = offset_hz;
         at_tune->start(static_cast<int64_t>(from), offset_hz, symbols, at_phases.data(), at_phases.size(), taps);
     }
     static constexpr uint32_t kRetimeSymbols = 64;   ///< the last look an attempt takes its timing from
 
+    static constexpr uint32_t kOwnRetimeSymbols = 16;   ///< the first look that may move a look at the lock's own place
+    int64_t at_shift = 0;   ///< what the looks have moved the attempt by, samples
+
+    /// How much later than the attempt's symbols those of a look begin, samples,
+    /// to the nearest symbol.
+    int64_t shiftTo(const AirPrefixLook& look) const {
+        const int64_t Ls = static_cast<int64_t>(sym);
+        int64_t d = (static_cast<int64_t>(as_base + look.window_start) - static_cast<int64_t>(at_from)) % Ls;
+        if (d < 0) d += Ls;
+        return d >= Ls / 2 ? d - Ls : d;
+    }
+
     /// A later look of the cycle has read the timing over more symbols. Farther
-    /// off than the prefix it is not this signal's.
-    void retimeAttempt(const AirPrefixLook& look) {
-        if (!at_on || at_ready || !at_retime) return;
-        if (look.symbols <= kRetimeSymbols) {
-            const int64_t Ls = static_cast<int64_t>(sym);
-            int64_t d = (static_cast<int64_t>(as_base + look.window_start) - static_cast<int64_t>(at_from)) % Ls;
-            if (d < 0) d += Ls;
-            if (d >= Ls / 2) d -= Ls;
-            if (std::abs(d) <= static_cast<int64_t>(cp)) at_tune->retime(d, 0.5 * look.symbols);
+    /// off than the prefix it is not this signal's, as a rule. But the first look
+    /// can take noise for the prefix, and where the pilots read the same as at
+    /// the true place neither the word, the counter, nor their timing shows it:
+    /// a lock made there decodes nothing. A lock may stand at such a place
+    /// already, and a look at its own place has nothing but pilots to go by, so
+    /// that one is moved as well. True when the look is at such a place: whether
+    /// it is the same signal is the alignment's to say (sameSignal()).
+    bool retimeAttempt(const AirPrefixLook& look) {
+        const bool own = at_own && look.symbols >= kOwnRetimeSymbols;
+        if (!at_on || at_ready || !(at_retime || own)) return false;
+        at_retime = at_retime && look.symbols < kRetimeSymbols;
+        if (look.symbols > kRetimeSymbols) return false;
+        const int64_t d = shiftTo(look), most = static_cast<int64_t>(cp);
+        // At the lock's own place its timing is better than a look's.
+        if (std::abs(d) <= most) {
+            if (!at_own || at_shift != 0) moveAttempt(d, look.symbols);
+            return false;
         }
-        at_retime = look.symbols < kRetimeSymbols;
+        if (std::abs(d - at_shift) <= most) {
+            moveAttempt(d, look.symbols);
+            return false;
+        }
+        if (as_image == 0) return false;
+        const int64_t k = std::llround(static_cast<double>(d) / static_cast<double>(as_image));
+        return k != 0 && std::abs(d - k * as_image) <= most;
+    }
+
+    void moveAttempt(int64_t d, uint32_t symbols) {
+        if (std::abs(d - at_shift) > static_cast<int64_t>(cp)) {   // the frames decoded so far were cut elsewhere
+            at_trial.begun = at_trial.on = false;
+            at_trial_due = 0;
+            at_signal = SignalFrom();
+        }
+        at_shift = d;
+        at_tune->retime(d, 0.5 * symbols);
+    }
+
+    /// An alignment at `from` is on the attempt's carrier and has its frames
+    /// where the attempt has them, to half a symbol.
+    bool sameSignal(uint64_t from, double offset_hz, const AirAlignment& a) const {
+        if (!at_on || std::fabs(at_offset_hz - offset_hz) >= 0.5 * spacingHz()) return false;
+        const int64_t cycle = static_cast<int64_t>(S) * static_cast<int64_t>(sym);
+        for (size_t i = 0; i < a.phase_count; ++i)
+            for (const uint32_t p : at_phases) {
+                const int64_t d = (((originOf(from, a.phases[i]) - originOf(at_from, p)) % cycle) + cycle) % cycle;
+                if (2 * std::min(d, cycle - d) <= static_cast<int64_t>(sym)) return true;
+            }
+        return false;
     }
 
     /// The sample after the last one the attempt's next step reads, absolute.

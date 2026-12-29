@@ -511,11 +511,14 @@ void testFarEndNotices(QCoreApplication& app) {
         check(countNotices(r, "Carrier 1:") >= 1 && countNotices(r, "Mod, and FEC") >= 1,
               "the notice names the carrier and the settings to make equal");
 
-        // The reverse: the far end sends the smaller K.
+        // The reverse: the far end sends the smaller K. Its pilots can be locked
+        // on between the preambles, and those that pass meanwhile are not counted:
+        // from 24 starts over a frame the notice came after 13 to 31 s.
         const std::string tap2 = dir + "/engine_tap_17f_k2.f32";
-        sendTo(k_b, tap2, far_s);
+        const double reverse_s = 2.2 * far_s;
+        sendTo(k_b, tap2, reverse_s);
         CarrierLinkConfig rx2;
-        const Run r2 = listen(k_a, tap2, far_s + 1.0, &rx2);
+        const Run r2 = listen(k_a, tap2, reverse_s + 1.0, &rx2);
         for (const auto& n : r2.notices) std::printf("    notice: %s\n", n.c_str());
         check(countNotices(r2, kNeedleK) == 1,
               "the reverse pair: one notice (" + std::to_string(countNotices(r2, kNeedleK)) + ")");

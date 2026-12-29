@@ -28,6 +28,9 @@
 //                                                  coming on in a lock
 //   carrier_rx_air_lock_test beside P              a steady tone 15 dB over the noise of the
 //                                                  whole band, with and without preambles
+//   carrier_rx_air_lock_test image P               a strong path a quarter of a symbol off, where
+//                                                  the pilots read the same, that goes away
+//                                                  after the first looks
 //   carrier_rx_air_lock_test times P RUNS [MODE [OVER [TONE]]]   tune-in times, with and without
 //                                                  preambles, OVER dB over the loss point; MODE
 //                                                  -1: the plan's own; beside a tone TONE dB over
@@ -1007,6 +1010,53 @@ void onPilotCase(size_t plan) {
     }
 }
 
+/// The first timing an attempt gets is that of a path 6 dB stronger, N / 4
+/// samples off, which is gone soon after. Pilots on every eighth carrier cannot
+/// tell the two places apart; at the wrong one nothing decodes. A later look
+/// moves the attempt. Where the path stays so long that the lock is made first,
+/// the look at the lock's own place does, 10 s after: it reads the same word and
+/// counter there, and on a weak signal it has them before the search beside it
+/// has found the true place.
+void imageCase(size_t plan) {
+    const OFDMParams p = ofdmOf(plan);
+    const CarrierLinkConfig cfg = configOf(p, true);
+    const double fs = p.sample_rate, symbol = static_cast<double>(p.symbolLength()) / fs;
+    const size_t D = p.fft_size / 4;
+    const Stream st(plan, 4 + static_cast<size_t>(14.5 / (symbol * static_cast<double>(cfg.air.pilots->symbols))), false, 11);
+    CarrierRx rx(cfg);
+    // The first packet after so many seconds, -1: none in `seconds`.
+    const auto first = [&](const char* what, double symbols, bool later, double over_db, uint64_t seed, double seconds) {
+        const size_t gone = static_cast<size_t>(symbols * static_cast<double>(st.sym())), start = 3 * st.sym() + 100;
+        std::mt19937_64 rng(seed);
+        ComplexBuf x(static_cast<size_t>(seconds * fs));
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = st.x[start + i];
+            if (i < gone) x[i] += 2.f * st.x[later ? start + i - D : start + i + D];
+        }
+        const ComplexBuf y = heard(x, p, Channel::Still, 0.3 * spacing(p), st.noise(over_db), rng);
+        rx.reset();
+        Heard h;
+        for (size_t at = 0; at < y.size() && h.packets < 3; at += 2048) feed(rx, h, y, at, std::min(at + 2048, y.size()));
+        const double t = h.packets > 0 ? static_cast<double>(h.first_at) / fs : -1.0;
+        std::printf("  plan %zu, %s, %s path, gone after %.1f symbols: first packet after %.3f s, looks %llu, the same %llu, moves %llu\n", plan, what,
+                    later ? "later" : "earlier", symbols, t, static_cast<ull>(rx.stats().looks), static_cast<ull>(rx.stats().looks_same), static_cast<ull>(rx.stats().lock_moves));
+        expect(h.wrong == 0 && h.twice == 0, "%s: %zu packets wrong, %zu twice or out of order", what, h.wrong, h.twice);
+        sums(what, rx);
+        return t;
+    };
+    for (const bool later : {false, true}) {
+        const double t = first("in the attempt", 5.5, later, 6.0, plan, 3.0);
+        expect(t >= 0.0 && t < 2.0, "in the attempt: nothing decodes for %.3f s", t);
+    }
+    const double held = plan == 7 ? 9.5 : 7.5;
+    size_t late = 0;
+    for (uint64_t seed = 0; seed < 10; ++seed) {
+        const double t = first("in a lock", held, seed % 2 != 0, 1.0, 100 + seed, 14.0);
+        late += t < 0.0;
+    }
+    expect(late == 0, "in a lock: nothing decodes for 14 s in %zu of 10 runs", late);
+}
+
 void times(size_t plan, size_t runs, int mode_arg, double over, double tone_db) {
     const uint8_t mode = mode_arg < 0 ? ownMode(plan) : static_cast<uint8_t>(mode_arg);
     const size_t frames = plan < 7 ? 90 : 60;
@@ -1080,6 +1130,7 @@ int main(int argc, char** argv) {
         times(plan, static_cast<size_t>(std::atoi(argv[3])), argc > 4 ? std::atoi(argv[4]) : kMode, argc > 5 ? std::atof(argv[5]) : 1.0, argc > 6 ? std::atof(argv[6]) : -100.0);
     else if (what == "beside") besideCase(plan);
     else if (what == "onpilot") onPilotCase(plan);
+    else if (what == "image") imageCase(plan);
     else return 2;
     if (failures == 0) std::printf("ok\n");
     return failures ? 1 : 0;
