@@ -957,7 +957,7 @@ enum class Kind { White, Step, Narrow6, Narrow15, Half, Loud6, Loud15, Tone15, O
 class Sound {
 public:
     Sound(const Stream& st, Kind kind, std::mt19937_64& rng)
-        : st_(st), kind_(kind), rng_(rng), noise_(st.band, 2.0, rng), g_(0.f, 1.f),
+        : kind_(kind), rng_(rng), noise_(st.band, 2.0, rng), g_(0.f, 1.f),
           cycle_(static_cast<size_t>(kAirSearchCycleSymbols) * st.Ls) {
         const SubcarrierAllocation alloc = computeAllocation(st.ofdm);
         int outer = 1;
@@ -1009,7 +1009,6 @@ public:
     }
 
 private:
-    const Stream& st_;
     Kind kind_;
     std::mt19937_64& rng_;
     Noise noise_;

@@ -81,7 +81,7 @@ double cpuMs() {
 class Station {
 public:
     Station(const OFDMParams& ofdm, uint8_t mode, bool preambles, uint64_t first_frame, uint32_t first_packet)
-        : ofdm_(ofdm), mode_(mode), pre_(preambles), next_(first_packet) {
+        : mode_(mode), next_(first_packet) {
         airtest::SignalConfig sc;
         sc.ofdm = ofdm; sc.mode = mode; sc.preambles = preambles; sc.first_frame = first_frame;
         sc.first_packet = first_packet; sc.fill_bytes = 65536;
@@ -119,9 +119,7 @@ public:
         return power_;
     }
 private:
-    OFDMParams ofdm_;
     uint8_t mode_;
-    bool pre_;
     uint32_t next_;
     CarrierLinkConfig cfg_;
     std::unique_ptr<airtest::Signal> sig_;

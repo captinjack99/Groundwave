@@ -718,7 +718,7 @@ void SpectrumCheck::reset() { impl_->reset(); }
 // =========================================================================
 
 CalibrationTone::CalibrationTone(uint32_t device_rate_hz, const CalibrationToneConfig& cfg)
-    : cfg_(cfg), rate_(device_rate_hz) {
+    : cfg_(cfg) {
     const double nyq = 0.5 * static_cast<double>(device_rate_hz);
     const double f = cfg.frequency_hz;
     if (device_rate_hz == 0)

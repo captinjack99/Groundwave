@@ -1075,6 +1075,7 @@ void testHoleOnDevice(bool two) {
     AppState st;
     AudioEngineConfig ec;
     if (two) twoStreamCarriers(st, ec);
+    st.device_rate_automatic = false;   // the null device has no rate of its own to choose from
     ec.use_hw_audio = true;
     ec.test_null_device = true;
     DataBridge bridge(st);

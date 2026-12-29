@@ -90,9 +90,7 @@ OFDMDemodulator::PilotHold OFDMDemodulator::pilotHold(const std::vector<double>&
     if (!(o.signal > 0.1 * o.noise)) return o;
     o.delay = static_cast<double>(window_delay_); o.drift = pr_drift_; o.power = pr_pow_;
     o.delay_var = pr_dvar_; o.drift_var = pr_rvar_;
-    double gap = 0.0; size_t gn = 0;
     for (size_t k = 0; k < np; ++k) o.f.push_back(static_cast<double>(pf_freq_[k]));
-    for (size_t k = 0; k + 1 < np; ++k) if (o.f[k + 1] - o.f[k] <= static_cast<double>(p_.pilot_spacing) + 0.5) { gap += o.f[k + 1] - o.f[k]; ++gn; }
     o.alias = static_cast<double>(p_.fft_size) / static_cast<double>(std::max<size_t>(p_.pilot_spacing, 1));
     double top = -1.0;
     for (const DelayPath& q : prof_.paths) { o.paths.push_back(q.delay); if (q.power > top) { top = q.power; o.strongest = q.delay; } }

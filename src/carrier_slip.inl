@@ -119,7 +119,7 @@
             own[i] = q[i].size() / y.np;
             slipJoin(y, q[i], i ? 0 : n);
         }
-        double E = 0.0, P = 0.0, both = 0.0, m = 0.0, mx = 0.0;
+        double E = 0.0, P = 0.0, both = 0.0, mx = 0.0;
         for (long j = std::max(s0 - 2 - kSlipFadeSymbols, frame_count > 0 ? -static_cast<long>(S) : 0L); j < std::min(static_cast<long>(S), s0 + 2 + kSlipFadeSymbols); ++j) {
             // The step lies in the symbols next to s0, which hold some of each.
             if (std::labs(j - s0) < 2) continue;
@@ -136,7 +136,7 @@
                     if (i == 0) P += w - 1.0;
                     if (l >= own[i]) { more[i] += w; dims[i] += 1.0; }
                 }
-            E += f.e - static_cast<double>(y.np); m += 1.0;
+            E += f.e - static_cast<double>(y.np);
             both += std::min(more[0], more[1]); mx += std::max(dims[0], dims[1]);
         }
         both -= mx;

@@ -1565,7 +1565,7 @@ void testToldControl(const std::vector<RefPlan>& plans) {
             check(packetsOk(v.r->got, v.r->sent, false, 0, why), tag + ": no wrong packet: " + why);
             check(v.r->ds.failed + v.r->ds.lost > 0, tag + ": the decoder reports codewords failed or lost");
             std::printf("  %-60s superframe %" PRIu64 ": %zu packets of its own, 0 delivered (on time: %zu); %zu packets in all (on time %zu); failed %" PRIu64 ", lost %" PRIu64 "\n",
-                        tag.c_str(), v.hit, hit.size(), countDelivered(hit, on_ids), v.r->got.pk.size(), on.got.pk.size(), v.r->ds.failed, v.r->ds.lost);
+                        tag.c_str(), v.hit, hit.size(), static_cast<size_t>(countDelivered(hit, on_ids)), v.r->got.pk.size(), on.got.pk.size(), v.r->ds.failed, v.r->ds.lost);
         }
     }
 }

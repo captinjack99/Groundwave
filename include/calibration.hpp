@@ -352,7 +352,6 @@ public:
 
 private:
     CalibrationToneConfig cfg_;
-    uint32_t rate_      = 0;
     double   phase_     = 0.0;     ///< cycles, in [0, 1)
     double   step_      = 0.0;     ///< cycles per sample
     double   amplitude_ = 0.0;

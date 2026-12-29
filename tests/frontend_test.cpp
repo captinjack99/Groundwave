@@ -607,7 +607,7 @@ void testConverterFilterPlan() {
                     static_cast<double>(plan.spread_budget), plan.over_budget ? 1 : 0);
         }
     }
-    char msg[360];
+    char msg[400];
     std::snprintf(msg, sizeof(msg),
                   "automatic plan over %d configurations: flat passband, "
                   ">= %.0f dB image rejection, lengths <= %zu, over_budget "

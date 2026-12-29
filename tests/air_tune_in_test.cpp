@@ -265,7 +265,7 @@ template <class F> ComplexBuf receiveFilter(const Stream& st, F db) {
 class Heard {
 public:
     Heard(const Stream& st, double snr_db, int paths, std::mt19937_64& rng, const Interferer& beside = {})
-        : st_(st), rng_(rng), paths_(paths),
+        : st_(st), paths_(paths),
           noise_(st.band, st.noise_at_0db * std::pow(10.0, -snr_db / 10.0), rng, beside) {
         start = std::uniform_int_distribution<size_t>(echoSamples(st), st.super - 1)(rng);
         offset = std::uniform_real_distribution<double>(-16.0, 16.0)(rng);
@@ -349,7 +349,6 @@ private:
         }
     }
     const Stream& st_;
-    std::mt19937_64& rng_;
     int paths_;
     Noise noise_;
     ComplexBuf added_, raw_, filter_, gains_;

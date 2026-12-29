@@ -439,7 +439,7 @@ void test_rapid_modcod_changes() {
         }
     }
 
-    char label[200];
+    char label[320];
     std::snprintf(label, sizeof(label),
                   "one link, %zu codewords, rate/length/modulation changing "
                   "mid-stream: %zu delivered exact%s", n_steps, delivered, first_bad);

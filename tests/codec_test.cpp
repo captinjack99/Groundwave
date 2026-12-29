@@ -98,10 +98,6 @@ float computeAlignedSNR(const float* orig, size_t orig_n,
     return 10.0f * std::log10(sig_power / noise_power);
 }
 
-inline bool getBit(const uint8_t* d, size_t i) {
-    return (d[i >> 3] >> (7 - (i & 7))) & 1;
-}
-
 void addAWGN(ComplexBuf& samples, float snr_db, std::mt19937& rng) {
     float sig_power = 0.f;
     for (auto& s : samples) sig_power += std::norm(s);

@@ -284,12 +284,12 @@ void testAlteredFields() {
         {"group", [](AirPilotPlan& q, int d) { q.group.resize(q.group.size() + static_cast<size_t>(d)); }},
         {"stream_bin", [](AirPilotPlan& q, int d) { q.stream_bin.resize(q.stream_bin.size() + static_cast<size_t>(d)); }},
     };
-    for (const auto& [name, alter] : tables)
+    for (const auto& table : tables)
         for (const int d : {1, -1}) {
             CarrierLinkConfig c = good;
-            pilots(c, [&](AirPilotPlan& q) { alter(q, d); });
+            pilots(c, [&](AirPilotPlan& q) { table.second(q, d); });
             check(!validateCarrierLinkConfig(c).empty(),
-                  std::string("pilot table ") + name + (d > 0 ? " one too long" : " one too short") + " is refused");
+                  std::string("pilot table ") + table.first + (d > 0 ? " one too long" : " one too short") + " is refused");
         }
     std::set<std::string> sentences;
     for (const auto& [name, alter] : cases) {
