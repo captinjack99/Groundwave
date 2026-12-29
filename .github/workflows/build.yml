@@ -200,13 +200,14 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 120
     continue-on-error: true
-    # arm64 brew prefix. CPATH/LIBRARY_PATH put opus (and any other brew
-    # lib) on the compiler's own search path, so <opus/opus.h> resolves
-    # regardless of how CMake's Opus discovery (CONFIG vs pkg-config)
-    # shook out — the prefix-path approach alone didn't reach the compile
-    # line. Applies to every step in the job.
+    # arm64 brew prefix. CPLUS_INCLUDE_PATH/LIBRARY_PATH put opus (and any
+    # other brew lib) on the compiler's own search path, so <opus/opus.h>
+    # resolves regardless of how CMake's Opus discovery (CONFIG vs
+    # pkg-config) shook out — the prefix-path approach alone didn't reach the
+    # compile line. Not CPATH: its headers count as our own, and Qt's there
+    # do not pass -Wpedantic -Werror. Applies to every step in the job.
     env:
-      CPATH: /opt/homebrew/include
+      CPLUS_INCLUDE_PATH: /opt/homebrew/include
       LIBRARY_PATH: /opt/homebrew/lib
     steps:
       - uses: actions/checkout@v4
