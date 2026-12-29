@@ -277,7 +277,8 @@ void AudioEngine::startup() {
         sim_ticks_ = sim_requested_.load();
         if (sim_ticks_) sim_now_ = std::chrono::steady_clock::now();
         air_clock_at_      = engineNow();
-        air_clock_unix_ns_ = airClockNowNs();
+        const uint64_t sim_start = sim_ticks_ ? sim_start_ns_.load() : 0;
+        air_clock_unix_ns_ = sim_start != 0 ? sim_start : airClockNowNs();
         if (!sim_ticks_) timer_->start(static_cast<int>(ecfg_.process_interval_ms));
         running_.store(true);
         emit engineStarted();
@@ -3019,7 +3020,8 @@ void AudioEngine::clearTxModcodOverride() {
     tx_modcod_override_.store(-1, std::memory_order_relaxed);
 }
 
-void AudioEngine::enableSimulatedTicks() {
+void AudioEngine::enableSimulatedTicks(uint64_t start_unix_ns) {
+    sim_start_ns_.store(start_unix_ns);
     sim_requested_.store(true);
 }
 

@@ -180,6 +180,7 @@ void testStartAudio(QCoreApplication& app) {
     Counts first, end;
     size_t peak = 0;
     std::vector<AudioEngine::TxFrameRecord> log;
+    g_sim_system_clock = true;
     const uint64_t before = airClockNowNs();
     uint64_t after = 0;
     std::vector<Step> steps;
@@ -275,6 +276,7 @@ void testPauseResume(QCoreApplication& app) {
     TxFeedPlan plan;
     Counts paused, resumed, end;
     std::vector<AudioEngine::TxFrameRecord> log1, log2;
+    g_sim_system_clock = true;
     const uint64_t before = airClockNowNs();
     uint64_t after = 0;
     constexpr double OFF = 5.0, ON = 9.0, END = 19.0;

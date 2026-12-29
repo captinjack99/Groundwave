@@ -682,7 +682,11 @@ public:
     /// running or enableSimulatedTicks() was not called. A rebuild
     /// (onConfigChanged) does not restart the timer in this mode. Never
     /// called outside tests; normal operation is unchanged.
-    void enableSimulatedTicks();
+    /// The time of day the run starts at, `start_unix_ns`, decides where in
+    /// the frame count the stations begin (air_clock.hpp). It is fixed, so
+    /// that a run repeats; 0 takes the system clock.
+    static constexpr uint64_t kSimulatedStartNs = 1800000010000000000ull;
+    void enableSimulatedTicks(uint64_t start_unix_ns = kSimulatedStartNs);
     bool runSimulatedTicks(int n);
 
     // ---- Level calibration (direct mode) ----
@@ -1678,6 +1682,7 @@ private:
     std::chrono::steady_clock::time_point air_clock_at_{};   ///< engineNow() at start-up
     uint64_t air_clock_unix_ns_ = 0;                         ///< the system clock at that moment
     std::atomic<bool> sim_requested_{false};   ///< enableSimulatedTicks() called
+    std::atomic<uint64_t> sim_start_ns_{0};    ///< the time of day it starts at, 0 = the system clock
     bool sim_ticks_ = false;                   ///< engine thread's copy, set at startup
     std::chrono::steady_clock::time_point sim_now_{};
 

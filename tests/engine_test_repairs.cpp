@@ -1067,6 +1067,13 @@ void testWideOffset(QCoreApplication& app) {
 // tune-in: 3 s on the modem route (frames of 0.222 s, a preamble each 4th,
 // first frame 1.2 s after the key-on), 9 s on the summed route (frames of
 // 0.947 s, first frame 6.1 s after it).
+//
+// That holds from most places in the frame count, not from all. Measured from
+// 12 places a superframe with gaps of 0.2 to 3 s: the modem route lost 1 frame
+// in 1,512 bursts. The summed route, behind a gap shorter than its frame, lost
+// frames in 5 % of the bursts, mostly one or two: the old lock takes the gap for
+// a dropout and is held into the new burst. Behind 1.2 s and more it was 0.5 %.
+// (At a gap of 0.5 s, the one here, 2 bursts of 216.)
 void testSquelchOffFirstFrame(QCoreApplication& app) {
     std::printf("\n=== 13f. Squelch off: first frame of each burst, 64-QAM 2/3, noise 30 dB under, 10 bursts ===\n");
     for (int route = 0; route < 2; ++route) {

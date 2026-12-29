@@ -150,16 +150,31 @@ struct Run {
 // any machine, however busy; the frame counts of a window do not depend on
 // the CPU. Only the wait for the engine thread to come up uses the wall
 // clock, and that waits for a condition with a generous timeout.
+//
+// The time of day a run starts at is fixed too: it sets where in the frame
+// count the stations begin, and with it which frames a receiver tunes in on.
+// GW_TEST_CLOCK moves it by that many seconds, to try other places (a
+// superframe is up to a minute or so long).
 
 struct SimEvent {
     double t;                           // simulated seconds from the start
     std::function<void(double)> fn;     // called with t
 };
 
+/** Set by a case that compares the frame count with the system clock, for its next run. */
+inline bool g_sim_system_clock = false;
+
+inline uint64_t simStartNs() {
+    if (g_sim_system_clock) return 0;
+    const char* move = std::getenv("GW_TEST_CLOCK");
+    return AudioEngine::kSimulatedStartNs + static_cast<uint64_t>((move ? std::atof(move) : 0.0) * 1e9);
+}
+
 // Starts `eng` in simulated-time mode and waits (up to 60 s of wall time,
 // for the condition "running") until its thread is up.
 bool startSimulated(AudioEngine& eng) {
-    eng.enableSimulatedTicks();
+    eng.enableSimulatedTicks(simStartNs());
+    g_sim_system_clock = false;
     eng.startup();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (!eng.isRunning() && std::chrono::steady_clock::now() < deadline) {
