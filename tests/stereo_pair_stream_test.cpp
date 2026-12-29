@@ -426,14 +426,24 @@ void changes() {
     const std::vector<float>& heard = air.heard[0];
     size_t n = 0, sent = 0;
     std::string read;
-    // Two seconds of a tone, louder on the left.
+    // Two seconds of 200 Hz and its harmonics, louder on the left. Its level over
+    // 5 ms, one period, is the same wherever they begin. A pure tone will not do:
+    // at a constant 12 kb/s Opus lets one swing between nothing and 1.6 times
+    // its level.
+    std::vector<double> wave(240);
+    double level = 0.0;
+    for (size_t i = 0; i < wave.size(); ++i) {
+        for (int h = 1; h <= 15; ++h)
+            wave[i] += 0.6 / h * std::sin(6.283185307179586 * h * static_cast<double>(i) / 240.0 + h * h);
+        level += 0.0625 * wave[i] * wave[i] / 240.0;
+    }
+    level = std::sqrt(level);
     const auto part = [&]() {
         std::vector<float> x(2 * 960);
         for (int k = 0; k < 100; ++k) {
             for (size_t i = 0; i < 960; ++i, ++n) {
-                const double t = 6.283185307179586 * static_cast<double>(n) / 48000.0;
-                x[2 * i]     = static_cast<float>(0.3 * std::sin(500.0 * t));
-                x[2 * i + 1] = static_cast<float>(0.2 * std::sin(500.0 * t));
+                x[2 * i]     = static_cast<float>(0.3 * wave[n % 240]);
+                x[2 * i + 1] = static_cast<float>(0.2 * wave[n % 240]);
             }
             tx.pushTX(0, x.data(), x.size());
             for (LinkPacket& p : send(tx)) air.deliver(std::move(p));
@@ -456,12 +466,12 @@ void changes() {
             double p = 0.0;
             for (size_t i = from; i < from + 240; ++i)
                 p += std::pow(0.5 * (static_cast<double>(heard[2 * i]) + heard[2 * i + 1]), 2.0);
-            least[c] = std::min(least[c], std::sqrt(2.0 * p / 240.0));
+            least[c] = std::min(least[c], std::sqrt(p / 240.0) / level);
         }
     char m[160];
-    std::snprintf(m, sizeof(m), "no gap at a change: the middle stays above %.3f, %.3f, %.3f, and %.3f of 0.250",
+    std::snprintf(m, sizeof(m), "no gap at a change: the middle stays above %.2f, %.2f, %.2f, and %.2f of its level",
                   least[1], least[2], least[3], least[4]);
-    check(std::min({least[1], least[2], least[3], least[4]}) > 0.1, m);
+    check(std::min({least[1], least[2], least[3], least[4]}) > 0.4, m);
     check(read == "Mono, Stereo, Stereo, Stereo, Mono", "the readout: " + read);
 }
 

@@ -661,7 +661,8 @@ foreach(T benchmark_waterfall_smoke benchmark_waterfall_awgn_gate
           ldpc_protograph_test labeling_test
           passband_loopback_test integration_test rs_chain_test
           dsp_primitives_test computed_params_test passband_snr_test
-          window_offset_test link_impairment_test frontend_test_first_qpsk
+          window_offset_test link_impairment_test multipath_estimate_test
+          frontend_test_first_qpsk
           frontend_test_first_qam ${GW_ENGINE_TESTS}
           ${GW_CHANNELIZER_TESTS})
     if(TEST ${T})
@@ -1269,7 +1270,10 @@ add_test(NAME stereo_encoder_test COMMAND stereo_encoder_test)
 
 # --- The slow tests ---
 # long_tests.txt names the tests that take more than 4 s in a Release build.
-# They carry the label "long": `ctest -LE long` runs the others in a minute.
+# They carry the label "long": `ctest -LE long` runs the others in a minute or
+# two. A new slow test goes into it, or the Debug leg on Windows, where a test
+# takes ten times as long, runs out of time. Nine programs keep their quickest
+# test out of it, so that the Debug leg runs some of them.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS long_tests.txt)
 file(STRINGS long_tests.txt GW_LONG_TESTS)
 get_property(GW_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)

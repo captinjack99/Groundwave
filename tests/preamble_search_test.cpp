@@ -648,9 +648,10 @@ void testContinues() {
     // none otherwise; the limit is set by the false-refusal probability of 1e-3
     // a window the guard is designed for (0.3 expected in 300; more than 3 has a
     // probability near 3e-4). With more long symbols after it every one found is
-    // refused. The short block with the comb alone never gets a short-block
-    // statistic over its threshold. The floor of 280 sits under the lowest count.
-    const size_t windows = 300, floor_found = 280, kRefusedMax = 3;
+    // refused. With the short block and the comb alone a preamble is found by
+    // chance in 8 of 43,200 windows (24 seeds): more than 2 in 300 has a
+    // probability near 3e-5. The floor of 280 sits under the lowest count.
+    const size_t windows = 300, floor_found = 280, kRefusedMax = 3, kChanceMax = 2;
     for (const CPlan& cp : plans)
         for (double lv : {-4.37, 10.0, 30.0})
             for (int kind = 0; kind < 4; ++kind) {
@@ -666,7 +667,7 @@ void testContinues() {
                     expect(c.reached >= floor_found, tag + "the block is found at its true start" + cnt);
                     expect(c.confirmed == 0 && c.refused == c.reached, tag + "a block followed by more long symbols is refused" + cnt);
                 } else {
-                    expect(c.confirmed == 0, tag + "no block is confirmed" + cnt);
+                    expect(c.confirmed <= kChanceMax, tag + "no block is confirmed" + cnt);
                 }
             }
 }

@@ -149,8 +149,7 @@ jobs:
     runs-on: windows-2022
     # The Debug leg builds the GUI with iterator debugging and runs
     # unoptimized, many times slower than Release: it leaves out the suites
-    # labeled "long" (tests/CMakeLists.txt), which every other leg runs, and two
-    # runners share the rest, every second test each.
+    # labeled "long" (tests/CMakeLists.txt), which every other leg runs.
     timeout-minutes: 150
     strategy:
       # Release and Debug are independent signals, as on Linux.
@@ -165,13 +164,8 @@ jobs:
         include:
           - build_type: Release
             leave_out: "^$"
-            tests: "1,,1"
           - build_type: Debug
             leave_out: "^long$"
-            tests: "1,,2"
-          - build_type: Debug
-            leave_out: "^long$"
-            tests: "2,,2"
     steps:
       - uses: actions/checkout@v4
 
@@ -199,7 +193,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest -C ${{ matrix.build_type }} --output-on-failure --parallel 4 --label-exclude "${{ matrix.leave_out }}" -I "${{ matrix.tests }}"
+        run: ctest -C ${{ matrix.build_type }} --output-on-failure --parallel 4 --label-exclude "${{ matrix.leave_out }}"
 
   build-macos:
     # macos-13 was retired by GitHub: jobs requesting it were never

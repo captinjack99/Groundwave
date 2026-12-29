@@ -3849,13 +3849,14 @@ void testExact() {
               std::string(r.name) + ": complex output independent of the call sizes, bit for bit");
         check(yd.size() == nc && std::memcmp(yc.data(), yd.data(), nc * sizeof(float)) == 0,
               std::string(r.name) + ": real output independent of the call sizes, bit for bit");
-        // The real path is the complex path on a real signal.
+        // The real path is the complex path on a real signal, to the rounding of a
+        // sum: a compiler may join the multiply and the add of one and not of the other.
         ExactRatioResampler er(r.in, r.out, r.fp, r.fs, channelizer::kExactStageAttenDb);
         ComplexBuf xz(n_in), yz(er.outputCount(n_in) + 2);
         for (size_t i = 0; i < n_in; ++i) xz[i] = ComplexSample(xr[i], 0.f);
         const size_t nz = er.process(xz.data(), n_in, yz.data());
         bool eq = nz == nc;
-        for (size_t i = 0; i < nc && i < nz; ++i) eq = eq && yc[i] == yz[i].real() && yz[i].imag() == 0.f;
+        for (size_t i = 0; i < nc && i < nz; ++i) eq = eq && std::fabs(yc[i] - yz[i].real()) <= 2e-6f && yz[i].imag() == 0.f;
         check(eq, std::string(r.name) + ": the real path equals the complex path on a real signal");
     }
     check(throwsWith<std::invalid_argument>([] { ExactRatioResampler r(44100, 8000, 3300, 4000, 30.0); },
