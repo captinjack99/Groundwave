@@ -58,9 +58,15 @@ jobs:
   # the picture entirely — every ctest suite in that configuration links
   # gw_core only (the engine_test_* programs, which need Qt, exist only in GUI builds).
   # RelWithDebInfo: unoptimized, with the checks on top, the suites take hours.
+  # They take more than three on one hosted runner as it is, so two share them:
+  # every second test each (ctest -I start,end,stride).
   sanitize-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        tests: ["1,,2", "2,,2"]
     steps:
       - uses: actions/checkout@v4
 
@@ -93,7 +99,7 @@ jobs:
           # job exists for — are unaffected. Turning it on is a separate
           # clean-up pass.
           ASAN_OPTIONS: detect_leaks=0
-        run: ctest --output-on-failure --parallel 4 --timeout 3600
+        run: ctest --output-on-failure --parallel 4 --timeout 3600 -I ${{ matrix.tests }}
 
   # ThreadSanitizer over the suites that exercise real concurrency: the
   # lock-free RingBuffer producer/consumer test (modem_test 5b) and the
@@ -143,7 +149,8 @@ jobs:
     runs-on: windows-2022
     # The Debug leg builds the GUI with iterator debugging and runs
     # unoptimized, many times slower than Release: it leaves out the suites
-    # labeled "long" (tests/CMakeLists.txt), which every other leg runs.
+    # labeled "long" (tests/CMakeLists.txt), which every other leg runs, and two
+    # runners share the rest, every second test each.
     timeout-minutes: 150
     strategy:
       # Release and Debug are independent signals, as on Linux.
@@ -158,8 +165,13 @@ jobs:
         include:
           - build_type: Release
             leave_out: "^$"
+            tests: "1,,1"
           - build_type: Debug
             leave_out: "^long$"
+            tests: "1,,2"
+          - build_type: Debug
+            leave_out: "^long$"
+            tests: "2,,2"
     steps:
       - uses: actions/checkout@v4
 
@@ -187,7 +199,7 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: ctest -C ${{ matrix.build_type }} --output-on-failure --parallel 4 --label-exclude "${{ matrix.leave_out }}"
+        run: ctest -C ${{ matrix.build_type }} --output-on-failure --parallel 4 --label-exclude "${{ matrix.leave_out }}" -I "${{ matrix.tests }}"
 
   build-macos:
     # macos-13 was retired by GitHub: jobs requesting it were never

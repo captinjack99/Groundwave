@@ -120,7 +120,7 @@ bool predictRun(Tx& t, uint64_t n, const std::string& tag, Tally& tl) {
         const size_t pred = t.enc.nextFramePayloadBytes();
         g_count_allocs = false;
         const uint64_t news = static_cast<uint64_t>(g_allocs.load());
-        if (news != 0) { check(false, tag + ": the prediction allocates"); return false; }
+        if (news != 0 && !kContainersAllocate) { check(false, tag + ": the prediction allocates"); return false; }
         if (t.enc.nextFramePayloadBytes() != pred) { check(false, tag + ": the prediction changes when asked twice"); return false; }
         if (!t.emit()) { check(false, tag + ": emit refused"); return false; }
         const uint64_t pulled = t.payload() - p0, taken = q0 - t.q.queuedBytes();

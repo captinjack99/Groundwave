@@ -1290,5 +1290,17 @@ if(GW_TEST_TIMEOUT_SCALE GREATER 1)
         endif()
     endforeach()
 endif()
+# On Windows a failed check of the Debug library goes to the log instead of
+# opening an error box, which hangs a hosted build until its time limit.
+if(MSVC)
+    get_property(GW_TEST_PROGRAMS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    add_library(gw_debug_reports OBJECT debug_reports.cpp)
+    foreach(T ${GW_TEST_PROGRAMS})
+        get_target_property(GW_TYPE ${T} TYPE)
+        if(GW_TYPE STREQUAL "EXECUTABLE")
+            target_sources(${T} PRIVATE $<TARGET_OBJECTS:gw_debug_reports>)
+        endif()
+    endforeach()
+endif()
 # The test programs too get the UTF-8 code page on Windows.
 gw_utf8_programs()

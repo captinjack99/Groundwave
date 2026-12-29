@@ -33,6 +33,13 @@
 // reports, and left those allocations out of the count.
 static std::atomic<bool> g_count_allocs{false};
 static std::atomic<long> g_allocs{0};
+// The Debug library of MSVC allocates a block of its own for every container
+// made or moved: a test of code that makes one has nothing to count there.
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+[[maybe_unused]] constexpr bool kContainersAllocate = true;
+#else
+[[maybe_unused]] constexpr bool kContainersAllocate = false;
+#endif
 namespace {
 void countAlloc() {
     if (g_count_allocs.load(std::memory_order_relaxed)) g_allocs.fetch_add(1, std::memory_order_relaxed);
