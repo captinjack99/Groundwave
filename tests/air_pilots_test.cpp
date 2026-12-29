@@ -657,7 +657,8 @@ Reads rxRun(const Loop& l, const ComplexBuf& preamble, uint8_t m, uint32_t f0, c
     const ComplexBuf long_syms(preamble.begin() + static_cast<std::ptrdiff_t>(short_total),
                                preamble.begin() + static_cast<std::ptrdiff_t>(short_total + 2 * sym_len));
     if (!rx.processPreamble(long_syms)) { std::printf("  processPreamble failed\n"); std::exit(4); }
-    std::normal_distribution<double> g(0.0, sigma / std::sqrt(2.0));
+    std::normal_distribution<double> g(0.0, 1.0);
+    const double sd = sigma / std::sqrt(2.0);
     Reads r;
     ComplexBuf one(sym_len), eq;
     for (size_t i = 0; i < frames; ++i) {
@@ -668,7 +669,7 @@ Reads rxRun(const Loop& l, const ComplexBuf& preamble, uint8_t m, uint32_t f0, c
             const size_t off = ((frame_first + i) * l.S + s) * sym_len;
             for (size_t n = 0; n < sym_len; ++n) {
                 ComplexSample v = samples[off + n];
-                if (sigma > 0.0) v += ComplexSample(static_cast<float>(g(rng)), static_cast<float>(g(rng)));
+                if (sigma > 0.0) v += ComplexSample(static_cast<float>(sd * g(rng)), static_cast<float>(sd * g(rng)));
                 one[n] = v;
             }
             if (!rx.demodulate(one, eq)) { std::printf("  demodulate failed\n"); std::exit(5); }

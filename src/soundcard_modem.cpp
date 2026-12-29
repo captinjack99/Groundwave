@@ -1233,6 +1233,7 @@ void SoundcardModem::processLoopbackAWGN(float snr_db, uint32_t seed) {
         // over complex noise power), not the brief's data-carrier Es/N0.
         const double snr_lin = std::pow(10.0, static_cast<double>(snr_db) / 10.0);
         const float sigma = static_cast<float>(std::sqrt(sig_power / (2.0 * snr_lin)));
+        if (!(sigma > 0.f)) return;   // silence: a distribution of no width is not allowed
 
         std::mt19937 rng(seed);
         std::normal_distribution<float> dist(0.f, sigma);
@@ -1268,8 +1269,10 @@ void SoundcardModem::processLoopbackAWGN(float snr_db, uint32_t seed) {
     const float noise_sigma = static_cast<float>(std::sqrt(sig_power / snr_lin));
 
     std::mt19937 rng(seed);
-    std::normal_distribution<float> dist(0.f, noise_sigma);
-    for (size_t i = first; i < got; ++i) samples[i] += dist(rng);
+    if (noise_sigma > 0.f) {   // not for silence: a distribution of no width is not allowed
+        std::normal_distribution<float> dist(0.f, noise_sigma);
+        for (size_t i = first; i < got; ++i) samples[i] += dist(rng);
+    }
 
     // Write back to loopback ring for RX to pick up
     loopback_ring_.write(samples.data(), samples.size());

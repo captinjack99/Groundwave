@@ -83,15 +83,16 @@ struct Signal {
         double pw = 0.0;
         for (const auto& v : tx) pw += std::norm(v);
         const float rms = static_cast<float>(std::sqrt(pw / static_cast<double>(tx.size())));
-        std::normal_distribution<float> g(0.f, ch.noise * rms * std::sqrt(0.5f));
+        std::normal_distribution<float> g(0.f, 1.f);
+        const float sd = ch.noise * rms * std::sqrt(0.5f);   // 0 without noise
         ComplexBuf rx(tx.size() + sym);
         for (size_t n = 0; n < tx.size(); ++n) {
             ComplexSample v = tx[n];
             if (n >= 3) v += ch.echo * tx[n - 3];
             const double ph = 2.0 * 3.141592653589793 * ch.cfo_hz * static_cast<double>(n) / p.sample_rate;
             v *= ComplexSample(std::polar(1.0, ph));
-            const float re = g(rng);
-            const float im = g(rng);
+            const float re = sd * g(rng);
+            const float im = sd * g(rng);
             rx[n] = v + ComplexSample(re, im);
         }
         // Every window opens half a cyclic prefix early, where a receiver

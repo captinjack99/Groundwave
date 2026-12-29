@@ -306,7 +306,7 @@ struct Signal {
             const double turn = kPi2 * plan->stream_bin[k] * slip * (static_cast<double>(j) / static_cast<double>(S)) /
                                 static_cast<double>(plan->fft_size);
             const std::complex<double> gain = path_turn.empty() ? h[k] : ga + gb * path_turn[k];
-            std::complex<double> v = gain * std::polar(amp * airPilotSign(signs ? *signs : *plan, w, f, s, k), turn);
+            std::complex<double> v = gain * (amp * airPilotSign(signs ? *signs : *plan, w, f, s, k) * std::polar(1.0, turn));
             if (scrambled) v *= scramble[k];
             if (hashed) v *= hash_amp * hash[s];
             if (turn_frame && i % 2 == 1) v *= std::polar(1.0, kPi2 * static_cast<double>(s) / static_cast<double>(S));

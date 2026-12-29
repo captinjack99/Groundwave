@@ -113,7 +113,8 @@ inline gw::ComplexBuf heard(const gw::ComplexBuf& x, const gw::OFDMParams& ofdm,
     const size_t d = 3 * ofdm.cpLength() / 4;
     const bool one = ch == Channel::Still || ch == Channel::Notch || ch == Channel::Edge;
     const Path a(rng, dop, one ? 1.0 : 0.5), b(rng, dop, 0.5);
-    std::normal_distribution<float> g(0.f, static_cast<float>(std::sqrt(0.5 * noise)));
+    std::normal_distribution<float> g(0.f, 1.f);
+    const float sd = static_cast<float>(std::sqrt(0.5 * noise));   // 0 without noise
     gw::ComplexBuf y(x.size());
     std::complex<double> ga, gb;
     for (size_t i = 0; i < x.size(); ++i) {
@@ -122,7 +123,7 @@ inline gw::ComplexBuf heard(const gw::ComplexBuf& x, const gw::OFDMParams& ofdm,
         std::complex<double> v = ga * std::complex<double>(x[i]);
         if (i >= d) v += gb * std::complex<double>(x[i - d]);
         if (offset_hz != 0.0) v *= std::polar(1.0, 2.0 * 3.14159265358979323846 * std::fmod(offset_hz * t, 1.0));
-        const float re = g(rng), im = g(rng);
+        const float re = sd * g(rng), im = sd * g(rng);
         y[i] = gw::ComplexSample(static_cast<float>(v.real()) + re, static_cast<float>(v.imag()) + im);
     }
     hardware(y, ofdm, ch);
