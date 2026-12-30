@@ -1197,7 +1197,7 @@ endforeach()
 
 add_executable(carrier_rx_track_test carrier_rx_track_test.cpp)
 target_link_libraries(carrier_rx_track_test gw_core)
-foreach(section drift preambles still tone aliases rate held loop)
+foreach(section drift preambles still tone aliases filter images rate held loop)
     add_test(NAME carrier_rx_track_test_${section} COMMAND carrier_rx_track_test ${section})
 endforeach()
 foreach(plan 0 1 2 3 4 5)

@@ -6,6 +6,8 @@
 //   carrier_rx_track_test preambles   a drift with one preamble missing, faded, or misread
 //   carrier_rx_track_test still       no drift, at the loss point: how far the correction wanders
 //   carrier_rx_track_test rate        the drift rate that is read off a clean signal
+//   carrier_rx_track_test filter      64-QAM 9/10 through the filter of an SSB radio
+//   carrier_rx_track_test images      an echo that comes up in a lock, on pilots all 8 carriers apart
 //   carrier_rx_track_test held        the resampler's loop leaves the frames of the attempt alone
 //   carrier_rx_track_test measure PLAN MODE OVER_DB PPM DRIFT AFC RUNS SECONDS [SEED] [POOL_DB] [CUBIC]
 //       prints codewords decoded, tried, and sent; DRIFT in Hz/s. CUBIC 1: the
@@ -65,6 +67,33 @@ void drift(ComplexBuf& x, double off_hz, double rate, double fs) {
     }
 }
 
+/// Through the filter of an SSB radio, 300 to 2700 Hz with the signal's middle at
+/// 1500: edges 200 Hz wide, a ripple of 2 dB every 700 Hz, and a delay that grows
+/// toward the edges by 1 ms. The ripple alone is a pair of echoes 25 dB down.
+ComplexBuf throughRadio(const ComplexBuf& x, double fs) {
+    constexpr long kTaps = 512, kHalf = kTaps / 2;
+    std::vector<std::complex<double>> h(kTaps);
+    for (long n = 0; n < kTaps; ++n)
+        for (long k = -kHalf; k < kHalf; ++k) {
+            const double f = 1500.0 + fs * static_cast<double>(k) / kTaps;
+            const double up = 0.5 - 0.5 * std::cos(kPi * std::clamp((f - 200.0) / 200.0, 0.0, 1.0));
+            const double down = 0.5 + 0.5 * std::cos(kPi * std::clamp((f - 2600.0) / 200.0, 0.0, 1.0));
+            const double level = std::max(up * down, 1e-3) * std::pow(10.0, 0.05 * std::cos(2.0 * kPi * f / 700.0));
+            const double late = -2.0 * kPi * 1e-3 * std::pow(f - 1500.0, 3.0) / (3.0 * 1200.0 * 1200.0);
+            h[static_cast<size_t>(n)] += std::polar(level / kTaps, late + 2.0 * kPi * static_cast<double>(k * (n - kHalf)) / kTaps);
+        }
+    ComplexBuf y(x.size());
+    for (long i = 0; i < static_cast<long>(x.size()); ++i) {
+        std::complex<double> a(0.0, 0.0);
+        for (long n = 0; n < kTaps; ++n) {
+            const long j = i - (n - kHalf);
+            if (j >= 0 && j < static_cast<long>(x.size())) a += h[static_cast<size_t>(n)] * std::complex<double>(x[static_cast<size_t>(j)]);
+        }
+        y[static_cast<size_t>(i)] = ComplexSample(a);
+    }
+    return y;
+}
+
 struct Case {
     OFDMParams ofdm;
     uint8_t mode = 48;
@@ -80,6 +109,9 @@ struct Case {
     bool    ahead = false;      ///< the clock error taken out by SFOResampler ahead of the receiver
     double  tone_hz = 0.0, tone_db = 0.0;       ///< a tone at tone_hz, tone_db over the signal (0 Hz: none)
     double  tone_from = 0.0, tone_to = 0.0;     ///< seconds
+    bool radio = false;         ///< throughRadio()
+    double echo_db = 0.0, echo_from = 0.0;      ///< an echo this far under the signal (0 dB: none), from the second on
+    long   echo_late = 0;       ///< and this many samples behind it
     bool by_reads = false;   ///< the lock by the second reads alone, without the decode of the held frames
     AirPreambles sent = kCarrierPreamblesDefault;
 };
@@ -155,6 +187,15 @@ Out runCase(const Case& c, uint32_t seed, Harm harm = Harm::None, size_t hurt = 
     if (harm != Harm::None && hurt < preambles.size()) damage(sent, preambles[hurt], cfg, harm, 77 + seed);
     ComplexBuf x = resampled(sent, c.ppm);
     if (c.drift_hz_s != 0.0 || c.offset_hz != 0.0) drift(x, c.offset_hz, c.drift_hz_s, fs);
+    if (c.radio) x = throughRadio(x, fs);
+    if (c.echo_db != 0.0) {
+        const ComplexBuf from = x;
+        const ComplexSample a(std::polar(std::pow(10.0, 0.05 * c.echo_db), 1.3 * static_cast<double>(seed) + static_cast<double>(c.echo_late)));
+        for (long n = static_cast<long>(c.echo_from * fs); n < static_cast<long>(x.size()); ++n) {
+            const long j = n - c.echo_late;
+            if (j >= 0 && j < static_cast<long>(x.size())) x[static_cast<size_t>(n)] += a * from[static_cast<size_t>(j)];
+        }
+    }
     if (c.tone_hz != 0.0) {
         const double a = std::sqrt(meanPower(sent) * std::pow(10.0, c.tone_db / 10.0));
         const double hz = c.tone_hz + 1.7 * static_cast<double>(seed % 7);
@@ -336,6 +377,61 @@ void tone() {
     check(ok * 100 >= tried * 84, n + ": what the tone does not cover decodes");
 }
 
+// The ripple of a radio's filter is an echo 25 dB down on either side. Pilots 8
+// carriers apart hardly tell it from its image 32 samples away, and with the
+// image taken every carrier between them is wrong by -19 dB: the tracker looked
+// for images in the wrong place, and lost 229 codewords of 2112 here with one
+// compiler's noise, 46 with another's.
+void filter() {
+    airtest::Plan p = plans()[5];
+    struct Row { double off, over, ppm; };
+    size_t ok = 0, tried = 0, lost = 0;
+    for (const Row& r : {Row{37.0, 6.0, 30.0}, Row{37.0, 6.0, -80.0}, Row{20.0, 6.0, 80.0}, Row{0.0, 6.0, -80.0}})
+        for (uint32_t seed = 1; seed <= 3; ++seed) {
+            Case c;
+            c.ofdm = p.p; c.mode = static_cast<uint8_t>(findMode(Modulation::QAM64, FECRate::Rate_9_10, 1));
+            c.over_db = r.over; c.ppm = r.ppm; c.offset_hz = r.off; c.radio = true; c.seconds = 45.0;
+            const Out o = runCase(c, seed);
+            std::printf("  %.0f Hz off, %+.0f ppm, seed %u: %zu of %zu codewords\n", r.off, r.ppm, seed, static_cast<size_t>(o.st.codewords_ok), static_cast<size_t>(o.st.codewords));
+            ok += static_cast<size_t>(o.st.codewords_ok); tried += static_cast<size_t>(o.st.codewords); lost += static_cast<size_t>(o.st.locks_lost);
+        }
+    std::printf("  in all %zu of %zu codewords, %zu locks lost\n", ok, tried, lost);
+    check(tried >= 2000, "enough codewords tried");
+    check(ok == tried, "every codeword decodes");
+    check(lost == 0, "the lock is kept");
+}
+
+// Pilots all 8 carriers apart, no closer pair among them: they tell nothing of
+// which of two paths has moved by 32 samples, and neither does the power of the
+// data carriers. An echo taken for its image must not take the path the window
+// stands on with it. The last two rows lose a frame or so where the echo comes
+// up; unless it is held against its image, whatever its strength, they lose a
+// third and a sixth.
+void images() {
+    struct Row { int mode; double snr, echo; uint32_t seeds; double least; };
+    const double loss = static_cast<double>(linkModeLossPointDb(14));
+    for (const Row& r : {Row{8, 20.0, -26.0, 2, 1.0}, Row{8, 20.0, -15.0, 2, 1.0}, Row{8, 20.0, -8.0, 2, 1.0}, Row{8, 8.0, -10.0, 1, 1.0},
+                         Row{25, 26.0, -26.0, 2, 1.0}, Row{25, 26.0, -18.0, 2, 0.95}, Row{14, loss + 6.0, -7.0, 2, 0.92}}) {
+        size_t ok = 0, tried = 0, lost = 0;
+        for (const long late : {-20L, -14L, -9L, -5L, 5L, 9L, 14L, 20L, 24L, 28L})
+            for (uint32_t seed = 1; seed <= r.seeds; ++seed) {
+                Case c;
+                c.ofdm = ssbOfdm(); c.ofdm.explicit_runs = {run(5, 65)};
+                c.mode = static_cast<uint8_t>(r.mode); c.over_db = r.snr - static_cast<double>(linkModeLossPointDb(c.mode));
+                c.seconds = 20.0; c.echo_db = r.echo; c.echo_from = 4.0; c.echo_late = late;
+                const Out o = runCase(c, seed);
+                if (o.st.codewords_ok != o.st.codewords) std::printf("    %ld samples, seed %u: %zu of %zu\n", late, seed, static_cast<size_t>(o.st.codewords_ok), static_cast<size_t>(o.st.codewords));
+                ok += static_cast<size_t>(o.st.codewords_ok); tried += static_cast<size_t>(o.st.codewords); lost += static_cast<size_t>(o.st.locks_lost);
+            }
+        char n[96];
+        std::snprintf(n, sizeof n, "mode %d at %.0f dB, an echo of %.0f dB", r.mode, r.snr, r.echo);
+        std::printf("  %s: %zu of %zu codewords, %zu locks lost\n", n, ok, tried, lost);
+        check(tried >= 250 * r.seeds, std::string(n) + ": enough codewords tried");
+        check(static_cast<double>(ok) >= r.least * static_cast<double>(tried) && lost == 0,
+              std::string(n) + (r.least < 1.0 ? ": what follows its start decodes" : ": every codeword decodes"));
+    }
+}
+
 // The delay the pilots can tell apart is N / spacing samples. Where the clock
 // moves the window further than half of that between two preambles, the drift
 // read from one frame alone has two answers, and the wrong one was taken in a
@@ -482,6 +578,8 @@ int main(int argc, char** argv) {
     else if (what == "still") still();
     else if (what == "tone") tone();
     else if (what == "aliases") aliases();
+    else if (what == "filter") filter();
+    else if (what == "images") images();
     else if (what == "rate") rate();
     else if (what == "held") held();
     else if (what == "loop") loop();

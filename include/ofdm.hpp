@@ -840,8 +840,9 @@ public:
     void setCellNoise(bool on) { cn_on_ = on; cn_ = CellNoise(); cn_bin_.clear(); cn_w_.clear(); cn_wp_.clear(); pr_own_.clear(); }
     /** `cells` are a frame of equalized cells, `h2` the channel power of each
      *  (0: marked), `points` the constellation sent. Updates the noise of the
-     *  carriers and writes each cell's own into `nv`. */
-    void refineCellNoise(const ComplexBuf& cells, const std::vector<float>& h2, const ComplexBuf& points, std::vector<float>& nv);
+     *  carriers and writes each cell's own into `nv`. What the channel estimate
+     *  is wrong by on a carrier for the whole frame is taken out of `cells`. */
+    void refineCellNoise(ComplexBuf& cells, const std::vector<float>& h2, const ComplexBuf& points, std::vector<float>& nv);
     /** `symbols` symbol durations pass without a demodulate() call. */
     void passTime(double symbols) { pr_t_ += symbols; if (pr_drift_have_) window_delay_ += static_cast<float>(symbols * pr_drift_); }
     /** processPreamble(Refresh) is about to read long symbols whose middle is
@@ -1297,6 +1298,7 @@ private:
     static constexpr int    kOpenPathsTries = 4;         ///< and that of a frame in a lock
     static constexpr int    kOpenPathsBeam = 2;          ///< of either, those after the first: the best of OpenPaths::beam()
     static constexpr int    kOpenPathsLike = 2;          ///< like results that end a search
+    static constexpr double kImageGain = 8.0;            ///< what a path's image must suit the data carriers better by to take its place, a logarithm of likelihood
     static constexpr int    kTonesFitted = 3;            ///< steady tones coveredCarriers() tells the leak of, at most
     static constexpr size_t kOpenPathCarriers = 128;     ///< data carriers it looks at, about
     static constexpr double kOpenPathsWork = 5e5;        ///< delays times pilots squared, at most: a plan with more has pilots enough

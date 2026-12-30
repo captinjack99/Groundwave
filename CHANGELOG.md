@@ -367,6 +367,16 @@ are not compatible where noted.
   1 dB from 3 to 30 dB; the filter's own in-burst noise estimate (now from
   symbol-to-symbol pilot differences, pilot-boost corrected) only tunes its
   prior.
+- **Speech over SSB survives the radio's filter.** The ripple of a voice filter
+  is a pair of echoes about 25 dB down. Pilots 8 carriers apart hardly tell
+  such an echo from its image 32 samples away, and with the image taken the
+  channel between the pilots was wrong by enough to lose 64-QAM 9/10. The
+  receiver now holds each echo against its images by the power on the data
+  carriers, and what its estimate still misses on a carrier is read from the
+  data cells and taken out for the decoder. In 168 simulated recordings
+  within 20 Hz of tuning the loss fell from 5.5 % of the codewords to 0.24 %,
+  and in 48 recordings 37 Hz off from 70 % to 0.1 %. Nothing changes on the
+  air.
 - **Pilot interpolation follows echoes.** The local (non-Wiener) path
   chooses at every preamble between a linear chord
   and cubic interpolation, by which one reconstructs that preamble's own

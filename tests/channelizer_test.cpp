@@ -2098,18 +2098,19 @@ void neighborSetups(size_t first, size_t last) {
         std::printf("    [codeword-loss check %.1f s]\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_fer).count());
         if (kmin >= 0) {
             // The interference rule alone, with no one-spacing margin (spacing 0), against
-            // the measurement at the filter plan's own minimum gap: where the neighbor's
-            // transmit image takes the measurement over the gate (FFT 64 at 12 kHz with a
-            // prefix of 8 or 16 samples, -25.6 and -25.0 dB), the rule refuses by the
-            // image; elsewhere it accepts. The rule's figure is within 1.5 dB of what the
-            // two carriers measure at the gap past it (-28.6 against -29.1 dB there).
+            // the measurement at the filter plan's own minimum gap. It accepts nothing that
+            // measures over the gate, and what it refuses, by the neighbor's transmit image,
+            // is over the gate or less than 2 dB under it: FFT 64 at 12 kHz with a prefix of
+            // 8 or 16 samples, -27.9 and -27.6 dB by the rule. The receiver takes out of the
+            // cells what the image does to the channel estimate, and measures -29.4 dB there;
+            // the pilots alone leave -26.5 and -26.3.
             bool fits = true;
             const NeighborGapCheck cg = checkNeighborGap(neighborRequest(s, kmin * sp, &fits), sp, nullptr, 0.0);
             const NeighborPoint at_min = neighborPoint(s, kmin * sp, mode, g_full ? 10 : 4, true);
             const bool measured_ok = at_min.i_over_s_db <= gate_db;
             std::printf("    at the filter plan's minimum gap: measured %.1f dB, rule %.1f dB (%s)%c", at_min.i_over_s_db,
                         cg.combined_db, cg.ok ? "accepts" : (cg.image_limited ? "refuses by the image" : "refuses"), 10);
-            check(cg.ok == measured_ok && (cg.ok || cg.image_limited),
+            check(cg.ok ? measured_ok : cg.image_limited && at_min.i_over_s_db > gate_db - 2.0,
                   s.name + ": the interference rule agrees with the measurement at the filter plan's minimum gap");
         }
         if (kg >= 0) {
