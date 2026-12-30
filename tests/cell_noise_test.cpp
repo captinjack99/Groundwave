@@ -178,7 +178,7 @@ void gains(int side, double down, double wrong, double left_most, double made_mo
         for (const bool off : {true, false}) {
             const double turn = 0.37 * f;
             const auto gain = [&](size_t k) {
-                return off ? 1.0 + std::polar(std::sqrt(2.0) * std::pow(10.0, 0.05 * wrong) * std::sin(0.3927 * static_cast<double>(k) + turn), 0.1 * static_cast<double>(k) + turn)
+                return off ? 1.0 + std::sqrt(2.0) * std::pow(10.0, 0.05 * wrong) * std::sin(0.3927 * static_cast<double>(k) + turn) * std::polar(1.0, 0.1 * static_cast<double>(k) + turn)
                            : std::complex<double>(1.0, 0.0);
             };
             for (size_t s = 0; s < S; ++s)
