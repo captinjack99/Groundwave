@@ -138,7 +138,8 @@ public:
         // A cell of channel power p, and ln of its likelihood with noise of ln lv
         // and inverse iv.
         struct Cell {
-            const float *a, *b; float dx, dy; double lp, e;
+            float dx = 0.f, dy = 0.f;   // ahead of a and b: row() sets them
+            const float *a, *b; double lp, e;
             Cell(const Axis* ax, double re, double im, double p)
                 : a(ax[0].row(static_cast<float>(re), dx)), b(ax[1].row(static_cast<float>(im), dy)), lp(std::log(p)),
                   e(p * (static_cast<double>(dx) * dx + static_cast<double>(dy) * dy)) {}
