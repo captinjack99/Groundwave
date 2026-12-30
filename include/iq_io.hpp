@@ -16,6 +16,7 @@
 #pragma once
 
 #include "types.hpp"
+#include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <algorithm>
@@ -29,6 +30,9 @@ namespace gw {
 
 class IQRecorder {
 public:
+    /** The most frames one WAV header can state: the RIFF size field is 36 + data bytes in 32 bits. */
+    static constexpr uint64_t kMaxFrames = (0xFFFFFFFFull - 36ull) / (2u * sizeof(float));
+
     IQRecorder() = default;
     ~IQRecorder() { close(); }
 
@@ -77,10 +81,13 @@ public:
         frame_count_ += n;
     }
 
-    /** Close the file, patching the RIFF/data sizes in the header. */
-    void close() {
+    /** Close the file, patching the RIFF/data sizes in the header. False when the open file could
+     *  not be completed (true when none was open). */
+    bool close() {
         std::lock_guard<std::mutex> lk(mtx_);
+        if (!f_) return true;
         close_locked();
+        return !write_failed_;
     }
 
     /** True only while the file is open AND every write so far succeeded. */
@@ -145,8 +152,7 @@ private:
         // The RIFF size field is 36 + data bytes, so the largest payload a
         // canonical header can describe is 0xFFFFFFFF - 36, rounded down to
         // whole I/Q frames (8 bytes): 0xFFFFFFD8.
-        constexpr uint64_t kMaxDataBytes =
-            (0xFFFFFFFFull - 36ull) & ~static_cast<uint64_t>(2u * sizeof(float) - 1u);
+        constexpr uint64_t kMaxDataBytes = kMaxFrames * 2u * sizeof(float);
         const uint64_t want_bytes = frame_count_ * 2u * sizeof(float);
         uint32_t data_bytes;
         bool clamped = false;
@@ -165,7 +171,7 @@ private:
         // Patch the header even after a failed write: the frames counted so
         // far are on disk and rewriting 44 bytes in place normally succeeds
         // on a full disk. put() skips every write while write_failed_ is set,
-        // so clear it for the patch and restore it afterwards.
+        // so clear it for the patch and restore it afterward.
         const bool failed_before = write_failed_;
         write_failed_ = false;
         writeHeader(data_bytes);
@@ -192,7 +198,9 @@ private:
 
 class IQPlayer {
 public:
-    /** Read an entire IQ WAV into memory. Returns false on error.
+    /** Read an entire IQ WAV into memory. Returns false on error, and then
+     *  `error`, when given, receives a sentence naming the reason; the player
+     *  keeps what it held before.
      *
      *  Walks the RIFF chunk list rather than assuming the canonical 44-byte
      *  header: a standards-conformant IEEE-float WAV may carry an 18- or
@@ -202,23 +210,29 @@ public:
      *  declared payload size is also clamped to the bytes the file actually
      *  contains, so a hostile or truncated header cannot drive a multi-GiB
      *  allocation out of a function contracted to return false. */
-    bool open(const std::string& path) {
+    bool open(const std::string& path, std::string* error = nullptr) {
+        if (error) error->clear();
+        auto say = [&](const std::string& why) {
+            if (error) *error = why;
+            return false;
+        };
         FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) return false;
+        if (!f) return say("cannot open '" + path + "': " + std::strerror(errno));
 
-        auto fail = [&]() { std::fclose(f); return false; };
+        const std::string not_wav = "'" + path + "' is not a WAV file";
+        const std::string unreadable = "cannot read all of '" + path + "'";
+        auto fail = [&](const std::string& why) { std::fclose(f); return say(why); };
 
         uint8_t riff[12];
-        if (std::fread(riff, 1, 12, f) != 12) return fail();
+        if (std::fread(riff, 1, 12, f) != 12) return fail(not_wav);
         if (std::memcmp(riff, "RIFF", 4) != 0 ||
-            std::memcmp(riff + 8, "WAVE", 4) != 0) return fail();
+            std::memcmp(riff + 8, "WAVE", 4) != 0) return fail(not_wav);
 
         // Real file length, so a declared size can be bounded against it.
-        if (std::fseek(f, 0, SEEK_END) != 0) return fail();
-        long file_end = std::ftell(f);
-        if (file_end < 12) return fail();
+        const long long file_end = size64(f);
+        if (file_end < 12) return fail(unreadable);
         const uint64_t file_size = static_cast<uint64_t>(file_end);
-        if (std::fseek(f, 12, SEEK_SET) != 0) return fail();
+        if (!seek64(f, 12)) return fail(unreadable);
 
         auto rdU16 = [](const uint8_t* p) -> uint16_t {
             return static_cast<uint16_t>(p[0] | (p[1] << 8));
@@ -242,7 +256,7 @@ public:
         uint64_t pos = 12;
         while (pos + 8 <= file_size) {
             uint8_t ch[8];
-            if (std::fseek(f, static_cast<long>(pos), SEEK_SET) != 0) return fail();
+            if (!seek64(f, pos)) return fail(unreadable);
             if (std::fread(ch, 1, 8, f) != 8) break;
             const uint32_t declared = rdU32(ch + 4);
             const uint64_t body     = pos + 8;
@@ -253,7 +267,7 @@ public:
             if (std::memcmp(ch, "fmt ", 4) == 0 && size >= 16) {
                 uint8_t fmt[40] = {};
                 const size_t want = static_cast<size_t>(std::min<uint64_t>(size, 40));
-                if (std::fread(fmt, 1, want, f) != want) return fail();
+                if (std::fread(fmt, 1, want, f) != want) return fail(unreadable);
                 fmt_code = rdU16(fmt + 0);
                 channels = rdU16(fmt + 2);
                 sr       = rdU32(fmt + 4);
@@ -269,43 +283,47 @@ public:
                 data_bytes = size;
                 have_data  = true;
             }
+            if (have_fmt && have_data) break;
             // Chunks are word-aligned: an odd size is followed by a pad byte.
             pos = body + size + (size & 1u);
             if (size == 0 && declared != 0) break;   // unusable / truncated
             if (declared == 0 && std::memcmp(ch, "data", 4) == 0) break;
         }
 
-        if (!have_fmt || !have_data) return fail();
+        if (!have_fmt || !have_data)
+            return fail("'" + path + "' has no 'fmt ' chunk or no 'data' chunk");
         // We only support 2-channel IEEE float32 (fmt code 3).
-        if (fmt_code != 3 || channels != 2 || bits != 32) return fail();
+        if (fmt_code != 3 || channels != 2 || bits != 32)
+            return fail("'" + path + "' is not an I/Q recording: it needs 2 channels "
+                        "of 32-bit float");
 
-        const size_t total_floats =
-            static_cast<size_t>(data_bytes / sizeof(float));
-        std::vector<float> raw;
+        // Read straight into the samples: a std::complex<float> is laid out as
+        // two floats, I then Q. A trailing odd float is dropped.
+        const uint64_t want = data_bytes / sizeof(ComplexSample);
+        const std::string too_large = "'" + path + "' is too large to load into memory (" +
+            std::to_string(data_bytes >> 20) + " MB); use a shorter recording";
+        std::vector<ComplexSample> in;
+        if (want > static_cast<uint64_t>(SIZE_MAX / sizeof(ComplexSample)))
+            return fail(too_large);
         try {
-            raw.resize(total_floats);
+            in.resize(static_cast<size_t>(want));
         } catch (const std::bad_alloc&) {
-            return fail();
+            return fail(too_large);
         }
-        if (std::fseek(f, static_cast<long>(data_off), SEEK_SET) != 0)
-            return fail();
-        // Trust the ACTUAL float count read, so a truncated file can't leave
-        // uninitialized samples in the buffer; drop any trailing odd float
-        // so I/Q stay paired.
-        const size_t got = total_floats
-            ? std::fread(raw.data(), sizeof(float), total_floats, f) : 0;
+        if (!seek64(f, data_off)) return fail(unreadable);
+        // Trust the count actually read, so a file that shrank cannot leave
+        // zero samples at the end.
+        const size_t got = in.empty()
+            ? 0 : std::fread(in.data(), sizeof(ComplexSample), in.size(), f);
         std::fclose(f);
-        raw.resize(got - (got & 1u));
+        in.resize(got);
 
         // A header that describes a payload the file does not contain is a
         // failed load, not an empty stream: report it instead of handing
         // back a player that is silently already at its end.
-        if (raw.empty()) return false;
+        if (in.empty()) return say("'" + path + "' holds no samples");
 
-        samples_.resize(raw.size() / 2);
-        for (size_t i = 0; i < samples_.size(); ++i) {
-            samples_[i] = ComplexSample(raw[2*i + 0], raw[2*i + 1]);
-        }
+        samples_.swap(in);
         sample_rate_ = sr ? sr : 48000u;
         pos_ = 0;
         return true;
@@ -326,6 +344,24 @@ public:
     size_t   total() const { return samples_.size(); }
 
 private:
+    /// 64-bit offsets: Windows' `long`, and so std::ftell, stops at 2 GiB.
+    static bool seek64(std::FILE* f, uint64_t pos) {
+#ifdef _WIN32
+        return _fseeki64(f, static_cast<long long>(pos), SEEK_SET) == 0;
+#else
+        return fseeko(f, static_cast<off_t>(pos), SEEK_SET) == 0;
+#endif
+    }
+    static long long size64(std::FILE* f) {
+#ifdef _WIN32
+        if (_fseeki64(f, 0, SEEK_END) != 0) return -1;
+        return _ftelli64(f);
+#else
+        if (fseeko(f, 0, SEEK_END) != 0) return -1;
+        return static_cast<long long>(ftello(f));
+#endif
+    }
+
     std::vector<ComplexSample> samples_;
     uint32_t sample_rate_ = 48000;
     size_t   pos_         = 0;

@@ -242,7 +242,7 @@ int ReedSolomon::decode(uint8_t* block, size_t data_len) const {
     // correction drives ALL syndromes to zero; if any remain nonzero the
     // block was beyond the correction radius and Forney produced a
     // spurious "correction" — report uncorrectable rather than passing
-    // corrupted data downstream. (#40)
+    // corrupted data downstream.
     for (size_t k = 0; k < PARITY_BYTES; ++k) {
         uint8_t a_k = exp_[k + 1];
         uint8_t acc = 0;

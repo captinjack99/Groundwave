@@ -2,6 +2,7 @@
  * @file main_window.cpp
  */
 #include "main_window.hpp"
+#include "rx_status.hpp"
 
 #include "widgets/spectrum_widget.hpp"
 #include "widgets/constellation_widget.hpp"
@@ -13,15 +14,15 @@
 #include "panels/stream_panel.hpp"
 #include "panels/link_budget_panel.hpp"
 #include "panels/tuning_panel.hpp"
+#include "panels/param_edit.hpp"
 #include "widgets/scope_widget.hpp"
 #include "widgets/channel_response_widget.hpp"
 #include "widgets/eye_diagram_widget.hpp"
-#include "widgets/pls_status_widget.hpp"
 #include "dialogs/preset_dialog.hpp"
 #include "dialogs/alarm_config_dialog.hpp"
 #include "dialogs/device_dialog.hpp"
-#include "dialogs/hierarchical_dialog.hpp"
 #include "dialogs/help_dialog.hpp"
+#include "dialogs/stereo_dialog.hpp"
 #include "../include/config_json.hpp"
 
 #include <QMenuBar>
@@ -46,6 +47,10 @@
 #include <QToolBar>
 #include <QStyle>
 #include <QTimer>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QStandardPaths>
 #include <QHBoxLayout>
 
 namespace gw {
@@ -168,27 +173,32 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
                 .arg(fc / 1000.f, 0, 'f', 2)
                 .arg(bw / 1000.f, 0, 'f', 2), 3000);
     });
+    connect(spectrum_widget_, &SpectrumWidget::tuneRefused, this,
+            [this](const QString& why) {
+        statusBar()->showMessage("Tuning not changed: " + why, 8000);
+    });
     connect(&bridge_, &DataBridge::constellationReady,
             constellation_widget_, &ConstellationWidget::onConstellationReady);
     connect(&bridge_, &DataBridge::metersUpdated,
             meter_widget_, &MeterWidget::onMetersUpdated);
     connect(&bridge_, &DataBridge::statsUpdated,
             rx_panel_, &RxPanel::onStatsUpdated);
+    connect(&bridge_, &DataBridge::statsUpdated,
+            tx_panel_, &TxPanel::onStatsUpdated);
     connect(&bridge_, &DataBridge::agcUpdated,
             rx_panel_, &RxPanel::onAgcUpdated);
     connect(&bridge_, &DataBridge::alarmsUpdated,
             alarm_panel_, &AlarmPanel::onAlarmsUpdated);
     connect(&bridge_, &DataBridge::statsUpdated,
             [this](gw::ModemStats s) {
-        // Update status bar — full FSM state name (Searching/Acquiring/Locked/
-        // Tracking/Lost) instead of just locked/unlocked, so the user can see
-        // intermediate transitions during acquisition or lock loss.
-        status_snr_->setText(QString("SNR  %1 dB").arg(s.snr_db, 0, 'f', 1));
-        const char* name = gw::syncStateName(s.sync_state);
-        bool good = (s.sync_state == SyncState::Locked ||
-                     s.sync_state == SyncState::Tracking);
-        bool bad  = (s.sync_state == SyncState::Lost);
-        status_sync_->setText(QString(good ? "● %1" : (bad ? "✗ %1" : "○ %1")).arg(name));
+        // Status bar: the receive status line and the SNR, a dash without one.
+        status_snr_->setText(std::isfinite(s.snr_db)
+            ? QString("SNR  %1 dB").arg(s.snr_db, 0, 'f', 1)
+            : QStringLiteral("SNR  —"));
+        const bool good = (s.rx_status == RxStatus::Receiving);
+        const bool bad  = (s.rx_status == RxStatus::TooWeak);
+        status_sync_->setText(QString(good ? "● %1" : (bad ? "✗ %1" : "○ %1"))
+                                  .arg(QString::fromStdString(rxStatusText(s))));
         status_sync_->setStyleSheet(
             QString("color:%1;font-size:11px;")
                 .arg((good ? style::textOk()
@@ -254,6 +264,13 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
     connect(&bridge_, &DataBridge::presetsChanged,
             this, &MainWindow::refreshPresetLabel);
 
+    // An edit the validator refused, or one that moved a dependent value:
+    // say so next to the control the user just used (the status bar).
+    connect(tx_panel_, &TxPanel::editRejected, this,
+            [this](const QString& why) { statusBar()->showMessage(why, 8000); });
+    connect(tx_panel_, &TxPanel::editNote, this,
+            [this](const QString& note) { statusBar()->showMessage(note, 6000); });
+
     // Refresh info panel when config changes
     connect(tx_panel_, &TxPanel::configChanged,
             info_panel_, &InfoPanel::refresh);
@@ -277,40 +294,40 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
             info_panel_, &InfoPanel::refresh);
     connect(tx_panel_, &TxPanel::uiOnlyChange,
             link_budget_panel_, &LinkBudgetPanel::recompute);
-    connect(tx_panel_, &TxPanel::uiOnlyChange, this, [this]() {
-        bool tx_on;
-        QString mod_name;
-        QString fec_name;
+    connect(tx_panel_, &TxPanel::uiOnlyChange, this, [this]() { announceTx(); });
+    // What the engine does with a keyed transmitter is watched, so the button
+    // and the status bar follow a stopped engine or a refused configuration.
+    {
+        auto* watch = new QTimer(this);
+        connect(watch, &QTimer::timeout, this, [this]() { watchTx(); });
+        watch->start(250);
+    }
+
+    connect(tx_panel_, &TxPanel::stereoRequested, this, &MainWindow::openStereoDialog);
+    const auto show_in_dialog = [this]() {
+        if (!stereo_dlg_) return;
+        LinkRateInputs in;
         {
             std::lock_guard<std::mutex> lock(state_.mtx);
-            tx_on    = state_.tx_enabled;
-            mod_name = QString::fromUtf8(modulationName(state_.ofdm.modulation));
-            fec_name = QString::fromUtf8(fecRateName(state_.frame.fec_rate));
+            in = linkRateInputs(state_);
         }
-        QString msg = tx_on
-            ? QString("TX ON  ·  %1 / %2  ·  transmitting")
-                  .arg(mod_name).arg(fec_name)
-            : QString("TX OFF  ·  %1 / %2 stays loaded")
-                  .arg(mod_name).arg(fec_name);
-        statusBar()->showMessage(msg, 3000);
-    });
-
-    // Inline Hier button on TX panel opens the same dialog the Engine
-    // menu does — keeps the configuration single-sourced.
-    connect(tx_panel_, &TxPanel::hierarchicalRequested,
-            this, &MainWindow::openHierarchicalDialog);
+        stereo_dlg_->setCarrier(in);
+    };
+    connect(tx_panel_, &TxPanel::configChanged, this, show_in_dialog);
+    connect(tx_panel_, &TxPanel::carrierShown, this, show_in_dialog);
 
     // ---- Wire AudioEngine status ----
     // engineError carries errors AND notices (device fallback, a refused
-    // decoder or hierarchical split, IQ playback end). The status bar shows
+    // decoder, IQ playback end). The status bar shows
     // it transiently; the Info panel keeps the last one (EngineStatus).
     connect(&engine_, &AudioEngine::engineError, this, [this](const QString& msg) {
         statusBar()->showMessage("Engine: " + msg, 8000);
         // A notice can mean the engine rewrote AppState while building the
-        // DSP: it sets the base modulation to match a hierarchical split,
-        // or writes the split back as disabled when it refuses it. Re-read
-        // so the TX panel and link budget show what is running.
+        // DSP. Re-read so the TX panel and link budget show what is running.
         if (tx_panel_)          tx_panel_->refreshFromState();
+        // The same notice carries the engine's write of the resolved device
+        // rate (the Automatic entry names it).
+        refreshAutomaticRateLabel();
         if (link_budget_panel_) link_budget_panel_->recompute();
         refreshEvmDetailAction();
     });
@@ -318,6 +335,14 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
     // ---- Wire stream panel + scope ----
     connect(stream_panel_, &StreamPanel::streamConfigChanged,
             &engine_, &AudioEngine::onConfigChanged);
+    connect(stream_panel_, &StreamPanel::notice, this,
+            [this](const QString& why) { statusBar()->showMessage(why, 10000); });
+    // The rate shown depends on the streams and, through the messages that carry them, on the names.
+    // A name alone does not go to the engine: it would rebuild and break what is on the air.
+    for (auto changed : {&StreamPanel::streamConfigChanged, &StreamPanel::namesChanged}) {
+        connect(stream_panel_, changed, info_panel_, &InfoPanel::refresh);
+        connect(stream_panel_, changed, link_budget_panel_, &LinkBudgetPanel::recompute);
+    }
     connect(&bridge_, &DataBridge::streamLevels,
             stream_panel_, &StreamPanel::onStreamLevels);
     connect(&bridge_, &DataBridge::scopeSamples,
@@ -336,21 +361,8 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
             [this](const std::vector<float>& s, int sps) {
                 eye_widget_->pushSamples(s.data(), s.size(), sps);
             });
-    connect(&bridge_, &DataBridge::plsUpdated,
-            pls_widget_,
-            [this](int mod, int fec, int slot, int total, bool ok, int conf) {
-                pls_widget_->update(static_cast<Modulation>(mod),
-                                    static_cast<FECRate>(fec),
-                                    slot, total, ok, conf);
-                // Mirror the active (post-AMC/VCM) modcod into the status bar.
-                QString txt = QString("MODCOD %1 / %2")
-                    .arg(QString::fromUtf8(modulationName(static_cast<Modulation>(mod))))
-                    .arg(QString::fromUtf8(fecRateName(static_cast<FECRate>(fec))));
-                if (total > 1) txt += QString("  [VCM %1/%2]").arg(slot).arg(total);
-                status_modcod_->setText(txt);
-            });
 
-    // Engine report: the Info panel's hierarchical/engine blocks and the
+    // Engine report: the Info panel's layer and engine blocks and the
     // per-stream protection column follow the running engine every tick.
     connect(&bridge_, &DataBridge::statsUpdated,
             info_panel_, [this](gw::ModemStats) { info_panel_->refreshLive(); });
@@ -370,8 +382,9 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
             this, [this](gw::ModemStats s) {
                 meter_widget_->setTxPapr(s.papr_tx_db);
                 std::lock_guard<std::mutex> lock(state_.mtx);
+                // The squelch acts after the RX gain, the meter reads ahead of it.
                 meter_widget_->setSquelchThreshold(
-                    state_.modem.squelch.open_threshold_db);
+                    state_.modem.squelch.open_threshold_db - state_.modem.rx_gain_db);
             });
 
     // Snapshot the pristine arrangement BEFORE any saved state is applied —
@@ -390,6 +403,10 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
     // first initDSP sees.
     restoreUiPrefs();
 
+    // Session state (AppState as of the last exit), also before the engine
+    // starts so the first initDSP sees it.
+    loadSessionAtStart();
+
     bridge_.start(33);   // ~30 fps
 
     // Start audio engine
@@ -405,6 +422,13 @@ MainWindow::MainWindow(AppState& state, QWidget* parent)
         }
     }
 }
+
+namespace {
+/** Ctrl+1 to Ctrl+9, then Ctrl+0; "" for a slot beyond the number row. */
+QString presetShortcut(int slot) {
+    return slot < 10 ? QString("Ctrl+%1").arg((slot + 1) % 10) : QString();
+}
+} // namespace
 
 // =========================================================================
 // UI preference persistence
@@ -433,11 +457,9 @@ void MainWindow::restoreUiPrefs() {
         {"act_orbgrand", "engine/orbgrand"},
         {"act_awgn20",   "engine/awgn20"},
         {"act_mmse",     "engine/mmse"},
-        {"act_pwl",      "engine/pwl"},
         {"act_dd",       "engine/dd"},
         {"act_bicm",     "engine/bicm"},
         {"act_papr",     "engine/papr"},
-        {"act_rs",       "engine/rs"},
         {"act_mask",     "view/mask"},
         {"act_evm",      "view/evm"},
         {"act_theme",    "view/theme"},
@@ -506,9 +528,10 @@ void MainWindow::restoreUiPrefs() {
                 cfg.capture_device_name = (cap >= 0) ? caps[static_cast<size_t>(cap)].name
                                                      : std::string();
                 engine_.setEngineConfig(cfg);
+                refreshDeviceRates();
             } else {
                 statusBar()->showMessage(
-                    "Saved audio device not found — starting in loopback",
+                    "Saved audio device not found, starting in loopback",
                     5000);
             }
         }
@@ -535,11 +558,9 @@ void MainWindow::saveUiPrefs() {
         {"act_orbgrand", "engine/orbgrand"},
         {"act_awgn20",   "engine/awgn20"},
         {"act_mmse",     "engine/mmse"},
-        {"act_pwl",      "engine/pwl"},
         {"act_dd",       "engine/dd"},
         {"act_bicm",     "engine/bicm"},
         {"act_papr",     "engine/papr"},
-        {"act_rs",       "engine/rs"},
         {"act_mask",     "view/mask"},
         {"act_evm",      "view/evm"},
         {"act_theme",    "view/theme"},
@@ -574,9 +595,9 @@ void MainWindow::applyTheme(bool light) {
         ? style::buildStyleSheet() + style::buildLightStyleSheet()
         : style::buildStyleSheet());
     restyleStatusBar();
-    // A stylesheet change repolishes the widgets Qt paints, but the nine
+    // A stylesheet change repolishes the widgets Qt paints, but the eight
     // widgets that draw their own faces (spectrum, waterfall, constellation,
-    // eye, channel response, scope, meters, PLS, hier flow) only re-read the
+    // eye, channel response, scope, meters, hier flow) only re-read the
     // theme when they repaint.
     const auto widgets = app->allWidgets();
     for (QWidget* w : widgets) w->update();
@@ -604,10 +625,9 @@ void MainWindow::restyleStatusBar() {
     const QString faint = QString("color:%1;font-size:11px;")
                               .arg(style::textFaint().name());
     if (status_snr_)    status_snr_->setStyleSheet(dim + mono);
-    if (status_modcod_) status_modcod_->setStyleSheet(dim + mono);
     if (status_preset_) status_preset_->setStyleSheet(faint);
     if (status_tick_)   status_tick_->setStyleSheet(faint + mono);
-    // status_sync_ / status_engine_ carry a state colour and are rewritten
+    // status_sync_ / status_engine_ carry a state color and are rewritten
     // on the next stats tick (33 ms), so they need no restyle here.
     setAudioMonitorIndicator(audio_monitor_state_);
 }
@@ -630,7 +650,7 @@ void MainWindow::setAudioMonitorIndicator(int state) {
             status_audio_->setStyleSheet(
                 QString("color:%1;font-size:11px;").arg(style::textError().name()));
             status_audio_->setToolTip(
-                "Audio monitor failed to start \u2014 no decoded audio is being "
+                "Audio monitor failed to start: no decoded audio is being "
                 "played. Pick a different device in Engine \u2192 Audio Devices\u2026");
             status_audio_->setVisible(true);
             break;
@@ -650,7 +670,8 @@ void MainWindow::refreshEvmDetailAction() {
     Modulation mod;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        mod = state_.ofdm.modulation;
+        // A stereo mode sends 16 points whatever the Modulation box holds.
+        mod = state_.frame.layered_mode != 0 ? Modulation::QAM16 : state_.ofdm.modulation;
     }
     // The classification is a nearest-reference search per received point:
     // O(points x constellation size). ConstellationWidget caps it at 64
@@ -659,9 +680,9 @@ void MainWindow::refreshEvmDetailAction() {
     act->setEnabled(affordable);
     act->setToolTip(affordable
         ? QStringLiteral(
-              "Colour each received symbol by its distance to the nearest "
+              "Color each received symbol by its distance to the nearest "
               "reference point: red past 15 % of the symbol spacing, faint "
-              "grey inside it. Left-clicking the constellation toggles the "
+              "gray inside it. Left-clicking the constellation toggles the "
               "same mode.")
         : QString("Unavailable on %1: the per-symbol nearest-reference "
                   "search is capped at 64 constellation points (64-QAM). "
@@ -732,7 +753,6 @@ void MainWindow::buildLayout() {
     tuning_panel_      = new TuningPanel(state_);
     channel_widget_    = new ChannelResponseWidget(state_);
     eye_widget_        = new EyeDiagramWidget();
-    pls_widget_        = new PLSStatusWidget();
 
     // Helper that wraps a panel in a vertical scroll area so docks always
     // honor the available height — content scrolls when window is too short
@@ -805,16 +825,14 @@ void MainWindow::buildLayout() {
     stream_bar_dock->setMinimumHeight(200);  // 8 stream rows + header need room
     addDockWidget(Qt::BottomDockWidgetArea, stream_bar_dock);
 
-    // Diagnostics dock: channel response, eye diagram, PLS status side-by-side.
+    // Diagnostics dock: channel response, and eye diagram side-by-side.
     auto* diag_split = new QSplitter(Qt::Horizontal);
     diag_split->setHandleWidth(1);
     diag_split->setChildrenCollapsible(false);
     diag_split->addWidget(channel_widget_);
     diag_split->addWidget(eye_widget_);
-    diag_split->addWidget(pls_widget_);
     diag_split->setStretchFactor(0, 3);
     diag_split->setStretchFactor(1, 3);
-    diag_split->setStretchFactor(2, 2);
     auto* diag_dock = makeDock("Diagnostics", diag_split,
                                 Qt::BottomDockWidgetArea, 360);
     diag_dock->setMinimumHeight(140);
@@ -850,18 +868,7 @@ void MainWindow::buildMenuBar() {
     // File
     auto* file_menu = menuBar()->addMenu("File");
     file_menu->addAction("New Config", [this]() {
-        {
-            std::lock_guard<std::mutex> lock(state_.mtx);
-            state_.applyPreset(1);     // reset to Standard
-        }
-        // Outside the lock: refresh panels (info panel re-locks) and
-        // notify the engine so the running DSP picks up the new config
-        // (FFT/modcod/FEC). Without onConfigChanged the engine kept the
-        // old topology and lost lock.
-        tx_panel_->refreshFromState();
-        info_panel_->refresh();
-        refreshPresetLabel();
-        engine_.onConfigChanged();
+        takePreset(1, "New config refused");   // Standard
     });
     file_menu->addSeparator();
     file_menu->addAction("Save Config…", [this]() { saveConfigInteractive(); });
@@ -881,7 +888,7 @@ void MainWindow::buildMenuBar() {
             iq_stop_action->setEnabled(true);
             statusBar()->showMessage("IQ recording: " + path, 3000);
         } else {
-            statusBar()->showMessage("Failed to open IQ file for write", 3000);
+            statusBar()->showMessage(QString::fromStdString(engine_.lastFileError()), 8000);
         }
     });
     connect(iq_stop_action, &QAction::triggered, this,
@@ -891,6 +898,12 @@ void MainWindow::buildMenuBar() {
         iq_stop_action->setEnabled(false);
         statusBar()->showMessage("IQ recording stopped", 3000);
     });
+    // The engine ends a recording by itself when the rate changes or the disk
+    // is full.
+    connect(file_menu, &QMenu::aboutToShow, this, [this, iq_rec_action, iq_stop_action]() {
+        iq_rec_action->setEnabled(!engine_.isIQRecording());
+        iq_stop_action->setEnabled(engine_.isIQRecording());
+    });
     file_menu->addAction("Replay IQ from WAV…", [this]() {
         QString path = QFileDialog::getOpenFileName(this,
             "Replay IQ", QString(), "IQ WAV (*.wav);;All files (*)");
@@ -898,7 +911,7 @@ void MainWindow::buildMenuBar() {
         if (engine_.startIQPlayback(path.toStdString())) {
             statusBar()->showMessage("Replaying IQ: " + path, 5000);
         } else {
-            statusBar()->showMessage("Failed to open IQ file (need 2-ch float WAV)", 5000);
+            statusBar()->showMessage(QString::fromStdString(engine_.lastFileError()), 8000);
         }
     });
     file_menu->addAction("Stop IQ replay", [this]() {
@@ -919,21 +932,14 @@ void MainWindow::buildMenuBar() {
     auto* preset_menu = menuBar()->addMenu("Presets");
     preset_menu->addAction("Manage Presets…", [this]() {
         PresetDialog dlg(state_, this);
-        connect(&dlg, &PresetDialog::presetLoaded, [this]() {
-            tx_panel_->refreshFromState();
-            info_panel_->refresh();
-            // The dialog applied a new preset to AppState; the running
-            // engine must rebuild DSP for the new FFT/modcod/FEC.
-            engine_.onConfigChanged();
-            refreshPresetLabel();
-        });
+        connect(&dlg, &PresetDialog::presetLoaded, this, &MainWindow::presetApplied);
         dlg.exec();
     });
     QAction* preset_list_anchor = preset_menu->addSeparator();
     // Slot list is rebuilt on every menu open so renames and newly-saved
     // slots appear without a restart (it used to be built once at startup,
     // so "Save Here" into an empty slot never showed up). Labels are
-    // 1-based to match the Ctrl+1..8 shortcuts.
+    // 1-based to match the Ctrl+number shortcuts.
     connect(preset_menu, &QMenu::aboutToShow,
             [this, preset_menu, preset_list_anchor]() {
         // Drop everything after the anchor separator.
@@ -955,23 +961,16 @@ void MainWindow::buildMenuBar() {
             std::lock_guard<std::mutex> lock(state_.mtx);
             for (size_t i = 0; i < NUM_PRESETS; ++i) {
                 if (!state_.presets[i].valid) continue;
-                rows.push_back({i, QString("%1: %2\tCtrl+%1")
-                                       .arg(i + 1)
-                                       .arg(state_.presets[i].name)});
+                QString label = QString("%1: %2").arg(i + 1).arg(state_.presets[i].name);
+                const QString key = presetShortcut(static_cast<int>(i));
+                if (!key.isEmpty()) label += "\t" + key;
+                rows.push_back({i, label});
             }
         }
         for (const auto& row : rows) {
             const size_t i = row.idx;
             preset_menu->addAction(row.label, [this, i]() {
-                {
-                    std::lock_guard<std::mutex> lock(state_.mtx);
-                    if (!state_.presets[i].valid) return;
-                    state_.applyPreset(static_cast<int>(i));
-                }
-                tx_panel_->refreshFromState();
-                info_panel_->refresh();
-                engine_.onConfigChanged();
-                refreshPresetLabel();
+                takePreset(static_cast<int>(i), QString("Preset %1 not applied").arg(i + 1));
             });
         }
     });
@@ -1042,7 +1041,7 @@ void MainWindow::buildMenuBar() {
     connect(constellation_widget_, &ConstellationWidget::evmDetailModeChanged,
             evm_action, &QAction::setChecked);
     // The per-point nearest-reference search is only affordable up to 64
-    // constellation points, so above 64-QAM the mode cannot run. Grey the
+    // constellation points, so above 64-QAM the mode cannot run. Gray the
     // item out and say why instead of silently doing nothing. Re-evaluated
     // whenever the modulation changes.
     refreshEvmDetailAction();
@@ -1079,7 +1078,7 @@ void MainWindow::buildMenuBar() {
     peak_action->setCheckable(true);
     peak_action->setToolTip(
         "Overlay a slowly-decaying maximum trace (amber) over the live "
-        "spectrum — catches transients and intermittent carriers.");
+        "spectrum, which catches transients and intermittent carriers.");
     connect(peak_action, &QAction::toggled, [this](bool on) {
         spectrum_widget_->setPeakHold(on);
     });
@@ -1088,7 +1087,7 @@ void MainWindow::buildMenuBar() {
     avg_action->setObjectName("act_avg");
     avg_action->setCheckable(true);
     avg_action->setToolTip(
-        "Exponential moving average of the spectrum trace — steadies the "
+        "Exponential moving average of the spectrum trace. It steadies the "
         "noise floor for eyeballing levels (the waterfall stays live).");
     connect(avg_action, &QAction::toggled, [this](bool on) {
         spectrum_widget_->setAveraging(on);
@@ -1129,9 +1128,9 @@ void MainWindow::buildMenuBar() {
     theme_action->setObjectName("act_theme");
     theme_action->setCheckable(true);
     theme_action->setToolTip(
-        "Switch the whole UI — panels, dialogs and the custom-painted "
-        "instruments (spectrum, constellation, eye, scope, meters) — to a "
-        "light palette. Signal colours stay the same in both themes.");
+        "Switch the whole UI (panels, dialogs, and the custom-painted "
+        "instruments: spectrum, constellation, eye, scope, meters) to a "
+        "light palette. Signal colors stay the same in both themes.");
     connect(theme_action, &QAction::toggled, this, [this](bool light) {
         applyTheme(light);
     });
@@ -1143,6 +1142,7 @@ void MainWindow::buildMenuBar() {
 
     // Engine
     auto* engine_menu = menuBar()->addMenu("Engine");
+    engine_menu->setToolTipsVisible(true);
 
     auto* start_action = engine_menu->addAction("Start Engine", [this]() {
         engine_.startup();
@@ -1159,20 +1159,14 @@ void MainWindow::buildMenuBar() {
     // cannot drift from AudioEngineConfig again.
     orbgrand_action->setChecked(engine_.engineConfig().use_orbgrand);
     orbgrand_action->setToolTip(
-        "Ordered Reliability Bits GRAND — a guessing decoder for SHORT, "
-        "HIGH-RATE codes. Off by default: layered min-sum BP is the "
-        "decoder for every rate this modem ships, and ORBGRAND's query "
-        "budget can only cover the redundancy at the two highest rates. "
-        "Where the budget is short the engine refuses the selection and "
-        "says so. Frame acceptance is always decided by Reed-Solomon plus "
-        "CRC, never by a decoder's own convergence flag.");
+        "A guessing decoder for short, high-rate codes. Not available on "
+        "this air interface yet: the setting is kept and has no effect.");
     connect(orbgrand_action, &QAction::toggled, [this](bool on) {
         auto cfg = engine_.engineConfig();
         cfg.use_orbgrand = on;
         engine_.setEngineConfig(cfg);
         statusBar()->showMessage(
-            on ? "Decoder: ORBGRAND requested — used only where its query "
-                 "budget covers the code (see Info → Engine)"
+            on ? "ORBGRAND is not available on this air interface yet; the decoder stays as it is"
                : "Decoder: layered min-sum BP", 5000);
     });
 
@@ -1219,36 +1213,21 @@ void MainWindow::buildMenuBar() {
                : "Channel Est: LS + pilot interpolation", 3000);
     });
 
-    auto* pwl_action = engine_menu->addAction("PWL LLR Demapper");
-    pwl_action->setObjectName("act_pwl");
-    pwl_action->setCheckable(true);
-    pwl_action->setChecked(true);
-    connect(pwl_action, &QAction::toggled, [this](bool on) {
-        auto cfg = engine_.engineConfig();
-        cfg.use_pwl_llr = on;
-        engine_.setEngineConfig(cfg);
-        statusBar()->showMessage(
-            on ? "Soft Demap: Piecewise-Linear"
-               : "Soft Demap: Max-Log MAP", 3000);
-    });
-
     auto* dd_action = engine_menu->addAction("Decision-Directed Channel Est.");
     dd_action->setObjectName("act_dd");
     dd_action->setCheckable(true);
     dd_action->setChecked(false);
     dd_action->setToolTip(
-        "After the pilot-based equalizer, hard-decide each data symbol "
-        "and treat it as an additional reference to refine the channel "
-        "estimate between pilots. Buys ~0.2–0.4 dB at marginal SNR for "
-        "the cost of one extra equalize + soft-demap pass per OFDM "
-        "symbol.");
+        "Uses the data symbols it has decided as extra references between "
+        "the pilots. Not available on this air interface yet: the setting is "
+        "kept and has no effect.");
     connect(dd_action, &QAction::toggled, [this](bool on) {
         auto cfg = engine_.engineConfig();
         cfg.use_dd_chest = on;
         engine_.setEngineConfig(cfg);
         statusBar()->showMessage(
-            on ? "Channel Est: Pilot + Decision-Directed refinement"
-               : "Channel Est: Pilot only", 3000);
+            on ? "Decision-directed estimation is not available on this air interface yet"
+               : "Channel Est: Pilot only", 5000);
     });
 
     auto* bicm_action = engine_menu->addAction("BICM-ID (Iterative Demap)");
@@ -1256,18 +1235,16 @@ void MainWindow::buildMenuBar() {
     bicm_action->setCheckable(true);
     bicm_action->setChecked(false);
     bicm_action->setToolTip(
-        "Iterative bit-interleaved coded modulation: alternate symbol "
-        "soft-demapping and LDPC decoding, exchanging extrinsic LLRs. "
-        "Each outer iteration adds CPU. 3 iterations typically yields "
-        "0.5–1.5 dB on QAM16+ at low-to-mid SNR. Replaces ORBGRAND / "
-        "BP for the codeword when active.");
+        "Goes back and forth between the demapper and the decoder. Not "
+        "available on this air interface yet: the setting is kept and has "
+        "no effect.");
     connect(bicm_action, &QAction::toggled, [this](bool on) {
         auto cfg = engine_.engineConfig();
         cfg.use_bicm_id = on;
         engine_.setEngineConfig(cfg);
         statusBar()->showMessage(
-            on ? "Decoder: BICM-ID (3 iterations)"
-               : "Decoder: per-codeword (ORBGRAND or BP)", 3000);
+            on ? "Iterative demapping is not available on this air interface yet"
+               : "Decoder: layered min-sum BP", 5000);
     });
 
     engine_menu->addSeparator();
@@ -1283,65 +1260,24 @@ void MainWindow::buildMenuBar() {
         cfg.papr.max_iterations = 8;
         cfg.papr.reserve_fraction = 0.05f;
         engine_.setEngineConfig(cfg);
-        engine_.onConfigChanged();
-        statusBar()->showMessage(
-            on ? "PAPR: Tone Reservation (7 dB target)"
-               : "PAPR: Disabled", 3000);
-    });
-
-    auto* rs_action = engine_menu->addAction("Reed-Solomon Outer Code");
-    rs_action->setObjectName("act_rs");
-    rs_action->setCheckable(true);
-    rs_action->setChecked(state_.modem.enable_rs_outer);
-    rs_action->setToolTip(
-        "Outer Reed-Solomon code for residual byte-error cleanup in the "
-        "LDPC waterfall region: 16 parity bytes per RS codeword, and the "
-        "LDPC payload is split into as many byte-interleaved codewords as "
-        "it needs (one per 255 bytes — two at the Short 8/9 and 9/10 "
-        "rates). The Info panel shows the codeword count and the exact "
-        "overhead for the current rate. When OFF, the engine relies on "
-        "LDPC plus the frame CRC alone.");
-    connect(rs_action, &QAction::toggled, [this](bool on) {
         {
+            // The reserved subcarriers carry no data, so the readouts count them.
             std::lock_guard<std::mutex> lock(state_.mtx);
-            state_.modem.enable_rs_outer = on;
+            state_.papr_reserve_fraction = on ? cfg.papr.reserve_fraction : 0.f;
         }
         engine_.onConfigChanged();
         if (info_panel_)        info_panel_->refresh();
         if (link_budget_panel_) link_budget_panel_->recompute();
         statusBar()->showMessage(
-            on ? "Reed-Solomon outer code: ON  (16 parity bytes per RS codeword)"
-               : "Reed-Solomon outer code: OFF  (LDPC only)", 4000);
+            on ? "PAPR: Tone Reservation (7 dB target)"
+               : "PAPR: Disabled", 3000);
     });
 
-    auto* hier_action = engine_menu->addAction("Hierarchical Modulation…");
-    hier_action->setToolTip(
-        "Open the hierarchical modulation configuration dialog. Choose "
-        "between 16 preset HP/LP layer pairings (QPSK/16-QAM through "
-        "1024-QAM/4096-QAM), or define a custom split for any base "
-        "modulation. Set α to control the HP/LP threshold gap.");
-    connect(hier_action, &QAction::triggered,
-            this, &MainWindow::openHierarchicalDialog);
-
-    auto* vcm_action = engine_menu->addAction("VCM Stereo Schedule");
-    vcm_action->setCheckable(true);
-    vcm_action->setChecked(false);
-    connect(vcm_action, &QAction::toggled, [this](bool on) {
-        auto cfg = engine_.engineConfig();
-        if (on) {
-            cfg.vcm = gw::createStereoVCM(
-                gw::Modulation::QPSK, gw::FECRate::Rate_1_2,
-                gw::Modulation::QAM64, gw::FECRate::Rate_3_4,
-                2, 2);
-        } else {
-            cfg.vcm.enabled = false;
-        }
-        engine_.setEngineConfig(cfg);
-        engine_.onConfigChanged();
-        statusBar()->showMessage(
-            on ? "VCM: QPSK½ + QAM64¾ stereo"
-               : "VCM: Disabled (uniform ModCod)", 3000);
-    });
+    auto* stereo_action = engine_menu->addAction("Stereo on Two Layers…");
+    stereo_action->setToolTip(
+        "Mid on a strong layer and Side on a weak one: weak signals keep the "
+        "program in mono, stronger ones get stereo.");
+    connect(stereo_action, &QAction::triggered, this, &MainWindow::openStereoDialog);
 
     (void)start_action;
     (void)stop_action;
@@ -1388,39 +1324,26 @@ void MainWindow::buildMenuBar() {
 // =========================================================================
 
 void MainWindow::buildStatusBar() {
-    status_sync_ = new QLabel("○ UNLOCKED");
+    status_sync_ = new QLabel("○ Searching...");
     status_sync_->setStyleSheet("color:#FF9F0A;font-size:11px;");
     status_sync_->setMinimumWidth(90);
     status_sync_->setToolTip(
-        "Receive synchronization state: Searching, Acquiring, Locked, "
-        "Tracking, or Lost. Green = locked; amber = transitioning; "
-        "red = lost.");
+        "What is being received: Searching..., Signal found, acquiring..., "
+        "the mode (modulation and code rate), or Signal found, too weak. "
+        "Green = receiving; amber = no lock yet; red = too weak.");
 
-    status_snr_ = new QLabel("SNR  0.0 dB");
+    status_snr_ = new QLabel("SNR  —");
     status_snr_->setStyleSheet("color:#8E8E93;font-size:11px;"
                                "font-family:'SF Mono',Menlo,'DejaVu Sans Mono',monospace;");
     status_snr_->setMinimumWidth(90);
     status_snr_->setToolTip("Post-equalization signal-to-noise ratio "
                              "estimate from pilot residuals.");
 
-    // Live modcod as signaled in the PLS header — i.e. the modulation/FEC the
-    // transmitter actually selected after AMC/VCM, which may differ from the
-    // configured TX modcod. Updated from DataBridge::plsUpdated.
-    status_modcod_ = new QLabel("MODCOD —");
-    status_modcod_->setStyleSheet("color:#8E8E93;font-size:11px;"
-                                  "font-family:'SF Mono',Menlo,'DejaVu Sans Mono',monospace;");
-    status_modcod_->setMinimumWidth(150);
-    status_modcod_->setToolTip(
-        "Live PLS-signaled modcod — the modulation and FEC rate actually "
-        "carried in the received signaling header (post-AMC / VCM), which "
-        "may differ from the configured TX modcod. Shows the VCM slot index "
-        "when a VCM schedule is active.");
-
     // Engine state — TX/RX frame counters so the user can SEE the engine
     // working. "TX 0  RX 0" while nothing's transmitting; counters tick
     // up at ~30 fps once TX is enabled. Green when frames are flowing,
     // amber if engine is running but no frames, red if engine is stopped.
-    status_engine_ = new QLabel("ENGINE — starting…");
+    status_engine_ = new QLabel("ENGINE: starting…");
     status_engine_->setStyleSheet("color:#FF9F0A;font-size:11px;"
                                    "font-family:'SF Mono',Menlo,'DejaVu Sans Mono',monospace;");
     status_engine_->setMinimumWidth(150);
@@ -1452,8 +1375,6 @@ void MainWindow::buildStatusBar() {
     statusBar()->addWidget(new QLabel("  "));
     statusBar()->addWidget(status_snr_);
     statusBar()->addWidget(new QLabel("  "));
-    statusBar()->addWidget(status_modcod_);
-    statusBar()->addWidget(new QLabel("  "));
     statusBar()->addWidget(status_engine_);
     statusBar()->addPermanentWidget(status_audio_);
     statusBar()->addPermanentWidget(new QLabel("  "));
@@ -1462,10 +1383,156 @@ void MainWindow::buildStatusBar() {
     statusBar()->addPermanentWidget(status_preset_);
     statusBar()->addPermanentWidget(new QLabel("  "));
 
-    // Colour every label that carries an inline stylesheet through the
+    // Color every label that carries an inline stylesheet through the
     // theme tokens, and seed the preset name from AppState.
     restyleStatusBar();
     refreshPresetLabel();
+}
+
+// =========================================================================
+// Session persistence
+// =========================================================================
+
+QString MainWindow::sessionFilePath() const {
+    QString dir;
+    if (QSettings::defaultFormat() != QSettings::NativeFormat) {
+        // The application moved its settings store (the walker points it at a
+        // scratch directory); the session file goes beside it, never into the
+        // operator's real per-user location.
+        dir = QFileInfo(UiSettings().fileName()).absolutePath();
+    } else {
+        dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    }
+    if (dir.isEmpty()) return {};
+    return QDir(dir).filePath(QStringLiteral("session.json"));
+}
+
+void MainWindow::loadSessionAtStart() {
+    const QString path = sessionFilePath();
+    if (path.isEmpty()) return;
+    LoadResult r;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        r = loadSessionState(state_, path.toStdString());
+    }
+    QString notice;
+    // What the last exit could not save (see saveSessionAtExit). Shown once.
+    QString unsaved;
+    {
+        const QString np = path + QStringLiteral(".notice");
+        QFile nf(np);
+        if (nf.open(QIODevice::ReadOnly)) {
+            unsaved = QString::fromUtf8(nf.readAll()).trimmed();
+            nf.close();
+            QFile::remove(np);
+        }
+    }
+    switch (r.status) {
+    case LoadResult::Status::NoFile:
+        if (unsaved.isEmpty()) return;
+        break;
+    case LoadResult::Status::Loaded:
+        if (!r.notes.empty())
+            notice = QString("Session restored with %1 correction(s); first: %2")
+                         .arg(r.notes.size())
+                         .arg(QString::fromStdString(r.notes.front()));
+        break;
+    case LoadResult::Status::Refused: {
+        // State is untouched (defaults). Move the file aside so exit does not
+        // overwrite what the user may want to recover.
+        // An earlier refused file is never replaced: take the first free
+        // name (session.json.refused, then .refused.1, .refused.2, ...).
+        QString aside = path + QStringLiteral(".refused");
+        for (int n = 1; QFileInfo::exists(aside) && n < 1000; ++n)
+            aside = path + QStringLiteral(".refused.") + QString::number(n);
+        const bool moved = !QFileInfo::exists(aside) && QFile::rename(path, aside);
+        if (!moved) session_save_blocked_ = true;
+        notice = QString("Saved session not loaded, starting with defaults: %1 (%2)")
+                     .arg(QString::fromStdString(r.message),
+                          moved ? QString("the file was kept as %1")
+                                      .arg(QFileInfo(aside).fileName())
+                                : QString("the file was left in place and will not be overwritten"));
+        break;
+    }
+    }
+    if (!unsaved.isEmpty()) {
+        notice = notice.isEmpty() ? unsaved : unsaved + QStringLiteral("  ") + notice;
+    }
+    // Panels mirror AppState; the engine has not started, so no rebuild.
+    if (r.status == LoadResult::Status::Loaded) {
+        tx_panel_->refreshFromState();
+        link_budget_panel_->refreshFromState();
+        tuning_panel_->refreshFromState();
+        stream_panel_->refreshFromState();
+        info_panel_->refresh();
+        refreshPresetLabel();
+    }
+    if (!notice.isEmpty()) {
+        // Non-blocking, and after the window and the engine have settled so
+        // the first status message does not replace it at once.
+        QTimer::singleShot(800, this, [this, notice]() {
+            statusBar()->showMessage(notice, 20000);
+        });
+    }
+}
+
+void MainWindow::saveSessionAtExit() {
+    if (session_save_blocked_) return;
+    const QString path = sessionFilePath();
+    if (path.isEmpty()) return;
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+        const QString why = QStringLiteral("could not create ") +
+                            QFileInfo(path).absolutePath();
+        qWarning("Session not saved: %s", qPrintable(why));
+        statusBar()->showMessage("Session not saved: " + why, 8000);
+        return;
+    }
+    bool ok;
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        ok = saveSessionState(state_, path.toStdString(), err);
+    }
+    const QString notice_path = path + QStringLiteral(".notice");
+    if (ok) {
+        QFile::remove(notice_path);   // a stale report from an earlier exit
+    } else {
+        // saveSessionState wrote nothing: the session file from the earlier
+        // run is untouched. Exit goes on, so leave the reason beside it for
+        // the next start to show (the window is closing, and a GUI build has
+        // no console).
+        const QString why = QString::fromStdString(err);
+        qWarning("Session not saved: %s", qPrintable(why));
+        statusBar()->showMessage("Session not saved: " + why, 8000);
+        const QString text =
+            QStringLiteral("Your last session could not be saved: ") + why +
+            QStringLiteral(" The session file from before that run was kept.");
+        QFile nf(notice_path);
+        if (!nf.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            nf.write(text.toUtf8()) < 0) {
+            qWarning("Session notice not written to %s", qPrintable(notice_path));
+        }
+    }
+}
+
+bool MainWindow::takePreset(int slot, const QString& refused) {
+    const std::string why = loadPreset(state_, slot);
+    if (!why.empty()) {
+        statusBar()->showMessage(refused + ": " + QString::fromStdString(why), 8000);
+        return false;
+    }
+    presetApplied();
+    return true;
+}
+
+void MainWindow::presetApplied() {
+    // The panels take the state lock themselves.
+    tx_panel_->refreshFromState();
+    stream_panel_->refreshFromState();   // a stereo preset sets the channels
+    info_panel_->refresh();
+    link_budget_panel_->recompute();
+    refreshPresetLabel();
+    engine_.onConfigChanged();
 }
 
 // =========================================================================
@@ -1479,6 +1546,7 @@ void MainWindow::closeEvent(QCloseEvent* e) {
     settings.setValue("geometry",    saveGeometry());
     settings.setValue("windowState", saveState());
     saveUiPrefs();
+    saveSessionAtExit();
     QMainWindow::closeEvent(e);
 }
 
@@ -1490,40 +1558,29 @@ void MainWindow::buildKeyboardShortcuts() {
     // F5 — TX toggle
     auto* tx_toggle = new QShortcut(QKeySequence(Qt::Key_F5), this);
     connect(tx_toggle, &QShortcut::activated, [this]() {
-        bool now;
         {
             std::lock_guard<std::mutex> lock(state_.mtx);
             state_.tx_enabled = !state_.tx_enabled;
-            now = state_.tx_enabled;   // read under the lock, use the local
         }
         tx_panel_->refreshFromState();
-        statusBar()->showMessage(now ? "TX ON" : "TX OFF", 2000);
+        announceTx();
     });
 
-    // Ctrl+1..Ctrl+8 — Preset recall. Slot N maps to Ctrl+(N+1) so all 8
-    // presets are reachable AND the toast label matches the key (previously
+    // Ctrl+1..Ctrl+9 and Ctrl+0 — Preset recall, the first ten slots, so they
+    // are reachable AND the toast label matches the key (previously
     // the F1+i scheme collided with F1=Help / F5=TX, leaving presets 0 and 4
-    // unreachable, and the label index didn't match the key). Ctrl+1..8 don't
-    // collide with Help/TX/engine (F-keys) or save/load (Ctrl+S/O). Preset
-    // apply mutates ofdm/frame/modem under the state mutex, then the GUI
-    // thread refreshes panels OUTSIDE the lock (info panel takes the lock
-    // itself, so we must not hold it during refresh).
+    // unreachable, and the label index didn't match the key). Ctrl+numbers don't
+    // collide with Help/TX/engine (F-keys) or save/load (Ctrl+S/O).
     for (int i = 0; i < static_cast<int>(NUM_PRESETS); ++i) {
-        auto* sc = new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i + 1)), this);
+        if (presetShortcut(i).isEmpty()) continue;
+        auto* sc = new QShortcut(QKeySequence(presetShortcut(i)), this);
         connect(sc, &QShortcut::activated, [this, i]() {
+            if (!takePreset(i, QString("Preset %1 not applied").arg(i + 1))) return;
             QString preset_name;
             {
                 std::lock_guard<std::mutex> lock(state_.mtx);
-                if (!state_.presets[static_cast<size_t>(i)].valid) return;
-                state_.applyPreset(i);
-                preset_name  = QString::fromUtf8(
-                    state_.presets[static_cast<size_t>(i)].name);
+                preset_name = QString::fromUtf8(state_.presets[static_cast<size_t>(i)].name);
             }
-            // Outside the lock: refresh widgets and notify engine.
-            tx_panel_->refreshFromState();
-            info_panel_->refresh();
-            engine_.onConfigChanged();
-            refreshPresetLabel();
             statusBar()->showMessage(
                 QString("Preset %1: %2").arg(i + 1).arg(preset_name), 2000);
         });
@@ -1557,23 +1614,161 @@ void MainWindow::buildKeyboardShortcuts() {
 // Config save/load (File menu + Ctrl+S/Ctrl+O)
 // =========================================================================
 
+// =========================================================================
+// What a keyed transmitter is doing
+// =========================================================================
+
+void MainWindow::announceTx() {
+    tx_said_ = TxSaid::Nothing;   // say it again, whatever it is
+    tx_progress_.restart();
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        tx_frames_seen_ = state_.stats.frames_tx + state_.engine_status.carrier2.stats.frames_tx;
+    }
+    watchTx();
+}
+
+void MainWindow::watchTx() {
+    bool on;
+    uint64_t frames;
+    int radio;
+    QString mode, engine_refusal, second_note;
+    LinkRateInputs in;
+    // With carrier 2 built: whether each carrier has an enabled stream.
+    bool second_on = false, second_refused = false, first_bare = false, second_bare = false;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        on     = state_.tx_enabled;
+        // The frames of both carriers: one may send while the other cannot.
+        const CarrierReadout& second = state_.engine_status.carrier2;
+        frames = state_.stats.frames_tx + second.stats.frames_tx;
+        if (state_.carrier2.enabled && second.enabled) {
+            second_on      = second.running;
+            second_refused = !second.running;
+            second_note    = QString::fromStdString(second.note);
+            uint32_t enabled = 0;
+            for (size_t i = 0; i < MAX_STREAMS; ++i)
+                if (state_.stream_configs[i].enabled) enabled |= 1u << i;
+            first_bare  = second.running && state_.carrier1StreamMask() == 0;
+            second_bare = second.running && (state_.carrier2.stream_mask & enabled) == 0;
+        }
+        radio  = state_.engine_status.radio_audio_state;
+        engine_refusal = QString::fromStdString(state_.engine_status.link_refusal);
+        mode = state_.frame.layered_mode != 0
+            ? QString::fromStdString(linkModeName(state_.frame.layered_mode))
+            : QString("%1 / %2").arg(
+                  QString::fromUtf8(modulationName(state_.ofdm.modulation)),
+                  QString::fromUtf8(fecRateName(state_.frame.fec_rate)));
+        in = linkRateInputs(state_);
+    }
+    // The readouts are redrawn when what the engine refuses changes.
+    if (engine_refusal != link_refusal_seen_) {
+        link_refusal_seen_ = engine_refusal;
+        if (engine_refusal.isEmpty()) tx_progress_.restart();   // counted from its end
+        info_panel_->refresh();
+        link_budget_panel_->recompute();
+    }
+    if (!on) {
+        tx_panel_->setTxBlocked(QString());
+        // Said after the key only: a transmitter switched off by loading a
+        // file has its own message.
+        if (tx_said_ == TxSaid::Nothing)
+            statusBar()->showMessage(QString("TX OFF  ·  %1 stays loaded").arg(mode), 3000);
+        tx_said_ = TxSaid::Off;
+        return;
+    }
+    const bool sent = frames != tx_frames_seen_;
+    tx_frames_seen_ = frames;
+    if (sent || !tx_progress_.isValid()) tx_progress_.restart();
+
+    // What keeps one carrier off the air although the other may send.
+    QStringList silent;
+    if (first_bare) silent << "Carrier 1 sends nothing: it has no enabled stream.";
+    else if (second_on && !engine_refusal.isEmpty()) silent << "Carrier 1 sends nothing: " + engine_refusal;
+    if (second_bare) silent << "Carrier 2 sends nothing: it has no enabled stream.";
+    else if (second_refused && !second_note.isEmpty()) silent << "Carrier 2 sends nothing: " + second_note;
+    else if (second_on && second_note.contains("Carrier 2 sends nothing")) silent << second_note;
+
+    QString why;
+    bool refused = true;   // false: nothing is known against it
+    if (engine_.isStarting()) {
+        why = "the engine is starting.";
+    } else if (!engine_.isRunning()) {
+        why = "the engine is stopped. Press F9 to start it.";
+    } else if (radio == 2) {
+        why = "the audio device stopped. Check its connection.";
+    } else if (radio == 3) {
+        why = "the audio output is not taking samples. Choose another device.";
+    } else {
+        refused = false;
+        if (!sent) {
+            // The rate function refuses what the settings alone rule out; the
+            // engine keeps what only it can tell.
+            const LinkRate rate = carrierLinkRate(in, 0);
+            if (!rate.ok) {
+                why = QString::fromStdString(rate.refusal);
+                refused = true;
+            } else {
+                if (tx_refused_) tx_progress_.restart();   // the refusal ended just now
+                // Up to one frame passes between two frames going out.
+                const qint64 limit_ms = 10000 + static_cast<qint64>(rate.frame_s * 1000.0);
+                const qint64 waited = tx_progress_.elapsed();
+                // A second lets a corrected setting reach the engine. With carrier 2
+                // running, its next frame is waited for too before carrier 1's refusal
+                // is taken for the station's.
+                const qint64 second_ms = second_on
+                    ? static_cast<qint64>(carrierLinkRate(in, 1).frame_s * 1000.0) : 0;
+                if (first_bare && second_bare && waited > 1000)
+                    why = "neither carrier has an enabled stream. Assign one in the stream "
+                          "panel, or turn carrier 2 off.";
+                else if (!engine_refusal.isEmpty() && waited > 1000 + second_ms)
+                    why = engine_refusal;
+                else if (waited > limit_ms)
+                    why = QString("no frame has gone out for %1 s. See the Info panel.")
+                              .arg(limit_ms / 1000);
+            }
+        }
+    }
+    // The time without a frame counts from the end of a refusal or a stop.
+    if (!refused && tx_refused_) tx_progress_.restart();
+    tx_refused_ = refused;
+    tx_panel_->setTxBlocked(why, silent.join(" "));
+    if (!why.isEmpty()) {
+        if (tx_said_ != TxSaid::Blocked || why != tx_why_)
+            statusBar()->showMessage("TX ON, but nothing is sent: " + why, 8000);
+        tx_said_ = TxSaid::Blocked;
+        tx_why_  = why;
+    } else if (sent) {
+        if (tx_said_ != TxSaid::Sending)
+            statusBar()->showMessage(QString("TX ON  ·  %1  ·  transmitting").arg(mode), 3000);
+        tx_said_ = TxSaid::Sending;
+    } else if (tx_said_ == TxSaid::Nothing) {
+        statusBar()->showMessage(QString("TX ON  ·  %1  ·  starting").arg(mode), 3000);
+        tx_said_ = TxSaid::Quiet;
+    }
+}
+
 void MainWindow::saveConfigInteractive() {
     QString path = QFileDialog::getSaveFileName(
         this, "Save Configuration", "groundwave_config.json",
         "JSON Files (*.json)");
     if (path.isEmpty()) return;
-    bool ok;
-    std::string err;
+    saveConfigTo(path);
+}
+
+bool MainWindow::saveConfigTo(const QString& path) {
+    // The engine takes the state lock several times a tick: copy under it and
+    // write outside it, so a slow folder does not stop the transmitter.
+    auto copy = std::make_unique<AppState>();
     {
-        // Serialize under the lock — the engine thread writes stats /
-        // spectrum into AppState every tick, so an unsynchronized read can
-        // serialize torn values (UB).
         std::lock_guard<std::mutex> lock(state_.mtx);
-        ok = gw::saveConfigToFile(state_, path.toStdString(), &err);
+        detail::copyConfigFields(*copy, state_);
     }
-    if (ok) {
+    if (test_before_disk_) test_before_disk_();
+    std::string err;
+    if (gw::saveConfigToFile(*copy, path.toStdString(), &err)) {
         statusBar()->showMessage("Config saved: " + path, 3000);
-        return;
+        return true;
     }
     // The write is atomic (temp file + rename), so a failure means nothing
     // was overwritten — but the user still needs the reason, not "Save
@@ -1584,6 +1779,7 @@ void MainWindow::saveConfigInteractive() {
     statusBar()->showMessage("Save failed: " + why, 6000);
     QMessageBox::warning(this, "Save failed",
                           QString("Could not save %1.\n\n%2").arg(path, why));
+    return false;
 }
 
 void MainWindow::loadConfigInteractive() {
@@ -1591,18 +1787,39 @@ void MainWindow::loadConfigInteractive() {
         this, "Load Configuration", "",
         "JSON Files (*.json)");
     if (path.isEmpty()) return;
+    loadConfigFrom(path);
+}
+
+bool MainWindow::loadConfigFrom(const QString& path) {
     bool ok;
     // The loader clamps out-of-range fields and reports each repair. A
     // config that loaded with fields silently clamped used to look
     // identical to one that loaded clean.
     std::vector<std::string> messages;
+    bool tx_was_on = false;
     {
-        // Mutate AppState under the lock; the engine thread reads
-        // ofdm/frame/modem every tick. deserializeConfig does NOT
-        // re-lock, so holding state_.mtx here is safe (no recursion),
-        // and the values are range-validated inside the deserializer.
+        // Read and check the file into a copy with the lock free (the disk may
+        // be slow), then put the result in place under it.
+        auto copy = std::make_unique<AppState>();
+        {
+            std::lock_guard<std::mutex> lock(state_.mtx);
+            detail::copyConfigFields(*copy, state_);
+        }
+        if (test_before_disk_) test_before_disk_();
+        ok = gw::loadConfigFromFile(path.toStdString(), *copy, &messages);
         std::lock_guard<std::mutex> lock(state_.mtx);
-        ok = gw::loadConfigFromFile(path.toStdString(), state_, &messages);
+        tx_was_on = state_.tx_enabled;
+        if (ok) {
+            detail::copyConfigFields(state_, *copy);
+            state_.tx_enabled = false;
+        }
+        // A configuration never keys the transmitter: the loader leaves
+        // tx_enabled false. Hold it to that here as well, on the load path
+        // and nowhere else, so a regression in the loader cannot transmit.
+        if (ok && state_.tx_enabled) {
+            state_.tx_enabled = false;
+            messages.push_back("transmit was switched on by the file; it is off");
+        }
         if (ok) {
             // Clear stale live visualization/measurements so the display
             // doesn't show the previous config's constellation/levels/sync
@@ -1624,7 +1841,9 @@ void MainWindow::loadConfigInteractive() {
         refreshPresetLabel();
         engine_.onConfigChanged();
         if (messages.empty()) {
-            statusBar()->showMessage("Config loaded: " + path, 3000);
+            statusBar()->showMessage(
+                tx_was_on ? "Config loaded: " + path + "  (TX is off; switch it on again)"
+                          : "Config loaded: " + path, 5000);
         } else {
             statusBar()->showMessage(
                 QString("Config loaded with %1 correction(s): %2")
@@ -1646,6 +1865,7 @@ void MainWindow::loadConfigInteractive() {
                               QString("Could not load %1.\n\n%2")
                                   .arg(path, why));
     }
+    return ok;
 }
 
 // =========================================================================
@@ -1677,52 +1897,28 @@ void MainWindow::exportSpectrumPNG() {
 // Enhanced About Dialog
 // =========================================================================
 
-void MainWindow::openHierarchicalDialog() {
-    // Non-modal tool palette (see showDeviceDialog): configure layers
-    // while watching the constellation/hier-flow react.
-    if (hier_dlg_) {
-        hier_dlg_->raise();
-        hier_dlg_->activateWindow();
-        // Re-sync the TX panel's Hier indicator with AppState on this path
-        // too — accepted/rejected are not the only ways back here.
-        if (tx_panel_) tx_panel_->refreshFromState();
+void MainWindow::openStereoDialog() {
+    // Non-modal tool palette (see showDeviceDialog).
+    if (stereo_dlg_) {
+        stereo_dlg_->raise();
+        stereo_dlg_->activateWindow();
         return;
     }
-    // Seed the dialog from the engine's current hier config (the engine
-    // is authoritative for what's actually running).
-    auto* dlg = new gw::HierarchicalDialog(engine_.engineConfig(), this);
-    hier_dlg_ = dlg;
+    LinkRateInputs in;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        in = linkRateInputs(state_);
+    }
+    auto* dlg = new StereoDialog(in, this);
+    stereo_dlg_ = dlg;
     dlg->setWindowFlag(Qt::Tool);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     connect(dlg, &QDialog::accepted, this, [this, dlg]() {
-        auto cfg = dlg->engineConfig();
-        // Push to engine (triggers initDSP rebuild on next sync).
-        engine_.setEngineConfig(cfg);
-        // Mirror into AppState so panels (TX, LinkBudget) see the new
-        // config. Done under the state mutex.
-        {
-            std::lock_guard<std::mutex> lock(state_.mtx);
-            state_.hier = cfg.hier;
-        }
-        engine_.onConfigChanged();
-        if (tx_panel_)         tx_panel_->refreshFromState();
-        if (link_budget_panel_) link_budget_panel_->recompute();
-        if (info_panel_)        info_panel_->refresh();
-        QString summary;
-        if (!cfg.hier.enabled) {
-            summary = "Hierarchical: Disabled";
-        } else {
-            summary = QString("Hierarchical: %1 (α=%2)")
-                          .arg(QString::fromUtf8(
-                                   gw::hierarchicalModeName(cfg.hier.mode)))
-                          .arg(cfg.hier.alpha, 0, 'f', 2);
-        }
-        statusBar()->showMessage(summary, 4000);
-    });
-    // On Cancel re-read the unchanged state, so the TX panel's Hier
-    // indicator and status line match what is configured.
-    connect(dlg, &QDialog::rejected, this, [this]() {
-        if (tx_panel_) tx_panel_->refreshFromState();
+        const uint8_t mode = dlg->selectedMode();
+        tx_panel_->setStereoMode(mode);
+        stream_panel_->refreshFromState();   // a stereo mode sets the channels
+        statusBar()->showMessage(mode != 0 ? "Stereo on two layers: on" : "Stereo on two layers: off",
+                                 4000);
     });
     dlg->show();
 }
@@ -1746,8 +1942,8 @@ void MainWindow::showAboutDialog() {
     l->addWidget(title);
 
     // Subtitle
-    auto* sub = new QLabel("Digital voice, down to earth\nDigital audio over FM SCA — open OFDM, open codecs");
-    // Foreground-only colours come from the theme tokens: an inline colour
+    auto* sub = new QLabel("Digital voice, down to earth\nDigital audio over FM SCA: open OFDM, open codecs");
+    // Foreground-only colors come from the theme tokens: an inline color
     // outranks the light sheet, and a near-white one on the light dialog
     // ground is unreadable.
     sub->setStyleSheet(QString("color: %1; font-size: 13px; line-height: 1.4;")
@@ -1762,10 +1958,9 @@ void MainWindow::showAboutDialog() {
         "Framework:  Qt %2 · C++17\n\n"
         "Features:\n"
         "  BPSK → 4096-QAM  ·  LDPC FEC 1/4 → 9/10\n"
-        "  Layered min-sum BP (ORBGRAND opt-in)  ·  MMSE + Wiener\n"
-        "  PWL LLR  ·  PAPR tone reservation\n"
-        "  Hierarchical modulation  ·  VCM superframe\n"
-        "  PLS auto-detect  ·  Opus audio codec\n"
+        "  Layered min-sum decoder  ·  MMSE + Wiener channel estimate\n"
+        "  PAPR tone reservation\n"
+        "  Opus audio codec\n"
         "  SNR/link budget  ·  FM SCA channel model")
         .arg(GW_BUILD_DATE)
         .arg(QT_VERSION_STR));
@@ -1779,7 +1974,7 @@ void MainWindow::showAboutDialog() {
 
     // Shortcuts reference
     auto* shortcuts = new QLabel(
-        "Shortcuts:  Ctrl+1-8 Presets · F5 TX · F9/F10 Engine · Ctrl+S/O Config · Ctrl+E Export");
+        "Shortcuts:  Ctrl+1-9, 0 Presets · F5 TX · F9/F10 Engine · Ctrl+S/O Config · Ctrl+E Export");
     shortcuts->setStyleSheet(QString("color: %1; font-size: 10px;")
                                  .arg(style::textFaint().name()));
     shortcuts->setWordWrap(true);
@@ -1804,6 +1999,52 @@ void MainWindow::showAboutDialog() {
 // Hardware Audio Device Selection
 // =========================================================================
 
+// What the Automatic entry's tooltip says besides the rate: why the choice
+// is shared mode (Windows) and which direction the audio system resamples.
+static QString automaticRateNote(const DeviceRateChoice& choice) {
+    QString note = QString::fromStdString(choice.shared_notice);
+    if (!choice.resample_notice.empty() &&
+        choice.shared_notice.find(choice.resample_notice) == std::string::npos) {
+        if (!note.isEmpty()) note += QLatin1Char(' ');
+        note += QString::fromStdString(choice.resample_notice);
+    }
+    return note;
+}
+
+void MainWindow::refreshDeviceRates() {
+    if (!tx_panel_) return;
+    if (!engine_.engineConfig().use_hw_audio) {
+        tx_panel_->setAvailableSampleRates({}, false);
+        return;
+    }
+    tx_panel_->setAvailableSampleRates(engine_.supportedSampleRates(), true);
+    // The shared list is empty for devices that share no rate, and the
+    // engine's rule still gives a rate then; ask the rule itself.
+    const DeviceRateChoice choice = engine_.automaticDeviceRate();
+    tx_panel_->setAutomaticRate(choice.rate, automaticRateNote(choice));
+}
+
+void MainWindow::refreshAutomaticRateLabel() {
+    if (!tx_panel_ || !engine_.engineConfig().use_hw_audio) return;
+    uint32_t stored;
+    bool     automatic;
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        stored    = state_.modem.sample_rate;
+        automatic = state_.device_rate_automatic;
+    }
+    // The engine writes the resolved rate to modem.sample_rate before it
+    // says so. Nothing to do while the panel already names that rate. The
+    // choice is the one the engine's own build resolved and published: this
+    // runs on the GUI thread for every notice, so it asks no device (a device
+    // query takes a COM round trip and a context start). The query of
+    // refreshDeviceRates() runs only when the device selection changes.
+    if (!automatic || stored == tx_panel_->automaticRate()) return;
+    DeviceRateChoice choice;
+    if (!engine_.resolvedAutomaticChoice(choice)) return;
+    tx_panel_->setAutomaticRate(choice.rate, automaticRateNote(choice));
+}
+
 void MainWindow::showDeviceDialog() {
     // Non-modal tool palette: keep the meters/spectrum visible while
     // choosing devices. Single instance while open; recreated per open so
@@ -1818,7 +2059,7 @@ void MainWindow::showDeviceDialog() {
     dlg->setWindowFlag(Qt::Tool);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     // Seed the dialog with the engine's current audio config so it opens
-    // reflecting reality and "Apply" with no change doesn't disable HW. (#29)
+    // reflecting reality and "Apply" with no change doesn't disable HW.
     {
         auto cfg = engine_.engineConfig();
         HWAudioConfig sel;
@@ -1870,11 +2111,7 @@ void MainWindow::showDeviceDialog() {
         // Refresh the TX panel's sample-rate combo with the rates this
         // specific device pair actually supports. If HW audio is disabled
         // (loopback), revert to the standard hardcoded list.
-        if (hw_on) {
-            tx_panel_->setAvailableSampleRates(engine_.supportedSampleRates());
-        } else {
-            tx_panel_->setAvailableSampleRates({});
-        }
+        refreshDeviceRates();
 
         auto devName = [](const std::string& name) {
             return name.empty() ? QString("system default")
@@ -1930,9 +2167,9 @@ void MainWindow::setOperateMode(bool on) {
     }
     operate_mode_ = on;
     statusBar()->showMessage(
-        on ? "Operate mode — engineering panels hidden (View menu or "
+        on ? "Operate mode: engineering panels hidden (View menu or "
              "toolbar restores the full cockpit)"
-           : "Engineer mode — full cockpit", 3000);
+           : "Engineer mode: full cockpit", 3000);
 }
 
 void MainWindow::showWelcomeTour() {
@@ -1950,7 +2187,7 @@ void MainWindow::showWelcomeTour() {
     auto* icon = new QLabel;
     icon->setPixmap(QPixmap(":/icon/groundwave_32.png"));
     head->addWidget(icon);
-    auto* title = new QLabel("Groundwave — digital voice, down to earth");
+    auto* title = new QLabel("Groundwave: digital voice, down to earth");
     title->setStyleSheet(QString("font-size: 16px; color: %1;")
                              .arg(style::textMain().name()));
     head->addWidget(title, 1);
@@ -1960,10 +2197,10 @@ void MainWindow::showWelcomeTour() {
         "<style>li { margin-bottom: 7px; }</style>"
         "<ul>"
         "<li><b>Transmit:</b> press <b>TX</b> on the Controls panel (or "
-        "<b>F5</b>). The built-in loopback runs the full TX→RX chain — no "
-        "hardware needed. Presets load with <b>Ctrl+1…8</b>.</li>"
-        "<li><b>Tune by hand:</b> drag the blue band lines on the spectrum "
-        "— the center line moves Fc, the edges set the bandwidth.</li>"
+        "<b>F5</b>). The built-in loopback runs the full TX→RX chain, with no "
+        "hardware needed. Presets load with <b>Ctrl+1</b> to <b>Ctrl+9</b> and <b>Ctrl+0</b>.</li>"
+        "<li><b>Tune by hand:</b> drag the blue band lines on the spectrum"
+        ": the center line moves Fc, the edges set the bandwidth.</li>"
         "<li><b>Look around:</b> right-drag zooms the frequency axis, "
         "Ctrl+wheel zooms at the pointer, double-click resets.</li>"
         "<li><b>Simplify:</b> <b>Operate mode</b> (toolbar) hides the "

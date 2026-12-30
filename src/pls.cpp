@@ -40,6 +40,29 @@ uint8_t plsCRC8(const uint8_t* data, size_t bytes) {
 }
 
 // =========================================================================
+// Field validity
+// =========================================================================
+
+bool plsFieldsValid(const PLSBlock& pls) {
+    if (static_cast<uint8_t>(pls.modulation) >
+        static_cast<uint8_t>(Modulation::QAM4096)) return false;
+    if (static_cast<uint8_t>(pls.fec_rate) >
+        static_cast<uint8_t>(FECRate::Rate_9_10)) return false;
+    if (pls.vcm_total < 1 ||
+        static_cast<size_t>(pls.vcm_total) > VCM_MAX_SLOTS) return false;
+    if (pls.vcm_slot >= pls.vcm_total) return false;
+    if (pls.vcm_active) {
+        // A sender sets the VCM flag only for a superframe of two or more
+        // slots (see AudioEngine::emitFrame).
+        if (pls.vcm_total < 2) return false;
+    } else {
+        // A uniform link sends slot 0 of 1.
+        if (pls.vcm_slot != 0 || pls.vcm_total != 1) return false;
+    }
+    return true;
+}
+
+// =========================================================================
 // Shared payload packing + first-order Reed-Muller RM(1,4) FEC
 // =========================================================================
 
@@ -53,13 +76,13 @@ void packRaw(const PLSBlock& pls, uint8_t raw[4]) {
     // nothing else. FECRate::None (255) would be masked to 15 here and
     // rejected by unpackRaw at the far end, so it is refused up front in
     // the config validator (validateParams) rather than being transmitted
-    // as an unsignalled rate.
+    // as an unsignaled rate.
     uint8_t fec_val = static_cast<uint8_t>(pls.fec_rate) & 0x0F;
     uint8_t vcm_act = pls.vcm_active ? 1 : 0;
     uint8_t slot    = pls.vcm_slot & 0x1F;
     uint8_t total_in = (pls.vcm_total > 0 ? pls.vcm_total : 1);
     if (total_in > 32) total_in = 32;
-    uint8_t total   = static_cast<uint8_t>((total_in - 1) & 0x1F);  // bias-1 (#31)
+    uint8_t total   = static_cast<uint8_t>((total_in - 1) & 0x1F);  // bias-1
 
     raw[0] = static_cast<uint8_t>((mod_val << 5) | (fec_val << 1) | vcm_act);
     raw[1] = static_cast<uint8_t>((slot << 3) | ((total >> 2) & 0x07));
@@ -67,9 +90,16 @@ void packRaw(const PLSBlock& pls, uint8_t raw[4]) {
     raw[3] = plsCRC8(raw, 3);
 }
 
-// Unpack the 4-byte raw layout into a PLSBlock, validating CRC + ranges.
+// Unpack the 4-byte raw layout into a PLSBlock, validating CRC, the reserved
+// bits and the field ranges (see plsFieldsValid). A block that fails any of
+// them is rejected whole and `pls` is left untouched.
 bool unpackRaw(const uint8_t raw[4], PLSBlock& pls) {
     if (raw[3] != plsCRC8(raw, 3)) return false;
+
+    // The transmitter sends zeros in the six reserved bits (packRaw never
+    // sets them). A block that carries anything there did not come from a
+    // transmitter: it is a corrupted block that happened to pass the CRC.
+    if ((raw[2] & 0x3F) != 0) return false;
 
     uint8_t mod_val  = (raw[0] >> 5) & 0x07;
     uint8_t fec_val  = (raw[0] >> 1) & 0x0F;
@@ -79,18 +109,22 @@ bool unpackRaw(const uint8_t raw[4], PLSBlock& pls) {
     uint8_t total_lo = (raw[2] >> 6) & 0x03;
     uint8_t total    = static_cast<uint8_t>(((total_hi << 2) | total_lo) + 1);
 
+    // mod_val is 3 bits, so 7 is the one value outside the enum. fec_val is
+    // 4 bits: only the 11 coded rates exist on the wire (the old
+    // `&& fec_val != 255` escape for FECRate::None was unreachable, the field
+    // can never read 255).
     if (mod_val > static_cast<uint8_t>(Modulation::QAM4096)) return false;
-    // Only the 11 coded rates exist on the wire. The old `&& fec_val != 255`
-    // escape for FECRate::None was unreachable — the field is 4 bits, so it
-    // can never read 255.
-    if (fec_val > 10) return false;
+    if (fec_val > static_cast<uint8_t>(FECRate::Rate_9_10)) return false;
 
-    pls.modulation = static_cast<Modulation>(mod_val);
-    pls.fec_rate   = static_cast<FECRate>(fec_val);
-    pls.vcm_active = (vcm_act != 0);
-    pls.vcm_slot   = slot;
-    pls.vcm_total  = total;
-    pls.valid      = true;
+    PLSBlock out;
+    out.modulation = static_cast<Modulation>(mod_val);
+    out.fec_rate   = static_cast<FECRate>(fec_val);
+    out.vcm_active = (vcm_act != 0);
+    out.vcm_slot   = slot;
+    out.vcm_total  = total;
+    out.valid      = true;
+    if (!plsFieldsValid(out)) return false;
+    pls = out;
     return true;
 }
 
@@ -180,7 +214,7 @@ bool decodePLS(const std::vector<uint8_t>& bits_in, PLSBlock& pls) {
         // the result (with only two copies we can't majority-vote, but we
         // can detect a CRC-8 collision / disagreement and reject). The two
         // serialized copies are byte-identical by construction, so any
-        // mismatch means at least one copy is corrupt-but-CRC-valid. (#33)
+        // mismatch means at least one copy is corrupt-but-CRC-valid.
         if (std::memcmp(bits_in.data(), bits_in.data() + 4, 4) != 0) {
             pls.valid = false;
             return false;
@@ -267,7 +301,9 @@ ModCodDetector::ModCodDetector(uint8_t confirm_count)
 ModCodDetector::~ModCodDetector() = default;
 
 bool ModCodDetector::feed(const PLSBlock& pls) {
-    if (!pls.valid) return false;
+    // A block the transmitter cannot have sent changes nothing: not the
+    // modcod, not the slot state, not the confirmation count.
+    if (!pls.valid || !plsFieldsValid(pls)) return false;
 
     // Always update VCM slot info (this changes every frame in VCM mode)
     vcm_active_ = pls.vcm_active;
@@ -351,6 +387,72 @@ void ModCodDetector::reset() {
     pending_fec_ = FECRate::Rate_1_2;
     match_count_ = 0;
     initialized_ = false;
+}
+
+// =========================================================================
+// FrameModcodTracker
+// =========================================================================
+
+namespace {
+
+// Does `next` follow `prev` on the same link? The same modcod does, and so
+// does the next slot of the same VCM superframe (whose modcod may differ).
+bool plsAgrees(const PLSBlock& prev, const PLSBlock& next) {
+    if (next.modulation == prev.modulation && next.fec_rate == prev.fec_rate)
+        return true;
+    return prev.vcm_active && next.vcm_active &&
+           next.vcm_total == prev.vcm_total &&
+           next.vcm_slot == static_cast<uint8_t>((prev.vcm_slot + 1) % prev.vcm_total);
+}
+
+} // anonymous
+
+void FrameModcodTracker::reset(Modulation mod, FECRate fec) {
+    cur_mod_ = good_mod_ = mod;
+    cur_fec_ = good_fec_ = fec;
+    trial_ = trial_failed_ = false;
+    trial_pls_ = PLSBlock{};
+}
+
+FrameModcodTracker::Decision FrameModcodTracker::beginFrame(const PLSBlock* pls) {
+    Decision d{cur_mod_, cur_fec_, false};
+    // A PLS that failed (or that no transmitter could have sent) says nothing
+    // about this frame: it is cut with the modcod the previous frame used.
+    if (!pls || !pls->valid || !plsFieldsValid(*pls)) return d;
+
+    if (trial_failed_) {
+        if (!plsAgrees(trial_pls_, *pls)) {
+            // The previous frame was cut under a modcod only one PLS
+            // announced, did not decode, and this PLS does not follow it:
+            // that announcement was not real. Back to the last modcod that
+            // delivered a frame; the caller re-cuts the stream with it.
+            cur_mod_ = good_mod_;
+            cur_fec_ = good_fec_;
+            trial_ = trial_failed_ = false;
+            return Decision{cur_mod_, cur_fec_, true};
+        }
+        // Two PLS blocks in a row agree: the announcement is confirmed even
+        // though that frame's payload was lost (noise, not geometry).
+        good_mod_ = cur_mod_;
+        good_fec_ = cur_fec_;
+        trial_failed_ = false;
+    }
+
+    cur_mod_ = pls->modulation;
+    cur_fec_ = pls->fec_rate;
+    trial_ = (cur_mod_ != good_mod_ || cur_fec_ != good_fec_);
+    if (trial_) trial_pls_ = *pls;
+    return Decision{cur_mod_, cur_fec_, false};
+}
+
+void FrameModcodTracker::endFrame(bool frame_ok) {
+    if (frame_ok) {
+        good_mod_ = cur_mod_;
+        good_fec_ = cur_fec_;
+        trial_ = trial_failed_ = false;
+    } else if (trial_) {
+        trial_failed_ = true;
+    }
 }
 
 } // namespace gw

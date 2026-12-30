@@ -50,8 +50,8 @@ TuningPanel::TuningPanel(AppState& state, QWidget* parent)
         root->addLayout(row);
         afc_offset_label_ = new QLabel("CFO: — Hz");
         ppm_label_        = new QLabel("Clock: — ppm");
-        // Colour comes from the application sheet (#readoutLabel) so the
-        // light theme reaches it; an inline colour outranks every sheet.
+        // Color comes from the application sheet (#readoutLabel) so the
+        // light theme reaches it; an inline color outranks every sheet.
         afc_offset_label_->setObjectName("readoutLabel");
         ppm_label_->setObjectName("readoutLabel");
         root->addWidget(afc_offset_label_);
@@ -125,7 +125,7 @@ TuningPanel::TuningPanel(AppState& state, QWidget* parent)
         rx_gain_slider_->setValue(0);
         rx_gain_slider_->setToolTip(
             "Pre-AGC digital gain applied to the captured passband. Use "
-            "this when the soundcard's analog mic-boost is too quiet — "
+            "this when the soundcard's analog mic-boost is too quiet: "
             "the AGC tracks downstream, so a clean digital boost here is "
             "preferable to running the AGC pegged.");
         rx_gain_label_ = new QLabel("0.0 dB");
@@ -220,12 +220,14 @@ TuningPanel::TuningPanel(AppState& state, QWidget* parent)
 }
 
 void TuningPanel::onStatsUpdated(gw::ModemStats stats) {
-    afc_offset_label_->setText(
-        QString("CFO: %1 Hz   (int %2 bins)")
-            .arg(stats.cfo_total_hz, 0, 'f', 1)
-            .arg(stats.integer_cfo_bins));
-    ppm_label_->setText(
-        QString("Clock: %1 ppm").arg(stats.clock_ppm, 0, 'f', 2));
+    afc_offset_label_->setText(std::isfinite(stats.cfo_total_hz)
+        ? QString("CFO: %1 Hz   (int %2 bins)")
+              .arg(stats.cfo_total_hz, 0, 'f', 1)
+              .arg(stats.integer_cfo_bins)
+        : QStringLiteral("CFO: — Hz"));
+    ppm_label_->setText(std::isfinite(stats.clock_ppm)
+        ? QString("Clock: %1 ppm").arg(stats.clock_ppm, 0, 'f', 2)
+        : QStringLiteral("Clock: — ppm"));
     // NaN while an IQ recording replaces the input: no AGC in that path.
     const bool ripple_known = std::isfinite(stats.agc_ripple_db);
     const char* rstat = !ripple_known                  ? "good"
@@ -235,7 +237,7 @@ void TuningPanel::onStatsUpdated(gw::ModemStats stats) {
     agc_ripple_label_->setText(ripple_known
         ? QString("Ripple: %1 dB").arg(stats.agc_ripple_db, 0, 'f', 1)
         : QString("Ripple: — (IQ file)"));
-    // Status colour through the "status" property (themed by the sheet);
+    // Status color through the "status" property (themed by the sheet);
     // repolish only when the band changes, not on every 30 Hz tick.
     if (agc_ripple_label_->property("status").toString() != QLatin1String(rstat)) {
         agc_ripple_label_->setProperty("status", QString::fromLatin1(rstat));

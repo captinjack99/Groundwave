@@ -168,7 +168,7 @@ void usage() {
 int main(int argc, char** argv) {
     Modulation mod = Modulation::QAM64;
     FECRate fec = FECRate::Rate_2_3;
-    // An unrecognised --mod value used to fall through to the 64-QAM default
+    // An unrecognized --mod value used to fall through to the 64-QAM default
     // and print a table for a modcod nobody asked for.
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];

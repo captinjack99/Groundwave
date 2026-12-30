@@ -23,7 +23,7 @@ bool FrameBuilder::addPacket(uint8_t stream_id, const uint8_t* data, size_t len)
     // The header's num_packets field is 4 bits, so the parser only reads
     // up to 15 packets. Reject the 16th rather than serializing a packet
     // build() emits but FrameParser silently drops. (Production caps at 8
-    // streams, so this is a latent guard for direct API callers.) (#30)
+    // streams, so this is a latent guard for direct API callers.)
     if (packets_.size() >= MAX_PACKETS_PER_FRAME) return false;
     // Each packet: 1 (stream_id) + 2 (length) + len (data)
     size_t needed = PACKET_HEADER_BYTES + len;

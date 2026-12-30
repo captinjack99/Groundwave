@@ -68,7 +68,7 @@ public:
             float energy = 0.f;
             for (size_t k = 0; k < fft_size_; ++k) {
                 if (std::abs(ref_[k]) < 1e-9f) continue;
-                // CIRCULAR bin lookup. The allocation is DC-centred, so the
+                // CIRCULAR bin lookup. The allocation is DC-centered, so the
                 // reference occupies two runs — one just above bin 0 and one
                 // just below bin N — and a carrier frequency offset slides
                 // the whole spectrum THROUGH the FFT wrap point. Clamping the

@@ -13,7 +13,7 @@
  * accumulators are therefore unsigned (defined modular arithmetic) and are
  * reinterpreted as signed only at the comb output; a signed accumulator
  * would make correctness depend on signed overflow, which is undefined
- * behaviour. Hogenauer's bound says the registers must be at least
+ * behavior. Hogenauer's bound says the registers must be at least
  * ceil(N·log2(R·M) + bits_in) wide: with 16-bit input (Q15) and N = 4,
  * R·M = 4096 that is 64 bits, so 64-bit registers cover R·M ≤ 4096 at
  * N ≤ 4 and R·M ≤ 256 at N ≤ 6. Beyond that the true value no longer

@@ -1,6 +1,6 @@
 /**
  * @file dred_test.cpp
- * @brief SOTA-5: Opus Deep REDundancy (DRED) decoder-side burst recovery.
+ * @brief Opus Deep REDundancy (DRED) decoder-side burst recovery.
  *
  * Encodes speech-like audio with DRED enabled, then simulates a multi-frame
  * burst loss and recovers the lost frames two ways:
@@ -75,7 +75,7 @@ double maxXcorr(const std::vector<float>& a, const std::vector<float>& b, int ma
 } // anonymous
 
 int main() {
-    std::printf("=== DRED decoder-side burst recovery (SOTA-5) ===\n");
+    std::printf("=== DRED decoder-side burst recovery ===\n");
 
     OpusConfig cfg;
     cfg.sample_rate = 48000;

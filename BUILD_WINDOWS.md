@@ -69,7 +69,7 @@ tests: configure with `-DBUILD_GUI=OFF` (see *Tests-only build* below).
 the Qt online installer (https://www.qt.io/download-qt-installer-oss), you
 can skip the vcpkg Qt6 install. Set `CMAKE_PREFIX_PATH` to your Qt install:
 ```powershell
-$env:CMAKE_PREFIX_PATH = "C:\Qt\6.7.0\msvc2022_64"
+$env:CMAKE_PREFIX_PATH = "C:\Qt\6.7.0\msvc2019_64"
 ```
 
 ---
@@ -108,7 +108,7 @@ If you're using the Qt Online Installer instead of vcpkg Qt6:
 ```powershell
 cmake -B build -G "Visual Studio 17 2022" -A x64 `
     -DCMAKE_TOOLCHAIN_FILE="C:\vcpkg\scripts\buildsystems\vcpkg.cmake" `
-    -DCMAKE_PREFIX_PATH="C:\Qt\6.7.0\msvc2022_64" `
+    -DCMAKE_PREFIX_PATH="C:\Qt\6.7.0\msvc2019_64" `
     -DCMAKE_BUILD_TYPE=Release
 ```
 
@@ -122,8 +122,11 @@ cmake --build build --config Release --parallel
 
 ```powershell
 cd build
-ctest -C Release --output-on-failure
+ctest -C Release --output-on-failure -j 8
 ```
+
+The full suite takes about an hour and a half one test at a time on a recent
+desktop PC; `-j 8` runs eight at once.
 
 Expected output ends with every registered suite passing:
 ```
@@ -155,7 +158,7 @@ per build directory:
 # Find windeployqt (vcpkg or Qt installer)
 C:\vcpkg\installed\x64-windows\tools\Qt6\bin\windeployqt.exe .\Release\groundwave.exe
 # OR from Qt installer:
-C:\Qt\6.7.0\msvc2022_64\bin\windeployqt.exe .\Release\groundwave.exe
+C:\Qt\6.7.0\msvc2019_64\bin\windeployqt.exe .\Release\groundwave.exe
 ```
 or, for a vcpkg Qt, put its `bin` directory on `PATH` and copy the platform
 plugin beside the executable:
@@ -184,6 +187,7 @@ preferences alone.
 | `GW_ENABLE_AUDIO` | `ON` | Enable real soundcard I/O via miniaudio |
 | `ENABLE_SIMD` | `ON` | Build the AVX2/FMA kernels, used only on CPUs that have them (see below) |
 | `USE_FFTW3` | `OFF` | Use FFTW3 single-precision instead of the built-in FFT |
+| `GW_ALLOW_SYNCED_BUILD_DIR` | `OFF` | Allow a build directory inside a cloud-synced folder (see *Troubleshooting*) |
 
 **About `ENABLE_SIMD`.** `ON` compiles `src/simd_avx2.cpp` — and only that
 file — with `/arch:AVX2`; the rest of the tree is compiled for the baseline
@@ -203,6 +207,19 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 `
 ---
 
 ## Troubleshooting
+
+### "The build directory is inside a cloud-synced folder"
+- The configure step refuses a build directory under Google Drive, OneDrive,
+  Dropbox or iCloud: the sync client uploads every object file and locks it
+  while the compiler and the linker are still writing it. A Windows
+  `Documents` folder is often inside OneDrive
+- The source can stay where it is. Put only the build tree elsewhere:
+  `cmake -S . -B C:\build\groundwave ...`, then use that path wherever this
+  guide says `build`
+- To do that once for every build, add a `CMakeUserPresets.json` (git-ignored)
+  whose `binaryDir` points outside the synced folder and configure with
+  `cmake --preset <name>`
+- `-DGW_ALLOW_SYNCED_BUILD_DIR=ON` builds there anyway
 
 ### "Could not find Qt6"
 - Verify: `C:\vcpkg\installed\x64-windows\share\Qt6\Qt6Config.cmake` exists
@@ -234,8 +251,9 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 `
 `-DBUILD_GUI=OFF` needs no Qt at all: the Qt lookup and the `gw_gui` library
 both live inside the `if(BUILD_GUI)` block, and every ctest suite — `gui_test`
 included, which is compiled with `GW_HEADLESS` — links `gw_core` only. The
-exception is `engine_test`, which runs the Qt-based `AudioEngine` headless and
-is therefore registered only in a GUI build.
+exceptions are the `engine_test_*` programs, `gui_rate_test`,
+`gui_repair_test`, `gui_session_test`, and `stereo_send_test`, which run the Qt-based engine or main window and are
+therefore registered only in a GUI build.
 
 ```powershell
 cmake -B build -G "Visual Studio 17 2022" -A x64 `

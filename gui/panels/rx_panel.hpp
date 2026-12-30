@@ -5,7 +5,9 @@
 #include "../../include/app_state.hpp"
 #include "../style.hpp"
 #include <QWidget>
+#include <QCheckBox>
 #include <QLabel>
+#include <array>
 
 namespace gw {
 
@@ -22,18 +24,30 @@ private:
     void buildUi();
     void applyStatusColor(QLabel* lbl, float value, float good, float warn);
     /** Set the "status" dynamic property (good / warn / error) that the
-     *  stylesheet colours by, keeping the label's own id and so its size
+     *  stylesheet colors by, keeping the label's own id and so its size
      *  and font. Repolishes only when the state changes. */
     void setStatus(QLabel* lbl, const char* status);
     QLabel* makeBigValue(const QString& text);
     QLabel* makeFieldRow(QWidget* parent, QLayout* layout,
                          const QString& label, QLabel** value_out);
 
+    /** The station heard and its streams, from AppState::service_heard. */
+    void refreshStation();
+
     AppState& state_;
+
+    // Station
+    struct RxStreamRow {
+        QCheckBox* play  = nullptr;   ///< off: received, not played
+        QLabel*    about = nullptr;
+    };
+    QLabel* station_name_;
+    std::array<RxStreamRow, kServiceMaxStreams> rx_streams_;
 
     // Sync
     QLabel* sync_indicator_;
     QLabel* sync_label_;
+    QLabel* change_label_;     ///< an announced mode change; hidden when there is none
 
     // Key measurements — large display
     QLabel* snr_value_;

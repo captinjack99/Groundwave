@@ -100,7 +100,7 @@ CycleResult runCycle(Modulation mod, FECRate fec, uint16_t fft_size,
 
     OFDMModulator   tx_mod(ofdm);
     OFDMDemodulator rx_demod(ofdm);
-    // Exercise the sync-hardening paths (MMSE Wiener #46, phase-tracker #36)
+    // Exercise the sync-hardening paths (MMSE Wiener, phase-tracker)
     // that the default path doesn't, so those fixes have test coverage.
     if (use_mmse)          rx_demod.enableMMSE();
     if (use_phase_tracker) rx_demod.enablePhaseTracker();
@@ -128,7 +128,7 @@ CycleResult runCycle(Modulation mod, FECRate fec, uint16_t fft_size,
     auto tx_start = std::chrono::steady_clock::now();
 
     // Random info payload + channel noise (seed varied by callers that
-    // average a marginal-SNR gate over several realizations, #73).
+    // average a marginal-SNR gate over several realizations).
     std::mt19937 rng(seed);
     std::vector<uint8_t> info(k_bytes);
     for (auto& b : info) b = static_cast<uint8_t>(rng() & 0xFF);
@@ -188,7 +188,7 @@ CycleResult runCycle(Modulation mod, FECRate fec, uint16_t fft_size,
 
     if (cfo_hz != 0.f) {
         // A small carrier offset → a per-symbol common-phase drift the phase
-        // tracker must follow. Exercises the DD phase-frame fix (#36).
+        // tracker must follow. Exercises the DD phase-frame fix.
         const float w = 2.f * static_cast<float>(M_PI) * cfo_hz /
                         static_cast<float>(sample_rate);
         for (size_t n = 0; n < channel.size(); ++n)
@@ -306,7 +306,7 @@ void test_all_modcods() {
 // =========================================================================
 // Test 2: mid-flight modcod changes on ONE long-lived link
 //
-// What the engine does when a PLS/VCM/AMC change arrives between codewords:
+// What the engine does when a mode change arrives between codewords:
 // an FEC-rate change swaps the LDPC encoder/decoder and interleaver while the
 // OFDM modulator and demodulator (with the channel estimate and pilot
 // tracking state they have built up) carry on; a modulation change rebuilds
@@ -439,7 +439,7 @@ void test_rapid_modcod_changes() {
         }
     }
 
-    char label[200];
+    char label[320];
     std::snprintf(label, sizeof(label),
                   "one link, %zu codewords, rate/length/modulation changing "
                   "mid-stream: %zu delivered exact%s", n_steps, delivered, first_bad);
@@ -617,7 +617,7 @@ void test_ldpc_iter_cap_25_vs_50() {
     };
     // Average over several noise realizations so the gate doesn't hinge on a
     // single std::normal_distribution draw, which differs across stdlibs and
-    // made a 1-bit margin non-deterministic across CI platforms (#73).
+    // made a 1-bit margin non-deterministic across CI platforms.
     constexpr int N_SEEDS = 8;
     for (auto& c : configs) {
         long e25 = 0, e50 = 0;
@@ -658,7 +658,7 @@ void test_decision_directed_chest() {
         { Modulation::QAM64, FECRate::Rate_2_3,  16.f }, // marginal
     };
     // Clean channel is deterministic (0 errors). Marginal cases are averaged
-    // over several seeds so the gate is robust to the noise realization (#73).
+    // over several seeds so the gate is robust to the noise realization.
     constexpr int N_SEEDS = 8;
     for (auto& c : configs) {
         bool ok;
@@ -835,7 +835,7 @@ void test_bicm_id() {
     // to actually run — on a clean channel iteration 0 converges and the
     // re-demap is never reached. At a marginal SNR the 3-iteration BICM-ID
     // must not do WORSE than a single non-iterative pass (the iterative
-    // demap is the point of #10; we assert non-regression, which also
+    // demap is the point; we assert non-regression, which also
     // exercises the new code path end-to-end).
     //
     // Recalibrated. OLD: one codeword (seed 0xB1C0FFEE) at 14 dB,
@@ -1047,8 +1047,8 @@ void test_bicm_id() {
 
 // =========================================================================
 // =========================================================================
-// Test 10: sync-hardening paths — MMSE Wiener (#46) and the phase-tracker
-// decision-directed phase frame (#36). The default RX path enables neither,
+// Test 10: sync-hardening paths — MMSE Wiener and the phase-tracker
+// decision-directed phase frame. The default RX path enables neither,
 // so without this these fixes would ship untested. A small injected CFO
 // gives the phase tracker a real per-symbol drift to follow.
 // =========================================================================
@@ -1094,7 +1094,7 @@ void test_sync_hardening_paths() {
 // range is fs/(2*sym_len) ~ +/-83 Hz. This sweep asserts ZERO info-bit errors
 // on a clean channel across the swept offsets (kept inside the capture range
 // with margin). Offsets beyond the capture range need integer-CFO correction,
-// which is still report-only (SOTA roadmap).
+// which is still report-only.
 // =========================================================================
 void test_cfo_robustness() {
     std::printf("\n=== Test 11: CFO robustness of the default RX path ===\n");
@@ -1153,7 +1153,7 @@ void test_selective_channel_llr() {
     std::printf("\n=== Test 12: selective-channel LLR weighting (A/B) ===\n");
     // Recalibrated by making the CHANNEL harder, not the bar lower.
     // OLD channel: echo at delay 3, amplitude 0.7, |H|^2 in ~[0.09, 2.89]
-    // (-10.5 dB fades). The run-based channel estimator now equalises that
+    // (-10.5 dB fades). The run-based channel estimator now equalizes that
     // channel so well that the SCALAR arm decodes it with zero errors at the
     // 64-QAM 2/3 @ 20 dB and 256-QAM 1/2 @ 22 dB points (it measured 668 and
     // 1088 errors before), so "per-bin beats scalar" had nothing left to
@@ -1332,7 +1332,7 @@ void test_acquisition_timing_offset() {
         }
 
         // Optional per-sample timing drift: resample the frame by (1+ppm) via
-        // nearest-neighbour. Small ppm exercises trackTiming's tolerance window
+        // nearest-neighbor. Small ppm exercises trackTiming's tolerance window
         // without breaking the within-CP guard.
         ComplexBuf body = frame;
         if (drift_ppm != 0.f) {
@@ -1370,7 +1370,7 @@ void test_acquisition_timing_offset() {
         // localizes within one symbol) cannot place it. fineSync cross-
         // correlates against the known ZC long-preamble body; given a wide
         // search_range it scans the whole buffer and locks onto the exact body
-        // start. This is the path the new wiring exposes. We centre the scan on
+        // start. This is the path the new wiring exposes. We center the scan on
         // the buffer mid-point with a range covering the full buffer.
         OFDMSynchronizer sync(ofdm);
         OFDMDemodulator  demod(ofdm);
@@ -1380,11 +1380,11 @@ void test_acquisition_timing_offset() {
         size_t pre_start = 0;
         {
             // Body is at preamble_start + short_total + cp; scan the entire
-            // buffer for it (centre + range spans [0, size)).
-            int centre = static_cast<int>(buf.size() / 2);
+            // buffer for it (center + range spans [0, size)).
+            int center = static_cast<int>(buf.size() / 2);
             size_t wide = buf.size();
             SyncResult fr;
-            if (sync.fineSync(buf, centre, fr, wide) && fr.valid) {
+            if (sync.fineSync(buf, center, fr, wide) && fr.valid) {
                 long ps = static_cast<long>(fr.timing_offset)
                         - static_cast<long>(cp) - static_cast<long>(short_total);
                 if (ps < 0) ps = 0;
@@ -1650,12 +1650,20 @@ void test_persistent_dd_tracking() {
     const size_t NCW = 16;
     const Modulation mod = Modulation::QAM16;
     const FECRate    fec = FECRate::Rate_3_4;
-    constexpr int N_SEEDS = 10;
+    constexpr int N_SEEDS = 40;
     auto seed_at = [](int s) { return 0xD0D0u + static_cast<uint32_t>(s) * 0x9E37u; };
 
     // Aggregate {off, on} codeword + bit errors over N_SEEDS realizations.
     struct AB { int off_cw = 0, on_cw = 0; long off_bits = 0, on_bits = 0;
-                bool built = true; };
+                bool built = true;
+                // Per-seed OFF - ON codeword errors: their sum, sum of squares, and count.
+                double d_sum = 0.0, d_sq = 0.0; int d_n = 0;
+                double dMean() const { return d_n ? d_sum / d_n : 0.0; }
+                double dSe() const {
+                    if (d_n < 2) return 0.0;
+                    const double m = dMean();
+                    return std::sqrt(std::max(0.0, (d_sq / d_n - m * m) * d_n / (d_n - 1)) / d_n);
+                } };
     auto sweep = [&](float snr, float amp, float drift, float ps) {
         AB ab{};
         for (int s = 0; s < N_SEEDS; ++s) {
@@ -1664,6 +1672,10 @@ void test_persistent_dd_tracking() {
             auto on  = runPersistentDD(mod, fec, NCW, snr, amp, drift, ps,
                                        /*persistent*/ true,  seed_at(s));
             ab.off_cw += off.cw_errors; ab.on_cw += on.cw_errors;
+            {
+                const double d = static_cast<double>(off.cw_errors - on.cw_errors);
+                ab.d_sum += d; ab.d_sq += d * d; ++ab.d_n;
+            }
             ab.off_bits += off.bit_errors; ab.on_bits += on.bit_errors;
             ab.built = ab.built && off.built && on.built;
         }
@@ -1715,8 +1727,35 @@ void test_persistent_dd_tracking() {
     // positions across the echo's frequency response), so the stress point
     // is 14 dB now; at 15 dB both arms decoded everything and the strict
     // ON<OFF gate had nothing to measure.
+    //
+    // Seeds 10 -> 40: with the covered preamble the 10-seed sums were OFF 115 /
+    // ON 104 codewords (-9.6 %, under the 10 % gate by one draw) and bits 9394 /
+    // 8135; at 40 seeds OFF 451 / ON 376 (-16.6 %), bits 35954 / 30584 (-14.9 %).
+    // The gate (10 %) is unchanged. Paired per seed over the 40 seeds the mean
+    // OFF - ON difference is 1.875 failed codewords with a standard error of
+    // 0.241 (z 7.8; 95 % interval 1.40 to 2.35 a seed, 12 to 21 % of OFF's 451),
+    // against 2.20 with 0.19 on the tree before the cover: 1.1 combined standard
+    // errors apart, so the cover has not measurably cost the benefit. The paired
+    // mean must stay at least 4 standard errors above zero.
+    // Stress point moved from 14 dB to 13 dB. Old point: SNR 14 dB, 10 seeds,
+    // OFF 16 / ON 16 failed codewords, bits 827 / 908 (the gate failed after the
+    // estimator gained delay smoothing and per-bin noise shrink: both arms
+    // improved to about one failed codeword per seed, so there was nothing left
+    // to separate). New point: SNR 13 dB, same echo, drift, and phase walk, the
+    // same 10 seeds: OFF 108 / ON 89 failed codewords (-18 %), bits 8380 / 6627
+    // (-21 %), and ON is below OFF in each of the 10 seeds. Measured with a
+    // temporary sweep of this same helper (QAM16 3/4, 16 codewords per stream,
+    // 40 seeds per point, paired by seed). Persistent ON still wins at 12.5 dB
+    // (OFF 581 / ON 509) and 13.5 dB (215 / 169); the paired per-seed
+    // difference at 13 dB is 2.20 codewords with a standard deviation of 1.22
+    // (standard error 0.19, z 11.4). The gate asks ON to be at least 10 % below
+    // OFF on both counts: a margin of about 11 codewords against a 10-seed
+    // standard error of about 3.9. The benefit is limited to a slow phase walk:
+    // at 0.05 rad per symbol or more, ON has more bit errors than OFF at every
+    // SNR measured (11 to 15 dB) and no clear codeword gain (e.g. 14 dB, 0.05:
+    // OFF 375 / ON 446 of 640 codewords).
     {
-        auto ab = sweep(/*snr*/ 14.f, /*amp*/ 0.90f, /*drift*/ 0.05f, /*ps*/ 0.02f);
+        auto ab = sweep(/*snr*/ 13.f, /*amp*/ 0.90f, /*drift*/ 0.05f, /*ps*/ 0.02f);
         std::printf("    time-varying selective: OFF cw=%d bits=%ld | "
                     "ON cw=%d bits=%ld\n",
                     ab.off_cw, ab.off_bits, ab.on_cw, ab.on_bits);
@@ -1725,8 +1764,14 @@ void test_persistent_dd_tracking() {
             "time-varying selective: persistent ON beats OFF "
             "(cw %d->%d, bits %ld->%ld)",
             ab.off_cw, ab.on_cw, ab.off_bits, ab.on_bits);
-        // Headline: ON strictly fewer codeword errors AND fewer info-bit errors.
-        CHECK(ab.built && ab.on_cw < ab.off_cw && ab.on_bits < ab.off_bits,
+        std::printf("    paired OFF - ON codeword errors per seed: mean %.3f, standard error %.3f (%d seeds)\n",
+                    ab.dMean(), ab.dSe(), ab.d_n);
+        CHECK(ab.built && ab.d_n >= 2 && ab.dMean() >= 4.0 * ab.dSe(),
+              "time-varying selective: paired per-seed benefit of persistent ON is at least 4 standard errors");
+        // Headline: ON at least 10 % fewer codeword errors AND info-bit errors.
+        CHECK(ab.built && ab.off_cw > 0 &&
+              ab.on_cw * 10 <= ab.off_cw * 9 &&
+              ab.on_bits * 10 <= ab.off_bits * 9,
               label);
     }
 }
@@ -1736,7 +1781,6 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--quick") == 0) quick = true;
     }
-
     std::printf("=== Groundwave Integration Test ===\n");
     auto start = std::chrono::steady_clock::now();
 

@@ -29,8 +29,11 @@
 
 #include "types.hpp"
 #include "soft_decoder.hpp"
+#include <cmath>
+#include <stdexcept>
 #include <vector>
 #include <memory>
+#include <string>
 
 namespace gw {
 
@@ -51,7 +54,7 @@ enum class LDPCBlockSize : uint8_t {
 //             high rates (8/9, 9/10) the base has only m_base=3 check rows,
 //             so every info column connects all 3 rows — a dense,
 //             repetition-like protograph riddled with unavoidable lifted
-//             4-cycles → high error floor (audit #11 / SOTA-1).
+//             4-cycles → high error floor.
 //
 // Protograph: a girth-conditioned QC-LDPC construction. For the degenerate
 //             high rates it uses a TALLER base (more check rows, smaller
@@ -61,9 +64,27 @@ enum class LDPCBlockSize : uint8_t {
 //             to eliminate 4-cycles (girth >= 6). The IRA staircase parity
 //             is unchanged, so the systematic encoder is identical and
 //             Hc^T = 0 holds by construction.
+//
+// LowRate:    codes designed for rates 1/4, 1/3 and 2/5 at the Short block
+//             only (buildLDPCMatrix throws std::invalid_argument for any
+//             other rate or block). Their k is a multiple of 8, so the
+//             payload is exactly k/8 bytes, and their dimensions differ from
+//             the Legacy/Protograph codes of the same rate (see
+//             lowRateLDPCProtograph()). Rate 1/4 has information columns
+//             of degree 5 to 7; rates 1/3 and 2/5 have one punctured
+//             information column of degree 16 (never transmitted) and the
+//             rest of degree 3 to 8. The parity part is lower triangular
+//             (degree-2 columns, plus one degree-3 parity block at 1/3 and
+//             2/5) and its last block is closed by a bit-level accumulator,
+//             so no block of degree-1 variable nodes exists (exactly one
+//             degree-1 bit, the accumulator end). Circulant shifts come from
+//             a girth-conditioned search with a fixed seed (girth 8 for all
+//             three). Encoding is the same forward substitution as the
+//             other constructions.
 enum class LDPCConstruction : uint8_t {
     Legacy     = 0,
     Protograph = 1,
+    LowRate    = 2,
 };
 
 // =========================================================================
@@ -80,16 +101,67 @@ struct LDPCMatrix {
     std::vector<std::vector<uint32_t>> rows;
     // Sparse H: cols[var_idx] = list of check indices
     std::vector<std::vector<uint32_t>> cols;
+
+    // Leading codeword positions [0, punctured) that are information bits
+    // but are never transmitted. 0 for every code that punctures nothing.
+    // When nonzero, LDPCEncoder/LDPCDecoder::codewordBits() is n - punctured
+    // (the transmitted length) while n stays the length of the mother code.
+    size_t punctured = 0;
 };
 
 /** Build LDPC matrix for given rate and block size.
  *  Deterministic — always produces the same matrix for the same params.
- *  @param construction  Legacy or girth-conditioned Protograph (see enum).
- *         All encoder/decoder paths default to the same value so a frame's
- *         encoder and every decoder always share one H. */
+ *  @param construction  Legacy, girth-conditioned Protograph, or LowRate
+ *         (see enum). All encoder/decoder paths default to the same value so
+ *         a frame's encoder and every decoder always share one H.
+ *  @throws std::invalid_argument for LowRate at a rate or block it does not
+ *         define. */
 std::shared_ptr<LDPCMatrix> buildLDPCMatrix(
     FECRate rate, LDPCBlockSize blk,
     LDPCConstruction construction = LDPCConstruction::Protograph);
+
+/** A base matrix to be lifted by liftLDPCProtograph().
+ *
+ *  rows[r][c]: '.' no edge, '1' one q x q circulant, '2' only at the
+ *  bottom-right cell: identity plus the bit-level accumulator (row t of the
+ *  block also holds column t-1, t >= 1). Columns [0, k_b) are information,
+ *  [k_b, n_b) parity with k_b = n_b - m_b. The parity part must be lower
+ *  triangular with a '1' on its diagonal (lifted as the identity), so the
+ *  encoder solves it by forward substitution. The first `punctured` base
+ *  columns must be information columns; their q x punctured bits are not
+ *  transmitted. */
+struct LDPCProtograph {
+    std::vector<std::string> rows;
+    size_t   q         = 0;
+    size_t   punctured = 0;   // base columns, from column 0
+    uint32_t seed      = 0;   // shift-search seed
+};
+
+/** Lift a base matrix: every '1' cell that is not on the parity diagonal
+ *  gets the circulant shift that creates no 4-cycle and the fewest 6-cycles
+ *  in the lifted graph built so far (cells taken in order of increasing
+ *  column degree; ties broken by a fixed-seed shuffle). Deterministic.
+ *  @throws std::invalid_argument for a malformed base, or when no shift
+ *          avoids a 4-cycle. */
+std::shared_ptr<LDPCMatrix> liftLDPCProtograph(const LDPCProtograph& proto);
+
+/** The base matrix, circulant size and seed of the LowRate code for
+ *  `rate` at the Short block (exposed so a measurement harness can relift
+ *  or inspect it). @throws std::invalid_argument where LowRate is undefined. */
+LDPCProtograph lowRateLDPCProtograph(FECRate rate);
+
+/** True when LowRate defines a code for (rate, blk). */
+bool hasLowRateLDPC(FECRate rate, LDPCBlockSize blk);
+
+/** The min-sum normalization factor measured best for a code (lowest
+ *  Eb/N0 at frame error rate 1e-2 on BPSK/AWGN, 25 iterations, among
+ *  0.70 to 0.95 in steps of 0.05). Measured for the Short block of the
+ *  Protograph construction (the default) and for LowRate; 0.75, today's
+ *  decoder default, everywhere else. Every LDPCDecoder built from
+ *  (rate, blk, iters, construction) starts with this value; an explicit
+ *  matrix decoder starts at 0.75 (see LDPCDecoder::setNormalization). */
+float ldpcRecommendedNormalization(FECRate rate, LDPCBlockSize blk,
+                                   LDPCConstruction construction);
 
 /** Count the number of length-4 cycles (girth-4 events) in the lifted
  *  Tanner graph of H. A 4-cycle is a pair of variable nodes sharing two
@@ -106,6 +178,12 @@ public:
     LDPCEncoder(FECRate rate, LDPCBlockSize blk,
                 LDPCConstruction construction = LDPCConstruction::Protograph);
 
+    /** Encoder for an explicit matrix (for example one from
+     *  liftLDPCProtograph()). @throws std::invalid_argument unless every
+     *  check row c holds parity position k + c and no later parity
+     *  position, which is what forward-substitution encoding needs. */
+    explicit LDPCEncoder(std::shared_ptr<LDPCMatrix> H);
+
     /** Systematic encode: first k bits = info, remaining m bits = parity.
      *
      *  Only the first k bits of `info` are systematic. When k is not a
@@ -114,15 +192,33 @@ public:
      *  systematic copy and derives the parity from the k real bits — the
      *  caller's bits above k are never read and never transmitted.
      *
+     *  The k % 8 bits BELOW k in that byte (the "tail" past payloadBytes())
+     *  are information bits and are encoded and transmitted as the caller
+     *  left them, unless setZeroTail(true) was called. Every transmitter in
+     *  this tree zero-fills them (the frame is payloadBytes() long and is
+     *  resized to infoBytes() with zeros before encode()).
+     *
+     *  With punctured positions (matrix().punctured > 0) the codeword is
+     *  computed in full and only positions [punctured, n) are written to
+     *  `cw`, from bit 0: codewordBits() bits.
+     *
      *  @param info  Packed bytes, at least infoBytes() = ceil(k/8) bytes.
      *               Only the first payloadBytes() bytes are usable payload
      *               (see payloadBytes()).
-     *  @param cw    Output packed bytes, at least ceil(n/8) bytes
+     *  @param cw    Output packed bytes, at least codewordBytes() bytes
      *  @return true on success */
     bool encode(const uint8_t* info, uint8_t* cw) const;
 
+    /** When on, the k % 8 information bits past payloadBytes() are encoded
+     *  as zero whatever the caller left there, so a decoder may treat them
+     *  as known (LDPCDecoder::setKnownZeroTail). Off by default (today's
+     *  behavior). No effect when k is a multiple of 8. */
+    void setZeroTail(bool on) { zero_tail_ = on; }
+    bool zeroTail() const { return zero_tail_; }
+
     size_t infoBits()      const { return H_->k; }
-    size_t codewordBits()  const { return H_->n; }
+    /** Transmitted codeword length: n minus the punctured positions. */
+    size_t codewordBits()  const { return H_->n - H_->punctured; }
     size_t parityBits()    const { return H_->m; }
 
     /** Size of the info BUFFER in bytes, ceil(k/8).
@@ -140,13 +236,14 @@ public:
      *  frame cannot round-trip. */
     size_t payloadBytes()  const { return H_->k / 8; }
 
-    size_t codewordBytes() const { return (H_->n + 7) / 8; }
-    float  codeRate()      const { return float(H_->k) / float(H_->n); }
+    size_t codewordBytes() const { return (codewordBits() + 7) / 8; }
+    float  codeRate()      const { return float(H_->k) / float(codewordBits()); }
 
     const LDPCMatrix& matrix() const { return *H_; }
 
 private:
     std::shared_ptr<LDPCMatrix> H_;
+    bool zero_tail_ = false;
 };
 
 // =========================================================================
@@ -186,8 +283,17 @@ public:
     LDPCDecoder(FECRate rate, LDPCBlockSize blk, size_t max_iter = 50,
                 LDPCConstruction construction = LDPCConstruction::Protograph);
 
+    /** Decoder for an explicit matrix (for example one from
+     *  liftLDPCProtograph()). */
+    explicit LDPCDecoder(std::shared_ptr<LDPCMatrix> H, size_t max_iter = 50);
+
+    // Every decode entry point takes codewordBits() channel LLRs: the
+    // transmitted positions, in the order LDPCEncoder::encode() writes them.
+    // Punctured positions (matrix().punctured) start at LLR 0 internally.
+
     /** Decode from channel LLRs.
-     *  @param llr_in   Input LLRs (n values, positive = bit 0 more likely)
+     *  @param llr_in   Input LLRs (codewordBits() values, positive = bit 0
+     *                  more likely)
      *  @param info_out Decoded info bits as packed bytes, ceil(k/8) bytes
      *  @return Decode result (converged, iterations) */
     LDPCDecodeResult decode(const float* llr_in, uint8_t* info_out);
@@ -198,27 +304,53 @@ public:
      *  including when result.converged is false, so the caller can run the
      *  Reed-Solomon outer decode and the frame CRC32 over them and let
      *  those decide acceptance (see LDPCDecodeResult::accepted).
-     *  @param llr_in      Input LLRs (n values)
+     *  @param llr_in      Input LLRs (codewordBits() values)
      *  @param payload_out At least payloadBytes() bytes. */
     LDPCDecodeResult decodePayload(const float* llr_in, uint8_t* payload_out);
 
-    /** Decode from channel LLRs, returning hard bits for full codeword.
-     *  @param llr_in    Input LLRs (n values)
-     *  @param hard_out  Decoded codeword as packed bytes, ceil(n/8) bytes */
+    /** Decode from channel LLRs, returning hard bits for the transmitted
+     *  codeword (the layout LDPCEncoder::encode() writes).
+     *  @param llr_in    Input LLRs (codewordBits() values)
+     *  @param hard_out  Decoded codeword as packed bytes, ceil(codewordBits()/8) */
     LDPCDecodeResult decodeFull(const float* llr_in, uint8_t* hard_out);
 
-    /** Decode and return full per-bit POSTERIOR LLRs (size n).
-     *  Used by BICM-ID to compute extrinsic feedback to the demapper.
+    /** Decode and return per-bit POSTERIOR LLRs of the transmitted positions
+     *  (size codewordBits()). Used by BICM-ID to compute extrinsic feedback
+     *  to the demapper.
      *  Posterior[i] = channel_llr[i] + sum(check-to-variable messages incoming to var i).
      *
-     *  @param llr_in   Input LLRs (n values)
-     *  @param post_out Output posterior LLRs (size n; resized as needed)
+     *  @param llr_in   Input LLRs (codewordBits() values)
+     *  @param post_out Output posterior LLRs (resized to codewordBits())
      *  @return Decode result with converged/iterations/avg_magnitude. */
     LDPCDecodeResult decodePosterior(const float* llr_in,
                                       std::vector<float>& post_out) override;
 
+    /** When on, the k % 8 information bits past payloadBytes() are taken as
+     *  known zeros: they get a fixed strong prior (+kKnownBitLLR) in place
+     *  of their channel LLR before decoding. Valid only when the transmitter
+     *  zero-fills those bits (every transmitter in this tree does; an
+     *  encoder can be made to guarantee it with LDPCEncoder::setZeroTail).
+     *  Off by default (today's behavior). No effect when k % 8 == 0. */
+    void setKnownZeroTail(bool on) { known_zero_tail_ = on; }
+    bool knownZeroTail() const { return known_zero_tail_; }
+    static constexpr float kKnownBitLLR = 100.f;
+
+    /** Min-sum normalization factor applied to every check-to-variable
+     *  message. A decoder built from (rate, blk, iters, construction)
+     *  starts at ldpcRecommendedNormalization() for its code (0.75 except
+     *  the Short Protograph rates 1/4, 1/3, 2/5, 1/2 and the LowRate codes);
+     *  one built from an explicit matrix starts at 0.75. @throws
+     *  std::invalid_argument for a value that is not finite and positive. */
+    void setNormalization(float a) {
+        if (!(a > 0.f) || !std::isfinite(a))
+            throw std::invalid_argument("LDPCDecoder::setNormalization: need a finite value above 0");
+        norm_factor_ = a;
+    }
+    float normalization() const { return norm_factor_; }
+
     size_t infoBits()     const override { return H_->k; }
-    size_t codewordBits() const override { return H_->n; }
+    /** Transmitted codeword length: n minus the punctured positions. */
+    size_t codewordBits() const override { return H_->n - H_->punctured; }
 
     /** Info BUFFER size, ceil(k/8) — never a capacity (see payloadBytes). */
     size_t infoBytes()    const { return (H_->k + 7) / 8; }
@@ -230,7 +362,11 @@ public:
     const LDPCMatrix& matrix() const { return *H_; }
 
 private:
-    bool checkParity(const std::vector<uint8_t>& hard) const;
+    void init();
+    // Runs the decoder; leaves the full-length hard decision in hard_bits_
+    // and the posteriors in posterior_.
+    LDPCDecodeResult decodeCore(const float* llr_in);
+    bool checkParity() const;   ///< every check satisfied by the signs of posterior_
     size_t countUnsatisfied(const std::vector<uint8_t>& hard) const;
     void hardDecision(const std::vector<float>& llr,
                       std::vector<uint8_t>& hard) const;
@@ -238,10 +374,17 @@ private:
     std::shared_ptr<LDPCMatrix> H_;
     size_t max_iter_;
     float  norm_factor_; // min-sum normalization (0.75 typical)
+    bool   known_zero_tail_ = false;
 
     // Working storage (pre-allocated)
-    std::vector<float>         posterior_;      // n
-    std::vector<std::vector<float>> msg_c2v_;   // per check → variables
+    static constexpr float kNoEffectLLR = 1e30f;   // posterior of the variable that fills up the rows
+    std::vector<float>         posterior_;      // n, and one of no effect
+    std::vector<size_t>        edge_start_;     // m + 1: first edge of each check
+    std::vector<uint32_t>      edge_var_;       // variable of each edge, row by row
+    std::vector<uint32_t>      row_blocks_;     // edges of each check, in eights
+    bool                       vector_rows_ = false;
+    std::vector<float>         edge_msg_;       // last check-to-variable message of each edge
+    std::vector<float>         v2c_;            // the row at hand
     std::vector<uint8_t>       hard_bits_;      // n packed bytes
 };
 

@@ -2,6 +2,7 @@
  * @file spectrum_widget.cpp
  */
 #include "spectrum_widget.hpp"
+#include "../panels/param_edit.hpp"
 
 #include <QOpenGLShaderProgram>
 #include <QOpenGLContext>
@@ -340,7 +341,7 @@ void SpectrumWidget::animTick() {
 void SpectrumWidget::setDbRange(float min_db, float max_db) {
     // Enforce a minimum non-zero span. dbToY / the waterfall colormap
     // divide by (max_db_ - min_db_); a degenerate min==max range would
-    // produce NaN/inf through std::clamp and paint garbage. (#50)
+    // produce NaN/inf through std::clamp and paint garbage.
     if (max_db <= min_db) max_db = min_db + 1.f;
     min_db_ = min_db;
     max_db_ = max_db;
@@ -905,6 +906,14 @@ void SpectrumWidget::mousePressEvent(QMouseEvent* e) {
         !(e->modifiers() & Qt::ShiftModifier)) {
         drag_ = hitTestBand(e->pos().x(), spec_r);
         if (drag_ != DragTarget::None) {
+            {
+                // What a refused drag goes back to.
+                std::lock_guard<std::mutex> lock(state_.mtx);
+                drag_ofdm_  = state_.ofdm;
+                drag_frame_ = state_.frame;
+                drag_modem_ = state_.modem;
+            }
+            drag_refusal_.clear();
             setCursor(Qt::SizeHorCursor);
             return;
         }
@@ -958,23 +967,36 @@ void SpectrumWidget::mouseMoveEvent(QMouseEvent* e) {
             // Both branches used to clamp with bounds the user can invert
             // (Fc near DC/Nyquist, or BW close to the whole passband), which
             // violates std::clamp's lo <= hi precondition and in practice
-            // returned the hi bound — a negative signal_bw, or an Fc whose
+            // returned the hi bound, a negative signal_bw, or an Fc whose
             // band edge falls outside (0, Nyquist) and makes the
             // SoundcardModem constructor throw. Compute the bound first and
             // leave the value untouched when there is no room.
+            ModemConfig cand = state_.modem;
             if (drag_ == DragTarget::Fc) {
                 const float half = bw * 0.5f;
                 const float lo = half + MARGIN;
                 const float hi = nyq - half - MARGIN;
-                if (lo <= hi) state_.modem.center_freq = std::clamp(f, lo, hi);
+                if (lo <= hi) cand.center_freq = std::clamp(f, lo, hi);
             } else {
                 // Either edge resizes symmetrically around the fixed Fc.
                 const float lo = MIN_BW * 0.5f;
                 const float hi = std::min(fc, nyq - fc) - MARGIN;
                 if (lo <= hi) {
                     const float half = std::clamp(std::abs(f - fc), lo, hi);
-                    state_.modem.signal_bw = half * 2.f;
+                    cand.signal_bw = half * 2.f;
                 }
+            }
+            // The same check every other edit goes through. The state keeps
+            // the last position that passed; a position that fails is only
+            // remembered, and decides what the drop does.
+            const std::string problem = paramEditProblem(
+                drag_ofdm_, drag_frame_, drag_modem_, state_.plan1.has_value(),
+                state_.ofdm, state_.frame, cand);
+            if (problem.empty()) {
+                state_.modem = cand;
+                drag_refusal_.clear();
+            } else {
+                drag_refusal_ = QString::fromStdString(problem);
             }
         }
         update();
@@ -1022,6 +1044,21 @@ void SpectrumWidget::mouseReleaseEvent(QMouseEvent* e) {
     if (drag_ != DragTarget::None && e->button() == Qt::LeftButton) {
         drag_ = DragTarget::None;
         unsetCursor();
+        if (!drag_refusal_.isEmpty()) {
+            // The drop is on a position the modem limits refuse: go back to
+            // where the drag started and say why.
+            {
+                std::lock_guard<std::mutex> lock(state_.mtx);
+                state_.ofdm  = drag_ofdm_;
+                state_.frame = drag_frame_;
+                state_.modem = drag_modem_;
+            }
+            const QString why = drag_refusal_;
+            drag_refusal_.clear();
+            update();
+            emit tuneRefused(why);
+            return;
+        }
         emit tuneChanged();   // one engine rebuild, on the drop
         return;
     }

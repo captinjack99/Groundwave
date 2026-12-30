@@ -4,7 +4,7 @@
 #include "constellation_widget.hpp"
 #include "../../include/snr_calculator.hpp"   // modulationName / fecRateName
 #include "../../include/sync_fsm.hpp"          // syncStateName
-#include "../../include/hierarchical_mod.hpp"  // hierLayerName
+#include "../../include/layer_cells.hpp"
 #include <QPainter>
 #include <QPainterPath>
 #include <QMouseEvent>
@@ -15,21 +15,20 @@
 namespace gw {
 
 namespace {
-const char* syncStr(SyncState s) {
+// The receive status line (rx_status.hpp) in the space there is.
+const char* syncStr(RxStatus s) {
     switch (s) {
-        case SyncState::Searching: return "SEARCH";
-        case SyncState::Acquiring: return "ACQ";
-        case SyncState::Locked:    return "LOCK";
-        case SyncState::Tracking:  return "TRACK";
-        case SyncState::Lost:      return "LOST";
+        case RxStatus::Searching: return "SEARCH";
+        case RxStatus::Acquiring: return "ACQ";
+        case RxStatus::Receiving: return "LOCK";
+        case RxStatus::TooWeak:   return "WEAK";
     }
     return "?";
 }
-QColor syncCol(SyncState s) {
+QColor syncCol(RxStatus s) {
     switch (s) {
-        case SyncState::Locked:
-        case SyncState::Tracking: return style::C_OK;
-        case SyncState::Lost:     return style::C_ERROR;
+        case RxStatus::Receiving: return style::C_OK;
+        case RxStatus::TooWeak:   return style::C_ERROR;
         default:                  return style::C_WARNING;
     }
 }
@@ -51,7 +50,6 @@ void ConstellationWidget::snapshotState() {
     stats_snap_ = state_.stats;
     mod_snap_   = state_.ofdm.modulation;
     fec_snap_   = state_.frame.fec_rate;
-    hier_snap_  = state_.hier;
 }
 
 void ConstellationWidget::onConstellationReady() {
@@ -127,13 +125,28 @@ void ConstellationWidget::paintEvent(QPaintEvent*) {
     float norm = m.normalization();
     float extent = (norm > 0.f) ? 1.2f / norm : 1.5f;
 
-    drawDecisionGrid(p, plot, extent, m);
-    drawReferencePoints(p, plot, extent, m);
+    // While a stereo mode is received, the ideal points are its 16, whose
+    // levels are not those of a uniform constellation: no decision grid.
+    const LinkMode* layered = stats_snap_.layered ? linkMode(stats_snap_.rx_mode) : nullptr;
+    if (layered && layered->hierarchy == 0) layered = nullptr;
+    ComplexBuf points;
+    if (layered) {
+        points = layerConstellation(layered->hierarchy);
+        float outer = 0.f;
+        for (const auto& s : points) outer = std::max({outer, std::abs(s.real()), std::abs(s.imag())});
+        if (outer > 0.f) extent = 1.2f * outer;
+        p.setPen(QPen(style::plotTextFaint(), 0.5));
+        p.setBrush(Qt::NoBrush);
+        for (const auto& s : points) p.drawEllipse(toPlot(s.real(), s.imag(), plot, extent), 3.5, 3.5);
+    } else {
+        drawDecisionGrid(p, plot, extent, m);
+        drawReferencePoints(p, plot, extent, m);
+    }
     drawReceivedPoints(p, plot, extent, m);
 
     // drawReceivedPoints leaves the last point's brush set; without
     // clearing it the border rectangle filled the whole plot with a
-    // translucent wash of the EVM colour (solid-looking red on a bad EVM).
+    // translucent wash of the EVM color (solid-looking red on a bad EVM).
     p.setBrush(Qt::NoBrush);
     p.setPen(QPen(style::plotBorder(), 0.5));
     p.drawRect(plot);
@@ -143,36 +156,6 @@ void ConstellationWidget::paintEvent(QPaintEvent*) {
     float cy = plot.top()  + plot.height() * 0.5f;
     p.drawLine(QPointF(plot.left(), cy), QPointF(plot.right(), cy));
     p.drawLine(QPointF(cx, plot.top()), QPointF(cx, plot.bottom()));
-
-    // When hierarchical mod is active, overlay the HP quadrant boundaries
-    // as bright green dashed lines so the user sees which lines are the
-    // robust (HP) decision boundaries vs the within-quadrant LP grid.
-    const auto& h = hier_snap_;
-    if (h.enabled && h.effectiveHP() > 0 && h.effectiveLP() > 0) {
-        // HP boundary is the axis cross at scale = α (separator between
-        // HP quadrants). For α = 1 this is just the existing crosshairs;
-        // for α > 1 the HP groups are pulled inward.
-        QPen hp_pen(QColor(48, 209, 88, 200), 1.2, Qt::DashLine);
-        p.setPen(hp_pen);
-        p.drawLine(QPointF(plot.left(), cy),
-                   QPointF(plot.right(), cy));
-        p.drawLine(QPointF(cx, plot.top()),
-                   QPointF(cx, plot.bottom()));
-
-        // Mode label in the corner so the user knows hier is on.
-        QFont f = p.font();
-        f.setPixelSize(10);
-        f.setBold(true);
-        p.setFont(f);
-        p.setPen(style::textOk());
-        QString label = QString("HIER  HP=%1 / LP=%2  α=%3")
-                            .arg(QString::fromUtf8(hierLayerName(h.effectiveHP())))
-                            .arg(QString::fromUtf8(hierLayerName(h.effectiveLP())))
-                            .arg(h.alpha, 0, 'f', 2);
-        p.drawText(QRectF(plot.left() + 6.f, plot.top() + 4.f,
-                          plot.width() - 12.f, 14.f),
-                   Qt::AlignLeft | Qt::AlignTop, label);
-    }
 
     if (side_panel) drawSidePanel(p, plot);
 }
@@ -213,28 +196,35 @@ void ConstellationWidget::drawSidePanel(QPainter& p, const QRectF& plot) {
     };
 
     // Sync state (color-coded)
-    drawRow("SYNC", QString::fromLatin1(syncStr(stats.sync_state)),
-            syncCol(stats.sync_state));
+    drawRow("SYNC", QString::fromLatin1(syncStr(stats.rx_status)),
+            syncCol(stats.rx_status));
 
     // SNR with traffic-light coloring
-    QColor snr_col = (stats.snr_db >= 18.f) ? style::C_OK
+    const bool has_snr = std::isfinite(stats.snr_db);
+    QColor snr_col = !has_snr                ? style::C_WARNING
+                    : (stats.snr_db >= 18.f) ? style::C_OK
                     : (stats.snr_db >= 8.f)  ? style::C_WARNING
                                               : style::C_ERROR;
-    drawRow("SNR", QString::number(stats.snr_db, 'f', 1) + " dB", snr_col);
+    drawRow("SNR", has_snr ? QString::number(stats.snr_db, 'f', 1) + " dB"
+                           : QStringLiteral("—"), snr_col);
 
     // EVM
-    QColor evm_col = (stats.evm_percent < 5.f) ? style::C_OK
+    const bool has_evm = std::isfinite(stats.evm_percent);
+    QColor evm_col = !has_evm                   ? style::C_WARNING
+                    : (stats.evm_percent < 5.f) ? style::C_OK
                     : (stats.evm_percent < 15.f) ? style::C_WARNING
                                                   : style::C_ERROR;
-    drawRow("EVM", QString::number(stats.evm_percent, 'f', 1) + " %", evm_col);
+    drawRow("EVM", has_evm ? QString::number(stats.evm_percent, 'f', 1) + " %"
+                           : QStringLiteral("—"), evm_col);
 
     // BER
     QString ber_str = (stats.ber_estimate <= 0.f)
         ? "0"
-        : (stats.ber_estimate >= 1.0f
+        : (!(stats.ber_estimate < 1.0f)
             ? "—"
             : QString::number(stats.ber_estimate, 'g', 2));
-    QColor ber_col = (stats.ber_estimate < 1e-4f) ? style::C_OK
+    QColor ber_col = !std::isfinite(stats.ber_estimate) ? style::C_WARNING
+                    : (stats.ber_estimate < 1e-4f) ? style::C_OK
                     : (stats.ber_estimate < 1e-2f) ? style::C_WARNING
                                                     : style::C_ERROR;
     drawRow("BER", ber_str, ber_col);
@@ -242,6 +232,11 @@ void ConstellationWidget::drawSidePanel(QPainter& p, const QRectF& plot) {
     // ModCod
     QString modcod = QString("%1 / %2")
         .arg(modulationName(mod)).arg(fecRateName(fec));
+    const LinkMode* layered = stats.layered ? linkMode(stats.rx_mode) : nullptr;
+    if (layered && layered->hierarchy != 0)
+        modcod = QString("Stereo %1 + %2")
+                     .arg(fecRateName(linkMode(layered->hp_mode)->rate))
+                     .arg(fecRateName(linkMode(layered->lp_mode)->rate));
     drawRow("MODCOD", modcod, style::plotText());
 
     // Frame counters
@@ -299,7 +294,8 @@ void ConstellationWidget::drawReceivedPoints(QPainter& p,
     // Color by EVM: good = signal blue, bad = warm orange
     float evm = stats_snap_.evm_percent;
     QColor dot_color;
-    if (evm < 5.f)       dot_color = style::C_SIGNAL;
+    // No EVM (NaN): the cells last received, in the signal color.
+    if (std::isnan(evm) || evm < 5.f) dot_color = style::C_SIGNAL;
     else if (evm < 15.f) dot_color = style::C_WARNING;
     else                 dot_color = style::C_ERROR;
     dot_color.setAlpha(140);
@@ -319,7 +315,7 @@ void ConstellationWidget::drawReceivedPoints(QPainter& p,
     float ref_norm = ref_mapper.normalization();
     float spacing  = (ref_norm > 0.f) ? 2.f * ref_norm : 1.f;
     float evm_thresh = 0.15f * spacing;
-    float evm_thresh_sq = evm_thresh * evm_thresh;   // compare in squared space (#48)
+    float evm_thresh_sq = evm_thresh * evm_thresh;   // compare in squared space
 
     // EVM-detail does a nearest-reference search per received point: O(n*|ref|).
     // For high-order constellations (|ref| = 256/1024/4096) that is up to ~2M
@@ -351,7 +347,7 @@ void ConstellationWidget::drawReceivedPoints(QPainter& p,
         if (evm_detail_active) {
             // Squared distance to nearest reference point — the result is only
             // thresholded (not displayed), so the per-point sqrt of hypot is
-            // wasted; compare against the squared threshold instead. (#48)
+            // wasted; compare against the squared threshold instead.
             float best = std::numeric_limits<float>::max();
             for (const auto& s : ref_pts) {
                 float dr = ix - s.real();

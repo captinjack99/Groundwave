@@ -2,6 +2,7 @@
  * @file alarm_panel.cpp
  */
 #include "alarm_panel.hpp"
+#include <QDateTime>
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -67,17 +68,19 @@ void AlarmPanel::buildUi() {
 
     sec("Critical");
     ind_sync_       = makeIndicator("Sync Lost",
-        "Receiver lost frame synchronization. No frames are being decoded. "
-        "Causes: signal dropped below threshold, frequency drift exceeded "
-        "AFC pull-in range, or RX clock skew became unrecoverable.");
+        "The signal that was being received is gone. Stays lit until "
+        "reception is back, or until you press Mute. Causes: the signal "
+        "dropped below threshold, the frequency drifted out of the pull-in "
+        "range, or the receive clock drifted too far.");
     ind_clip_       = makeIndicator("Audio Clip",
-        "RX audio peaks reached or exceeded full-scale (0 dBFS). "
-        "Persistent clipping causes distortion and AGC pumping. Reduce "
-        "RX gain or check the input-stage analog headroom.");
+        "Samples from the sound card's input reached full scale within the "
+        "last second. Lower the level ahead of the input: the RX gain and "
+        "the AGC act after the converter and cannot undo the clipping.");
     ind_level_high_ = makeIndicator("Level High",
-        "RX input level above the configured high-threshold (default "
-        "-3 dBFS). Indicates a hot signal source — verify analog "
-        "front-end isn't overdriving the soundcard.");
+        "RX input level, ahead of the RX gain and the AGC, above the "
+        "configured high-threshold (default -3 dBFS). Indicates a hot "
+        "signal source. Verify analog front-end isn't overdriving the "
+        "soundcard.");
 
     addSep();
     sec("Warning");
@@ -91,13 +94,13 @@ void AlarmPanel::buildUi() {
         "points; high EVM at locked sync usually means residual phase "
         "noise or I/Q imbalance.");
     ind_ber_        = makeIndicator("BER High",
-        "Post-FEC frame error rate exceeded threshold (default 1e-3). "
-        "Frames are still arriving but failing CRC validation more "
-        "often than expected.");
+        "The frame error rate of the recent frames is above the threshold "
+        "(default 1e-3). It goes out, and the FER reading shows a dash, "
+        "when nothing is being received.");
     ind_level_low_  = makeIndicator("Level Low",
-        "RX input level fell below the configured low-threshold "
-        "(default -40 dBFS). Signal may be too weak to decode reliably "
-        "even with AGC at max gain.");
+        "RX input level, ahead of the RX gain and the AGC, fell below the "
+        "configured low-threshold (default -60 dBFS). Signal may be too "
+        "weak to decode reliably even with AGC at max gain.");
 
     // Buttons row
     addSep();
@@ -108,9 +111,9 @@ void AlarmPanel::buildUi() {
         mute_btn->setObjectName("accentBtn");
         mute_btn->setMinimumHeight(28);
         mute_btn->setToolTip(
-            "Acknowledge current alarms. Blinking stops; the underlying "
-            "conditions are still tracked and re-armed when they clear "
-            "and re-trigger.");
+            "Acknowledge current alarms. Blinking stops and Sync Lost goes "
+            "out; the other conditions are still tracked, and an alarm that "
+            "clears and comes back alerts again.");
         auto* clear_btn = new QPushButton("Clear Log");
         clear_btn->setMinimumHeight(28);
         clear_btn->setToolTip(
@@ -210,11 +213,14 @@ void AlarmPanel::refreshLog() {
     log_list_->clear();
     for (int i = static_cast<int>(log_copy.size()) - 1; i >= 0; --i) {
         const auto& ev = log_copy[static_cast<size_t>(i)];
-        auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+        // The event's clock only measures spans: take the span back from the
+        // time of day now.
+        const auto ago = std::chrono::duration_cast<std::chrono::milliseconds>(
             AlarmEvent::Clock::now() - ev.timestamp).count();
+        const QTime at = QDateTime::currentDateTime().addMSecs(-ago).time();
 
-        QString text = QString("[%1s]  %2  %3")
-            .arg(secs)
+        QString text = QString("%1  %2  %3")
+            .arg(at.toString("HH:mm:ss"))
             .arg(ev.active ? "▲" : "▼")
             .arg(ev.typeName());
 

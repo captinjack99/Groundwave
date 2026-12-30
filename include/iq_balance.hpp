@@ -13,7 +13,7 @@
  *   E[I·Q] / sqrt(E[I²]·E[Q²])   → phase skew
  *   (E[I²]-E[Q²]) / (E[I²]+E[Q²]) → amplitude skew
  *
- * Both are normalised by signal power, so the estimates and the corrector's
+ * Both are normalized by signal power, so the estimates and the corrector's
  * adaptation rate are level-independent.
  *
  * and apply a 2×2 corrector matrix:
@@ -94,7 +94,7 @@ public:
 
 private:
     void recompute() {
-        // Both statistics are NORMALISED by signal power, so they measure
+        // Both statistics are NORMALIZED by signal power, so they measure
         // the skew itself rather than the skew times the current level:
         //   sin(φ) ≈ E[IQ] / sqrt(E[I²]·E[Q²])
         //   ε      ≈ (E[I²] - E[Q²]) / (E[I²] + E[Q²])
@@ -117,7 +117,7 @@ private:
         // Q' = β·I + γ·Q, driving β down by the measured correlation
         // pushes E[I'Q'] → 0. The previous code adjusted γ instead, which
         // only rescales Q amplitude and can NEVER decorrelate I and Q —
-        // so pure phase skew was uncorrectable and β stayed 0. (#18)
+        // so pure phase skew was uncorrectable and β stayed 0.
         beta_  -= step * sin_phi;
         // Amplitude balance: shrink the hotter rail, grow the colder one.
         alpha_ -= step * epsilon * 0.5f;

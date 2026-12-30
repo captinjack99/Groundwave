@@ -14,11 +14,14 @@
 #pragma once
 
 #include "types.hpp"
+#include "band_plan.hpp"
+#include "routing.hpp"
 #include "soundcard_modem.hpp"
 #include "multi_stream.hpp"
-#include "hierarchical_mod.hpp"
+#include "service_descriptor.hpp"
 #include "ldpc.hpp"
 #include "reed_solomon.hpp"
+#include <algorithm>
 #include <array>
 #include <string>
 #include <vector>
@@ -27,6 +30,7 @@
 #include <chrono>
 #include <cstring>
 #include <cmath>
+#include <optional>
 
 namespace gw {
 
@@ -34,18 +38,30 @@ namespace gw {
 // Preset Configuration
 // =========================================================================
 
-static constexpr size_t NUM_PRESETS = 8;
+static constexpr size_t NUM_PRESETS = 11;
+/** The empty slot a user saves their own setting to. */
+static constexpr int kCustomPresetSlot = 7;
 
+/** A modem setting a user can load by name. */
 struct PresetConfig {
     char        name[64]     = "Untitled";
     bool        valid        = false;
     OFDMParams  ofdm;
     FrameParams frame;
     ModemConfig modem;
+    /// The streams saved with two channels, one bit each (saveToPreset). A
+    /// layered mode makes every stream of carrier 1 stereo without it.
+    uint32_t    stereo_streams = 0;
 
     void setName(const char* n) {
-        std::strncpy(name, n, sizeof(name) - 1);
-        name[sizeof(name)-1] = '\0';
+        // UTF-8: a name too long is cut between letters, never inside one.
+        size_t len = std::strlen(n);
+        if (len > sizeof(name) - 1) {
+            len = sizeof(name) - 1;
+            while (len > 0 && (static_cast<unsigned char>(n[len]) & 0xC0) == 0x80) --len;
+        }
+        std::memcpy(name, n, len);
+        name[len] = '\0';
     }
     std::string getName() const { return std::string(name); }
 };
@@ -58,14 +74,10 @@ struct PresetConfig {
  *  the active subcarriers inside that window (AudioEngine::syncConfig
  *  mirrors one into the other on every sync).
  *
- *  Leaving signal_bw at its 0 ("auto") default was not a neutral choice: auto
- *  means the allocation's own occupied bandwidth, which at the default
- *  5%-per-side guard is ~90% of the sample rate — 42.9 kHz for FFT 256 at
- *  48 kHz. That does not fit around a 12 kHz centre frequency, so the
- *  SoundcardModem constructor threw "Signal bandwidth exceeds available
- *  passband" and the engine was left dead on a factory preset. Every slot
- *  now carries a real bandwidth that fits inside (0, Nyquist) around its
- *  centre frequency.
+ *  Every factory slot carries a real bandwidth that fits inside (0, Nyquist)
+ *  around its center frequency. A signal_bw of 0 means automatic, which the
+ *  engine, the tools, and the configuration loader all resolve with
+ *  autoSignalBandwidthHz().
  */
 inline void setPresetBandwidth(PresetConfig& p, float bw_hz) {
     p.modem.signal_bw   = bw_hz;
@@ -159,13 +171,13 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         auto& p = presets[6];
         p.setName("Emergency");
         p.valid = true;
-        p.ofdm.fft_size       = 128;
+        p.ofdm.fft_size       = 512;
         p.ofdm.modulation     = Modulation::BPSK;
         p.ofdm.cyclic_prefix  = CyclicPrefix::CP_1_4;
         p.frame.fec_rate      = FECRate::Rate_1_4;
         p.modem.center_freq   = 12000.f;
         p.modem.sample_rate   = 48000;
-        setPresetBandwidth(p, 6000.f);    // 15 carriers, 9.0-15.0 kHz
+        setPresetBandwidth(p, 6000.f);    // 63 carriers, 9.0-15.0 kHz
     }
     // 7 — Custom (empty, user-editable)
     {
@@ -176,7 +188,95 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         // moment the user saves over this slot.
         setPresetBandwidth(p, 16000.f);
     }
+    // 8 to 10: stereo on two layers (link mode 60, Mid 2/3 + Side 2/3). A
+    // weak signal gives the program in mono, a stronger one gives stereo.
+    // The pair below is what switching stereo off leaves.
+    const auto stereo = [&presets](int slot, const char* name, uint32_t device_rate,
+                                   uint32_t ofdm_rate, uint16_t fft, float center_hz,
+                                   float bw_hz) {
+        auto& p = presets[static_cast<size_t>(slot)];
+        p.setName(name);
+        p.valid = true;
+        p.ofdm.fft_size       = fft;
+        p.ofdm.modulation     = Modulation::QPSK;
+        p.ofdm.cyclic_prefix  = CyclicPrefix::CP_1_8;
+        p.ofdm.sample_rate    = ofdm_rate;
+        p.frame.fec_rate      = FECRate::Rate_1_2;
+        p.frame.layered_mode  = 60;
+        p.modem.sample_rate   = device_rate;
+        p.modem.center_freq   = center_hz;
+        setPresetBandwidth(p, bw_hz);
+    };
+    // Mid and Side kb/s: 13.8 each, 35.5 each, and 30.8 each.
+    stereo(8,  "Stereo Voice",         48000,  48000, 256, 12000.f, 16000.f);
+    stereo(9,  "Stereo Music",         96000,  96000, 512, 24000.f, 40000.f);
+    stereo(10, "Stereo FM Super-Wide", 192000, 48000, 512, 78250.f, 34500.f);
 }
+
+// =========================================================================
+// Carriers
+// =========================================================================
+
+/** Second carrier of a two-carrier configuration.
+ *
+ *  Carrier 1 is not a CarrierState: it stays in AppState::ofdm,
+ *  AppState::frame and AppState::modem.center_freq (with AppState::plan1
+ *  when its numerology came from a band plan), so every existing reader keeps
+ *  working. A CarrierState carries the same things for carrier 2, with the
+ *  same meaning of each field:
+ *    - ofdm: the numerology. ofdm.sample_rate is the carrier's OFDM rate (for a
+ *      planned carrier, the device rate over the plan's decimation);
+ *      ofdm.modulation is the constellation of the transmit mode.
+ *    - frame: fec_rate (the code rate of the transmit mode) and
+ *      preamble_interval. The link mode index is
+ *      linkModeIndex(ofdm.modulation, frame.fec_rate) (link_modes.hpp), -1
+ *      when the mode table has none; consumers refuse that loudly.
+ *    - center_hz: tuned center at the device (RealIF) or 0 (IQPair).
+ *    - plan: when set, ofdm (fft_size, cp_samples, sample_rate, explicit_runs,
+ *      pilot_spacing, pilot_boost_db, dc_null, guards 0) and center_hz were
+ *      derived from it by derivePlan() at the device rate, and the plan is
+ *      what gets saved. Unset = guard-based numerology, saved field by field.
+ *
+ *  Streams: stream_mask selects, by bit (bit i = AppState::stream_configs[i]),
+ *  the streams that ride this carrier. Carrier 1 carries every enabled stream
+ *  not named here (AppState::carrier1StreamMask()), so a stream is on exactly
+ *  one carrier.
+ *
+ *  Not persisted when disabled: a carrier-2 entry exists in a saved file only
+ *  while enabled is true. */
+struct CarrierState {
+    bool        enabled   = false;
+    OFDMParams  ofdm;
+    FrameParams frame;
+    double      center_hz = 12000.0;
+    uint32_t    stream_mask = 0;
+    std::optional<CarrierSpec> plan;
+    ChannelRoute tx_route;                 ///< device channels it transmits on; default real(0)
+    ChannelRoute rx_route;                 ///< device channels it receives from; default real(0)
+    /// Percent of the station's reference this carrier is set to; 0 = the
+    /// level comes from the transmit gain, as before routes existed.
+    double       injection_percent = 0.0;
+};
+
+/** Device channels, pass-through, and the capture side's fixed gain. */
+struct RoutingSettings {
+    /// 0 and 0 = the device is opened as before (one mixed capture channel,
+    /// mono duplicated on playback); every route must then be real(0) and
+    /// there is no pass-through.
+    uint16_t capture_channels  = 0;
+    uint16_t playback_channels = 0;
+    std::vector<PassThroughEntry> pass_through;
+};
+
+/** Pilot reference, spectrum check, and calibration tone. */
+struct CalibrationSettings {
+    double pilot_injection_percent = 0.0;   ///< station's pilot injection; 0 = no pilot reference
+    double pilot_hz                = 19000.0;
+    bool   spectrum_check          = true;  ///< before key-up, when a pass-through exists
+    double spectrum_check_s        = 2.0;
+    double tone_level_dbfs_peak    = -20.0;
+    double full_scale_volts_peak   = 0.0;   ///< display only; 0 = unknown
+};
 
 // =========================================================================
 // Alarm System
@@ -186,8 +286,8 @@ struct AlarmThresholds {
     float snr_low_db    =  6.0f;  ///< Alarm when SNR falls below this
     float ber_high      =  1e-3f; ///< Alarm when BER exceeds this
     float evm_high_pct  = 30.0f;  ///< Alarm when EVM% exceeds this
-    float level_low_db  = -40.0f; ///< Alarm when RX level below this
-    float level_high_db =  -3.0f; ///< Alarm when RX level above this (clip)
+    float level_low_db  = -60.0f; ///< Alarm when the RX level at the converter is below this
+    float level_high_db =  -3.0f; ///< Alarm when the RX level at the converter is above this
     float agc_ripple_db =  6.0f;  ///< Alarm when AGC ripple exceeds this (pumping)
     bool  alarm_sync_loss   = true;
     bool  alarm_audio_clip  = true;
@@ -262,7 +362,7 @@ struct SpectrumData {
     // SpectrumWidget owns the actual scrolling waterfall image and builds each
     // row from `power_db`, so no full history buffer is kept here — the old
     // SPECTRUM_BINS×WATERFALL_ROWS array was 256 KB of never-rendered dead
-    // state refilled every frame (#49). This counter is the one signal
+    // state refilled every frame. This counter is the one signal
     // consumers (and tests) need: that fresh spectrum frames are arriving.
     size_t  waterfall_write_row = 0;
     float   peak_db      = -80.f;
@@ -337,12 +437,20 @@ struct LevelMeter {
     float   peak_db     = -60.f;
     float   clip_db     = 0.f;   ///< Full-scale reference
     bool    clipping    = false;
+    bool    live        = false;  ///< there is a reading; false at rest
+    bool    converter   = true;   ///< the reading is of a converter's samples: false in the
+                                  ///< baseband loopback and while an IQ file plays
     using Clock = std::chrono::steady_clock;
     Clock::time_point peak_hold_time = Clock::now();
 
     void update(float new_rms_db, float dt_sec) {
+        update(new_rms_db, dt_sec, new_rms_db >= -0.5f);
+    }
+
+    void update(float new_rms_db, float dt_sec, bool is_clipping) {
         rms_db = new_rms_db;
-        clipping = (new_rms_db >= -0.5f);
+        clipping = is_clipping;
+        live = true;
         if (new_rms_db > peak_db) {
             peak_db = new_rms_db;
             peak_hold_time = Clock::now();
@@ -369,23 +477,6 @@ struct LevelMeter {
 // Computed Modem Parameters (derived, not stored)
 // =========================================================================
 
-/** LDPC payload capacity, floor(k/8) bytes, of a Short-block rate — read
- *  from LDPCEncoder::payloadBytes() itself, so a display can never disagree
- *  with what the encoder carries. Each rate's encoder is built once (the
- *  first call builds all eleven) and the answers cached. 0 for FECRate::None. */
-inline size_t ldpcShortPayloadBytes(FECRate rate) {
-    static const std::array<size_t, 11> table = [] {
-        std::array<size_t, 11> t{};
-        for (size_t i = 0; i < t.size(); ++i) {
-            t[i] = LDPCEncoder(static_cast<FECRate>(i),
-                               LDPCBlockSize::Short).payloadBytes();
-        }
-        return t;
-    }();
-    const size_t i = static_cast<size_t>(rate);
-    return (i < table.size()) ? table[i] : 0;
-}
-
 struct ComputedParams {
     size_t active_subcarriers   = 0;
     size_t data_subcarriers     = 0;
@@ -394,36 +485,16 @@ struct ComputedParams {
     float  symbol_duration_ms   = 0.f;
     float  subcarrier_spacing_hz = 0.f;
 
-    // Bit-rate breakdown — what the user pays, where each cost goes.
-    //   gross_bitrate_bps  = data_subcarriers × bps / symbol_duration
-    //                        (raw OFDM payload before any coding)
-    //   fec_coded_bps      = gross × FEC code rate
-    //                        (after LDPC parity overhead)
-    //   net_bitrate_bps    = fec_coded × (1 − rs_overhead_fraction)
-    //                        (after Reed-Solomon parity overhead if enabled)
-    //
-    // The 10–20% drop from gross → fec_coded is FEC overhead (1/4 .. 9/10).
-    // The 6–24% drop from fec_coded → net is RS overhead (block-size
-    // dependent: 16 parity bytes per LDPC info block).
+    /** data_subcarriers x bits / symbol_duration: before any coding. What the
+     *  link delivers of it is carrierLinkRate()'s (link_rate.hpp). */
     float  gross_bitrate_bps    = 0.f;
-    float  fec_coded_bitrate_bps = 0.f;
-    float  net_bitrate_bps      = 0.f;
 
-    float  spectral_eff_bps_hz  = 0.f;
     float  signal_bandwidth_hz  = 0.f;     ///< OFDM-OCCUPIED bandwidth
                                            ///  (active_subcarriers × spacing)
     float  cp_overhead_pct      = 0.f;     ///< CP airtime cost (1/4..1/32)
     float  pilot_overhead_pct   = 0.f;     ///< Pilot subcarrier fraction
-    float  fec_overhead_pct     = 0.f;     ///< 1 − code_rate
-    float  rs_overhead_pct      = 0.f;     ///< RS parity / LDPC payload (0 if RS off)
-    size_t rs_codewords         = 0;       ///< RS codewords per LDPC payload (0 = off)
 
-    /** @param rs_enabled  Whether the Reed-Solomon outer code is active.
-     *                     When true, net bitrate accounts for the 16-byte
-     *                     RS parity per LDPC info block (block-size-
-     *                     dependent overhead). When false, net == fec_coded. */
-    static ComputedParams compute(const OFDMParams& o, const FrameParams& f,
-                                   bool rs_enabled = true) {
+    static ComputedParams compute(const OFDMParams& o) {
         ComputedParams c;
         c.subcarrier_spacing_hz = static_cast<float>(
             static_cast<double>(o.sample_rate) / o.fft_size);
@@ -456,36 +527,7 @@ struct ComputedParams {
                                static_cast<float>(o.sample_rate);
             c.cp_overhead_pct = 100.f * (1.f - useful_dur / sym_dur_s);
         }
-        float cr = codeRateValue(f.fec_rate);
-        c.fec_coded_bitrate_bps = c.gross_bitrate_bps * cr;
-        c.fec_overhead_pct      = 100.f * (1.f - cr);
-
-        // RS overhead: the parity the outer code really adds to one LDPC
-        // payload, from the same two sources the engine uses — the encoder's
-        // own payloadBytes() (floor(k/8)) and planRSOuter(). The codeword
-        // length is NOT 2160 bits at every Short rate (2/5, 3/5 and 4/5 are
-        // 2250, 8/9 is 2430, 9/10 is 2700), and at 8/9 (270 B) and 9/10
-        // (303 B) the payload exceeds one RS codeword, where the outer code
-        // is two interleaved codewords (32 parity bytes) — the old readout
-        // assumed n = 2160 and one codeword everywhere.
-        c.rs_overhead_pct = 0.f;
-        c.rs_codewords    = 0;
-        if (rs_enabled) {
-            const RSOuterPlan plan =
-                planRSOuter(ldpcShortPayloadBytes(f.fec_rate), true);
-            if (plan.active() && plan.block_bytes > 0) {
-                c.rs_codewords = plan.codewords;
-                c.rs_overhead_pct = 100.f * static_cast<float>(plan.parityBytes()) /
-                                    static_cast<float>(plan.block_bytes);
-            }
-        }
-        c.net_bitrate_bps = c.fec_coded_bitrate_bps *
-                            (1.f - c.rs_overhead_pct / 100.f);
-
         c.signal_bandwidth_hz = c.active_subcarriers * c.subcarrier_spacing_hz;
-        if (c.signal_bandwidth_hz > 0.f) {
-            c.spectral_eff_bps_hz = c.net_bitrate_bps / c.signal_bandwidth_hz;
-        }
         return c;
     }
 };
@@ -514,12 +556,37 @@ struct LinkBudgetInputs {
 // Engine status (what the running DSP chain is ACTUALLY doing)
 // =========================================================================
 
+/** What the engine reports for carrier 2. Carrier 1 stays in the
+ *  EngineStatus fields and in AppState::stats, so existing readers are
+ *  unchanged. */
+struct CarrierReadout {
+    bool        enabled  = false;   ///< AppState::carrier2.enabled when the engine was built
+    bool        running  = false;   ///< its link was built: it transmits and decodes
+    std::string note;               ///< restriction in force ("" = none)
+    ModemStats  stats;              ///< carrier 2's frames, SNR, EVM, FER, sync state, offsets
+    size_t      frame_payload_bytes = 0;
+    uint8_t     tx_mode     = 0;    ///< link mode index
+    uint32_t    stream_mask = 0;    ///< streams it carries
+    float       level_db    = 0.f;  ///< level applied on the summed route
+    uint64_t    acquisitions = 0, codewords = 0, codewords_ok = 0;
+};
+
+/** What the calibration reference and spectrum check currently say. */
+struct CalibrationReadout {
+    bool   pilot_valid = false, pilot_present = false;
+    double pilot_amplitude_dbfs_peak = -200.0, pilot_hz = 0.0, pilot_snr_db = 0.0;
+    double fs_per_percent = 0.0;                 ///< 0 = no reference
+    bool   spectrum_checked = false, spectrum_clear = false;
+    std::string spectrum_result;                 ///< refusal sentence, or "" when clear
+    std::array<double, 2> injection_percent{};   ///< per carrier, as set
+    bool   tone_active = false;
+};
+
 /** State the engine reports alongside ModemStats: the choices it made or
  *  refused, so the UI can show what is on the air rather than what was
  *  requested. Written by the engine thread under AppState::mtx. */
 struct EngineStatus {
     // ---- Outer code on the transmit chain ----
-    bool   rs_requested        = true;  ///< ModemConfig::enable_rs_outer
     size_t rs_codewords        = 0;     ///< RS codewords per LDPC payload, 0 = off
     size_t rs_parity_bytes     = 0;     ///< Parity bytes per LDPC payload
     size_t ldpc_payload_bytes  = 0;     ///< LDPC payload capacity, floor(k/8)
@@ -530,13 +597,17 @@ struct EngineStatus {
     bool        orbgrand_active    = false;  ///< false when refused for this code
     std::string decoder_note;               ///< why a request was refused ("" = none)
 
-    // ---- Hierarchical modulation ----
-    bool        hier_active = false;
-    bool        hier_ms     = false;        ///< two-codeword Mid/Side mode
-    std::string hier_note;                  ///< reconciliation / refusal message
+    // ---- Why carrier 1 is not on the air ----
+    /// The sentence that refused carrier 1's link, or that holds it off the
+    /// air ("" = nothing does). Kept apart from last_notice, which any later
+    /// notice replaces.
+    std::string link_refusal;
 
     // ---- Audio loss protection actually embedded, per stream ----
     std::array<std::string, MAX_STREAMS> stream_protection{};
+    /// What each stereo stream puts on the air ("Stereo 48.0 kb/s", "Sent as
+    /// mono: needs 24 kb/s", "Source is mono"); empty for any other stream.
+    std::array<std::string, MAX_STREAMS> stream_sent{};
     /// Opus frames of transmit audio discarded per stream since the last
     /// rebuild: packets the frames had no room for, in bytes or in packet
     /// count (MultiStreamCoordinator::droppedPackets()). Nonzero means the
@@ -565,6 +636,15 @@ struct EngineStatus {
     size_t rx_lpf_taps     = 0;
     bool   lpf_over_budget = false;
 
+    // ---- Carrier 2 ----
+    CarrierReadout carrier2;
+
+    // ---- Calibration and device levels ----
+    CalibrationReadout calibration;
+    std::vector<float> capture_peak_dbfs;   ///< per capture channel, last tick
+    std::vector<float> playback_peak_dbfs;  ///< per playback channel, last tick
+    uint64_t capture_clipped_samples = 0;
+
     // ---- Last user-visible engine message ----
     std::string last_notice;
     uint64_t    notice_seq = 0;             ///< Bumped on every new notice
@@ -579,6 +659,33 @@ struct AppState {
     OFDMParams  ofdm;
     FrameParams frame;
     ModemConfig modem;
+    /// Share of carrier 1's subcarriers held back for peak reduction (0 = off),
+    /// as the engine's setting has it. Not saved in a configuration file.
+    float       papr_reserve_fraction = 0.f;
+    /// True when the device rate is to be the highest rate the selected
+    /// playback and capture devices share (see resolveAutomaticDeviceRate()),
+    /// false when modem.sample_rate was chosen by hand or read from a file
+    /// that carries no automatic marker. modem.sample_rate always holds the
+    /// rate in force: what software loopback runs at, and what the devices
+    /// resolved to the last time they were opened. A new state is automatic.
+    /// applyPreset() leaves it alone: a preset is numerology, not the device.
+    bool device_rate_automatic = true;
+
+    // ---- Carriers ----
+    // Carrier 1 is ofdm / frame / modem.center_freq above. When its numerology
+    // was derived from a band plan, plan1 holds the plan (the saved form) and
+    // ofdm, modem.center_freq hold what derivePlan() made of it at
+    // modem.sample_rate. applyPreset() clears plan1: a preset is guard-based.
+    std::optional<CarrierSpec> plan1;
+    /// Optional second carrier (CarrierState::enabled). See CarrierState.
+    CarrierState carrier2;
+    /// Carrier 1's routes and injection (carrier 2's are in carrier2).
+    /// applyPreset() leaves all of these alone: a preset is numerology, not wiring.
+    ChannelRoute carrier1_tx_route;
+    ChannelRoute carrier1_rx_route;
+    double       carrier1_injection_percent = 0.0;
+    RoutingSettings     routing;
+    CalibrationSettings calibration;
 
     // ---- Presets ----
     std::array<PresetConfig, NUM_PRESETS> presets;
@@ -612,13 +719,21 @@ struct AppState {
 
     // ---- Multi-stream audio configuration (up to MAX_STREAMS) ----
     std::array<StreamConfig, MAX_STREAMS> stream_configs{};
-    std::array<float,        MAX_STREAMS> stream_rms_db{};   // RX level per stream
+    std::array<float,        MAX_STREAMS> stream_rms_db{};   // RX level per stream, last second; L when stereo
+    std::array<float,        MAX_STREAMS> stream_rms_right_db{};
+    std::array<StreamImage,  MAX_STREAMS> stream_audio{};    // what arrived in the last second
 
-    // ---- Hierarchical modulation (shadows AudioEngineConfig::hier) ----
-    // Owned by AppState so GUI panels (TX, LinkBudget) can read it
-    // directly without coupling to AudioEngine. MainWindow syncs this
-    // with the engine's config on apply.
-    HierarchicalConfig hier;
+    // ---- The station (service_descriptor.hpp) ----
+    /// Name this station sends, with those of its streams
+    /// (StreamConfig::name). UTF-8.
+    char station_name[kServiceNameBytes + 1] = {0};
+    /// Streams this listener has turned off (bit i = stream i): they are
+    /// received but not played. Nothing that arrives changes it.
+    uint32_t rx_streams_off = 0;
+    /// What the station heard on each carrier says of itself. Written by the
+    /// engine; `heard` is false before the first message and without a lock.
+    struct ServiceHeard { bool heard = false; ServiceDescriptor station; };
+    std::array<ServiceHeard, 2> service_heard{};
 
     // ---- Link-budget panel inputs (persisted across restarts) ----
     LinkBudgetInputs link_budget;
@@ -645,29 +760,54 @@ struct AppState {
             sc.weight      = 1.0f;
             sc.frame_ms    = 20;
             sc.app         = OpusApplication::Audio;
-            std::snprintf(sc.name, sizeof(sc.name), "Stream %zu", i);
             stream_rms_db[i] = -60.f;
+            stream_rms_right_db[i] = -60.f;
         }
     }
 
     // ---- Preset operations ----
 
+    /// A pinned preamble (frame.profile_long_syms) belongs to the carrier, not to a
+    /// preset: applyPreset() keeps the carrier's pin, and saveToPreset() stores a preset
+    /// without one (0 = automatic).
     void applyPreset(int slot) {
         if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return;
         if (!presets[slot].valid) return;
+        const uint8_t  pin_long_syms = frame.profile_long_syms;
+        const bool     from_layers   = frame.layered_mode != 0;
         ofdm               = presets[slot].ofdm;
         frame              = presets[slot].frame;
+        frame.profile_long_syms = pin_long_syms;
         modem              = presets[slot].modem;
+        plan1.reset();
         active_preset_slot = slot;
         preset_modified    = false;
+        // Two layers carry stereo, so that preset's channels end with it. A
+        // stream set to Stereo on one layer stays so: a preset never takes
+        // stereo away from it.
+        if (frame.layered_mode != 0) setCarrier1StreamChannels(2);
+        else if (from_layers)        setCarrier1StreamChannels(1);
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if (((carrier1StreamMask() & presets[slot].stereo_streams) >> i) & 1u) stream_configs[i].channels = 2;
         spectrum.initFreqs(static_cast<float>(ofdm.sample_rate));
+    }
+
+    /** Every stream on carrier 1 to `n` channels. */
+    void setCarrier1StreamChannels(uint8_t n) {
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if ((carrier1StreamMask() >> i) & 1u) stream_configs[i].channels = n;
     }
 
     void saveToPreset(int slot) {
         if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return;
         presets[slot].ofdm  = ofdm;
         presets[slot].frame = frame;
+        presets[slot].frame.profile_long_syms = 0;
         presets[slot].modem = modem;
+        presets[slot].stereo_streams = 0;
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if (((carrier1StreamMask() >> i) & 1u) && stream_configs[i].channels == 2)
+                presets[slot].stereo_streams |= 1u << i;
         presets[slot].valid = true;
         active_preset_slot  = slot;
         preset_modified     = false;
@@ -677,6 +817,18 @@ struct AppState {
         if (src < 0 || src >= static_cast<int>(NUM_PRESETS)) return;
         if (dst < 0 || dst >= static_cast<int>(NUM_PRESETS)) return;
         presets[dst] = presets[src];
+    }
+
+    // ---- Carrier helpers ----
+
+    /** Streams riding carrier 1: every enabled stream that carrier 2 does not
+     *  claim (bit i = stream_configs[i]). */
+    uint32_t carrier1StreamMask() const {
+        uint32_t m = 0;
+        for (size_t i = 0; i < MAX_STREAMS; ++i)
+            if (stream_configs[i].enabled) m |= (1u << i);
+        if (carrier2.enabled) m &= ~carrier2.stream_mask;
+        return m;
     }
 
     // ---- Alarm operations ----
@@ -689,14 +841,32 @@ struct AppState {
         alarm_status.ber_high = stats.ber_estimate > alarm_thresh.ber_high
                                  && stats.frames_rx > 10;
         alarm_status.evm_high = stats.evm_percent > alarm_thresh.evm_high_pct;
-        alarm_status.sync_lost = alarm_thresh.alarm_sync_loss
-                                  && stats.sync_state == SyncState::Lost;
-        alarm_status.level_low  = rx_meter.rms_db < alarm_thresh.level_low_db;
+        // A lock on a signal too weak to decode is not lost; the BER alarm
+        // says that.
+        // Lit by a lost lock, and then it stays until reception is back or the
+        // alarm is acknowledged. The receiver is soon Searching again, so a
+        // loss that no call saw as Lost is told by the frame count of the run
+        // that was receiving (a rebuild starts the count again).
+        const bool received = stats.rx_status == RxStatus::Receiving ||
+                              stats.rx_status == RxStatus::TooWeak;
+        if (stats.frames_rx < heard_frames_) heard_frames_ = 0;
+        if (received) heard_frames_ = std::max<uint64_t>(stats.frames_rx, 1);
+        const bool gone = !received &&
+            (prev.sync_lost || stats.sync_state == SyncState::Lost ||
+             (heard_frames_ != 0 && stats.sync_state == SyncState::Searching));
+        alarm_status.sync_lost = alarm_thresh.alarm_sync_loss && gone
+                                  && !sync_loss_acknowledged_;
+        if (received || stats.sync_state != SyncState::Lost)
+            sync_loss_acknowledged_ = false;
+        // A meter at rest has no level to be low.
+        alarm_status.level_low  = rx_meter.live && rx_meter.rms_db < alarm_thresh.level_low_db;
         // level_high now compares against the configured "Level high (dBFS)"
         // threshold (previously it ignored level_high_db entirely and was
         // driven by the audio-clip flag, so the spinbox was dead). The
         // audio-clip alarm is its own status, gated by its checkbox.
-        alarm_status.level_high = rx_meter.rms_db > alarm_thresh.level_high_db;
+        // A reading that is not a converter's cannot overload one.
+        alarm_status.level_high = rx_meter.converter &&
+                                  rx_meter.rms_db > alarm_thresh.level_high_db;
         alarm_status.audio_clipped = alarm_thresh.alarm_audio_clip
                                       && rx_meter.clipping;
         // AGC pumping: gain ripple over the rolling window exceeds the
@@ -740,7 +910,14 @@ struct AppState {
 
     void acknowledgeAlarms() {
         alarm_status.muted = true;
+        // The loss that is showing is taken note of; the next one lights again.
+        if (alarm_status.sync_lost) {
+            sync_loss_acknowledged_ = true;
+            heard_frames_ = 0;
+        }
     }
+    bool     sync_loss_acknowledged_ = false;
+    uint64_t heard_frames_ = 0;   ///< frames_rx when last receiving, 0 = not since
     void clearAlarmMute() {
         alarm_status.muted = false;
     }
@@ -762,7 +939,13 @@ struct AppState {
         // OFDMModulator (see audio_engine.cpp syncConfig).
         OFDMParams o = ofdm;
         o.target_bw_hz = modem.signal_bw;
-        return ComputedParams::compute(o, frame, modem.enable_rs_outer);
+        o.papr_reserve_fraction = papr_reserve_fraction;
+        // A signal_bw of 0 is "automatic": the engine resolves it to
+        // autoSignalBandwidthHz, so the displayed numbers do the same. A
+        // planned carrier's run list does not read target_bw_hz.
+        if (o.target_bw_hz == 0.f && !plan1.has_value())
+            o.target_bw_hz = autoSignalBandwidthHz(modem.sample_rate, modem.center_freq);
+        return ComputedParams::compute(o);
     }
 
     // ---- DSP thread interface (mutex-protected) ----

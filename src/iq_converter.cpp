@@ -62,14 +62,14 @@ double kaiserTransitionFor(double atten_db, size_t n, double fs) {
     return std::max(atten_db - 8.0, 0.0) / (2.285 * order) * fs / (2.0 * kPi);
 }
 
-// |H(f)| of a symmetric FIR, evaluated about its centre (real-valued).
+// |H(f)| of a symmetric FIR, evaluated about its center (real-valued).
 double symmetricGain(const std::vector<float>& h, double f, double fs) {
-    const double centre = 0.5 * static_cast<double>(h.size() - 1);
+    const double center = 0.5 * static_cast<double>(h.size() - 1);
     const double w = 2.0 * kPi * f / fs;
     double acc = 0.0;
     for (size_t i = 0; i < h.size(); ++i)
         acc += static_cast<double>(h[i]) *
-               std::cos(w * (static_cast<double>(i) - centre));
+               std::cos(w * (static_cast<double>(i) - center));
     return std::fabs(acc);
 }
 
@@ -125,16 +125,16 @@ IQFilterDesign designIQLowpass(double sample_rate, float pass_edge_hz,
 
     d.taps.assign(n, 0.f);
     const double fc_norm = cutoff / fs;
-    const double centre  = 0.5 * static_cast<double>(n - 1);
+    const double center  = 0.5 * static_cast<double>(n - 1);
     const double beta    = static_cast<double>(d.kaiser_beta);
     const double i0b     = besselI0(beta);
     double sum = 0.0;
     std::vector<double> h(n);
     for (size_t i = 0; i < n; ++i) {
-        const double m = static_cast<double>(i) - centre;
+        const double m = static_cast<double>(i) - center;
         const double sinc = (std::fabs(m) < 1e-9) ? 2.0 * fc_norm
                           : std::sin(2.0 * kPi * fc_norm * m) / (kPi * m);
-        const double r = m / centre;               // -1 .. 1
+        const double r = m / center;               // -1 .. 1
         const double w = besselI0(beta * std::sqrt(std::max(0.0, 1.0 - r * r))) / i0b;
         h[i] = sinc * w;
         sum += h[i];
@@ -225,7 +225,7 @@ void IQUpconverter::upconvert(const ComplexBuf& baseband,
         }
 
         float cos_val, sin_val;
-        nco_.stepRealImag(cos_val, sin_val);   // table NCO; advances phase (#67)
+        nco_.stepRealImag(cos_val, sin_val);   // table NCO; advances phase
 
         // y[n] = I[n]*cos(ωn) - Q[n]*sin(ωn)
         passband[n] = i_in * cos_val - q_in * sin_val;
@@ -378,7 +378,7 @@ void IQDownconverter::downconvert(const float* passband, size_t num_samples,
 
     for (size_t n = 0; n < num_samples; ++n) {
         float cos_val, sin_val;
-        nco_.stepRealImag(cos_val, sin_val);   // table NCO; advances phase (#67)
+        nco_.stepRealImag(cos_val, sin_val);   // table NCO; advances phase
 
         // Mix down: multiply by 2*cos and -2*sin
         float mix_i =  2.0f * passband[n] * cos_val;

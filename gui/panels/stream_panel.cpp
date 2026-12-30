@@ -2,6 +2,7 @@
  * @file stream_panel.cpp
  */
 #include "stream_panel.hpp"
+#include <QDir>
 #include "../audio_engine.hpp"
 #include "../style.hpp"
 #include <QHBoxLayout>
@@ -28,6 +29,26 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
     auto* title = new QLabel("MULTI-STREAM AUDIO");
     title->setObjectName("sectionTitle");
     root->addWidget(title);
+
+    // The names go on the air and stand on the listeners' screens.
+    {
+        auto* row = new QHBoxLayout();
+        auto* label = new QLabel("Station name");
+        station_name_ = new QLineEdit();
+        station_name_->setObjectName("stationName");
+        station_name_->setMaxLength(static_cast<int>(kServiceNameBytes));
+        station_name_->setPlaceholderText("none: listeners see no name");
+        station_name_->setMaximumWidth(320);
+        station_name_->setToolTip(
+            "Sent to the listeners about once a second, with the streams and "
+            "their names (less often on a slow mode, where it would take more "
+            "than 1 % of the payload). At most 31 bytes.");
+        connect(station_name_, &QLineEdit::editingFinished, this, [this]() { onNameEdited(-1); });
+        row->addWidget(label);
+        row->addWidget(station_name_);
+        row->addStretch();
+        root->addLayout(row);
+    }
 
     // Minimum content width sized for the 11-column grid. The dock's
     // scroll area handles overflow on narrow windows; we don't try to
@@ -84,7 +105,14 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
             "Enable this stream. When enabled it consumes a share of the "
             "total bitrate budget (proportional to its Weight) and its "
             "decoded audio routes to its assigned output channel.");
-        r.name   = new QLabel(QString("Stream %1").arg(i));
+        r.name   = new QLineEdit();
+        r.name->setObjectName(QString("streamName%1").arg(i));
+        r.name->setPlaceholderText(QString("Stream %1").arg(i));
+        r.name->setMaxLength(static_cast<int>(kServiceNameBytes));
+        r.name->setMinimumWidth(90);
+        r.name->setToolTip("Name of this stream, sent to the listeners. At most 31 bytes.");
+        connect(r.name, &QLineEdit::editingFinished, this,
+                [this, id = static_cast<int>(i)]() { onNameEdited(id); });
         r.bitrate = new QSpinBox();
         r.bitrate->setRange(6, 510);
         r.bitrate->setSuffix(" kbps");
@@ -106,9 +134,10 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
         r.channels->addItem("Mono",   1);
         r.channels->addItem("Stereo", 2);
         r.channels->setToolTip(
-            "Opus encoder channel count. Stereo uses internal joint-stereo "
-            "coding (M/S inside Opus) at modest extra cost — typically "
-            "+30–50% bitrate for a noticeable stereo image.");
+            "Stereo keeps left and right from the source to the air. A stream "
+            "goes out in stereo from 24 kb/s for music (28 with 10 ms frames) "
+            "and from 16 kb/s for voice (18 with 10 ms frames); below that "
+            "it is sent as mono. The line under the stream says what is sent.");
         r.mode = new QComboBox();
         r.mode->addItem("Audio",    static_cast<int>(OpusApplication::Audio));
         r.mode->addItem("VoIP",     static_cast<int>(OpusApplication::VoIP));
@@ -118,7 +147,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
             "encoder runs the audio application with inband FEC off. "
             "'VoIP' = voice: the VoIP application with inband FEC on "
             "(SILK LBRR) and a loss estimate high enough for it to be "
-            "emitted — choose it for talk-radio feeds. 'LowDelay' disables "
+            "emitted: choose it for talk-radio feeds. 'LowDelay' disables "
             "SILK (CELT only), cutting ~5 ms of algorithmic delay; no "
             "inband FEC. The Protection column shows what the encoder "
             "actually embeds.");
@@ -156,7 +185,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
         r.pick_input->setText("◉");
         r.pick_input->setToolTip(
             "Pick the capture device for this stream's microphone.\n"
-            "Each mic-source stream can use a different physical input —\n"
+            "Each mic-source stream can use a different physical input,\n"
             "useful for routing two mics through two streams.");
         r.pick_input->setVisible(false);  // shown only when Source = Mic
         r.record_btn = new QToolButton();
@@ -178,7 +207,7 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
             "(concealment, nothing redundant sent). Blank while the stream "
             "is off.");
 
-        const int row = i + 1;
+        const int row = 2 * i + 1;
         grid->addWidget(r.enable,   row, 0);
         grid->addWidget(r.name,     row, 1);
         grid->addWidget(r.bitrate,  row, 2);
@@ -200,8 +229,32 @@ StreamPanel::StreamPanel(AppState& state, QWidget* parent)
             grid->addWidget(shared, row, 7);
         }
         grid->addWidget(r.record_btn, row, 8);
-        grid->addWidget(r.level,      row, 9);
+        r.level_right = new QProgressBar();
+        r.level_right->setRange(-60, 0);
+        r.level_right->setFormat("%v dBFS");
+        r.level_right->setValue(-60);
+        r.level_right->setVisible(false);
+        r.heard = new QLabel();
+        r.heard->setToolTip("What this stream has been in the last second: Stereo (left bar "
+                            "on top, right bar below) or Mono. Blank when nothing arrives.");
+        {
+            auto* cell = new QWidget;
+            auto* h = new QHBoxLayout(cell);
+            h->setContentsMargins(0,0,0,0); h->setSpacing(4);
+            h->addWidget(r.heard);
+            auto* bars = new QVBoxLayout;
+            bars->setContentsMargins(0,0,0,0); bars->setSpacing(1);
+            bars->addWidget(r.level);
+            bars->addWidget(r.level_right);
+            h->addLayout(bars, 1);
+            grid->addWidget(cell, row, 9);
+        }
         grid->addWidget(r.protection, row, 10);
+        // What a stereo stream puts on the air, under its row.
+        r.sent = new QLabel();
+        r.sent->setObjectName(QString("streamSent%1").arg(i));
+        r.sent->setVisible(false);
+        grid->addWidget(r.sent, row + 1, 4, 1, 7);
 
         const int id = i;
         connect(r.enable, &QCheckBox::toggled, this,
@@ -265,28 +318,61 @@ void StreamPanel::refreshFromState() {
         r.pick_input->setVisible(sc.source == StreamAudioSource::Microphone);
         r.name->setText(QString::fromUtf8(sc.name));
     }
+    station_name_->setText(QString::fromUtf8(state_.station_name));
     updating_ = false;
 }
 
 void StreamPanel::onStreamLevels(const std::array<float, MAX_STREAMS>& rms_db) {
+    std::array<float, MAX_STREAMS> right;
+    std::array<StreamImage, MAX_STREAMS> heard;
+    {
+        std::lock_guard<std::mutex> lk(state_.mtx);
+        right = state_.stream_rms_right_db;
+        heard = state_.stream_audio;
+    }
+    const auto bar = [](float db) { return std::clamp(static_cast<int>(db), -60, 0); };
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
-        int v = static_cast<int>(rms_db[i]);
-        if (v < -60) v = -60;
-        if (v > 0)   v = 0;
-        rows_[i].level->setValue(v);
+        rows_[i].level->setValue(bar(rms_db[i]));
+        rows_[i].level_right->setValue(bar(right[i]));
+        rows_[i].level_right->setVisible(twoChannels(heard[i].kind));
+        rows_[i].heard->setText(QString::fromStdString(streamHeardText(heard[i])));
+        // The engine ends a recording by itself, on a full disk for one.
+        QToolButton* rec = rows_[i].record_btn;
+        if (engine_ && rec->isChecked() && !engine_->isStreamRecording(i)) {
+            const QSignalBlocker quiet(rec);
+            rec->setChecked(false);
+        }
     }
 }
 
 void StreamPanel::refreshProtection() {
-    std::array<std::string, MAX_STREAMS> prot;
+    std::array<std::string, MAX_STREAMS> prot, sent;
     {
         std::lock_guard<std::mutex> lk(state_.mtx);
         prot = state_.engine_status.stream_protection;
+        sent = state_.engine_status.stream_sent;
     }
     for (size_t i = 0; i < MAX_STREAMS; ++i) {
         rows_[i].protection->setText(prot[i].empty()
             ? QStringLiteral("—") : QString::fromStdString(prot[i]));
+        rows_[i].sent->setText(QString::fromStdString(sent[i]));
+        rows_[i].sent->setVisible(!sent[i].empty());
     }
+}
+
+void StreamPanel::onNameEdited(int id) {
+    if (updating_ || id >= static_cast<int>(MAX_STREAMS)) return;
+    QLineEdit* edit = id < 0 ? station_name_ : rows_[static_cast<size_t>(id)].name;
+    const std::string name = cleanServiceName(edit->text().toStdString());
+    edit->setText(QString::fromStdString(name));
+    {
+        std::lock_guard<std::mutex> lk(state_.mtx);
+        char* dst = id < 0 ? state_.station_name : state_.stream_configs[static_cast<size_t>(id)].name;
+        if (name == dst) return;
+        std::memcpy(dst, name.c_str(), name.size() + 1);
+    }
+    // Not streamConfigChanged: the engine reads names as it sends, and nothing is built from them.
+    emit namesChanged();
 }
 
 void StreamPanel::onEnableToggled(int id, bool on) {
@@ -374,7 +460,7 @@ void StreamPanel::onPickInputDevice(int id) {
     auto devices = engine_->enumerateCaptureDevices();
 
     QDialog dlg(this);
-    dlg.setWindowTitle(QString("Input device — Stream %1").arg(id));
+    dlg.setWindowTitle(QString("Input device: Stream %1").arg(id));
     dlg.setMinimumWidth(360);
     auto* lay = new QVBoxLayout(&dlg);
     auto* heading = new QLabel(
@@ -472,13 +558,19 @@ void StreamPanel::onToggleRecord(int id) {
             btn->setChecked(false);
             return;
         }
-        if (!engine_->startStreamRecording(static_cast<size_t>(id),
-                                            path.toStdString())) {
-            btn->setChecked(false);
-        }
+        if (!recordStreamTo(id, path)) btn->setChecked(false);
     } else {
         engine_->stopStreamRecording(static_cast<size_t>(id));
     }
+}
+
+bool StreamPanel::recordStreamTo(int id, const QString& path) {
+    if (!engine_) return false;
+    if (engine_->startStreamRecording(static_cast<size_t>(id),
+                                      QDir::toNativeSeparators(path).toStdString()))
+        return true;
+    emit notice(QString::fromStdString(engine_->lastFileError()));
+    return false;
 }
 
 void StreamPanel::onToneFreqChanged(int id, int hz) {

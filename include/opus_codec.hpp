@@ -83,7 +83,7 @@ struct OpusConfig {
     // 10% bitrate at expected_loss_perc=10. Tells Opus how much
     // resilience to encode against random per-packet loss.
     //
-    // LBRR exists only in SILK/hybrid mode, so this is honoured on VOICE
+    // LBRR exists only in SILK/hybrid mode, so this is honored on VOICE
     // streams and forced off on MUSIC ones. libopus additionally refuses to
     // leave CELT for FEC unless the loss estimate exceeds 8 %, so a voice
     // stream's estimate is raised to at least kMinFecLossPerc.
@@ -200,7 +200,11 @@ public:
      *  @return true on success */
     bool encode(const float* pcm, std::vector<uint8_t>& packet);
 
-    /** Set bitrate dynamically (for adaptive ModCod) */
+    /** Code every following frame in `channels` channels (1 or 2) whatever
+     *  libopus would choose at this rate; 0 leaves the choice to libopus. */
+    bool forceChannels(int channels);
+
+    /** Set bitrate dynamically (when the mode changes) */
     bool setBitrate(uint32_t bitrate_bps);
 
     /** Get current configuration */
@@ -322,6 +326,10 @@ public:
     void reset();
 
     const OpusConfig& config() const { return cfg_; }
+
+    /** The duration of the next packet or concealed block. A decoder takes any
+     *  Opus duration from call to call. */
+    void setFrameMs(float ms) { cfg_.frame_ms = ms; }
 
 private:
     OpusConfig cfg_;

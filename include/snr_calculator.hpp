@@ -32,7 +32,6 @@
 
 #include "types.hpp"
 #include "app_state.hpp"
-#include "hierarchical_mod.hpp"
 #include <vector>
 #include <string>
 #include <cmath>
@@ -89,7 +88,7 @@ inline const char* fecRateName(FECRate r) {
  *
  * threshold = BICM limit + finite-length decoder loss, where
  *   - the BICM limit is the Es/N0 at which the bit-interleaved capacity of
- *     this Gray-labelled constellation equals R x log2(M) (bicmLimitDb(),
+ *     this Gray-labeled constellation equals R x log2(M) (bicmLimitDb(),
  *     a table computed offline by Gauss-Hermite integration; square QAM as
  *     two independent Gray PAM dimensions, BPSK as one real dimension);
  *   - the decoder loss is 1.4 + 3.4 x (1 - R) + 0.3 x max(0, log2 M - 4) dB,
@@ -108,7 +107,7 @@ inline const char* fecRateName(FECRate r) {
  * shannon_limit_db keeps the Gaussian-input Shannon limit 10·log10(2^C - 1)
  * for reference; impl_loss_db is everything above it (constellation/BICM
  * loss plus decoder loss), so threshold = shannon + impl_loss still holds.
- * ORBGRAND is not modelled: it is opt-in and refused wherever its query
+ * ORBGRAND is not modeled: it is opt-in and refused wherever its query
  * budget cannot cover the redundancy (see orbgrand.hpp).
  */
 struct ModCodThreshold {
@@ -122,7 +121,7 @@ struct ModCodThreshold {
 };
 
 /**
- * Es/N0 (dB) at which the BICM capacity of the Gray-labelled constellation
+ * Es/N0 (dB) at which the BICM capacity of the Gray-labeled constellation
  * reaches R x log2(M) bits per symbol. Rows BPSK, QPSK, 16/64/256/1024/4096-
  * QAM; columns the eleven code rates 1/4 .. 9/10 in FECRate order. Computed
  * offline (80-point Gauss-Hermite quadrature per PAM level, bisection to
@@ -203,6 +202,18 @@ inline ModCodThreshold computeThreshold(Modulation mod, FECRate fec) {
 }
 
 /**
+ * Required Es/N0 (dB) of one link mode: computeThreshold() of its modulation and
+ * code rate, less 10 log10(repeat) because a repeated codeword's cells add their
+ * LLRs (`repeat` copies gain that much). A repeat of 0 is read as 1. The rejection
+ * a receive filter owes a neighbor is this plus an interference margin, so the
+ * filter planner asks for it per mode instead of a single figure.
+ */
+inline float linkModeRequiredEsN0Db(Modulation mod, FECRate fec, uint8_t repeat = 1) {
+    const float rep = static_cast<float>(repeat > 0 ? repeat : 1);
+    return computeThreshold(mod, fec).threshold_db - 10.0f * std::log10(rep);
+}
+
+/**
  * Compute thresholds for ALL valid ModCod combinations.
  * Returns a sorted vector (ascending by threshold_db).
  */
@@ -233,78 +244,6 @@ inline std::vector<ModCodThreshold> computeAllThresholds() {
                   return a.threshold_db < b.threshold_db;
               });
     return all;
-}
-
-/**
- * Compute SNR thresholds for hierarchical HP and LP layers.
- *
- * The HP layer threshold is based on the effective HP constellation
- * (reduced-order QAM), while LP requires the full constellation SNR.
- * The α parameter creates an SNR gap between layers.
- *
- * HP effective SNR gain: 20·log10(α) dB above uniform QAM threshold
- * LP effective SNR penalty: depends on α and constellation geometry
- */
-struct HierThreshold {
-    float hp_threshold_db;    ///< Minimum SNR for HP layer QEF
-    float lp_threshold_db;    ///< Minimum SNR for LP layer QEF
-    float hp_spectral_eff;    ///< HP coded spectral efficiency
-    float lp_spectral_eff;    ///< LP coded spectral efficiency
-    float coverage_gain_db;   ///< HP coverage improvement over uniform (dB)
-};
-
-inline HierThreshold computeHierThreshold(
-        const HierarchicalConfig& hier,
-        FECRate hp_fec, FECRate lp_fec) {
-    HierThreshold h{};
-
-    uint8_t hp_bps = hier.effectiveHP();
-    uint8_t lp_bps = hier.effectiveLP();
-    uint8_t total  = hp_bps + lp_bps;
-    if (hp_bps == 0 || lp_bps == 0) return h;
-
-    // The distance ratio that matters is the one the constellation REALISES,
-    // hierRealizedAlpha() = min over axes carrying HP bits of
-    // (alpha - 1)·M_lp + 1 — not the configured alpha, which is only the
-    // cluster-offset scale (QPSK/16-QAM at alpha 2 realises 3.0). Floored so
-    // the log10 terms below stay finite for any config (hierRealizedAlpha
-    // already returns 1 for a non-physical alpha or an invalid split).
-    const float alpha = std::max(hierRealizedAlpha(hier), 1e-2f);
-
-    // HP layer: effectively decoding a reduced-order constellation whose
-    // points are `alpha` times further apart than the LP spacing.
-    // HP threshold ≈ threshold for (2^hp_bps)-QAM at the HP FEC rate
-    //                minus the α gain: 20·log10(α) dB
-    float hp_R = codeRateValue(hp_fec);
-    h.hp_spectral_eff = static_cast<float>(hp_bps) * hp_R;
-    float hp_shan = std::pow(2.0f, h.hp_spectral_eff) - 1.0f;
-    float hp_shan_db = (hp_shan > 1e-10f) ? 10.0f * std::log10(hp_shan) : -10.0f;
-    float alpha_gain_db = 20.0f * std::log10(alpha);
-    h.hp_threshold_db = hp_shan_db + 2.0f - alpha_gain_db;
-
-    // LP layer: needs full constellation SNR + penalty from non-uniform spacing
-    // LP sees the combined constellation — threshold is near the uniform
-    // total-QAM threshold at the LP FEC rate, plus a penalty for reduced
-    // LP minimum distance: ~20·log10((α·M_lp + 1)/(M_lp + 1))
-    float lp_R = codeRateValue(lp_fec);
-    h.lp_spectral_eff = static_cast<float>(lp_bps) * lp_R;
-    float full_eff = static_cast<float>(total) * lp_R;
-    float full_shan = std::pow(2.0f, full_eff) - 1.0f;
-    float full_shan_db = (full_shan > 1e-10f) ? 10.0f * std::log10(full_shan) : -10.0f;
-    // LP levels per axis: the LP bits need not split evenly across I and Q
-    // (hierAxisSplit is the same arithmetic the mapper builds with), so use
-    // the I-axis count rather than 2^(lp_bps/2).
-    const float M_lp = static_cast<float>(1u << hierAxisSplit(hp_bps, lp_bps).lp_i);
-    float lp_penalty = 20.0f * std::log10((alpha * M_lp + 1.0f) / (M_lp + 1.0f));
-    h.lp_threshold_db = full_shan_db + 2.5f + lp_penalty;
-
-    // Uniform reference: what threshold would total-QAM at hp_fec need?
-    float uniform_eff = static_cast<float>(total) * hp_R;
-    float uniform_shan = std::pow(2.0f, uniform_eff) - 1.0f;
-    float uniform_db = (uniform_shan > 1e-10f) ? 10.0f * std::log10(uniform_shan) : -10.0f;
-    h.coverage_gain_db = (uniform_db + 2.0f) - h.hp_threshold_db;
-
-    return h;
 }
 
 // =========================================================================
@@ -356,7 +295,7 @@ struct SCAChannelParams {
  *    carrier-to-noise ratio measured in B_sca rather than in W.
  *
  * The previous model defined the "audio bandwidth" as 2*dF_sca, which made
- * D identically 0.5 and cancelled the deviation out of the model entirely
+ * D identically 0.5 and canceled the deviation out of the model entirely
  * -- lower deviation then predicted MORE FM gain. W is now a real
  * parameter (`sca_audio_bw_khz`), so D is a genuine modulation index.
  *
@@ -546,7 +485,6 @@ struct LinkBudgetEntry {
     float      threshold_db;     ///< Required SCA SNR (dB)
     float      margin_db;        ///< SNR margin at reference distance
     float      max_range_km;     ///< Maximum range for QEF (km)
-    float      net_bitrate_bps;  ///< Net data rate (bps)
     float      spectral_eff;     ///< Spectral efficiency (bits/sym)
     bool       viable;           ///< True if achievable at reference distance
 };
@@ -570,14 +508,6 @@ struct LinkBudget {
 
     // Per-ModCod results
     std::vector<LinkBudgetEntry> entries;
-
-    // Hierarchical results (if applicable)
-    bool has_hier = false;
-    HierThreshold hier_thresh;
-    float hier_hp_margin_db  = 0.f;
-    float hier_lp_margin_db  = 0.f;
-    float hier_hp_range_km   = 0.f;
-    float hier_lp_range_km   = 0.f;
 };
 
 /**
@@ -586,19 +516,11 @@ struct LinkBudget {
  * @param prop    Propagation parameters
  * @param sca     SCA channel parameters
  * @param ref_km  Reference distance for margin calculations
- * @param ofdm    OFDM parameters (for net bitrate computation)
- * @param hier    Optional hierarchical config (nullptr = skip)
- * @param hp_fec  HP FEC rate (for hierarchical)
- * @param lp_fec  LP FEC rate (for hierarchical)
  */
 inline LinkBudget computeLinkBudget(
         const PropagationParams& prop,
         const SCAChannelParams& sca,
-        float ref_km,
-        const OFDMParams& ofdm,
-        const HierarchicalConfig* hier = nullptr,
-        FECRate hp_fec = FECRate::Rate_1_2,
-        FECRate lp_fec = FECRate::Rate_3_4) {
+        float ref_km) {
     LinkBudget lb;
     lb.prop = prop;
     lb.sca  = sca;
@@ -637,12 +559,6 @@ inline LinkBudget computeLinkBudget(
     // (The triangular-noise term is already inside lb.sca_snr_db.)
     lb.fm_gain_db = scaFmGainDb(sca);
 
-    // Compute OFDM-derived net bitrate parameters
-    auto cp = ComputedParams::compute(ofdm, FrameParams{});
-    float sym_rate = (cp.symbol_duration_ms > 0.f)
-        ? 1000.0f / cp.symbol_duration_ms : 0.f;
-    float data_syms = static_cast<float>(cp.data_subcarriers);
-
     // Per-ModCod entries
     auto all_thresh = computeAllThresholds();
     lb.entries.reserve(all_thresh.size());
@@ -655,10 +571,6 @@ inline LinkBudget computeLinkBudget(
         e.spectral_eff  = t.spectral_eff;
         e.margin_db     = lb.sca_snr_db - t.threshold_db;
         e.viable        = (e.margin_db >= 0.f);
-
-        // Net bitrate: data_subcarriers × bps × code_rate × symbol_rate
-        float bps = static_cast<float>(bitsPerSymbol(t.modulation));
-        e.net_bitrate_bps = data_syms * bps * codeRateValue(t.fec_rate) * sym_rate;
 
         // Max range: find distance where SCA SNR = threshold
         // Binary search over distance
@@ -685,36 +597,6 @@ inline LinkBudget computeLinkBudget(
         e.max_range_km = lo;
 
         lb.entries.push_back(e);
-    }
-
-    // Hierarchical thresholds
-    if (hier && hier->enabled) {
-        lb.has_hier = true;
-        lb.hier_thresh = computeHierThreshold(*hier, hp_fec, lp_fec);
-        lb.hier_hp_margin_db = lb.sca_snr_db - lb.hier_thresh.hp_threshold_db;
-        lb.hier_lp_margin_db = lb.sca_snr_db - lb.hier_thresh.lp_threshold_db;
-
-        // HP range (binary search)
-        auto rangeSearch = [&](float thresh) -> float {
-            float lo = 0.1f, hi = 500.0f;
-            for (int iter = 0; iter < 40; ++iter) {
-                float mid = (lo + hi) / 2.0f;
-                float pl;
-                if (prop.terrain == TerrainType::FreeSpace)
-                    pl = freeSpacePathLoss(mid, prop.freq_mhz);
-                else
-                    pl = hataPathLoss(mid, prop.freq_mhz,
-                                       prop.tx_height_m, prop.rx_height_m,
-                                       prop.terrain);
-                float rx = lb.erp_dbm - pl + prop.rx_antenna_dbi - prop.cable_loss_db;
-                float sca_snr = rfToScaSNR(rx - lb.noise_floor_dbm, sca);
-                if (sca_snr > thresh) lo = mid; else hi = mid;
-            }
-            return lo;
-        };
-
-        lb.hier_hp_range_km = rangeSearch(lb.hier_thresh.hp_threshold_db);
-        lb.hier_lp_range_km = rangeSearch(lb.hier_thresh.lp_threshold_db);
     }
 
     return lb;

@@ -1,4 +1,34 @@
 cmake_minimum_required(VERSION 3.16)
+
+# --- Build-directory guard ------------------------------------------------
+# A build tree inside a cloud-synced folder (Google Drive, OneDrive, Dropbox,
+# iCloud) is a slow and unreliable build: the sync client uploads every
+# object file and holds it open while the compiler and the linker are still
+# writing it. Refuse that here, before project(), so the refusal comes before
+# the compiler checks and the vcpkg manifest install write anything large.
+# Only the build tree is checked; the source tree may live anywhere.
+#   cmake -S . -B <a directory outside the synced folder> ...
+# -DGW_ALLOW_SYNCED_BUILD_DIR=ON builds there anyway.
+option(GW_ALLOW_SYNCED_BUILD_DIR
+       "Allow a build directory inside a cloud-synced folder" OFF)
+if(NOT GW_ALLOW_SYNCED_BUILD_DIR)
+    get_filename_component(_gw_binary_dir "${CMAKE_BINARY_DIR}" REALPATH)
+    if(_gw_binary_dir MATCHES
+       "/(My Drive|Google Drive|GoogleDrive[^/]*|OneDrive[^/]*|Dropbox[^/]*|iCloudDrive|iCloud Drive|Mobile Documents)(/|$)")
+        message(FATAL_ERROR
+            "The build directory is inside a cloud-synced folder:\n"
+            "  ${_gw_binary_dir}\n"
+            "The sync client uploads the object files and locks them while "
+            "the compiler is writing them. Use a build directory outside the "
+            "synced folder:\n"
+            "  cmake -S \"${CMAKE_SOURCE_DIR}\" -B <directory outside it> ...\n"
+            "(a CMakeUserPresets.json whose binaryDir points outside it does "
+            "the same for every preset), or pass "
+            "-DGW_ALLOW_SYNCED_BUILD_DIR=ON to build here anyway.")
+    endif()
+    unset(_gw_binary_dir)
+endif()
+
 project(Groundwave
     # 0.x = beta: the waveform and DSP are solid and tested, but the app
     # is young and the API/UX will still shift. Signal that openly.
@@ -49,7 +79,7 @@ elseif(MSVC)
     # globally anymore — those are the exact narrowing classes we want
     # flagged in the DSP core. They are scoped PRIVATE to the Qt GUI target
     # (gw_gui) below, where Qt's int-sized APIs make them unavoidable
-    # noise. (#25)
+    # noise.
     add_compile_options(/W4 /WX /permissive- /wd4127 /wd4458 /wd4505)
     add_definitions(-D_CRT_SECURE_NO_WARNINGS -DNOMINMAX -D_USE_MATH_DEFINES)
 endif()
@@ -97,7 +127,7 @@ endif()
 # (src/simd_helpers.cpp, include/cpu_features.hpp), so the same binary
 # runs on any x86-64 CPU and uses AVX2 where the CPU and OS have it. The
 # tree used to be compiled with /arch:AVX2 (-mavx2 -mfma) throughout, which
-# let the compiler put AVX instructions anywhere — static initialisers and
+# let the compiler put AVX instructions anywhere — static initializers and
 # the prologue of main() included — ahead of any check; measured in MSVC
 # Release it bought nothing (the AWGN waterfall gate ran 17.8 s against
 # 18.0 s with no SIMD at all). ARM builds get the scalar code (no NEON
@@ -120,26 +150,74 @@ else()
     message(STATUS "Found Opus via pkg-config: ${OPUS_LIBRARIES}")
 endif()
 
+# --- Windows: paths in any script ------------------------------------------
+# Every program carries a manifest that sets its code page to UTF-8, so that
+# argv and the narrow file functions take UTF-8 (assets/windows/utf8.manifest).
+# Called once in each directory that adds executables, after the last one.
+function(gw_utf8_programs)
+    if(NOT MSVC)
+        return()
+    endif()
+    get_property(_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_t ${_targets})
+        get_target_property(_type ${_t} TYPE)
+        if(_type STREQUAL "EXECUTABLE")
+            target_sources(${_t} PRIVATE
+                ${PROJECT_SOURCE_DIR}/assets/windows/utf8.manifest)
+        endif()
+    endforeach()
+endfunction()
+
 # --- Core DSP (no Qt) ---
 add_library(gw_core STATIC
     src/fft_engine.cpp
     src/symbol_mapper.cpp
     src/ofdm.cpp
+    src/preamble_search.cpp
+    src/band_plan.cpp
+    src/channelizer.cpp
     src/frame.cpp
     src/ldpc.cpp
     src/interleaver.cpp
     src/opus_codec.cpp
+    src/stereo_decoder.cpp
     src/iq_converter.cpp
     src/soundcard_modem.cpp
     src/spectrum_analyzer.cpp
     src/orbgrand.cpp
     src/mmse_estimator.cpp
     src/hw_audio.cpp
+    src/wasapi_duplex.cpp
+    src/routing.cpp
     src/papr_reducer.cpp
-    src/hierarchical_mod.cpp
     src/pls.cpp
+    src/link_modes.cpp
+    src/far_count.cpp
+    src/air_detector.cpp
+    src/air_frame.cpp
+    src/air_pilots.cpp
+    src/air_acquire.cpp
+    src/air_search.cpp
+    src/air_tune_in.cpp
+    src/air_interleave.cpp
+    src/air_codeword.cpp
+    src/air_stream.cpp
+    src/layer_cells.cpp
+    src/air_status.cpp
+    src/air_control.cpp
+    src/service_descriptor.cpp
+    src/air_pilot_reader.cpp
+    src/air_clock.cpp
+    src/carrier_tx.cpp
+    src/carrier_link.cpp
+    src/carrier_rx.cpp
     src/reed_solomon.cpp
     src/side_reconstructor.cpp
+    src/layer_pairing.cpp
+    src/pair_tracker.cpp
+    src/stereo_pair.cpp
+    src/stereo_encoder.cpp
+    src/calibration.cpp
     src/simd_helpers.cpp
 )
 if(GW_SIMD_KERNELS)
@@ -184,13 +262,11 @@ if(GW_ENABLE_AUDIO)
         target_link_libraries(gw_core PUBLIC
             ${COREAUDIO_LIB} ${AUDIOUNIT_LIB} ${COREFOUNDATION_LIB})
     elseif(WIN32)
-        # ole32 (COM) and winmm are the only import libraries WASAPI needs
-        # from us. miniaudio resolves mmdevapi.dll and avrt.dll itself at
-        # runtime through LoadLibrary/GetProcAddress (MA_NO_RUNTIME_LINKING
-        # is deliberately not defined), so adding mmdevapi.lib/avrt.lib here
-        # would be a no-op. If AvSetMmThreadCharacteristics is not resolving,
-        # look at miniaudio's dlopen path, not at this line.
-        target_link_libraries(gw_core PUBLIC ole32 winmm)
+        # The modem's own WASAPI layer (src/wasapi_duplex.cpp) needs ole32 (COM)
+        # and avrt (AvSetMmThreadCharacteristicsW, linked directly there). The
+        # audio library still loads avrt.dll and mmdevapi.dll itself at run
+        # time for the monitor, the microphone, and enumeration; winmm is its.
+        target_link_libraries(gw_core PUBLIC ole32 avrt winmm)
     endif()
 endif()
 
@@ -239,16 +315,15 @@ if(BUILD_GUI)
         gui/panels/info_panel.cpp
         gui/panels/stream_panel.cpp
         gui/panels/link_budget_panel.cpp
+        gui/widgets/hier_flow_widget.cpp
         gui/panels/tuning_panel.cpp
         gui/widgets/channel_response_widget.cpp
         gui/widgets/eye_diagram_widget.cpp
-        gui/widgets/pls_status_widget.cpp
-        gui/widgets/hier_flow_widget.cpp
         gui/dialogs/preset_dialog.cpp
         gui/dialogs/alarm_config_dialog.cpp
         gui/dialogs/device_dialog.cpp
-        gui/dialogs/hierarchical_dialog.cpp
         gui/dialogs/help_dialog.cpp
+        gui/dialogs/stereo_dialog.cpp
         gui/main_window.cpp
     )
     # AUTOMOC is a target property, not a global one: only the Qt targets
@@ -268,7 +343,7 @@ if(BUILD_GUI)
     # narrowings are unavoidable noise in GUI/MOC code. Scope those two
     # suppressions to the GUI target only — the DSP core (gw_core) and CLI
     # now compile WITHOUT them so genuine narrowing bugs there are caught
-    # by /WX. (#25)
+    # by /WX.
     if(MSVC)
         target_compile_options(gw_gui PRIVATE /wd4244 /wd4267)
     endif()
@@ -337,8 +412,10 @@ if(BUILD_CLI)
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
 endif()
 
+gw_utf8_programs()
+
 # --- Installation ---
-# `cmake --install <builddir>` lays out the runnable tools plus the licence
+# `cmake --install <builddir>` lays out the runnable tools plus the license
 # and README. The Qt runtime is NOT installed here: Qt's deployment tooling
 # (windeployqt / macdeployqt) has to inspect the built binary to decide which
 # plugins and DLLs to copy, and CMake has no portable equivalent. After

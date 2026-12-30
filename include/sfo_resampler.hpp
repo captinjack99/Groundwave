@@ -13,23 +13,27 @@
  * offset that position ramps. This class is the actuator that closes the
  * loop.
  *
- * Mechanism: a streaming cubic (Catmull-Rom) interpolator resamples the
- * incoming baseband by a ratio of `step_` input samples per output sample.
- * `step_ = 1` is pass-through (a fixed group delay). A second-order PI loop
+ * Mechanism: a streaming windowed-sinc interpolator resamples the incoming
+ * baseband by a ratio of `step_` input samples per output sample. `step_ = 1`
+ * is pass-through, exact, kDelay samples late. A second-order PI loop
  * (trackWindow(), or the older nudge()) sets `step_` from the position
  * error: the integral term converges to ε and stops the ramp, the
  * proportional term damps the loop, so once the error is driven to zero the
  * corrector holds the exact clock ratio.
  *
- * The interpolation kernel is cubic Catmull-Rom (4-tap). The correction is a
- * tiny, slowly-varying fractional delay, so the interpolation error is
- * negligible and any static passband coloration is absorbed by the channel
- * equalizer.
+ * The place between two input samples runs through its whole range all the
+ * time, once a second at 20 ppm and 48 kHz, so whatever the kernel does to the
+ * band's edges between samples moves the channel under the equalizer. The used
+ * carriers reach 0.45 of the sample rate: up to there the kernel (48 taps,
+ * Kaiser window) is a pure delay to within -65 dB. A 4-tap cubic is 12.7 dB down
+ * there halfway between samples, and cost a tenth of the codewords of 64-QAM
+ * 2/3 at any clock offset.
  */
 #pragma once
 
 #include "types.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -37,11 +41,17 @@ namespace gw {
 
 class SFOResampler {
 public:
+    /** Inputs that have to follow a sample before it can come out. The first
+     *  output is the first input, and output k of a pass-through is input k. */
+    static constexpr size_t kDelay = 24;
+
     SFOResampler() { reset(); }
 
     /** Clear all filter + loop state. */
     void reset() {
-        h0_ = h1_ = h2_ = h3_ = ComplexSample(0.f, 0.f);
+        re_.fill(0.f);
+        im_.fill(0.f);
+        pos_ = 0;
         mu_ = 0.0;
         primed_ = 0;
         step_ = 1.0;
@@ -49,17 +59,35 @@ public:
         integ_ = 0.0;
     }
 
+    /** Back to the nominal ratio with nothing in the loop. The filter keeps
+     *  its samples and its phase, so the output goes on without a break. */
+    void clearLoop() {
+        step_ = 1.0;
+        correction_ppm_ = 0.0;
+        integ_ = 0.0;
+    }
+
+    /** No update to make: hold the clock offset rateEstimatePpm() reads and
+     *  correct no window error. The loop goes on from there. */
+    void rest() {
+        correction_ppm_ = integ_;
+        step_ = 1.0 + correction_ppm_ * 1e-6;
+    }
+
     /** Resample `in` (n_in samples) into `out` (appended). The number of
      *  outputs is approximately n_in / step_; it varies by ±1 as the
      *  fractional phase carries. State persists across calls (streaming). */
     void process(const ComplexSample* in, size_t n_in, ComplexBuf& out) {
         for (size_t i = 0; i < n_in; ++i) {
-            // Slide the 4-sample history window: h0 oldest .. h3 newest.
-            h0_ = h1_; h1_ = h2_; h2_ = h3_; h3_ = in[i];
-            if (primed_ < 3) { ++primed_; continue; }  // need 4 taps
-            // Emit every output whose position falls in the [h1,h2) segment.
+            // Every sample is held twice, so that the last kTaps stand in one
+            // piece from pos_ on, the oldest first.
+            re_[pos_] = re_[pos_ + kTaps] = in[i].real();
+            im_[pos_] = im_[pos_ + kTaps] = in[i].imag();
+            pos_ = (pos_ + 1) % kTaps;
+            if (primed_ < kDelay) { ++primed_; continue; }
+            // Emit every output whose position falls between the two middle samples.
             while (mu_ < 1.0) {
-                out.push_back(cubic(h0_, h1_, h2_, h3_, static_cast<float>(mu_)));
+                out.push_back(between(mu_));
                 mu_ += step_;
             }
             mu_ -= 1.0;  // advance to the next input segment
@@ -109,7 +137,7 @@ public:
      *                         same settling time).
      *  @param interval_samples samples (at this resampler's output) since the
      *                         previous update: the frame just decoded,
-     *                         preamble and PLS included.
+     *                         its preamble included.
      *  @param symbol_samples  samples per OFDM symbol (FFT + CP).
      *
      *  Per update of S = interval/symbol symbols the proportional gain is
@@ -165,27 +193,66 @@ public:
     double correctionPpm() const { return correction_ppm_; }
 
 private:
-    // Catmull-Rom cubic interpolation at fractional position mu in [0,1)
-    // between y1 and y2 (using neighbours y0,y3). Real coefficients applied
-    // to complex samples.
-    static ComplexSample cubic(const ComplexSample& y0, const ComplexSample& y1,
-                               const ComplexSample& y2, const ComplexSample& y3,
-                               float mu) {
-        float mu2 = mu * mu;
-        float mu3 = mu2 * mu;
-        float c0 = -0.5f * mu3 + mu2 - 0.5f * mu;           // weight y0
-        float c1 =  1.5f * mu3 - 2.5f * mu2 + 1.0f;         // weight y1
-        float c2 = -1.5f * mu3 + 2.0f * mu2 + 0.5f * mu;    // weight y2
-        float c3 =  0.5f * mu3 - 0.5f * mu2;                // weight y3
-        return c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3;
+    static constexpr size_t kTaps   = 2 * kDelay;
+    static constexpr size_t kPhases = 256;   // linear between them: -94 dB
+    static constexpr double kBeta   = 7.0;   // the least error up to 0.45 of the rate
+
+    /// The kernel at kPhases + 1 places between two samples, kTaps values each,
+    /// each place's values summing to 1.
+    static const std::vector<float>& kernel() {
+        static const std::vector<float> table = [] {
+            const double pi = 3.14159265358979323846;
+            auto bessel = [](double x) {   // I0
+                double sum = 1.0, term = 1.0;
+                for (int k = 1; k < 40; ++k) { term *= (x / (2.0 * k)) * (x / (2.0 * k)); sum += term; }
+                return sum;
+            };
+            std::vector<float> t((kPhases + 1) * kTaps);
+            for (size_t p = 0; p <= kPhases; ++p) {
+                std::array<double, kTaps> v{};
+                double sum = 0.0;
+                for (size_t k = 0; k < kTaps; ++k) {
+                    const double x = static_cast<double>(k) - static_cast<double>(kDelay - 1) -
+                                     static_cast<double>(p) / static_cast<double>(kPhases);
+                    const double r = x / static_cast<double>(kDelay);
+                    const double w = bessel(kBeta * std::sqrt(std::max(0.0, 1.0 - r * r))) / bessel(kBeta);
+                    const bool whole = p == 0 || p == kPhases;   // on a sample: that sample
+                    v[k] = whole ? (std::fabs(x) < 0.5 ? 1.0 : 0.0) : w * std::sin(pi * x) / (pi * x);
+                    sum += v[k];
+                }
+                for (size_t k = 0; k < kTaps; ++k) t[p * kTaps + k] = static_cast<float>(v[k] / sum);
+            }
+            return t;
+        }();
+        return table;
     }
 
-    ComplexSample h0_, h1_, h2_, h3_;
-    double mu_;             // fractional phase within the current [h1,h2) segment
+    /// The signal at `mu`, 0 to 1, of the way between the two middle samples held.
+    ComplexSample between(double mu) const {
+        const double at = mu * static_cast<double>(kPhases);
+        const size_t p = std::min(static_cast<size_t>(at), kPhases - 1);
+        const float  f = static_cast<float>(at - static_cast<double>(p));
+        const float* a = kernel().data() + p * kTaps;
+        const float* b = a + kTaps;
+        const float* r = re_.data() + pos_;
+        const float* i = im_.data() + pos_;
+        float sr[4] = {}, si[4] = {};
+        for (size_t k = 0; k < kTaps; k += 4)
+            for (size_t l = 0; l < 4; ++l) {
+                const float c = a[k + l] + f * (b[k + l] - a[k + l]);
+                sr[l] += c * r[k + l];
+                si[l] += c * i[k + l];
+            }
+        return ComplexSample((sr[0] + sr[1]) + (sr[2] + sr[3]), (si[0] + si[1]) + (si[2] + si[3]));
+    }
+
+    std::array<float, 2 * kTaps> re_, im_;   // the last kTaps inputs, twice
+    size_t pos_;            // the oldest of them
+    double mu_;             // fractional phase between the two middle samples
     double step_;           // input samples consumed per output sample
     double correction_ppm_; // current loop correction (ppm) = resampler rate
     double integ_ = 0.0;    // PI integral state (ppm), ≈ ε at lock
-    int    primed_;         // history fill counter (0..3)
+    size_t primed_;         // inputs held back so far, up to kDelay
 };
 
 } // namespace gw

@@ -17,13 +17,16 @@
     #endif
 #endif
 
+#include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include <complex>
 #include <vector>
 #include <array>
 #include <string>
+#include <stdexcept>
 #include <functional>
+#include <limits>
 
 #ifndef M_PI
     #define M_PI 3.14159265358979323846
@@ -163,6 +166,22 @@ enum class SyncState : uint8_t {
 // Configuration Structures
 // =========================================================================
 
+/** One maximal run of contiguous ACTIVE subcarriers, in ascending-frequency
+ *  order. The run's carriers are the physical FFT bins
+ *  first_bin .. first_bin + count - 1 (a run never wraps: the FFT wrap point
+ *  and the DC null both terminate one), and the carrier at offset j has
+ *  signed subcarrier index first_freq + j. See "Active-carrier run table"
+ *  below. */
+struct CarrierRun {
+    size_t first_bin   = 0;
+    size_t count       = 0;
+    int    first_freq  = 0;
+    // Range of this run's pilots inside SubcarrierAllocation::pilot_order
+    // (filled by computeAllocation; left zero elsewhere).
+    size_t pilot_begin = 0;
+    size_t pilot_count = 0;
+};
+
 /** OFDM parameters — shared identically by TX and RX */
 struct OFDMParams {
     uint16_t     fft_size       = 256;
@@ -218,8 +237,34 @@ struct OFDMParams {
     // overwrites live data carriers and the RX demaps garbage there.
     float    papr_reserve_fraction = 0.f;
 
+    // Cyclic prefix length in samples. 0 = fft_size x cpRatio(cyclic_prefix);
+    // any other value is used as given (a band plan derives it from a
+    // duration, which is rarely one of the four ratios).
+    uint32_t cp_samples = 0;
+
+    // Explicit allocation: contiguous runs of active carriers by signed
+    // subcarrier index (first_freq, count), ascending in frequency and not
+    // touching. Empty = the allocation is derived from the guards, target
+    // bandwidth and dc_null above. When set, it is the whole allocation:
+    // the guards, target_bw_hz and dc_null are not consulted (a run list
+    // that should leave DC empty simply has no run covering index 0).
+    // first_bin, pilot_begin and pilot_count of the entries are ignored on
+    // input and filled by activeCarrierRuns() / computeAllocation().
+    std::vector<CarrierRun> explicit_runs;
+
+    // Transmit level normalization. false (default) = the modulator output
+    // is whatever the allocation makes of it: RMS = sqrt(sum |X_k|^2) / N, so
+    // it depends on the FFT size and the number of active carriers. true =
+    // the data symbols, the long preamble symbols and the short training
+    // block are each scaled so that their expected time-domain RMS over the
+    // FFT body is OFDM_REFERENCE_RMS (ofdm.hpp) for any FFT size and
+    // allocation. TX and RX must agree on it: the receiver folds the ratio
+    // between the section scales into its channel and noise estimates.
+    bool normalize_level = false;
+
     // Derived helpers
     size_t cpLength() const {
+        if (cp_samples > 0) return cp_samples;
         return static_cast<size_t>(fft_size * cpRatio(cyclic_prefix));
     }
     size_t symbolLength() const { return fft_size + cpLength(); }
@@ -300,7 +345,7 @@ struct OFDMParams {
 // =========================================================================
 // Active-carrier run table
 //
-// The allocation is DC-centred, so the active carriers are NOT one contiguous
+// The allocation is DC-centered, so the active carriers are NOT one contiguous
 // block of FFT bins: they form two contiguous RUNS separated by the DC null
 // (and bounded by the guards at the physical band edges). Every stage that
 // treats "adjacent in the pilot array" as "adjacent in frequency" — pilot
@@ -311,21 +356,6 @@ struct OFDMParams {
 // types.hpp rather than ofdm.hpp so the display-side carrier arithmetic in
 // app_state can use exactly the same rule as computeAllocation().
 // =========================================================================
-
-/** One maximal run of contiguous ACTIVE subcarriers, in ascending-frequency
- *  order. The run's carriers are the physical FFT bins
- *  first_bin .. first_bin + count - 1 (a run never wraps: the FFT wrap point
- *  and the DC null both terminate one), and the carrier at offset j has
- *  signed subcarrier index first_freq + j. */
-struct CarrierRun {
-    size_t first_bin   = 0;
-    size_t count       = 0;
-    int    first_freq  = 0;
-    // Range of this run's pilots inside SubcarrierAllocation::pilot_order
-    // (filled by computeAllocation; left zero elsewhere).
-    size_t pilot_begin = 0;
-    size_t pilot_count = 0;
-};
 
 /** Signed subcarrier index of a physical FFT bin: bins in [0, N/2) are
  *  positive frequencies, bins in [N/2, N) are negative. Frequency distance
@@ -343,6 +373,33 @@ inline std::vector<CarrierRun> activeCarrierRuns(const OFDMParams& p) {
     std::vector<CarrierRun> runs;
     const size_t N = p.fft_size;
     if (N == 0) return runs;
+
+    // An explicit run list is the allocation. A run that crosses from
+    // negative to non-negative frequency is contiguous in frequency but not
+    // in FFT bins (the wrap point is between index -1 and index 0), so it is
+    // split there: every returned run is one block of bins, as the rest of
+    // the receiver assumes. Range and ordering are checked by
+    // computeAllocation(), which throws on a list it cannot use.
+    if (!p.explicit_runs.empty()) {
+        const int half = static_cast<int>(N / 2);
+        for (const CarrierRun& in : p.explicit_runs) {
+            if (in.count == 0 || in.count > N) continue;
+            int f   = in.first_freq;
+            int end = in.first_freq + static_cast<int>(in.count);
+            if (f < -half || end > half) continue;
+            while (f < end) {
+                const int stop = (f < 0 && end > 0) ? 0 : end;
+                CarrierRun r;
+                r.first_freq = f;
+                r.count      = static_cast<size_t>(stop - f);
+                r.first_bin  = (f >= 0) ? static_cast<size_t>(f)
+                                        : static_cast<size_t>(f + static_cast<int>(N));
+                runs.push_back(r);
+                f = stop;
+            }
+        }
+        return runs;
+    }
 
     const size_t gl    = p.guardLeft();
     const size_t gr    = p.guardRight();
@@ -376,6 +433,110 @@ inline std::vector<CarrierRun> activeCarrierRuns(const OFDMParams& p) {
     return runs;
 }
 
+/** Lowest and highest occupied frequency, in Hz relative to the carrier
+ *  center (the allocation's index 0). */
+struct BandEdges {
+    double low_hz;
+    double high_hz;
+};
+
+/** Lowest and highest occupied carrier by signed subcarrier index. */
+struct CarrierIndexSpan {
+    int low_index;
+    int high_index;
+};
+
+/** Signed index of the lowest and the highest active carrier, from
+ *  activeCarrierRuns(p). Throws std::invalid_argument when there is no
+ *  active carrier. */
+inline CarrierIndexSpan occupiedIndexSpan(const OFDMParams& p) {
+    const std::vector<CarrierRun> runs = activeCarrierRuns(p);
+    if (runs.empty())
+        throw std::invalid_argument("occupiedIndexSpan: no active carrier");
+    const CarrierRun& lo = runs.front();
+    const CarrierRun& hi = runs.back();
+    return CarrierIndexSpan{lo.first_freq,
+                            hi.first_freq + static_cast<int>(hi.count) - 1};
+}
+
+/** Occupied band edges relative to the carrier center. "Edge" means the
+ *  outer edge of the outermost carrier: the lowest carrier index times the
+ *  subcarrier spacing minus half a spacing, the highest plus half a spacing.
+ *  It is taken from activeCarrierRuns(), so it is right for an explicit run
+ *  list (one-sided, notched, crossing index 0) and for a guard-derived
+ *  allocation alike. Gaps between runs, the DC null included, lie inside the
+ *  edges. high_hz - low_hz is (N - guardLeft - guardRight) x spacing for a
+ *  guard-derived allocation, which is occupiedBandwidthHz() plus one spacing
+ *  when dc_null is set (occupiedBandwidthHz() leaves the null out of its
+ *  count; the band a filter must pass still contains it). Throws
+ *  std::invalid_argument when there is no active carrier. */
+inline BandEdges occupiedBandEdgesHz(const OFDMParams& p) {
+    const CarrierIndexSpan s = occupiedIndexSpan(p);
+    const double sp = p.subcarrierSpacing();
+    return BandEdges{(static_cast<double>(s.low_index) - 0.5) * sp,
+                     (static_cast<double>(s.high_index) + 0.5) * sp};
+}
+
+/** The signal bandwidth "automatic" stands for: 80 % of the symmetric fit
+ *  around the center, 2 x 0.8 x min(center, Nyquist - center). Every automatic
+ *  bandwidth in the project (a signal_bw of 0 in the engine, the GUI, a
+ *  configuration file, and the command-line tools) resolves to this value.
+ *  Returns 0 when the center is not inside (0, Nyquist), which no bandwidth
+ *  fits. Float arithmetic, so the tools and the engine get the same bits. */
+inline float autoSignalBandwidthHz(double sample_rate_hz, double center_hz) {
+    const float nyquist = static_cast<float>(sample_rate_hz) * 0.5f;
+    const float center  = static_cast<float>(center_hz);
+    if (!(center > 0.f && center < nyquist)) return 0.f;
+    return 2.f * 0.8f * std::min(center, nyquist - center);
+}
+
+/** Checks OFDMParams::explicit_runs (a no-op when it is empty) and throws
+ *  std::invalid_argument with the reason when the list cannot be an
+ *  allocation: a run of zero carriers, a carrier index outside
+ *  [-N/2, N/2 - 1], runs not in ascending order, or runs that overlap or
+ *  touch (adjacent runs must be merged by the caller: two runs with no
+ *  carrier between them are one run, and the pilot layout depends on that).
+ *  computeAllocation(), generatePreambleFreqDomain() and the short training
+ *  block all call it, so a bad list is refused the same way everywhere
+ *  instead of being half-honored by whichever stage skips the bad entry. */
+inline void validateExplicitRuns(const OFDMParams& p) {
+    if (p.explicit_runs.empty()) return;
+    const long long half = static_cast<long long>(p.fft_size / 2);
+    long long prev_end = 0;          // one past the previous run's last index
+    bool have_prev = false;
+    for (size_t i = 0; i < p.explicit_runs.size(); ++i) {
+        const CarrierRun& r = p.explicit_runs[i];
+        const std::string who = "explicit_runs[" + std::to_string(i) + "]";
+        if (r.count == 0)
+            throw std::invalid_argument(who + " has no carriers (count 0)");
+        // Checked before any arithmetic on the count: a count near SIZE_MAX
+        // would wrap the signed sum below and pass.
+        if (r.count > p.fft_size)
+            throw std::invalid_argument(
+                who + " has " + std::to_string(r.count) +
+                " carriers, more than the FFT size " + std::to_string(p.fft_size));
+        const long long first = r.first_freq;
+        const long long last  = first + static_cast<long long>(r.count) - 1;
+        if (first < -half || last > half - 1)
+            throw std::invalid_argument(
+                who + " covers indices " + std::to_string(first) + ".." +
+                std::to_string(last) + ", outside [" + std::to_string(-half) +
+                ", " + std::to_string(half - 1) + "] for FFT size " +
+                std::to_string(p.fft_size));
+        if (have_prev && first < prev_end)
+            throw std::invalid_argument(
+                who + " starts at index " + std::to_string(first) +
+                ", inside or below the previous run (runs must ascend and "
+                "not overlap)");
+        if (have_prev && first == prev_end)
+            throw std::invalid_argument(
+                who + " touches the previous run at index " +
+                std::to_string(first) + " (merge touching runs into one)");
+        prev_end  = last + 1;
+        have_prev = true;
+    }
+}
+
 /** Offsets inside a run of `count` carriers that carry pilots: every
  *  `spacing`-th carrier from the run's first, plus ALWAYS the run's last.
  *  Anchoring both ends means every data carrier is bracketed by two pilots of
@@ -394,7 +555,7 @@ inline void runPilotOffsets(size_t count, size_t spacing,
 /** Active / pilot / data carrier counts, laid out exactly as
  *  computeAllocation() does (both go through activeCarrierRuns() and
  *  runPilotOffsets()). Ignores PAPR tone reservation, which carves reserved
- *  tones out of `data` afterwards. */
+ *  tones out of `data` afterward. */
 struct CarrierCounts {
     size_t active = 0;
     size_t pilots = 0;
@@ -414,10 +575,28 @@ inline CarrierCounts carrierCounts(const OFDMParams& p) {
     return c;
 }
 
+/** Which frames of a broadcast a preamble stands before. All three keep it to
+ *  frames with f mod P_pre = 0, and a transmission always starts with one. */
+enum class AirPreambles : uint8_t {
+    Cadence = 0,  ///< before every frame with f mod P_pre = 0, about one a second
+    Beacon  = 1,  ///< before frame 0 of the superframe only
+    None    = 2   ///< none but the one a transmission starts with
+};
+
 /** Frame-level parameters */
 struct FrameParams {
     FECRate  fec_rate = FECRate::Rate_1_2;
     uint32_t preamble_interval = 50; // frames between preambles
+    // Preamble override. 0 means derive the value from the plan's declared
+    // mode set (the default). A nonzero value pins it. Both ends of a link
+    // must carry the same value, or they will not acquire each other.
+    uint8_t  profile_long_syms = 0;  // long preamble bodies (K)
+    // A layered mode of the link mode table (link_modes.hpp), sent in place of
+    // the modulation and code rate: Mid on the strong layer, Side on the weak
+    // one. 0 = none.
+    uint8_t  layered_mode = 0;
+    // The preambles the transmitter sends. A receiver needs no setting.
+    AirPreambles preambles = AirPreambles::Beacon;
 };
 
 // =========================================================================
@@ -447,10 +626,42 @@ inline uint32_t crc32(const uint8_t* data, size_t len) {
 // Status / Statistics
 // =========================================================================
 
+/** What the receive status line says (rxStatusText(), rx_status.hpp). */
+enum class RxStatus : uint8_t {
+    Searching,   ///< no lock, and no attempt whose pilot word is known
+    Acquiring,   ///< an attempt has read the pilot word; no lock yet
+    Receiving,   ///< locked: the line is the mode, rx_mode
+    TooWeak      ///< locked, and too few codewords decode (AirStatusRule)
+};
+
 struct ModemStats {
     SyncState  sync_state    = SyncState::Searching;
-    float      snr_db        = 0.f;
-    float      evm_percent   = 100.f;
+    RxStatus   rx_status     = RxStatus::Searching;
+    uint8_t    rx_mode       = 0;   ///< link mode index of the lock, for Receiving
+    // A mode change the station announced (rx_status.hpp, modeChangeText()).
+    int        change_mode    = -1;     ///< the coming mode, or the one just come into force; -1 none
+    bool       change_now     = false;  ///< it has come into force
+    float      change_seconds = 0.f;    ///< air time left, while it is coming
+    // The layers of a layered mode: 0 strong (Mid), 1 weak (Side). In a uniform
+    // mode layer 0 is the mode itself. The margins are to the 1 % loss point,
+    // NaN without a figure.
+    bool       layered           = false;
+    bool       stereo_too_weak   = false;
+    float      side_confidence   = 0.f;   ///< 0 to 1, how far the weak layer is from failing
+    float      layer_margin_db[2] = {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::quiet_NaN()};
+    uint64_t   layer_codewords[2] = {};      ///< decoded, failed, and lost
+    uint64_t   layer_codewords_bad[2] = {};  ///< failed and lost
+    // The transmitter's own: the mode on the air, the one it has scheduled, the
+    // one asked for behind it, and the air time left until the scheduled one
+    // (txChangeText()).
+    uint8_t    tx_mode_now       = 0;
+    int        tx_change_mode    = -1;  ///< -1 none
+    int        tx_change_then    = -1;  ///< -1 none
+    float      tx_change_seconds = 0.f;
+    // snr_db, evm_percent, cfo_total_hz, and clock_ppm are NaN while there is
+    // no figure: without a lock, and for the EVM until a codeword has decoded.
+    float      snr_db        = std::numeric_limits<float>::quiet_NaN();
+    float      evm_percent   = std::numeric_limits<float>::quiet_NaN();
     float      freq_offset   = 0.f;       ///< Fractional CFO from preamble (Hz)
     float      ber_estimate  = 1.f;       ///< Post-FEC frame error rate
     uint64_t   frames_tx     = 0;
@@ -461,41 +672,26 @@ struct ModemStats {
     uint64_t   bit_errors    = 0;
 
     // Extended diagnostics (RF/DSP engineer view)
-    float      cfo_total_hz    = 0.f;     ///< Carrier offset being corrected: preamble derotation + PLL residual (Hz)
+    float      cfo_total_hz    = std::numeric_limits<float>::quiet_NaN();  ///< Carrier offset being corrected: preamble derotation + PLL residual (Hz)
     int        integer_cfo_bins = 0;      ///< Integer-CFO diagnostic (0 unless enabled; never applied)
     /// Sample-rate offset between the two clocks, in true parts per million.
     /// Populate from the SFO control loop's running rate estimate
     /// (SFOResampler::correctionPpm(), or OFDMDemodulator::clockRatePpm()
     /// when the resampler is not running) — NOT from the pilot-slope
     /// position error OFDMDemodulator::timingSlopeNorm()/clockPpm(), which is
-    /// a normalised FFT-window POSITION and reads ~0 once the loop is locked
+    /// a normalized FFT-window POSITION and reads ~0 once the loop is locked
     /// no matter how large the real clock offset is.
-    float      clock_ppm       = 0.f;
-    float      pre_fec_ber     = 1.f;     ///< Uncoded BER from LDPC syndrome
+    float      clock_ppm       = std::numeric_limits<float>::quiet_NaN();
+    float      pre_fec_ber     = std::numeric_limits<float>::quiet_NaN();  ///< Uncoded BER; NaN = not available (the link layer does not measure it)
     float      papr_tx_db      = 0.f;     ///< Last computed TX PAPR
     float      agc_ripple_db   = 0.f;     ///< AGC pumping detector (peak-to-peak); NaN during IQ file playback
-    float      rt_latency_ms   = 0.f;     ///< TX→RX round-trip in ms (loopback)
+    float      rt_latency_ms   = 0.f;     ///< TX→RX round-trip in ms of this end's own signal; 0 = no figure
     float      tx_peak_dbfs    = -60.f;   ///< TX peak amplitude (dBFS, peak-held)
     bool       tx_clipping     = false;   ///< TX clipped this frame
 
     // Engine health
     float      tick_max_ms     = 0.f;     ///< Worst tick wall-clock over recent window
     float      tick_avg_ms     = 0.f;     ///< Mean tick wall-clock over recent window
-
-    // Hierarchical-modulation layer status. Populated only when the engine
-    // is running in M/S hierarchical mode (`ms_mode_active`). Allows the
-    // GUI to show graceful-degradation state: HP locked + LP locked =
-    // stereo; HP locked + LP failed = mono fallback; HP failed = no
-    // useful audio.
-    bool       hier_active        = false; ///< true when M/S hierarchical chain is wired
-    uint64_t   hp_frames_ok       = 0;     ///< HP-layer (Mid) frames passing CRC
-    uint64_t   hp_frames_bad      = 0;     ///< HP-layer frames failing CRC
-    uint64_t   lp_frames_ok       = 0;     ///< LP-layer (Side) frames passing CRC
-    uint64_t   lp_frames_bad      = 0;     ///< LP-layer frames failing CRC
-    float      hp_avg_llr_mag     = 0.f;   ///< Mean |posterior LLR| from HP LDPC decoder
-    float      lp_avg_llr_mag     = 0.f;   ///< Mean |posterior LLR| from LP LDPC decoder
-    bool       hp_locked          = false; ///< Recent HP frame succeeded
-    bool       lp_locked          = false; ///< Recent LP frame succeeded
 };
 
 } // namespace gw

@@ -73,7 +73,7 @@ public:
                     // Promote to Tracking once the lock has been stable for
                     // track_frames_required consecutive good frames. (Was
                     // unreachable — the enum/docs/GUI referenced Tracking
-                    // but no transition ever set it.) (#44)
+                    // but no transition ever set it.)
                     if (consecutive_good_ >= cfg_.track_frames_required) {
                         state_ = SyncState::Tracking;
                     }
@@ -119,6 +119,12 @@ public:
     SyncState state() const { return state_; }
     int consecutiveGood() const { return consecutive_good_; }
     int consecutiveBad()  const { return consecutive_bad_;  }
+    /** The receiver has verified a lock by itself: Locked, whatever was fed before. */
+    void lock() {
+        state_ = SyncState::Locked;
+        consecutive_good_ = 0;
+        consecutive_bad_  = 0;
+    }
     void reset() {
         state_ = SyncState::Searching;
         consecutive_good_ = 0;

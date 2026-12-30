@@ -27,7 +27,7 @@
  *      from sounding artificial.
  *
  *      Every design frequency is clamped to 45 % of the sample rate, and
- *      all-pass stages whose nominal centre lies above that are bypassed.
+ *      all-pass stages whose nominal center lies above that are bypassed.
  *      The RBJ biquad forms put their poles outside the unit circle once
  *      w0 passes pi, so an unclamped 12 kHz low-pass at a 16 kHz rate (or
  *      the 6 kHz all-pass stage at 8 kHz) makes the cascade diverge. At
@@ -103,6 +103,11 @@ private:
             return y;
         }
         void reset() { z1 = 0.f; z2 = 0.f; }
+        /** States 300 dB under full scale are silence. */
+        void settle() {
+            if (z1 < 1e-15f && z1 > -1e-15f) z1 = 0.f;
+            if (z2 < 1e-15f && z2 > -1e-15f) z2 = 0.f;
+        }
     };
 
     /** Design a 2nd-order all-pass biquad at the given center frequency

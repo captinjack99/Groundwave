@@ -3,6 +3,7 @@
  */
 #include "link_budget_panel.hpp"
 #include "../style.hpp"
+#include "../../include/link_rate.hpp"
 #include <QVBoxLayout>
 #include <QLabel>
 #include <QFrame>
@@ -129,7 +130,7 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     terrain_->setToolTip(
         "Path-loss propagation model. Free Space = ideal line-of-sight "
         "(no obstructions). Open/Suburban/Urban/Dense use Hata-Okumura "
-        "with category-specific correction factors — Hata is well-"
+        "with category-specific correction factors. Hata is well-"
         "validated for 30 MHz to 1.5 GHz.");
     addRow("Terrain", terrain_);
 
@@ -167,8 +168,8 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     out_grid->setVerticalSpacing(2);
     int orow = 0;
     auto addOut = [&](const QString& label, QLabel*& target) {
-        // Row caption: the plain QLabel rule (secondary grey, 11 px) is
-        // exactly the old inline caption style, and unlike an inline colour
+        // Row caption: the plain QLabel rule (secondary gray, 11 px) is
+        // exactly the old inline caption style, and unlike an inline color
         // it follows the theme. (#sectionLabel is a section HEADING style.)
         auto* l = new QLabel(label);
         target = new QLabel("—");
@@ -184,47 +185,36 @@ LinkBudgetPanel::LinkBudgetPanel(AppState& state, QWidget* parent)
     addOut("Path Loss",    out_path_loss_);
     addOut("Max Range",    out_max_range_);
     addOut("Net Bitrate",  out_net_bitrate_);
+    out_net_bitrate_->setObjectName("lb_net_rate");
     addOut("Spec. Eff.",   out_spectral_eff_);
     addOut("Margin @ 1km", out_margin_at_1km_);
     addOut("Min Pr",       out_required_pr_);
     root->addLayout(out_grid);
 
-    // ---- Hierarchical-mode section (visible only when hier is on) ----
-    // Everything lives inside one container widget and the visibility
-    // toggle hides THAT. Hiding only the value labels left the three
-    // captions ("HP threshold", "LP threshold", "HP/LP gap") stranded with
-    // no values and no heading above them, which reads as three broken
-    // readouts on the default (non-hierarchical) configuration.
-    hier_section_ = new QWidget;
-    auto* hier_box = new QVBoxLayout(hier_section_);
-    hier_box->setContentsMargins(0, 0, 0, 0);
-    hier_box->setSpacing(2);
-
-    hier_section_title_ = new QLabel("HIERARCHICAL LAYERS");
-    hier_section_title_->setObjectName("sectionTitle");
-    hier_box->addWidget(hier_section_title_);
-
-    auto* hier_grid = new QGridLayout();
-    hier_grid->setHorizontalSpacing(6);
-    hier_grid->setVerticalSpacing(2);
-    int hrow = 0;
-    auto addHier = [&](const QString& label, QLabel*& target) {
-        // Row caption: the plain QLabel rule (secondary grey, 11 px) is
-        // exactly the old inline caption style, and unlike an inline colour
-        // it follows the theme. (#sectionLabel is a section HEADING style.)
-        auto* l = new QLabel(label);
-        target = new QLabel("—");
-        target->setObjectName("valueLabel");
-        hier_grid->addWidget(l,      hrow, 0);
-        hier_grid->addWidget(target, hrow, 1);
-        ++hrow;
-    };
-    addHier("HP threshold", out_hp_threshold_);
-    addHier("LP threshold", out_lp_threshold_);
-    addHier("HP/LP gap",    out_hp_lp_gap_);
-    hier_box->addLayout(hier_grid);
-    root->addWidget(hier_section_);
-    hier_section_->setVisible(false);
+    // ---- A stereo mode's two layers (hidden otherwise) ----
+    // One container, so that no caption is left without its value.
+    layer_section_ = new QWidget;
+    layer_section_->setObjectName("budget_layers");
+    {
+        auto* box = new QVBoxLayout(layer_section_);
+        box->setContentsMargins(0, 0, 0, 0);
+        box->setSpacing(2);
+        auto* heading = new QLabel("STEREO LAYERS");
+        heading->setObjectName("sectionTitle");
+        box->addWidget(heading);
+        const auto add = [box](const char* name) {
+            auto* l = new QLabel("—");
+            l->setObjectName(name);
+            l->setWordWrap(true);
+            box->addWidget(l);
+            return l;
+        };
+        out_mid_needs_  = add("budget_mid");
+        out_side_needs_ = add("budget_side");
+        out_reach_      = add("budget_reach");
+    }
+    root->addWidget(layer_section_);
+    layer_section_->setVisible(false);
 
     root->addStretch();
 
@@ -305,41 +295,31 @@ void LinkBudgetPanel::refreshFromState() {
 void LinkBudgetPanel::recompute() {
     Modulation mod;
     FECRate    fec;
-    HierarchicalConfig hier;
+    uint8_t layered_mode = 0;
+    int     mode = -1;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
         mod  = state_.ofdm.modulation;
         fec  = state_.frame.fec_rate;
-        hier = state_.hier;
+        layered_mode = state_.frame.layered_mode;
+        mode = linkModeOf(state_.ofdm, state_.frame);
     }
-    // Resolve effective HP/LP modulations when hierarchical mod is on.
-    // HP layer carries `hp_bps` bits per subcarrier → equivalent uniform
-    // modulation. Same for LP. These are used to compute SEPARATE link
-    // budget thresholds for each layer below.
-    bool hier_on = hier.enabled && hier.effectiveHP() > 0 && hier.effectiveLP() > 0;
-    auto bpsToMod = [](uint8_t bps) -> Modulation {
-        switch (bps) {
-            case 1:  return Modulation::BPSK;
-            case 2:  return Modulation::QPSK;
-            case 4:  return Modulation::QAM16;
-            case 6:  return Modulation::QAM64;
-            case 8:  return Modulation::QAM256;
-            case 10: return Modulation::QAM1024;
-            case 12: return Modulation::QAM4096;
-            default: return Modulation::QPSK;
-        }
-    };
-    Modulation hp_mod = bpsToMod(hier.effectiveHP());
-    Modulation lp_mod = bpsToMod(hier.effectiveLP());
-    // For the rest of recompute, when hier is on, evaluate against the
-    // HIGHER-threshold layer (LP) so the link budget reflects the
-    // worst-case requirement for full stereo decode. The HP layer's
-    // threshold appears in the dedicated readout below.
-    if (hier_on) mod = lp_mod;
+    // A stereo mode replaces the pair: a listener has the program where the
+    // strong layer (Mid) decodes, and stereo where the weak one (Side) does.
+    const LinkMode* layered = layered_mode != 0 ? linkMode(layered_mode) : nullptr;
+    if (layered && layered->hierarchy == 0) layered = nullptr;
+    if (layered) {
+        mod = Modulation::QPSK;
+        fec = linkMode(layered->hp_mode)->rate;
+    }
 
-    // Pure-FEC Es/N0 threshold (Shannon + LDPC implementation loss for the
-    // chosen modulation/code combo).
+    // Pure-FEC Es/N0 threshold: the air interface's own loss point of the mode,
+    // one layer or two, so that the two kinds compare; for a pair without a
+    // mode the modulation and code model.
     auto t = computeThreshold(mod, fec);
+    // Coding gain: same modulation, rate 9/10 baseline to the current rate.
+    const float gain = computeThreshold(mod, FECRate::Rate_9_10).threshold_db - t.threshold_db;
+    if (mode >= 0) t.threshold_db = linkModeLossPointDb(static_cast<uint8_t>(mode));
 
     // OFDM system-level penalties that the pure-FEC threshold doesn't see.
     // These reflect real-modem losses: channel-estimation noise from pilot
@@ -380,33 +360,44 @@ void LinkBudgetPanel::recompute() {
                              + pilot_loss + sync_loss + cp_loss
                              + qam_loss + fft_loss;
 
-    // ModCod readout: when hier is on, show both layers stacked.
-    if (hier_on) {
-        out_modcod_->setText(QString("HP: %1 / %2     LP: %3 / %2")
-            .arg(modulationName(hp_mod))
-            .arg(fecRateName(fec))
-            .arg(modulationName(lp_mod)));
-    } else {
-        out_modcod_->setText(QString("%1 / %2")
-            .arg(modulationName(mod))
-            .arg(fecRateName(fec)));
-    }
+    out_modcod_->setText(QString("%1 / %2")
+        .arg(modulationName(mod))
+        .arg(fecRateName(fec)));
     out_threshold_->setText(QString("%1 dB (FEC %2 + OFDM %3)")
         .arg(total_threshold_db, 0, 'f', 1)
         .arg(t.threshold_db,     0, 'f', 1)
         .arg(total_threshold_db - t.threshold_db, 0, 'f', 1));
+    if (layered) {
+        // The figure shown for the program is Mid's.
+        out_modcod_->setText(QString("Stereo: Mid %1 + Side %2")
+            .arg(fecRateName(fec))
+            .arg(fecRateName(linkMode(layered->lp_mode)->rate)));
+        out_threshold_->setText(QString("%1 dB (Mid %2 + OFDM %3)")
+            .arg(total_threshold_db, 0, 'f', 1)
+            .arg(t.threshold_db,     0, 'f', 1)
+            .arg(total_threshold_db - t.threshold_db, 0, 'f', 1));
+    }
 
     // Eb/N0 derived from the FULL system threshold, not just pure FEC.
     float se = std::max(t.spectral_eff, 1e-6f);
     float eb_n0 = total_threshold_db - 10.f * std::log10(se);
-    out_threshold_eb_->setText(QString("%1 dB").arg(eb_n0, 0, 'f', 1));
+    out_threshold_eb_->setText(QString(layered ? "%1 dB (Mid)" : "%1 dB").arg(eb_n0, 0, 'f', 1));
 
-    // Coding gain: same modulation, rate 9/10 baseline → current rate.
-    auto baseline = computeThreshold(mod, FECRate::Rate_9_10);
-    float gain = baseline.threshold_db - t.threshold_db;
-    out_coding_gain_->setText(QString("%1 dB vs 9/10")
-                                .arg(gain, 0, 'f', 1));
-    out_spectral_eff_->setText(QString("%1 b/Hz").arg(t.spectral_eff, 0, 'f', 2));
+    out_coding_gain_->setText(layered ? QStringLiteral("—")
+                                      : QString("%1 dB vs 9/10").arg(gain, 0, 'f', 1));
+    if (layered) {
+        const LinkMode* side = linkMode(layered->lp_mode);
+        out_spectral_eff_->setText(QString("Mid %1 + Side %2 b/Hz")
+            .arg(t.spectral_eff, 0, 'f', 2)
+            .arg(computeThreshold(side->mod, side->rate).spectral_eff, 0, 'f', 2));
+    } else {
+        out_spectral_eff_->setText(QString("%1 b/Hz").arg(t.spectral_eff, 0, 'f', 2));
+    }
+
+    // The weak layer bears the same losses, and those of the 16 points it is read from.
+    const float side_db = layered ? linkModeLpLossPointDb(layered_mode) +
+                                        (total_threshold_db - t.threshold_db) + 0.5f
+                                  : 0.f;
 
     // Override `t.threshold_db` for the rest of the function so the link
     // budget (path loss, range, required Pr) uses the realistic total.
@@ -464,65 +455,48 @@ void LinkBudgetPanel::recompute() {
     float margin_1km = pl_budget - pl_1km;
     out_margin_at_1km_->setText(QString("%1 dB").arg(margin_1km, 0, 'f', 1));
 
-    // Binary search for max range that exhausts the budget
-    float lo = 0.05f, hi = 500.f;
-    for (int i = 0; i < 40; ++i) {
-        float mid = 0.5f * (lo + hi);
-        if (pathLoss(mid) <= pl_budget) lo = mid;
-        else                            hi = mid;
-    }
-    out_max_range_->setText(QString("%1 km").arg(lo, 0, 'f', 1));
+    // Binary search for max range that exhausts the budget, and say so where
+    // the answer lies outside what is searched.
+    const auto reach = [&pathLoss](float budget_db) -> QString {
+        float lo = 0.05f, hi = 500.f;
+        if (pathLoss(lo) > budget_db) return "under 0.05 km";
+        if (pathLoss(hi) <= budget_db) return "over 500 km";
+        for (int i = 0; i < 40; ++i) {
+            const float mid = 0.5f * (lo + hi);
+            if (pathLoss(mid) <= budget_db) lo = mid;
+            else                            hi = mid;
+        }
+        return QString("%1 km").arg(lo, 0, 'f', 1);
+    };
+    out_max_range_->setText(reach(pl_budget));
 
-    // Net bitrate: use the SAME calculation the InfoPanel does so the
-    // two readouts track each other exactly. ComputedParams accounts
-    // for OFDM CP overhead, pilot subcarriers, FEC code rate, and
-    // (optionally) Reed-Solomon outer-code parity.
-    ComputedParams cp;
+    layer_section_->setVisible(layered != nullptr);
+    if (layered) {
+        out_mid_needs_->setText(QString("Mid needs %1 dB Es/N0").arg(t.threshold_db, 0, 'f', 1));
+        out_side_needs_->setText(QString("Side needs %1 dB Es/N0").arg(side_db, 0, 'f', 1));
+        out_reach_->setText(QString("Stereo to %1, mono to %2")
+                                .arg(reach(pl_budget - (side_db - t.threshold_db)), reach(pl_budget)));
+    }
+
+    // Net bitrate: carrier 1's, from the same function as the Info panel.
+    LinkRateInputs in;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        cp = state_.computedParams();
+        in = linkRateInputs(state_);
     }
-    float bitrate = cp.net_bitrate_bps;
-    QString bps_str = (bitrate >= 1.0e6f)
-        ? QString("%1 Mbps").arg(bitrate / 1.0e6f, 0, 'f', 2)
-        : QString("%1 kbps").arg(bitrate / 1.0e3f, 0, 'f', 1);
+    LinkRate rate = carrierLinkRate(in, 0);
+    {
+        std::lock_guard<std::mutex> lock(state_.mtx);
+        applyEngineRefusal(rate, state_.engine_status.link_refusal);
+    }
+    QString bps_str = "—";
+    if (rate.ok)
+        bps_str = (rate.net_bps >= 1.0e6)
+            ? QString("%1 Mbps").arg(rate.net_bps / 1.0e6, 0, 'f', 2)
+            : QString("%1 kbps").arg(rate.net_bps / 1.0e3, 0, 'f', 1);
     out_net_bitrate_->setText(bps_str);
+    out_net_bitrate_->setToolTip(QString::fromStdString(rate.refusal));
 
-    // ---- Hierarchical-layer thresholds ----
-    if (hier_on) {
-        hier_section_->setVisible(true);
-
-        // HP layer threshold: equivalent uniform modulation at the same
-        // FEC rate, plus the same OFDM overhead penalties. The HP layer
-        // is robust BECAUSE its constellation is sparser; the α factor
-        // shifts thresholds further apart.
-        auto hp_t = computeThreshold(hp_mod, fec);
-        auto lp_t = computeThreshold(lp_mod, fec);
-        float hp_thr = hp_t.threshold_db + pilot_loss + sync_loss + cp_loss + fft_loss;
-        float lp_thr = lp_t.threshold_db + pilot_loss + sync_loss + cp_loss + fft_loss;
-        // The configured alpha is a cluster-spacing factor, not the HP/LP
-        // minimum-distance ratio: on an axis carrying M_lp LP levels the
-        // realised ratio is (alpha-1)*M_lp + 1, which hierRealizedAlpha()
-        // computes. Feeding the configured value into a distance formula
-        // was right only for a 2-bit-per-axis LP split, which is why the
-        // old expression needed a -20*log10(3) fudge to make alpha=2 land
-        // at 0 dB. Use the realised ratio and drop the fudge: the gap is
-        // then referenced to ratio 1, i.e. uniform QAM, which is the
-        // physically correct zero.
-        const float ratio = std::max(hierRealizedAlpha(hier), 1.f);
-        const float alpha_gap_db = 20.f * std::log10(ratio);
-        lp_thr += alpha_gap_db;
-        hp_thr -= alpha_gap_db * 0.25f;  // small HP benefit
-
-        out_hp_threshold_->setText(QString("%1 dB Es/N0").arg(hp_thr, 0, 'f', 1));
-        out_lp_threshold_->setText(QString("%1 dB Es/N0").arg(lp_thr, 0, 'f', 1));
-        out_hp_lp_gap_->setText(QString("%1 dB (ratio %2, α=%3)")
-                                    .arg(lp_thr - hp_thr, 0, 'f', 1)
-                                    .arg(ratio, 0, 'f', 2)
-                                    .arg(hier.alpha, 0, 'f', 2));
-    } else {
-        hier_section_->setVisible(false);
-    }
 }
 
 } // namespace gw

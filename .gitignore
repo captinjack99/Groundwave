@@ -37,6 +37,8 @@ ui_*.h
 *.user
 *.suo
 CMakeSettings.json
+# Per-machine presets (where this machine keeps its build trees).
+CMakeUserPresets.json
 
 # ---- OS / cloud-sync cruft ----
 .DS_Store
@@ -48,6 +50,5 @@ desktop.ini
 *.log
 *.tmp
 
-# Academic manuscripts live OUTSIDE the repo (../thesis). Tripwire so
-# they can never be committed again.
+# Manuscripts are not part of the repository.
 docs/thesis/

@@ -31,7 +31,7 @@ public:
         // first-order approximation (R = 1 - 2π f_c/fs) drifts at high
         // fc/fs (e.g. 200 Hz @ 8 kHz: 0.843 vs matched 0.855), placing the
         // realized -3 dB point off target; exp() is accurate across the
-        // whole range and reduces to 1 - w for small w. (#66)
+        // whole range and reduces to 1 - w for small w.
         float w = 2.f * static_cast<float>(M_PI) * cutoff_hz / sample_rate;
         R_ = std::exp(-w);
         if (R_ < 0.f) R_ = 0.f;

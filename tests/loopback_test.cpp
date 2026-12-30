@@ -55,7 +55,7 @@ int main() {
     // Test 1: computeAllocation() is deterministic
     //
     // This is ONLY the determinism property of a pure function. It used to
-    // be labelled "Allocation consistency (TX == RX)", which it never
+    // be labeled "Allocation consistency (TX == RX)", which it never
     // checked — it called computeAllocation() twice with the same params and
     // never touched a modulator or a demodulator. The real TX/RX agreement
     // is Test 2 below.
@@ -96,14 +96,14 @@ int main() {
     {
         struct Geom { uint16_t fft; uint8_t spacing; float bw; float papr; };
         const Geom geoms[] = {
-            { 256, 8,      0.f, 0.f  },   // default DC-centred allocation
+            { 256, 8,      0.f, 0.f  },   // default DC-centered allocation
             { 256, 8,  19200.f, 0.f  },   // narrowed target band
             {  64, 4,      0.f, 0.f  },   // small FFT
             {1024, 16, 19200.f, 0.f  },   // large FFT, narrow band
             { 256, 8,      0.f, 0.05f},   // with PAPR reserved tones carved out
         };
         bool ok = true;
-        char msg[192] = {0};
+        char msg[320] = {0};
         for (const auto& g : geoms) {
             OFDMParams p;
             p.fft_size      = g.fft;

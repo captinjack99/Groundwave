@@ -1,23 +1,15 @@
 /**
  * @file hier_flow_widget.hpp
- * @brief Visual signal-flow diagram for hierarchical M/S encoding.
- *
- * Renders an educational illustration showing how stereo audio flows
- * through the hierarchical-modulation chain:
- *
- *   Stream 0 (L) ─┐
- *                  ├─► M = (L+R)/2 ─► Opus ─► LDPC ─► HP bits ─┐
- *   Stream 1 (R) ─┤                                              ├─► QAM symbol
- *                  └─► S = (L-R)/2 ─► Opus ─► LDPC ─► LP bits ─┘   (HP+LP bps)
- *
- * Updates live to reflect the current HP/LP bit split and α.
- * Renders a small inset constellation showing HP cluster boundaries
- * (the inner cross at α-scaled spacing) and LP cluster positions.
+ * @brief Signal-flow diagram of stereo on two layers, with the 16 points of
+ *        the chosen layered mode.
  */
 #pragma once
 
-#include "../../include/hierarchical_mod.hpp"
+#include "../../include/link_modes.hpp"
+
 #include <QWidget>
+
+#include <cstdint>
 
 namespace gw {
 
@@ -26,25 +18,21 @@ class HierFlowWidget : public QWidget {
 public:
     explicit HierFlowWidget(QWidget* parent = nullptr);
 
-    /** Update with the current hierarchical configuration. Triggers a
-     *  repaint. Pass `enabled=false` to render the disabled state. */
-    void setConfig(const HierarchicalConfig& cfg);
+    /** Show layered mode `mode` with the two layers' net rates in bit/s
+     *  (0 = not known). Mode 0, or one that is not layered, draws the flow
+     *  grayed out, as for stereo off. */
+    void setLayers(uint8_t mode, double mid_bps, double side_bps);
+
+    QSize sizeHint() const override { return QSize(580, 150); }
+    QSize minimumSizeHint() const override { return QSize(480, 140); }
 
 protected:
     void paintEvent(QPaintEvent* e) override;
-    QSize sizeHint() const override { return QSize(540, 280); }
-    QSize minimumSizeHint() const override { return QSize(420, 220); }
 
 private:
-    HierarchicalConfig cfg_{};
-
-    /** Draw a constellation inset with HP quadrant boundaries +
-     *  LP cluster positions in the bottom-right corner. */
-    void drawConstellationInset(QPainter& p, int x, int y, int w, int h) const;
-
-    /** Draw the flow arrows + boxes for the M/S split through
-     *  HP/LP layers. Top-half of the widget. */
-    void drawSignalFlow(QPainter& p, int x, int y, int w, int h) const;
+    uint8_t mode_     = 0;
+    double  mid_bps_  = 0.0;
+    double  side_bps_ = 0.0;
 };
 
 } // namespace gw

@@ -2,7 +2,7 @@
 
 The default vcpkg `opus` port (1.5.2) is built **without** Deep REDundancy
 (DRED), so `OPUS_SET_DRED_DURATION` and `opus_dred_*` return
-`OPUS_UNIMPLEMENTED` at runtime. That blocks SOTA-5 (DRED decoder-side
+`OPUS_UNIMPLEMENTED` at runtime. That blocks the use of DRED (decoder-side
 recovery).
 
 This overlay differs from the upstream `opus` port in two ways:

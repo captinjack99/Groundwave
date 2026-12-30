@@ -128,7 +128,7 @@ void test_uncorrectable() {
     }
     std::vector<uint8_t> corrupted = block;   // keep the over-capacity block
     int n = rs.decode(block.data(), data_len);
-    // With the post-correction syndrome recheck (#40), a > t-error block
+    // With the post-correction syndrome recheck, a > t-error block
     // MUST be reported uncorrectable (n == -1) — never a spurious
     // "success" that silently rewrites bytes. Assert the strong property.
     char label[80];
@@ -144,7 +144,7 @@ void test_uncorrectable() {
                                 corrupted.begin());
     CHECK(unchanged, "uncorrectable block left unmodified (no spurious correction)");
 
-    // Fuzz the #40 invariant: a *reported* success must always yield a
+    // Fuzz the invariant: a *reported* success must always yield a
     // valid codeword (zero residual syndromes), never a partially-applied
     // / inconsistent "correction". We can't read the syndromes directly,
     // but a valid codeword re-decodes to itself with 0 corrections — so

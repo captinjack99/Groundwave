@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Linked into every program of the tree. With the process code page set to
+     UTF-8, argv, std::fopen, std::ofstream, and std::filesystem::path built
+     from a std::string all take UTF-8, so a path with letters outside the
+     system's code page works. Windows 10 version 1903 or later; an older
+     Windows ignores the setting. The linker's own entry (run as the invoking
+     user) is merged with this file. -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>

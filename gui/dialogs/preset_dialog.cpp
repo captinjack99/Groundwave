@@ -2,6 +2,8 @@
  * @file preset_dialog.cpp
  */
 #include "preset_dialog.hpp"
+#include "../panels/param_edit.hpp"
+#include "../../include/link_rate.hpp"
 
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -41,7 +43,7 @@ PresetDialog::PresetDialog(AppState& state, QWidget* parent)
     : QDialog(parent), state_(state)
 {
     setWindowTitle("Preset Manager");
-    setMinimumSize(560, 400);
+    setMinimumSize(640, 500);
     buildUi();
     refreshTable();
 }
@@ -62,7 +64,7 @@ void PresetDialog::buildUi() {
     table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
     table_->setColumnWidth(0, 28);
     table_->setColumnWidth(2, 72);
-    table_->setColumnWidth(3, 52);
+    table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     table_->setColumnWidth(4, 90);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
     table_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -81,6 +83,13 @@ void PresetDialog::buildUi() {
     );
     root->addWidget(table_);
 
+    // Why a preset was not loaded (a kept pin the preset's modes would break).
+    note_ = new QLabel;
+    note_->setWordWrap(true);
+    note_->setStyleSheet("color:#FF453A;");
+    note_->hide();
+    root->addWidget(note_);
+
     connect(table_, &QTableWidget::cellDoubleClicked,
             this,   &PresetDialog::onRowDoubleClicked);
     connect(table_->selectionModel(), &QItemSelectionModel::selectionChanged,
@@ -98,14 +107,20 @@ void PresetDialog::buildUi() {
 
     auto* slot_lbl = new QLabel("Slot:");
     slot_spin_ = new QSpinBox;
-    slot_spin_->setRange(0, static_cast<int>(NUM_PRESETS) - 1);
-    slot_spin_->setValue(7);
+    slot_spin_->setRange(1, static_cast<int>(NUM_PRESETS));   // as the table counts
+    slot_spin_->setValue(kCustomPresetSlot + 1);
     slot_spin_->setFixedWidth(52);
 
     auto* name_lbl = new QLabel("Name:");
     name_edit_ = new QLineEdit;
     name_edit_->setPlaceholderText("Preset name…");
-    name_edit_->setMaxLength(63);
+    // A preset holds 63 bytes of UTF-8, not 63 letters.
+    connect(name_edit_, &QLineEdit::textChanged, this, [this](const QString& text) {
+        QString cut = text;
+        while (cut.toUtf8().size() > 63)
+            cut.chop(cut.size() > 1 && cut.at(cut.size() - 1).isLowSurrogate() ? 2 : 1);
+        if (cut != text) name_edit_->setText(cut);
+    });
 
     auto* save_btn   = new QPushButton("Save Here");
     auto* rename_btn = new QPushButton("Rename");
@@ -152,23 +167,31 @@ void PresetDialog::refreshTable() {
             return item;
         };
 
-        table_->setItem(i, 0, mkItem(QString::number(i)));
+        table_->setItem(i, 0, mkItem(QString::number(i + 1)));
         table_->setItem(i, 1, mkItem(p.valid ? p.name : "(empty)"));
 
         if (p.valid) {
-            table_->setItem(i, 2, mkItem(modName(p.ofdm.modulation)));
-            table_->setItem(i, 3, mkItem(fecName(p.frame.fec_rate)));
-            // Match InfoPanel's net rate: mirror the preset's signal_bw into
-            // target_bw_hz and honour its RS-outer flag (else the column
-            // diverges for non-default BW / RS-off presets). (#56)
-            OFDMParams o = p.ofdm;
-            o.target_bw_hz = p.modem.signal_bw;
-            auto cp = ComputedParams::compute(o, p.frame, p.modem.enable_rs_outer);
-            float bps = cp.net_bitrate_bps;
-            QString br = bps >= 1e6f
-                ? QString("%1 Mbps").arg(bps/1e6f, 0,'f',2)
-                : QString("%1 kbps").arg(bps/1e3f, 0,'f',1);
+            // A stereo preset replaces the pair with its two layers.
+            const bool stereo = p.frame.layered_mode != 0;
+            table_->setItem(i, 2, mkItem(stereo ? QString("Stereo") : QString(modName(p.ofdm.modulation))));
+            table_->setItem(i, 3, mkItem(stereo ? QString::fromStdString(linkModeName(p.frame.layered_mode))
+                                                : QString(fecName(p.frame.fec_rate))));
+            if (stereo)
+                table_->item(i, 3)->setToolTip(table_->item(i, 3)->text());
+            // The rate of this preset's carrier once loaded.
+            LinkRateInputs in;
+            {
+                std::lock_guard<std::mutex> lock(state_.mtx);
+                in = presetRateInputs(state_, p);
+            }
+            const LinkRate rate = presetLinkRate(in);
+            QString br = "—";
+            if (rate.ok)
+                br = rate.net_bps >= 1e6
+                    ? QString("%1 Mbps").arg(rate.net_bps/1e6, 0,'f',2)
+                    : QString("%1 kbps").arg(rate.net_bps/1e3, 0,'f',1);
             table_->setItem(i, 4, mkItem(br));
+            table_->item(i, 4)->setToolTip(QString::fromStdString(rate.refusal));
         } else {
             for (int c = 2; c <= 4; ++c)
                 table_->setItem(i, c, mkItem("—"));
@@ -180,21 +203,26 @@ void PresetDialog::refreshTable() {
 
 void PresetDialog::onRowDoubleClicked(int row, int /*col*/) {
     if (!state_.presets[static_cast<size_t>(row)].valid) return;
-    {
-        // applyPreset mutates ofdm/frame/modem, which the engine thread
-        // reads under state_.mtx every tick — hold the lock for the write.
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.applyPreset(row);
-    }
+    if (!showRefusal(row, loadPreset(state_, row))) return;
     refreshTable();
-    emit presetLoaded();   // emitted OUTSIDE the lock (handler re-locks)
+    emit presetLoaded();   // the handler takes the state lock
+}
+
+bool PresetDialog::showRefusal(int row, const std::string& why) {
+    if (why.empty()) {
+        note_->hide();
+        return true;
+    }
+    note_->setText(QString("Preset %1 not loaded: %2").arg(row + 1).arg(QString::fromStdString(why)));
+    note_->show();
+    return false;
 }
 
 void PresetDialog::onSelectionChanged() {
     auto rows = table_->selectionModel()->selectedRows();
     if (rows.isEmpty()) return;
     int row = rows.first().row();
-    slot_spin_->setValue(row);
+    slot_spin_->setValue(row + 1);
     if (state_.presets[static_cast<size_t>(row)].valid)
         name_edit_->setText(state_.presets[static_cast<size_t>(row)].name);
 }
@@ -202,18 +230,11 @@ void PresetDialog::onSelectionChanged() {
 void PresetDialog::onLoad() {
     auto rows = table_->selectionModel()->selectedRows();
     if (rows.isEmpty()) return;
-    int row = rows.first().row();
-    if (!state_.presets[static_cast<size_t>(row)].valid) return;
-    {
-        std::lock_guard<std::mutex> lock(state_.mtx);
-        state_.applyPreset(row);
-    }
-    refreshTable();
-    emit presetLoaded();   // emitted OUTSIDE the lock (handler re-locks)
+    onRowDoubleClicked(rows.first().row(), 0);
 }
 
 void PresetDialog::onSave() {
-    int slot = slot_spin_->value();
+    int slot = slot_spin_->value() - 1;
     if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return;
     QString name = name_edit_->text().trimmed();
     {
@@ -229,7 +250,7 @@ void PresetDialog::onSave() {
 }
 
 void PresetDialog::onRename() {
-    int slot = slot_spin_->value();
+    int slot = slot_spin_->value() - 1;
     if (slot < 0 || slot >= static_cast<int>(NUM_PRESETS)) return;
     QString name = name_edit_->text().trimmed();
     {

@@ -98,10 +98,6 @@ float computeAlignedSNR(const float* orig, size_t orig_n,
     return 10.0f * std::log10(sig_power / noise_power);
 }
 
-inline bool getBit(const uint8_t* d, size_t i) {
-    return (d[i >> 3] >> (7 - (i & 7))) & 1;
-}
-
 void addAWGN(ComplexBuf& samples, float snr_db, std::mt19937& rng) {
     float sig_power = 0.f;
     for (auto& s : samples) sig_power += std::norm(s);
@@ -534,7 +530,6 @@ int main() {
 
             std::vector<float> all_decoded_audio;
             size_t frames_ok = 0;
-            size_t frames_failed = 0;
 
             for (size_t f = 0; f < num_frames; ++f) {
                 // TX
@@ -590,7 +585,6 @@ int main() {
                 ParsedFrame parsed;
                 FrameParser::parse(decoded_frame, parsed);
                 if (!parsed.valid || !parsed.crc_ok || parsed.packets.empty()) {
-                    frames_failed++;
                     std::vector<float> plc;
                     odec.decodePLC(plc);
                     all_decoded_audio.insert(all_decoded_audio.end(),
@@ -607,7 +601,6 @@ int main() {
                                               pcm_out.begin(), pcm_out.end());
                     frames_ok++;
                 } else {
-                    frames_failed++;
                     std::vector<float> plc;
                     odec.decodePLC(plc);
                     all_decoded_audio.insert(all_decoded_audio.end(),
@@ -642,8 +635,8 @@ int main() {
         //
         // NOT gated: monotonicity of frames_ok across the ladder. Each SNR
         // point reseeds its own std::mt19937 from snr_db*100, so the five
-        // rows are independent 12-frame realisations rather than a paired
-        // sweep, and a strict ordering between neighbouring rows would be
+        // rows are independent 12-frame realizations rather than a paired
+        // sweep, and a strict ordering between neighboring rows would be
         // Monte-Carlo noise. (benchmark_waterfall gates the ordered version
         // of that property on a properly paired sweep.)
         const size_t top = kSnrPoints - 1;   // 15 dB

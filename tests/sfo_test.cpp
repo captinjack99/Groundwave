@@ -1,9 +1,9 @@
 /**
  * @file sfo_test.cpp
- * @brief Sample-rate-offset (SFO) loop validation (SOTA-2).
+ * @brief Sample-rate-offset (SFO) loop validation.
  *
  *   1. SFOResampler unit checks: pass-through at step=1, and output-count
- *      behaviour at step=2 / step=0.5.
+ *      behavior at step=2 / step=0.5.
  *   2. Closed-loop test: inject a KNOWN ppm clock offset into a long OFDM
  *      stream, run the RX symbol extraction with the SRO loop driving the
  *      resampler, and assert the loop (a) converges to the injected offset
@@ -379,6 +379,7 @@ AfcRun runAfc(uint16_t fft, float bw_hz, Modulation mod, double ppm, int spc,
     tx.modulateBits(bits.data(), total_bits, bb);
     ComplexBuf s = tx.generatePreamble();
     s.insert(s.end(), bb.begin(), bb.end());
+    s.resize(s.size() + 3 * SFOResampler::kDelay);   // two resamplers hold that much back
     SFOResampler inj;
     inj.setStep(1.0 / (1.0 + ppm * 1e-6));
     ComplexBuf off;
@@ -466,7 +467,7 @@ int main() {
     // -------------------------------------------------------------------
     std::printf("=== 1. SFOResampler unit checks ===\n");
     {
-        // Pass-through (step=1): output[k] ~= input[k+1] (1-sample delay).
+        // Pass-through (step=1): output[k] is input[k].
         std::vector<ComplexSample> in(64);
         for (size_t i = 0; i < in.size(); ++i)
             in[i] = ComplexSample(std::sin(0.3f * i), std::cos(0.17f * i));
@@ -474,11 +475,34 @@ int main() {
         ComplexBuf out;
         r.process(in.data(), in.size(), out);
         float maxerr = 0.f;
-        for (size_t k = 0; k + 1 < in.size() && k < out.size(); ++k)
-            maxerr = std::max(maxerr, std::abs(out[k] - in[k + 1]));
+        for (size_t k = 0; k < out.size(); ++k)
+            maxerr = std::max(maxerr, std::abs(out[k] - in[k]));
         char m[80];
         std::snprintf(m, sizeof(m), "step=1 pass-through (max err %.2e)", maxerr);
-        check(maxerr < 1e-5f, m);
+        check(maxerr == 0.f && out.size() == in.size() - SFOResampler::kDelay, m);
+    }
+    {
+        // Between the samples too a tone at the edge of the used band comes
+        // out as it went in, only later: 0.45 of the rate, 100 ppm, through
+        // every place between two samples.
+        double worst = 0.0;
+        const double step = 1.0 + 100e-6;
+        for (const double hz : {-0.45, -0.2, 0.3, 0.45}) {
+            std::vector<ComplexSample> in(12000);
+            for (size_t i = 0; i < in.size(); ++i)
+                in[i] = ComplexSample(std::polar(1.0, 2.0 * M_PI * std::fmod(hz * static_cast<double>(i), 1.0)));
+            SFOResampler r;
+            r.setStep(step);
+            ComplexBuf out;
+            r.process(in.data(), in.size(), out);
+            for (size_t k = SFOResampler::kDelay; k < out.size(); ++k) {
+                const std::complex<double> want = std::polar(1.0, 2.0 * M_PI * std::fmod(hz * step * static_cast<double>(k), 1.0));
+                worst = std::max(worst, std::abs(std::complex<double>(out[k]) - want));
+            }
+        }
+        char m[120];
+        std::snprintf(m, sizeof(m), "tones up to 0.45 of the rate keep level and phase (worst error %.1f dB)", 20.0 * std::log10(worst));
+        check(worst < 1e-3, m);
     }
     {
         std::vector<ComplexSample> in(1000, ComplexSample(1.f, 0.f));
@@ -491,7 +515,7 @@ int main() {
                       "step=2 -> ~N/2 (%zu), step=0.5 -> ~2N (%zu)",
                       o2.size(), o3.size());
         check(o2.size() > 480 && o2.size() < 520 &&
-              o3.size() > 1960 && o3.size() < 2040, m);
+              o3.size() > 1940 && o3.size() < 2040, m);
     }
 
     // -------------------------------------------------------------------
@@ -657,7 +681,7 @@ int main() {
     //    600 ppm limit); nudge() alone varied from 109 to 731 symbols with
     //    the FFT size. Measured with this loop: 240-440 symbols at every
     //    FFT size and cadence below, the window within 2.4 samples of the CP
-    //    centre (5.4 at FFT 1024, whose CP is 128).
+    //    center (5.4 at FFT 1024, whose CP is 128).
     // -------------------------------------------------------------------
     std::printf("\n=== 6. AFC: resampler loop + fine timing (engine configuration) ===\n");
     {
@@ -705,12 +729,12 @@ int main() {
             std::snprintf(m, sizeof(m),
                           "FFT %u %+.0f ppm /%d: window within half a CP of its set "
                           "point (%.2f <= %zu), fine timing a backstop only (%d moves "
-                          "<= 4), late EVM %.1f dB < -35 dB",
+                          "<= 4), late EVM %.1f dB < -60 dB",
                           static_cast<unsigned>(cs.fft), cs.ppm, cs.spc,
                           static_cast<double>(r.max_win_err), cp / 2, r.slip_moves,
                           static_cast<double>(r.late_evm_db));
             check(r.max_win_err <= static_cast<float>(cp / 2) && r.slip_moves <= 4 &&
-                  r.late_evm_db < -35.f, m);
+                  r.late_evm_db < -60.f, m);
         }
     }
 

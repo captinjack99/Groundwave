@@ -1,6 +1,6 @@
 /**
  * @file spectrum_widget.hpp
- * @brief Spectrum analyser + waterfall display — the hero widget
+ * @brief Spectrum analyzer + waterfall display — the hero widget
  *
  * Top section: live FFT power trace (eased at the display rate) with
  *              gradient fill, grid, axis labels, alarm threshold line,
@@ -88,6 +88,10 @@ signals:
      *  deferred to the drop so a long drag doesn't queue dozens of DSP
      *  re-inits). */
     void tuneChanged();
+    /** The drop landed on a position the modem limits refuse (the same
+     *  check the TX panel uses). State is back at the values the drag
+     *  started from; `why` is the sentence for the status bar. */
+    void tuneRefused(const QString& why);
 
 protected:
     void initializeGL() override;
@@ -146,7 +150,7 @@ private:
     QImage     waterfall_img_;
 
     // Reused across paints (cleared, not reallocated) to avoid churning a
-    // ~SPECTRUM_BINS-point path allocation every frame. (#48)
+    // ~SPECTRUM_BINS-point path allocation every frame.
     QPainterPath trace_path_;
     QPainterPath fill_path_;
 
@@ -173,6 +177,12 @@ private:
 
     // Direct manipulation state
     DragTarget drag_ = DragTarget::None;
+    // Parameters at mouse press, and the reason the latest drag position was
+    // refused (empty when it passed); a refused drop restores the snapshot.
+    OFDMParams  drag_ofdm_;
+    FrameParams drag_frame_;
+    ModemConfig drag_modem_;
+    QString     drag_refusal_;
     int    hover_x_  = -1;
     int    hover_y_  = -1;
 

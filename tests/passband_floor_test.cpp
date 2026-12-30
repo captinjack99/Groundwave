@@ -10,7 +10,7 @@
  * shipped density to close on it.
  *
  * Gates (fc 12 kHz, 48 kHz, CP 1/8, the FFT window both at the
- * synchronizer's peak — where acquisition leaves it — and at the CP centre,
+ * synchronizer's peak — where acquisition leaves it — and at the CP center,
  * where the fine-timing loop parks it):
  *   1. FFT 256 / 19.2 kHz, 16-QAM: EVM <= -30 dB against the TRANSMITTED
  *      constellation points.
@@ -18,7 +18,7 @@
  *      back exact.
  *
  * Measured on this tree (MSVC Release): FFT 256 EVM -35.2 dB at the peak and
- * -50.6 dB at the CP centre (AGC locked at 20.6 dB); FFT 1024 256-QAM 5/6
+ * -50.6 dB at the CP center (AGC locked at 20.6 dB); FFT 1024 256-QAM 5/6
  * 20/20 codewords at both positions (uncoded EVM -40.3 / -48.6 dB).
  *
  * Run with:  ./passband_floor_test

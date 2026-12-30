@@ -66,20 +66,18 @@ private:
     QLabel* out_threshold_eb_;         // Eb/N0 (= Es/N0 - 10·log10(spectral_eff))
     QLabel* out_coding_gain_;          // dB below uncoded BPSK 1/2 Shannon
     QLabel* out_required_pr_;
+
+    // A stereo mode's two layers; hidden while none is set.
+    QWidget* layer_section_  = nullptr;
+    QLabel*  out_mid_needs_  = nullptr;
+    QLabel*  out_side_needs_ = nullptr;
+    QLabel*  out_reach_      = nullptr;
     QLabel* out_path_loss_;
     QLabel* out_max_range_;
     QLabel* out_net_bitrate_;
     QLabel* out_spectral_eff_;
     QLabel* out_margin_at_1km_;
 
-    // Hierarchical-mode readouts. Visible only when hier is on. The HP
-    // layer is decodable at lower SNR than LP; the threshold gap is
-    // ~6 dB at α=2, scaling linearly with α.
-    QWidget* hier_section_       = nullptr;  ///< container: title + the 3 rows
-    QLabel* hier_section_title_  = nullptr;
-    QLabel* out_hp_threshold_    = nullptr;
-    QLabel* out_lp_threshold_    = nullptr;
-    QLabel* out_hp_lp_gap_       = nullptr;
 };
 
 } // namespace gw

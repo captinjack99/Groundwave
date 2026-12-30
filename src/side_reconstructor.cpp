@@ -15,7 +15,7 @@ namespace gw {
 
 namespace {
 
-// Highest centre frequency any biquad here may be designed at, as a fraction
+// Highest center frequency any biquad here may be designed at, as a fraction
 // of the sample rate. The RBJ cookbook forms degenerate as w0 approaches pi
 // (alpha -> 0, numerator and denominator collapse) and go outside the unit
 // circle beyond it: sin(w0) turns negative, alpha turns negative, and the
@@ -32,7 +32,7 @@ inline float designRate(uint32_t sample_rate) {
     return (fs > 0.f) ? fs : 48000.f;
 }
 
-// Clamp a requested centre/corner frequency into the representable band.
+// Clamp a requested center/corner frequency into the representable band.
 inline float clampDesignFreq(float f0_hz, float fs) {
     const float hi = kMaxDesignFraction * fs;
     if (!(f0_hz > 0.f)) return hi;      // also catches NaN
@@ -65,7 +65,7 @@ SideReconstructor::SideReconstructor(uint32_t sample_rate)
         else                  ap_stages_[i] = Biquad{};   // identity
     }
     // The band-limit filters are clamped rather than bypassed: pulling the
-    // 12 kHz low-pass down to 0.45*fs is the correct behaviour at a rate that
+    // 12 kHz low-pass down to 0.45*fs is the correct behavior at a rate that
     // cannot carry 12 kHz, and the 80 Hz high-pass is representable at every
     // supported rate.
     designHighpass(hp_, 80.0f);
@@ -86,6 +86,10 @@ void SideReconstructor::process(const float* mid_pcm, size_t n_samples,
         x = lp_.process(x);
         side_out[i] = x;
     }
+    // In silence the states would run on in denormal numbers, at many times the work.
+    for (auto& ap : ap_stages_) ap.settle();
+    hp_.settle();
+    lp_.settle();
 }
 
 void SideReconstructor::reset() {
@@ -114,8 +118,10 @@ void SideReconstructor::designAllPass(Biquad& bq, float f0_hz, float q) const {
     const float fs = designRate(sample_rate_);
     const float f0 = clampDesignFreq(f0_hz, fs);
     float w0 = 2.0f * static_cast<float>(M_PI) * f0 / fs;
-    float cw = std::cos(w0);
-    float sw = std::sin(w0);
+    // Rounded once from double so the coefficients do not depend on the
+    // single-precision functions of the C runtime.
+    float cw = static_cast<float>(std::cos(static_cast<double>(w0)));
+    float sw = static_cast<float>(std::sin(static_cast<double>(w0)));
     float alpha = sw / (2.0f * q);
     float a0 = 1.0f + alpha;
     bq.b0 = (1.0f - alpha) / a0;
@@ -130,8 +136,10 @@ void SideReconstructor::designHighpass(Biquad& bq, float f0_hz) const {
     const float fs = designRate(sample_rate_);
     const float f0 = clampDesignFreq(f0_hz, fs);
     float w0 = 2.0f * static_cast<float>(M_PI) * f0 / fs;
-    float cw = std::cos(w0);
-    float sw = std::sin(w0);
+    // Rounded once from double so the coefficients do not depend on the
+    // single-precision functions of the C runtime.
+    float cw = static_cast<float>(std::cos(static_cast<double>(w0)));
+    float sw = static_cast<float>(std::sin(static_cast<double>(w0)));
     float q = 0.707f;          // Butterworth = sqrt(2)/2
     float alpha = sw / (2.0f * q);
     float a0 = 1.0f + alpha;
@@ -147,8 +155,10 @@ void SideReconstructor::designLowpass(Biquad& bq, float f0_hz) const {
     const float fs = designRate(sample_rate_);
     const float f0 = clampDesignFreq(f0_hz, fs);
     float w0 = 2.0f * static_cast<float>(M_PI) * f0 / fs;
-    float cw = std::cos(w0);
-    float sw = std::sin(w0);
+    // Rounded once from double so the coefficients do not depend on the
+    // single-precision functions of the C runtime.
+    float cw = static_cast<float>(std::cos(static_cast<double>(w0)));
+    float sw = static_cast<float>(std::sin(static_cast<double>(w0)));
     float q = 0.707f;
     float alpha = sw / (2.0f * q);
     float a0 = 1.0f + alpha;

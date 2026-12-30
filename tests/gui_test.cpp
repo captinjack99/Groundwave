@@ -17,12 +17,12 @@
 #include "symbol_mapper.hpp"
 #include "mmse_estimator.hpp"
 #include "papr_reducer.hpp"
-#include "hierarchical_mod.hpp"
 #include "pls.hpp"
 #include "ldpc.hpp"
 #include "interleaver.hpp"
 #include "frame.hpp"
 #include "snr_calculator.hpp"
+#include "link_rate.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -62,6 +62,7 @@ static void test_fail(const char* name, const char* why) {
                               static_cast<double>(a), static_cast<double>(b), static_cast<double>(tol)); \
                 test_fail(name, _buf); } } while(0)
 
+#ifndef GW_GUI_SESSION_TESTS
 // =========================================================================
 // Test 1: AppState default construction
 // =========================================================================
@@ -155,22 +156,19 @@ static void test_computed_params() {
     REQUIRE_NEAR("T03e: gross bit rate",
                  cp.gross_bitrate_bps, expected_gross, expected_gross * 0.01f);
 
-    // After-FEC bit rate = gross * FEC rate. ComputedParams now exposes
-    // this as `fec_coded_bitrate_bps` (distinct from `net_bitrate_bps`
-    // which further accounts for Reed-Solomon outer-code overhead when
-    // enabled, default on).
-    REQUIRE_NEAR("T03f: fec_coded = gross * 1/2",
-                 cp.fec_coded_bitrate_bps, cp.gross_bitrate_bps * 0.5f,
-                 cp.gross_bitrate_bps * 0.01f);
-    // Net bit rate is fec_coded minus RS overhead. With RS enabled at
-    // QPSK 1/2 (k_bytes=135), RS overhead = 16/135 ≈ 11.85%.
-    REQUIRE("T03f-rs: net < fec_coded (RS overhead applied)",
-            cp.net_bitrate_bps < cp.fec_coded_bitrate_bps);
-    REQUIRE("T03f-rs: net > 0.85 * fec_coded (overhead bounded)",
-            cp.net_bitrate_bps > cp.fec_coded_bitrate_bps * 0.85f);
-
-    // Spectral efficiency
-    REQUIRE("T03g: spectral eff > 0", cp.spectral_eff_bps_hz > 0.f);
+    // The net rate is the link's: under the gross rate, the inner code at
+    // 1/2 taking half of it, and the parts adding up to the difference.
+    const gw::LinkRate lr = gw::carrierLinkRate(gw::linkRateInputs(st), 0);
+    REQUIRE("T03f: the preset's carrier runs", lr.ok);
+    REQUIRE_NEAR("T03f: link gross = displayed gross",
+                 static_cast<float>(lr.gross_bps), cp.gross_bitrate_bps,
+                 cp.gross_bitrate_bps * 0.0001f);
+    REQUIRE("T03f: net under half the gross", lr.net_bps > 0.0 && lr.net_bps < 0.5 * lr.gross_bps);
+    const float net  = static_cast<float>(lr.net_bps);
+    const float left = static_cast<float>(lr.gross_bps - lr.repeat_bps - lr.code_bps - lr.outer_bps -
+                                          lr.preamble_bps - lr.packet_bps);
+    REQUIRE_NEAR("T03f: the parts add up", left, net, 1.0f);
+    REQUIRE("T03g: spectral eff > 0", lr.spectral_eff > 0.0);
     REQUIRE("T03h: signal bandwidth > 0", cp.signal_bandwidth_hz > 0.f);
 
     // All 8 presets should compute without throwing
@@ -178,8 +176,7 @@ static void test_computed_params() {
     for (int i = 0; i < static_cast<int>(gw::NUM_PRESETS); ++i) {
         if (!st.presets[i].valid) continue;
         try {
-            auto c = gw::ComputedParams::compute(st.presets[i].ofdm,
-                                                    st.presets[i].frame);
+            auto c = gw::ComputedParams::compute(st.presets[i].ofdm);
             if (c.data_subcarriers == 0) { all_ok = false; break; }
         } catch (...) { all_ok = false; break; }
     }
@@ -481,7 +478,7 @@ static void test_thread_safety() {
     // (count() > 0 after 3200 pushes into a 2048-entry ring) was
     // unconditionally true. Run TWO producers, each pushing a distinct
     // constant sample, and require every stored sample to be one of the two
-    // — an unsynchronised push can leave i from one producer next to q from
+    // — an unsynchronized push can leave i from one producer next to q from
     // the other, which is a value this test can see.
     gw::AppState st2;
     constexpr int PUSHES = 400;
@@ -532,7 +529,7 @@ static void print_preset_info() {
             std::printf("%-4zu %-20s  (empty)\n", i, p.name);
             continue;
         }
-        auto cp = gw::ComputedParams::compute(p.ofdm, p.frame);
+        const gw::LinkRate lr = gw::carrierLinkRate(gw::presetRateInputs(st, p), 0);
         static const char* mods[] =
             {"BPSK","QPSK","QAM16","QAM64","QAM256","QAM1024","QAM4096"};
         static const char* fecs[] =
@@ -544,7 +541,7 @@ static void print_preset_info() {
                     (mi>=0&&mi<7)?mods[mi]:"?",
                     (fi>=0&&fi<=11)?fecs[fi]:"?",
                     p.ofdm.sample_rate / 1000,
-                    cp.net_bitrate_bps / 1000.f);
+                    lr.net_bps / 1000.0);
     }
     std::printf("----------------------\n\n");
 }
@@ -596,7 +593,9 @@ static void test_json_roundtrip() {
 
     // Verify round-trip
     REQUIRE("json_rt_preset_slot",  loaded.active_preset_slot == orig.active_preset_slot);
-    REQUIRE("json_rt_tx_enabled",   loaded.tx_enabled == true);
+    // A configuration file never keys the transmitter (GUI-01): the saved
+    // file has no tx_enabled, and a load leaves transmit off.
+    REQUIRE("json_rt_tx_off_after_load", loaded.tx_enabled == false);
     REQUIRE_NEAR("json_rt_tx_gain", loaded.tx_gain_db, -6.5f, 0.01f);
     REQUIRE("json_rt_fft_size",     loaded.ofdm.fft_size == orig.ofdm.fft_size);
     REQUIRE("json_rt_modulation",   loaded.ofdm.modulation == orig.ofdm.modulation);
@@ -992,157 +991,6 @@ static void test_papr_compute_static() {
 }
 
 // =========================================================================
-// Phase 5 — Hierarchical Modulation Tests
-// =========================================================================
-
-static void test_hier_construction() {
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-
-    REQUIRE("hier_enabled", mapper.isEnabled());
-    REQUIRE("hier_hp_bps", mapper.hpBPS() == 2);
-    REQUIRE("hier_lp_bps", mapper.lpBPS() == 2);
-    REQUIRE("hier_total_bps", mapper.totalBPS() == 4);
-}
-
-static void test_hier_map_demap_hp() {
-    // Map HP+LP, then demap HP — should recover HP bits perfectly (no noise)
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-
-    // HP: 2 bits per symbol, LP: 2 bits per symbol
-    // Generate 4 symbols → 8 HP bits (1 byte), 8 LP bits (1 byte)
-    uint8_t hp_data[] = { 0b11001010 };  // 4 symbols: 11, 00, 10, 10
-    uint8_t lp_data[] = { 0b01110001 };  // 4 symbols: 01, 11, 00, 01
-
-    gw::ComplexBuf symbols;
-    mapper.map(hp_data, 8, lp_data, 8, symbols);
-    REQUIRE("hier_map_count", symbols.size() == 4);
-
-    // Demap HP (should match hp_data at noiseless)
-    std::vector<uint8_t> hp_out;
-    mapper.demapHP(symbols, hp_out);
-    REQUIRE("hier_demap_hp_size", hp_out.size() >= 1);
-    REQUIRE("hier_demap_hp_match", hp_out[0] == hp_data[0]);
-}
-
-static void test_hier_map_demap_lp() {
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-
-    uint8_t hp_data[] = { 0b11001010 };
-    uint8_t lp_data[] = { 0b01110001 };
-
-    gw::ComplexBuf symbols;
-    mapper.map(hp_data, 8, lp_data, 8, symbols);
-
-    // Demap LP (should match lp_data at noiseless)
-    std::vector<uint8_t> lp_out;
-    mapper.demapLP(symbols, lp_out);
-    REQUIRE("hier_demap_lp_size", lp_out.size() >= 1);
-    REQUIRE("hier_demap_lp_match", lp_out[0] == lp_data[0]);
-}
-
-static void test_hier_soft_demap() {
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-
-    uint8_t hp_data[] = { 0b11000000 };
-    uint8_t lp_data[] = { 0b01000000 };
-
-    gw::ComplexBuf symbols;
-    mapper.map(hp_data, 4, lp_data, 4, symbols);  // 2 symbols
-
-    // Soft demap HP
-    std::vector<float> hp_llrs;
-    mapper.demapSoftHP(symbols, 0.01f, hp_llrs);
-    REQUIRE("hier_soft_hp_count", hp_llrs.size() == 4); // 2 syms × 2 bits
-
-    // Soft demap LP
-    std::vector<float> lp_llrs;
-    mapper.demapSoftLP(symbols, 0.01f, lp_llrs);
-    REQUIRE("hier_soft_lp_count", lp_llrs.size() == 4);
-
-    // At low noise, LLRs should have large magnitude
-    bool hp_strong = true;
-    for (auto l : hp_llrs) if (std::abs(l) < 1.0f) hp_strong = false;
-    REQUIRE("hier_soft_hp_strong", hp_strong);
-}
-
-static void test_hier_alpha_effect() {
-    // Higher alpha → HP quadrants more separated → easier HP decode
-    // Verify that constellation points move with alpha
-    gw::HierarchicalConfig cfg1;
-    cfg1.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg1.alpha = 1.0f;  // Uniform 16-QAM
-    cfg1.enabled = true;
-    gw::HierarchicalMapper m1(cfg1);
-
-    gw::HierarchicalConfig cfg2;
-    cfg2.mode = gw::HierarchicalMode::QPSK_QAM16;
-    cfg2.alpha = 4.0f;  // Very separated quadrants
-    cfg2.enabled = true;
-    gw::HierarchicalMapper m2(cfg2);
-
-    uint8_t hp[] = { 0b11000000 }; // HP=11 (one symbol)
-    uint8_t lp[] = { 0b00000000 }; // LP=00
-
-    gw::ComplexBuf s1, s2;
-    m1.map(hp, 2, lp, 2, s1);
-    m2.map(hp, 2, lp, 2, s2);
-
-    // With higher alpha, the point should be farther from origin in the quadrant direction
-    // Both are normalized to unit power, but the ratio of HP spacing to LP spacing differs
-    // Just verify they produce different constellations
-    REQUIRE("hier_alpha_differs",
-            std::abs(s1[0] - s2[0]) > 0.01f);
-}
-
-static void test_hier_qpsk_qam64() {
-    // Test the QPSK/QAM64 mode (HP: 2 bits, LP: 4 bits = 6 total)
-    gw::HierarchicalConfig cfg;
-    cfg.mode = gw::HierarchicalMode::QPSK_QAM64;
-    cfg.alpha = 2.0f;
-    cfg.enabled = true;
-
-    gw::HierarchicalMapper mapper(cfg);
-    REQUIRE("hier64_hp_bps", mapper.hpBPS() == 2);
-    REQUIRE("hier64_lp_bps", mapper.lpBPS() == 4);
-    REQUIRE("hier64_total", mapper.totalBPS() == 6);
-
-    // Map and demap roundtrip
-    uint8_t hp_data[] = { 0b10000000 }; // 1 symbol: HP=10
-    uint8_t lp_data[] = { 0b01010000 }; // 1 symbol: LP=0101
-
-    gw::ComplexBuf symbols;
-    mapper.map(hp_data, 2, lp_data, 4, symbols);
-    REQUIRE("hier64_map_count", symbols.size() == 1);
-
-    std::vector<uint8_t> hp_out;
-    mapper.demapHP(symbols, hp_out);
-    // Extract first 2 bits of output
-    uint8_t hp_recovered = (hp_out[0] >> 6) & 0x03;
-    uint8_t hp_expected = 0x02; // 10
-    REQUIRE("hier64_hp_roundtrip", hp_recovered == hp_expected);
-}
-
-// =========================================================================
 // Phase 5 — PLS / VCM Tests
 // =========================================================================
 
@@ -1231,42 +1079,6 @@ static void test_pls_corrupt_recovery() {
     REQUIRE("pls_corrupt_recover", ok);
     REQUIRE("pls_corrupt_mod", rx.modulation == gw::Modulation::QAM16);
     REQUIRE("pls_corrupt_fec", rx.fec_rate == gw::FECRate::Rate_2_3);
-}
-
-static void test_vcm_schedule() {
-    auto sched = gw::createStereoVCM(
-        gw::Modulation::QPSK, gw::FECRate::Rate_1_2,
-        gw::Modulation::QAM64, gw::FECRate::Rate_3_4,
-        2, 2);
-
-    REQUIRE("vcm_enabled", sched.enabled);
-    REQUIRE("vcm_num_slots", sched.num_slots == 4);
-
-    // Slot 0,1 should be robust
-    REQUIRE("vcm_slot0_mod",
-            sched.entries[0].modulation == gw::Modulation::QPSK);
-    REQUIRE("vcm_slot0_plp", sched.entries[0].plp_id == 0);
-
-    // Slot 2,3 should be enhancement
-    REQUIRE("vcm_slot2_mod",
-            sched.entries[2].modulation == gw::Modulation::QAM64);
-    REQUIRE("vcm_slot2_plp", sched.entries[2].plp_id == 1);
-
-    // PLS for frame cycling
-    auto pls0 = sched.plsForFrame(0);
-    REQUIRE("vcm_pls0_mod",
-            pls0.modulation == gw::Modulation::QPSK);
-    REQUIRE("vcm_pls0_slot", pls0.vcm_slot == 0);
-    REQUIRE("vcm_pls0_total", pls0.vcm_total == 4);
-
-    auto pls2 = sched.plsForFrame(2);
-    REQUIRE("vcm_pls2_mod",
-            pls2.modulation == gw::Modulation::QAM64);
-
-    // Frame 4 wraps → slot 0 again
-    auto pls4 = sched.plsForFrame(4);
-    REQUIRE("vcm_pls4_wraps",
-            pls4.modulation == gw::Modulation::QPSK);
 }
 
 static void test_modcod_detector_uniform() {
@@ -1385,47 +1197,6 @@ static void test_pls_bpsk_roundtrip() {
     REQUIRE("pls_rt_total", decoded.vcm_total == orig.vcm_total);
 }
 
-// --- VCM per-slot tracking: detect when slot modcod changes ---
-static void test_vcm_slot_tracking() {
-    // Create a 4-slot VCM schedule: 2 QPSK½ + 2 QAM64¾
-    auto sched = gw::createStereoVCM(
-        gw::Modulation::QPSK, gw::FECRate::Rate_1_2,
-        gw::Modulation::QAM64, gw::FECRate::Rate_3_4,
-        2, 2);
-    REQUIRE("vcm_track_enabled", sched.enabled);
-    REQUIRE("vcm_track_slots", sched.num_slots == 4);
-
-    // Simulate walking through frames and track modcod changes
-    gw::Modulation last_mod = sched.entries[0].modulation;
-    gw::FECRate    last_fec = sched.entries[0].fec_rate;
-    int change_count = 0;
-
-    for (uint32_t frame = 0; frame < 12; ++frame) {
-        const auto& slot = sched.slotForFrame(frame);
-        if (slot.modulation != last_mod || slot.fec_rate != last_fec) {
-            change_count++;
-            last_mod = slot.modulation;
-            last_fec = slot.fec_rate;
-        }
-    }
-    // Over 12 frames (3 superframes), modcod changes at slot boundaries:
-    // Frame 0=QPSK, 1=QPSK, 2=QAM64 (change), 3=QAM64,
-    // 4=QPSK (change), 5=QPSK, 6=QAM64 (change), 7=QAM64,
-    // 8=QPSK (change), 9=QPSK, 10=QAM64 (change), 11=QAM64
-    // = 5 changes
-    REQUIRE("vcm_track_changes", change_count == 5);
-
-    // Verify PLS generation matches schedule
-    auto pls0 = sched.plsForFrame(0);
-    REQUIRE("vcm_pls_slot0_mod", pls0.modulation == gw::Modulation::QPSK);
-    REQUIRE("vcm_pls_slot0_fec", pls0.fec_rate == gw::FECRate::Rate_1_2);
-    REQUIRE("vcm_pls_slot0_vcm", pls0.vcm_active);
-
-    auto pls2 = sched.plsForFrame(2);
-    REQUIRE("vcm_pls_slot2_mod", pls2.modulation == gw::Modulation::QAM64);
-    REQUIRE("vcm_pls_slot2_fec", pls2.fec_rate == gw::FECRate::Rate_3_4);
-}
-
 // --- Playback ring buffer: write/read integrity ---
 static void test_playback_ringbuffer() {
     gw::RingBuffer ring(1024);
@@ -1475,39 +1246,6 @@ static void test_version_defines() {
     REQUIRE("build_date_set", date != nullptr && std::strlen(date) > 0);
 }
 
-// --- Hierarchical TX symbol count: verify mapping produces correct output size ---
-static void test_hier_tx_symbol_count() {
-    gw::HierarchicalConfig cfg;
-    cfg.mode    = gw::HierarchicalMode::QPSK_QAM16;
-    cfg.alpha   = 2.0f;
-    cfg.enabled = true;
-    gw::HierarchicalMapper mapper(cfg);
-
-    REQUIRE("hier_tx_hp_bps", mapper.hpBPS() == 2);
-    REQUIRE("hier_tx_lp_bps", mapper.lpBPS() == 2);
-
-    // For QPSK_QAM16: 4 bps total, so 200 bits → 50 symbols
-    // HP: 50 syms × 2 bits = 100 bits = 13 bytes
-    // LP: 50 syms × 2 bits = 100 bits = 13 bytes
-    uint8_t hp_data[13] = {};
-    uint8_t lp_data[13] = {};
-    // Fill with some pattern
-    for (int i = 0; i < 13; ++i) {
-        hp_data[i] = static_cast<uint8_t>(i * 17);
-        lp_data[i] = static_cast<uint8_t>(i * 37);
-    }
-
-    gw::ComplexBuf out;
-    mapper.map(hp_data, 100, lp_data, 100, out);
-    REQUIRE("hier_tx_sym_count", out.size() == 50);
-
-    // All symbols should have unit-ish power (normalized constellation)
-    float total_power = 0.f;
-    for (const auto& s : out) total_power += std::norm(s);
-    float avg_power = total_power / static_cast<float>(out.size());
-    REQUIRE_NEAR("hier_tx_unit_power", avg_power, 1.0f, 0.3f);
-}
-
 // --- Rebuild FEC: verify LDPC sizes change between rates ---
 static void test_rebuild_fec_sizes() {
     auto blk = gw::LDPCBlockSize::Short;
@@ -1555,198 +1293,6 @@ static void test_threads_portability() {
     // Verify atomic operations
     counter.fetch_add(1);
     REQUIRE("threads_atomic_ok", counter.load() == 43);
-}
-
-// =========================================================================
-// Phase 6b — Generic Hierarchical Modulation Tests
-// =========================================================================
-
-// --- Valid splits helper ---
-static void test_hier_valid_splits() {
-    // BPSK (1 bps): no valid splits
-    auto bpsk_splits = gw::validHierSplits(gw::Modulation::BPSK);
-    REQUIRE("splits_bpsk_none", bpsk_splits.empty());
-
-    // QPSK (2 bps): only 1+1
-    auto qpsk_splits = gw::validHierSplits(gw::Modulation::QPSK);
-    REQUIRE("splits_qpsk_count", qpsk_splits.size() == 1);
-    REQUIRE("splits_qpsk_11", qpsk_splits[0].first == 1 && qpsk_splits[0].second == 1);
-
-    // QAM16 (4 bps): 1+3, 2+2, 3+1
-    auto q16_splits = gw::validHierSplits(gw::Modulation::QAM16);
-    REQUIRE("splits_qam16_count", q16_splits.size() == 3);
-
-    // QAM256 (8 bps): 7 valid splits (1+7 through 7+1)
-    auto q256_splits = gw::validHierSplits(gw::Modulation::QAM256);
-    REQUIRE("splits_qam256_count", q256_splits.size() == 7);
-
-    // QAM4096 (12 bps): 11 valid splits
-    auto q4096_splits = gw::validHierSplits(gw::Modulation::QAM4096);
-    REQUIRE("splits_qam4096_count", q4096_splits.size() == 11);
-
-    // Validation function
-    REQUIRE("valid_hp2_lp6", gw::isValidHierSplit(gw::Modulation::QAM256, 2, 6));
-    REQUIRE("invalid_hp0", !gw::isValidHierSplit(gw::Modulation::QAM256, 0, 8));
-    REQUIRE("invalid_sum", !gw::isValidHierSplit(gw::Modulation::QAM256, 3, 3));
-}
-
-// --- Custom QAM256: HP=2, LP=6 (QPSK-like robust + QAM64 enhance) ---
-static void test_hier_custom_qam256() {
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM256, 2, 2.5f);
-    REQUIRE("q256_custom_enabled", cfg.enabled);
-    REQUIRE("q256_custom_hp", cfg.hp_bits == 2);
-    REQUIRE("q256_custom_lp", cfg.lp_bits == 6);
-
-    gw::HierarchicalMapper mapper(cfg);
-    REQUIRE("q256_hp_bps", mapper.hpBPS() == 2);
-    REQUIRE("q256_lp_bps", mapper.lpBPS() == 6);
-    REQUIRE("q256_total", mapper.totalBPS() == 8);
-
-    // Map and demap roundtrip
-    uint8_t hp_data[4] = {0xA5, 0x3C, 0x55, 0xF0};  // 32 HP bits = 16 symbols
-    uint8_t lp_data[12] = {};
-    for (int i = 0; i < 12; ++i) lp_data[i] = static_cast<uint8_t>(i * 19);
-
-    gw::ComplexBuf syms;
-    mapper.map(hp_data, 32, lp_data, 96, syms);
-    REQUIRE("q256_map_count", syms.size() == 16);
-
-    // All symbols should have reasonable power
-    float total_pow = 0.f;
-    for (const auto& s : syms) total_pow += std::norm(s);
-    float avg_pow = total_pow / static_cast<float>(syms.size());
-    REQUIRE_NEAR("q256_unit_power", avg_pow, 1.0f, 0.3f);
-
-    // HP demap should recover HP bits
-    std::vector<uint8_t> hp_out;
-    mapper.demapHP(syms, hp_out);
-    bool hp_match = true;
-    // Check first 2 bytes (16 HP bits = 16 symbols × 1 HP bit per sym... wait, 2 HP bits)
-    // 16 symbols × 2 HP bps = 32 bits = 4 bytes
-    for (int i = 0; i < 4 && i < static_cast<int>(hp_out.size()); ++i) {
-        if (hp_out[i] != hp_data[i]) { hp_match = false; break; }
-    }
-    REQUIRE("q256_hp_roundtrip", hp_match);
-}
-
-// --- Custom QAM4096: HP=4, LP=8 ---
-static void test_hier_custom_qam4096() {
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM4096, 4, 3.0f);
-    REQUIRE("q4096_enabled", cfg.enabled);
-    REQUIRE("q4096_hp", cfg.hp_bits == 4);
-    REQUIRE("q4096_lp", cfg.lp_bits == 8);
-
-    gw::HierarchicalMapper mapper(cfg);
-    REQUIRE("q4096_total", mapper.totalBPS() == 12);
-
-    // Constellation should have 2^4 × 2^8 = 4096 points
-    // Map a few symbols and check they produce output
-    uint8_t hp_data[2] = {0xAB, 0xCD};
-    uint8_t lp_data[4] = {0x12, 0x34, 0x56, 0x78};
-
-    gw::ComplexBuf syms;
-    mapper.map(hp_data, 16, lp_data, 32, syms);
-    // 16 HP bits / 4 = 4 syms, 32 LP bits / 8 = 4 syms → 4 symbols
-    REQUIRE("q4096_map_count", syms.size() == 4);
-
-    // Check power normalization
-    float pow = 0.f;
-    for (const auto& s : syms) pow += std::norm(s);
-    REQUIRE("q4096_power_finite", pow > 0.f && pow < 100.f);
-}
-
-// --- α=1 should produce uniform constellation (no hierarchy benefit) ---
-static void test_hier_alpha1_uniform() {
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM16, 2, 1.0f);
-    gw::HierarchicalMapper mapper(cfg);
-
-    // At α=1, all constellation points should be at standard QAM16 positions
-    // (normalized). There should be 16 unique points.
-    // Map all 4 HP values × 4 LP values
-    std::vector<gw::ComplexSample> all_points;
-    for (uint8_t hp = 0; hp < 4; ++hp) {
-        for (uint8_t lp = 0; lp < 4; ++lp) {
-            uint8_t hp_byte = static_cast<uint8_t>(hp << 6);
-            uint8_t lp_byte = static_cast<uint8_t>(lp << 6);
-            gw::ComplexBuf out;
-            mapper.map(&hp_byte, 2, &lp_byte, 2, out);
-            if (!out.empty()) all_points.push_back(out[0]);
-        }
-    }
-    REQUIRE("alpha1_16points", all_points.size() == 16);
-
-    // Check that we have 16 distinct points (allow small tolerance)
-    int unique_count = 0;
-    for (size_t i = 0; i < all_points.size(); ++i) {
-        bool is_unique = true;
-        for (size_t j = 0; j < i; ++j) {
-            float d = std::abs(all_points[i] - all_points[j]);
-            if (d < 0.01f) { is_unique = false; break; }
-        }
-        if (is_unique) unique_count++;
-    }
-    REQUIRE("alpha1_all_distinct", unique_count == 16);
-}
-
-// --- Custom roundtrip: map→demap HP and LP for various splits ---
-static void test_hier_custom_roundtrip() {
-    // QAM64 with HP=3, LP=3 (symmetric)
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM64, 3, 2.0f);
-    gw::HierarchicalMapper mapper(cfg);
-
-    // 8 symbols worth: HP = 24 bits = 3 bytes, LP = 24 bits = 3 bytes
-    uint8_t hp_data[3] = {0x55, 0xAA, 0x0F};
-    uint8_t lp_data[3] = {0x33, 0xCC, 0xF0};
-
-    gw::ComplexBuf syms;
-    mapper.map(hp_data, 24, lp_data, 24, syms);
-    REQUIRE("rt_q64_33_count", syms.size() == 8);
-
-    // HP roundtrip
-    std::vector<uint8_t> hp_out;
-    mapper.demapHP(syms, hp_out);
-    bool hp_ok = (hp_out.size() >= 3);
-    for (int i = 0; i < 3 && hp_ok; ++i) {
-        if (hp_out[i] != hp_data[i]) hp_ok = false;
-    }
-    REQUIRE("rt_q64_33_hp", hp_ok);
-
-    // LP roundtrip
-    std::vector<uint8_t> lp_out;
-    mapper.demapLP(syms, lp_out);
-    bool lp_ok = (lp_out.size() >= 3);
-    for (int i = 0; i < 3 && lp_ok; ++i) {
-        if (lp_out[i] != lp_data[i]) lp_ok = false;
-    }
-    REQUIRE("rt_q64_33_lp", lp_ok);
-}
-
-// --- Soft demap for custom mode: LLRs should have correct sign ---
-static void test_hier_soft_custom() {
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM64, 2, 2.0f);
-    gw::HierarchicalMapper mapper(cfg);
-
-    // Map known data
-    uint8_t hp_data[1] = {0xC0};  // 2 HP bits = 1 symbol: bits "11"
-    uint8_t lp_data[1] = {0x50};  // 4 LP bits = 1 symbol: bits "0101"
-
-    gw::ComplexBuf syms;
-    mapper.map(hp_data, 2, lp_data, 4, syms);
-    REQUIRE("soft_custom_count", syms.size() == 1);
-
-    // Soft demap at high SNR → LLRs should be strong
-    std::vector<float> hp_llrs, lp_llrs;
-    mapper.demapSoftHP(syms, 0.001f, hp_llrs);
-    mapper.demapSoftLP(syms, 0.001f, lp_llrs);
-
-    REQUIRE("soft_hp_llr_count", hp_llrs.size() == 2);
-    REQUIRE("soft_lp_llr_count", lp_llrs.size() == 4);
-
-    // At high SNR, all LLRs should have large magnitude
-    bool all_strong = true;
-    for (auto l : hp_llrs) { if (std::fabs(l) < 1.0f) all_strong = false; }
-    for (auto l : lp_llrs) { if (std::fabs(l) < 1.0f) all_strong = false; }
-    REQUIRE("soft_custom_strong", all_strong);
 }
 
 // =========================================================================
@@ -1868,12 +1414,7 @@ static void test_link_budget() {
     prop.terrain     = gw::TerrainType::Suburban;
 
     gw::SCAChannelParams sca;
-    gw::OFDMParams ofdm;
-    ofdm.fft_size = 256;
-    ofdm.modulation = gw::Modulation::QPSK;
-    ofdm.sample_rate = 48000;
-
-    auto lb = gw::computeLinkBudget(prop, sca, 10.0f, ofdm);
+    auto lb = gw::computeLinkBudget(prop, sca, 10.0f);
 
     // ERP checks
     REQUIRE_NEAR("lb_erp_dbw", lb.erp_dbw, 30.0f, 0.1f);
@@ -1913,49 +1454,6 @@ static void test_link_budget() {
         prev_range = lb.entries[i].max_range_km;
     }
     REQUIRE("lb_range_decreasing", range_decreasing);
-
-    // Bitrates should increase with modcod order
-    REQUIRE("lb_bitrate_positive", lb.entries.back().net_bitrate_bps > lb.entries[0].net_bitrate_bps);
-}
-
-// --- Hierarchical SNR thresholds ---
-static void test_hier_snr_thresholds() {
-    // QAM64 HP=2 LP=4, α=2: HP should need less SNR than LP
-    auto cfg = gw::makeHierConfig(gw::Modulation::QAM64, 2, 2.0f);
-    auto ht = gw::computeHierThreshold(cfg,
-                                          gw::FECRate::Rate_1_2,
-                                          gw::FECRate::Rate_3_4);
-
-    REQUIRE("hier_hp_less_lp", ht.hp_threshold_db < ht.lp_threshold_db);
-    REQUIRE("hier_hp_eff_pos", ht.hp_spectral_eff > 0.f);
-    REQUIRE("hier_lp_eff_pos", ht.lp_spectral_eff > 0.f);
-    REQUIRE("hier_coverage_gain", ht.coverage_gain_db > 0.f);
-
-    // Higher α → more HP coverage gain
-    auto cfg_a4 = gw::makeHierConfig(gw::Modulation::QAM64, 2, 4.0f);
-    auto ht_a4 = gw::computeHierThreshold(cfg_a4,
-                                              gw::FECRate::Rate_1_2,
-                                              gw::FECRate::Rate_3_4);
-    REQUIRE("hier_a4_more_gain", ht_a4.coverage_gain_db > ht.coverage_gain_db);
-    REQUIRE("hier_a4_hp_lower", ht_a4.hp_threshold_db < ht.hp_threshold_db);
-
-    // Link budget with hierarchical
-    gw::PropagationParams prop;
-    prop.erp_watts = 1000.0f;
-    prop.freq_mhz = 98.0f;
-    prop.tx_height_m = 100.0f;
-    prop.terrain = gw::TerrainType::Suburban;
-
-    gw::SCAChannelParams sca;
-    gw::OFDMParams ofdm;
-    ofdm.fft_size = 256;
-    ofdm.sample_rate = 48000;
-
-    auto lb = gw::computeLinkBudget(prop, sca, 10.0f, ofdm,
-                                       &cfg, gw::FECRate::Rate_1_2,
-                                       gw::FECRate::Rate_3_4);
-    REQUIRE("lb_has_hier", lb.has_hier);
-    REQUIRE("lb_hp_range_gt_lp", lb.hier_hp_range_km >= lb.hier_lp_range_km);
 }
 
 // =========================================================================
@@ -1998,38 +1496,19 @@ int main() {
         test_papr_disabled();
         test_papr_compute_static();
 
-        // Phase 5 — Hierarchical modulation
-        test_hier_construction();
-        test_hier_map_demap_hp();
-        test_hier_map_demap_lp();
-        test_hier_soft_demap();
-        test_hier_alpha_effect();
-        test_hier_qpsk_qam64();
-
         // Phase 5 — PLS / VCM
         test_pls_encode_decode();
         test_pls_all_modcods();
         test_pls_corrupt_recovery();
-        test_vcm_schedule();
         test_modcod_detector_uniform();
         test_modcod_detector_vcm();
 
         // Phase 6 — Polish & Deployment
         test_pls_bpsk_roundtrip();
-        test_vcm_slot_tracking();
         test_playback_ringbuffer();
         test_version_defines();
-        test_hier_tx_symbol_count();
         test_rebuild_fec_sizes();
         test_threads_portability();
-
-        // Phase 6b — Generic Hierarchical Modulation
-        test_hier_valid_splits();
-        test_hier_custom_qam256();
-        test_hier_custom_qam4096();
-        test_hier_alpha1_uniform();
-        test_hier_custom_roundtrip();
-        test_hier_soft_custom();
 
         // Phase 6c — SNR Calculator & Link Budget
         test_snr_thresholds();
@@ -2037,7 +1516,6 @@ int main() {
         test_sca_channel_model();
         test_propagation_models();
         test_link_budget();
-        test_hier_snr_thresholds();
 
         print_preset_info();
     } catch (const std::exception& e) {
@@ -2052,3 +1530,1077 @@ int main() {
 
     return (g_tests_fail == 0) ? 0 : 1;
 }
+
+#else  // GW_GUI_SESSION_TESTS
+
+// =========================================================================
+// Persistence call sites and drag-to-tune, against a real MainWindow
+// (built as gui_session_test: this file again, linked to the GUI library).
+//
+// Every settings store and session file used here lives in a scratch
+// directory beside the executable. The per-user locations the installed
+// application uses (%LOCALAPPDATA%\Groundwave, %APPDATA%\Groundwave) are
+// measured before and after and must not change.
+// =========================================================================
+
+#include "main_window.hpp"
+#include "data_bridge.hpp"
+#include "widgets/spectrum_widget.hpp"
+#include "panels/info_panel.hpp"
+#include "panels/param_edit.hpp"
+#include "panels/rx_panel.hpp"
+#include "panels/tuning_panel.hpp"
+#include "panels/tx_panel.hpp"
+
+#include "hw_audio.hpp"
+#include "rx_status.hpp"
+
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QSpinBox>
+#include <cmath>
+#include <QElapsedTimer>
+#include <QStatusBar>
+#include <QThread>
+#include <QDateTime>
+#include <QDir>
+#include <QDirIterator>
+#include <QLabel>
+#include <QFile>
+#include <QFileInfo>
+#include <QMouseEvent>
+#include <QSettings>
+
+namespace {
+
+struct DirSnapshot {
+    bool   exists = false;
+    int    files  = 0;
+    qint64 newest = 0;   // ms since epoch of the newest file or directory
+    bool operator==(const DirSnapshot& o) const {
+        return exists == o.exists && files == o.files && newest == o.newest;
+    }
+};
+
+DirSnapshot snapshotDir(const QString& path) {
+    DirSnapshot s;
+    QFileInfo fi(path);
+    s.exists = fi.exists();
+    if (!s.exists) return s;
+    s.newest = fi.lastModified().toMSecsSinceEpoch();
+    QDirIterator it(path, QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden,
+                    QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        ++s.files;
+        s.newest = std::max(s.newest,
+                            it.fileInfo().lastModified().toMSecsSinceEpoch());
+    }
+    return s;
+}
+
+QString envDir(const char* var) {
+    const QByteArray v = qgetenv(var);
+    return v.isEmpty() ? QString() : QDir::fromNativeSeparators(QString::fromLocal8Bit(v));
+}
+
+QString scratchRoot() {
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/gui_session_scratch");
+}
+
+// The directory the application keeps session.json in under the scratch
+// settings store: beside the QSettings file.
+QString sessionDir() {
+    QSettings s(QSettings::defaultFormat(), QSettings::UserScope,
+                QStringLiteral("Groundwave"), QStringLiteral("MainWindow"));
+    return QFileInfo(s.fileName()).absolutePath();
+}
+QString sessionPath() { return sessionDir() + QStringLiteral("/session.json"); }
+
+void resetScratch() {
+    QDir(scratchRoot()).removeRecursively();
+    QDir().mkpath(scratchRoot());
+}
+
+std::string readAll(const QString& path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QString::fromUtf8(f.readAll()).toStdString();
+}
+
+bool writeAll(const QString& path, const std::string& text) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    const QByteArray b = QByteArray::fromStdString(text);
+    return f.write(b) == b.size();
+}
+
+// Put "tx_enabled": true at the top level of a JSON document.
+std::string withTxOn(std::string json) {
+    const size_t brace = json.find('{');
+    if (brace == std::string::npos) return json;
+    json.insert(brace + 1, "\"tx_enabled\": true,");
+    return json;
+}
+
+constexpr float kMarkerGain = 7.5f;   // a persisted field that is not the default
+
+void test_session_saved_and_restored() {
+    resetScratch();
+    {
+        gw::AppState state;
+        gw::MainWindow window(state);
+        REQUIRE("session_none_at_first_start", !QFileInfo::exists(sessionPath()));
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.modem.rx_gain_db = kMarkerGain;
+            state.tx_enabled = true;
+        }
+        window.close();
+    }
+    REQUIRE("session_written_at_close", QFileInfo::exists(sessionPath()));
+    const std::string saved = readAll(sessionPath());
+    REQUIRE("session_has_no_transmit_flag", saved.find("tx_enabled") == std::string::npos);
+
+    gw::AppState state2;
+    {
+        gw::MainWindow window(state2);
+        {
+            std::lock_guard<std::mutex> lock(state2.mtx);
+            REQUIRE_NEAR("session_restored_at_start", state2.modem.rx_gain_db, kMarkerGain, 1e-4f);
+            REQUIRE("session_restores_transmit_off", !state2.tx_enabled);
+        }
+        window.close();
+    }
+    // The file the window wrote loads through the library call as well.
+    gw::AppState state3;
+    const gw::LoadResult r = gw::loadSessionState(state3, sessionPath().toStdString());
+    REQUIRE("session_file_loads", r.status == gw::LoadResult::Status::Loaded);
+    REQUIRE_NEAR("session_file_value", state3.modem.rx_gain_db, kMarkerGain, 1e-4f);
+}
+
+void test_session_transmit_never_restored() {
+    resetScratch();
+    // A valid session that someone edited to ask for transmit.
+    {
+        gw::AppState s;
+        std::string err;
+        std::lock_guard<std::mutex> lock(s.mtx);
+        s.modem.rx_gain_db = kMarkerGain;
+        QDir().mkpath(sessionDir());
+        REQUIRE("tx_fixture_saved", gw::saveSessionState(s, sessionPath().toStdString(), err));
+    }
+    const std::string tx_on = withTxOn(readAll(sessionPath()));
+    REQUIRE("tx_fixture_asks_for_transmit", tx_on.find("\"tx_enabled\": true") != std::string::npos);
+    REQUIRE("tx_fixture_written", writeAll(sessionPath(), tx_on));
+
+    gw::AppState state;
+    {
+        gw::MainWindow window(state);
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE_NEAR("tx_fixture_other_fields_loaded", state.modem.rx_gain_db, kMarkerGain, 1e-4f);
+            REQUIRE("session_file_cannot_turn_transmit_on", !state.tx_enabled);
+        }
+        window.close();
+    }
+}
+
+void test_config_file_never_turns_transmit_on() {
+    resetScratch();
+    gw::AppState src;
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lock(src.mtx);
+        src.modem.rx_gain_db = kMarkerGain;
+    }
+    const QString path = scratchRoot() + QStringLiteral("/config_tx.json");
+    REQUIRE("cfg_tx_fixture_saved", gw::saveConfigToFile(src, path.toStdString(), &err));
+    REQUIRE("cfg_tx_fixture_written", writeAll(path, withTxOn(readAll(path))));
+
+    gw::AppState dst;
+    dst.tx_enabled = true;   // already keyed before the load
+    std::vector<std::string> messages;
+    const bool ok = gw::loadConfigFromFile(path.toStdString(), dst, &messages);
+    REQUIRE("cfg_tx_load_ok", ok);
+    REQUIRE_NEAR("cfg_tx_values_loaded", dst.modem.rx_gain_db, kMarkerGain, 1e-4f);
+    REQUIRE("cfg_load_leaves_transmit_off", !dst.tx_enabled);
+}
+
+void test_damaged_session_refused() {
+    resetScratch();
+    const std::string junk = "{ \"this is not a session\": [1, 2,";
+    REQUIRE("damaged_fixture_written", writeAll(sessionPath(), junk));
+
+    gw::AppState state;
+    const gw::AppState defaults;
+    {
+        gw::MainWindow window(state);
+        REQUIRE("damaged_session_moved_aside",
+                QFileInfo::exists(sessionPath() + QStringLiteral(".refused")));
+        REQUIRE("damaged_session_kept_intact",
+                readAll(sessionPath() + QStringLiteral(".refused")) == junk);
+        REQUIRE("damaged_session_not_left_in_place", !QFileInfo::exists(sessionPath()));
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE_NEAR("damaged_session_defaults_fc", state.modem.center_freq,
+                         defaults.modem.center_freq, 1e-3f);
+            REQUIRE_NEAR("damaged_session_defaults_gain", state.modem.rx_gain_db,
+                         defaults.modem.rx_gain_db, 1e-4f);
+            REQUIRE("damaged_session_defaults_fft",
+                    state.ofdm.fft_size == defaults.ofdm.fft_size);
+            REQUIRE("damaged_session_transmit_off", !state.tx_enabled);
+        }
+        window.close();
+    }
+    // The refused copy survives the exit that writes a fresh session.
+    REQUIRE("damaged_session_copy_survives_exit",
+            readAll(sessionPath() + QStringLiteral(".refused")) == junk);
+}
+
+QMouseEvent mouse(QEvent::Type t, int x, int y, Qt::MouseButtons buttons) {
+    const QPointF p(x, y);
+    return QMouseEvent(t, p, p,
+                       t == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                       buttons, Qt::NoModifier);
+}
+
+void test_refused_drag_leaves_state() {
+    gw::AppState state;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.spectrum.sample_rate = 48000;
+        state.ofdm.fft_size = 64;
+        state.modem.center_freq = 12000.f;
+        state.modem.signal_bw = 2000.f;
+    }
+    gw::SpectrumWidget w(state);
+    w.resize(850, 400);
+    int changed = 0, refused = 0;
+    QString why;
+    QObject::connect(&w, &gw::SpectrumWidget::tuneChanged, [&]() { ++changed; });
+    QObject::connect(&w, &gw::SpectrumWidget::tuneRefused,
+                     [&](const QString& s) { ++refused; why = s; });
+
+    // Plot geometry the widget uses: left margin 42, right margin 8, full
+    // frequency window; any y inside the spectrum plot.
+    const int plot_w = w.width() - 42 - 8;
+    auto xOf = [&](float hz) {
+        return 42 + static_cast<int>(hz / 24000.f * static_cast<float>(plot_w));
+    };
+    const int y = 40;
+
+    // Precondition: the drop position really is one the shared check refuses
+    // (the widget moves Fc down to half the band plus a 200 Hz margin at the
+    // lowest), otherwise this test would pass without testing anything.
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        gw::ModemConfig drop = state.modem;
+        drop.center_freq = 1200.f;
+        REQUIRE("drag_start_state_is_clean",
+                gw::paramEditProblem(state.ofdm, state.frame, state.modem, false,
+                                     state.ofdm, state.frame, state.modem).empty());
+        REQUIRE("drag_drop_position_is_refused_by_the_check",
+                !gw::paramEditProblem(state.ofdm, state.frame, state.modem, false,
+                                      state.ofdm, state.frame, drop).empty());
+    }
+
+    float fc_before, bw_before;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        fc_before = state.modem.center_freq;
+        bw_before = state.modem.signal_bw;
+    }
+
+    QMouseEvent press = mouse(QEvent::MouseButtonPress, xOf(12000.f), y, Qt::LeftButton);
+    QApplication::sendEvent(&w, &press);
+    QMouseEvent mv = mouse(QEvent::MouseMove, xOf(300.f), y, Qt::LeftButton);
+    QApplication::sendEvent(&w, &mv);
+    QMouseEvent rel = mouse(QEvent::MouseButtonRelease, xOf(300.f), y, Qt::NoButton);
+    QApplication::sendEvent(&w, &rel);
+
+    REQUIRE("refused_drag_says_why", refused == 1 && !why.isEmpty());
+    REQUIRE("refused_drag_does_not_rebuild", changed == 0);
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE_NEAR("refused_drag_fc_unchanged", state.modem.center_freq, fc_before, 1e-3f);
+        REQUIRE_NEAR("refused_drag_bw_unchanged", state.modem.signal_bw, bw_before, 1e-3f);
+    }
+
+    // The same gesture to a position the check accepts is applied and fires
+    // the one rebuild signal.
+    refused = 0;
+    QMouseEvent press2 = mouse(QEvent::MouseButtonPress, xOf(12000.f), y, Qt::LeftButton);
+    QApplication::sendEvent(&w, &press2);
+    QMouseEvent mv2 = mouse(QEvent::MouseMove, xOf(14000.f), y, Qt::LeftButton);
+    QApplication::sendEvent(&w, &mv2);
+    QMouseEvent rel2 = mouse(QEvent::MouseButtonRelease, xOf(14000.f), y, Qt::NoButton);
+    QApplication::sendEvent(&w, &rel2);
+    REQUIRE("accepted_drag_fires_rebuild", changed == 1 && refused == 0);
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE("accepted_drag_moves_fc", state.modem.center_freq > 13000.f &&
+                                          state.modem.center_freq < 15000.f);
+    }
+}
+
+// "Automatic" bandwidth: a state with signal_bw 0 shows and stores the value
+// every other part of the project resolves it to.
+void test_auto_bandwidth_is_shared() {
+    for (const float fc : {6000.f, 12000.f, 18000.f}) {
+        gw::AppState state;
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.modem.sample_rate = 48000;
+            state.ofdm.sample_rate = 48000;
+            state.modem.center_freq = fc;
+            state.modem.signal_bw = 0.f;
+        }
+        gw::TxPanel panel(state);
+        panel.refreshFromState();
+        const float want = std::floor(gw::autoSignalBandwidthHz(48000.0, fc));
+        REQUIRE("auto_bw_value_positive", want > 0.f);
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE_NEAR("auto_bw_panel_resolves_to_shared_rule", state.modem.signal_bw, want, 1.f);
+        REQUIRE_NEAR("auto_bw_target_mirrors", state.ofdm.target_bw_hz, want, 1.f);
+    }
+}
+
+// The Rate combo's Automatic entry names the rate the engine's rule gives,
+// also for devices that share no rate (an empty shared list), and a later
+// update changes only the entry's text and tooltip.
+void test_automatic_rate_entry() {
+    gw::AppState state;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.device_rate_automatic = true;
+        state.preset_modified = false;
+        state.ofdm.sample_rate = 48000;
+        state.modem.sample_rate = 48000;
+    }
+    gw::TxPanel panel(state);
+    panel.refreshFromState();
+    int rebuilt = 0;
+    QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+
+    // No shared rate: the lists of two devices that share nothing.
+    const gw::DeviceRateChoice choice =
+        gw::resolveAutomaticDeviceRate({48000}, {192000});
+    REQUIRE("auto_entry_rule_gives_192k", choice.rate == 192000u);
+    panel.setAvailableSampleRates({});
+    panel.setAutomaticRate(choice.rate, QString::fromStdString(choice.resample_notice));
+
+    QComboBox* combo = nullptr;
+    for (QComboBox* c : panel.findChildren<QComboBox*>())
+        if (c->count() > 0 && c->itemData(0).toUInt() == 0u &&
+            c->itemText(0).startsWith(QStringLiteral("Automatic")))
+            combo = c;
+    REQUIRE("auto_entry_combo_found", combo != nullptr);
+    if (!combo) return;
+    REQUIRE("auto_entry_text_names_rate",
+            combo->itemText(0) ==
+                QStringLiteral("Automatic (the devices' own rate): 192 kHz"));
+    REQUIRE("auto_entry_tooltip_names_resampled_direction",
+            combo->itemData(0, Qt::ToolTipRole).toString()
+                .contains(QString::fromStdString(choice.resample_notice)));
+    REQUIRE("auto_entry_stays_selected", combo->currentIndex() == 0);
+    REQUIRE("auto_entry_reports_rate", panel.automaticRate() == 192000u);
+
+    // A shared rate: no resampling sentence, the tooltip loses it.
+    panel.setAutomaticRate(96000, QString());
+    REQUIRE("auto_entry_text_updates",
+            combo->itemText(0) ==
+                QStringLiteral("Automatic (the devices' own rate): 96 kHz"));
+    REQUIRE("auto_entry_tooltip_without_sentence",
+            !combo->itemData(0, Qt::ToolTipRole).toString().contains(
+                QStringLiteral("resamples it")));
+
+    REQUIRE("auto_entry_still_selected", combo->currentIndex() == 0);
+    REQUIRE("auto_entry_no_rebuild", rebuilt == 0);
+    std::lock_guard<std::mutex> lock(state.mtx);
+    REQUIRE("auto_entry_not_modified", !state.preset_modified);
+    REQUIRE("auto_entry_flag_kept", state.device_rate_automatic);
+    REQUIRE("auto_entry_state_rates_untouched",
+            state.ofdm.sample_rate == 48000u && state.modem.sample_rate == 48000u);
+}
+
+// A channel preset with Automatic on leaves the device rate automatic and the
+// device rate as it is; it still sets the OFDM rate, the center, and the band.
+// With Automatic off it writes both rates, as before.
+void test_preset_with_automatic_rate() {
+    for (const bool automatic : {true, false}) {
+        const std::string tag = automatic ? "preset_auto_on_" : "preset_auto_off_";
+        gw::AppState state;
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.device_rate_automatic = automatic;
+            state.preset_modified = false;
+            state.ofdm.sample_rate = 192000;
+            state.modem.sample_rate = 192000;
+            state.spectrum.initFreqs(192000.f);   // the axis of the rate before the preset
+        }
+        gw::TxPanel panel(state);
+        panel.refreshFromState();
+        QComboBox* combo = nullptr;
+        for (QComboBox* c : panel.findChildren<QComboBox*>())
+            if (c->count() == 9 && c->itemText(0) == QStringLiteral("Custom") &&
+                c->itemText(8).startsWith(QStringLiteral("Wide ")))
+                combo = c;
+        REQUIRE((tag + "combo_found").c_str(), combo != nullptr);
+        if (!combo) return;
+        int rebuilt = 0;
+        QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+        combo->setCurrentIndex(7);   // HF Narrowband: 6000 Hz, center 12000 Hz, 3000 Hz wide
+        REQUIRE((tag + "rebuilt").c_str(), rebuilt == 1);
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE((tag + "ofdm_rate_is_presets").c_str(), state.ofdm.sample_rate == 6000u);
+        REQUIRE((tag + "flag_unchanged").c_str(), state.device_rate_automatic == automatic);
+        // A device rate that holds the channel stays, chosen or automatic.
+        REQUIRE((tag + "device_rate").c_str(), state.modem.sample_rate == 192000u);
+        REQUIRE_NEAR((tag + "center").c_str(), state.modem.center_freq, 12000.f, 0.5f);
+        REQUIRE_NEAR((tag + "bandwidth").c_str(), state.modem.signal_bw, 3000.f, 0.5f);
+        // The analyzer runs at the OFDM rate, so the axis takes that rate
+        // whether or not Automatic kept the device at 192000.
+        REQUIRE((tag + "axis_rate_is_ofdm_rate").c_str(),
+                state.spectrum.sample_rate == static_cast<float>(state.ofdm.sample_rate));
+    }
+}
+
+// The rate the spectrum data really is at: a tone at a known frequency, pushed
+// at the OFDM rate through the bridge the analyzer lives in, must land on that
+// frequency on the axis the panel left after a preset with Automatic on and a
+// device rate four times the OFDM rate.
+void test_spectrum_axis_matches_data() {
+    gw::AppState state;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.device_rate_automatic = true;
+        state.ofdm.sample_rate = 192000;
+        state.modem.sample_rate = 192000;
+        state.spectrum.initFreqs(192000.f);
+    }
+    gw::TxPanel panel(state);
+    panel.refreshFromState();
+    QComboBox* combo = nullptr;
+    for (QComboBox* c : panel.findChildren<QComboBox*>())
+        if (c->count() == 9 && c->itemText(0) == QStringLiteral("Custom")) combo = c;
+    REQUIRE("axis_data_combo_found", combo != nullptr);
+    if (!combo) return;
+    combo->setCurrentIndex(7);   // HF Narrowband: OFDM 6000 Hz
+    uint32_t ofdm_rate;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        ofdm_rate = state.ofdm.sample_rate;
+    }
+    REQUIRE("axis_data_ofdm_rate_is_presets", ofdm_rate == 6000u);
+
+    gw::DataBridge bridge(state);
+    const double tone_hz = 1500.0;
+    std::vector<float> x(gw::SPECTRUM_BINS * 2 * 4);
+    for (size_t n = 0; n < x.size(); ++n)
+        x[n] = 0.5f * static_cast<float>(
+            std::sin(2.0 * 3.14159265358979323846 * tone_hz * static_cast<double>(n) /
+                     static_cast<double>(ofdm_rate)));
+    bridge.pushSpectrumSamples(x.data(), x.size());
+    QMetaObject::invokeMethod(&bridge, "onTimer");
+    std::lock_guard<std::mutex> lock(state.mtx);
+    size_t peak = 0;
+    for (size_t i = 1; i < gw::SPECTRUM_BINS; ++i)
+        if (state.spectrum.power_db[i] > state.spectrum.power_db[peak]) peak = i;
+    const float peak_hz = state.spectrum.freqs_hz[peak];
+    REQUIRE("axis_data_tone_found", state.spectrum.power_db[peak] > -60.f);
+    const float bin_hz = state.spectrum.sample_rate / (2.f * static_cast<float>(gw::SPECTRUM_BINS));
+    REQUIRE_NEAR("axis_data_tone_lands_on_its_frequency", peak_hz,
+                 static_cast<float>(tone_hz), 2.f * bin_hz);
+    REQUIRE("axis_data_rate_equals_data_rate",
+            state.spectrum.sample_rate == static_cast<float>(ofdm_rate));
+}
+
+QComboBox* rateCombo(gw::TxPanel& panel) {
+    QComboBox* combo = nullptr;
+    for (QComboBox* c : panel.findChildren<QComboBox*>())
+        if (c->count() > 0 && c->itemData(0).toUInt() == 0u &&
+            c->itemText(0).startsWith(QStringLiteral("Automatic")))
+            combo = c;
+    return combo;
+}
+
+// The two spin boxes of center and bandwidth, found by their value.
+void findSpins(gw::TxPanel& panel, int fc, int bw, QSpinBox*& fc_spin, QSpinBox*& bw_spin) {
+    fc_spin = bw_spin = nullptr;
+    for (QSpinBox* b : panel.findChildren<QSpinBox*>()) {
+        if (b->value() == fc && b->maximum() >= 20000) fc_spin = b;
+        else if (b->value() == bw && b->minimum() == 200) bw_spin = b;
+    }
+}
+
+// The TX panel names the DEVICE rate and places the carrier in the device's
+// band, not the OFDM rate's: a carrier at 67 kHz on an OFDM rate of 48 kHz
+// under a 192 kHz device.
+void test_panel_uses_device_rate() {
+    for (const bool planned : {false, true}) {
+        const std::string tag = planned ? "devrate_plan_" : "devrate_guard_";
+        gw::AppState state;
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            state.device_rate_automatic = false;
+            state.modem.sample_rate = 192000;
+            state.ofdm.sample_rate = 48000;
+            state.modem.center_freq = 67000.f;
+            state.modem.signal_bw = 7500.f;
+            state.ofdm.target_bw_hz = 7500.f;
+            if (planned) {
+                gw::CarrierSpec spec;
+                spec.segments.push_back({66000.0, 69000.0});
+                spec.subcarrier_spacing_hz = 46.875;
+                spec.cp_duration_s = 0.0025;
+                const gw::CarrierPlan pl = gw::derivePlan(192000u, spec);
+                REQUIRE((tag + "plan_derives").c_str(), pl.ok);
+                gw::detail::applyPlanNumerology(state.ofdm, pl.ofdm);
+                state.modem.center_freq = static_cast<float>(pl.center_hz);
+                state.modem.signal_bw = 3000.f;
+                state.ofdm.target_bw_hz = 3000.f;
+                state.plan1 = spec;
+            }
+            REQUIRE((tag + "ofdm_rate_below_device").c_str(), state.ofdm.sample_rate < 192000u);
+        }
+        const int fc0 = static_cast<int>(state.modem.center_freq);
+        const int bw0 = static_cast<int>(state.modem.signal_bw);
+        gw::TxPanel panel(state);
+        panel.setAvailableSampleRates({});
+        panel.refreshFromState();
+        QComboBox* rate = rateCombo(panel);
+        REQUIRE((tag + "rate_combo_found").c_str(), rate != nullptr);
+        if (!rate) return;
+        REQUIRE((tag + "rate_shown_is_device_rate").c_str(),
+                rate->currentData().toUInt() == 192000u && rate->currentText() == QStringLiteral("192 kHz"));
+        QSpinBox *fc_spin, *bw_spin;
+        findSpins(panel, fc0, bw0, fc_spin, bw_spin);
+        REQUIRE((tag + "spins_found").c_str(), fc_spin && bw_spin);
+        if (!fc_spin || !bw_spin) return;
+        REQUIRE((tag + "ranges_are_device_nyquist").c_str(),
+                fc_spin->maximum() == 96000 && bw_spin->maximum() == 96000);
+        REQUIRE((tag + "range_admits_67k").c_str(), fc_spin->value() == fc0);
+
+        QString note;
+        int rejected = 0;
+        QObject::connect(&panel, &gw::TxPanel::editNote, [&](const QString& n) { note = n; });
+        QObject::connect(&panel, &gw::TxPanel::editRejected, [&](const QString&) { ++rejected; });
+        if (!planned) {
+            // A bandwidth edit leaves the center where it was.
+            bw_spin->setValue(8000);
+            {
+                std::lock_guard<std::mutex> lock(state.mtx);
+                REQUIRE_NEAR((tag + "bw_edit_center_stays").c_str(), state.modem.center_freq,
+                             67000.f, 0.5f);
+                REQUIRE_NEAR((tag + "bw_edit_applied").c_str(), state.modem.signal_bw, 8000.f, 0.5f);
+            }
+            REQUIRE((tag + "bw_edit_no_note").c_str(), note.isEmpty() && rejected == 0);
+            // A center edit above the OFDM Nyquist is honored too.
+            fc_spin->setValue(80000);
+            {
+                std::lock_guard<std::mutex> lock(state.mtx);
+                REQUIRE_NEAR((tag + "fc_edit_applied").c_str(), state.modem.center_freq,
+                             80000.f, 0.5f);
+            }
+            // A bandwidth that cannot fit around the center is refused with the
+            // edit check's message, and nothing else moves.
+            rejected = 0;
+            QString why;
+            QObject::connect(&panel, &gw::TxPanel::editRejected, [&](const QString& w) { why = w; });
+            bw_spin->setValue(60000);
+            REQUIRE((tag + "unfit_bw_refused").c_str(),
+                    rejected == 1 && why.startsWith(QStringLiteral("Bandwidth not changed")));
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE_NEAR((tag + "refused_bw_unchanged").c_str(), state.modem.signal_bw, 8000.f, 0.5f);
+            REQUIRE_NEAR((tag + "refused_center_unchanged").c_str(), state.modem.center_freq,
+                         80000.f, 0.5f);
+        } else {
+            // A planned carrier: the plan owns both fields and the edit is
+            // refused; picking another device rate is refused too (its
+            // numerology is derived at this one), and the combo goes back.
+            bw_spin->setValue(bw0 + 500);
+            REQUIRE((tag + "plan_bw_edit_refused").c_str(), rejected == 1);
+            int idx96 = -1;
+            for (int i = 1; i < rate->count(); ++i)
+                if (rate->itemData(i).toUInt() == 96000u) idx96 = i;
+            REQUIRE((tag + "96k_listed").c_str(), idx96 > 0);
+            rejected = 0;
+            rate->setCurrentIndex(idx96);
+            REQUIRE((tag + "plan_rate_edit_refused").c_str(), rejected == 1);
+            REQUIRE((tag + "plan_rate_combo_back").c_str(), rate->currentData().toUInt() == 192000u);
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE((tag + "plan_rates_unchanged").c_str(),
+                    state.modem.sample_rate == 192000u && state.plan1.has_value());
+        }
+    }
+}
+
+// The texts of all labels of `w`.
+QStringList labelTexts(const QWidget& w) {
+    QStringList out;
+    for (const QLabel* l : w.findChildren<QLabel*>()) out << l->text();
+    return out;
+}
+
+// The receive status line: its four texts, a dash for a figure that is not
+// there, and no alarm on one.
+void test_receive_status_line() {
+    gw::ModemStats none;
+    REQUIRE("status_default_is_searching", gw::rxStatusText(none) == "Searching...");
+    REQUIRE("status_default_has_no_figure",
+            std::isnan(none.snr_db) && std::isnan(none.evm_percent) && std::isnan(none.cfo_total_hz) &&
+            std::isnan(none.clock_ppm));
+
+    gw::ModemStats got;
+    got.rx_status    = gw::RxStatus::Receiving;
+    for (uint8_t i = 0; gw::linkMode(i); ++i)
+        if (gw::linkMode(i)->mod == gw::Modulation::QPSK && gw::linkMode(i)->rate == gw::FECRate::Rate_1_2)
+            got.rx_mode = i;
+    got.snr_db       = 21.4f;
+    got.evm_percent  = 7.25f;
+    got.cfo_total_hz = 12.3f;
+    got.clock_ppm    = 4.56f;
+    got.sync_state   = gw::SyncState::Locked;
+    got.frames_rx    = 100;
+    got.frames_ok    = 99;
+    got.ber_estimate = 0.f;
+    REQUIRE("status_receiving_is_the_mode", gw::rxStatusText(got) == "QPSK 1/2");
+    // The robust modes send every cell more than once; the line says how often.
+    gw::ModemStats robust = got;
+    robust.rx_mode = 0;
+    REQUIRE("status_shows_four_copies", gw::rxStatusText(robust) == "BPSK 1/2 x4");
+    robust.rx_mode = 3;
+    REQUIRE("status_shows_two_copies", gw::rxStatusText(robust) == "QPSK 1/2 x2");
+    gw::ModemStats weak = got;
+    weak.rx_status = gw::RxStatus::TooWeak;
+    REQUIRE("status_too_weak", gw::rxStatusText(weak) == "Signal found, too weak");
+    gw::ModemStats acq = none;
+    acq.rx_status = gw::RxStatus::Acquiring;
+    REQUIRE("status_acquiring", gw::rxStatusText(acq) == "Signal found, acquiring...");
+    gw::ModemStats gone = got;
+    gw::clearRxReadouts(gone);
+    REQUIRE("status_cleared_keeps_counts",
+            gw::rxStatusText(gone) == "Searching..." && std::isnan(gone.snr_db) && std::isnan(gone.evm_percent) &&
+            std::isnan(gone.cfo_total_hz) && std::isnan(gone.clock_ppm) && gone.frames_rx == 100 &&
+            gone.frames_ok == 99);
+
+    gw::AppState state;
+    gw::RxPanel rx(state);
+    gw::TuningPanel tuning(state);
+    rx.onStatsUpdated(got);
+    tuning.onStatsUpdated(got);
+    const QStringList with = labelTexts(rx), tuned = labelTexts(tuning);
+    REQUIRE("rx_panel_shows_mode_and_figures",
+            with.contains("QPSK 1/2") && with.contains("21.4 dB") && with.contains("7.25 %") &&
+            with.contains("22.79 dB") && with.contains("12.3 Hz"));
+    REQUIRE("tuning_panel_shows_figures", tuned.contains("Clock: 4.56 ppm"));
+    rx.onStatsUpdated(gone);
+    tuning.onStatsUpdated(gone);
+    const QStringList without = labelTexts(rx), untuned = labelTexts(tuning);
+    REQUIRE("rx_panel_shows_dashes",
+            without.contains("Searching...") && without.count(QStringLiteral("—")) - with.count(QStringLiteral("—")) == 5);
+    REQUIRE("tuning_panel_shows_dashes",
+            untuned.contains(QStringLiteral("CFO: — Hz")) && untuned.contains(QStringLiteral("Clock: — ppm")));
+    bool nan_text = false;
+    for (const QString& t : without + untuned) nan_text = nan_text || t.contains("nan", Qt::CaseInsensitive);
+    REQUIRE("no_label_says_nan", !nan_text);
+
+    state.stats = gone;
+    state.updateAlarms();
+    REQUIRE("no_alarm_on_a_missing_figure", !state.alarm_status.snr_low && !state.alarm_status.evm_high);
+    // Frame after frame fails under a standing lock: weak, not lost.
+    state.stats = weak;
+    state.stats.sync_state = gw::SyncState::Lost;
+    state.updateAlarms();
+    REQUIRE("too_weak_is_not_sync_lost", !state.alarm_status.sync_lost);
+    state.stats = gone;
+    state.stats.sync_state = gw::SyncState::Lost;
+    state.updateAlarms();
+    REQUIRE("a_lost_lock_is_sync_lost", state.alarm_status.sync_lost);
+}
+
+// Every rate the Rate list offers passes the edit check, whatever the devices
+// report, and choosing it sets the device rate, the flag, and the axis;
+// choosing Automatic again keeps the rates and sets the flag.
+void test_rate_list_walk() {
+    const std::vector<std::vector<uint32_t>> lists = {
+        {},                                  // no device list: the standard five
+        {48000, 96000, 192000},
+        {44100, 48000, 88200, 96000},        // rates the check does not admit are not offered
+        {44100},                             // a 44.1 kHz pair
+        {48000, 96000, 192000, 384000, 768000}};
+    int list_no = 0;
+    for (const auto& list : lists) {
+        ++list_no;
+        const std::string lt = "ratewalk" + std::to_string(list_no) + "_";
+        gw::AppState probe;
+        gw::TxPanel panel(probe);
+        panel.setAvailableSampleRates(list);
+        QComboBox* combo = rateCombo(panel);
+        REQUIRE((lt + "combo_found").c_str(), combo != nullptr);
+        if (!combo) return;
+        std::vector<uint32_t> offered;
+        for (int i = 1; i < combo->count(); ++i) offered.push_back(combo->itemData(i).toUInt());
+        REQUIRE((lt + "something_offered").c_str(), !offered.empty());
+        for (uint32_t r : offered)
+            REQUIRE((lt + "offered_" + std::to_string(r) + "_is_admitted").c_str(),
+                    gw::isSupportedSampleRate(r));
+        for (uint32_t r : offered) {
+            const std::string tag = lt + std::to_string(r) + "_";
+            gw::AppState state;
+            gw::TxPanel p(state);
+            p.setAvailableSampleRates(list);
+            p.refreshFromState();
+            QComboBox* c = rateCombo(p);
+            int rejected = 0, rebuilt = 0;
+            QObject::connect(&p, &gw::TxPanel::editRejected, [&](const QString&) { ++rejected; });
+            QObject::connect(&p, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+            int idx = -1;
+            for (int i = 1; i < c->count(); ++i)
+                if (c->itemData(i).toUInt() == r) idx = i;
+            REQUIRE((tag + "listed").c_str(), idx > 0);
+            c->setCurrentIndex(idx);
+            REQUIRE((tag + "passes_the_edit_check").c_str(), rejected == 0 && rebuilt == 1);
+            {
+                std::lock_guard<std::mutex> lock(state.mtx);
+                REQUIRE((tag + "sets_device_rate").c_str(),
+                        state.modem.sample_rate == r && state.ofdm.sample_rate == r &&
+                        !state.device_rate_automatic);
+                REQUIRE((tag + "axis_follows").c_str(),
+                        state.spectrum.sample_rate == static_cast<float>(r));
+                REQUIRE((tag + "band_fits").c_str(),
+                        state.modem.center_freq > 0.f &&
+                        state.modem.center_freq + 0.5f * state.modem.signal_bw <
+                            0.5f * static_cast<float>(r));
+            }
+            REQUIRE((tag + "shows_the_rate").c_str(), c->currentData().toUInt() == r);
+            // And back to Automatic: the flag changes, the rates stay.
+            c->setCurrentIndex(0);
+            REQUIRE((tag + "automatic_applies").c_str(), rejected == 0 && rebuilt == 2);
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE((tag + "automatic_sets_flag").c_str(),
+                    state.device_rate_automatic && state.modem.sample_rate == r &&
+                    state.ofdm.sample_rate == r);
+        }
+    }
+}
+
+// Carrier 1 from a band plan, as a version 4 file leaves it.
+void givePlan(gw::AppState& state) {
+    gw::CarrierSpec s;
+    s.segments.push_back({500.0, 6500.0});
+    s.subcarrier_spacing_hz = 46.875;
+    s.cp_duration_s = 0.0025;
+    const gw::CarrierPlan p = gw::derivePlan(state.modem.sample_rate, s);
+    if (!p.ok) throw std::runtime_error("test setup: plan refused: " + p.refusal);
+    gw::detail::applyPlanNumerology(state.ofdm, p.ofdm);
+    state.modem.center_freq = static_cast<float>(p.center_hz);
+    state.ofdm.target_bw_hz = state.modem.signal_bw;
+    state.plan1 = s;
+}
+
+void test_planned_carrier_edits_refused() {
+    gw::AppState state;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.spectrum.sample_rate = state.modem.sample_rate;
+        givePlan(state);
+    }
+    float fc_before, bw_before;
+    {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        fc_before = state.modem.center_freq;
+        bw_before = state.modem.signal_bw;
+        // The shared check itself, both ways.
+        gw::ModemConfig moved = state.modem;
+        moved.center_freq += 3000.f;
+        const std::string p1 = gw::paramEditProblem(state.ofdm, state.frame, state.modem, true,
+                                                    state.ofdm, state.frame, moved);
+        REQUIRE("plan_check_refuses_center_move", p1.find("band plan") != std::string::npos);
+        gw::ModemConfig wider = state.modem;
+        wider.signal_bw += 1000.f;
+        REQUIRE("plan_check_refuses_bandwidth_change",
+                !gw::paramEditProblem(state.ofdm, state.frame, state.modem, true,
+                                      state.ofdm, state.frame, wider).empty());
+        REQUIRE("plan_check_accepts_unrelated_edit",
+                gw::paramEditProblem(state.ofdm, state.frame, state.modem, true,
+                                     state.ofdm, state.frame, state.modem).empty());
+    }
+
+    // Spectrum drag of the center.
+    {
+        gw::SpectrumWidget w(state);
+        w.resize(850, 400);
+        int changed = 0, refused = 0;
+        QString why;
+        QObject::connect(&w, &gw::SpectrumWidget::tuneChanged, [&]() { ++changed; });
+        QObject::connect(&w, &gw::SpectrumWidget::tuneRefused,
+                         [&](const QString& s) { ++refused; why = s; });
+        const int plot_w = w.width() - 42 - 8;
+        auto xOf = [&](float hz) {
+            return 42 + static_cast<int>(hz / 24000.f * static_cast<float>(plot_w));
+        };
+        const int y = 40;
+        QMouseEvent press = mouse(QEvent::MouseButtonPress, xOf(fc_before), y, Qt::LeftButton);
+        QApplication::sendEvent(&w, &press);
+        QMouseEvent mv = mouse(QEvent::MouseMove, xOf(fc_before + 3000.f), y, Qt::LeftButton);
+        QApplication::sendEvent(&w, &mv);
+        QMouseEvent rel = mouse(QEvent::MouseButtonRelease, xOf(fc_before + 3000.f), y,
+                                Qt::NoButton);
+        QApplication::sendEvent(&w, &rel);
+        REQUIRE("plan_drag_refused_with_reason",
+                refused == 1 && why.contains(QStringLiteral("band plan")));
+        REQUIRE("plan_drag_does_not_rebuild", changed == 0);
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE_NEAR("plan_drag_fc_unchanged", state.modem.center_freq, fc_before, 1e-3f);
+        REQUIRE_NEAR("plan_drag_bw_unchanged", state.modem.signal_bw, bw_before, 1e-3f);
+    }
+
+    // Typed center and bandwidth in the TX panel.
+    {
+        gw::TxPanel panel(state);
+        panel.refreshFromState();
+        int rejected = 0, rebuilt = 0;
+        QString why;
+        QObject::connect(&panel, &gw::TxPanel::editRejected,
+                         [&](const QString& s) { ++rejected; why = s; });
+        QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+        QMetaObject::invokeMethod(&panel, "onFreqChanged", Q_ARG(int, static_cast<int>(fc_before) + 2000));
+        REQUIRE("plan_typed_fc_refused", rejected == 1 && why.contains(QStringLiteral("band plan")));
+        QMetaObject::invokeMethod(&panel, "onBandwidthChanged", Q_ARG(int, static_cast<int>(bw_before) + 1000));
+        REQUIRE("plan_typed_bw_refused", rejected == 2);
+        REQUIRE("plan_typed_edit_does_not_rebuild", rebuilt == 0);
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE_NEAR("plan_typed_fc_unchanged", state.modem.center_freq, fc_before, 1e-3f);
+        REQUIRE_NEAR("plan_typed_bw_unchanged", state.modem.signal_bw, bw_before, 1e-3f);
+    }
+}
+
+void waitMs(int ms) {
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < ms) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QThread::msleep(10);
+    }
+}
+
+void test_unsaveable_session_is_reported() {
+    resetScratch();
+    // A saved session that carries a plan.
+    {
+        gw::AppState s;
+        std::string err;
+        std::lock_guard<std::mutex> lock(s.mtx);
+        givePlan(s);
+        s.modem.rx_gain_db = kMarkerGain;
+        QDir().mkpath(sessionDir());
+        REQUIRE("unsaveable_fixture_saved", gw::saveSessionState(s, sessionPath().toStdString(), err));
+    }
+    const std::string fixture = readAll(sessionPath());
+    REQUIRE("unsaveable_fixture_read", !fixture.empty());
+    const QString notice = sessionPath() + QStringLiteral(".notice");
+
+    {
+        gw::AppState state;
+        gw::MainWindow window(state);
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE("unsaveable_plan_loaded", state.plan1.has_value());
+            // The center leaves the plan: the file cannot represent this.
+            state.modem.center_freq += 3000.f;
+            REQUIRE("unsaveable_state_is_refused_by_save",
+                    !gw::configSaveProblem(state).empty());
+        }
+        window.close();
+    }
+    REQUIRE("unsaveable_previous_session_untouched", readAll(sessionPath()) == fixture);
+    const std::string said = readAll(notice);
+    REQUIRE("unsaveable_reason_kept_for_next_start",
+            said.find("could not be saved") != std::string::npos);
+
+    {
+        gw::AppState state;
+        gw::MainWindow window(state);
+        window.show();
+        waitMs(1300);
+        REQUIRE("unsaveable_reason_shown_at_next_start",
+                window.statusBar()->currentMessage().contains(QStringLiteral("could not be saved")));
+        REQUIRE("unsaveable_notice_shown_once", !QFileInfo::exists(notice));
+        {
+            std::lock_guard<std::mutex> lock(state.mtx);
+            REQUIRE_NEAR("unsaveable_previous_session_restored", state.modem.rx_gain_db,
+                         kMarkerGain, 1e-4f);
+        }
+        window.close();
+    }
+    // That exit saved cleanly, so no notice is left behind.
+    REQUIRE("unsaveable_no_stale_notice", !QFileInfo::exists(notice));
+}
+
+void test_refused_copies_are_numbered() {
+    resetScratch();
+    const QString refused = sessionPath() + QStringLiteral(".refused");
+    const std::string older = "older refused copy";
+    const std::string junk = "{ \"second damaged session\": [1,";
+    REQUIRE("numbered_fixture_older", writeAll(refused, older));
+    REQUIRE("numbered_fixture_junk", writeAll(sessionPath(), junk));
+    {
+        gw::AppState state;
+        gw::MainWindow window(state);
+        REQUIRE("numbered_older_copy_kept", readAll(refused) == older);
+        REQUIRE("numbered_new_copy_named",
+                readAll(refused + QStringLiteral(".1")) == junk);
+        REQUIRE("numbered_original_moved", !QFileInfo::exists(sessionPath()));
+        window.close();
+    }
+}
+
+// A preamble pinned in the plan belongs to the carrier: a preset never
+// stores it (AppState::saveToPreset), applying a preset keeps it (AppState::applyPreset), and a preset whose modes need more
+// than the kept pin allows is refused with the validator's sentence. Carrier 2
+// shows its pins, read only, in the information panel.
+void test_pins_stay_with_the_carrier() {
+    gw::AppState st;
+    unsigned top = 0;
+    int top_slot = -1;
+    for (size_t i = 0; i < gw::NUM_PRESETS; ++i) {
+        if (!st.presets[i].valid) continue;
+        const unsigned k = gw::derivedLongSyms(st.presets[i].ofdm, st.presets[i].frame);
+        if (k > top) { top = k; top_slot = static_cast<int>(i); }
+    }
+    REQUIRE("pins_preset_with_a_long_preamble_exists", top > 2 && top_slot >= 0);
+
+    // A preset saved from a pinned carrier carries no pin, and applying it
+    // leaves the pin where it was.
+    st.frame.profile_long_syms = 16;
+    st.saveToPreset(7);   // AppState itself drops the pins
+    REQUIRE("pins_saved_preset_holds_none",
+            st.presets[7].valid && st.presets[7].frame.profile_long_syms == 0);
+    REQUIRE("pins_save_keeps_the_carriers_pins", st.frame.profile_long_syms == 16);
+    st.frame.profile_long_syms = 9;
+    REQUIRE("pins_nothing_refuses_a_roomy_pin", gw::presetPinProblem(st, 7).empty());
+    st.applyPreset(7);   // AppState itself keeps the carrier's pins
+    REQUIRE("pins_apply_keeps_the_carriers_pins", st.frame.profile_long_syms == 9);
+
+    // A pin below what the preset's modes need: refused, with the sentence.
+    st.frame.profile_long_syms = 2;
+    const std::string why = gw::presetPinProblem(st, top_slot);
+    REQUIRE("pins_preset_below_the_pin_is_refused",
+            why.find("Frame profile long_syms is 2, below the " + std::to_string(top)) != std::string::npos);
+    st.frame.profile_long_syms = 0;
+    REQUIRE("pins_automatic_never_refuses", gw::presetPinProblem(st, top_slot).empty());
+
+    // Carrier 2's pins are shown, and are read only.
+    gw::AppState two;
+    {
+        std::lock_guard<std::mutex> lock(two.mtx);
+        two.carrier2.enabled = true;
+        two.engine_status.carrier2.enabled = true;
+        two.carrier2.frame.profile_long_syms = 5;
+    }
+    gw::InfoPanel info(two);
+    info.refreshLive();
+    const auto shown = [&](const QString& text) {
+        for (const QLabel* l : info.findChildren<QLabel*>())
+            if (l->text() == text) return true;
+        return false;
+    };
+    REQUIRE("pins_carrier2_pin_is_shown", shown(QStringLiteral("pinned: long_syms 5")));
+    {
+        std::lock_guard<std::mutex> lock(two.mtx);
+        two.carrier2.frame.profile_long_syms = 0;
+    }
+    info.refreshLive();
+    REQUIRE("pins_carrier2_cleared_pin_is_not_shown",
+            !shown(QStringLiteral("pinned: long_syms 5")));
+}
+
+// The window's choice of preambles: three entries, shows the state, sets it.
+void test_preambles_choice() {
+    gw::AppState state;
+    gw::TxPanel panel(state);
+    panel.refreshFromState();
+    int rebuilt = 0;
+    QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
+    QComboBox* combo = panel.findChild<QComboBox*>(QStringLiteral("preamblesCombo"));
+    REQUIRE("preambles_choice_found", combo != nullptr);
+    REQUIRE("preambles_choice_three", combo->count() == 3 && !combo->toolTip().isEmpty());
+    REQUIRE("preambles_choice_default",
+            combo->currentText() == QStringLiteral("At the start and once per superframe"));
+    const std::pair<const char*, gw::AirPreambles> entries[] = {
+        {"Repeated", gw::AirPreambles::Cadence},
+        {"At the start only", gw::AirPreambles::None},
+        {"At the start and once per superframe", gw::AirPreambles::Beacon}};
+    for (const auto& e : entries) {
+        const int before = rebuilt;
+        combo->setCurrentIndex(combo->findText(QString::fromLatin1(e.first)));
+        std::lock_guard<std::mutex> lock(state.mtx);
+        REQUIRE(e.first, state.frame.preambles == e.second && rebuilt > before);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::printf("=== Groundwave GUI session and drag-to-tune tests ===\n\n");
+
+    QApplication app(argc, argv);
+    app.setApplicationName("Groundwave");
+    app.setOrganizationName("Groundwave");
+
+    // Real per-user locations: measured now, compared at the end.
+    std::vector<QString> real;
+    for (const char* var : {"LOCALAPPDATA", "APPDATA"}) {
+        const QString base = envDir(var);
+        if (!base.isEmpty()) real.push_back(base + QStringLiteral("/Groundwave"));
+    }
+    std::vector<DirSnapshot> before;
+    for (const auto& d : real) before.push_back(snapshotDir(d));
+
+    // Point every QSettings consumer, MainWindow's session file included, at
+    // the scratch directory before any window exists.
+    resetScratch();
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, scratchRoot());
+    std::printf("scratch store: %s\n", scratchRoot().toStdString().c_str());
+
+    try {
+        test_session_saved_and_restored();
+        test_session_transmit_never_restored();
+        test_config_file_never_turns_transmit_on();
+        test_damaged_session_refused();
+        test_refused_drag_leaves_state();
+        test_planned_carrier_edits_refused();
+        test_auto_bandwidth_is_shared();
+        test_automatic_rate_entry();
+        test_preset_with_automatic_rate();
+        test_spectrum_axis_matches_data();
+        test_panel_uses_device_rate();
+        test_receive_status_line();
+        test_rate_list_walk();
+        test_unsaveable_session_is_reported();
+        test_refused_copies_are_numbered();
+        test_pins_stay_with_the_carrier();
+        test_preambles_choice();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
+        return 1;
+    }
+
+    for (size_t i = 0; i < real.size(); ++i) {
+        const DirSnapshot after = snapshotDir(real[i]);
+        const std::string name = "real_location_untouched " + real[i].toStdString();
+        REQUIRE(name.c_str(), after == before[i]);
+    }
+
+    std::printf("--- Results: %d/%d passed", g_tests_pass, g_tests_run);
+    if (g_tests_fail > 0) std::printf(", %d FAILED", g_tests_fail);
+    std::printf(" ---\n");
+    return (g_tests_fail == 0) ? 0 : 1;
+}
+
+#endif  // GW_GUI_SESSION_TESTS

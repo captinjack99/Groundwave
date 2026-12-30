@@ -2,7 +2,7 @@
  * @file dsp_primitives_test.cpp
  * @brief Unit tests for Phase 1-5 additions: DC blocker, IQ balance, NCO,
  *        polyphase, CIC, power ramp, squelch, Zadoff-Chu, integer CFO,
- *        phase tracker, SRO, sync FSM, AMC, MIMO, multi-stream.
+ *        phase tracker, SRO, sync FSM, MIMO, multi-stream.
  *
  * No external test framework — uses simple assert-and-print pattern to
  * stay consistent with the rest of v2's tests.
@@ -22,7 +22,6 @@
 #include "phase_tracker.hpp"
 #include "sample_rate_offset.hpp"
 #include "sync_fsm.hpp"
-#include "amc.hpp"
 #include "mimo.hpp"
 #include "mimo_pipeline.hpp"
 #include "multi_stream.hpp"
@@ -33,10 +32,12 @@
 
 #include <algorithm>
 #include <array>
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -108,13 +109,13 @@ void test_iq_balance() {
           "IQ balance detects amplitude skew");
 }
 
-// Amplitude and residual power of a real tone at normalised frequency `f`,
+// Amplitude and residual power of a real tone at normalized frequency `f`,
 // measured by projection onto exp(-j2*pi*f*n) over `n` samples starting at
 // `skip` (which must clear the filter's group delay). Returns the tone
 // amplitude; `sdr_db` gets 10*log10(tone power / everything else).
 double toneAmplitude(const float* x, size_t skip, size_t n, double f,
                      double* sdr_db) {
-    // Analyse a whole number of cycles. A partial cycle leaks into the
+    // Analyze a whole number of cycles. A partial cycle leaks into the
     // residual and caps the measurable SDR at a few tens of dB, which would
     // make the gate a property of the buffer length rather than of the
     // filter.
@@ -177,7 +178,7 @@ void test_polyphase_decimator() {
         size_t n = dec.process(in.data(), in.size(), out.data());
         double sdr = 0.0;
         // Skip a generous slice of the output to clear the prototype's group
-        // delay (~protoLength()/2 input samples), then analyse a whole
+        // delay (~protoLength()/2 input samples), then analyze a whole
         // number of cycles.
         const size_t skip = std::min<size_t>(n / 2, 1024);
         const size_t span = (n > skip) ? (n - skip) : 0;
@@ -546,6 +547,107 @@ void test_phase_tracker() {
         pt.update(err);
     }
     CHECK(std::fabs(pt.phaseRad() - target) < 0.05f, "PLL converges toward target phase");
+
+    // Thrown by errors of half a turn, again and again, the loop reads a rate
+    // no pilot can tell from one within half a turn a symbol: it reads that one.
+    ComplexBuf one(4, ComplexSample(1.f, 0.f));
+    PhaseTracker hit(cfg);
+    hit.detectResidual(one, one);
+    double exact = 0.0;   // the same loop, never wrapped
+    float worst = 0.f, before = 0.f;
+    for (int i = 0; i < 200; ++i) {
+        const float f0 = hit.freqRadPerSym();
+        hit.update(3.f);
+        const float moved = hit.freqRadPerSym() - f0;
+        if (i == 0) before = moved;
+        exact += before;
+        worst = std::max(worst, std::fabs(hit.freqRadPerSym()));
+    }
+    const double off = std::remainder(exact - hit.freqRadPerSym(), 2.0 * M_PI);
+    CHECK(exact > 8.0 && worst <= static_cast<float>(M_PI) + 1e-5f && std::fabs(off) < 1e-2,
+          "the PLL's rate stays within half a turn a symbol, the same rate for the pilots");
+}
+
+// The search's ramps and the decoder's row pass, on whichever path the
+// dispatch takes, against the plain formulas.
+void test_search_and_decoder_kernels() {
+    std::printf("[search_and_decoder_kernels]\n");
+    std::mt19937 rng(0x7A3Bu);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    double worst = 0.0;
+    for (const size_t K : {size_t{2}, size_t{7}, size_t{16}}) {
+        const size_t G = 4 * K, stride = 37, n = 29;
+        std::vector<float> cr(stride * K + n), ci(cr.size()), cosT((G / 2 + 1) * K), sinT(cosT.size()), best(n, -1.f);
+        for (float& v : cr) v = nd(rng);
+        for (float& v : ci) v = nd(rng);
+        for (size_t q = 0; q <= G / 2; ++q)
+            for (size_t k = 0; k < K; ++k) {
+                const double a = 2.0 * M_PI * static_cast<double>(q * k) / static_cast<double>(G);
+                cosT[q * K + k] = static_cast<float>(std::cos(a));
+                sinT[q * K + k] = static_cast<float>(std::sin(a));
+            }
+        simd::rampPeak(cr.data(), ci.data(), stride, K, G, cosT.data(), sinT.data(), best.data(), n);
+        for (size_t j = 0; j < n; ++j) {
+            double most = 0.0;
+            for (size_t q = 0; q < G; ++q) {
+                std::complex<double> sum(0.0, 0.0);
+                for (size_t k = 0; k < K; ++k)
+                    sum += std::complex<double>(cr[j + k * stride], ci[j + k * stride]) *
+                           std::polar(1.0, -2.0 * M_PI * static_cast<double>(q * k) / static_cast<double>(G));
+                most = std::max(most, std::norm(sum));
+            }
+            worst = std::max(worst, std::fabs(best[j] - most) / most);
+        }
+    }
+    char label[160];
+    std::snprintf(label, sizeof label, "rampPeak gives the largest ramp (worst relative error %.1e, the search allows 1e-3)", worst);
+    CHECK(worst < 2e-5, label);
+
+    // Rows of 1 to 40 edges, filled up to eights with the place at the end.
+    const size_t vars = 200, rows = 60;
+    int differ = 0, taken = 0;
+    for (int round = 0; round < 20; ++round) {
+        std::vector<uint32_t> var, blocks;
+        std::vector<size_t> first, degree;
+        std::vector<uint32_t> order(vars);
+        for (size_t v = 0; v < vars; ++v) order[v] = static_cast<uint32_t>(v);
+        for (size_t c = 0; c < rows; ++c) {
+            std::shuffle(order.begin(), order.end(), rng);
+            const size_t d = 1 + rng() % 40;
+            first.push_back(var.size());
+            degree.push_back(d);
+            var.insert(var.end(), order.begin(), order.begin() + static_cast<std::ptrdiff_t>(d));
+            var.resize((var.size() + 7) / 8 * 8, static_cast<uint32_t>(vars));
+            blocks.push_back(static_cast<uint32_t>((var.size() - first.back()) / 8));
+        }
+        std::vector<float> msg(var.size()), post(vars + 1);
+        for (float& v : msg) v = nd(rng);
+        for (float& v : post) v = round % 4 == 3 ? static_cast<float>(static_cast<int>(rng() % 7) - 3) : 9.f * nd(rng);   // whole values: many ties
+        post[vars] = 1e30f;
+        std::vector<float> msg2 = msg, post2 = post;
+        const float norm = 0.75f;
+        if (!simd::minSumLayer(var.data(), msg.data(), blocks.data(), rows, post.data(), norm)) break;
+        ++taken;
+        for (size_t c = 0; c < rows; ++c) {
+            std::vector<float> x(degree[c]);
+            for (size_t e = 0; e < degree[c]; ++e) x[e] = post2[var[first[c] + e]] - msg2[first[c] + e];
+            for (size_t e = 0; e < degree[c]; ++e) {
+                float least = degree[c] == 1 ? 1e30f : std::numeric_limits<float>::max();
+                bool minus = false;
+                for (size_t o = 0; o < degree[c]; ++o)
+                    if (o != e) { least = std::min(least, std::fabs(x[o])); minus ^= x[o] < 0.f; }
+                least = std::min(norm * least, 50.f);
+                const float next = minus ? -least : least;
+                post2[var[first[c] + e]] += next - msg2[first[c] + e];
+                msg2[first[c] + e] = next;
+            }
+        }
+        for (size_t v = 0; v < vars; ++v) differ += post[v] != post2[v];
+        for (size_t c = 0; c < rows; ++c)
+            for (size_t e = 0; e < degree[c]; ++e) differ += msg[first[c] + e] != msg2[first[c] + e];
+    }
+    std::snprintf(label, sizeof label, "minSumLayer gives the plain formula's values exactly (%d rounds, %d values differ)", taken, differ);
+    CHECK(differ == 0 && taken == (simd::avx2Available() ? 20 : 0), label);
 }
 
 void test_sro() {
@@ -572,126 +674,8 @@ void test_sync_fsm() {
     CHECK(fsm.state() != SyncState::Locked, "FSM leaves Locked on bad frames");
 }
 
-void test_amc() {
-    std::printf("[amc]\n");
-    AMCConfig acfg;
-    acfg.ema_alpha_snr = 1.0f;          // no smoothing — react instantly for the test
-    acfg.min_dwell_frames = 0;
-    AMCSelector amc(acfg);
-    CHECK(!amc.table().empty(), "AMC builds threshold table");
-
-    // The recommendation must be the MAX spectral-efficiency feasible mode,
-    // not merely the highest-threshold one (threshold and SE are not
-    // co-monotonic across the table). Verify against an independent scan at
-    // every operating point, high SNR included: "SE > 1.0" is one notch
-    // above the lowest mode in a 77-entry table and passes for almost any
-    // wrong answer.
-    auto maxFeasibleSE = [&](float snr) {
-        float max_se = -1.f;
-        for (const auto& e : amc.table())
-            if (e.threshold_db + acfg.up_margin_db <= snr)
-                max_se = std::max(max_se, e.spectral_eff_bps_hz);
-        return max_se;   // negative when nothing is feasible
-    };
-
-    for (float snr : {25.f, 14.f, 6.f}) {
-        AMCEntry r{};
-        for (int i = 0; i < 4; ++i)
-            r = amc.recommend(snr, Modulation::QPSK, FECRate::Rate_1_2);
-        const float want = maxFeasibleSE(snr);
-        char msg[176];
-        std::snprintf(msg, sizeof(msg),
-                      "AMC at %.0f dB picks the max-throughput feasible mode "
-                      "(SE %.3f, best available %.3f)",
-                      static_cast<double>(snr),
-                      static_cast<double>(r.spectral_eff_bps_hz),
-                      static_cast<double>(want));
-        CHECK(want > 0.f && std::abs(r.spectral_eff_bps_hz - want) < 1e-3f, msg);
-    }
-
-    // Sub-threshold: the downgrade branch. This is the only coverage of it,
-    // and it used to be `CHECK(true, ...)` with the recommendation thrown
-    // away — which passes for a default-constructed entry (BPSK with
-    // FECRate::None, an unsignallable mode), for a no-op, and for a
-    // selector that leaves the link at 64-QAM 3/4 on a dead channel.
-    //
-    // The operating point is derived from the table instead of a fixed
-    // -3 dB: it sits 0.25 dB above the most robust entry's upgrade point, so
-    // exactly that entry is feasible. (The fixed -3 dB was only feasible
-    // under the old threshold model, which put BPSK 1/4 at -5.4 dB; the
-    // measurement-fitted model puts it at -2.9 dB.)
-    {
-        // The bottom of the table, found independently of the selector.
-        float min_se = 1e30f, min_thr = 1e30f;
-        float cur_se = -1.f;
-        for (const auto& e : amc.table()) {
-            min_se  = std::min(min_se, e.spectral_eff_bps_hz);
-            min_thr = std::min(min_thr, e.threshold_db);
-            if (e.mod == Modulation::QAM64 && e.fec == FECRate::Rate_3_4)
-                cur_se = e.spectral_eff_bps_hz;
-        }
-        const float snr_low = min_thr + acfg.up_margin_db + 0.25f;
-
-        AMCEntry rec{};
-        for (int i = 0; i < 4; ++i)
-            rec = amc.recommend(snr_low, Modulation::QAM64, FECRate::Rate_3_4);
-
-        const float want = maxFeasibleSE(snr_low);
-        char msg[224];
-        std::snprintf(msg, sizeof(msg),
-                      "AMC at %.2f dB downgrades to the lowest feasible entry: "
-                      "%s %s, SE %.3f (table min %.3f, from SE %.3f), "
-                      "threshold %.2f dB",
-                      static_cast<double>(snr_low),
-                      modulationName(rec.mod), fecRateName(rec.fec),
-                      static_cast<double>(rec.spectral_eff_bps_hz),
-                      static_cast<double>(min_se),
-                      static_cast<double>(cur_se),
-                      static_cast<double>(rec.threshold_db));
-        CHECK(rec.fec != FECRate::None &&
-              want > 0.f &&
-              std::abs(rec.spectral_eff_bps_hz - want) < 1e-3f &&
-              std::abs(rec.spectral_eff_bps_hz - min_se) < 1e-3f &&
-              rec.spectral_eff_bps_hz < cur_se &&
-              rec.threshold_db + acfg.up_margin_db <= snr_low, msg);
-
-        // Dead channel: below EVERY threshold. The selector must still drop
-        // to the most robust entry — it used to hold the current mode, which
-        // is exactly the "leaves the link at 64-QAM 3/4 on a dead channel"
-        // failure this block exists to catch.
-        AMCSelector dead(acfg);
-        AMCEntry d{};
-        for (int i = 0; i < 4; ++i)
-            d = dead.recommend(min_thr - 10.f, Modulation::QAM64, FECRate::Rate_3_4);
-        std::snprintf(msg, sizeof(msg),
-                      "AMC 10 dB below the whole table drops to the most "
-                      "robust entry: %s %s (threshold %.2f, table min %.2f dB)",
-                      modulationName(d.mod), fecRateName(d.fec),
-                      static_cast<double>(d.threshold_db),
-                      static_cast<double>(min_thr));
-        CHECK(d.fec != FECRate::None &&
-              std::abs(d.threshold_db - min_thr) < 1e-4f &&
-              d.spectral_eff_bps_hz < cur_se, msg);
-    }
-
-    // #4 (SOTA): OLLA bias rises on failures, falls on successes.
-    {
-        AMCConfig oc;
-        oc.olla_enabled = true;
-        oc.olla_target_bler = 0.05f;
-        oc.olla_step_db = 0.2f;
-        AMCSelector olla(oc);
-        for (int i = 0; i < 10; ++i) olla.reportFrameResult(false);
-        float after_fail = olla.ollaBiasDb();
-        CHECK(after_fail > 0.5f, "OLLA bias rises after repeated failures");
-        for (int i = 0; i < 500; ++i) olla.reportFrameResult(true);
-        CHECK(olla.ollaBiasDb() < after_fail,
-              "OLLA bias falls back after sustained successes");
-    }
-}
-
 // Recovery tests for the MIMO detectors that previously had ZERO coverage
-// (#64/#65): 2×2 Alamouti STBC, MRC, ZF and MMSE spatial-mux detectors.
+// 2×2 Alamouti STBC, MRC, ZF and MMSE spatial-mux detectors.
 void test_mimo_detectors() {
     std::printf("[mimo_detectors]\n");
     auto close = [](ComplexSample a, ComplexSample b, float tol) {
@@ -986,7 +970,7 @@ void test_mimo_mod_layout() {
         // over h0 = h1 = 1 the recovered symbols ARE the transmitted ones
         // (the mimo_pipeline check above measures that common scale as
         // |k| = 1.000). The earlier expectation of 2x the reference was the
-        // unnormalised combiner's gain and could never have matched.
+        // unnormalized combiner's gain and could never have matched.
         for (size_t i = 0; i < n; ++i)
             if (std::abs(recovered[i] - ref[i]) > 1e-2f) ++sym_errors;
     }
@@ -1084,145 +1068,172 @@ void test_multi_stream() {
     coord.configureStream(1, cfg);
     CHECK(coord.activeCount() == 2, "Two streams enabled");
 
-    // Push some PCM, encode into a frame, ensure packets are queued
+    // One Opus frame of sound in each makes one packet of each.
     std::vector<float> pcm(960, 0.1f);
     coord.pushTX(0, pcm.data(), pcm.size());
     coord.pushTX(1, pcm.data(), pcm.size());
-    FrameBuilder fb(2048);
-    coord.encodeIntoFrame(fb);
-    CHECK(fb.usedBytes() > 0, "Multi-stream produces packets");
+    size_t from[2] = {}, bytes = 0, pairs = 0;
+    coord.encodeIntoPackets([](size_t, size_t) { return true; },
+                            [&](uint8_t id, const uint8_t*, size_t n) {
+                                if (id < 2) ++from[id];
+                                bytes += n;
+                                return true;
+                            },
+                            [&](uint8_t, const StereoFrame&, double) { ++pairs; return true; });
+    CHECK(from[0] == 1 && from[1] == 1 && bytes == 2 * 60 && pairs == 0,
+          "Multi-stream produces one packet of 24 kb/s for each stream");
 }
 
-// allocateForFrame() against what encodeIntoFrames() then really gets out,
-// frame after frame at the default geometry's period (108.5 ms): a verdict of
-// "fits" must mean no audio is dropped, and a configuration that needs more
-// packets than a frame's 4-bit count holds must not be called a fit. Short
-// Opus frames used to pass (5 ms: 22 packets per frame, 31 % of the audio
-// dropped behind a "fits").
+// allocateForByteRate() against what encodeIntoPackets() then really gets out, period after period of
+// 108.5 ms over a link of that many bytes a second: a verdict of "fits" must mean that no audio is
+// dropped, and one of "does not fit" that some is. A voice stream in stereo is two packets a frame,
+// and both headers must be in the plan.
 void test_multi_stream_allocation() {
     std::printf("[multi_stream_allocation]\n");
-    struct Case { int streams; uint32_t frame_ms; size_t cap; };
+    struct Case { int streams; uint32_t frame_ms; uint8_t channels; double rate; bool fits; };
     const Case cases[] = {
-        {1,  5, 162},   // 22 packets per frame: over the packet limit
-        {2, 10, 247},   // 22: over the packet limit
-        {3, 20, 247},   // 18: over the limit, and short of bytes too
-        {2, 20, 247},   // 12: fits
-        {1, 10, 247},   // 11: fits
+        {1,  5, 1, 1200.0, false},   // 200 headers a second take 800 of it, and Opus's least is 800 more
+        {1,  5, 1, 2400.0, true},
+        {2, 10, 1, 2300.0, false},   // two streams of the least rate and their headers need 2400
+        {2, 10, 1, 2500.0, true},
+        {3, 20, 1, 2300.0, false},   // 2850 needed
+        {3, 20, 1, 3000.0, true},
+        {1, 20, 2, 2300.0, true},    // a pair just above its limit
+        {1, 20, 2, 8200.0, true},
+        {2, 10, 2, 9000.0, true},
     };
     const double T = 0.1085;
+    constexpr size_t kHeader = kPacketOverheadBytes;
     for (const Case& c : cases) {
         MultiStreamCoordinator ms;
         for (int i = 0; i < c.streams; ++i) {
             StreamConfig sc;
             sc.enabled = true; sc.frame_ms = c.frame_ms;
-            sc.sample_rate = 48000; sc.channels = 1;
+            sc.sample_rate = 48000; sc.channels = c.channels;
+            sc.app = OpusApplication::VoIP;
             ms.configureStream(static_cast<size_t>(i), sc);
         }
         FrameAllocation fa;
-        const bool fit = ms.allocateForFrame(c.cap, T * 1.01, &fa);
+        const bool fit = ms.allocateForByteRate(c.rate / 1.01, kHeader, 0xFFFFFFFFu, &fa);
         std::array<double, MAX_STREAMS> carry{};
-        for (int f = 0; f < 100; ++f) {
+        double credit = 0.0;
+        size_t packets = 0, pairs = 0;
+        for (int f = 0; f < 200; ++f) {
             for (int i = 0; i < c.streams; ++i) {
                 carry[static_cast<size_t>(i)] += T * 48000.0;
                 const size_t n = static_cast<size_t>(carry[static_cast<size_t>(i)]);
                 carry[static_cast<size_t>(i)] -= static_cast<double>(n);
-                std::vector<float> pcm(n);
-                for (size_t k = 0; k < n; ++k)
+                std::vector<float> pcm(n * c.channels);
+                for (size_t k = 0; k < pcm.size(); ++k)
                     pcm[k] = 0.1f * std::sin(0.01f * static_cast<float>(k + static_cast<size_t>(f) * n));
-                ms.pushTX(static_cast<size_t>(i), pcm.data(), n);
+                ms.pushTX(static_cast<size_t>(i), pcm.data(), pcm.size());
             }
-            FrameBuilder fb(c.cap);
-            ms.encodeIntoFrames(fb, nullptr, false);
+            credit += c.rate * T;
+            const auto cost = [](size_t n) { return static_cast<double>(n + kHeader); };
+            ms.encodeIntoPackets(
+                [&](size_t n, size_t side) { return credit >= cost(n) + (side ? cost(side) : 0.0); },
+                [&](uint8_t, const uint8_t*, size_t n) { credit -= cost(n); ++packets; return true; },
+                [&](uint8_t, const StereoFrame& p, double) {
+                    credit -= cost(p.mid.size()) + cost(p.side.size());
+                    packets += 2;
+                    ++pairs;
+                    return true;
+                });
         }
         uint64_t dropped = 0;
         for (int i = 0; i < c.streams; ++i) dropped += ms.droppedPackets(static_cast<size_t>(i));
-        const bool over = fa.packets_per_frame > MAX_PACKETS_PER_FRAME;
+        const double per_second = 1000.0 / c.frame_ms * c.streams * c.channels;
         char label[200];
         std::snprintf(label, sizeof(label),
-                      "%d x %u ms in %zu B: %zu packets/frame, verdict %s (packet "
-                      "limit %d), %llu Opus frames dropped",
-                      c.streams, c.frame_ms, c.cap, fa.packets_per_frame,
-                      fit ? "fits" : "does not fit", fa.packet_limit ? 1 : 0,
+                      "%d x %u ms, %s, in %.0f B/s: verdict %s, %.0f packets/s planned, "
+                      "%llu Opus frames dropped",
+                      c.streams, c.frame_ms, c.channels == 2 ? "Mid and Side" : "mono", c.rate,
+                      fit ? "fits" : "does not fit", fa.packets_per_second,
                       static_cast<unsigned long long>(dropped));
-        CHECK(fa.packet_limit == over && fit == fa.fits() &&
-              (!over || !fit) && (!fit || dropped == 0), label);
+        CHECK(fit == c.fits && fit == fa.fits() && fit == (dropped == 0) &&
+              (!fit || std::fabs(fa.packets_per_second - per_second) < 1e-6) &&
+              (pairs > 0) == (c.channels == 2) && packets > 0, label);
     }
 }
 
-// Exercises the previously-untested RX half of MultiStreamCoordinator
-// (onParsedFrames, Mid/Side recombine rings, Opus FEC recovery) and locks
-// in the fix for the Mid/Side ring-desync family: for a stereo stream the
-// Mid and Side output rings must stay sample-for-sample frame-locked
-// regardless of whether the transmitted Side is present, missing, or the
-// Mid frame was FEC-recovered.
+// The receiving half: every Mid gives one block of L, R frames, whether its Side came, did not come,
+// or the Mid before it was lost and is rebuilt.
 void test_multi_stream_rx() {
     std::printf("[multi_stream_rx]\n");
     MultiStreamCoordinator coord;
     StreamConfig cfg;
     cfg.enabled     = true;
     cfg.sample_rate = 48000;
-    cfg.channels    = 2;          // stereo → Mid/Side split
+    cfg.channels    = 2;
     cfg.bitrate_bps = 64000;
     cfg.frame_ms    = 20;
+    cfg.app         = OpusApplication::VoIP;
     coord.configureStream(0, cfg);
 
     const size_t frame_samples = 48000 * 20 / 1000; // 960
-
-    // Distinct, non-trivial L/R so Side ≠ 0 and DTX doesn't suppress the
-    // packet (a constant/silent frame would be dropped by Opus DTX).
-    auto pushStereoFrame = [&]() {
+    size_t n = 0;
+    uint32_t pair = 0;
+    LinkPacket side, mid;
+    // One frame with different left and right, sent and, where asked, received.
+    const auto frame = [&](bool with_mid, bool with_side) {
         std::vector<float> lr(frame_samples * 2);
-        for (size_t i = 0; i < frame_samples; ++i) {
-            float t = static_cast<float>(i);
+        for (size_t i = 0; i < frame_samples; ++i, ++n) {
+            const float t = static_cast<float>(n % 480000);
             lr[2 * i + 0] = 0.3f * std::sin(0.05f * t);             // L
             lr[2 * i + 1] = 0.2f * std::sin(0.09f * t + 0.5f);      // R
         }
         coord.pushTX(0, lr.data(), lr.size());
+        bool made = false;
+        coord.encodeIntoPackets([](size_t, size_t) { return true; },
+                                [](uint8_t, const uint8_t*, size_t) { return true; },
+                                [&](uint8_t, const StereoFrame& f, double) {
+                                    made = true;
+                                    LinkPacket p;
+                                    p.pair_known = true;
+                                    p.pair = pair++;
+                                    p.role = PacketRole::Side;
+                                    p.data = f.side;
+                                    side = p;
+                                    p.role = PacketRole::Mid;
+                                    p.data = f.mid;
+                                    mid = p;
+                                    return true;
+                                });
+        if (with_side) coord.onPacket(side);
+        if (with_mid) coord.onPacket(mid);
+        return made;
+    };
+    const auto drain = [&]() {
+        std::vector<float> lr(2 * 48000);
+        lr.resize(2 * coord.pullRXFrames(0, lr.data(), 48000));
+        return lr;
+    };
+    const auto width = [](const std::vector<float>& lr) {
+        double p = 0.0;
+        for (size_t i = 0; i + 1 < lr.size(); i += 2) {
+            const double d = static_cast<double>(lr[i]) - lr[i + 1];
+            p += d * d;
+        }
+        return std::sqrt(p / static_cast<double>(std::max<size_t>(1, lr.size() / 2)));
     };
 
-    auto parse = [](const ByteVec& bytes, ParsedFrame& pf) {
-        FrameParser::parse(bytes, pf);
-    };
+    CHECK(frame(true, true) && coord.rxAvailable(0) == frame_samples,
+          "RX: a Side and its Mid give one frame's samples of left and right");
+    for (int k = 0; k < 24; ++k) frame(true, true);
+    CHECK(coord.rxAvailable(0) == 25 * frame_samples && width(drain()) > 0.1 &&
+              coord.rxImage(0).kind == StreamAudio::Stereo,
+          "RX: left and right differ, and the stream reads Stereo");
 
-    // --- Case 1: Mid + Side both present → rings frame-locked ---
-    {
-        pushStereoFrame();
-        FrameBuilder mfb(4096), sfb(4096);
-        coord.encodeIntoFrames(mfb, &sfb, /*hier_active=*/true);
-        ParsedFrame mpf, spf;
-        parse(mfb.build(1, FECRate::Rate_1_2, Modulation::QPSK), mpf);
-        parse(sfb.build(1, FECRate::Rate_1_2, Modulation::QPSK), spf);
-        coord.onParsedFrames(mpf, &spf);
-        CHECK(coord.rxAvailable(0) > 0, "RX: Mid ring received samples");
-        CHECK(coord.rxAvailable(0) == coord.sideRxAvailable(0),
-              "RX: Mid+Side present → rings frame-locked");
-    }
+    frame(true, false);
+    CHECK(coord.rxAvailable(0) == frame_samples, "RX: a Mid without its Side gives as many");
+    (void)drain();
 
-    // --- Case 2: Mid present, Side absent → silence-filled, still locked ---
-    {
-        pushStereoFrame();
-        FrameBuilder mfb(4096);
-        coord.encodeIntoFrame(mfb);   // Mid only (no Side frame)
-        ParsedFrame mpf;
-        parse(mfb.build(2, FECRate::Rate_1_2, Modulation::QPSK), mpf);
-        coord.onParsedFrames(mpf, nullptr);   // no Side at all
-        CHECK(coord.rxAvailable(0) == coord.sideRxAvailable(0),
-              "RX: Side-missing → rings stay frame-locked (silence fill)");
-    }
-
-    // --- Case 3: Mid loss then FEC recovery on the next frame ---
-    {
-        coord.onFrameLost();          // mark stream lost
-        pushStereoFrame();
-        FrameBuilder mfb(4096), sfb(4096);
-        coord.encodeIntoFrames(mfb, &sfb, /*hier_active=*/true);
-        ParsedFrame mpf, spf;
-        parse(mfb.build(3, FECRate::Rate_1_2, Modulation::QPSK), mpf);
-        parse(sfb.build(3, FECRate::Rate_1_2, Modulation::QPSK), spf);
-        coord.onParsedFrames(mpf, &spf);
-        CHECK(coord.rxAvailable(0) == coord.sideRxAvailable(0),
-              "RX: FEC-recovered Mid frame → rings stay frame-locked");
-    }
+    coord.onFrameLostDuration(0.02);
+    frame(false, false);
+    CHECK(coord.rxAvailable(0) == 0, "RX: a lost frame plays nothing by itself");
+    frame(true, true);
+    CHECK(coord.rxAvailable(0) == 2 * frame_samples,
+          "RX: the lost frame is rebuilt with the next one, so time does not slip");
 }
 
 } // anonymous
@@ -1244,9 +1255,9 @@ int main() {
     test_integer_cfo_diagnostic();
     test_simd_dispatch();
     test_phase_tracker();
+    test_search_and_decoder_kernels();
     test_sro();
     test_sync_fsm();
-    test_amc();
     test_alamouti();
     test_mimo_detectors();
     test_mimo_pipeline();

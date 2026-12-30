@@ -74,8 +74,8 @@ inline QColor statusColor(float snr_db, float threshold) {
 // The Qt stylesheet covers every widget Qt paints for us, but nine widgets
 // draw their own instrument faces with QPainter/GL and cannot see a
 // stylesheet. They ask these accessors for their surface, grid and neutral
-// text colours instead of using the dark constants directly, so the light
-// theme reaches them too. Signal colours (C_SIGNAL / C_OK / C_WARNING /
+// text colors instead of using the dark constants directly, so the light
+// theme reaches them too. Signal colors (C_SIGNAL / C_OK / C_WARNING /
 // C_ERROR / C_PILOT) are deliberately theme-independent: they carry meaning
 // and read correctly on both grounds.
 //
@@ -93,7 +93,7 @@ inline Theme theme()          { return themeRef(); }
 inline void  setTheme(Theme t) { themeRef() = t; }
 inline bool  isLight()        { return themeRef() == Theme::Light; }
 
-/** Pick between a dark-theme and a light-theme colour. */
+/** Pick between a dark-theme and a light-theme color. */
 inline QColor themed(const QColor& dark, const QColor& light) {
     return isLight() ? light : dark;
 }
@@ -110,10 +110,10 @@ inline QColor plotBorder()  { return themed(BORDER_DIM, QColor(0xD8, 0xD8, 0xDC)
 inline QColor plotText()    { return themed(TEXT_PRIMARY,   QColor(0x1C, 0x1C, 0x1E)); }
 inline QColor plotTextDim() { return themed(TEXT_SECONDARY, QColor(0x6E, 0x6E, 0x73)); }
 inline QColor plotTextFaint(){return themed(TEXT_TERTIARY,  QColor(0x9A, 0x9A, 0xA0)); }
-// --- Semantic text colours for inline (per-widget) stylesheets ---
+// --- Semantic text colors for inline (per-widget) stylesheets ---
 // A widget's own stylesheet outranks the application sheet, so labels that
-// set their colour with setStyleSheet() cannot be reached by the light
-// override block and must ask for the colour instead.
+// set their color with setStyleSheet() cannot be reached by the light
+// override block and must ask for the color instead.
 inline QColor textOk()    { return themed(C_OK,          QColor(0x1B, 0x7F, 0x35)); }
 inline QColor textWarn()  { return themed(C_WARNING,     QColor(0x9A, 0x61, 0x00)); }
 inline QColor textError() { return themed(C_ERROR,       QColor(0xC4, 0x1E, 0x12)); }
@@ -172,7 +172,7 @@ QLabel#bigValue {
     font-family: "SF Mono", "Menlo", "DejaVu Sans Mono", monospace;
     font-weight: 300;
 }
-/* Status colours darkened for contrast against a white ground — the dark
+/* Status colors darkened for contrast against a white ground — the dark
    sheet's #30D158 / #FF9F0A sit at ~1.8:1 on #F5F5F7. */
 QLabel#statusGood  { color: #1B7F35; }
 QLabel#statusWarn  { color: #9A6100; }
@@ -614,7 +614,7 @@ QLabel#statusGood  { color: #30D158; }
 QLabel#statusWarn  { color: #FF9F0A; }
 QLabel#statusError { color: #FF453A; }
 QLabel#statusMuted { color: #8E8E93; }
-/* Status colour on a readout that keeps its own id (and with it its size
+/* Status color on a readout that keeps its own id (and with it its size
    and font): set the dynamic property "status" to good / warn / error.
    The id must appear in the selector or #bigValue / #valueLabel would
    outrank it. */
