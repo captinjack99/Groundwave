@@ -446,7 +446,7 @@ void testAgainstToolsAt(QCoreApplication& app, Modulation mod, FECRate rate,
                   tone_s, want_pk);
     check(std::fabs(static_cast<double>(got.received) - want_pk) <= tol_pk, m);
 #else
-    (void)app;
+    (void)app; (void)mod; (void)rate; (void)tag;
     std::printf("  NOT RUN: gw_encode and gw_decode were not built (GW_ENCODE_EXE and "
                 "GW_DECODE_EXE are not defined)\n");
 #endif
