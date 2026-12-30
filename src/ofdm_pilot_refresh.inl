@@ -2,7 +2,7 @@
 // offset, and the start of the pooled estimate from the pilots of every frame.
 // Part of ofdm.cpp.
 
-void OFDMDemodulator::refineCellNoise(const ComplexBuf& cells, const std::vector<float>& h2, const ComplexBuf& points, std::vector<float>& nv) {
+void OFDMDemodulator::refineCellNoise(ComplexBuf& cells, const std::vector<float>& h2, const ComplexBuf& points, std::vector<float>& nv) {
     const size_t Nd = alloc_.dataCount(), N = p_.fft_size;
     if (Nd == 0 || cells.size() < Nd || h2.size() != cells.size() || nv.size() != cells.size()) return;
     if (cn_bin_.empty()) {
@@ -26,24 +26,35 @@ void OFDMDemodulator::refineCellNoise(const ComplexBuf& cells, const std::vector
     const size_t S = cells.size() / Nd;
     std::vector<double> loud;
     cn_.loudSymbols(cells.data(), h2.data(), S, Nd, static_cast<double>(noise_var_), loud);
-    const std::vector<float>* power = &h2;
-    std::vector<float> less;
-    if (std::any_of(loud.begin(), loud.end(), [](double w) { return w > 0.0; })) {
-        less = h2;
+    std::vector<float> power = h2;
+    if (std::any_of(loud.begin(), loud.end(), [](double w) { return w > 0.0; }))
         for (size_t j = 0; j < S * Nd; ++j) {
             const double v = cn_.have() ? static_cast<double>(noise_bin_[alloc_.data_indices[j % Nd]]) : static_cast<double>(noise_var_);
-            if (v > 0.0) less[j] = static_cast<float>(static_cast<double>(h2[j]) * v / (v + loud[j / Nd]));
+            if (v > 0.0) power[j] = static_cast<float>(static_cast<double>(h2[j]) * v / (v + loud[j / Nd]));
         }
-        power = &less;
-    }
-    cn_.feedCells(cells.data(), power->data(), S, Nd, static_cast<double>(noise_var_));
+    cn_.feedCells(cells.data(), power.data(), S, Nd, static_cast<double>(noise_var_));
     cn_.settle();
     // What a cell sees holds the error of the channel estimate too. The figures
     // the estimators judge themselves by stay the pilots' (refreshFromPilots):
     // an estimate gone wrong must not raise the noise it is measured against.
     for (size_t c = 0; c < cn_bin_.size(); ++c) noise_bin_[cn_bin_[c]] = static_cast<float>(std::exp(cn_.lnVar(c)));
-    for (size_t j = 0; j < nv.size(); ++j)
-        if (h2[j] > 0.f) nv[j] = (noise_bin_[alloc_.data_indices[j % Nd]] + static_cast<float>(loud[j / Nd])) / h2[j];
+    // What the channel estimate misses between the pilots, the cells tell, and
+    // the decoder has them without it. The noise above keeps it: an estimate gone
+    // wrong is known by the cells that do not fit it, and must go on being so.
+    std::vector<std::complex<double>> gain;
+    cn_.gains(cells.data(), power.data(), S, Nd, static_cast<double>(noise_var_), gain);
+    for (size_t i = 0; i < Nd; ++i) {
+        const std::complex<double> g = gain[i];
+        double heard = 0.0, among = 0.0;
+        for (size_t j = i; j < S * Nd; j += Nd) if (h2[j] > 0.f) { heard += static_cast<double>(h2[j]); among += 1.0; }
+        const double v = static_cast<double>(noise_bin_[alloc_.data_indices[i]]);
+        const double own = std::max(v - std::norm(g - 1.0) * heard / std::max(among, 1.0), 0.5 * v);
+        for (size_t s = 0, j = i; s < S; ++s, j += Nd) {
+            if (!(h2[j] > 0.f)) continue;
+            nv[j] = static_cast<float>((own + loud[s]) / (static_cast<double>(h2[j]) * std::norm(g)));
+            cells[j] = ComplexSample(std::complex<double>(cells[j]) / g);
+        }
+    }
     // The pilots by their noise, the mean weight one. A tone that stands right on
     // a pilot leaves nothing on the cells beside it, and they give it away as
     // little as they would a clean one: a pilot that scatters far more than they
@@ -259,9 +270,17 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
         return m / static_cast<double>(np);
     };
     // Delays a receiver may see: the window stands inside the prefix.
-    double gap = 0.0; size_t gn = 0;
-    for (size_t k = 0; k + 1 < np; ++k) if (f[k + 1] - f[k] <= static_cast<double>(p_.pilot_spacing) + 0.5) { gap += f[k + 1] - f[k]; ++gn; }
-    const double alias = gn ? N * static_cast<double>(gn) / gap : N;
+    // A path's image lies one period of the usual pilot spacing away. The mean
+    // spacing will not do: with few pilots the closer ones, beside 0 Hz and at
+    // the band's ends, put its period where no image is.
+    std::vector<size_t> times_seen(gaps.size(), 0);
+    for (size_t k = 1; k < np; ++k) ++times_seen[gap_of[k]];
+    double spacing = N; size_t seen_most = 0;
+    for (size_t i = 0; i < gaps.size(); ++i) {
+        if (gaps[i] > static_cast<double>(p_.pilot_spacing) + 0.5) continue;   // from one run to the next
+        if (times_seen[i] > seen_most || (times_seen[i] == seen_most && gaps[i] > spacing)) { seen_most = times_seen[i]; spacing = gaps[i]; }
+    }
+    const double alias = seen_most ? N / spacing : N;
     const double half = std::min(0.75 * cp, 0.48 * alias), mid = 0.5 * cp;
     const double ds = 0.25 * N / span;
     // The same energy, each row by itself or all together, at every delay
@@ -794,6 +813,7 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
                 consider(grow(pair, false));
             }
         }
+        Fit kept;   // the paths known, where others have suited the pilots better
         if (!prof_.paths.empty()) {
             // The paths known, where they are held. One delay alone can match
             // best at a place where no path is: two paths against each other
@@ -809,6 +829,7 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
             const double v = std::min(each(best_fit), each(held));
             if (held.left + v * chance * static_cast<double>(held.terms()) <=
                 best_fit.left + v * chance * static_cast<double>(best_fit.terms())) best_fit = std::move(held);
+            else kept = std::move(held);
         }
         if (alias < 2.0 * std::max(half, cp) && !best_fit.del.empty() && 2.0 * std::max(half, cp) / ds * n * n <= kOpenPathsWork) {
             // The pilots stand on the same carriers in every symbol: over more
@@ -910,6 +931,68 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
                     best_fit.del = to.d;
                     solve(best_fit.del, best_fit.r, best_fit.g);
                     best_fit.left = power(best_fit.r);
+                }
+            }
+            // A weak path taken for its image one period of the grid away suits the
+            // pilots as well, and between them it is too little for the limit
+            // above: a filter's pair of echoes 25 dB below the channel leaves an
+            // error of -19 dB, more than a dense constellation bears. So every path
+            // but the strongest is held against its images, the others fitted anew
+            // beside each. What the pilots have left over does not judge here: a
+            // filter's delays are no few paths, and the wrong set may well come
+            // nearer to it. The data carriers do, where a set suits them in the end:
+            // under a burst or another station none does. The strongest stays: the
+            // power does not tell its move by a period from that of all the others
+            // the other way. The paths known before are held against the new ones
+            // the same way.
+            if (!s.power.empty() && now.off > limit) by(best_fit.take);   // the search may have left other pilots in
+            if (!s.power.empty() && best_fit.del.size() > 1 && best_fit.del.size() <= s.most()) {
+                Fit at = best_fit;
+                take = at.take;
+                double off = s.weigh(at.del).off;
+                bool moved = false;
+                const double by_chance = kImageGain / (w * static_cast<double>(s.power.size()));
+                if (!kept.del.empty()) {
+                    const bool others = kept.take != take;   // each set with the pilots it was fitted to
+                    if (others) by(kept.take);
+                    const double o = s.weigh(kept.del).off;
+                    if (o < off - by_chance) {
+                        at = std::move(kept);
+                        take = at.take;
+                        off = o; moved = true;
+                    } else if (others) by(take);
+                }
+                for (size_t pass = 0; std::isfinite(off) && pass < best_fit.del.size(); ++pass) {
+                    const size_t L = at.del.size();
+                    std::vector<double> loud(L, 0.0);
+                    for (size_t q = 0; q < W * L; ++q) loud[q % L] += std::norm(at.g[q]);
+                    const size_t loudest = static_cast<size_t>(std::max_element(loud.begin(), loud.end()) - loud.begin());
+                    Fit to;
+                    double least = off - by_chance;
+                    for (size_t l = 0; l < L; ++l) {
+                        if (l == loudest) continue;
+                        for (const double by_one : {-alias, alias})
+                            for (double d = at.del[l] + by_one; d >= s.lo && d <= s.hi; d += by_one) {
+                                if (crowded(at.del, d, l)) continue;
+                                Fit q;
+                                q.take = at.take; q.apart = at.apart;
+                                q.del = at.del; q.del[l] = d;
+                                if (!(s.weigh(q.del).off < off)) continue;   // no better as it is: not worth a fit
+                                solve(q.del, q.r, q.g);
+                                q.left = settle(q.del, q.r, q.g, power(q.r));
+                                const double o = s.weigh(q.del).off;
+                                if (o < least) { least = o; to = std::move(q); }
+                            }
+                    }
+                    if (to.del.empty()) break;
+                    at = std::move(to);
+                    off = least;
+                    moved = true;
+                }
+                if (moved && off <= limit) {
+                    best_fit = std::move(at);
+                    out.open = false;
+                    pr_tries_ = 0;
                 }
             }
         }

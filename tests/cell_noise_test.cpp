@@ -1,5 +1,5 @@
 // The noise of every carrier read from the data cells (CellNoise): known levels
-// found again, and the arithmetic of four floats at a time. Built twice, with
+// found again, what a carrier's gain is wrong by, and the arithmetic of four floats at a time. Built twice, with
 // the vector instructions and with the plain loop (GW_CELL_NOISE_PLAIN).
 
 #include "cell_noise.hpp"
@@ -145,8 +145,65 @@ void loud(int side, double down, double by, const char* name) {
     check(off <= 12 && false_loud == 0 && moved == 0, std::string(name) + ": loud symbols are found, and no other");
 }
 
+/// 62 carriers of 42 symbols, the first 20 of them 6 dB weaker and only there as
+/// neighbors, noise `down` dB under the cells of the others, each carrier's gain
+/// off by an error of `wrong` dB that swings from carrier to carrier, as between
+/// pilots 8 apart. What is left of it once the cells have told it, and what is
+/// made up where there is none, both in dB under the cells.
+void gains(int side, double down, double wrong, double left_most, double made_most, const char* name) {
+    ComplexBuf points;
+    double p = 0.0;
+    for (int i = 0; i < side; ++i)
+        for (int q = 0; q < side; ++q) {
+            const float a = static_cast<float>(2 * i - side + 1), b = static_cast<float>(2 * q - side + 1);
+            points.push_back({a, b}); p += a * a + b * b;
+        }
+    const float scale = static_cast<float>(std::sqrt(static_cast<double>(points.size()) / p));
+    for (ComplexSample& c : points) c *= scale;
+    constexpr size_t K = 62, S = 42;
+    std::vector<int> freq, data;
+    for (size_t k = 0; k < K; ++k) { freq.push_back(static_cast<int>(k) - 31); data.push_back(static_cast<int>(k)); }
+    CellNoise n;
+    n.setCarriers(freq, data);
+    n.setPoints(points);
+    std::mt19937 rng(5);
+    std::normal_distribution<double> g(0.0, std::sqrt(0.5));
+    const double v = std::pow(10.0, -0.1 * down);
+    double left = 0.0, made = 0.0;
+    ComplexBuf cells(K * S);
+    std::vector<float> h2(K * S);
+    std::vector<std::complex<double>> got;
+    constexpr int kFrames = 100;
+    for (int f = 0; f < kFrames; ++f)
+        for (const bool off : {true, false}) {
+            const double turn = 0.37 * f;
+            const auto gain = [&](size_t k) {
+                return off ? 1.0 + std::sqrt(2.0) * std::pow(10.0, 0.05 * wrong) * std::sin(0.3927 * static_cast<double>(k) + turn) * std::polar(1.0, 0.1 * static_cast<double>(k) + turn)
+                           : std::complex<double>(1.0, 0.0);
+            };
+            for (size_t s = 0; s < S; ++s)
+                for (size_t k = 0; k < K; ++k) {
+                    const double pw = k < 20 ? 0.25 : 1.0;   // a channel 6 dB weaker, and so much more noise
+                    const std::complex<double> y = gain(k) * std::complex<double>(points[rng() % points.size()]) + std::sqrt(v / pw) * std::complex<double>(g(rng), g(rng));
+                    cells[s * K + k] = ComplexSample(y); h2[s * K + k] = static_cast<float>(pw);
+                }
+            n.gains(cells.data(), h2.data(), S, K, v, got);
+            double e = 0.0;
+            for (size_t k = 20; k < K; ++k) e += std::norm(got[k] - gain(k)) / static_cast<double>(K - 20) / kFrames;
+            (off ? left : made) += e;
+        }
+    left = 10.0 * std::log10(left); made = 10.0 * std::log10(made);
+    std::printf("  %s: a gain error of %.0f dB, %.1f dB left; where there is none, %.1f dB made up\n", name, wrong, left, made);
+    check(left < left_most, std::string(name) + ": the gains are read from the cells");
+    check(made < made_most, std::string(name) + ": and none are made up");
+}
+
 int main() {
     exponential();
+    gains(8, 20.0, -24.0, -34.0, -43.0, "64-QAM");
+    gains(16, 26.0, -28.0, -37.0, -48.0, "256-QAM");
+    gains(4, 14.0, -18.0, -28.0, -37.0, "16-QAM");
+    gains(2, 3.0, -14.0, -16.5, -27.0, "QPSK");
     levels(2, 20.0, 0.2, 0.6, "QPSK");
     levels(4, 20.0, 0.2, 0.6, "16-QAM");
     levels(16, 30.0, 0.65, 2.0, "256-QAM");

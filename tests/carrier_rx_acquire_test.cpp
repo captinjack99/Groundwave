@@ -196,16 +196,21 @@ size_t frameOf(const Stream& s, size_t from, const CarrierAcquireInfo& info, dou
 // twice and not once. So now and then a sample differs in its last bit, and the
 // measured numbers with it.
 constexpr double kRounding = 1e-4;
+// The gain read from the data cells goes by a table, and a last bit may fall on
+// its next step: 0.0005 dB of the error vector in one frame of 39.
+constexpr double kRoundingEvm = 1e-2;
 
 /// The same records, `from_hold` apart when `hold_too` is false: every count
-/// equal, and the measured numbers within `tolerance` of each other (0: equal).
+/// equal, and the measured numbers within `tolerance` of each other (0: equal),
+/// the error vector within kRoundingEvm.
 bool sameFrames(const std::vector<CarrierRxFrame>& a, const std::vector<CarrierRxFrame>& b, bool hold_too,
                 double tolerance = 0.0) {
     if (a.size() != b.size()) return false;
-    auto differ = [&](float u, float v) {
+    auto differ_by = [](float u, float v, double most) {
         if (std::isnan(u) || std::isnan(v)) return std::isnan(u) != std::isnan(v);
-        return std::fabs(static_cast<double>(u) - v) > tolerance * std::max(1.0, std::fabs(static_cast<double>(u)));
+        return std::fabs(static_cast<double>(u) - v) > most * std::max(1.0, std::fabs(static_cast<double>(u)));
     };
+    auto differ = [&](float u, float v) { return differ_by(u, v, tolerance); };
     for (size_t i = 0; i < a.size(); ++i) {
         const CarrierRxFrame &p = a[i], &q = b[i];
         if (p.superframe != q.superframe || p.counter != q.counter || p.mode != q.mode || p.samples != q.samples ||
@@ -213,7 +218,8 @@ bool sameFrames(const std::vector<CarrierRxFrame>& a, const std::vector<CarrierR
             (hold_too && p.from_hold != q.from_hold) || p.stream.completed != q.stream.completed ||
             p.stream.decoded != q.stream.decoded || p.stream.failed != q.stream.failed ||
             p.stream.lost != q.stream.lost || p.stream.first_codeword != q.stream.first_codeword ||
-            differ(p.power, q.power) || differ(p.snr_db, q.snr_db) || differ(p.evm_db, q.evm_db) ||
+            differ(p.power, q.power) || differ(p.snr_db, q.snr_db) ||
+            differ_by(p.evm_db, q.evm_db, tolerance > 0.0 ? kRoundingEvm : 0.0) ||
             differ(p.word_power, q.word_power))
             return false;
     }

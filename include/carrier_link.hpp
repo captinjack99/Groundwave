@@ -626,7 +626,7 @@ struct CarrierRxFrame {
     bool     had_preamble = false;  ///< a preamble preceded this frame
     float    power        = 0.f;    ///< mean |sample|^2 over the frame
     float    snr_db       = 0.f;    ///< demodulator's estimate at this frame
-    float    evm_db       = 0.f;    ///< data cells against their decisions; NaN when not decoded
+    float    evm_db       = 0.f;    ///< data cells, as the decoder has them, against their decisions; NaN when not decoded
     size_t   samples      = 0;      ///< samples consumed, preamble included
 
     // `evm_db` is over every data cell of the frame, set when the frame
@@ -1142,7 +1142,8 @@ public:
     float windowDelaySamples() const;
     /** Channel estimate per FFT bin at the last preamble. */
     const ComplexBuf& channelEstimate() const;
-    /** Equalized data cells of the last frame that completed a decoded
+    /** Data cells, equalized and as the decoder has them (the gain that the
+     *  channel estimate missed taken out), of the last frame that completed a decoded
      *  codeword (for a constellation display): every data cell of it. */
     const ComplexBuf& lastCells() const;
 

@@ -20,6 +20,7 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 #if (defined(_M_X64) || defined(__SSE2__)) && !defined(GW_CELL_NOISE_PLAIN)
@@ -82,6 +83,10 @@ public:
     static constexpr double kChange = 1e-3;      ///< chance of a change, a carrier and frame
     static constexpr int    kLoud = 14;          ///< steps of 3 dB a symbol may be louder by
     static constexpr size_t kLoudCells = 96;     ///< cells of a symbol that are asked, about
+    static constexpr int    kGainPasses = 4;     ///< of a carrier's cells, for its gain
+    static constexpr double kGainLeast = 12.0;   ///< cells that tell a gain, at least
+    static constexpr double kGainMost = 0.5;     ///< a gain is off by, at most: beyond that cells pass for other points
+    static constexpr size_t kGainSide = 3;       ///< carriers on either side that tell how much of a gain is noise
 
     /** Carriers in rising frequency: `freq` of each, `data` its place among
      *  the data carriers of a symbol or -1. */
@@ -239,6 +244,82 @@ public:
         for (double& x : w) x = std::max(0.0, x - all);
     }
 
+    /** The gain each carrier's cells still have: what the channel estimate is
+     *  wrong by there, the same in all `S` symbols. The estimate comes from the
+     *  pilots, and one that suits them can miss the carriers between them. The
+     *  cells tell: each is a point of the constellation, known nearly for sure
+     *  or by its likelihood, times that gain. `g` has one for every data carrier
+     *  of a symbol, 1 where nothing can be told from noise. `h2` and `guess` as
+     *  for feedCells(). */
+    void gains(const ComplexSample* cells, const float* h2, size_t S, size_t Nd, double guess, std::vector<std::complex<double>>& g) {
+        using cd = std::complex<double>;
+        g.assign(Nd, cd(1.0, 0.0));
+        const size_t K = freq_.size();
+        std::vector<double> z(K, -1.0);   // how far a gain is from one, in noise powers of its own; -1: not read
+        std::vector<double> lp(S);
+        for (size_t k = 0; k < K; ++k) {
+            if (data_[k] < 0) continue;
+            const size_t i = static_cast<size_t>(data_[k]);
+            const double lv = have_ ? lnv_[k] : std::log(std::max(guess, 1e-30));
+            double n = 0.0;
+            for (size_t s = 0; s < S; ++s) {
+                const ComplexSample y = cells[s * Nd + i];
+                const double p = static_cast<double>(h2[s * Nd + i]);
+                const bool use = p > 0.0 && std::isfinite(y.real()) && std::isfinite(y.imag());
+                lp[s] = use ? std::log(p) : std::numeric_limits<double>::infinity();
+                n += use;
+            }
+            if (n < kGainLeast) continue;
+            cd at(1.0, 0.0);
+            double xx = 0.0, left = 0.0, known = 0.0;
+            for (int pass = 0; pass < kGainPasses; ++pass) {
+                const cd turn = 1.0 / at;
+                const double la = std::log(std::norm(at));
+                cd xy(0.0, 0.0); double yy = 0.0;
+                cd pull(0.0, 0.0); double pulls = 0.0;
+                xx = 0.0;
+                for (size_t s = 0; s < S; ++s) {
+                    if (!std::isfinite(lp[s])) continue;
+                    const double p = static_cast<double>(h2[s * Nd + i]);
+                    const cd y(cells[s * Nd + i]), u = y * turn;
+                    const size_t t = static_cast<size_t>(std::clamp<long>(std::lround((lv - lp[s] - la) / kStep) + kTabLow, 0, kTabLevels - 1));
+                    double re = 0.0, im = 0.0, re2 = 0.0, im2 = 0.0;
+                    axis_[0].likely(u.real(), t, re, re2);
+                    axis_[1].likely(u.imag(), t, im, im2);
+                    const cd one = p * (y * cd(re, -im) - at * (re2 + im2));
+                    pull += one; pulls += std::norm(one);
+                    xy += p * y * cd(re, -im);
+                    xx += p * (re2 + im2);
+                    yy += p * std::norm(y);
+                }
+                if (!(xx > 0.0)) break;
+                known = pulls - std::norm(pull) / n;   // cells whose point is a guess tell less of the gain than their number
+                at = xy / xx;
+                left = yy - std::norm(at) * xx;
+                if (!(std::norm(at - 1.0) < kGainMost * kGainMost)) { xx = 0.0; break; }
+            }
+            if (!(xx > 0.0) || !(left > 0.0)) continue;
+            // The noise a gain read from all of `known` would have, less what the
+            // passes have not come to yet: from guessed points they come slowly.
+            const double v = left / (n - 1.0), part = std::clamp(known / (xx * v), 1e-6, 1.0);
+            const double come = 1.0 - std::pow(1.0 - part, kGainPasses);
+            z[k] = std::norm(at - 1.0) * known / (v * v * come * come);
+            g[i] = at;
+        }
+        // Read from so few cells a gain has noise of its own. The carriers about
+        // it say how much of what is read is that (Stein's estimate): where all
+        // of it is, the cells stay as they are.
+        for (size_t k = 0; k < K; ++k) {
+            if (data_[k] < 0) continue;
+            double sum = 0.0, c = 0.0;
+            if (z[k] >= 0.0)
+                for (size_t q = k - std::min(k, kGainSide); q <= std::min(k + kGainSide, K - 1); ++q)
+                    if (z[q] >= 0.0 && std::abs(freq_[q] - freq_[k]) <= static_cast<int>(2 * kGainSide)) { sum += z[q]; c += 1.0; }
+            cd& w = g[static_cast<size_t>(data_[k])];
+            w = 1.0 + (sum > 0.0 ? std::max(0.0, 1.0 - std::max(c - 1.0, 1.0) / sum) : 0.0) * (w - 1.0);
+        }
+    }
+
     /** What feedCells() gave joins the memory. */
     void settle() {
         const size_t K = freq_.size();
@@ -256,11 +337,14 @@ public:
 private:
     struct Axis {
         std::vector<double> lev;      // of the points, not negative
+        std::vector<double> pts;      // all of them
         double fine = 1.0, edge = 0.0, wide = 0.1;
         size_t n1 = 0, n2 = 300;
         std::vector<float> tab, nearest;
+        std::vector<std::vector<float>> mean;   // by level, made when asked for: a point's mean and mean square, given what was received
         void build(const std::vector<double>& all) {
             lev.clear();
+            pts = all; mean.assign(kTabLevels, std::vector<float>());
             double gap = 1e9, top = 0.0;
             for (size_t i = 0; i < all.size(); ++i) { if (all[i] >= -1e-6) lev.push_back(std::fabs(all[i])); if (i) gap = std::min(gap, all[i] - all[i - 1]); top = std::max(top, all[i]); }
             if (all.size() < 2) gap = 1.0;
@@ -278,12 +362,31 @@ private:
                 }
             }
         }
+        size_t place(float a) const {
+            if (a < edge) return std::min(n1 - 1, static_cast<size_t>(a / fine));
+            return n1 + std::min(n2 - 1, static_cast<size_t>(std::min((a - edge) / wide, 1e6)));
+        }
         const float* row(float a, float& d) const {
-            size_t r = 0;
-            if (a < edge) r = std::min(n1 - 1, static_cast<size_t>(a / fine));
-            else r = n1 + std::min(n2 - 1, static_cast<size_t>(std::min((a - edge) / wide, 1e6)));
+            const size_t r = place(a);
             d = a - nearest[r];
             return &tab[r * kTabLevels];
+        }
+        /** The point sent, given `y` and noise of level `t`: its mean and mean square. */
+        void likely(double y, size_t t, double& x, double& x2) {
+            std::vector<float>& m = mean[t];
+            if (m.empty()) {
+                m.resize(2 * (n1 + n2));
+                const double v = std::exp(kStep * (static_cast<double>(t) - kTabLow));
+                for (size_t r = 0; r < n1 + n2; ++r) {
+                    const double a = r < n1 ? (static_cast<double>(r) + 0.5) * fine : edge + (static_cast<double>(r - n1) + 0.5) * wide;
+                    const double q = static_cast<double>(nearest[r]);
+                    double w = 0.0, w1 = 0.0, w2 = 0.0;
+                    for (double p : pts) { const double e = std::exp(-((a - p) * (a - p) - (a - q) * (a - q)) / v); w += e; w1 += e * p; w2 += e * p * p; }
+                    m[2 * r] = static_cast<float>(w1 / w); m[2 * r + 1] = static_cast<float>(w2 / w);
+                }
+            }
+            const size_t r = place(static_cast<float>(std::fabs(y)));
+            x = std::copysign(static_cast<double>(m[2 * r]), y); x2 = static_cast<double>(m[2 * r + 1]);
         }
     };
     static std::vector<double> levels(std::vector<double> x) {
