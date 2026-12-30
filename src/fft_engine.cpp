@@ -7,6 +7,7 @@
  */
 
 #include "fft_engine.hpp"
+#include "four.hpp"
 #include <cmath>
 #include <stdexcept>
 #include <algorithm>
@@ -152,15 +153,17 @@ struct FFTEngine::Impl {
 // =========================================================================
 
 struct FFTEngine::Impl {
+    /// W_N^k as the stages take them, the real and the imaginary parts apart:
+    /// 1 for the first stage, 2 for the second, 4 for the third, and so on.
+    struct Twiddles { std::vector<float> re, im; };
     size_t N;
-    ComplexBuf twiddles;     // W_N^k for forward FFT
-    ComplexBuf twiddles_inv; // conjugate for inverse
+    Twiddles tw_fwd, tw_inv;     // the inverse has the conjugates
     std::vector<size_t> bit_rev; // bit-reversal permutation
+    std::vector<float> ar, ai, br, bi;   // the transform at hand
 
     explicit Impl(size_t n) : N(n) {
         // Precompute twiddle factors: W_N^k = exp(-j*2*pi*k/N)
-        twiddles.resize(N / 2);
-        twiddles_inv.resize(N / 2);
+        ComplexBuf w(N / 2);
         for (size_t k = 0; k < N / 2; ++k) {
             float angle = -2.0f * static_cast<float>(M_PI) * static_cast<float>(k) / static_cast<float>(N);
             // The cosine and sine are taken in double and rounded once to float:
@@ -169,9 +172,15 @@ struct FFTEngine::Impl {
             // between platforms. The angle stays the float it always was, so
             // the table is unchanged wherever the two runtimes already agreed.
             const double angle_d = static_cast<double>(angle);
-            twiddles[k] = ComplexSample(static_cast<float>(std::cos(angle_d)), static_cast<float>(std::sin(angle_d)));
-            twiddles_inv[k] = std::conj(twiddles[k]);
+            w[k] = ComplexSample(static_cast<float>(std::cos(angle_d)), static_cast<float>(std::sin(angle_d)));
         }
+        for (size_t half = 1; half < N; half <<= 1)
+            for (size_t k = 0; k < half; ++k) {
+                const ComplexSample& q = w[k * (N / (2 * half))];
+                tw_fwd.re.push_back(q.real()); tw_fwd.im.push_back(q.imag());
+                tw_inv.re.push_back(q.real()); tw_inv.im.push_back(-q.imag());
+            }
+        ar.resize(N); ai.resize(N); br.resize(N); bi.resize(N);
 
         // Precompute bit-reversal permutation
         size_t log2n = 0;
@@ -189,37 +198,52 @@ struct FFTEngine::Impl {
         }
     }
 
-    void transform(const ComplexBuf& input, ComplexBuf& output,
-                   const ComplexBuf& tw, float scale) {
+    /** Butterflies of `n` pairs: (ur, ui) and w times (xr, xi), their sum to
+     *  (sr, si) and their difference to (dr, di). `step` is 1 for a w of its
+     *  own for every pair, 0 for one w for all. */
+    static void butterflies(const float* wr, const float* wi, size_t step, const float* ur, const float* ui,
+                            const float* xr, const float* xi, float* sr, float* si, float* dr, float* di, size_t n) {
+        size_t j = 0;
+        for (; j + 4 <= n; j += 4) {
+            const Four cr = step ? Four::at(wr + j) : Four::of(wr[0]), ci = step ? Four::at(wi + j) : Four::of(wi[0]);
+            const Four pr = Four::at(xr + j), pi = Four::at(xi + j), qr = Four::at(ur + j), qi = Four::at(ui + j);
+            const Four tr = cr * pr - ci * pi, ti = cr * pi + ci * pr;
+            (qr + tr).to(sr + j); (qi + ti).to(si + j);
+            (qr - tr).to(dr + j); (qi - ti).to(di + j);
+        }
+        for (; j < n; ++j) {
+            const float cr = wr[step * j], ci = wi[step * j], pr = xr[j], pi = xi[j], qr = ur[j], qi = ui[j];
+            const float tr = cr * pr - ci * pi, ti = cr * pi + ci * pr;
+            sr[j] = qr + tr; si[j] = qi + ti;
+            dr[j] = qr - tr; di[j] = qi - ti;
+        }
+    }
+
+    void transform(const ComplexBuf& input, ComplexBuf& output, const Twiddles& tw, float scale) {
         output.resize(N);
+        for (size_t i = 0; i < N; ++i) { ar[i] = input[i].real(); ai[i] = input[i].imag(); }
 
-        // Bit-reversal copy
-        for (size_t i = 0; i < N; ++i) {
-            output[bit_rev[i]] = input[i];
+        // The first two stages pair samples N/2 and N/4 apart, before the
+        // permutation, where they lie side by side; the others after it.
+        const size_t H = N / 2, Q = N / 4;
+        const float *wr = tw.re.data(), *wi = tw.im.data();
+        butterflies(wr, wi, 0, &ar[0], &ai[0], &ar[H], &ai[H], &ar[0], &ai[0], &ar[H], &ai[H], H);
+        for (size_t k = 0; k < 2; ++k) {
+            const size_t at = k * H;
+            butterflies(wr + 1 + k, wi + 1 + k, 0, &ar[at], &ai[at], &ar[at + Q], &ai[at + Q],
+                        &ar[at], &ai[at], &ar[at + Q], &ai[at + Q], Q);
         }
-
-        // Butterfly stages
-        for (size_t half = 1; half < N; half <<= 1) {
-            size_t step = half << 1;
-            size_t tw_step = N / step; // twiddle index stride
-
-            for (size_t group = 0; group < N; group += step) {
-                for (size_t k = 0; k < half; ++k) {
-                    ComplexSample w = tw[k * tw_step];
-                    ComplexSample u = output[group + k];
-                    ComplexSample t = w * output[group + k + half];
-                    output[group + k]        = u + t;
-                    output[group + k + half] = u - t;
-                }
-            }
+        for (size_t i = 0; i < N; ++i) { br[bit_rev[i]] = ar[i]; bi[bit_rev[i]] = ai[i]; }
+        for (size_t half = 4; half < N; half <<= 1) {
+            const float *vr = wr + half - 1, *vi = wi + half - 1;
+            for (size_t g = 0; g < N; g += 2 * half)
+                butterflies(vr, vi, 1, &br[g], &bi[g], &br[g + half], &bi[g + half],
+                            &br[g], &bi[g], &br[g + half], &bi[g + half], half);
         }
-
-        // Apply scaling
-        if (scale != 1.0f) {
-            for (size_t i = 0; i < N; ++i) {
-                output[i] *= scale;
-            }
-        }
+        if (scale != 1.0f)
+            for (size_t i = 0; i < N; ++i) output[i] = ComplexSample(br[i] * scale, bi[i] * scale);
+        else
+            for (size_t i = 0; i < N; ++i) output[i] = ComplexSample(br[i], bi[i]);
     }
 };
 
@@ -247,7 +271,7 @@ void FFTEngine::forward(const ComplexBuf& input, ComplexBuf& output) {
 #ifdef GW_USE_FFTW3
     impl_->transform(input, output, /*inverse=*/false, 1.0f);
 #else
-    impl_->transform(input, output, impl_->twiddles, 1.0f);
+    impl_->transform(input, output, impl_->tw_fwd, 1.0f);
 #endif
 }
 
@@ -259,7 +283,7 @@ void FFTEngine::inverse(const ComplexBuf& input, ComplexBuf& output) {
     impl_->transform(input, output, /*inverse=*/true,
                      1.0f / static_cast<float>(size_));
 #else
-    impl_->transform(input, output, impl_->twiddles_inv,
+    impl_->transform(input, output, impl_->tw_inv,
                      1.0f / static_cast<float>(size_));
 #endif
 }

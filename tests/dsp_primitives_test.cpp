@@ -16,6 +16,7 @@
 #include "squelch.hpp"
 #include "zadoff_chu.hpp"
 #include "integer_cfo.hpp"
+#include "ldpc.hpp"
 #include "ofdm.hpp"
 #include "symbol_mapper.hpp"
 #include "simd_helpers.hpp"
@@ -38,7 +39,9 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 using namespace gw;
@@ -568,10 +571,10 @@ void test_phase_tracker() {
           "the PLL's rate stays within half a turn a symbol, the same rate for the pilots");
 }
 
-// The search's ramps and the decoder's row pass, on whichever path the
-// dispatch takes, against the plain formulas.
-void test_search_and_decoder_kernels() {
-    std::printf("[search_and_decoder_kernels]\n");
+// The search's ramps, on whichever path the dispatch takes, against the plain
+// formula.
+void test_search_kernel() {
+    std::printf("[search_kernel]\n");
     std::mt19937 rng(0x7A3Bu);
     std::normal_distribution<float> nd(0.f, 1.f);
     double worst = 0.0;
@@ -602,52 +605,59 @@ void test_search_and_decoder_kernels() {
     char label[160];
     std::snprintf(label, sizeof label, "rampPeak gives the largest ramp (worst relative error %.1e, the search allows 1e-3)", worst);
     CHECK(worst < 2e-5, label);
+}
 
-    // Rows of 1 to 40 edges, filled up to eights with the place at the end.
-    const size_t vars = 200, rows = 60;
-    int differ = 0, taken = 0;
-    for (int round = 0; round < 20; ++round) {
-        std::vector<uint32_t> var, blocks;
-        std::vector<size_t> first, degree;
-        std::vector<uint32_t> order(vars);
-        for (size_t v = 0; v < vars; ++v) order[v] = static_cast<uint32_t>(v);
-        for (size_t c = 0; c < rows; ++c) {
-            std::shuffle(order.begin(), order.end(), rng);
-            const size_t d = 1 + rng() % 40;
-            first.push_back(var.size());
-            degree.push_back(d);
-            var.insert(var.end(), order.begin(), order.begin() + static_cast<std::ptrdiff_t>(d));
-            var.resize((var.size() + 7) / 8 * 8, static_cast<uint32_t>(vars));
-            blocks.push_back(static_cast<uint32_t>((var.size() - first.back()) / 8));
-        }
-        std::vector<float> msg(var.size()), post(vars + 1);
-        for (float& v : msg) v = nd(rng);
-        for (float& v : post) v = round % 4 == 3 ? static_cast<float>(static_cast<int>(rng() % 7) - 3) : 9.f * nd(rng);   // whole values: many ties
-        post[vars] = 1e30f;
-        std::vector<float> msg2 = msg, post2 = post;
-        const float norm = 0.75f;
-        if (!simd::minSumLayer(var.data(), msg.data(), blocks.data(), rows, post.data(), norm)) break;
-        ++taken;
-        for (size_t c = 0; c < rows; ++c) {
-            std::vector<float> x(degree[c]);
-            for (size_t e = 0; e < degree[c]; ++e) x[e] = post2[var[first[c] + e]] - msg2[first[c] + e];
-            for (size_t e = 0; e < degree[c]; ++e) {
-                float least = degree[c] == 1 ? 1e30f : std::numeric_limits<float>::max();
-                bool minus = false;
-                for (size_t o = 0; o < degree[c]; ++o)
-                    if (o != e) { least = std::min(least, std::fabs(x[o])); minus ^= x[o] < 0.f; }
-                least = std::min(norm * least, 50.f);
-                const float next = minus ? -least : least;
-                post2[var[first[c] + e]] += next - msg2[first[c] + e];
-                msg2[first[c] + e] = next;
+// The error correction takes four checks side by side. Every posterior must be
+// the one the checks give one after the other by the plain formula: each
+// message the smallest of the other magnitudes, and the product of their signs.
+void test_ldpc_plain_formula() {
+    std::printf("[LDPC against the plain formula]\n");
+    std::mt19937 rng(77);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    int codes = 0, differ = 0;
+    for (const LDPCConstruction made : {LDPCConstruction::Legacy, LDPCConstruction::Protograph, LDPCConstruction::LowRate})
+        for (const LDPCBlockSize block : {LDPCBlockSize::Short, LDPCBlockSize::Normal})
+            for (int rate = 0; rate <= static_cast<int>(FECRate::Rate_9_10); ++rate) {
+                constexpr size_t kPasses = 2;
+                std::unique_ptr<LDPCDecoder> dec;
+                try {
+                    dec = std::make_unique<LDPCDecoder>(static_cast<FECRate>(rate), block, kPasses, made);
+                } catch (const std::invalid_argument&) {
+                    continue;   // not every construction has every code
+                }
+                ++codes;
+                const LDPCMatrix& H = dec->matrix();
+                for (int round = 0; round < 2; ++round) {
+                    std::vector<float> llr(dec->codewordBits()), got;
+                    // Nothing sent, so it never ends early; whole values in the second round: many ties.
+                    for (float& v : llr) v = round ? static_cast<float>(static_cast<int>(rng() % 7) - 3) : 4.f * nd(rng);
+                    const LDPCDecodeResult r = dec->decodePosterior(llr.data(), got);
+                    std::vector<float> post(H.n, 0.f);
+                    std::copy(llr.begin(), llr.end(), post.begin() + static_cast<std::ptrdiff_t>(H.punctured));
+                    std::vector<std::vector<float>> msg(H.m);
+                    for (size_t j = 0; j < H.m; ++j) msg[j].assign(H.rows[j].size(), 0.f);
+                    for (size_t it = 0; it < r.iterations; ++it)
+                        for (size_t j = 0; j < H.m; ++j) {
+                            const std::vector<uint32_t>& row = H.rows[j];
+                            std::vector<float> x(row.size());
+                            for (size_t e = 0; e < row.size(); ++e) x[e] = post[row[e]] - msg[j][e];
+                            for (size_t e = 0; e < row.size(); ++e) {
+                                float least = std::numeric_limits<float>::max();
+                                bool minus = false;
+                                for (size_t o = 0; o < row.size(); ++o)
+                                    if (o != e) { least = std::min(least, std::fabs(x[o])); minus ^= !(x[o] >= 0.f); }
+                                least = std::min(dec->normalization() * least, 50.f);
+                                const float next = minus ? -least : least;
+                                post[row[e]] += next - msg[j][e];
+                                msg[j][e] = next;
+                            }
+                        }
+                    for (size_t v = 0; v < got.size(); ++v) differ += got[v] != post[v + H.punctured];
+                }
             }
-        }
-        for (size_t v = 0; v < vars; ++v) differ += post[v] != post2[v];
-        for (size_t c = 0; c < rows; ++c)
-            for (size_t e = 0; e < degree[c]; ++e) differ += msg[first[c] + e] != msg2[first[c] + e];
-    }
-    std::snprintf(label, sizeof label, "minSumLayer gives the plain formula's values exactly (%d rounds, %d values differ)", taken, differ);
-    CHECK(differ == 0 && taken == (simd::avx2Available() ? 20 : 0), label);
+    char label[120];
+    std::snprintf(label, sizeof label, "%d codes, two rounds each: %d posteriors differ", codes, differ);
+    CHECK(differ == 0 && codes >= 44, label);
 }
 
 void test_sro() {
@@ -1255,7 +1265,8 @@ int main() {
     test_integer_cfo_diagnostic();
     test_simd_dispatch();
     test_phase_tracker();
-    test_search_and_decoder_kernels();
+    test_search_kernel();
+    test_ldpc_plain_formula();
     test_sro();
     test_sync_fsm();
     test_alamouti();

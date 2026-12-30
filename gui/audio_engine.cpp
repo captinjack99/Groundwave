@@ -529,8 +529,8 @@ void AudioEngine::initDSP(bool soft) {
         }
         // Enable the raised-cosine TX power ramp so the carrier ramps up at
         // key-on and (via endTransmission()) down at key-off, instead of
-        // hard-gating at full amplitude — eliminates on-air splatter for
-        // FCC §73.319 mask compliance. ~5 ms at 48 kHz; scale with SR.
+        // hard-gating at full amplitude — which would splatter beside the band.
+        // ~5 ms at 48 kHz; scale with SR.
         modem_p_.enable_tx_ramp  = true;
         modem_p_.tx_ramp_samples = std::max<uint32_t>(
             64, c1().ofdm.sample_rate / 200);   // ~5 ms

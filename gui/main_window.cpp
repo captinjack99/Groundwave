@@ -1018,7 +1018,7 @@ void MainWindow::buildMenuBar() {
         statusBar()->showMessage("Dock layout reset to defaults", 3000);
     });
     view_menu->addSeparator();
-    auto* mask_action = view_menu->addAction("Show FCC §73.319 mask");
+    auto* mask_action = view_menu->addAction("Show FCC §73.319 limits");
     mask_action->setObjectName("act_mask");
     mask_action->setCheckable(true);
     connect(mask_action, &QAction::toggled, [this](bool on) {

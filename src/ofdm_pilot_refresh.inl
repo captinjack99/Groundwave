@@ -119,13 +119,15 @@ OFDMDemodulator::PilotHold OFDMDemodulator::pilotHold(const std::vector<double>&
 }
 
 void OFDMDemodulator::pilotsAt(const ComplexBuf& body, const std::vector<float>& signs, std::complex<double>* h) {
-    const size_t N = p_.fft_size;
+    const size_t N = p_.fft_size, W = edgeLength();
     ComplexBuf in(body), out;
     if (cfo_rad_per_sample_ != 0.f)
-        for (size_t n = 0; n < N; ++n) {
+        for (size_t n = 0; n < W + N; ++n) {
             const double ph = std::fmod(-static_cast<double>(cfo_rad_per_sample_) * static_cast<double>(n), 2.0 * M_PI);
             in[n] *= ComplexSample(static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph)));
         }
+    for (size_t n = 0; n < W; ++n) in[N + n] += edge_w_[n] * (in[n] - in[N + n]);
+    in.erase(in.begin(), in.begin() + static_cast<ptrdiff_t>(W));
     out.resize(N);
     fft_->forward(in, out);
     for (size_t k = 0; k < pf_pos_.size(); ++k) {
@@ -269,6 +271,17 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
         }
         return m / static_cast<double>(np);
     };
+    // The rows of `h`, each turned back by what a drift moved it from the last
+    // one: energy() at that drift is energy() of these at none.
+    const auto undrifted = [&](double drift) {
+        std::vector<cd> o(h);
+        if (drift != 0.0)
+            for (size_t s = 0; s < W; ++s) {
+                ramp(drift * (pr_time_[s] - tm), t.data(), false);
+                for (size_t k = 0; k < np; ++k) o[s * np + k] = times(o[s * np + k], t[k]);
+            }
+        return o;
+    };
     // Delays a receiver may see: the window stands inside the prefix.
     // A path's image lies one period of the usual pilot spacing away. The mean
     // spacing will not do: with few pilots the closer ones, beside 0 Hz and at
@@ -403,7 +416,8 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
     const double arm = 0.5 * len;
     double dm = d0 - dr * arm;
     for (int i = 0; i < 2; ++i) {
-        dm = climb([&](double d) { return energy(h, d + dr * arm, dr); }, dm, ds, 4);
+        const std::vector<cd> still = undrifted(dr);
+        dm = climb([&](double d) { return energy(still, d + dr * arm, 0.0); }, dm, ds, 4);
         dr = climb([&](double v) { return energy(h, dm + v * arm, v); }, dr, 0.5 * dstep, 4);
     }
     d0 = dm + dr * arm;
@@ -415,8 +429,9 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
         double x2 = 0.0; for (size_t k = 0; k < np; ++k) x2 += std::norm(cd(alloc_.pilot_values[pf_pos_[k]])) / static_cast<double>(np);
         const double v = pr_noise_ / x2, w = static_cast<double>(W);
         const double held = static_cast<double>(window_delay_);
-        const double dl = climb([&](double d) { return energy(h, d, pr_drift_); }, held, ds, 4);
-        const double el = energy(h, dl, pr_drift_), eb = energy(h, d0, dr);
+        const std::vector<cd> still = undrifted(pr_drift_);
+        const double dl = climb([&](double d) { return energy(still, d, 0.0); }, held, ds, 4);
+        const double el = energy(still, dl, 0.0), eb = energy(h, d0, dr);
         seen = eb > v * (w + 5.0 * std::sqrt(w) + 6.0);
         pr_unseen_ = seen ? 0 : pr_unseen_ + 1;
         if (!seen) { d0 = held; dr = pr_drift_; pr_dvar_ += 4e-4; }
@@ -452,7 +467,7 @@ OFDMDemodulator::PilotRefresh OFDMDemodulator::refreshFromPilots(bool decodes) {
     }
     pr_drift_ = std::clamp(dr, -dmax, dmax);
     pr_drift_have_ = true;
-    for (size_t s = 0; s < W; ++s) { ramp(pr_drift_ * (pr_time_[s] - tm), t.data(), false); for (size_t k = 0; k < np; ++k) h[s * np + k] = times(h[s * np + k], t[k]); }
+    h = undrifted(pr_drift_);
 
     // Paths, the strongest left first, their gains free from symbol to symbol.
     std::vector<double> del;

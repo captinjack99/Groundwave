@@ -59,7 +59,7 @@ transmitter.
   keeps the whole program in mono, with a width made from the Mid, and a
   listener with a stronger signal hears the true stereo. The change is a
   crossfade, without a gap. The presets **Stereo Voice**, **Stereo Music**, and
-  **Stereo FM Super-Wide** set it up. See
+  the three **Stereo FM** ones set it up. See
   [`docs/ARCHITECTURE_MS_HIER.md`](docs/ARCHITECTURE_MS_HIER.md) for the rates,
   the signal each layer needs, and the limits.
 - **The station says what it sends**: its name, and for each stream a name, mono

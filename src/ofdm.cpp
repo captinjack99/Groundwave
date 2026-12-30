@@ -770,6 +770,18 @@ OFDMDemodulator::OFDMDemodulator(const OFDMParams& params)
 
     fft_in_.resize(p_.fft_size);
     fft_out_.resize(p_.fft_size);
+    edge_w_.resize(p_.cpLength() / 4);
+    for (size_t n = 0; n < edge_w_.size(); ++n) {
+        const double s = std::sin(0.5 * M_PI * (static_cast<double>(n) + 0.5) / static_cast<double>(edge_w_.size()));
+        edge_w_[n] = static_cast<float>(s * s);
+    }
+    edge_other_.resize(edge_w_.size());
+    edge_in_.resize(p_.fft_size);
+    edge_out_.resize(p_.fft_size);
+    for (int k = 0; k < 2; ++k) {
+        edge_row_[k].resize(alloc_.pilotCount());
+        edge_now_[k].resize(alloc_.pilotCount());
+    }
     ch_est_.resize(p_.fft_size, ComplexSample(1.f, 0.f));
     ch_mag_.resize(p_.fft_size, 1.f);
     noise_bin_.assign(p_.fft_size, 0.f);
@@ -973,6 +985,7 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     // strip CP + derotate (one NCO across all of them), FFT, divide by the
     // known frequency reference.
     std::vector<ComplexBuf> hk(K, ComplexBuf(N));
+    if (!refresh) resetEdges();
     // Transform the K bodies. `gain` (K amplitudes relative to the last body,
     // or null) is the receive gain at each body's center; the samples are
     // divided by the straight line through those points, so a gain that moves
@@ -981,12 +994,12 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     auto transformBodies = [&](const std::vector<double>* gain) {
         for (size_t k = 0; k < K; ++k) {
             const size_t base = k * sym_len + cp;
-            for (size_t i = 0; i < N; ++i) {
-                ComplexSample v = long_sym_samples[base + i] * derot(base + i);
+            const auto taken = [&](size_t at) {
+                ComplexSample v = long_sym_samples[at] * derot(at);
                 if (gain) {
                     // Segment through the centers of bodies j and j + 1 that
                     // holds this sample (the end segments are extended).
-                    const double n = static_cast<double>(base + i);
+                    const double n = static_cast<double>(at);
                     const double half = static_cast<double>(N) / 2.0;
                     size_t j = 0;
                     while (j + 2 < K && n >= static_cast<double>((j + 1) * sym_len + cp) + half) ++j;
@@ -995,8 +1008,11 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
                     const double g = std::max(0.25, (*gain)[j] + slope * (n - c0));
                     v *= static_cast<float>(1.0 / g);
                 }
-                fft_in_[i] = v;
-            }
+                return v;
+            };
+            for (size_t i = 0; i < N; ++i) fft_in_[i] = taken(base + i);
+            for (size_t n = 0, W = edgeLength(); n < W; ++n)
+                fft_in_[N - W + n] += edge_w_[n] * (taken(base - W + n) - fft_in_[N - W + n]);
 
             // Integer-CFO diagnostic (off unless enableIntegerCFO()): the bin
             // shift of the derotated first long symbol against the reference.
@@ -1018,7 +1034,6 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
         }
     };
     transformBodies(nullptr);
-
     // A gain that moves from one body to the next means it moves inside the
     // bodies too. The gain of body k against the last body is the magnitude of
     // the correlation of their estimates over the active bins, divided by the
@@ -1028,13 +1043,13 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
     // only when some body differs from the last by more than 1 % and by more
     // than four standard errors of that correlation, so noise alone never
     // reshapes a preamble.
+    std::vector<double> gain(K, 1.0);
+    bool moved = false;
     if (K >= 2) {
-        std::vector<double> gain(K, 1.0);
         double ee = 0.0;
         size_t nb = 0;
         for (size_t i = 0; i < N; ++i)
             if (std::abs(preamble_freq_ref_[i]) > 1e-6f) { ee += static_cast<double>(std::norm(hk[K - 1][i])); ++nb; }
-        bool moved = false;
         for (size_t k = 0; k + 1 < K && ee > 0.0; ++k) {
             std::complex<double> cr(0.0, 0.0);
             for (size_t i = 0; i < N; ++i)
@@ -1050,8 +1065,30 @@ bool OFDMDemodulator::processPreamble(const ComplexBuf& long_sym_samples,
             gain[k] = a;
             if (std::fabs(a - 1.0) > 0.01 && std::fabs(a - 1.0) > 4.0 * stderr_a) moved = true;
         }
-        if (moved && nb > 0) transformBodies(&gain);
+        moved = moved && nb > 0;
+        if (moved) transformBodies(&gain);
     }
+
+    // The other cut is taken instead when the bodies, which are identical, agree
+    // clearly better in it (edgeLength()).
+    if (!edge_w_.empty()) {
+        std::vector<ComplexBuf> other = hk;
+        std::swap(hk, other);
+        edge_on_ = !edge_on_;
+        const auto shift = last_int_cfo_;
+        transformBodies(moved ? &gain : nullptr);
+        const double less = bodiesAgree(other, hk);
+        if (less < 0.0) {
+            // The pilots' votes were cast for the cut that was in use.
+            edge_vote_ = 0.0;
+            edge_pairs_ = 0;
+        } else {
+            std::swap(hk, other);
+            edge_on_ = !edge_on_;
+            last_int_cfo_ = shift;
+        }
+    }
+    edge_have_ = false;
 
     // Combine the K symbols over the bins that carry a preamble reference.
     // They are identical and |X|=1 on every active bin, so once the receive
@@ -1356,33 +1393,125 @@ void OFDMDemodulator::seedPersistent() {
 }
 
 void OFDMDemodulator::stripAndDerotate(const ComplexBuf& samples) {
-    const size_t sym_len = p_.symbolLength();
-    const size_t cp      = p_.cpLength();
-    const size_t N       = p_.fft_size;
-
-    if (cfo_rad_per_sample_ == 0.f) {
-        // No CFO estimated → plain CP strip, byte-for-byte identical to before.
-        std::copy(samples.begin() + static_cast<ptrdiff_t>(cp),
-                  samples.begin() + static_cast<ptrdiff_t>(cp + N),
-                  fft_in_.begin());
-        rx_sample_pos_ += sym_len;
-        return;
-    }
+    const size_t cp = p_.cpLength();
+    const size_t N  = p_.fft_size;
+    const size_t W  = edge_w_.size();
 
     // Derotate each kept sample by e^{-j·cfo·k}, where k is the ABSOLUTE sample
     // index since the preamble. Using the absolute index (rather than a
     // per-sample accumulator) keeps the payload phase-locked to the preamble's
     // channel estimate and immune to drift over long streams; fmod keeps the
-    // cos/sin argument small for float accuracy.
+    // cos/sin argument small for float accuracy. With no offset the samples
+    // are taken as they are.
     const double cfo = static_cast<double>(cfo_rad_per_sample_);
-    for (size_t n = 0; n < N; ++n) {
-        double k  = static_cast<double>(rx_sample_pos_ + cp + n);
-        double ph = std::fmod(-cfo * k, 2.0 * M_PI);
-        fft_in_[n] = samples[cp + n] *
-            ComplexSample(static_cast<float>(std::cos(ph)),
-                          static_cast<float>(std::sin(ph)));
+    const auto taken = [&](size_t i) {
+        if (cfo == 0.0) return samples[i];
+        const double ph = std::fmod(-cfo * static_cast<double>(rx_sample_pos_ + i), 2.0 * M_PI);
+        return samples[i] * ComplexSample(static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph)));
+    };
+    for (size_t n = 0; n < N; ++n) fft_in_[n] = taken(cp + n);
+    // The last samples of the prefix are the end of the body once more: the one
+    // fades in where the other fades out (edgeLength()).
+    for (size_t n = 0; n < W; ++n) {
+        ComplexSample& hard = fft_in_[N - W + n];
+        const ComplexSample soft = hard + edge_w_[n] * (taken(cp - W + n) - hard);
+        edge_other_[n] = edge_on_ ? hard : soft;
+        if (edge_on_) hard = soft;
     }
-    rx_sample_pos_ += sym_len;
+    rx_sample_pos_ += p_.symbolLength();
+}
+
+void OFDMDemodulator::resetEdges() {
+    edge_on_ = edge_have_ = false;
+    edge_count_ = edge_pairs_ = 0;
+    edge_vote_ = 0.0;
+}
+
+double OFDMDemodulator::edgeMargin(double least, size_t readings) {
+    return std::max(least, kEdgeSpread / std::sqrt(static_cast<double>(std::max<size_t>(readings, 1))));
+}
+
+double OFDMDemodulator::bodiesAgree(const std::vector<ComplexBuf>& a, const std::vector<ComplexBuf>& b) const {
+    double less = 0.0;
+    size_t n = 0;
+    for (size_t k = 0; k + 1 < a.size(); ++k) {
+        std::complex<double> gain[2];
+        double e[2] = {}, least[2] = {};
+        size_t bins = 0;
+        for (int c = 0; c < 2; ++c) {
+            const std::vector<ComplexBuf>& h = c ? b : a;
+            bins = 0;
+            for (size_t i = 0; i < h[k].size(); ++i) {
+                if (!(std::abs(preamble_freq_ref_[i]) > 1e-6f)) continue;
+                const std::complex<double> last(h.back()[i]);
+                e[c] += std::norm(last);
+                gain[c] += std::conj(last) * std::complex<double>(h[k][i]);
+                ++bins;
+            }
+            if (!(e[c] > 0.0)) return 0.0;
+            gain[c] /= e[c];
+            least[c] = 1e-8 * e[c] / static_cast<double>(bins);     // rounding, on a signal without noise
+        }
+        for (size_t i = 0; i < a[k].size(); ++i) {
+            if (!(std::abs(preamble_freq_ref_[i]) > 1e-6f)) continue;
+            const double ea = std::norm(std::complex<double>(a[k][i]) - gain[0] * std::complex<double>(a.back()[i])) + least[0];
+            const double eb = std::norm(std::complex<double>(b[k][i]) - gain[1] * std::complex<double>(b.back()[i])) + least[1];
+            less += std::log(eb / ea);
+        }
+        n += bins;
+    }
+    less /= static_cast<double>(std::max<size_t>(n, 1));
+    return less < -edgeMargin(kEdgeSure, n) ? less : 0.0;
+}
+
+void OFDMDemodulator::weighEdges(bool usable) {
+    const size_t np = alloc_.pilotCount(), N = p_.fft_size, W = edge_w_.size();
+    // Pair after pair until the vote is full, then one pair now and again.
+    const unsigned at = edge_count_++ % (edge_pairs_ < kEdgeMemory ? 2u : kEdgeEvery);
+    if (at > 1 || W == 0 || np < 2) return;
+    if (!usable || (at == 1 && !edge_have_)) { edge_have_ = false; return; }
+    // The same symbol cut the other way.
+    std::copy(fft_in_.begin(), fft_in_.end(), edge_in_.begin());
+    std::copy(edge_other_.begin(), edge_other_.end(), edge_in_.begin() + static_cast<ptrdiff_t>(N - W));
+    fft_->forward(edge_in_, edge_out_);
+    for (int soft = 0; soft < 2; ++soft) {
+        const ComplexBuf& Y = (soft == 1) == edge_on_ ? fft_out_ : edge_out_;
+        for (size_t i = 0; i < np; ++i) {
+            const ComplexSample ref = alloc_.pilot_values[i] * cur_sign_[i];
+            edge_now_[soft][i] = std::abs(ref) > 1e-6f ? Y[alloc_.pilot_indices[i]] / ref : ComplexSample(0.f, 0.f);
+        }
+    }
+    edge_have_ = at == 0;
+    if (at == 0) {
+        for (int soft = 0; soft < 2; ++soft) edge_row_[soft].swap(edge_now_[soft]);
+        return;
+    }
+    // Two symbols in a row see the same channel, but for a turn and a gain common to all
+    // carriers: what is left between them is noise, with what each cut lets in. A pilot whose
+    // sign is not known yet (the pilot word) is taken as the sign that fits.
+    double less = 0.0;
+    for (int soft = 0; soft < 2; ++soft) {
+        std::complex<double> a(0.0, 0.0);
+        double e = 0.0;
+        for (size_t i = 0; i < np; ++i) {
+            a += std::conj(std::complex<double>(edge_row_[soft][i])) * std::complex<double>(edge_now_[soft][i]);
+            e += std::norm(std::complex<double>(edge_row_[soft][i]));
+        }
+        if (!(e > 0.0)) return;
+        a /= e;
+        const double least = 1e-8 * e / static_cast<double>(np);     // rounding, on a signal without noise
+        for (size_t i = 0; i < np; ++i) {
+            const std::complex<double> h(edge_now_[soft][i]), was = a * std::complex<double>(edge_row_[soft][i]);
+            less += (soft == 1 ? 1.0 : -1.0) * std::log(std::min(std::norm(h - was), std::norm(h + was)) + least);
+        }
+    }
+    less /= static_cast<double>(np);
+    if (!std::isfinite(less)) return;
+    // One pair says only so much: a click in one of the two cuts turns nothing around.
+    ++edge_pairs_;
+    edge_vote_ += (std::clamp(less, -kEdgeSay, kEdgeSay) - edge_vote_) / static_cast<double>(std::min(edge_pairs_, kEdgeMemory));
+    if (edge_pairs_ >= kEdgePairs && std::fabs(edge_vote_) > edgeMargin(kEdgeMargin, np * std::min(edge_pairs_, 2 * kEdgeMemory)))
+        edge_on_ = edge_vote_ < 0.0;
 }
 
 void OFDMDemodulator::takePilotSigns() {
@@ -1440,6 +1569,7 @@ bool OFDMDemodulator::demodulate(const ComplexBuf& samples,
     last_pilot_values_.resize(alloc_.pilotCount());
     for (size_t i = 0; i < alloc_.pilotCount(); ++i)
         last_pilot_values_[i] = fft_out_[alloc_.pilot_indices[i]];
+    weighEdges(!disc_pending_ && !hold_pending_);
     if (pr_on_) keepPilotRow(!disc_pending_ && !hold_pending_);
 
     // A symbol marked with markDiscontinuity() holds a known step: its pilots
@@ -1749,6 +1879,7 @@ void OFDMDemodulator::notifyRetune(double delta_hz) {
 
 void OFDMDemodulator::notifyWindowShift(int samples) {
     if (samples == 0) return;
+    edge_have_ = false;     // the symbols of a pair have one window
     const size_t N = p_.fft_size;
     if (N == 0) return;
 
@@ -3465,6 +3596,7 @@ void OFDMDemodulator::reset() {
     sym_index_ = 0; cur_sign_.clear();
     disc_pending_ = false; disc_restart_ = false; restart_now_ = false; jump_seen_ = false; disc_nv_ = 0.f;
     hold_pending_ = false; held_last_ = false; sro_held_ = 0; pool_h_.clear();
+    resetEdges();
     frame_pooled_ = false;
     std::fill(ch_est_.begin(), ch_est_.end(), ComplexSample(1.f, 0.f));
     std::fill(ch_mag_.begin(), ch_mag_.end(), 1.f);

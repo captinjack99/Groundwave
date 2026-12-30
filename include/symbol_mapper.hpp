@@ -71,7 +71,7 @@ public:
     /** Piecewise-linear soft-demap: O(bps) per symbol instead of O(M*bps).
      *  Exploits Gray-coded rectangular QAM structure.
      *  For BPSK/QPSK: identical to demapSoft (already O(1)).
-     *  For M-QAM (M>=16): uses precomputed breakpoints for each bit. */
+     *  For M-QAM (M>=16): uses precomputed breakpoints. */
     void demapSoftPWL(ComplexSample sym, float noise_var,
                       std::vector<float>& llrs) const;
 
@@ -122,17 +122,18 @@ private:
     // Precomputed bit patterns for exact LLR calculation
     std::vector<std::vector<uint8_t>> bit_patterns_;
 
-    // Piecewise-linear LLR data for each bit in each dimension
-    // For square QAM: bps/2 bits in I, bps/2 bits in Q
-    // Each bit has sorted breakpoints where LLR slope changes
-    struct PWLSegment {
-        float start;     // coordinate value where segment begins
-        float slope;     // LLR per unit coordinate (multiply by 1/σ²)
-        float intercept; // LLR value at start (multiply by 1/σ²)
-    };
-    // pwl_tables_[dim][bit] = sorted segments for that bit in that dimension
-    // dim 0 = I (real), dim 1 = Q (imag)
-    std::vector<std::vector<std::vector<PWLSegment>>> pwl_tables_;
+    /** The soft bits of one square QAM cell, 1 / noise given. Writes up to 8
+     *  places from each axis's first bit: what lies behind the bits of a cell
+     *  is written over, and the last one needs that room. */
+    void demapCell(ComplexSample sym, float inv_nv, float* out) const;
+
+    // Piecewise-linear LLR data of an axis of square QAM, the same for both.
+    // The coordinate's breakpoints are where the nearest level changes, for
+    // every bit alike: segment s begins at seg_start_[s], and bit b has there
+    // the LLR seg_llr_[8 s + b] and the slope seg_slope_[8 s + b], both to be
+    // multiplied by 1/noise.
+    std::vector<float> seg_start_, seg_llr_, seg_slope_;
+    float  seg_per_unit_ = 0.f;   ///< segments per unit of the coordinate, on average
     size_t grid_size_ = 0; // sqrt(M) for square QAM, 0 for BPSK/QPSK
 
     // Constellation packed as separate I/Q arrays for the SIMD exact

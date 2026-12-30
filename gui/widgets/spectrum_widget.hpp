@@ -162,7 +162,7 @@ private:
     int    c1_x_ = -1;
     int    c2_x_ = -1;
 
-    // FCC SCA emission mask overlay toggle (View menu).
+    // FCC subcarrier limits overlay toggle (View menu).
     bool   show_mask_ = false;
 
     // Trace processing

@@ -14,6 +14,7 @@
 // decide: white noise ends near one figure for the band, a narrow band of
 // noise keeps its edges.
 
+#include "four.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -23,54 +24,7 @@
 #include <limits>
 #include <vector>
 
-#if (defined(_M_X64) || defined(__SSE2__)) && !defined(GW_CELL_NOISE_PLAIN)
-#include <emmintrin.h>
-#define GW_CELL_NOISE_SSE2 1
-#endif
-
 namespace gw {
-
-/** Four floats side by side: SSE2, which every x86-64 has, or a loop with the
- *  same operations in the same order, so that both give the same bits. */
-struct Four {
-#if defined(GW_CELL_NOISE_SSE2)
-    __m128 v;
-    static Four of(float x) { return {_mm_set1_ps(x)}; }
-    static Four at(const float* p) { return {_mm_loadu_ps(p)}; }
-    void to(float* p) const { _mm_storeu_ps(p, v); }
-    friend Four operator+(Four a, Four b) { return {_mm_add_ps(a.v, b.v)}; }
-    friend Four operator-(Four a, Four b) { return {_mm_sub_ps(a.v, b.v)}; }
-    friend Four operator*(Four a, Four b) { return {_mm_mul_ps(a.v, b.v)}; }
-    static Four larger(Four a, Four b) { return {_mm_max_ps(a.v, b.v)}; }
-    /** 2^n for whole n of -126 to 127, given as floats. */
-    static Four powerOfTwo(Four n) {
-        return {_mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(_mm_cvttps_epi32(n.v), _mm_set1_epi32(127)), 23))};
-    }
-    /** Cut off toward 0. */
-    static Four whole(Four a) { return {_mm_cvtepi32_ps(_mm_cvttps_epi32(a.v))}; }
-#else
-    float v[4];
-    static Four of(float x) { return {{x, x, x, x}}; }
-    static Four at(const float* p) { return {{p[0], p[1], p[2], p[3]}}; }
-    void to(float* p) const { for (int i = 0; i < 4; ++i) p[i] = v[i]; }
-    friend Four operator+(Four a, Four b) { for (int i = 0; i < 4; ++i) a.v[i] += b.v[i]; return a; }
-    friend Four operator-(Four a, Four b) { for (int i = 0; i < 4; ++i) a.v[i] -= b.v[i]; return a; }
-    friend Four operator*(Four a, Four b) { for (int i = 0; i < 4; ++i) a.v[i] *= b.v[i]; return a; }
-    static Four larger(Four a, Four b) { for (int i = 0; i < 4; ++i) a.v[i] = a.v[i] > b.v[i] ? a.v[i] : b.v[i]; return a; }
-    static Four powerOfTwo(Four n) { for (int i = 0; i < 4; ++i) n.v[i] = std::ldexp(1.f, static_cast<int>(n.v[i])); return n; }
-    static Four whole(Four a) { for (int i = 0; i < 4; ++i) a.v[i] = static_cast<float>(static_cast<int>(a.v[i])); return a; }
-#endif
-    float sum() const { float p[4]; to(p); return (p[0] + p[2]) + (p[1] + p[3]); }
-    /** e^a for a of -80 to 0, to 3 parts in 10^7; below -80 it is e^-80. */
-    static Four exp(Four a) {
-        a = larger(a, of(-80.f));
-        const Four n = whole(a * of(1.44269504f) - of(0.5f));
-        const Four x = (a - n * of(0.693359375f)) + n * of(2.12194440e-4f);
-        Four y = of(1.f / 720.f);
-        for (const float c : {1.f / 120.f, 1.f / 24.f, 1.f / 6.f, 0.5f, 1.f, 1.f}) y = y * x + of(c);
-        return y * powerOfTwo(n);
-    }
-};
 
 class CellNoise {
 public:
@@ -133,7 +87,7 @@ public:
                 const ComplexSample y = cells[s * Nd + i];
                 if (!std::isfinite(y.real()) || !std::isfinite(y.imag())) continue;
                 float dx, dy;
-                const long at = std::lround((low_ - std::log(static_cast<double>(p))) / kStep) + kTabLow;
+                const long at = nearest((low_ - std::log(static_cast<double>(p))) / kStep) + kTabLow;
                 const size_t sh = static_cast<size_t>(std::clamp<long>(at, 0, kTabLevels - G));
                 const float* const a = axis_[0].row(std::fabs(y.real()), dx) + sh;
                 const float* const b = axis_[1].row(std::fabs(y.imag()), dy) + sh;
@@ -181,13 +135,17 @@ public:
         static constexpr double gain[] = {0.6, 0.75, 0.87, 1.15, 1.33, 1.6};
         constexpr size_t C = sizeof(gain) / sizeof(gain[0]);
         constexpr double other = 0.3;
-        // ln of the likelihood of cell y, channel power p, with noise of ln lv and inverse iv.
-        const auto ln = [&](double re, double im, double p, double lv, double iv) {
-            float dx, dy;
-            const float* const a = axis_[0].row(static_cast<float>(re), dx);
-            const float* const b = axis_[1].row(static_cast<float>(im), dy);
-            const long g = std::clamp<long>(std::lround((lv - std::log(p)) / kStep) + kTabLow, 0, kTabLevels - 1);
-            return static_cast<double>(a[g]) + static_cast<double>(b[g]) - p * (static_cast<double>(dx) * dx + static_cast<double>(dy) * dy) * iv - lv;
+        // A cell of channel power p, and ln of its likelihood with noise of ln lv
+        // and inverse iv.
+        struct Cell {
+            const float *a, *b; float dx, dy; double lp, e;
+            Cell(const Axis* ax, double re, double im, double p)
+                : a(ax[0].row(static_cast<float>(re), dx)), b(ax[1].row(static_cast<float>(im), dy)), lp(std::log(p)),
+                  e(p * (static_cast<double>(dx) * dx + static_cast<double>(dy) * dy)) {}
+            double ln(double lv, double iv) const {
+                const long g = std::clamp<long>(nearest((lv - lp) / kStep) + kTabLow, 0, kTabLevels - 1);
+                return static_cast<double>(a[g]) + static_cast<double>(b[g]) - e * iv - lv;
+            }
         };
         // Two states along the symbols: like the others, or louder by any of the steps.
         std::vector<double> l0(S, 1.0), l1(S, 1.0), mean(S, 0.0), f(2 * S, 0.0);
@@ -200,13 +158,12 @@ public:
                 const ComplexSample y = cells[i];
                 if (!(p > 0.0) || !std::isfinite(y.real()) || !std::isfinite(y.imag())) continue;
                 const double re = std::fabs(static_cast<double>(y.real())), im = std::fabs(static_cast<double>(y.imag()));
-                float dx, dy;
-                (void)axis_[0].row(static_cast<float>(re), dx); (void)axis_[1].row(static_cast<float>(im), dy);
-                const std::complex<double> x(std::copysign(1.0, static_cast<double>(y.real())) * (re - static_cast<double>(dx)),
-                                             std::copysign(1.0, static_cast<double>(y.imag())) * (im - static_cast<double>(dy)));
+                const Cell c(axis_, re, im, p);
+                const std::complex<double> x(std::copysign(1.0, static_cast<double>(y.real())) * (re - static_cast<double>(c.dx)),
+                                             std::copysign(1.0, static_cast<double>(y.imag())) * (im - static_cast<double>(c.dy)));
                 xy += p * std::complex<double>(y) * std::conj(x); xx += p * std::norm(x);
-                for (size_t u = 0; u < U; ++u) L[u] += ln(re, im, p, lnV[j * U + u], iV[j * U + u]);
-                for (size_t c = 0; c < C; ++c) G2[c] += ln(re / gain[c], im / gain[c], p * gain[c] * gain[c], lnV[j * U], iV[j * U]);
+                for (size_t u = 0; u < U; ++u) L[u] += c.ln(lnV[j * U + u], iV[j * U + u]);
+                for (size_t q = 0; q < C; ++q) G2[q] += Cell(axis_, re / gain[q], im / gain[q], p * gain[q] * gain[q]).ln(lnV[j * U], iV[j * U]);
             }
             const std::complex<double> fit = xx > 0.0 && std::norm(xy) > 0.0 ? xy / xx : std::complex<double>(1.0, 0.0);
             for (size_t j = 0; j < n; ++j) {
@@ -214,7 +171,7 @@ public:
                 const double p = static_cast<double>(h2[i]);
                 if (!(p > 0.0) || !std::isfinite(cells[i].real()) || !std::isfinite(cells[i].imag())) continue;
                 const std::complex<double> y = std::complex<double>(cells[i]) / fit;
-                G2[C] += ln(std::fabs(y.real()), std::fabs(y.imag()), p * std::norm(fit), lnV[j * U], iV[j * U]);
+                G2[C] += Cell(axis_, std::fabs(y.real()), std::fabs(y.imag()), p * std::norm(fit)).ln(lnV[j * U], iV[j * U]);
             }
             const double top = std::max(*std::max_element(L, L + U), *std::max_element(G2, G2 + C + 1));
             double q = (1.0 - other) * std::exp(L[0] - top), z = 0.0, m = 0.0;
@@ -282,7 +239,7 @@ public:
                     if (!std::isfinite(lp[s])) continue;
                     const double p = static_cast<double>(h2[s * Nd + i]);
                     const cd y(cells[s * Nd + i]), u = y * turn;
-                    const size_t t = static_cast<size_t>(std::clamp<long>(std::lround((lv - lp[s] - la) / kStep) + kTabLow, 0, kTabLevels - 1));
+                    const size_t t = static_cast<size_t>(std::clamp<long>(nearest((lv - lp[s] - la) / kStep) + kTabLow, 0, kTabLevels - 1));
                     double re = 0.0, im = 0.0, re2 = 0.0, im2 = 0.0;
                     axis_[0].likely(u.real(), t, re, re2);
                     axis_[1].likely(u.imag(), t, im, im2);
@@ -335,6 +292,10 @@ public:
     }
 
 private:
+    /** The nearest whole number, halves away from 0: std::lround() without the
+     *  call, for values a long holds. */
+    static long nearest(double x) { return static_cast<long>(x < 0.0 ? x - 0.5 : x + 0.5); }
+
     struct Axis {
         std::vector<double> lev;      // of the points, not negative
         std::vector<double> pts;      // all of them
@@ -512,7 +473,7 @@ private:
         const size_t K = freq_.size();
         std::vector<double>& t = c0_; t.assign(lnv_.begin(), lnv_.end());
         std::nth_element(t.begin(), t.begin() + static_cast<std::ptrdiff_t>(K / 4), t.end());
-        const long at = std::lround((t[K / 4] - low_) / kStep), d = at - G / 3;
+        const long at = nearest((t[K / 4] - low_) / kStep), d = at - G / 3;
         if (std::labs(d) < G / 8) return;
         low_ += kStep * static_cast<double>(d);
         for (std::vector<float>* v : {&old_, &post_})
