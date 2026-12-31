@@ -94,8 +94,7 @@
                 for (size_t s = 0; s < S; ++s) known.push_back(knownDelay(buf_abs0 + rd + static_cast<size_t>(i) * pre_len + s * sym + sym / 2));
                 np_known = k0; np_known_at = a0;
             }
-            y[i].hold = demod->pilotHold(known);
-            if (!y[i].hold.ok) return false;
+            if (!slipHold(y[i], known)) return false;
             y[i].hold.delay += y[i].hold.drift * static_cast<double>(i * pre);
             y[i].np = y[i].hold.f.size(); y[i].w0 = 2.0 * kPi / static_cast<double>(N);
             slipJoin(y[i], y[i].q, 0);

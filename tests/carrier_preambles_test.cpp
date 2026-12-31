@@ -3,8 +3,9 @@
 //
 // Usage: carrier_preambles_test capacity
 //        carrier_preambles_test <start | middle | change | beacon | loss> <plan 0 .. 10>
-//        carrier_preambles_test stereo
+//        carrier_preambles_test <stereo | clean>
 #include "carrier_link.hpp"
+#include "iq_converter.hpp"
 #include "pilot_start_common.hpp"
 
 #include <cstdio>
@@ -264,6 +265,44 @@ void stereo() {
     }
 }
 
+/// A signal with next to no noise in it, on carriers with few pilots, up to a
+/// passband and down again as the tools do it, and one symbol of silence after
+/// its last frame. The pilots tell at once at every frame whether a preamble
+/// stands before it. Weighed by a noise that small, one or two of them spoke
+/// for all and told nothing: most frames waited for a preamble's length of the
+/// samples behind them, and the last one never came out.
+void clean() {
+    struct Carrier { uint32_t rate; float center, bw; };
+    for (const Carrier& c : {Carrier{8000, 1500.f, 2400.f}, Carrier{8000, 1500.f, 2700.f}, Carrier{12000, 1500.f, 2400.f}})
+        for (const uint8_t mode : {uint8_t{8}, uint8_t{21}, uint8_t{33}}) {
+            OFDMParams o;
+            o.sample_rate = c.rate;
+            o.fft_size = 256;
+            o.pilot_spacing = 8;
+            o.target_bw_hz = c.bw;
+            CarrierModes m;
+            m.declared = {mode};
+            CarrierLinkConfig cfg = makeCarrierLinkConfig(o, m);
+            cfg.tx_mode = mode;
+            const size_t frames = 25;
+            Air a = send(cfg, 0, frames);
+            a.x.insert(a.x.end(), cfg.ofdm.symbolLength(), ComplexSample(0.f, 0.f));
+            constexpr size_t kTaps = 129;
+            IQUpconverter up(c.rate, c.center);
+            IQDownconverter down(c.rate, c.center, 0.6f * c.bw, kTaps);
+            std::vector<float> pass;
+            up.upconvert(a.x, pass);
+            pass.insert(pass.end(), (kTaps - 1) / 2, 0.f);
+            ComplexBuf y;
+            down.downconvert(pass.data(), pass.size(), y);
+            const Heard h = listen(cfg, y, 0);
+            const std::string s = std::to_string(static_cast<int>(c.bw)) + " Hz at " + std::to_string(c.rate) + ", mode " + std::to_string(mode);
+            whole(s, h);
+            check(h.slip.places_none == frames - 1, "the pilots tell at every frame after the first: " + s);
+            check(h.frames == frames, "the last frame comes out: " + s);
+        }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -276,6 +315,7 @@ int main(int argc, char** argv) {
     else if (what == "change") change(plan);
     else if (what == "beacon") beacon(plan);
     else if (what == "loss") loss(plan);
+    else if (what == "clean") clean();
     else if (what == "stereo") stereo();
     else return 2;
     std::printf("%s %zu: %s\n", what.c_str(), plan, g_failures == 0 ? "PASS" : "FAILED");
