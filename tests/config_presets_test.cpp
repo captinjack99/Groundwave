@@ -291,7 +291,7 @@ int main() {
     const auto base = std::make_unique<AppState>();
     int stereo = 0;
     for (const PresetConfig& p : base->presets) stereo += p.valid && p.frame.layered_mode != 0;
-    check(stereo == 3, "three presets of stereo on two layers");
+    check(stereo == 5, "five presets of stereo on two layers");
     {
         // Two channels for a preset of two layers, and one again after it.
         const auto st = std::make_unique<AppState>();

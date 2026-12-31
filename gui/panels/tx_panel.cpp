@@ -328,8 +328,11 @@ void TxPanel::buildUi() {
         channel_preset_->setToolTip(
             "Common channel allocations. 67/92 kHz SCA: FM-broadcast "
             "subsidiary channels above L–R DSB (53 kHz) and RDS (57 kHz). "
-            "Super-Wide: 61 to 95.5 kHz for the most data above RDS. HF "
-            "narrowband: a 3 kHz channel at 12 kHz. A channel sets the "
+            "Super-Wide: 61 to 95.5 kHz, the most data above RDS on a 192 kHz "
+            "device. FCC limit: 61 to 99 kHz, up to the edge of what the FCC "
+            "allows a station with stereo and RDS. Mono station: 20 to 99 kHz, "
+            "for a station that gives up stereo, its pilot, and RDS. Both need "
+            "a 384 kHz device. HF narrowband: a 3 kHz channel at 12 kHz. A channel sets the "
             "rate, FFT size, prefix, and pilots, and the mode only when "
             "the one in use cannot carry a voice stream there.");
         channel_preset_->addItem("Custom",                 QVariant());          // 0
@@ -338,9 +341,11 @@ void TxPanel::buildUi() {
         channel_preset_->addItem("SCA 92 kHz (narrow, 7 kHz)",   QVariant());          // 3
         channel_preset_->addItem("SCA 90.5 kHz (wide, 10 kHz)",     QVariant());          // 4
         channel_preset_->addItem("SCA Super-Wide 61–95.5 kHz", QVariant());          // 5
-        channel_preset_->addItem("L+R Mono (0.3–15 kHz)",   QVariant());          // 6
-        channel_preset_->addItem("HF Narrowband (12 kHz, 3 kHz)", QVariant());           // 7
-        channel_preset_->addItem("Wide 0.3–23.7 kHz",    QVariant());           // 8
+        channel_preset_->addItem("SCA FCC limit 61–99 kHz (with stereo, RDS)", QVariant());  // 6
+        channel_preset_->addItem("Mono station 20–99 kHz (no stereo, no RDS)", QVariant());  // 7
+        channel_preset_->addItem("L+R Mono (0.3–15 kHz)",   QVariant());          // 8
+        channel_preset_->addItem("HF Narrowband (12 kHz, 3 kHz)", QVariant());           // 9
+        channel_preset_->addItem("Wide 0.3–23.7 kHz",    QVariant());           // 10
         row->addWidget(lbl);
         row->addWidget(channel_preset_, 1);
         root->addLayout(row);
@@ -652,7 +657,7 @@ void TxPanel::refreshFromState() {
     if (bw <= 0) {
         // signal_bw == 0 is the config's "auto", and auto means one value
         // everywhere: autoSignalBandwidthHz. SpectrumWidget disables
-        // drag-to-tune and the FCC mask on a zero bandwidth, so write the
+        // drag-to-tune and the FCC limits on a zero bandwidth, so write the
         // resolved value back so display, state and engine agree.
         bw = autoBandwidthHz(s_sr, s_fc);
         if (bw > 0) {
@@ -1003,7 +1008,7 @@ void TxPanel::onSampleRateChanged(int idx) {
     });
     if (ok) {
         // The spectrum display derives its whole frequency mapping (axis,
-        // band overlay, hover readout, FCC mask, drag-to-tune clamps) from
+        // band overlay, hover readout, FCC limits, drag-to-tune clamps) from
         // SpectrumData::sample_rate, and initFreqs is its only writer. The
         // analyzer runs at the OFDM rate (the rate of the carrier's own
         // signal), so that is the rate the axis takes.
@@ -1255,7 +1260,10 @@ namespace {
 // A preset is a complete carrier: device rate needed, OFDM rate, FFT size,
 // prefix, pilot spacing, center, and width. The OFDM rate divides 192000
 // (and 48000 where the channel fits there), the carrier spacing is between
-// 40 and 100 Hz, and the band lies between 0.3 and 95.5 kHz.
+// 40 and 100 Hz, and the band lies between 0.3 and 98.9 kHz. The two that end
+// at 98.7 and 98.9 keep their skirts inside the FCC's 99 kHz: about 0.05 % of
+// their power and less lies past it. The lower one starts 1.3 kHz above the place of the stereo
+// pilot, so a radio that looks for the pilot does not find one.
 struct ChannelPreset {
     uint32_t     device_rate;   ///< the lowest common rate that holds the band
     uint32_t     ofdm_rate;
@@ -1272,6 +1280,8 @@ const ChannelPreset kChannels[] = {
     { 192000, 12000, 128,  CyclicPrefix::CP_1_8,  8, 92000.f, 7000.f },   // SCA 92 narrow
     { 192000, 16000, 256,  CyclicPrefix::CP_1_16, 8, 90500.f, 10000.f },  // SCA 90.5 wide
     { 192000, 48000, 512,  CyclicPrefix::CP_1_8,  8, 78250.f, 34500.f },  // SCA Super-Wide
+    { 384000, 48000, 512,  CyclicPrefix::CP_1_8,  8, 79950.f, 37800.f },  // SCA FCC limit
+    { 384000, 96000, 1024, CyclicPrefix::CP_1_8,  8, 59500.f, 78400.f },  // Mono station
     { 48000,  24000, 256,  CyclicPrefix::CP_1_8,  8, 7650.f,  14700.f },  // L+R Mono
     { 48000,  6000,  128,  CyclicPrefix::CP_1_8,  8, 12000.f, 3000.f },   // HF Narrowband
     { 48000,  48000, 1024, CyclicPrefix::CP_1_8,  8, 12000.f, 23400.f },  // Wide

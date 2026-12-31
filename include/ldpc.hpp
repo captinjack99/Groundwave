@@ -377,14 +377,19 @@ private:
     bool   known_zero_tail_ = false;
 
     // Working storage (pre-allocated)
-    static constexpr float kNoEffectLLR = 1e30f;   // posterior of the variable that fills up the rows
-    std::vector<float>         posterior_;      // n, and one of no effect
-    std::vector<size_t>        edge_start_;     // m + 1: first edge of each check
-    std::vector<uint32_t>      edge_var_;       // variable of each edge, row by row
-    std::vector<uint32_t>      row_blocks_;     // edges of each check, in eights
-    bool                       vector_rows_ = false;
+    /// Checks decoded at once: four that follow each other and share no
+    /// variable, or a single one.
+    struct RowGroup {
+        uint32_t lanes;    ///< 4 or 1
+        uint32_t degree;   ///< edges of each check
+        size_t   first;    ///< of its edges in edge_var_ and edge_msg_, the checks side by side
+    };
+    std::vector<float>         posterior_;
+    std::vector<RowGroup>      groups_;
+    std::vector<uint32_t>      edge_var_;       // variable of each edge
+    std::vector<uint8_t>       edge_run_;       // by edge of a group (at its first / 4): the four variables follow each other
     std::vector<float>         edge_msg_;       // last check-to-variable message of each edge
-    std::vector<float>         v2c_;            // the row at hand
+    std::vector<float>         v2c_;            // the group at hand
     std::vector<uint8_t>       hard_bits_;      // n packed bytes
 };
 

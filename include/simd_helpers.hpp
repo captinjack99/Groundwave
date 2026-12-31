@@ -55,16 +55,6 @@ void rampPeak(const float* cr, const float* ci, std::size_t stride, std::size_t 
               std::size_t G, const float* cosT, const float* sinT, float* best,
               std::size_t n);
 
-/** One iteration of layered normalized min-sum over `rows` parity checks,
- *  check by check in order. Check c owns the 8 blocks[c] edges from 8 first
- *  (first = the blocks before it): `var` is the variable of an edge, `msg` its
- *  last check-to-variable message. Unused places of the last block point at a
- *  variable whose posterior is so large that it never is a smallest magnitude.
- *  Messages are limited to +/-50. False when no vector code can run: then
- *  nothing was changed, and the caller does it itself. */
-bool minSumLayer(const std::uint32_t* var, float* msg, const std::uint32_t* blocks,
-                 std::size_t rows, float* post, float norm);
-
 /** Eight real and eight imaginary parts side by side, 256 values long each
  *  (re[256 * 8], im[256 * 8]): the Walsh-Hadamard transform of every one of
  *  the sixteen in place, then the largest re^2 + im^2 of each of the eight

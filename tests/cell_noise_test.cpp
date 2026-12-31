@@ -1,6 +1,6 @@
 // The noise of every carrier read from the data cells (CellNoise): known levels
 // found again, what a carrier's gain is wrong by, and the arithmetic of four floats at a time. Built twice, with
-// the vector instructions and with the plain loop (GW_CELL_NOISE_PLAIN).
+// the vector instructions and with the plain loop (GW_FOUR_PLAIN).
 
 #include "cell_noise.hpp"
 

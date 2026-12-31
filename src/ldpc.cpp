@@ -20,7 +20,7 @@
  */
 
 #include "ldpc.hpp"
-#include "simd_helpers.hpp"
+#include "four.hpp"
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -1017,25 +1017,44 @@ void LDPCDecoder::init() {
     const size_t n = H_->n;
     const size_t m = H_->m;
 
-    // The edges of H row by row in one piece, each row filled up to a multiple
-    // of 8 with edges to a variable of no effect (see simd::minSumLayer()), and
-    // the last c2v message of each edge.
-    posterior_.resize(n + 1);
-    edge_start_.assign(1, 0);
-    edge_var_.clear();
-    row_blocks_.clear();
+    // The codes are built of shifted q x q blocks, so checks that follow each
+    // other seldom share a variable, and their variables follow each other
+    // too. Four of them side by side give what one after the other gives.
+    posterior_.resize(n);
+    groups_.clear(); edge_var_.clear(); edge_run_.clear();
     size_t max_deg = 0;
-    for (size_t c = 0; c < m; ++c) {
-        const auto& row = H_->rows[c];
-        edge_var_.insert(edge_var_.end(), row.begin(), row.end());
-        edge_var_.resize((edge_var_.size() + 7) / 8 * 8, static_cast<uint32_t>(n));
-        row_blocks_.push_back(static_cast<uint32_t>((edge_var_.size() - edge_start_.back()) / 8));
-        edge_start_.push_back(edge_var_.size());
-        max_deg = std::max(max_deg, row.size());
+    std::vector<uint32_t> used(n, 0);   // the last group that has this variable, from 1
+    for (size_t c = 0; c < m;) {
+        const size_t deg = H_->rows[c].size();
+        const uint32_t mark = static_cast<uint32_t>(c + 1);
+        bool four = c + 4 <= m;
+        for (size_t i = 0; four && i < 4; ++i) {
+            four = H_->rows[c + i].size() == deg;
+            for (size_t j = 0; four && j < deg; ++j) {
+                uint32_t& u = used[H_->rows[c + i][j]];
+                four = u != mark;
+                u = mark;
+            }
+        }
+        const size_t lanes = four ? 4 : 1;
+        // Every group starts at a multiple of 4 edges.
+        edge_var_.resize((edge_var_.size() + 3) / 4 * 4, 0);
+        edge_run_.resize(edge_var_.size() / 4, 0);
+        groups_.push_back({static_cast<uint32_t>(lanes), static_cast<uint32_t>(deg), edge_var_.size()});
+        for (size_t j = 0; j < deg; ++j) {
+            bool run = four;
+            for (size_t i = 0; i < lanes; ++i) {
+                const uint32_t v = H_->rows[c + i][j];
+                edge_var_.push_back(v);
+                run = run && v == H_->rows[c][j] + i;
+            }
+            if (four) edge_run_.push_back(run ? 1 : 0);
+        }
+        max_deg = std::max(max_deg, deg);
+        c += lanes;
     }
-    vector_rows_ = max_deg <= 8 * 32;   // what simd::minSumLayer() can hold
     edge_msg_.assign(edge_var_.size(), 0.f);
-    v2c_.assign(max_deg, 0.f);
+    v2c_.assign(4 * max_deg, 0.f);
 
     hard_bits_.resize((n + 7) / 8, 0);
 }
@@ -1051,12 +1070,29 @@ void LDPCDecoder::hardDecision(const std::vector<float>& llr,
     }
 }
 
+namespace {
+
+/** The values of four variables. */
+inline Four gather(const float* x, const uint32_t* var, bool run) {
+    return run ? Four::at(x + var[0]) : Four::set(x[var[0]], x[var[1]], x[var[2]], x[var[3]]);
+}
+
+} // namespace
+
 bool LDPCDecoder::checkParity() const {
-    for (size_t c = 0; c + 1 < edge_start_.size(); ++c) {
-        unsigned parity = 0;
-        for (size_t e = edge_start_[c]; e < edge_start_[c + 1]; ++e)   // the filled-up places are positive
-            parity ^= static_cast<unsigned>(posterior_[edge_var_[e]] < 0.f);
-        if (parity) return false;
+    const float* const post = posterior_.data();
+    for (const RowGroup& g : groups_) {
+        const uint32_t* const var = edge_var_.data() + g.first;
+        if (g.lanes == 4) {
+            const uint8_t* const run = edge_run_.data() + g.first / 4;
+            Four odd = Four::of(0.f);
+            for (size_t j = 0; j < g.degree; ++j) odd = Four::flip(odd, Four::below(gather(post, var + 4 * j, run[j] != 0)));
+            if (odd.anySign()) return false;
+        } else {
+            unsigned parity = 0;
+            for (size_t j = 0; j < g.degree; ++j) parity ^= static_cast<unsigned>(post[var[j]] < 0.f);
+            if (parity) return false;
+        }
     }
     return true;
 }
@@ -1073,10 +1109,45 @@ size_t LDPCDecoder::countUnsatisfied(const std::vector<uint8_t>& hard) const {
     return unsat;
 }
 
+namespace {
+
+/** Four checks at once, as decodeCore() does one: the same values. */
+void minSumFour(const uint32_t* var, const uint8_t* run, size_t deg, float norm, float* post, float* msg, float* v2c) {
+    Four min1 = Four::of(std::numeric_limits<float>::max()), min2 = min1, odd = Four::of(0.f);
+    for (size_t j = 0; j < deg; ++j) {
+        const Four x = gather(post, var + 4 * j, run[j] != 0) - Four::at(msg + 4 * j);
+        x.to(v2c + 4 * j);
+        odd = Four::flip(odd, Four::minus(x));
+        const Four mag = Four::magnitude(x);
+        const Four other = Four::larger(min1, mag);
+        min1 = Four::smaller(mag, min1);
+        min2 = Four::smaller(other, min2);
+    }
+    const Four most = Four::of(50.f);
+    const Four out1 = Four::smaller(Four::of(norm) * min1, most), out2 = Four::smaller(Four::of(norm) * min2, most);
+    for (size_t j = 0; j < deg; ++j) {
+        const Four x = Four::at(v2c + 4 * j), old = Four::at(msg + 4 * j);
+        // Two equal smallest values make min2 = min1, so it does not matter
+        // which of them is the smallest.
+        const Four mag  = Four::pick(Four::magnitude(x), min1, out2, out1);
+        const Four next = Four::flip(mag, Four::flip(odd, Four::minus(x)));
+        next.to(msg + 4 * j);
+        const uint32_t* const v = var + 4 * j;
+        if (run[j] != 0) {
+            (Four::at(post + v[0]) + (next - old)).to(post + v[0]);
+        } else {
+            float d[4];
+            (next - old).to(d);
+            for (size_t i = 0; i < 4; ++i) post[v[i]] += d[i];
+        }
+    }
+}
+
+} // namespace
+
 LDPCDecodeResult LDPCDecoder::decodeCore(const float* llr_in) {
     LDPCDecodeResult result;
     const size_t n = H_->n;
-    const size_t m = H_->m;
     const size_t p = H_->punctured;
 
     // Layered (row-by-row) min-sum belief propagation. Each iteration
@@ -1087,9 +1158,9 @@ LDPCDecodeResult LDPCDecoder::decodeCore(const float* llr_in) {
     // typically converges in ~half the iterations of the flooding
     // schedule, with identical fixed-point output.
     //
-    // Storage: edge_msg_ holds the LAST c2v message of every edge, row by
-    // row. v2c is derived implicitly as (posterior[v] - last_c2v), so only
-    // the values of the row at hand are kept.
+    // Storage: edge_msg_ holds the LAST c2v message of every edge, group by
+    // group. v2c is derived implicitly as (posterior[v] - last_c2v), so only
+    // the values of the checks at hand are kept.
     // Punctured positions [0, p) carry no channel observation.
     for (size_t v = 0; v < p; ++v) posterior_[v] = 0.f;
     for (size_t v = p; v < n; ++v) posterior_[v] = llr_in[v - p];
@@ -1103,14 +1174,15 @@ LDPCDecodeResult LDPCDecoder::decodeCore(const float* llr_in) {
     float* const post = posterior_.data();
     float* const v2c  = v2c_.data();
     const float  norm = norm_factor_;
-    posterior_[n] = kNoEffectLLR;
     for (size_t iter = 0; iter < max_iter_; ++iter) {
-        const bool done = vector_rows_ && simd::minSumLayer(edge_var_.data(), edge_msg_.data(), row_blocks_.data(), m, post, norm);
-        for (size_t c = done ? m : 0; c < m; ++c) {
-            const size_t    first = edge_start_[c];
-            const size_t    deg   = H_->rows[c].size();
-            const uint32_t* var   = edge_var_.data() + first;
-            float*          msg   = edge_msg_.data() + first;
+        for (const RowGroup& g : groups_) {
+            const size_t    deg = g.degree;
+            const uint32_t* var = edge_var_.data() + g.first;
+            float*          msg = edge_msg_.data() + g.first;
+            if (g.lanes == 4) {
+                minSumFour(var, edge_run_.data() + g.first / 4, deg, norm, post, msg, v2c);
+                continue;
+            }
 
             // First pass: v2c[i] = posterior[var[i]] - old c2v, the sign
             // product, and the two smallest magnitudes.

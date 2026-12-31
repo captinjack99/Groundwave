@@ -2278,7 +2278,7 @@ struct CarrierRx::Impl {
                     if (e.from + discGuard() >= w0 + cp && e.from < w0 + sym + discGuard()) disc = true;
             if (disc) dm.markDiscontinuity();
             double gone = 0.0;
-            const bool gap = !slip_gaps.empty() && slipTouches(static_cast<int64_t>(w0), gone);
+            const bool gap = !slip_gaps.empty() && slipTouches(static_cast<int64_t>(w0), gone, dm.edgeLength());
             if (gap) { dm.holdNextSymbol(); gapped.push_back({s, gone}); }
             else if (&dm == demod.get() && s >= slip_hold) dm.holdNextSymbol();
             if (!dm.demodulate(one_sym, eq) || eq.size() != Nd) continue;

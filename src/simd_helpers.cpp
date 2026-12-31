@@ -29,8 +29,6 @@ void signedSums64Avx2(const double* sign, const double* vr, const double* vi, st
 std::size_t rampPeakAvx2(const float* cr, const float* ci, std::size_t stride, std::size_t K,
                          std::size_t G, const float* cosT, const float* sinT, float* best,
                          std::size_t n);
-void minSumLayerAvx2(const std::uint32_t* var, float* msg, const std::uint32_t* blocks,
-                     std::size_t rows, float* post, float norm);
 }  // namespace detail
 #endif
 
@@ -126,18 +124,6 @@ void rampPeak(const float* cr, const float* ci, std::size_t stride, std::size_t 
         }
         best[j] = top;
     }
-}
-
-bool minSumLayer(const std::uint32_t* var, float* msg, const std::uint32_t* blocks,
-                 std::size_t rows, float* post, float norm) {
-#if defined(GW_ENABLE_SIMD)
-    if (avx2Available()) {
-        detail::minSumLayerAvx2(var, msg, blocks, rows, post, norm);
-        return true;
-    }
-#endif
-    (void)var; (void)msg; (void)blocks; (void)rows; (void)post; (void)norm;
-    return false;
 }
 
 bool hadamardPeak256x8(float* re, float* im, float* best) {

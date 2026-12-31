@@ -22,6 +22,7 @@
 #include "panels/rx_panel.hpp"
 #include "panels/stream_panel.hpp"
 #include "panels/tx_panel.hpp"
+#include "fcc_sca.hpp"
 #include "link_rate.hpp"
 
 #include <QAction>
@@ -129,7 +130,7 @@ struct Rig {
 
 void channels() {
     std::printf("\n--- every channel from a fresh start ---\n");
-    for (int k = 1; k <= 8; ++k) {
+    for (int k = 1; k <= 10; ++k) {
         Rig r;
         QComboBox* list = comboWith(r.panel, "SCA 67");
         if (!list || !r.start()) { check(false, "panel and engine"); return; }
@@ -150,13 +151,18 @@ void channels() {
                     rate.ok ? rate.net_bps : -1.0);
         check(heard, name + ": the receiver delivers audio (refusal: '" + r.refusal.toStdString() +
                          "', notice: " + r.state.engine_status.last_notice.substr(0, 90) + ")");
-        constexpr float kCenter[] = {0.f, 67000.f, 67000.f, 92000.f, 90500.f, 78250.f, 7650.f, 12000.f, 12000.f};
+        constexpr float kCenter[] = {0.f, 67000.f, 67000.f, 92000.f, 90500.f, 78250.f, 79950.f, 59500.f, 7650.f, 12000.f, 12000.f};
         check(r.refusal.isEmpty() && fc == kCenter[k], name + ": the channel is in force");
         check(dropped == 0, name + ": no audio is dropped at the transmitter (" +
                                 std::to_string(dropped) + " packets)");
         check(r.state.engine_status.last_notice.find("do not fit") == std::string::npos,
               name + ": the stream fits the channel");
-        check(fc - 0.5f * bw >= 299.f && fc + 0.5f * bw <= 95501.f, name + ": the band is inside 0.3 to 95.5 kHz");
+        check(fc - 0.5f * bw >= 299.f && fc + 0.5f * bw <= 98900.f, name + ": the band is inside 0.3 to 98.9 kHz");
+        if (k <= 7) {
+            const ScaBand allowed = fccScaBand(fc - 0.5f * bw);
+            check(allowed.mono == (k == 7) && fc - 0.5f * bw >= allowed.low_hz + 300.0 && fc + 0.5f * bw <= allowed.high_hz - 100.0,
+                  name + ": inside what the FCC leaves to subcarriers");
+        }
     }
 }
 
@@ -174,7 +180,7 @@ void refusedChannel() {
         check(r.state.ofdm.sample_rate == 48000 && r.state.modem.center_freq == 12000.f &&
               r.state.ofdm.fft_size == 256, "nothing changes");
     }
-    list->setCurrentIndex(7);
+    list->setCurrentIndex(9);
     check(r.state.ofdm.sample_rate == 6000 && r.state.modem.sample_rate == 48000, "HF narrowband fits it");
 }
 
@@ -347,8 +353,7 @@ void twoStreams() {
             std::lock_guard<std::mutex> lock(r.state.mtx);
             for (int i = 0; i < streams; ++i) r.state.stream_configs[i].enabled = true;
         }
-        const int k = streams == 2 ? 3 : 7;   // SCA 92 narrow, HF narrowband
-        list->setCurrentIndex(k);
+        list->setCurrentIndex(list->findText(streams == 2 ? "SCA 92" : "HF Narrowband", Qt::MatchStartsWith));
         std::lock_guard<std::mutex> lock(r.state.mtx);
         const LinkRate rate = carrierLinkRate(linkRateInputs(r.state), 0);
         if (streams == 2)

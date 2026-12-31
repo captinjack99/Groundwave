@@ -58,15 +58,15 @@ jobs:
   # the picture entirely — every ctest suite in that configuration links
   # gw_core only (the engine_test_* programs, which need Qt, exist only in GUI builds).
   # RelWithDebInfo: unoptimized, with the checks on top, the suites take hours.
-  # They take more than three on one hosted runner as it is, so two share them:
-  # every second test each (ctest -I start,end,stride).
+  # They take more than five on one hosted runner as it is, so three share them:
+  # every third test each (ctest -I start,end,stride).
   sanitize-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        tests: ["1,,2", "2,,2"]
+        tests: ["1,,3", "2,,3", "3,,3"]
     steps:
       - uses: actions/checkout@v4
 

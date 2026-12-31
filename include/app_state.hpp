@@ -38,7 +38,7 @@ namespace gw {
 // Preset Configuration
 // =========================================================================
 
-static constexpr size_t NUM_PRESETS = 11;
+static constexpr size_t NUM_PRESETS = 13;
 /** The empty slot a user saves their own setting to. */
 static constexpr int kCustomPresetSlot = 7;
 
@@ -188,7 +188,7 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
         // moment the user saves over this slot.
         setPresetBandwidth(p, 16000.f);
     }
-    // 8 to 10: stereo on two layers (link mode 60, Mid 2/3 + Side 2/3). A
+    // 8 to 12: stereo on two layers (link mode 60, Mid 2/3 + Side 2/3). A
     // weak signal gives the program in mono, a stronger one gives stereo.
     // The pair below is what switching stereo off leaves.
     const auto stereo = [&presets](int slot, const char* name, uint32_t device_rate,
@@ -211,6 +211,10 @@ inline void initFactoryPresets(std::array<PresetConfig, NUM_PRESETS>& presets) {
     stereo(8,  "Stereo Voice",         48000,  48000, 256, 12000.f, 16000.f);
     stereo(9,  "Stereo Music",         96000,  96000, 512, 24000.f, 40000.f);
     stereo(10, "Stereo FM Super-Wide", 192000, 48000, 512, 78250.f, 34500.f);
+    // The most the FCC allows a station that keeps its own stereo and RDS, and
+    // one whose program is mono.
+    stereo(11, "Stereo FM 61 to 99 kHz", 384000, 48000, 512, 79950.f, 37800.f);
+    stereo(12, "Stereo FM 20 to 99 kHz (mono station)", 384000, 96000, 1024, 59500.f, 78400.f);
 }
 
 // =========================================================================

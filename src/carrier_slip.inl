@@ -68,12 +68,15 @@
     SlipFit slipFit(SlipEyes& y, int64_t frame0, long j, long n, int64_t p, size_t* gone = nullptr) {
         const SlipRef r = slipRef(frame0, j);
         const int64_t b0 = static_cast<int64_t>(buf_abs0), end = b0 + static_cast<int64_t>(buf.size());
-        y.body.assign(N, ComplexSample(0.f, 0.f));
+        const size_t W = demod->edgeLength();
+        y.body.assign(W + N, ComplexSample(0.f, 0.f));
         size_t miss = 0;
-        for (size_t t = 0; t < N; ++t) {
-            int64_t i = r.at + static_cast<int64_t>(cp + t);
-            if (i >= p) { i -= n; if (i < p) { ++miss; continue; } }
-            if (i < b0 || i >= end) { ++miss; continue; }
+        for (size_t t = W + N; t-- > 0;) {
+            // A sample of the edge that is not there is taken as its copy at the end of the body.
+            const auto none = [&] { if (t < W) y.body[t] = y.body[t + N]; else ++miss; };
+            int64_t i = r.at + static_cast<int64_t>(cp + t) - static_cast<int64_t>(W);
+            if (i >= p) { i -= n; if (i < p) { none(); continue; } }
+            if (i < b0 || i >= end) { none(); continue; }
             y.body[t] = buf[static_cast<size_t>(i - b0)];
         }
         if (gone) *gone = miss;
@@ -436,9 +439,10 @@
     }
 
     /// Samples of the FFT window of the symbol at `at` that are missing, and the
-    /// share of it whose timing is unsure. False when no gap touches it.
-    bool slipTouches(int64_t at, double& share) const {
-        const int64_t a = at + static_cast<int64_t>(cp), b = a + static_cast<int64_t>(N);
+    /// share of it whose timing is unsure. `ahead` samples before the window are
+    /// taken as well (OFDMDemodulator::edgeLength()). False when no gap touches it.
+    bool slipTouches(int64_t at, double& share, size_t ahead = 0) const {
+        const int64_t a = at + static_cast<int64_t>(cp) - static_cast<int64_t>(ahead), b = at + static_cast<int64_t>(cp + N);
         bool any = false; share = 0.0;
         for (const SlipGap& g : slip_gaps) {
             const int64_t u = static_cast<int64_t>(std::ceil(g.unsure));

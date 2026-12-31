@@ -894,8 +894,23 @@ public:
         std::vector<double> amp;             ///< root of each pilot's weight by its noise, mean square 1; empty: all alike
     };
     PilotHold pilotHold(const std::vector<double>& known) const;
-    /** Pilots over their reference, in the order of PilotHold::f, of the N
-     *  samples in `body`; the phase common to all is any. */
+    /** How the receiver cuts a symbol's body out of the signal. Cut hard at both
+     *  ends, a strong signal beside the band (RDS under a subcarrier at 61 kHz)
+     *  leaks into every carrier, falling only 6 dB for each doubling of the
+     *  distance. With a soft edge the last quarter of the prefix ahead of the
+     *  window fades in as the end of the body, its copy, fades out, and the leak
+     *  falls much faster. That quarter has to be clear of the symbol before: under
+     *  an echo of more than about a third of the prefix it is not, and the hard cut
+     *  is the better one. The receiver starts with the hard cut. A preamble's
+     *  symbols, which are identical, are taken both ways, and so is a pair of
+     *  symbols every kEdgeEvery; the cut changes when they agree better in the
+     *  other one. */
+    bool softEdge() const { return edge_on_; }
+    /** Samples ahead of the body that the cut in use takes; 0 for the hard one. */
+    size_t edgeLength() const { return edge_on_ ? edge_w_.size() : 0; }
+    /** Pilots over their reference, in the order of PilotHold::f, of `body`:
+     *  edgeLength() samples ahead of it, then its N; the phase common to all is
+     *  any. */
     void pilotsAt(const ComplexBuf& body, const std::vector<float>& signs, std::complex<double>* h);
     /** The N samples that the pilots with these signs make at `delay`, each
      *  by the square of its weight in `amp` (PilotHold::amp). */
@@ -924,7 +939,7 @@ public:
      *  told (a realignment onto a periodic preamble): the next refresh
      *  searches the acquisition range for the window delay, not the span
      *  around where tracking had the window. */
-    void widenNextRefresh() { refresh_wide_ = true; }
+    void widenNextRefresh() { refresh_wide_ = true; edge_have_ = false; }
     /** Such a move has been made and no preamble read since. */
     bool wideRefreshDue() const { return refresh_wide_; }
 
@@ -1392,6 +1407,22 @@ private:
 
     // Work buffers
     ComplexBuf fft_in_;
+    std::vector<float> edge_w_;              ///< weights of the last prefix samples (edgeLength())
+    bool               edge_on_ = false;
+    ComplexBuf         edge_other_;          ///< the end of this symbol's body as the other cut has it
+    ComplexBuf         edge_in_, edge_out_;
+    std::vector<ComplexSample> edge_row_[2]; ///< pilots of the first symbol of a pair: hard, soft
+    std::vector<ComplexSample> edge_now_[2]; ///< and of the second
+    double   edge_vote_  = 0.0;              ///< how much less the soft cut lets in, natural log; over the last pairs
+    bool     edge_have_  = false;
+    unsigned edge_count_ = 0, edge_pairs_ = 0;
+    static constexpr unsigned kEdgeEvery  = 16;    ///< symbols from one pair to the next
+    static constexpr unsigned kEdgePairs  = 4;     ///< pairs before the first choice
+    static constexpr unsigned kEdgeMemory = 10;    ///< pairs the vote goes back
+    static constexpr double   kEdgeSay    = 0.5;   ///< the most one pair says
+    static constexpr double   kEdgeSpread = 2.8;   ///< 4.5 times the spread noise alone gives one reading (0.62 at CP 1/4, less below)
+    static constexpr double   kEdgeMargin = 0.1;   ///< 0.4 dB of noise between the two
+    static constexpr double   kEdgeSure   = 0.25;  ///< 1.1 dB, on the few symbols of a preamble
     ComplexBuf fft_out_;
 
     // MMSE estimator (optional, nullptr = LS + pilot interpolation)
@@ -1465,14 +1496,22 @@ private:
     uint64_t rx_sample_pos_      = 0;    ///< sample index since preamble, for the derotation NCO
     bool     per_bin_llr_        = true; ///< per-subcarrier LLR noise weighting (|H|^2)
 
-    /** Strip the cyclic prefix from one symbol into fft_in_, applying the
-     *  fractional-CFO derotation. Advances the derotation NCO by one symbol.
-     *  A no-op plain CP strip when cfo_rad_per_sample_ == 0. */
+    void weighEdges(bool usable);      ///< which cut lets in less (edgeLength())
+    void resetEdges();
+    /** By how much (natural log, negative) the bodies of a preamble agree better
+     *  in `b` than in `a`, a factor common to all carriers apart; 0 when they do
+     *  not, or not clearly. */
+    double bodiesAgree(const std::vector<ComplexBuf>& a, const std::vector<ComplexBuf>& b) const;
+    /** What the mean of `readings` has to exceed: `least`, more with few of them. */
+    static double edgeMargin(double least, size_t readings);
     void takePilotSigns();             ///< cur_sign_ of the next symbol
     void keepPilotRow(bool usable);    ///< last_pilot_values_ for refreshFromPilots()
     void weighStartPilots();           ///< pilots under an interferer, before the noise is known
     void anchorWindow();               ///< the window's zero is where it stands now
     void seedPersistent();             ///< the decision-directed accumulator from ch_est_
+    /** Take one symbol's body into fft_in_, with a soft edge when that is the
+     *  cut in use, applying the fractional-CFO derotation. Advances the
+     *  derotation NCO by one symbol. */
     void stripAndDerotate(const ComplexBuf& samples);
 };
 

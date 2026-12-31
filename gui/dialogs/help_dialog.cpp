@@ -119,6 +119,12 @@ center frequency):</p>
       35.5 + 35.5 kbit/s</li>
   <li><b>Stereo FM Super-Wide</b> (Presets menu): the same on an FM
       subcarrier from 61 to 95.5 kHz, 30.8 + 30.8 kbit/s, on a 192 kHz card</li>
+  <li><b>Stereo FM 61 to 99 kHz</b> (Presets menu): up to the edge of what the
+      FCC allows beside a stereo program and RDS, 33.8 + 33.8 kbit/s, on a
+      384 kHz card</li>
+  <li><b>Stereo FM 20 to 99 kHz</b> (Presets menu): for a station that sends its
+      own program in mono, with no stereo pilot and no RDS, 70.3 + 70.3 kbit/s,
+      on a 384 kHz card</li>
 </ul>
 <p>A stereo preset also sets the stream to <b>Stereo</b>.</p>
 
@@ -180,9 +186,11 @@ Opus streams with error correction. <i>Center Frequency</i> places the
 signal; the sample rate must be more than twice its highest frequency,
 so an SCA needs 192 kHz. <i>Signal Bandwidth</i> sets how wide it sits.
 A width of 34,300 Hz around 78,500 Hz (FFT 1024) lies between RDS and
-96 kHz; a signal that wide does not fit around 67 kHz. The <b>FCC §73.319 mask</b> overlay (View menu) shows the emission
-limit it has to live within. This is the use case Groundwave was built
-for; the waveform is otherwise band-agnostic.</p>
+96 kHz; a signal that wide does not fit around 67 kHz. The FCC lets a US
+station use 53 to 99 kHz beside a stereo program and 20 to 99 kHz beside a
+mono one, and <b>Show FCC §73.319 limits</b> (View menu) shades everything
+outside. The last three kilohertz up to 99 need a 384 kHz card. This is the use
+case Groundwave was built for; the waveform is otherwise band-agnostic.</p>
 
 <h3 style="color:#0099FF;">OFDM</h3>
 <p><b>Orthogonal Frequency-Division Multiplexing.</b> Splits the
@@ -359,7 +367,7 @@ running while they're up.</p>
 <tr><td>Middle / Ctrl-drag</td><td>Pan the zoomed frequency window</td></tr>
 <tr><td>Mouse wheel</td><td>Zoom the dB (amplitude) range; disables auto-range</td></tr>
 <tr><td>Double-click</td><td>Full frequency span + re-enable auto-range</td></tr>
-<tr><td>View menu</td><td>Cursors, FCC mask, peak hold, averaging, colormap, auto-range</td></tr>
+<tr><td>View menu</td><td>Cursors, FCC limits, peak hold, averaging, colormap, auto-range</td></tr>
 </table>
 
 <h3 style="color:#0099FF;">Constellation Widget</h3>

@@ -1081,6 +1081,7 @@ void testHoleOnDevice(bool two) {
     DataBridge bridge(st);
     AudioEngine eng(st, bridge);
     std::atomic<int64_t> went_on{0};
+    std::atomic<bool> heard{false};
     std::vector<double> told;   // seconds after the engine went on
     std::string text;
     const auto ns = [] {
@@ -1091,6 +1092,7 @@ void testHoleOnDevice(bool two) {
         if (!n.startsWith("Capture overrun")) return;
         told.push_back(went_on.load() ? 1e-9 * static_cast<double>(ns() - went_on.load()) : -1.0);
         text = n.toStdString();
+        heard = true;
     }, Qt::DirectConnection);
     eng.setEngineConfig(ec);
     eng.startup();
@@ -1101,7 +1103,10 @@ void testHoleOnDevice(bool two) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2600));
         went_on = ns();
     }, Qt::BlockingQueuedConnection);
-    for (int i = 0; i < 150; ++i) {
+    // The notice waits for the receiver to reach the hole, at most 3 s; on a slow
+    // computer it takes all of that.
+    const int64_t end = ns() + 5000000000;
+    while (!heard.load() && ns() < end) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }

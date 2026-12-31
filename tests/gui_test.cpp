@@ -1926,6 +1926,15 @@ void test_automatic_rate_entry() {
             state.ofdm.sample_rate == 48000u && state.modem.sample_rate == 48000u);
 }
 
+// The TX panel's list of channels.
+QComboBox* channelCombo(gw::TxPanel& panel) {
+    for (QComboBox* c : panel.findChildren<QComboBox*>())
+        if (c->itemText(0) == QStringLiteral("Custom") &&
+            c->findText(QStringLiteral("HF Narrowband"), Qt::MatchStartsWith) > 0)
+            return c;
+    return nullptr;
+}
+
 // A channel preset with Automatic on leaves the device rate automatic and the
 // device rate as it is; it still sets the OFDM rate, the center, and the band.
 // With Automatic off it writes both rates, as before.
@@ -1943,16 +1952,13 @@ void test_preset_with_automatic_rate() {
         }
         gw::TxPanel panel(state);
         panel.refreshFromState();
-        QComboBox* combo = nullptr;
-        for (QComboBox* c : panel.findChildren<QComboBox*>())
-            if (c->count() == 9 && c->itemText(0) == QStringLiteral("Custom") &&
-                c->itemText(8).startsWith(QStringLiteral("Wide ")))
-                combo = c;
+        QComboBox* combo = channelCombo(panel);
         REQUIRE((tag + "combo_found").c_str(), combo != nullptr);
         if (!combo) return;
         int rebuilt = 0;
         QObject::connect(&panel, &gw::TxPanel::configChanged, [&]() { ++rebuilt; });
-        combo->setCurrentIndex(7);   // HF Narrowband: 6000 Hz, center 12000 Hz, 3000 Hz wide
+        // 6000 Hz, center 12000 Hz, 3000 Hz wide
+        combo->setCurrentIndex(combo->findText(QStringLiteral("HF Narrowband"), Qt::MatchStartsWith));
         REQUIRE((tag + "rebuilt").c_str(), rebuilt == 1);
         std::lock_guard<std::mutex> lock(state.mtx);
         REQUIRE((tag + "ofdm_rate_is_presets").c_str(), state.ofdm.sample_rate == 6000u);
@@ -1983,12 +1989,10 @@ void test_spectrum_axis_matches_data() {
     }
     gw::TxPanel panel(state);
     panel.refreshFromState();
-    QComboBox* combo = nullptr;
-    for (QComboBox* c : panel.findChildren<QComboBox*>())
-        if (c->count() == 9 && c->itemText(0) == QStringLiteral("Custom")) combo = c;
+    QComboBox* combo = channelCombo(panel);
     REQUIRE("axis_data_combo_found", combo != nullptr);
     if (!combo) return;
-    combo->setCurrentIndex(7);   // HF Narrowband: OFDM 6000 Hz
+    combo->setCurrentIndex(combo->findText(QStringLiteral("HF Narrowband"), Qt::MatchStartsWith));   // OFDM 6000 Hz
     uint32_t ofdm_rate;
     {
         std::lock_guard<std::mutex> lock(state.mtx);

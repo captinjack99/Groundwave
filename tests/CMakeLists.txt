@@ -1018,7 +1018,19 @@ foreach(kind cell_noise_test cell_noise_plain_test)
     target_include_directories(${kind} PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME ${kind} COMMAND ${kind})
 endforeach()
-target_compile_definitions(cell_noise_plain_test PRIVATE GW_CELL_NOISE_PLAIN)
+target_compile_definitions(cell_noise_plain_test PRIVATE GW_FOUR_PLAIN)
+
+# How a symbol is cut out of the signal: a soft edge beside a strong neighbor, a
+# hard one under a long echo.
+add_executable(soft_edge_test soft_edge_test.cpp)
+target_link_libraries(soft_edge_test gw_core)
+add_test(NAME soft_edge_test COMMAND soft_edge_test)
+
+# The two widest FM channels in the fastest mode beside a station's own signals,
+# through the channel filters at 384 kHz.
+add_executable(fm_channels_test fm_channels_test.cpp)
+target_link_libraries(fm_channels_test gw_core)
+add_test(NAME fm_channels_test COMMAND fm_channels_test)
 
 # The pilots' tracker, driven directly.
 add_executable(pilot_refresh_test pilot_refresh_test.cpp)
@@ -1141,6 +1153,7 @@ add_executable(carrier_preambles_test carrier_preambles_test.cpp)
 target_link_libraries(carrier_preambles_test gw_core)
 add_test(NAME carrier_preambles_test_capacity COMMAND carrier_preambles_test capacity)
 add_test(NAME carrier_preambles_test_stereo COMMAND carrier_preambles_test stereo)
+add_test(NAME carrier_preambles_test_clean COMMAND carrier_preambles_test clean)
 foreach(plan RANGE 0 10)
     foreach(what start middle change beacon loss)
         add_test(NAME carrier_preambles_test_${what}${plan} COMMAND carrier_preambles_test ${what} ${plan})

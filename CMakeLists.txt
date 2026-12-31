@@ -130,8 +130,8 @@ endif()
 # let the compiler put AVX instructions anywhere — static initializers and
 # the prologue of main() included — ahead of any check; measured in MSVC
 # Release it bought nothing (the AWGN waterfall gate ran 17.8 s against
-# 18.0 s with no SIMD at all). ARM builds get the scalar code (no NEON
-# kernels exist).
+# 18.0 s with no SIMD at all). ARM builds have no kernels of this kind;
+# what include/four.hpp does four at a time runs on NEON there.
 set(GW_SIMD_KERNELS OFF)
 if(ENABLE_SIMD AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|x64")
     set(GW_SIMD_KERNELS ON)

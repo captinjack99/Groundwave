@@ -8,6 +8,7 @@
  */
 
 #include "symbol_mapper.hpp"
+#include "four.hpp"
 #include "simd_helpers.hpp"
 #include <cmath>
 #include <algorithm>
@@ -279,48 +280,34 @@ void SymbolMapper::mapBytes(const uint8_t* bytes, size_t num_bits,
 // =========================================================================
 
 uint16_t SymbolMapper::demapHard(ComplexSample sym) const {
+    if (!std::isfinite(sym.real()) || !std::isfinite(sym.imag())) return 0;
+    if (grid_size_ != 0) {
+        // Square QAM: the nearest level of each axis by itself. The levels are
+        // coord = (grid-1 - 2*level) * norm_; the one the formula names and its
+        // two neighbors are compared, for a coordinate halfway between two.
+        const size_t bits_dim = bps_ / 2;
+        const float top = static_cast<float>(grid_size_ - 1);
+        const auto label = [&](float r, bool imag) {
+            const float at = std::clamp(0.5f * top - r / (norm_ * 2.0f), 0.f, top);
+            const size_t near = static_cast<size_t>(at + 0.5f);
+            size_t best = 0;
+            float best_d = std::numeric_limits<float>::max();
+            for (size_t k = near > 0 ? near - 1 : 0; k <= std::min(near + 1, grid_size_ - 1); ++k) {
+                const size_t lab = level2label_[k];
+                const float d = std::abs(r - (imag ? const_[lab].imag() : const_[lab << bits_dim].real()));
+                if (d < best_d) { best_d = d; best = lab; }
+            }
+            return best;
+        };
+        return static_cast<uint16_t>((label(sym.real(), false) << bits_dim) | label(sym.imag(), true));
+    }
     size_t best = 0;
     float best_d = std::numeric_limits<float>::max();
-
-    // Zone-based for high-order QAM (M >= 256)
-    if (bps_ >= 8) {
-        size_t grid = static_cast<size_t>(1) << (bps_ / 2);
-        size_t bits_dim = bps_ / 2;
-        float spacing = norm_ * 2.0f;
-
-        // New constellation: coord = (grid-1 - 2*level) * norm_
-        // So level = (grid-1)/2 - coord/(2*norm_) = (grid-1)/2 - coord/spacing
-        int i_level = static_cast<int>(std::round(
-            static_cast<float>(grid - 1) / 2.0f - sym.real() / spacing));
-        int q_level = static_cast<int>(std::round(
-            static_cast<float>(grid - 1) / 2.0f - sym.imag() / spacing));
-
-        i_level = std::clamp(i_level, 0, static_cast<int>(grid - 1));
-        q_level = std::clamp(q_level, 0, static_cast<int>(grid - 1));
-
-        // Map level -> label via the active labeling permutation.
-        for (int di = -2; di <= 2; ++di) {
-            for (int dq = -2; dq <= 2; ++dq) {
-                int il = i_level + di;
-                int ql = q_level + dq;
-                if (il < 0 || il >= static_cast<int>(grid) ||
-                    ql < 0 || ql >= static_cast<int>(grid)) continue;
-                size_t lab_i = level2label_[static_cast<size_t>(il)];
-                size_t lab_q = level2label_[static_cast<size_t>(ql)];
-                size_t idx = (lab_i << bits_dim) | lab_q;
-                float dr = sym.real() - const_[idx].real();
-                float di2 = sym.imag() - const_[idx].imag();
-                float d = dr*dr + di2*di2;
-                if (d < best_d) { best_d = d; best = idx; }
-            }
-        }
-    } else {
-        for (size_t i = 0; i < const_.size(); ++i) {
-            float dr = sym.real() - const_[i].real();
-            float di2 = sym.imag() - const_[i].imag();
-            float d = dr*dr + di2*di2;
-            if (d < best_d) { best_d = d; best = i; }
-        }
+    for (size_t i = 0; i < const_.size(); ++i) {
+        const float dr = sym.real() - const_[i].real();
+        const float di = sym.imag() - const_[i].imag();
+        const float d = dr * dr + di * di;
+        if (d < best_d) { best_d = d; best = i; }
     }
     return static_cast<uint16_t>(best);
 }
@@ -454,95 +441,67 @@ void SymbolMapper::initPWLTables() {
     // it still derives each bit's nearest-0/nearest-1 levels from the true
     // label assignment, just over a possibly non-monotone level->label map.
 
-    // Build tables for 2 dimensions (I and Q are structurally identical)
-    // pwl_tables_[dim][bit_within_dim] = segments
-    pwl_tables_.resize(2);
-    for (size_t dim = 0; dim < 2; ++dim) {
-        pwl_tables_[dim].resize(bits_dim);
+    // The outer ends, past every level by one and a half spacings.
+    const float lo = -(static_cast<float>(G) + 1.0f) * norm_;
+    const float hi =  (static_cast<float>(G) + 1.0f) * norm_;
 
+    // Collect all breakpoints, sorted ascending.
+    //
+    // For GRAY the level<->label map is monotone, so each bit's
+    // nearest-bit-0 and nearest-bit-1 levels change only at adjacent-
+    // level midpoints: the original boundary set is sufficient AND we
+    // keep it EXACTLY as before so the Gray PWL output is byte-for-byte
+    // identical to the legacy code (no roundoff perturbation of any
+    // existing test).
+    //
+    // For ANTIGRAY the map is non-monotone, so the nearest same-bit
+    // level can switch at midpoints between NON-adjacent levels too.
+    // We therefore add the midpoint of every pair of levels; the LLR is
+    // then exactly linear on each resulting interval. (These extra knots
+    // are only added for anti-Gray, so Gray is untouched.)
+    std::vector<float> bkpts;
+    bkpts.push_back(lo);
+    bkpts.push_back(hi);
+    for (auto bp : boundaries) bkpts.push_back(bp);
+    if (labeling_ != Labeling::Gray) {
+        for (size_t a = 0; a < G; ++a)
+            for (size_t c = a + 1; c < G; ++c)
+                bkpts.push_back((levels[a] + levels[c]) * 0.5f);
+    }
+    std::sort(bkpts.begin(), bkpts.end());
+    bkpts.erase(std::unique(bkpts.begin(), bkpts.end(),
+                [](float x, float y){ return std::abs(x - y) < 1e-6f; }),
+                bkpts.end());
+
+    const size_t S = bkpts.size() - 1;
+    seg_start_.assign(bkpts.begin(), bkpts.end() - 1);
+    seg_llr_.assign(8 * S, 0.f);
+    seg_slope_.assign(8 * S, 0.f);
+    seg_per_unit_ = static_cast<float>(S - 2) / (seg_start_[S - 1] - seg_start_[1]);
+
+    for (size_t r = 0; r < S; ++r) {
+        const float seg_start = bkpts[r];
+        const float seg_mid = (bkpts[r] + bkpts[r + 1]) * 0.5f;
         for (size_t b = 0; b < bits_dim; ++b) {
-            auto& segs = pwl_tables_[dim][b];
-            segs.clear();
-
-            // For each level, determine bit value
-            std::vector<uint8_t> level_bit(G);
+            // Nearest level with bit=0 and bit=1 at seg_mid
+            float min_d0 = std::numeric_limits<float>::max();
+            float min_d1 = std::numeric_limits<float>::max();
+            float best_s0 = 0.f, best_s1 = 0.f;
             for (size_t k = 0; k < G; ++k) {
-                size_t label = level2label_[k];
-                level_bit[k] = static_cast<uint8_t>(
-                    (label >> (bits_dim - 1 - b)) & 1);
-            }
-
-            // Build segments. Regions are:
-            //   (-inf, boundary[0]], (boundary[0], boundary[1]], ..., (boundary[G-2], +inf)
-            // In each region, find nearest level with bit=0 and bit=1
-            // Region i corresponds to "nearest level is level[i]" but we need
-            // nearest-with-specific-bit, which may be a neighboring level.
-
-            // We'll use the analytical approach: evaluate segment endpoints
-            // Total G+1 regions bounded by -inf, boundary[0..G-2], +inf
-            // But we'll clip to a reasonable range: -(G+1)*norm_ to +(G+1)*norm_
-            float lo = -(static_cast<float>(G) + 1.0f) * norm_;
-            float hi =  (static_cast<float>(G) + 1.0f) * norm_;
-
-            // Collect all breakpoints, sorted ascending.
-            //
-            // For GRAY the level<->label map is monotone, so each bit's
-            // nearest-bit-0 and nearest-bit-1 levels change only at adjacent-
-            // level midpoints: the original boundary set is sufficient AND we
-            // keep it EXACTLY as before so the Gray PWL output is byte-for-byte
-            // identical to the legacy code (no roundoff perturbation of any
-            // existing test).
-            //
-            // For ANTIGRAY the map is non-monotone, so the nearest same-bit
-            // level can switch at midpoints between NON-adjacent levels too.
-            // We therefore add the midpoint of every pair of levels; the LLR is
-            // then exactly linear on each resulting interval. (These extra knots
-            // are only added for anti-Gray, so Gray is untouched.)
-            std::vector<float> bkpts;
-            bkpts.push_back(lo);
-            bkpts.push_back(hi);
-            for (auto bp : boundaries) bkpts.push_back(bp);
-            if (labeling_ != Labeling::Gray) {
-                for (size_t a = 0; a < G; ++a)
-                    for (size_t c = a + 1; c < G; ++c)
-                        bkpts.push_back((levels[a] + levels[c]) * 0.5f);
-            }
-            std::sort(bkpts.begin(), bkpts.end());
-            bkpts.erase(std::unique(bkpts.begin(), bkpts.end(),
-                        [](float x, float y){ return std::abs(x - y) < 1e-6f; }),
-                        bkpts.end());
-
-            for (size_t r = 0; r + 1 < bkpts.size(); ++r) {
-                float seg_start = bkpts[r];
-                float seg_mid = (bkpts[r] + bkpts[r + 1]) * 0.5f;
-
-                // Find nearest level with bit=0 and bit=1 at seg_mid
-                float min_d0 = std::numeric_limits<float>::max();
-                float min_d1 = std::numeric_limits<float>::max();
-                float best_s0 = 0.f, best_s1 = 0.f;
-
-                for (size_t k = 0; k < G; ++k) {
-                    float dist = std::abs(seg_mid - levels[k]);
-                    if (level_bit[k] == 0) {
-                        if (dist < min_d0) { min_d0 = dist; best_s0 = levels[k]; }
-                    } else {
-                        if (dist < min_d1) { min_d1 = dist; best_s1 = levels[k]; }
-                    }
+                const float dist = std::abs(seg_mid - levels[k]);
+                if (((level2label_[k] >> (bits_dim - 1 - b)) & 1) == 0) {
+                    if (dist < min_d0) { min_d0 = dist; best_s0 = levels[k]; }
+                } else {
+                    if (dist < min_d1) { min_d1 = dist; best_s1 = levels[k]; }
                 }
-
-                // LLR(r) = [(r-best_s1)² - (r-best_s0)²] / σ²
-                //         = [2r(best_s0 - best_s1) + (best_s1² - best_s0²)] / σ²
-                // slope     = 2(best_s0 - best_s1) / σ²
-                // intercept at seg_start:
-                //   LLR(seg_start) = [2*seg_start*(best_s0-best_s1) + best_s1²-best_s0²] / σ²
-                //
-                // We store unnormalized (multiply by 1/σ² at eval time):
-                float slope_un = 2.0f * (best_s0 - best_s1);
-                float intercept_un = 2.0f * seg_start * (best_s0 - best_s1)
-                                   + (best_s1 * best_s1 - best_s0 * best_s0);
-
-                segs.push_back({seg_start, slope_un, intercept_un});
             }
+
+            // LLR(r) = [(r-best_s1)² - (r-best_s0)²] / σ²
+            //         = [2r(best_s0 - best_s1) + (best_s1² - best_s0²)] / σ²
+            // Its value at the segment's start and its slope, times σ².
+            seg_slope_[8 * r + b] = 2.0f * (best_s0 - best_s1);
+            seg_llr_[8 * r + b]   = 2.0f * seg_start * (best_s0 - best_s1)
+                                  + (best_s1 * best_s1 - best_s0 * best_s0);
         }
     }
 }
@@ -569,67 +528,61 @@ void SymbolMapper::demapSoftPWL(ComplexSample sym, float noise_var,
         return;
     }
 
-    // Square QAM with PWL tables
-    if (pwl_tables_.empty() || grid_size_ == 0) {
-        // Fallback to exact
-        demapSoft(sym, noise_var, llrs);
-        return;
-    }
+    float out[16];
+    demapCell(sym, inv_nv, out);
+    std::copy(out, out + bps_, llrs.begin());
+}
 
-    size_t bits_dim = bps_ / 2;
-    float coords[2] = { sym.real(), sym.imag() };
-
+void SymbolMapper::demapCell(ComplexSample sym, float inv_nv, float* out) const {
+    const size_t bits_dim = bps_ / 2, last = seg_start_.size() - 1;
+    const float* const start = seg_start_.data();
+    const Four inv = Four::of(inv_nv), least = Four::of(-20.0f), most = Four::of(20.0f);
+    const float coords[2] = { sym.real(), sym.imag() };
     for (size_t dim = 0; dim < 2; ++dim) {
-        float r = coords[dim];
-        for (size_t b = 0; b < bits_dim; ++b) {
-            size_t bit_idx = dim * bits_dim + b;
-            auto& segs = pwl_tables_[dim][b];
-
-            // Binary search for the right segment
-            // Segments are sorted by start coordinate
-            size_t lo = 0, hi = segs.size();
-            while (lo + 1 < hi) {
-                size_t mid = (lo + hi) / 2;
-                if (segs[mid].start <= r) lo = mid;
-                else hi = mid;
-            }
-
-            // Evaluate: LLR = (slope * r + (intercept - slope*start)) / σ²
-            // Actually: intercept already includes seg_start evaluation
-            // LLR(r) = [slope_un * (r - start) + intercept_un] / σ²
-            // Wait, let me recalculate. intercept_un = LLR(start) * σ²
-            // LLR(r) = [intercept_un + slope_un * (r - start)] / σ²
-
-            float raw = (segs[lo].intercept + segs[lo].slope * (r - segs[lo].start)) * inv_nv;
-            llrs[bit_idx] = std::clamp(raw, -20.0f, 20.0f);
+        const float r = coords[dim];
+        // The last segment that starts at r or below, or the first one. The
+        // breakpoints are evenly spaced or nearly so: a guess, then the steps
+        // that are left.
+        size_t s = 0;
+        if (r >= start[last]) {
+            s = last;
+        } else if (r >= start[1]) {
+            s = std::min(last, 1 + static_cast<size_t>((r - start[1]) * seg_per_unit_));
+            while (start[s] > r) --s;
+            while (s < last && start[s + 1] <= r) ++s;
+        }
+        // LLR(r) = [LLR(start) σ² + slope σ² (r - start)] / σ², clipped.
+        const Four off = Four::of(r - start[s]);
+        float* const to = out + dim * bits_dim;
+        for (size_t b = 0; b < bits_dim; b += 4) {
+            const Four raw = (Four::at(&seg_llr_[8 * s + b]) + Four::at(&seg_slope_[8 * s + b]) * off) * inv;
+            Four::smaller(most, Four::larger(least, raw)).to(to + b);
         }
     }
 }
 
 void SymbolMapper::demapSoftPWL(const ComplexBuf& symbols, float noise_var,
                                 std::vector<float>& llrs) const {
-    llrs.resize(symbols.size() * bps_);
-    std::vector<float> tmp;
-    for (size_t s = 0; s < symbols.size(); ++s) {
-        demapSoftPWL(symbols[s], noise_var, tmp);
-        for (size_t b = 0; b < bps_; ++b) {
-            llrs[s * bps_ + b] = tmp[b];
-        }
-    }
+    demapSoftPWL(symbols, std::vector<float>(1, noise_var), llrs);
 }
 
 void SymbolMapper::demapSoftPWL(const ComplexBuf& symbols,
                                 const std::vector<float>& noise_var,
                                 std::vector<float>& llrs) const {
     requireNoiseVarSize(noise_var, symbols.size(), "demapSoftPWL");
-    llrs.resize(symbols.size() * bps_);
-    std::vector<float> tmp;
-    for (size_t s = 0; s < symbols.size(); ++s) {
-        demapSoftPWL(symbols[s], noiseVarAt(noise_var, s), tmp);
-        for (size_t b = 0; b < bps_; ++b) {
-            llrs[s * bps_ + b] = tmp[b];
+    if (bps_ < 4) {
+        llrs.resize(symbols.size() * bps_);
+        std::vector<float> tmp;
+        for (size_t s = 0; s < symbols.size(); ++s) {
+            demapSoftPWL(symbols[s], noiseVarAt(noise_var, s), tmp);
+            for (size_t b = 0; b < bps_; ++b) llrs[s * bps_ + b] = tmp[b];
         }
+        return;
     }
+    llrs.resize(symbols.size() * bps_ + 8);   // room for what demapCell() writes past a cell
+    for (size_t s = 0; s < symbols.size(); ++s)
+        demapCell(symbols[s], 1.0f / std::max(noiseVarAt(noise_var, s), 1e-10f), &llrs[s * bps_]);
+    llrs.resize(symbols.size() * bps_);
 }
 
 } // namespace gw

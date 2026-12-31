@@ -62,29 +62,37 @@ ReedSolomon::ReedSolomon() {
     // g_len is now PARITY_BYTES + 1 = 17. Coefficients g[0..16] with
     // g[16] = 1 (leading).
     gen_ = g;
+
+    for (size_t fb = 0; fb < 256; ++fb) {
+        Remainder r;
+        for (size_t j = 0; j < 8; ++j) {
+            r.lo |= static_cast<uint64_t>(mul(gen_[PARITY_BYTES - 1 - j], static_cast<uint8_t>(fb))) << (8 * j);
+            r.hi |= static_cast<uint64_t>(mul(gen_[PARITY_BYTES - 9 - j], static_cast<uint8_t>(fb))) << (8 * j);
+        }
+        step_[fb] = r;
+    }
+}
+
+ReedSolomon::Remainder ReedSolomon::divide(const uint8_t* data, size_t data_len) const {
+    // Long division by g(x), an LFSR over the data bytes: the byte that leaves
+    // at the front is fed back to all sixteen places.
+    Remainder r;
+    for (size_t i = 0; i < data_len; ++i) {
+        const Remainder& s = step_[data[i] ^ static_cast<uint8_t>(r.lo & 0xFF)];
+        r.lo = ((r.lo >> 8) | (r.hi << 56)) ^ s.lo;
+        r.hi = (r.hi >> 8) ^ s.hi;
+    }
+    return r;
 }
 
 bool ReedSolomon::encode(uint8_t* block, size_t data_len) const {
     if (data_len < 1) return false;
     if (data_len + PARITY_BYTES > MAX_BLOCK) return false;
 
-    // Long division by g(x). Implemented as an LFSR over the data bytes.
-    // The parity bytes are the remainder, stored at block[data_len..].
-    std::memset(block + data_len, 0, PARITY_BYTES);
-    for (size_t i = 0; i < data_len; ++i) {
-        uint8_t fb = block[i] ^ block[data_len];
-        if (fb != 0) {
-            for (size_t j = 0; j < PARITY_BYTES - 1; ++j) {
-                block[data_len + j] = block[data_len + j + 1] ^
-                                       mul(gen_[PARITY_BYTES - 1 - j], fb);
-            }
-            block[data_len + PARITY_BYTES - 1] = mul(gen_[0], fb);
-        } else {
-            for (size_t j = 0; j < PARITY_BYTES - 1; ++j) {
-                block[data_len + j] = block[data_len + j + 1];
-            }
-            block[data_len + PARITY_BYTES - 1] = 0;
-        }
+    const Remainder r = divide(block, data_len);
+    for (size_t j = 0; j < 8; ++j) {
+        block[data_len + j]     = static_cast<uint8_t>(r.lo >> (8 * j));
+        block[data_len + 8 + j] = static_cast<uint8_t>(r.hi >> (8 * j));
     }
     return true;
 }
@@ -94,12 +102,20 @@ int ReedSolomon::decode(uint8_t* block, size_t data_len) const {
     size_t total = data_len + PARITY_BYTES;
     if (total > MAX_BLOCK) return -1;
 
+    // The parity bytes of the message as received: where they are the ones
+    // received, every syndrome is zero.
+    const Remainder want = divide(block, data_len);
+    bool same = true;
+    for (size_t j = 0; j < 8; ++j)
+        same = same && block[data_len + j] == static_cast<uint8_t>(want.lo >> (8 * j)) &&
+               block[data_len + 8 + j] == static_cast<uint8_t>(want.hi >> (8 * j));
+    if (same) return 0;
+
     // 1. Syndromes: S_k = R(α^(k+1)) for k = 0..15. Evaluated via
     // Horner's method on the array [block[0], ..., block[total-1]]
     // treated as a polynomial R(x) = block[0]·x^(total-1) + ... +
     // block[total-1].
     std::array<uint8_t, PARITY_BYTES> S{};
-    bool any_nonzero = false;
     for (size_t k = 0; k < PARITY_BYTES; ++k) {
         uint8_t a_k = exp_[k + 1];  // α^(k+1)
         uint8_t acc = 0;
@@ -107,9 +123,7 @@ int ReedSolomon::decode(uint8_t* block, size_t data_len) const {
             acc = static_cast<uint8_t>(mul(acc, a_k) ^ block[i]);
         }
         S[k] = acc;
-        if (acc != 0) any_nonzero = true;
     }
-    if (!any_nonzero) return 0;  // no errors
 
     // 2. Berlekamp-Massey: find error locator Λ(x) of minimal degree
     // such that Λ(x)·S(x) ≡ 0 (mod x^16).

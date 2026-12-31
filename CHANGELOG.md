@@ -26,6 +26,20 @@ injection when a pilot or a calibration tone gives it a reference.
 
 ### Engine, window, and tools
 
+- **Two FM channels up to the FCC's limit.** "SCA FCC limit" fills 61 to 99 kHz
+  above stereo and RDS (24 kb/s in QPSK 1/2, 272 kb/s in 4096-QAM 9/10), and "Mono
+  station" fills 20 to 99 kHz for a station that turns off its stereo and RDS (50
+  and 567 kb/s). Both need a device at 384 kHz, and each has a stereo preset.
+- **The FCC overlay shows the real rule.** It drew a mask of -25 and -35 dB around
+  the signal, which 47 CFR 73.319 does not contain. It now shades what lies
+  outside the band the rule leaves to subcarriers: 53 to 99 kHz beside a stereo
+  program and 20 to 99 kHz beside a mono one.
+- **The receiver takes about a quarter less of the processor** in the fastest
+  modes, over a third less on a processor without AVX2, and decodes the same bits
+  as before: four parity checks at a time, flat tables for the soft bits, a table
+  for the outer code, and a transform four values wide. All of it works on any
+  x86-64 or 64-bit ARM processor. The AVX2 version of the error correction was
+  slower than the new loop and is gone.
 - **Figures and keys in the window's texts are current:** the net rates of HD
   Audio and Emergency in the help, and the preset keys in the TX button's tip.
 - **A WAV file that states a rate above 1 MHz is refused** with a notice. A
@@ -329,6 +343,13 @@ are not compatible where noted.
 
 ### OFDM physical layer
 
+- **A strong signal beside the band no longer leaks into it.** The receiver cut
+  each symbol out with hard ends, and RDS at 57 kHz held a channel at 61 kHz to an
+  SNR of 31 dB: 1024-QAM and 4096-QAM did not decode beside a station's own
+  signals. Beside such a neighbor the cut now gets a soft edge in the last quarter
+  of the cyclic prefix, which leaves about 60 dB. The receiver compares both cuts
+  on the preamble and then on the pilots, and changes from the hard one only when
+  the soft one is clearly better, which it is not under a long echo.
 - **Carrier allocation is a list of contiguous runs.** Pilots sit on the first
   and last carrier of every run and every `pilot_spacing`-th carrier in
   between, so no carrier is ever extrapolated past a band edge and nothing is

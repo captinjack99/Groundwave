@@ -2,6 +2,7 @@
  * @file spectrum_widget.cpp
  */
 #include "spectrum_widget.hpp"
+#include "fcc_sca.hpp"
 #include "../panels/param_edit.hpp"
 
 #include <QOpenGLShaderProgram>
@@ -1122,7 +1123,7 @@ void SpectrumWidget::wheelEvent(QWheelEvent* e) {
 }
 
 // =========================================================================
-// Overlays: cursors, hover readout, zoom band, FCC mask
+// Overlays: cursors, hover readout, zoom band, FCC limits
 // =========================================================================
 
 void SpectrumWidget::paintCursors(QPainter& p, const QRect& spec_r) {
@@ -1226,63 +1227,49 @@ void SpectrumWidget::paintZoomBand(QPainter& p, const QRect& spec_r) {
 }
 
 // =========================================================================
-// FCC §73.319 SCA emission mask overlay (composite-baseband):
-//   Above 99 kHz from carrier center the modulation product must be
-//   ≤ -25 dBc; for frequencies inside the SCA channel allocation the
-//   inner shoulders are ~-25 dBc at the channel edge with a -35 dBc
-//   floor 600 Hz beyond. Drawn as a stair envelope referenced to the
-//   user's Fc/BW so the mask moves with the tuner.
+// FCC §73.319: what lies outside the band the rule leaves to subcarriers is
+// shaded (fccScaBand). The rule sets no shape inside it, so none is drawn.
 // =========================================================================
 void SpectrumWidget::paintMask(QPainter& p, const QRect& spec_r) {
-    float fc, bw;
+    double low, high;
     {
         std::lock_guard<std::mutex> lock(state_.mtx);
-        fc = state_.modem.center_freq;
-        bw = state_.modem.signal_bw;
+        low  = state_.modem.center_freq - 0.5 * state_.modem.signal_bw;
+        high = state_.modem.center_freq + 0.5 * state_.modem.signal_bw;
+        if (state_.carrier2.enabled) {
+            low  = std::min(low,  state_.carrier2.center_hz - 0.5 * state_.carrier2.ofdm.target_bw_hz);
+            high = std::max(high, state_.carrier2.center_hz + 0.5 * state_.carrier2.ofdm.target_bw_hz);
+        }
     }
-    if (bw <= 0.f || state_.spectrum.sample_rate <= 0.f) return;
+    const float nyq = 0.5f * static_cast<float>(state_.spectrum.sample_rate);
+    if (high <= low || nyq <= 0.f) return;
+    const ScaBand band = fccScaBand(low);
+    const bool inside = low >= band.low_hz && high <= band.high_hz;
 
-    float nyq = 0.5f * state_.spectrum.sample_rate;
-
-    // Reference 0 dBc = peak in-band power; map to dB scale used by widget.
-    // We anchor the mask at max_db_ (top) for visual clarity.
-    float ref_db = max_db_ - 5.f;
-
-    auto dbToYl = [&](float db) { return this->dbToY(db, spec_r); };
-
-    QPen mask_pen(style::C_WARNING, 1.2, Qt::DashLine);
-    mask_pen.setDashPattern({4, 3});
-    p.setPen(mask_pen);
     p.setClipRect(spec_r);
-
-    auto stair = [&](float f_lo, float f_hi, float db) {
-        float x_lo = hzToX(f_lo, spec_r), x_hi = hzToX(f_hi, spec_r);
-        float y    = dbToYl(ref_db + db);
-        p.drawLine(QPointF(x_lo, y), QPointF(x_hi, y));
-    };
-    stair(0.f,                fc - bw * 0.5f - 600.f, -35.f);
-    stair(fc - bw * 0.5f - 600.f, fc - bw * 0.5f,      -25.f);
-    stair(fc - bw * 0.5f,     fc + bw * 0.5f,           0.f);
-    stair(fc + bw * 0.5f,     fc + bw * 0.5f + 600.f, -25.f);
-    stair(fc + bw * 0.5f + 600.f, nyq,                -35.f);
-
-    auto vline = [&](float f, float db_top, float db_bot) {
-        float x = hzToX(f, spec_r);
-        p.drawLine(QPointF(x, dbToYl(ref_db + db_top)),
-                   QPointF(x, dbToYl(ref_db + db_bot)));
-    };
-    vline(fc - bw * 0.5f - 600.f, -35.f, -25.f);
-    vline(fc - bw * 0.5f,         -25.f,   0.f);
-    vline(fc + bw * 0.5f,           0.f, -25.f);
-    vline(fc + bw * 0.5f + 600.f, -25.f, -35.f);
-
+    QColor shade = style::C_WARNING;
+    shade.setAlpha(34);
+    QPen edge(style::C_WARNING, 1.2, Qt::DashLine);
+    edge.setDashPattern({4, 3});
+    p.setPen(edge);
+    const double x_lo = hzToX(static_cast<float>(band.low_hz), spec_r);
+    const double x_hi = hzToX(static_cast<float>(band.high_hz), spec_r);
+    p.fillRect(QRectF(QPointF(spec_r.left(), spec_r.top()), QPointF(x_lo, spec_r.bottom() + 1)), shade);
+    p.drawLine(QPointF(x_lo, spec_r.top()), QPointF(x_lo, spec_r.bottom()));
+    if (nyq > band.high_hz) {
+        p.fillRect(QRectF(QPointF(x_hi, spec_r.top()), QPointF(spec_r.right() + 1, spec_r.bottom() + 1)), shade);
+        p.drawLine(QPointF(x_hi, spec_r.top()), QPointF(x_hi, spec_r.bottom()));
+    }
     p.setClipping(false);
-    p.setPen(style::C_WARNING);
+
     QFont small;
-    small.setPixelSize(9);
+    small.setPixelSize(10);
     p.setFont(small);
-    p.drawText(spec_r.adjusted(0, 0, -4, 0),
-               Qt::AlignTop | Qt::AlignRight, "FCC §73.319 mask");
+    p.setPen(inside ? style::textWarn() : style::textError());
+    p.drawText(spec_r.adjusted(0, 18, -4, 0), Qt::AlignTop | Qt::AlignRight,   // under the band labels
+               QString("FCC §73.319 beside a %1 program: %2 to %3 kHz%4")
+                   .arg(band.mono ? "mono" : "stereo").arg(band.low_hz / 1000.0).arg(band.high_hz / 1000.0)
+                   .arg(inside ? "" : ". This signal reaches outside it"));
 }
 
 } // namespace gw

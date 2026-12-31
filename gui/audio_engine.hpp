@@ -1624,7 +1624,7 @@ private:
 
     // ---- Transmit spectrum tap ----
     // The analyzer, its frequency axis, the center-frequency markers and the
-    // FCC mask overlay all describe a REAL PASSBAND. The engine only has the
+    // FCC limits overlay all describe a REAL PASSBAND. The engine only has the
     // DC-centered complex baseband, and Re{} of that is Hermitian, so every
     // negative-frequency subcarrier folded onto its positive twin and a
     // ±BW/2 signal was drawn as a single hump from DC to BW/2 — band-edge

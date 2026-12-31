@@ -18,8 +18,9 @@
  * bytes. The block length is variable (shortened-RS) up to 255 bytes
  * total. Block lengths < 17 are not useful (no room for data + parity).
  *
- * Throughput: scalar code, ~50 MB/s on a typical desktop CPU per stream.
- * Negligible compared to LDPC decode cost at any practical modcod.
+ * A block without errors, which is nearly every block, is known by its parity
+ * bytes alone: they are computed anew by table, a byte of the message at a
+ * time, and compared. Only a block that differs goes through the decoder.
  */
 #pragma once
 
@@ -73,6 +74,14 @@ private:
     // Generator polynomial coefficients: g(x) = ∏(x - α^i), i=1..16.
     // Stored as 17 coefficients g_[0..16] with g_[16] = 1 (leading).
     std::array<uint8_t, PARITY_BYTES + 1> gen_;
+
+    /// What one byte of the division leaves on the remainder: the 16 parity
+    /// bytes in two words, the first byte lowest.
+    struct Remainder { uint64_t lo = 0, hi = 0; };
+    std::array<Remainder, 256> step_;
+
+    /** Remainder of `data_len` message bytes: the parity bytes encode() sends. */
+    Remainder divide(const uint8_t* data, size_t data_len) const;
 
     uint8_t mul(uint8_t a, uint8_t b) const {
         if (a == 0 || b == 0) return 0;
